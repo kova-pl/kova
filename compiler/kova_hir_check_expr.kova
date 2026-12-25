@@ -1746,7 +1746,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             if tdid != HIR_NONE && hir_i64(tdid) < hir.types.len() {
                 let td = hir.types.index_get(hir_i64(tdid))
                 if td.kind == HIR_TY_ENUM {
-                    if !st.in_ghost && (td.sema_flags & HIR_TSEMA_GHOST) != 0 {
+                    if !st.in_ghost && ((td.sema_flags & HIR_TSEMA_GHOST) != 0 || hir_type_contains_ghost(hir, static_inst_tid, 0)) {
                         let ename = hir.pool.sym_text(td.name_sym)
                         hir.diags.error("E0988", node.span,
                             "cannot construct @ghost enum `" + ename + "." + fname + "` in non-ghost runtime code")
@@ -1863,6 +1863,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                                 }
                             }
                         }
+                        if !st.in_ghost && ((td.sema_flags & HIR_TSEMA_GHOST) != 0 || hir_type_contains_ghost(hir, result_tid, 0)) {
+                            let ename = hir.pool.sym_text(td.name_sym)
+                            hir.diags.error("E0988", node.span,
+                                "cannot construct @ghost enum `" + ename + "." + variant + "` in non-ghost runtime code")
+                        }
                         for vi in 0..hir_i64(td.variant_len) {
                             let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
                             if hir.pool.sym_text(v.name_sym) != variant || !v.is_struct_payload || v.payload_len != node.data2 { continue }
@@ -1925,10 +1930,6 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             def_id = did
             let s_td = hir.types.index_get(hir_i64(did))
             stid = s_td.type_id
-            if !st.in_ghost && (s_td.sema_flags & HIR_TSEMA_GHOST) != 0 {
-                hir.diags.error("E0988", node.span,
-                    "cannot construct @ghost struct `" + hir.pool.sym_text(s_td.name_sym) + "` in non-ghost runtime code")
-            }
         } else if !str_eq(sname, "") {
             hir.diags.error("E0201", node.span, "unknown struct `" + sname + "`")
         }
@@ -2107,6 +2108,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 st_targs.clear()
             }
         }
+        if !cur_st.in_ghost && stid != HIR_TID_ERROR && stid != HIR_NONE && hir_type_contains_ghost(hir, stid, 0) {
+            hir.diags.error("E0988", node.span,
+                "cannot construct @ghost struct `" + hir.pool.canonical_type_key(stid) + "` in non-ghost runtime code")
+        }
         if spread_e != HIR_NONE && def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
             if st_targs.len() == 0 && stid != HIR_TID_ERROR && stid != HIR_NONE {
                 let st_row = hir.pool.type_row(stid)
@@ -2141,6 +2146,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 for j in 0..total_def_fields {
                     if field_vals.index_get(j) != HIR_NONE { continue }
                     let f = hir.fields.index_get(hir_i64(td.field_start) + j)
+                    if !cur_st.in_ghost && (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                        continue
+                    }
                     if foreign && !f.is_pub {
                         let pkg_name = hir.pool.sym_text(td.pkg_sym)
                         let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
@@ -2151,7 +2159,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     let flid = hir_u32(hir.locals.len())
                     hir.locals.push(HirLocal {
                         local_id: flid,
-                        name_sym: hir.pool.intern_sym("$spread_f_" + hir_fmt_u32(flid)),
+                        name_sym: hir.pool.intern_sym("$spread_f"),
                         type_id: fty,
                         is_mut: false,
                         is_param: false,
@@ -2479,6 +2487,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let attr = meta_attr(arena, stream_opt, hir, ctx, st, node)
         if attr != HIR_NONE { return (attr, st) }
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
+        if !str_eq(op, "") && tid != HIR_NONE && !st.in_ghost && hir_type_contains_ghost(hir, tid, 0) {
+            hir.diags.error("E0988", node.span,
+                "cannot query `meta." + op + "` on @ghost type `" +
+                hir.pool.canonical_type_key(tid) + "` in non-ghost runtime code")
+        }
         if (op == "comptime_error" || op == "compile_error") && node.data2 == 1 {
             let (msg_arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
             let (msg_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, msg_arg, HIR_TID_STRING)
@@ -2525,6 +2538,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         if td.kind == HIR_TY_STRUCT {
                             for fi in 0..hir_i64(td.field_len) {
                                 let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                                if !st.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                                 if str_eq(hir.pool.sym_text(fd.name_sym), mname) { has_f = true; break }
                             }
                         }
@@ -2537,6 +2551,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let mut found_id: DefId = HIR_NONE
                 for fi in 0..hir.funcs.len() {
                     let f = hir.funcs.index_get(fi)
+                    if !st.in_ghost && hir_fn_is_ghost(hir, f) { continue }
                     if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), mname) {
                         found_id = f.def_id
                         break

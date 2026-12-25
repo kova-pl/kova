@@ -4,7 +4,7 @@ package stage1.pir.hir_to_cbpir_agg
 
 import stage1.kova_hir_model.{
     HirExpr, HirFunc, TypedHir,
-    HIR_CONTRACT_ENSURES, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_TRUSTED_PREMISE,
+    HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_SUBSLICE,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL, HIR_EXPR_CAST,
     HIR_EXPR_CATCH, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD,
@@ -28,7 +28,7 @@ import stage1.kova_hir_pool.{
     HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE, HIR_TY_UNKNOWN,
     TypeId, hir_fmt_i64, hir_fmt_u32, hir_i64,
 }
-import stage1.kova_syntax_arena.{AstSpan}
+import stage1.kova_syntax_arena.{AST_FLAG_LET_FORM, AstSpan}
 import stage1.pir.cbpir_format.{
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
     CbpirScope, CbpirSpan, CbpirType, CbpirVariant,
@@ -127,6 +127,9 @@ pub struct H2cCtx {
     pub vtable_by_key: DomainMap[String, u32],
     pub global_map: DomainVec[u32],
     pub closure_body_exprs: DomainMap[i64, u32],
+    pub closure_env_name_override: DomainMap[i64, String],
+    pub closure_fn_name_override: DomainMap[i64, String],
+    pub field_proj_ord: DomainMap[i64, u64],
     pub expr_in_template: DomainVec[bool],
     pub closure_in_template: DomainVec[bool],
     pub lifted_in_template: DomainVec[bool],
@@ -642,97 +645,72 @@ pub fn h2c_is_ghost_type_id(hir: TypedHir, tid: TypeId) -> bool {
     return h2c_is_ghost_type_id_depth(hir, tid, 0)
 }
 
-fn h2c_mark_live_ty(hir: TypedHir, mut live: DomainVec[bool], type_q: DomainVec[u32], tid: u32) -> void {
+fn h2c_mark_live_ty(hir: TypedHir, mut live: DomainVec[bool], type_q: DomainVec[u32], live_order: DomainVec[u32], tid: u32) -> void {
     if tid == HIR_NONE || hir_i64(tid) >= live.len() { return }
     let idx = hir_i64(tid)
     if live.index_get(idx) { return }
     if h2c_is_ghost_type_id(hir, tid) { return }
     let _ = live.set(idx, true)
     type_q.push(tid)
+    live_order.push(tid)
 }
 
-fn h2c_has_any_ghost_or_erased_proof(ctx: H2cCtx) -> bool {
-    let hir = ctx.hir
-    if !ctx.emit_contract_checks && hir.contracts.len() > 0 { return true }
-    for ti in 0..hir.types.len() {
-        if (hir.types.index_get(ti).sema_flags & HIR_TSEMA_GHOST) != 0 { return true }
-    }
-    for fi in 0..hir.fields.len() {
-        if (hir.fields.index_get(fi).cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { return true }
-    }
-    for fni in 0..hir.funcs.len() {
-        if (hir.funcs.index_get(fni).effect_flags & HIR_EFF_GHOST) != 0 { return true }
-    }
-    for si in 0..hir.stmts.len() {
-        let st = hir.stmts.index_get(si)
-        if (st.flags & HIR_SFLAG_GHOST) != 0 || st.kind == HIR_STMT_TRUSTED_PREMISE { return true }
-    }
-    for ei in 0..hir.exprs.len() {
-        if hir.exprs.index_get(ei).kind == HIR_EXPR_GHOST { return true }
-    }
-    return false
-}
-
-// Identify HirInternPool types reachable from non-ghost runtime declarations and bodies so
-// compound types interned exclusively while typechecking `@ghost` functions/blocks/fields
-// (e.g. `(i64, bool)`, `Option[u64]`) never leak into CBPIR TYPETAB or bust CGU cache keys.
-fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
+// Identify HirInternPool types reachable from non-ghost runtime declarations and bodies in
+// deterministic runtime discovery order so compound types interned by `@ghost` code never
+// leak into CBPIR TYPETAB or permute type IDs / CGU cache keys.
+fn h2c_compute_live_non_ghost_types(ctx: H2cCtx, live_order: DomainVec[u32]) -> DomainVec[bool] {
     let hir = ctx.hir
     let n_types = hir.pool.types.len()
     let mut live = DomainVec[bool].with_capacity(n_types + 8)
-    if !h2c_has_any_ghost_or_erased_proof(ctx) {
-        for i in 0..n_types { live.push(true) }
-        return live
-    }
     for i in 0..n_types { live.push(false) }
     let type_q = DomainVec[u32].with_capacity(n_types + 8)
     defer type_q.drop()
     for i in 0..n_types {
         let row = hir.pool.types.index_get(i)
         if row.kind < HIR_TY_STRUCT || row.kind == HIR_TY_INFER || row.kind == HIR_TY_ERROR || row.kind == HIR_TY_UNKNOWN {
-            h2c_mark_live_ty(hir, mut live, type_q, h2c_u32(i))
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, h2c_u32(i))
         }
     }
     for ti in 0..hir.types.len() {
         let td = hir.types.index_get(ti)
         if (td.sema_flags & HIR_TSEMA_GHOST) != 0 { continue }
-        h2c_mark_live_ty(hir, mut live, type_q, td.type_id)
+        h2c_mark_live_ty(hir, mut live, type_q, live_order, td.type_id)
         for pi in 0..hir_i64(td.type_param_len) {
-            h2c_mark_live_ty(hir, mut live, type_q, hir.extra_u32.index_get(hir_i64(td.type_param_start) + pi))
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.extra_u32.index_get(hir_i64(td.type_param_start) + pi))
         }
         for fi in 0..hir_i64(td.field_len) {
             let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
-            h2c_mark_live_ty(hir, mut live, type_q, fd.type_id)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, fd.type_id)
         }
         for vi in 0..hir_i64(td.variant_len) {
             let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
             for pi in 0..hir_i64(vd.payload_len) {
-                h2c_mark_live_ty(hir, mut live, type_q, hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi))
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi))
             }
         }
     }
     for gi in 0..hir.globals.len() {
         let g = hir.globals.index_get(gi)
-        h2c_mark_live_ty(hir, mut live, type_q, g.type_id)
+        h2c_mark_live_ty(hir, mut live, type_q, live_order, g.type_id)
         if g.rodata_id != HIR_NONE && hir_i64(g.rodata_id) < hir.rodata_blobs.len() {
-            h2c_mark_live_ty(hir, mut live, type_q, hir.rodata_blobs.index_get(hir_i64(g.rodata_id)).type_id)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.rodata_blobs.index_get(hir_i64(g.rodata_id)).type_id)
         }
     }
     for tri in 0..hir.traits.len() {
         let tr = hir.traits.index_get(tri)
         for mi in 0..hir_i64(tr.method_len) {
             let tm = hir.trait_methods.index_get(hir_i64(tr.method_start) + mi)
-            h2c_mark_live_ty(hir, mut live, type_q, tm.ret_type)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, tm.ret_type)
             for pi in 0..hir_i64(tm.param_len) {
-                h2c_mark_live_ty(hir, mut live, type_q, hir.params.index_get(hir_i64(tm.param_start) + pi).type_id)
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.params.index_get(hir_i64(tm.param_start) + pi).type_id)
             }
         }
     }
     for ii in 0..hir.impls.len() {
         let im = hir.impls.index_get(ii)
         if im.target_type_id != HIR_NONE && !h2c_is_ghost_type_id(hir, im.target_type_id) {
-            h2c_mark_live_ty(hir, mut live, type_q, im.target_type_id)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, im.target_type_id)
         }
     }
 
@@ -752,16 +730,16 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
            (f.owner_type_id != HIR_NONE && h2c_is_ghost_type_id(hir, f.owner_type_id)) {
             continue
         }
-        h2c_mark_live_ty(hir, mut live, type_q, f.owner_type_id)
-        h2c_mark_live_ty(hir, mut live, type_q, f.ret_type)
+        h2c_mark_live_ty(hir, mut live, type_q, live_order, f.owner_type_id)
+        h2c_mark_live_ty(hir, mut live, type_q, live_order, f.ret_type)
         for pi in 0..hir_i64(f.type_param_len) {
-            h2c_mark_live_ty(hir, mut live, type_q, hir.extra_u32.index_get(hir_i64(f.type_param_start) + pi))
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.extra_u32.index_get(hir_i64(f.type_param_start) + pi))
         }
         for pi in 0..hir_i64(f.param_len) {
             let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
-            h2c_mark_live_ty(hir, mut live, type_q, pm.type_id)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, pm.type_id)
             if pm.local_id != HIR_NONE && hir_i64(pm.local_id) < hir.locals.len() {
-                h2c_mark_live_ty(hir, mut live, type_q, hir.locals.index_get(hir_i64(pm.local_id)).type_id)
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.locals.index_get(hir_i64(pm.local_id)).type_id)
             }
         }
         if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
@@ -774,16 +752,22 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
             let lf = hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
             if (lf.effect_flags & HIR_EFF_GHOST) != 0 { continue }
         }
-        h2c_mark_live_ty(hir, mut live, type_q, cl.env_struct_type_id)
-        h2c_mark_live_ty(hir, mut live, type_q, cl.closure_type_id)
+        if cl.owner_fn_id != HIR_NONE && hir_i64(cl.owner_fn_id) < hir.funcs.len() {
+            let ofn = hir.funcs.index_get(hir_i64(cl.owner_fn_id))
+            if (ofn.effect_flags & HIR_EFF_GHOST) != 0 { continue }
+        }
+        if cl.env_struct_type_id != HIR_NONE && h2c_is_ghost_type_id(hir, cl.env_struct_type_id) { continue }
+        h2c_mark_live_ty(hir, mut live, type_q, live_order, cl.env_struct_type_id)
+        h2c_mark_live_ty(hir, mut live, type_q, live_order, cl.closure_type_id)
         for k in 0..hir_i64(cl.capture_len) {
-            h2c_mark_live_ty(hir, mut live, type_q, hir.captures.index_get(hir_i64(cl.capture_start) + k).type_id)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.captures.index_get(hir_i64(cl.capture_start) + k).type_id)
         }
     }
     if ctx.emit_contract_checks {
         for ci in 0..hir.contracts.len() {
             let c = hir.contracts.index_get(ci)
-            if c.kind == HIR_CONTRACT_REQUIRES || c.kind == HIR_CONTRACT_ENSURES || c.kind == HIR_CONTRACT_TRUSTED_PREMISE {
+            if c.kind == HIR_CONTRACT_REQUIRES || c.kind == HIR_CONTRACT_ENSURES ||
+               c.kind == HIR_CONTRACT_INVARIANT || c.kind == HIR_CONTRACT_TRUSTED_PREMISE {
                 if c.expr_id != HIR_NONE { expr_work.push(c.expr_id) }
             }
         }
@@ -801,12 +785,12 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
                 let st = hir.stmts.index_get(hir_i64(sid))
                 if (st.flags & HIR_SFLAG_GHOST) != 0 { continue }
                 if st.kind == HIR_STMT_TRUSTED_PREMISE && !ctx.emit_contract_checks { continue }
-                h2c_mark_live_ty(hir, mut live, type_q, st.type_id)
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, st.type_id)
                 if st.kind == HIR_STMT_LET {
                     if st.data0 != HIR_NONE { pat_work.push(st.data0) }
                     if st.data1 != HIR_NONE { expr_work.push(st.data1) }
                     if st.data2 != HIR_NONE && hir_i64(st.data2) < hir.locals.len() {
-                        h2c_mark_live_ty(hir, mut live, type_q, hir.locals.index_get(hir_i64(st.data2)).type_id)
+                        h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.locals.index_get(hir_i64(st.data2)).type_id)
                     }
                     if st.data3 != HIR_NONE { block_work.push(st.data3) }
                 } else if st.kind == HIR_STMT_ASSIGN {
@@ -825,7 +809,7 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
                     if st.data1 != HIR_NONE { block_work.push(st.data1) }
                     if st.data2 != HIR_NONE { expr_work.push(st.data2) }
                     if st.data3 != HIR_NONE && hir_i64(st.data3) < hir.locals.len() {
-                        h2c_mark_live_ty(hir, mut live, type_q, hir.locals.index_get(hir_i64(st.data3)).type_id)
+                        h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.locals.index_get(hir_i64(st.data3)).type_id)
                     }
                 }
             }
@@ -833,9 +817,9 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
         while let Some(pid) = pat_work.pop() {
             if pid == HIR_NONE || hir_i64(pid) >= hir.pats.len() { continue }
             let p = hir.pats.index_get(hir_i64(pid))
-            h2c_mark_live_ty(hir, mut live, type_q, p.type_id)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, p.type_id)
             if p.local_id != HIR_NONE && hir_i64(p.local_id) < hir.locals.len() {
-                h2c_mark_live_ty(hir, mut live, type_q, hir.locals.index_get(hir_i64(p.local_id)).type_id)
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.locals.index_get(hir_i64(p.local_id)).type_id)
             }
             if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR || p.kind == HIR_PAT_SLICE {
                 for pi in 0..hir_i64(p.data1) {
@@ -858,13 +842,16 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
             let _ = visited_expr.set(eidx, true)
             let e = hir.exprs.index_get(eidx)
             if e.kind == HIR_EXPR_GHOST { continue }
-            h2c_mark_live_ty(hir, mut live, type_q, e.type_id)
-            if (e.flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 && e.data3 != HIR_NONE {
-                h2c_mark_live_ty(hir, mut live, type_q, e.data3)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, e.type_id)
+            if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 {
+                let targ_idx = hir_i64(e.data1) + hir_i64(e.data2)
+                if targ_idx >= 0 && targ_idx < hir.extra_u32.len() {
+                    h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.extra_u32.index_get(targ_idx))
+                }
             }
             if e.kind == HIR_EXPR_LOCAL {
                 if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
-                    h2c_mark_live_ty(hir, mut live, type_q, hir.locals.index_get(hir_i64(e.data0)).type_id)
+                    h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.locals.index_get(hir_i64(e.data0)).type_id)
                 }
             } else if e.kind == HIR_EXPR_UNARY {
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
@@ -878,20 +865,20 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
                 if e.data2 != HIR_NONE && hir_i64(e.data2) < hir.locals.len() {
-                    h2c_mark_live_ty(hir, mut live, type_q, hir.locals.index_get(hir_i64(e.data2)).type_id)
+                    h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.locals.index_get(hir_i64(e.data2)).type_id)
                 }
             } else if e.kind == HIR_EXPR_TRY {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
-                if e.data2 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, e.data2) }
-                if e.data3 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, e.data3) }
+                if e.data2 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, live_order, e.data2) }
+                if e.data3 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, live_order, e.data3) }
             } else if e.kind == HIR_EXPR_CAST {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
-                if e.data1 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, e.data1) }
+                if e.data1 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, live_order, e.data1) }
             } else if e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_FIELD {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_FIELD_PROJ {
-                if e.data1 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, e.data1) }
-                if e.data2 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, e.data2) }
+                if e.data1 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, live_order, e.data1) }
+                if e.data2 != HIR_NONE { h2c_mark_live_ty(hir, mut live, type_q, live_order, e.data2) }
             } else if e.kind == HIR_EXPR_INDEX {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
@@ -974,6 +961,7 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
                 if e.data1 != HIR_NONE { block_work.push(e.data1) }
                 if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+                if (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE { pat_work.push(e.data3) }
             } else if e.kind == HIR_EXPR_MATCH {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
                 for k in 0..hir_i64(e.data2) {
@@ -1002,50 +990,99 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx) -> DomainVec[bool] {
         if row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
            row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT || row.kind == HIR_TY_REF ||
            row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_MAYBE_UNINIT {
-            h2c_mark_live_ty(hir, mut live, type_q, row.first)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.first)
         } else if row.kind == HIR_TY_RES || row.kind == HIR_TY_FIELD_PROJ {
-            h2c_mark_live_ty(hir, mut live, type_q, row.first)
-            h2c_mark_live_ty(hir, mut live, type_q, row.second)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.first)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.second)
         } else if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
-            h2c_mark_live_ty(hir, mut live, type_q, row.first)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.first)
             for ei in 0..hir_i64(row.extra_len) {
-                h2c_mark_live_ty(hir, mut live, type_q, hir.pool.extra_at(row.extra_start + h2c_u32(ei)))
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.pool.extra_at(row.extra_start + h2c_u32(ei)))
             }
         } else if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION ||
                   row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
             for ei in 0..hir_i64(row.extra_len) {
-                h2c_mark_live_ty(hir, mut live, type_q, hir.pool.extra_at(row.extra_start + h2c_u32(ei)))
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.pool.extra_at(row.extra_start + h2c_u32(ei)))
             }
         }
     }
     return live
 }
 
+fn h2c_close_live_ty(hir: TypedHir, mut live: DomainVec[bool], mut expanded: DomainVec[bool], next_q: DomainVec[u32], live_order: DomainVec[u32], root_tid: u32) -> void {
+    let n_now = hir.pool.types.len()
+    while live.len() < n_now { live.push(false) }
+    while expanded.len() < n_now { expanded.push(false) }
+    let type_q = DomainVec[u32].with_capacity(8)
+    defer type_q.drop()
+    h2c_mark_live_ty(hir, mut live, type_q, live_order, root_tid)
+    let mut qi: i64 = 0
+    while qi < type_q.len() {
+        let tid = type_q.index_get(qi)
+        qi += 1
+        let t_idx = hir_i64(tid)
+        let row = hir.pool.types.index_get(t_idx)
+        if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && !expanded.index_get(t_idx) {
+            let _ = expanded.set(t_idx, true)
+            next_q.push(tid)
+        }
+        if row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
+           row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT || row.kind == HIR_TY_REF ||
+           row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_MAYBE_UNINIT {
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.first)
+        } else if row.kind == HIR_TY_RES || row.kind == HIR_TY_FIELD_PROJ {
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.first)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.second)
+        } else if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, row.first)
+            for ei in 0..hir_i64(row.extra_len) {
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.pool.extra_at(row.extra_start + h2c_u32(ei)))
+            }
+        } else if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION ||
+                  row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
+            for ei in 0..hir_i64(row.extra_len) {
+                h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.pool.extra_at(row.extra_start + h2c_u32(ei)))
+            }
+        }
+    }
+}
+
 pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
-    let mut live_types = h2c_compute_live_non_ghost_types(ctx)
+    let live_order = DomainVec[u32].with_capacity(ctx.hir.pool.types.len() + 16)
+    defer live_order.drop()
+    let mut live_types = h2c_compute_live_non_ghost_types(ctx, live_order)
     defer live_types.drop()
-    // Resolve complete field and enum variant payload types before reserving CBPIR IDs.
-    // Substitution can intern more structs/enums, including nested arrays or generics
-    // such as [8]Option[T] or Vec[DeltaEnvelope[D]].
-    let field_types = DomainVec[u32].with_capacity(ctx.hir.fields.len())
-    defer field_types.destroy()
-    let variant_payload_types = DomainVec[u32].with_capacity(ctx.hir.variants.len())
-    defer variant_payload_types.destroy()
-    let mut next_type: i64 = 0
+    // Fixpoint generic expansion + transitive live_types closure in deterministic `live_order`:
+    // Substituting a live generic struct/enum field or enum payload may return either a
+    // newly interned type OR an already-interned compound type (e.g. `(i64, bool)`) that
+    // was previously interned by `@ghost` code and initially marked non-live.
+    let mut expanded = DomainVec[bool].with_capacity(ctx.hir.pool.types.len() + 16)
+    defer expanded.drop()
+    let cur_q = DomainVec[u32].with_capacity(32)
+    defer cur_q.drop()
+    let next_q = DomainVec[u32].with_capacity(32)
+    defer next_q.drop()
+    let n_init = ctx.hir.pool.types.len()
+    for _ii in 0..n_init { expanded.push(false) }
+    for li in 0..live_order.len() {
+        let tid = live_order.index_get(li)
+        let ti = hir_i64(tid)
+        let row = ctx.hir.pool.types.index_get(ti)
+        if !h2c_is_ghost_type_id(ctx.hir, tid) && (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) {
+            let _ = expanded.set(ti, true)
+            cur_q.push(tid)
+        }
+    }
     let mut depth: i64 = 0
-    while next_type < ctx.hir.pool.types.len() {
+    while cur_q.len() > 0 {
         if depth >= 128 { return Err("hir_to_cbpir: recursive generic field expansion") }
         depth += 1
-        let end = ctx.hir.pool.types.len()
-        while live_types.len() < end {
-            live_types.push(!h2c_is_ghost_type_id(ctx.hir, h2c_u32(live_types.len())))
-        }
-        while next_type < end {
-            let cur_tid = h2c_u32(next_type)
-            let row = ctx.hir.pool.types.index_get(next_type)
-            next_type += 1
-            if !live_types.index_get(h2c_i64(cur_tid)) || h2c_is_ghost_type_id(ctx.hir, cur_tid) { continue }
-            if (row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM) || row.def_id == HIR_NONE || hir_i64(row.def_id) >= ctx.hir.types.len() { continue }
+        let mut qi: i64 = 0
+        while qi < cur_q.len() {
+            let cur_tid = cur_q.index_get(qi)
+            qi += 1
+            let row = ctx.hir.pool.types.index_get(hir_i64(cur_tid))
+            if row.def_id == HIR_NONE || hir_i64(row.def_id) >= ctx.hir.types.len() { continue }
             let td = ctx.hir.types.index_get(hir_i64(row.def_id))
             let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
             defer args.destroy()
@@ -1056,22 +1093,63 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
                 for fi in 0..hir_i64(td.field_len) {
                     let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
                     if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
-                    field_types.push(hir_subst_type_list(ctx.hir, fd.type_id, args))
+                    let sub_tid = hir_subst_type_list(ctx.hir, fd.type_id, args)
+                    h2c_close_live_ty(ctx.hir, mut live_types, mut expanded, next_q, live_order, sub_tid)
                 }
             } else {
                 for vi in 0..hir_i64(td.variant_len) {
                     let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
                     for pi in 0..hir_i64(vd.payload_len) {
                         let ptid = ctx.hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
-                        variant_payload_types.push(hir_subst_type_list(ctx.hir, ptid, args))
+                        let sub_tid = hir_subst_type_list(ctx.hir, ptid, args)
+                        h2c_close_live_ty(ctx.hir, mut live_types, mut expanded, next_q, live_order, sub_tid)
                     }
+                }
+            }
+        }
+        cur_q.clear()
+        for ni in 0..next_q.len() {
+            cur_q.push(next_q.index_get(ni))
+        }
+        next_q.clear()
+    }
+    // Collect substituted field and variant payload types in strict `live_order` so
+    // Pass 2's field_index / variant_payload_index stay in lockstep.
+    let field_types = DomainVec[u32].with_capacity(ctx.hir.fields.len())
+    defer field_types.destroy()
+    let variant_payload_types = DomainVec[u32].with_capacity(ctx.hir.variants.len())
+    defer variant_payload_types.destroy()
+    let n_hir = ctx.hir.pool.types.len()
+    for li in 0..live_order.len() {
+        let cur_tid = live_order.index_get(li)
+        let ti = hir_i64(cur_tid)
+        if h2c_is_ghost_type_id(ctx.hir, cur_tid) { continue }
+        let row = ctx.hir.pool.types.index_get(ti)
+        if (row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM) || row.def_id == HIR_NONE || hir_i64(row.def_id) >= ctx.hir.types.len() { continue }
+        let td = ctx.hir.types.index_get(hir_i64(row.def_id))
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        defer args.destroy()
+        for ai in 0..hir_i64(row.extra_len) {
+            args.push(ctx.hir.pool.extra_at(row.extra_start + h2c_u32(ai)))
+        }
+        if row.kind == HIR_TY_STRUCT {
+            for fi in 0..hir_i64(td.field_len) {
+                let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                field_types.push(hir_subst_type_list(ctx.hir, fd.type_id, args))
+            }
+        } else {
+            for vi in 0..hir_i64(td.variant_len) {
+                let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                for pi in 0..hir_i64(vd.payload_len) {
+                    let ptid = ctx.hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                    variant_payload_types.push(hir_subst_type_list(ctx.hir, ptid, args))
                 }
             }
         }
     }
     let mut field_index: i64 = 0
     let mut variant_payload_index: i64 = 0
-    let n_hir = ctx.hir.pool.types.len()
     let placeholder = CbpirType {
         kind: CBPIR_TY_UNKNOWN,
         flags: 0,
@@ -1085,19 +1163,23 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         extra_len: 0,
     }
 
-    // Pass 1: Reserve 1:1 slots for non-ghost HirInternPool types; ghost-only types
+    // Pass 1: Reserve slots in deterministic `live_order`; ghost-only types
     // are erased completely so they never enter CBPIR types/symbols or CGU cache keys.
     let mut i: i64 = 0
     while i < n_hir {
-        let is_live = i < live_types.len() && live_types.index_get(i)
-        if !is_live || h2c_is_ghost_type_id(ctx.hir, h2c_u32(i)) {
-            ctx.type_map.push(CBPIR_NONE)
-        } else {
+        ctx.type_map.push(CBPIR_NONE)
+        i += 1
+    }
+    let mut li: i64 = 0
+    while li < live_order.len() {
+        let tid = live_order.index_get(li)
+        if !h2c_is_ghost_type_id(ctx.hir, tid) {
             let cb_tid = ctx.pool.reserve_type("", placeholder)?
-            ctx.type_map.push(cb_tid)
+            let mut tm = ctx.type_map
+            tm.index_set(hir_i64(tid), cb_tid)
             ctx.type_is_affine.push(false)
         }
-        i += 1
+        li += 1
     }
 
     ctx.void_tid = h2c_map_ty(ctx, HIR_TID_VOID)
@@ -1137,17 +1219,22 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         i += 1
     }
 
-    // Pass 2: Populate every non-ghost HirInternPool type row into CbpirType + FieldTab/VariantTab/ExtraU32Tab.
-    i = 0
-    while i < n_hir {
-        let is_live = i < live_types.len() && live_types.index_get(i)
-        if !is_live || h2c_is_ghost_type_id(ctx.hir, h2c_u32(i)) {
-            i += 1
+    // Pass 2: Populate every non-ghost HirInternPool type row in `live_order` into CbpirType + FieldTab/VariantTab/ExtraU32Tab.
+    li = 0
+    while li < live_order.len() {
+        let cur_tid = live_order.index_get(li)
+        if h2c_is_ghost_type_id(ctx.hir, cur_tid) {
+            li += 1
             continue
         }
+        let i = hir_i64(cur_tid)
         let row = ctx.hir.pool.types.index_get(i)
         let cb_tid = ctx.type_map.index_get(i)
-        let name_str = ctx.hir.pool.sym_text(row.name_sym)
+        let name_str = if let Some(ov) = ctx.closure_env_name_override.get(i) {
+            ov
+        } else {
+            ctx.hir.pool.sym_text(row.name_sym)
+        }
         let pkg_str = ctx.hir.pool.sym_text(row.pkg_sym)
         let name_sym = ctx.pool.intern_sym_opt(name_str)?
         let pkg_sym = ctx.pool.intern_sym_opt(pkg_str)?
@@ -1360,7 +1447,7 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
             extra_start: extra_start,
             extra_len: extra_len,
         })?
-        i += 1
+        li += 1
     }
 
     // Option tag_bits is otherwise unused. Store the Pure Kova niche kind

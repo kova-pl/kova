@@ -16,6 +16,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+EXE = ".exe" if os.name == "nt" else ""
 
 
 def find_kova_bin() -> Path:
@@ -714,6 +715,84 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                 "impl S { pub fn bump(mut self) -> void { self.x = self.x + 1 } }\n"
                 "pub fn f(mut s: S) -> i64 { ghost { s.bump() }; return s.x }\n",
             ),
+            (
+                "runtime_fn_param_with_ghost_fnptr",
+                "package ni25\n"
+                "import std.contracts.axioms.{GhostSet}\n"
+                "pub fn f(cb: fn(GhostSet[u64]) -> i64) -> i64 { return 0 }\n",
+            ),
+            (
+                "runtime_struct_field_fnptr_returning_ghost",
+                "package ni26\n"
+                "import std.contracts.axioms.{GhostSet}\n"
+                "pub struct Bad { pub cb: fn() -> GhostSet[u64] }\n"
+                "pub fn f() -> i64 { return 0 }\n",
+            ),
+            (
+                "builtin_size_of_fnptr_with_ghost",
+                "package ni27\n"
+                "import std.contracts.axioms.{GhostSet}\n"
+                "pub fn f() -> i64 { return builtin.size_of[fn(GhostSet[u64]) -> i64]() }\n",
+            ),
+            (
+                "field_projection_on_ghost_struct",
+                "package ni28\n"
+                "@ghost pub struct GBox { pub x: i64 }\n"
+                "pub fn f() -> i64 { let _p = field(GBox.x); return 0 }\n",
+            ),
+            (
+                "ghost_block_field_set_mutates_runtime_struct",
+                "package ni29\n"
+                "pub struct S { pub x: i64 }\n"
+                "pub fn f(mut s: S) -> i64 {\n"
+                "    let p = field(S.x)\n"
+                "    ghost { p.set(s, 99) }\n"
+                "    return s.x\n"
+                "}\n",
+            ),
+            (
+                "ghost_block_field_borrow_mut_on_runtime_struct",
+                "package ni30\n"
+                "pub struct S { pub x: i64 }\n"
+                "pub fn f(mut s: S) -> i64 {\n"
+                "    let p = field(S.x)\n"
+                "    ghost { let _r = p.borrow_mut(s) }\n"
+                "    return s.x\n"
+                "}\n",
+            ),
+            (
+                "construct_ghost_enum_named_payload_in_runtime",
+                "package ni31\n"
+                "@ghost pub enum G { Named { x: i64 } }\n"
+                "pub fn f() -> i64 { G.Named { x: 1 }; return 0 }\n",
+            ),
+            (
+                "construct_generic_enum_with_ghost_targ_in_runtime",
+                "package ni32\n"
+                "import std.contracts.axioms.{GhostSet}\n"
+                "pub enum BoxE[T] { Empty, Full(T) }\n"
+                "pub fn f() -> i64 { BoxE[GhostSet[u64]].Empty; return 0 }\n",
+            ),
+            (
+                "construct_generic_struct_with_ghost_targ_in_runtime",
+                "package ni33\n"
+                "import std.contracts.axioms.{GhostSet}\n"
+                "pub struct BoxS[T] { pub v: i64 }\n"
+                "pub fn f() -> i64 { BoxS[GhostSet[u64]] { v: 1 }; return 0 }\n",
+            ),
+            (
+                "instantiate_non_ghost_generic_fn_with_ghost_targ",
+                "package ni34\n"
+                "import std.contracts.axioms.{GhostSet}\n"
+                "pub fn sz[T]() -> i64 { return builtin.size_of[T]() }\n"
+                "pub fn f() -> i64 { return sz[GhostSet[u64]]() }\n",
+            ),
+            (
+                "meta_type_name_on_ghost_struct",
+                "package ni35\n"
+                "@ghost pub struct GBox { pub x: i64 }\n"
+                "pub fn f() -> i64 { let _ = meta.type_name[GBox](); return 0 }\n",
+            ),
         ]
 
         with tempfile.TemporaryDirectory(prefix="kov1871-ni-") as tmp:
@@ -796,8 +875,8 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                     src_path = t / f"{name}.kova"
                     cb_plain = t / f"{name}_plain.cbpir"
                     cb_ghost = t / f"{name}_ghost.cbpir"
-                    bin_plain = t / f"{name}_plain_bin"
-                    bin_ghost = t / f"{name}_ghost_bin"
+                    bin_plain = t / f"{name}_plain_bin{EXE}"
+                    bin_ghost = t / f"{name}_ghost_bin{EXE}"
 
                     # 1. Paired CBPIR + executable build (--release)
                     src_path.write_text(plain_src, encoding="utf-8")
@@ -895,7 +974,7 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                 "KEEL_GLOBAL_CACHE_DIR": str(cache),
             }
             src_path = t / "cgu_reuse.kova"
-            out_bin = t / "cgu_reuse_bin"
+            out_bin = t / f"cgu_reuse_bin{EXE}"
 
             # 1. Cold build with baseline (Case 5 plain — @unique + Drop + partial moves)
             src_path.write_text(CASE5_PLAIN, encoding="utf-8")
@@ -963,7 +1042,7 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                 "pub fn main() -> i64 { return compute(20) - 41 }\n",
                 encoding="utf-8",
             )
-            mp_bin = t / "mp_bin"
+            mp_bin = t / f"mp_bin{EXE}"
             mp_cold = self.run_kova(["build", "--release", str(proj), "-o", str(mp_bin)], env_override=mp_env)
             self.assertEqual(mp_cold.returncode, 0, mp_cold.stderr)
             tr_mp_cold = parse_zero_kir_trace(mp_cold.stderr)
@@ -1020,7 +1099,7 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                 v_cache = t / "v_cache"
                 v_cache.mkdir()
                 v_env = {"KOVA_CACHE_DIR": str(v_cache), "KEEL_GLOBAL_CACHE_DIR": str(v_cache)}
-                v_bin = t / "v_bin"
+                v_bin = t / f"v_bin{EXE}"
 
                 vf.write_text(v_src1, encoding="utf-8")
                 bv1 = self.run_kova(["build", "--release", str(vf), "-o", str(v_bin)], env_override=v_env)
@@ -1045,6 +1124,243 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                     fp2,
                     "Proof-only edit reused CGU cache AND MUST still invalidate verify HIR fingerprint!",
                 )
+
+    def test_05_regression_liveness_generic_abi_cross_pkg_meta_and_hir_id_invariance(self) -> None:
+        """Regression tests for builtin targ liveness, generic struct/enum ABI, cross-pkg @ghost fields, meta.field_count, and closure/spread/for/field HIR-ID invariance."""
+        with tempfile.TemporaryDirectory(prefix="kov1871-reg-") as tmp:
+            t = Path(tmp)
+
+            # 1. Builtin type-arg liveness + if-let pattern + generic struct/enum ABI + meta.field_count
+            abi_plain = (
+                "package kov1871_reg_abi\n"
+                "@repr(.c)\n"
+                "pub struct Wrap[T] {\n"
+                "    pub inner: (T, bool),\n"
+                "    pub tag: i64,\n"
+                "}\n"
+                "pub enum MyOpt[T] {\n"
+                "    NoneV,\n"
+                "    SomeV((T, bool, i64)),\n"
+                "}\n"
+                "pub struct Counted { pub x: i64 }\n"
+                "pub fn read_tag(w: Wrap[i64]) -> i64 { return w.tag }\n"
+                "pub fn opt_check(o: Option[(i64, i64)]) -> i64 {\n"
+                "    if let Some(p) = o { return p.0 + p.1 }\n"
+                "    return 0\n"
+                "}\n"
+                "pub fn main() -> i64 {\n"
+                "    let s_tup = builtin.size_of[(i64, bool)]()\n"
+                "    let s_opt = builtin.size_of[Option[u32]]()\n"
+                "    let a_tup = builtin.align_of[(i64, i128)]()\n"
+                "    let s_wrap = builtin.size_of[Wrap[i64]]()\n"
+                "    let o_tag = builtin.offset_of[Wrap[i64]](tag)\n"
+                "    let s_myopt = builtin.size_of[MyOpt[i64]]()\n"
+                "    let fc = meta.field_count[Counted]()\n"
+                "    let w = Wrap[i64] { inner: (7, true), tag: 42 }\n"
+                "    let o: Option[(i64, i64)] = Some((10, 20))\n"
+                "    let _m = MyOpt[i64].SomeV((1, true, 2))\n"
+                "    println(f\"abi={s_tup},{s_opt},{a_tup},{s_wrap},{o_tag},{s_myopt},{fc},{read_tag(w)},{opt_check(o)}\")\n"
+                "    if s_tup != 16 || s_opt != 8 || a_tup != 16 || s_wrap != 24 || o_tag != 16 || s_myopt < 24 || fc != 1 { return 1 }\n"
+                "    return 0\n"
+                "}\n"
+            )
+            abi_ghost = (
+                "package kov1871_reg_abi\n"
+                "@repr(.c)\n"
+                "pub struct Wrap[T] {\n"
+                "    @ghost pub g_pad: i64,\n"
+                "    pub inner: (T, bool),\n"
+                "    pub tag: i64,\n"
+                "}\n"
+                "pub enum MyOpt[T] {\n"
+                "    NoneV,\n"
+                "    SomeV((T, bool, i64)),\n"
+                "}\n"
+                "pub struct Counted { @ghost pub g: i64, pub x: i64 }\n"
+                "@ghost pub fn pre_intern_2() -> (i64, bool) { return (1, true) }\n"
+                "@ghost pub fn pre_intern_3() -> (i64, bool, i64) { return (1, false, 2) }\n"
+                "pub fn read_tag(w: Wrap[i64]) -> i64 { return w.tag }\n"
+                "pub fn opt_check(o: Option[(i64, i64)]) -> i64 {\n"
+                "    @ghost let g_local: i64 = 1\n"
+                "    ghost { let _ = g_local + pre_intern_2().0 + pre_intern_3().2 }\n"
+                "    if let Some(p) = o { return p.0 + p.1 }\n"
+                "    return 0\n"
+                "}\n"
+                "pub fn main() -> i64 {\n"
+                "    @ghost let g_main: i64 = 9\n"
+                "    ghost { let _ = g_main }\n"
+                "    let s_tup = builtin.size_of[(i64, bool)]()\n"
+                "    let s_opt = builtin.size_of[Option[u32]]()\n"
+                "    let a_tup = builtin.align_of[(i64, i128)]()\n"
+                "    let s_wrap = builtin.size_of[Wrap[i64]]()\n"
+                "    let o_tag = builtin.offset_of[Wrap[i64]](tag)\n"
+                "    let s_myopt = builtin.size_of[MyOpt[i64]]()\n"
+                "    let fc = meta.field_count[Counted]()\n"
+                "    let w = Wrap[i64] { inner: (7, true), tag: 42 }\n"
+                "    let o: Option[(i64, i64)] = Some((10, 20))\n"
+                "    let _m = MyOpt[i64].SomeV((1, true, 2))\n"
+                "    println(f\"abi={s_tup},{s_opt},{a_tup},{s_wrap},{o_tag},{s_myopt},{fc},{read_tag(w)},{opt_check(o)}\")\n"
+                "    if s_tup != 16 || s_opt != 8 || a_tup != 16 || s_wrap != 24 || o_tag != 16 || s_myopt < 24 || fc != 1 { return 1 }\n"
+                "    return 0\n"
+                "}\n"
+            )
+            abi_src = t / "reg_abi.kova"
+            abi_src.write_text(abi_plain, encoding="utf-8")
+            r_ap = self.run_kova(["run", "--release", str(abi_src)], env_override={"KOVA_NO_CACHE": "1"})
+            self.assertEqual(r_ap.returncode, 0, f"abi_plain failed:\n{r_ap.stdout}\n{r_ap.stderr}")
+            abi_src.write_text(abi_ghost, encoding="utf-8")
+            r_ag = self.run_kova(["run", "--release", str(abi_src)], env_override={"KOVA_NO_CACHE": "1"})
+            self.assertEqual(r_ag.returncode, 0, f"abi_ghost failed:\n{r_ag.stdout}\n{r_ag.stderr}")
+            self.assertEqual(r_ap.stdout, r_ag.stdout, f"Generic ABI / builtin targ / meta.field_count diverged:\nplain={r_ap.stdout}\nghost={r_ag.stdout}")
+
+            # 2. Cross-package @ghost struct fields: ABI parity, @repr(.transparent), non-interference, and warm .exports cache!
+            xpkg_cache = t / "xpkg_cache"
+            xpkg_cache.mkdir()
+            xpkg_env = {"KOVA_CACHE_DIR": str(xpkg_cache), "KEEL_GLOBAL_CACHE_DIR": str(xpkg_cache)}
+            xpkg = t / "xpkg_proj"
+            (xpkg / "src" / "lib0").mkdir(parents=True)
+            (xpkg / "mod.kova").write_text(
+                'Mod {\n    name: "xpkg_proj",\n    version: "0.1.0",\n    paths: ["src", "mod.kova"],\n}\n',
+                encoding="utf-8",
+            )
+            (xpkg / "src" / "lib0" / "lib0.kova").write_text(
+                "package xpkg_proj.lib0\n"
+                "@repr(.c)\n"
+                "pub struct Shared {\n"
+                "    @ghost pub g_head: i64,\n"
+                "    pub x: i64,\n"
+                "    pub y: i64,\n"
+                "}\n"
+                "@repr(.transparent)\n"
+                "pub struct TWrap {\n"
+                "    @ghost pub g: i64,\n"
+                "    pub v: u64,\n"
+                "}\n"
+                "pub fn make_shared(x: i64, y: i64) -> Shared { return Shared { x: x, y: y } }\n"
+                "pub fn lib_shared_sz() -> i64 { return builtin.size_of[Shared]() }\n"
+                "pub fn make_twrap(v: u64) -> TWrap { return TWrap { v: v } }\n",
+                encoding="utf-8",
+            )
+            (xpkg / "src" / "main.kova").write_text(
+                "package xpkg_proj.app\n"
+                "import lib0\n"
+                "pub fn main() -> i64 {\n"
+                "    let s = make_shared(10, 32)\n"
+                "    let w = make_twrap(42)\n"
+                "    let lsz = lib_shared_sz()\n"
+                "    let asz = builtin.size_of[Shared]()\n"
+                "    let ox = builtin.offset_of[Shared](x)\n"
+                "    let oy = builtin.offset_of[Shared](y)\n"
+                "    let twsz = builtin.size_of[TWrap]()\n"
+                "    println(f\"xpkg={lsz},{asz},{ox},{oy},{s.x},{s.y},{twsz},{w.v}\")\n"
+                "    if lsz != 16 || asz != 16 || ox != 0 || oy != 8 || s.x != 10 || s.y != 32 || twsz != 8 || w.v != 42 { return 1 }\n"
+                "    return 0\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            xpkg_bin = t / f"xpkg_bin{EXE}"
+            xb1 = self.run_kova(["build", "--release", str(xpkg), "-o", str(xpkg_bin)], env_override=xpkg_env)
+            self.assertEqual(xb1.returncode, 0, f"xpkg cold build failed:\n{xb1.stdout}\n{xb1.stderr}")
+            xe1 = subprocess.run([str(xpkg_bin)], text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
+            self.assertEqual(xe1.returncode, 0, f"xpkg run failed:\n{xe1.stdout}\n{xe1.stderr}")
+            self.assertIn("xpkg=16,16,0,8,10,32,8,42", xe1.stdout)
+
+            # Negative: importing app MUST NOT be able to read imported @ghost field `s.g_head` (including with warm .exports cache!).
+            (xpkg / "src" / "main.kova").write_text(
+                "package xpkg_proj.app\n"
+                "import lib0\n"
+                "pub fn main() -> i64 {\n"
+                "    let s = make_shared(10, 32)\n"
+                "    return s.g_head\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            xbad = self.run_kova(["check", str(xpkg)], env_override=xpkg_env)
+            self.assertNotEqual(xbad.returncode, 0, f"Cross-pkg read of @ghost field MUST fail:\n{xbad.stdout}\n{xbad.stderr}")
+            self.assertIn("E0988", xbad.stdout + xbad.stderr)
+
+            # 3. Closure ordinal, ..spread, custom-for, and field(...) HIR-ID invariance + CGU reuse!
+            inv_plain = (
+                "package kov1871_reg_inv\n"
+                "pub struct Rec { pub x: i64, pub y: i64 }\n"
+                "pub struct Bag { pub n: i64 }\n"
+                "impl Bag {\n"
+                "    pub fn len(self) -> i64 { return self.n }\n"
+                "    pub fn index_get(self, i: i64) -> i64 { return i * 2 }\n"
+                "}\n"
+                "pub fn run_all(base: i64) -> i64 {\n"
+                "    let add = |v: i64| -> i64 { return v + base }\n"
+                "    let r1 = Rec { x: 1, y: 20 }\n"
+                "    let r2 = Rec { x: 10, ..r1 }\n"
+                "    let p = field(Rec.y)\n"
+                "    let mut acc: i64 = add(p.get(r2) + r2.x)\n"
+                "    let b = Bag { n: 3 }\n"
+                "    for elem in b {\n"
+                "        acc = acc + elem\n"
+                "    }\n"
+                "    return acc\n"
+                "}\n"
+                "pub fn main() -> i64 { return run_all(5) - 41 }\n"
+            )
+            inv_ghost = (
+                "package kov1871_reg_inv\n"
+                "pub struct Rec { @ghost pub g: i64, pub x: i64, pub y: i64 }\n"
+                "pub struct Bag { pub n: i64 }\n"
+                "impl Bag {\n"
+                "    pub fn len(self) -> i64 { return self.n }\n"
+                "    pub fn index_get(self, i: i64) -> i64 { return i * 2 }\n"
+                "}\n"
+                "@ghost pub fn ghost_before(k: i64) -> i64 {\n"
+                "    let gc = |z: i64| -> i64 { return z + k }\n"
+                "    return gc(1)\n"
+                "}\n"
+                "pub fn run_all(base: i64) -> i64 {\n"
+                "    @ghost let g0: i64 = ghost_before(base)\n"
+                "    ghost { let _gp = field(Rec.g); let _ = g0 }\n"
+                "    let add = |v: i64| -> i64 { return v + base }\n"
+                "    let r1 = Rec { x: 1, y: 20 }\n"
+                "    let r2 = Rec { x: 10, ..r1 }\n"
+                "    let p = field(Rec.y)\n"
+                "    let mut acc: i64 = add(p.get(r2) + r2.x)\n"
+                "    @ghost let g1: i64 = 99\n"
+                "    ghost { let _ = g1 }\n"
+                "    let b = Bag { n: 3 }\n"
+                "    for elem in b {\n"
+                "        acc = acc + elem\n"
+                "    }\n"
+                "    return acc\n"
+                "}\n"
+                "pub fn main() -> i64 { return run_all(5) - 41 }\n"
+            )
+            inv_cache = t / "inv_cache"
+            inv_cache.mkdir()
+            inv_env = {"KOVA_CACHE_DIR": str(inv_cache), "KEEL_GLOBAL_CACHE_DIR": str(inv_cache)}
+            inv_src = t / "reg_inv.kova"
+            inv_bin = t / f"reg_inv_bin{EXE}"
+            cb_p = t / "inv_plain.cbpir"
+            cb_g = t / "inv_ghost.cbpir"
+
+            inv_src.write_text(inv_plain, encoding="utf-8")
+            bi1 = self.run_kova(["build", "--release", "--emit-cbpir", str(cb_p), "-o", str(inv_bin), str(inv_src)], env_override=inv_env)
+            self.assertEqual(bi1.returncode, 0, f"inv_plain failed:\n{bi1.stdout}\n{bi1.stderr}")
+
+            inv_src.write_text(inv_ghost, encoding="utf-8")
+            bi2 = self.run_kova(["build", "--release", "--emit-cbpir", str(cb_g), "-o", str(inv_bin), str(inv_src)], env_override=inv_env)
+            self.assertEqual(bi2.returncode, 0, f"inv_ghost failed:\n{bi2.stdout}\n{bi2.stderr}")
+            tr_inv = parse_zero_kir_trace(bi2.stderr)
+            self.assertGreaterEqual(int(tr_inv["cas_hits"]), 1, f"Ghost closure/spread/for/field MUST reuse CGU:\n{bi2.stderr}")
+            self.assertEqual(int(tr_inv["cas_misses"]), 0, f"Ghost closure/spread/for/field MUST have 0 CGU misses:\n{bi2.stderr}")
+
+            raw_p = cb_p.read_bytes()
+            raw_g = cb_g.read_bytes()
+            sp_p = parse_cbpir_sections(raw_p)
+            sp_g = parse_cbpir_sections(raw_g)
+            self.assertEqual(sp_p, sp_g, f"inv CBPIR sections diverged:\nplain={sp_p}\nghost={sp_g}")
+            span_off = sp_p[12][2]
+            self.assertEqual(raw_p[64:span_off], raw_g[64:span_off], "inv semantic CBPIR diverged!")
+
+            ie = subprocess.run([str(inv_bin)], text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
+            self.assertEqual(ie.returncode, 0, f"inv_bin exited {ie.returncode}: {ie.stderr}")
 
 
 if __name__ == "__main__":

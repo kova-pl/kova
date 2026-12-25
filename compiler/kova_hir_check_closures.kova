@@ -422,6 +422,42 @@ fn hir_field_proj_crosses_frozen(hir: TypedHir, root_ty: TypeId, p_id: u32) -> b
     return false
 }
 
+fn hir_field_proj_targets_ghost(hir: TypedHir, root_ty: TypeId, p_id: u32) -> bool {
+    if hir_type_contains_ghost(hir, root_ty, 0) { return true }
+    if p_id == HIR_NONE || hir_i64(p_id) >= hir.field_projs.len() { return false }
+    let fp = hir.field_projs.index_get(hir_i64(p_id))
+    let mut cur_ty = root_ty
+    let mut hi: i64 = 0
+    while hi < hir_i64(fp.hop_len) {
+        if cur_ty == HIR_NONE || hir.pool.is_error_or_unknown(cur_ty) { return false }
+        let mut crow = hir.pool.type_row(cur_ty)
+        while crow.kind == HIR_TY_REF || crow.kind == HIR_TY_PTR || crow.kind == HIR_TY_PTR_MUT {
+            cur_ty = crow.first
+            crow = hir.pool.type_row(cur_ty)
+        }
+        let def_id = hir_base_type_def_id(hir, cur_ty)
+        if def_id == HIR_NONE { return false }
+        let hop_name = hir.pool.sym_text(hir.extra_u32.index_get(hir_i64(fp.hop_start) + hi))
+        let Some(fd) = hir_find_field_on_def(hir, def_id, hop_name) else { return false }
+        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { return true }
+        let mut next_ty = fd.type_id
+        if crow.extra_len > 0 {
+            let targs = DomainVec[u32].with_capacity(hir_i64(crow.extra_len))
+            defer targs.destroy()
+            let mut gi: i64 = 0
+            while gi < hir_i64(crow.extra_len) {
+                targs.push(hir.pool.extra_at(crow.extra_start + hir_u32(gi)))
+                gi += 1
+            }
+            next_ty = hir_subst_type_list(hir, next_ty, targs)
+        }
+        if hir_type_contains_ghost(hir, next_ty, 0) { return true }
+        cur_ty = next_ty
+        hi += 1
+    }
+    return false
+}
+
 pub fn hir_find_field_on_def(hir: TypedHir, def_id: DefId, fname: String) -> Option[HirFieldDef] {
     if def_id == HIR_NONE { return None }
     let td = hir.types.index_get(hir_i64(def_id))
@@ -719,6 +755,10 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
     }
 
     let mut cur_tid = root_tid
+    if !st.in_ghost && root_tid != HIR_TID_ERROR && hir_type_contains_ghost(hir, root_tid, 0) {
+        hir.diags.error("E0988", node.span,
+            "cannot project field on @ghost type `" + hir.pool.canonical_type_key(root_tid) + "` in non-ghost runtime code")
+    }
     let mut has_inv = false
     let mut all_vis = true
     let mut is_cross_pkg = false
@@ -745,7 +785,7 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
             is_cross_pkg = true
         }
         if let Some(fd) = hir_find_field_on_def(hir, def_id, hop_name) {
-            if !st.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+            if !st.in_ghost && ((fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 || hir_type_contains_ghost(hir, fd.type_id, 0)) {
                 hir.diags.error("E0988", node.span,
                     "cannot project @ghost field `" + hop_name + "` in non-ghost runtime code")
             }
@@ -1082,6 +1122,11 @@ pub fn check_field_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenSt
         if root_is_frozen || hir_field_proj_crosses_frozen(hir, rrow.first, p1_id) {
             hir.diags.error("E0902", node.span,
                 "cannot mutate through `ref frozen` via `Field." + mname + "`")
+        }
+        if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, root_e, 0) &&
+           !hir_field_proj_targets_ghost(hir, rrow.first, p1_id) {
+            hir.diags.error("E0988", node.span,
+                "cannot mutate non-ghost runtime state via `Field." + mname + "` inside a `ghost` block")
         }
         let fop = if str_eq(mname, "set") { HIR_FOP_SET } else if str_eq(mname, "write") { HIR_FOP_WRITE } else { HIR_FOP_BORROW_MUT }
         let r_ty = if str_eq(mname, "borrow_mut") { hir.pool.intern_ref(rrow.second, HIR_REF_MUT) } else { HIR_TID_VOID }

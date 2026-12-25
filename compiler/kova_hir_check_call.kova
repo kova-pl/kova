@@ -780,7 +780,19 @@ pub fn meta_type_query(hir: TypedHir, tid: TypeId, op: String, span: AstSpan) ->
         let mut count: u32 = 0
         if def != HIR_NONE {
             let td = hir.types.index_get(hir_i64(def))
-            count = if op == "variant_count" { td.variant_len } else if op == "type_param_count" { td.type_param_len } else { td.field_len }
+            if op == "variant_count" {
+                count = td.variant_len
+            } else if op == "type_param_count" {
+                count = td.type_param_len
+            } else {
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    if (hir.fields.index_get(hir_i64(td.field_start) + fi).cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                        count += 1
+                    }
+                    fi += 1
+                }
+            }
         }
         return hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, hir.pool.intern_sym(hir_fmt_u32(count)), 0, 0, 0)
     }
@@ -897,6 +909,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
             }
         }
+        if !st.in_ghost && expected != HIR_NONE && hir_type_contains_ghost(hir, expected, 0) {
+            hir.diags.error("E0988", node.span,
+                "cannot construct @ghost enum `" + hir.pool.canonical_type_key(expected) + "." + vname + "` in non-ghost runtime code")
+        }
         let mut payload = HIR_NONE
         if a_len == 1 {
             let mut pay_exp: TypeId = HIR_NONE
@@ -941,6 +957,11 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             defer mtargs.destroy()
             hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, callee_ast_id, mtargs)
             if mtargs.len() == 1 {
+                if !st.in_ghost && hir_type_contains_ghost(hir, mtargs.index_get(0), 0) {
+                    hir.diags.error("E0988", node.span,
+                        "cannot query `meta." + mm + "` on @ghost type `" +
+                        hir.pool.canonical_type_key(mtargs.index_get(0)) + "` in non-ghost runtime code")
+                }
                 let value = meta_type_query(hir, mtargs.index_get(0), mm, node.span)
                 if value != HIR_NONE { return (value, st) }
             }
@@ -1108,7 +1129,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 hir.attributes.contains(hir_attr_prefix(hir, hir.types.index_get(hir_i64(owner_def_id)), "") + "=json_derive") &&
                 (str_eq(mname, "from_json") || str_eq(mname, "from_json_typed") || str_eq(mname, "decode_json"))
             if method_fid == HIR_NONE && !is_deferred_generic_json && owner_def_id != HIR_NONE && hir.types.index_get(hir_i64(owner_def_id)).kind == HIR_TY_ENUM {
-                if !st.in_ghost && (hir.types.index_get(hir_i64(owner_def_id)).sema_flags & HIR_TSEMA_GHOST) != 0 {
+                if !st.in_ghost && ((hir.types.index_get(hir_i64(owner_def_id)).sema_flags & HIR_TSEMA_GHOST) != 0 || hir_type_contains_ghost(hir, static_inst_tid, 0)) {
                     let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(owner_def_id)).name_sym)
                     hir.diags.error("E0988", node.span,
                         "cannot construct @ghost enum `" + ename + "." + mname + "` in non-ghost runtime code")
@@ -2344,6 +2365,20 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
                               targs: DomainVec[u32], cb_susp_mask: u64,
                               had_arg_error: bool, span: AstSpan) -> void {
     let f = hir.funcs.index_get(hir_i64(callee_fid))
+    if !cur_st.in_ghost && !hir_fn_is_ghost(hir, f) {
+        let mut gti: i64 = 0
+        while gti < targs.len() {
+            let gtid = targs.index_get(gti)
+            if gtid != HIR_NONE && hir_type_contains_ghost(hir, gtid, 0) {
+                hir.diags.error("E0988", span,
+                    "cannot instantiate non-ghost generic function `" + callee_label +
+                    "` with @ghost type argument `" + hir.pool.canonical_type_key(gtid) +
+                    "` in non-ghost runtime code")
+                break
+            }
+            gti += 1
+        }
+    }
     hir_validate_const_args(hir, f.type_param_start, f.type_param_len, targs, span)
     let needs_mono = f.is_generic && !f.is_extern && f.type_param_len > 0
     if !needs_mono && f.effects_of_param_mask == 0 { return }
