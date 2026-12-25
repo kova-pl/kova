@@ -49,6 +49,15 @@ pub struct HirResolveContext {
     pub invalid_consts: DomainMap[u32, u32],
     pub decl_metas: DomainVec[HirFrontendDeclMeta],
     pub pending_bodies: DomainVec[HirPendingBody],
+    pub bounds_by_fn_head: DomainMap[i64, i64],
+    pub bounds_by_fn_tail: DomainMap[i64, i64],
+    pub bounds_by_fn_next: DomainVec[i64],
+    pub impl_bounds_by_impl_head: DomainMap[i64, i64],
+    pub impl_bounds_by_impl_tail: DomainMap[i64, i64],
+    pub impl_bounds_by_impl_next: DomainVec[i64],
+    pub impls_by_trait_head: DomainMap[i64, i64],
+    pub impls_by_trait_tail: DomainMap[i64, i64],
+    pub impls_by_trait_next: DomainVec[i64],
     pub target: HirTargetLayout,
 }
 
@@ -65,6 +74,15 @@ impl HirResolveContext {
             invalid_consts: DomainMap[u32, u32].with_capacity(8),
             decl_metas: DomainVec[HirFrontendDeclMeta].with_capacity(32),
             pending_bodies: DomainVec[HirPendingBody].with_capacity(32),
+            bounds_by_fn_head: DomainMap[i64, i64].with_capacity(16),
+            bounds_by_fn_tail: DomainMap[i64, i64].with_capacity(16),
+            bounds_by_fn_next: DomainVec[i64].with_capacity(16),
+            impl_bounds_by_impl_head: DomainMap[i64, i64].with_capacity(8),
+            impl_bounds_by_impl_tail: DomainMap[i64, i64].with_capacity(8),
+            impl_bounds_by_impl_next: DomainVec[i64].with_capacity(8),
+            impls_by_trait_head: DomainMap[i64, i64].with_capacity(16),
+            impls_by_trait_tail: DomainMap[i64, i64].with_capacity(16),
+            impls_by_trait_next: DomainVec[i64].with_capacity(16),
             target: target,
         }
     }
@@ -80,6 +98,15 @@ impl HirResolveContext {
         self.invalid_consts.destroy()
         self.decl_metas.destroy()
         self.pending_bodies.destroy()
+        self.bounds_by_fn_head.destroy()
+        self.bounds_by_fn_tail.destroy()
+        self.bounds_by_fn_next.destroy()
+        self.impl_bounds_by_impl_head.destroy()
+        self.impl_bounds_by_impl_tail.destroy()
+        self.impl_bounds_by_impl_next.destroy()
+        self.impls_by_trait_head.destroy()
+        self.impls_by_trait_tail.destroy()
+        self.impls_by_trait_next.destroy()
     }
 
     pub fn insert_import_alias(self, file_id: u16, local_name: String, target: String) -> void {
@@ -2465,11 +2492,16 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         let target_tid = hir_resolve_type_key_str(hir, ctx, ei.target_name)
         let trait_id = ctx.trait_by_name.get(ei.trait_name) ?? HIR_NONE
         if target_tid != HIR_NONE && trait_id != HIR_NONE {
+            let trow = hir.pool.type_row(target_tid)
+            let owner_tid = if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < hir.types.len() {
+                hir.types.index_get(hir_i64(trow.def_id)).type_id
+            } else { target_tid }
             let mut duplicate = false
             let mut hi: i64 = 0
             while hi < hir.impls.len() {
                 let existing = hir.impls.index_get(hi)
-                if existing.target_type_id == target_tid &&
+                let existing_head = hir.impl_head_types.get(hir_i64(existing.def_id)) ?? existing.target_type_id
+                if (existing_head == target_tid || existing.target_type_id == target_tid) &&
                    str_eq(hir.pool.sym_text(existing.trait_sym), ei.trait_name) {
                     duplicate = true
                     break
@@ -2477,17 +2509,51 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 hi += 1
             }
             if !duplicate {
+                let impl_id = hir_u32(hir.impls.len())
                 hir.impls.push(HirImplDef {
-                    def_id: hir_u32(hir.impls.len()),
+                    def_id: impl_id,
                     trait_sym: hir.pool.intern_sym(ei.trait_name),
                     trait_arg_type_id: HIR_NONE,
-                    target_type_id: target_tid,
+                    target_type_id: owner_tid,
                     is_no_suspend: ei.is_no_suspend,
                     is_imported: true,
                     method_start: 0,
                     method_len: 0,
                     span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
                 })
+                let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
+                let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), trait_id)
+                if ei.type_param_count > 0 {
+                    let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), ei.type_param_count)
+                }
+                let mut bound_i: i64 = 0
+                while bound_i < hir_i64(ei.bound_len) {
+                    let bound_raw = imports.str_pool.index_get(hir_i64(ei.bound_start) + bound_i)
+                    let sep = hir_find_top_level_char(bound_raw, 124)
+                    if sep > 0 {
+                        let param_raw = str_slice(bound_raw, 0, sep)
+                        let trait_raw = str_slice(bound_raw, sep + 1, str_len(bound_raw))
+                        let param_idx = if let Some(v) = hir_parse_int_literal(param_raw) {
+                            if v >= 0 { hir_u32(v) } else { 0 }
+                        } else { 0 }
+                        let mut lookup = trait_raw
+                        if let Some(mapped) = ctx.import_aliases.get(trait_raw) { lookup = mapped }
+                        let mut b_trait_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                        if b_trait_id == HIR_NONE && !str_eq(ei.pkg_name, "") {
+                            b_trait_id = ctx.trait_by_name.get(ei.pkg_name + "." + trait_raw) ?? HIR_NONE
+                        }
+                        if b_trait_id == HIR_NONE {
+                            b_trait_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+                        }
+                        hir.impl_type_param_bounds.push(HirTypeParamBound {
+                            owner_fn_id: impl_id,
+                            param_idx: param_idx,
+                            trait_id: b_trait_id,
+                            trait_sym: hir.pool.intern_sym(trait_raw),
+                        })
+                    }
+                    bound_i += 1
+                }
             }
         }
         i += 1
@@ -2652,6 +2718,9 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 let mut lookup = trait_raw
                 if let Some(mapped) = ctx.import_aliases.get(trait_raw) { lookup = mapped }
                 let mut trait_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                if trait_id == HIR_NONE && !str_eq(ef.pkg_name, "") {
+                    trait_id = ctx.trait_by_name.get(ef.pkg_name + "." + trait_raw) ?? HIR_NONE
+                }
                 if trait_id == HIR_NONE {
                     trait_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
                 }

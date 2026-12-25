@@ -1644,11 +1644,22 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         exp_ret
     }
     let saved_ret = st.ret_type
-    if declared_ret != HIR_NONE { st.ret_type = declared_ret }
+    st.ret_type = declared_ret
 
     let (body_e, mut st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, body_node, declared_ret)
     st1.ret_type = saved_ret
-    let mut actual_ret = if declared_ret != HIR_NONE { declared_ret } else { hir.exprs.index_get(hir_i64(body_e)).type_id }
+    let bty = hir.exprs.index_get(hir_i64(body_e)).type_id
+    if declared_ret != HIR_NONE &&
+       !hir.pool.is_error_or_unknown(declared_ret) &&
+       !hir.pool.is_error_or_unknown(bty) &&
+       !hir_expr_diverges(hir, body_e) &&
+       !hir.pool.types_compatible(declared_ret, bty) {
+        hir.diags.error("E0202", node.span,
+            "closure return type mismatch: expected `" +
+            hir.pool.canonical_type_key(declared_ret) + "`, found `" +
+            hir.pool.canonical_type_key(bty) + "`")
+    }
+    let mut actual_ret = if declared_ret != HIR_NONE { declared_ret } else { bty }
 
     st1.pop_scope()
     st1.closure_level -= 1
@@ -1657,8 +1668,20 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         return (eid, st1)
     }
     let mut frame = popped_frame
+    if declared_ret == HIR_NONE &&
+       frame.inferred_ret_type != HIR_NONE &&
+       !hir.pool.is_error_or_unknown(frame.inferred_ret_type) &&
+       !hir.pool.is_error_or_unknown(bty) &&
+       !hir_expr_diverges(hir, body_e) &&
+       !hir.pool.types_compatible(frame.inferred_ret_type, bty) {
+        hir.diags.error("E0202", node.span,
+            "closure return type mismatch: expected `" +
+            hir.pool.canonical_type_key(frame.inferred_ret_type) + "`, found `" +
+            hir.pool.canonical_type_key(bty) + "`")
+    }
     if ret_node == AST_NONE {
-        let mut need_infer = actual_ret == HIR_NONE || hir.pool.is_error_or_unknown(actual_ret)
+        let mut need_infer = actual_ret == HIR_NONE || hir.pool.is_error_or_unknown(actual_ret) ||
+            (declared_ret == HIR_NONE && actual_ret == HIR_TID_VOID && frame.inferred_ret_type != HIR_NONE)
         if !need_infer {
             let ar = hir.pool.type_row(actual_ret)
             if ar.kind == HIR_TY_PARAM ||
@@ -2520,3 +2543,71 @@ pub fn unwrap_call_arg(arena: AstArena, arg_node_id: u32) -> (u32, bool) {
     return (arg_node_id, false)
 }
 
+
+fn hir_is_diverging_call_name(name: String) -> bool {
+    return str_eq(name, "panic") || str_eq(name, "builtin.panic") ||
+        str_eq(name, "unreachable") || str_eq(name, "builtin.unreachable") ||
+        str_eq(name, "todo") || str_eq(name, "unimplemented")
+}
+
+fn hir_block_diverges_depth(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
+    if depth > 16 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    if blk.tail_expr != HIR_NONE {
+        return hir_expr_diverges_depth(hir, blk.tail_expr, depth + 1)
+    }
+    if blk.stmt_len == 0 { return false }
+    let last_sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + hir_i64(blk.stmt_len) - 1)
+    if hir_i64(last_sid) >= hir.stmts.len() { return false }
+    let st = hir.stmts.index_get(hir_i64(last_sid))
+    if st.kind == HIR_STMT_RETURN || st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
+        return true
+    }
+    if st.kind == HIR_STMT_EXPR {
+        return hir_expr_diverges_depth(hir, st.data0, depth + 1)
+    }
+    return false
+}
+
+fn hir_expr_diverges_depth(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
+    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        return hir_block_diverges_depth(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        if e.data2 == HIR_NONE { return false }
+        return hir_block_diverges_depth(hir, e.data1, depth + 1) &&
+            hir_expr_diverges_depth(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        if a_len == 0 { return false }
+        let mut i: i64 = 0
+        while i < a_len {
+            let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
+            if !hir_expr_diverges_depth(hir, body_e, depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if e.kind == HIR_EXPR_CALL {
+        if e.data0 == HIR_NONE && e.data3 != 0 {
+            return hir_is_diverging_call_name(hir.pool.sym_text(e.data3))
+        }
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            let f = hir.funcs.index_get(hir_i64(e.data0))
+            return hir_is_diverging_call_name(hir.pool.sym_text(f.name_sym))
+        }
+    }
+    return false
+}
+
+pub fn hir_block_diverges(hir: TypedHir, blk_id: u32) -> bool {
+    return hir_block_diverges_depth(hir, blk_id, 0)
+}
+
+pub fn hir_expr_diverges(hir: TypedHir, eid: ExprId) -> bool {
+    return hir_expr_diverges_depth(hir, eid, 0)
+}
