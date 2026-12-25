@@ -20,6 +20,7 @@ from snippets import SOURCE, context_for, mount_sources, prepare
 
 SUFFIXES = {".kova", ".md", ".markdown"}
 SKIP_DIRS = {"build", "kova-out", "__pycache__"}
+KILL_REAP_TIMEOUT = 2.0
 
 
 def discover(paths):
@@ -38,20 +39,110 @@ def discover(paths):
     return sorted(files)
 
 
+def _decode_stream(data):
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _salvage_output(process, primary, secondary, *, is_stderr=False):
+    if primary is not None:
+        return _decode_stream(primary)
+    if secondary is not None:
+        return _decode_stream(secondary)
+    buff = getattr(process, "_stderr_buff" if is_stderr else "_stdout_buff", None)
+    if buff:
+        return _decode_stream(buff[0])
+    fileobj_map = getattr(process, "_fileobj2output", None)
+    stream = process.stderr if is_stderr else process.stdout
+    if fileobj_map and stream in fileobj_map and fileobj_map[stream]:
+        chunks = fileobj_map[stream]
+        if isinstance(chunks[0], bytes):
+            return _decode_stream(b"".join(chunks))
+        return "".join(chunks)
+    return ""
+
+
+def _close_pipes(process):
+    for stream_attr, thread_attr in (("stdout", "stdout_thread"), ("stderr", "stderr_thread")):
+        stream = getattr(process, stream_attr, None)
+        if stream is None:
+            continue
+        reader_thread = getattr(process, thread_attr, None)
+        if reader_thread is not None and reader_thread.is_alive():
+            setattr(process, stream_attr, None)
+            continue
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _wait_bounded(process):
+    try:
+        process.wait(timeout=KILL_REAP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _terminate_process_tree(process):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+    elif os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=KILL_REAP_TIMEOUT,
+            )
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
 def invoke(command, directory, env, timeout):
-    with subprocess.Popen(command, cwd=directory, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                          start_new_session=os.name == "posix") as process:
+    process = subprocess.Popen(
+        command,
+        cwd=directory,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=os.name == "posix",
+    )
+    try:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-            stdout, stderr = process.communicate()
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process_tree(process)
+            try:
+                stdout, stderr = process.communicate(timeout=KILL_REAP_TIMEOUT)
+            except subprocess.TimeoutExpired as reap_exc:
+                stdout = _salvage_output(process, reap_exc.stdout, exc.stdout, is_stderr=False)
+                stderr = _salvage_output(process, reap_exc.stderr, exc.stderr, is_stderr=True)
             return None, stdout, stderr
         return process.returncode, stdout, stderr
+    finally:
+        _close_pipes(process)
+        if process.returncode is None:
+            _wait_bounded(process)
 
 
 def decode(text):
