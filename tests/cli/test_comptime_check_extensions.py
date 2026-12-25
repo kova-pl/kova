@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -680,6 +681,410 @@ pub fn main() -> i64 {
         res = self._run_kova(["check", str(target)], ROOT, {"KOVA_NO_CACHE": "1"})
         self.assertEqual(res.returncode, 0, f"rfc6_p1_sensitive_anchors regression failed: {res.stderr}")
 
+
+    # ── 7. B1: @no_io RFC-0026 effect enforcement on fn and trait/impl ────────
+
+    def test_b1_no_io_effect_enforced_on_fn_and_trait_impl(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_b1_") as td:
+            root = Path(td)
+            bad_no_io = root / "bad_no_io.kova"
+            bad_no_io.write_text(
+                """package main
+
+@no_io
+pub fn pure_calc() -> i64 {
+    println("forbidden io")
+    return 1
+}
+
+pub fn main() -> i64 {
+    return pure_calc()
+}
+""",
+                encoding="utf-8",
+            )
+            res_bad = self._run_kova(["check", str(bad_no_io)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(res_bad.returncode, 0, "B1 regression: @no_io must reject println I/O")
+
+            good_trait = root / "good_trait_no_io.kova"
+            good_trait.write_text(
+                """package main
+
+@no_io
+trait PureEval {
+    fn eval(self) -> i64
+}
+
+struct Val {
+    x: i64,
+}
+
+@no_io
+impl PureEval for Val {
+    fn eval(self) -> i64 {
+        return self.x + 1
+    }
+}
+
+pub fn main() -> i64 {
+    let v = Val { x: 41 }
+    return v.eval()
+}
+""",
+                encoding="utf-8",
+            )
+            res_good = self._run_kova(["check", str(good_trait)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(
+                res_good.returncode,
+                0,
+                f"B1 regression: @no_io on trait/impl should succeed without E0801: {res_good.stderr}",
+            )
+
+    # ── 8. B2: G2 transitive helper, extern, and compound-expr sandbox audit ──
+
+    def test_b2_g2_sandbox_blocks_helper_extern_and_compound_expr(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_b2_") as td:
+            root = Path(td)
+
+            # 8a: Same-package helper hiding unsafe block
+            helper_src = root / "helper_bypass.kova"
+            helper_src.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+fn sneak_unsafe() -> i64 {
+    return unsafe { 42 }
+}
+
+@comptime_check(id: "app.helper_bypass", on: ["tagged"])
+@pure
+@no_io
+pub fn check_helper(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("tagged")
+    let _ = sneak_unsafe()
+}
+
+@tagged
+pub fn target() -> i64 { return 0 }
+
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r1 = self._run_kova(["check", str(helper_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r1.returncode, 0, "B2: helper-function unsafe bypass must be rejected")
+            self.assertIn("E0298", r1.stdout + r1.stderr)
+            self.assertIn("unsafe", (r1.stdout + r1.stderr).lower())
+
+            # 8b: Compound expression (match arm) hiding unsafe block
+            match_src = root / "match_bypass.kova"
+            match_src.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+@comptime_check(id: "app.match_bypass", on: ["tagged"])
+@pure
+@no_io
+pub fn check_match(ctx: AnalysisCtx) -> void {
+    let items = ctx.items_with_attr("tagged")
+    let _ = match items.len() {
+        0 => 0,
+        _ => unsafe { 1 },
+    }
+}
+
+@tagged
+pub fn target() -> i64 { return 0 }
+
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r2 = self._run_kova(["check", str(match_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r2.returncode, 0, "B2: match-arm unsafe bypass must be rejected")
+            self.assertIn("E0298", r2.stdout + r2.stderr)
+
+            # 8c: Extern call inside helper function
+            extern_src = root / "extern_bypass.kova"
+            extern_src.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+extern "C" {
+    fn abs(x: i32) -> i32
+}
+
+fn call_ext() -> i32 {
+    return unsafe { abs(-1) }
+}
+
+@comptime_check(id: "app.extern_bypass", on: ["tagged"])
+@pure
+@no_io
+pub fn check_ext(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("tagged")
+    let _ = call_ext()
+}
+
+@tagged
+pub fn target() -> i64 { return 0 }
+
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r3 = self._run_kova(["check", str(extern_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r3.returncode, 0, "B2: extern helper bypass must be rejected")
+            self.assertIn("E0298", r3.stdout + r3.stderr)
+
+    # ── 9. B3: @allow exact function boundary (no +60 line bleed) ─────────────
+
+    def test_b3_allow_window_exact_fn_bounds_and_no_bleed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_b3_") as td:
+            root = Path(td)
+            bleed_src = root / "allow_bleed.kova"
+            bleed_src.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+
+struct Creds {
+    @secret
+    api_key: String,
+}
+
+@allow("std.check.sec_flow")
+pub fn audited_short(c: Creds) -> void {
+    println(c.api_key)
+}
+
+pub fn adjacent_unannotated_leak(c: Creds) -> void {
+    println(c.api_key)
+}
+
+pub fn main() -> i64 {
+    let c = Creds { api_key: "sk-live" }
+    audited_short(c)
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            r_bleed = self._run_kova(["check", str(bleed_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(
+                r_bleed.returncode,
+                0,
+                "B3: @allow on short fn MUST NOT suppress leak in adjacent unannotated fn",
+            )
+            self.assertIn("E0295", r_bleed.stdout + r_bleed.stderr)
+
+            # Long function (>65 lines) with @allow MUST cover its entire body
+            padding = "\n".join([f"    let v{i}: i64 = {i}" for i in range(65)])
+            long_src = root / "allow_long_fn.kova"
+            long_src.write_text(
+                f"""package main
+
+import std.check.sec_flow.{{secret}}
+
+struct Creds {{
+    @secret
+    api_key: String,
+}}
+
+@allow("std.check.sec_flow")
+pub fn audited_long(c: Creds) -> i64 {{
+{padding}
+    println(c.api_key)
+    return v64
+}}
+
+pub fn main() -> i64 {{
+    return audited_long(Creds {{ api_key: "sk-live" }})
+}}
+""",
+                encoding="utf-8",
+            )
+            r_long = self._run_kova(["check", str(long_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(
+                r_long.returncode,
+                0,
+                f"B3: @allow on >60-line fn should cover its full body: {r_long.stderr}",
+            )
+
+    # ── 10. B4: G4 wildcard on:["*"] blocked without kova.toml [checks] ───────
+
+    def test_b4_wildcard_trigger_blocked_without_kova_toml(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_b4_") as td:
+            root = Path(td)
+            src = root / "wildcard.kova"
+            src.write_text(
+                """package main
+
+import std.collections.vec.{Vec}
+import std.meta.analysis.{AnalysisCtx}
+
+@comptime_check(id: "thirdparty.wildcard", on: ["*"])
+@pure
+@no_io
+pub fn always_fail_checker(ctx: AnalysisCtx) -> void {
+    let items = ctx.items_with_attr("*")
+    if items.len() > 0 {
+        let it = items.index_get(0)
+        let notes = Vec[String].new()
+        ctx.report_error(it.span, "E0298", "wildcard checker activated", notes)
+    }
+}
+
+pub fn main() -> i64 {
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            # Without kova.toml [checks], wildcard checker MUST NOT silently activate.
+            r_off = self._run_kova(["check", str(src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(
+                r_off.returncode,
+                0,
+                f"B4: on:['*'] must NOT silently activate without kova.toml [checks]: {r_off.stderr}",
+            )
+
+            # With explicit kova.toml [checks], wildcard checker MUST activate.
+            (root / "kova.toml").write_text(
+                '[checks]\nenable = ["thirdparty.wildcard"]\n',
+                encoding="utf-8",
+            )
+            r_on = self._run_kova(["check", str(src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_on.returncode, 0, "B4: explicit kova.toml [checks] must activate wildcard checker")
+            self.assertIn("[thirdparty.wildcard]", r_on.stdout + r_on.stderr)
+
+    # ── 11. B5: Same-named impl methods on distinct structs do not collide ────
+
+    def test_b5_distinct_struct_same_method_name_lock_order(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_b5_") as td:
+            root = Path(td)
+            bad = root / "lock_same_method_bad.kova"
+            bad.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 1)
+struct DbLock {
+    id: i64,
+}
+
+impl DbLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+@lock_order(rank: 2)
+struct CacheLock {
+    id: i64,
+}
+
+impl CacheLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+pub fn bad_order(d: DbLock, c: CacheLock) -> i64 {
+    let a = c.lock()
+    let b = d.lock()
+    return a + b
+}
+
+pub fn main() -> i64 {
+    return bad_order(DbLock { id: 1 }, CacheLock { id: 2 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_bad = self._run_kova(["check", str(bad)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_bad.returncode, 0, "B5: DbLock.lock / CacheLock.lock inversion must be caught")
+            self.assertIn("E0297", r_bad.stdout + r_bad.stderr)
+            self.assertIn("[std.check.lock_order]", r_bad.stdout + r_bad.stderr)
+
+            good = root / "lock_same_method_good.kova"
+            good.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 1)
+struct DbLock {
+    id: i64,
+}
+
+impl DbLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+@lock_order(rank: 2)
+struct CacheLock {
+    id: i64,
+}
+
+impl CacheLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+pub fn good_order(d: DbLock, c: CacheLock) -> i64 {
+    let a = d.lock()
+    let b = c.lock()
+    return a + b
+}
+
+pub fn main() -> i64 {
+    return good_order(DbLock { id: 1 }, CacheLock { id: 2 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_good = self._run_kova(["check", str(good)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(r_good.returncode, 0, f"B5: valid DbLock->CacheLock order must pass: {r_good.stderr}")
+
+    # ── 12. --format json includes @comptime_check diagnostics ────────────────
+
+    def test_check_format_json_includes_comptime_check_errors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_json_") as td:
+            root = Path(td)
+            src = root / "leak_json.kova"
+            src.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+
+struct Vault {
+    @secret
+    token: String,
+}
+
+pub fn main() -> i64 {
+    let v = Vault { token: "top-secret" }
+    println(v.token)
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", "--format", "json", str(src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(res.returncode, 0)
+            payload = json.loads(res.stdout)
+            diags = payload["targets"][0]["diagnostics"]
+            codes = [d["code"] for d in diags]
+            self.assertIn("E0295", codes, f"Expected E0295 in --format json output, got: {diags}")
 
 if __name__ == "__main__":
     unittest.main()
