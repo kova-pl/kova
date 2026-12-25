@@ -1206,6 +1206,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
 
     let field_list = e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1)
     if field_list || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        if e.kind == HIR_EXPR_TEMPLATE { frame.does_alloc = true }
         let start = if field_list { hir_i64(e.data1) } else { hir_i64(e.data0) }
         let len = if field_list { hir_i64(e.data2) } else { hir_i64(e.data1) }
         let consume_elem = e.kind != HIR_EXPR_TEMPLATE
@@ -1841,14 +1842,18 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         i += 1
     }
     let explicit_no_susp = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_SUSPEND) != 0)
+    let explicit_pure = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_PURE) != 0)
+    let explicit_no_alloc = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_ALLOC) != 0)
     let lifted_cbpir_flags: u32 = if frame.may_suspend { CBPIR_FN_MAY_SUSPEND }
         else if explicit_no_susp { CBPIR_FN_NO_SUSPEND }
         else { 0 }
     let mut lifted_eff: u64 = if frame.may_suspend { HIR_EFF_MAY_SUSPEND }
         else if explicit_no_susp { HIR_EFF_NO_SUSPEND }
         else { HIR_EFF_NONE }
-    if !frame.is_impure { lifted_eff = lifted_eff | HIR_EFF_PURE }
-    if !frame.does_alloc { lifted_eff = lifted_eff | HIR_EFF_NO_ALLOC }
+    if explicit_pure { lifted_eff = lifted_eff | HIR_EFF_PURE }
+    if explicit_no_alloc { lifted_eff = lifted_eff | HIR_EFF_NO_ALLOC }
+    if frame.is_impure { lifted_eff = lifted_eff | HIR_EFF_IMPURE }
+    if frame.does_alloc { lifted_eff = lifted_eff | HIR_EFF_MAY_ALLOC }
     let lifted_param_len = if omit_env_param { hir_u32(param_tys.len()) } else { hir_u32(1 + param_tys.len()) }
     hir.funcs.push(HirFunc {
         def_id: lifted_fn_id,
@@ -1931,10 +1936,8 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         hir.diags.error("E0971", node.span,
             "suspending closure passed where `@no_suspend fn` is required")
     }
-    if has_exp_fn && (exp_fn_kind & HIR_FN_KIND_PURE) != 0 && frame.is_impure {
-        hir.diags.error("E0209", node.span,
-            "impure closure passed where `@pure fn` is required")
-    }
+    // Direct & transitive `@pure` (E0209) and `@no_alloc` (E0219) closure checks
+    // are enforced with full call-chain diagnostics by `hir_propagate_alloc_and_purity_effects`.
 
     let eid = hir.alloc_expr(HIR_EXPR_CLOSURE, HIR_EFLAG_NONE, ctid, node.span, closure_id, body_e, env_tid, lifted_fn_id)
     return (eid, st1)

@@ -1,0 +1,143 @@
+package conformance.effect_scc_noalloc_pure_test
+
+import std.bytes.{Bytes}
+import std.math
+
+// Ordinary unannotated helpers (Negative Invariant #3: zero annotations required).
+fn leaf_add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn scc_even(n: i64) -> bool {
+    if n <= 0 { return true }
+    let next = scc_odd
+    return next(n - 1)
+}
+
+fn scc_odd(n: i64) -> bool {
+    if n <= 0 { return false }
+    return scc_even(n - 1)
+}
+
+fn tri_a(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return tri_b(n - 1) + 1
+}
+
+fn tri_b(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return tri_c(n - 1) + 1
+}
+
+fn tri_c(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return tri_a(n - 1) + 1
+}
+
+@no_alloc
+@pure
+pub fn pure_noalloc_scc(n: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = leaf_add(acc, i)
+        i += 1
+    }
+    if scc_even(n) {
+        acc = acc + tri_a(n)
+    }
+    return acc
+}
+
+@no_alloc
+@pure
+pub fn pure_math_ops(x: f64) -> f64 {
+    let s = x.sin()
+    let c = x.cos()
+    let r = (s * s + c * c).sqrt()
+    return r.floor() + r.ceil()
+}
+
+// Local `let mut` and pure value-owned `Bytes` are allowed inside `@pure`
+// (orthogonal to `@no_alloc`).
+@pure
+pub fn pure_bytes_format(n: i64) -> String {
+    let mut buf = Bytes.new()
+    let mut i: i64 = 0
+    while i < n {
+        let _ = buf.push_byte(65)
+        i += 1
+    }
+    let res = buf.to_str() catch { return "" }
+    return res
+}
+
+@effects_of(cb)
+pub fn apply_i64(x: i64, cb: fn(i64) -> i64) -> i64 {
+    return cb(x)
+}
+
+@effects_of(cb)
+pub fn apply_generic[T](x: T, cb: fn(T) -> T) -> T {
+    return cb(x)
+}
+
+@effects_of(cb)
+pub fn delegate_apply(x: i64, cb: fn(i64) -> i64) -> i64 {
+    return apply_i64(x, cb)
+}
+
+@effects_of(first, second)
+pub fn combine_two(x: i64, first: fn(i64) -> i64, second: fn(i64) -> i64) -> i64 {
+    return first(x) + second(x)
+}
+
+fn pure_double(v: i64) -> i64 {
+    return v * 2
+}
+
+@no_alloc
+@pure
+pub fn caller_poly_clean(x: i64) -> i64 {
+    let a = apply_i64(x, |v| v + 3)
+    let b = apply_generic[i64](a, |v| v * 2)
+    let c = delegate_apply(b, pure_double)
+    return combine_two(c, |v| v + 1, |v| v - 1)
+}
+
+// Calling the exact same `@effects_of` functions with allocating/impure callbacks
+// from an ordinary function must NOT poison `caller_poly_clean`.
+pub fn caller_poly_alloc_and_impure(x: i64) -> i64 {
+    let a = apply_i64(x, |v| {
+        let s = "hello" + " world"
+        return v + s.len()
+    })
+    let b = apply_generic[i64](a, |v| {
+        let _ = f"val={v}"
+        return v + 1
+    })
+    return b
+}
+
+@no_alloc
+@pure
+fn invoke_strict_cb(x: i64, cb: @no_alloc @pure fn(i64) -> i64) -> i64 {
+    return cb(x)
+}
+
+@no_alloc
+@pure
+pub fn caller_strict_cb(x: i64) -> i64 {
+    return invoke_strict_cb(x, |v| v + 10)
+}
+
+@test
+fn test_effect_scc_noalloc_pure() -> void {
+    assert_eq(pure_noalloc_scc(6), 21)
+    let m = pure_math_ops(0.5)
+    assert_eq(m > 1.5 && m < 2.5, true)
+    assert_eq(pure_bytes_format(3), "AAA")
+    assert_eq(caller_poly_clean(4), 56)
+    assert_eq(caller_poly_alloc_and_impure(1), 13)
+    assert_eq(caller_strict_cb(5), 15)
+}
