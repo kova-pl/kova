@@ -156,11 +156,6 @@ def select_lane(event_name, paths, matched, diff_available):
         return "full"
     if diff_available and paths and all(is_lightweight(path) for path in paths):
         return "lightweight"
-    macos, windows = platform_paths(paths)
-    if macos and windows:
-        return "full"
-    if macos or windows:
-        return "targeted"
     return "fast_linux"
 
 
@@ -240,7 +235,7 @@ def main(argv=None):
     elif args.event_name == "merge_group":
         cold_seed = bool(cold_matched) or reason is not None
     elif args.event_name == "pull_request":
-        cold_seed = bool(cold_matched) or reason is not None
+        cold_seed = False
     else:
         cold_seed = bool(matched) or (reason is not None and args.fallback_escalate)
     decision = {"cold_seed": cold_seed, "matched_paths": matched}
@@ -249,12 +244,10 @@ def main(argv=None):
         if args.event_name == "merge_group":
             macos = lane == "full"
             windows = True
-        elif args.event_name != "pull_request":
-            macos = windows = True
-        elif lane == "lightweight":
+        elif args.event_name == "pull_request":
             macos = windows = False
         else:
-            macos, windows = platform_paths(paths)
+            macos = windows = True
         decision.update(
             lane=lane,
             run_linux=lane != "lightweight",

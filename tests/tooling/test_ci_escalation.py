@@ -181,37 +181,69 @@ class EscalationTests(unittest.TestCase):
             with self.subTest(path=path):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
-                                 "fast_linux", cold_seed=bool(cold_seed_paths([path])), matched=matched)
+                                 "fast_linux", cold_seed=False, matched=matched)
 
-    def test_pr_platform_specific_paths_select_targeted_platforms(self):
-        for path, macos, windows in (
-            ("runtime/native/rt_macos_io.c", True, False),
-            ("foo.mm", True, False),
-            ("tests/direct_aarch64_macos_e2e.kova", True, False),
-            ("runtime/native/rt_win32_net.c", False, True),
-            ("scripts/build.ps1", False, True),
+    def test_pr_platform_specific_paths_stay_on_fast_linux(self):
+        for path in (
+            "runtime/native/rt_macos_io.c",
+            "foo.m",
+            "foo.mm",
+            "tests/direct_aarch64_macos_e2e.kova",
+            "runtime/native/rt_win32_net.c",
+            "scripts/build.ps1",
+            "scripts/build.bat",
+            "scripts/build.cmd",
         ):
             with self.subTest(path=path):
                 self.assert_lane(
-                    self.run_cli("--event-name", "pull_request", path), "targeted",
-                    run_macos=macos, run_windows=windows,
+                    self.run_cli("--event-name", "pull_request", path),
+                    "fast_linux",
+                    cold_seed=False,
+                    run_macos=False,
+                    run_windows=False,
                 )
 
-    def test_pr_shared_wiring_selects_full_ci(self):
+    def test_pr_shared_wiring_stays_on_fast_linux_while_merge_group_requires_full_and_cold_seed(self):
         for path in (".github/workflows/ci.yml", "CMakeLists.txt", "CMakePresets.json"):
             with self.subTest(path=path):
                 self.assert_lane(
-                    self.run_cli("--event-name", "pull_request", path), "full",
-                    cold_seed=True, matched=[path],
+                    self.run_cli("--event-name", "pull_request", path),
+                    "fast_linux",
+                    cold_seed=False,
+                    matched=[path],
+                    run_macos=False,
+                    run_windows=False,
+                )
+                self.assert_lane(
+                    self.run_cli("--event-name", "merge_group", path),
+                    "full",
+                    cold_seed=True,
+                    matched=[path],
+                    run_macos=True,
+                    run_windows=True,
                 )
 
-    def test_toolchain_lockfile_changes_require_full_ci_and_cold_seed(self):
+    def test_toolchain_lockfile_changes_stay_fast_on_pr_and_require_full_cold_seed_on_merge_group(self):
         for path in ("toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"):
             with self.subTest(path=path):
                 self.assert_lane(
                     self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
-                    "full", cold_seed=True, matched=[path],
+                    "fast_linux",
+                    cold_seed=False,
+                    matched=[path],
+                    run_macos=False,
+                    run_windows=False,
                 )
+                for event in ("merge_group", "push", "workflow_dispatch"):
+                    with self.subTest(event=event, path=path):
+                        self.assert_lane(
+                            self.run_cli("--event-name", event, "docs/guide.md", path),
+                            "full",
+                            cold_seed=True,
+                            matched=[path],
+                            run_macos=True,
+                            run_windows=True,
+                        )
 
     def test_merge_group_cold_seed_is_path_gated_with_diff_fallback(self):
         ordinary = self.run_cli("--event-name", "merge_group", "docs/guide.md")
@@ -404,7 +436,7 @@ class EscalationTests(unittest.TestCase):
             self.assertTrue(json.loads(result.stdout)["cold_seed"])
             self.assertIn("could not compare Git commits", result.stderr)
 
-    def test_pr_missing_diff_requires_cold_seed_even_without_fallback_flag(self):
+    def test_pr_missing_diff_falls_back_to_fast_linux_without_cold_seed(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
             self.init_repo(repo)
@@ -418,11 +450,20 @@ class EscalationTests(unittest.TestCase):
                 for flags in ([], ["--fallback-escalate"]):
                     with self.subTest(source=source, flags=flags):
                         result = self.run_cli("--event-name", "pull_request", *flags, *source, cwd=repo)
-                        decision = self.assert_lane(result, "fast_linux", cold_seed=True)
+                        decision = self.assert_lane(
+                            result, "fast_linux", cold_seed=False, run_macos=False, run_windows=False,
+                        )
                         self.assertTrue(decision["reason"])
                         self.assertIn(decision["reason"], result.stderr)
+                        self.assertIn("cold_seed=false", result.stderr)
+                        mg = self.run_cli("--event-name", "merge_group", *flags, *source, cwd=repo)
+                        mg_decision = self.assert_lane(
+                            mg, "full", cold_seed=True, run_macos=True, run_windows=True,
+                        )
+                        self.assertTrue(mg_decision["reason"])
+                        self.assertIn("cold_seed=true", mg.stderr)
             result = self.run_cli("--event-name", "pull_request", "--git-diff", "HEAD..HEAD", cwd=repo)
-            self.assertIsNone(self.assert_lane(result, "fast_linux")["reason"])
+            self.assertIsNone(self.assert_lane(result, "fast_linux", cold_seed=False)["reason"])
 
     @staticmethod
     def git(repo, *args):
@@ -607,7 +648,8 @@ class WorkflowContractTests(unittest.TestCase):
                 check(False, skipped, event="pull_request")
                 check(True, skipped, event="pull_request", lane="lightweight", required="false")
                 check(suffix != "linux", skipped, event="pull_request", lane="fast_linux", required="false")
-                check(platform != "linux-x64", skipped, event="pull_request", lane="targeted", required="false")
+                check(True, success, event="pull_request", lane="fast_linux", required="true")
+                check(False, skipped, event="pull_request", lane="targeted", required="false")
                 check(platform == "macos-arm64", skipped, event="merge_group", lane="targeted", required="false")
                 check(True, success, event="merge_group", lane="targeted", required="true")
                 check(False, skipped, event="merge_group", lane="full", required="false")
@@ -699,9 +741,9 @@ class WorkflowContractTests(unittest.TestCase):
         check_std_units(False, event="pull_request", lane="fast_linux",
                         run_linux="false", linux="skipped",
                         run_macos="false", run_windows="false", macos="skipped", windows="skipped")
-        check_std_units(True, event="pull_request", lane="targeted",
+        check_std_units(False, event="pull_request", lane="targeted",
                         run_macos="true", run_windows="false", macos="success", windows="skipped")
-        check_std_units(True, event="pull_request", lane="targeted",
+        check_std_units(False, event="pull_request", lane="targeted",
                         run_macos="false", run_windows="true", macos="skipped", windows="success")
         check_std_units(True, event="pull_request", lane="lightweight",
                         run_linux="false", run_macos="false", run_windows="false",
@@ -777,6 +819,34 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("tests/tooling/test_ci_escalation.py", run)
         self.assertIn("-f tests/tooling/test_std_core_boundaries.py", run)
         self.assertIn('python3 -B -m unittest -v "${tests[@]}"', run)
+
+    def test_macos_runner_dedicates_kova_mq_to_merge_group_and_non_warm_dispatch(self):
+        expected_runs_on = (
+            "${{ (github.repository == 'kova-pl/kova' && "
+            "(github.event_name == 'merge_group' || "
+            "(github.event_name == 'workflow_dispatch' && inputs.warm_only != true))) && "
+            "fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"kova-mq\"]') || 'macos-15' }}"
+        )
+        macos_build = self.jobs["macos-arm64-build"]
+        admission = self.jobs["macos-warm-admission"]
+        if yaml is None:
+            self.assertIn(f"    runs-on: {expected_runs_on}\n", macos_build)
+            self.assertNotIn("github.event_name == 'push'", "\n".join(macos_build.splitlines()[0:15]))
+            self.assertIn(
+                "    if: inputs.warm_only == true && needs.ci-escalation.outputs.run_macos == 'true'\n",
+                admission,
+            )
+        else:
+            self.assertEqual(macos_build["runs-on"], expected_runs_on)
+            self.assertNotIn("github.event_name == 'push'", macos_build["runs-on"])
+            self.assertEqual(
+                admission["if"],
+                "inputs.warm_only == true && needs.ci-escalation.outputs.run_macos == 'true'",
+            )
+            self.assertEqual(macos_build["needs"], ["ci-escalation", "macos-warm-admission"])
+            warm_workflow = workflow_jobs("ci-cache-warm.yml")["warm"]
+            self.assertEqual(warm_workflow["uses"], "./.github/workflows/ci.yml")
+            self.assertEqual(warm_workflow["with"], {"warm_only": True})
 
     def test_merge_queue_check_names_stay_intact(self):
         self.assertEqual(REQUIRED_CHECKS, (
