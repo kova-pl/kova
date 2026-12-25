@@ -17,6 +17,7 @@ if(UNIX OR WIN32)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_stage1_dll} ${_keel_bootstrap_source_deps}
             kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub kova_rt_core ${_keel_static_tls_inputs}
+        JOB_POOL keel_stage1_compile
         VERBATIM
         COMMENT "Building the pure-Kova kova-obsd"
     )

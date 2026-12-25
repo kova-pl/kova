@@ -16,6 +16,7 @@ if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
         DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
                 "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
                 kova_rt kova_rt_compact kova_crypto_rt kova_rt_core
+        JOB_POOL keel_stage1_compile
         VERBATIM
         COMMENT "Building self-hosted kova with OBS lite")
     set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
