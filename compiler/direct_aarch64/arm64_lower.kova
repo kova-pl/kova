@@ -56,27 +56,149 @@ fn debug_enabled() -> bool {
     return true
 }
 
-fn resolve_lines(unit: ObjUnit) {
-    let mut rows = unit.debug_lines
-    for file in 0..unit.debug_files.len() {
-        let mut used = false
-        for i in 0..rows.len() {
-            if rows.index_get(i).file == file { used = true; break }
+// Caller-owned per-build-session cache of lexed token-index -> source-line tables.
+// Holds no global state; callers create it once per build and `defer cache.destroy()`.
+pub struct DebugLineCache {
+    paths: DomainVec[String],
+    tables: DomainVec[DomainVec[i64]],
+}
+
+impl DebugLineCache {
+    pub fn create() -> DebugLineCache {
+        return DebugLineCache {
+            paths: DomainVec[String].new(),
+            tables: DomainVec[DomainVec[i64]].new(),
         }
-        if !used { continue }
-        let path = unit.debug_files.index_get(file)
-        let src = unsafe { keel_read_file(path) }
-        if src == "" { continue }
-        let stream = lex_syntax_source(src, path, 0)
-        for i in 0..rows.len() {
-            let mut row = rows.index_get(i)
-            if row.file == file && row.line < stream.len() {
-                row.line = stream.lines.index_get(row.line)
-                rows.index_set(i, row)
-            }
-        }
-        stream.destroy()
     }
+
+    pub fn destroy(self) {
+        for i in 0..self.tables.len() {
+            self.tables.index_get(i).drop()
+        }
+        self.tables.drop()
+        self.paths.drop()
+    }
+
+    fn find(self, path: String) -> i64 {
+        for i in 0..self.paths.len() {
+            if self.paths.index_get(i) == path { return i }
+        }
+        return -1
+    }
+
+    fn get_or_lex(self, path: String) -> Option[DomainVec[i64]] {
+        let hit = self.find(path)
+        if hit >= 0 {
+            let tbl = self.tables.index_get(hit)
+            if tbl.len() == 0 { return None }
+            return Some(tbl)
+        }
+        let src = unsafe { keel_read_file(path) }
+        if src == "" {
+            let empty = DomainVec[i64].new()
+            let mut ps = self.paths
+            let mut ts = self.tables
+            ps.push(path)
+            ts.push(empty)
+            return None
+        }
+        let stream = lex_syntax_source(src, path, 0)
+        let n = stream.len()
+        let tbl = DomainVec[i64].with_capacity(n)
+        for i in 0..n { tbl.push(stream.lines.index_get(i)) }
+        stream.destroy()
+        let mut ps = self.paths
+        let mut ts = self.tables
+        ps.push(path)
+        ts.push(tbl)
+        return Some(tbl)
+    }
+}
+
+pub fn resolve_debug_lines_with_cache(unit: ObjUnit, cache: Option[DebugLineCache]) {
+    let mut rows = unit.debug_lines
+    let nrows = rows.len()
+    let nfiles = unit.debug_files.len()
+    if nrows == 0 || nfiles == 0 { return }
+
+    // Single-pass O(R + F) CSR bucketing of debug rows by file index.
+    let mut counts = DomainVec[i64].with_capacity(nfiles)
+    defer counts.drop()
+    for _ in 0..nfiles { counts.push(0) }
+    let mut total_valid: i64 = 0
+    for i in 0..nrows {
+        let f = rows.index_get(i).file
+        if f >= 0 && f < nfiles {
+            counts.index_set(f, counts.index_get(f) + 1)
+            total_valid += 1
+        }
+    }
+    if total_valid == 0 { return }
+
+    let offsets = DomainVec[i64].with_capacity(nfiles + 1)
+    defer offsets.drop()
+    let mut cursor = DomainVec[i64].with_capacity(nfiles)
+    defer cursor.drop()
+    let mut running: i64 = 0
+    for f in 0..nfiles {
+        offsets.push(running)
+        cursor.push(running)
+        running += counts.index_get(f)
+    }
+    offsets.push(running)
+
+    let mut bucket_rows = DomainVec[i64].with_capacity(total_valid)
+    defer bucket_rows.drop()
+    for _ in 0..total_valid { bucket_rows.push(0) }
+    for i in 0..nrows {
+        let f = rows.index_get(i).file
+        if f >= 0 && f < nfiles {
+            let pos = cursor.index_get(f)
+            bucket_rows.index_set(pos, i)
+            cursor.index_set(f, pos + 1)
+        }
+    }
+
+    for file in 0..nfiles {
+        let start = offsets.index_get(file)
+        let end = offsets.index_get(file + 1)
+        if start == end { continue }
+        let path = unit.debug_files.index_get(file)
+        if let Some(c) = cache {
+            let Some(lines) = c.get_or_lex(path) else { continue }
+            let nlines = lines.len()
+            for bi in start..end {
+                let ri = bucket_rows.index_get(bi)
+                let mut row = rows.index_get(ri)
+                if row.line >= 0 && row.line < nlines {
+                    row.line = lines.index_get(row.line)
+                    rows.index_set(ri, row)
+                }
+            }
+        } else {
+            let src = unsafe { keel_read_file(path) }
+            if src == "" { continue }
+            let stream = lex_syntax_source(src, path, 0)
+            let nlines = stream.len()
+            for bi in start..end {
+                let ri = bucket_rows.index_get(bi)
+                let mut row = rows.index_get(ri)
+                if row.line >= 0 && row.line < nlines {
+                    row.line = stream.lines.index_get(row.line)
+                    rows.index_set(ri, row)
+                }
+            }
+            stream.destroy()
+        }
+    }
+}
+
+pub fn resolve_debug_lines(unit: ObjUnit) {
+    resolve_debug_lines_with_cache(unit, None)
+}
+
+fn resolve_lines(unit: ObjUnit) {
+    resolve_debug_lines_with_cache(unit, None)
 }
 
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
