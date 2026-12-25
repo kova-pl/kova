@@ -59,6 +59,16 @@ struct Qv3SecurityInfo {
     layer: String,
 }
 
+struct Qv3EvidenceContext {
+    has_file: bool,
+    load_ok: bool,
+    evidence_digest: String,
+    expired: bool,
+    missing_flag: bool,
+    sym_names: Vec[String],
+    sym_statuses: Vec[String],
+}
+
 struct Qv3MatchResult {
     symbol: String,
     kind: String,
@@ -72,6 +82,431 @@ struct Qv3MatchResult {
     budgets_summary: String,
     state_machine_summary: String,
     layer: String,
+}
+
+// ── External Verification Evidence & Freshness Helpers ────────────────────────
+
+fn qv3_empty_evidence() -> Qv3EvidenceContext {
+    return Qv3EvidenceContext {
+        has_file: false,
+        load_ok: false,
+        evidence_digest: "",
+        expired: false,
+        missing_flag: false,
+        sym_names: Vec[String].with_capacity(0),
+        sym_statuses: Vec[String].with_capacity(0),
+    }
+}
+
+fn qv3_load_evidence(evidence_path: String) -> Qv3EvidenceContext {
+    if str_eq(evidence_path, "") {
+        return qv3_empty_evidence()
+    }
+    let raw = driver_tool_read(evidence_path) catch {
+        return Qv3EvidenceContext {
+            has_file: true,
+            load_ok: false,
+            evidence_digest: "",
+            expired: false,
+            missing_flag: false,
+            sym_names: Vec[String].with_capacity(0),
+            sym_statuses: Vec[String].with_capacity(0),
+        }
+    }
+    let mut ev = Qv3EvidenceContext {
+        has_file: true,
+        load_ok: false,
+        evidence_digest: "",
+        expired: false,
+        missing_flag: false,
+        sym_names: Vec[String].with_capacity(8),
+        sym_statuses: Vec[String].with_capacity(8),
+    }
+    let c = JsonCursor.create(raw)
+    c.expect_object_start() catch { return ev }
+    let mut single_sym = ""
+    let mut single_status = ""
+    let mut parse_ok = true
+    while parse_ok {
+        let next = c.next_object_field() catch { parse_ok = false; break }
+        let Some(k) = next else { break }
+        if str_eq(k, "source_digest") {
+            let v = c.read_string() catch { parse_ok = false; break }
+            ev.evidence_digest = trim(v)
+        } else if str_eq(k, "expired") || str_eq(k, "stale") {
+            let b = c.read_bool() catch { parse_ok = false; break }
+            if b { ev.expired = true }
+        } else if str_eq(k, "freshness") {
+            let v = to_lower(trim(c.read_string() catch { parse_ok = false; break }))
+            if str_eq(v, "fresh") {
+                // valid fresh marker
+            } else if str_eq(v, "missing") {
+                ev.missing_flag = true
+            } else {
+                ev.expired = true
+            }
+        } else if str_eq(k, "symbol") {
+            single_sym = trim(c.read_string() catch { parse_ok = false; break })
+        } else if str_eq(k, "contracts_formal") || str_eq(k, "formal_verify_status") || str_eq(k, "status") {
+            let v = trim(c.read_string() catch { parse_ok = false; break })
+            let vl = to_lower(v)
+            if str_eq(vl, "stale") || str_eq(vl, "expired") {
+                ev.expired = true
+            } else if str_eq(vl, "missing") {
+                ev.missing_flag = true
+            } else {
+                single_status = v
+            }
+        } else if str_eq(k, "symbols") {
+            c.expect_object_start() catch { parse_ok = false; break }
+            while parse_ok {
+                let snext = c.next_object_field() catch { parse_ok = false; break }
+                let Some(sname) = snext else { break }
+                c.skip_ws()
+                let pb = c.peek_byte()
+                if pb == 34 {
+                    let sval = trim(c.read_string() catch { parse_ok = false; break })
+                    ev.sym_names.push(sname)
+                    ev.sym_statuses.push(sval)
+                } else if pb == 123 {
+                    c.expect_object_start() catch { parse_ok = false; break }
+                    let mut st_val = ""
+                    let mut sym_stale = false
+                    let mut sym_missing = false
+                    while parse_ok {
+                        let fnext = c.next_object_field() catch { parse_ok = false; break }
+                        let Some(fk) = fnext else { break }
+                        if str_eq(fk, "contracts_formal") || str_eq(fk, "formal_verify_status") || str_eq(fk, "status") {
+                            let fv = trim(c.read_string() catch { parse_ok = false; break })
+                            let fvl = to_lower(fv)
+                            if str_eq(fvl, "stale") || str_eq(fvl, "expired") {
+                                sym_stale = true
+                            } else if str_eq(fvl, "missing") {
+                                sym_missing = true
+                            } else if !str_eq(fv, "") {
+                                st_val = fv
+                            }
+                        } else if str_eq(fk, "freshness") {
+                            let fvl = to_lower(trim(c.read_string() catch { parse_ok = false; break }))
+                            if str_eq(fvl, "fresh") {
+                                // valid fresh marker
+                            } else if str_eq(fvl, "missing") {
+                                sym_missing = true
+                            } else {
+                                sym_stale = true
+                            }
+                        } else if str_eq(fk, "expired") || str_eq(fk, "stale") {
+                            let sb = c.read_bool() catch { parse_ok = false; break }
+                            if sb { sym_stale = true }
+                        } else {
+                            c.skip_value() catch { parse_ok = false; break }
+                        }
+                    }
+                    ev.sym_names.push(sname)
+                    ev.sym_statuses.push(if sym_stale { "STALE" } else if sym_missing { "MISSING" } else { st_val })
+                } else {
+                    c.skip_value() catch { parse_ok = false; break }
+                }
+            }
+        } else {
+            c.skip_value() catch { parse_ok = false; break }
+        }
+    }
+    if parse_ok {
+        c.expect_eof() catch { parse_ok = false }
+    }
+    if !parse_ok {
+        return Qv3EvidenceContext {
+            has_file: true,
+            load_ok: false,
+            evidence_digest: "",
+            expired: false,
+            missing_flag: false,
+            sym_names: Vec[String].with_capacity(0),
+            sym_statuses: Vec[String].with_capacity(0),
+        }
+    }
+    if !str_eq(single_sym, "") && !str_eq(single_status, "") {
+        ev.sym_names.push(single_sym)
+        ev.sym_statuses.push(single_status)
+    }
+    ev.load_ok = true
+    return ev
+}
+
+// Returns `(freshness, is_stale, formal_verify_status, missing_formal_summary)`.
+fn qv3_eval_evidence(
+    ev: Qv3EvidenceContext,
+    current_digest: String,
+    full_sym: String,
+    owner_sym: String,
+    short_sym: String,
+) -> (String, bool, String, bool) {
+    if !ev.has_file {
+        return ("FRESH", false, "NOT_CHECKED", false)
+    }
+    if !ev.load_ok {
+        return ("MISSING", false, "NOT_CHECKED", false)
+    }
+    if ev.expired || str_eq(ev.evidence_digest, "") || str_eq(current_digest, "") ||
+        !str_eq(ev.evidence_digest, current_digest) {
+        return ("STALE", true, "NOT_CHECKED", false)
+    }
+    if ev.missing_flag {
+        return ("MISSING", false, "NOT_CHECKED", false)
+    }
+    let lf = to_lower(full_sym)
+    let lo = to_lower(owner_sym)
+    let ls = to_lower(short_sym)
+    let mut i: i64 = 0
+    while i < ev.sym_names.len() && i < ev.sym_statuses.len() {
+        let nm = to_lower(qv3_normalize_query(ev.sym_names.index_get(i)))
+        if str_eq(nm, lf) || (!str_eq(lo, "") && str_eq(nm, lo)) || (!str_eq(ls, "") && str_eq(nm, ls)) {
+            let st = ev.sym_statuses.index_get(i)
+            let stl = to_lower(st)
+            if str_eq(st, "") {
+                return ("FRESH", false, "NOT_CHECKED", true)
+            }
+            if str_eq(stl, "stale") || str_eq(stl, "expired") {
+                return ("STALE", true, "NOT_CHECKED", false)
+            }
+            if str_eq(stl, "missing") {
+                return ("MISSING", false, "NOT_CHECKED", true)
+            }
+            return ("FRESH", false, st, false)
+        }
+        i += 1
+    }
+    return ("FRESH", false, "NOT_CHECKED", true)
+}
+
+fn qv3_span_digest(db: QueryDb, span: AstSpan, fallback_digest: String) -> String {
+    if !hir_is_synthetic_span(span) {
+        let fidx = qdb_i64(builtin.to[u32](span.file_id))
+        if fidx >= 0 && fidx < db.files.len() {
+            let fe = db.files.index_get(fidx)
+            if !str_eq(fe.blake3_hex, "") { return fe.blake3_hex }
+            return query_hash_blake3_hex(fe.content)
+        }
+    }
+    return fallback_digest
+}
+
+fn qv3_pkg_entry_digest(db: QueryDb, pkg_id: u32) -> String {
+    let pidx = qdb_i64(pkg_id)
+    if pidx >= 0 && pidx < db.pkgs.len() {
+        let rec = db.pkgs.index_get(pidx)
+        if rec.file_ids.len() > 0 {
+            let fidx = qdb_i64(rec.file_ids.index_get(0))
+            if fidx >= 0 && fidx < db.files.len() {
+                let fe = db.files.index_get(fidx)
+                if !str_eq(fe.blake3_hex, "") { return fe.blake3_hex }
+                return query_hash_blake3_hex(fe.content)
+            }
+        }
+    }
+    return ""
+}
+
+fn qv3_u32_vec_has(items: []u32, val: u32) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items[i] == val { return true }
+        i += 1
+    }
+    return false
+}
+
+fn qv3_single_func_has_unresolved(hir: TypedHir, f: HirFunc) -> bool {
+    if f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return false }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if body.root_block == HIR_NONE || hir_i64(body.root_block) >= hir.blocks.len() { return false }
+    let bspan = hir.blocks.index_get(hir_i64(body.root_block)).span
+
+    let mut ei: i64 = 0
+    while ei < hir.exprs.len() {
+        let ex = hir.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_ERROR && qv3_span_within(ex.span, bspan) {
+            return true
+        }
+        ei += 1
+    }
+
+    let mut di: i64 = 0
+    while di < hir.diags.items.len() {
+        let d = hir.diags.items.index_get(di)
+        if d.severity == HIR_DIAG_ERROR && qv3_span_within(d.span, bspan) {
+            if str_eq(d.code, "E0200") || str_eq(d.code, "E0201") ||
+                str_eq(d.code, "E0202") || str_eq(d.code, "E0210") ||
+                str_eq(d.code, "E0925") {
+                return true
+            }
+        }
+        di += 1
+    }
+    return false
+}
+
+fn qv3_is_std_imported_extern(db: QueryDb, cname: String) -> bool {
+    let mut pi: i64 = 0
+    while pi < db.pkg_hirs.len() {
+        let phe = db.pkg_hirs.index_get(pi)
+        if phe.has_hir {
+            let pname = phe.hir.module.pkg_name
+            if starts_with(pname, "std.") || str_eq(pname, "std") {
+                let mut fi: i64 = 0
+                while fi < phe.hir.funcs.len() {
+                    let sf = phe.hir.funcs.index_get(fi)
+                    if sf.is_extern && !sf.is_imported && str_eq(phe.hir.pool.sym_text(sf.name_sym), cname) {
+                        return true
+                    }
+                    fi += 1
+                }
+            }
+        }
+        pi += 1
+    }
+    return false
+}
+
+fn qv3_is_unannotated_nonstd_extern(db: QueryDb, hir: TypedHir, callee: HirFunc) -> bool {
+    if !callee.is_extern { return false }
+    let callee_declared_mask: u64 = HIR_EFF_PURE | HIR_EFF_NO_IO | HIR_EFF_NO_ALLOC | HIR_EFF_NO_SUSPEND | HIR_EFF_NO_PANIC | HIR_EFF_IO
+    if (callee.effect_flags & callee_declared_mask) != 0 { return false }
+    let cname = hir.pool.sym_text(callee.name_sym)
+    let lname = if callee.link_sym != HIR_NONE { hir.pool.sym_text(callee.link_sym) } else { "" }
+    if starts_with(cname, "kova_") || starts_with(lname, "kova_") ||
+        starts_with(cname, "__") || starts_with(lname, "__") {
+        return false
+    }
+    let cfile = qv3_span_file(db, callee.span)
+    if contains(cfile, "/std/") || starts_with(cfile, "std/") ||
+        contains(cfile, "\\std\\") || starts_with(cfile, "std\\") {
+        return false
+    }
+    if callee.is_imported && qv3_is_std_imported_extern(db, cname) {
+        return false
+    }
+    return true
+}
+
+// Transitive BFS over `hir.call_edges` so indirect/N-hop callers of unresolved
+// callees or unannotated non-std extern functions honestly report `NOT_CHECKED`.
+fn qv3_func_has_missing_callee_summaries(db: QueryDb, hir: TypedHir, f: HirFunc) -> bool {
+    if qv3_single_func_has_unresolved(hir, f) { return true }
+    let mut visited = Vec[u32].with_capacity(16)
+    let mut queue = Vec[u32].with_capacity(16)
+    visited.push(f.def_id)
+    queue.push(f.def_id)
+    let mut qhead: i64 = 0
+    while qhead < queue.len() {
+        let cur_id = queue.index_get(qhead)
+        qhead += 1
+        let mut ci: i64 = 0
+        while ci < hir.call_edges.len() {
+            let edge = hir.call_edges.index_get(ci)
+            if edge.caller_fn_id == cur_id {
+                let callee_id = edge.callee_fn_id
+                let callee_i = hir_i64(callee_id)
+                if callee_i >= 0 && callee_i < hir.funcs.len() {
+                    let callee = hir.funcs.index_get(callee_i)
+                    if qv3_is_unannotated_nonstd_extern(db, hir, callee) {
+                        return true
+                    }
+                    if !callee.is_imported && qv3_single_func_has_unresolved(hir, callee) {
+                        return true
+                    }
+                    if !qv3_u32_vec_has(visited.as_slice(), callee_id) {
+                        visited.push(callee_id)
+                        queue.push(callee_id)
+                    }
+                }
+            }
+            ci += 1
+        }
+    }
+    return false
+}
+
+fn qv3_emit_evidence_json(
+    mut b: JsonBuilder,
+    source: String,
+    freshness: String,
+    stale: bool,
+    coverage: String,
+    source_digest: String,
+    ev: Qv3EvidenceContext,
+    missing_summaries: []String,
+    eff_pub_st: String,
+    eff_inf_st: String,
+    own_st: String,
+    contracts_st: String,
+    formal_st: String,
+    budgets_st: String,
+    sm_st: String,
+    sec_st: String,
+) -> void {
+    b.begin_field_object("evidence")
+    b.field_str("source", source)
+    b.field_str("freshness", freshness)
+    b.field_bool("stale", stale)
+    b.field_str("coverage", coverage)
+    if !str_eq(source_digest, "") {
+        b.field_str("source_digest", source_digest)
+    } else {
+        b.field_null("source_digest")
+    }
+    if ev.has_file && !str_eq(ev.evidence_digest, "") {
+        b.field_str("evidence_digest", ev.evidence_digest)
+    }
+    b.begin_field_array("missing_summaries")
+    for ms in missing_summaries { b.elem_str(ms) }
+    b.end_array()
+    b.begin_field_object("analyses")
+    b.field_str("effects_public", eff_pub_st)
+    b.field_str("effects_inferred", eff_inf_st)
+    b.field_str("ownership", own_st)
+    b.field_str("contracts_static", contracts_st)
+    b.field_str("contracts_formal", formal_st)
+    b.field_str("budgets", budgets_st)
+    b.field_str("state_machine", sm_st)
+    b.field_str("security", sec_st)
+    b.end_object()
+    b.end_object()
+}
+
+fn qv3_emit_contracts_json(
+    mut b: JsonBuilder,
+    reqs: []String,
+    enss: []String,
+    invs: []String,
+    verify_status: String,
+    formal_verify_status: String,
+) -> void {
+    b.begin_field_object("contracts")
+    b.begin_field_object("public_guarantees")
+    b.begin_field_array("requires")
+    for r in reqs { b.elem_str(r) }
+    b.end_array()
+    b.begin_field_array("ensures")
+    for e in enss { b.elem_str(e) }
+    b.end_array()
+    b.begin_field_array("invariants")
+    for inv in invs { b.elem_str(inv) }
+    b.end_array()
+    b.end_object()
+    b.begin_field_array("requires")
+    for r in reqs { b.elem_str(r) }
+    b.end_array()
+    b.begin_field_array("ensures")
+    for e in enss { b.elem_str(e) }
+    b.end_array()
+    b.begin_field_array("invariants")
+    for inv in invs { b.elem_str(inv) }
+    b.end_array()
+    b.field_str("verify_status", verify_status)
+    b.field_str("formal_verify_status", formal_verify_status)
+    b.end_object()
 }
 
 // ── String & Token Utilities ──────────────────────────────────────────────────
@@ -826,19 +1261,21 @@ fn qv3_emit_params_json(
     b.end_array()
 }
 
-// ── Effects Extraction (5D Lattice + @effects_of + Scoped Caps) ───────────────
+// ── Effects Extraction (5D Lattice + Public vs Inferred + @effects_of) ────────
 
 fn qv3_emit_effects_json(
     mut b: JsonBuilder,
     hir: TypedHir,
     effect_flags: u64,
     effects_of_mask: u64,
-    has_analyzed_body: bool,
+    inferred_status: String,
     param_start: u32,
     param_len: u32,
     has_mem_cap: bool,
 ) -> String {
     let mut declared = Vec[String].with_capacity(6)
+    let mut public_guarantees = Vec[String].with_capacity(5)
+    let mut inferred_guaranteed_no = Vec[String].with_capacity(5)
     let mut inferred_may = Vec[String].with_capacity(5)
     let mut lattice = Vec[String].with_capacity(5)
     let mut poly_over = Vec[String].with_capacity(4)
@@ -851,32 +1288,33 @@ fn qv3_emit_effects_json(
     if (effect_flags & HIR_EFF_NO_PANIC) != 0 { declared.push("no_panic") }
     if (effect_flags & HIR_EFF_IO) != 0 { declared.push("io") }
 
+    // Public guarantees come strictly from explicitly declared annotations.
+    if (effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) != 0 { public_guarantees.push("no_io") }
+    if (effect_flags & HIR_EFF_PURE) != 0 { public_guarantees.push("no_global_mut") }
+    if (effect_flags & HIR_EFF_NO_ALLOC) != 0 { public_guarantees.push("no_alloc") }
+    if (effect_flags & HIR_EFF_NO_SUSPEND) != 0 { public_guarantees.push("no_suspend") }
+    if (effect_flags & HIR_EFF_NO_PANIC) != 0 { public_guarantees.push("no_panic") }
+
     if (effect_flags & HIR_EFF_MAY_IO) != 0 { inferred_may.push("may_io") }
     if (effect_flags & HIR_EFF_IMPURE) != 0 { inferred_may.push("may_global_mut") }
     if (effect_flags & HIR_EFF_MAY_ALLOC) != 0 { inferred_may.push("may_alloc") }
     if (effect_flags & (HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND)) != 0 { inferred_may.push("may_suspend") }
     if (effect_flags & HIR_EFF_MAY_PANIC) != 0 { inferred_may.push("may_panic") }
 
-    let is_poly = effects_of_mask != 0
-    if (effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) != 0 ||
-        (has_analyzed_body && !is_poly && (effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) == 0) {
-        lattice.push("no_io")
+    let inferred_checked = str_eq(inferred_status, "CHECKED")
+    if inferred_checked {
+        if (effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) == 0 { inferred_guaranteed_no.push("no_io") }
+        if (effect_flags & HIR_EFF_IMPURE) == 0 { inferred_guaranteed_no.push("no_global_mut") }
+        if (effect_flags & HIR_EFF_MAY_ALLOC) == 0 { inferred_guaranteed_no.push("no_alloc") }
+        if (effect_flags & (HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND)) == 0 { inferred_guaranteed_no.push("no_suspend") }
+        if (effect_flags & HIR_EFF_MAY_PANIC) == 0 { inferred_guaranteed_no.push("no_panic") }
     }
-    if (effect_flags & HIR_EFF_PURE) != 0 ||
-        (has_analyzed_body && !is_poly && (effect_flags & HIR_EFF_IMPURE) == 0) {
-        lattice.push("no_global_mut")
-    }
-    if (effect_flags & HIR_EFF_NO_ALLOC) != 0 ||
-        (has_analyzed_body && !is_poly && (effect_flags & HIR_EFF_MAY_ALLOC) == 0) {
-        lattice.push("no_alloc")
-    }
-    if (effect_flags & HIR_EFF_NO_SUSPEND) != 0 ||
-        (has_analyzed_body && !is_poly && (effect_flags & (HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND)) == 0) {
-        lattice.push("no_suspend")
-    }
-    if (effect_flags & HIR_EFF_NO_PANIC) != 0 ||
-        (has_analyzed_body && !is_poly && (effect_flags & HIR_EFF_MAY_PANIC) == 0) {
-        lattice.push("no_panic")
+
+    for dim in ["no_io", "no_global_mut", "no_alloc", "no_suspend", "no_panic"] {
+        if qv3_vec_has(public_guarantees.as_slice(), dim) ||
+            qv3_vec_has(inferred_guaranteed_no.as_slice(), dim) {
+            lattice.push(dim)
+        }
     }
 
     if has_mem_cap {
@@ -910,7 +1348,29 @@ fn qv3_emit_effects_json(
         pi += 1
     }
 
+    let effects_status = if inferred_checked {
+        "CHECKED"
+    } else if str_eq(inferred_status, "PARTIAL") ||
+        public_guarantees.len() > 0 || declared.len() > 0 || poly_over.len() > 0 {
+        "PARTIAL"
+    } else {
+        "NOT_CHECKED"
+    }
+
     b.begin_field_object("effects")
+    b.field_str("status", effects_status)
+    b.begin_field_array("public_guarantees")
+    for item in public_guarantees.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.begin_field_object("inferred_facts")
+    b.field_str("status", inferred_status)
+    b.begin_field_array("guaranteed_no")
+    for item in inferred_guaranteed_no.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.begin_field_array("may")
+    for item in inferred_may.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.end_object()
     b.begin_field_array("lattice")
     for item in lattice.as_slice() { b.elem_str(item) }
     b.end_array()
@@ -999,7 +1459,14 @@ fn qv3_emit_security_json(
 
 // ── Per-Symbol TypedHir v3 Record Builders ────────────────────────────────────
 
-fn qv3_build_func_match(db: QueryDb, pkg_id: u32, hir: TypedHir, f: HirFunc) -> Qv3MatchResult {
+fn qv3_build_func_match(
+    db: QueryDb,
+    pkg_id: u32,
+    hir: TypedHir,
+    f: HirFunc,
+    ev: Qv3EvidenceContext,
+    fallback_digest: String,
+) -> Qv3MatchResult {
     let pkg = hir.module.pkg_name
     let fname = hir.pool.sym_text(f.name_sym)
     let mut owner_name = ""
@@ -1015,10 +1482,13 @@ fn qv3_build_func_match(db: QueryDb, pkg_id: u32, hir: TypedHir, f: HirFunc) -> 
     } else {
         pkg + "." + fname
     }
+    let owner_sym = if !str_eq(owner_name, "") { owner_name + "." + fname } else { "" }
+    let short_sym = if str_eq(owner_name, "") { fname } else { "" }
     let kind = if f.is_method { "method" } else { "fn" }
     let sig = lspq_format_func_signature(hir, f)
     let file = qv3_span_file(db, f.span)
     let line = qv3_span_line(f.span)
+    let cur_digest = qv3_span_digest(db, f.span, fallback_digest)
 
     // AST annotations for @budget, @secret, @untrusted, @sanitizes, @lock_order, @layer, and contract error spans
     let mut budget_info = Qv3BudgetInfo {
@@ -1134,6 +1604,58 @@ fn qv3_build_func_match(db: QueryDb, pkg_id: u32, hir: TypedHir, f: HirFunc) -> 
     let destructor = qv3_find_destructor(hir, target_tid)
     let target_sema: u32 = if target_tid != HIR_NONE { hir.pool.type_row(target_tid).sema_flags } else { 0 }
 
+    let is_generic_tpl = f.is_generic && f.type_param_len > 0
+    let has_body = !f.is_extern && f.body_id != HIR_NONE
+    let missing_callees = has_body && !is_generic_tpl && qv3_func_has_missing_callee_summaries(db, hir, f)
+    let is_poly = f.effects_of_param_mask != 0
+    let mut missing_summaries = Vec[String].with_capacity(4)
+    let inferred_status = if f.is_extern || !has_body {
+        qv3_vec_push_unique(mut missing_summaries, "function_body")
+        "NOT_CHECKED"
+    } else if is_generic_tpl {
+        qv3_vec_push_unique(mut missing_summaries, "monomorphized_body")
+        "NOT_CHECKED"
+    } else if missing_callees {
+        qv3_vec_push_unique(mut missing_summaries, "callee_summaries")
+        "NOT_CHECKED"
+    } else if is_poly {
+        "PARTIAL"
+    } else {
+        "CHECKED"
+    }
+    if budget_info.declared && !str_eq(budget_info.status, "failed") &&
+        (f.is_extern || !has_body || is_generic_tpl || missing_callees) {
+        budget_info.status = "NOT_CHECKED"
+    }
+    let (freshness, is_stale, formal_status, missing_formal_summary) =
+        qv3_eval_evidence(ev, cur_digest, full_sym, owner_sym, short_sym)
+    if ev.has_file && (!ev.load_ok || ev.missing_flag) {
+        qv3_vec_push_unique(mut missing_summaries, "verify_evidence")
+    }
+    if missing_formal_summary {
+        qv3_vec_push_unique(mut missing_summaries, "formal_verify_summary")
+    }
+    let coverage = if is_stale || !str_eq(freshness, "FRESH") ||
+        missing_summaries.len() > 0 || !str_eq(inferred_status, "CHECKED") {
+        "PARTIAL"
+    } else {
+        "COMPLETE"
+    }
+    let contracts_analysis_st = if str_eq(verify_status, "failed") {
+        "FAILED"
+    } else if str_eq(verify_status, "NOT_CHECKED") {
+        "NOT_CHECKED"
+    } else {
+        "CHECKED"
+    }
+    let budgets_analysis_st = if str_eq(budget_info.status, "failed") {
+        "FAILED"
+    } else if str_eq(budget_info.status, "NOT_CHECKED") {
+        "NOT_CHECKED"
+    } else {
+        "CHECKED"
+    }
+
     let mut b = JsonBuilder.create()
     defer b.close()
     b.begin_object()
@@ -1144,9 +1666,15 @@ fn qv3_build_func_match(db: QueryDb, pkg_id: u32, hir: TypedHir, f: HirFunc) -> 
     b.field_str("file", file)
     b.field_i64("line", line)
 
-    let has_analyzed_body = !f.is_extern && f.body_id != HIR_NONE && !(f.is_generic && f.type_param_len > 0)
+    qv3_emit_evidence_json(
+        mut b, "live_hir", freshness, is_stale, coverage, cur_digest, ev,
+        missing_summaries.as_slice(),
+        "CHECKED", inferred_status, "CHECKED", contracts_analysis_st,
+        formal_status, budgets_analysis_st, "CHECKED", "CHECKED",
+    )
+
     let eff_summary = qv3_emit_effects_json(
-        mut b, hir, f.effect_flags, f.effects_of_param_mask, has_analyzed_body,
+        mut b, hir, f.effect_flags, f.effects_of_param_mask, inferred_status,
         f.param_start, f.param_len, qv3_fn_has_with_mem_cap(hir, f),
     )
 
@@ -1167,18 +1695,9 @@ fn qv3_build_func_match(db: QueryDb, pkg_id: u32, hir: TypedHir, f: HirFunc) -> 
     b.end_object()
 
     // Contracts block
-    b.begin_field_object("contracts")
-    b.begin_field_array("requires")
-    for r in reqs.as_slice() { b.elem_str(r) }
-    b.end_array()
-    b.begin_field_array("ensures")
-    for e in enss.as_slice() { b.elem_str(e) }
-    b.end_array()
-    b.begin_field_array("invariants")
-    for inv in invs.as_slice() { b.elem_str(inv) }
-    b.end_array()
-    b.field_str("verify_status", verify_status)
-    b.end_object()
+    qv3_emit_contracts_json(
+        mut b, reqs.as_slice(), enss.as_slice(), invs.as_slice(), verify_status, formal_status,
+    )
 
     let budgets_summary = qv3_emit_budgets_json(mut b, budget_info)
 
@@ -1210,7 +1729,14 @@ fn qv3_build_func_match(db: QueryDb, pkg_id: u32, hir: TypedHir, f: HirFunc) -> 
     }
 }
 
-fn qv3_build_type_match(db: QueryDb, pkg_id: u32, hir: TypedHir, td: HirTypeDef) -> Qv3MatchResult {
+fn qv3_build_type_match(
+    db: QueryDb,
+    pkg_id: u32,
+    hir: TypedHir,
+    td: HirTypeDef,
+    ev: Qv3EvidenceContext,
+    fallback_digest: String,
+) -> Qv3MatchResult {
     let pkg = hir.module.pkg_name
     let tname = hir.pool.sym_text(td.name_sym)
     let full_sym = pkg + "." + tname
@@ -1218,6 +1744,7 @@ fn qv3_build_type_match(db: QueryDb, pkg_id: u32, hir: TypedHir, td: HirTypeDef)
     let sig = lspq_format_type_signature(hir, td)
     let file = qv3_span_file(db, td.span)
     let line = qv3_span_line(td.span)
+    let cur_digest = qv3_span_digest(db, td.span, fallback_digest)
 
     let mut secret_params = Vec[String].with_capacity(2)
     let mut untrusted_params = Vec[String].with_capacity(2)
@@ -1283,6 +1810,22 @@ fn qv3_build_type_match(db: QueryDb, pkg_id: u32, hir: TypedHir, td: HirTypeDef)
     let is_thread_bound = (td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 ||
         (td.cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0
 
+    let mut missing_summaries = Vec[String].with_capacity(2)
+    let (freshness, is_stale, formal_status, missing_formal_summary) =
+        qv3_eval_evidence(ev, cur_digest, full_sym, "", tname)
+    if ev.has_file && (!ev.load_ok || ev.missing_flag) {
+        qv3_vec_push_unique(mut missing_summaries, "verify_evidence")
+    }
+    if missing_formal_summary {
+        qv3_vec_push_unique(mut missing_summaries, "formal_verify_summary")
+    }
+    let coverage = if is_stale || !str_eq(freshness, "FRESH") || missing_summaries.len() > 0 {
+        "PARTIAL"
+    } else {
+        "COMPLETE"
+    }
+    let contracts_analysis_st = if str_eq(verify_status, "failed") { "FAILED" } else { "CHECKED" }
+
     let mut b = JsonBuilder.create()
     defer b.close()
     b.begin_object()
@@ -1293,7 +1836,21 @@ fn qv3_build_type_match(db: QueryDb, pkg_id: u32, hir: TypedHir, td: HirTypeDef)
     b.field_str("file", file)
     b.field_i64("line", line)
 
+    qv3_emit_evidence_json(
+        mut b, "live_hir", freshness, is_stale, coverage, cur_digest, ev,
+        missing_summaries.as_slice(),
+        "NOT_CHECKED", "NOT_CHECKED", "CHECKED", contracts_analysis_st,
+        formal_status, "NOT_CHECKED", "CHECKED", "CHECKED",
+    )
+
     b.begin_field_object("effects")
+    b.field_str("status", "NOT_CHECKED")
+    b.begin_field_array("public_guarantees"); b.end_array()
+    b.begin_field_object("inferred_facts")
+    b.field_str("status", "NOT_CHECKED")
+    b.begin_field_array("guaranteed_no"); b.end_array()
+    b.begin_field_array("may"); b.end_array()
+    b.end_object()
     b.begin_field_array("lattice"); b.end_array()
     b.begin_field_array("declared"); b.end_array()
     b.begin_field_array("inferred_may"); b.end_array()
@@ -1316,14 +1873,10 @@ fn qv3_build_type_match(db: QueryDb, pkg_id: u32, hir: TypedHir, td: HirTypeDef)
     }
     b.end_object()
 
-    b.begin_field_object("contracts")
-    b.begin_field_array("requires"); b.end_array()
-    b.begin_field_array("ensures"); b.end_array()
-    b.begin_field_array("invariants")
-    for inv in invs.as_slice() { b.elem_str(inv) }
-    b.end_array()
-    b.field_str("verify_status", verify_status)
-    b.end_object()
+    let empty_str = Vec[String].with_capacity(0)
+    qv3_emit_contracts_json(
+        mut b, empty_str.as_slice(), empty_str.as_slice(), invs.as_slice(), verify_status, formal_status,
+    )
 
     let _bs = qv3_emit_budgets_json(mut b, Qv3BudgetInfo {
         declared: false, has_max_heap: false, max_heap_allocs: 0,
@@ -1357,7 +1910,14 @@ fn qv3_build_type_match(db: QueryDb, pkg_id: u32, hir: TypedHir, td: HirTypeDef)
     }
 }
 
-fn qv3_build_trait_match(db: QueryDb, pkg_id: u32, hir: TypedHir, tr: HirTraitDef) -> Qv3MatchResult {
+fn qv3_build_trait_match(
+    db: QueryDb,
+    pkg_id: u32,
+    hir: TypedHir,
+    tr: HirTraitDef,
+    ev: Qv3EvidenceContext,
+    fallback_digest: String,
+) -> Qv3MatchResult {
     let pkg = hir.module.pkg_name
     let tr_name = hir.pool.sym_text(tr.name_sym)
     let full_sym = pkg + "." + tr_name
@@ -1367,6 +1927,7 @@ fn qv3_build_trait_match(db: QueryDb, pkg_id: u32, hir: TypedHir, tr: HirTraitDe
     sig = sig + "trait " + tr_name
     let file = qv3_span_file(db, tr.span)
     let line = qv3_span_line(tr.span)
+    let cur_digest = qv3_span_digest(db, tr.span, fallback_digest)
 
     let mut secret_params = Vec[String].with_capacity(2)
     let mut untrusted_params = Vec[String].with_capacity(2)
@@ -1396,6 +1957,16 @@ fn qv3_build_trait_match(db: QueryDb, pkg_id: u32, hir: TypedHir, tr: HirTraitDe
     let layer = if sec.has_layer { sec.layer } else { pkg }
 
     let eff_flags: u64 = if tr.is_no_suspend { HIR_EFF_NO_SUSPEND } else { HIR_EFF_NONE }
+    let mut missing_summaries = Vec[String].with_capacity(3)
+    qv3_vec_push_unique(mut missing_summaries, "implementations")
+    let (freshness, is_stale, formal_status, missing_formal_summary) =
+        qv3_eval_evidence(ev, cur_digest, full_sym, "", tr_name)
+    if ev.has_file && (!ev.load_ok || ev.missing_flag) {
+        qv3_vec_push_unique(mut missing_summaries, "verify_evidence")
+    }
+    if missing_formal_summary {
+        qv3_vec_push_unique(mut missing_summaries, "formal_verify_summary")
+    }
 
     let mut b = JsonBuilder.create()
     defer b.close()
@@ -1407,7 +1978,14 @@ fn qv3_build_trait_match(db: QueryDb, pkg_id: u32, hir: TypedHir, tr: HirTraitDe
     b.field_str("file", file)
     b.field_i64("line", line)
 
-    let eff_summary = qv3_emit_effects_json(mut b, hir, eff_flags, 0, false, 0, 0, false)
+    qv3_emit_evidence_json(
+        mut b, "live_hir", freshness, is_stale, "PARTIAL", cur_digest, ev,
+        missing_summaries.as_slice(),
+        "CHECKED", "NOT_CHECKED", "CHECKED", "CHECKED",
+        formal_status, "NOT_CHECKED", "NOT_CHECKED", "CHECKED",
+    )
+
+    let eff_summary = qv3_emit_effects_json(mut b, hir, eff_flags, 0, "NOT_CHECKED", 0, 0, false)
 
     b.begin_field_object("ownership")
     b.field_str("kind", "value")
@@ -1420,12 +1998,10 @@ fn qv3_build_trait_match(db: QueryDb, pkg_id: u32, hir: TypedHir, tr: HirTraitDe
     b.field_null("destructor")
     b.end_object()
 
-    b.begin_field_object("contracts")
-    b.begin_field_array("requires"); b.end_array()
-    b.begin_field_array("ensures"); b.end_array()
-    b.begin_field_array("invariants"); b.end_array()
-    b.field_str("verify_status", "none")
-    b.end_object()
+    let empty_str = Vec[String].with_capacity(0)
+    qv3_emit_contracts_json(
+        mut b, empty_str.as_slice(), empty_str.as_slice(), empty_str.as_slice(), "none", formal_status,
+    )
 
     let _bs = qv3_emit_budgets_json(mut b, Qv3BudgetInfo {
         declared: false, has_max_heap: false, max_heap_allocs: 0,
@@ -1482,11 +2058,15 @@ fn qv3_build_trait_method_match(
     tr: HirTraitDef,
     tm: HirTraitMethodDef,
     tm_idx: i64,
+    ev: Qv3EvidenceContext,
+    fallback_digest: String,
 ) -> Qv3MatchResult {
     let pkg = hir.module.pkg_name
     let tr_name = hir.pool.sym_text(tr.name_sym)
     let mname = hir.pool.sym_text(tm.name_sym)
     let full_sym = pkg + "." + tr_name + "." + mname
+    let owner_sym = tr_name + "." + mname
+    let cur_digest = qv3_span_digest(db, tm.span, fallback_digest)
     let mut eff_flags = qv3_parse_trait_method_flags(hir, tm_idx)
     if tr.is_no_suspend || tm.is_no_suspend {
         eff_flags = eff_flags | HIR_EFF_NO_SUSPEND
@@ -1613,7 +2193,34 @@ fn qv3_build_trait_method_match(
     let has_contracts = reqs.len() > 0 || enss.len() > 0 || has_ast_contract
     let verify_status = if !has_contracts { "none" }
         else if contract_failed { "failed" }
-        else { "checked_static" }
+        else { "NOT_CHECKED" }
+    if budget_info.declared && !str_eq(budget_info.status, "failed") {
+        budget_info.status = "NOT_CHECKED"
+    }
+    let mut missing_summaries = Vec[String].with_capacity(3)
+    qv3_vec_push_unique(mut missing_summaries, "function_body")
+    let (freshness, is_stale, formal_status, missing_formal_summary) =
+        qv3_eval_evidence(ev, cur_digest, full_sym, owner_sym, "")
+    if ev.has_file && (!ev.load_ok || ev.missing_flag) {
+        qv3_vec_push_unique(mut missing_summaries, "verify_evidence")
+    }
+    if missing_formal_summary {
+        qv3_vec_push_unique(mut missing_summaries, "formal_verify_summary")
+    }
+    let contracts_analysis_st = if str_eq(verify_status, "failed") {
+        "FAILED"
+    } else if str_eq(verify_status, "NOT_CHECKED") {
+        "NOT_CHECKED"
+    } else {
+        "CHECKED"
+    }
+    let budgets_analysis_st = if str_eq(budget_info.status, "failed") {
+        "FAILED"
+    } else if str_eq(budget_info.status, "NOT_CHECKED") {
+        "NOT_CHECKED"
+    } else {
+        "CHECKED"
+    }
 
     let mut b = JsonBuilder.create()
     defer b.close()
@@ -1625,8 +2232,15 @@ fn qv3_build_trait_method_match(
     b.field_str("file", file)
     b.field_i64("line", line)
 
+    qv3_emit_evidence_json(
+        mut b, "live_hir", freshness, is_stale, "PARTIAL", cur_digest, ev,
+        missing_summaries.as_slice(),
+        "CHECKED", "NOT_CHECKED", "CHECKED", contracts_analysis_st,
+        formal_status, budgets_analysis_st, "NOT_CHECKED", "CHECKED",
+    )
+
     let eff_summary = qv3_emit_effects_json(
-        mut b, hir, eff_flags, tm.effects_of_param_mask, false, tm.param_start, tm.param_len, false,
+        mut b, hir, eff_flags, tm.effects_of_param_mask, "NOT_CHECKED", tm.param_start, tm.param_len, false,
     )
 
     b.begin_field_object("ownership")
@@ -1640,16 +2254,10 @@ fn qv3_build_trait_method_match(
     b.field_null("destructor")
     b.end_object()
 
-    b.begin_field_object("contracts")
-    b.begin_field_array("requires")
-    for r in reqs.as_slice() { b.elem_str(r) }
-    b.end_array()
-    b.begin_field_array("ensures")
-    for e in enss.as_slice() { b.elem_str(e) }
-    b.end_array()
-    b.begin_field_array("invariants"); b.end_array()
-    b.field_str("verify_status", verify_status)
-    b.end_object()
+    let empty_invs = Vec[String].with_capacity(0)
+    qv3_emit_contracts_json(
+        mut b, reqs.as_slice(), enss.as_slice(), empty_invs.as_slice(), verify_status, formal_status,
+    )
 
     let budgets_summary = qv3_emit_budgets_json(mut b, budget_info)
     b.field_null("state_machine")
@@ -1679,6 +2287,8 @@ fn qv3_search_pkg_hir(
     hir: TypedHir,
     query_norm: String,
     include_imported: bool,
+    ev: Qv3EvidenceContext,
+    fallback_digest: String,
     mut matches: Vec[Qv3MatchResult],
     mut all_candidates: Vec[String],
 ) -> void {
@@ -1709,7 +2319,7 @@ fn qv3_search_pkg_hir(
         let short_sym = if str_eq(owner_name, "") { fname } else { "" }
         qv3_vec_push_unique(mut all_candidates, if !str_eq(owner_sym, "") { owner_sym } else { fname })
         if qv3_matches_symbol(query_norm, full_sym, owner_sym, short_sym) {
-            matches.push(qv3_build_func_match(db, pkg_id, hir, f))
+            matches.push(qv3_build_func_match(db, pkg_id, hir, f, ev, fallback_digest))
         }
     }
 
@@ -1724,7 +2334,7 @@ fn qv3_search_pkg_hir(
         let full_sym = pkg + "." + tname
         qv3_vec_push_unique(mut all_candidates, tname)
         if qv3_matches_symbol(query_norm, full_sym, "", tname) {
-            matches.push(qv3_build_type_match(db, pkg_id, hir, td))
+            matches.push(qv3_build_type_match(db, pkg_id, hir, td, ev, fallback_digest))
         }
     }
 
@@ -1739,7 +2349,7 @@ fn qv3_search_pkg_hir(
         let tr_full_sym = pkg + "." + tr_name
         qv3_vec_push_unique(mut all_candidates, tr_name)
         if qv3_matches_symbol(query_norm, tr_full_sym, "", tr_name) {
-            matches.push(qv3_build_trait_match(db, pkg_id, hir, tr))
+            matches.push(qv3_build_trait_match(db, pkg_id, hir, tr, ev, fallback_digest))
         }
         let mut mi: i64 = 0
         while mi < hir_i64(tr.method_len) {
@@ -1751,7 +2361,7 @@ fn qv3_search_pkg_hir(
                 let owner_sym = tr_name + "." + mname
                 qv3_vec_push_unique(mut all_candidates, owner_sym)
                 if qv3_matches_symbol(query_norm, full_sym, owner_sym, "") {
-                    matches.push(qv3_build_trait_method_match(db, pkg_id, hir, tr, tm, tm_idx))
+                    matches.push(qv3_build_trait_method_match(db, pkg_id, hir, tr, tm, tm_idx, ev, fallback_digest))
                 }
             }
             mi += 1
@@ -1759,7 +2369,15 @@ fn qv3_search_pkg_hir(
     }
 }
 
-fn qv3_encode_envelope(query_text: String, matches: []Qv3MatchResult, candidates: []String, include_schema_header: bool) -> String {
+fn qv3_encode_envelope(
+    query_text: String,
+    matches: []Qv3MatchResult,
+    candidates: []String,
+    include_schema_header: bool,
+    source_name: String,
+    fallback_digest: String,
+    ev: Qv3EvidenceContext,
+) -> String {
     let mut b = JsonBuilder.create()
     defer b.close()
     b.begin_object()
@@ -1784,6 +2402,26 @@ fn qv3_encode_envelope(query_text: String, matches: []Qv3MatchResult, candidates
                 b.field_raw(k, raw_val)
             }
         }
+    } else {
+        let mut miss_ms = Vec[String].with_capacity(2)
+        miss_ms.push("symbol_not_found")
+        let (miss_fresh, miss_stale) = if !ev.has_file {
+            ("FRESH", false)
+        } else if !ev.load_ok || ev.missing_flag {
+            miss_ms.push("verify_evidence")
+            ("MISSING", false)
+        } else if ev.expired || str_eq(ev.evidence_digest, "") || str_eq(fallback_digest, "") ||
+            !str_eq(ev.evidence_digest, fallback_digest) {
+            ("STALE", true)
+        } else {
+            ("FRESH", false)
+        }
+        qv3_emit_evidence_json(
+            mut b, source_name, miss_fresh, miss_stale, "NONE", fallback_digest, ev,
+            miss_ms.as_slice(),
+            "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
+            "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
+        )
     }
     b.begin_field_array("results")
     let mut i: i64 = 0
@@ -1838,7 +2476,9 @@ fn qv3_run_file_queries(
     batch: bool,
     json_mode: bool,
     include_schema_header: bool,
+    evidence_path: String,
 ) -> Result[String, String] {
+    let ev = qv3_load_evidence(evidence_path)
     let db = QueryDb.new()
     let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
     let bundle = if !str_eq(sysroot_override, "") {
@@ -1855,6 +2495,7 @@ fn qv3_run_file_queries(
         return Err(err_msg)
     }
     let _ok = db.query_pkg_hir(entry_pid)
+    let entry_digest = qv3_pkg_entry_digest(db, entry_pid)
 
     let mut out_text = ""
     let mut batch_builder = JsonBuilder.create()
@@ -1879,7 +2520,7 @@ fn qv3_run_file_queries(
         if eidx >= 0 && eidx < db.pkg_hirs.len() {
             let he = db.pkg_hirs.index_get(eidx)
             if he.has_hir {
-                qv3_search_pkg_hir(db, entry_pid, he.hir, qnorm, false, mut matches, mut candidates)
+                qv3_search_pkg_hir(db, entry_pid, he.hir, qnorm, false, ev, entry_digest, mut matches, mut candidates)
             }
         }
         // If no local match, search all other loaded packages in deterministic pkg_id order.
@@ -1891,7 +2532,8 @@ fn qv3_run_file_queries(
                     let _dep_ok = db.query_pkg_hir(pid)
                     let dhe = db.pkg_hirs.index_get(pi)
                     if dhe.has_hir {
-                        qv3_search_pkg_hir(db, pid, dhe.hir, qnorm, false, mut matches, mut candidates)
+                        let dep_digest = qv3_pkg_entry_digest(db, pid)
+                        qv3_search_pkg_hir(db, pid, dhe.hir, qnorm, false, ev, dep_digest, mut matches, mut candidates)
                     }
                 }
                 pi += 1
@@ -1901,6 +2543,7 @@ fn qv3_run_file_queries(
         if json_mode {
             let env_json = qv3_encode_envelope(
                 display_text, matches.as_slice(), candidates.as_slice(), !batch && include_schema_header,
+                "live_hir", entry_digest, ev,
             )
             if batch {
                 batch_builder.elem_raw(env_json)
@@ -1928,8 +2571,9 @@ pub fn driver_query_v3_from_file(
     compiler_exe: String,
     batch: bool,
     json_mode: bool,
+    evidence_path: String,
 ) -> Result[String, String] {
-    return qv3_run_file_queries(target_path, queries, queries, compiler_exe, batch, json_mode, true)
+    return qv3_run_file_queries(target_path, queries, queries, compiler_exe, batch, json_mode, true, evidence_path)
 }
 
 // ── Public Entrypoint 2: Offline Index + Live Source Promotion for Std/X ─────
@@ -2092,6 +2736,7 @@ fn qv3_build_from_index_metadata(
     contract_2: String,
     owner_cleanup: String,
     include_schema_header: bool,
+    ev: Qv3EvidenceContext,
 ) -> String {
     let mut symbol = ""
     let mut kind = ""
@@ -2135,13 +2780,31 @@ fn qv3_build_from_index_metadata(
     }
 
     let mut declared = Vec[String].with_capacity(6)
+    let mut public_guarantees = Vec[String].with_capacity(5)
     let mut lattice = Vec[String].with_capacity(5)
-    if contains(sig, "@pure") { declared.push("pure"); lattice.push("no_io"); lattice.push("no_global_mut") }
-    if contains(sig, "@no_io") { declared.push("no_io"); qv3_vec_push_unique(mut lattice, "no_io") }
-    if contains(sig, "@no_alloc") { declared.push("no_alloc"); qv3_vec_push_unique(mut lattice, "no_alloc") }
-    if contains(sig, "@no_suspend") { declared.push("no_suspend"); qv3_vec_push_unique(mut lattice, "no_suspend") }
-    if contains(sig, "@no_panic") { declared.push("no_panic"); qv3_vec_push_unique(mut lattice, "no_panic") }
+    if contains(sig, "@pure") {
+        declared.push("pure")
+        qv3_vec_push_unique(mut public_guarantees, "no_io")
+        qv3_vec_push_unique(mut public_guarantees, "no_global_mut")
+    }
+    if contains(sig, "@no_io") {
+        declared.push("no_io")
+        qv3_vec_push_unique(mut public_guarantees, "no_io")
+    }
+    if contains(sig, "@no_alloc") {
+        declared.push("no_alloc")
+        qv3_vec_push_unique(mut public_guarantees, "no_alloc")
+    }
+    if contains(sig, "@no_suspend") {
+        declared.push("no_suspend")
+        qv3_vec_push_unique(mut public_guarantees, "no_suspend")
+    }
+    if contains(sig, "@no_panic") {
+        declared.push("no_panic")
+        qv3_vec_push_unique(mut public_guarantees, "no_panic")
+    }
     if contains(sig, "@io") { declared.push("io") }
+    for g in public_guarantees.as_slice() { lattice.push(g) }
 
     let destructor = if contains(cleanup, ".drop()") { "Drop::drop" }
         else if contains(cleanup, ".destroy()") { "destroy" }
@@ -2152,6 +2815,23 @@ fn qv3_build_from_index_metadata(
     let is_copy = !is_unique && str_eq(destructor, "") && str_eq(contract_1, "copy")
     let is_send = !is_thread_bound
     let is_sync = !is_thread_bound
+
+    let mut missing_summaries = Vec[String].with_capacity(8)
+    missing_summaries.push("live_hir")
+    missing_summaries.push("inferred_effects")
+    missing_summaries.push("contracts")
+    missing_summaries.push("budgets")
+    missing_summaries.push("state_machine")
+    let (idx_fresh, idx_stale) = if !ev.has_file {
+        ("FRESH", false)
+    } else if !ev.load_ok || ev.missing_flag {
+        missing_summaries.push("verify_evidence")
+        ("MISSING", false)
+    } else {
+        missing_summaries.push("source_file_for_digest_check")
+        ("STALE", true)
+    }
+    let effects_status = if public_guarantees.len() > 0 || declared.len() > 0 { "PARTIAL" } else { "NOT_CHECKED" }
 
     // Build canonical per-item JSON first so top-level fields and `results[0]` stay identical.
     let mut item_b = JsonBuilder.create()
@@ -2164,7 +2844,23 @@ fn qv3_build_from_index_metadata(
     item_b.field_str("file", file)
     item_b.field_i64("line", line)
 
+    qv3_emit_evidence_json(
+        mut item_b, "offline_index", idx_fresh, idx_stale, "PARTIAL", "", ev,
+        missing_summaries.as_slice(),
+        "CHECKED", "NOT_CHECKED", "PARTIAL", "NOT_CHECKED",
+        "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
+    )
+
     item_b.begin_field_object("effects")
+    item_b.field_str("status", effects_status)
+    item_b.begin_field_array("public_guarantees")
+    for item in public_guarantees.as_slice() { item_b.elem_str(item) }
+    item_b.end_array()
+    item_b.begin_field_object("inferred_facts")
+    item_b.field_str("status", "NOT_CHECKED")
+    item_b.begin_field_array("guaranteed_no"); item_b.end_array()
+    item_b.begin_field_array("may"); item_b.end_array()
+    item_b.end_object()
     item_b.begin_field_array("lattice")
     for item in lattice.as_slice() { item_b.elem_str(item) }
     item_b.end_array()
@@ -2189,16 +2885,14 @@ fn qv3_build_from_index_metadata(
     if !str_eq(destructor, "") { item_b.field_str("destructor", destructor) } else { item_b.field_null("destructor") }
     item_b.end_object()
 
-    item_b.begin_field_object("contracts")
-    item_b.begin_field_array("requires"); item_b.end_array()
-    item_b.begin_field_array("ensures"); item_b.end_array()
-    item_b.begin_field_array("invariants"); item_b.end_array()
-    item_b.field_str("verify_status", "none")
-    item_b.end_object()
+    let empty_c = Vec[String].with_capacity(0)
+    qv3_emit_contracts_json(
+        mut item_b, empty_c.as_slice(), empty_c.as_slice(), empty_c.as_slice(), "NOT_CHECKED", "NOT_CHECKED",
+    )
 
     let _bs = qv3_emit_budgets_json(mut item_b, Qv3BudgetInfo {
         declared: false, has_max_heap: false, max_heap_allocs: 0,
-        has_max_stack: false, max_stack_bytes: 0, allow_recursion: false, status: "unbounded",
+        has_max_stack: false, max_stack_bytes: 0, allow_recursion: false, status: "NOT_CHECKED",
     })
     item_b.field_null("state_machine")
     item_b.begin_field_object("security")
@@ -2216,11 +2910,14 @@ fn qv3_build_from_index_metadata(
     matches.push(Qv3MatchResult {
         symbol: symbol, kind: kind, signature: sig, file: file, line: line,
         item_json: item_json, effects_summary: "", ownership_summary: contract_0,
-        contracts_summary: "none", budgets_summary: "unbounded",
+        contracts_summary: "NOT_CHECKED", budgets_summary: "NOT_CHECKED",
         state_machine_summary: "none", layer: module_name,
     })
     let empty_cands = Vec[String].with_capacity(0)
-    return qv3_encode_envelope(query_text, matches.as_slice(), empty_cands.as_slice(), include_schema_header)
+    return qv3_encode_envelope(
+        query_text, matches.as_slice(), empty_cands.as_slice(), include_schema_header,
+        "offline_index", "", ev,
+    )
 }
 
 pub fn driver_query_v3_from_index_record(
@@ -2232,6 +2929,7 @@ pub fn driver_query_v3_from_index_record(
     owner_cleanup: String,
     compiler_exe: String,
     include_schema_header: bool,
+    evidence_path: String,
 ) -> String {
     let mut symbol = ""
     let mut kind = ""
@@ -2256,7 +2954,7 @@ pub fn driver_query_v3_from_index_record(
             lookups.push(if !str_eq(symbol, "") { symbol } else { query_text })
             displays.push(query_text)
             let live_res = qv3_run_file_queries(
-                abs_path, lookups.as_slice(), displays.as_slice(), compiler_exe, false, true, include_schema_header,
+                abs_path, lookups.as_slice(), displays.as_slice(), compiler_exe, false, true, include_schema_header, evidence_path,
             )
             match live_res {
                 Ok(live_json) => {
@@ -2268,7 +2966,52 @@ pub fn driver_query_v3_from_index_record(
             }
         }
     }
+    let ev = qv3_load_evidence(evidence_path)
     return qv3_build_from_index_metadata(
-        query_text, row_json, contract_0, contract_1, contract_2, owner_cleanup, include_schema_header,
+        query_text, row_json, contract_0, contract_1, contract_2, owner_cleanup, include_schema_header, ev,
     )
+}
+
+pub fn driver_query_v3_from_index_miss(
+    query_text: String,
+    suggestions: []String,
+    include_schema_header: bool,
+    evidence_path: String,
+) -> String {
+    let ev = qv3_load_evidence(evidence_path)
+    let mut miss_ms = Vec[String].with_capacity(3)
+    miss_ms.push("symbol_not_found")
+    let (miss_fresh, miss_stale) = if !ev.has_file {
+        ("FRESH", false)
+    } else if !ev.load_ok || ev.missing_flag {
+        miss_ms.push("verify_evidence")
+        ("MISSING", false)
+    } else {
+        miss_ms.push("source_file_for_digest_check")
+        ("STALE", true)
+    }
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    if include_schema_header {
+        b.field_str("schema", QUERY_V3_SCHEMA_ID)
+        b.field_i64("schema_version", 3)
+    }
+    b.field_str("query", query_text)
+    b.field_bool("found", false)
+    qv3_emit_evidence_json(
+        mut b, "offline_index", miss_fresh, miss_stale, "NONE", "", ev,
+        miss_ms.as_slice(),
+        "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
+        "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
+    )
+    b.begin_field_array("results")
+    b.end_array()
+    b.begin_field_array("suggestions")
+    for hint in suggestions {
+        b.elem_str(hint)
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
 }

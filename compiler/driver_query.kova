@@ -4,7 +4,7 @@ import runtime_abi
 import session_config.{compile_session_config_from_env}
 import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_query_reindex.{driver_query_argv_is_reindex, driver_query_reindex_cli}
-import driver_query_v3.{QUERY_V3_SCHEMA_ID, driver_query_v3_from_file, driver_query_v3_from_index_record}
+import driver_query_v3.{QUERY_V3_SCHEMA_ID, driver_query_v3_from_file, driver_query_v3_from_index_miss, driver_query_v3_from_index_record}
 import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import stage1.storage.vec.{DomainVec}
@@ -13,7 +13,7 @@ import std.json.{JsonBuilder, JsonCursor}
 import stage1.storage.text.{domain_split}
 import std.text.{contains, byte_address, parse_i64, replace_all, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--file <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
 
 struct QueryIndex {
     data: String,
@@ -189,6 +189,7 @@ struct QueryOptions {
     schema: i64,
     semantic: bool,
     file_path: String,
+    evidence_path: String,
     batch: bool,
     timings: bool,
     layer: String,
@@ -726,35 +727,24 @@ fn query_semantic_index_answer(index: QueryIndex, input: QueryInput, options: Qu
                 }
             }
             return Some(driver_query_v3_from_index_record(
-                input.text, chosen_row, chosen_c0, chosen_c1, chosen_c2, owner_cleanup, compiler_exe, !options.batch,
+                input.text, chosen_row, chosen_c0, chosen_c1, chosen_c2, owner_cleanup, compiler_exe, !options.batch, options.evidence_path,
             ))
         }
     }
-    let mut b = JsonBuilder.create()
-    defer b.close()
-    b.begin_object()
-    if !options.batch {
-        b.field_str("schema", QUERY_V3_SCHEMA_ID)
-        b.field_i64("schema_version", 3)
-    }
-    b.field_str("query", input.text)
-    b.field_bool("found", false)
-    b.begin_field_array("results")
-    b.end_array()
-    b.begin_field_array("suggestions")
     let hints = DomainVec[String].new()
     defer hints.drop()
     query_suggestions(index, key, hints)
+    let mut sugg_vec = Vec[String].with_capacity(hints.len())
     for hint in hints {
-        b.elem_str(hint)
+        sugg_vec.push(hint)
     }
-    b.end_array()
-    b.end_object()
-    return Some(b.finish())
+    return Some(driver_query_v3_from_index_miss(
+        input.text, sugg_vec.as_slice(), !options.batch, options.evidence_path,
+    ))
 }
 
 fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Option[QueryOptions] {
-    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, semantic: false, file_path: "", batch: false, timings: false, layer: "", full: false, limit: 0 }
+    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, semantic: false, file_path: "", evidence_path: "", batch: false, timings: false, layer: "", full: false, limit: 0 }
     let mut schema_explicit = false
     let mut compact_v3_explicit = false
     let mut at = 2
@@ -784,6 +774,12 @@ fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Opti
             at += 1
             if fp == "" || starts_with(fp, "-") { return None }
             options.file_path = fp
+        } else if (arg == "--evidence" || arg == "--verify-evidence") && options.evidence_path == "" {
+            if at == argv.len() { return None }
+            let ep = trim(argv.index_get(at))
+            at += 1
+            if ep == "" || starts_with(ep, "-") { return None }
+            options.evidence_path = ep
         } else if (arg == "--layer=l0" || arg == "--layer=all") && options.layer == "" {
             options.layer = if arg == "--layer=l0" { "l0" } else { "all" }
         } else if arg == "--batch" && !options.batch {
@@ -822,6 +818,7 @@ fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Opti
         options.semantic = true
         if options.json { options.schema = 3 }
     }
+    if options.evidence_path != "" && (!options.semantic || options.agent || options.code) { return None }
     if inputs.len() > 1 { options.batch = true }
     if options.code {
         if options.json || options.agent || options.batch || options.file_path != "" { return None }
@@ -871,7 +868,7 @@ pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String
             }
             qtexts.push(inp.text)
         }
-        let text = driver_query_v3_from_file(options.file_path, qtexts.as_slice(), compiler_exe, options.batch, options.json) catch err_msg {
+        let text = driver_query_v3_from_file(options.file_path, qtexts.as_slice(), compiler_exe, options.batch, options.json, options.evidence_path) catch err_msg {
             return query_error("kova query: " + err_msg + "\n", 1, json, options.schema, out, err)
         }
         return driver_write(text, out, 0)

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Verify the RFC-0024 public built-in compiler annotation budget (<= 15).
+"""Semantic annotation registry and compatibility check (RFC-0024, Genesis R4).
 
-Pure whitelist gate over:
+Pure semantic registry review over:
 1. Public core built-in primitives documented in `docs/annotations.md`.
 2. Compiler-recognized built-in annotations in `compiler/kova_hir_model.kova`
    (`hir_is_frontend_only_annotation`, `hir_is_abi_annotation`) and
    `compiler/kova_hir_resolve_exports.kova` (`hir_builtin_annotation_targets`).
 
-Every compiler-recognized annotation must belong to an explicitly classified
-whitelist so unapproved built-in annotations cannot sneak into the compiler
-frontend, and the public core built-in primitive count must stay <= 15.
+Per Genesis R4, there is NO arbitrary numeric ceiling (no fixed count cap) and
+this script performs ONLY semantic annotation registry verification (never
+source-size counting). Instead, every built-in compiler annotation must be
+explicitly classified in the curated semantic annotation registry so additions
+go through deliberate semantic & compatibility review, retired annotations
+cannot silently return, and `docs/annotations.md` stays synchronized with the
+compiler HIR tables.
 """
 
 from __future__ import annotations
@@ -21,10 +25,10 @@ import re
 import sys
 
 
-PUBLIC_BUILTIN_BUDGET = 15
-
-# 15 core public built-in compiler primitives (RFC-0024 / RFC-0025).
-CORE_BUILTIN_WHITELIST: frozenset[str] = frozenset({
+# Curated semantic annotation registry (RFC-0024 / RFC-0025 / RFC-0026 / RFC-0028).
+# No numeric hard cap: legitimate new built-in primitives may be added here with
+# explicit semantic classification and documentation in `docs/annotations.md`.
+CORE_BUILTIN_REGISTRY: frozenset[str] = frozenset({
     "annotation",
     "cfg",
     "derive",
@@ -44,12 +48,13 @@ CORE_BUILTIN_WHITELIST: frozenset[str] = frozenset({
 
 # Sidecar verification, effect-lattice projection, and modeling namespace
 # (RFC-0023 / RFC-0026 / RFC-0028).
-SIDECAR_NAMESPACE_WHITELIST: frozenset[str] = frozenset({
+SIDECAR_NAMESPACE_REGISTRY: frozenset[str] = frozenset({
     "assumes",
     "budget",
     "contract",
     "decreases",
     "ensures",
+    "ghost",
     "invariant",
     "loop_invariant",
     "no_io",
@@ -58,10 +63,11 @@ SIDECAR_NAMESPACE_WHITELIST: frozenset[str] = frozenset({
     "pure_api",
     "requires",
     "state_machine",
+    "trusted_premise",
 })
 
-# Diagnostic, documentation, and tooling pragmas (excluded from semantic budget).
-DIAGNOSTIC_PRAGMA_WHITELIST: frozenset[str] = frozenset({
+# Diagnostic, documentation, and tooling pragmas.
+DIAGNOSTIC_PRAGMA_REGISTRY: frozenset[str] = frozenset({
     "allow",
     "bench",
     "deny",
@@ -83,7 +89,7 @@ DIAGNOSTIC_PRAGMA_WHITELIST: frozenset[str] = frozenset({
 })
 
 # Low-level backend codegen / ABI hints (non-semantic directives).
-BACKEND_HINT_WHITELIST: frozenset[str] = frozenset({
+BACKEND_HINT_REGISTRY: frozenset[str] = frozenset({
     "align",
     "c_layout",
     "cold",
@@ -100,8 +106,7 @@ BACKEND_HINT_WHITELIST: frozenset[str] = frozenset({
 })
 
 # Transitional legacy shims / library-migrated schemas (RFC-0025 / RFC-0026).
-# Frozen: may only shrink, never grow.
-LEGACY_MIGRATED_WHITELIST: frozenset[str] = frozenset({
+LEGACY_MIGRATED_REGISTRY: frozenset[str] = frozenset({
     "arg",
     "callback_send",
     "callback_sync",
@@ -120,16 +125,36 @@ RETIRED_ANNOTATIONS: frozenset[str] = frozenset({
     "view",
 })
 
-ALL_ALLOWED_COMPILER_ANNOTATIONS: frozenset[str] = (
-    CORE_BUILTIN_WHITELIST
-    | SIDECAR_NAMESPACE_WHITELIST
-    | DIAGNOSTIC_PRAGMA_WHITELIST
-    | BACKEND_HINT_WHITELIST
-    | LEGACY_MIGRATED_WHITELIST
-)
-
 ALLOWED_DISPATCH_CALLS: frozenset[str] = frozenset({"str_eq"})
 DISPATCH_KEYWORDS: frozenset[str] = frozenset({"if", "else", "return", "match", "while", "for"})
+
+
+def default_registry() -> dict[str, frozenset[str]]:
+    return {
+        "core_builtin": CORE_BUILTIN_REGISTRY,
+        "sidecar_namespace": SIDECAR_NAMESPACE_REGISTRY,
+        "diagnostic_pragma": DIAGNOSTIC_PRAGMA_REGISTRY,
+        "backend_hint": BACKEND_HINT_REGISTRY,
+        "legacy_migrated": LEGACY_MIGRATED_REGISTRY,
+        "retired": RETIRED_ANNOTATIONS,
+    }
+
+
+def load_registry(registry_path: Path | None) -> dict[str, frozenset[str]]:
+    reg = default_registry()
+    if registry_path is None:
+        return reg
+    raw = json.loads(registry_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("registry JSON must be an object")
+    updated = dict(reg)
+    for key in ("core_builtin", "sidecar_namespace", "diagnostic_pragma", "backend_hint", "legacy_migrated", "retired"):
+        if key in raw:
+            updated[key] = frozenset(raw[key])
+        extra_key = f"extra_{key}"
+        if extra_key in raw:
+            updated[key] = updated[key] | frozenset(raw[extra_key])
+    return updated
 
 
 def strip_comments_preserving_strings(text: str) -> str:
@@ -249,13 +274,13 @@ def extract_dispatch_annotation_names(fn_name: str, fn_body: str, errors: list[s
     code_only = "".join(stripped_no_strings)
     if re.search(r"\breturn\s+true\b", code_only):
         errors.append(
-            f"`{fn_name}` contains unconditional `return true`, bypassing annotation whitelist inspection"
+            f"`{fn_name}` contains unconditional `return true`, bypassing semantic annotation registry inspection"
         )
     for call_match in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", code_only):
         callee = call_match.group(1)
         if callee not in ALLOWED_DISPATCH_CALLS and callee not in DISPATCH_KEYWORDS:
             errors.append(
-                f"`{fn_name}` calls helper `{callee}(...)`, which could hide unwhitelisted built-in annotations"
+                f"`{fn_name}` calls helper `{callee}(...)`, which could hide unregistered built-in annotations"
             )
     return names
 
@@ -276,7 +301,6 @@ def extract_docs_core_primitives(annotations_md: str) -> list[str]:
         if not cells:
             continue
         first_col = cells[0]
-        # Skip header row ("Annotation") and markdown separator row ("---")
         if re.fullmatch(r"[:\-\s]+", first_col) or first_col.lower() == "annotation":
             continue
         for m in re.finditer(r"@([a-zA-Z_][a-zA-Z0-9_]*)", first_col):
@@ -284,30 +308,37 @@ def extract_docs_core_primitives(annotations_md: str) -> list[str]:
     return found
 
 
-def check_annotation_budget(root: Path) -> dict[str, object]:
+def check_annotation_registry(
+    root: Path,
+    registry: dict[str, frozenset[str]] | None = None,
+) -> dict[str, object]:
+    reg = default_registry() if registry is None else registry
     errors: list[str] = []
 
     categories = [
-        ("core_builtin", CORE_BUILTIN_WHITELIST),
-        ("sidecar_namespace", SIDECAR_NAMESPACE_WHITELIST),
-        ("diagnostic_pragma", DIAGNOSTIC_PRAGMA_WHITELIST),
-        ("backend_hint", BACKEND_HINT_WHITELIST),
-        ("legacy_migrated", LEGACY_MIGRATED_WHITELIST),
+        ("core_builtin", reg["core_builtin"]),
+        ("sidecar_namespace", reg["sidecar_namespace"]),
+        ("diagnostic_pragma", reg["diagnostic_pragma"]),
+        ("backend_hint", reg["backend_hint"]),
+        ("legacy_migrated", reg["legacy_migrated"]),
     ]
     seen_all: dict[str, str] = {}
     for cat_name, members in categories:
         for item in sorted(members):
             if item in seen_all:
                 errors.append(
-                    f"internal whitelist overlap: `@{item}` appears in both {seen_all[item]} and {cat_name}"
+                    f"internal registry overlap: `@{item}` appears in both {seen_all[item]} and {cat_name}"
                 )
             seen_all[item] = cat_name
 
-    if len(CORE_BUILTIN_WHITELIST) > PUBLIC_BUILTIN_BUDGET:
-        errors.append(
-            f"CORE_BUILTIN_WHITELIST has {len(CORE_BUILTIN_WHITELIST)} entries, "
-            f"exceeding public built-in budget of {PUBLIC_BUILTIN_BUDGET}"
-        )
+    all_registered = (
+        reg["core_builtin"]
+        | reg["sidecar_namespace"]
+        | reg["diagnostic_pragma"]
+        | reg["backend_hint"]
+        | reg["legacy_migrated"]
+    )
+    retired = reg["retired"]
 
     docs_path = root / "docs" / "annotations.md"
     hir_model_path = root / "compiler" / "kova_hir_model.kova"
@@ -318,7 +349,8 @@ def check_annotation_budget(root: Path) -> dict[str, object]:
             errors.append(f"missing required source file: {required}")
             return {
                 "passed": False,
-                "budget": PUBLIC_BUILTIN_BUDGET,
+                "mode": "semantic_registry",
+                "numeric_cap": None,
                 "errors": errors,
             }
 
@@ -326,16 +358,20 @@ def check_annotation_budget(root: Path) -> dict[str, object]:
     docs_core_set = set(docs_core_list)
     if len(docs_core_list) != len(docs_core_set):
         errors.append("docs/annotations.md lists duplicate core built-in primitives")
-    if len(docs_core_set) > PUBLIC_BUILTIN_BUDGET:
+
+    unregistered_docs_core = sorted(docs_core_set - reg["core_builtin"])
+    if unregistered_docs_core:
         errors.append(
-            f"docs/annotations.md documents {len(docs_core_set)} core built-in primitives, "
-            f"exceeding budget <= {PUBLIC_BUILTIN_BUDGET}: {sorted(docs_core_set)}"
+            "docs/annotations.md lists unregistered core built-in primitive(s) "
+            "(declare them in the curated semantic annotation registry with review): "
+            + ", ".join(f"@{name}" for name in unregistered_docs_core)
         )
-    unknown_docs_core = sorted(docs_core_set - CORE_BUILTIN_WHITELIST)
-    if unknown_docs_core:
+
+    undocumented_core = sorted(reg["core_builtin"] - docs_core_set)
+    if undocumented_core:
         errors.append(
-            "docs/annotations.md lists unwhitelisted core built-in primitive(s): "
-            + ", ".join(f"@{name}" for name in unknown_docs_core)
+            "core built-in registry primitive(s) missing from docs/annotations.md: "
+            + ", ".join(f"@{name}" for name in undocumented_core)
         )
 
     hir_model_src = hir_model_path.read_text(encoding="utf-8")
@@ -358,15 +394,16 @@ def check_annotation_budget(root: Path) -> dict[str, object]:
     )
 
     compiler_anns = frontend_anns | abi_anns | target_anns
-    unapproved = sorted(compiler_anns - ALL_ALLOWED_COMPILER_ANNOTATIONS)
-    if unapproved:
+    unregistered = sorted(compiler_anns - all_registered)
+    if unregistered:
         errors.append(
-            "unapproved built-in compiler annotation(s) found in compiler HIR tables "
-            "(add a library `@annotation` + `@comptime_derive` per RFC-0024/0025 instead): "
-            + ", ".join(f"@{name}" for name in unapproved)
+            "unregistered built-in compiler annotation(s) found in compiler HIR tables "
+            "(either declare as a library `@annotation` + `@comptime_derive` or register "
+            "explicitly in the curated semantic annotation registry for review): "
+            + ", ".join(f"@{name}" for name in unregistered)
         )
 
-    revived_retired = sorted(compiler_anns & RETIRED_ANNOTATIONS)
+    revived_retired = sorted(compiler_anns & retired)
     if revived_retired:
         errors.append(
             "retired annotation(s) re-entered compiler HIR tables: "
@@ -380,24 +417,18 @@ def check_annotation_budget(root: Path) -> dict[str, object]:
             + ", ".join(f"@{name}" for name in missing_core_in_compiler)
         )
 
-    active_core_in_compiler = sorted(compiler_anns & CORE_BUILTIN_WHITELIST)
-    if len(active_core_in_compiler) > PUBLIC_BUILTIN_BUDGET:
-        errors.append(
-            f"compiler implements {len(active_core_in_compiler)} core built-in annotations, "
-            f"exceeding budget <= {PUBLIC_BUILTIN_BUDGET}"
-        )
-
     return {
         "passed": len(errors) == 0,
-        "budget": PUBLIC_BUILTIN_BUDGET,
+        "mode": "semantic_registry",
+        "numeric_cap": None,
         "public_core_count": len(docs_core_set),
         "public_core_primitives": sorted(docs_core_set),
         "compiler_counts": {
-            "core_builtin": len(compiler_anns & CORE_BUILTIN_WHITELIST),
-            "sidecar_namespace": len(compiler_anns & SIDECAR_NAMESPACE_WHITELIST),
-            "diagnostic_pragma": len(compiler_anns & DIAGNOSTIC_PRAGMA_WHITELIST),
-            "backend_hint": len(compiler_anns & BACKEND_HINT_WHITELIST),
-            "legacy_migrated": len(compiler_anns & LEGACY_MIGRATED_WHITELIST),
+            "core_builtin": len(compiler_anns & reg["core_builtin"]),
+            "sidecar_namespace": len(compiler_anns & reg["sidecar_namespace"]),
+            "diagnostic_pragma": len(compiler_anns & reg["diagnostic_pragma"]),
+            "backend_hint": len(compiler_anns & reg["backend_hint"]),
+            "legacy_migrated": len(compiler_anns & reg["legacy_migrated"]),
             "total_recognized": len(compiler_anns),
         },
         "errors": errors,
@@ -406,7 +437,7 @@ def check_annotation_budget(root: Path) -> dict[str, object]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Whitelist-check Kova public built-in compiler annotation budget (<= 15)."
+        description="Semantic annotation registry and compatibility check (no numeric hard cap)."
     )
     parser.add_argument(
         "--root",
@@ -415,26 +446,34 @@ def main(argv: list[str] | None = None) -> int:
         help="Repository root directory to inspect (defaults to this repo).",
     )
     parser.add_argument(
+        "--registry",
+        type=Path,
+        default=None,
+        help="Optional JSON registry override/extension for testing or review.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON summary.",
     )
     args = parser.parse_args(argv)
 
-    result = check_annotation_budget(args.root.resolve())
+    reg = load_registry(args.registry)
+    result = check_annotation_registry(args.root.resolve(), reg)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         if result["passed"]:
             counts = result["compiler_counts"]
             print(
-                f"Annotation budget gate: PASS "
-                f"(public core built-ins: {result['public_core_count']}/{result['budget']}; "
+                f"Semantic annotation registry check: PASS "
+                f"(core_builtin={result['public_core_count']}, "
                 f"sidecar={counts['sidecar_namespace']}, pragmas={counts['diagnostic_pragma']}, "
-                f"backend_hints={counts['backend_hint']}, legacy_migrated={counts['legacy_migrated']})"
+                f"backend_hints={counts['backend_hint']}, legacy_migrated={counts['legacy_migrated']}, "
+                f"numeric_cap=none)"
             )
         else:
-            print("Annotation budget gate: FAIL", file=sys.stderr)
+            print("Semantic annotation registry check: FAIL", file=sys.stderr)
             for err in result["errors"]:
                 print(f"  - {err}", file=sys.stderr)
     return 0 if result["passed"] else 1
