@@ -5,8 +5,8 @@ package std.compress
 import types
 import std.bytes.bytesize.{ByteSize}
 
-import std.bytes.{Bytes, read_u64_le}
-import std.simd.{ctz_u32}
+import std.bytes.{Bytes, copy_slice, read_u64_le}
+import std.simd.{ctz_u32, load_u8x16_at, splat_u8x16, store_u8x16_at}
 import types
 
 const LZ4_FRAME_MAGIC: u64 = 0x184d2204
@@ -189,10 +189,8 @@ pub fn lz4_block_decompress_slice(
         if lit_len > dst.len() - out_pos {
             return Err(CompressErr.QuotaExceeded)
         }
-        let mut k = 0
-        while k < lit_len {
-            dst[out_pos + k] = src[in_pos + k]
-            k += 1
+        if lit_len > 0 {
+            let _ = copy_slice(dst[out_pos..out_pos + lit_len], src[in_pos..in_pos + lit_len])
         }
         in_pos += lit_len
         out_pos += lit_len
@@ -227,10 +225,51 @@ pub fn lz4_block_decompress_slice(
             return Err(CompressErr.QuotaExceeded)
         }
         let mstart = out_pos - offset
-        let mut m = 0
-        while m < match_len {
-            dst[out_pos + m] = dst[mstart + m]
-            m += 1
+        if offset == 1 {
+            let b = dst[mstart]
+            let v = splat_u8x16(b)
+            let mut m = 0
+            while m + 16 <= match_len {
+                store_u8x16_at(dst, out_pos + m, v)
+                m += 16
+            }
+            while m < match_len {
+                dst[out_pos + m] = b
+                m += 1
+            }
+        } else if offset >= 16 {
+            let mut m = 0
+            while m + 16 <= match_len {
+                let chunk = load_u8x16_at(dst, mstart + m)
+                store_u8x16_at(dst, out_pos + m, chunk)
+                m += 16
+            }
+            while m < match_len {
+                dst[out_pos + m] = dst[mstart + m]
+                m += 1
+            }
+        } else {
+            // Short overlapping distance (2 <= offset <= 15): seed one multiple
+            // of offset >= 16 bytes, then copy 16 bytes at a time without overlap.
+            let mut period = offset
+            while period < 16 {
+                period += offset
+            }
+            let seed_end = if period < match_len { period } else { match_len }
+            let mut m = 0
+            while m < seed_end {
+                dst[out_pos + m] = dst[mstart + m]
+                m += 1
+            }
+            while m + 16 <= match_len {
+                let chunk = load_u8x16_at(dst, out_pos + m - period)
+                store_u8x16_at(dst, out_pos + m, chunk)
+                m += 16
+            }
+            while m < match_len {
+                dst[out_pos + m] = dst[out_pos + m - period]
+                m += 1
+            }
         }
         out_pos += match_len
     }
