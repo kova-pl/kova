@@ -2,10 +2,21 @@
 //!
 //! Coordinates per-function VC generation (`hir_to_smt`), deterministic `.smt2`
 //! emission (`--emit-smt2 <dir>`), Z3 solving (`z3_runner`), concrete
-//! counterexample formatting with `file:line:col` spans, and exit codes:
-//!   - 0  : all verification conditions proved (or emitted when z3 is absent with --emit-smt2)
-//!   - 10 : verification failure (counterexample found) or unknown / timeout / unsupported
-//!   - 2  : invalid CLI usage, compile error, or missing z3 solver
+//! counterexample formatting with `file:line:col` spans, shared scope/identity/
+//! invalidation receipt digests (`verify_receipt`), and RFC 0012 honest verdicts:
+//!
+//!   Verdict       | JSON status   | Exit | Meaning
+//!   --------------|---------------|------|---------------------------------------------
+//!   PROVED        | proved        |  0   | >0 goals proved, 0 fails/timeouts/unknowns/skips/premises
+//!   PREMISED      | premised      |  0   | >0 goals proved subject to @trusted_premise / builtin.assume
+//!   NOT_CHECKED   | not_checked   |  0   | Export-only (--emit-only / --dry-run / --emit-smt2 w/o z3)
+//!   NO_GOALS      | no_goals      |  0   | 0 verification goals matched (no contracts / 0-match filter / uninstantiated generics only)
+//!   PARTIAL       | partial       | 10   | Some goals proved, but >=1 target skipped/uninstantiated/unsupported
+//!   UNKNOWN       | unknown       | 10   | Solver returned unknown (or all targets unsupported)
+//!   TIMEOUT       | timeout       | 10   | Solver timed out on >=1 goal
+//!   FAILED        | failed        | 10   | Counterexample found on >=1 proof obligation
+//!   STALE         | stale         | 11   | Cached verification receipt invalidated by config/source/dep/cert/scope drift
+//!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
 import runtime_abi.{host_path_join}
@@ -17,28 +28,109 @@ import stage1.verify.hir_to_smt.{
     hir_build_fn_vcs, hir_fn_has_contracts,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
+import stage1.verify.verify_receipt.{
+    ParsedVerifyReceipt, VERIFY_RECEIPT_SCHEMA, VERIFY_VERIFIER_VERSION,
+    VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
+    verify_check_receipt_freshness, verify_compute_invalidation,
+    verify_compute_receipt_digest, verify_parse_receipt_json,
+    verify_write_shared_receipt_fields,
+}
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
     VERIFY_STATUS_EMITTED, VERIFY_STATUS_FAILED, VERIFY_STATUS_MISSING_SOLVER,
-    VERIFY_STATUS_PROVED, VERIFY_STATUS_SOLVER_ERROR, VERIFY_STATUS_UNKNOWN,
-    Z3RunResult, z3_missing_solver_hint, z3_resolve_solver, z3_run_smt2,
-    z3_status_name,
+    VERIFY_STATUS_PROVED, VERIFY_STATUS_SOLVER_ERROR, VERIFY_STATUS_TIMEOUT,
+    VERIFY_STATUS_UNKNOWN,
+    Z3RunResult, z3_missing_solver_hint, z3_probe_solver_version,
+    z3_resolve_solver, z3_run_smt2, z3_status_name,
 }
+import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, byte_slice, contains}
 
 pub const VERIFY_EXIT_OK: i64 = 0
 pub const VERIFY_EXIT_USAGE: i64 = 2
 pub const VERIFY_EXIT_FAILED: i64 = 10
+pub const VERIFY_EXIT_STALE: i64 = 11
+
+pub const VERIFY_VERDICT_PROVED: i64 = 0
+pub const VERIFY_VERDICT_PREMISED: i64 = 1
+pub const VERIFY_VERDICT_NO_GOALS: i64 = 2
+pub const VERIFY_VERDICT_PARTIAL: i64 = 3
+pub const VERIFY_VERDICT_NOT_CHECKED: i64 = 4
+pub const VERIFY_VERDICT_STALE: i64 = 5
+pub const VERIFY_VERDICT_UNKNOWN: i64 = 6
+pub const VERIFY_VERDICT_TIMEOUT: i64 = 7
+pub const VERIFY_VERDICT_FAILED: i64 = 8
+pub const VERIFY_VERDICT_INFRA_ERROR: i64 = 9
+
+pub fn verify_verdict_name(v: i64) -> String {
+    if v == VERIFY_VERDICT_PROVED { return "PROVED" }
+    if v == VERIFY_VERDICT_PREMISED { return "PREMISED" }
+    if v == VERIFY_VERDICT_NO_GOALS { return "NO_GOALS" }
+    if v == VERIFY_VERDICT_PARTIAL { return "PARTIAL" }
+    if v == VERIFY_VERDICT_NOT_CHECKED { return "NOT_CHECKED" }
+    if v == VERIFY_VERDICT_STALE { return "STALE" }
+    if v == VERIFY_VERDICT_UNKNOWN { return "UNKNOWN" }
+    if v == VERIFY_VERDICT_TIMEOUT { return "TIMEOUT" }
+    if v == VERIFY_VERDICT_FAILED { return "FAILED" }
+    return "INFRA_ERROR"
+}
+
+pub fn verify_status_slug(v: i64) -> String {
+    if v == VERIFY_VERDICT_PROVED { return "proved" }
+    if v == VERIFY_VERDICT_PREMISED { return "premised" }
+    if v == VERIFY_VERDICT_NO_GOALS { return "no_goals" }
+    if v == VERIFY_VERDICT_PARTIAL { return "partial" }
+    if v == VERIFY_VERDICT_NOT_CHECKED { return "not_checked" }
+    if v == VERIFY_VERDICT_STALE { return "stale" }
+    if v == VERIFY_VERDICT_UNKNOWN { return "unknown" }
+    if v == VERIFY_VERDICT_TIMEOUT { return "timeout" }
+    if v == VERIFY_VERDICT_FAILED { return "failed" }
+    return "infra_error"
+}
+
+pub fn verify_verdict_from_name(name: String) -> i64 {
+    if name == "PROVED" || name == "proved" { return VERIFY_VERDICT_PROVED }
+    if name == "PREMISED" || name == "premised" { return VERIFY_VERDICT_PREMISED }
+    if name == "NO_GOALS" || name == "no_goals" { return VERIFY_VERDICT_NO_GOALS }
+    if name == "PARTIAL" || name == "partial" { return VERIFY_VERDICT_PARTIAL }
+    if name == "NOT_CHECKED" || name == "not_checked" { return VERIFY_VERDICT_NOT_CHECKED }
+    if name == "STALE" || name == "stale" { return VERIFY_VERDICT_STALE }
+    if name == "UNKNOWN" || name == "unknown" { return VERIFY_VERDICT_UNKNOWN }
+    if name == "TIMEOUT" || name == "timeout" { return VERIFY_VERDICT_TIMEOUT }
+    if name == "FAILED" || name == "failed" { return VERIFY_VERDICT_FAILED }
+    return VERIFY_VERDICT_INFRA_ERROR
+}
+
+pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
+    if v == VERIFY_VERDICT_PROVED || v == VERIFY_VERDICT_PREMISED ||
+       v == VERIFY_VERDICT_NOT_CHECKED || v == VERIFY_VERDICT_NO_GOALS {
+        return VERIFY_EXIT_OK
+    }
+    if v == VERIFY_VERDICT_STALE {
+        return VERIFY_EXIT_STALE
+    }
+    if v == VERIFY_VERDICT_FAILED || v == VERIFY_VERDICT_TIMEOUT ||
+       v == VERIFY_VERDICT_UNKNOWN || v == VERIFY_VERDICT_PARTIAL {
+        return VERIFY_EXIT_FAILED
+    }
+    return VERIFY_EXIT_USAGE
+}
 
 pub struct VerifyOptions {
     pub json_output: bool,
     pub emit_smt2_dir: String,
     pub emit_facts_path: String,
+    pub emit_receipt_path: String,
+    pub check_receipt_path: String,
     pub solver_path: String,
     pub timeout_ms: i64,
     pub fn_filter: String,
+    pub pattern_filter: String,
     pub unroll_bound: i64,
+    pub emit_only: bool,
+    pub assertion_profile: String,
 }
 
 pub struct TrustedPremiseReport {
@@ -48,6 +140,15 @@ pub struct TrustedPremiseReport {
     pub file: String,
     pub line: i64,
     pub col: i64,
+}
+
+pub struct SkippedTargetReport {
+    pub fn_name: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub reason: String,
+    pub detail: String,
 }
 
 pub struct PcoFactItem {
@@ -99,17 +200,42 @@ impl VerifyGoalReport {
 pub struct VerifyReport {
     pub exit_code: i64,
     pub solver_resolved: String,
+    pub solver_version: String,
     pub solver_available: bool,
+    pub solver_probed: bool,
     pub functions_checked: i64,
+    pub fn_filter_matches: i64,
     pub goals_total: i64,
     pub goals_proved: i64,
     pub goals_failed: i64,
+    pub goals_timeout: i64,
     pub goals_unknown: i64,
+    pub goals_unsupported: i64,
     pub goals_emitted: i64,
+    pub goals_infra_error: i64,
+    pub builtin_assume_count: i64,
+    pub is_stale: bool,
+    pub receipt_fresh: bool,
+    pub cached_verdict: i64,
     pub error_message: String,
+    pub scope_fn_filter: String,
+    pub scope_pattern_filter: String,
+    pub scope_export_only: bool,
+    pub identity: VerifyIdentity,
+    pub invalidation: VerifyInvalidation,
     pub results: DomainVec[VerifyGoalReport],
+    pub skipped_targets: DomainVec[SkippedTargetReport],
     pub trusted_premises: DomainVec[TrustedPremiseReport],
     pub pco_functions: DomainVec[PcoFnFactsReport],
+    pub stale_reasons: DomainVec[String],
+    pub target_files: DomainVec[String],
+    pub target_functions: DomainVec[String],
+    pub skipped_keys: DomainVec[String],
+    pub source_file_digests: DomainVec[String],
+    pub target_fn_fingerprints: DomainVec[String],
+    pub dep_digests: DomainVec[String],
+    pub cert_entries: DomainVec[String],
+    pub premise_entries: DomainVec[String],
 }
 
 impl VerifyReport {
@@ -117,17 +243,42 @@ impl VerifyReport {
         return VerifyReport {
             exit_code: VERIFY_EXIT_OK,
             solver_resolved: "",
+            solver_version: "none",
             solver_available: false,
+            solver_probed: false,
             functions_checked: 0,
+            fn_filter_matches: 0,
             goals_total: 0,
-            goals_failed: 0,
             goals_proved: 0,
+            goals_failed: 0,
+            goals_timeout: 0,
             goals_unknown: 0,
+            goals_unsupported: 0,
             goals_emitted: 0,
+            goals_infra_error: 0,
+            builtin_assume_count: 0,
+            is_stale: false,
+            receipt_fresh: false,
+            cached_verdict: VERIFY_VERDICT_NO_GOALS,
             error_message: "",
+            scope_fn_filter: "",
+            scope_pattern_filter: "",
+            scope_export_only: false,
+            identity: VerifyIdentity.empty(),
+            invalidation: VerifyInvalidation.empty(),
             results: DomainVec[VerifyGoalReport].with_capacity(16),
+            skipped_targets: DomainVec[SkippedTargetReport].with_capacity(8),
             trusted_premises: DomainVec[TrustedPremiseReport].with_capacity(8),
             pco_functions: DomainVec[PcoFnFactsReport].with_capacity(8),
+            stale_reasons: DomainVec[String].with_capacity(4),
+            target_files: DomainVec[String].with_capacity(4),
+            target_functions: DomainVec[String].with_capacity(16),
+            skipped_keys: DomainVec[String].with_capacity(8),
+            source_file_digests: DomainVec[String].with_capacity(4),
+            target_fn_fingerprints: DomainVec[String].with_capacity(16),
+            dep_digests: DomainVec[String].with_capacity(8),
+            cert_entries: DomainVec[String].with_capacity(16),
+            premise_entries: DomainVec[String].with_capacity(8),
         }
     }
 
@@ -138,6 +289,7 @@ impl VerifyReport {
             i += 1
         }
         self.results.destroy()
+        self.skipped_targets.destroy()
         self.trusted_premises.destroy()
         i = 0
         while i < self.pco_functions.len() {
@@ -145,7 +297,88 @@ impl VerifyReport {
             i += 1
         }
         self.pco_functions.destroy()
+        self.stale_reasons.destroy()
+        self.target_files.destroy()
+        self.target_functions.destroy()
+        self.skipped_keys.destroy()
+        self.source_file_digests.destroy()
+        self.target_fn_fingerprints.destroy()
+        self.dep_digests.destroy()
+        self.cert_entries.destroy()
+        self.premise_entries.destroy()
     }
+}
+
+pub fn verify_compute_verdict(report: VerifyReport) -> i64 {
+    if report.error_message != "" { return VERIFY_VERDICT_INFRA_ERROR }
+    if report.is_stale { return VERIFY_VERDICT_STALE }
+    if report.receipt_fresh { return report.cached_verdict }
+    if report.goals_failed > 0 { return VERIFY_VERDICT_FAILED }
+    if report.goals_infra_error > 0 { return VERIFY_VERDICT_INFRA_ERROR }
+    if report.goals_timeout > 0 { return VERIFY_VERDICT_TIMEOUT }
+    if report.goals_unknown > 0 { return VERIFY_VERDICT_UNKNOWN }
+    if report.goals_emitted > 0 && report.goals_proved == 0 {
+        return VERIFY_VERDICT_NOT_CHECKED
+    }
+    if report.goals_proved > 0 {
+        if report.skipped_targets.len() > 0 || report.goals_unsupported > 0 || report.goals_emitted > 0 {
+            return VERIFY_VERDICT_PARTIAL
+        }
+        if report.trusted_premises.len() > 0 || report.builtin_assume_count > 0 {
+            return VERIFY_VERDICT_PREMISED
+        }
+        return VERIFY_VERDICT_PROVED
+    }
+    if report.goals_unsupported > 0 {
+        return VERIFY_VERDICT_UNKNOWN
+    }
+    return VERIFY_VERDICT_NO_GOALS
+}
+
+fn verify_glob_match(pat: String, text: String) -> bool {
+    let plen = byte_len(pat)
+    let tlen = byte_len(text)
+    let mut pi: i64 = 0
+    let mut ti: i64 = 0
+    let mut star_pi: i64 = -1
+    let mut star_ti: i64 = 0
+    while ti < tlen {
+        if pi < plen && byte_at(pat, pi) == byte_at(text, ti) {
+            pi += 1
+            ti += 1
+        } else if pi < plen && byte_at(pat, pi) == 42 {
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if star_pi >= 0 {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && byte_at(pat, pi) == 42 {
+        pi += 1
+    }
+    return pi == plen
+}
+
+pub fn verify_pattern_matches(pattern: String, text: String) -> bool {
+    if pattern == "" { return true }
+    if contains(pattern, "*") {
+        return verify_glob_match(pattern, text)
+    }
+    return contains(text, pattern)
+}
+
+fn verify_u32_vec_contains(xs: DomainVec[u32], needle: u32) -> bool {
+    let mut i: i64 = 0
+    while i < xs.len() {
+        if xs.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
 }
 
 fn verify_file_stem(path: String) -> String {
@@ -184,49 +417,152 @@ fn clone_ce(src: DomainVec[CounterexampleBinding]) -> DomainVec[CounterexampleBi
     return dst
 }
 
+fn verify_record_skip(report: VerifyReport, fn_name: String, file: String, line: i64, col: i64,
+                      reason: String, detail: String) -> void {
+    report.skipped_targets.push(SkippedTargetReport {
+        fn_name: fn_name,
+        file: file,
+        line: line,
+        col: col,
+        reason: reason,
+        detail: detail,
+    })
+    report.skipped_keys.push(fn_name + ":" + reason)
+}
+
+fn verify_fn_matches_exact_filter(hir: TypedHir, fid: u32, fname: String, fn_filter: String) -> bool {
+    if fn_filter == "" { return true }
+    if fname == fn_filter { return true }
+    if let Some(orig_fid) = hir.mono_origin_fn.get(hir_i64(fid)) {
+        if hir_i64(orig_fid) < hir.funcs.len() {
+            let of = hir.funcs.index_get(hir_i64(orig_fid))
+            if hir.pool.sym_text(of.name_sym) == fn_filter { return true }
+        }
+    }
+    return false
+}
+
 pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                       file_paths: DomainVec[String], opts: VerifyOptions,
                       write_file: fn(String, String) -> Result[void, String],
                       mut report: VerifyReport) -> VerifyReport {
-    let solver_opt = z3_resolve_solver(opts.solver_path)
-    if let Some(sp) = solver_opt {
-        report.solver_resolved = sp
-        report.solver_available = true
-    } else {
-        report.solver_resolved = ""
-        report.solver_available = false
-        if opts.solver_path != "" {
-            report.exit_code = VERIFY_EXIT_USAGE
-            report.error_message = "specified --solver `" + opts.solver_path + "` not found"
-            return report
-        }
-        if opts.emit_smt2_dir == "" {
-            report.exit_code = VERIFY_EXIT_USAGE
-            report.error_message = z3_missing_solver_hint()
-            return report
+    if !report.solver_probed {
+        report.solver_probed = true
+        let solver_opt = z3_resolve_solver(opts.solver_path)
+        if let Some(sp) = solver_opt {
+            report.solver_resolved = sp
+            report.solver_available = true
+            report.solver_version = z3_probe_solver_version(sp)
+        } else {
+            report.solver_resolved = ""
+            report.solver_available = false
+            report.solver_version = "none"
+            if opts.solver_path != "" {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "specified --solver `" + opts.solver_path + "` not found"
+                return report
+            }
+            if !opts.emit_only && opts.emit_smt2_dir == "" && opts.check_receipt_path == "" {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = z3_missing_solver_hint()
+                return report
+            }
         }
     }
 
     let timeout_ms = if opts.timeout_ms > 0 { opts.timeout_ms } else { 10000 }
     let unroll = if opts.unroll_bound > 0 { opts.unroll_bound } else { 8 }
+    let checking_receipt = opts.check_receipt_path != ""
+    let export_only = opts.emit_only || !report.solver_available
+
+    // Collect generic template def_ids that have at least one non-imported concrete instantiation.
+    let instantiated_origins = DomainVec[u32].with_capacity(8)
+    defer instantiated_origins.destroy()
+    let mut mi: i64 = 0
+    while mi < hir.funcs.len() {
+        let mf = hir.funcs.index_get(mi)
+        if !mf.is_imported && !mf.is_extern && !(mf.is_generic && mf.type_param_len > 0) {
+            if let Some(orig_fid) = hir.mono_origin_fn.get(hir_i64(mf.def_id)) {
+                instantiated_origins.push(orig_fid)
+            }
+        }
+        mi += 1
+    }
 
     let mut fi: i64 = 0
     while fi < hir.funcs.len() {
         let f = hir.funcs.index_get(fi)
         let fid = f.def_id
         fi += 1
-        if f.is_imported || f.is_extern || (f.is_generic && f.type_param_len > 0) { continue }
+        if f.is_imported { continue }
         let fname = hir.pool.sym_text(f.name_sym)
+        let fpath = verify_file_for_id(file_paths, f.span.file_id)
+        let is_ghost = (f.effect_flags & HIR_EFF_GHOST) != 0
+        let has_contracts = hir_fn_has_contracts(contracts, fid, hir)
+
+        // Track uninstantiated generics explicitly instead of silently dropping them.
+        if f.is_generic && f.type_param_len > 0 {
+            if verify_u32_vec_contains(instantiated_origins, fid) {
+                continue
+            }
+            let selected = if opts.fn_filter != "" {
+                fname == opts.fn_filter
+            } else if opts.pattern_filter != "" {
+                !is_ghost && has_contracts && verify_pattern_matches(opts.pattern_filter, fname)
+            } else {
+                !is_ghost && has_contracts
+            }
+            if selected {
+                if opts.fn_filter != "" { report.fn_filter_matches += 1 }
+                verify_record_skip(
+                    report, fname, fpath,
+                    builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
+                    "uninstantiated_generic",
+                    "generic function `" + fname + "` has contracts but no concrete monomorphized instantiation in target scope",
+                )
+            }
+            continue
+        }
+
+        // Track extern declarations with contracts explicitly instead of silently dropping them.
+        if f.is_extern {
+            let selected = if opts.fn_filter != "" {
+                fname == opts.fn_filter
+            } else if opts.pattern_filter != "" {
+                !is_ghost && has_contracts && verify_pattern_matches(opts.pattern_filter, fname)
+            } else {
+                !is_ghost && has_contracts
+            }
+            if selected {
+                if opts.fn_filter != "" { report.fn_filter_matches += 1 }
+                verify_record_skip(
+                    report, fname, fpath,
+                    builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
+                    "extern_no_body",
+                    "extern function `" + fname + "` has no Kova body to verify",
+                )
+            }
+            continue
+        }
+
         if opts.fn_filter != "" {
-            if fname != opts.fn_filter { continue }
+            if !verify_fn_matches_exact_filter(hir, fid, fname, opts.fn_filter) { continue }
+            report.fn_filter_matches += 1
+        } else if opts.pattern_filter != "" {
+            if is_ghost || !has_contracts { continue }
+            if !verify_pattern_matches(opts.pattern_filter, fname) { continue }
         } else {
-            if (f.effect_flags & HIR_EFF_GHOST) != 0 { continue }
-            if !hir_fn_has_contracts(contracts, fid, hir) { continue }
+            if is_ghost { continue }
+            if !has_contracts { continue }
         }
 
         report.functions_checked += 1
-        let fpath = verify_file_for_id(file_paths, f.span.file_id)
+        report.target_functions.push(fname)
         let bundle = hir_build_fn_vcs(hir, contracts, fid, fpath, unroll)
+        report.target_fn_fingerprints.push(fname + "=" + bundle.fn_hir_fingerprint)
+        if bundle.uses_builtin_assume {
+            report.builtin_assume_count += 1
+        }
 
         let fn_has_tp = bundle.trusted_premises.len() > 0
         let mut tpi: i64 = 0
@@ -242,11 +578,18 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 line: builtin.to[i64](tp.span.line),
                 col: builtin.to[i64](tp.span.col),
             })
+            report.premise_entries.push(tp.fn_name + ":" + tp.expr + ":" + tp.reason)
         }
 
         if bundle.unsupported_reason != "" {
             report.goals_total += 1
-            report.goals_unknown += 1
+            report.goals_unsupported += 1
+            verify_record_skip(
+                report, fname, fpath,
+                builtin.to[i64](bundle.span.line), builtin.to[i64](bundle.span.col),
+                "unsupported",
+                bundle.unsupported_reason,
+            )
             report.results.push(VerifyGoalReport {
                 fn_name: fname,
                 goal_name: "translate",
@@ -267,7 +610,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             continue
         }
 
-        let mut fn_all_proved = report.solver_available && bundle.goals.len() > 0
+        let mut fn_all_proved = !export_only && !checking_receipt && bundle.goals.len() > 0
         let fn_pco_facts = DomainVec[PcoFactItem].with_capacity(4)
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
@@ -275,6 +618,9 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             gi += 1
             report.goals_total += 1
             let gpath = verify_file_for_id(file_paths, g.span.file_id)
+            report.cert_entries.push(
+                fname + "::" + g.goal_name + "=" + g.expr_fingerprint + ":" + sha256_hex(g.smt2)
+            )
             let mut smt_out_path = ""
             if opts.emit_smt2_dir != "" {
                 let fstem = verify_file_stem(gpath)
@@ -289,7 +635,11 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 }
             }
 
-            if !report.solver_available {
+            if checking_receipt {
+                continue
+            }
+
+            if export_only {
                 fn_all_proved = false
                 report.goals_emitted += 1
                 report.results.push(VerifyGoalReport {
@@ -333,6 +683,12 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             } else if st_code == VERIFY_STATUS_FAILED {
                 fn_all_proved = false
                 report.goals_failed += 1
+            } else if st_code == VERIFY_STATUS_TIMEOUT {
+                fn_all_proved = false
+                report.goals_timeout += 1
+            } else if st_code == VERIFY_STATUS_SOLVER_ERROR || st_code == VERIFY_STATUS_MISSING_SOLVER {
+                fn_all_proved = false
+                report.goals_infra_error += 1
             } else {
                 fn_all_proved = false
                 report.goals_unknown += 1
@@ -371,19 +727,98 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         bundle.destroy()
     }
 
-    if report.goals_failed > 0 || report.goals_unknown > 0 {
-        report.exit_code = VERIFY_EXIT_FAILED
-    } else if report.error_message != "" {
-        report.exit_code = VERIFY_EXIT_USAGE
-    } else {
-        report.exit_code = VERIFY_EXIT_OK
+    let v = verify_compute_verdict(report)
+    report.exit_code = verify_exit_code_for_verdict(v)
+    return report
+}
+
+pub fn verify_finalize_report(
+    opts: VerifyOptions,
+    read_file: fn(String) -> Result[String, String],
+    mut report: VerifyReport,
+) -> VerifyReport {
+    let timeout_ms = if opts.timeout_ms > 0 { opts.timeout_ms } else { 10000 }
+    let unroll = if opts.unroll_bound > 0 { opts.unroll_bound } else { 8 }
+    let profile = if opts.assertion_profile != "" { opts.assertion_profile } else { "default" }
+    let export_only = opts.emit_only || (!report.solver_available && opts.check_receipt_path == "")
+
+    report.scope_fn_filter = opts.fn_filter
+    report.scope_pattern_filter = opts.pattern_filter
+    report.scope_export_only = export_only
+    report.identity = VerifyIdentity {
+        verifier_version: VERIFY_VERIFIER_VERSION,
+        receipt_schema: VERIFY_RECEIPT_SCHEMA,
+        solver_version: report.solver_version,
+        timeout_ms: timeout_ms,
+        unroll_bound: unroll,
+        assertion_profile: profile,
     }
+    report.invalidation = verify_compute_invalidation(
+        report.identity,
+        report.target_files,
+        opts.fn_filter,
+        opts.pattern_filter,
+        export_only,
+        report.target_functions,
+        report.skipped_keys,
+        report.source_file_digests,
+        report.target_fn_fingerprints,
+        report.dep_digests,
+        report.cert_entries,
+        report.premise_entries,
+    )
+
+    if opts.check_receipt_path != "" && report.error_message == "" {
+        let raw_opt = read_file(opts.check_receipt_path)
+        if let Ok(raw) = raw_opt {
+            let parsed_res = verify_parse_receipt_json(raw)
+            if let Ok(cached) = parsed_res {
+                let live = VerifyLiveCounts {
+                    functions_checked: report.functions_checked,
+                    goals_total: report.goals_total,
+                    goals_unsupported: report.goals_unsupported,
+                    skipped_count: report.skipped_targets.len(),
+                    trusted_premise_count: report.trusted_premises.len(),
+                    builtin_assume_count: report.builtin_assume_count,
+                    export_only: export_only,
+                }
+                let fresh = verify_check_receipt_freshness(
+                    cached, report.invalidation, report.identity, live, report.stale_reasons,
+                )
+                if !fresh {
+                    report.is_stale = true
+                    report.receipt_fresh = false
+                } else {
+                    report.is_stale = false
+                    report.receipt_fresh = true
+                    report.cached_verdict = verify_verdict_from_name(cached.verdict)
+                    report.goals_total = cached.goals_total
+                    report.goals_proved = cached.goals_proved
+                    report.goals_failed = cached.goals_failed
+                    report.goals_timeout = cached.goals_timeout
+                    report.goals_unknown = cached.goals_unknown
+                    report.goals_unsupported = cached.goals_unsupported
+                    report.goals_emitted = cached.goals_emitted
+                    report.goals_infra_error = cached.goals_infra_error
+                }
+            } else if let Err(perr) = parsed_res {
+                report.error_message = "invalid --check-receipt `" + opts.check_receipt_path + "`: " + perr
+            }
+        } else if let Err(rerr) = raw_opt {
+            report.error_message = "cannot read --check-receipt `" + opts.check_receipt_path + "`: " + rerr
+        }
+    }
+
+    let v = verify_compute_verdict(report)
+    report.exit_code = verify_exit_code_for_verdict(v)
     return report
 }
 
 pub fn verify_format_human(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let vname = verify_verdict_name(verdict)
     if report.error_message != "" {
-        return "kova verify: error: " + report.error_message + "\n"
+        return "kova verify: " + vname + ": " + report.error_message + "\n"
     }
     let mut out = ""
     let mut i: i64 = 0
@@ -392,7 +827,9 @@ pub fn verify_format_human(report: VerifyReport) -> String {
         i += 1
         let tag = if r.status == VERIFY_STATUS_PROVED { "PROVED" }
             else if r.status == VERIFY_STATUS_FAILED { "FAILED" }
-            else if r.status == VERIFY_STATUS_EMITTED { "EMITTED" }
+            else if r.status == VERIFY_STATUS_TIMEOUT { "TIMEOUT" }
+            else if r.status == VERIFY_STATUS_EMITTED { "NOT_CHECKED" }
+            else if r.status == VERIFY_STATUS_SOLVER_ERROR || r.status == VERIFY_STATUS_MISSING_SOLVER { "INFRA_ERROR" }
             else { "UNKNOWN" }
         let loc = r.file + ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col)
         out = out + "  [" + tag + "] " + r.fn_name + "::" + r.goal_name +
@@ -419,6 +856,15 @@ pub fn verify_format_human(report: VerifyReport) -> String {
             out = out + "    note: " + r.error_msg + "\n"
         }
     }
+    if report.skipped_targets.len() > 0 {
+        let mut si: i64 = 0
+        while si < report.skipped_targets.len() {
+            let sk = report.skipped_targets.index_get(si)
+            si += 1
+            let sloc = sk.file + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col)
+            out = out + "  [SKIPPED] " + sk.fn_name + " (" + sk.reason + ", " + sloc + ") — " + sk.detail + "\n"
+        }
+    }
     if report.trusted_premises.len() > 0 {
         out = out + "  [AUDIT] " + fmt_i64(report.trusted_premises.len()) + " @trusted_premise assumption(s):\n"
         let mut ti: i64 = 0
@@ -431,43 +877,74 @@ pub fn verify_format_human(report: VerifyReport) -> String {
             out = out + "\n"
         }
     }
-    if !report.solver_available && report.goals_emitted > 0 {
-        out = out + "kova verify: emitted " + fmt_i64(report.goals_emitted) + " SMT-LIB2 goal(s) (" +
-            fmt_i64(report.functions_checked) + " function(s); z3 not installed)\n"
+    if report.is_stale {
+        let mut sri: i64 = 0
+        while sri < report.stale_reasons.len() {
+            out = out + "  [STALE] " + report.stale_reasons.index_get(sri) + "\n"
+            sri += 1
+        }
+        out = out + "kova verify: STALE — cached verification receipt invalidated (" +
+            fmt_i64(report.stale_reasons.len()) + " mismatch(es))\n"
+        return out
+    }
+    let solver_label = if report.solver_resolved != "" { report.solver_resolved } else { "none" }
+    if verdict == VERIFY_VERDICT_NOT_CHECKED {
+        out = out + "kova verify: NOT_CHECKED — emitted/enumerated " + fmt_i64(report.goals_emitted) +
+            " goal(s) without running solver (" + fmt_i64(report.functions_checked) + " function(s))\n"
+    } else if verdict == VERIFY_VERDICT_NO_GOALS {
+        out = out + "kova verify: NO_GOALS — 0 verification goal(s) matched (" +
+            fmt_i64(report.functions_checked) + " function(s) checked, " +
+            fmt_i64(report.skipped_targets.len()) + " skipped target(s))\n"
+    } else if verdict == VERIFY_VERDICT_PARTIAL {
+        out = out + "kova verify: PARTIAL — " + fmt_i64(report.goals_proved) + "/" + fmt_i64(report.goals_total) +
+            " goal(s) proved, " + fmt_i64(report.skipped_targets.len()) + " target(s) skipped/unsupported (" +
+            fmt_i64(report.functions_checked) + " function(s), solver: " + solver_label + ")\n"
+    } else if verdict == VERIFY_VERDICT_PREMISED {
+        out = out + "kova verify: PREMISED — " + fmt_i64(report.goals_proved) + "/" + fmt_i64(report.goals_total) +
+            " goal(s) proved subject to " + fmt_i64(report.trusted_premises.len()) + " @trusted_premise / " +
+            fmt_i64(report.builtin_assume_count) + " builtin.assume assumption(s) (" +
+            fmt_i64(report.functions_checked) + " function(s), solver: " + solver_label + ")\n"
     } else {
-        out = out + "kova verify: " + fmt_i64(report.goals_proved) + "/" + fmt_i64(report.goals_total) +
+        out = out + "kova verify: " + vname + " — " + fmt_i64(report.goals_proved) + "/" + fmt_i64(report.goals_total) +
             " goal(s) proved, " + fmt_i64(report.goals_failed) + " failed, " +
-            fmt_i64(report.goals_unknown) + " unknown (" + fmt_i64(report.functions_checked) +
-            " function(s), solver: " + (if report.solver_resolved != "" { report.solver_resolved } else { "none" }) + ")\n"
+            fmt_i64(report.goals_timeout) + " timeout, " + fmt_i64(report.goals_unknown) + " unknown, " +
+            fmt_i64(report.goals_unsupported) + " unsupported (" + fmt_i64(report.functions_checked) +
+            " function(s), solver: " + solver_label + ")\n"
     }
     return out
 }
 
-pub fn verify_format_json(report: VerifyReport) -> String {
-    let mut jb = JsonBuilder.create()
-    defer jb.close()
-    jb.begin_object()
-    jb.field_str("schema", "kova.verify.v1")
-    jb.field_str("solver", report.solver_resolved)
-    let overall = if report.error_message != "" { "error" }
-        else if report.goals_failed > 0 { "failed" }
-        else if report.goals_unknown > 0 { "unknown" }
-        else if !report.solver_available && report.goals_emitted > 0 { "emitted" }
-        else { "proved" }
-    jb.field_str("status", overall)
-    jb.field_i64("exit_code", report.exit_code)
-    if report.error_message != "" {
-        jb.field_str("error", report.error_message)
-    }
+fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) -> void {
     jb.begin_field_object("summary")
     jb.field_i64("functions", report.functions_checked)
     jb.field_i64("goals_total", report.goals_total)
     jb.field_i64("goals_proved", report.goals_proved)
     jb.field_i64("goals_failed", report.goals_failed)
+    jb.field_i64("goals_timeout", report.goals_timeout)
     jb.field_i64("goals_unknown", report.goals_unknown)
+    jb.field_i64("goals_unsupported", report.goals_unsupported)
     jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("goals_infra_error", report.goals_infra_error)
+    jb.field_i64("skipped_targets", report.skipped_targets.len())
     jb.field_i64("trusted_premise_count", report.trusted_premises.len())
+    jb.field_i64("builtin_assume_count", report.builtin_assume_count)
     jb.end_object()
+
+    jb.begin_field_array("skipped_targets")
+    let mut si: i64 = 0
+    while si < report.skipped_targets.len() {
+        let sk = report.skipped_targets.index_get(si)
+        si += 1
+        jb.begin_object()
+        jb.field_str("function", sk.fn_name)
+        jb.field_str("file", sk.file)
+        jb.field_i64("line", sk.line)
+        jb.field_i64("col", sk.col)
+        jb.field_str("reason", sk.reason)
+        jb.field_str("detail", sk.detail)
+        jb.end_object()
+    }
+    jb.end_array()
 
     jb.begin_field_array("trusted_premises")
     let mut ti: i64 = 0
@@ -484,6 +961,49 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.end_object()
     }
     jb.end_array()
+}
+
+pub fn verify_format_json(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let vname = verify_verdict_name(verdict)
+    let vslug = verify_status_slug(verdict)
+    let rdigest = verify_compute_receipt_digest(
+        vname, vslug, report.exit_code,
+        report.functions_checked, report.goals_total, report.goals_proved,
+        report.goals_failed, report.goals_timeout, report.goals_unknown,
+        report.goals_unsupported, report.goals_emitted, report.goals_infra_error,
+        report.skipped_targets.len(), report.trusted_premises.len(), report.builtin_assume_count,
+        report.invalidation.invalidation_digest,
+    )
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.v1")
+    jb.field_str("verifier_version", report.identity.verifier_version)
+    jb.field_str("solver", report.solver_resolved)
+    jb.field_str("solver_version", report.solver_version)
+    jb.field_str("verdict", vname)
+    jb.field_str("status", vslug)
+    jb.field_i64("exit_code", report.exit_code)
+    jb.field_str("receipt_digest", rdigest)
+    jb.field_bool("receipt_fresh", report.receipt_fresh)
+    if report.error_message != "" {
+        jb.field_str("error", report.error_message)
+    }
+    jb.begin_field_array("stale_reasons")
+    let mut sri: i64 = 0
+    while sri < report.stale_reasons.len() {
+        jb.elem_str(report.stale_reasons.index_get(sri))
+        sri += 1
+    }
+    jb.end_array()
+
+    verify_write_shared_receipt_fields(
+        jb, report.identity, report.invalidation,
+        report.target_files, report.scope_fn_filter, report.scope_pattern_filter,
+        report.scope_export_only, report.target_functions, report.skipped_keys,
+    )
+    verify_write_summary_and_audits(jb, report)
 
     jb.begin_field_array("results")
     let mut i: i64 = 0
@@ -523,13 +1043,46 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     return jb.finish() + "\n"
 }
 
+pub fn verify_format_receipt_json(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let vname = verify_verdict_name(verdict)
+    let vslug = verify_status_slug(verdict)
+    let rdigest = verify_compute_receipt_digest(
+        vname, vslug, report.exit_code,
+        report.functions_checked, report.goals_total, report.goals_proved,
+        report.goals_failed, report.goals_timeout, report.goals_unknown,
+        report.goals_unsupported, report.goals_emitted, report.goals_infra_error,
+        report.skipped_targets.len(), report.trusted_premises.len(), report.builtin_assume_count,
+        report.invalidation.invalidation_digest,
+    )
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", VERIFY_RECEIPT_SCHEMA)
+    jb.field_str("verifier_version", report.identity.verifier_version)
+    jb.field_str("verdict", vname)
+    jb.field_str("status", vslug)
+    jb.field_i64("exit_code", report.exit_code)
+    jb.field_str("receipt_digest", rdigest)
+    verify_write_shared_receipt_fields(
+        jb, report.identity, report.invalidation,
+        report.target_files, report.scope_fn_filter, report.scope_pattern_filter,
+        report.scope_export_only, report.target_functions, report.skipped_keys,
+    )
+    verify_write_summary_and_audits(jb, report)
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
 pub fn verify_format_facts_json(report: VerifyReport) -> String {
     let mut jb = JsonBuilder.create()
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", "kova.verify.facts.v1")
-    jb.field_str("verifier_version", "kova-verify-v2")
+    jb.field_str("verifier_version", report.identity.verifier_version)
     jb.field_bool("mode_a_only", true)
+    jb.field_str("scope_digest", report.invalidation.scope_digest)
+    jb.field_str("invalidation_digest", report.invalidation.invalidation_digest)
     jb.begin_field_array("functions")
     let mut fi: i64 = 0
     while fi < report.pco_functions.len() {

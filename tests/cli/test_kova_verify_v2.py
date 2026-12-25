@@ -62,6 +62,8 @@ class TestKovaVerifyV2(unittest.TestCase):
             cwd=ROOT,
             env=env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=90,
         )
@@ -73,7 +75,8 @@ class TestKovaVerifyV2(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
         payload = json.loads(res.stdout)
         self.assertEqual(payload["schema"], "kova.verify.v1")
-        self.assertEqual(payload["status"], "proved")
+        self.assertEqual(payload["verdict"], "PREMISED")
+        self.assertEqual(payload["status"], "premised")
         self.assertEqual(payload["summary"]["goals_failed"], 0)
         self.assertEqual(payload["summary"]["goals_unknown"], 0)
         self.assertGreaterEqual(payload["summary"]["functions"], 10)
