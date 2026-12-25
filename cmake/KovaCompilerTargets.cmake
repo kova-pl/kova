@@ -67,7 +67,6 @@ endif()
 
 # The public compiler reads this generated data at runtime. Keep the std
 # battery inputs on the packaging target, outside the Stage-1 compile edge.
-set(_kova_query_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_query_index.py")
 set(_kova_query_index "${CMAKE_CURRENT_BINARY_DIR}/index/std_query.index")
 set(_kova_query_recipes "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_recipes.index")
 set(_kova_query_examples "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_examples.kova")
@@ -76,12 +75,11 @@ list(JOIN _kova_query_inputs "\n" _kova_query_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     CONTENT "@_kova_query_sources@\n" @ONLY)
 add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}"
-    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_stage1_exe}"
-        "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
+    COMMAND "${_keel_stage1_exe}" query --reindex
+        --root "${CMAKE_CURRENT_SOURCE_DIR}"
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
         --update-fingerprints
-    DEPENDS "${_keel_stage1_exe}" "${_kova_query_script}" ${_kova_query_inputs}
-        scripts/std_visibility.py scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
+    DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_compiler_only_bridge_files} ${_kova_query_inputs}
         contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     VERBATIM

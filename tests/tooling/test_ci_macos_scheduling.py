@@ -382,7 +382,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         names = [step.get("name") for step in steps]
         expected = {
             "Run discovered pure-Kova test suites":
-                'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+                '"$BUILD_DIR/kova" test --discover '
                 "--force-parallel --parallel 3 --timeout 300",
             "Verify the VS Code LSP stdio client":
                 'node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"',

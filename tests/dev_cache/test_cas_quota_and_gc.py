@@ -17,9 +17,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
-import kova_dev
-
 
 class TestCasQuotaAndGcModel(unittest.TestCase):
     def test_pure_kovar_quota_and_gc_suite(self) -> None:

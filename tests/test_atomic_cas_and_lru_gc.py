@@ -280,7 +280,7 @@ class AtomicCacheTest(unittest.TestCase):
         data = self.work / "payload"
         data.write_bytes(b"blob awaiting its manifest")
         ready = self.work / "published"
-        args = [sys.executable, ROOT / "scripts/kova_dev.py", "cache-gc", "--max-mib", "0", "--json"]
+        args = [self.compiler, "dev", "cache-gc", "--max-mib", "0", "--json"]
         with subprocess.Popen([self.harness, "pin-blob", self.cache, data, ready], env=self.env,
                               cwd=self.work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as publisher:

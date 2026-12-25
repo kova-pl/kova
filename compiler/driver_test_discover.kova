@@ -1,0 +1,1107 @@
+//! Native pure-Kova test suite discovery and parallel runner (`kova test --discover`).
+//! Replaces `scripts/discover_kova_tests.py` with zero Python dependency.
+package kova_stage1
+
+import runtime_abi
+import build_dag.{build_less}
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_unsigned}
+import host_platform.{host_os, hps_absolute, hps_canonical, hps_create_directory, hps_path, hps_real, hps_regular, driver_tool_read, driver_tool_write}
+import build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
+import process.{scratch_directory}
+import std.alloc.{Layout, SystemAllocator}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.mem.{ArenaMgr}
+import std.process.{Cmd, env_get}
+import std.task.native.{WorkerScope, native_workers, work_next}
+import std.text.{byte_address, contains, copy_string, ends_with, find_byte_offset, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
+import std.time.{Duration}
+
+extern "C" fn keel_rt_host_sleep_ms(ms: i64)
+extern "C" fn keel_fs_os_exists(fs: i64, path: String) -> i64
+extern "C" fn memcpy(dst: i64, src: i64, n: i64) -> i64
+
+pub fn driver_test_discover_usage() -> String {
+    return "Usage: kova test [dir...] --discover [options]\n\n" +
+        "  --discover                    Discover and run pure-Kova @test suites recursively\n" +
+        "  --root <dir>                  Repository root (default: current directory)\n" +
+        "  --suite <dir>                 Suite directory (repeatable; overrides default roots)\n" +
+        "  --list                        List discovered suites without running them\n" +
+        "  --check                       Validate @test attributes without launching a compiler\n" +
+        "  --compiler <kova>             Compiler executable (default: current kova binary)\n" +
+        "  --parallel <N>                Cap local workers within the shared kova resources budget\n" +
+        "  --force-parallel              Override kova resources test_jobs when --parallel is given\n" +
+        "  --filter <glob>               Match repository-relative paths or basenames with glob\n" +
+        "  --include-legacy              Include internal and Zero-KIR-quarantined default suites\n" +
+        "  --timeout <seconds>           Per-suite timeout in seconds (positive number)\n" +
+        "  --shard <INDEX/TOTAL>         Run 1-based shard INDEX of TOTAL deterministic partitions\n" +
+        "  --json                        Emit JSON report\n" +
+        "  -h, --help                    Show this help message\n"
+}
+
+pub fn driver_argv_has_discover(argv: []String) -> bool {
+    if argv.len() < 3 || argv[1] != "test" { return false }
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "--" { break }
+        if arg == "--discover" { return true }
+        i += 1
+    }
+    return false
+}
+
+struct DiscoverOptions {
+    root: String,
+    suites: Vec[String],
+    default_discovery: bool,
+    list_only: bool,
+    check_only: bool,
+    compiler: String,
+    parallel: i64,
+    force_parallel: bool,
+    filter_glob: String,
+    include_legacy: bool,
+    json: bool,
+    timeout_ms: i64,
+    timeout_text: String,
+    shard_index: i64,
+    shard_total: i64,
+    help: bool,
+}
+
+struct DiscoverJobBudget {
+    workers: i64,
+    shared_slots: i64,
+    source: String,
+}
+
+struct DiscoverSuiteResult {
+    suite: String,
+    passed: bool,
+    has_exit_code: bool,
+    exit_code: i64,
+    duration_ms: i64,
+    stdout: String,
+    stderr: String,
+}
+
+struct DiscoverWorkerSlot {
+    suite_index: i64,
+    passed: bool,
+    has_exit_code: bool,
+    exit_code: i64,
+    duration_ms: i64,
+    stdout_ptr: i64,
+    stdout_len: i64,
+    stderr_ptr: i64,
+    stderr_len: i64,
+}
+
+struct DiscoverWorkerContext {
+    root: String,
+    compiler: String,
+    suites_rel_ptr: i64,
+    suites_src_ptr: i64,
+    timeout_ms: i64,
+    timeout_text: String,
+    slot_dir: String,
+    shared_slots: i64,
+    results_ptr: i64,
+    slot_stride: i64,
+}
+
+fn discover_is_quarantined(display: String) -> bool {
+    return display == "tests/conformance/http_binary_stream_p0.kova" ||
+        display == "tests/conformance/obs_trace_metrics_p0.kova" ||
+        display == "tests/conformance/rt_pure_types_ab_parity.kova" ||
+        display == "tests/conformance/s3fifo_rehash_eviction.kova" ||
+        display == "x/cache/s3fifo/s3fifo.kova" ||
+        display == "tests/conformance/cbpir_roundtrip_test.kova" ||
+        display == "tests/conformance/domain_sources.kova" ||
+        display == "tests/conformance/kov_1414_residual_p0_p1.kova" ||
+        display == "tests/conformance/mem_v051_support_matrix.kova" ||
+        display == "tests/conformance/obs_capture_integration.kova" ||
+        display == "tests/conformance/obs_causal_task_slot_p0.kova" ||
+        display == "tests/conformance/obs_err_breadcrumbs.kova" ||
+        display == "tests/conformance/pir_exclusive.kova" ||
+        display == "tests/conformance/pir_read_drain.kova" ||
+        display == "tests/conformance/pir_read_relay.kova" ||
+        display == "tests/conformance/pir_roundtrip_and_hash.kova" ||
+        display == "tests/conformance/pir_scoped_reads.kova" ||
+        display == "tests/conformance/pir_transform_witness.kova" ||
+        display == "tests/conformance/pir_typed_relations.kova" ||
+        display == "tests/conformance/rt_atomic_adapters.kova" ||
+        display == "tests/conformance/rt_mem_modal_mt_stress.kova" ||
+        display == "tests/conformance/rt_task_scope_permit_p0.kova" ||
+        display == "tests/conformance/runtime_diag/causal_view.kova" ||
+        display == "tests/conformance/runtime_diag/diagnostic_playbook.kova" ||
+        display == "tests/conformance/runtime_diag/resource_explain.kova" ||
+        display == "tests/conformance/stdlib_p0_3_a0_baseline.kova" ||
+        display == "tests/conformance/task_cleanup_drain.kova" ||
+        display == "tests/conformance/task_local_pump.kova" ||
+        display == "tests/conformance/task_par_and_perf004_p0.kova" ||
+        display == "tests/rfc0018/bitpack_test.kova" ||
+        display == "tests/rfc0018/bmeta_cross_pkg/main.kova" ||
+        display == "tests/workspace/manifest_test.kova"
+}
+
+fn discover_push_default_suites(mut suites: Vec[String], include_legacy: bool) {
+    suites.push("tests/conformance")
+    suites.push("tests/dwu/044")
+    suites.push("x/cache/s3fifo")
+    suites.push("tests/std_compress")
+    suites.push("tests/std_hash")
+    suites.push("tests/std_units")
+    suites.push("tests/rfc0018")
+    suites.push("tests/workspace")
+    suites.push("tests/mcp")
+    if include_legacy {
+        suites.push("tests/dev_cache")
+        suites.push("tests/compiler_opt")
+    }
+}
+
+fn discover_is_word_byte(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn discover_contains_test(content: String) -> bool {
+    let n = str_len(content)
+    let mut i: i64 = 0
+    while i < n {
+        let mut p = i
+        while p < n && (str_at(content, p) == 32 || str_at(content, p) == 9) { p += 1 }
+        if p + 5 <= n && str_slice(content, p, p + 5) == "@test" {
+            if p + 5 == n || !discover_is_word_byte(str_at(content, p + 5)) {
+                return true
+            }
+        }
+        while i < n && str_at(content, i) != 10 { i += 1 }
+        if i < n { i += 1 }
+    }
+    return false
+}
+
+// Match Python's `SINGLE_TEST_ATTRIBUTE = re.compile(r"[ \t]*@test(?:[ \t]*\(.*\)|[ \t]*)")`
+fn discover_line_valid_test_attr(line: String) -> bool {
+    let mut end = str_len(line)
+    if end > 0 && str_at(line, end - 1) == 13 { end -= 1 }
+    let mut p: i64 = 0
+    while p < end && (str_at(line, p) == 32 || str_at(line, p) == 9) { p += 1 }
+    if p + 5 > end || str_slice(line, p, p + 5) != "@test" { return false }
+    p += 5
+    while p < end && (str_at(line, p) == 32 || str_at(line, p) == 9) { p += 1 }
+    if p == end { return true }
+    if str_at(line, p) == 40 {
+        return end > p + 1 && str_at(line, end - 1) == 41
+    }
+    return false
+}
+
+fn discover_check_suite(root: String, abs_path: String, rel_path: String) -> DiscoverSuiteResult {
+    let content = driver_tool_read(abs_path) catch error {
+        return DiscoverSuiteResult {
+            suite: rel_path, passed: false, has_exit_code: false, exit_code: 0,
+            duration_ms: 0, stdout: "", stderr: error,
+        }
+    }
+    let lines = split_vec(content, "\n")
+    for line in lines.as_slice() {
+        let stripped = trim(line)
+        if starts_with(stripped, "@test") && !discover_line_valid_test_attr(line) {
+            return DiscoverSuiteResult {
+                suite: rel_path, passed: false, has_exit_code: false, exit_code: 0,
+                duration_ms: 0, stdout: "", stderr: "malformed @test attribute: " + stripped,
+            }
+        }
+    }
+    return DiscoverSuiteResult {
+        suite: rel_path, passed: true, has_exit_code: true, exit_code: 0,
+        duration_ms: 0, stdout: "", stderr: "",
+    }
+}
+
+fn discover_fnmatch_impl(pat: String, pi: i64, text: String, ti: i64) -> bool {
+    let pn = str_len(pat)
+    let tn = str_len(text)
+    let mut p = pi
+    let mut t = ti
+    while p < pn {
+        let ch = str_at(pat, p)
+        if ch == 42 {
+            while p < pn && str_at(pat, p) == 42 { p += 1 }
+            if p == pn { return true }
+            let mut k = t
+            while k <= tn {
+                if discover_fnmatch_impl(pat, p, text, k) { return true }
+                k += 1
+            }
+            return false
+        }
+        if t >= tn { return false }
+        if ch == 63 {
+            p += 1
+            t += 1
+            continue
+        }
+        if ch == 91 {
+            let mut close = p + 1
+            let mut negate = false
+            if close < pn && (str_at(pat, close) == 33 || str_at(pat, close) == 94) {
+                negate = true
+                close += 1
+            }
+            if close < pn && str_at(pat, close) == 93 { close += 1 }
+            while close < pn && str_at(pat, close) != 93 { close += 1 }
+            if close < pn {
+                let tc = str_at(text, t)
+                let mut matched = false
+                let mut idx = if negate { p + 2 } else { p + 1 }
+                while idx < close {
+                    if idx + 2 < close && str_at(pat, idx + 1) == 45 {
+                        let lo = str_at(pat, idx)
+                        let hi = str_at(pat, idx + 2)
+                        if tc >= lo && tc <= hi { matched = true }
+                        idx += 3
+                    } else {
+                        if tc == str_at(pat, idx) { matched = true }
+                        idx += 1
+                    }
+                }
+                if negate { matched = !matched }
+                if !matched { return false }
+                p = close + 1
+                t += 1
+                continue
+            }
+        }
+        if ch != str_at(text, t) { return false }
+        p += 1
+        t += 1
+    }
+    return t == tn
+}
+
+fn discover_fnmatch(value: String, pattern: String) -> bool {
+    if host_os() == "windows" {
+        return discover_fnmatch_impl(to_lower(pattern), 0, to_lower(value), 0)
+    }
+    return discover_fnmatch_impl(pattern, 0, value, 0)
+}
+
+fn discover_is_dir(path: String) -> bool {
+    let fs = unsafe { keel_fs_os_open(path) }
+    if fs == 0 { return false }
+    unsafe { keel_fs_os_destroy(fs) }
+    return true
+}
+
+fn discover_strip_trailing_sep(path: String) -> String {
+    let mut clean = path
+    while str_len(clean) > 1 && (ends_with(clean, "/") || ends_with(clean, "\\")) {
+        clean = str_slice(clean, 0, str_len(clean) - 1)
+    }
+    return clean
+}
+
+fn discover_list_names(path: String) -> Result[Vec[String], String] {
+    let mut names = Vec[String].new()
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 { return Err("cannot enumerate " + path) }
+    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status < 0 { return Err("cannot enumerate " + path) }
+        if status == 0 { break }
+        if name != "." && name != ".." { names.push(name) }
+    }
+    names.sort_by_no_suspend(build_less)
+    return Ok(move names)
+}
+
+fn discover_is_symlink(path: String) -> bool {
+    let clean = discover_strip_trailing_sep(path)
+    if clean == "" || clean == "/" { return false }
+    let mut status = Bytes.try_with_capacity(4) catch { return false }
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    unsafe { *is_link = 0 }
+    let _ = unsafe { keel_rt_host_resolve_leaf(clean, is_link) }
+    return unsafe { *is_link } != 0
+}
+
+fn discover_remove_tree(path: String) {
+    let clean = discover_strip_trailing_sep(path)
+    if clean == "" || clean == "/" || host_path_dirname(clean) == clean { return }
+    if discover_is_symlink(clean) {
+        if unsafe { keel_remove_file(clean) } != 0 {
+            let _ = unsafe { keel_remove_dir(clean) }
+        }
+        return
+    }
+    if discover_is_dir(clean) {
+        if let Ok(names) = discover_list_names(clean) {
+            for name in names.as_slice() {
+                discover_remove_tree(host_path_join(clean, name))
+            }
+        }
+        let _ = unsafe { keel_remove_dir(clean) }
+        return
+    }
+    let _ = unsafe { keel_remove_file(clean) }
+}
+
+fn discover_walk_kova(dir: String, mut out: Vec[String]) {
+    let names = discover_list_names(dir) catch { return }
+    for name in names.as_slice() {
+        let full = host_path_join(dir, name)
+        if discover_is_symlink(full) { continue }
+        if discover_is_dir(full) {
+            discover_walk_kova(full, mut out)
+        } else if ends_with(name, ".kova") && hps_regular(full) {
+            out.push(full)
+        }
+    }
+}
+
+fn discover_rel_posix(root: String, full: String) -> String {
+    let r = replace_all(root, "\\", "/")
+    let f = replace_all(full, "\\", "/")
+    let prefix = if ends_with(r, "/") { r } else { r + "/" }
+    if starts_with(f, prefix) {
+        return str_slice(f, str_len(prefix), str_len(f))
+    }
+    return f
+}
+
+fn discover_str_less(a: String, b: String) -> bool {
+    let na = str_len(a)
+    let nb = str_len(b)
+    let lim = if na < nb { na } else { nb }
+    let mut i: i64 = 0
+    while i < lim {
+        let ca = str_at(a, i)
+        let cb = str_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return na < nb
+}
+
+fn discover_contains_str(list: []String, item: String) -> bool {
+    for existing in list {
+        if existing == item { return true }
+    }
+    return false
+}
+
+fn discover_suites(root: String, suites: []String, filter_glob: String,
+                   default_discovery: bool, include_legacy: bool) -> Result[Vec[String], String] {
+    let mut found = Vec[String].new()
+    let os = host_os()
+    for configured in suites {
+        let raw_dir = if path_is_abs(configured) { configured } else { host_path_join(root, configured) }
+        let dir = hps_real(raw_dir)
+        if dir == "" || !discover_is_dir(dir) { continue }
+        let dir_rel = discover_rel_posix(root, dir)
+        let dir_prefix = if dir_rel == "" || dir_rel == "." { "" } else if ends_with(dir_rel, "/") { dir_rel } else { dir_rel + "/" }
+        let mut candidates = Vec[String].new()
+        discover_walk_kova(dir, mut candidates)
+        for path in candidates.as_slice() {
+            let content = driver_tool_read(path) catch error {
+                return Err("cannot read " + path + ": " + error)
+            }
+            if !discover_contains_test(content) { continue }
+            let display = discover_rel_posix(root, path)
+            if default_discovery && filter_glob == "" {
+                if !include_legacy && discover_is_quarantined(display) { continue }
+                if ends_with(display, "_linux.kova") && os != "linux" { continue }
+                if ends_with(display, "_windows.kova") && os != "windows" { continue }
+                if ends_with(display, "_macos.kova") && os != "macos" { continue }
+            }
+            if filter_glob != "" {
+                let sub = if dir_prefix != "" && starts_with(display, dir_prefix) {
+                    str_slice(display, str_len(dir_prefix), str_len(display))
+                } else { display }
+                let base1 = host_path_basename(display)
+                let base2 = host_path_basename(sub)
+                let matched = discover_fnmatch(display, filter_glob) ||
+                    discover_fnmatch(base1, filter_glob) ||
+                    discover_fnmatch(sub, filter_glob) ||
+                    discover_fnmatch(base2, filter_glob)
+                if !matched { continue }
+            }
+            if !discover_contains_str(found.as_slice(), display) {
+                found.push(display)
+            }
+        }
+    }
+    found.sort_by(|a: String, b: String| { return discover_str_less(a, b) })
+    return Ok(move found)
+}
+
+fn discover_shard(suites: []String, shard_index: i64, shard_total: i64) -> Vec[String] {
+    let mut out = Vec[String].new()
+    if shard_total <= 0 {
+        for s in suites { out.push(s) }
+        return move out
+    }
+    let mut i: i64 = shard_index - 1
+    while i < suites.len() {
+        out.push(suites[i])
+        i += shard_total
+    }
+    return move out
+}
+
+fn discover_parse_positive_timeout_ms(value: String) -> Option[(i64, String)] {
+    let s = trim(value)
+    if s == "" { return None }
+    let mut dot: i64 = -1
+    let mut i: i64 = 0
+    while i < str_len(s) {
+        let c = str_at(s, i)
+        if c == 46 {
+            if dot >= 0 { return None }
+            dot = i
+        } else if c < 48 || c > 57 {
+            return None
+        }
+        i += 1
+    }
+    let int_part = if dot < 0 { s } else if dot == 0 { "0" } else { str_slice(s, 0, dot) }
+    let frac_part = if dot < 0 { "" } else { str_slice(s, dot + 1, str_len(s)) }
+    if int_part == "" && frac_part == "" { return None }
+    let secs = parse_i64(int_part) ?? { return None }
+    let mut ms: i64 = 0
+    if str_len(frac_part) > 0 {
+        let mut mul: i64 = 100
+        let mut fi: i64 = 0
+        while fi < str_len(frac_part) && mul >= 1 {
+            ms += (str_at(frac_part, fi) - 48) * mul
+            mul /= 10
+            fi += 1
+        }
+    }
+    let total_ms = secs * 1000 + ms
+    if total_ms <= 0 { return None }
+    return Some((total_ms, s))
+}
+
+fn discover_parse_shard(value: String) -> Option[(i64, i64)] {
+    let slash = find_byte_offset(value, "/", 0) ?? { return None }
+    if find_byte_offset(value, "/", slash + 1).is_some() { return None }
+    let left = str_slice(value, 0, slash)
+    let right = str_slice(value, slash + 1, str_len(value))
+    let Some(idx_u) = driver_unsigned(left) else { return None }
+    let Some(tot_u) = driver_unsigned(right) else { return None }
+    let idx = builtin.lossy_to[i64](idx_u)
+    let tot = builtin.lossy_to[i64](tot_u)
+    if idx < 1 || tot < 1 || idx > tot { return None }
+    return Some((idx, tot))
+}
+
+fn discover_parse_options(argv: []String) -> Result[DiscoverOptions, String] {
+    let mut opts = DiscoverOptions {
+        root: ".",
+        suites: Vec[String].new(),
+        default_discovery: true,
+        list_only: false,
+        check_only: false,
+        compiler: "",
+        parallel: 0,
+        force_parallel: false,
+        filter_glob: "",
+        include_legacy: false,
+        json: false,
+        timeout_ms: 0,
+        timeout_text: "",
+        shard_index: 0,
+        shard_total: 0,
+        help: false,
+    }
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv[i]
+        i += 1
+        if arg == "--discover" { continue }
+        if arg == "--help" || arg == "-h" { opts.help = true; return Ok(move opts) }
+        if arg == "--list" { opts.list_only = true; continue }
+        if arg == "--check" { opts.check_only = true; continue }
+        if arg == "--force-parallel" { opts.force_parallel = true; continue }
+        if arg == "--include-legacy" { opts.include_legacy = true; continue }
+        if arg == "--json" { opts.json = true; continue }
+        if !starts_with(arg, "-") {
+            opts.suites.push(arg)
+            continue
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name == "--root" || name == "--suite" || name == "--compiler" ||
+           name == "--parallel" || name == "--filter" || name == "--timeout" || name == "--shard" {
+            let value = if eq >= 0 {
+                str_slice(arg, eq + 1, str_len(arg))
+            } else {
+                if i >= argv.len() { return Err("missing value for " + name) }
+                let v = argv[i]
+                i += 1
+                v
+            }
+            if value == "" { return Err("empty value for " + name) }
+            if name == "--root" { opts.root = value }
+            else if name == "--suite" { opts.suites.push(value) }
+            else if name == "--compiler" { opts.compiler = value }
+            else if name == "--filter" { opts.filter_glob = value }
+            else if name == "--parallel" {
+                let Some(n) = driver_unsigned(value) else { return Err("argument --parallel: must be a positive integer") }
+                if n < 1 { return Err("argument --parallel: must be at least 1") }
+                opts.parallel = builtin.lossy_to[i64](n)
+            } else if name == "--timeout" {
+                let Some((ms, txt)) = discover_parse_positive_timeout_ms(value) else {
+                    return Err("argument --timeout: must be a positive number")
+                }
+                opts.timeout_ms = ms
+                opts.timeout_text = txt
+            } else if name == "--shard" {
+                let Some((idx, tot)) = discover_parse_shard(value) else {
+                    return Err("argument --shard: must be <index>/<total> with 1 <= index <= total")
+                }
+                opts.shard_index = idx
+                opts.shard_total = tot
+            }
+            continue
+        }
+        return Err("unknown option: " + arg)
+    }
+    let resolved_root = hps_real(opts.root)
+    if resolved_root == "" { return Err("repository root does not exist: " + opts.root) }
+    opts.root = resolved_root
+    opts.default_discovery = opts.suites.is_empty()
+    if opts.default_discovery {
+        discover_push_default_suites(mut opts.suites, opts.include_legacy)
+    }
+    return Ok(move opts)
+}
+
+fn discover_min(a: i64, b: i64) -> i64 { return if a < b { a } else { b } }
+
+fn discover_parse_resources_jobs(json_text: String) -> i64 {
+    let cursor = JsonCursor.create(json_text)
+    cursor.expect_object_start() catch { return 0 }
+    let mut schema = ""
+    let mut jobs: i64 = 0
+    while true {
+        let next = cursor.next_object_field() catch { return 0 }
+        let Some(field) = next else { break }
+        if field == "schema" {
+            schema = cursor.read_string() catch { return 0 }
+        } else if field == "test_jobs" {
+            jobs = cursor.read_i64() catch { 0 }
+        } else {
+            cursor.skip_value() catch { return 0 }
+        }
+    }
+    if schema == "kova.arg.status.v1" && jobs > 0 { return jobs }
+    return 0
+}
+
+fn discover_select_budget(root: String, compiler: String, requested: i64, suite_count: i64,
+                          force_parallel: bool) -> DiscoverJobBudget {
+    let cap_str = trim(env_get("KOVA_MAX_JOBS") ?? { "" })
+    let cap = parse_i64(cap_str) ?? { 0 }
+    if force_parallel && requested > 0 {
+        let mut workers = discover_min(requested, suite_count)
+        if cap > 0 { workers = discover_min(workers, cap) }
+        if workers < 1 { workers = 1 }
+        return DiscoverJobBudget { workers: workers, shared_slots: workers, source: "forced-parallel" }
+    }
+    let mut slots: i64 = 1
+    let mut source = "conservative-fallback"
+    if let Ok(c) = Cmd.new(compiler) {
+        let mut cmd = move c
+        cmd = cmd.arg("resources").arg("status").arg("--json")
+            .cwd(root).timeout(Duration.from_ms(10000))
+        if let Ok(output) = (move cmd).output() {
+            let out = move output
+            defer out.drop()
+            if !out.timed_out && !out.signaled && out.exit_code == 0 {
+                let text = out.stdout_str() catch { "" }
+                let jobs = discover_parse_resources_jobs(text)
+                if jobs > 0 {
+                    slots = jobs
+                    source = "kova-resources"
+                }
+            }
+        }
+    }
+    if cap > 0 { slots = discover_min(slots, cap) }
+    if slots < 1 { slots = 1 }
+    let eff_req = if requested > 0 { requested } else { slots }
+    let mut workers = discover_min(slots, discover_min(eff_req, suite_count))
+    if workers < 1 { workers = 1 }
+    return DiscoverJobBudget { workers: workers, shared_slots: slots, source: source }
+}
+
+fn discover_slot_directory() -> String {
+    if host_os() == "windows" {
+        let local = env_get("LOCALAPPDATA") ?? { "" }
+        let base = if local != "" { local } else { "." }
+        let dir = host_path_join(host_path_join(base, "Kova"), "test-slots")
+        let _ = hps_create_directory(dir)
+        return dir
+    }
+    let user = trim(env_get("USER") ?? { env_get("LOGNAME") ?? { "default" } })
+    let clean = replace_all(replace_all(user, "/", "_"), "..", "_")
+    let dir = "/tmp/kova-test-slots-" + (if clean == "" { "default" } else { clean })
+    let _ = hps_create_directory(dir)
+    return dir
+}
+
+fn discover_acquire_slot(slot_dir: String, slots: i64) -> (i64, i64) {
+    if slot_dir == "" || slots <= 0 { return (0, 0) }
+    let fs = unsafe { keel_fs_os_open(slot_dir) }
+    if fs == 0 { return (0, 0) }
+    while true {
+        let mut s: i64 = 0
+        while s < slots {
+            let lock = unsafe { keel_fs_os_cache_lock(fs, i64_text(s), 1) }
+            if lock != 0 { return (fs, lock) }
+            s += 1
+        }
+        // If slot 0 lock file could not even be created, the directory is unwritable;
+        // fail open to avoid an infinite spin loop.
+        if unsafe { keel_fs_os_exists(fs, "0") } == 0 {
+            unsafe { keel_fs_os_destroy(fs) }
+            return (0, 0)
+        }
+        unsafe { keel_rt_host_sleep_ms(50) }
+    }
+    return (fs, 0)
+}
+
+fn discover_release_slot(fs: i64, lock: i64) {
+    if lock != 0 { unsafe { keel_rt_host_unlock_file(lock) } }
+    if fs != 0 { unsafe { keel_fs_os_destroy(fs) } }
+}
+
+fn discover_alloc_str(text: String) -> (i64, i64) {
+    let n = str_len(text)
+    if n <= 0 { return (0, 0) }
+    let mut alloc = SystemAllocator.create()
+    let p = alloc.alloc(Layout { size: n, align: 1 }) catch { return (0, 0) }
+    if p == 0 { return (0, 0) }
+    let _ = unsafe { memcpy(p, byte_address(text), n) }
+    return (p, n)
+}
+
+fn discover_take_slot_str(ptr: i64, len: i64) -> String {
+    if ptr == 0 || len <= 0 { return "" }
+    let mut alloc = SystemAllocator.create()
+    defer alloc.free(ptr, Layout { size: len, align: 1 })
+    let mut b = Bytes.try_with_capacity(len) catch { return "" }
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(b.as_mut_ptr())) }
+    let _ = unsafe { memcpy(dst, ptr, len) }
+    b.set_len(len)
+    return b.to_str() catch { "" }
+}
+
+fn discover_exec_one(root: String, compiler: String, rel: String, source_arg: String,
+                     timeout_ms: i64, timeout_text: String, slot_dir: String,
+                     shared_slots: i64) -> DiscoverWorkerSlot {
+    let (slot_fs, slot_lock) = discover_acquire_slot(slot_dir, shared_slots)
+    defer discover_release_slot(slot_fs, slot_lock)
+    let started = unsafe { keel_monotonic_now_ns() }
+    let is_signal = rel == "tests/std_units/signal/signal_test.kova"
+    let program = if is_signal { "bash" } else { compiler }
+    let mut cmd = Cmd.new(program) catch {
+        let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000000
+        let (ep, el) = discover_alloc_str("cannot construct command for " + program)
+        return DiscoverWorkerSlot {
+            suite_index: 0, passed: false, has_exit_code: false, exit_code: 0,
+            duration_ms: if elapsed < 0 { 0 } else { elapsed },
+            stdout_ptr: 0, stdout_len: 0, stderr_ptr: ep, stderr_len: el,
+        }
+    }
+    if is_signal {
+        let script_path = host_path_join(host_path_dirname(host_path_join(root, rel)), "run_tests.sh")
+        cmd = cmd.arg(script_path).env("KOVA_BIN", compiler)
+    } else {
+        cmd = cmd.arg("test").arg(source_arg)
+    }
+    cmd = cmd.cwd(root).env("KOVA", compiler)
+    if timeout_ms > 0 {
+        cmd = cmd.timeout(Duration.from_ms(timeout_ms))
+    }
+    let out = cmd.output() catch err {
+        let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000000
+        let msg = match err {
+            .PermissionDenied => "Permission denied: " + program,
+            .TimedOut => "timed out after " + timeout_text + " seconds",
+            _ => "failed to execute " + program,
+        }
+        let (ep, el) = discover_alloc_str(msg)
+        return DiscoverWorkerSlot {
+            suite_index: 0, passed: false, has_exit_code: false, exit_code: 0,
+            duration_ms: if elapsed < 0 { 0 } else { elapsed },
+            stdout_ptr: 0, stdout_len: 0, stderr_ptr: ep, stderr_len: el,
+        }
+    }
+    defer out.drop()
+    let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000000
+    let dur = if elapsed < 0 { 0 } else { elapsed }
+    if out.timed_out {
+        let (ep, el) = discover_alloc_str("timed out after " + timeout_text + " seconds")
+        return DiscoverWorkerSlot {
+            suite_index: 0, passed: false, has_exit_code: false, exit_code: 0,
+            duration_ms: dur,
+            stdout_ptr: 0, stdout_len: 0, stderr_ptr: ep, stderr_len: el,
+        }
+    }
+    let stdout_s = out.stdout_str() catch { "" }
+    let stderr_s = out.stderr_str() catch { "" }
+    let (op, ol) = discover_alloc_str(stdout_s)
+    let (ep, el) = discover_alloc_str(stderr_s)
+    let code = if out.signaled && out.exit_code == 0 { 128 + out.signal_num } else { out.exit_code }
+    return DiscoverWorkerSlot {
+        suite_index: 0,
+        passed: !out.signaled && code == 0,
+        has_exit_code: true,
+        exit_code: code,
+        duration_ms: dur,
+        stdout_ptr: op, stdout_len: ol, stderr_ptr: ep, stderr_len: el,
+    }
+}
+
+fn discover_worker_entry(arg: *mut void) {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    let ctx = unsafe { ptr_load[DiscoverWorkerContext](scope.context, 0) }
+    let next = work_next()
+    while true {
+        let idx = unsafe { next(scope.queue) }
+        if idx < 0 { break }
+        let rel = unsafe { ptr_load[String](ctx.suites_rel_ptr, idx) }
+        let src = unsafe { ptr_load[String](ctx.suites_src_ptr, idx) }
+        if let Some(arena) = ArenaMgr.try_unbounded() {
+            let mut slot = with (mem: arena) {
+                discover_exec_one(ctx.root, ctx.compiler, rel, src,
+                    ctx.timeout_ms, ctx.timeout_text, ctx.slot_dir, ctx.shared_slots)
+            }
+            slot.suite_index = idx
+            unsafe { ptr_store[DiscoverWorkerSlot](ctx.results_ptr + idx * ctx.slot_stride, 0, slot) }
+            arena.destroy()
+        } else {
+            let mut slot = discover_exec_one(ctx.root, ctx.compiler, rel, src,
+                ctx.timeout_ms, ctx.timeout_text, ctx.slot_dir, ctx.shared_slots)
+            slot.suite_index = idx
+            unsafe { ptr_store[DiscoverWorkerSlot](ctx.results_ptr + idx * ctx.slot_stride, 0, slot) }
+        }
+    }
+}
+
+fn discover_stage_family(root: String, family: String, temp_dir: String,
+                         suites_rel: []String, mut suites_source: Vec[String]) {
+    let test_prefix = "tests/" + family + "/"
+    let mut has_any = false
+    for rel in suites_rel {
+        if starts_with(rel, test_prefix) && host_path_dirname(rel) == "tests/" + family {
+            has_any = true
+            break
+        }
+    }
+    if !has_any { return }
+    let mod_dir = host_path_join(host_path_join(root, "compiler"), family)
+    if !discover_is_dir(mod_dir) { return }
+    let dst_dir = host_path_join(temp_dir, family)
+    if !hps_create_directory(dst_dir) { return }
+    if let Ok(mod_names) = discover_list_names(mod_dir) {
+        for name in mod_names.as_slice() {
+            if ends_with(name, ".kova") {
+                let text = driver_tool_read(host_path_join(mod_dir, name)) catch { continue }
+                let _ = driver_tool_write(host_path_join(dst_dir, name), text)
+            }
+        }
+    }
+    let mut i: i64 = 0
+    while i < suites_rel.len() {
+        let rel = suites_rel[i]
+        if starts_with(rel, test_prefix) && host_path_dirname(rel) == "tests/" + family {
+            let text = driver_tool_read(host_path_join(root, rel)) catch { i += 1; continue }
+            let dst = host_path_join(dst_dir, host_path_basename(rel))
+            if driver_tool_write(dst, text).is_ok() {
+                let _ = suites_source.set(i, dst)
+            }
+        }
+        i += 1
+    }
+}
+
+fn discover_run_sequential(root: String, suites_rel: []String, suites_source: []String,
+                           compiler: String, slot_dir: String, shared_slots: i64,
+                           timeout_ms: i64, timeout_text: String, mut out: Vec[DiscoverSuiteResult]) {
+    let mut i: i64 = 0
+    while i < suites_rel.len() {
+        let rel = suites_rel[i]
+        let src = suites_source[i]
+        let slot = discover_exec_one(root, compiler, rel, src, timeout_ms, timeout_text, slot_dir, shared_slots)
+        let stdout_s = discover_take_slot_str(slot.stdout_ptr, slot.stdout_len)
+        let stderr_s = discover_take_slot_str(slot.stderr_ptr, slot.stderr_len)
+        out.push(DiscoverSuiteResult {
+            suite: rel, passed: slot.passed, has_exit_code: slot.has_exit_code,
+            exit_code: slot.exit_code, duration_ms: slot.duration_ms,
+            stdout: stdout_s, stderr: stderr_s,
+        })
+        i += 1
+    }
+}
+
+fn discover_run_all(root: String, suites_rel: []String, compiler: String,
+                    budget: DiscoverJobBudget, timeout_ms: i64, timeout_text: String) -> Vec[DiscoverSuiteResult] {
+    let mut out = Vec[DiscoverSuiteResult].new()
+    let count = suites_rel.len()
+    if count == 0 { return move out }
+    let staging = scratch_directory()
+    defer { if staging != "" { discover_remove_tree(staging) } }
+    let mut suites_source = Vec[String].with_capacity(count)
+    for rel in suites_rel { suites_source.push(rel) }
+    if staging != "" {
+        discover_stage_family(root, "dev_cache", staging, suites_rel, mut suites_source)
+        discover_stage_family(root, "compile_baseline", staging, suites_rel, mut suites_source)
+    }
+    let slot_dir = discover_slot_directory()
+    let slot_stride = builtin.size_of[DiscoverWorkerSlot]()
+    let mut allocator = SystemAllocator.create()
+    let results_layout = Layout { size: slot_stride * count, align: builtin.align_of[DiscoverWorkerSlot]() }
+    let results_ptr = allocator.alloc(results_layout) catch { 0 }
+    if results_ptr == 0 || budget.workers <= 1 {
+        if results_ptr != 0 { allocator.free(results_ptr, results_layout) }
+        discover_run_sequential(root, suites_rel, suites_source.as_slice(), compiler, slot_dir, budget.shared_slots, timeout_ms, timeout_text, mut out)
+        return move out
+    }
+    defer allocator.free(results_ptr, results_layout)
+    for i in 0..count {
+        unsafe {
+            ptr_store[DiscoverWorkerSlot](results_ptr + i * slot_stride, 0, DiscoverWorkerSlot {
+                suite_index: i, passed: false, has_exit_code: false, exit_code: 0,
+                duration_ms: 0, stdout_ptr: 0, stdout_len: 0, stderr_ptr: 0, stderr_len: 0,
+            })
+        }
+    }
+    let ctx_layout = Layout { size: builtin.size_of[DiscoverWorkerContext](), align: builtin.align_of[DiscoverWorkerContext]() }
+    let ctx_ptr = allocator.alloc(ctx_layout) catch { 0 }
+    if ctx_ptr == 0 {
+        discover_run_sequential(root, suites_rel, suites_source.as_slice(), compiler, slot_dir, budget.shared_slots, timeout_ms, timeout_text, mut out)
+        return move out
+    }
+    defer allocator.free(ctx_ptr, ctx_layout)
+    let rel_ptr = unsafe { builtin.lossy_to[i64](builtin.addr(suites_rel.as_ptr())) }
+    let src_ptr = unsafe { builtin.lossy_to[i64](builtin.addr(suites_source.as_slice().as_ptr())) }
+    unsafe {
+        ptr_store[DiscoverWorkerContext](ctx_ptr, 0, DiscoverWorkerContext {
+            root: root, compiler: compiler, suites_rel_ptr: rel_ptr, suites_src_ptr: src_ptr,
+            timeout_ms: timeout_ms, timeout_text: timeout_text, slot_dir: slot_dir,
+            shared_slots: budget.shared_slots, results_ptr: results_ptr, slot_stride: slot_stride,
+        })
+    }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { discover_worker_entry(arg) }
+    let run = native_workers()
+    let dispatched = unsafe { run(count, budget.workers, ctx_ptr, entry) }
+    if !dispatched {
+        discover_run_sequential(root, suites_rel, suites_source.as_slice(), compiler, slot_dir, budget.shared_slots, timeout_ms, timeout_text, mut out)
+        return move out
+    }
+    for i in 0..count {
+        let slot = unsafe { ptr_load[DiscoverWorkerSlot](results_ptr + i * slot_stride, 0) }
+        let stdout_s = discover_take_slot_str(slot.stdout_ptr, slot.stdout_len)
+        let stderr_s = discover_take_slot_str(slot.stderr_ptr, slot.stderr_len)
+        out.push(DiscoverSuiteResult {
+            suite: suites_rel[i], passed: slot.passed, has_exit_code: slot.has_exit_code,
+            exit_code: slot.exit_code, duration_ms: slot.duration_ms,
+            stdout: stdout_s, stderr: stderr_s,
+        })
+    }
+    return move out
+}
+
+fn discover_format_seconds(ms: i64) -> String {
+    let clamped = if ms < 0 { 0 } else { ms }
+    let secs = clamped / 1000
+    let rem = clamped % 1000
+    let frac = if rem < 10 { "00" + i64_text(rem) }
+        else if rem < 100 { "0" + i64_text(rem) }
+        else { i64_text(rem) }
+    return i64_text(secs) + "." + frac
+}
+
+fn discover_render_text(results: []DiscoverSuiteResult, budget: Option[DiscoverJobBudget]) -> String {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    if let Some(b) = budget {
+        buf_push_str(out, i64_text(b.workers) + " test workers, " + i64_text(b.shared_slots) + " shared slots (" + b.source + ")\n")
+    }
+    let mut passed: i64 = 0
+    let mut failed: i64 = 0
+    let mut sum_ms: i64 = 0
+    for r in results {
+        if r.passed { passed += 1 } else { failed += 1 }
+        sum_ms += r.duration_ms
+        buf_push_str(out, (if r.passed { "PASS " } else { "FAIL " }) + r.suite + " (" + discover_format_seconds(r.duration_ms) + "s)\n")
+    }
+    buf_push_str(out, i64_text(passed) + " passed, " + i64_text(failed) + " failed, " +
+        i64_text(results.len()) + " total in " + discover_format_seconds(sum_ms) + "s\n")
+    for r in results {
+        if !r.passed {
+            let detail = trim(r.stderr)
+            if detail != "" {
+                buf_push_str(out, "\n[FAIL] " + r.suite + "\n" + detail + "\n")
+            }
+        }
+    }
+    return copy_string(buf_as_str(out))
+}
+
+fn discover_render_json(results: []DiscoverSuiteResult, budget: Option[DiscoverJobBudget], wall_ms: i64) -> String {
+    let mut passed: i64 = 0
+    let mut failed: i64 = 0
+    let mut sum_ms: i64 = 0
+    for r in results {
+        if r.passed { passed += 1 } else { failed += 1 }
+        sum_ms += r.duration_ms
+    }
+    let mut j = JsonBuilder.create()
+    defer j.close()
+    j.begin_object()
+    j.begin_field_array("results")
+    for r in results {
+        j.begin_object()
+        j.field_raw("duration_seconds", discover_format_seconds(r.duration_ms))
+        if r.has_exit_code { j.field_i64("exit_code", r.exit_code) } else { j.field_raw("exit_code", "null") }
+        j.field_bool("passed", r.passed)
+        j.field_str("stderr", r.stderr)
+        j.field_str("stdout", r.stdout)
+        j.field_str("suite", r.suite)
+        j.end_object()
+    }
+    j.end_array()
+    j.begin_field_object("summary")
+    j.field_raw("duration_seconds", discover_format_seconds(sum_ms))
+    j.field_i64("failed", failed)
+    j.begin_field_array("failures")
+    for r in results {
+        if !r.passed {
+            j.begin_object()
+            if r.has_exit_code { j.field_i64("exit_code", r.exit_code) } else { j.field_raw("exit_code", "null") }
+            j.field_str("stderr", r.stderr)
+            j.field_str("suite", r.suite)
+            j.end_object()
+        }
+    }
+    j.end_array()
+    if let Some(b) = budget {
+        j.begin_field_object("job_budget")
+        j.field_i64("shared_slots", b.shared_slots)
+        j.field_str("source", b.source)
+        j.field_i64("workers", b.workers)
+        j.end_object()
+    }
+    j.field_i64("passed", passed)
+    j.field_i64("schema_version", 1)
+    j.field_i64("suites", results.len())
+    j.field_raw("wall_seconds", discover_format_seconds(wall_ms))
+    j.end_object()
+    j.end_object()
+    return j.finish() + "\n"
+}
+
+fn discover_resolve_compiler(root: String, explicit: String, self_compiler: String) -> Result[String, String] {
+    if explicit != "" {
+        let candidate = if path_is_abs(explicit) { explicit } else { host_path_join(root, explicit) }
+        let real = hps_real(candidate)
+        if real == "" || !hps_regular(real) {
+            return Err("compiler does not exist: " + candidate)
+        }
+        return Ok(real)
+    }
+    let host_exe = unsafe { keel_rt_host_executable() }
+    if host_exe != "" {
+        let real_host = hps_real(host_exe)
+        if real_host != "" && hps_regular(real_host) {
+            return Ok(real_host)
+        }
+    }
+    if self_compiler != "" {
+        let real_self = hps_real(self_compiler)
+        if real_self != "" && hps_regular(real_self) {
+            return Ok(real_self)
+        }
+        return Ok(hps_canonical(self_compiler))
+    }
+    return Err("no kova found; pass --compiler")
+}
+
+pub fn driver_test_discover_cli(argv: []String, compiler: String,
+                                out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let opts = discover_parse_options(argv) catch error {
+        return driver_write("kova test --discover: " + error + "\n", err, DRIVER_USAGE)
+    }
+    if opts.help {
+        return driver_write(driver_test_discover_usage(), out, DRIVER_SUCCESS)
+    }
+    let discovered = discover_suites(opts.root, opts.suites.as_slice(), opts.filter_glob,
+        opts.default_discovery, opts.include_legacy) catch error {
+        return driver_write("kova test --discover: " + error + "\n", err, DRIVER_USAGE)
+    }
+    let sharded = discover_shard(discovered.as_slice(), opts.shard_index, opts.shard_total)
+    if opts.list_only {
+        if opts.json {
+            let mut j = JsonBuilder.create()
+            defer j.close()
+            j.begin_object()
+            j.field_bool("diff", false)
+            j.begin_field_array("files")
+            for s in sharded.as_slice() { j.elem_str(s) }
+            j.end_array()
+            j.field_i64("schema_version", 1)
+            j.end_object()
+            return driver_write(j.finish() + "\n", out, DRIVER_SUCCESS)
+        }
+        let buf = buf_new()
+        defer { unsafe { keel_buf_free(buf) } }
+        for s in sharded.as_slice() { buf_push_str(buf, s + "\n") }
+        return driver_write(copy_string(buf_as_str(buf)), out, DRIVER_SUCCESS)
+    }
+    if discovered.is_empty() {
+        return driver_write("kova test --discover: no pure-Kova test suites matched\n", err, DRIVER_USAGE)
+    }
+    let started = unsafe { keel_monotonic_now_ns() }
+    let mut budget: Option[DiscoverJobBudget] = None
+    let results = if opts.check_only {
+        let mut checked = Vec[DiscoverSuiteResult].new()
+        for rel in sharded.as_slice() {
+            checked.push(discover_check_suite(opts.root, host_path_join(opts.root, rel), rel))
+        }
+        move checked
+    } else if sharded.is_empty() {
+        Vec[DiscoverSuiteResult].new()
+    } else {
+        let resolved_compiler = discover_resolve_compiler(opts.root, opts.compiler, compiler) catch error {
+            return driver_write("kova test --discover: " + error + "\n", err, DRIVER_USAGE)
+        }
+        let force = opts.force_parallel || (env_get("KOVA_TEST_FORCE_PARALLEL") ?? { "" }) == "1"
+        let b = discover_select_budget(opts.root, resolved_compiler, opts.parallel, sharded.len(), force)
+        budget = Some(b)
+        discover_run_all(opts.root, sharded.as_slice(), resolved_compiler, b, opts.timeout_ms, opts.timeout_text)
+    }
+    let wall_ms = (unsafe { keel_monotonic_now_ns() } - started) / 1000000
+    let mut failed: i64 = 0
+    for r in results.as_slice() { if !r.passed { failed += 1 } }
+    let text = if opts.json {
+        discover_render_json(results.as_slice(), budget, if wall_ms < 0 { 0 } else { wall_ms })
+    } else {
+        discover_render_text(results.as_slice(), budget)
+    }
+    return driver_write(text, out, if failed == 0 { DRIVER_SUCCESS } else { DRIVER_FAILURE })
+}

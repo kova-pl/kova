@@ -630,7 +630,7 @@ class WorkflowCacheTests(unittest.TestCase):
                                      step.get("name") == "Run discovered pure-Kova test suites")
                     self.assertEqual(
                         discovery["run"],
-                        'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+                        '"$BUILD_DIR/kova" test --discover '
                         '--parallel 4 --timeout 300',
                     )
                     self.assertFalse(any("verify_stage1_parity.sh" in step.get("run", "")
@@ -642,7 +642,7 @@ class WorkflowCacheTests(unittest.TestCase):
                                      step.get("name") == "Run discovered pure-Kova test suites")
                     self.assertEqual(
                         discovery["run"],
-                        'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+                        '"$BUILD_DIR/kova" test --discover '
                         "--force-parallel --parallel 3 --timeout 300",
                     )
 
@@ -888,7 +888,7 @@ class WorkflowCacheTests(unittest.TestCase):
                          if step.get("name") == "Run discovered pure-Kova test suites")
         self.assertEqual(
             discovery["run"],
-            'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+            '"$BUILD_DIR/kova" test --discover '
             "--force-parallel --parallel 3 --timeout 300",
         )
 

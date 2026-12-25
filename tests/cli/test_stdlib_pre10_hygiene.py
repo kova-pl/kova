@@ -13,7 +13,58 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from generate_std_query_index import mask_keel_source, scan_std
+from dataclasses import dataclass
+from audit_std_core_boundaries import mask_keel_source
+
+
+@dataclass(frozen=True)
+class _IndexExport:
+    owner: str
+    name: str
+    kind: str
+    signature: str
+    trait: str = ""
+
+
+def _load_l0_sources_from_query_index(root: Path):
+    policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
+    compiler = Path(os.environ.get("KOVA_BIN", root / "build/kova")).resolve()
+    index_path = None
+    for base in (compiler.parent, compiler.parent.parent, root / "build"):
+        candidate = base / "index" / "std_query.index"
+        if candidate.is_file():
+            index_path = candidate
+            break
+    if index_path is None:
+        with tempfile.TemporaryDirectory(prefix="kova-hygiene-idx-") as tmp:
+            out = Path(tmp) / "std_query.index"
+            ex = Path(tmp) / "std_query_examples.kova"
+            subprocess.run(
+                [str(compiler), "query", "--reindex", "--root", str(root),
+                 "--out", str(out), "--doc-examples", str(ex)],
+                cwd=root, check=True, capture_output=True, text=True, timeout=60,
+            )
+            doc = json.loads(out.read_text(encoding="utf-8"))
+    else:
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+    l0 = {}
+    for record in doc["records"]:
+        row = record[0]
+        rel_str = row.get("file") or ""
+        if not rel_str.startswith("std/"):
+            continue
+        rel = Path(rel_str)
+        top_pkg = ".".join(rel.parts[:2])
+        if policy["packages"].get(top_pkg, {}).get("tier") != "TIER1_FREEZE":
+            continue
+        pkg = policy.get("query_files", {}).get(rel_str, row["module"])
+        _, exports = l0.setdefault(rel, (pkg, set()))
+        owner = row.get("owner") or ""
+        name = row["symbol"].rsplit(".", 1)[-1]
+        sig = row.get("signature", "")
+        trait = row.get("trait") or ""
+        exports.add(_IndexExport(owner, name, row["kind"], sig, trait))
+    return l0
 
 
 PROGRAM = """\
@@ -160,12 +211,7 @@ fn main() -> i64 {
 class StdlibPre10HygieneTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        policy = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())
-        cls.l0_sources = {
-            path: (package, exports)
-            for path, (package, exports, _) in scan_std(ROOT)[0].items()
-            if policy["packages"][".".join(path.parts[:2])]["tier"] == "TIER1_FREEZE"
-        }
+        cls.l0_sources = _load_l0_sources_from_query_index(ROOT)
 
     def test_l0_symbol_budget(self):
         # Count names a caller can import, deduplicated across facades.

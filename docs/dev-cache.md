@@ -1,8 +1,8 @@
 # Fast Local Development Cache
 
-`scripts/kova_dev.py` keeps day-to-day Kova builds fast by reusing four
+`kova dev` keeps day-to-day Kova builds fast by reusing four
 content-addressed artifacts instead of rebuilding the compiler, LLVM bridge,
-and C runtime on every worktree. It is a Python 3 standard-library CLI and
+and C runtime on every worktree. It is built natively into the `kova` binary and
 works on macOS, Linux and Windows.
 
 The cache is content based, not commit based. Editing docs, tests, or scripts
@@ -45,18 +45,18 @@ source inputs match.
 
 ```sh
 # What is warm right now? (text or --json)
-python3 scripts/kova_dev.py status
-python3 scripts/kova_dev.py status --json
+kova dev status
+kova dev status --json
 
 # Build the host release preset, restoring caches when possible.
-python3 scripts/kova_dev.py build
+kova dev build
 
 # Build and run CTest plus the discovered pure-Kova suites in parallel.
-python3 scripts/kova_dev.py test --parallel 8
+kova dev test --parallel 8
 
 # Only the compiled-language suites, or only discovered .kova suites.
-python3 scripts/kova_dev.py test --suite ctest
-python3 scripts/kova_dev.py test --suite kova --filter 'tests/std_*/*.kova'
+kova dev test --suite ctest
+kova dev test --suite kova --filter 'tests/std_*/*.kova'
 ```
 
 `build` auto-detects `macos-arm64-release`, `linux-x64-release`, or
@@ -195,13 +195,13 @@ macOS ARM64 with `python3 tests/tooling/test_hotpatch_codesign.py <kova> --bench
 
 ```sh
 # Keep the three newest generations per layer (the default).
-python3 scripts/kova_dev.py clean
+kova dev clean
 
 # Keep two.
-python3 scripts/kova_dev.py clean --keep 2
+kova dev clean --keep 2
 
 # Remove the local dev-cache (Stage-0 plus layer slots).
-python3 scripts/kova_dev.py clean --all
+kova dev clean --all
 ```
 
 ## Shared CAS quota and leases
@@ -210,10 +210,10 @@ The shared CAS is bounded by a sliding quota (2 GiB by default):
 
 ```sh
 # Preview the oldest-first eviction without changing any file.
-python3 scripts/kova_dev.py cache-gc --dry-run
+kova dev cache-gc --dry-run
 
 # Evict down to 2 GiB, recovering stale locks and temp files as it goes.
-python3 scripts/kova_dev.py cache-gc --max-mib 2048
+kova dev cache-gc --max-mib 2048
 ```
 
 `cache-gc` treats an actively held advisory lock under `locks/` (or a live

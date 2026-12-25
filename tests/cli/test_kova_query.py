@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,61 @@ LOOKUPS = (
 )
 INDEX_NAME = "std_query.index"
 EXAMPLES_NAME = "std_query_examples.kova"
-sys.path.insert(0, str(ROOT / "scripts"))
-import generate_std_query_index as generator
+HAN_RE = re.compile(r"[\u3400-\u9fff]+")
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def intent_terms(text):
+    words = re.findall(r"[a-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text).lower())
+    yield from words
+    for run in HAN_RE.findall(text):
+        for i in range(len(run) - 1):
+            yield run[i:i + 2]
+
+
+def recipe_sources(root):
+    sources = [*(root / "std/recipes").glob("*.kova"), *(root / "x").glob("*/recipes/*.kova")]
+    return sorted(sources, key=lambda path: (path.name, path))
+
+
+def fixture_index_bytes(rows, version):
+    """Minimal fixture serializer for negative checksum/stale-index tests."""
+    payload = bytearray()
+    directory = []
+    spans = {}
+    for key, rows_at_key in sorted(rows.items()):
+        if isinstance(rows_at_key, str):
+            directory.append(f"{encoded(key)}:{encoded(rows_at_key)}")
+            continue
+        offsets = []
+        for row in rows_at_key:
+            public = {k: v for k, v in row.items() if not k.startswith("_")}
+            parts = [public, row.get("_code") or "\n", row.get("_contract", ["value", "copy", "infallible"])]
+            record = ",\t".join(map(encoded, parts)).encode()
+            if record not in spans:
+                if payload:
+                    payload.extend(b",\n")
+                payload.extend(b"[")
+                spans[record] = f"{len(payload)}:{len(record)}"
+                payload.extend(record)
+                payload.extend(b"]")
+            offsets.append(spans[record])
+        directory.append(f'{encoded(key)}:"{",".join(offsets)}"')
+    directory_bytes = (",\n".join(directory) + "\n").encode("utf-8")
+    header = (f'{{"schema_version":2,"version":{encoded(version)},'
+              f'"sdk_id":"query-v3-{version}","fingerprint":"0000000000000000","directory_bytes":{len(directory_bytes)},'
+              f'"payload_bytes":{len(payload)},\n"directory":{{\n').encode("ascii")
+    data = header + directory_bytes + b'},\n"records":[\n' + payload + b"\n]}\n"
+    checksum = 0xcbf29ce484222325
+    end = len(data) & ~7
+    for word, in struct.iter_unpack("<Q", memoryview(data)[len(header) & ~7:end]):
+        checksum = ((checksum ^ word) * 1099511628211) & 0xffffffffffffffff
+    for byte in data[end:]:
+        checksum = ((checksum ^ byte) * 1099511628211) & 0xffffffffffffffff
+    return data.replace(b"0000000000000000", f"{checksum:016x}".encode(), 1)
 
 
 def find_file(name):
@@ -96,151 +150,81 @@ class QueryIndexTests(unittest.TestCase):
         self.assertIn("-name '*.mjs'", (scripts / "package_release.sh").read_text())
         self.assertIn("'runtime', 'std', 'x', 'index'", (scripts / "install.ps1").read_text())
 
-    def test_surface_filter_handles_attributes_ffi_and_private_owners(self):
-        source = """
-package std.sample
-import std.internal.sample.{HiddenType as Restricted}
-pub fn restricted() -> Restricted {}
-// pub fn commented() {}
-@internal
-@note(
-    "another attribute"
-)
-pub struct Secret {}
-impl Secret { pub fn new() -> Secret {} }
-pub extern "C" fn c_entry() -> i64
-extern "C" pub fn c_entry_two() -> i64
-pub fn __underscore() {}
-pub fn _private_spelling() {}
-@io @must_use pub fn visible(Secret: i64) -> i64 {}
-pub fn leaks() -> Secret {}
-pub enum Visible { Ready(i64), @internal Hidden, @doc(hidden) Suppressed, Done, __Ghost }
-impl Visible {
-    pub fn uses(self, value: Restricted) {}
-    @internal
-    @pure
-    pub fn hidden(self) {}
-    /// pub fn documentary()
-    pub fn read(self) -> i64 { return 1 }
-}
-"""
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "contracts").mkdir()
-            (root / "contracts/std_core_manifest.json").write_text(
-                json.dumps({"query_files": {"std/sample/sample.kova": "std.sample"}, "packages": {"std.sample": {"tier": "TIER1_FREEZE"}}}), encoding="utf-8"
-            )
-            (root / "std/sample").mkdir(parents=True)
-            (root / "std/sample/sample.kova").write_text(source, encoding="utf-8")
-            (root / "std/sample/unknown.kova").write_text("package std.sample\npub fn leaked() {}")
-            modules = generator.public_modules(root)
-            self.assertNotIn("std.sample.unknown", modules)
-            self.assertIn("@io @must_use pub fn visible(Secret: i64) -> i64",
-                          [row.signature for _, row in modules["std.sample"]])
-        self.assertEqual(
-            {(row.owner, row.name) for _, row in modules["std.sample"]},
-            {("", "visible"), ("", "Visible"), ("Visible", "Ready"), ("Visible", "Done"), ("Visible", "read")},
+    def test_native_reindex_and_check_index_reproducibility(self):
+        if not BIN.is_file():
+            self.skipTest(f"KOVA_BIN does not exist: {BIN}")
+        check = subprocess.run(
+            [str(BIN), "query", "--check-index", "--root", str(ROOT)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
         )
-
-    def test_experimental_scanner(self):
-        source = """
-// @experimental(reason: "comment")
-pub fn stable() {}
-@experimental(reason: "unstable")
-@pure
-pub fn preview() {}
-pub fn after() {}
-"""
-        exports, _ = generator.scan_exports(source, generator.mask_keel_source(source))
-        self.assertEqual({e.name: generator.result("std.sample", e)["stability"] for e in exports},
-                         {"stable": "stable", "preview": "experimental", "after": "stable"})
-
-    def test_scanner_preserves_fields_traits_and_nested_generics(self):
-        source = """
-pub fn ok(_unused: i64) {}
-pub struct Wrapper[T] { pub value: Map[String, T], private_value: T }
-pub trait Read { fn read(self) -> i64 }
-impl[T] Read for Wrapper[Option[T]] { fn read(self) -> i64 { return 0 } }
-impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
-"""
-        exports, _ = generator.scan_exports(source, generator.mask_keel_source(source), "std/sample.kova")
-        self.assertEqual({(e.owner, e.name, e.trait) for e in exports}, {
-            ("", "ok", ""), ("", "Wrapper", ""), ("Wrapper", "value", ""),
-            ("", "Read", ""), ("Read", "read", "Read"), ("Wrapper", "read", "Read"),
-            ("Wrapper", "unwrap", ""),
-        })
-        field, = (e for e in exports if e.kind == "field")
-        self.assertEqual((field.signature, field.file, field.line), ("value: Map[String, T]", "std/sample.kova", 3))
-
-    def test_scanner_covers_all_std_implementations(self):
-        scanned = set()
-        declared = set()
-        for path in (ROOT / "std").rglob("*.kova"):
-            source = path.read_text(encoding="utf-8")
-            masked = generator.mask_keel_source(source)
-            exports, _ = generator.scan_exports(source, masked, path.relative_to(ROOT).as_posix())
-            scanned.update((e.file, e.trait, e.owner) for e in exports if e.trait and e.owner != e.trait)
-            for trait, owner in re.findall(r"(?m)^impl(?:\[[^\n]*?\])?\s+(\w+)\s+for\s+(\w+)", masked):
-                declared.add((path.relative_to(ROOT).as_posix(), trait, owner))
-        self.assertEqual(scanned, declared)
-
-    def test_index_is_reproducible(self):
-        rows, examples = generator.build_rows(ROOT)
-        for module in ("simd", "bits", "math", "mem", "derive", "meta", "par"):
-            self.assertTrue(rows[f"d:std.{module}"])
-        self.assertEqual(rows["e:std.collections.hashmap"][0]["symbol"], "std.collections.HashMap")
-        vec, = rows["e:std.collections.vec"]
-        self.assertIn(".drop()", vec["card"]["cleanup"])
-        self.assertIn("drop(move self) -> void", vec["_members"])
-        self.assertNotIn("i:std.err.isolationbody.isolationcall", rows)
-        self.assertNotIn("e:contextlayout.write_record", rows)
-        version = generator.VERSION.search((ROOT / "compiler/kova_s1.kova").read_text())[1]
-        first = generator.index_bytes(rows, version)
-        for name in (b"KeyDependencies", b"CoMutex", b"IsolationBody", b"IsolationCall"):
-            self.assertFalse(name in first, name)
-        self.assertEqual(first, generator.index_bytes(dict(reversed(list(rows.items()))), version))
-        if BIN.is_file():
-            self.assertTrue(first == find_file(INDEX_NAME).read_bytes(),
-                            "the compiler's offline index is stale for this SDK surface")
-        index = json.loads(first)
-        self.assertEqual(index["schema_version"], 2)
-        self.assertRegex(index["fingerprint"], r"^[0-9a-f]{16}$")
-        self.assertEqual(index["version"], version)
-        keys = list(index["directory"])
-        self.assertEqual(keys, sorted(set(keys)))
-        directory, payload = first.split(b'"directory":{\n', 1)[1].split(b'},\n"records":[\n', 1)
-        self.assertEqual(index["directory_bytes"], len(directory))
-        self.assertEqual(index["payload_bytes"], len(payload) - len(b"\n]}\n"))
-        spans = {span for key, offsets in index["directory"].items()
-                 if not key.startswith(("s:", "r:")) for span in offsets.split(",")}
-        self.assertEqual(len(spans), len(index["records"]))
-        for span, record in zip(sorted(spans, key=lambda span: int(span.split(":")[0])), index["records"]):
-            start, size = map(int, span.split(":"))
-            self.assertEqual(json.loads(b"[" + payload[start:start + size] + b"]"), record)
-        self.assertGreater(len(examples), 100)
-        count = 0
-        for row, text, contract, *expanded in index["records"]:
-            self.assertNotRegex(json.dumps(row), r"\b_\w+\b(?!\s*:)|\bstd\.(internal|contracts)\b|@internal|\bextern\b")
-            card = row.get("card")
-            if card:
-                count += 1
-                members, fields = expanded
-                self.assertEqual(card["total_members"], len(members))
-                self.assertEqual(fields[:len(card["fields"])], card["fields"])
-                self.assertLessEqual(len(text.encode()), 450, row["symbol"])
-                self.assertLessEqual(len(generator.encoded(card).encode()), 450, row["symbol"])
-                self.assertLessEqual(len(card["members"]), 3)
-        self.assertGreater(count, 100)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        bare = subprocess.run(
+            [str(BIN), "query", "--reindex", "--root", str(ROOT)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(bare.returncode, 2, bare.stdout + bare.stderr)
+        with tempfile.TemporaryDirectory() as temp:
+            out_a = Path(temp) / "a" / INDEX_NAME
+            ex_a = Path(temp) / "a" / EXAMPLES_NAME
+            out_b = Path(temp) / "b" / INDEX_NAME
+            ex_b = Path(temp) / "b" / EXAMPLES_NAME
+            for out_path, ex_path in ((out_a, ex_a), (out_b, ex_b)):
+                res = subprocess.run(
+                    [str(BIN), "query", "--reindex", "--root", str(ROOT),
+                     "--out", str(out_path), "--doc-examples", str(ex_path)],
+                    cwd=ROOT, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            first = out_a.read_bytes()
+            self.assertEqual(first, out_b.read_bytes())
+            self.assertEqual(ex_a.read_bytes(), ex_b.read_bytes())
+            self.assertEqual(
+                out_a.with_name("std_query_recipes.index").read_bytes(),
+                out_b.with_name("std_query_recipes.index").read_bytes(),
+            )
+            self.assertEqual(first, find_file(INDEX_NAME).read_bytes(),
+                             "the compiler's offline index is stale for this SDK surface")
+            for name in (b"KeyDependencies", b"CoMutex", b"IsolationBody", b"IsolationCall"):
+                self.assertFalse(name in first, name)
+            index = json.loads(first)
+            self.assertEqual(index["schema_version"], 2)
+            self.assertRegex(index["fingerprint"], r"^[0-9a-f]{16}$")
+            keys = list(index["directory"])
+            self.assertEqual(keys, sorted(set(keys)))
+            for module in ("simd", "bits", "math", "mem", "derive", "meta", "par"):
+                self.assertIn(f"d:std.{module}", index["directory"])
+            self.assertNotIn("i:std.err.isolationbody.isolationcall", index["directory"])
+            self.assertNotIn("e:contextlayout.write_record", index["directory"])
+            directory, payload = first.split(b'"directory":{\n', 1)[1].split(b'},\n"records":[\n', 1)
+            self.assertEqual(index["directory_bytes"], len(directory))
+            self.assertEqual(index["payload_bytes"], len(payload) - len(b"\n]}\n"))
+            spans = {span for key, offsets in index["directory"].items()
+                     if not key.startswith(("s:", "r:")) for span in offsets.split(",")}
+            self.assertEqual(len(spans), len(index["records"]))
+            for span, record in zip(sorted(spans, key=lambda span: int(span.split(":")[0])), index["records"]):
+                start, size = map(int, span.split(":"))
+                self.assertEqual(json.loads(b"[" + payload[start:start + size] + b"]"), record)
+            count = 0
+            for row, text, contract, *expanded in index["records"]:
+                self.assertNotRegex(json.dumps(row), r"\b_\w+\b(?!\s*:)|\bstd\.(internal|contracts)\b|@internal|\bextern\b")
+                card = row.get("card")
+                if card:
+                    count += 1
+                    members, fields = expanded
+                    self.assertEqual(card["total_members"], len(members))
+                    self.assertEqual(fields[:len(card["fields"])], card["fields"])
+                    self.assertLessEqual(len(text.encode()), 450, row["symbol"])
+                    self.assertLessEqual(len(encoded(card).encode()), 450, row["symbol"])
+                    self.assertLessEqual(len(card["members"]), 3)
+            self.assertGreater(count, 100)
 
     def test_bilingual_index_is_bound_to_symbol_surface(self):
-        rows, _ = generator.build_rows(ROOT)
         symbols = find_file(INDEX_NAME).read_bytes()
         self.assertLessEqual(len(symbols), 7_000_000)
         header = json.loads(symbols)
         sdk = header["version"] + "-" + header["fingerprint"]
-        data = generator.recipe_index(ROOT, rows, sdk)
+        data = find_file("std_query_recipes.index").read_bytes()
         self.assertLessEqual(len(data), 300_000)
-        self.assertEqual(data, find_file("std_query_recipes.index").read_bytes())
         index = json.loads(data)
         self.assertEqual(index["sdk_id"], "query-v3-" + sdk)
         self.assertIn("w:重试", index["directory"])
@@ -248,16 +232,8 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         self.assertNotIn(b"std.obs.counter:", data)
         self.assertNotIn(b"std.obs.Counter", symbols)
         self.assertNotIn(b"e:std.obs.counter", symbols)
-        self.assertEqual(len(index["records"]), len(generator.recipe_sources(ROOT)))
+        self.assertEqual(len(index["records"]), len(recipe_sources(ROOT)))
         self.assertEqual(int(index["directory"]["n:recipes"]), len(index["records"]))
-
-    def test_directory_keys_and_same_version_fingerprint(self):
-        for key in ['e:é', 'e:"quote', 'e:back\\slash', 'e:control\n']:
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                generator.index_bytes({key: []}, "same")
-        fingerprints = [json.loads(generator.index_bytes({"e:test": [{"symbol": name}]}, "same"))["fingerprint"]
-                        for name in ("First", "Second")]
-        self.assertNotEqual(*fingerprints)
 
     def test_query_index_is_outside_stage_a_inputs(self):
         build = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build"))
@@ -269,7 +245,7 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         tool = [ninja, "-C", str(build), "-t", "inputs"]
         stage_a = subprocess.check_output([*tool, f"stage1-bin/{executable}"], text=True)
         public = subprocess.check_output([*tool, "kova"], text=True)
-        for path in (INDEX_NAME, EXAMPLES_NAME, "generate_std_query_index.py", "std/http/server.kova", "x/toml/toml.kova"):
+        for path in (INDEX_NAME, EXAMPLES_NAME, "std/http/server.kova", "x/toml/toml.kova"):
             with self.subTest(path=path):
                 self.assertNotIn(path, stage_a)
                 self.assertIn(path, public)
@@ -405,7 +381,7 @@ class KovaQueryTests(unittest.TestCase):
         vec, = self.query_json("Vec")["results"]
         self.assertEqual(vec["scope"], "std")
         self.assertGreaterEqual(vec["card"]["total_members"], 40)
-        self.assertLessEqual(len(generator.encoded(vec["card"]).encode()), 450)
+        self.assertLessEqual(len(encoded(vec["card"]).encode()), 450)
         full, = self.query_json("--type", "Vec", "--full")["results"]
         methods = full["card"]["members"]
         self.assertEqual(len(methods), vec["card"]["total_members"])
@@ -529,7 +505,7 @@ class KovaQueryTests(unittest.TestCase):
     def test_external_recipes(self):
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp)
-            paths = generator.recipe_sources(ROOT)
+            paths = recipe_sources(ROOT)
             self.assertEqual({p.relative_to(ROOT).as_posix() for p in paths if ROOT / "x" in p.parents},
                              {"x/config/recipes/x_config_toml.kova", "x/resilience/recipes/x_resilience.kova"})
             self.assertEqual(len(paths), 20)
@@ -568,12 +544,12 @@ class KovaQueryTests(unittest.TestCase):
 
     def test_intent_cjk_punctuation_breaks_han_runs(self):
         spaced = "零拷贝 无分配"
-        expected_terms = list(generator.intent_terms(spaced))
+        expected_terms = list(intent_terms(spaced))
         expected = self.query_json("--intent", spaced, "--schema=3")
         for punctuation in "，。、：；？！（）“”—…":
             with self.subTest(punctuation=punctuation):
                 query = "零拷贝" + punctuation + "无分配"
-                self.assertEqual(list(generator.intent_terms(query)), expected_terms)
+                self.assertEqual(list(intent_terms(query)), expected_terms)
                 actual = self.query_json("--intent", query, "--schema=3")
                 self.assertEqual(actual["results"], expected["results"])
                 self.assertEqual(actual["suggestions"], expected["suggestions"])
@@ -594,7 +570,7 @@ class KovaQueryTests(unittest.TestCase):
             "w:零拷": "0:100,1:25",
             "w:拷贝": "1:25", "w:无分": "1:25", "w:分配": "1:25",
         }
-        fixture = pin_recipe_checksum(generator.index_bytes(rows, original["version"]),
+        fixture = pin_recipe_checksum(fixture_index_bytes(rows, original["version"]),
                                       original["fingerprint"], ("p:fs.write_atomic", "p:io.write_all"))
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -809,10 +785,10 @@ class KovaQueryTests(unittest.TestCase):
             original = index.read_bytes()
             # A self-consistent same-version pair must not outrank this compiler's SDK.
             version = json.loads(original)["version"]
-            stale = generator.index_bytes({"e:arc": [{"symbol": "OldArc"}]}, version)
+            stale = fixture_index_bytes({"e:arc": [{"symbol": "OldArc"}]}, version)
             stale_sdk = version + "-" + json.loads(stale)["fingerprint"]
             index.write_bytes(stale)
-            recipes.write_bytes(generator.index_bytes({"n:recipes": "0"}, stale_sdk))
+            recipes.write_bytes(fixture_index_bytes({"n:recipes": "0"}, stale_sdk))
             rejected = self.run_query("Arc", "--schema=3", "--json", status=1, cwd=root, binary=binary, env=env)
             self.assertEqual(json.loads(rejected.stdout)["schema_version"], 3)
             shared.write_bytes(original)
@@ -822,7 +798,7 @@ class KovaQueryTests(unittest.TestCase):
             shared.unlink()
             shared_recipes.unlink()
             index.write_bytes(original)
-            recipes.write_bytes(generator.index_bytes({"n:recipes": "0"}, json.loads(data)["version"]))
+            recipes.write_bytes(fixture_index_bytes({"n:recipes": "0"}, json.loads(data)["version"]))
             self.run_query(*lookup, status=1, cwd=root, binary=binary, env=env)
             recipes.write_bytes(data)
             directory = json.loads(original)["directory"]
