@@ -107,6 +107,8 @@ typedef struct {
     keel_exec_cache_t fibers;
     keel_ws_worker_stats_t stats;
     _Atomic uint64_t dispatch_count;
+    _Atomic uint64_t idle_wait_count;
+    _Atomic bool sleeping;
     /* One L1-hot handoff slot. Only the owning worker publishes into it;
      * thieves may claim it with an exchange when the deque is empty. */
     _Atomic(ready_task_t*) run_next;
@@ -1247,26 +1249,36 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
         return task;
     }
     if (*expired) return NULL;
-    keel_os_mutex_lock(&sched->admission.gate);
     for (;;) {
         obs_boundary(&worker->obs);
+        keel_os_mutex_lock(&sched->admission.gate);
         *expired = ready_deadline_pop_locked(sched, keel_monotonic_now_ns());
-        if (*expired || task || sched->stopped) break;
-        uint32_t epoch = kova_sched_park_begin(&sched->park);
+        if (*expired || sched->stopped) {
+            keel_os_mutex_unlock(&sched->admission.gate);
+            return NULL;
+        }
         uint64_t deadline = keel_deadline_next(&sched->deadlines);
-        worker->stats.sleeping = true;
+        uint32_t epoch = kova_sched_park_begin(&sched->park);
+        keel_os_mutex_unlock(&sched->admission.gate);
+
         task = worker_take(worker, &stolen);
         if (!task) {
-            ++worker->stats.idle_wait_count;
-            park_locked(sched, epoch, obs_wait_deadline(&worker->obs, deadline));
+            atomic_fetch_add_explicit(&worker->idle_wait_count, 1, memory_order_relaxed);
+            atomic_store_explicit(&worker->sleeping, true, memory_order_relaxed);
+            kova_sched_park_wait(&sched->park, epoch, obs_wait_deadline(&worker->obs, deadline));
+            atomic_store_explicit(&worker->sleeping, false, memory_order_relaxed);
         }
         kova_sched_park_end(&sched->park);
-        worker->stats.sleeping = false;
-        if (task) break;
+        if (task) {
+            worker_count_dispatch(worker, stolen);
+            return task;
+        }
+        task = worker_take(worker, &stolen);
+        if (task) {
+            worker_count_dispatch(worker, stolen);
+            return task;
+        }
     }
-    if (task) worker_count_dispatch(worker, stolen);
-    keel_os_mutex_unlock(&sched->admission.gate);
-    return task;
 }
 
 static void worker_main(void* arg) {
@@ -1316,6 +1328,9 @@ static size_t default_workers(void) {
 static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index, size_t max_tasks) {
     worker->sched = sched;
     worker->index = index;
+    atomic_init(&worker->dispatch_count, 0);
+    atomic_init(&worker->idle_wait_count, 0);
+    atomic_init(&worker->sleeping, false);
     atomic_init(&worker->run_next, NULL);
     if (!keel_exec_cache_init(&worker->fibers)) return false;
     size_t capacity = 32;
@@ -1433,7 +1448,7 @@ bool keel_ws_sched_pressure(keel_ws_sched_t* ws, RuntimePressureVector* out) {
     uint64_t running = 0;
     for (size_t i = 0; i < ws->ready.num_workers; ++i) {
         ws_worker_t* worker = &ws->ready.workers[i];
-        v.parks += worker->stats.idle_wait_count;
+        v.parks += atomic_load_explicit(&worker->idle_wait_count, memory_order_relaxed);
         keel_os_mutex_lock(&worker->obs.gate);
         const uint64_t* counts = worker->obs.phases;
         v.runqueue_depth += counts[KEEL_OBS_WAIT_READY];
@@ -1476,10 +1491,12 @@ size_t keel_ws_sched_reclaim_idle_stacks(keel_ws_sched_t* sched) {
 
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out) {
     if (!sched || !out || index >= sched->ready.num_workers) return false;
+    ws_worker_t* worker = &sched->ready.workers[index];
     keel_os_mutex_lock(&sched->ready.admission.gate);
-    *out = sched->ready.workers[index].stats;
-    out->dispatch_count = atomic_load_explicit(&sched->ready.workers[index].dispatch_count,
-                                               memory_order_relaxed);
+    *out = worker->stats;
+    out->dispatch_count = atomic_load_explicit(&worker->dispatch_count, memory_order_relaxed);
+    out->idle_wait_count = atomic_load_explicit(&worker->idle_wait_count, memory_order_relaxed);
+    out->sleeping = atomic_load_explicit(&worker->sleeping, memory_order_relaxed);
     keel_os_mutex_unlock(&sched->ready.admission.gate);
     return true;
 }
