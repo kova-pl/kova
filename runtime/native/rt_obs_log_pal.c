@@ -33,9 +33,9 @@ static log_state_t state;
 static keel_os_thread_t worker;
 static bool worker_started;
 #if defined(_WIN32)
-static HANDLE wake;
+static _Atomic(HANDLE) wake;
 #else
-static int wake[2] = {-1, -1};
+static _Atomic int wake[2] = {-1, -1};
 static pid_t owner_pid;
 #endif
 
@@ -58,25 +58,30 @@ void keel_obs_log_pal_flight(keel_obs_log_anchor_t anchor) {
 
 void keel_obs_log_pal_notify(void) {
 #if defined(_WIN32)
-    if (wake) SetEvent(wake);
+    HANDLE event = atomic_load_explicit(&wake, memory_order_acquire);
+    if (event) SetEvent(event);
 #else
-    if (wake[1] < 0) return;
+    int fd = atomic_load_explicit(&wake[1], memory_order_acquire);
+    if (fd < 0) return;
     const char ready = 1;
-    while (write(wake[1], &ready, 1) < 0 && errno == EINTR) {}
+    while (write(fd, &ready, 1) < 0 && errno == EINTR) {}
 #endif
 }
 
 bool keel_obs_log_pal_wait(void) {
 #if defined(_WIN32)
-    return wake && WaitForSingleObject(wake, INFINITE) == WAIT_OBJECT_0;
+    HANDLE event = atomic_load_explicit(&wake, memory_order_acquire);
+    return event && WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0;
 #else
-    struct pollfd ready = {.fd = wake[0], .events = POLLIN};
+    int fd = atomic_load_explicit(&wake[0], memory_order_acquire);
+    if (fd < 0) return false;
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
     int result;
     do { result = poll(&ready, 1, -1); } while (result < 0 && errno == EINTR);
     if (result <= 0 || !(ready.revents & POLLIN)) return false;
     char notifications[64];
     ssize_t consumed;
-    do { consumed = read(wake[0], notifications, sizeof(notifications)); }
+    do { consumed = read(fd, notifications, sizeof(notifications)); }
     while (consumed < 0 && errno == EINTR);
     return consumed > 0;
 #endif
@@ -104,13 +109,20 @@ static void shutdown_log(void) {
     if (owner_pid != getpid()) return;
 #endif
     keel_obs_log_stop();
-    if (worker_started) keel_os_thread_join(worker);
-    else drain(NULL);
+    if (worker_started) {
+        keel_os_thread_join(worker);
+        worker_started = false;
+    } else {
+        drain(NULL);
+    }
 #if defined(_WIN32)
-    if (wake) CloseHandle(wake);
+    HANDLE event = atomic_exchange_explicit(&wake, NULL, memory_order_acq_rel);
+    if (event) CloseHandle(event);
 #else
-    if (wake[0] >= 0) close(wake[0]);
-    if (wake[1] >= 0) close(wake[1]);
+    int write_fd = atomic_exchange_explicit(&wake[1], -1, memory_order_acq_rel);
+    int read_fd = atomic_exchange_explicit(&wake[0], -1, memory_order_acq_rel);
+    if (read_fd >= 0) close(read_fd);
+    if (write_fd >= 0) close(write_fd);
 #endif
 }
 
@@ -127,18 +139,21 @@ static void start_log(void) {
 #endif
     if (atexit(shutdown_log) != 0) return;
 #if defined(_WIN32)
-    wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!wake) return;
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!event) return;
+    atomic_store_explicit(&wake, event, memory_order_release);
 #else
-    if (pipe(wake) != 0) return;
-    if (fcntl(wake[0], F_SETFD, FD_CLOEXEC) == -1 ||
-        fcntl(wake[1], F_SETFD, FD_CLOEXEC) == -1 ||
-        fcntl(wake[1], F_SETFL, O_NONBLOCK) == -1) {
-        close(wake[0]);
-        close(wake[1]);
-        wake[0] = wake[1] = -1;
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(fds[1], F_SETFL, O_NONBLOCK) == -1) {
+        close(fds[0]);
+        close(fds[1]);
         return;
     }
+    atomic_store_explicit(&wake[0], fds[0], memory_order_release);
+    atomic_store_explicit(&wake[1], fds[1], memory_order_release);
 #endif
     worker_started = keel_os_thread_start(&worker, drain, NULL);
 }

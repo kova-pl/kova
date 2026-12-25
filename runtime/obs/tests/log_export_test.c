@@ -6,6 +6,8 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -29,6 +31,29 @@ static void* poll_contention_worker(void* raw) {
         (void)keel_obs_log_poll();
     }
     return NULL;
+}
+
+
+extern void keel_obs_log_stop(void);
+extern void keel_obs_log_pal_notify(void);
+
+static bool check_post_shutdown_fd_reuse;
+
+__attribute__((destructor))
+static void verify_no_write_to_reused_fd_after_shutdown(void) {
+    if (!check_post_shutdown_fd_reuse) return;
+    /* shutdown_log() ran during exit() atexit processing and closed wake[0..1].
+     * Opening a new pipe reuses those fd slots; repeated stop/notify must write 0 bytes. */
+    int probe[2];
+    assert(pipe(probe) == 0);
+    assert(fcntl(probe[0], F_SETFL, O_NONBLOCK) == 0);
+    keel_obs_log_stop();
+    keel_obs_log_pal_notify();
+    char buf[8];
+    ssize_t n = read(probe[0], buf, sizeof(buf));
+    assert(n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    close(probe[0]);
+    close(probe[1]);
 }
 
 int main(void) {
@@ -90,4 +115,5 @@ int main(void) {
     atomic_store_explicit(&contention.stop, true, memory_order_relaxed);
     assert(pthread_join(poller, NULL) == 0);
     keel_obs_log_set_manual_polling(false);
+    check_post_shutdown_fd_reuse = true;
 }
