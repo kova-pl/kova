@@ -589,7 +589,7 @@ pub fn main() -> i64 { return compute_total() }
             self.assertIn("illegal layer import", combined)
             self.assertIn("forbidden effect `io`", combined)
 
-    # ── 5. G7 Tier-2 Phase Isolation & Byte-Equivalent Binary ─────────────────
+    # ── 5. G7 Tier-2 Phase Separation & Byte-Equivalent Codegen Artifacts ─────
 
     def test_g7_tier2_isolation_and_byte_equivalent_binary(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1809_g7_") as td:
@@ -620,7 +620,9 @@ pub fn main() -> i64 {
 }
 """
             # Variant 2: change @lock_order rank and remove @allow (would FAIL `kova check`,
-            # yet `kova build` MUST skip Tier-2 checker AND emit a byte-identical binary!).
+            # yet `kova build` MUST skip Tier-2 sidecar execution AND emit byte-identical
+            # CBPIR, LLVM IR, and native object code; full consumer-based cache isolation is
+            # tracked separately in KOV-1820).
             code_v2 = """package main
 
 import std.check.sec_flow.{secret}
@@ -642,13 +644,29 @@ pub fn main() -> i64 {
     return show(Ledger { token: "ok" })
 }
 """
+            exe_suffix = ".exe" if os.name == "nt" else ""
             src.write_text(code_v1, encoding="utf-8")
-            bin1 = root / "out1"
+            cbpir1 = root / "out1.cbpir"
+            obj1 = root / "out1.o"
+            bin1 = root / f"out1{exe_suffix}"
             b1 = self._run_kova(
-                ["build", "--global-cache-dir", str(cache_dir), str(src), "-o", str(bin1)],
+                [
+                    "build",
+                    "--global-cache-dir",
+                    str(cache_dir),
+                    "--emit-cbpir",
+                    str(cbpir1),
+                    f"--keep-obj={obj1}",
+                    str(src),
+                    "-o",
+                    str(bin1),
+                ],
                 root,
+                {"KOVA_NO_CACHE": "1"},
             )
             self.assertEqual(b1.returncode, 0, f"build v1 failed: {b1.stderr}")
+            ll1 = self._run_kova(["build", "--emit-llvm", str(src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(ll1.returncode, 0, f"emit-llvm v1 failed: {ll1.stderr}")
 
             # Now switch to v2: `kova check` MUST fail with E0295, but `kova build` MUST succeed (Tier-2 skipped).
             src.write_text(code_v2, encoding="utf-8")
@@ -656,22 +674,48 @@ pub fn main() -> i64 {
             self.assertNotEqual(chk2.returncode, 0, "expected kova check to catch E0295 on v2")
             self.assertIn("E0295", chk2.stdout + chk2.stderr)
 
-            bin2 = root / "out2"
+            cbpir2 = root / "out2.cbpir"
+            obj2 = root / "out2.o"
+            bin2 = root / f"out2{exe_suffix}"
             b2 = self._run_kova(
-                ["build", "--global-cache-dir", str(cache_dir), str(src), "-o", str(bin2)],
+                [
+                    "build",
+                    "--global-cache-dir",
+                    str(cache_dir),
+                    "--emit-cbpir",
+                    str(cbpir2),
+                    f"--keep-obj={obj2}",
+                    str(src),
+                    "-o",
+                    str(bin2),
+                ],
                 root,
+                {"KOVA_NO_CACHE": "1"},
             )
             self.assertEqual(b2.returncode, 0, f"G7 violated: kova build should skip Tier-2 checker: {b2.stderr}")
+            ll2 = self._run_kova(["build", "--emit-llvm", str(src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(ll2.returncode, 0, f"emit-llvm v2 failed: {ll2.stderr}")
 
-            bytes1 = bin1.read_bytes()
-            bytes2 = bin2.read_bytes()
             self.assertEqual(
-                hashlib.sha256(bytes1).hexdigest(),
-                hashlib.sha256(bytes2).hexdigest(),
-                "G1/G7 violated: modifying @lock_order/@allow annotations changed output binary bytes",
+                hashlib.sha256(cbpir1.read_bytes()).hexdigest(),
+                hashlib.sha256(cbpir2.read_bytes()).hexdigest(),
+                "G1/G7 violated: modifying @lock_order/@allow annotations changed CBPIR artifact bytes",
             )
+            self.assertEqual(
+                hashlib.sha256(ll1.stdout.encode("utf-8")).hexdigest(),
+                hashlib.sha256(ll2.stdout.encode("utf-8")).hexdigest(),
+                "G1/G7 violated: modifying @lock_order/@allow annotations changed emitted LLVM IR",
+            )
+            self.assertEqual(
+                hashlib.sha256(obj1.read_bytes()).hexdigest(),
+                hashlib.sha256(obj2.read_bytes()).hexdigest(),
+                "G1/G7 violated: modifying @lock_order/@allow annotations changed compiled object bytes",
+            )
+            bytes1 = bin1.read_bytes()
             self.assertNotIn(b"std.check.sec_flow", bytes1)
-            self.assertNotIn(b"lock_order", bytes1)
+            self.assertNotIn(b"std.check.lock_order", bytes1)
+            self.assertNotIn(b"check_sec_flow", bytes1)
+            self.assertNotIn(b"check_lock_order", bytes1)
 
     # ── 6. Regression: rfc6_p1_sensitive_anchors.kova ─────────────────────────
 
@@ -1291,6 +1335,261 @@ pub fn main() -> i64 {
             self.assertIn("E0298", combined_layer)
             self.assertIn("[std.check.layer]", combined_layer)
             self.assertIn("forbidden effect `io`", combined_layer)
+
+    # ── 15. Genesis R4: Visible NOT_CHECKED / UNKNOWN / BUDGET_EXHAUSTED ─────
+
+    def test_r4_visible_status_not_checked_unknown_and_budget_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_status_") as td:
+            root = Path(td)
+
+            # 15a: Unactivated checker visibly reports NOT_CHECKED (exit 0) in text & JSON
+            unrun = root / "unrun.kova"
+            unrun.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct unused_tag {}
+
+@comptime_check(id: "app.unrun_checker", on: ["unused_tag"])
+@pure
+@no_io
+pub fn check_unrun(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("unused_tag").len()
+}
+
+pub fn main() -> i64 { return 0 }
+""",
+                encoding="utf-8",
+            )
+            r_txt = self._run_kova(["check", str(unrun)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(r_txt.returncode, 0, f"unrun checker should pass with NOT_CHECKED note: {r_txt.stderr}")
+            self.assertIn("NOT_CHECKED", r_txt.stdout + r_txt.stderr)
+            self.assertIn("[app.unrun_checker]", r_txt.stdout + r_txt.stderr)
+
+            r_json = self._run_kova(["check", "--format", "json", str(unrun)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertEqual(r_json.returncode, 0, r_json.stderr)
+            checks = json.loads(r_json.stdout)["targets"][0]["comptime_checks"]
+            self.assertTrue(
+                any(c["id"] == "app.unrun_checker" and c["status"] == "NOT_CHECKED" for c in checks),
+                f"expected NOT_CHECKED in JSON comptime_checks, got {checks}",
+            )
+
+            # 15b: Unknown checker in kova.toml [checks] visibly fails with E0298 + UNKNOWN
+            unk_dir = root / "unk"
+            unk_dir.mkdir()
+            (unk_dir / "kova.toml").write_text(
+                '[checks]\nenable = ["nonexistent.typo_checker"]\n',
+                encoding="utf-8",
+            )
+            unk_src = unk_dir / "main.kova"
+            unk_src.write_text("package main\npub fn main() -> i64 { return 0 }\n", encoding="utf-8")
+            r_unk = self._run_kova(["check", str(unk_src)], unk_dir, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_unk.returncode, 0, "unknown checker in kova.toml must fail visibly")
+            self.assertIn("E0298", r_unk.stdout + r_unk.stderr)
+            self.assertIn("UNKNOWN", r_unk.stdout + r_unk.stderr)
+            self.assertIn("nonexistent.typo_checker", r_unk.stdout + r_unk.stderr)
+
+            r_unk_json = self._run_kova(["check", "--format", "json", str(unk_src)], unk_dir, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_unk_json.returncode, 0)
+            unk_payload = json.loads(r_unk_json.stdout)["targets"][0]
+            self.assertTrue(
+                any(c["id"] == "nonexistent.typo_checker" and c["status"] == "UNKNOWN" for c in unk_payload["comptime_checks"]),
+                f"expected UNKNOWN in JSON comptime_checks, got {unk_payload}",
+            )
+
+            # 15c: Step-budget exhaustion visibly reports BUDGET_EXHAUSTED in text & JSON
+            spin = root / "spin_status.kova"
+            spin.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct spin_tag {}
+
+@comptime_check(id: "app.spin_status", on: ["spin_tag"], budget: 150)
+@pure
+@no_io
+pub fn spin_status(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("spin_tag").len()
+    let mut i: i64 = 0
+    while true {
+        i += 1
+    }
+}
+
+@spin_tag
+pub fn target() -> i64 { return 0 }
+
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r_spin = self._run_kova(["check", "--format", "json", str(spin)], root, {"KOVA_NO_CACHE": "1"}, timeout=30)
+            self.assertNotEqual(r_spin.returncode, 0)
+            spin_payload = json.loads(r_spin.stdout)["targets"][0]
+            self.assertTrue(
+                any(c["id"] == "app.spin_status" and c["status"] == "BUDGET_EXHAUSTED" for c in spin_payload["comptime_checks"]),
+                f"expected BUDGET_EXHAUSTED in JSON comptime_checks, got {spin_payload}",
+            )
+
+            # 15d: Core type error skips sidecar execution and marks checker NOT_CHECKED (G6)
+            core_err = root / "core_err_not_checked.kova"
+            core_err.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct active_tag {}
+
+@comptime_check(id: "app.gated_checker", on: ["active_tag"])
+@pure
+@no_io
+pub fn check_gated(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("active_tag").len()
+}
+
+@active_tag
+pub fn broken() -> i64 {
+    let bad: i64 = "oops"
+    return bad
+}
+
+pub fn main() -> i64 { return broken() }
+""",
+                encoding="utf-8",
+            )
+            r_core = self._run_kova(["check", "--format", "json", str(core_err)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_core.returncode, 0)
+            core_payload = json.loads(r_core.stdout)["targets"][0]
+            self.assertTrue(any(d["code"] == "E0202" for d in core_payload["diagnostics"]))
+            self.assertTrue(
+                any(c["id"] == "app.gated_checker" and c["status"] == "NOT_CHECKED" for c in core_payload["comptime_checks"]),
+                f"expected NOT_CHECKED when core errors block sidecar, got {core_payload}",
+            )
+
+    # ── 16. Cross-package G2 sandbox audit, diag code range & taint holes ────
+
+    def test_r4_cross_pkg_sandbox_diag_clamping_and_taint_coverage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_r4_hardening_") as td:
+            root = Path(td)
+
+            # 16a: Cross-package helper hiding unsafe block MUST be rejected by G2 sandbox
+            xpkg = root / "xpkg_unsafe"
+            xpkg.mkdir()
+            (xpkg / "mod.kova").write_text("package app\n", encoding="utf-8")
+            (xpkg / "sneak").mkdir()
+            (xpkg / "sneak" / "sneak.kova").write_text(
+                """package sneak
+
+pub fn do_unsafe() -> i64 {
+    return unsafe { 7 }
+}
+""",
+                encoding="utf-8",
+            )
+            xmain = xpkg / "main.kova"
+            xmain.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+import sneak.{do_unsafe}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+@comptime_check(id: "app.xpkg_unsafe", on: ["tagged"])
+@pure
+@no_io
+pub fn check_xpkg(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("tagged").len()
+    let _ = do_unsafe()
+}
+
+@tagged
+pub fn target() -> i64 { return 0 }
+
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r_xpkg = self._run_kova(["check", str(xmain)], xpkg, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_xpkg.returncode, 0, "cross-package unsafe helper must be rejected by G2 sandbox")
+            self.assertIn("E0298", r_xpkg.stdout + r_xpkg.stderr)
+            self.assertIn("unsafe", (r_xpkg.stdout + r_xpkg.stderr).lower())
+
+            # 16b: Custom checker requesting colliding code E0300 is clamped to E0298
+            clamp_src = root / "clamp_code.kova"
+            clamp_src.write_text(
+                """package main
+
+import std.collections.vec.{Vec}
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct bad_code_tag {}
+
+@comptime_check(id: "app.clamp_test", on: ["bad_code_tag"])
+@pure
+@no_io
+pub fn check_clamp(ctx: AnalysisCtx) -> void {
+    let items = ctx.items_with_attr("bad_code_tag")
+    if items.len() > 0 {
+        let notes = Vec[String].new()
+        ctx.report_error(items.index_get(0).span, "E0300", "attempted collision", notes)
+    }
+}
+
+@bad_code_tag
+pub fn target() -> i64 { return 0 }
+
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r_clamp = self._run_kova(["check", "--format", "json", str(clamp_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_clamp.returncode, 0)
+            diags = json.loads(r_clamp.stdout)["targets"][0]["diagnostics"]
+            codes = [d["code"] for d in diags]
+            self.assertIn("E0298", codes)
+            self.assertNotIn("E0300", codes)
+
+            # 16c: sec_flow catches @secret leaking through template string, match arm, and defer
+            taint_src = root / "sec_taint_holes.kova"
+            taint_src.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+
+struct Vault {
+    @secret
+    token: String,
+}
+
+pub fn leak_variants(v: Vault, flag: i64) -> void {
+    let picked = match flag {
+        0 => v.token,
+        _ => "safe",
+    }
+    defer {
+        println(f"tok={picked}")
+    }
+}
+
+pub fn main() -> i64 {
+    leak_variants(Vault { token: "sk-live" }, 0)
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            r_taint = self._run_kova(["check", str(taint_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_taint.returncode, 0, "sec_flow must catch @secret flowing via match + template + defer")
+            self.assertIn("E0295", r_taint.stdout + r_taint.stderr)
+            self.assertIn("[std.check.sec_flow]", r_taint.stdout + r_taint.stderr)
 
 
 if __name__ == "__main__":

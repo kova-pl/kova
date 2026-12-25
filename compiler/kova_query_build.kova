@@ -3056,7 +3056,7 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     return result
 }
 
-fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
+fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String, cc_rep: ComptimeCheckReport) {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     buf_push_str(out, "{\"targets\":[{\"path\":" + bmeta_quote(input) + ",\"diagnostics\":[")
@@ -3084,7 +3084,20 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
                 ",\"message\":" + bmeta_quote(d.msg) + "}")
         }
     }
-    buf_push_str(out, "]}]}")
+    buf_push_str(out, "]")
+    if cc_rep.status_ids.len() > 0 {
+        buf_push_str(out, ",\"comptime_checks\":[")
+        let mut ci: i64 = 0
+        while ci < cc_rep.status_ids.len() {
+            if ci > 0 { buf_push_str(out, ",") }
+            buf_push_str(out, "{\"id\":" + bmeta_quote(cc_rep.status_ids.index_get(ci)) +
+                ",\"status\":" + bmeta_quote(cc_rep.status_kinds.index_get(ci)) +
+                ",\"reason\":" + bmeta_quote(cc_rep.status_reasons.index_get(ci)) + "}")
+            ci += 1
+        }
+        buf_push_str(out, "]")
+    }
+    buf_push_str(out, "}]}")
     println(buf_as_str(out))
 }
 
@@ -3984,19 +3997,25 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     host_set_build_timing_metric(timings, 14, rep.total_pkgs)
     host_set_build_timing_metric(timings, 15, if no_cache { 1 } else { 0 })
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
+    let mut cc_report = empty_comptime_check_report()
     if rep.total_errors > 0 {
         if (plan.command == "check" || plan.command == "lint") && !driver_has_option(plan, "--syntax-only") {
-            let cc_audit = run_comptime_check_sandbox_audit(db, input)
-            if cc_audit.error_count > 0 && !check_json && !driver_has_option(plan, "--emit-sema-json") {
+            cc_report = run_comptime_check_sandbox_audit(db, input)
+            if !check_json && !driver_has_option(plan, "--emit-sema-json") {
                 let mut cdi: i64 = 0
-                while cdi < cc_audit.formatted_lines.len() {
-                    let _ = stage1_stderr(cc_audit.formatted_lines.index_get(cdi) + "\n")
+                while cdi < cc_report.formatted_lines.len() {
+                    let _ = stage1_stderr(cc_report.formatted_lines.index_get(cdi) + "\n")
                     cdi += 1
+                }
+                let mut csi: i64 = 0
+                while csi < cc_report.status_lines.len() {
+                    let _ = stage1_stderr(cc_report.status_lines.index_get(csi) + "\n")
+                    csi += 1
                 }
             }
         }
         if driver_has_option(plan, "--emit-sema-json") { qbuild_sema_json(db, graph, input); return 1 }
-        if check_json { qbuild_check_json(db, rep, input); return 1 }
+        if check_json { qbuild_check_json(db, rep, input, cc_report); return 1 }
         let mut di: i64 = 0
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
         return 1
@@ -4027,7 +4046,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if policy_errors > 0 {
             if driver_has_option(plan, "--emit-sema-json") {
                 qbuild_sema_json(db, graph, input)
-            } else if check_json { qbuild_check_json(db, rep, input) }
+            } else if check_json { qbuild_check_json(db, rep, input, cc_report) }
             return 1
         }
     }
@@ -4072,24 +4091,27 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
     if (plan.command == "check" || plan.command == "lint") && !driver_has_option(plan, "--syntax-only") {
-        let cc_rep = run_comptime_checks(db, input)
-        if cc_rep.error_count > 0 || cc_rep.warn_count > 0 {
-            if !check_json && !driver_has_option(plan, "--emit-sema-json") {
-                let mut cdi: i64 = 0
-                while cdi < cc_rep.formatted_lines.len() {
-                    let _ = stage1_stderr(cc_rep.formatted_lines.index_get(cdi) + "\n")
-                    cdi += 1
-                }
+        cc_report = run_comptime_checks(db, input)
+        if !check_json && !driver_has_option(plan, "--emit-sema-json") {
+            let mut cdi: i64 = 0
+            while cdi < cc_report.formatted_lines.len() {
+                let _ = stage1_stderr(cc_report.formatted_lines.index_get(cdi) + "\n")
+                cdi += 1
             }
-            if cc_rep.error_count > 0 {
-                rep.total_errors += cc_rep.error_count
-                if driver_has_option(plan, "--emit-sema-json") {
-                    qbuild_sema_json(db, graph, input)
-                } else if check_json {
-                    qbuild_check_json(db, rep, input)
-                }
-                return 1
+            let mut csi: i64 = 0
+            while csi < cc_report.status_lines.len() {
+                let _ = stage1_stderr(cc_report.status_lines.index_get(csi) + "\n")
+                csi += 1
             }
+        }
+        if cc_report.error_count > 0 {
+            rep.total_errors += cc_report.error_count
+            if driver_has_option(plan, "--emit-sema-json") {
+                qbuild_sema_json(db, graph, input)
+            } else if check_json {
+                qbuild_check_json(db, rep, input, cc_report)
+            }
+            return 1
         }
     }
     if prove_stats {
@@ -4120,7 +4142,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if driver_has_option(plan, "--emit-sema-json") {
         qbuild_sema_json(db, graph, input)
     } else if check_json {
-        qbuild_check_json(db, rep, input)
+        qbuild_check_json(db, rep, input, cc_report)
     } else if plan.command == "check" {
         let mut wi: i64 = 0
         while wi < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(wi) + "\n"); wi += 1 }
