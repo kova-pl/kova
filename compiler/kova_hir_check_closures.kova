@@ -2550,6 +2550,174 @@ fn hir_is_diverging_call_name(name: String) -> bool {
         str_eq(name, "todo") || str_eq(name, "unimplemented")
 }
 
+fn hir_expr_has_break_depth(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
+    if depth > 16 { return true }
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_ERROR || e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT ||
+       e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_BOOL ||
+       e.kind == HIR_EXPR_VOID || e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL ||
+       e.kind == HIR_EXPR_FN_REF || e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_PROJ {
+        return false
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        return hir_expr_has_break_depth(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        if hir_expr_has_break_depth(hir, e.data1, depth + 1) { return true }
+        return hir_expr_has_break_depth(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_FIELD_COMPOSE {
+        if hir_expr_has_break_depth(hir, e.data0, depth + 1) { return true }
+        return hir_expr_has_break_depth(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST ||
+       e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_FIELD {
+        return hir_expr_has_break_depth(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        if hir_expr_has_break_depth(hir, e.data0, depth + 1) { return true }
+        if hir_expr_has_break_depth(hir, e.data1, depth + 1) { return true }
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
+            return hir_expr_has_break_depth(hir, e.data2, depth + 1)
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        return hir_expr_has_break_depth(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let idx = hir_i64(e.data1) + k
+            if idx >= hir.extra_u32.len() { return true }
+            if hir_expr_has_break_depth(hir, hir.extra_u32.index_get(idx), depth + 1) { return true }
+            k += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        let mut k: i64 = 0
+        while k < hir_i64(e.data1) {
+            let idx = hir_i64(e.data0) + k
+            if idx >= hir.extra_u32.len() { return true }
+            if hir_expr_has_break_depth(hir, hir.extra_u32.index_get(idx), depth + 1) { return true }
+            k += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            let ek = hir.pool.type_row(e.type_id).kind
+            let is_builtin_payload = (ek == HIR_TY_OPT && str_eq(tag_str, "Some")) ||
+                (ek == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
+            if e.data2 == 1 || (is_builtin_payload && e.data1 != 0) {
+                return hir_expr_has_break_depth(hir, e.data1, depth + 1)
+            }
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_SUSPEND {
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let idx = hir_i64(e.data1) + k
+            if idx >= hir.extra_u32.len() { return true }
+            if hir_expr_has_break_depth(hir, hir.extra_u32.index_get(idx), depth + 1) { return true }
+            k += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        if hir_expr_has_break_depth(hir, e.data0, depth + 1) { return true }
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let idx = hir_i64(e.data1) + k
+            if idx >= hir.extra_u32.len() { return true }
+            if hir_expr_has_break_depth(hir, hir.extra_u32.index_get(idx), depth + 1) { return true }
+            k += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_FIELD_OP {
+        if hir_expr_has_break_depth(hir, e.data0, depth + 1) { return true }
+        if hir_expr_has_break_depth(hir, e.data1, depth + 1) { return true }
+        return hir_expr_has_break_depth(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        return hir_block_has_break_depth(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_WITH {
+        if hir_block_has_break_depth(hir, e.data0, depth + 1) { return true }
+        if e.data1 != 0 && e.data2 != HIR_NONE {
+            return hir_expr_has_break_depth(hir, e.data2, depth + 1)
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_IF {
+        if hir_expr_has_break_depth(hir, e.data0, depth + 1) { return true }
+        if hir_block_has_break_depth(hir, e.data1, depth + 1) { return true }
+        return hir_expr_has_break_depth(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        if hir_expr_has_break_depth(hir, e.data0, depth + 1) { return true }
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut i: i64 = 0
+        while i < a_len {
+            let base = a_start + i * 3
+            if base + 2 >= hir.extra_u32.len() { return true }
+            let guard_e = hir.extra_u32.index_get(base + 1)
+            let body_e = hir.extra_u32.index_get(base + 2)
+            if hir_expr_has_break_depth(hir, guard_e, depth + 1) { return true }
+            if hir_expr_has_break_depth(hir, body_e, depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    // Conservatively assume select or any future/unrecognized expr kind may contain break.
+    return true
+}
+
+fn hir_block_has_break_depth(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
+    if depth > 16 { return true }
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let s_idx = hir_i64(blk.stmt_start) + i
+        if s_idx >= hir.extra_u32.len() { return true }
+        let sid = hir.extra_u32.index_get(s_idx)
+        if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+            let st = hir.stmts.index_get(hir_i64(sid))
+            if st.kind == HIR_STMT_BREAK { return true }
+            if st.kind == HIR_STMT_CONTINUE {
+                // Continue stays within the loop.
+            } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
+                // Conservatively treat nested loops as possibly breaking outer labels.
+                return true
+            } else if st.kind == HIR_STMT_LET {
+                if hir_expr_has_break_depth(hir, st.data1, depth + 1) { return true }
+                if hir_block_has_break_depth(hir, st.data3, depth + 1) { return true }
+            } else if st.kind == HIR_STMT_ASSIGN {
+                if hir_expr_has_break_depth(hir, st.data1, depth + 1) { return true }
+                if hir_expr_has_break_depth(hir, st.data2, depth + 1) { return true }
+            } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                      st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+                if hir_expr_has_break_depth(hir, st.data0, depth + 1) { return true }
+            } else {
+                // Conservatively assume any future/unrecognized stmt kind may break.
+                return true
+            }
+        }
+        i += 1
+    }
+    if blk.tail_expr != HIR_NONE {
+        return hir_expr_has_break_depth(hir, blk.tail_expr, depth + 1)
+    }
+    return false
+}
+
 fn hir_block_diverges_depth(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
     if depth > 16 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
@@ -2562,6 +2730,14 @@ fn hir_block_diverges_depth(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
     let st = hir.stmts.index_get(hir_i64(last_sid))
     if st.kind == HIR_STMT_RETURN || st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
         return true
+    }
+    if st.kind == HIR_STMT_WHILE && st.data2 == HIR_NONE &&
+       st.data0 != HIR_NONE && hir_i64(st.data0) < hir.exprs.len() {
+        let cond = hir.exprs.index_get(hir_i64(st.data0))
+        if cond.kind == HIR_EXPR_BOOL && cond.data0 != 0 &&
+           !hir_block_has_break_depth(hir, st.data1, depth + 1) {
+            return true
+        }
     }
     if st.kind == HIR_STMT_EXPR {
         return hir_expr_diverges_depth(hir, st.data0, depth + 1)

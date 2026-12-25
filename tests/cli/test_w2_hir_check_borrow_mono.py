@@ -992,6 +992,105 @@ fn main() -> void {
         )
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
+    def test_while_true_diverges_only_without_break(self):
+        res_ok = self.run_check(
+            """\
+package main
+
+fn pick(o: Option[i64]) -> i64 {
+    let mut n: i64 = 0
+    return match o {
+        Some(v) => v,
+        None => {
+            while true {
+                n += 1
+            }
+        }
+    }
+}
+
+fn main() -> void {
+    let _ = pick(Some(1))
+}
+"""
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        bad_cases = {
+            "catch_break": """\
+package main
+
+fn fail() -> Result[i64, String] { return Err("e") }
+
+fn pick(o: Option[i64]) -> i64 {
+    return match o {
+        Some(v) => v,
+        None => {
+            while true {
+                let _ = fail() catch _e { break }
+            }
+        }
+    }
+}
+
+fn main() -> void { let _ = pick(Some(1)) }
+""",
+            "orelse_break": """\
+package main
+
+fn pick(o: Option[i64], inner: Option[i64]) -> i64 {
+    return match o {
+        Some(v) => v,
+        None => {
+            while true {
+                let _ = inner orelse { break }
+            }
+        }
+    }
+}
+
+fn main() -> void { let _ = pick(Some(1), None) }
+""",
+            "let_else_break": """\
+package main
+
+fn pick(o: Option[i64], inner: Option[i64]) -> i64 {
+    return match o {
+        Some(v) => v,
+        None => {
+            while true {
+                let Some(_) = inner else { break }
+            }
+        }
+    }
+}
+
+fn main() -> void { let _ = pick(Some(1), None) }
+""",
+            "assign_rhs_break": """\
+package main
+
+fn pick(o: Option[i64], c: bool) -> i64 {
+    let mut x: i64 = 0
+    return match o {
+        Some(v) => v,
+        None => {
+            while true {
+                x = if c { break } else { 1 }
+            }
+        }
+    }
+}
+
+fn main() -> void { let _ = pick(Some(1), true) }
+""",
+        }
+        for label, src in bad_cases.items():
+            with self.subTest(label=label):
+                res = self.run_check(src)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("E0202", res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
