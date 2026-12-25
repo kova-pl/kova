@@ -300,15 +300,19 @@ fn fmt_split_lines(text: String) -> i64 {
     return lines
 }
 
-fn fmt_join_lines(lines: i64) -> String {
+fn fmt_join_lines_n(lines: i64, count: i64) -> String {
     let out: i64 = buf_new()
     let mut i: i64 = 0
-    while i < svec_len(lines) {
+    while i < count {
         buf_push_str(out, svec_get(lines, i))
         buf_push_byte(out, BYTE_LF)
         i += 1
     }
     return buf_as_str(out)
+}
+
+fn fmt_join_lines(lines: i64) -> String {
+    return fmt_join_lines_n(lines, svec_len(lines))
 }
 
 struct FmtImportLineScan {
@@ -457,16 +461,55 @@ fn fmt_entry_compare(specs: i64, bodies: i64, left: i64, right: i64) -> i64 {
 }
 
 fn fmt_sort_group(order: i64, specs: i64, bodies: i64) {
-    let mut i: i64 = 1
-    while i < ivec_len(order) {
-        let value: i64 = ivec_get(order, i)
-        let mut j: i64 = i
-        while j > 0 && fmt_entry_compare(specs, bodies, ivec_get(order, j - 1), value) > 0 {
-            ivec_set(order, j, ivec_get(order, j - 1))
-            j -= 1
+    let n: i64 = ivec_len(order)
+    if n <= 1 { return }
+    let tmp: i64 = ivec_new()
+    let mut k: i64 = 0
+    while k < n {
+        let _z: i64 = ivec_push(tmp, 0)
+        k += 1
+    }
+    let mut width: i64 = 1
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid: i64 = left + width
+            if mid > n { mid = n }
+            let mut right: i64 = left + width + width
+            if right > n { right = n }
+            let mut i: i64 = left
+            let mut j: i64 = mid
+            let mut dst: i64 = left
+            while i < mid && j < right {
+                let li: i64 = ivec_get(order, i)
+                let rj: i64 = ivec_get(order, j)
+                if fmt_entry_compare(specs, bodies, li, rj) <= 0 {
+                    ivec_set(tmp, dst, li)
+                    i += 1
+                } else {
+                    ivec_set(tmp, dst, rj)
+                    j += 1
+                }
+                dst += 1
+            }
+            while i < mid {
+                ivec_set(tmp, dst, ivec_get(order, i))
+                i += 1
+                dst += 1
+            }
+            while j < right {
+                ivec_set(tmp, dst, ivec_get(order, j))
+                j += 1
+                dst += 1
+            }
+            let mut copy_idx: i64 = left
+            while copy_idx < right {
+                ivec_set(order, copy_idx, ivec_get(tmp, copy_idx))
+                copy_idx += 1
+            }
+            left = right
         }
-        ivec_set(order, j, value)
-        i += 1
+        width = width + width
     }
 }
 
@@ -488,26 +531,49 @@ fn fmt_unique_group(order: i64, unique: i64, leading: i64, specs: i64, bodies: i
     }
 }
 
-fn fmt_append_text_lines(out: i64, text: String) {
+fn fmt_svec_write(vec: i64, idx: i64, value: String) -> i64 {
+    if idx < svec_len(vec) {
+        svec_set(vec, idx, value)
+    } else {
+        let _pushed: i64 = svec_push(vec, value)
+    }
+    return idx + 1
+}
+
+fn fmt_ivec_write(vec: i64, idx: i64, value: i64) -> i64 {
+    if idx < ivec_len(vec) {
+        ivec_set(vec, idx, value)
+    } else {
+        let _pushed: i64 = ivec_push(vec, value)
+    }
+    return idx + 1
+}
+
+fn fmt_append_text_lines(out: i64, out_len: i64, text: String) -> i64 {
     let lines: i64 = fmt_split_lines(text)
+    let mut len: i64 = out_len
     let mut i: i64 = 0
     while i < svec_len(lines) {
-        let _line: i64 = svec_push(out, svec_get(lines, i))
+        len = fmt_svec_write(out, len, svec_get(lines, i))
         i += 1
     }
+    return len
 }
 
-fn fmt_append_entry(out: i64, leading: i64, bodies: i64, entry: i64) {
-    fmt_append_text_lines(out, svec_get(leading, entry))
-    fmt_append_text_lines(out, svec_get(bodies, entry))
+fn fmt_append_entry(out: i64, out_len: i64, leading: i64, bodies: i64, entry: i64) -> i64 {
+    let mut len: i64 = fmt_append_text_lines(out, out_len, svec_get(leading, entry))
+    len = fmt_append_text_lines(out, len, svec_get(bodies, entry))
+    return len
 }
 
-fn fmt_append_group(out: i64, order: i64, leading: i64, bodies: i64) {
+fn fmt_append_group(out: i64, out_len: i64, order: i64, leading: i64, bodies: i64) -> i64 {
+    let mut len: i64 = out_len
     let mut i: i64 = 0
     while i < ivec_len(order) {
-        fmt_append_entry(out, leading, bodies, ivec_get(order, i))
+        len = fmt_append_entry(out, len, leading, bodies, ivec_get(order, i))
         i += 1
     }
+    return len
 }
 
 fn fmt_text_lines(text: String) -> i64 {
@@ -518,41 +584,23 @@ fn fmt_take_pending(pending: i64) -> String {
     return fmt_join_lines(pending)
 }
 
-fn fmt_svec_truncate(source: i64, length: i64) -> i64 {
-    let result: i64 = svec_new()
-    let mut i: i64 = 0
-    while i < length {
-        let _line: i64 = svec_push(result, svec_get(source, i))
-        i += 1
-    }
-    return result
-}
-
-fn fmt_ivec_truncate(source: i64, length: i64) -> i64 {
-    let result: i64 = ivec_new()
-    let mut i: i64 = 0
-    while i < length {
-        let _value: i64 = ivec_push(result, ivec_get(source, i))
-        i += 1
-    }
-    return result
-}
-
-fn fmt_sync_output_depths(output: i64, output_depths: i64) {
-    let mut sync: i64 = ivec_len(output_depths)
+fn fmt_sync_output_depths(output: i64, output_len: i64, output_depths: i64, depths_len: i64) -> i64 {
+    let mut sync: i64 = depths_len
     let mut depth: i64 = if sync > 0 { ivec_get(output_depths, sync - 1) } else { 0 }
-    while sync < svec_len(output) {
+    while sync < output_len {
         let scan: FmtImportLineScan = fmt_scan_import_line(svec_get(output, sync), depth)
         depth = scan.comment_depth
-        let _depth: i64 = ivec_push(output_depths, depth)
-        sync += 1
+        sync = fmt_ivec_write(output_depths, sync, depth)
     }
+    return sync
 }
 
 fn fmt_sort_imports(text: String) -> String {
     let lines: i64 = fmt_split_lines(text)
-    let mut output: i64 = svec_new()
-    let mut output_depths: i64 = ivec_new()
+    let output: i64 = svec_new()
+    let output_depths: i64 = ivec_new()
+    let mut output_len: i64 = 0
+    let mut depths_len: i64 = 0
     let mut outer_comment_depth: i64 = 0
     let mut index: i64 = 0
     while index < svec_len(lines) {
@@ -560,12 +608,12 @@ fn fmt_sort_imports(text: String) -> String {
         if outer_comment_depth > 0 || !fmt_is_import_line(line) {
             let scan: FmtImportLineScan = fmt_scan_import_line(line, outer_comment_depth)
             outer_comment_depth = scan.comment_depth
-            let _line: i64 = svec_push(output, line)
-            let _depth: i64 = ivec_push(output_depths, outer_comment_depth)
+            output_len = fmt_svec_write(output, output_len, line)
+            depths_len = fmt_ivec_write(output_depths, depths_len, outer_comment_depth)
             index += 1
             continue
         }
-        let mut tail_start: i64 = svec_len(output)
+        let mut tail_start: i64 = output_len
         while tail_start > 0 {
             let line_idx: i64 = tail_start - 1
             let before_depth: i64 = if line_idx > 0 { ivec_get(output_depths, line_idx - 1) } else { 0 }
@@ -597,12 +645,12 @@ fn fmt_sort_imports(text: String) -> String {
         }
         let mut pending: i64 = svec_new()
         let mut comment: i64 = tail_start
-        while comment < svec_len(output) {
+        while comment < output_len {
             let _comment: i64 = svec_push(pending, svec_get(output, comment))
             comment += 1
         }
-        output = fmt_svec_truncate(output, tail_start)
-        output_depths = fmt_ivec_truncate(output_depths, tail_start)
+        output_len = tail_start
+        depths_len = tail_start
 
         let leading: i64 = svec_new()
         let bodies: i64 = svec_new()
@@ -610,7 +658,8 @@ fn fmt_sort_imports(text: String) -> String {
         let mut cursor: i64 = index
         while cursor < svec_len(lines) {
             let current: String = svec_get(lines, cursor)
-            if fmt_is_top_level_line(current) && fmt_is_comment_only_line(current) {
+            if fmt_is_top_level_line(current) && fmt_is_comment_only_line(current) &&
+                !str_starts_with(fmt_trim_left(current), "//!") {
                 let mut comment_depth: i64 = 0
                 let mut ended_with_code: bool = false
                 while cursor < svec_len(lines) {
@@ -667,25 +716,25 @@ fn fmt_sort_imports(text: String) -> String {
         let unique_external: i64 = ivec_new()
         fmt_unique_group(std_order, unique_std, leading, specs, bodies)
         fmt_unique_group(external_order, unique_external, leading, specs, bodies)
-        fmt_append_group(output, unique_std, leading, bodies)
+        output_len = fmt_append_group(output, output_len, unique_std, leading, bodies)
         if ivec_len(unique_std) > 0 && ivec_len(unique_external) > 0 {
-            let _gap: i64 = svec_push(output, "")
+            output_len = fmt_svec_write(output, output_len, "")
         }
-        fmt_append_group(output, unique_external, leading, bodies)
+        output_len = fmt_append_group(output, output_len, unique_external, leading, bodies)
         let mut tail: i64 = 0
         while tail < svec_len(pending) {
-            let _comment: i64 = svec_push(output, svec_get(pending, tail))
+            output_len = fmt_svec_write(output, output_len, svec_get(pending, tail))
             tail += 1
         }
-        fmt_sync_output_depths(output, output_depths)
-        outer_comment_depth = if ivec_len(output_depths) > 0 {
-            ivec_get(output_depths, ivec_len(output_depths) - 1)
+        depths_len = fmt_sync_output_depths(output, output_len, output_depths, depths_len)
+        outer_comment_depth = if depths_len > 0 {
+            ivec_get(output_depths, depths_len - 1)
         } else {
             0
         }
         index = cursor
     }
-    return fmt_join_lines(output)
+    return fmt_join_lines_n(output, output_len)
 }
 
 // Shared by declaration layout validation and canonical formatting.
