@@ -4,11 +4,14 @@ import std.bytes.Bytes
 import std.encoding.{
     ByteString,
     crc32_str,
+    hex_encode,
     hex_encode_bytes,
     hex_decode,
+    base64_encode,
     base64_encode_bytes,
     base64_decode,
 }
+import std.mem.{ArenaMgr, ByteSize}
 import std.encoding.bases.{Base, EncodingErr, encoded_len, encode_into, decode_into}
 import std.path.components.{PathView}
 import std.url.{
@@ -429,4 +432,291 @@ fn test_f5_url_fast_paths_lookup_tables_and_buffer_reuse() {
         Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for NUL escape") },
         Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
     }
+}
+
+@test("F1/F4: 20B/24B Base64 and 22B/24B Hex SSO boundary exact assertions")
+fn test_sso_boundary_hex_and_base64_exact() {
+    // Base64 20B encoded (<= 23B SSO cap, base == 0): 13B (==), 14B (=), 15B (no pad).
+    let raw_13 = "abcdefghijklm"
+    let b64_20_pad2 = "YWJjZGVmZ2hpamtsbQ=="
+    assert_eq(b64_20_pad2.len(), 20)
+    assert_eq(base64_encode(raw_13), b64_20_pad2)
+    match base64_decode(b64_20_pad2) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 13)
+            assert_eq(bs.as_text(), Some(raw_13))
+            assert_eq(base64_encode_bytes(bs), b64_20_pad2)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 20B (==) SSO boundary") },
+    }
+
+    let raw_14 = "abcdefghijklmn"
+    let b64_20_pad1 = "YWJjZGVmZ2hpamtsbW4="
+    assert_eq(b64_20_pad1.len(), 20)
+    assert_eq(base64_encode(raw_14), b64_20_pad1)
+    match base64_decode(b64_20_pad1) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 14)
+            assert_eq(bs.as_text(), Some(raw_14))
+            assert_eq(base64_encode_bytes(bs), b64_20_pad1)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 20B (=) SSO boundary") },
+    }
+
+    let raw_15 = "abcdefghijklmno"
+    let b64_20_nopad = "YWJjZGVmZ2hpamtsbW5v"
+    assert_eq(b64_20_nopad.len(), 20)
+    assert_eq(base64_encode(raw_15), b64_20_nopad)
+    match base64_decode(b64_20_nopad) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 15)
+            assert_eq(bs.as_text(), Some(raw_15))
+            assert_eq(base64_encode_bytes(bs), b64_20_nopad)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 20B (unpadded) SSO boundary") },
+    }
+
+    // Base64 24B encoded (> 23B SSO cap, heap-backed base != 0): 16B (==), 17B (=), 18B (no pad).
+    let raw_16 = "abcdefghijklmnop"
+    let b64_24_pad2 = "YWJjZGVmZ2hpamtsbW5vcA=="
+    assert_eq(b64_24_pad2.len(), 24)
+    assert_eq(base64_encode(raw_16), b64_24_pad2)
+    match base64_decode(b64_24_pad2) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 16)
+            assert_eq(bs.as_text(), Some(raw_16))
+            assert_eq(base64_encode_bytes(bs), b64_24_pad2)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 24B (==) heap boundary") },
+    }
+
+    let raw_17 = "abcdefghijklmnopq"
+    let b64_24_pad1 = "YWJjZGVmZ2hpamtsbW5vcHE="
+    assert_eq(b64_24_pad1.len(), 24)
+    assert_eq(base64_encode(raw_17), b64_24_pad1)
+    match base64_decode(b64_24_pad1) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 17)
+            assert_eq(bs.as_text(), Some(raw_17))
+            assert_eq(base64_encode_bytes(bs), b64_24_pad1)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 24B (=) heap boundary") },
+    }
+
+    let raw_18 = "abcdefghijklmnopqr"
+    let b64_24_nopad = "YWJjZGVmZ2hpamtsbW5vcHFy"
+    assert_eq(b64_24_nopad.len(), 24)
+    assert_eq(base64_encode(raw_18), b64_24_nopad)
+    match base64_decode(b64_24_nopad) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 18)
+            assert_eq(bs.as_text(), Some(raw_18))
+            assert_eq(base64_encode_bytes(bs), b64_24_nopad)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 24B (unpadded) heap boundary") },
+    }
+
+    // Hex 22B encoded (<= 23B SSO cap, base == 0 -> 11B raw) vs 24B encoded (> 23B -> 12B raw).
+    let raw_11 = "0123456789j"
+    let hex_22_lower = "303132333435363738396a"
+    let hex_22_upper = "303132333435363738396A"
+    assert_eq(hex_22_lower.len(), 22)
+    assert_eq(hex_encode(raw_11), hex_22_lower)
+    match hex_decode(hex_22_upper) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 11)
+            assert_eq(bs.as_text(), Some(raw_11))
+            assert_eq(hex_encode_bytes(bs), hex_22_lower)
+        },
+        Err(_) => { assert_msg(false, "hex_decode failed on 22B SSO boundary") },
+    }
+
+    let raw_12 = "0123456789jk"
+    let hex_24_lower = "303132333435363738396a6b"
+    let hex_24_upper = "303132333435363738396A6B"
+    assert_eq(hex_24_lower.len(), 24)
+    assert_eq(hex_encode(raw_12), hex_24_lower)
+    match hex_decode(hex_24_upper) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 12)
+            assert_eq(bs.as_text(), Some(raw_12))
+            assert_eq(hex_encode_bytes(bs), hex_24_lower)
+        },
+        Err(_) => { assert_msg(false, "hex_decode failed on 24B heap boundary") },
+    }
+}
+
+@test("F4: >256B Hex and Base64 as_text() chunked flush path exact assertions")
+fn test_hex_and_base64_as_text_chunked_flush() {
+    let mut base_256 = ""
+    let mut i: i64 = 0
+    while i < 16 {
+        base_256 = base_256 + "0123456789abcdef"
+        i += 1
+    }
+    let text_257 = base_256 + "Z"
+    let text_300 = base_256 + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefgh"
+    assert_eq(base_256.len(), 256)
+    assert_eq(text_257.len(), 257)
+    assert_eq(text_300.len(), 300)
+
+    let cases: [3]String = [base_256, text_257, text_300]
+    let mut ci: i64 = 0
+    while ci < 3 {
+        let expected = cases[ci]
+        let hex_encoded = hex_encode(expected)
+        match hex_decode(hex_encoded) {
+            Ok(bs_hex) => {
+                assert_eq(bs_hex.len(), expected.len())
+                assert_eq(bs_hex.as_text(), Some(expected))
+            },
+            Err(_) => { assert_msg(false, "hex_decode failed on >=256B payload") },
+        }
+
+        let b64_encoded = base64_encode(expected)
+        match base64_decode(b64_encoded) {
+            Ok(bs_b64) => {
+                assert_eq(bs_b64.len(), expected.len())
+                assert_eq(bs_b64.as_text(), Some(expected))
+            },
+            Err(_) => { assert_msg(false, "base64_decode failed on >=256B payload") },
+        }
+        ci += 1
+    }
+}
+
+@test("F1/F4/F5: ArenaMgr.scoped >=64B and >256B encoding and URL codecs are memory-safe and exact")
+fn test_scoped_arena_large_encoding_and_url_codecs() {
+    let mut payload_80 = ""
+    let mut i: i64 = 0
+    while i < 8 {
+        payload_80 = payload_80 + "0123456789"
+        i += 1
+    }
+    let mut payload_300 = ""
+    i = 0
+    while i < 30 {
+        payload_300 = payload_300 + "abcdefghij"
+        i += 1
+    }
+    let mut url_in_90 = ""
+    let mut url_pct_90 = ""
+    let mut url_qry_90 = ""
+    i = 0
+    while i < 10 {
+        url_in_90 = url_in_90 + "a b+c/d%e"
+        url_pct_90 = url_pct_90 + "a%20b%2Bc%2Fd%25e"
+        url_qry_90 = url_qry_90 + "a+b%2Bc%2Fd%25e"
+        i += 1
+    }
+    let mut url_in_360 = ""
+    let mut url_pct_360 = ""
+    let mut url_qry_360 = ""
+    i = 0
+    while i < 40 {
+        url_in_360 = url_in_360 + "a b+c/d%e"
+        url_pct_360 = url_pct_360 + "a%20b%2Bc%2Fd%25e"
+        url_qry_360 = url_qry_360 + "a+b%2Bc%2Fd%25e"
+        i += 1
+    }
+
+    let expected_hex_80 = hex_encode(payload_80)
+    let expected_b64_80 = base64_encode(payload_80)
+    let expected_hex_300 = hex_encode(payload_300)
+    let expected_b64_300 = base64_encode(payload_300)
+
+    let checked = ArenaMgr.scoped(ByteSize.b(262144), || -> i64 {
+        // 1) snapshot_raw_bytes (>=64B and >256B)
+        let mut raw_80 = Bytes.with_capacity(80)
+        raw_80.set_len(80)
+        let mut raw_80_mut = raw_80.as_mut_slice()
+        let mut k: i64 = 0
+        while k < 80 {
+            raw_80_mut[k] = builtin.truncate[u8](48 + (k % 10))
+            k += 1
+        }
+        let bs_slice_80 = ByteString.from_slice(raw_80.as_slice())
+        assert_eq(bs_slice_80.len(), 80)
+        assert_eq(bs_slice_80.as_text(), Some(payload_80))
+
+        let mut raw_300 = Bytes.with_capacity(300)
+        raw_300.set_len(300)
+        let mut raw_300_mut = raw_300.as_mut_slice()
+        k = 0
+        while k < 300 {
+            raw_300_mut[k] = builtin.truncate[u8](97 + (k % 10))
+            k += 1
+        }
+        let bs_owned_300 = ByteString.from_owned_bytes(raw_300)
+        assert_eq(bs_owned_300.len(), 300)
+        assert_eq(bs_owned_300.as_text(), Some(payload_300))
+
+        // 2) hex_encode_bytes + hex_decode + ByteSource.Hex.as_text() (>=64B and >256B)
+        let hex_80 = hex_encode_bytes(bs_slice_80)
+        assert_eq(hex_80, expected_hex_80)
+        match hex_decode(hex_80) {
+            Ok(dec_hex_80) => {
+                assert_eq(dec_hex_80.len(), 80)
+                assert_eq(dec_hex_80.as_text(), Some(payload_80))
+            },
+            Err(_) => { assert_msg(false, "scoped hex_decode failed on 80B") },
+        }
+
+        let hex_300 = hex_encode_bytes(bs_owned_300)
+        assert_eq(hex_300, expected_hex_300)
+        match hex_decode(hex_300) {
+            Ok(dec_hex_300) => {
+                assert_eq(dec_hex_300.len(), 300)
+                assert_eq(dec_hex_300.as_text(), Some(payload_300))
+            },
+            Err(_) => { assert_msg(false, "scoped hex_decode failed on 300B") },
+        }
+
+        // 3) base64_encode_bytes + base64_decode + ByteSource.Base64.as_text() (>=64B and >256B)
+        let b64_80 = base64_encode_bytes(bs_slice_80)
+        assert_eq(b64_80, expected_b64_80)
+        match base64_decode(b64_80) {
+            Ok(dec_b64_80) => {
+                assert_eq(dec_b64_80.len(), 80)
+                assert_eq(dec_b64_80.as_text(), Some(payload_80))
+            },
+            Err(_) => { assert_msg(false, "scoped base64_decode failed on 80B") },
+        }
+
+        let b64_300 = base64_encode_bytes(bs_owned_300)
+        assert_eq(b64_300, expected_b64_300)
+        match base64_decode(b64_300) {
+            Ok(dec_b64_300) => {
+                assert_eq(dec_b64_300.len(), 300)
+                assert_eq(dec_b64_300.as_text(), Some(payload_300))
+            },
+            Err(_) => { assert_msg(false, "scoped base64_decode failed on 300B") },
+        }
+
+        // 4) percent_encode, percent_decode, query_escape, query_unescape (>=64B and >256B)
+        assert_eq(percent_encode(url_in_90), url_pct_90)
+        assert_eq(query_escape(url_in_90), url_qry_90)
+        match percent_decode(url_pct_90) {
+            Ok(v) => { assert_eq(v, url_in_90) },
+            Err(_) => { assert_msg(false, "scoped percent_decode failed on 90B") },
+        }
+        match query_unescape(url_qry_90) {
+            Ok(v) => { assert_eq(v, url_in_90) },
+            Err(_) => { assert_msg(false, "scoped query_unescape failed on 90B") },
+        }
+
+        assert_eq(percent_encode(url_in_360), url_pct_360)
+        assert_eq(query_escape(url_in_360), url_qry_360)
+        match percent_decode(url_pct_360) {
+            Ok(v) => { assert_eq(v, url_in_360) },
+            Err(_) => { assert_msg(false, "scoped percent_decode failed on 360B") },
+        }
+        match query_unescape(url_qry_360) {
+            Ok(v) => { assert_eq(v, url_in_360) },
+            Err(_) => { assert_msg(false, "scoped query_unescape failed on 360B") },
+        }
+
+        return 1
+    })
+    assert_eq(checked, 1)
 }
