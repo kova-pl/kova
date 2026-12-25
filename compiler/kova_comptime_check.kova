@@ -57,7 +57,8 @@ struct CcAttrArg {
 
 struct CcAttrEntry {
     name: String,
-    args: Vec[CcAttrArg],
+    arg_start: i64,
+    arg_len: i64,
 }
 
 struct CcItem {
@@ -69,8 +70,10 @@ struct CcItem {
     pkg_id: i64,
     fn_def_id: i64,
     span: CcSpan,
-    attrs: Vec[CcAttrEntry],
-    allows: Vec[String],
+    attr_start: i64,
+    attr_len: i64,
+    allow_start: i64,
+    allow_len: i64,
 }
 
 struct CcImportEdge {
@@ -90,8 +93,8 @@ struct CcCallEdge {
 
 struct CcSccGroup {
     scc_id: i64,
-    fn_ids: Vec[i64],
-    fn_names: Vec[String],
+    fn_start: i64,
+    fn_len: i64,
     is_cyclic: bool,
 }
 
@@ -113,7 +116,7 @@ struct CcValueFlow {
     sink_package: String,
     caller_fn_id: i64,
     caller_fn_name: String,
-    path: Vec[String],
+    path_text: String,
     span: CcSpan,
 }
 
@@ -131,7 +134,8 @@ struct CcCheckerDesc {
     pkg_id: i64,
     fn_def_id: i64,
     fn_name: String,
-    triggers: Vec[String],
+    trigger_start: i64,
+    trigger_len: i64,
     budget: i64,
     has_pure: bool,
     has_no_io: bool,
@@ -143,23 +147,30 @@ struct CcDiag {
     code: String,
     checker_id: String,
     msg: String,
-    notes: Vec[String],
+    notes_text: String,
     span: CcSpan,
     pkg_id: i64,
 }
 
 struct CcIndex {
     items: Vec[CcItem],
+    attr_entries: Vec[CcAttrEntry],
+    attr_args: Vec[CcAttrArg],
+    allow_entries: Vec[String],
     imports: Vec[CcImportEdge],
     call_edges: Vec[CcCallEdge],
     sccs: Vec[CcSccGroup],
+    scc_fn_ids: Vec[i64],
+    scc_fn_names: Vec[String],
     fn_effects: Vec[CcFnEffects],
     lock_acqs: Vec[CcLockAcq],
     checkers: Vec[CcCheckerDesc],
+    checker_triggers: Vec[String],
     fn_key_to_item_id: HashMap[String, i64],
     item_id_to_fn_pkg: HashMap[i64, i64],
     item_id_to_fn_def: HashMap[i64, i64],
-    pkg_allows: HashMap[String, Vec[String]],
+    pkg_allow_pkgs: Vec[String],
+    pkg_allow_rules: Vec[String],
 }
 
 // ── String & Parsing Helpers ──────────────────────────────────────────────────
@@ -278,6 +289,26 @@ fn cc_strip_quotes(raw: String) -> String {
     return s
 }
 
+fn cc_hir_extra_u32(hir: TypedHir, pos: i64) -> u32 {
+    if pos < 0 || pos >= hir.extra_u32.len() { return HIR_NONE }
+    return hir.extra_u32.index_get(pos)
+}
+
+fn cc_strip_mono(name: String) -> String {
+    let idx = cc_index_of(name, "$m$")
+    if idx >= 0 {
+        return str_slice(name, 0, idx)
+    }
+    return name
+}
+
+fn cc_is_ctx_facade_method(name: String) -> bool {
+    return name == "items_with_attr" || name == "attr_args" || name == "package_imports" ||
+        name == "callees" || name == "call_graph_sccs" || name == "fn_effects" ||
+        name == "value_flows_to_calls" || name == "lock_acquisitions" ||
+        name == "report_error" || name == "report_warn"
+}
+
 fn cc_short_name(full: String) -> String {
     let mut last_dot: i64 = -1
     let mut i: i64 = 0
@@ -293,7 +324,7 @@ fn cc_short_name(full: String) -> String {
     return full
 }
 
-fn cc_vec_str_contains(xs: Vec[String], needle: String) -> bool {
+fn cc_vec_str_contains(mut xs: Vec[String], needle: String) -> bool {
     let mut i: i64 = 0
     while i < xs.len() {
         if xs.index_get(i) == needle { return true }
@@ -302,7 +333,7 @@ fn cc_vec_str_contains(xs: Vec[String], needle: String) -> bool {
     return false
 }
 
-fn cc_vec_i64_contains(xs: Vec[i64], needle: i64) -> bool {
+fn cc_vec_i64_contains(mut xs: Vec[i64], needle: i64) -> bool {
     let mut i: i64 = 0
     while i < xs.len() {
         if xs.index_get(i) == needle { return true }
@@ -401,12 +432,12 @@ fn cc_parse_attr_args(raw: String) -> Vec[CcAttrArg] {
     return out
 }
 
-fn cc_extract_ann_list(arena: AstArena, ann_list: u32) -> (Vec[CcAttrEntry], Vec[String]) {
-    let mut attrs = Vec[CcAttrEntry].new()
-    let mut allows = Vec[String].new()
-    if ann_list == AST_NONE { return (attrs, allows) }
+fn cc_extract_ann_list(mut idx: CcIndex, arena: AstArena, ann_list: u32) -> (i64, i64, i64, i64) {
+    let attr_start = idx.attr_entries.len()
+    let allow_start = idx.allow_entries.len()
+    if ann_list == AST_NONE { return (attr_start, 0, allow_start, 0) }
     let list_node = arena.node(ann_list)
-    if list_node.kind != AST_LIST { return (attrs, allows) }
+    if list_node.kind != AST_LIST { return (attr_start, 0, allow_start, 0) }
     let start = cc_i64(list_node.data0)
     let count = cc_i64(list_node.data1)
     let mut i: i64 = 0
@@ -422,42 +453,45 @@ fn cc_extract_ann_list(arena: AstArena, ann_list: u32) -> (Vec[CcAttrEntry], Vec
                 ""
             }
             let parsed = cc_parse_attr_args(raw_args)
-            if short_name == "allow" {
-                let mut ai: i64 = 0
-                while ai < parsed.len() {
-                    let v = parsed.index_get(ai).value
-                    if v != "" { allows.push(v) }
-                    ai += 1
+            let arg_start = idx.attr_args.len()
+            let mut ai: i64 = 0
+            while ai < parsed.len() {
+                let pa = parsed.index_get(ai)
+                if short_name == "allow" && pa.value != "" {
+                    idx.allow_entries.push(pa.value)
                 }
+                idx.attr_args.push(pa)
+                ai += 1
             }
-            attrs.push(CcAttrEntry { name: short_name, args: parsed })
+            let arg_len = idx.attr_args.len() - arg_start
+            idx.attr_entries.push(CcAttrEntry { name: short_name, arg_start: arg_start, arg_len: arg_len })
         }
         i += 1
     }
-    return (attrs, allows)
+    return (attr_start, idx.attr_entries.len() - attr_start, allow_start, idx.allow_entries.len() - allow_start)
 }
 
-fn cc_item_has_attr(item: CcItem, attr_name: String) -> bool {
+fn cc_item_has_attr(mut idx: CcIndex, item: CcItem, attr_name: String) -> bool {
     if attr_name == "*" { return true }
     let target = cc_short_name(attr_name)
     let mut i: i64 = 0
-    while i < item.attrs.len() {
-        if item.attrs.index_get(i).name == target { return true }
+    while i < item.attr_len {
+        if idx.attr_entries.index_get(item.attr_start + i).name == target { return true }
         i += 1
     }
     return false
 }
 
-fn cc_item_attr_args(item: CcItem, attr_name: String) -> Vec[CcAttrArg] {
+fn cc_item_attr_args(mut idx: CcIndex, item: CcItem, attr_name: String) -> Vec[CcAttrArg] {
     let target = cc_short_name(attr_name)
     let mut out = Vec[CcAttrArg].new()
     let mut i: i64 = 0
-    while i < item.attrs.len() {
-        let a = item.attrs.index_get(i)
+    while i < item.attr_len {
+        let a = idx.attr_entries.index_get(item.attr_start + i)
         if a.name == target {
             let mut j: i64 = 0
-            while j < a.args.len() {
-                out.push(a.args.index_get(j))
+            while j < a.arg_len {
+                out.push(idx.attr_args.index_get(a.arg_start + j))
                 j += 1
             }
         }
@@ -538,14 +572,14 @@ fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
                             let mut pi: i64 = 0
                             while pi < parts.len() {
                                 let cid = cc_strip_quotes(parts.index_get(pi))
-                                if cid != "" && !cc_vec_str_contains(enabled, cid) {
+                                if cid != "" && !cc_vec_str_contains(mut enabled, cid) {
                                     enabled.push(cid)
                                 }
                                 pi += 1
                             }
                         }
                     } else if rhs == "true" {
-                        if !cc_vec_str_contains(enabled, lhs) {
+                        if !cc_vec_str_contains(mut enabled, lhs) {
                             enabled.push(lhs)
                         }
                     }
@@ -589,7 +623,8 @@ fn cc_register_checker_if_present(
     pkg_name: String,
     fn_name: String,
     fn_def_id: i64,
-    attrs: Vec[CcAttrEntry],
+    attr_start: i64,
+    attr_len: i64,
     span: CcSpan
 ) -> void {
     let mut has_cc = false
@@ -600,13 +635,13 @@ fn cc_register_checker_if_present(
     let mut budget: i64 = 50000
 
     let mut i: i64 = 0
-    while i < attrs.len() {
-        let a = attrs.index_get(i)
+    while i < attr_len {
+        let a = idx.attr_entries.index_get(attr_start + i)
         if a.name == "comptime_check" {
             has_cc = true
             let mut j: i64 = 0
-            while j < a.args.len() {
-                let arg = a.args.index_get(j)
+            while j < a.arg_len {
+                let arg = idx.attr_args.index_get(a.arg_start + j)
                 if arg.key == "id" || (arg.key == "" && j == 0) {
                     if arg.value != "" { checker_id = arg.value }
                 } else if arg.key == "on" || arg.key == "triggers" {
@@ -614,7 +649,7 @@ fn cc_register_checker_if_present(
                     let mut k: i64 = 0
                     while k < parts.len() {
                         let t = cc_short_name(trim(parts.index_get(k)))
-                        if t != "" && !cc_vec_str_contains(triggers, t) {
+                        if t != "" && !cc_vec_str_contains(mut triggers, t) {
                             triggers.push(t)
                         }
                         k += 1
@@ -641,12 +676,20 @@ fn cc_register_checker_if_present(
         if idx.checkers.index_get(ci).checker_id == checker_id { return }
         ci += 1
     }
+    let trigger_start = idx.checker_triggers.len()
+    let mut ti: i64 = 0
+    while ti < triggers.len() {
+        idx.checker_triggers.push(triggers.index_get(ti))
+        ti += 1
+    }
+    let trigger_len = idx.checker_triggers.len() - trigger_start
     idx.checkers.push(CcCheckerDesc {
         checker_id: checker_id,
         pkg_id: pkg_id,
         fn_def_id: fn_def_id,
         fn_name: fn_name,
-        triggers: triggers,
+        trigger_start: trigger_start,
+        trigger_len: trigger_len,
         budget: budget,
         has_pure: has_pure,
         has_no_io: has_no_io,
@@ -657,22 +700,30 @@ fn cc_register_checker_if_present(
 fn cc_build_index(db: QueryDb) -> CcIndex {
     let mut idx = CcIndex {
         items: Vec[CcItem].new(),
+        attr_entries: Vec[CcAttrEntry].new(),
+        attr_args: Vec[CcAttrArg].new(),
+        allow_entries: Vec[String].new(),
         imports: Vec[CcImportEdge].new(),
         call_edges: Vec[CcCallEdge].new(),
         sccs: Vec[CcSccGroup].new(),
+        scc_fn_ids: Vec[i64].new(),
+        scc_fn_names: Vec[String].new(),
         fn_effects: Vec[CcFnEffects].new(),
         lock_acqs: Vec[CcLockAcq].new(),
         checkers: Vec[CcCheckerDesc].new(),
+        checker_triggers: Vec[String].new(),
         fn_key_to_item_id: HashMap[String, i64].new(),
         item_id_to_fn_pkg: HashMap[i64, i64].new(),
         item_id_to_fn_def: HashMap[i64, i64].new(),
-        pkg_allows: HashMap[String, Vec[String]].new(),
+        pkg_allow_pkgs: Vec[String].new(),
+        pkg_allow_rules: Vec[String].new(),
     }
 
     // 1. Walk ASTs of all packages: discover `@comptime_check` across ALL packages,
     //    and index items + imports across all user (non-sysroot) packages.
     let mut pid: i64 = 0
     while pid < db.pkgs.len() {
+        if pid >= db.pkg_hirs.len() { pid += 1; continue }
         let rec = db.pkgs.index_get(pid)
         let he = db.pkg_hirs.index_get(pid)
         if !he.has_hir { pid += 1; continue }
@@ -695,9 +746,12 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                 let decl = arena.node(decl_id)
                 if decl.kind == AST_PACKAGE_DECL && is_user_pkg {
                     let pname = arena.str_at(decl.data0)
-                    let (attrs, allows) = cc_extract_ann_list(arena, decl.data1)
-                    if allows.len() > 0 {
-                        let _ = idx.pkg_allows.insert(rec.pkg_name, cc_clone_path_with(allows, ""))
+                    let (attr_start, attr_len, allow_start, allow_len) = cc_extract_ann_list(mut idx, arena, decl.data1)
+                    let mut pai: i64 = 0
+                    while pai < allow_len {
+                        idx.pkg_allow_pkgs.push(rec.pkg_name)
+                        idx.pkg_allow_rules.push(idx.allow_entries.index_get(allow_start + pai))
+                        pai += 1
                     }
                     let id = idx.items.len()
                     idx.items.push(CcItem {
@@ -709,8 +763,10 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                         pkg_id: pid,
                         fn_def_id: -1,
                         span: cc_make_span(db, decl.span),
-                        attrs: attrs,
-                        allows: allows,
+                        attr_start: attr_start,
+                        attr_len: attr_len,
+                        allow_start: allow_start,
+                        allow_len: allow_len,
                     })
                 } else if decl.kind == AST_IMPORT_DECL && is_user_pkg {
                     let ipath = arena.str_at(decl.data0)
@@ -723,7 +779,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                     let sname = arena.str_at(decl.data0)
                     let hdr = cc_i64(decl.data1)
                     let ann_list = arena.extra_at(cc_u32(hdr))
-                    let (attrs, allows) = cc_extract_ann_list(arena, ann_list)
+                    let (attr_start, attr_len, allow_start, allow_len) = cc_extract_ann_list(mut idx, arena, ann_list)
                     let sid = idx.items.len()
                     idx.items.push(CcItem {
                         id: sid,
@@ -734,8 +790,10 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                         pkg_id: pid,
                         fn_def_id: -1,
                         span: cc_make_span(db, decl.span),
-                        attrs: attrs,
-                        allows: allows,
+                        attr_start: attr_start,
+                        attr_len: attr_len,
+                        allow_start: allow_start,
+                        allow_len: allow_len,
                     })
                     let f_start = cc_i64(arena.extra_at(cc_u32(hdr + 2)))
                     let f_len = cc_i64(arena.extra_at(cc_u32(hdr + 3)))
@@ -744,7 +802,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                         let fn_ast = arena.node(arena.extra_at(cc_u32(f_start + fidx)))
                         if fn_ast.kind == AST_FIELD_DECL {
                             let fname = arena.str_at(fn_ast.data0)
-                            let (fattrs, fallows) = cc_extract_ann_list(arena, fn_ast.data3)
+                            let (fattr_start, fattr_len, fallow_start, fallow_len) = cc_extract_ann_list(mut idx, arena, fn_ast.data3)
                             let item_id = idx.items.len()
                             idx.items.push(CcItem {
                                 id: item_id,
@@ -755,8 +813,10 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                                 pkg_id: pid,
                                 fn_def_id: -1,
                                 span: cc_make_span(db, fn_ast.span),
-                                attrs: fattrs,
-                                allows: fallows,
+                                attr_start: fattr_start,
+                                attr_len: fattr_len,
+                                allow_start: fallow_start,
+                                allow_len: fallow_len,
                             })
                         }
                         fidx += 1
@@ -765,7 +825,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                     let ename = arena.str_at(decl.data0)
                     let hdr = cc_i64(decl.data1)
                     let ann_list = arena.extra_at(cc_u32(hdr))
-                    let (attrs, allows) = cc_extract_ann_list(arena, ann_list)
+                    let (attr_start, attr_len, allow_start, allow_len) = cc_extract_ann_list(mut idx, arena, ann_list)
                     let eid = idx.items.len()
                     idx.items.push(CcItem {
                         id: eid,
@@ -776,18 +836,20 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                         pkg_id: pid,
                         fn_def_id: -1,
                         span: cc_make_span(db, decl.span),
-                        attrs: attrs,
-                        allows: allows,
+                        attr_start: attr_start,
+                        attr_len: attr_len,
+                        allow_start: allow_start,
+                        allow_len: allow_len,
                     })
                 } else if decl.kind == AST_FN_DECL {
                     let fname = arena.str_at(decl.data0)
                     let hdr = cc_i64(decl.data1)
                     let ann_list = arena.extra_at(cc_u32(hdr))
-                    let (attrs, allows) = cc_extract_ann_list(arena, ann_list)
+                    let (attr_start, attr_len, allow_start, allow_len) = cc_extract_ann_list(mut idx, arena, ann_list)
                     let fdef = cc_find_hir_fn_def(he.hir, fname, "")
                     let sp = cc_make_span(db, decl.span)
                     if is_user_pkg || is_std_check {
-                        cc_register_checker_if_present(mut idx, pid, rec.pkg_name, fname, fdef, attrs, sp)
+                        cc_register_checker_if_present(mut idx, pid, rec.pkg_name, fname, fdef, attr_start, attr_len, sp)
                     }
                     if is_user_pkg {
                         let item_id = idx.items.len()
@@ -800,8 +862,10 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                             pkg_id: pid,
                             fn_def_id: fdef,
                             span: sp,
-                            attrs: attrs,
-                            allows: allows,
+                            attr_start: attr_start,
+                            attr_len: attr_len,
+                            allow_start: allow_start,
+                            allow_len: allow_len,
                         })
                         if fdef >= 0 {
                             let _ = idx.fn_key_to_item_id.insert(cc_fn_key(pid, fdef), item_id)
@@ -824,7 +888,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                             let mname = arena.str_at(mdecl.data0)
                             let mhdr = cc_i64(mdecl.data1)
                             let mann_list = arena.extra_at(cc_u32(mhdr))
-                            let (mattrs, mallows) = cc_extract_ann_list(arena, mann_list)
+                            let (mattr_start, mattr_len, mallow_start, mallow_len) = cc_extract_ann_list(mut idx, arena, mann_list)
                             let fdef = cc_find_hir_fn_def(he.hir, mname, owner_name)
                             let sp = cc_make_span(db, mdecl.span)
                             let item_id = idx.items.len()
@@ -837,8 +901,10 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                                 pkg_id: pid,
                                 fn_def_id: fdef,
                                 span: sp,
-                                attrs: mattrs,
-                                allows: mallows,
+                                attr_start: mattr_start,
+                                attr_len: mattr_len,
+                                allow_start: mallow_start,
+                                allow_len: mallow_len,
                             })
                             if fdef >= 0 {
                                 let _ = idx.fn_key_to_item_id.insert(cc_fn_key(pid, fdef), item_id)
@@ -856,9 +922,14 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
         pid += 1
     }
 
+    // Fast path: skip call-graph/SCC/lock indexing when no @comptime_check is present.
+    if idx.checkers.len() == 0 {
+        return idx
+    }
+
     // 2. Build call graph, transitive fn_effects, SCCs, and lock_acquisitions.
     cc_populate_call_graph_and_effects(db, mut idx)
-    cc_compute_sccs(idx)
+    cc_compute_sccs(mut idx)
     cc_populate_lock_acquisitions(db, mut idx)
     return idx
 }
@@ -866,7 +937,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
 fn cc_resolve_callee_info(db: QueryDb, mut idx: CcIndex, pkg_id: i64, hir: TypedHir, expr: HirExpr) -> (i64, String, String) {
     if expr.data0 != HIR_NONE && cc_i64(expr.data0) < hir.funcs.len() {
         let cf = hir.funcs.index_get(cc_i64(expr.data0))
-        let cname = hir.pool.sym_text(cf.name_sym)
+        let cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(cf.name_sym)))
         let mut cpkg = hir.module.pkg_name
         if cf.is_imported {
             let link = hir.pool.sym_text(cf.link_sym)
@@ -929,12 +1000,12 @@ fn cc_scan_body_calls_and_effects(
             let bid = blk_stack.index_get(blk_stack.len() - 1)
             let _ = blk_stack.pop()
             if bid == HIR_NONE || cc_i64(bid) >= hir.blocks.len() { continue }
-            if cc_vec_i64_contains(visited_blks, cc_i64(bid)) { continue }
+            if cc_vec_i64_contains(mut visited_blks, cc_i64(bid)) { continue }
             visited_blks.push(cc_i64(bid))
             let blk = hir.blocks.index_get(cc_i64(bid))
             let mut si: i64 = 0
             while si < cc_i64(blk.stmt_len) {
-                let sid = hir.extra_u32.index_get(cc_i64(blk.stmt_start) + si)
+                let sid = cc_hir_extra_u32(hir, cc_i64(blk.stmt_start) + si)
                 if sid != HIR_NONE && cc_i64(sid) < hir.stmts.len() {
                     let st = hir.stmts.index_get(cc_i64(sid))
                     if st.kind == HIR_STMT_LET {
@@ -986,7 +1057,7 @@ fn cc_scan_body_calls_and_effects(
                 }
                 let mut ai: i64 = 0
                 while ai < cc_i64(e.data2) {
-                    let arg_eid = hir.extra_u32.index_get(cc_i64(e.data1) + ai)
+                    let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
                     if arg_eid != HIR_NONE { expr_stack.push(arg_eid) }
                     ai += 1
                 }
@@ -1001,7 +1072,7 @@ fn cc_scan_body_calls_and_effects(
             } else if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
                 let mut fi: i64 = 0
                 while fi < cc_i64(e.data2) {
-                    let fe = hir.extra_u32.index_get(cc_i64(e.data1) + fi)
+                    let fe = cc_hir_extra_u32(hir, cc_i64(e.data1) + fi)
                     if fe != HIR_NONE { expr_stack.push(fe) }
                     fi += 1
                 }
@@ -1114,25 +1185,25 @@ fn cc_compute_sccs(mut idx: CcIndex) -> void {
     while i < n {
         if assigned.index_get(i) { i += 1; continue }
         let start_id = fn_ids.index_get(i)
-        let fwd = cc_reachable_from(mut idx, start_id, false)
-        let rev = cc_reachable_from(mut idx, start_id, true)
+        let mut fwd = cc_reachable_from(mut idx, start_id, false)
+        let mut rev = cc_reachable_from(mut idx, start_id, true)
 
-        let mut group_ids = Vec[i64].new()
-        let mut group_names = Vec[String].new()
+        let fn_start = idx.scc_fn_ids.len()
         let mut j: i64 = i
         while j < n {
             if !assigned.index_get(j) {
                 let cand = fn_ids.index_get(j)
-                if cand == start_id || (cc_vec_i64_contains(fwd, cand) && cc_vec_i64_contains(rev, cand)) {
+                if cand == start_id || (cc_vec_i64_contains(mut fwd, cand) && cc_vec_i64_contains(mut rev, cand)) {
                     assigned.index_set(j, true)
-                    group_ids.push(cand)
-                    group_names.push(fn_names.index_get(j))
+                    idx.scc_fn_ids.push(cand)
+                    idx.scc_fn_names.push(fn_names.index_get(j))
                 }
             }
             j += 1
         }
-        let mut is_cyclic = group_ids.len() > 1
-        if !is_cyclic && group_ids.len() == 1 {
+        let fn_len = idx.scc_fn_ids.len() - fn_start
+        let mut is_cyclic = fn_len > 1
+        if !is_cyclic && fn_len == 1 {
             // Check direct self-loop
             let mut ei: i64 = 0
             while ei < idx.call_edges.len() {
@@ -1146,8 +1217,8 @@ fn cc_compute_sccs(mut idx: CcIndex) -> void {
         }
         idx.sccs.push(CcSccGroup {
             scc_id: scc_counter,
-            fn_ids: group_ids,
-            fn_names: group_names,
+            fn_start: fn_start,
+            fn_len: fn_len,
             is_cyclic: is_cyclic,
         })
         scc_counter += 1
@@ -1168,12 +1239,12 @@ fn cc_reachable_from(mut idx: CcIndex, start_id: i64, reverse: bool) -> Vec[i64]
         while ei < idx.call_edges.len() {
             let e = idx.call_edges.index_get(ei)
             if !reverse {
-                if e.caller_id == cur && e.callee_id >= 0 && !cc_vec_i64_contains(visited, e.callee_id) {
+                if e.caller_id == cur && e.callee_id >= 0 && !cc_vec_i64_contains(mut visited, e.callee_id) {
                     visited.push(e.callee_id)
                     queue.push(e.callee_id)
                 }
             } else {
-                if e.callee_id == cur && e.caller_id >= 0 && !cc_vec_i64_contains(visited, e.caller_id) {
+                if e.callee_id == cur && e.caller_id >= 0 && !cc_vec_i64_contains(mut visited, e.caller_id) {
                     visited.push(e.caller_id)
                     queue.push(e.caller_id)
                 }
@@ -1190,8 +1261,8 @@ fn cc_find_lock_rank_for_type(mut idx: CcIndex, type_name: String) -> (bool, i64
     let mut i: i64 = 0
     while i < idx.items.len() {
         let it = idx.items.index_get(i)
-        if (it.kind == "struct" || it.kind == "fn") && it.name == type_name && cc_item_has_attr(it, "lock_order") {
-            let args = cc_item_attr_args(it, "lock_order")
+        if (it.kind == "struct" || it.kind == "fn") && it.name == type_name && cc_item_has_attr(mut idx, it, "lock_order") {
+            let args = cc_item_attr_args(mut idx, it, "lock_order")
             if args.len() > 0 {
                 return (true, cc_parse_i64(args.index_get(0).value))
             }
@@ -1208,8 +1279,8 @@ fn cc_find_lock_rank_for_field(mut idx: CcIndex, owner_name: String, field_name:
         let it = idx.items.index_get(i)
         if it.kind == "field" && it.name == field_name &&
            (owner_name == "" || it.owner_name == owner_name) &&
-           cc_item_has_attr(it, "lock_order") {
-            let args = cc_item_attr_args(it, "lock_order")
+           cc_item_has_attr(mut idx, it, "lock_order") {
+            let args = cc_item_attr_args(mut idx, it, "lock_order")
             if args.len() > 0 {
                 return (true, cc_parse_i64(args.index_get(0).value))
             }
@@ -1247,7 +1318,7 @@ fn cc_collect_locks_in_block(
     let blk = hir.blocks.index_get(cc_i64(blk_id))
     let mut si: i64 = 0
     while si < cc_i64(blk.stmt_len) {
-        let sid = hir.extra_u32.index_get(cc_i64(blk.stmt_start) + si)
+        let sid = cc_hir_extra_u32(hir, cc_i64(blk.stmt_start) + si)
         if sid != HIR_NONE && cc_i64(sid) < hir.stmts.len() {
             let st = hir.stmts.index_get(cc_i64(sid))
             if st.kind == HIR_STMT_LET {
@@ -1284,7 +1355,7 @@ fn cc_collect_locks_in_expr(
     if e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_CALL {
         let mut ai: i64 = 0
         while ai < cc_i64(e.data2) {
-            let arg_eid = hir.extra_u32.index_get(cc_i64(e.data1) + ai)
+            let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
             cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, arg_eid, mut seq_box)
             ai += 1
         }
@@ -1296,7 +1367,7 @@ fn cc_collect_locks_in_expr(
         }
         // Case A: Method call like `lock_obj.lock()` or `state.db_lock.acquire()`
         if e.kind == HIR_EXPR_METHOD_CALL && cc_is_lock_method_name(cname) && cc_i64(e.data2) > 0 {
-            let recv_eid = hir.extra_u32.index_get(cc_i64(e.data1))
+            let recv_eid = cc_hir_extra_u32(hir, cc_i64(e.data1))
             if recv_eid != HIR_NONE && cc_i64(recv_eid) < hir.exprs.len() {
                 let recv = hir.exprs.index_get(cc_i64(recv_eid))
                 let recv_ty_name = cc_type_short_name(hir, recv.type_id)
@@ -1370,8 +1441,8 @@ fn cc_populate_lock_acquisitions(db: QueryDb, mut idx: CcIndex) -> void {
             let mut seq_box = Vec[i64].new()
             seq_box.push(0)
             // If the function itself is annotated with `@lock_order(rank: N)`, record entry acquisition.
-            if cc_item_has_attr(item, "lock_order") {
-                let args = cc_item_attr_args(item, "lock_order")
+            if cc_item_has_attr(mut idx, item, "lock_order") {
+                let args = cc_item_attr_args(mut idx, item, "lock_order")
                 let r = if args.len() > 0 { cc_parse_i64(args.index_get(0).value) } else { 0 }
                 seq_box.index_set(0, 1)
                 idx.lock_acqs.push(CcLockAcq {
@@ -1401,27 +1472,21 @@ fn cc_populate_lock_acquisitions(db: QueryDb, mut idx: CcIndex) -> void {
 struct CcTaint {
     source_item_id: i64,
     source_name: String,
-    path: Vec[String],
+    path_text: String,
 }
 
-fn cc_clone_path_with(path: Vec[String], step: String) -> Vec[String] {
-    let mut out = Vec[String].new()
-    let mut i: i64 = 0
-    while i < path.len() {
-        out.push(path.index_get(i))
-        i += 1
-    }
-    if step != "" && (out.len() == 0 || out.index_get(out.len() - 1) != step) {
-        out.push(step)
-    }
-    return out
+fn cc_append_path(path_text: String, step: String) -> String {
+    if step == "" { return path_text }
+    if path_text == "" { return step }
+    if path_text == step || ends_with(path_text, ">" + step) { return path_text }
+    return path_text + ">" + step
 }
 
 fn cc_find_annotated_source(mut idx: CcIndex, attr_name: String, kind: String, owner: String, name: String) -> (i64, String) {
     let mut i: i64 = 0
     while i < idx.items.len() {
         let it = idx.items.index_get(i)
-        if it.kind == kind && it.name == name && (owner == "" || it.owner_name == owner) && cc_item_has_attr(it, attr_name) {
+        if it.kind == kind && it.name == name && (owner == "" || it.owner_name == owner) && cc_item_has_attr(mut idx, it, attr_name) {
             let label = if it.owner_name != "" { it.owner_name + "." + it.name } else { it.name }
             return (it.id, label)
         }
@@ -1447,15 +1512,12 @@ fn cc_eval_expr_taint(
     let e = hir.exprs.index_get(cc_i64(eid))
     if e.kind == HIR_EXPR_LOCAL {
         if let Some(t) = local_taint.get(cc_i64(e.data0)) {
-            return Some(CcTaint { source_item_id: t[0].source_item_id, source_name: t[0].source_name, path: cc_clone_path_with(t[0].path, "") })
+            return Some(CcTaint { source_item_id: t[0].source_item_id, source_name: t[0].source_name, path_text: t[0].path_text })
         }
         let tname = cc_type_short_name(hir, e.type_id)
         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", tname)
         if sid >= 0 {
-            let mut p = Vec[String].new()
-            p.push(slabel)
-            p.push(caller_name)
-            return Some(CcTaint { source_item_id: sid, source_name: slabel, path: p })
+            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name) })
         }
         return None
     }
@@ -1466,10 +1528,7 @@ fn cc_eval_expr_taint(
         } else { "" }
         let (fid, flabel) = cc_find_annotated_source(mut idx, attr_name, "field", base_ty, fname)
         if fid >= 0 {
-            let mut p = Vec[String].new()
-            p.push(flabel)
-            p.push(caller_name)
-            return Some(CcTaint { source_item_id: fid, source_name: flabel, path: p })
+            return Some(CcTaint { source_item_id: fid, source_name: flabel, path_text: cc_append_path(flabel, caller_name) })
         }
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
     }
@@ -1477,7 +1536,7 @@ fn cc_eval_expr_taint(
         let mut found: Option[CcTaint] = None
         let mut fi: i64 = 0
         while fi < cc_i64(e.data2) {
-            let fe = hir.extra_u32.index_get(cc_i64(e.data1) + fi)
+            let fe = cc_hir_extra_u32(hir, cc_i64(e.data1) + fi)
             let ft = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, fe, mut local_taint, mut flows, mut interproc_seeds)
             if found.is_none() && ft.is_some() { found = ft }
             fi += 1
@@ -1485,10 +1544,7 @@ fn cc_eval_expr_taint(
         let tname = cc_type_short_name(hir, e.type_id)
         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", tname)
         if sid >= 0 {
-            let mut p = Vec[String].new()
-            p.push(slabel)
-            p.push(caller_name)
-            return Some(CcTaint { source_item_id: sid, source_name: slabel, path: p })
+            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name) })
         }
         return found
     }
@@ -1519,11 +1575,10 @@ fn cc_eval_expr_taint(
         let mut arg_taint: Option[CcTaint] = None
         let mut ai: i64 = 0
         while ai < cc_i64(e.data2) {
-            let arg_eid = hir.extra_u32.index_get(cc_i64(e.data1) + ai)
+            let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
             let at = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, arg_eid, mut local_taint, mut flows, mut interproc_seeds)
             if let Some(t) = at {
-                let flow_path = cc_clone_path_with(t.path, callee_name)
-                let flow_path_copy = cc_clone_path_with(flow_path, "")
+                let flow_path_text = cc_append_path(t.path_text, callee_name)
                 flows.push(CcValueFlow {
                     source_item_id: t.source_item_id,
                     source_name: t.source_name,
@@ -1533,28 +1588,21 @@ fn cc_eval_expr_taint(
                     sink_package: callee_pkg,
                     caller_fn_id: caller_item_id,
                     caller_fn_name: caller_name,
-                    path: flow_path,
+                    path_text: flow_path_text,
                     span: cc_make_span(db, e.span),
                 })
                 if arg_taint.is_none() {
                     arg_taint = Some(CcTaint {
                         source_item_id: t.source_item_id,
                         source_name: t.source_name,
-                        path: cc_clone_path_with(t.path, callee_name),
+                        path_text: flow_path_text,
                     })
                 }
                 if callee_id >= 0 {
                     // Record inter-procedural seed: "callee_item_id|param_idx|source_item_id|source_name|joined_path"
-                    let mut pstr = ""
-                    let mut pi: i64 = 0
-                    while pi < flow_path_copy.len() {
-                        if pi > 0 { pstr = pstr + ">" }
-                        pstr = pstr + flow_path_copy.index_get(pi)
-                        pi += 1
-                    }
                     interproc_seeds.push(
                         cc_fmt_i64(callee_id) + "|" + cc_fmt_i64(ai) + "|" +
-                        cc_fmt_i64(t.source_item_id) + "|" + t.source_name + "|" + pstr
+                        cc_fmt_i64(t.source_item_id) + "|" + t.source_name + "|" + flow_path_text
                     )
                 }
             }
@@ -1563,10 +1611,7 @@ fn cc_eval_expr_taint(
         // Check if the callee itself is annotated as a source (e.g. `@untrusted fn read_input()`)
         let (fn_sid, fn_slabel) = cc_find_annotated_source(mut idx, attr_name, "fn", "", callee_name)
         if fn_sid >= 0 {
-            let mut p = Vec[String].new()
-            p.push(fn_slabel)
-            p.push(caller_name)
-            return Some(CcTaint { source_item_id: fn_sid, source_name: fn_slabel, path: p })
+            return Some(CcTaint { source_item_id: fn_sid, source_name: fn_slabel, path_text: cc_append_path(fn_slabel, caller_name) })
         }
         return arg_taint
     }
@@ -1590,7 +1635,7 @@ fn cc_walk_block_taint(
     let blk = hir.blocks.index_get(cc_i64(blk_id))
     let mut si: i64 = 0
     while si < cc_i64(blk.stmt_len) {
-        let sid = hir.extra_u32.index_get(cc_i64(blk.stmt_start) + si)
+        let sid = cc_hir_extra_u32(hir, cc_i64(blk.stmt_start) + si)
         if sid != HIR_NONE && cc_i64(sid) < hir.stmts.len() {
             let st = hir.stmts.index_get(cc_i64(sid))
             if st.kind == HIR_STMT_LET {
@@ -1598,7 +1643,7 @@ fn cc_walk_block_taint(
                 if let Some(tv) = t {
                     let lid = cc_i64(st.data2)
                     if lid >= 0 {
-                        let _ = local_taint.insert(lid, CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path: cc_clone_path_with(tv.path, "") })
+                        let _ = local_taint.insert(lid, CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
                     }
                 }
             } else if st.kind == HIR_STMT_ASSIGN {
@@ -1607,7 +1652,7 @@ fn cc_walk_block_taint(
                     if st.data1 != HIR_NONE && cc_i64(st.data1) < hir.exprs.len() {
                         let lhs = hir.exprs.index_get(cc_i64(st.data1))
                         if lhs.kind == HIR_EXPR_LOCAL {
-                            let _ = local_taint.insert(cc_i64(lhs.data0), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path: cc_clone_path_with(tv.path, "") })
+                            let _ = local_taint.insert(cc_i64(lhs.data0), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
                         }
                     }
                 }
@@ -1650,13 +1695,10 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
                         let pty_name = cc_type_short_name(he.hir, p.type_id)
                         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", pty_name)
                         if sid >= 0 {
-                            let mut path = Vec[String].new()
-                            path.push(slabel)
-                            path.push(item.name)
                             let _ = local_taint.insert(cc_i64(p.local_id), CcTaint {
                                 source_item_id: sid,
                                 source_name: slabel,
-                                path: path,
+                                path_text: cc_append_path(slabel, item.name),
                             })
                         }
                         pi += 1
@@ -1678,7 +1720,7 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
         while si < cur_seeds.len() {
             let raw = cur_seeds.index_get(si)
             si += 1
-            if cc_vec_str_contains(seen_seed_keys, raw) { continue }
+            if cc_vec_str_contains(mut seen_seed_keys, raw) { continue }
             seen_seed_keys.push(raw)
             let parts = cc_split_top_level(raw, "|")
             if parts.len() < 5 { continue }
@@ -1686,7 +1728,7 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
             let param_idx = cc_parse_i64(parts.index_get(1))
             let src_id = cc_parse_i64(parts.index_get(2))
             let src_name = parts.index_get(3)
-            let path_parts = cc_split_top_level(parts.index_get(4), ">")
+            let path_str = parts.index_get(4)
             if target_item_id < 0 || target_item_id >= idx.items.len() { continue }
             let item = idx.items.index_get(target_item_id)
             if item.pkg_id < 0 || item.fn_def_id < 0 { continue }
@@ -1700,7 +1742,7 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
             let _ = local_taint.insert(cc_i64(p.local_id), CcTaint {
                 source_item_id: src_id,
                 source_name: src_name,
-                path: path_parts,
+                path_text: path_str,
             })
             let _ = cc_walk_block_taint(db, mut idx, item.pkg_id, he.hir, attr_name, item.id, item.name, body.root_block, mut local_taint, mut flows, mut next_seeds)
         }
@@ -1738,12 +1780,12 @@ fn cc_static_sandbox_audit_body(hir: TypedHir, body: HirBody) -> String {
             let bid = blk_stack.index_get(blk_stack.len() - 1)
             let _ = blk_stack.pop()
             if bid == HIR_NONE || cc_i64(bid) >= hir.blocks.len() { continue }
-            if cc_vec_i64_contains(visited, cc_i64(bid)) { continue }
+            if cc_vec_i64_contains(mut visited, cc_i64(bid)) { continue }
             visited.push(cc_i64(bid))
             let blk = hir.blocks.index_get(cc_i64(bid))
             let mut si: i64 = 0
             while si < cc_i64(blk.stmt_len) {
-                let sid = hir.extra_u32.index_get(cc_i64(blk.stmt_start) + si)
+                let sid = cc_hir_extra_u32(hir, cc_i64(blk.stmt_start) + si)
                 if sid != HIR_NONE && cc_i64(sid) < hir.stmts.len() {
                     let st = hir.stmts.index_get(cc_i64(sid))
                     if st.kind == HIR_STMT_LET { if st.data1 != HIR_NONE { expr_stack.push(st.data1) } }
@@ -1799,7 +1841,7 @@ fn cc_static_sandbox_audit_body(hir: TypedHir, body: HirBody) -> String {
                 }
                 let mut ai: i64 = 0
                 while ai < cc_i64(e.data2) {
-                    let arg_eid = hir.extra_u32.index_get(cc_i64(e.data1) + ai)
+                    let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
                     if arg_eid != HIR_NONE { expr_stack.push(arg_eid) }
                     ai += 1
                 }
@@ -1848,8 +1890,8 @@ struct CcVal {
 }
 
 struct CcObj {
-    field_names: Vec[String],
-    field_vals: Vec[CcVal],
+    field_start: i64,
+    field_len: i64,
 }
 
 struct CcVm {
@@ -1861,8 +1903,12 @@ struct CcVm {
     depth: i64,
     aborted: bool,
     abort_reason: String,
-    vecs: Vec[Vec[CcVal]],
+    vec_count: i64,
+    vec_owners: Vec[i64],
+    vec_elems: Vec[CcVal],
     objs: Vec[CcObj],
+    obj_field_names: Vec[String],
+    obj_field_vals: Vec[CcVal],
     diags: Vec[CcDiag],
 }
 
@@ -1873,14 +1919,50 @@ fn cc_val_str(s: String) -> CcVal { return CcVal { tag: CC_VAL_STR, ival: 0, bva
 fn cc_val_ctx() -> CcVal { return CcVal { tag: CC_VAL_CTX, ival: 0, bval: false, sval: "", list_id: -1, obj_id: -1 } }
 
 fn cc_vm_alloc_vec(mut vm: CcVm) -> CcVal {
-    let id = vm.vecs.len()
-    vm.vecs.push(Vec[CcVal].new())
+    let id = vm.vec_count
+    vm.vec_count += 1
     return CcVal { tag: CC_VAL_VEC, ival: 0, bval: false, sval: "", list_id: id, obj_id: -1 }
 }
 
-fn cc_vm_alloc_obj(mut vm: CcVm, move names: Vec[String], move vals: Vec[CcVal]) -> CcVal {
+fn cc_vm_vec_push(mut vm: CcVm, list_id: i64, v: CcVal) -> void {
+    vm.vec_owners.push(list_id)
+    vm.vec_elems.push(v)
+}
+
+fn cc_vm_vec_len(mut vm: CcVm, list_id: i64) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < vm.vec_owners.len() {
+        if vm.vec_owners.index_get(i) == list_id { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+fn cc_vm_vec_get(mut vm: CcVm, list_id: i64, idx: i64) -> CcVal {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < vm.vec_owners.len() {
+        if vm.vec_owners.index_get(i) == list_id {
+            if n == idx { return vm.vec_elems.index_get(i) }
+            n += 1
+        }
+        i += 1
+    }
+    return cc_val_void()
+}
+
+fn cc_vm_alloc_obj(mut vm: CcVm, mut names: Vec[String], mut vals: Vec[CcVal]) -> CcVal {
     let id = vm.objs.len()
-    vm.objs.push(CcObj { field_names: names, field_vals: vals })
+    let fstart = vm.obj_field_names.len()
+    let mut i: i64 = 0
+    while i < names.len() && i < vals.len() {
+        vm.obj_field_names.push(names.index_get(i))
+        vm.obj_field_vals.push(vals.index_get(i))
+        i += 1
+    }
+    let flen = vm.obj_field_names.len() - fstart
+    vm.objs.push(CcObj { field_start: fstart, field_len: flen })
     return CcVal { tag: CC_VAL_OBJ, ival: 0, bval: false, sval: "", list_id: -1, obj_id: id }
 }
 
@@ -1888,10 +1970,11 @@ fn cc_vm_obj_get(mut vm: CcVm, obj_val: CcVal, field: String) -> CcVal {
     if obj_val.tag != CC_VAL_OBJ || obj_val.obj_id < 0 || obj_val.obj_id >= vm.objs.len() {
         return cc_val_void()
     }
+    let obj = vm.objs.index_get(obj_val.obj_id)
     let mut i: i64 = 0
-    while i < vm.objs[obj_val.obj_id].field_names.len() {
-        if vm.objs[obj_val.obj_id].field_names.index_get(i) == field {
-            return vm.objs[obj_val.obj_id].field_vals.index_get(i)
+    while i < obj.field_len {
+        if vm.obj_field_names.index_get(obj.field_start + i) == field {
+            return vm.obj_field_vals.index_get(obj.field_start + i)
         }
         i += 1
     }
@@ -1905,7 +1988,7 @@ fn cc_vm_make_span_val(mut vm: CcVm, sp: CcSpan) -> CcVal {
     names.push("line"); vals.push(cc_val_int(sp.line))
     names.push("col"); vals.push(cc_val_int(sp.col))
     names.push("_file_id"); vals.push(cc_val_int(builtin.to[i64](sp.file_id)))
-    return cc_vm_alloc_obj(mut vm, move names, move vals)
+    return cc_vm_alloc_obj(mut vm, mut names, mut vals)
 }
 
 fn cc_vm_extract_span(mut vm: CcVm, v: CcVal) -> CcSpan {
@@ -1928,26 +2011,6 @@ fn cc_vm_extract_span(mut vm: CcVm, v: CcVal) -> CcSpan {
     }
 }
 
-fn cc_vm_str_vec_val(mut vm: CcVm, xs: Vec[String]) -> CcVal {
-    let vv = cc_vm_alloc_vec(mut vm)
-    let mut i: i64 = 0
-    while i < xs.len() {
-        vm.vecs[vv.list_id].push(cc_val_str(xs.index_get(i)))
-        i += 1
-    }
-    return vv
-}
-
-fn cc_vm_i64_vec_val(mut vm: CcVm, xs: Vec[i64]) -> CcVal {
-    let vv = cc_vm_alloc_vec(mut vm)
-    let mut i: i64 = 0
-    while i < xs.len() {
-        vm.vecs[vv.list_id].push(cc_val_int(xs.index_get(i)))
-        i += 1
-    }
-    return vv
-}
-
 fn cc_vm_charge_fuel(mut vm: CcVm) -> bool {
     if vm.aborted { return false }
     vm.fuel -= 1
@@ -1964,7 +2027,16 @@ fn cc_is_allowed_at(mut idx: CcIndex, sp: CcSpan, checker_id: String, code: Stri
     let mut i: i64 = 0
     while i < idx.items.len() {
         let it = idx.items.index_get(i)
-        let allowed_here = cc_vec_str_contains(it.allows, checker_id) || cc_vec_str_contains(it.allows, code)
+        let mut allowed_here = false
+        let mut ai: i64 = 0
+        while ai < it.allow_len {
+            let rule = idx.allow_entries.index_get(it.allow_start + ai)
+            if rule == checker_id || rule == code {
+                allowed_here = true
+                break
+            }
+            ai += 1
+        }
         if allowed_here {
             if it.kind == "package" {
                 // Check if span file belongs to this package
@@ -1983,14 +2055,14 @@ fn cc_is_allowed_at(mut idx: CcIndex, sp: CcSpan, checker_id: String, code: Stri
     return false
 }
 
-fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: String, args: Vec[CcVal]) -> CcVal {
+fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: String, mut args: Vec[CcVal]) -> CcVal {
     if method == "items_with_attr" {
         let attr = if args.len() > 0 { args.index_get(0).sval } else { "" }
         let res = cc_vm_alloc_vec(mut vm)
         let mut i: i64 = 0
         while i < idx.items.len() {
             let it = idx.items.index_get(i)
-            if cc_item_has_attr(it, attr) {
+            if cc_item_has_attr(mut idx, it, attr) {
                 let mut names = Vec[String].new()
                 let mut vals = Vec[CcVal].new()
                 names.push("id"); vals.push(cc_val_int(it.id))
@@ -1999,7 +2071,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
                 names.push("package_name"); vals.push(cc_val_str(it.package_name))
                 names.push("owner_name"); vals.push(cc_val_str(it.owner_name))
                 names.push("span"); vals.push(cc_vm_make_span_val(mut vm, it.span))
-                vm.vecs[res.list_id].push(cc_vm_alloc_obj(mut vm, move names, move vals))
+                cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
             }
             i += 1
         }
@@ -2010,7 +2082,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         let attr = if args.len() > 1 { args.index_get(1).sval } else { "" }
         let res = cc_vm_alloc_vec(mut vm)
         if item_id < 0 || item_id >= idx.items.len() { return res }
-        let aargs = cc_item_attr_args(idx.items.index_get(item_id), attr)
+        let aargs = cc_item_attr_args(mut idx, idx.items.index_get(item_id), attr)
         let mut i: i64 = 0
         while i < aargs.len() {
             let a = aargs.index_get(i)
@@ -2018,7 +2090,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
             let mut vals = Vec[CcVal].new()
             names.push("key"); vals.push(cc_val_str(a.key))
             names.push("value"); vals.push(cc_val_str(a.value))
-            vm.vecs[res.list_id].push(cc_vm_alloc_obj(mut vm, move names, move vals))
+            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
             i += 1
         }
         return res
@@ -2033,7 +2105,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
             names.push("from_package"); vals.push(cc_val_str(imp.from_package))
             names.push("to_package"); vals.push(cc_val_str(imp.to_package))
             names.push("span"); vals.push(cc_vm_make_span_val(mut vm, imp.span))
-            vm.vecs[res.list_id].push(cc_vm_alloc_obj(mut vm, move names, move vals))
+            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
             i += 1
         }
         return res
@@ -2053,7 +2125,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
                 names.push("callee_name"); vals.push(cc_val_str(e.callee_name))
                 names.push("callee_package"); vals.push(cc_val_str(e.callee_package))
                 names.push("span"); vals.push(cc_vm_make_span_val(mut vm, e.span))
-                vm.vecs[res.list_id].push(cc_vm_alloc_obj(mut vm, move names, move vals))
+                cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
             }
             i += 1
         }
@@ -2066,11 +2138,19 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
             let s = idx.sccs.index_get(i)
             let mut names = Vec[String].new()
             let mut vals = Vec[CcVal].new()
+            let fids_v = cc_vm_alloc_vec(mut vm)
+            let fnames_v = cc_vm_alloc_vec(mut vm)
+            let mut si2: i64 = 0
+            while si2 < s.fn_len {
+                cc_vm_vec_push(mut vm, fids_v.list_id, cc_val_int(idx.scc_fn_ids.index_get(s.fn_start + si2)))
+                cc_vm_vec_push(mut vm, fnames_v.list_id, cc_val_str(idx.scc_fn_names.index_get(s.fn_start + si2)))
+                si2 += 1
+            }
             names.push("scc_id"); vals.push(cc_val_int(s.scc_id))
-            names.push("fn_ids"); vals.push(cc_vm_i64_vec_val(mut vm, s.fn_ids))
-            names.push("fn_names"); vals.push(cc_vm_str_vec_val(mut vm, s.fn_names))
+            names.push("fn_ids"); vals.push(fids_v)
+            names.push("fn_names"); vals.push(fnames_v)
             names.push("is_cyclic"); vals.push(cc_val_bool(s.is_cyclic))
-            vm.vecs[res.list_id].push(cc_vm_alloc_obj(mut vm, move names, move vals))
+            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
             i += 1
         }
         return res
@@ -2089,7 +2169,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
                 names.push("has_alloc"); vals.push(cc_val_bool(ef.has_alloc))
                 names.push("is_pure"); vals.push(cc_val_bool(ef.is_pure))
                 names.push("may_suspend"); vals.push(cc_val_bool(ef.may_suspend))
-                return cc_vm_alloc_obj(mut vm, move names, move vals)
+                return cc_vm_alloc_obj(mut vm, mut names, mut vals)
             }
             i += 1
         }
@@ -2101,7 +2181,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         names.push("has_alloc"); vals.push(cc_val_bool(false))
         names.push("is_pure"); vals.push(cc_val_bool(true))
         names.push("may_suspend"); vals.push(cc_val_bool(false))
-        return cc_vm_alloc_obj(mut vm, move names, move vals)
+        return cc_vm_alloc_obj(mut vm, mut names, mut vals)
     }
     if method == "value_flows_to_calls" {
         let attr = if args.len() > 0 { args.index_get(0).sval } else { "" }
@@ -2120,9 +2200,16 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
             names.push("sink_package"); vals.push(cc_val_str(f.sink_package))
             names.push("caller_fn_id"); vals.push(cc_val_int(f.caller_fn_id))
             names.push("caller_fn_name"); vals.push(cc_val_str(f.caller_fn_name))
-            names.push("path"); vals.push(cc_vm_str_vec_val(mut vm, f.path))
+            let path_v = cc_vm_alloc_vec(mut vm)
+            let pparts = cc_split_top_level(f.path_text, ">")
+            let mut ppi: i64 = 0
+            while ppi < pparts.len() {
+                cc_vm_vec_push(mut vm, path_v.list_id, cc_val_str(pparts.index_get(ppi)))
+                ppi += 1
+            }
+            names.push("path"); vals.push(path_v)
             names.push("span"); vals.push(cc_vm_make_span_val(mut vm, f.span))
-            vm.vecs[res.list_id].push(cc_vm_alloc_obj(mut vm, move names, move vals))
+            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
             i += 1
         }
         return res
@@ -2140,7 +2227,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
             names.push("rank"); vals.push(cc_val_int(a.rank))
             names.push("seq"); vals.push(cc_val_int(a.seq))
             names.push("span"); vals.push(cc_vm_make_span_val(mut vm, a.span))
-            vm.vecs[res.list_id].push(cc_vm_alloc_obj(mut vm, move names, move vals))
+            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
             i += 1
         }
         return res
@@ -2149,13 +2236,18 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         let sp = if args.len() > 0 { cc_vm_extract_span(mut vm, args.index_get(0)) } else { vm.checker_span }
         let code = if args.len() > 1 { args.index_get(1).sval } else { "E0298" }
         let msg = if args.len() > 2 { args.index_get(2).sval } else { "" }
-        let mut notes = Vec[String].new()
+        let mut notes_text = ""
         if args.len() > 3 {
             let nv = args.index_get(3)
-            if nv.tag == CC_VAL_VEC && nv.list_id >= 0 && nv.list_id < vm.vecs.len() {
+            if nv.tag == CC_VAL_VEC && nv.list_id >= 0 && nv.list_id < vm.vec_count {
+                let nlen = cc_vm_vec_len(mut vm, nv.list_id)
                 let mut ni: i64 = 0
-                while ni < vm.vecs[nv.list_id].len() {
-                    notes.push(vm.vecs[nv.list_id].index_get(ni).sval)
+                while ni < nlen {
+                    let nt = cc_vm_vec_get(mut vm, nv.list_id, ni).sval
+                    if nt != "" {
+                        if notes_text != "" { notes_text = notes_text + "\n" }
+                        notes_text = notes_text + nt
+                    }
                     ni += 1
                 }
             }
@@ -2167,7 +2259,7 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
                 code: code,
                 checker_id: vm.checker_id,
                 msg: msg,
-                notes: notes,
+                notes_text: notes_text,
                 span: sp,
                 pkg_id: vm.checker_pkg_id,
             })
@@ -2282,7 +2374,7 @@ fn cc_vm_eval_expr(
         }
         let mut fi: i64 = 0
         while fi < cc_i64(e.data2) {
-            let fe = hir.extra_u32.index_get(cc_i64(e.data1) + fi)
+            let fe = cc_hir_extra_u32(hir, cc_i64(e.data1) + fi)
             let (fv, fl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, fe)
             if fl != CC_FLOW_NONE { return (fv, fl) }
             let fname = if fi < f_len {
@@ -2292,7 +2384,7 @@ fn cc_vm_eval_expr(
             vals.push(fv)
             fi += 1
         }
-        return (cc_vm_alloc_obj(mut vm, move names, move vals), CC_FLOW_NONE)
+        return (cc_vm_alloc_obj(mut vm, mut names, mut vals), CC_FLOW_NONE)
     }
     if e.kind == HIR_EXPR_IF {
         let (cv, cfl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data0)
@@ -2320,7 +2412,7 @@ fn cc_vm_eval_expr(
         let mut arg_vals = Vec[CcVal].new()
         let mut ai: i64 = 0
         while ai < cc_i64(e.data2) {
-            let arg_eid = hir.extra_u32.index_get(cc_i64(e.data1) + ai)
+            let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
             let (av, afl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, arg_eid)
             if afl != CC_FLOW_NONE { return (av, afl) }
             arg_vals.push(av)
@@ -2330,17 +2422,17 @@ fn cc_vm_eval_expr(
         let mut target_fn_id: i64 = -1
         if e.data0 != HIR_NONE && cc_i64(e.data0) < hir.funcs.len() {
             target_fn_id = cc_i64(e.data0)
-            cname = hir.pool.sym_text(hir.funcs.index_get(target_fn_id).name_sym)
+            cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(hir.funcs.index_get(target_fn_id).name_sym)))
         } else if e.data3 != HIR_NONE {
-            cname = hir.pool.sym_text(e.data3)
+            cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(e.data3)))
         }
 
-        // 1. AnalysisCtx facade methods
-        if arg_vals.len() > 0 && arg_vals.index_get(0).tag == CC_VAL_CTX {
+        // 1. AnalysisCtx facade methods (only for actual facade methods, NOT user helper fns taking ctx)
+        if arg_vals.len() > 0 && arg_vals.index_get(0).tag == CC_VAL_CTX && cc_is_ctx_facade_method(cname) {
             let mut rest = Vec[CcVal].new()
             let mut ri: i64 = 1
             while ri < arg_vals.len() { rest.push(arg_vals.index_get(ri)); ri += 1 }
-            return (cc_vm_call_ctx_method(db, mut idx, mut vm, cname, rest), CC_FLOW_NONE)
+            return (cc_vm_call_ctx_method(db, mut idx, mut vm, cname, mut rest), CC_FLOW_NONE)
         }
         // 2. Vec methods & constructors
         if cname == "new" && arg_vals.len() == 0 {
@@ -2348,17 +2440,18 @@ fn cc_vm_eval_expr(
         }
         if arg_vals.len() > 0 && arg_vals.index_get(0).tag == CC_VAL_VEC {
             let recv = arg_vals.index_get(0)
-            if recv.list_id >= 0 && recv.list_id < vm.vecs.len() {
-                if cname == "len" { return (cc_val_int(vm.vecs[recv.list_id].len()), CC_FLOW_NONE) }
-                if cname == "is_empty" { return (cc_val_bool(vm.vecs[recv.list_id].len() == 0), CC_FLOW_NONE) }
+            if recv.list_id >= 0 && recv.list_id < vm.vec_count {
+                if cname == "len" { return (cc_val_int(cc_vm_vec_len(mut vm, recv.list_id)), CC_FLOW_NONE) }
+                if cname == "is_empty" { return (cc_val_bool(cc_vm_vec_len(mut vm, recv.list_id) == 0), CC_FLOW_NONE) }
                 if cname == "push" && arg_vals.len() > 1 {
-                    vm.vecs[recv.list_id].push(arg_vals.index_get(1))
+                    cc_vm_vec_push(mut vm, recv.list_id, arg_vals.index_get(1))
                     return (cc_val_void(), CC_FLOW_NONE)
                 }
                 if (cname == "index_get" || cname == "get") && arg_vals.len() > 1 {
                     let k = arg_vals.index_get(1).ival
-                    if k >= 0 && k < vm.vecs[recv.list_id].len() {
-                        return (vm.vecs[recv.list_id].index_get(k), CC_FLOW_NONE)
+                    let vlen = cc_vm_vec_len(mut vm, recv.list_id)
+                    if k >= 0 && k < vlen {
+                        return (cc_vm_vec_get(mut vm, recv.list_id, k), CC_FLOW_NONE)
                     }
                     return (cc_val_void(), CC_FLOW_NONE)
                 }
@@ -2393,7 +2486,7 @@ fn cc_vm_eval_expr(
         if target_fn_id >= 0 && target_fn_id < hir.funcs.len() {
             let tf = hir.funcs.index_get(target_fn_id)
             if !tf.is_imported && tf.body_id != HIR_NONE {
-                return (cc_vm_call_fn(db, mut idx, hir, mut vm, target_fn_id, arg_vals), if vm.aborted { CC_FLOW_ABORT } else { CC_FLOW_NONE })
+                return (cc_vm_call_fn(db, mut idx, hir, mut vm, target_fn_id, mut arg_vals), if vm.aborted { CC_FLOW_ABORT } else { CC_FLOW_NONE })
             }
         }
         return (cc_val_void(), CC_FLOW_NONE)
@@ -2414,7 +2507,7 @@ fn cc_vm_eval_block(
     let mut si: i64 = 0
     while si < cc_i64(blk.stmt_len) {
         if !cc_vm_charge_fuel(mut vm) { return (cc_val_void(), CC_FLOW_ABORT) }
-        let sid = hir.extra_u32.index_get(cc_i64(blk.stmt_start) + si)
+        let sid = cc_hir_extra_u32(hir, cc_i64(blk.stmt_start) + si)
         if sid != HIR_NONE && cc_i64(sid) < hir.stmts.len() {
             let st = hir.stmts.index_get(cc_i64(sid))
             if st.kind == HIR_STMT_LET {
@@ -2473,7 +2566,7 @@ fn cc_vm_eval_block(
     return (cc_val_void(), CC_FLOW_NONE)
 }
 
-fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_def_id: i64, arg_vals: Vec[CcVal]) -> CcVal {
+fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_def_id: i64, mut arg_vals: Vec[CcVal]) -> CcVal {
     if vm.depth > 64 {
         vm.aborted = true
         vm.abort_reason = "@comptime_check `" + vm.checker_id + "` exceeded maximum call depth (64)"
@@ -2499,17 +2592,17 @@ fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_
 
 // ── Phase 4: Top-Level Tier-2 Entry Point ─────────────────────────────────────
 
-fn cc_checker_is_activated(mut idx: CcIndex, desc: CcCheckerDesc, toml_enabled: Vec[String]) -> bool {
+fn cc_checker_is_activated(mut idx: CcIndex, desc: CcCheckerDesc, mut toml_enabled: Vec[String]) -> bool {
     // G4: Explicit activation only.
-    if cc_vec_str_contains(toml_enabled, desc.checker_id) {
+    if cc_vec_str_contains(mut toml_enabled, desc.checker_id) {
         return true
     }
     let mut ti: i64 = 0
-    while ti < desc.triggers.len() {
-        let trig = desc.triggers.index_get(ti)
+    while ti < desc.trigger_len {
+        let trig = idx.checker_triggers.index_get(desc.trigger_start + ti)
         let mut ii: i64 = 0
         while ii < idx.items.len() {
-            if cc_item_has_attr(idx.items.index_get(ii), trig) {
+            if cc_item_has_attr(mut idx, idx.items.index_get(ii), trig) {
                 return true
             }
             ii += 1
@@ -2525,15 +2618,27 @@ fn cc_format_diag(d: CcDiag) -> String {
     if d.span.file != "" && d.span.file != "<unknown>" {
         out = out + "\n  --> " + d.span.file + ":" + cc_fmt_i64(d.span.line) + ":" + cc_fmt_i64(d.span.col)
     }
-    let mut i: i64 = 0
-    while i < d.notes.len() {
-        out = out + "\n  = note: " + d.notes.index_get(i)
-        i += 1
+    if d.notes_text != "" {
+        let nlines = cc_split_top_level(d.notes_text, "\n")
+        let mut i: i64 = 0
+        while i < nlines.len() {
+            let nl = nlines.index_get(i)
+            if nl != "" { out = out + "\n  = note: " + nl }
+            i += 1
+        }
     }
     return out
 }
 
 pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckReport {
+    return run_comptime_checks_inner(db, input_path, false)
+}
+
+pub fn run_comptime_check_sandbox_audit(db: QueryDb, input_path: String) -> ComptimeCheckReport {
+    return run_comptime_checks_inner(db, input_path, true)
+}
+
+fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool) -> ComptimeCheckReport {
     let mut report = ComptimeCheckReport {
         error_count: 0,
         warn_count: 0,
@@ -2541,12 +2646,12 @@ pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckRepo
         formatted_lines: Vec[String].new(),
     }
 
-    let idx = cc_build_index(db)
+    let mut idx = cc_build_index(db)
     if idx.checkers.len() == 0 {
         return report
     }
 
-    let toml_enabled = cc_read_enabled_checks_from_toml(input_path)
+    let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
     let env_budget_str = host_env_get("KOVA_COMPTIME_CHECK_BUDGET")
     let env_budget = if env_budget_str != "" { cc_parse_i64(env_budget_str) } else { 0 }
 
@@ -2556,7 +2661,7 @@ pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckRepo
         ci += 1
 
         // G4: Skip unactivated checkers (no silent global pollution).
-        if !cc_checker_is_activated(mut idx, desc, toml_enabled) {
+        if !cc_checker_is_activated(mut idx, desc, mut toml_enabled) {
             continue
         }
 
@@ -2568,14 +2673,12 @@ pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckRepo
 
         // G2: Mandatory `@pure` + `@no_io` sandbox check.
         if !desc.has_pure || !desc.has_no_io {
-            let mut notes = Vec[String].new()
-            notes.push("help: annotate `@comptime_check` function `" + desc.fn_name + "` with both `@pure` and `@no_io`")
             let d = CcDiag {
                 severity: 1,
                 code: "E0298",
                 checker_id: desc.checker_id,
                 msg: "@comptime_check function `" + desc.fn_name + "` violates G2 sandbox: requires both @pure and @no_io",
-                notes: notes,
+                notes_text: "help: annotate `@comptime_check` function `" + desc.fn_name + "` with both `@pure` and `@no_io`",
                 span: desc.span,
                 pkg_id: desc.pkg_id,
             }
@@ -2588,14 +2691,12 @@ pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckRepo
         if f.body_id != HIR_NONE && cc_i64(f.body_id) < he.hir.bodies.len() {
             let audit_err = cc_static_sandbox_audit_body(he.hir, he.hir.bodies.index_get(cc_i64(f.body_id)))
             if audit_err != "" {
-                let mut notes = Vec[String].new()
-                notes.push("guardrail: G2 @pure @no_io deterministic sandbox forbids I/O, extern, and unsafe operations")
                 let d = CcDiag {
                     severity: 1,
                     code: "E0298",
                     checker_id: desc.checker_id,
                     msg: audit_err,
-                    notes: notes,
+                    notes_text: "guardrail: G2 @pure @no_io deterministic sandbox forbids I/O, extern, and unsafe operations",
                     span: desc.span,
                     pkg_id: desc.pkg_id,
                 }
@@ -2604,6 +2705,10 @@ pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckRepo
                 he.hir.diags.error(d.code, d.span.raw, "[" + d.checker_id + "] " + d.msg)
                 continue
             }
+        }
+
+        if sandbox_only {
+            continue
         }
 
         let effective_budget = if env_budget > 0 && env_budget < desc.budget { env_budget } else { desc.budget }
@@ -2616,25 +2721,27 @@ pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckRepo
             depth: 0,
             aborted: false,
             abort_reason: "",
-            vecs: Vec[Vec[CcVal]].new(),
+            vec_count: 0,
+            vec_owners: Vec[i64].new(),
+            vec_elems: Vec[CcVal].new(),
             objs: Vec[CcObj].new(),
+            obj_field_names: Vec[String].new(),
+            obj_field_vals: Vec[CcVal].new(),
             diags: Vec[CcDiag].new(),
         }
 
         let mut init_args = Vec[CcVal].new()
         init_args.push(cc_val_ctx())
         report.executed_checkers += 1
-        let _ = cc_vm_call_fn(db, mut idx, he.hir, mut vm, desc.fn_def_id, init_args)
+        let _ = cc_vm_call_fn(db, mut idx, he.hir, mut vm, desc.fn_def_id, mut init_args)
 
         if vm.aborted {
-            let mut notes = Vec[String].new()
-            notes.push("guardrail: G2 hard step budget prevents non-terminating @comptime_check extensions")
             let d = CcDiag {
                 severity: 1,
                 code: "E0298",
                 checker_id: desc.checker_id,
                 msg: vm.abort_reason,
-                notes: notes,
+                notes_text: "guardrail: G2 hard step budget prevents non-terminating @comptime_check extensions",
                 span: desc.span,
                 pkg_id: desc.pkg_id,
             }

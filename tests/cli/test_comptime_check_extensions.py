@@ -631,6 +631,7 @@ struct Ledger {
     token: String,
 }
 
+// @allow removed (preserve line numbers for debug .debug_line determinism)
 pub fn show(l: Ledger) -> i64 {
     println(l.token)
     return l.token.len()
