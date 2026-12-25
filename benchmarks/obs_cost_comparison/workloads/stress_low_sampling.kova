@@ -1,0 +1,147 @@
+//! KOV-304 Stress Sub-Scenario 2: Low Sampling Rate Accounting & Cost.
+//! Evaluates `ObsControlPlane` + `ObsPipeline` under configurable stride sampling
+//! (`0` = Off, `100` = 1-in-100 / 1% low sampling, `1` = Always 100%), reporting
+//! exact `sampling_rate_ppm`, `sample_denominator`, `admitted_count`, `suppressed_count`,
+//! `drop_denominator`, `effective_epoch`, and honest latency/throughput metrics.
+
+package main
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.control_plane.{CompileGate, ObsControlPlane, SamplingPolicy, TriggerAction}
+import std.obs.exporter.{NoopObsExporter, ObsOverflowPolicy, ObsPipeline}
+import std.process.{env_get}
+import std.task.{monotonic_now_ns}
+import std.text.{parse_i64}
+
+fn env_i64(key: String, default_val: i64) -> i64 {
+    let raw = env_get(key) ?? { "" }
+    if raw == "" { return default_val }
+    return parse_i64(raw) ?? { default_val }
+}
+
+fn sift_down(mut data: []mut i64, start: i64, end_idx: i64) -> void {
+    let mut root = start
+    while root * 2 + 1 <= end_idx {
+        let child = root * 2 + 1
+        let mut swap_idx = root
+        if data[swap_idx] < data[child] { swap_idx = child }
+        if child + 1 <= end_idx && data[swap_idx] < data[child + 1] { swap_idx = child + 1 }
+        if swap_idx == root { return }
+        let tmp = data[root]
+        data[root] = data[swap_idx]
+        data[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn heapsort_i64(mut data: []mut i64) -> void {
+    let n = data.len()
+    if n <= 1 { return }
+    let mut start = (n - 2) / 2
+    while start >= 0 {
+        sift_down(mut data, start, n - 1)
+        if start == 0 { break }
+        start -= 1
+    }
+    let mut end_idx = n - 1
+    while end_idx > 0 {
+        let tmp = data[end_idx]
+        data[end_idx] = data[0]
+        data[0] = tmp
+        end_idx -= 1
+        sift_down(mut data, 0, end_idx)
+    }
+}
+
+fn percentile_sorted(sorted: []i64, num: i64, den: i64) -> i64 {
+    let n = sorted.len()
+    if n <= 0 { return 0 }
+    let mut idx = (n * num + den - 1) / den - 1
+    if idx < 0 { idx = 0 }
+    if idx >= n { idx = n - 1 }
+    return sorted[idx]
+}
+
+fn main() -> i64 {
+    let ops = env_i64("KOVA_OBS_STRESS_OPS", 10000)
+    let stride = env_i64("KOVA_OBS_SAMPLE_STRIDE", 100)
+    if ops <= 0 || stride < 0 { return 2 }
+
+    let mut ctrl = ObsControlPlane.new()
+    let policy = if stride == 0 {
+        SamplingPolicy.Off
+    } else if stride == 1 {
+        SamplingPolicy.Always
+    } else {
+        SamplingPolicy.Sample(builtin.lossy_to[u64](stride))
+    }
+    ctrl.set_rule(301, CompileGate.On, policy, TriggerAction.Record)
+
+    let mut pipeline = ObsPipeline.new(256)
+        .add_with_policy(NoopObsExporter.new().into_exporter(), 256, ObsOverflowPolicy.DropOldest)
+
+    let mut latencies = Vec[i64].with_capacity(ops)
+    defer latencies.drop()
+
+    let task = TaskId.from_parts(3, 1)
+    let mut checksum: i64 = 29
+    let wall_start = monotonic_now_ns()
+    let mut i: i64 = 0
+    while i < ops {
+        let op_t0 = monotonic_now_ns()
+        let mut k: i64 = 0
+        while k < 256 {
+            checksum = (checksum * 48271 + 1 + i + k) % 2147483647
+            k += 1
+        }
+        let ts = if op_t0 > 0 { builtin.lossy_to[u64](op_t0) } else { 0 }
+        let dec = ctrl.evaluate(301, ts, 10)
+        if dec.should_emit {
+            let rec = ObsEventRecord.empty(ObsEventKind.Span, 0, 301, task, ts)
+            let _ = pipeline.emit(rec)
+            if pipeline.ring_len() >= 64 {
+                let _ = pipeline.drain_batch(64, ts)
+            }
+        }
+        let dt = monotonic_now_ns() - op_t0
+        latencies.push(if dt > 0 { dt } else { 0 })
+        i += 1
+    }
+    let end_ns = monotonic_now_ns()
+    let _ = pipeline.drain_batch(256, if end_ns > 0 { builtin.lossy_to[u64](end_ns) } else { 0 })
+    let elapsed_ns = monotonic_now_ns() - wall_start
+
+    let snap = ctrl.config_snapshot(301)
+    let pstats = pipeline.stats()
+    drop(move pipeline)
+    drop(move ctrl)
+
+    heapsort_i64(mut latencies.as_mut_slice())
+    let sorted = latencies.as_slice()
+
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("scenario", "low_sampling_rate")
+    jb.field_i64("stride", stride)
+    jb.field_i64("ops", ops)
+    jb.field_i64("checksum", checksum)
+    jb.field_i64("elapsed_ns", elapsed_ns)
+    jb.field_i64("p50_ns", percentile_sorted(sorted, 50, 100))
+    jb.field_i64("p99_ns", percentile_sorted(sorted, 99, 100))
+    jb.field_i64("p999_ns", percentile_sorted(sorted, 999, 1000))
+    jb.field_i64("max_ns", if sorted.len() > 0 { sorted[sorted.len() - 1] } else { 0 })
+    jb.field_u64("effective_epoch", snap.effective_epoch)
+    jb.field_u64("sampling_rate_ppm", builtin.to[u64](snap.sampling_rate_ppm))
+    jb.field_u64("sample_denominator", snap.sample_denominator)
+    jb.field_u64("drop_denominator", snap.drop_denominator)
+    jb.field_u64("admitted_count", snap.admitted_count)
+    jb.field_u64("suppressed_count", snap.suppressed_count)
+    jb.field_u64("emitted_events", pstats.emitted_events)
+    jb.field_u64("exported_events", pstats.exported_events)
+    jb.field_u64("dropped_events", pstats.exporter_channel_drops)
+    jb.end_object()
+    println(jb.finish())
+    return 0
+}
