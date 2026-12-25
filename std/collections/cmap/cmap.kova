@@ -33,6 +33,14 @@ struct MapBucket[K, V] {
     revision: i64,
 }
 
+// Private detached bucket copy used outside the shard lock so collision
+// inspection needs zero LockSlot allocations or lock operations.
+struct BucketSnapshot[K, V] {
+    first: MapRecord[K, V],
+    collisions: Option[Vec[MapRecord[K, V]]],
+    revision: i64,
+}
+
 impl[K, V] MapBucket[K, V] {
     fn index_of_revision(self, revision: i64) -> i64 {
         if self.first.revision == revision { return 0 }
@@ -89,13 +97,20 @@ impl[K: HashKey, V] MapShard[K, V] {
         self.buckets.write[void](|mut table| { let _ = table.insert(hash, bucket) })
     }
 
-    fn copy_bucket_locked(self, hash: i64) -> Option[MapBucket[K, V]] {
-        let Some(mut bucket) = self.bucket_locked(hash) else { return None }
-        if let Some(collisions) = bucket.collisions {
-            let copy = collisions.read[Vec[MapRecord[K, V]]](|items| { return items.clone() })
-            bucket.collisions = Some(LockSlot[Vec[MapRecord[K, V]]].new(move copy))
+    fn copy_bucket_locked(self, hash: i64) -> Option[BucketSnapshot[K, V]] {
+        let Some(bucket) = self.bucket_locked(hash) else { return None }
+        let collisions: Option[Vec[MapRecord[K, V]]] = match bucket.collisions {
+            Some(slot) => {
+                let copy = slot.read[Vec[MapRecord[K, V]]](|items| { return items.clone() })
+                Some(move copy)
+            },
+            None => None,
         }
-        return Some(bucket)
+        return Some(BucketSnapshot[K, V] {
+            first: bucket.first,
+            collisions: move collisions,
+            revision: bucket.revision,
+        })
     }
 
     fn observe(self, hash: i64, key: K) -> MapObservation[K, V] {
@@ -109,26 +124,29 @@ impl[K: HashKey, V] MapShard[K, V] {
             defer self.gate.unlock()
             (self.copy_bucket_locked(hash), self.sequence.get())
         }
-        return (self.observe_bucket(copy, key), revision)
+        return (self.observe_bucket(move copy, key), revision)
     }
 
-    fn observe_bucket(self, copy: Option[MapBucket[K, V]], key: K) -> MapObservation[K, V] {
-        let Some(bucket) = copy else {
+    fn observe_bucket(self, move copy: Option[BucketSnapshot[K, V]], key: K) -> MapObservation[K, V] {
+        let Some(move bucket) = move copy else {
             return MapObservation[K, V] { record: None, index: -1, bucket_revision: 0 }
         }
         let mut observation = MapObservation[K, V] {
             record: None, index: -1, bucket_revision: bucket.revision,
         }
+        let first = bucket.first
+        let collisions = move bucket.collisions
         defer {
-            if let Some(collisions) = bucket.collisions { destroy_vector[MapRecord[K, V]](collisions) }
+            if let Some(move owned) = move collisions { owned.drop() }
         }
-        if bucket.first.key.equal(key) {
-            observation.record = Some(bucket.first)
+        if first.key.equal(key) {
+            observation.record = Some(first)
             observation.index = 0
-        } else if let Some(collisions) = bucket.collisions {
+        } else if let Some(items) = collisions {
+            let count = items.len()
             let mut i = 0
-            while i < collisions.read[i64](|items| { return items.len() }) {
-                let record = collisions.read[MapRecord[K, V]](|items| { return items.index_get(i) })
+            while i < count {
+                let record = items.index_get(i)
                 if record.key.equal(key) {
                     observation.record = Some(record)
                     observation.index = i + 1
@@ -153,7 +171,7 @@ impl[K: HashKey, V] MapShard[K, V] {
         return self.commit_locked(hash, key, seen, next)
     }
 
-    fn commit_upsert(self, hash: i64, key: K, seen: MapObservation[K, V], next: V) -> (bool, Option[MapBucket[K, V]]) {
+    fn commit_upsert(self, hash: i64, key: K, seen: MapObservation[K, V], next: V) -> (bool, Option[BucketSnapshot[K, V]]) {
         if !lock_upsert_gate(self.gate) { return (true, None) }
         defer self.gate.unlock()
         if is_canceled() || self.commit_locked(hash, key, seen, Some(next)) {
@@ -261,10 +279,12 @@ impl[K: HashKey, V] MapShard[K, V] {
                 let bucket = table.iter_get(i).value
                 result.push(bucket.first)
                 if let Some(collisions) = bucket.collisions {
-                    let count = collisions.read[i64](|items| { return items.len() })
+                    let copy = collisions.read[Vec[MapRecord[K, V]]](|items| { return items.clone() })
+                    defer copy.drop()
+                    let count = copy.len()
                     let mut j = 0
                     while j < count {
-                        result.push(collisions.read[MapRecord[K, V]](|items| { return items.index_get(j) }))
+                        result.push(copy.index_get(j))
                         j += 1
                     }
                 }
@@ -404,7 +424,7 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
             while seen.revision() == revision {
                 let (finished, bucket) = shard.commit_upsert(hash, key, seen, next)
                 if finished { return next }
-                seen = shard.observe_bucket(bucket, key)
+                seen = shard.observe_bucket(move bucket, key)
             }
             if is_canceled() { return next }
         }
