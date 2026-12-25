@@ -1,5 +1,9 @@
 package kova_stage1
 
+import doc_tags.{
+    doc_tags_analyze_file, doc_tags_contract_digest, doc_tags_doc_before_decl,
+    doc_tags_has_for_symbol, doc_tags_render_callout, doc_tags_render_json,
+}
 import stage1.storage.manifest.{domain_manifest_release, domain_parse_manifest}
 import driver_fmt_lint
 import driver_check
@@ -19,8 +23,12 @@ pub struct DriverDocItem {
     file: String, name: String, kind: String, owner: String, signature: String, doc: String, public: bool,
     hidden: bool = false, type_text: String = "", line: i64 = 0, col: i64 = 0,
     experimental: String = "", effects: String = "", deprecated: String = "", since: String = "", note: String = "", replacement: String = "",
+    doc_tags_json: String = "", doc_tags_md: String = "", doc_tags_html: String = "",
 }
-pub struct DriverDocModule { file: String, doc: String, items: DomainVec[DriverDocItem], }
+pub struct DriverDocModule {
+    file: String, doc: String, items: DomainVec[DriverDocItem],
+    doc_tags_json: String = "", doc_tags_digest: String = "",
+}
 pub struct DriverDocReport { status: i64, output: String, diagnostics: DomainVec[DriverToolDiagnostic], }
 pub struct DriverDocTest { file: String, line: i64, mode: String, code: String, error: String = "", }
 pub struct DriverDocTestReport { status: i64, passed: i64, failed: i64, ignored: i64, output: String, }
@@ -171,7 +179,10 @@ pub fn driver_doc_from_snapshot(file: String, source: String, snapshot: String) 
     let canonical = canonical_file(file)
     let mut module = DriverDocModule { file: if canonical == "" { file } else { canonical }, doc: "", items: DomainVec[DriverDocItem].new() }
     module.doc = driver_doc_snapshot(snapshot, module) catch { driver_doc_module_destroy(module); return Err("invalid documentation snapshot") }
-    module.doc = driver_doc_enrich(module.items, module.file, module.doc, source)
+    let (enriched_doc, dt_json, dt_digest) = driver_doc_enrich_with_tags(module.items, module.file, module.doc, source)
+    module.doc = enriched_doc
+    module.doc_tags_json = dt_json
+    module.doc_tags_digest = dt_digest
     return Ok(module)
 }
 
@@ -468,7 +479,10 @@ fn driver_doc_source_item(item: DriverDocItem, source: String, mask: String, off
         }
         line = first
     }
-    if item.doc == "" { item.doc = driver_doc_doc_before(docs, line + 1) }
+    if item.doc == "" {
+        item.doc = doc_tags_doc_before_decl(source, item.line)
+        if item.doc == "" { item.doc = driver_doc_doc_before(docs, line + 1) }
+    }
     return item
 }
 
@@ -478,6 +492,30 @@ fn driver_doc_annotated_signature(item: DriverDocItem) -> String {
 }
 
 fn driver_doc_enrich(mut items: DomainVec[DriverDocItem], file: String, module_doc: String, source: String) -> String {
+    let (doc, _, _) = driver_doc_enrich_with_tags(items, file, module_doc, source)
+    return doc
+}
+
+fn driver_doc_enrich_with_tags(mut items: DomainVec[DriverDocItem], file: String, module_doc: String, source: String) -> (String, String, String) {
+    let dt_report = doc_tags_analyze_file(file, source, "", "", "")
+    let dt_json = doc_tags_render_json(dt_report, "", false)
+    let dt_digest = doc_tags_contract_digest(dt_report)
+    if items.is_empty() && dt_report.decls.len() > 0 {
+        for d in dt_report.decls.as_slice() {
+            items.push(DriverDocItem {
+                file: file,
+                name: d.name,
+                kind: d.kind,
+                owner: d.owner,
+                signature: d.signature,
+                doc: d.raw_doc,
+                public: d.is_pub,
+                type_text: d.type_text,
+                line: d.line,
+                col: d.col,
+            })
+        }
+    }
     let docs = DomainVec[DriverDocLine].new()
     defer docs.drop()
     let mask = driver_doc_scan(source, docs)
@@ -511,6 +549,12 @@ fn driver_doc_enrich(mut items: DomainVec[DriverDocItem], file: String, module_d
         let mut item = items.index_get(i)
         item.file = file
         item = driver_doc_source_item(item, source, mask, offsets, docs)
+        let sym_filter = if item.owner != "" { item.owner + "." + item.name } else { item.name }
+        if doc_tags_has_for_symbol(dt_report, sym_filter) {
+            item.doc_tags_json = doc_tags_render_json(dt_report, sym_filter, false)
+            item.doc_tags_md = doc_tags_render_callout(dt_report, sym_filter, false)
+            item.doc_tags_html = doc_tags_render_callout(dt_report, sym_filter, true)
+        }
         if item.experimental == "" { item.experimental = package_marker }
         if item.experimental != "" { item.doc = "**Experimental.** " + item.experimental + "\n\n" + item.doc }
         items.index_set(i, item)
@@ -519,7 +563,7 @@ fn driver_doc_enrich(mut items: DomainVec[DriverDocItem], file: String, module_d
         }
         i += 1
     }
-    if module_doc != "" { return module_doc }
+    if module_doc != "" { return (module_doc, dt_json, dt_digest) }
     let mut doc = ""
     let first_code = driver_doc_skip_space(mask, 0, str_len(mask))
     for line in docs {
@@ -527,7 +571,7 @@ fn driver_doc_enrich(mut items: DomainVec[DriverDocItem], file: String, module_d
         if !line.module { continue }
         doc = doc + (if doc == "" { "" } else { "\n" }) + line.text
     }
-    return trim(doc)
+    return (trim(doc), dt_json, dt_digest)
 }
 
 fn driver_doc_source_variants(mut items: DomainVec[DriverDocItem], enumeration: DriverDocItem, source: String,
@@ -630,6 +674,7 @@ struct DriverDocNode {
 }
 struct DriverDocPage {
     file: String, name: String, qualifier: String, slug: String = "", package_name: String = "", doc: String = "",
+    doc_tags_json: String = "", doc_tags_digest: String = "",
     loaded: bool = false, imports: DomainVec[DriverDocImport], symbols: DomainVec[DriverDocItem], nodes: DomainVec[DriverDocNode],
 }
 struct DriverDocSite { name: String, doc: String, intro: i64, pages: DomainVec[DriverDocPage], }
@@ -969,7 +1014,10 @@ fn driver_doc_load_site(input: String, mut pages: DomainVec[DriverDocPage], anal
     while i < pages.len() {
         let mut page = pages.index_get(i)
         let source = driver_tool_read(page.file)?
-        page.doc = driver_doc_enrich(page.symbols, page.file, page.doc, source)
+        let (enriched_doc, dt_json, dt_digest) = driver_doc_enrich_with_tags(page.symbols, page.file, page.doc, source)
+        page.doc = enriched_doc
+        page.doc_tags_json = dt_json
+        page.doc_tags_digest = dt_digest
         driver_doc_import_selectors(page.imports, source)
         driver_doc_build_nodes(page)
         if package_name == "" && page.package_name != "" { package_name = page.package_name }

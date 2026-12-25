@@ -1,5 +1,6 @@
 package kova_stage1
 
+import doc_tags.{doc_tags_analyze_file}
 import driver_cli
 import driver_check
 import driver_tool_inputs
@@ -802,6 +803,20 @@ fn driver_lint_loop_allocations(items: DriverFindingIndex, file: String, source:
 fn driver_lint_progressive(check: DriverLintSourceCheck, file: String, source: String, tokens: DomainVec[DriverLintToken],
     symbols: DomainVec[DriverLintSymbol], items: DriverFindingIndex) {
     if (check.source_rules & LINT_SOURCE_ALLOW) != 0 {
+        let dt_report = doc_tags_analyze_file(file, source, "", "", "")
+        for d in dt_report.diags.as_slice() {
+            let mut item = driver_tool_error(file, d.message)
+            item.code = d.code
+            item.rule = d.rule
+            item.severity = "warning"
+            item.offset = d.offset
+            item.length = d.length
+            item.line = d.line
+            item.col = d.col
+            item.end_line = d.line
+            item.end_col = d.col + d.length
+            driver_push_finding(items, item)
+        }
         for i in 0..tokens.len() {
             if driver_lint_tok(tokens, i) != "@" || driver_lint_tok(tokens, i + 1) != "allow" ||
                 driver_lint_tok(tokens, i + 2) != "(" { continue }
@@ -1229,6 +1244,8 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
     if batch.work.is_empty() { return }
     let scratch = ArenaMgr.unbounded()
     defer scratch.destroy()
+    let local_ordered = DomainVec[DriverLintOrderedFinding].new()
+    defer local_ordered.drop()
     with (mem: scratch) {
         let path = batch.path
         let loaded = if let Some(original) = batch.source { original.to_str() catch { "" } }
@@ -1272,8 +1289,8 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
                 let mut finding = driver_lint_metadata(item, relative, name, snippet, tokens, ordinals)
                 finding.denied = level == 2
                 let (order, index) = orders.index_get(i)
-                ordered.push(scratch.evacuate(DriverLintOrderedFinding { origin: origin, order: order, index: index,
-                    finding: driver_lint_inline(finding, allows, tokens, symbols) }))
+                local_ordered.push(DriverLintOrderedFinding { origin: origin, order: order, index: index,
+                    finding: driver_lint_inline(finding, allows, tokens, symbols) })
             }
             items.clear()
             orders.clear()
@@ -1281,6 +1298,10 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
             ordinals.reset()
             start = end
         }
+    }
+    // Evacuate outside `with (mem: scratch)` so strings land in the caller's outer arena.
+    for entry in local_ordered {
+        ordered.push(scratch.evacuate(entry))
     }
 }
 
@@ -1313,6 +1334,8 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
         if covered && !requested.fix { continue }
         let scratch = ArenaMgr.unbounded()
         defer scratch.destroy()
+        let local_pending = DomainVec[DriverLintFileWork].new()
+        defer local_pending.drop()
         with (mem: scratch) {
             let project_root = driver_find_project_root(path)
             let options = driver_lint_config(project_root, requested) catch error {
@@ -1434,10 +1457,13 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
                 // Keep each rule and hint at its first origin and its original
                 // position within that origin's findings.
                 let check = DriverLintSourceCheck { source_rules: new_rules, hints: hints }
-                pending.push(scratch.evacuate(DriverLintFileWork {
-                    path: member, origin: origin, order: items.len() + i, task: DriverLintFileTask.Check(check) }))
+                local_pending.push(DriverLintFileWork {
+                    path: member, origin: origin, order: items.len() + i, task: DriverLintFileTask.Check(check) })
                 if let Some(delta) = hints { delta.drop() }
             }
+        }
+        for work_item in local_pending {
+            pending.push(scratch.evacuate(work_item))
         }
     }
     let batches = DomainVec[DriverLintFileBatch].new(); defer batches.drop()
