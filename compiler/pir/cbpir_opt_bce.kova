@@ -1,6 +1,8 @@
 //! Loop induction & dominating-guard bounds-check elimination for CBPIR.
 package stage1.pir.cbpir_opt_bce
 
+import kova_hir_model.{HirContract, TypedHir}
+import kova_hir_pool.{HIR_NONE}
 import stage1.pir.cbpir_format.{
     CbpirBlock, CbpirInst, CbpirInternPool, CbpirPod,
     CBPIR_CONST_INT, CBPIR_CONST_UNDEF,
@@ -8,8 +10,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW,
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_RUNTIME,
     CBPIR_GLOBAL_TLS,
-    CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED,
+    CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED, CBPIR_IF_VERIFIED,
     CBPIR_INTOP_CTZ, CBPIR_INTOP_WRAPPING_ADD,
+    CBPIR_MOD_HAS_BLAKE3,
     CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ADDRESS_OF, CBPIR_OP_AGGREGATE, CBPIR_OP_ALLOCA,
     CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SET,
@@ -35,14 +38,21 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_TYPED_ALLOC,
     CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WHILE, CBPIR_OP_WIDEN,
     CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM, CBPIR_OP_WRAP,
-    CBPIR_TY_ARRAY, CBPIR_TY_I64, CBPIR_TY_ISIZE, CBPIR_TY_REF, CBPIR_TY_U8, CBPIR_TY_U16,
-    CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_USIZE,
-    CBPIR_UPD_ADD,
+    CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_I64, CBPIR_TY_ISIZE, CBPIR_TY_OPT, CBPIR_TY_REF,
+    CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_USIZE, CBPIR_TY_VOID,
+    CBPIR_UPD_ADD, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_REM, CBPIR_UPD_SUB,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
+    cbpir_decode_to_pool, cbpir_validate_blob,
 }
+import stage1.pir.pco_verified_facts.{
+    PCO_FACT_INBOUNDS, PCO_FACT_NO_OVERFLOW, PCO_FACT_NONNULL,
+    PcoElideStats, PcoFactEntry, PcoFnFacts, PcoVerifiedFacts,
+    pco_hir_canonical_fn_name, pco_hir_cbpir_link_sym, pco_hir_fn_fingerprint, pco_hir_fn_is_mode_a_pure,
+}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import std.text.{starts_with}
+import std.text.{byte_at, byte_len, byte_slice, starts_with}
 
 const OB_TERM_NONE: u8 = 0
 const OB_TERM_SYM: u8 = 1
@@ -2881,4 +2891,252 @@ pub fn cbpir_opt_bce_pool(pool: CbpirInternPool) -> Result[void, String] {
         fi += 1
     }
     return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// RFC-0023 Pillar 7: Proof-Carrying Optimization (VerifiedFactsV1 Consumer)
+// ---------------------------------------------------------------------------
+
+fn pco_path_basename(p: String) -> String {
+    let n = byte_len(p)
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(p, i)
+        if c == 47 || c == 92 { start = i + 1 }
+        i += 1
+    }
+    return byte_slice(p, start, n)
+}
+
+fn pco_file_matches(fact_file: String, inst_file: String) -> bool {
+    if fact_file == "" { return true }
+    if inst_file == "" { return false }
+    if fact_file == inst_file { return true }
+    return pco_path_basename(fact_file) == pco_path_basename(inst_file)
+}
+
+fn pco_span_matches(fact: PcoFactEntry, inst_file: String, line: i64, col: i64) -> bool {
+    if line <= 0 || fact.line != line { return false }
+    if !pco_file_matches(fact.file, inst_file) { return false }
+    if fact.col == 0 { return true }
+    if fact.col == col { return true }
+    if fact.vc_goal == "index_bounds_store" && col > 0 && col <= fact.col {
+        return true
+    }
+    return false
+}
+
+fn pco_overflow_goal_matches(vc_goal: String, ins: CbpirInst) -> bool {
+    if (ins.flags & CBPIR_IF_FP) != 0 { return false }
+    if ins.opcode == CBPIR_OP_ADD {
+        return vc_goal == "" || vc_goal == "overflow_add"
+    }
+    if ins.opcode == CBPIR_OP_SUB {
+        return vc_goal == "" || vc_goal == "overflow_sub"
+    }
+    if ins.opcode == CBPIR_OP_MUL {
+        return vc_goal == "" || vc_goal == "overflow_mul"
+    }
+    if ins.opcode == CBPIR_OP_NEG {
+        return vc_goal == "" || vc_goal == "overflow_neg"
+    }
+    if ins.opcode == CBPIR_OP_UPDATE {
+        if ins.op2 == CBPIR_UPD_ADD { return vc_goal == "" || vc_goal == "overflow_add" }
+        if ins.op2 == CBPIR_UPD_SUB { return vc_goal == "" || vc_goal == "overflow_sub" }
+        if ins.op2 == CBPIR_UPD_MUL { return vc_goal == "" || vc_goal == "overflow_mul" }
+    }
+    return false
+}
+
+fn pco_try_elide_orelse(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                        gi: i64, ins: CbpirInst) -> bool {
+    if ins.opcode != CBPIR_OP_ORELSE || ins.op1 < 2 { return false }
+    let tag = ob_extra(pool, ins.op0, 0)
+    if tag != CBPIR_XTAG_VALUE { return false }
+    let opt_val_id = ob_extra(pool, ins.op0, 1)
+    let opt_gi = ob_inst_at(pod, index, opt_val_id)
+    if opt_gi < 0 || opt_gi >= pool.insts.len() { return false }
+    let opt_ins = pool.insts.index_get(opt_gi)
+    if opt_ins.type_id == CBPIR_NONE || ob_i64(opt_ins.type_id) >= pool.types.len() { return false }
+    let opt_ty = pool.types.index_get(ob_i64(opt_ins.type_id))
+    if opt_ty.kind != CBPIR_TY_OPT { return false }
+    if opt_ty.first == CBPIR_NONE || opt_ty.first != ins.type_id { return false }
+    if ob_i64(opt_ty.first) >= pool.types.len() { return false }
+    let inner_ty = pool.types.index_get(ob_i64(opt_ty.first))
+    // Nullable pointer options (`Option[&T]` / `Option[dyn Trait]`) are lowered as
+    // raw pointers rather than aggregate/niche structs; leave them untouched here.
+    if inner_ty.kind == CBPIR_TY_VOID || inner_ty.kind == CBPIR_TY_REF || inner_ty.kind == CBPIR_TY_DYN {
+        return false
+    }
+    let mut updated = ins
+    updated.opcode = CBPIR_OP_EXTRACT
+    updated.flags = CBPIR_IF_VERIFIED
+    updated.op0 = opt_val_id
+    updated.op1 = 1
+    updated.op2 = 0
+    let mut insts_ref = pool.insts
+    let _ = insts_ref.set(gi, updated)
+    return true
+}
+
+fn pco_apply_pod(pool: CbpirInternPool, pod: CbpirPod, pf: PcoFnFacts, mut stats: PcoElideStats) -> PcoElideStats {
+    if pod.insts_len == 0 || pf.facts.len() == 0 { return stats }
+    let (index, _has_ssa_ctrl) = ob_inst_index(pool, pod)
+    defer index.drop()
+
+    let start = ob_i64(pod.insts_start)
+    let end = start + ob_i64(pod.insts_len)
+    let mut gi = start
+    while gi < end && gi < pool.insts.len() {
+        let ins = pool.insts.index_get(gi)
+        gi += 1
+        if ins.span_id == CBPIR_NONE || ins.span_id >= pod.spans_len { continue }
+        let abs_sp = ob_i64(pod.spans_start) + ob_i64(ins.span_id)
+        if abs_sp < 0 || abs_sp >= pool.spans.len() { continue }
+        let sp = pool.spans.index_get(abs_sp)
+        let line = ob_i64(sp.line)
+        let col = builtin.to[i64](sp.col)
+        if line <= 0 { continue }
+        let fid_i = if pool.files.len() == 1 { 0 } else { builtin.to[i64](sp.file_id) }
+        let inst_file = if fid_i >= 0 && fid_i < pool.files.len() {
+            pool.sym_str(pool.files.index_get(fid_i).path_sym)
+        } else { "" }
+
+        let mut fi: i64 = 0
+        while fi < pf.facts.len() {
+            let fact = pf.facts.index_get(fi)
+            fi += 1
+            if !pco_span_matches(fact, inst_file, line, col) { continue }
+
+            if fact.kind == PCO_FACT_INBOUNDS {
+                let is_idx = ins.opcode == CBPIR_OP_SLICE_INDEX ||
+                    ins.opcode == CBPIR_OP_ARRAY_GET ||
+                    ins.opcode == CBPIR_OP_ARRAY_SET ||
+                    ins.opcode == CBPIR_OP_ARRAY_WITH ||
+                    (ins.opcode == CBPIR_OP_SIMD && (ins.op2 == CBPIR_SIMD_LOAD || ins.op2 == CBPIR_SIMD_STORE))
+                if is_idx {
+                    if (ins.flags & CBPIR_FLAG_INBOUNDS) == 0 {
+                        ob_mark_flag(pool, gi - 1, CBPIR_FLAG_INBOUNDS)
+                        stats.bounds_elided += 1
+                    }
+                    break
+                }
+            } else if fact.kind == PCO_FACT_NO_OVERFLOW {
+                if pco_overflow_goal_matches(fact.vc_goal, ins) {
+                    if (ins.flags & CBPIR_FLAG_NO_OVERFLOW) == 0 {
+                        ob_mark_flag(pool, gi - 1, CBPIR_FLAG_NO_OVERFLOW)
+                        stats.overflow_elided += 1
+                    }
+                    break
+                }
+            } else if fact.kind == PCO_FACT_NONNULL {
+                if ins.opcode == CBPIR_OP_ORELSE {
+                    if pco_try_elide_orelse(pool, pod, index, gi - 1, ins) {
+                        stats.nonnull_elided += 1
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return stats
+}
+
+pub fn cbpir_opt_pco_apply_blob(blob: DomainBytes, hir: TypedHir, contracts: DomainVec[HirContract],
+                                facts: PcoVerifiedFacts) -> Result[(Option[DomainBytes], PcoElideStats), String] {
+    let mut stats = PcoElideStats.new()
+
+    if !facts.schema_valid || !facts.mode_a_only || facts.functions.len() == 0 {
+        return Ok((None, stats))
+    }
+
+    // Bind strictly by exact CBPIR `link_sym` — never fall back to bare function
+    // names so a verified method `A.get` can never leak into a free fn `get`.
+    let by_link = DomainMap[String, i64].new()
+    defer by_link.drop()
+
+    let mut matched_any = false
+    let mut hi: i64 = 0
+    while hi < hir.funcs.len() {
+        let f = hir.funcs.index_get(hi)
+        hi += 1
+        if f.is_imported || f.is_extern || (f.is_generic && f.type_param_len > 0) { continue }
+        let fname = hir.pool.sym_text(f.name_sym)
+        let cname = pco_hir_canonical_fn_name(hir, f)
+        let lsym = pco_hir_cbpir_link_sym(hir, f)
+        if lsym == "" { continue }
+
+        let mut fi: i64 = 0
+        while fi < facts.functions.len() {
+            let pf = facts.functions.index_get(fi)
+            let name_match = if f.is_method {
+                pf.fn_name == cname || pf.fn_name == fname
+            } else {
+                pf.fn_name == fname
+            }
+            if name_match {
+                let actual_fp = pco_hir_fn_fingerprint(hir, contracts, f.def_id)
+                if facts.is_tainted(fname, cname, actual_fp) {
+                    stats.rejected_mode_b += 1
+                } else if pf.fn_hir_fingerprint != actual_fp {
+                    stats.rejected_stale += 1
+                    stats.stale_notes.push(
+                        "pco-stale: function=" + fname +
+                        " expected=" + actual_fp +
+                        " got=" + pf.fn_hir_fingerprint,
+                    )
+                } else if !pco_hir_fn_is_mode_a_pure(hir, contracts, f.def_id) {
+                    stats.rejected_mode_b += 1
+                } else {
+                    let _ = by_link.insert(lsym, fi)
+                    matched_any = true
+                }
+            }
+            fi += 1
+        }
+    }
+
+    if !matched_any {
+        return Ok((None, stats))
+    }
+
+    let (pool, hdr) = cbpir_decode_to_pool(blob) catch err {
+        stats.destroy()
+        return Err(err)
+    }
+    defer pool.destroy()
+
+    let mut pi: i64 = 0
+    while pi < pool.pods.len() {
+        let pod = pool.pods.index_get(pi)
+        pi += 1
+        if pod.fn_id == CBPIR_NONE || ob_i64(pod.fn_id) >= pool.funcs.len() { continue }
+        let fd = pool.funcs.index_get(ob_i64(pod.fn_id))
+        if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
+        if fd.link_sym == CBPIR_NONE { continue }
+        let ls = pool.sym_str(fd.link_sym)
+        if let Some(fact_idx) = by_link.get(ls) {
+            if fact_idx >= 0 && fact_idx < facts.functions.len() {
+                let pf = facts.functions.index_get(fact_idx)
+                stats = pco_apply_pod(pool, pod, pf, mut stats)
+            }
+        }
+    }
+
+    if stats.total_elided() == 0 {
+        return Ok((None, stats))
+    }
+
+    let compute_b3 = (hdr.module_flags & CBPIR_MOD_HAS_BLAKE3) != 0
+    let new_blob = pool.serialize(hdr.module_flags, hdr.pkg_name_sym, hdr.entry_fn_id, compute_b3) catch err {
+        stats.destroy()
+        return Err(err)
+    }
+    let _vhdr = cbpir_validate_blob(new_blob) catch err {
+        new_blob.drop()
+        stats.destroy()
+        return Err(err)
+    }
+    return Ok((Some(new_blob), stats))
 }
