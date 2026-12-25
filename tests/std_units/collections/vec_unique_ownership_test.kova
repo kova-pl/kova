@@ -56,7 +56,7 @@ fn test_vec_into_filter_unique() -> void {
 
 @test("Vec.into_map consumes @unique elements in order with exact single drop")
 fn test_vec_into_map_unique() -> void {
-    let mut counts: [4]i64 = [0; 4]
+    let mut counts: [6]i64 = [0; 6]
     let addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
 
     let mut items = Vec[TrackedItem].new()
@@ -64,7 +64,7 @@ fn test_vec_into_map_unique() -> void {
     items.push(TrackedItem { id: 1, weight: 11, counts_addr: addr })
     items.push(TrackedItem { id: 2, weight: 13, counts_addr: addr })
 
-    let weights = items.into_map[i64](|item| { return item.weight * 2 })
+    let weights = items.into_map[i64](|elem| { return elem[0].weight * 2 })
     assert_eq(weights.len(), 3)
     assert_eq(weights[0], 14)
     assert_eq(weights[1], 22)
@@ -73,10 +73,35 @@ fn test_vec_into_map_unique() -> void {
     for i in 0..3 {
         assert_eq(counts[i], 1)
     }
+
+    // Mapping @unique elements into newly owned @unique values drops sources once and keeps outputs alive until scope exit.
+    {
+        let mut src = Vec[TrackedItem].new()
+        src.push(TrackedItem { id: 3, weight: 100, counts_addr: addr })
+        src.push(TrackedItem { id: 4, weight: 200, counts_addr: addr })
+
+        let mapped = src.into_map[TrackedItem](|elem| {
+            return TrackedItem { id: 5, weight: elem[0].weight + 1, counts_addr: addr }
+        })
+        assert_eq(counts[3], 1)
+        assert_eq(counts[4], 1)
+        assert_eq(counts[5], 0)
+        assert_eq(mapped.len(), 2)
+        let s = mapped.as_slice()
+        assert_eq(s[0].weight, 101)
+        assert_eq(s[1].weight, 201)
+    }
+    assert_eq(counts[5], 2)
 }
 
 @test("Vec[Vec[i64]] into_filter and into_map have no double-free")
 fn test_nested_vec_into_filter_and_map() -> void {
+    let empty = Vec[Vec[i64]].new()
+    let empty_filtered = empty.into_filter(|v| { return v[0].len() > 0 })
+    assert_eq(empty_filtered.len(), 0)
+    let empty_mapped = empty_filtered.into_map[i64](|v| { return v[0].len() })
+    assert_eq(empty_mapped.len(), 0)
+
     let mut outer = Vec[Vec[i64]].new()
     let mut a = Vec[i64].new()
     a.push(1)
@@ -92,10 +117,17 @@ fn test_nested_vec_into_filter_and_map() -> void {
 
     let filtered = outer.into_filter(|v| { return v[0].len() == 2 })
     assert_eq(filtered.len(), 2)
-    let lens = filtered.into_map[i64](|v| { return v[0] + v[1] })
-    assert_eq(lens.len(), 2)
-    assert_eq(lens[0], 3)
-    assert_eq(lens[1], 9)
+    let rebuilt = filtered.into_map[Vec[i64]](|v| {
+        let mut copy = Vec[i64].new()
+        copy.push(v[0][0] * 10)
+        copy.push(v[0][1] * 10)
+        return copy
+    })
+    assert_eq(rebuilt.len(), 2)
+    let sums = rebuilt.into_map[i64](|v| { return v[0][0] + v[0][1] })
+    assert_eq(sums.len(), 2)
+    assert_eq(sums[0], 30)
+    assert_eq(sums[1], 90)
 }
 
 @test("BitwiseCopy Vec and SmallVec copy-out methods remain regression-free")
