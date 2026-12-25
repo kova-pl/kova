@@ -1289,6 +1289,20 @@ set_tests_properties(kova_manager_lifecycle_witness PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_kov1797_1798_check_generics_test_dx
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1797_1798_check_generics_test_dx.py)
+set_tests_properties(kova_kov1797_1798_check_generics_test_dx PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov1798_std_w0801
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/test_kov1798_std_w0801.py)
+set_tests_properties(kova_kov1798_std_w0801 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 120)
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
@@ -1305,6 +1319,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1791_1792_borrow_drop_runtime
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
+        kova_kov1797_1798_check_generics_test_dx
+        kova_kov1798_std_w0801
         kova_host_test_runner_tests
         kova_dev_tests
         kova_inspect_profile_tests

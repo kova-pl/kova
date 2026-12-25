@@ -1311,6 +1311,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         (if backend_opts.sanitize_mem { ";sanitize_mem=1" } else { "" }) +
         ";self_link=" + (if backend_opts.self_link { "1" } else { "0" }) +
         ";release_symbols=" + (if backend_opts.release_symbols { "1" } else { "0" }) +
+        ";compiler=" + cfg.compiler_id +
         ";libraries=" + backend_opts.libraries + ";libc=" + backend_opts.libc_mode
     return qbuild_link_identity_from_digests(digests, backend_opts.target, cfg.codegen_mode, cfg.coro_mode,
         direct_tag, link_flags, QBUILD_LINK_TOOL_VERSION) + ":" + output_abs
@@ -1451,7 +1452,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "kova-m31-noop-v5\n" + cfg.codegen_mode + "\n")
     buf_push_str(b, "share=" + cfg.session.share_generics + "\n")
     buf_push_str(b, "in=" + input_canon + "\nout=" + output_abs)
-    buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns))
+    buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns) + ":" + cfg.compiler_id)
     buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
     buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
     if cfg.wasm_bridge { buf_push_str(b, "\nwasm-bridge=full") }
@@ -2963,6 +2964,14 @@ fn qbuild_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
 
 fn qbuild_test_program_args_with_filters(plan: DriverCommandPlan, filters: DomainVec[String]) -> DomainVec[String] {
     let out = qbuild_test_program_args(plan)
+    let mut oi: i64 = 0
+    while oi < plan.options.len() {
+        let opt = plan.options.index_get(oi)
+        if opt.name == "--filter" && opt.value != "" {
+            out.push("--filter=" + opt.value)
+        }
+        oi += 1
+    }
     let mut selected = ""
     let mut i: i64 = 0
     while i < filters.len() {
@@ -3000,13 +3009,16 @@ pub fn kova_query_build_eligible(plan: DriverCommandPlan) -> bool {
 // Shared only by test binaries selected by one project invocation.
 pub struct ReplayProgress {
     pub matches: DomainVec[bool],
+    pub filter_matches: DomainVec[bool],
     pub target_count: i64,
 }
 
 pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let matches = DomainVec[bool].new()
     defer matches.drop()
-    let progress = ReplayProgress { matches: matches, target_count: 1 }
+    let filter_matches = DomainVec[bool].new()
+    defer filter_matches.drop()
+    let progress = ReplayProgress { matches: matches, filter_matches: filter_matches, target_count: 1 }
     return kova_query_build_target(plan, compiler_exe, progress)
 }
 
@@ -3060,8 +3072,10 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     defer { unsafe { keel_buf_free(out) } }
     buf_push_str(out, "{\"targets\":[{\"path\":" + bmeta_quote(input) + ",\"diagnostics\":[")
     let mut first = true
+    let mut emitted_errors: i64 = 0
     for i in 0..rep.pkgs.len() {
         let pid = qdb_i64(rep.pkgs.index_get(i).pkg_id)
+        let rec = db.pkgs.index_get(pid)
         let he = db.pkg_hirs.index_get(pid)
         if !he.has_hir { continue }
         for j in 0..he.hir.diags.items.len() {
@@ -3069,18 +3083,40 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
             if !first { buf_push_str(out, ",") }
             first = false
             let severity = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
-            let dfid = builtin.to[i64](d.span.file_id)
-            let dfile = if dfid >= 0 && dfid < db.files.len() {
-                db.files.index_get(dfid).path
-            } else { input }
-            let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
-            let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
+            if d.severity == HIR_DIAG_ERROR { emitted_errors += 1 }
+            let eff_span = if hir_is_synthetic_span(d.span) {
+                he.hir.resolve_synthetic_origin(d.span) ?? { d.span }
+            } else {
+                d.span
+            }
+            let dfid = builtin.to[i64](eff_span.file_id)
+            let mut dfile = ""
+            let mut has_exact_file = false
+            if dfid >= 0 && dfid < db.files.len() {
+                dfile = db.files.index_get(dfid).path
+                has_exact_file = true
+            } else if rec.file_ids.len() > 0 {
+                let f0 = qdb_i64(rec.file_ids.index_get(0))
+                if f0 >= 0 && f0 < db.files.len() { dfile = db.files.index_get(f0).path }
+            }
+            if str_eq(dfile, "") { dfile = input }
+            let dline = if has_exact_file && eff_span.line > 0 { builtin.to[i64](eff_span.line) } else { 1 }
+            let dcol = if has_exact_file && eff_span.col > 0 { builtin.to[i64](eff_span.col) } else { 1 }
             buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
                 ",\"file\":" + bmeta_quote(dfile) +
-                ",\"line\":" + fmt_u64(builtin.bitcast[u64](dline)) +
-                ",\"col\":" + fmt_u64(builtin.bitcast[u64](dcol)) +
-                ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
+                ",\"line\":" + i64_text(dline) + ",\"col\":" + i64_text(dcol) +
+                ",\"end_line\":" + i64_text(dline) + ",\"end_col\":" + i64_text(dcol) +
+                ",\"package\":" + bmeta_quote(rec.pkg_name) +
                 ",\"message\":" + bmeta_quote(d.msg) + "}")
+        }
+    }
+    if rep.total_errors > 0 && emitted_errors == 0 {
+        for di in 0..rep.diagnostics.len() {
+            if !first { buf_push_str(out, ",") }
+            first = false
+            buf_push_str(out, "{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" + bmeta_quote(input) +
+                ",\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1,\"package\":" + bmeta_quote(input) +
+                ",\"message\":" + bmeta_quote(rep.diagnostics.index_get(di)) + "}")
         }
     }
     buf_push_str(out, "]}]}")
@@ -3749,7 +3785,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let exe_real_early = unsafe { keel_rt_host_realpath(exe_raw_early) }
     let exe_path_early = if !str_eq(exe_real_early, "") { exe_real_early } else { exe_raw_early }
     let exe_st_early = query_stat_file(exe_path_early)
-    let compiler_id = str_slice(blake3_hex(i64_text(exe_st_early.size) + ":" + i64_text(exe_st_early.mtime_ns)), 0, 16)
+    let compiler_id = if let Ok(exe_bytes) = qbuild_read_file_bytes(exe_path_early) {
+        let dig = qbuild_link_content_digest(exe_bytes)
+        exe_bytes.drop()
+        str_slice(dig, 0, 32)
+    } else {
+        str_slice(blake3_hex(i64_text(exe_st_early.size) + ":" + i64_text(exe_st_early.mtime_ns)), 0, 16)
+    }
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
         pgo_use: pgo_use,
@@ -4005,10 +4047,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let before_count = he.hir.diags.items.len()
             hir_validate_unsafe_policy(he.hir, true, graph.allow_unsafe_ffi, graph.allow_unsafe_mem)
             let mut di: i64 = before_count
+            let emit_human_policy = !check_json && !driver_has_option(plan, "--emit-sema-json")
             while di < he.hir.diags.items.len() {
                 let d = he.hir.diags.items.index_get(di)
-                let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
-                let _ = stage1_stderr(sev + "[" + d.code + "]: " + d.msg + "\n")
+                if emit_human_policy {
+                    let _ = stage1_stderr(dag_format_diagnostic(db, rec, he.hir, d) + "\n")
+                }
                 if d.severity == HIR_DIAG_ERROR { policy_errors += 1 }
                 di += 1
             }
@@ -4245,7 +4289,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let test_json = driver_has_option(plan, "--json")
         let test_rts = driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")
         let capture_output = test_json || test_rts
-        if is_test_cmd && (capture_output || replay != "") {
+        let mut has_nonempty_filter = false
+        let mut foi: i64 = 0
+        while foi < plan.options.len() {
+            let opt = plan.options.index_get(foi)
+            if opt.name == "--filter" && opt.value != "" { has_nonempty_filter = true; break }
+            foi += 1
+        }
+        let multi_filter = has_nonempty_filter && progress.target_count > 1
+        if is_test_cmd && (capture_output || replay != "" || has_nonempty_filter) {
             let cmd = Cmd.new(exe_path) catch { return qbuild_err("cannot start test program") }
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
@@ -4266,6 +4318,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 configured.env("KOVA_TEST_REPLAY", replay).env("KOVA_TEST_REPLAY_ACK", ack)
             }
             let test_args = qbuild_test_program_args_with_filters(plan, affected_test_filters)
+            if multi_filter { test_args.push("--internal-filter-multi") }
             defer test_args.drop()
             let mut command = domain_command(test_cmd, test_args).max_output_bytes(9223372036854775807)
             if !capture_output {
@@ -4278,6 +4331,22 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             defer result.drop()
             let mut status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
             let mut diagnostic = ""
+            if multi_filter {
+                let matched_this = status != 78
+                if status == 78 { status = 0 }
+                let fmatches = progress.filter_matches
+                fmatches.push(matched_this)
+                if fmatches.len() == progress.target_count {
+                    let mut any_matched = false
+                    for fi_m in 0..fmatches.len() {
+                        if fmatches.index_get(fi_m) { any_matched = true; break }
+                    }
+                    if !any_matched {
+                        diagnostic = diagnostic + "kova test: 0 tests matched filter\n"
+                        if status == 0 { status = 1 }
+                    }
+                }
+            }
             if replay != "" {
                 let matches = progress.matches
                 matches.push(unsafe { keel_read_file(ack) } == replay)
