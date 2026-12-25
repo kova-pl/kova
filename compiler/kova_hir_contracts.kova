@@ -1,0 +1,703 @@
+//! Real TypedHir contract parsing, typechecking, and purity validation for
+//! `@requires`, `@ensures`, and `@invariant`.
+//!
+//! Replaces the legacy `check_requires` silent-skip + unproved `builtin.assume`
+//! UB path. Every contract expression is parsed with full diagnostics,
+//! typechecked to `HIR_TID_BOOL`, validated for strict purity (no mutation,
+//! no IO, no suspension, no unsafe, no move/mut call arguments), and stored
+//! as a first-class `HirContract` on `TypedHir.contracts`.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import kova_syntax_arena
+import kova_syntax_decl
+import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import kova_hir_check_closures
+import kova_hir_check_expr
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.text.{ends_with}
+
+// ── Source Text & Legacy Syntax Helpers ───────────────────────────────────────
+
+fn contract_no_space_before(kind: i64, text: String) -> bool {
+    return kind == TOK_DOT || kind == TOK_COMMA || kind == TOK_COLON ||
+           kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE ||
+           kind == TOK_SEMI || str_eq(text, "(") || str_eq(text, "[")
+}
+
+fn contract_no_space_after(kind: i64, text: String) -> bool {
+    return kind == TOK_DOT || kind == TOK_LPAREN || kind == TOK_LBRACKET ||
+           kind == TOK_BANG || kind == TOK_TILDE || str_eq(text, "(") || str_eq(text, "[")
+}
+
+fn contract_source_text(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
+    let mut out = ""
+    let mut i = start
+    let mut prev_kind: i64 = TOK_EOF
+    let mut prev_text = ""
+    while i < end && i < stream.len() {
+        let k = stream.kinds.index_get(i)
+        let t = stream.texts.index_get(i)
+        if i > start && !contract_no_space_before(k, t) && !contract_no_space_after(prev_kind, prev_text) {
+            out = out + " "
+        }
+        out = out + t
+        prev_kind = k
+        prev_text = t
+        i += 1
+    }
+    return out
+}
+
+fn is_legacy_string_contract(stream: SyntaxTokenStream, start: i64, end: i64) -> bool {
+    if start >= end || end > stream.len() { return false }
+    if end - start == 1 && stream.kinds.index_get(start) == TOK_STR { return true }
+    if end - start == 3 &&
+       stream.kinds.index_get(start) == TOK_IDENT &&
+       str_eq(stream.texts.index_get(start), "expr") &&
+       stream.kinds.index_get(start + 1) == TOK_COLON &&
+       stream.kinds.index_get(start + 2) == TOK_STR {
+        return true
+    }
+    return false
+}
+
+// ── Contract Purity Validation ────────────────────────────────────────────────
+
+fn is_pure_contract_builtin(bname: String) -> bool {
+    return str_eq(bname, "$prim.len") ||
+           str_eq(bname, "$prim.is_empty") ||
+           str_eq(bname, "$prim.slice_get") ||
+           str_eq(bname, "$prim.slice_as_slice") ||
+           str_eq(bname, "$prim.arr_as_slice") ||
+           str_eq(bname, "$prim.str_as_bytes") ||
+           str_eq(bname, "$prim.opt_is_some") ||
+           str_eq(bname, "$prim.opt_is_none") ||
+           str_eq(bname, "$prim.res_is_ok") ||
+           str_eq(bname, "$prim.res_is_err") ||
+           (str_starts_with(bname, "__") && (
+               ends_with(bname, "_str_contains") ||
+               ends_with(bname, "_str_starts_with") ||
+               ends_with(bname, "_str_ends_with"))) ||
+           str_eq(bname, "$intop.checked_add") ||
+           str_eq(bname, "$intop.checked_sub") ||
+           str_eq(bname, "$intop.checked_mul") ||
+           str_eq(bname, "$intop.wrapping_add") ||
+           str_eq(bname, "$intop.wrapping_sub") ||
+           str_eq(bname, "$intop.wrapping_mul") ||
+           str_eq(bname, "$intop.saturating_add") ||
+           str_eq(bname, "$intop.saturating_sub") ||
+           str_eq(bname, "$intop.saturating_mul") ||
+           str_eq(bname, "$intop.overflowing_add") ||
+           str_eq(bname, "$intop.overflowing_sub") ||
+           str_eq(bname, "$intop.overflowing_mul") ||
+           str_eq(bname, "$intop.rotl") ||
+           str_eq(bname, "$intop.rotr") ||
+           str_eq(bname, "builtin.to") ||
+           str_eq(bname, "builtin.lossy_to") ||
+           str_eq(bname, "builtin.truncate") ||
+           str_eq(bname, "builtin.bitcast") ||
+           str_eq(bname, "builtin.size_of") ||
+           str_eq(bname, "builtin.align_of") ||
+           str_eq(bname, "builtin.offset_of") ||
+           str_eq(bname, "builtin.min") ||
+           str_eq(bname, "builtin.max") ||
+           str_eq(bname, "builtin.abs")
+}
+
+fn is_synthetic_const_getter(hir: TypedHir, ctx: HirResolveContext, cname: String) -> bool {
+    if !str_starts_with(cname, "__kova_const_") || str_len(cname) <= 13 { return false }
+    let gname = str_slice(cname, 13, str_len(cname))
+    if let Some(gid) = ctx.global_by_name.get(gname) {
+        if hir_i64(gid) < hir.globals.len() && hir.globals.index_get(hir_i64(gid)).is_const {
+            return true
+        }
+    }
+    return false
+}
+
+fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: i64, stmt_start: i64,
+                         pat_start: i64, kind_name: String) -> bool {
+    let mut ok = true
+    let mut pi_pat = pat_start
+    while pi_pat < hir.pats.len() {
+        let p = hir.pats.index_get(pi_pat)
+        if p.kind == HIR_PAT_BIND {
+            if (p.flags & AST_FLAG_MOVE) != 0 {
+                hir.diags.error("E0988", p.span,
+                    "moving pattern binding in @" + kind_name + " contract is not allowed; contracts require a pure expression")
+                ok = false
+            } else {
+                // Contracts are read-only observers and are not walked by `hir_run_borrow_pass`;
+                // unconditionally mark every non-moving `HIR_PAT_BIND` as borrowed (`1`) so even
+                // generic `T` instantiated with `@unique` + `impl Drop` never double-drops.
+                let mut pm = p
+                pm.data1 = 1
+                let mut pats = hir.pats
+                pats.index_set(pi_pat, pm)
+            }
+        }
+        pi_pat += 1
+    }
+
+    let mut si = stmt_start
+    while si < hir.stmts.len() {
+        let s = hir.stmts.index_get(si)
+        if s.kind != HIR_STMT_EMPTY && s.kind != HIR_STMT_ERROR {
+            hir.diags.error("E0988", s.span,
+                "impure statement in @" + kind_name + " contract; contracts require a pure expression")
+            ok = false
+        }
+        si += 1
+    }
+
+    let mut ei = expr_start
+    while ei < hir.exprs.len() {
+        let e = hir.exprs.index_get(ei)
+        let k = e.kind
+        if k == HIR_EXPR_UNSAFE || k == HIR_EXPR_NEW || k == HIR_EXPR_SUSPEND ||
+           k == HIR_EXPR_SELECT || k == HIR_EXPR_WITH || k == HIR_EXPR_TRY ||
+           k == HIR_EXPR_INDIRECT_CALL || k == HIR_EXPR_FIELD_OP ||
+           (e.flags & HIR_EFLAG_MOVE) != 0 {
+            hir.diags.error("E0988", e.span,
+                "impure operation in @" + kind_name + " contract; contracts require a pure expression")
+            ok = false
+        } else if k == HIR_EXPR_GLOBAL {
+            if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+                let g = hir.globals.index_get(hir_i64(e.data0))
+                if !g.is_const {
+                    hir.diags.error("E0988", e.span,
+                        "mutable global access is not allowed in @" + kind_name + " contract; contracts require a pure expression")
+                    ok = false
+                }
+            }
+        } else if k == HIR_EXPR_BLOCK {
+            if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+                let blk = hir.blocks.index_get(hir_i64(e.data0))
+                if blk.stmt_len > 0 {
+                    hir.diags.error("E0988", e.span,
+                        "block with statements is not allowed in @" + kind_name + " contract; contracts require a pure expression")
+                    ok = false
+                }
+            }
+        } else if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+            if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+                let bname = hir.pool.sym_text(e.data3)
+                if !is_pure_contract_builtin(bname) {
+                    hir.diags.error("E0988", e.span,
+                        "impure builtin `" + bname + "` is not allowed in @" + kind_name + " contract")
+                    ok = false
+                }
+            } else if e.data0 != HIR_NONE && (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+                let callee = hir.funcs.index_get(hir_i64(e.data0))
+                let cname = hir.pool.sym_text(callee.name_sym)
+                if !is_synthetic_const_getter(hir, ctx, cname) {
+                    let mut mut_or_move = false
+                    let mut ai: i64 = 0
+                    while ai < hir_i64(e.data2) {
+                        let a_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+                        if a_eid != HIR_NONE && hir_i64(a_eid) < hir.exprs.len() {
+                            if (hir.exprs.index_get(hir_i64(a_eid)).flags & HIR_EFLAG_MUT_ARG) != 0 {
+                                mut_or_move = true
+                            }
+                        }
+                        ai += 1
+                    }
+                    let mut pi: i64 = 0
+                    while pi < hir_i64(callee.param_len) {
+                        let pm = hir.params.index_get(hir_i64(callee.param_start) + pi)
+                        if pm.is_mut || pm.is_move {
+                            mut_or_move = true
+                        }
+                        pi += 1
+                    }
+                    if mut_or_move {
+                        hir.diags.error("E0988", e.span,
+                            "contract calls cannot mutate or consume arguments in @" + kind_name + " (`" + cname + "`)")
+                        ok = false
+                    }
+                    let is_pure = callee.is_const_fn || (callee.effect_flags & HIR_EFF_PURE) != 0
+                    let is_no_susp = callee.is_const_fn || (callee.effect_flags & HIR_EFF_NO_SUSPEND) != 0
+                    let has_io = (callee.effect_flags & HIR_EFF_IO) != 0
+                    let may_susp = (callee.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
+                    if !is_pure || !is_no_susp || has_io || may_susp {
+                        hir.diags.error("E0988", e.span,
+                            "contract call `" + cname + "` in @" + kind_name + " must be @pure and @no_suspend")
+                        ok = false
+                    }
+                }
+            } else {
+                hir.diags.error("E0988", e.span,
+                    "unresolved or dynamic call is not allowed in @" + kind_name + " contract")
+                ok = false
+            }
+        }
+        ei += 1
+    }
+    return ok
+}
+
+// ── Function Contracts (`@requires` and `@ensures`) ───────────────────────────
+
+fn fn_has_param_named(hir: TypedHir, f: HirFunc, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + i)
+        if str_eq(hir.pool.sym_text(pm.name_sym), name) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kind_name: String,
+                         hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState,
+                         fn_def_id: DefId, f: HirFunc) -> FnCheckState {
+    if ann.flags == 0 {
+        hir.diags.error("E0891", ann.span, "@" + kind_name + " requires one boolean expression")
+        return st
+    }
+    let start = hir_i64(ann.data1)
+    let end = hir_i64(ann.data2)
+    if start >= end || end > stream.len() {
+        hir.diags.error("E0891", ann.span, "@" + kind_name + " requires one boolean expression")
+        return st
+    }
+    if is_legacy_string_contract(stream, start, end) {
+        hir.diags.error("E0891", ann.span,
+            "legacy string contract in @" + kind_name + " is not allowed; write a typed Kova boolean expression")
+        return st
+    }
+
+    let mut expr_tok_start = start
+    let mut result_local: u32 = HIR_NONE
+    let mut pushed_scope = false
+
+    if kind == HIR_CONTRACT_ENSURES {
+        let mut explicit_binder = false
+        let mut binder_name = "result"
+        if end - start >= 3 &&
+           stream.kinds.index_get(start) == TOK_IDENT &&
+           stream.kinds.index_get(start + 1) == TOK_FAT_ARROW {
+            explicit_binder = true
+            binder_name = stream.texts.index_get(start)
+            expr_tok_start = start + 2
+        }
+        if f.ret_type == HIR_TID_VOID {
+            if explicit_binder {
+                hir.diags.error("E0891", ann.span,
+                    "@ensures return binding `" + binder_name + "` is not allowed on a void function")
+                return st
+            }
+        } else {
+            if fn_has_param_named(hir, f, binder_name) {
+                if explicit_binder {
+                    hir.diags.error("E0891", ann.span,
+                        "@ensures binding `" + binder_name + "` shadows a function parameter")
+                } else {
+                    hir.diags.error("E0891", ann.span,
+                        "parameter shadows postcondition binding `result`; use `@ensures(res => ...)`")
+                }
+                return st
+            }
+            let rlid = hir_u32(hir.locals.len())
+            hir.locals.push(HirLocal {
+                local_id: rlid,
+                name_sym: hir.pool.intern_sym(binder_name),
+                type_id: f.ret_type,
+                is_mut: false,
+                is_param: false,
+                is_unique: false,
+                is_tls_ref: false,
+                is_effects_of_cb: false,
+                closure_id: HIR_NONE,
+                field_proj_id: HIR_NONE,
+                loan_owner_local: HIR_NONE,
+                span: ann.span,
+            })
+            result_local = rlid
+            st.scope_depth += 1
+            st.bind_local(binder_name, rlid)
+            pushed_scope = true
+        }
+    }
+
+    let mut parser = syntax_parser_from_stream(stream, expr_tok_start, ann.span.file_id)
+    defer parser.destroy_state()
+    defer parser.arena.destroy()
+    parser.block_hook = Some(syn_parse_block)
+    parser.expr_hook = Some(parse_expr)
+    let ast = parse_expr(parser, 1, false, false)
+
+    if parser.arena.error_count() != 0 || parser.pos() != end {
+        if pushed_scope { st.pop_scope() }
+        hir.diags.error("E0891", ann.span,
+            "invalid syntax in @" + kind_name + " contract expression")
+        return st
+    }
+
+    let expr_start = hir.exprs.len()
+    let stmt_start = hir.stmts.len()
+    let pat_start = hir.pats.len()
+    let before_errs = hir.error_count()
+    let (cond, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_TID_BOOL)
+    st = next
+    if pushed_scope { st.pop_scope() }
+
+    if hir.error_count() != before_errs {
+        return st
+    }
+    let cond_expr = hir.exprs.index_get(hir_i64(cond))
+    if cond_expr.type_id != HIR_TID_BOOL {
+        hir.diags.error("E0891", cond_expr.span, "@" + kind_name + " requires one boolean expression")
+        return st
+    }
+    if !check_contract_purity(hir, ctx, expr_start, stmt_start, pat_start, kind_name) {
+        return st
+    }
+
+    hir.contracts.push(HirContract {
+        kind: kind,
+        owner_id: fn_def_id,
+        expr_id: cond,
+        result_local: result_local,
+        span: ann.span,
+        source_text: contract_source_text(stream, start, end),
+    })
+    return st
+}
+
+pub fn check_fn_contracts(arena: AstArena, stream: SyntaxTokenStream, annotations: u32,
+                          hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState,
+                          fn_def_id: DefId, f: HirFunc) -> FnCheckState {
+    if annotations == AST_NONE { return st }
+    let list = arena.node(annotations)
+    if list.kind != AST_LIST { return st }
+    let mut i: i64 = 0
+    while i < hir_i64(list.data1) {
+        let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+        if ann.kind == AST_ANNOTATION {
+            let name = arena.str_at(ann.data0)
+            if str_eq(name, "requires") {
+                st = check_one_fn_contract(stream, ann, HIR_CONTRACT_REQUIRES, "requires", hir, ctx, st, fn_def_id, f)
+            } else if str_eq(name, "ensures") {
+                st = check_one_fn_contract(stream, ann, HIR_CONTRACT_ENSURES, "ensures", hir, ctx, st, fn_def_id, f)
+            }
+        }
+        i += 1
+    }
+    return st
+}
+
+// ── Struct `@invariant` Checking ──────────────────────────────────────────────
+
+fn rewrite_bare_field_locals_to_self(hir: TypedHir, expr_start: i64, self_lid: LocalId,
+                                     self_ty: TypeId, field_local_to_sym: DomainMap[i64, SymId]) -> void {
+    let mut ei = expr_start
+    let end_ei = hir.exprs.len()
+    while ei < end_ei {
+        let e = hir.exprs.index_get(ei)
+        if e.kind == HIR_EXPR_LOCAL {
+            if let Some(fsym) = field_local_to_sym.get(hir_i64(e.data0)) {
+                let self_expr = hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_NONE, self_ty, e.span, self_lid, 0, 0, 0)
+                let mut exprs = hir.exprs
+                exprs.index_set(ei, HirExpr {
+                    kind: HIR_EXPR_FIELD,
+                    flags: HIR_EFLAG_NONE,
+                    type_id: e.type_id,
+                    span: e.span,
+                    data0: self_expr,
+                    data1: fsym,
+                    data2: 0,
+                    data3: 0,
+                })
+            }
+        }
+        ei += 1
+    }
+}
+
+pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                               hir: TypedHir, ctx: HirResolveContext) -> void {
+    let mut fi: i64 = 0
+    while fi < asts.len() {
+        let arena = asts.index_get(fi)
+        let stream_opt: Option[SyntaxTokenStream] = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
+        if arena.root == AST_NONE { fi += 1; continue }
+        let Some(stream) = stream_opt else { fi += 1; continue }
+        let root = arena.node(arena.root)
+        let d_start = hir_i64(root.data1)
+        let d_len = hir_i64(root.data2)
+        let mut di: i64 = 0
+        while di < d_len {
+            let decl = arena.node(arena.extra_at(hir_u32(d_start + di)))
+            di += 1
+            if decl.kind != AST_STRUCT_DECL { continue }
+            let hdr = hir_i64(decl.data1)
+            let ann_list = arena.extra_at(hir_u32(hdr))
+            if ann_list == AST_NONE { continue }
+            let list = arena.node(ann_list)
+            if list.kind != AST_LIST { continue }
+
+            let mut has_inv = false
+            let mut ai: i64 = 0
+            while ai < hir_i64(list.data1) {
+                let ann = arena.node(arena.extra_at(list.data0 + hir_u32(ai)))
+                if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), "invariant") {
+                    has_inv = true
+                    break
+                }
+                ai += 1
+            }
+            if !has_inv { continue }
+
+            let sname = arena.str_at(decl.data0)
+            let Some(def_id) = ctx.type_by_name.get(sname) else { continue }
+            if hir_i64(def_id) >= hir.types.len() { continue }
+            let td = hir.types.index_get(hir_i64(def_id))
+
+            let dummy_fn = HirFunc {
+                def_id: HIR_NONE,
+                name_sym: td.name_sym,
+                link_sym: td.name_sym,
+                export_sym: HIR_NONE,
+                owner_type_id: td.type_id,
+                impl_id: HIR_NONE,
+                is_pub: td.is_pub,
+                is_imported: false,
+                is_method: false,
+                is_extern: false,
+                is_const_fn: false,
+                is_comptime: false,
+                is_generic: td.type_param_len > 0,
+                is_poly_witness: false,
+                type_param_start: td.type_param_start,
+                type_param_len: td.type_param_len,
+                param_start: 0,
+                param_len: 0,
+                ret_type: HIR_TID_BOOL,
+                cbpir_flags: 0,
+                effect_flags: HIR_EFF_PURE | HIR_EFF_NO_SUSPEND,
+                effects_of_param_mask: 0,
+                body_id: HIR_NONE,
+                span: td.span,
+            }
+            let dummy_meta = HirFrontendDeclMeta {
+                def_id: HIR_NONE,
+                is_deprecated: false,
+                deprecated_msg: "",
+                is_must_use: false,
+                allow_must_use: false,
+                allow_deprecated: false,
+                allow_arena_growth: false,
+                allow_unbounded_arena: false,
+                is_callback_send: false,
+                is_callback_sync: false,
+            }
+            let local_start = hir_u32(hir.locals.len())
+            let mut st = FnCheckState.new(HIR_NONE, HIR_NONE, dummy_fn, dummy_meta, local_start)
+            let mut tpi: i64 = 0
+            while tpi < hir_i64(td.type_param_len) {
+                let tid = hir.extra_u32.index_get(hir_i64(td.type_param_start) + tpi)
+                let tp_name = hir.pool.sym_text(hir.pool.type_row(tid).name_sym)
+                let _ = st.tparams.insert(tp_name, tid)
+                tpi += 1
+            }
+
+            let self_lid = hir_u32(hir.locals.len())
+            hir.locals.push(HirLocal {
+                local_id: self_lid,
+                name_sym: hir.pool.intern_sym("self"),
+                type_id: td.type_id,
+                is_mut: false,
+                is_param: true,
+                is_unique: false,
+                is_tls_ref: false,
+                is_effects_of_cb: false,
+                closure_id: HIR_NONE,
+                field_proj_id: HIR_NONE,
+                loan_owner_local: HIR_NONE,
+                span: td.span,
+            })
+            st.bind_local("self", self_lid)
+
+            // Also bind bare field names so `@invariant(x > 0)` and `@invariant(self.x > 0)`
+            // both typecheck and normalize uniformly to `HIR_EXPR_FIELD(self, x)`.
+            let field_local_to_sym = DomainMap[i64, SymId].with_capacity(hir_i64(td.field_len) + 2)
+            let mut fld_i: i64 = 0
+            while fld_i < hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + fld_i)
+                let fname = hir.pool.sym_text(fd.name_sym)
+                if !str_eq(fname, "self") {
+                    let flid = hir_u32(hir.locals.len())
+                    hir.locals.push(HirLocal {
+                        local_id: flid,
+                        name_sym: fd.name_sym,
+                        type_id: fd.type_id,
+                        is_mut: false,
+                        is_param: false,
+                        is_unique: false,
+                        is_tls_ref: false,
+                        is_effects_of_cb: false,
+                        closure_id: HIR_NONE,
+                        field_proj_id: HIR_NONE,
+                        loan_owner_local: HIR_NONE,
+                        span: fd.span,
+                    })
+                    st.bind_local(fname, flid)
+                    let _ = field_local_to_sym.insert(hir_i64(flid), fd.name_sym)
+                }
+                fld_i += 1
+            }
+
+            ai = 0
+            while ai < hir_i64(list.data1) {
+                let ann = arena.node(arena.extra_at(list.data0 + hir_u32(ai)))
+                ai += 1
+                if ann.kind != AST_ANNOTATION || !str_eq(arena.str_at(ann.data0), "invariant") { continue }
+                if ann.flags == 0 {
+                    hir.diags.error("E0891", ann.span, "@invariant requires one boolean expression")
+                    continue
+                }
+                let start = hir_i64(ann.data1)
+                let end = hir_i64(ann.data2)
+                if start >= end || end > stream.len() {
+                    hir.diags.error("E0891", ann.span, "@invariant requires one boolean expression")
+                    continue
+                }
+                if is_legacy_string_contract(stream, start, end) {
+                    hir.diags.error("E0891", ann.span,
+                        "legacy string contract in @invariant is not allowed; write a typed Kova boolean expression")
+                    continue
+                }
+                let mut parser = syntax_parser_from_stream(stream, start, ann.span.file_id)
+                parser.block_hook = Some(syn_parse_block)
+                parser.expr_hook = Some(parse_expr)
+                let ast = parse_expr(parser, 1, false, false)
+                let parse_bad = parser.arena.error_count() != 0 || parser.pos() != end
+                if parse_bad {
+                    parser.destroy_state()
+                    parser.arena.destroy()
+                    hir.diags.error("E0891", ann.span, "invalid syntax in @invariant contract expression")
+                    continue
+                }
+
+                let expr_start = hir.exprs.len()
+                let stmt_start = hir.stmts.len()
+                let pat_start = hir.pats.len()
+                let before_errs = hir.error_count()
+                let (cond, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_TID_BOOL)
+                st = next
+                parser.destroy_state()
+                parser.arena.destroy()
+
+                if hir.error_count() != before_errs { continue }
+                let cond_expr = hir.exprs.index_get(hir_i64(cond))
+                if cond_expr.type_id != HIR_TID_BOOL {
+                    hir.diags.error("E0891", cond_expr.span, "@invariant requires one boolean expression")
+                    continue
+                }
+                if !check_contract_purity(hir, ctx, expr_start, stmt_start, pat_start, "invariant") { continue }
+
+                rewrite_bare_field_locals_to_self(hir, expr_start, self_lid, td.type_id, field_local_to_sym)
+
+                hir.contracts.push(HirContract {
+                    kind: HIR_CONTRACT_INVARIANT,
+                    owner_id: def_id,
+                    expr_id: cond,
+                    result_local: HIR_NONE,
+                    span: ann.span,
+                    source_text: contract_source_text(stream, start, end),
+                })
+            }
+
+            field_local_to_sym.destroy()
+            st.destroy()
+        }
+        fi += 1
+    }
+}
+
+pub fn check_bodyless_fn_contracts(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                   hir: TypedHir, ctx: HirResolveContext) -> void {
+    let mut fi: i64 = 0
+    while fi < asts.len() {
+        let arena = asts.index_get(fi)
+        let stream_opt: Option[SyntaxTokenStream] = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
+        if arena.root == AST_NONE { fi += 1; continue }
+        let root = arena.node(arena.root)
+        let mut ii: i64 = 0
+        while ii < hir_i64(root.data2) {
+            let decl = arena.node(arena.extra_at(root.data1 + hir_u32(ii)))
+            ii += 1
+            if decl.kind == AST_FN_DECL {
+                let hdr = hir_i64(decl.data1)
+                let annotations = arena.extra_at(hir_u32(hdr))
+                let body_ast = arena.extra_at(hir_u32(hdr + 5))
+                if body_ast != AST_NONE || annotations == AST_NONE { continue }
+                let Some(stream) = stream_opt else { continue }
+                let fname = arena.str_at(decl.data0)
+                let Some(fid) = ctx.func_by_name.get(fname) else { continue }
+                if hir_i64(fid) >= hir.funcs.len() { continue }
+                let f = hir.funcs.index_get(hir_i64(fid))
+                let fmeta = ctx.meta_for_fn(fid)
+                let local_start = hir_u32(hir.locals.len())
+                let mut st = FnCheckState.new(fid, HIR_NONE, f, fmeta, local_start)
+                let mut tpi: i64 = 0
+                while tpi < hir_i64(f.type_param_len) {
+                    let tid = hir.extra_u32.index_get(hir_i64(f.type_param_start) + tpi)
+                    let _ = st.tparams.insert(hir.pool.sym_text(hir.pool.type_row(tid).name_sym), tid)
+                    tpi += 1
+                }
+                let mut pi: i64 = 0
+                while pi < hir_i64(f.param_len) {
+                    let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+                    let lid = hir_u32(hir.locals.len())
+                    hir.locals.push(HirLocal {
+                        local_id: lid, name_sym: pm.name_sym, type_id: pm.type_id,
+                        is_mut: pm.is_mut, is_param: true, is_unique: hir.pool.is_unique(pm.type_id),
+                        is_tls_ref: false, is_effects_of_cb: false, closure_id: HIR_NONE,
+                        field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: f.span,
+                    })
+                    st.bind_local(hir.pool.sym_text(pm.name_sym), lid)
+                    pi += 1
+                }
+                st = check_fn_contracts(arena, stream, annotations, hir, ctx, st, fid, f)
+                st.destroy()
+            } else if decl.kind == AST_TRAIT_DECL {
+                let thdr = hir_i64(decl.data1)
+                let m_start = hir_i64(arena.extra_at(hir_u32(thdr + 4)))
+                let m_len = hir_i64(arena.extra_at(hir_u32(thdr + 5)))
+                let mut mi: i64 = 0
+                while mi < m_len {
+                    let mn = arena.node(arena.extra_at(hir_u32(m_start + mi)))
+                    mi += 1
+                    if mn.kind != AST_FN_DECL { continue }
+                    let mhdr = hir_i64(mn.data1)
+                    let m_ann = arena.extra_at(hir_u32(mhdr))
+                    let m_body = arena.extra_at(hir_u32(mhdr + 5))
+                    if m_body != AST_NONE || m_ann == AST_NONE { continue }
+                    let list = arena.node(m_ann)
+                    if list.kind != AST_LIST { continue }
+                    let mut ai: i64 = 0
+                    while ai < hir_i64(list.data1) {
+                        let ann = arena.node(arena.extra_at(list.data0 + hir_u32(ai)))
+                        ai += 1
+                        if ann.kind == AST_ANNOTATION {
+                            let aname = arena.str_at(ann.data0)
+                            if str_eq(aname, "requires") || str_eq(aname, "ensures") {
+                                hir.diags.error("E0891", ann.span,
+                                    "@" + aname + " on bodyless trait methods is not supported; attach contracts on concrete functions or impl methods")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fi += 1
+    }
+}

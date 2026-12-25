@@ -128,7 +128,7 @@ fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBa
     return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(merge.text) })
 }
 
-struct GovContract { path: String, subject: String, annotation: String, predicate: String, }
+struct GovContract { path: String, subject: String, annotation: String, predicate: String, legacy: bool, }
 struct GovEscapes { unsafe_count: i64, allow_count: i64, }
 struct GovTest { todo: bool, targets: DomainSet[String], }
 struct GovRevision {
@@ -202,9 +202,29 @@ fn gov_group_close(kind: i64) -> bool {
     return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_TEMPLATE_END
 }
 
+fn gov_is_legacy_contract_arg(stream: SyntaxTokenStream, first: i64, end: i64) -> bool {
+    if first >= end { return false }
+    if first + 1 == end && gov_token(stream, first) == TOK_STR { return true }
+    return first + 3 == end &&
+        gov_token(stream, first) == TOK_IDENT && gov_text(stream, first) == "expr" &&
+        gov_token(stream, first + 1) == TOK_COLON && gov_token(stream, first + 2) == TOK_STR
+}
+
 fn gov_contract_terms(stream: SyntaxTokenStream, source: GovSource, subject: String, annotation: String,
     first: i64, end: i64) {
     if first >= end { return }
+    if gov_is_legacy_contract_arg(stream, first, end) {
+        source.revision.contracts.push(GovContract {
+            path: source.path, subject: subject, annotation: annotation,
+            predicate: gov_token_key(stream, first, end), legacy: true,
+        })
+        return
+    }
+    if annotation == "ensures" && first + 2 < end &&
+       gov_token(stream, first) == TOK_IDENT && gov_token(stream, first + 1) == TOK_FAT_ARROW {
+        gov_contract_terms(stream, source, subject, annotation, first + 2, end)
+        return
+    }
     let mut depth = 0
     let mut split = -1
     let mut outer_close = -1
@@ -229,7 +249,7 @@ fn gov_contract_terms(stream: SyntaxTokenStream, source: GovSource, subject: Str
         gov_contract_terms(stream, source, subject, annotation, first, split)
         gov_contract_terms(stream, source, subject, annotation, split + 1, end)
     } else {
-        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(stream, first, end) })
+        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(stream, first, end), legacy: false })
     }
 }
 
@@ -428,8 +448,10 @@ fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
             let word = gov_text(stream, pos)
             let annotation = gov_token(stream, pos - 1) == TOK_AT && gov_token(stream, pos + 1) != TOK_DOT
             if annotation && (word == "requires" || word == "ensures" || word == "invariant") && gov_token(stream, pos + 1) == TOK_LPAREN &&
-                gov_token(stream, pos + 2) == TOK_IDENT && gov_text(stream, pos + 2) == "expr" &&
-                gov_token(stream, pos + 3) == TOK_COLON && gov_token(stream, pos + 4) == TOK_STR {
+                ((gov_token(stream, pos + 2) == TOK_STR && gov_token(stream, pos + 3) == TOK_RPAREN) ||
+                 (gov_token(stream, pos + 2) == TOK_IDENT && gov_text(stream, pos + 2) == "expr" &&
+                  gov_token(stream, pos + 3) == TOK_COLON && gov_token(stream, pos + 4) == TOK_STR &&
+                  gov_token(stream, pos + 5) == TOK_RPAREN)) {
                 source.legacy_contract = true
             }
             if annotation && word == "allow" { source.escapes.allow_count += 1 }
@@ -530,10 +552,19 @@ fn gov_guards_overlap(left: String, right: String) -> bool {
     return true
 }
 
+fn gov_has_legacy_subject_contract(contracts: DomainVec[GovContract], subject: String, annotation: String) -> bool {
+    for candidate in contracts {
+        if candidate.legacy && candidate.subject == subject && candidate.annotation == annotation {
+            return true
+        }
+    }
+    return false
+}
+
 fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
     // Callers may rely on existing guarantees and must not acquire new obligations.
     for old in before.contracts {
-        if before.approved.contains(old.path) || old.annotation == "requires" { continue }
+        if before.approved.contains(old.path) || old.annotation == "requires" || old.legacy { continue }
         let mut missing = false
         let mut overlap = false
         if before.functions.contains(old.subject) {
@@ -550,7 +581,9 @@ fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: Doma
     for current in after.contracts {
         if after.approved.contains(current.path) || current.annotation != "requires" { continue }
         for subject in before.functions {
-            if gov_guards_overlap(subject, current.subject) && !gov_has_subject_term(before.contracts, subject, current) {
+            if gov_guards_overlap(subject, current.subject) &&
+               !gov_has_subject_term(before.contracts, subject, current) &&
+               !gov_has_legacy_subject_contract(before.contracts, subject, "requires") {
                 hps_gov_finding(findings, "E1905", current.path, "added or changed @requires on " + current.subject)
                 break
             }

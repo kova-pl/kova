@@ -9,7 +9,7 @@
 
 package std.collections
 
-import std.contracts.math.{requires, ensures, loop_invariant, decreases, model_invariant, proves, assumes, observes, complexity, trusted}
+import std.contracts.math.{loop_invariant, decreases, model_invariant, assumes, observes, trusted}
 import std.internal.opaque.{OpaqueHandle}
 
 import common
@@ -96,10 +96,7 @@ fn allocate_words(count: i64) -> i64 {
 }
 
 @no_suspend
-@requires(expr: "current_len >= 0 && additional >= 0 && current_len <= 4611686018427387903 && additional <= 4611686018427387903")
-@ensures(expr: "result.is_ok && result.value == current_len + additional && result.value >= current_len")
-@proves(fact: "std.collections.checked_needed_capacity: overflow_checked_additional_reservation")
-@complexity(steps: "O(1)", max_allocs: 0)
+@ensures(match result { Ok(v) => current_len >= 0 && additional >= 0 && v == current_len + additional && v >= current_len, Err(_) => current_len < 0 || additional < 0 || current_len > 9223372036854775807 - additional })
 pub fn checked_needed_capacity(current_len: i64, additional: i64) -> Result[i64, CollectionErrorKind] {
     if current_len < 0 || additional < 0 {
         return Err(CollectionErrorKind.IndexOutOfRange)
@@ -125,20 +122,15 @@ pub fn inline_cap_to_i64(n: usize) -> i64 {
 
 /// COL-07 pure fixed-capacity push admissibility predicate (`ArrayVec` / `SmallVec`).
 @no_suspend
-@requires(expr: "len >= 0 && cap >= 0 && len <= cap")
-@ensures(expr: "result == (len < cap)")
-@proves(fact: "std.collections.inline_vec_can_push: fixed_capacity_rejects_at_threshold_without_growth")
-@complexity(steps: "O(1)", max_allocs: 0)
+@requires(len >= 0 && cap >= 0 && len <= cap)
+@ensures(result == (len < cap))
 pub fn inline_vec_can_push(len: i64, cap: i64) -> bool {
     return len < cap
 }
 
 /// COL-07 pure overflow-checked spill decision for `SmallVec.reserve(additional)`.
 @no_suspend
-@requires(expr: "cur_len >= 0 && additional >= 0 && inline_cap >= 0 && cur_len <= 4611686018427387903 && additional <= 4611686018427387903")
-@ensures(expr: "result.is_ok && ((cur_len + additional > inline_cap) ==> result.value) && ((cur_len + additional <= inline_cap) ==> !result.value)")
-@proves(fact: "std.collections.small_vec_needs_spill: spills_iff_checked_demand_exceeds_inline_budget")
-@complexity(steps: "O(1)", max_allocs: 0)
+@ensures(match result { Ok(v) => cur_len >= 0 && additional >= 0 && v == (cur_len + additional > inline_cap), Err(_) => cur_len < 0 || additional < 0 || cur_len > 9223372036854775807 - additional })
 pub fn small_vec_needs_spill(cur_len: i64, additional: i64, inline_cap: i64) -> Result[bool, CollectionErrorKind] {
     if cur_len < 0 || additional < 0 {
         return Err(CollectionErrorKind.IndexOutOfRange)
@@ -151,21 +143,16 @@ pub fn small_vec_needs_spill(cur_len: i64, additional: i64, inline_cap: i64) -> 
 
 /// COL-07 monotonic spill invariant: `clear` / `pop` never implicitly demote spilled heap storage back to inline.
 @no_suspend
-@requires(expr: "inline_cap >= 0 && heap_cap >= inline_cap")
-@ensures(expr: "(spilled ==> result == heap_cap) && (!spilled ==> result == inline_cap) && result >= inline_cap")
-@proves(fact: "std.collections.small_vec_cap_after_clear: monotonic_spill_preserves_heap_capacity_across_clear")
-@complexity(steps: "O(1)", max_allocs: 0)
+@requires(inline_cap >= 0 && heap_cap >= inline_cap)
+@ensures((!spilled || result == heap_cap) && (spilled || result == inline_cap) && result >= inline_cap)
 pub fn small_vec_cap_after_clear(spilled: bool, inline_cap: i64, heap_cap: i64) -> i64 {
     return if spilled { heap_cap } else { inline_cap }
 }
 
 /// COL-16 exact division-free rational watermark check (`live_len / reserved_capacity <= limit_permille / 1000`).
 @no_suspend
-@requires(expr: "live_len >= 0 && reserved_capacity >= 0 && live_len <= reserved_capacity && reserved_capacity <= 1073741824 && limit_permille >= 0 && limit_permille <= 1000")
-@ensures(expr: "(reserved_capacity == 0 ==> result == (live_len == 0)) && (limit_permille == 1000 ==> result) && (limit_permille == 0 ==> result == (live_len == 0))")
-@proves(fact: "std.collections.resource_within_watermark_permille: exact_rational_load_watermark_without_division_rounding")
+@ensures((!(reserved_capacity == 0) || result == (live_len == 0)) && (!(limit_permille == 1000 && live_len <= reserved_capacity && reserved_capacity > 0) || result) && (!(limit_permille == 0) || result == (live_len == 0)))
 @observes(obligation: "rt.obs.collection_load_permille <= configured_capacity_watermark")
-@complexity(steps: "O(1)", max_allocs: 0)
 pub fn resource_within_watermark_permille(live_len: i64, reserved_capacity: i64, limit_permille: i64) -> bool {
     if reserved_capacity <= 0 || limit_permille <= 0 {
         return live_len == 0
@@ -291,10 +278,7 @@ impl HashKey for String {
 // ============================================================================
 
 @no_suspend
-@requires(expr: "num_bits >= 0 && num_bits <= 4611686018427387904")
-@ensures(expr: "(num_bits == 0 ==> result == 0) && (num_bits > 0 ==> (result == (num_bits + 63) / 64 && result * 64 >= num_bits && (result - 1) * 64 < num_bits))")
-@proves(fact: "std.collections.bitset_word_count: exact_64bit_word_ceiling_without_overflow")
-@complexity(steps: "O(1)", max_allocs: 0)
+@ensures((!(num_bits <= 0) || result == 0) && (!(num_bits > 0 && num_bits <= 4611686018427387904) || (result == (num_bits + 63) / 64 && result * 64 >= num_bits && (result - 1) * 64 < num_bits)))
 pub fn bitset_word_count(num_bits: i64) -> i64 {
     if num_bits <= 0 {
         return 0
@@ -303,10 +287,8 @@ pub fn bitset_word_count(num_bits: i64) -> i64 {
 }
 
 @no_suspend
-@requires(expr: "rem_bits >= 0 && rem_bits < 64")
-@ensures(expr: "(rem_bits == 0 ==> result == 18446744073709551615) && (rem_bits > 0 ==> result == (1 << rem_bits) - 1)")
-@proves(fact: "std.collections.bitset_tail_word_mask: exact_padding_clear_mask_for_last_u64_word")
-@complexity(steps: "O(1)", max_allocs: 0)
+@requires(rem_bits < 64)
+@ensures((!(rem_bits == 0) || result == 18446744073709551615) && (!(rem_bits > 0) || result == (builtin.to[u64](1) << rem_bits) - 1))
 pub fn bitset_tail_word_mask(rem_bits: u64) -> u64 {
     if rem_bits == 0 {
         return 18446744073709551615
@@ -316,9 +298,7 @@ pub fn bitset_tail_word_mask(rem_bits: u64) -> u64 {
 }
 
 @no_suspend
-@ensures(expr: "result >= 0 && result <= 64 && (word == 0 ==> result == 0)")
-@proves(fact: "std.collections.popcount_u64: swar_hamming_weight_bounded_0_to_64")
-@complexity(steps: "O(1)", max_allocs: 0)
+@ensures(result >= 0 && result <= 64 && (!(word == 0) || result == 0))
 pub fn popcount_u64(word: u64) -> i64 {
     let m1: u64 = 6148914691236517205
     let m2: u64 = 3689348814741910323
@@ -372,8 +352,7 @@ impl BitSet {
     pub fn create(num_bits: i64) -> BitSet { return BitSet.new(num_bits) }
 
     @no_suspend
-    @ensures(expr: "result == self.num_bits")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @ensures(result == self.num_bits)
     pub fn bit_len(self) -> i64 {
         return self.num_bits
     }
@@ -394,10 +373,8 @@ impl BitSet {
     }
 
     @no_suspend
-    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
-    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_some) && ((bit >= 0 && bit < self.num_bits) ==> result.is_some)")
-    @proves(fact: "std.collections.BitSet.get: checked_domain_lookup_never_reads_oob_word")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @requires(self.num_bits >= 0)
+    @ensures((!(bit < 0 || bit >= self.num_bits) || !result.is_some()) && (!(bit >= 0 && bit < self.num_bits) || result.is_some()))
     pub fn get(self, bit: i64) -> Option[bool] {
         if bit < 0 || bit >= self.num_bits {
             return None
@@ -410,9 +387,8 @@ impl BitSet {
     }
 
     @no_suspend
-    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
-    @ensures(expr: "(bit < 0 || bit >= self.num_bits) ==> !result")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @requires(self.num_bits >= 0)
+    @ensures(!(bit < 0 || bit >= self.num_bits) || !result)
     pub fn contains(self, bit: i64) -> bool {
         return match self.get(bit) {
             Some(flag) => flag,
@@ -421,10 +397,8 @@ impl BitSet {
     }
 
     @no_suspend
-    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
-    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> (result.is_ok && buf_len(self.words.handle) == old(buf_len(self.words.handle))))")
-    @proves(fact: "std.collections.BitSet.insert: rejects_out_of_domain_bit_without_growth")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @requires(self.num_bits >= 0)
+    @ensures((!(bit < 0 || bit >= self.num_bits) || !result.is_ok()) && (!(bit >= 0 && bit < self.num_bits) || result.is_ok()))
     pub fn insert(mut self, bit: i64) -> Result[bool, CollectionErrorKind] {
         if bit < 0 || bit >= self.num_bits {
             return Err(CollectionErrorKind.IndexOutOfRange)
@@ -440,10 +414,8 @@ impl BitSet {
     }
 
     @no_suspend
-    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
-    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> (result.is_ok && buf_len(self.words.handle) == old(buf_len(self.words.handle))))")
-    @proves(fact: "std.collections.BitSet.remove: clears_bit_in_place_without_shrinking_or_growing")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @requires(self.num_bits >= 0)
+    @ensures((!(bit < 0 || bit >= self.num_bits) || !result.is_ok()) && (!(bit >= 0 && bit < self.num_bits) || result.is_ok()))
     pub fn remove(mut self, bit: i64) -> Result[bool, CollectionErrorKind] {
         if bit < 0 || bit >= self.num_bits {
             return Err(CollectionErrorKind.IndexOutOfRange)
@@ -460,9 +432,8 @@ impl BitSet {
     }
 
     @no_suspend
-    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
-    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> result.is_ok)")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @requires(self.num_bits >= 0)
+    @ensures((!(bit < 0 || bit >= self.num_bits) || !result.is_ok()) && (!(bit >= 0 && bit < self.num_bits) || result.is_ok()))
     pub fn toggle(mut self, bit: i64) -> Result[bool, CollectionErrorKind] {
         if bit < 0 || bit >= self.num_bits {
             return Err(CollectionErrorKind.IndexOutOfRange)

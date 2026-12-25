@@ -4,6 +4,7 @@ package stage1.pir.hir_to_cbpir
 
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
+    HIR_CONTRACT_ENSURES,
     HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
     HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
     HIR_INVOKE_ONCE, hir_mangle_fn_link,
@@ -646,6 +647,18 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
         }
         let cb_fn_id = ctx.fn_map.index_get(hir_i64(body.fn_id))
         let mut pb = PodBuilder.create(cb_fn_id)
+        pb.hir_fn_id = body.fn_id
+        if ctx.emit_contract_checks && ctx.hir.contracts.len() > 0 {
+            let mut hci: i64 = 0
+            while hci < ctx.hir.contracts.len() {
+                let hc = ctx.hir.contracts.index_get(hci)
+                if hc.kind == HIR_CONTRACT_ENSURES && hc.owner_id == body.fn_id {
+                    pb.has_ensures = true
+                    break
+                }
+                hci += 1
+            }
+        }
         pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if body.has_defer || body.has_errdefer || body.drop_len > 0 { pb.has_defer = true }
         if body.may_suspend { pb.may_suspend = true; pb.has_coro = true }
@@ -857,7 +870,7 @@ fn h2c_compute_uses_suspend_closures(ctx: H2cCtx) -> bool {
     return !has_main && has_pub_cb
 }
 
-pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], compute_blake3: bool) -> Result[DomainBytes, String] {
+pub fn hir_emit_cbpir_with_options(hir: TypedHir, file_paths: DomainVec[String], compute_blake3: bool, emit_contracts: bool) -> Result[DomainBytes, String] {
     if hir.error_count() > 0 {
         let first = hir.diags.items.index_get(0)
         return Err("hir_to_cbpir: cannot emit CBPIR from TypedHir with error [" + first.code + "] " + first.msg)
@@ -888,6 +901,7 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         str_tid: 17,
         mod_flags: hir.module.module_flags,
         uses_suspend_closures: false,
+        emit_contract_checks: emit_contracts,
     }
     defer {
         ctx.pool.destroy()
@@ -940,8 +954,12 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
     return ctx.pool.serialize(ctx.mod_flags, pkg_name_sym, entry_fn_id, compute_blake3)
 }
 
+pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], compute_blake3: bool) -> Result[DomainBytes, String] {
+    return hir_emit_cbpir_with_options(hir, file_paths, compute_blake3, true)
+}
+
 pub fn hir_emit_cbpir(hir: TypedHir, compute_blake3: bool) -> Result[DomainBytes, String] {
     let empty_files = DomainVec[String].new()
     defer empty_files.drop()
-    return hir_emit_cbpir_with_files(hir, empty_files, compute_blake3)
+    return hir_emit_cbpir_with_options(hir, empty_files, compute_blake3, true)
 }
