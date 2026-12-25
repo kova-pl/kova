@@ -1492,6 +1492,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                 let mut is_mut_self = false
                 let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
                 let mut param_is_move = false
+                let mut param_is_mut_borrow = false
                 if is_builtin {
                     if e.data3 != HIR_NONE && i == 0 {
                         let bname = hir.pool.sym_text(e.data3)
@@ -1501,22 +1502,33 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                     }
                 } else if has_trait_method {
                     let tm = hir.trait_methods.index_get(hir_i64(e.data3))
-                    if e.kind == HIR_EXPR_METHOD_CALL && i == 0 && tm.has_self && tm.is_mut_self {
-                        is_mut_self = true
-                    }
-                    if i < hir_i64(tm.param_len) {
+                    let mut p0_is_move = false
+                    if i < hir_i64(tm.param_len) && hir_i64(tm.param_start) + i < hir.params.len() {
                         let pm = hir.params.index_get(hir_i64(tm.param_start) + i)
+                        if i == 0 { p0_is_move = pm.is_move }
+                        if pm.is_mut && !pm.is_move {
+                            param_is_mut_borrow = true
+                        }
                         if pm.is_move || hir_is_once_fn_type(hir, pm.type_id) {
                             param_is_move = true
                         }
                     }
+                    if e.kind == HIR_EXPR_METHOD_CALL && i == 0 && tm.has_self && tm.is_mut_self && !p0_is_move {
+                        is_mut_self = true
+                        param_is_mut_borrow = true
+                    }
                     if i == 0 && str_eq(hir.pool.sym_text(tm.name_sym), "drop") {
                         param_is_move = true
+                        is_mut_self = false
+                        param_is_mut_borrow = false
                     }
                 } else if has_callee {
                     let cfn = hir.funcs.index_get(hir_i64(e.data0))
-                    if i < hir_i64(cfn.param_len) {
+                    if i < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + i < hir.params.len() {
                         let pm = hir.params.index_get(hir_i64(cfn.param_start) + i)
+                        if pm.is_mut && !pm.is_move {
+                            param_is_mut_borrow = true
+                        }
                         if e.kind == HIR_EXPR_METHOD_CALL && i == 0 && pm.is_self && pm.is_mut && !pm.is_move {
                             is_mut_self = true
                         }
@@ -1527,16 +1539,19 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                     let cname = hir.pool.sym_text(cfn.name_sym)
                     if i == 0 && (str_eq(cname, "drop") || str_starts_with(cname, "drop$m$") || hir_str_contains(cname, ".drop$m$")) {
                         param_is_move = true
+                        is_mut_self = false
+                        param_is_mut_borrow = false
                     }
                 }
-                if is_mut || is_mut_self {
+                let consumes_arg = !param_is_mut_borrow && (is_explicit_move || param_is_move)
+                if !consumes_arg && (is_mut || is_mut_self) {
                     let auto_deref_raw_ptr = !is_mut && is_mut_self && ae.type_id != HIR_NONE &&
                         (hir.pool.type_row(ae.type_id).kind == HIR_TY_PTR || hir.pool.type_row(ae.type_id).kind == HIR_TY_PTR_MUT)
                     if !auto_deref_raw_ptr {
                         frame = mark_frame_capture_mut(frame, capture_place_root_local(hir, ae_id))
                     }
                 }
-                frame = analyze_closure_body_expr(hir, frame, ae_id, !is_mut && (is_explicit_move || param_is_move))
+                frame = analyze_closure_body_expr(hir, frame, ae_id, consumes_arg)
             }
             i += 1
         }

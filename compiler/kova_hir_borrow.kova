@@ -1863,7 +1863,6 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
     if ae_id == HIR_NONE || hir_i64(ae_id) >= hir.exprs.len() { return false }
     let ae = hir.exprs.index_get(hir_i64(ae_id))
     let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
-    if is_mut { return false }
     let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
     let mut param_is_move = false
     let mut has_param = false
@@ -1885,7 +1884,7 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
                     let pm = hir.params.index_get(hir_i64(tm.param_start) + arg_idx)
                     has_param = true
                     param_is_move = pm.is_move
-                    param_is_mut_borrow = (pm.is_mut && !pm.is_move) || (arg_idx == 0 && tm.has_self && tm.is_mut_self)
+                    param_is_mut_borrow = (pm.is_mut && !pm.is_move) || (arg_idx == 0 && tm.has_self && tm.is_mut_self && !pm.is_move)
                     param_ty = pm.type_id
                 }
             }
@@ -1921,6 +1920,9 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
     }
     if is_explicit_move || param_is_move {
         return true
+    }
+    if is_mut {
+        return false
     }
     if !has_param {
         return false
@@ -2666,7 +2668,11 @@ fn call_receiver_is_mut_self(hir: TypedHir, e: HirExpr) -> bool {
     if e.kind == HIR_EXPR_METHOD_CALL && (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
         if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.trait_methods.len() {
             let tm = hir.trait_methods.index_get(hir_i64(e.data3))
-            return tm.has_self && tm.is_mut_self
+            let mut p0_is_move = false
+            if tm.param_len > 0 && hir_i64(tm.param_start) < hir.params.len() {
+                p0_is_move = hir.params.index_get(hir_i64(tm.param_start)).is_move
+            }
+            return tm.has_self && tm.is_mut_self && !p0_is_move
         }
         return false
     }
@@ -2980,10 +2986,10 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
             if nae_id != HIR_NONE && hir_i64(nae_id) < hir.exprs.len() {
                 let nae = hir.exprs.index_get(hir_i64(nae_id))
                 let is_explicit_mut = (nae.flags & HIR_EFLAG_MUT_ARG) != 0 || (k == 0 && nested_mut_self)
-                let consumes_arg = !is_explicit_mut && call_arg_should_consume(hir, e, k, nae_id)
+                let consumes_arg = call_arg_should_consume(hir, e, k, nae_id)
                 let is_move_arg = consumes_arg && ((nae.flags & HIR_EFLAG_MOVE) != 0 ||
                     hir.pool.is_unique(nae.type_id) || is_once_fn_expr(hir, nae_id))
-                let is_mut_loan = is_explicit_mut || (!consumes_arg && call_arg_is_mut_slice(hir, e, k, nae))
+                let is_mut_loan = (is_explicit_mut && !consumes_arg) || (!consumes_arg && call_arg_is_mut_slice(hir, e, k, nae))
                 if is_mut_loan {
                     check_place_conflict_with_shared(hir, bs, call_span, nae_id, false, skip_arg_idx, shared, shared_args, steps)
                 } else if is_move_arg {
@@ -3446,10 +3452,10 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
         if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
             let ae = hir.exprs.index_get(hir_i64(ae_id))
             let is_explicit_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0 || (i == 0 && mut_self)
-            let consumes_arg = !is_explicit_mut && call_arg_should_consume(hir, e, i, ae_id)
+            let consumes_arg = call_arg_should_consume(hir, e, i, ae_id)
             let is_move_arg = consumes_arg && ((ae.flags & HIR_EFLAG_MOVE) != 0 ||
                 hir.pool.is_unique(ae.type_id) || is_once_fn_expr(hir, ae_id))
-            let is_mut_loan = is_explicit_mut || (!consumes_arg && call_arg_is_mut_slice(hir, e, i, ae))
+            let is_mut_loan = (is_explicit_mut && !consumes_arg) || (!consumes_arg && call_arg_is_mut_slice(hir, e, i, ae))
             if is_mut_loan {
                 let step_start = steps.len()
                 let root = extract_slice_place_path(hir, ae_id, steps)
@@ -4126,7 +4132,29 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-        return borrow_check_expr(hir, bs, e.data2, false)
+        let arr_row = hir.pool.type_row(e.type_id)
+        let rep_count = if arr_row.kind == HIR_TY_ARRAY { hir_i64(arr_row.second) } else { hir_i64(e.data1) }
+        let elem_id = e.data2
+        if elem_id != HIR_NONE && hir_i64(elem_id) < hir.exprs.len() {
+            let elem_e = hir.exprs.index_get(hir_i64(elem_id))
+            let mut is_unit_ctor = false
+            if elem_e.kind == HIR_EXPR_ENUM_CTOR && elem_e.data2 == 0 {
+                let tag_str = hir.pool.sym_text(elem_e.data0)
+                let ek = hir.pool.type_row(elem_e.type_id).kind
+                let is_builtin_payload = (ek == HIR_TY_OPT && str_eq(tag_str, "Some")) ||
+                    (ek == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
+                is_unit_ctor = !is_builtin_payload
+            }
+            if hir.pool.is_unique(elem_e.type_id) && !is_unit_ctor {
+                if rep_count > 1 {
+                    hir.diags.error("E0713", e.span,
+                        "cannot repeat non-Copy value in array literal; construct each element explicitly")
+                    return borrow_check_expr(hir, bs, elem_id, false)
+                }
+                return borrow_check_expr(hir, bs, elem_id, rep_count == 1)
+            }
+        }
+        return borrow_check_expr(hir, bs, elem_id, false)
     }
 
     let field_list = e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1)

@@ -1,0 +1,499 @@
+//! verify_cmd: "${KOVA_BIN:-./build/kova}" test --sanitize=mem tests/conformance/kov1791_1792_borrow_drop_runtime_test.kova
+//! Permanent runtime regression suite for KOV-1791 (borrowed enum/Option match drop safety)
+//! and KOV-1792 (non-Copy borrow escapes, mut->move-mut forwarding, and [N]T array/composite drop safety).
+
+import std.collections.{Vec}
+import std.ffi.{out_i64}
+import std.mem.shared_handle.{SharedHandle}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn make_dc(id: i64, drops: *mut i64) -> DropCounter {
+    return DropCounter { id: id, drops: drops }
+}
+
+// --- KOV-1791 Repro A: Holder with Option[Vec[bool]] & tracked DropCounter fields ---
+
+struct FlagHolder {
+    flags: Option[Vec[bool]],
+    dc: Option[DropCounter],
+    vec_dc: Option[Vec[DropCounter]],
+}
+
+impl FlagHolder {
+    fn get_flag(self, idx: i64) -> bool {
+        match self.flags {
+            Some(xs) => {
+                if idx >= 0 && idx < xs.len() {
+                    return xs[idx]
+                }
+                return false
+            }
+            None => return false,
+        }
+    }
+
+    fn get_flag_if_let(self, idx: i64) -> bool {
+        if let Some(xs) = self.flags {
+            if idx >= 0 && idx < xs.len() {
+                return xs[idx]
+            }
+        }
+        return false
+    }
+
+    fn peek_dc(self) -> i64 {
+        match self.dc {
+            Some(c) => {
+                if c.id > 0 { return c.id }
+                return -1
+            }
+            None => return 0,
+        }
+    }
+
+    fn count_vec_dc(self) -> i64 {
+        match self.vec_dc {
+            Some(xs) => xs.len(),
+            None => 0,
+        }
+    }
+}
+
+@test("KOV-1791 Repro A: Option[Vec[bool]] match on borrowed self drops live values once")
+fn test_kov1791_repro_a_holder_get_flag() {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    {
+        let mut vb = Vec[bool].new()
+        vb.push(true)
+        vb.push(false)
+        vb.push(true)
+        let mut vdc = Vec[DropCounter].new()
+        vdc.push(make_dc(10, dptr))
+        vdc.push(make_dc(20, dptr))
+        let h = FlagHolder {
+            flags: Some(move vb),
+            dc: Some(make_dc(7, dptr)),
+            vec_dc: Some(move vdc),
+        }
+        assert(h.get_flag(0) == true)
+        assert(h.get_flag(1) == false)
+        assert(h.get_flag(2) == true)
+        assert(h.get_flag(99) == false)
+        assert(h.get_flag_if_let(0) == true)
+        assert(h.get_flag_if_let(1) == false)
+        assert(h.peek_dc() == 7)
+        assert(h.peek_dc() == 7)
+        assert(h.count_vec_dc() == 2)
+        assert(h.count_vec_dc() == 2)
+        assert(unsafe { *dptr } == 0)
+    }
+    assert(unsafe { *dptr } == 3)
+}
+
+// --- KOV-1791 Repro B: enum Wrap { A(SharedHandle[i64]) } borrowed match + clone_handle ---
+
+enum Wrap {
+    A(SharedHandle[i64]),
+    Empty,
+}
+
+fn clone_from_wrap_early_return(w: Wrap) -> Option[SharedHandle[i64]] {
+    match w {
+        Wrap.A(h) => {
+            let c = h.clone_handle()
+            return Some(move c)
+        }
+        Wrap.Empty => return None,
+    }
+}
+
+fn clone_from_wrap_expr(w: Wrap) -> Option[SharedHandle[i64]] {
+    match w {
+        Wrap.A(h) => Some(h.clone_handle()),
+        Wrap.Empty => None,
+    }
+}
+
+@test("KOV-1791 Repro B: Wrap SharedHandle borrowed match clone_handle reaches strong_count 3 and cleans up")
+fn test_kov1791_repro_b_wrap_shared_handle_clone() {
+    let h0 = SharedHandle.new(42)
+    let h1 = h0.clone_handle()
+    assert(h0.strong_count() == 2)
+    {
+        let w = Wrap.A(move h1)
+        assert(h0.strong_count() == 2)
+        {
+            let opt = clone_from_wrap_early_return(w)
+            assert(h0.strong_count() == 3)
+            match opt {
+                Some(h2) => assert(h2.strong_count() == 3),
+                None => assert(false),
+            }
+        }
+        assert(h0.strong_count() == 2)
+        {
+            let opt2 = clone_from_wrap_expr(w)
+            assert(h0.strong_count() == 3)
+            match opt2 {
+                Some(h3) => assert(h3.strong_count() == 3),
+                None => assert(false),
+            }
+        }
+        assert(h0.strong_count() == 2)
+    }
+    assert(h0.strong_count() == 1)
+}
+
+// --- KOV-1791 Repro C: Recursive container enum Node { Add(Vec[Node]), Leaf(i64) } + early return ---
+
+enum Node {
+    Add(Vec[Node]),
+    Leaf(i64),
+}
+
+impl Node {
+    fn eval_early_return(self) -> i64 {
+        match self {
+            Node.Leaf(v) => { return v }
+            Node.Add(children) => {
+                let mut total: i64 = 0
+                let mut i: i64 = 0
+                while i < children.len() {
+                    total = total + children[i].eval_early_return()
+                    i = i + 1
+                }
+                return total
+            }
+        }
+    }
+
+    fn first_leaf_early(self) -> i64 {
+        match self {
+            Node.Leaf(v) => return v,
+            Node.Add(children) => {
+                if children.len() == 0 {
+                    return 0
+                }
+                return children[0].first_leaf_early()
+            }
+        }
+    }
+}
+
+enum TrackedNode {
+    Add(Vec[TrackedNode], DropCounter),
+    Leaf(i64, DropCounter),
+}
+
+impl TrackedNode {
+    fn eval(self) -> i64 {
+        match self {
+            TrackedNode.Leaf(v, c) => { return v + c.id }
+            TrackedNode.Add(children, c) => {
+                let mut total: i64 = c.id
+                let mut i: i64 = 0
+                while i < children.len() {
+                    total = total + children[i].eval()
+                    i = i + 1
+                }
+                return total
+            }
+        }
+    }
+}
+
+@test("KOV-1791 Repro C: recursive Node borrowed match with early return drops every node once")
+fn test_kov1791_repro_c_recursive_node_early_return() {
+    let mut inner = Vec[Node].new()
+    inner.push(Node.Leaf(10))
+    inner.push(Node.Leaf(20))
+    let mut top = Vec[Node].new()
+    top.push(Node.Add(move inner))
+    top.push(Node.Leaf(12))
+    let root = Node.Add(move top)
+    assert(root.eval_early_return() == 42)
+    assert(root.eval_early_return() == 42)
+    assert(root.first_leaf_early() == 10)
+
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    {
+        let mut kids = Vec[TrackedNode].new()
+        kids.push(TrackedNode.Leaf(10, make_dc(1, dptr)))
+        kids.push(TrackedNode.Leaf(20, make_dc(2, dptr)))
+        let troot = TrackedNode.Add(move kids, make_dc(3, dptr))
+        assert(troot.eval() == 36)
+        assert(troot.eval() == 36)
+        assert(unsafe { *dptr } == 0)
+    }
+    assert(unsafe { *dptr } == 3)
+}
+
+// --- KOV-1792 Pattern 3: Owned local forwarded to move mut param clears drop flag ---
+
+fn append_and_return(move mut v: Vec[i64], extra: i64) -> Vec[i64] {
+    v.push(extra)
+    return v
+}
+
+@test("KOV-1792 Pattern 3: owned mut local passed to move mut param drops once without double-free")
+fn test_kov1792_p3_owned_local_mut_to_move_mut() {
+    let mut v = Vec[i64].new()
+    v.push(10)
+    let out = append_and_return(mut v, 32)
+    assert(out.len() == 2)
+    assert(out[0] + out[1] == 42)
+}
+
+// --- KOV-1792 Pattern 5: Fixed-size [N]T array literal rvalue drops & composites ---
+
+struct ArrWrap {
+    items: [2]DropCounter,
+}
+
+struct GenWrap[T] {
+    val: T,
+}
+
+fn make_vec(x: i64) -> Vec[i64] {
+    let mut v = Vec[i64].new()
+    v.push(x)
+    v.push(x + 1)
+    return v
+}
+
+fn make_dc_pair(drops: *mut i64) -> [2]DropCounter {
+    return [make_dc(10, drops), make_dc(20, drops)]
+}
+
+fn sum_dc_arr(a: [2]DropCounter) -> i64 {
+    return a[0].id + a[1].id
+}
+
+fn consume_dc_arr(move a: [2]DropCounter) -> i64 {
+    return a[0].id + a[1].id
+}
+
+fn early_return_with_arr(drops: *mut i64, flag: bool) -> i64 {
+    let arr: [2]DropCounter = [make_dc(5, drops), make_dc(6, drops)]
+    assert(unsafe { *drops } == 0)
+    if flag {
+        return arr[0].id
+    }
+    return arr[1].id
+}
+
+@test("KOV-1792 Pattern 5: [2]SharedHandle[i64] array literal has no premature drop and single drop on exit")
+fn test_kov1792_p5_array_literal_shared_handle() {
+    let h = SharedHandle.new(99)
+    assert(h.strong_count() == 1)
+    {
+        let arr: [2]SharedHandle[i64] = [h.clone_handle(), h.clone_handle()]
+        assert(h.strong_count() == 3)
+        assert(arr[0].strong_count() == 3)
+        assert(arr[1].strong_count() == 3)
+    }
+    assert(h.strong_count() == 1)
+}
+
+@test("KOV-1792 Pattern 5: [N]DropCounter, nested arrays, structs, tuples, generics, and early return drop once")
+fn test_kov1792_p5_array_literal_drop_counts() {
+    // Direct [2]DropCounter local + borrowed call
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    {
+        let arr: [2]DropCounter = [make_dc(1, p1), make_dc(2, p1)]
+        assert(unsafe { *p1 } == 0)
+        assert(sum_dc_arr(arr) == 3)
+        assert(unsafe { *p1 } == 0)
+    }
+    assert(unsafe { *p1 } == 2)
+
+    // Returned & moved [2]DropCounter
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    {
+        let arr = make_dc_pair(p2)
+        assert(unsafe { *p2 } == 0)
+        assert(consume_dc_arr(move arr) == 30)
+        assert(unsafe { *p2 } == 2)
+    }
+    assert(unsafe { *p2 } == 2)
+
+    // Early return from scope owning [2]DropCounter
+    let mut d3 = out_i64()
+    let p3 = d3.as_mut_ptr()
+    assert(early_return_with_arr(p3, true) == 5)
+    assert(unsafe { *p3 } == 2)
+
+    // Nested [2][2]DropCounter
+    let mut d4 = out_i64()
+    let p4 = d4.as_mut_ptr()
+    {
+        let arr: [2][2]DropCounter = [
+            [make_dc(1, p4), make_dc(2, p4)],
+            [make_dc(3, p4), make_dc(4, p4)],
+        ]
+        assert(unsafe { *p4 } == 0)
+        assert(arr[1][1].id == 4)
+    }
+    assert(unsafe { *p4 } == 4)
+
+    // Struct owning [2]DropCounter
+    let mut d5 = out_i64()
+    let p5 = d5.as_mut_ptr()
+    {
+        let w = ArrWrap { items: [make_dc(5, p5), make_dc(6, p5)] }
+        assert(unsafe { *p5 } == 0)
+        assert(w.items[0].id + w.items[1].id == 11)
+    }
+    assert(unsafe { *p5 } == 2)
+
+    // Tuple of DropCounter
+    let mut d6 = out_i64()
+    let p6 = d6.as_mut_ptr()
+    {
+        let tup = (make_dc(7, p6), make_dc(8, p6))
+        assert(unsafe { *p6 } == 0)
+        assert(tup.0.id + tup.1.id == 15)
+    }
+    assert(unsafe { *p6 } == 2)
+
+    // Generic struct GenWrap[DropCounter]
+    let mut d7 = out_i64()
+    let p7 = d7.as_mut_ptr()
+    {
+        let g = GenWrap[DropCounter] { val: make_dc(9, p7) }
+        assert(unsafe { *p7 } == 0)
+        assert(g.val.id == 9)
+    }
+    assert(unsafe { *p7 } == 1)
+
+    // Explicit drop(move arr) drops once and suppresses scope exit drop
+    let mut d8 = out_i64()
+    let p8 = d8.as_mut_ptr()
+    {
+        let arr: [2]DropCounter = [make_dc(11, p8), make_dc(12, p8)]
+        assert(unsafe { *p8 } == 0)
+        drop(move arr)
+        assert(unsafe { *p8 } == 2)
+    }
+    assert(unsafe { *p8 } == 2)
+
+    // [None; 4] for Option[DropCounter] with one live slot assigned
+    let mut d9 = out_i64()
+    let p9 = d9.as_mut_ptr()
+    {
+        let mut arr: [4]Option[DropCounter] = [None; 4]
+        arr[0] = Some(make_dc(13, p9))
+        assert(unsafe { *p9 } == 0)
+    }
+    assert(unsafe { *p9 } == 1)
+
+    // Length-1 array repeat moves local once
+    let mut d10 = out_i64()
+    let p10 = d10.as_mut_ptr()
+    {
+        let dc = make_dc(14, p10)
+        let arr: [1]DropCounter = [dc; 1]
+        assert(unsafe { *p10 } == 0)
+        assert(arr[0].id == 14)
+    }
+    assert(unsafe { *p10 } == 1)
+
+    // [2]Vec[i64] rvalue array literal under --sanitize=mem
+    let vecs: [2]Vec[i64] = [make_vec(10), make_vec(20)]
+    assert(vecs[0].len() == 2)
+    assert(vecs[1].len() == 2)
+    assert(vecs[0][0] + vecs[1][1] == 31)
+}
+
+struct ArrVecWrap {
+    items: [2]Vec[i64],
+}
+
+struct TupVecWrap {
+    tup: (Vec[i64], Vec[i64]),
+}
+
+struct OptVecWrap {
+    opt: Option[Vec[i64]],
+}
+
+struct PairDC {
+    a: [2]DropCounter,
+    b: DropCounter,
+}
+
+enum MaybeOwned {
+    Full(Vec[i64]),
+    Empty,
+}
+
+@test("KOV-1792 Blocker 1 & 3: partial drop(move s.field) for composite/non-zero fields and qualified [E.Empty; 2]")
+fn test_kov1792_partial_field_drop_and_qualified_unit_repeat() {
+    // Partial drop(move pair.a) (field 0 composite [2]DropCounter)
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    {
+        let pair = PairDC { a: [make_dc(1, p1), make_dc(2, p1)], b: make_dc(3, p1) }
+        assert(unsafe { *p1 } == 0)
+        drop(move pair.a)
+        assert(unsafe { *p1 } == 2)
+    }
+    assert(unsafe { *p1 } == 3)
+
+    // Partial drop(move pair.b) (field index >= 1)
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    {
+        let pair = PairDC { a: [make_dc(4, p2), make_dc(5, p2)], b: make_dc(6, p2) }
+        assert(unsafe { *p2 } == 0)
+        drop(move pair.b)
+        assert(unsafe { *p2 } == 1)
+    }
+    assert(unsafe { *p2 } == 3)
+
+    // Partial drop of composite Vec-owning fields under --sanitize=mem (zero double-free)
+    {
+        let aw = ArrVecWrap { items: [make_vec(1), make_vec(2)] }
+        drop(move aw.items)
+    }
+    {
+        let tw = TupVecWrap { tup: (make_vec(3), make_vec(4)) }
+        drop(move tw.tup)
+    }
+    {
+        let gw = GenWrap[[2]Vec[i64]] { val: [make_vec(5), make_vec(6)] }
+        drop(move gw.val)
+    }
+    {
+        let ow = OptVecWrap { opt: Some(make_vec(7)) }
+        drop(move ow.opt)
+    }
+
+    // Qualified and shorthand unit enum repeat for non-Copy enum
+    let mut q: [2]MaybeOwned = [MaybeOwned.Empty; 2]
+    let s: [2]MaybeOwned = [.Empty; 2]
+    q[0] = MaybeOwned.Full(make_vec(9))
+    match q[0] {
+        MaybeOwned.Full(v) => assert(v.len() == 2),
+        MaybeOwned.Empty => assert(false),
+    }
+    match s[1] {
+        MaybeOwned.Full(_) => assert(false),
+        MaybeOwned.Empty => assert(true),
+    }
+}

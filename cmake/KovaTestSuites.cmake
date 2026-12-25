@@ -1138,6 +1138,28 @@ add_test(NAME kova_m24_combined_e2e_mem
 set_tests_properties(kova_m24_combined_e2e_mem PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
 
+add_test(NAME kova_kov1791_borrowed_match_drop
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
+set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov1792_borrowed_escapes
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1792_borrowed_escapes.py)
+set_tests_properties(kova_kov1792_borrowed_escapes PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov1791_1792_borrow_drop_runtime
+    COMMAND "${_keel_public_exe}" test --sanitize=mem
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov1791_1792_borrow_drop_runtime_test.kova")
+set_tests_properties(kova_kov1791_1792_borrow_drop_runtime PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
 if(UNIX)
     add_test(NAME kova_web_sqlite_service_e2e
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/examples/web_sqlite_service/verify_e2e.py")
@@ -1201,6 +1223,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_with_scoped_caps_and_sim
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
+        kova_kov1791_borrowed_match_drop
+        kova_kov1792_borrowed_escapes
+        kova_kov1791_1792_borrow_drop_runtime
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
         kova_host_test_runner_tests
