@@ -243,8 +243,11 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
     return Ok(void)
 }
 
-fn check_arithmetic(fctx: FnLowerCtx, ins: CbpirInst) -> bool {
-    return !fctx.is_raw_ssa && (ins.flags & (CBPIR_IF_NUW | CBPIR_IF_NSW | CBPIR_FLAG_NO_OVERFLOW)) == 0
+// Defensive sign-gated overflow exemption: unsigned ops check NUW, signed ops check NSW,
+// and CBPIR_FLAG_NO_OVERFLOW always exempts.
+fn check_arithmetic(fctx: FnLowerCtx, ins: CbpirInst, is_uns: bool) -> bool {
+    let sign_flag = if is_uns { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
+    return !fctx.is_raw_ssa && (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
 }
 
 fn extend_constant(value: i64, bits: i64, uns: bool) -> i64 {
@@ -402,7 +405,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let width_u32 = a64_i64_u32(lhs_l.size)
 
     let checked = (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL) &&
-        check_arithmetic(fctx, ins)
+        check_arithmetic(fctx, ins, is_uns)
 
     // Check at the declared width before returning an immediate.
     if let Operand.Imm(lv, _, _) = lhs.op {
@@ -555,8 +558,8 @@ pub fn emit_unary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         let res_op = fctx.ra.finish_fp_result(fctx.code, dst, is64)
         return Ok(EvalVal { op: res_op, type_id: res_tid })
     }
-    let checked = op == CBPIR_OP_NEG && check_arithmetic(fctx, ins)
     let is_uns = ((ins.flags & CBPIR_IF_UNSIGNED) != 0) || !vl.is_signed
+    let checked = op == CBPIR_OP_NEG && check_arithmetic(fctx, ins, is_uns)
     if vl.is_scalar && !vl.is_float && vl.size == 16 {
         fctx.ra.materialize_i128(fctx.code, val.op, X0, X1)
         fctx.ra.release_op(val.op)
@@ -1579,7 +1582,7 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     fctx.ra.materialize_i128(fctx.code, rhs.op, X2, X3)
     fctx.ra.release_op(lhs.op)
     fctx.ra.release_op(rhs.op)
-    let checked = check_arithmetic(fctx, ins)
+    let checked = check_arithmetic(fctx, ins, is_uns)
     if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
         let sub = op == CBPIR_OP_SUB
         if sub {

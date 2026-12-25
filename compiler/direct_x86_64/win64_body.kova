@@ -24,7 +24,7 @@ import stage1.direct_x86_64.x64_isa.{
 }
 import stage1.pir.cbpir_format.{
     CBPIR_CONST_UNDEF, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
-    CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
+    CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
     CBPIR_IF_SCOPED, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT,
     CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
@@ -355,8 +355,17 @@ fn binary_op(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slot, 
 }
 
 fn binary(b: Win64Body, ins: CbpirInst, x: Win64Slot, y: Win64Slot, dst: Win64Slot) -> Result[void, DirectError] {
-    let checked = (ins.flags & (CBPIR_IF_NUW | CBPIR_IF_NSW)) == 0
+    // Defensive sign-gated overflow exemption: unsigned ops check NUW, signed ops check NSW,
+    // and CBPIR_FLAG_NO_OVERFLOW always exempts.
+    let sign_flag = if x.signed { CBPIR_IF_NSW } else { CBPIR_IF_NUW }
+    let checked = (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
     return binary_op(b, ins.opcode, x, y, dst, checked)
+}
+
+fn nullable_tag_offset(cur: CbpirCursor, tid: u32) -> Result[i64, DirectError] {
+    let t = cur.type_row(tid)?
+    let inner = cur.type_row(t.first)?
+    return Ok(if inner.kind == CBPIR_TY_DYN { 8 } else { 0 })
 }
 
 fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slot) -> Result[void, DirectError] {
@@ -798,8 +807,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                     c.setcc_zx64(X64Cond.Ne, a)
                     c.store_mem(a, sp, dst.off, dst.size)
                 } else if t.kind == CBPIR_TY_OPT && cur.nullable_opt(v.tid) {
-                    let inner = cur.type_row(t.first)?
-                    let tag_off = if inner.kind == CBPIR_TY_DYN { 8 } else { 0 }
+                    let tag_off = nullable_tag_offset(cur, v.tid)?
                     c.load_mem(a, sp, v.off + tag_off, 8, false)
                     c.cmp_ri(a, 0, 64)
                     c.setcc_zx64(X64Cond.Ne, a)
@@ -909,8 +917,12 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             let Some(probe) = cur.niche_probe(vt.first)? else { return Err(DirectError.Fallback("missing option niche")) }
             c.load_mem(a, sp, v.off + probe.0, probe.1, false)
             c.cmp_ri(a, probe.2, 64)
+        } else if cur.nullable_opt(v.tid) {
+            let tag_off = nullable_tag_offset(cur, v.tid)?
+            c.load_mem(a, sp, v.off + tag_off, 8, false)
+            c.cmp_ri(a, 0, 64)
         } else {
-            c.load_mem(a, sp, v.off, if cur.nullable_opt(v.tid) { 8 } else { 1 }, false)
+            c.load_mem(a, sp, v.off, 1, false)
             c.cmp_ri(a, 0, 64)
         }
         c.jcc_label(X64Cond.Ne, yes)
