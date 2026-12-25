@@ -1,0 +1,3221 @@
+//! Native std/x query index compiler and fingerprint verifier (`kova query --reindex`, `kova query --check-index`).
+//! Replaces `scripts/generate_std_query_index.py` with byte-for-byte identical output.
+package kova_stage1
+
+import runtime_abi
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write}
+import host_platform.{host_os, hps_absolute, hps_create_directory, hps_real, hps_regular, driver_tool_read, driver_tool_write}
+import build_dag.{build_less}
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{byte_address, contains, copy_string, ends_with, find_byte_offset, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
+
+extern "C" fn log(x: f64) -> f64
+
+const QR_CARD_LIMIT: i64 = 450
+const QR_SCHEMA_VERSION: i64 = 2
+const QR_SYMBOLS_BUDGET: i64 = 7000000
+const QR_RECIPES_BUDGET: i64 = 300000
+
+struct QrExport {
+    owner: String,
+    name: String,
+    kind: String,
+    declaration: String,
+    trait_name: String,
+    file: String,
+    line: i64,
+    experimental: bool,
+    unique: bool,
+    annotations: String, // space-separated annotations, e.g. "@io @must_use"
+}
+
+struct QrSourceInfo {
+    rel: String,
+    pkg: String,
+    exp_start: i64,
+    exp_len: i64,
+    imp_start: i64,
+    imp_len: i64,
+}
+
+struct QrModEntry {
+    canonical_mod: String,
+    exp: QrExport,
+}
+
+struct QrRow {
+    symbol: String,
+    id: String,
+    kind: String,
+    module_name: String,
+    scope: String,
+    stability: String,
+    file: String,
+    line: i64,
+    has_card: bool,
+    card_json: String,
+    rendered: String,
+    signature: String,
+    import_line: String,
+    owner: String,
+    has_owner: bool,
+    trait_name: String,
+    ownership: String,
+    constructor_decl: String,
+    has_constructor: bool,
+    members_json: String,
+    fields_json: String,
+    is_recipe: bool,
+    constraints_csv: String,
+    contract_0: String,
+    contract_1: String,
+    contract_2: String,
+    has_custom_contract: bool,
+    code_body: String,
+}
+
+struct QrDirEntry {
+    key: String,
+    is_string: bool,
+    str_val: String,
+    row_start: i64,
+    row_len: i64,
+}
+
+fn qr_is_alpha(b: i64) -> bool { return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+fn qr_is_digit(b: i64) -> bool { return b >= 48 && b <= 57 }
+fn qr_is_ident_start(b: i64) -> bool { return qr_is_alpha(b) || b == 95 }
+fn qr_is_ident_cont(b: i64) -> bool { return qr_is_ident_start(b) || qr_is_digit(b) }
+fn qr_is_space(b: i64) -> bool { return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 }
+
+fn qr_str_less(a: String, b: String) -> bool {
+    let na = str_len(a)
+    let nb = str_len(b)
+    let lim = if na < nb { na } else { nb }
+    let mut i: i64 = 0
+    while i < lim {
+        let ca = str_at(a, i)
+        let cb = str_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return na < nb
+}
+
+
+fn qr_list_names(path: String) -> Result[Vec[String], String] {
+    let mut names = Vec[String].new()
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 { return Err("cannot enumerate " + path) }
+    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status < 0 { return Err("cannot enumerate " + path) }
+        if status == 0 { break }
+        if name != "." && name != ".." { names.push(name) }
+    }
+    names.sort_by_no_suspend(build_less)
+    return Ok(move names)
+}
+
+fn qr_get_i64(m: HashMap[String, i64], k: String) -> Option[i64] {
+    if let Some(v) = m.get(k) { return Some(v[0]) }
+    return None
+}
+
+fn qr_get_str(m: HashMap[String, String], k: String) -> Option[String] {
+    if let Some(v) = m.get(k) { return Some(v[0]) }
+    return None
+}
+
+fn qr_get_row(m: HashMap[String, QrRow], k: String) -> Option[QrRow] {
+    if let Some(v) = m.get(k) { return Some(v[0]) }
+    return None
+}
+
+fn qr_get_exp(m: HashMap[String, QrExport], k: String) -> Option[QrExport] {
+    if let Some(v) = m.get(k) { return Some(v[0]) }
+    return None
+}
+
+fn qr_buf_take(b: i64) -> String {
+    let s = copy_string(buf_as_str(b))
+    unsafe { keel_buf_free(b) }
+    return s
+}
+
+fn qr_json_escape(s: String) -> String {
+    let b = buf_new()
+    buf_push_byte(b, 34)
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(s, i)
+        if c == 34 { buf_push_str(b, "\\\"") }
+        else if c == 92 { buf_push_str(b, "\\\\") }
+        else if c == 8 { buf_push_str(b, "\\b") }
+        else if c == 12 { buf_push_str(b, "\\f") }
+        else if c == 10 { buf_push_str(b, "\\n") }
+        else if c == 13 { buf_push_str(b, "\\r") }
+        else if c == 9 { buf_push_str(b, "\\t") }
+        else if c >= 0 && c < 32 {
+            let hex = "0123456789abcdef"
+            let hi = (c >> 4) & 15
+            let lo = c & 15
+            buf_push_str(b, "\\u00")
+            buf_push_byte(b, str_at(hex, hi))
+            buf_push_byte(b, str_at(hex, lo))
+        } else {
+            buf_push_byte(b, c)
+        }
+        i += 1
+    }
+    buf_push_byte(b, 34)
+    return qr_buf_take(b)
+}
+
+fn qr_json_str_array(items: []String) -> String {
+    let b = buf_new()
+    buf_push_byte(b, 91)
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i > 0 { buf_push_byte(b, 44) }
+        buf_push_str(b, qr_json_escape(items[i]))
+        i += 1
+    }
+    buf_push_byte(b, 93)
+    return qr_buf_take(b)
+}
+
+fn qr_export_render_sig(exp: QrExport, prefix: String) -> String {
+    if exp.annotations == "" { return prefix + exp.declaration }
+    return exp.annotations + " " + prefix + exp.declaration
+}
+
+fn qr_export_sig(exp: QrExport) -> String {
+    return qr_export_render_sig(exp, "")
+}
+
+fn qr_export_cmp(a: QrExport, b: QrExport) -> i64 {
+    if a.owner != b.owner { return if qr_str_less(a.owner, b.owner) { -1 } else { 1 } }
+    if a.name != b.name { return if qr_str_less(a.name, b.name) { -1 } else { 1 } }
+    if a.kind != b.kind { return if qr_str_less(a.kind, b.kind) { -1 } else { 1 } }
+    if a.declaration != b.declaration { return if qr_str_less(a.declaration, b.declaration) { -1 } else { 1 } }
+    if a.trait_name != b.trait_name { return if qr_str_less(a.trait_name, b.trait_name) { -1 } else { 1 } }
+    if a.file != b.file { return if qr_str_less(a.file, b.file) { -1 } else { 1 } }
+    if a.line != b.line { return if a.line < b.line { -1 } else { 1 } }
+    if a.experimental != b.experimental { return if !a.experimental { -1 } else { 1 } }
+    if a.unique != b.unique { return if !a.unique { -1 } else { 1 } }
+    if a.annotations != b.annotations { return if qr_str_less(a.annotations, b.annotations) { -1 } else { 1 } }
+    return 0
+}
+
+fn qr_export_key(e: QrExport) -> String {
+    return e.owner + "\x01" + e.name + "\x01" + e.kind + "\x01" + e.declaration + "\x01" +
+        e.trait_name + "\x01" + e.file + "\x01" + i64_text(e.line) + "\x01" +
+        (if e.experimental { "1" } else { "0" }) + "\x01" +
+        (if e.unique { "1" } else { "0" }) + "\x01" + e.annotations
+}
+
+fn qr_compact(text: String) -> String {
+    let b = buf_new()
+    let n = str_len(text)
+    let mut i: i64 = 0
+    let mut need_space = false
+    let mut started = false
+    while i < n {
+        let c = str_at(text, i)
+        if qr_is_space(c) {
+            if started { need_space = true }
+        } else {
+            if need_space { buf_push_byte(b, 32); need_space = false }
+            buf_push_byte(b, c)
+            started = true
+        }
+        i += 1
+    }
+    return qr_buf_take(b)
+}
+
+fn qr_mask_source(source: String) -> String {
+    let n = str_len(source)
+    let b = buf_new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(source, i)
+        if c == 47 && i + 1 < n && str_at(source, i + 1) == 47 {
+            let mut end = i + 2
+            while end < n && str_at(source, end) != 10 && str_at(source, end) != 13 { end += 1 }
+            while i < end { buf_push_byte(b, 32); i += 1 }
+            continue
+        }
+        if c == 47 && i + 1 < n && str_at(source, i + 1) == 42 {
+            let mut depth: i64 = 1
+            let mut end = i + 2
+            while end < n && depth > 0 {
+                if str_at(source, end) == 47 && end + 1 < n && str_at(source, end + 1) == 42 {
+                    depth += 1
+                    end += 2
+                } else if str_at(source, end) == 42 && end + 1 < n && str_at(source, end + 1) == 47 {
+                    depth -= 1
+                    end += 2
+                } else {
+                    end += 1
+                }
+            }
+            while i < end {
+                let ch = str_at(source, i)
+                buf_push_byte(b, if ch == 10 || ch == 13 { ch } else { 32 })
+                i += 1
+            }
+            continue
+        }
+        if c == 34 || c == 39 {
+            let quote = c
+            let mut end = i + 1
+            while end < n && str_at(source, end) != 10 && str_at(source, end) != 13 {
+                if str_at(source, end) == 92 {
+                    end += 2
+                } else if str_at(source, end) == quote {
+                    end += 1
+                    break
+                } else {
+                    end += 1
+                }
+            }
+            if end > n { end = n }
+            while i < end {
+                let ch = str_at(source, i)
+                buf_push_byte(b, if ch == 10 || ch == 13 { ch } else { 32 })
+                i += 1
+            }
+            continue
+        }
+        buf_push_byte(b, c)
+        i += 1
+    }
+    return qr_buf_take(b)
+}
+
+fn qr_has_word_boundary(text: String, start: i64, end: i64) -> bool {
+    let left_ok = start == 0 || !qr_is_ident_cont(str_at(text, start - 1))
+    let right_ok = end >= str_len(text) || !qr_is_ident_cont(str_at(text, end))
+    return left_ok && right_ok
+}
+
+fn qr_public_text(text: String, internal_pkgs: []String) -> bool {
+    if contains(text, "@internal") { return false }
+    let n = str_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(text, i)
+        if qr_is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && qr_is_ident_cont(str_at(text, i)) { i += 1 }
+            // Check \b_\w*\b(?!\s*:)
+            if c == 95 {
+                let mut k = i
+                while k < n && qr_is_space(str_at(text, k)) { k += 1 }
+                if k >= n || str_at(text, k) != 58 { return false }
+            }
+            // Check \bextern\s+"C"
+            if i - start == 6 && str_slice(text, start, i) == "extern" {
+                let mut k = i
+                while k < n && qr_is_space(str_at(text, k)) { k += 1 }
+                if k > i && k + 3 <= n && str_slice(text, k, k + 3) == "\"C\"" { return false }
+            }
+            continue
+        }
+        i += 1
+    }
+    for pkg in internal_pkgs {
+        let plen = str_len(pkg)
+        let mut pos: i64 = 0
+        while pos <= n - plen {
+            let Some(found) = find_byte_offset(text, pkg, pos) else { break }
+            if qr_has_word_boundary(text, found, found + plen) { return false }
+            pos = found + 1
+        }
+    }
+    return true
+}
+
+fn qr_balanced_end(text: String, start: i64) -> i64 {
+    let n = str_len(text)
+    if start >= n { return n }
+    let opening = str_at(text, start)
+    let closing = if opening == 40 { 41 } else if opening == 91 { 93 } else { 125 }
+    let mut depth: i64 = 1
+    let mut i = start + 1
+    while i < n {
+        let c = str_at(text, i)
+        if c == opening { depth += 1 }
+        else if c == closing {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    return n
+}
+
+fn qr_signature_stop(text: String, start: i64, stop_comma: bool) -> i64 {
+    let n = str_len(text)
+    let mut i = start
+    while i < n {
+        let c = str_at(text, i)
+        if c == 123 || c == 125 || c == 59 || (stop_comma && c == 44) { break }
+        if c == 40 || c == 91 {
+            i = qr_balanced_end(text, i)
+        } else if c == 10 {
+            let mut k = i
+            while k < n && qr_is_space(str_at(text, k)) { k += 1 }
+            if k + 2 <= n && str_at(text, k) == 45 && str_at(text, k + 1) == 62 {
+                i = k + 2
+            } else {
+                break
+            }
+        } else {
+            i += 1
+        }
+    }
+    return i
+}
+
+fn qr_count_newlines(text: String, limit: i64) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    let lim = if limit > str_len(text) { str_len(text) } else { limit }
+    while i < lim {
+        if str_at(text, i) == 10 { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+fn qr_skip_ws(text: String, start: i64, end: i64) -> i64 {
+    let mut i = start
+    while i < end && qr_is_space(str_at(text, i)) { i += 1 }
+    return i
+}
+
+fn qr_read_ident(text: String, start: i64, end: i64) -> (String, i64) {
+    if start >= end || !qr_is_ident_start(str_at(text, start)) { return ("", start) }
+    let mut i = start + 1
+    while i < end && qr_is_ident_cont(str_at(text, i)) { i += 1 }
+    return (str_slice(text, start, i), i)
+}
+
+fn qr_skip_type_args(text: String, offset: i64, end: i64) -> i64 {
+    let k = qr_skip_ws(text, offset, end)
+    if k < end && str_at(text, k) == 91 {
+        let stop = qr_balanced_end(text, k)
+        return if stop > end { end } else { stop }
+    }
+    return offset
+}
+
+fn qr_impl_scope(masked: String, start: i64) -> Option[(String, String, i64)] {
+    let n = str_len(masked)
+    let after_binder = qr_skip_type_args(masked, start, n)
+    let id1_start = qr_skip_ws(masked, after_binder, n)
+    let (name1, id1_end) = qr_read_ident(masked, id1_start, n)
+    if name1 == "" { return None }
+    let mut idx = qr_skip_type_args(masked, id1_end, n)
+    let mut target_name = name1
+    let mut trait_name = ""
+    let ws1 = qr_skip_ws(masked, idx, n)
+    if ws1 + 3 <= n && str_slice(masked, ws1, ws1 + 3) == "for" &&
+       (ws1 + 3 == n || !qr_is_ident_cont(str_at(masked, ws1 + 3))) {
+        trait_name = name1
+        let id2_start = qr_skip_ws(masked, ws1 + 3, n)
+        let (name2, id2_end) = qr_read_ident(masked, id2_start, n)
+        if name2 == "" { return None }
+        target_name = name2
+        idx = qr_skip_type_args(masked, id2_end, n)
+    }
+    let brace = qr_skip_ws(masked, idx, n)
+    if brace < n && str_at(masked, brace) == 123 {
+        return Some((target_name, trait_name, brace + 1))
+    }
+    return None
+}
+
+fn qr_enum_variants(source: String, masked: String, start: i64, owner: String, file: String,
+                    internal_pkgs: []String, mut exports: Vec[QrExport],
+                    mut seen_exports: HashMap[String, bool]) {
+    let end = qr_balanced_end(masked, start) - 1
+    let mut i = start + 1
+    let mut internal = false
+    while i < end {
+        while i < end && qr_is_space(str_at(masked, i)) { i += 1 }
+        if i >= end { break }
+        let c = str_at(masked, i)
+        if c == 64 && i + 1 < end && qr_is_ident_start(str_at(masked, i + 1)) {
+            let (attr_name, attr_end) = qr_read_ident(masked, i + 1, end)
+            let attr = "@" + attr_name
+            if attr == "@internal" { internal = true }
+            i = attr_end
+            let ws = qr_skip_ws(masked, i, end)
+            if ws < end && str_at(masked, ws) == 40 {
+                let stop = qr_balanced_end(masked, ws)
+                if attr == "@doc" && trim(str_slice(masked, ws + 1, stop - 1)) == "hidden" {
+                    internal = true
+                }
+                i = stop
+            }
+            continue
+        }
+        if qr_is_ident_start(c) {
+            let var_start = i
+            let (name, name_end) = qr_read_ident(masked, i, end)
+            i = name_end
+            let ws = qr_skip_ws(masked, i, end)
+            if ws < end && (str_at(masked, ws) == 40 || str_at(masked, ws) == 123) {
+                i = qr_balanced_end(masked, ws)
+            }
+            let sig = qr_compact(str_slice(source, var_start, i))
+            if !internal && !starts_with(name, "_") && qr_public_text(sig, internal_pkgs) {
+                let exp = QrExport {
+                    owner: owner, name: name, kind: "variant", declaration: sig,
+                    trait_name: "", file: file, line: qr_count_newlines(source, var_start) + 1,
+                    experimental: false, unique: false, annotations: "",
+                }
+                let k = qr_export_key(exp)
+                if !seen_exports.contains(k) {
+                    let _ = seen_exports.insert(k, true)
+                    exports.push(exp)
+                }
+            }
+            internal = false
+            // Skip discriminant = ... up to , \n }
+            let mut k = i
+            while k < end && (str_at(masked, k) == 32 || str_at(masked, k) == 9) { k += 1 }
+            if k < end && str_at(masked, k) == 61 {
+                k += 1
+                while k < end && str_at(masked, k) != 44 && str_at(masked, k) != 10 && str_at(masked, k) != 125 {
+                    k += 1
+                }
+                i = k
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+fn qr_is_decl_kind(word: String) -> bool {
+    return word == "fn" || word == "const" || word == "struct" || word == "enum" || word == "trait" || word == "type"
+}
+
+fn qr_match_decl_at(masked: String, pos: i64) -> Option[(bool, bool, String, String, i64)] {
+    let n = str_len(masked)
+    if pos > 0 && qr_is_ident_cont(str_at(masked, pos - 1)) { return None }
+    let (w1, e1) = qr_read_ident(masked, pos, n)
+    if w1 == "" { return None }
+    let mut has_pub = false
+    let mut has_extern = false
+    let mut cur = pos
+    if w1 == "pub" || w1 == "extern" {
+        let s1 = qr_skip_ws(masked, e1, n)
+        if s1 == e1 { return None }
+        if w1 == "pub" { has_pub = true } else { has_extern = true }
+        let (w2, e2) = qr_read_ident(masked, s1, n)
+        if (w1 == "pub" && w2 == "extern") || (w1 == "extern" && w2 == "pub") {
+            let s2 = qr_skip_ws(masked, e2, n)
+            if s2 == e2 { return None }
+            has_pub = true
+            has_extern = true
+            cur = s2
+        } else {
+            cur = s1
+        }
+    }
+    let (kind, ke) = qr_read_ident(masked, cur, n)
+    if !qr_is_decl_kind(kind) { return None }
+    let ns = qr_skip_ws(masked, ke, n)
+    if ns == ke { return None }
+    let (name, ne) = qr_read_ident(masked, ns, n)
+    if name == "" { return None }
+    return Some((has_pub, has_extern, kind, name, ne))
+}
+
+fn qr_match_pub_field_at(masked: String, pos: i64) -> Option[(String, i64)] {
+    let n = str_len(masked)
+    if pos > 0 && qr_is_ident_cont(str_at(masked, pos - 1)) { return None }
+    let (w1, e1) = qr_read_ident(masked, pos, n)
+    if w1 != "pub" { return None }
+    let s1 = qr_skip_ws(masked, e1, n)
+    if s1 == e1 { return None }
+    let (fname, fe) = qr_read_ident(masked, s1, n)
+    if fname == "" { return None }
+    let s2 = qr_skip_ws(masked, fe, n)
+    if s2 < n && str_at(masked, s2) == 58 {
+        return Some((fname, s2 + 1))
+    }
+    return None
+}
+
+fn qr_scan_exports(source: String, masked: String, file: String, internal_pkgs: []String,
+                   mut exports: Vec[QrExport], mut forbidden: HashMap[String, bool]) {
+    let mut seen_exports = HashMap[String, bool].new()
+    let n = str_len(masked)
+    let mut idx: i64 = 0
+    let mut internal = false
+    let mut hidden = false
+    let mut experimental = false
+    let mut owner = ""
+    let mut trait_name = ""
+    let mut fields = false
+    let mut attrs = Vec[String].new()
+    while idx < n {
+        while idx < n && qr_is_space(str_at(masked, idx)) { idx += 1 }
+        if idx >= n { break }
+        let start = idx
+        let c = str_at(masked, idx)
+        // 1. Attribute @[A-Za-z_]\w*
+        if c == 64 && idx + 1 < n && qr_is_ident_start(str_at(masked, idx + 1)) {
+            let (aname, aend) = qr_read_ident(masked, idx + 1, n)
+            let attr = "@" + aname
+            if attr == "@io" || attr == "@pure" || attr == "@unsafe" || attr == "@must_use" || attr == "@unique" {
+                attrs.push(attr)
+            }
+            if attr == "@internal" { internal = true }
+            if attr == "@experimental" { experimental = true }
+            idx = aend
+            let ws = qr_skip_ws(masked, idx, n)
+            if ws < n && str_at(masked, ws) == 40 {
+                let stop = qr_balanced_end(masked, ws)
+                if attr == "@doc" && trim(str_slice(masked, ws + 1, stop - 1)) == "hidden" {
+                    hidden = true
+                }
+                idx = stop
+            }
+            continue
+        }
+        // 2. Declaration (optional pub/extern + fn|const|struct|enum|trait|type + name)
+        if let Some(decl) = qr_match_decl_at(masked, start) {
+            let (has_pub, external, kind, name, after_name) = decl
+            if owner == "" && (internal || external || hidden) {
+                let _ = forbidden.insert(name, true)
+            }
+            let end = qr_signature_stop(masked, after_name, false)
+            let mut sig = qr_compact(str_slice(source, start, end))
+            if kind == "const" {
+                if let Some(eq) = find_byte_offset(sig, "=", 0) {
+                    let mut e = eq
+                    while e > 0 && qr_is_space(str_at(sig, e - 1)) { e -= 1 }
+                    sig = str_slice(sig, 0, e)
+                }
+            }
+            idx = end
+            if (has_pub || trait_name != "") && !external && !internal && !hidden &&
+               !starts_with(name, "_") && qr_public_text(sig, internal_pkgs) && (owner == "" || kind == "fn") {
+                if owner != "" {
+                    if starts_with(sig, "pub ") { sig = str_slice(sig, 4, str_len(sig)) }
+                    if starts_with(sig, "fn ") { sig = str_slice(sig, 3, str_len(sig)) }
+                }
+                let mut has_unique = false
+                let mut attr_str = ""
+                for a in attrs.as_slice() {
+                    if a == "@unique" { has_unique = true }
+                    if kind == "fn" {
+                        if attr_str != "" { attr_str = attr_str + " " }
+                        attr_str = attr_str + a
+                    }
+                }
+                let exp = QrExport {
+                    owner: owner, name: name, kind: if owner != "" { "method" } else { kind },
+                    declaration: sig, trait_name: trait_name, file: file,
+                    line: qr_count_newlines(source, start) + 1,
+                    experimental: experimental, unique: has_unique, annotations: attr_str,
+                }
+                let ek = qr_export_key(exp)
+                if !seen_exports.contains(ek) {
+                    let _ = seen_exports.insert(ek, true)
+                    exports.push(exp)
+                }
+                if end < n && str_at(masked, end) == 123 {
+                    if kind == "enum" {
+                        qr_enum_variants(source, masked, end, name, file, internal_pkgs, mut exports, mut seen_exports)
+                    } else if kind == "struct" || kind == "trait" {
+                        fields = kind == "struct"
+                        owner = name
+                        trait_name = if fields { "" } else { name }
+                        idx = end + 1
+                    }
+                }
+            }
+            attrs.clear(); internal = false; hidden = false; experimental = false
+            continue
+        }
+        // 3. pub field: (when fields == true)
+        if fields {
+            if let Some(pf) = qr_match_pub_field_at(masked, start) {
+                let (fname, after_colon) = pf
+                let end = qr_signature_stop(masked, after_colon, true)
+                let mut sig = qr_compact(str_slice(source, start, end))
+                if starts_with(sig, "pub ") { sig = str_slice(sig, 4, str_len(sig)) }
+                if !internal && !hidden && !starts_with(fname, "_") && qr_public_text(sig, internal_pkgs) {
+                    let exp = QrExport {
+                        owner: owner, name: fname, kind: "field", declaration: sig,
+                        trait_name: "", file: file, line: qr_count_newlines(source, start) + 1,
+                        experimental: false, unique: false, annotations: "",
+                    }
+                    let ek = qr_export_key(exp)
+                    if !seen_exports.contains(ek) {
+                        let _ = seen_exports.insert(ek, true)
+                        exports.push(exp)
+                    }
+                }
+                idx = end
+                attrs.clear(); internal = false; hidden = false; experimental = false
+                continue
+            }
+        }
+        // 4. impl block
+        if c == 105 && start + 4 <= n && str_slice(masked, start, start + 4) == "impl" &&
+           qr_has_word_boundary(masked, start, start + 4) {
+            idx = start + 4
+            if owner == "" {
+                if let Some(scope) = qr_impl_scope(masked, idx) {
+                    let (o, t, next_idx) = scope
+                    if !(internal || hidden) {
+                        owner = o
+                        trait_name = t
+                        idx = next_idx
+                    }
+                }
+            }
+            attrs.clear(); internal = false; hidden = false; experimental = false
+            continue
+        }
+        // 5. { or }
+        if c == 123 {
+            idx = qr_balanced_end(masked, start)
+            attrs.clear(); internal = false; hidden = false; experimental = false
+            continue
+        }
+        if c == 125 {
+            owner = ""
+            trait_name = ""
+            fields = false
+            idx = start + 1
+            attrs.clear(); internal = false; hidden = false; experimental = false
+            continue
+        }
+        // 6. Any other single non-whitespace char (matches TOKEN's `[^\s]`)
+        idx = start + 1
+        attrs.clear(); internal = false; hidden = false; experimental = false
+    }
+}
+
+fn qr_restricted_bindings(masked: String, internal_pkgs: []String, mut out: HashMap[String, bool]) {
+    let n = str_len(masked)
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(masked, i) == 105 && i + 6 <= n && str_slice(masked, i, i + 6) == "import" &&
+           qr_has_word_boundary(masked, i, i + 6) {
+            let s1 = qr_skip_ws(masked, i + 6, n)
+            if s1 > i + 6 {
+                let mut m = s1
+                while m < n && (qr_is_ident_cont(str_at(masked, m)) || str_at(masked, m) == 46) { m += 1 }
+                // Module ends before trailing `.`
+                if m > s1 && str_at(masked, m - 1) == 46 {
+                    let mod_name = str_slice(masked, s1, m - 1)
+                    let ws = qr_skip_ws(masked, m, n)
+                    if ws < n && str_at(masked, ws) == 123 {
+                        let close = find_byte_offset(masked, "}", ws + 1) ?? { n }
+                        if !qr_public_text(mod_name, internal_pkgs) {
+                            let items_str = str_slice(masked, ws + 1, close)
+                            let items = split_vec(items_str, ",")
+                            for item in items.as_slice() {
+                                let t = trim(item)
+                                if t != "" {
+                                    // Last whitespace-separated token
+                                    let mut last_start = str_len(t)
+                                    while last_start > 0 && !qr_is_space(str_at(t, last_start - 1)) { last_start -= 1 }
+                                    let _ = out.insert(str_slice(t, last_start, str_len(t)), true)
+                                }
+                            }
+                        }
+                        i = if close < n { close + 1 } else { n }
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn qr_keel_imports(masked: String) -> Vec[String] {
+    let mut tokens = Vec[String].new()
+    let n = str_len(masked)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(masked, i)
+        if qr_is_space(c) { i += 1; continue }
+        if qr_is_ident_start(c) {
+            let (_, e) = qr_read_ident(masked, i, n)
+            tokens.push(str_slice(masked, i, e))
+            i = e
+            continue
+        }
+        tokens.push(str_slice(masked, i, i + 1))
+        i += 1
+    }
+    let mut imports = Vec[String].new()
+    let mut depth: i64 = 0
+    let mut delim: i64 = 0
+    let mut ti: i64 = 0
+    let tn = tokens.len()
+    while ti < tn {
+        let tok = tokens.as_slice()[ti]
+        if tok == "(" || tok == "[" { delim += 1; ti += 1; continue }
+        if tok == ")" || tok == "]" { if delim > 0 { delim -= 1 }; ti += 1; continue }
+        if tok == "{" { depth += 1; ti += 1; continue }
+        if tok == "}" { if depth > 0 { depth -= 1 }; ti += 1; continue }
+        if depth == 0 && delim == 0 && (tok == "import" || tok == "lazy") {
+            let mut k = ti
+            if tok == "lazy" {
+                if k + 1 >= tn || tokens.as_slice()[k + 1] != "import" { ti += 1; continue }
+                k += 1
+            }
+            k += 1
+            if k < tn && qr_is_ident_start(str_at(tokens.as_slice()[k], 0)) {
+                let mut mod_path = tokens.as_slice()[k]
+                k += 1
+                while k + 1 < tn && tokens.as_slice()[k] == "." &&
+                      qr_is_ident_start(str_at(tokens.as_slice()[k + 1], 0)) {
+                    mod_path = mod_path + "." + tokens.as_slice()[k + 1]
+                    k += 2
+                }
+                if k + 1 < tn && tokens.as_slice()[k] == "as" &&
+                   qr_is_ident_start(str_at(tokens.as_slice()[k + 1], 0)) {
+                    k += 2
+                } else if k + 1 < tn && tokens.as_slice()[k] == "." && tokens.as_slice()[k + 1] == "{" {
+                    let mut bd: i64 = 0
+                    k += 1
+                    while k < tn {
+                        if tokens.as_slice()[k] == "{" { bd += 1 }
+                        else if tokens.as_slice()[k] == "}" { bd -= 1; if bd == 0 { k += 1; break } }
+                        k += 1
+                    }
+                } else if k < tn && tokens.as_slice()[k] == "{" {
+                    let mut bd: i64 = 0
+                    while k < tn {
+                        if tokens.as_slice()[k] == "{" { bd += 1 }
+                        else if tokens.as_slice()[k] == "}" { bd -= 1; if bd == 0 { k += 1; break } }
+                        k += 1
+                    }
+                }
+                while k < tn && tokens.as_slice()[k] == ";" { k += 1 }
+                imports.push(mod_path)
+                ti = if k > ti { k } else { ti + 1 }
+                continue
+            }
+        }
+        ti += 1
+    }
+    return move imports
+}
+
+fn qr_find_declared_package(masked: String) -> String {
+    let lines = split_vec(masked, "\n")
+    for line in lines.as_slice() {
+        let mut end = str_len(line)
+        while end > 0 && (str_at(line, end - 1) == 32 || str_at(line, end - 1) == 9 || str_at(line, end - 1) == 13) { end -= 1 }
+        if !starts_with(line, "package") { continue }
+        let mut p: i64 = 7
+        if p >= end || !qr_is_space(str_at(line, p)) { continue }
+        while p < end && qr_is_space(str_at(line, p)) { p += 1 }
+        let pkg = str_slice(line, p, end)
+        if !starts_with(pkg, "std.") && !starts_with(pkg, "x.") { continue }
+        let parts = split_vec(pkg, ".")
+        if parts.len() < 2 { continue }
+        let mut valid = true
+        for seg in parts.as_slice() {
+            if seg == "" || !qr_is_ident_start(str_at(seg, 0)) { valid = false; break }
+            let mut si: i64 = 1
+            while si < str_len(seg) {
+                if !qr_is_ident_cont(str_at(seg, si)) { valid = false; break }
+                si += 1
+            }
+            if !valid { break }
+        }
+        if valid { return pkg }
+    }
+    return ""
+}
+
+fn qr_is_experimental_package(masked: String) -> bool {
+    let n = str_len(masked)
+    let mut i: i64 = 0
+    while i < n {
+        let Some(at) = find_byte_offset(masked, "@experimental", i) else { return false }
+        let ws1 = qr_skip_ws(masked, at + 13, n)
+        if ws1 < n && str_at(masked, ws1) == 40 {
+            let close = find_byte_offset(masked, ")", ws1 + 1) ?? { return false }
+            let mut p = qr_skip_ws(masked, close + 1, n)
+            while p < n && str_at(masked, p) == 64 {
+                let (_, ae) = qr_read_ident(masked, p + 1, n)
+                p = ae
+                if p < n && str_at(masked, p) == 40 {
+                    let c2 = find_byte_offset(masked, ")", p + 1) ?? { break }
+                    p = c2 + 1
+                }
+                p = qr_skip_ws(masked, p, n)
+            }
+            if p + 7 <= n && str_slice(masked, p, p + 7) == "package" &&
+               (p + 7 == n || !qr_is_ident_cont(str_at(masked, p + 7))) {
+                return true
+            }
+        }
+        i = at + 13
+    }
+    return false
+}
+
+fn qr_words(name: String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    let b = buf_new()
+    let n = str_len(name)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(name, i)
+        if i > 0 && c >= 65 && c <= 90 {
+            let prev = str_at(name, i - 1)
+            if (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) {
+                buf_push_byte(b, 32)
+            }
+        }
+        buf_push_byte(b, if c >= 65 && c <= 90 { c + 32 } else { c })
+        i += 1
+    }
+    let lowered = qr_buf_take(b)
+    let ln = str_len(lowered)
+    let mut p: i64 = 0
+    while p < ln {
+        let c = str_at(lowered, p)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            let start = p
+            p += 1
+            while p < ln {
+                let ch = str_at(lowered, p)
+                if (ch < 97 || ch > 122) && (ch < 48 || ch > 57) { break }
+                p += 1
+            }
+            out.push(str_slice(lowered, start, p))
+        } else {
+            p += 1
+        }
+    }
+    return move out
+}
+
+fn qr_intent_terms(text: String) -> Vec[String] {
+    let mut out = qr_words(text)
+    let n = str_len(text)
+    let mut i: i64 = 0
+    let mut run_starts = Vec[i64].new()
+    while i < n {
+        let b0 = str_at(text, i)
+        if b0 >= 224 && b0 < 240 && i + 3 <= n {
+            let b1 = str_at(text, i + 1)
+            let b2 = str_at(text, i + 2)
+            let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp >= 0x3400 && cp <= 0x9fff {
+                run_starts.push(i)
+                i += 3
+                continue
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+        if run_starts.len() >= 2 {
+            let mut k: i64 = 0
+            while k + 1 < run_starts.len() {
+                let s0 = run_starts.as_slice()[k]
+                let s1 = run_starts.as_slice()[k + 1]
+                out.push(str_slice(text, s0, s1 + 3))
+                k += 1
+            }
+        }
+        run_starts.clear()
+    }
+    if run_starts.len() >= 2 {
+        let mut k: i64 = 0
+        while k + 1 < run_starts.len() {
+            let s0 = run_starts.as_slice()[k]
+            let s1 = run_starts.as_slice()[k + 1]
+            out.push(str_slice(text, s0, s1 + 3))
+            k += 1
+        }
+    }
+    return move out
+}
+
+fn qr_round_half_to_even(x: f64) -> i64 {
+    if x >= 0.0 {
+        let f = builtin.lossy_to[i64](x)
+        let frac = x - builtin.to[f64](f)
+        if frac > 0.5 { return f + 1 }
+        if frac < 0.5 { return f }
+        return if (f % 2) == 0 { f } else { f + 1 }
+    }
+    let f = builtin.lossy_to[i64](x)
+    let frac = builtin.to[f64](f) - x
+    if frac > 0.5 { return f - 1 }
+    if frac < 0.5 { return f }
+    return if (f % 2) == 0 { f } else { f - 1 }
+}
+
+fn qr_is_type_kind(kind: String) -> bool {
+    return kind == "struct" || kind == "enum" || kind == "trait" || kind == "type"
+}
+
+fn qr_is_builtin(name: String) -> bool {
+    return name == "String" || name == "bool" || name == "i8" || name == "i16" ||
+        name == "i32" || name == "i64" || name == "isize" || name == "u8" ||
+        name == "u16" || name == "u32" || name == "u64" || name == "usize" ||
+        name == "f32" || name == "f64"
+}
+
+fn qr_priority_index(symbol: String) -> i64 {
+    if symbol == "std.collections.Vec" { return 0 }
+    if symbol == "std.collections.HashMap" { return 1 }
+    if symbol == "std.collections.HashSet" { return 2 }
+    if symbol == "std.collections.Deque" { return 3 }
+    if symbol == "std.json.JsonBuilder" { return 4 }
+    if symbol == "std.json.JsonCursor" { return 5 }
+    if symbol == "std.http.HttpClient" { return 6 }
+    if symbol == "std.http.HttpResponse" { return 7 }
+    if symbol == "std.regex.Regex" { return 8 }
+    if symbol == "std.io.Reader" { return 9 }
+    if symbol == "std.io.Writer" { return 10 }
+    if symbol == "std.io.read_exact" { return 11 }
+    if symbol == "std.io.write_all" { return 12 }
+    if symbol == "std.err.AnyError" { return 13 }
+    if symbol == "std.task.TaskScope" { return 14 }
+    return 15
+}
+
+fn qr_dot_count(s: String) -> i64 {
+    let mut c: i64 = 0
+    for i in 0..str_len(s) { if str_at(s, i) == 46 { c += 1 } }
+    return c
+}
+
+fn qr_row_rank_less(a: QrRow, b: QrRow) -> bool {
+    let as_non = a.stability != "stable"
+    let bs_non = b.stability != "stable"
+    if as_non != bs_non { return !as_non }
+    let ap = qr_priority_index(a.symbol)
+    let bp = qr_priority_index(b.symbol)
+    if ap != bp { return ap < bp }
+    let at = !qr_is_type_kind(a.kind)
+    let bt = !qr_is_type_kind(b.kind)
+    if at != bt { return !at }
+    let ad = qr_dot_count(a.symbol)
+    let bd = qr_dot_count(b.symbol)
+    if ad != bd { return ad < bd }
+    return qr_str_less(a.symbol, b.symbol)
+}
+
+fn qr_example_for(symbol: String) -> String {
+    if symbol == "std.task.TaskMgr" {
+        return "let tasks = TaskMgr.new(1); defer " +
+            "tasks.destroy()"
+    }
+    if symbol == "std.sync.Mutex" {
+        return "let lock = Mutex[i64].new(0); defer " +
+            "lock.destroy()"
+    }
+    if symbol == "std.sync.Channel" {
+        return "let ch = Channel[i64].new(1); defer " +
+            "ch.destroy()"
+    }
+    if symbol == "std.mem.SharedBuffer" { return "fn share(buf: SharedBuffer[u8]) -> SharedBuffer[u8] { return buf.retain() }" }
+    if symbol == "std.err.AnyError" { return "fn report() -> AnyError { return AnyError.msg(\"missing configuration\") }" }
+    if symbol == "std.collections.HashMap" { return "let map = HashMap[String, i64].new(); defer map.drop()" }
+    if symbol == "std.collections.Vec" { return "let values = Vec[i64].new(); defer values.drop()" }
+    if symbol == "std.regex.Regex" { return "let re = Regex.compile(\"a+\") catch { return }; defer re.drop()" }
+    if symbol == "std.json.JsonBuilder" { return "let mut json = JsonBuilder.new(); defer json.close()" }
+    if symbol == "std.http.HttpClient" { return "fn fetch() -> i64 { let r = HttpClient.get_url(\"http://localhost/\") catch { return 0 }; return r.status }" }
+    if symbol == "std.net.TcpListener" { return "let mut s = TcpListener.bind(\"127.0.0.1\", 0) catch { return }; defer s.close()" }
+    if symbol == "std.fs.File" { return "fn read(mut file: File, dst: []mut u8) -> usize { return file.read(dst) catch { return 0 } }" }
+    return ""
+}
+
+fn qr_preferred_rank(symbol: String, member: String) -> i64 {
+    if symbol == "std.collections.HashMap" {
+        if member == "insert" { return 0 } else if member == "get" { return 1 } else if member == "remove" { return 2 } else { return 3 }
+    }
+    if symbol == "std.collections.Vec" {
+        if member == "push" { return 0 } else if member == "index_get" { return 1 } else if member == "len" { return 2 } else { return 3 }
+    }
+    if symbol == "std.err.AnyError" {
+        if member == "context" { return 0 } else if member == "code" { return 1 } else if member == "message" { return 2 } else { return 3 }
+    }
+    if symbol == "std.fs.File" {
+        if member == "read" { return 0 } else if member == "write" { return 1 } else if member == "metadata" { return 2 } else { return 3 }
+    }
+    if symbol == "std.http.HttpClient" {
+        if member == "get_url" { return 0 } else if member == "post_url" { return 1 } else if member == "get_loopback" { return 2 } else { return 3 }
+    }
+    if symbol == "std.json.JsonBuilder" {
+        if member == "begin_object" { return 0 } else if member == "field_str" { return 1 } else if member == "finish" { return 2 } else { return 3 }
+    }
+    if symbol == "std.mem.SharedBuffer" {
+        if member == "retain" { return 0 } else if member == "get" { return 1 } else if member == "slice" { return 2 } else { return 3 }
+    }
+    if symbol == "std.sync.Channel" {
+        if member == "send" { return 0 } else if member == "recv" { return 1 } else if member == "try_recv" { return 2 } else { return 3 }
+    }
+    if symbol == "std.sync.Mutex" {
+        if member == "with_lock" { return 0 } else if member == "update" { return 1 } else if member == "replace" { return 2 } else { return 3 }
+    }
+    if symbol == "std.task.TaskMgr" {
+        if member == "spawn" { return 0 } else if member == "join" { return 1 } else if member == "isolated" { return 2 } else { return 3 }
+    }
+    return 0
+}
+
+fn qr_is_cleanup(name: String) -> bool {
+    return name == "drop" || name == "destroy" || name == "close" || name == "release" ||
+        name == "dispose" || name == "deinit" || name == "teardown" || name == "abort"
+}
+
+fn qr_cleanup_rank(name: String) -> i64 {
+    if name == "drop" { return 0 }
+    if name == "destroy" { return 1 }
+    if name == "close" { return 2 }
+    if name == "release" { return 3 }
+    if name == "dispose" { return 4 }
+    if name == "deinit" { return 5 }
+    if name == "teardown" { return 6 }
+    if name == "abort" { return 7 }
+    return 8
+}
+
+fn qr_factory_rank(name: String) -> i64 {
+    if name == "new" { return 0 }
+    if name == "create" { return 1 }
+    if name == "open" { return 2 }
+    if name == "bind" { return 3 }
+    if name == "connect" { return 4 }
+    if name == "compile" { return 5 }
+    if name == "msg" { return 6 }
+    if name == "parse" { return 7 }
+    if name == "with_capacity" { return 8 }
+    return 9
+}
+
+fn qr_fallback_example(exp: QrExport, methods: []QrExport) -> String {
+    let prefix = "pub " + exp.kind + " " + exp.name
+    let sig = qr_export_sig(exp)
+    let mut generic = if starts_with(sig, prefix) { trim(str_slice(sig, str_len(prefix), str_len(sig))) } else { trim(sig) }
+    if exp.kind == "enum" && !starts_with(generic, "[") {
+        for v in methods {
+            if v.kind == "variant" && qr_export_sig(v) == v.name {
+                return "let value = " + exp.name + "." + v.name
+            }
+        }
+    }
+    if starts_with(generic, "[") {
+        generic = str_slice(generic, 0, qr_balanced_end(generic, 0))
+    } else {
+        generic = ""
+    }
+    let mut arguments = ""
+    if str_len(generic) >= 2 {
+        let inner = str_slice(generic, 1, str_len(generic) - 1)
+        let parts = split_vec(inner, ",")
+        let mut params = Vec[String].new()
+        for part in parts.as_slice() {
+            let mut t = trim(part)
+            if starts_with(t, "const ") { t = trim(str_slice(t, 6, str_len(t))) }
+            let (pname, _) = qr_read_ident(t, 0, str_len(t))
+            if pname != "" { params.push(pname) }
+        }
+        if !params.is_empty() {
+            let b = buf_new()
+            buf_push_byte(b, 91)
+            for i in 0..params.len() {
+                if i > 0 { buf_push_str(b, ", ") }
+                buf_push_str(b, params.as_slice()[i])
+            }
+            buf_push_byte(b, 93)
+            arguments = qr_buf_take(b)
+        }
+    }
+    return "fn example" + generic + "(value: " + exp.name + arguments + ") {}"
+}
+
+fn qr_encode_card(import_line: String, has_ctor: bool, ctor: String, has_cleanup: bool, cleanup: String,
+                  has_example: bool, example: String, total_members: i64,
+                  preview: []String, fields: []String) -> String {
+    let b = buf_new()
+    buf_push_str(b, "{\"import\":")
+    buf_push_str(b, qr_json_escape(import_line))
+    buf_push_str(b, ",\"constructor\":")
+    buf_push_str(b, if has_ctor { qr_json_escape(ctor) } else { "null" })
+    buf_push_str(b, ",\"cleanup\":")
+    buf_push_str(b, if has_cleanup { qr_json_escape(cleanup) } else { "null" })
+    buf_push_str(b, ",\"example\":")
+    buf_push_str(b, if has_example { qr_json_escape(example) } else { "null" })
+    buf_push_str(b, ",\"total_members\":")
+    buf_push_str(b, i64_text(total_members))
+    buf_push_str(b, ",\"members\":")
+    buf_push_str(b, qr_json_str_array(preview))
+    buf_push_str(b, ",\"fields\":")
+    buf_push_str(b, qr_json_str_array(fields))
+    buf_push_byte(b, 125)
+    return qr_buf_take(b)
+}
+
+fn qr_render_card_text(import_line: String, has_ctor: bool, ctor: String, has_cleanup: bool, cleanup: String,
+                       has_example: bool, example: String, preview: []String,
+                       fields: []String) -> String {
+    let b = buf_new()
+    let mut first = true
+    if import_line != "" { buf_push_str(b, import_line); first = false }
+    if has_ctor && ctor != "" { if !first { buf_push_byte(b, 10) }; buf_push_str(b, ctor); first = false }
+    if has_cleanup && cleanup != "" { if !first { buf_push_byte(b, 10) }; buf_push_str(b, cleanup); first = false }
+    for m in preview { if m != "" { if !first { buf_push_byte(b, 10) }; buf_push_str(b, m); first = false } }
+    for f in fields { if f != "" { if !first { buf_push_byte(b, 10) }; buf_push_str(b, f); first = false } }
+    if has_example && example != "" { if !first { buf_push_byte(b, 10) }; buf_push_str(b, example) }
+    return qr_buf_take(b)
+}
+
+fn qr_build_result(module_name: String, exp: QrExport, members: []QrExport,
+                   example_override: String, preferred: String, imported_override: String) -> Result[QrRow, String] {
+    let name = if exp.owner != "" { exp.owner } else { exp.name }
+    let base_symbol = module_name + "." + name
+    let imp_name = if imported_override != "" { imported_override } else { name }
+    let import_line = "import " + module_name + ".{" + imp_name + "}"
+    let scope = if starts_with(module_name, "x.") { "x" } else { "std" }
+    let stability = if starts_with(module_name, "x.") { "x" } else if exp.experimental { "experimental" } else { "stable" }
+    let ownership = if exp.unique { "unique" }
+        else if name == "SharedBuffer" || name == "Channel" || name == "Mutex" || name == "RwLock" || name == "TaskMgr" { "shared_handle" }
+        else { "value" }
+    if exp.kind == "struct" || exp.kind == "enum" || exp.kind == "trait" {
+        let mut methods = Vec[QrExport].new()
+        let mut all_fields = Vec[String].new()
+        for m in members {
+            if m.kind == "field" { all_fields.push(qr_export_sig(m)) }
+            else { methods.push(m) }
+        }
+        // Build by_name (last wins, matching Python dict comprehension)
+        let mut by_name_idx = HashMap[String, i64].new()
+        for i in 0..methods.len() {
+            let _ = by_name_idx.insert(methods.as_slice()[i].name, i)
+        }
+        let mut primary_idx: i64 = -1
+        let mut best_fac: i64 = 9
+        for i in 0..methods.len() {
+            let m = methods.as_slice()[i]
+            let fr = qr_factory_rank(m.name)
+            if fr < best_fac {
+                if let Some(last_i) = qr_get_i64(by_name_idx, m.name) {
+                    best_fac = fr
+                    primary_idx = last_i
+                }
+            }
+        }
+        let mut best_clean_rank: i64 = 8
+        let mut clean_name = ""
+        for i in 0..methods.len() {
+            let m = methods.as_slice()[i]
+            let cr = qr_cleanup_rank(m.name)
+            if cr < best_clean_rank { best_clean_rank = cr; clean_name = m.name }
+        }
+        let has_cleanup = clean_name != ""
+        let cleanup = if !has_cleanup { "" }
+            else if clean_name == "drop" { "defer ." + clean_name + "()" }
+            else { "defer ." + clean_name + "() (no using let)" }
+        let mut has_example = false
+        let mut example = ""
+        if exp.kind != "trait" {
+            has_example = true
+            if example_override != "" { example = example_override }
+            else {
+                let predefined = qr_example_for(base_symbol)
+                example = if predefined != "" { predefined } else { qr_fallback_example(exp, methods.as_slice()) }
+            }
+        }
+        let mut has_primary = primary_idx >= 0
+        let mut primary_exp = if has_primary { methods.as_slice()[primary_idx] } else { exp }
+        let mut has_ctor = has_primary
+        let mut ctor_text = if has_primary { qr_export_render_sig(primary_exp, exp.name + ".") } else { "" }
+        let ctor_decl = if has_primary { primary_exp.declaration } else { "" }
+        // Sort candidates: (m.name != preferred, m == primary or m.name in CLEANUP, pref_rank, m.name)
+        let mut candidates = Vec[QrExport].with_capacity(methods.len())
+        for m in methods.as_slice() { candidates.push(m) }
+        candidates.sort_by(|a: QrExport, b: QrExport| {
+            let ap0 = a.name != preferred
+            let bp0 = b.name != preferred
+            if ap0 != bp0 { return !ap0 }
+            let ap1 = (has_primary && qr_export_cmp(a, primary_exp) == 0) || qr_is_cleanup(a.name)
+            let bp1 = (has_primary && qr_export_cmp(b, primary_exp) == 0) || qr_is_cleanup(b.name)
+            if ap1 != bp1 { return !ap1 }
+            let ap2 = qr_preferred_rank(base_symbol, a.name)
+            let bp2 = qr_preferred_rank(base_symbol, b.name)
+            if ap2 != bp2 { return ap2 < bp2 }
+            return qr_str_less(a.name, b.name)
+        })
+        let mut preview = Vec[String].new()
+        for m in candidates.as_slice() {
+            let is_prim = has_primary && qr_export_cmp(m, primary_exp) == 0
+            if !is_prim && !qr_is_cleanup(m.name) && preview.len() < 3 {
+                preview.push(qr_export_sig(m))
+            }
+        }
+        let mut card_fields = Vec[String].new()
+        for i in 0..all_fields.len() {
+            if i < 4 { card_fields.push(all_fields.as_slice()[i]) }
+        }
+        let mut card_json = qr_encode_card(import_line, has_ctor, ctor_text, has_cleanup, cleanup,
+            has_example, example, methods.len(), preview.as_slice(), card_fields.as_slice())
+        while str_len(card_json) > QR_CARD_LIMIT {
+            if !preview.is_empty() { let _ = preview.pop() }
+            else if !card_fields.is_empty() { let _ = card_fields.pop() }
+            else if has_ctor { has_ctor = false; ctor_text = "" }
+            else {
+                        return Err("Type-Card for " + base_symbol + " exceeds " + i64_text(QR_CARD_LIMIT) + " bytes")
+            }
+            card_json = qr_encode_card(import_line, has_ctor, ctor_text, has_cleanup, cleanup,
+                has_example, example, methods.len(), preview.as_slice(), card_fields.as_slice())
+        }
+        let mut all_members = Vec[String].with_capacity(candidates.len())
+        for m in candidates.as_slice() { all_members.push(qr_export_sig(m)) }
+        let all_fields_json = qr_json_str_array(all_fields.as_slice())
+        let all_members_json = qr_json_str_array(all_members.as_slice())
+        let rendered = qr_render_card_text(import_line, has_ctor, ctor_text, has_cleanup, cleanup,
+            has_example, example, preview.as_slice(), card_fields.as_slice())
+        return Ok(QrRow {
+            symbol: base_symbol, id: "", kind: exp.kind, module_name: module_name,
+            scope: scope, stability: stability, file: exp.file, line: exp.line,
+            has_card: true, card_json: card_json, rendered: rendered,
+            signature: "", import_line: import_line, owner: "", has_owner: false,
+            trait_name: "", ownership: ownership, constructor_decl: ctor_decl,
+            has_constructor: has_primary, members_json: all_members_json, fields_json: all_fields_json,
+            is_recipe: false, constraints_csv: "", contract_0: "", contract_1: "",
+            contract_2: "", has_custom_contract: false, code_body: "",
+        })
+    }
+    let sig = qr_export_sig(exp)
+    let full_sym = if exp.owner != "" { base_symbol + "." + exp.name } else { base_symbol }
+    let rendered = if import_line != "" && sig != "" { import_line + "\n" + sig }
+        else if import_line != "" { import_line } else { sig }
+    return Ok(QrRow {
+        symbol: full_sym, id: "", kind: exp.kind, module_name: module_name,
+        scope: scope, stability: stability, file: exp.file, line: exp.line,
+        has_card: false, card_json: "", rendered: rendered,
+        signature: sig, import_line: import_line,
+        owner: if exp.owner != "" { name } else { "" }, has_owner: exp.owner != "",
+        trait_name: exp.trait_name, ownership: ownership, constructor_decl: "",
+        has_constructor: false, members_json: "[]", fields_json: "[]",
+        is_recipe: false, constraints_csv: "", contract_0: "", contract_1: "",
+        contract_2: "", has_custom_contract: false, code_body: "",
+    })
+}
+
+fn qr_module_row(pkg: String, is_exp: bool) -> QrRow {
+    return QrRow {
+        symbol: pkg, id: "", kind: "module", module_name: pkg, scope: "std",
+        stability: if is_exp { "experimental" } else { "stable" }, file: "", line: 0,
+        has_card: false, card_json: "", rendered: "", signature: "", import_line: "",
+        owner: "", has_owner: false, trait_name: "", ownership: "value",
+        constructor_decl: "", has_constructor: false,
+        members_json: "[]", fields_json: "[]",
+        is_recipe: false, constraints_csv: "", contract_0: "", contract_1: "",
+        contract_2: "", has_custom_contract: false, code_body: "",
+    }
+}
+
+fn qr_row_contract(row: QrRow) -> (String, String, String) {
+    if row.has_custom_contract {
+        return (row.contract_0, row.contract_1, row.contract_2)
+    }
+    let sig = if row.has_constructor { row.constructor_decl } else { row.signature }
+    let mut is_move = false
+    let n = str_len(sig)
+    let mut i: i64 = 0
+    while i + 5 <= n {
+        if str_slice(sig, i, i + 5) == "move " && (i == 0 || !qr_is_ident_cont(str_at(sig, i - 1))) {
+            is_move = true
+            break
+        }
+        i += 1
+    }
+    let movement = if is_move { "move" }
+        else if contains(sig, "self") || contains(sig, "[]") || contains(sig, "mut ") { "borrow" }
+        else { "copy" }
+    let mut returns = ""
+    let mut last_arrow: i64 = -1
+    let mut pos: i64 = 0
+    while pos <= n - 4 {
+        let Some(found) = find_byte_offset(sig, " -> ", pos) else { break }
+        last_arrow = found
+        pos = found + 1
+    }
+    if last_arrow >= 0 {
+        returns = str_slice(sig, last_arrow + 4, n)
+    }
+    let failure = if starts_with(returns, "Result[") || starts_with(returns, "Option[") { returns } else { "infallible" }
+    return (row.ownership, movement, failure)
+}
+
+fn qr_encode_row_public(row: QrRow) -> String {
+    let b = buf_new()
+    buf_push_str(b, "{\"symbol\":")
+    buf_push_str(b, qr_json_escape(row.symbol))
+    if row.is_recipe {
+        buf_push_str(b, ",\"id\":")
+        buf_push_str(b, qr_json_escape(row.id))
+        buf_push_str(b, ",\"kind\":\"recipe\",\"constraints\":")
+        let mut tags = Vec[String].new()
+        if row.constraints_csv != "" {
+            let parts = split_vec(row.constraints_csv, ",")
+            for p in parts.as_slice() { if p != "" { tags.push(p) } }
+        }
+        buf_push_str(b, qr_json_str_array(tags.as_slice()))
+        buf_push_str(b, ",\"stability\":")
+        buf_push_str(b, qr_json_escape(row.stability))
+        buf_push_byte(b, 125)
+        return qr_buf_take(b)
+    }
+    buf_push_str(b, ",\"kind\":")
+    buf_push_str(b, qr_json_escape(row.kind))
+    buf_push_str(b, ",\"module\":")
+    buf_push_str(b, qr_json_escape(row.module_name))
+    buf_push_str(b, ",\"scope\":")
+    buf_push_str(b, qr_json_escape(row.scope))
+    buf_push_str(b, ",\"stability\":")
+    buf_push_str(b, qr_json_escape(row.stability))
+    if row.kind == "module" {
+        buf_push_byte(b, 125)
+        return qr_buf_take(b)
+    }
+    buf_push_str(b, ",\"file\":")
+    buf_push_str(b, qr_json_escape(row.file))
+    buf_push_str(b, ",\"line\":")
+    buf_push_str(b, i64_text(row.line))
+    if row.has_card {
+        buf_push_str(b, ",\"card\":")
+        buf_push_str(b, row.card_json)
+    } else {
+        buf_push_str(b, ",\"signature\":")
+        buf_push_str(b, qr_json_escape(row.signature))
+        buf_push_str(b, ",\"import\":")
+        buf_push_str(b, qr_json_escape(row.import_line))
+        if row.has_owner {
+            buf_push_str(b, ",\"owner\":")
+            buf_push_str(b, qr_json_escape(row.owner))
+            buf_push_str(b, ",\"trait\":")
+            buf_push_str(b, if row.trait_name != "" { qr_json_escape(row.trait_name) } else { "null" })
+        }
+    }
+    buf_push_byte(b, 125)
+    return qr_buf_take(b)
+}
+
+fn qr_valid_dir_key(key: String) -> bool {
+    let n = str_len(key)
+    if n < 3 { return false }
+    let c0 = str_at(key, 0)
+    if c0 < 97 || c0 > 122 || str_at(key, 1) != 58 { return false }
+    let mut ascii_ok = true
+    let mut i: i64 = 2
+    while i < n {
+        let c = str_at(key, i)
+        if !(qr_is_ident_cont(c) || c == 46 || c == 32 || c == 45) { ascii_ok = false; break }
+        i += 1
+    }
+    if ascii_ok { return true }
+    if c0 == 119 {
+        // w: followed purely by Han characters [\u3400-\u9fff]+
+        let mut p: i64 = 2
+        let mut count: i64 = 0
+        while p + 3 <= n {
+            let b0 = str_at(key, p)
+            let b1 = str_at(key, p + 1)
+            let b2 = str_at(key, p + 2)
+            if b0 < 224 || b0 >= 240 { return false }
+            let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp < 0x3400 || cp > 0x9fff { return false }
+            p += 3
+            count += 1
+        }
+        return p == n && count > 0
+    }
+    return false
+}
+
+fn qr_valid_str_val(val: String) -> bool {
+    let n = str_len(val)
+    if n == 0 { return false }
+    for i in 0..n {
+        let c = str_at(val, i)
+        if !(qr_is_ident_cont(c) || c == 46 || c == 44 || c == 58 || c == 45) { return false }
+    }
+    return true
+}
+
+fn qr_checksum_hex(data: String, header_len: i64) -> String {
+    let base = byte_address(data)
+    let size = str_len(data)
+    let mut hash: u64 = 0xcbf29ce484222325
+    let mut at = (header_len / 8) * 8
+    while at + 8 <= size {
+        let word = unsafe { ptr_load[u64](base + at, 0) }
+        hash = (hash ^ word).wrapping_mul(1099511628211)
+        at += 8
+    }
+    while at < size {
+        let byte = builtin.to[i64](unsafe { ptr_load[u8](base, at) })
+        hash = (hash ^ builtin.lossy_to[u64](byte)).wrapping_mul(1099511628211)
+        at += 1
+    }
+    let mut result = ""
+    for i in 0..16 {
+        let digit = builtin.lossy_to[i64](hash & 15)
+        result = str_slice("0123456789abcdef", digit, digit + 1) + result
+        hash = hash >> 4
+    }
+    return result
+}
+
+fn qr_index_bytes(entries: []QrDirEntry, dir_rows: []QrRow, version: String) -> Result[(String, String), String] {
+    let mut order = Vec[i64].with_capacity(entries.len())
+    for i in 0..entries.len() { order.push(i) }
+    order.sort_by(|ai: i64, bi: i64| { return qr_str_less(entries[ai].key, entries[bi].key) })
+    let payload = buf_new()
+    defer { unsafe { keel_buf_free(payload) } }
+    let mut payload_len: i64 = 0
+    let dir_buf = buf_new()
+    defer { unsafe { keel_buf_free(dir_buf) } }
+    let mut spans = HashMap[String, String].new()
+    let mut dir_count: i64 = 0
+    for ei in order.as_slice() {
+        let ekey = entries[ei].key
+        if !qr_valid_dir_key(ekey) {
+            return Err("Invalid unescaped ASCII directory key: " + ekey)
+        }
+        if dir_count > 0 { buf_push_str(dir_buf, ",\n") }
+        dir_count += 1
+        if entries[ei].is_string {
+            let esv = entries[ei].str_val
+            if !qr_valid_str_val(esv) {
+                return Err("Invalid suggestion list for " + ekey)
+            }
+            buf_push_str(dir_buf, qr_json_escape(ekey))
+            buf_push_byte(dir_buf, 58)
+            buf_push_str(dir_buf, qr_json_escape(esv))
+            continue
+        }
+        let offsets = buf_new()
+        defer { unsafe { keel_buf_free(offsets) } }
+        let mut oc: i64 = 0
+        let rs = entries[ei].row_start
+        let re = rs + entries[ei].row_len
+        for ri in rs..re {
+            let row = dir_rows[ri]
+            let pub_json = qr_encode_row_public(row)
+            let text_val = if row.code_body != "" { row.code_body } else { row.rendered + "\n" }
+            let (c0, c1, c2) = qr_row_contract(row)
+            let c_arr = "[" + qr_json_escape(c0) + "," + qr_json_escape(c1) + "," + qr_json_escape(c2) + "]"
+            let rec_buf = buf_new()
+            buf_push_str(rec_buf, pub_json)
+            buf_push_str(rec_buf, ",\t")
+            buf_push_str(rec_buf, qr_json_escape(text_val))
+            buf_push_str(rec_buf, ",\t")
+            buf_push_str(rec_buf, c_arr)
+            if row.has_card {
+                buf_push_str(rec_buf, ",\t")
+                buf_push_str(rec_buf, row.members_json)
+                buf_push_str(rec_buf, ",\t")
+                buf_push_str(rec_buf, row.fields_json)
+            }
+            let record = qr_buf_take(rec_buf)
+            let span = if let Some(existing) = qr_get_str(spans, record) {
+                existing
+            } else {
+                if payload_len > 0 { buf_push_str(payload, ",\n"); payload_len += 2 }
+                buf_push_byte(payload, 91)
+                payload_len += 1
+                let rec_len = str_len(record)
+                let sp = i64_text(payload_len) + ":" + i64_text(rec_len)
+                buf_push_str(payload, record)
+                payload_len += rec_len
+                buf_push_byte(payload, 93)
+                payload_len += 1
+                let _ = spans.insert(record, sp)
+                sp
+            }
+            if oc > 0 { buf_push_byte(offsets, 44) }
+            buf_push_str(offsets, span)
+            oc += 1
+        }
+        buf_push_str(dir_buf, qr_json_escape(ekey))
+        buf_push_str(dir_buf, ":\"")
+        buf_push_str(dir_buf, copy_string(buf_as_str(offsets)))
+        buf_push_byte(dir_buf, 34)
+    }
+    buf_push_byte(dir_buf, 10)
+    let dir_str = copy_string(buf_as_str(dir_buf))
+    let payload_str = copy_string(buf_as_str(payload))
+    let header = "{\"schema_version\":" + i64_text(QR_SCHEMA_VERSION) +
+        ",\"version\":" + qr_json_escape(version) +
+        ",\"sdk_id\":\"query-v3-" + version +
+        "\",\"fingerprint\":\"0000000000000000\",\"directory_bytes\":" + i64_text(str_len(dir_str)) +
+        ",\"payload_bytes\":" + i64_text(str_len(payload_str)) + ",\n\"directory\":{\n"
+    let raw = header + dir_str + "},\n\"records\":[\n" + payload_str + "\n]}\n"
+    let fp = qr_checksum_hex(raw, str_len(header))
+    let marker = find_byte_offset(raw, "0000000000000000", 0) ?? { 0 }
+    let final_data = str_slice(raw, 0, marker) + fp + str_slice(raw, marker + 16, str_len(raw))
+    return Ok((final_data, fp))
+}
+
+struct QrManifest {
+    tiers: HashMap[String, String],
+    pkg_names: Vec[String],
+    internal_pkgs: Vec[String],
+    query_files: HashMap[String, String],
+    excluded_symbols: Vec[String],
+}
+
+fn qr_parse_manifest(root: String) -> Result[QrManifest, String] {
+    let text = driver_tool_read(host_path_join(root, "contracts/std_core_manifest.json"))?
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid std_core_manifest.json") }
+    let mut tiers = HashMap[String, String].new()
+    let mut pkg_names = Vec[String].new()
+    let mut internal_pkgs = Vec[String].new()
+    let mut query_files = HashMap[String, String].new()
+    let mut excluded_symbols = Vec[String].new()
+    while true {
+        let next = cursor.next_object_field() catch { break }
+        let Some(field) = next else { break }
+        if field == "packages" {
+            cursor.expect_object_start() catch { break }
+            while true {
+                let pnext = cursor.next_object_field() catch { break }
+                let Some(pkg) = pnext else { break }
+                pkg_names.push(pkg)
+                cursor.expect_object_start() catch { break }
+                let mut tier = "INTERNAL_ONLY"
+                while true {
+                    let fnext = cursor.next_object_field() catch { break }
+                    let Some(pf) = fnext else { break }
+                    if pf == "tier" { tier = cursor.read_string() catch { "INTERNAL_ONLY" } }
+                    else { cursor.skip_value() catch { break } }
+                }
+                let _ = tiers.insert(pkg, tier)
+                if tier == "INTERNAL_ONLY" { internal_pkgs.push(pkg) }
+            }
+        } else if field == "query_files" {
+            cursor.expect_object_start() catch { break }
+            while true {
+                let qnext = cursor.next_object_field() catch { break }
+                let Some(rel) = qnext else { break }
+                let pkg = cursor.read_string() catch { "" }
+                let _ = query_files.insert(rel, pkg)
+            }
+        } else if field == "query_excluded_symbols" {
+            cursor.expect_array_start() catch { break }
+            while cursor.next_array_elem() catch { false } {
+                let sym = cursor.read_string() catch { "" }
+                if sym != "" { excluded_symbols.push(sym) }
+            }
+        } else {
+            cursor.skip_value() catch { break }
+        }
+    }
+    internal_pkgs.sort_by(|a: String, b: String| { return qr_str_less(a, b) })
+    return Ok(QrManifest {
+        tiers: move tiers, pkg_names: move pkg_names, internal_pkgs: move internal_pkgs,
+        query_files: move query_files, excluded_symbols: move excluded_symbols,
+    })
+}
+
+fn qr_is_dir(path: String) -> bool {
+    let fs = unsafe { keel_fs_os_open(path) }
+    if fs == 0 { return false }
+    unsafe { keel_fs_os_destroy(fs) }
+    return true
+}
+
+fn qr_walk_kova_rel(root: String, dir_rel: String, mut out: Vec[String]) {
+    let full_dir = host_path_join(root, dir_rel)
+    let names = qr_list_names(full_dir) catch { return }
+    for name in names.as_slice() {
+        let rel = dir_rel + "/" + name
+        let full = host_path_join(root, rel)
+        if qr_is_dir(full) {
+            qr_walk_kova_rel(root, rel, mut out)
+        } else if ends_with(name, ".kova") && hps_regular(full) {
+            out.push(rel)
+        }
+    }
+}
+
+fn qr_import_paths(rel: String, mut out: Vec[String]) {
+    let no_ext = if ends_with(rel, ".kova") { str_slice(rel, 0, str_len(rel) - 5) } else { rel }
+    let parts = split_vec(no_ext, "/")
+    let mut full = ""
+    for i in 0..parts.len() {
+        if i > 0 { full = full + "." }
+        full = full + parts.as_slice()[i]
+    }
+    if parts.len() >= 3 && parts.as_slice()[parts.len() - 1] == parts.as_slice()[parts.len() - 2] {
+        let mut short_p = ""
+        for i in 0..(parts.len() - 1) {
+            if i > 0 { short_p = short_p + "." }
+            short_p = short_p + parts.as_slice()[i]
+        }
+        out.push(short_p)
+    }
+    out.push(full)
+}
+
+fn qr_path_depth(rel: String) -> i64 {
+    let mut c: i64 = 1
+    for i in 0..str_len(rel) { if str_at(rel, i) == 47 { c += 1 } }
+    return c
+}
+
+fn qr_sig_mentions_excluded(sig: String, excluded: HashMap[String, bool]) -> bool {
+    // Match Python: excluded.intersection(re.findall(r"[A-Za-z_]\w*", re.sub(r"\b\w+\s*:(?!:)", "", sig)))
+    let n = str_len(sig)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(sig, i)
+        if qr_is_ident_start(c) {
+            let (word, end) = qr_read_ident(sig, i, n)
+            let ws = qr_skip_ws(sig, end, n)
+            // Skip parameter/field label `name:` (not `::`)
+            let is_label = ws < n && str_at(sig, ws) == 58 && (ws + 1 >= n || str_at(sig, ws + 1) != 58)
+            if is_label {
+                i = ws + 1
+                continue
+            }
+            if excluded.contains(word) { return true }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
+fn qr_extract_stage1_version(root: String) -> Result[String, String] {
+    let text = driver_tool_read(host_path_join(root, "compiler/kova_s1.kova"))?
+    let marker = "fn stage1_version() -> String { return \""
+    let Some(pos) = find_byte_offset(text, marker, 0) else {
+        return Err("Cannot bind the query index to the Stage-1 compiler version")
+    }
+    let start = pos + str_len(marker)
+    let Some(end) = find_byte_offset(text, "\"", start) else {
+        return Err("Cannot bind the query index to the Stage-1 compiler version")
+    }
+    return Ok(str_slice(text, start, end))
+}
+
+fn qr_parser_has_kw(root: String, word: String) -> bool {
+    let comp_dir = host_path_join(root, "compiler")
+    let names = qr_list_names(comp_dir) catch { return false }
+    let needle = "\"" + word + "\""
+    for name in names.as_slice() {
+        if !starts_with(name, "kova_syntax_") || !ends_with(name, ".kova") { continue }
+        let src = driver_tool_read(host_path_join(comp_dir, name)) catch { continue }
+        let n = str_len(src)
+        let mut i: i64 = 0
+        while i < n {
+            let found = find_byte_offset(src, needle, i) ?? { break }
+            // Scan backwards for at_kw( or consume_kw(
+            let mut k = found - 1
+            while k >= 0 && (qr_is_space(str_at(src, k)) || qr_is_ident_cont(str_at(src, k)) || str_at(src, k) == 44) {
+                k -= 1
+            }
+            if k >= 5 && str_at(src, k) == 40 {
+                if k >= 5 && str_slice(src, k - 5, k) == "at_kw" && (k == 5 || !qr_is_ident_cont(str_at(src, k - 6))) {
+                    return true
+                }
+                if k >= 10 && str_slice(src, k - 10, k) == "consume_kw" && (k == 10 || !qr_is_ident_cont(str_at(src, k - 11))) {
+                    return true
+                }
+            }
+            i = found + 1
+        }
+    }
+    return false
+}
+
+// Flat linked-bucket containers (zero nested @unique Vec/HashMap elements).
+
+struct QrStrBuckets {
+    heads: Vec[i64],
+    tails: Vec[i64],
+    nexts: Vec[i64],
+    vals: Vec[String],
+}
+
+fn qr_str_buckets_new() -> QrStrBuckets {
+    return QrStrBuckets {
+        heads: Vec[i64].new(), tails: Vec[i64].new(),
+        nexts: Vec[i64].new(), vals: Vec[String].new(),
+    }
+}
+
+fn qr_str_buckets_alloc(mut b: QrStrBuckets) -> i64 {
+    let bi = b.heads.len()
+    b.heads.push(-1)
+    b.tails.push(-1)
+    return bi
+}
+
+fn qr_str_buckets_push(mut b: QrStrBuckets, bi: i64, val: String) {
+    let ni = b.vals.len()
+    b.vals.push(val)
+    b.nexts.push(-1)
+    let tail = b.tails.as_slice()[bi]
+    if tail < 0 {
+        let _ = b.heads.set(bi, ni)
+        let _ = b.tails.set(bi, ni)
+    } else {
+        let _ = b.nexts.set(tail, ni)
+        let _ = b.tails.set(bi, ni)
+    }
+}
+
+fn qr_str_buckets_push_unique(mut b: QrStrBuckets, bi: i64, val: String) {
+    let mut cur = b.heads.as_slice()[bi]
+    while cur >= 0 {
+        if b.vals.as_slice()[cur] == val { return }
+        cur = b.nexts.as_slice()[cur]
+    }
+    qr_str_buckets_push(mut b, bi, val)
+}
+
+struct QrStrSetBuckets {
+    heads: Vec[i64],
+    tails: Vec[i64],
+    nexts: Vec[i64],
+    vals: Vec[String],
+    seen: HashMap[String, bool],
+}
+
+fn qr_str_set_buckets_new() -> QrStrSetBuckets {
+    return QrStrSetBuckets {
+        heads: Vec[i64].new(), tails: Vec[i64].new(),
+        nexts: Vec[i64].new(), vals: Vec[String].new(),
+        seen: HashMap[String, bool].new(),
+    }
+}
+
+fn qr_str_set_buckets_alloc(mut b: QrStrSetBuckets) -> i64 {
+    let bi = b.heads.len()
+    b.heads.push(-1)
+    b.tails.push(-1)
+    return bi
+}
+
+fn qr_str_set_buckets_insert(mut b: QrStrSetBuckets, bi: i64, val: String) {
+    let sk = i64_text(bi) + "\x1f" + val
+    if b.seen.contains(sk) { return }
+    let _ = b.seen.insert(sk, true)
+    let ni = b.vals.len()
+    b.vals.push(val)
+    b.nexts.push(-1)
+    let tail = b.tails.as_slice()[bi]
+    if tail < 0 {
+        let _ = b.heads.set(bi, ni)
+        let _ = b.tails.set(bi, ni)
+    } else {
+        let _ = b.nexts.set(tail, ni)
+        let _ = b.tails.set(bi, ni)
+    }
+}
+
+struct QrExportBuckets {
+    heads: Vec[i64],
+    tails: Vec[i64],
+    nexts: Vec[i64],
+    vals: Vec[QrExport],
+}
+
+fn qr_exp_buckets_new() -> QrExportBuckets {
+    return QrExportBuckets {
+        heads: Vec[i64].new(), tails: Vec[i64].new(),
+        nexts: Vec[i64].new(), vals: Vec[QrExport].new(),
+    }
+}
+
+fn qr_exp_buckets_alloc(mut b: QrExportBuckets) -> i64 {
+    let bi = b.heads.len()
+    b.heads.push(-1)
+    b.tails.push(-1)
+    return bi
+}
+
+fn qr_exp_buckets_push(mut b: QrExportBuckets, bi: i64, val: QrExport) {
+    let ni = b.vals.len()
+    b.vals.push(val)
+    b.nexts.push(-1)
+    let tail = b.tails.as_slice()[bi]
+    if tail < 0 {
+        let _ = b.heads.set(bi, ni)
+        let _ = b.tails.set(bi, ni)
+    } else {
+        let _ = b.nexts.set(tail, ni)
+        let _ = b.tails.set(bi, ni)
+    }
+}
+
+fn qr_exp_buckets_collect(b: QrExportBuckets, bi: i64) -> Vec[QrExport] {
+    let mut out = Vec[QrExport].new()
+    let mut cur = b.heads.as_slice()[bi]
+    while cur >= 0 {
+        out.push(b.vals.as_slice()[cur])
+        cur = b.nexts.as_slice()[cur]
+    }
+    return move out
+}
+
+struct QrRowBuckets {
+    heads: Vec[i64],
+    tails: Vec[i64],
+    nexts: Vec[i64],
+    vals: Vec[QrRow],
+}
+
+fn qr_row_buckets_new() -> QrRowBuckets {
+    return QrRowBuckets {
+        heads: Vec[i64].new(), tails: Vec[i64].new(),
+        nexts: Vec[i64].new(), vals: Vec[QrRow].new(),
+    }
+}
+
+fn qr_row_buckets_alloc(mut b: QrRowBuckets) -> i64 {
+    let bi = b.heads.len()
+    b.heads.push(-1)
+    b.tails.push(-1)
+    return bi
+}
+
+fn qr_row_buckets_push(mut b: QrRowBuckets, bi: i64, val: QrRow) {
+    let ni = b.vals.len()
+    b.vals.push(val)
+    b.nexts.push(-1)
+    let tail = b.tails.as_slice()[bi]
+    if tail < 0 {
+        let _ = b.heads.set(bi, ni)
+        let _ = b.tails.set(bi, ni)
+    } else {
+        let _ = b.nexts.set(tail, ni)
+        let _ = b.tails.set(bi, ni)
+    }
+}
+
+struct QrModEntryBuckets {
+    heads: Vec[i64],
+    tails: Vec[i64],
+    nexts: Vec[i64],
+    vals: Vec[QrModEntry],
+}
+
+fn qr_mod_buckets_new() -> QrModEntryBuckets {
+    return QrModEntryBuckets {
+        heads: Vec[i64].new(), tails: Vec[i64].new(),
+        nexts: Vec[i64].new(), vals: Vec[QrModEntry].new(),
+    }
+}
+
+fn qr_mod_buckets_alloc(mut b: QrModEntryBuckets) -> i64 {
+    let bi = b.heads.len()
+    b.heads.push(-1)
+    b.tails.push(-1)
+    return bi
+}
+
+fn qr_mod_buckets_push(mut b: QrModEntryBuckets, bi: i64, val: QrModEntry) {
+    let ni = b.vals.len()
+    b.vals.push(val)
+    b.nexts.push(-1)
+    let tail = b.tails.as_slice()[bi]
+    if tail < 0 {
+        let _ = b.heads.set(bi, ni)
+        let _ = b.tails.set(bi, ni)
+    } else {
+        let _ = b.nexts.set(tail, ni)
+        let _ = b.tails.set(bi, ni)
+    }
+}
+
+struct QrRowTable {
+    b_idx: HashMap[String, i64],
+    b_keys: Vec[String],
+    b_gen: Vec[i64],
+    b_head: Vec[i64],
+    b_tail: Vec[i64],
+    entry_node: HashMap[String, i64],
+    node_next: Vec[i64],
+    node_dkey: Vec[String],
+    node_row: Vec[QrRow],
+}
+
+fn qr_rt_new() -> QrRowTable {
+    return QrRowTable {
+        b_idx: HashMap[String, i64].new(),
+        b_keys: Vec[String].new(),
+        b_gen: Vec[i64].new(),
+        b_head: Vec[i64].new(),
+        b_tail: Vec[i64].new(),
+        entry_node: HashMap[String, i64].new(),
+        node_next: Vec[i64].new(),
+        node_dkey: Vec[String].new(),
+        node_row: Vec[QrRow].new(),
+    }
+}
+
+fn qr_rt_bucket(mut t: QrRowTable, bkey: String) -> i64 {
+    if let Some(i) = qr_get_i64(t.b_idx, bkey) { return i }
+    let bi = t.b_keys.len()
+    t.b_keys.push(bkey)
+    t.b_gen.push(0)
+    t.b_head.push(-1)
+    t.b_tail.push(-1)
+    let _ = t.b_idx.insert(bkey, bi)
+    return bi
+}
+
+fn qr_rt_append_node(mut t: QrRowTable, bi: i64, ek: String, dkey: String, row: QrRow) {
+    let ni = t.node_row.len()
+    t.node_row.push(row)
+    t.node_dkey.push(dkey)
+    t.node_next.push(-1)
+    let tail = t.b_tail.as_slice()[bi]
+    if tail < 0 {
+        let _ = t.b_head.set(bi, ni)
+        let _ = t.b_tail.set(bi, ni)
+    } else {
+        let _ = t.node_next.set(tail, ni)
+        let _ = t.b_tail.set(bi, ni)
+    }
+    let _ = t.entry_node.insert(ek, ni)
+}
+
+fn qr_rt_put(mut t: QrRowTable, bkey: String, dkey: String, row: QrRow) {
+    let bi = qr_rt_bucket(mut t, bkey)
+    let ek = i64_text(bi) + "\x1f" + i64_text(t.b_gen.as_slice()[bi]) + "\x1f" + dkey
+    if let Some(ni) = qr_get_i64(t.entry_node, ek) {
+        let _ = t.node_row.set(ni, row)
+        return
+    }
+    qr_rt_append_node(mut t, bi, ek, dkey, row)
+}
+
+fn qr_rt_put_default(mut t: QrRowTable, bkey: String, dkey: String, row: QrRow) {
+    let bi = qr_rt_bucket(mut t, bkey)
+    let ek = i64_text(bi) + "\x1f" + i64_text(t.b_gen.as_slice()[bi]) + "\x1f" + dkey
+    if t.entry_node.contains(ek) { return }
+    qr_rt_append_node(mut t, bi, ek, dkey, row)
+}
+
+fn qr_rt_replace(mut t: QrRowTable, bkey: String, dkey: String, row: QrRow) {
+    let bi = qr_rt_bucket(mut t, bkey)
+    let ng = t.b_gen.as_slice()[bi] + 1
+    let _ = t.b_gen.set(bi, ng)
+    let _ = t.b_head.set(bi, -1)
+    let _ = t.b_tail.set(bi, -1)
+    let ek = i64_text(bi) + "\x1f" + i64_text(ng) + "\x1f" + dkey
+    qr_rt_append_node(mut t, bi, ek, dkey, row)
+}
+
+fn qr_alias_pairs(mut keys: Vec[String], mut vals: Vec[String]) {
+    keys.push("thread"); vals.push("std.task.TaskMgr")
+    keys.push("mutex"); vals.push("std.sync.Mutex")
+    keys.push("select"); vals.push("std.sync.Channel")
+    keys.push("arc"); vals.push("std.mem.SharedBuffer")
+    keys.push("anyhow"); vals.push("std.err.AnyError")
+    keys.push("hashmap"); vals.push("std.collections.HashMap")
+    keys.push("vec"); vals.push("std.collections.Vec")
+    keys.push("regex"); vals.push("std.regex.Regex")
+    keys.push("json"); vals.push("std.json.JsonBuilder")
+    keys.push("http"); vals.push("std.http.HttpClient")
+    keys.push("tcplistener"); vals.push("std.net.TcpListener")
+    keys.push("file"); vals.push("std.fs.File")
+    keys.push("channel"); vals.push("std.sync.Channel")
+    keys.push("popcnt"); vals.push("std.bits.count_ones_u64")
+    keys.push("tzcnt"); vals.push("std.bits.trailing_zeros_u64")
+    keys.push("lzcnt"); vals.push("std.bits.leading_zeros_u64")
+}
+
+fn qr_hint_pairs(mut keys: Vec[String], mut vals: Vec[String]) {
+    keys.push("string"); vals.push("std.text")
+    keys.push("option"); vals.push("std.collections.Vec.get")
+    keys.push("result"); vals.push("std.err.AnyError")
+    keys.push("box"); vals.push("std.collections.cmap.swap_box.SwapBox")
+    keys.push("rwlock"); vals.push("std.sync.rwlock.RwLock")
+    keys.push("duration"); vals.push("std.time.Duration")
+    keys.push("path"); vals.push("std.path.components.PathBuf")
+    keys.push("command"); vals.push("std.process.Cmd")
+    keys.push("vec.lenght"); vals.push("Vec.len")
+}
+
+fn qr_emit_row_table(prefix: String, table: QrRowTable,
+                     collect_recipes: bool,
+                     mut present_keys: HashMap[String, bool],
+                     mut examples_seen: HashMap[String, bool],
+                     mut examples_keys: Vec[String],
+                     mut recipe_sym_seen: HashMap[String, bool],
+                     mut cards_for_recipes: Vec[QrRow],
+                     mut dir_entries: Vec[QrDirEntry],
+                     mut dir_rows: Vec[QrRow]) {
+    for idx in 0..table.b_keys.len() {
+        let mut grp = Vec[QrRow].new()
+        let mut cur = table.b_head.as_slice()[idx]
+        while cur >= 0 {
+            grp.push(table.node_row.as_slice()[cur])
+            cur = table.node_next.as_slice()[cur]
+        }
+        if grp.is_empty() { continue }
+        grp.sort_by(|a: QrRow, b: QrRow| { return qr_row_rank_less(a, b) })
+        let full_k = prefix + table.b_keys.as_slice()[idx]
+        let _ = present_keys.insert(full_k, true)
+        let row_start = dir_rows.len()
+        for r in grp.as_slice() {
+            if r.has_card {
+                let cursor = JsonCursor.create(r.card_json)
+                if cursor.expect_object_start().is_ok() {
+                    let mut imp_v = ""
+                    let mut ex_v = ""
+                    while true {
+                        let nxt = cursor.next_object_field() catch { break }
+                        let Some(cf) = nxt else { break }
+                        if cf == "import" { imp_v = cursor.read_string() catch { "" } }
+                        else if cf == "example" {
+                            if cursor.peek_byte() == 34 { ex_v = cursor.read_string() catch { "" } }
+                            else { cursor.skip_value() catch { break } }
+                        } else { cursor.skip_value() catch { break } }
+                    }
+                    if ex_v != "" {
+                        let ek = imp_v + "\x01" + ex_v
+                        if !examples_seen.contains(ek) {
+                            let _ = examples_seen.insert(ek, true)
+                            examples_keys.push(ek)
+                        }
+                    }
+                }
+            }
+            if collect_recipes {
+                if !recipe_sym_seen.contains(r.symbol) {
+                    let _ = recipe_sym_seen.insert(r.symbol, true)
+                    cards_for_recipes.push(r)
+                }
+            }
+            dir_rows.push(r)
+        }
+        dir_entries.push(QrDirEntry {
+            key: full_k, is_string: false, str_val: "",
+            row_start: row_start, row_len: grp.len(),
+        })
+    }
+}
+
+struct QrBuiltSurface {
+    dir_entries: Vec[QrDirEntry],
+    dir_rows: Vec[QrRow],
+    examples_keys: Vec[String], // "import_line\x01example"
+    cards_for_recipes: Vec[QrRow],
+}
+
+fn qr_build_surface(root: String) -> Result[QrBuiltSurface, String] {
+    let manifest = qr_parse_manifest(root)?
+    let mut files = Vec[String].new()
+    qr_walk_kova_rel(root, "std", mut files)
+    qr_walk_kova_rel(root, "x", mut files)
+    files.sort_by(|a: String, b: String| { return qr_str_less(a, b) })
+
+    let mut sources = Vec[QrSourceInfo].new()
+    let mut raw_src_exps = Vec[QrExport].new()
+    let mut all_src_imps = Vec[String].new()
+
+    let mut source_idx = HashMap[String, i64].new()
+    let mut modules = HashMap[String, String].new()
+    let mut mod_names = Vec[String].new()
+    let mut forbidden_idx = HashMap[String, i64].new()
+    let mut forbidden_sets = qr_str_set_buckets_new()
+
+    for excl in manifest.excluded_symbols.as_slice() {
+        let mut dot = str_len(excl) - 1
+        while dot > 0 && str_at(excl, dot) != 46 { dot -= 1 }
+        if dot > 0 {
+            let pkg = str_slice(excl, 0, dot)
+            let sym = str_slice(excl, dot + 1, str_len(excl))
+            let fi = if let Some(idx) = qr_get_i64(forbidden_idx, pkg) { idx } else {
+                let ni = qr_str_set_buckets_alloc(mut forbidden_sets)
+                let _ = forbidden_idx.insert(pkg, ni)
+                ni
+            }
+            qr_str_set_buckets_insert(mut forbidden_sets, fi, sym)
+        }
+    }
+
+    let mut restricted_list = qr_str_set_buckets_new()
+    let mut exp_pkgs = HashMap[String, bool].new()
+
+    for rel in files.as_slice() {
+        let parts = split_vec(rel, "/")
+        if parts.len() < 2 { continue }
+        let top_pkg = parts.as_slice()[0] + "." + parts.as_slice()[1]
+        let tier = qr_get_str(manifest.tiers, top_pkg) ?? { "INTERNAL_ONLY" }
+        if tier == "INTERNAL_ONLY" || !qr_public_text(top_pkg, manifest.internal_pkgs.as_slice()) { continue }
+        let src = driver_tool_read(host_path_join(root, rel))?
+        let masked = qr_mask_source(src)
+        let declared = qr_find_declared_package(masked)
+        let expected_pkg = qr_get_str(manifest.query_files, rel) ?? { "" }
+        if declared == "" || expected_pkg != declared || !qr_public_text(declared, manifest.internal_pkgs.as_slice()) { continue }
+        if tier == "STD_EXPERIMENTAL" || qr_is_experimental_package(masked) {
+            let _ = exp_pkgs.insert(declared, true)
+        }
+        let mut exps = Vec[QrExport].new()
+        let fi = if let Some(idx) = qr_get_i64(forbidden_idx, declared) { idx } else {
+            let ni = qr_str_set_buckets_alloc(mut forbidden_sets)
+            let _ = forbidden_idx.insert(declared, ni)
+            ni
+        }
+        let mut ftmp = HashMap[String, bool].new()
+        qr_scan_exports(src, masked, rel, manifest.internal_pkgs.as_slice(), mut exps, mut ftmp)
+        let fkeys = ftmp.keys()
+        for fk in fkeys.as_slice() { qr_str_set_buckets_insert(mut forbidden_sets, fi, fk) }
+
+        let mut rmap = HashMap[String, bool].new()
+        qr_restricted_bindings(masked, manifest.internal_pkgs.as_slice(), mut rmap)
+        let ri = qr_str_set_buckets_alloc(mut restricted_list)
+        let rkeys = rmap.keys()
+        for rk in rkeys.as_slice() { qr_str_set_buckets_insert(mut restricted_list, ri, rk) }
+
+        let imps = qr_keel_imports(masked)
+        let exp_start = raw_src_exps.len()
+        for e in exps.as_slice() { raw_src_exps.push(e) }
+        let imp_start = all_src_imps.len()
+        for im in imps.as_slice() { all_src_imps.push(im) }
+
+        let si = sources.len()
+        sources.push(QrSourceInfo {
+            rel: rel, pkg: declared,
+            exp_start: exp_start, exp_len: exps.len(),
+            imp_start: imp_start, imp_len: imps.len(),
+        })
+        let _ = source_idx.insert(rel, si)
+
+        let mut ipaths = Vec[String].new()
+        qr_import_paths(rel, mut ipaths)
+        for m in ipaths.as_slice() {
+            if qr_public_text(m, manifest.internal_pkgs.as_slice()) {
+                if let Some(prev) = qr_get_str(modules, m) {
+                    if qr_path_depth(rel) > qr_path_depth(prev) { let _ = modules.insert(m, rel) }
+                } else {
+                    let _ = modules.insert(m, rel)
+                    mod_names.push(m)
+                }
+            }
+        }
+    }
+
+    // Filter excluded & apply package-level experimental flag
+    let mut all_src_exps = Vec[QrExport].new()
+    for si in 0..sources.len() {
+        let sinfo = sources.as_slice()[si]
+        let mut excl = HashMap[String, bool].new()
+        if let Some(fi) = qr_get_i64(forbidden_idx, sinfo.pkg) {
+            let mut cur = forbidden_sets.heads.as_slice()[fi]
+            while cur >= 0 {
+                let _ = excl.insert(forbidden_sets.vals.as_slice()[cur], true)
+                cur = forbidden_sets.nexts.as_slice()[cur]
+            }
+        }
+        let mut rcur = restricted_list.heads.as_slice()[si]
+        while rcur >= 0 {
+            let _ = excl.insert(restricted_list.vals.as_slice()[rcur], true)
+            rcur = restricted_list.nexts.as_slice()[rcur]
+        }
+        let is_exp_pkg = exp_pkgs.contains(sinfo.pkg)
+        let kstart = all_src_exps.len()
+        let raw_end = sinfo.exp_start + sinfo.exp_len
+        for ei in sinfo.exp_start..raw_end {
+            let e = raw_src_exps.as_slice()[ei]
+            let drop_it = excl.contains(e.owner) || excl.contains(e.trait_name) ||
+                excl.contains(e.name) || qr_sig_mentions_excluded(qr_export_sig(e), excl)
+            if !drop_it {
+                if is_exp_pkg {
+                    all_src_exps.push(QrExport {
+                        owner: e.owner, name: e.name, kind: e.kind, declaration: e.declaration,
+                        trait_name: e.trait_name, file: e.file, line: e.line,
+                        experimental: true, unique: e.unique, annotations: e.annotations,
+                    })
+                } else {
+                    all_src_exps.push(e)
+                }
+            }
+        }
+        let _ = sources.set(si, QrSourceInfo {
+            rel: sinfo.rel, pkg: sinfo.pkg,
+            exp_start: kstart, exp_len: all_src_exps.len() - kstart,
+            imp_start: sinfo.imp_start, imp_len: sinfo.imp_len,
+        })
+    }
+
+    let mut exp_mods = HashMap[String, bool].new()
+    for m in mod_names.as_slice() {
+        if let Some(rel) = qr_get_str(modules, m) {
+            if let Some(si) = qr_get_i64(source_idx, rel) {
+                if exp_pkgs.contains(sources.as_slice()[si].pkg) {
+                    let _ = exp_mods.insert(m, true)
+                }
+            }
+        }
+    }
+
+    // Compute public_modules: sort by (dot_count, mod_name)
+    mod_names.sort_by(|a: String, b: String| {
+        let da = qr_dot_count(a); let db = qr_dot_count(b)
+        if da != db { return da < db }
+        return qr_str_less(a, b)
+    })
+    let mut canonical = HashMap[String, String].new()
+    let mut mod_exports_idx = HashMap[String, i64].new()
+    let mut mod_exports_list = qr_mod_buckets_new()
+
+    let mut all_entries = Vec[QrModEntry].new()
+    let mut seen_pair = HashMap[String, bool].new()
+
+    for m in mod_names.as_slice() {
+        let entry_rel = qr_get_str(modules, m) ?? { continue }
+        let entry_si = qr_get_i64(source_idx, entry_rel) ?? { continue }
+        let pkg = sources.as_slice()[entry_si].pkg
+        // signatures_in_module BFS/DFS
+        let mut pending = Vec[String].new()
+        pending.push(entry_rel)
+        let mut visited = HashMap[String, bool].new()
+        let mut sigs = Vec[QrExport].new()
+        let mut sig_seen = HashMap[String, bool].new()
+        while !pending.is_empty() {
+            let cur_rel = pending.pop() ?? { break }
+            if visited.contains(cur_rel) { continue }
+            let cur_si = qr_get_i64(source_idx, cur_rel) ?? { continue }
+            let cur_src = sources.as_slice()[cur_si]
+            if cur_src.pkg != pkg { continue }
+            let _ = visited.insert(cur_rel, true)
+            let ee = cur_src.exp_start + cur_src.exp_len
+            for ei in cur_src.exp_start..ee {
+                let e = all_src_exps.as_slice()[ei]
+                let ek = qr_export_key(e)
+                if !sig_seen.contains(ek) {
+                    let _ = sig_seen.insert(ek, true)
+                    sigs.push(e)
+                }
+            }
+            let parent = host_path_dirname(cur_rel)
+            let ie = cur_src.imp_start + cur_src.imp_len
+            for ii in cur_src.imp_start..ie {
+                let imp = all_src_imps.as_slice()[ii]
+                if (starts_with(imp, "std.") || starts_with(imp, "x.")) {
+                    if let Some(target_rel) = qr_get_str(modules, imp) { pending.push(target_rel) }
+                } else if !contains(imp, ".") {
+                    pending.push(parent + "/" + imp + "/" + imp + ".kova")
+                    pending.push(parent + "/" + imp + ".kova")
+                }
+            }
+        }
+        sigs.sort_by(|a: QrExport, b: QrExport| { return qr_export_cmp(a, b) < 0 })
+        if !sigs.is_empty() {
+            let mbi = qr_mod_buckets_alloc(mut mod_exports_list)
+            let _ = mod_exports_idx.insert(m, mbi)
+            for e in sigs.as_slice() {
+                let id_key = pkg + "\x02" + qr_export_key(e)
+                let canon = if let Some(c) = qr_get_str(canonical, id_key) { c } else {
+                    let _ = canonical.insert(id_key, m)
+                    m
+                }
+                qr_mod_buckets_push(mut mod_exports_list, mbi, QrModEntry { canonical_mod: canon, exp: e })
+                let pk = canon + "\x02" + qr_export_key(e)
+                if !seen_pair.contains(pk) {
+                    let _ = seen_pair.insert(pk, true)
+                    all_entries.push(QrModEntry { canonical_mod: canon, exp: e })
+                }
+            }
+        }
+    }
+
+    all_entries.sort_by(|a: QrModEntry, b: QrModEntry| {
+        if a.canonical_mod != b.canonical_mod { return qr_str_less(a.canonical_mod, b.canonical_mod) }
+        return qr_export_cmp(a.exp, b.exp) < 0
+    })
+
+    // Declarations, owners, traits
+    let mut decl_mod = HashMap[String, String].new()
+    let mut decl_exp = HashMap[String, QrExport].new()
+    let mut decl_syms = Vec[String].new()
+    let mut owner_mods_idx = HashMap[String, i64].new()
+    let mut owner_mods_list = qr_str_buckets_new()
+    let mut traits = HashMap[String, bool].new()
+
+    for pair in all_entries.as_slice() {
+        if pair.exp.owner == "" {
+            let sym = pair.canonical_mod + "." + pair.exp.name
+            if qr_get_str(decl_mod, sym).is_none() { decl_syms.push(sym) }
+            let _ = decl_mod.insert(sym, pair.canonical_mod)
+            let _ = decl_exp.insert(sym, pair.exp)
+            if qr_is_type_kind(pair.exp.kind) {
+                let oi = if let Some(i) = qr_get_i64(owner_mods_idx, pair.exp.name) { i } else {
+                    let ni = qr_str_buckets_alloc(mut owner_mods_list)
+                    let _ = owner_mods_idx.insert(pair.exp.name, ni)
+                    ni
+                }
+                qr_str_buckets_push_unique(mut owner_mods_list, oi, pair.canonical_mod)
+            }
+            if pair.exp.kind == "trait" { let _ = traits.insert(pair.exp.name, true) }
+        }
+    }
+
+    // Tables: exact, domains, keywords, summary, types, implementations
+    let mut exact_tbl = qr_rt_new()
+    let mut dom_tbl = qr_rt_new()
+    let mut kw_tbl = qr_rt_new()
+    let mut sum_tbl = qr_rt_new()
+    let mut typ_tbl = qr_rt_new()
+
+    let mut impl_idx = HashMap[String, i64].new()
+    let mut impl_keys = Vec[String].new()
+    let mut impl_lists = qr_row_buckets_new()
+
+    let mut sugg_idx = HashMap[String, i64].new()
+    let mut sugg_keys = Vec[String].new()
+    let mut sugg_sets = qr_str_set_buckets_new()
+
+    let mut members_idx = HashMap[String, i64].new()
+    let mut members_lists = qr_exp_buckets_new()
+
+    // Attach members (methods, variants, fields)
+    for pair in all_entries.as_slice() {
+        if pair.exp.owner == "" { continue }
+        let mut m = pair.canonical_mod
+        let mut exp = pair.exp
+        let mut in_candidates = false
+        let mut cand_count: i64 = 0
+        let mut only_cand = ""
+        if let Some(oi) = qr_get_i64(owner_mods_idx, exp.owner) {
+            let mut cur = owner_mods_list.heads.as_slice()[oi]
+            while cur >= 0 {
+                let c = owner_mods_list.vals.as_slice()[cur]
+                cand_count += 1
+                if cand_count == 1 { only_cand = c }
+                if c == m { in_candidates = true }
+                cur = owner_mods_list.nexts.as_slice()[cur]
+            }
+        }
+        if !in_candidates && cand_count == 1 { m = only_cand; in_candidates = true }
+        let primitive = qr_is_builtin(exp.owner) && exp.trait_name != ""
+        if !in_candidates && !primitive { continue }
+        let sym = m + "." + exp.owner
+        if exp.trait_name != "" && !traits.contains(exp.trait_name) {
+            if exp.trait_name == "Drop" && exp.name == "drop" {
+                let mi = if let Some(i) = qr_get_i64(members_idx, sym) { i } else {
+                    let ni = qr_exp_buckets_alloc(mut members_lists)
+                    let _ = members_idx.insert(sym, ni)
+                    ni
+                }
+                qr_exp_buckets_push(mut members_lists, mi, exp)
+            }
+            continue
+        }
+        if let Some(parent_exp) = qr_get_exp(decl_exp, sym) {
+            exp = QrExport {
+                owner: exp.owner, name: exp.name, kind: exp.kind, declaration: exp.declaration,
+                trait_name: exp.trait_name, file: exp.file, line: exp.line,
+                experimental: exp.experimental || parent_exp.experimental,
+                unique: parent_exp.unique, annotations: exp.annotations,
+            }
+        }
+        let empty_m = Vec[QrExport].new()
+        let row = qr_build_result(m, exp, empty_m.as_slice(), "", "", if primitive { exp.trait_name } else { exp.owner })?
+        if exp.trait_name != "" && exp.owner != exp.trait_name {
+            let l1 = to_lower("i:" + m + "." + exp.trait_name + "." + exp.owner)
+            let l2 = to_lower("i:" + exp.trait_name + "." + exp.owner)
+            let l3 = to_lower("i:" + exp.trait_name)
+            for lk in [l1, l2, l3] {
+                let ii = if let Some(i) = qr_get_i64(impl_idx, lk) { i } else {
+                    let ni = impl_keys.len()
+                    impl_keys.push(lk)
+                    let _ = qr_row_buckets_alloc(mut impl_lists)
+                    let _ = impl_idx.insert(lk, ni)
+                    ni
+                }
+                qr_row_buckets_push(mut impl_lists, ii, row)
+            }
+        }
+        let mi = if let Some(i) = qr_get_i64(members_idx, sym) { i } else {
+            let ni = qr_exp_buckets_alloc(mut members_lists)
+            let _ = members_idx.insert(sym, ni)
+            ni
+        }
+        qr_exp_buckets_push(mut members_lists, mi, exp)
+        let short_m = exp.owner + "." + exp.name
+        let sk = to_lower(exp.owner)
+        let si = if let Some(i) = qr_get_i64(sugg_idx, sk) { i } else {
+            let ni = sugg_keys.len()
+            sugg_keys.push(sk)
+            let _ = qr_str_set_buckets_alloc(mut sugg_sets)
+            let _ = sugg_idx.insert(sk, ni)
+            ni
+        }
+        qr_str_set_buckets_insert(mut sugg_sets, si, short_m)
+        let dkey = row.symbol + "\x01" + exp.trait_name + "\x01" + qr_export_sig(exp)
+        qr_rt_put(mut exact_tbl, to_lower(row.symbol), dkey, row)
+        qr_rt_put(mut exact_tbl, to_lower(short_m), dkey, row)
+    }
+
+    // Build cards for all declarations
+    decl_syms.sort_by(|a: String, b: String| { return qr_str_less(a, b) })
+    let mut cards = HashMap[String, QrRow].new()
+    for sym in decl_syms.as_slice() {
+        let m = qr_get_str(decl_mod, sym) ?? { continue }
+        let exp = qr_get_exp(decl_exp, sym) ?? { continue }
+        let mems_vec = if let Some(mi) = qr_get_i64(members_idx, sym) {
+            qr_exp_buckets_collect(members_lists, mi)
+        } else {
+            Vec[QrExport].new()
+        }
+        let row = qr_build_result(m, exp, mems_vec.as_slice(), "", "", "")?
+        let _ = cards.insert(sym, row)
+    }
+
+    // Index cards in exact, types, keywords, suggestions
+    for sym in decl_syms.as_slice() {
+        let row = qr_get_row(cards, sym) ?? { continue }
+        let exp = qr_get_exp(decl_exp, sym) ?? { continue }
+        let len_key = i64_text(str_len(exp.name))
+        let si = if let Some(i) = qr_get_i64(sugg_idx, len_key) { i } else {
+            let ni = sugg_keys.len()
+            sugg_keys.push(len_key)
+            let _ = qr_str_set_buckets_alloc(mut sugg_sets)
+            let _ = sugg_idx.insert(len_key, ni)
+            ni
+        }
+        qr_str_set_buckets_insert(mut sugg_sets, si, exp.name)
+        for k in [to_lower(sym), to_lower(exp.name)] {
+            qr_rt_put(mut exact_tbl, k, sym, row)
+            if qr_is_type_kind(exp.kind) {
+                qr_rt_put(mut typ_tbl, k, sym, row)
+            }
+        }
+        let ws = qr_words(exp.name)
+        let mut joined = ""
+        for i in 0..ws.len() {
+            let w = ws.as_slice()[i]
+            qr_rt_put(mut kw_tbl, w, sym, row)
+            if i > 0 { joined = joined + " " }
+            joined = joined + w
+        }
+        if joined != "" { qr_rt_put(mut kw_tbl, joined, sym, row) }
+        if let Some(mi) = qr_get_i64(members_idx, sym) {
+            let mut mcur = members_lists.heads.as_slice()[mi]
+            while mcur >= 0 {
+                let mem = members_lists.vals.as_slice()[mcur]
+                mcur = members_lists.nexts.as_slice()[mcur]
+                if mem.trait_name == "Drop" { continue }
+                let mws = qr_words(mem.name)
+                for mw in mws.as_slice() {
+                    qr_rt_put_default(mut kw_tbl, mw, sym, row)
+                }
+            }
+        }
+    }
+
+    // Core packages (TIER1_FREEZE)
+    let mut core_pkgs = HashMap[String, bool].new()
+    for p in manifest.pkg_names.as_slice() {
+        if (qr_get_str(manifest.tiers, p) ?? { "" }) == "TIER1_FREEZE" {
+            let _ = core_pkgs.insert(p, true)
+        }
+    }
+
+    // Domain & facade aliases
+    for m in mod_names.as_slice() {
+        let Some(mei) = qr_get_i64(mod_exports_idx, m) else { continue }
+        let mut paths_set = HashMap[String, bool].new()
+        let mut paths = Vec[String].new()
+        let mut pcur = mod_exports_list.heads.as_slice()[mei]
+        while pcur >= 0 {
+            let pair = mod_exports_list.vals.as_slice()[pcur]
+            pcur = mod_exports_list.nexts.as_slice()[pcur]
+            let n = if pair.exp.owner != "" { pair.exp.owner } else { pair.exp.name }
+            let p = pair.canonical_mod + "." + n
+            if cards.contains(p) && !paths_set.contains(p) {
+                let _ = paths_set.insert(p, true)
+                paths.push(p)
+            }
+        }
+        paths.sort_by(|a: String, b: String| { return qr_str_less(a, b) })
+        let mparts = split_vec(m, ".")
+        let pkg = if mparts.len() >= 2 { mparts.as_slice()[0] + "." + mparts.as_slice()[1] } else { m }
+        let ml = to_lower(m)
+        let secondary = if starts_with(m, "x.") { pkg } else { to_lower(str_slice(m, 4, str_len(m))) }
+        for sym in paths.as_slice() {
+            let row = qr_get_row(cards, sym) ?? { continue }
+            qr_rt_put(mut dom_tbl, ml, sym, row)
+            qr_rt_put(mut dom_tbl, secondary, sym, row)
+            let short_n = (qr_get_exp(decl_exp, sym) ?? { continue }).name
+            let alias = to_lower(m + "." + short_n)
+            qr_rt_put(mut exact_tbl, alias, sym, row)
+            if qr_is_type_kind(row.kind) {
+                qr_rt_put(mut typ_tbl, alias, sym, row)
+            }
+            if let Some(mi) = qr_get_i64(members_idx, sym) {
+                let mut mcur = members_lists.heads.as_slice()[mi]
+                while mcur >= 0 {
+                    let mem = members_lists.vals.as_slice()[mcur]
+                    mcur = members_lists.nexts.as_slice()[mcur]
+                    let mk = to_lower(sym + "." + mem.name)
+                    let ak = alias + "." + to_lower(mem.name)
+                    if let Some(src_ei) = qr_get_i64(exact_tbl.b_idx, mk) {
+                        let mut copied_keys = Vec[String].new()
+                        let mut copied_rows = Vec[QrRow].new()
+                        let mut ecur = exact_tbl.b_head.as_slice()[src_ei]
+                        while ecur >= 0 {
+                            copied_keys.push(exact_tbl.node_dkey.as_slice()[ecur])
+                            copied_rows.push(exact_tbl.node_row.as_slice()[ecur])
+                            ecur = exact_tbl.node_next.as_slice()[ecur]
+                        }
+                        for ci in 0..copied_keys.len() {
+                            qr_rt_put(mut exact_tbl, ak, copied_keys.as_slice()[ci], copied_rows.as_slice()[ci])
+                        }
+                    }
+                }
+            }
+        }
+        if core_pkgs.contains(pkg) {
+            let stripped = if starts_with(m, "std.") { str_slice(m, 4, str_len(m)) } else { m }
+            let mws = qr_words(stripped)
+            let mrow = qr_module_row(pkg, exp_mods.contains(pkg))
+            for w in mws.as_slice() {
+                qr_rt_put(mut sum_tbl, w, pkg, mrow)
+            }
+        }
+    }
+
+    // Summary from keywords
+    for ki in 0..kw_tbl.b_keys.len() {
+        let key = kw_tbl.b_keys.as_slice()[ki]
+        let mut cur = kw_tbl.b_head.as_slice()[ki]
+        while cur >= 0 {
+            let row = kw_tbl.node_row.as_slice()[cur]
+            cur = kw_tbl.node_next.as_slice()[cur]
+            let mparts = split_vec(row.module_name, ".")
+            let mut pkg = if mparts.len() >= 2 { mparts.as_slice()[0] + "." + mparts.as_slice()[1] } else { row.module_name }
+            if core_pkgs.contains(pkg) {
+                if qr_get_i64(mod_exports_idx, pkg).is_none() { pkg = row.module_name }
+                let mrow = qr_module_row(pkg, exp_mods.contains(pkg))
+                qr_rt_put(mut sum_tbl, key, pkg, mrow)
+            }
+        }
+    }
+
+    // Rosetta aliases
+    let mut akeys = Vec[String].new()
+    let mut avals = Vec[String].new()
+    qr_alias_pairs(mut akeys, mut avals)
+    for i in 0..akeys.len() {
+        let alias = akeys.as_slice()[i]
+        let sym = avals.as_slice()[i]
+        let Some(card_row) = qr_get_row(cards, sym) else {
+            return Err("Rosetta alias '" + alias + "' cannot import " + sym)
+        }
+        if alias == "json" || alias == "http" || alias == "regex" {
+            if let Some(di) = qr_get_i64(dom_tbl.b_idx, alias) {
+                let mut cur = dom_tbl.b_head.as_slice()[di]
+                while cur >= 0 {
+                    qr_rt_put(mut exact_tbl, alias, dom_tbl.node_dkey.as_slice()[cur], dom_tbl.node_row.as_slice()[cur])
+                    cur = dom_tbl.node_next.as_slice()[cur]
+                }
+            }
+        } else {
+            qr_rt_replace(mut exact_tbl, alias, sym, card_row)
+        }
+    }
+
+    // Compiler surface: select -> std.sync.Channel
+    if !qr_parser_has_kw(root, "select") {
+        return Err("Compiler surface 'select' is missing or has an invalid std entry point")
+    }
+    let sel_sym = "std.sync.Channel"
+    let sel_mod = qr_get_str(decl_mod, sel_sym) ?? { return Err("Compiler surface 'select' missing Channel") }
+    let sel_exp = qr_get_exp(decl_exp, sel_sym) ?? { return Err("Compiler surface 'select' missing Channel") }
+    let sel_mems = if let Some(mi) = qr_get_i64(members_idx, sel_sym) {
+        qr_exp_buckets_collect(members_lists, mi)
+    } else {
+        Vec[QrExport].new()
+    }
+    let sel_row = qr_build_result(sel_mod, sel_exp, sel_mems.as_slice(),
+        "fn receive(ch: Channel[i64]) -> i64 { return select { v = recv(ch) => { v catch { -1 } } } }",
+        "recv", "")?
+    qr_rt_replace(mut exact_tbl, "select", sel_sym, sel_row)
+
+    // Assemble final dir entries
+    let mut dir_entries = Vec[QrDirEntry].new()
+    let mut dir_rows = Vec[QrRow].new()
+    let mut present_keys = HashMap[String, bool].new()
+    let mut examples_seen = HashMap[String, bool].new()
+    let mut examples_keys = Vec[String].new()
+    let mut recipe_sym_seen = HashMap[String, bool].new()
+    let mut cards_for_recipes = Vec[QrRow].new()
+
+    // Implementations
+    for ii in 0..impl_keys.len() {
+        let key = impl_keys.as_slice()[ii]
+        let mut grp = Vec[QrRow].new()
+        let mut icur = impl_lists.heads.as_slice()[ii]
+        while icur >= 0 {
+            grp.push(impl_lists.vals.as_slice()[icur])
+            icur = impl_lists.nexts.as_slice()[icur]
+        }
+        grp.sort_by(|a: QrRow, b: QrRow| { return qr_row_rank_less(a, b) })
+        let _ = present_keys.insert(key, true)
+        let row_start = dir_rows.len()
+        for r in grp.as_slice() { dir_rows.push(r) }
+        dir_entries.push(QrDirEntry {
+            key: key, is_string: false, str_val: "",
+            row_start: row_start, row_len: grp.len(),
+        })
+    }
+
+    qr_emit_row_table("e:", exact_tbl, false,
+        mut present_keys, mut examples_seen, mut examples_keys, mut recipe_sym_seen, mut cards_for_recipes, mut dir_entries, mut dir_rows)
+    qr_emit_row_table("d:", dom_tbl, true,
+        mut present_keys, mut examples_seen, mut examples_keys, mut recipe_sym_seen, mut cards_for_recipes, mut dir_entries, mut dir_rows)
+    qr_emit_row_table("a:", kw_tbl, false,
+        mut present_keys, mut examples_seen, mut examples_keys, mut recipe_sym_seen, mut cards_for_recipes, mut dir_entries, mut dir_rows)
+    qr_emit_row_table("l:", sum_tbl, false,
+        mut present_keys, mut examples_seen, mut examples_keys, mut recipe_sym_seen, mut cards_for_recipes, mut dir_entries, mut dir_rows)
+    qr_emit_row_table("t:", typ_tbl, true,
+        mut present_keys, mut examples_seen, mut examples_keys, mut recipe_sym_seen, mut cards_for_recipes, mut dir_entries, mut dir_rows)
+
+    // Suggestions s:
+    for si in 0..sugg_keys.len() {
+        let key = "s:" + sugg_keys.as_slice()[si]
+        let mut names = Vec[String].new()
+        let mut scur = sugg_sets.heads.as_slice()[si]
+        while scur >= 0 {
+            names.push(sugg_sets.vals.as_slice()[scur])
+            scur = sugg_sets.nexts.as_slice()[scur]
+        }
+        names.sort_by(|a: String, b: String| { return qr_str_less(a, b) })
+        let b = buf_new()
+        for i in 0..names.len() {
+            if i > 0 { buf_push_byte(b, 44) }
+            buf_push_str(b, names.as_slice()[i])
+        }
+        let val = qr_buf_take(b)
+        let _ = present_keys.insert(key, true)
+        dir_entries.push(QrDirEntry { key: key, is_string: true, str_val: val, row_start: 0, row_len: 0 })
+    }
+
+    // Redirects r:
+    for pkg in manifest.pkg_names.as_slice() {
+        if starts_with(pkg, "x.") && present_keys.contains("d:" + pkg) {
+            let rk = "r:std." + str_slice(pkg, 2, str_len(pkg))
+            dir_entries.push(QrDirEntry { key: rk, is_string: true, str_val: pkg, row_start: 0, row_len: 0 })
+        }
+    }
+    dir_entries.push(QrDirEntry { key: "r:std.extract", is_string: true, str_val: "std.bytes.bitpack", row_start: 0, row_len: 0 })
+    dir_entries.push(QrDirEntry { key: "r:std.bytesize", is_string: true, str_val: "std.bytes.bytesize", row_start: 0, row_len: 0 })
+
+    let mut hkeys = Vec[String].new()
+    let mut hvals = Vec[String].new()
+    qr_hint_pairs(mut hkeys, mut hvals)
+    for i in 0..hkeys.len() {
+        let hk = hkeys.as_slice()[i]
+        let hv = hvals.as_slice()[i]
+        let low = to_lower(hv)
+        if !present_keys.contains("e:" + low) && !present_keys.contains("d:" + low) {
+            return Err("Unknown suggestion " + hv)
+        }
+        dir_entries.push(QrDirEntry { key: "r:" + hk, is_string: true, str_val: hv, row_start: 0, row_len: 0 })
+    }
+
+    return Ok(QrBuiltSurface {
+        dir_entries: move dir_entries, dir_rows: move dir_rows,
+        examples_keys: move examples_keys, cards_for_recipes: move cards_for_recipes,
+    })
+}
+
+fn qr_constraint_bit(tag: String) -> i64 {
+    if tag == "zero_copy" { return 1 }
+    if tag == "no_alloc" { return 2 }
+    if tag == "bounded" { return 4 }
+    if tag == "atomic" { return 8 }
+    return -1
+}
+
+struct QrRecipeDoc {
+    key: String,
+    tags_mask: i64,
+    f0: String,
+    f1: String,
+    f2: String,
+}
+
+fn qr_recipe_sources(root: String) -> Vec[String] {
+    let mut found = Vec[String].new()
+    let std_rec = host_path_join(root, "std/recipes")
+    if let Ok(names) = qr_list_names(std_rec) {
+        for n in names.as_slice() {
+            if ends_with(n, ".kova") { found.push("std/recipes/" + n) }
+        }
+    }
+    let x_dir = host_path_join(root, "x")
+    if let Ok(x_pkgs) = qr_list_names(x_dir) {
+        for pkg in x_pkgs.as_slice() {
+            let rdir = host_path_join(host_path_join(x_dir, pkg), "recipes")
+            if !qr_is_dir(rdir) { continue }
+            if let Ok(rnames) = qr_list_names(rdir) {
+                for rn in rnames.as_slice() {
+                    if ends_with(rn, ".kova") { found.push("x/" + pkg + "/recipes/" + rn) }
+                }
+            }
+        }
+    }
+    found.sort_by(|a: String, b: String| {
+        let ba = host_path_basename(a)
+        let bb = host_path_basename(b)
+        if ba != bb { return qr_str_less(ba, bb) }
+        return qr_str_less(a, b)
+    })
+    return move found
+}
+
+fn qr_split_after_second_space(line: String) -> String {
+    let Some(s1) = find_byte_offset(line, " ", 0) else { return "" }
+    let Some(s2) = find_byte_offset(line, " ", s1 + 1) else { return "" }
+    return str_slice(line, s2 + 1, str_len(line))
+}
+
+fn qr_build_recipes(root: String, cards_in: []QrRow, sdk: String) -> Result[(String, String), String] {
+    let mut cards = Vec[QrRow].with_capacity(cards_in.len())
+    for r in cards_in { cards.push(r) }
+    let mut entries = Vec[QrDirEntry].new()
+    let mut entry_rows = Vec[QrRow].new()
+    let mut seen_recipes = HashMap[String, bool].new()
+    let mut docs = Vec[QrRecipeDoc].new()
+
+    let files = qr_recipe_sources(root)
+    for rel in files.as_slice() {
+        let content = driver_tool_read(host_path_join(root, rel))?
+        let Some(split_pos) = find_byte_offset(content, "package main", 0) else {
+            return Err("Invalid recipe header in " + rel)
+        }
+        let header = trim(str_slice(content, 0, split_pos))
+        let code = str_slice(content, split_pos + 12, str_len(content))
+        let hlines = split_vec(header, "\n")
+        if hlines.len() < 3 { return Err("Invalid recipe header lines in " + rel) }
+        let name = qr_split_after_second_space(trim(hlines.as_slice()[0]))
+        let contract_text = qr_split_after_second_space(trim(hlines.as_slice()[1]))
+        let terms = qr_split_after_second_space(trim(hlines.as_slice()[2]))
+        let cparts = split_vec(qr_compact(contract_text), " ")
+        if cparts.len() < 3 { return Err("Invalid recipe contract in " + rel) }
+        let ownership = cparts.as_slice()[0]
+        let movement = cparts.as_slice()[1]
+        let failure = cparts.as_slice()[2]
+        if seen_recipes.contains(name) || !contains(code, "@test(\"" + name + "\")") || contains(code, "std.obs.Counter") {
+            return Err("Invalid recipe: " + name)
+        }
+        let _ = seen_recipes.insert(name, true)
+        let mut mask: i64 = 0
+        let mut tags_csv = ""
+        let mut tags_space = ""
+        for ti in 3..cparts.len() {
+            let tag = cparts.as_slice()[ti]
+            let bit = qr_constraint_bit(tag)
+            if bit < 0 { return Err("Unknown constraint tag: " + tag) }
+            mask += bit
+            if tags_csv != "" { tags_csv = tags_csv + ","; tags_space = tags_space + " " }
+            tags_csv = tags_csv + tag
+            tags_space = tags_space + tag
+        }
+        let rs = entry_rows.len()
+        entry_rows.push(QrRow {
+            symbol: name, id: name, kind: "recipe", module_name: "", scope: "",
+            stability: if starts_with(name, "x.") { "x" } else { "stable" },
+            file: "", line: 0, has_card: false, card_json: "", rendered: "",
+            signature: "", import_line: "", owner: "", has_owner: false, trait_name: "",
+            ownership: ownership, constructor_decl: "", has_constructor: false,
+            members_json: "[]", fields_json: "[]",
+            is_recipe: true, constraints_csv: tags_csv,
+            contract_0: ownership, contract_1: movement, contract_2: failure,
+            has_custom_contract: true, code_body: "package main" + code,
+        })
+        entries.push(QrDirEntry { key: "p:" + name, is_string: false, str_val: "", row_start: rs, row_len: 1 })
+        docs.push(QrRecipeDoc { key: name, tags_mask: mask, f0: name, f1: terms, f2: tags_space })
+    }
+    let recipe_count = docs.len()
+
+    // Alias reverse map (preserving ALIASES insertion order)
+    let mut akeys = Vec[String].new()
+    let mut avals = Vec[String].new()
+    qr_alias_pairs(mut akeys, mut avals)
+    let mut alias_by_sym = HashMap[String, String].new()
+    for i in 0..akeys.len() {
+        let a = akeys.as_slice()[i]
+        let s = avals.as_slice()[i]
+        let prev = qr_get_str(alias_by_sym, s) ?? { "" }
+        let _ = alias_by_sym.insert(s, if prev == "" { a } else { prev + " " + a })
+    }
+
+    cards.sort_by(|a: QrRow, b: QrRow| { return qr_row_rank_less(a, b) })
+    for row in cards.as_slice() {
+        let mut dot = str_len(row.symbol) - 1
+        while dot > 0 && str_at(row.symbol, dot) != 46 { dot -= 1 }
+        let short_n = if dot > 0 { str_slice(row.symbol, dot + 1, str_len(row.symbol)) } else { row.symbol }
+        let aliases_str = qr_get_str(alias_by_sym, row.symbol) ?? { "" }
+        docs.push(QrRecipeDoc {
+            key: to_lower(row.symbol), tags_mask: 0,
+            f0: short_n + " " + to_lower(short_n), f1: aliases_str, f2: row.module_name,
+        })
+    }
+
+    // BM25F scoring per group
+    let mut posting_idx = HashMap[String, i64].new()
+    let mut posting_terms = Vec[String].new()
+    let mut posting_hits = qr_str_buckets_new()
+    let mut descriptors = Vec[String].new()
+
+    for grp_i in 0..2 {
+        let g_start = if grp_i == 0 { 0 } else { recipe_count }
+        let g_end = if grp_i == 0 { recipe_count } else { docs.len() }
+        let g_len = g_end - g_start
+        if g_len <= 0 { continue }
+
+        let mut c0_map = HashMap[String, i64].new()
+        let mut c1_map = HashMap[String, i64].new()
+        let mut c2_map = HashMap[String, i64].new()
+        let mut doc_terms = qr_str_set_buckets_new()
+        let mut len0_list = Vec[i64].new()
+        let mut len1_list = Vec[i64].new()
+        let mut len2_list = Vec[i64].new()
+        let mut df = HashMap[String, i64].new()
+
+        let mut sum0: i64 = 0
+        let mut sum1: i64 = 0
+        let mut sum2: i64 = 0
+        for di in g_start..g_end {
+            let doc = docs.as_slice()[di]
+            let off = di - g_start
+            let ob = qr_str_set_buckets_alloc(mut doc_terms)
+            let pfx = i64_text(off) + "\x1f"
+            let t0 = qr_intent_terms(doc.f0)
+            for t in t0.as_slice() {
+                let k = pfx + t
+                let _ = c0_map.insert(k, (qr_get_i64(c0_map, k) ?? { 0 }) + 1)
+                qr_str_set_buckets_insert(mut doc_terms, ob, t)
+            }
+            let t1 = qr_intent_terms(doc.f1)
+            for t in t1.as_slice() {
+                let k = pfx + t
+                let _ = c1_map.insert(k, (qr_get_i64(c1_map, k) ?? { 0 }) + 1)
+                qr_str_set_buckets_insert(mut doc_terms, ob, t)
+            }
+            let t2 = qr_intent_terms(doc.f2)
+            for t in t2.as_slice() {
+                let k = pfx + t
+                let _ = c2_map.insert(k, (qr_get_i64(c2_map, k) ?? { 0 }) + 1)
+                qr_str_set_buckets_insert(mut doc_terms, ob, t)
+            }
+            sum0 += t0.len(); sum1 += t1.len(); sum2 += t2.len()
+            len0_list.push(t0.len()); len1_list.push(t1.len()); len2_list.push(t2.len())
+            let mut ucur = doc_terms.heads.as_slice()[ob]
+            while ucur >= 0 {
+                let u = doc_terms.vals.as_slice()[ucur]
+                let _ = df.insert(u, (qr_get_i64(df, u) ?? { 0 }) + 1)
+                ucur = doc_terms.nexts.as_slice()[ucur]
+            }
+        }
+        let gf = builtin.to[f64](g_len)
+        let mean0 = if builtin.to[f64](sum0) / gf > 1.0 { builtin.to[f64](sum0) / gf } else { 1.0 }
+        let mean1 = if builtin.to[f64](sum1) / gf > 1.0 { builtin.to[f64](sum1) / gf } else { 1.0 }
+        let mean2 = if builtin.to[f64](sum2) / gf > 1.0 { builtin.to[f64](sum2) / gf } else { 1.0 }
+
+        for offset in 0..g_len {
+            let number = g_start + offset
+            let doc = docs.as_slice()[number]
+            let mut ut = Vec[String].new()
+            let mut ucur = doc_terms.heads.as_slice()[offset]
+            while ucur >= 0 {
+                ut.push(doc_terms.vals.as_slice()[ucur])
+                ucur = doc_terms.nexts.as_slice()[ucur]
+            }
+            ut.sort_by(|a: String, b: String| { return qr_str_less(a, b) })
+            descriptors.push(doc.key + ":" + i64_text(doc.tags_mask) + ":" + i64_text(ut.len()))
+            let d0 = 0.5 + 0.5 * builtin.to[f64](len0_list.as_slice()[offset]) / mean0
+            let d1 = 0.5 + 0.5 * builtin.to[f64](len1_list.as_slice()[offset]) / mean1
+            let d2 = 0.5 + 0.5 * builtin.to[f64](len2_list.as_slice()[offset]) / mean2
+            let vs_head = if let Some(vp) = find_byte_offset(doc.key, "-vs-", 0) {
+                str_slice(doc.key, 0, vp)
+            } else { doc.key }
+            let pfx = i64_text(offset) + "\x1f"
+            for term in ut.as_slice() {
+                let k = pfx + term
+                let f0 = builtin.to[f64](qr_get_i64(c0_map, k) ?? { 0 })
+                let f1 = builtin.to[f64](qr_get_i64(c1_map, k) ?? { 0 })
+                let f2 = builtin.to[f64](qr_get_i64(c2_map, k) ?? { 0 })
+                let tf = 4.0 * f0 / d0 + 3.0 * f1 / d1 + 1.0 * f2 / d2
+                let dft = builtin.to[f64](qr_get_i64(df, term) ?? { 0 })
+                let idf = unsafe { log((gf + 1.0) / (dft + 0.5)) }
+                let mut score = qr_round_half_to_even(100.0 * idf * 2.2 * tf / (1.2 + tf))
+                if number < recipe_count && term != vs_head { score *= 6 }
+                let pi = if let Some(i) = qr_get_i64(posting_idx, term) { i } else {
+                    let ni = posting_terms.len()
+                    posting_terms.push(term)
+                    let _ = qr_str_buckets_alloc(mut posting_hits)
+                    let _ = posting_idx.insert(term, ni)
+                    ni
+                }
+                qr_str_buckets_push(mut posting_hits, pi, i64_text(number) + ":" + i64_text(score))
+            }
+        }
+    }
+
+    let dbuf = buf_new()
+    for i in 0..descriptors.len() {
+        if i > 0 { buf_push_byte(dbuf, 44) }
+        buf_push_str(dbuf, descriptors.as_slice()[i])
+    }
+    entries.push(QrDirEntry { key: "n:docs", is_string: true, str_val: qr_buf_take(dbuf), row_start: 0, row_len: 0 })
+    entries.push(QrDirEntry { key: "n:recipes", is_string: true, str_val: i64_text(recipe_count), row_start: 0, row_len: 0 })
+    for pi in 0..posting_terms.len() {
+        let hb = buf_new()
+        let mut hcur = posting_hits.heads.as_slice()[pi]
+        let mut hc: i64 = 0
+        while hcur >= 0 {
+            if hc > 0 { buf_push_byte(hb, 44) }
+            buf_push_str(hb, posting_hits.vals.as_slice()[hcur])
+            hc += 1
+            hcur = posting_hits.nexts.as_slice()[hcur]
+        }
+        entries.push(QrDirEntry {
+            key: "w:" + posting_terms.as_slice()[pi], is_string: true,
+            str_val: qr_buf_take(hb), row_start: 0, row_len: 0,
+        })
+    }
+    return qr_index_bytes(entries.as_slice(), entry_rows.as_slice(), sdk)
+}
+
+fn qr_build_doc_examples(examples_in: []String) -> String {
+    let mut examples_keys = Vec[String].with_capacity(examples_in.len())
+    for ek in examples_in { examples_keys.push(ek) }
+    examples_keys.sort_by(|a: String, b: String| { return qr_str_less(a, b) })
+    let mut mod_order = Vec[String].new()
+    let mut mod_idx = HashMap[String, i64].new()
+    let mut mod_imps = qr_str_buckets_new()
+    let mut mod_exs = qr_str_buckets_new()
+
+    for ek in examples_keys.as_slice() {
+        let Some(sep) = find_byte_offset(ek, "\x01", 0) else { continue }
+        let imp = str_slice(ek, 0, sep)
+        let ex = str_slice(ek, sep + 1, str_len(ek))
+        let mod_name = if let Some(b) = find_byte_offset(imp, ".{", 0) { str_slice(imp, 0, b) } else { imp }
+        let mi = if let Some(i) = qr_get_i64(mod_idx, mod_name) { i } else {
+            let ni = mod_order.len()
+            mod_order.push(mod_name)
+            let _ = qr_str_buckets_alloc(mut mod_imps)
+            let _ = qr_str_buckets_alloc(mut mod_exs)
+            let _ = mod_idx.insert(mod_name, ni)
+            ni
+        }
+        qr_str_buckets_push(mut mod_imps, mi, imp)
+        qr_str_buckets_push(mut mod_exs, mi, ex)
+    }
+    let out = buf_new()
+    for mi in 0..mod_order.len() {
+        if mi > 0 { buf_push_str(out, "\n///\n") }
+        let mut seen_imp = HashMap[String, bool].new()
+        buf_push_str(out, "/// ```kova,no_run\n")
+        let mut icur = mod_imps.heads.as_slice()[mi]
+        while icur >= 0 {
+            let imp = mod_imps.vals.as_slice()[icur]
+            icur = mod_imps.nexts.as_slice()[icur]
+            if !seen_imp.contains(imp) {
+                let _ = seen_imp.insert(imp, true)
+                buf_push_str(out, "/// " + imp + "\n")
+            }
+        }
+        let mut ecur = mod_exs.heads.as_slice()[mi]
+        let mut idx: i64 = 0
+        while ecur >= 0 {
+            let ex = mod_exs.vals.as_slice()[ecur]
+            ecur = mod_exs.nexts.as_slice()[ecur]
+            let line = if starts_with(ex, "fn ") {
+                let (_, fn_end) = qr_read_ident(ex, 3, str_len(ex))
+                "fn query_example_" + i64_text(idx) + str_slice(ex, fn_end, str_len(ex))
+            } else {
+                "fn query_example_" + i64_text(idx) + "() { " + ex + " }"
+            }
+            buf_push_str(out, "/// " + line + "\n")
+            idx += 1
+        }
+        buf_push_str(out, "/// ```")
+    }
+    buf_push_byte(out, 10)
+    return qr_buf_take(out)
+}
+
+pub fn driver_query_argv_is_reindex(argv: []String) -> bool {
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "--reindex" || arg == "--check-index" { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn driver_query_reindex_usage() -> String {
+    return "Usage: kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n" +
+        "       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
+}
+
+fn qr_publish(path: String, data: String) -> Result[void, String] {
+    let abs = hps_absolute(path)
+    if !hps_create_directory(host_path_dirname(abs)) {
+        return Err("cannot create directory for " + abs)
+    }
+    return driver_tool_write(abs, data)
+}
+
+pub fn driver_query_reindex_cli(argv: []String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut root_arg = "."
+    let mut out_path = ""
+    let mut doc_examples_path = ""
+    let mut update_fingerprints = false
+    let mut check_only = false
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv[i]
+        i += 1
+        if arg == "--help" || arg == "-h" { return driver_write(driver_query_reindex_usage(), out, DRIVER_SUCCESS) }
+        if arg == "--reindex" { continue }
+        if arg == "--check-index" || arg == "--check" { check_only = true; continue }
+        if arg == "--update-fingerprints" { update_fingerprints = true; continue }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name == "--root" || name == "--out" || name == "--doc-examples" {
+            let val = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+                if i >= argv.len() { return driver_write("kova query --reindex: missing value for " + name + "\n", err, DRIVER_USAGE) }
+                let v = argv[i]; i += 1; v
+            }
+            if val == "" { return driver_write("kova query --reindex: empty value for " + name + "\n", err, DRIVER_USAGE) }
+            if name == "--root" { root_arg = val }
+            else if name == "--out" { out_path = val }
+            else if name == "--doc-examples" { doc_examples_path = val }
+            continue
+        }
+        return driver_write("kova query --reindex: unknown option " + arg + "\n", err, DRIVER_USAGE)
+    }
+    let fingerprints_only = update_fingerprints && out_path == "" && doc_examples_path == ""
+    if !check_only && !fingerprints_only && (out_path == "" || doc_examples_path == "") {
+        return driver_write("kova query --reindex: --out and --doc-examples are required together for index generation (or pass --update-fingerprints)\n", err, DRIVER_USAGE)
+    }
+    let root = hps_real(root_arg)
+    if root == "" {
+        return driver_write("kova query --reindex: root does not exist: " + root_arg + "\n", err, DRIVER_USAGE)
+    }
+    let version = qr_extract_stage1_version(root) catch e {
+        return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let surface = qr_build_surface(root) catch e {
+        return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let (symbols_data, symbols_fp) = qr_index_bytes(surface.dir_entries.as_slice(), surface.dir_rows.as_slice(), version) catch e {
+        return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let sdk = version + "-" + symbols_fp
+    let (recipes_data, recipes_fp) = qr_build_recipes(root, surface.cards_for_recipes.as_slice(), sdk) catch e {
+        return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    if str_len(symbols_data) > QR_SYMBOLS_BUDGET || str_len(recipes_data) > QR_RECIPES_BUDGET {
+        return driver_write("kova query --reindex: Query index budget exceeded: " +
+            i64_text(str_len(symbols_data)) + ", " + i64_text(str_len(recipes_data)) + "\n", err, DRIVER_FAILURE)
+    }
+    let constants_path = host_path_join(root, "compiler/query_fingerprints.kova")
+    let expected = "// Generated by kova query --reindex --update-fingerprints\n" +
+        "package kova_stage1\n\n" +
+        "pub const QUERY_SYMBOLS: String = \"" + symbols_fp + "\"\n" +
+        "pub const QUERY_RECIPES: String = \"" + recipes_fp + "\"\n"
+    if check_only {
+        let actual = driver_tool_read(constants_path) catch { "" }
+        if !contains(actual, "pub const QUERY_SYMBOLS: String = \"" + symbols_fp + "\"") ||
+           !contains(actual, "pub const QUERY_RECIPES: String = \"" + recipes_fp + "\"") {
+            return driver_write("kova query --check-index: stale compiler/query_fingerprints.kova (expected symbols=" +
+                symbols_fp + ", recipes=" + recipes_fp + "), rerun `kova query --reindex --update-fingerprints`\n",
+                err, DRIVER_FAILURE)
+        }
+        if out_path != "" {
+            let existing_sym = driver_tool_read(out_path) catch { "" }
+            if existing_sym != symbols_data {
+                return driver_write("kova query --check-index: stale symbol index at " + out_path + "\n", err, DRIVER_FAILURE)
+            }
+            let rec_path = host_path_join(host_path_dirname(out_path), "std_query_recipes.index")
+            let existing_rec = driver_tool_read(rec_path) catch { "" }
+            if existing_rec != recipes_data {
+                return driver_write("kova query --check-index: stale recipe index at " + rec_path + "\n", err, DRIVER_FAILURE)
+            }
+        }
+        if doc_examples_path != "" {
+            let examples_data = qr_build_doc_examples(surface.examples_keys.as_slice())
+            let existing_ex = driver_tool_read(doc_examples_path) catch { "" }
+            if existing_ex != examples_data {
+                return driver_write("kova query --check-index: stale doc examples at " + doc_examples_path + "\n", err, DRIVER_FAILURE)
+            }
+        }
+        return driver_write("query index ok (symbols=" + symbols_fp + ", recipes=" + recipes_fp + ")\n", out, DRIVER_SUCCESS)
+    }
+    if update_fingerprints || fingerprints_only {
+        let existing_fp = driver_tool_read(constants_path) catch { "" }
+        if existing_fp != expected {
+            qr_publish(constants_path, expected) catch e {
+                return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+            }
+        }
+        if fingerprints_only { return DRIVER_SUCCESS }
+    } else {
+        let actual = driver_tool_read(constants_path) catch { "" }
+        if !contains(actual, "pub const QUERY_SYMBOLS: String = \"" + symbols_fp + "\"") ||
+           !contains(actual, "pub const QUERY_RECIPES: String = \"" + recipes_fp + "\"") {
+            return driver_write("kova query --reindex: stale compiler/query_fingerprints.kova, rerun with --update-fingerprints\n",
+                err, DRIVER_USAGE)
+        }
+    }
+    let rec_out = host_path_join(host_path_dirname(out_path), "std_query_recipes.index")
+    qr_publish(rec_out, recipes_data) catch e {
+        return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    qr_publish(out_path, symbols_data) catch e {
+        return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let examples_data = qr_build_doc_examples(surface.examples_keys.as_slice())
+    qr_publish(doc_examples_path, examples_data) catch e {
+        return driver_write("kova query --reindex: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    return DRIVER_SUCCESS
+}

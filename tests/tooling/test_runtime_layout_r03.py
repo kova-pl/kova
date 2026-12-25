@@ -103,7 +103,6 @@ class RuntimeLayoutTests(unittest.TestCase):
             "scripts/check_rt_abi_parity.py",
             "scripts/bootstrap_lock.py",
             "scripts/native_sdk_pack.py",
-            "scripts/kova_dev.py",
             "tests/tooling/test_bootstrap_lock.py",
             "tests/tooling/test_ci_cache_helper.py",
             "tests/tooling/test_kova_dev.py",

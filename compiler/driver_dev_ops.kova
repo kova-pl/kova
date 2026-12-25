@@ -1,0 +1,645 @@
+//! Native developer workflow maintenance commands (`kova dev status|cache-gc|clean|build|test`).
+//! Absorbs active workflows from the retired `scripts/kova_dev.py`.
+package kova_stage1
+
+import runtime_abi
+import build_cas.{build_cas_resolve_root}
+import build_dag.{build_less}
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_unsigned}
+import driver_test_discover.{driver_test_discover_cli}
+import host_platform.{host_os, host_arch, host_file_stamp, host_executable_suffix, hps_absolute, hps_create_directory, hps_real, hps_regular, driver_tool_read}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.process.{Cmd, env_get}
+import std.text.{contains, copy_string, ends_with, find_byte_offset, parse_i64, starts_with, trim}
+import std.time.{Duration}
+
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
+
+pub fn driver_dev_is_ops_subcommand(argv: []String) -> bool {
+    if argv.len() < 3 || argv[1] != "dev" { return false }
+    let sub = argv[2]
+    if sub != "status" && sub != "cache-gc" && sub != "clean" && sub != "build" && sub != "test" {
+        return false
+    }
+    // Preserve `kova dev <file|project>` if a local .kova file or project dir has that exact name.
+    if canonical_file(sub) != "" { return false }
+    if canonical_file(host_path_join(sub, "kova.toml")) != "" { return false }
+    if canonical_file(host_path_join(sub, "keel.toml")) != "" { return false }
+    if canonical_file(host_path_join(sub, "mod.kova")) != "" { return false }
+    if canonical_file(host_path_join(sub, "main.kova")) != "" { return false }
+    if canonical_file(host_path_join(host_path_join(sub, "src"), "main.kova")) != "" { return false }
+    return true
+}
+
+fn dev_ops_host_preset() -> String {
+    let os = host_os()
+    let arch = host_arch()
+    if os == "macos" && (arch == "aarch64" || arch == "arm64") { return "macos-arm64-release" }
+    if os == "windows" { return "windows-x64-release" }
+    return "linux-x64-release"
+}
+
+fn dev_ops_default_cache_dir() -> String {
+    let override_dir = trim(env_get("KOVA_DEV_CACHE_DIR") ?? { "" })
+    if override_dir != "" { return override_dir }
+    let home = trim(env_get("HOME") ?? { env_get("USERPROFILE") ?? { "" } })
+    if home != "" { return host_path_join(home, ".cache/kova/dev-cache") }
+    return ".kova-dev-cache"
+}
+
+fn dev_ops_global_cas_dir(explicit_cache_dir: String) -> String {
+    if explicit_cache_dir != "" {
+        return host_path_join(explicit_cache_dir, "cas")
+    }
+    let resolved = build_cas_resolve_root("", host_os())
+    if resolved.error == "" && resolved.path != "" { return resolved.path }
+    let home = trim(env_get("HOME") ?? { env_get("USERPROFILE") ?? { "" } })
+    if home != "" { return host_path_join(home, ".cache/kova") }
+    return ".kova-cache"
+}
+
+fn dev_ops_is_dir(path: String) -> bool {
+    let fs = unsafe { keel_fs_os_open(path) }
+    if fs == 0 { return false }
+    unsafe { keel_fs_os_destroy(fs) }
+    return true
+}
+
+fn dev_ops_strip_trailing_sep(path: String) -> String {
+    let mut clean = path
+    while str_len(clean) > 1 && (ends_with(clean, "/") || ends_with(clean, "\\")) {
+        clean = str_slice(clean, 0, str_len(clean) - 1)
+    }
+    return clean
+}
+
+fn dev_ops_list_names(path: String) -> Result[Vec[String], String] {
+    let mut names = Vec[String].new()
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 { return Err("cannot enumerate " + path) }
+    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status < 0 { return Err("cannot enumerate " + path) }
+        if status == 0 { break }
+        if name != "." && name != ".." { names.push(name) }
+    }
+    names.sort_by_no_suspend(build_less)
+    return Ok(move names)
+}
+
+fn dev_ops_is_symlink(path: String) -> bool {
+    let clean = dev_ops_strip_trailing_sep(path)
+    if clean == "" || clean == "/" { return false }
+    let mut status = Bytes.try_with_capacity(4) catch { return false }
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    unsafe { *is_link = 0 }
+    let _ = unsafe { keel_rt_host_resolve_leaf(clean, is_link) }
+    return unsafe { *is_link } != 0
+}
+
+fn dev_ops_is_root_path(path: String) -> bool {
+    let clean = dev_ops_strip_trailing_sep(path)
+    if clean == "" || clean == "/" || clean == "\\" { return true }
+    if host_path_dirname(clean) == clean { return true }
+    // Windows drive root like "C:" or "C:/" or "C:\"
+    if str_len(clean) == 2 && str_slice(clean, 1, 2) == ":" { return true }
+    if str_len(clean) == 3 && str_slice(clean, 1, 2) == ":" && (ends_with(clean, "/") || ends_with(clean, "\\")) { return true }
+    return false
+}
+
+fn dev_ops_dir_stats(dir: String) -> (i64, i64) {
+    if !dev_ops_is_dir(dir) { return (0, 0) }
+    let names = dev_ops_list_names(dir) catch { return (0, 0) }
+    let mut total_bytes: i64 = 0
+    let mut total_files: i64 = 0
+    for name in names.as_slice() {
+        let full = host_path_join(dir, name)
+        if dev_ops_is_symlink(full) { continue }
+        if dev_ops_is_dir(full) {
+            let (b, f) = dev_ops_dir_stats(full)
+            total_bytes += b
+            total_files += f
+        } else if hps_regular(full) {
+            let sz = unsafe { keel_rt_host_file_size(full) }
+            if sz > 0 { total_bytes += sz }
+            total_files += 1
+        }
+    }
+    return (total_bytes, total_files)
+}
+
+fn dev_ops_remove_tree(path: String) -> bool {
+    let clean = dev_ops_strip_trailing_sep(path)
+    if dev_ops_is_root_path(clean) { return false }
+    if dev_ops_is_symlink(clean) {
+        if unsafe { keel_remove_file(clean) } == 0 { return true }
+        return unsafe { keel_remove_dir(clean) } == 0
+    }
+    if dev_ops_is_dir(clean) {
+        if let Ok(names) = dev_ops_list_names(clean) {
+            for name in names.as_slice() {
+                let _ = dev_ops_remove_tree(host_path_join(clean, name))
+            }
+        }
+        return unsafe { keel_remove_dir(clean) } == 0
+    }
+    return unsafe { keel_remove_file(clean) } == 0
+}
+
+fn dev_ops_layer_count(cache_dir: String, layer: String) -> i64 {
+    let dir = host_path_join(cache_dir, layer)
+    if !dev_ops_is_dir(dir) { return 0 }
+    let names = dev_ops_list_names(dir) catch { return 0 }
+    return names.len()
+}
+
+fn dev_ops_status(argv: []String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut root_arg = "."
+    let mut preset = ""
+    let mut cache_dir = ""
+    let mut json = false
+    let mut i: i64 = 3
+    while i < argv.len() {
+        let arg = argv[i]; i += 1
+        if arg == "--json" { json = true; continue }
+        if arg == "--help" || arg == "-h" {
+            return driver_write("Usage: kova dev status [--root <dir>] [--preset <name>] [--cache-dir <dir>] [--json]\n", out, DRIVER_SUCCESS)
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name == "--root" || name == "--preset" || name == "--cache-dir" {
+            let val = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+                if i >= argv.len() { return driver_write("kova dev status: missing value for " + name + "\n", err, DRIVER_USAGE) }
+                let v = argv[i]; i += 1; v
+            }
+            if name == "--root" { root_arg = val }
+            else if name == "--preset" { preset = val }
+            else if name == "--cache-dir" { cache_dir = val }
+            continue
+        }
+        return driver_write("kova dev status: unknown option " + arg + "\n", err, DRIVER_USAGE)
+    }
+    let root = hps_real(root_arg)
+    let eff_root = if root != "" { root } else { hps_absolute(root_arg) }
+    let eff_preset = if preset != "" { preset } else { dev_ops_host_preset() }
+    let eff_cache = if cache_dir != "" { hps_absolute(cache_dir) } else { dev_ops_default_cache_dir() }
+    let build_dir = host_path_join(host_path_join(eff_root, "build"), eff_preset)
+    let cas_dir = dev_ops_global_cas_dir(cache_dir)
+    let (cas_bytes, cas_files) = dev_ops_dir_stats(cas_dir)
+    let s0 = dev_ops_layer_count(eff_cache, "stage0")
+    let nsdk = dev_ops_layer_count(eff_cache, "native_sdk")
+    let comp = dev_ops_layer_count(eff_cache, "compiler")
+    let rt = dev_ops_layer_count(eff_cache, "runtime")
+    let receipt_path = host_path_join(build_dir, "bootstrap-receipt.json")
+    let has_receipt = hps_regular(receipt_path)
+    if json {
+        let mut j = JsonBuilder.create()
+        defer j.close()
+        j.begin_object()
+        j.field_i64("schema_version", 1)
+        j.field_str("root", eff_root)
+        j.field_str("preset", eff_preset)
+        j.field_str("build_dir", build_dir)
+        j.field_str("cache_dir", eff_cache)
+        j.begin_field_object("stage0")
+        j.field_str("state", if s0 > 0 { "HIT" } else { "MISS" })
+        j.field_i64("slots", s0)
+        j.end_object()
+        j.begin_field_object("native_sdk")
+        j.field_str("state", if nsdk > 0 { "HIT" } else { "MISS" })
+        j.field_i64("slots", nsdk)
+        j.end_object()
+        j.begin_field_object("compiler")
+        j.field_str("state", if comp > 0 { "HIT" } else { "MISS" })
+        j.field_i64("slots", comp)
+        j.end_object()
+        j.begin_field_object("runtime")
+        j.field_str("state", if rt > 0 { "HIT" } else { "MISS" })
+        j.field_i64("slots", rt)
+        j.end_object()
+        j.begin_field_object("global_cas")
+        j.field_str("path", cas_dir)
+        j.field_str("state", if cas_files > 0 { "HIT" } else { "MISS" })
+        j.field_i64("bytes", cas_bytes)
+        j.field_i64("files", cas_files)
+        j.end_object()
+        j.begin_field_object("receipt")
+        j.field_str("path", receipt_path)
+        j.field_bool("present", has_receipt)
+        j.end_object()
+        j.end_object()
+        return driver_write(j.finish() + "\n", out, DRIVER_SUCCESS)
+    }
+    let text = "preset " + eff_preset + " (" + build_dir + ")\n" +
+        "cache  " + eff_cache + "\n" +
+        (if s0 > 0 { "HIT " } else { "MISS" }) + " stage0     " + i64_text(s0) + " slot(s)\n" +
+        (if nsdk > 0 { "HIT " } else { "MISS" }) + " native_sdk " + i64_text(nsdk) + " slot(s)\n" +
+        (if comp > 0 { "HIT " } else { "MISS" }) + " compiler   " + i64_text(comp) + " slot(s)\n" +
+        (if rt > 0 { "HIT " } else { "MISS" }) + " runtime    " + i64_text(rt) + " slot(s)\n" +
+        "CAS  " + i64_text(cas_bytes) + " bytes in " + i64_text(cas_files) + " files (" + cas_dir + ")\n"
+    return driver_write(text, out, DRIVER_SUCCESS)
+}
+
+fn dev_ops_cache_data_files(dir: String) -> i64 {
+    if !dev_ops_is_dir(dir) { return 0 }
+    let names = dev_ops_list_names(dir) catch { return 0 }
+    let mut total: i64 = 0
+    for name in names.as_slice() {
+        if name == "gc.lock" || name == "gc.active" || name == "gc.schedule" || name == "gc.stamp" || name == "gc.launch" {
+            continue
+        }
+        let full = host_path_join(dir, name)
+        if dev_ops_is_symlink(full) { continue }
+        if dev_ops_is_dir(full) {
+            total += dev_ops_cache_data_files(full)
+        } else if hps_regular(full) {
+            total += 1
+        }
+    }
+    return total
+}
+
+fn dev_ops_cache_gc(argv: []String, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut cache_dir = ""
+    let mut max_mib: i64 = 2048
+    let mut dry_run = false
+    let mut json = false
+    let mut i: i64 = 3
+    while i < argv.len() {
+        let arg = argv[i]; i += 1
+        if arg == "--dry-run" { dry_run = true; continue }
+        if arg == "--json" { json = true; continue }
+        if arg == "--help" || arg == "-h" {
+            return driver_write("Usage: kova dev cache-gc [--cache-dir <dir>] [--max-mib <N>] [--dry-run] [--json]\n", out, DRIVER_SUCCESS)
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name == "--cache-dir" || name == "--max-mib" {
+            let val = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+                if i >= argv.len() { return driver_write("kova dev cache-gc: missing value for " + name + "\n", err, DRIVER_USAGE) }
+                let v = argv[i]; i += 1; v
+            }
+            if name == "--cache-dir" { cache_dir = val }
+            else if name == "--max-mib" {
+                let Some(n) = driver_unsigned(val) else {
+                    return driver_write("kova dev cache-gc: invalid --max-mib value\n", err, DRIVER_USAGE)
+                }
+                max_mib = builtin.lossy_to[i64](n)
+            }
+            continue
+        }
+        return driver_write("kova dev cache-gc: unknown option " + arg + "\n", err, DRIVER_USAGE)
+    }
+    let cas_dir = dev_ops_global_cas_dir(cache_dir)
+    let budget_bytes = max_mib * 1048576
+    let (bytes_before, files_before) = dev_ops_dir_stats(cas_dir)
+    let data_before = dev_ops_cache_data_files(cas_dir)
+    if dry_run {
+        if json {
+            let mut j = JsonBuilder.create(); defer j.close()
+            j.begin_object()
+            j.field_str("status", "dry-run")
+            j.field_str("path", cas_dir)
+            j.field_i64("budget_bytes", budget_bytes)
+            j.field_i64("bytes_before", bytes_before)
+            j.field_i64("bytes_after", bytes_before)
+            j.field_i64("removed_files", 0)
+            j.end_object()
+            return driver_write(j.finish() + "\n", out, DRIVER_SUCCESS)
+        }
+        return driver_write("CAS dry-run: " + i64_text(bytes_before) + " bytes in " + i64_text(files_before) +
+            " files (budget " + i64_text(budget_bytes) + ")\n", out, DRIVER_SUCCESS)
+    }
+    if !dev_ops_is_dir(cas_dir) {
+        if json {
+            let mut j = JsonBuilder.create(); defer j.close()
+            j.begin_object()
+            j.field_str("status", "ok")
+            j.field_str("path", cas_dir)
+            j.field_i64("budget_bytes", budget_bytes)
+            j.field_i64("bytes_before", 0)
+            j.field_i64("bytes_after", 0)
+            j.field_i64("removed_files", 0)
+            j.end_object()
+            return driver_write(j.finish() + "\n", out, DRIVER_SUCCESS)
+        }
+        return driver_write("CAS ok: 0 -> 0 bytes (budget " + i64_text(budget_bytes) + ", removed 0 files)\n", out, DRIVER_SUCCESS)
+    }
+    let host_exe = unsafe { keel_rt_host_executable() }
+    let exe = if host_exe != "" { host_exe } else { compiler }
+    let mut cmd = Cmd.new(exe) catch {
+        return driver_write("kova dev cache-gc: cannot invoke cache gc\n", err, DRIVER_FAILURE)
+    }
+    cmd = cmd.arg("cache").arg("gc")
+        .arg("--global-cache-dir").arg(cas_dir)
+        .arg("--max-bytes").arg(i64_text(budget_bytes))
+        .arg("--target-bytes").arg(i64_text(budget_bytes))
+        .arg("--min-free-bytes").arg("0")
+        .arg("--format").arg("json")
+    let res = (move cmd).output() catch {
+        return driver_write("kova dev cache-gc: cache gc execution failed\n", err, DRIVER_FAILURE)
+    }
+    defer res.drop()
+    if res.exit_code == 75 && !res.signaled {
+        let raw = trim(res.stdout_str() catch { "" })
+        if json {
+            return driver_write((if raw != "" { raw } else { "{\"status\":\"busy\"}" }) + "\n", out, 75)
+        }
+        return driver_write("CAS busy, could not acquire cache lock\n", out, 75)
+    }
+    if res.signaled || res.exit_code != 0 {
+        let code = if res.signaled && res.exit_code == 0 { 128 + res.signal_num } else { res.exit_code }
+        let e = trim(res.stderr_str() catch { "" })
+        return driver_write("kova dev cache-gc: " + (if e != "" { e } else { "cache gc failed" }) + "\n", err, code)
+    }
+    let (bytes_after, _) = dev_ops_dir_stats(cas_dir)
+    let data_after = dev_ops_cache_data_files(cas_dir)
+    let removed = if data_before > data_after { data_before - data_after } else { 0 }
+    if json {
+        let mut j = JsonBuilder.create(); defer j.close()
+        j.begin_object()
+        j.field_str("status", "ok")
+        j.field_str("path", cas_dir)
+        j.field_i64("budget_bytes", budget_bytes)
+        j.field_i64("bytes_before", bytes_before)
+        j.field_i64("bytes_after", bytes_after)
+        j.field_i64("removed_files", removed)
+        j.end_object()
+        return driver_write(j.finish() + "\n", out, DRIVER_SUCCESS)
+    }
+    return driver_write("CAS ok: " + i64_text(bytes_before) + " -> " + i64_text(bytes_after) +
+        " bytes (budget " + i64_text(budget_bytes) + ", removed " + i64_text(removed) + " files)\n",
+        out, DRIVER_SUCCESS)
+}
+
+struct DevOpsSlotEntry {
+    name: String,
+    stamp: i64,
+}
+
+fn dev_ops_prune_layer(cache_dir: String, layer: String, keep: i64) -> i64 {
+    let dir = host_path_join(cache_dir, layer)
+    if !dev_ops_is_dir(dir) { return 0 }
+    let names = dev_ops_list_names(dir) catch { return 0 }
+    if names.len() <= keep { return 0 }
+    let mut slots = Vec[DevOpsSlotEntry].new()
+    for name in names.as_slice() {
+        let full = host_path_join(dir, name)
+        slots.push(DevOpsSlotEntry { name: name, stamp: host_file_stamp(full) })
+    }
+    // Newest first
+    slots.sort_by(|a: DevOpsSlotEntry, b: DevOpsSlotEntry| { return a.stamp > b.stamp })
+    let mut removed: i64 = 0
+    let mut i = keep
+    while i < slots.len() {
+        let full = host_path_join(dir, slots.as_slice()[i].name)
+        if dev_ops_remove_tree(full) { removed += 1 }
+        i += 1
+    }
+    return removed
+}
+
+fn dev_ops_clean(argv: []String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut cache_dir = ""
+    let mut clean_all = false
+    let mut keep: i64 = 3
+    let mut i: i64 = 3
+    while i < argv.len() {
+        let arg = argv[i]; i += 1
+        if arg == "--all" { clean_all = true; continue }
+        if arg == "--help" || arg == "-h" {
+            return driver_write("Usage: kova dev clean [--cache-dir <dir>] [--all] [--keep <N>]\n", out, DRIVER_SUCCESS)
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name == "--cache-dir" || name == "--keep" {
+            let val = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+                if i >= argv.len() { return driver_write("kova dev clean: missing value for " + name + "\n", err, DRIVER_USAGE) }
+                let v = argv[i]; i += 1; v
+            }
+            if name == "--cache-dir" { cache_dir = val }
+            else if name == "--keep" {
+                let Some(n) = driver_unsigned(val) else {
+                    return driver_write("kova dev clean: invalid --keep value\n", err, DRIVER_USAGE)
+                }
+                if n < 1 { return driver_write("kova dev clean: --keep must be at least 1\n", err, DRIVER_USAGE) }
+                keep = builtin.lossy_to[i64](n)
+            }
+            continue
+        }
+        return driver_write("kova dev clean: unknown option " + arg + "\n", err, DRIVER_USAGE)
+    }
+    let eff_cache = if cache_dir != "" { hps_absolute(cache_dir) } else { dev_ops_default_cache_dir() }
+    let home = trim(env_get("HOME") ?? { env_get("USERPROFILE") ?? { "" } })
+    if clean_all {
+        let real_cache = hps_real(eff_cache)
+        let real_home = if home != "" { hps_real(home) } else { "" }
+        if dev_ops_is_root_path(eff_cache) || (real_cache != "" && dev_ops_is_root_path(real_cache)) ||
+           (home != "" && (eff_cache == home || (real_home != "" && real_cache == real_home))) {
+            return driver_write("kova dev clean: refusing to remove " + eff_cache + "\n", err, DRIVER_FAILURE)
+        }
+        let ok = dev_ops_remove_tree(eff_cache)
+        if !ok && (dev_ops_is_dir(eff_cache) || hps_regular(eff_cache) || dev_ops_is_symlink(eff_cache)) {
+            return driver_write("kova dev clean: failed to remove " + eff_cache + "\n", err, DRIVER_FAILURE)
+        }
+        return driver_write("removed " + eff_cache + "\n", out, DRIVER_SUCCESS)
+    }
+    let mut total: i64 = 0
+    for layer in ["compiler", "runtime", "native_sdk", "stage0"] {
+        total += dev_ops_prune_layer(eff_cache, layer, keep)
+    }
+    if total == 0 {
+        return driver_write("clean: nothing to prune\n", out, DRIVER_SUCCESS)
+    }
+    return driver_write("clean: pruned " + i64_text(total) + " stale slot(s)\n", out, DRIVER_SUCCESS)
+}
+
+fn dev_ops_build(argv: []String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut root_arg = "."
+    let mut preset = ""
+    let mut configure = false
+    let mut dry_run = false
+    let mut json = false
+    let mut extra = Vec[String].new()
+    let mut i: i64 = 3
+    while i < argv.len() {
+        let arg = argv[i]; i += 1
+        if arg == "--" {
+            while i < argv.len() { extra.push(argv[i]); i += 1 }
+            break
+        }
+        if arg == "--configure" || arg == "--force" { configure = true; continue }
+        if arg == "--dry-run" { dry_run = true; continue }
+        if arg == "--json" { json = true; continue }
+        if arg == "--no-cache" || arg == "--cold-seed" || arg == "--offline" || arg == "--no-ccache" || arg == "--ensure-ctest" { continue }
+        if arg == "--help" || arg == "-h" {
+            return driver_write("Usage: kova dev build [--root <dir>] [--preset <name>] [--configure] [--dry-run] [--json] [-- <cmake-args...>]\n", out, DRIVER_SUCCESS)
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name == "--root" || name == "--preset" || name == "--cache-dir" {
+            let val = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+                if i >= argv.len() { return driver_write("kova dev build: missing value for " + name + "\n", err, DRIVER_USAGE) }
+                let v = argv[i]; i += 1; v
+            }
+            if name == "--root" { root_arg = val }
+            else if name == "--preset" { preset = val }
+            continue
+        }
+        return driver_write("kova dev build: unknown option " + arg + "\n", err, DRIVER_USAGE)
+    }
+    let root = hps_real(root_arg)
+    if root == "" { return driver_write("kova dev build: root does not exist: " + root_arg + "\n", err, DRIVER_FAILURE) }
+    let eff_preset = if preset != "" { preset } else { dev_ops_host_preset() }
+    let build_dir = host_path_join(host_path_join(root, "build"), eff_preset)
+    let need_cfg = configure || !hps_regular(host_path_join(build_dir, "build.ninja"))
+    if dry_run {
+        if json {
+            let mut j = JsonBuilder.create(); defer j.close()
+            j.begin_object()
+            j.field_str("preset", eff_preset)
+            j.field_str("build_dir", build_dir)
+            j.field_bool("configure", need_cfg)
+            j.field_bool("dry_run", true)
+            j.end_object()
+            return driver_write(j.finish() + "\n", out, DRIVER_SUCCESS)
+        }
+        return driver_write("dry-run: cmake --preset " + eff_preset + " && cmake --build " + build_dir + "\n", out, DRIVER_SUCCESS)
+    }
+    if need_cfg {
+        let mut cfg = Cmd.new("cmake") catch { return driver_write("kova dev build: cannot start cmake\n", err, DRIVER_FAILURE) }
+        cfg = cfg.arg("--preset").arg(eff_preset).cwd(root)
+        cfg.inherit_stdio()
+        let r = (move cfg).output() catch { return driver_write("kova dev build: cmake configure failed\n", err, DRIVER_FAILURE) }
+        defer r.drop()
+        let cfg_code = if r.signaled && r.exit_code == 0 { 128 + r.signal_num } else { r.exit_code }
+        if r.signaled || cfg_code != 0 { return cfg_code }
+    }
+    let mut bld = Cmd.new("cmake") catch { return driver_write("kova dev build: cannot start cmake\n", err, DRIVER_FAILURE) }
+    bld = bld.arg("--build").arg(build_dir)
+    for x in extra.as_slice() { bld = bld.arg(x) }
+    bld = bld.cwd(root)
+    bld.inherit_stdio()
+    let r = (move bld).output() catch { return driver_write("kova dev build: cmake build failed\n", err, DRIVER_FAILURE) }
+    defer r.drop()
+    return if r.signaled && r.exit_code == 0 { 128 + r.signal_num } else { r.exit_code }
+}
+
+fn dev_ops_test(argv: []String, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut root_arg = "."
+    let mut preset = ""
+    let mut parallel: i64 = 0
+    let mut timeout: i64 = 300
+    let mut suite = "all"
+    let mut filter_glob = ""
+    let mut no_build = false
+    let mut i: i64 = 3
+    while i < argv.len() {
+        let arg = argv[i]; i += 1
+        if arg == "--no-build" { no_build = true; continue }
+        if arg == "--help" || arg == "-h" {
+            return driver_write("Usage: kova dev test [--root <dir>] [--preset <name>] [--parallel <N>] [--timeout <S>] [--suite all|ctest|kova] [--filter <glob>] [--no-build]\n", out, DRIVER_SUCCESS)
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name == "--root" || name == "--preset" || name == "--cache-dir" ||
+           name == "--parallel" || name == "--timeout" || name == "--suite" || name == "--filter" {
+            let val = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+                if i >= argv.len() { return driver_write("kova dev test: missing value for " + name + "\n", err, DRIVER_USAGE) }
+                let v = argv[i]; i += 1; v
+            }
+            if name == "--root" { root_arg = val }
+            else if name == "--preset" { preset = val }
+            else if name == "--suite" {
+                if val != "all" && val != "ctest" && val != "kova" {
+                    return driver_write("kova dev test: --suite must be all, ctest, or kova\n", err, DRIVER_USAGE)
+                }
+                suite = val
+            } else if name == "--filter" { filter_glob = val }
+            else if name == "--parallel" {
+                let Some(n) = driver_unsigned(val) else { return driver_write("kova dev test: invalid --parallel\n", err, DRIVER_USAGE) }
+                if n < 1 { return driver_write("kova dev test: --parallel must be >= 1\n", err, DRIVER_USAGE) }
+                parallel = builtin.lossy_to[i64](n)
+            } else if name == "--timeout" {
+                let Some(n) = driver_unsigned(val) else { return driver_write("kova dev test: invalid --timeout\n", err, DRIVER_USAGE) }
+                if n < 1 { return driver_write("kova dev test: --timeout must be >= 1\n", err, DRIVER_USAGE) }
+                timeout = builtin.lossy_to[i64](n)
+            }
+            continue
+        }
+        return driver_write("kova dev test: unknown option " + arg + "\n", err, DRIVER_USAGE)
+    }
+    let root = hps_real(root_arg)
+    if root == "" { return driver_write("kova dev test: root does not exist: " + root_arg + "\n", err, DRIVER_FAILURE) }
+    let eff_preset = if preset != "" { preset } else { dev_ops_host_preset() }
+    let cpus = unsafe { keel_rt_host_cpu_count() }
+    let eff_par = if parallel > 0 { parallel } else if cpus > 0 { cpus } else { 1 }
+    if !no_build {
+        let mut b_argv = Vec[String].new()
+        b_argv.push(compiler); b_argv.push("dev"); b_argv.push("build")
+        b_argv.push("--root"); b_argv.push(root)
+        b_argv.push("--preset"); b_argv.push(eff_preset)
+        let rc = dev_ops_build(b_argv.as_slice(), out, err)
+        if rc != 0 { return rc }
+    }
+    let mut failed = false
+    if suite == "all" || suite == "ctest" {
+        let mut ct = Cmd.new("ctest") catch { return driver_write("kova dev test: cannot start ctest\n", err, DRIVER_FAILURE) }
+        ct = ct.arg("--preset").arg(eff_preset)
+            .arg("--parallel").arg(i64_text(eff_par))
+            .arg("--timeout").arg(i64_text(timeout))
+            .arg("--output-on-failure").cwd(root)
+        ct.inherit_stdio()
+        let r = (move ct).output() catch { return driver_write("kova dev test: ctest execution failed\n", err, DRIVER_FAILURE) }
+        defer r.drop()
+        let ct_code = if r.signaled && r.exit_code == 0 { 128 + r.signal_num } else { r.exit_code }
+        if r.signaled || ct_code != 0 {
+            let _ = err("ctest failed with exit code " + i64_text(ct_code) + "\n")
+            failed = true
+        }
+    }
+    if suite == "all" || suite == "kova" {
+        let build_kova = host_path_join(host_path_join(host_path_join(root, "build"), eff_preset), "kova" + host_executable_suffix())
+        let build_kova_real = hps_real(build_kova)
+        let host_exe = unsafe { keel_rt_host_executable() }
+        let host_exe_real = if host_exe != "" { hps_real(host_exe) } else { "" }
+        let fallback_compiler = if host_exe_real != "" && hps_regular(host_exe_real) {
+            host_exe_real
+        } else if host_exe != "" {
+            host_exe
+        } else {
+            compiler
+        }
+        let use_compiler = if build_kova_real != "" && hps_regular(build_kova_real) { build_kova_real } else { fallback_compiler }
+        let mut d_argv = Vec[String].new()
+        d_argv.push(use_compiler); d_argv.push("test"); d_argv.push("--discover")
+        d_argv.push("--root"); d_argv.push(root)
+        d_argv.push("--compiler"); d_argv.push(use_compiler)
+        d_argv.push("--parallel"); d_argv.push(i64_text(eff_par))
+        d_argv.push("--timeout"); d_argv.push(i64_text(timeout))
+        if filter_glob != "" { d_argv.push("--filter"); d_argv.push(filter_glob) }
+        let rc = driver_test_discover_cli(d_argv.as_slice(), use_compiler, out, err)
+        if rc != 0 {
+            let _ = err("kova failed with exit code " + i64_text(rc) + "\n")
+            failed = true
+        }
+    }
+    return if failed { DRIVER_FAILURE } else { DRIVER_SUCCESS }
+}
+
+pub fn driver_dev_ops_cli(argv: []String, compiler: String,
+                          out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let sub = argv[2]
+    if sub == "status" { return dev_ops_status(argv, out, err) }
+    if sub == "cache-gc" { return dev_ops_cache_gc(argv, compiler, out, err) }
+    if sub == "clean" { return dev_ops_clean(argv, out, err) }
+    if sub == "build" { return dev_ops_build(argv, out, err) }
+    if sub == "test" { return dev_ops_test(argv, compiler, out, err) }
+    return driver_write("kova dev: unknown subcommand " + sub + "\n", err, DRIVER_USAGE)
+}
