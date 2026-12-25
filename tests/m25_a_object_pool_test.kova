@@ -27,6 +27,31 @@ impl Drop for DropNode {
     }
 }
 
+
+@unique
+struct TrapOnDropNode {
+    id: i64,
+    trap_on_drop: bool,
+    drop_count: *mut i64,
+    drop_order: *mut i64,
+    self_drop_count: *mut i64,
+}
+
+impl Drop for TrapOnDropNode {
+    fn drop(move self) -> void {
+        let mut nth: i64 = 0
+        unsafe {
+            *self.drop_count = *self.drop_count + 1
+            *self.drop_order = *self.drop_order * 10 + self.id
+            *self.self_drop_count = *self.self_drop_count + 1
+            nth = *self.self_drop_count
+        }
+        if self.trap_on_drop && nth == 1 {
+            assert_msg(false, "clear drop trap")
+        }
+    }
+}
+
 fn load_counter(p: *mut i64) -> i64 {
     return unsafe { *p }
 }
@@ -504,12 +529,257 @@ fn test_try_insert_with_trap_rollback_and_retirement() -> void {
     assert(retired_full)
 }
 
+
+fn test_clear_drop_trap_no_double_drop_and_remaining_unwind() -> void {
+    // 1) Trap during clear() on a pool owned outside isolate:
+    //    verify current slot is already unoccupied, live_len reflects remaining live slots,
+    //    and ObjectPool::drop only drops the remaining occupied slot without double-dropping.
+    let mut drops = out_i64()
+    let mut order = out_i64()
+    let mut trap_elem_drops = out_i64()
+    let mut other_drops = out_i64()
+    let drops_ptr = drops.as_mut_ptr()
+    let order_ptr = order.as_mut_ptr()
+    let trap_elem_ptr = trap_elem_drops.as_mut_ptr()
+    let other_ptr = other_drops.as_mut_ptr()
+
+    {
+        let mut pool = ObjectPool[TrapOnDropNode].bounded("test.clear.trap", 3) catch {
+            assert(false)
+            ObjectPool[TrapOnDropNode].new()
+        }
+        let h1 = pool.insert(TrapOnDropNode {
+            id: 1,
+            trap_on_drop: false,
+            drop_count: drops_ptr,
+            drop_order: order_ptr,
+            self_drop_count: other_ptr,
+        })
+        let h2 = pool.insert(TrapOnDropNode {
+            id: 2,
+            trap_on_drop: true,
+            drop_count: drops_ptr,
+            drop_order: order_ptr,
+            self_drop_count: trap_elem_ptr,
+        })
+        let h3 = pool.insert(TrapOnDropNode {
+            id: 3,
+            trap_on_drop: false,
+            drop_count: drops_ptr,
+            drop_order: order_ptr,
+            self_drop_count: other_ptr,
+        })
+        assert_eq(pool.len(), 3)
+
+        let pool_addr = unsafe { builtin.addr(builtin.stack_addr(pool)) }
+        let clear_trap = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ObjectPool[TrapOnDropNode]](pool_addr)
+                (*target).clear()
+            }
+        })
+        let Err(failure) = clear_trap else {
+            assert_msg(false, "expected clear drop trap to fail isolate")
+            return
+        }
+        assert_msg(failure.message == "clear drop trap", "unexpected clear trap message")
+
+        // Immediately after the trap: slots 0 and 1 are already recycled, slot 2 remains occupied.
+        assert_eq(pool.len(), 1)
+        assert(!pool.is_empty())
+        assert(!pool.contains(h1))
+        assert(!pool.contains(h2))
+        assert(pool.contains(h3))
+        let h1_removed = match pool.validate(h1) {
+            Err(PoolError.AlreadyRemoved) => true,
+            _ => false,
+        }
+        let h2_removed = match pool.validate(h2) {
+            Err(PoolError.AlreadyRemoved) => true,
+            _ => false,
+        }
+        assert(h1_removed)
+        assert(h2_removed)
+        assert_eq(load_counter(drops_ptr), 2)
+        assert_eq(load_counter(trap_elem_ptr), 1)
+        assert_eq(load_counter(order_ptr), 12)
+    }
+    // Scope exit runs ObjectPool::drop: only remaining occupied slot (id=3) is dropped.
+    assert_eq(load_counter(drops_ptr), 3)
+    assert_eq(load_counter(trap_elem_ptr), 1)
+    assert_eq(load_counter(order_ptr), 123)
+
+    // 2) Verify generation bump & slot recycle after clear() trap inside a bounded pool.
+    let mut drops2 = out_i64()
+    let mut order2 = out_i64()
+    let mut trap2_drops = out_i64()
+    let mut other2_drops = out_i64()
+    let drops2_ptr = drops2.as_mut_ptr()
+    let order2_ptr = order2.as_mut_ptr()
+    let trap2_ptr = trap2_drops.as_mut_ptr()
+    let other2_ptr = other2_drops.as_mut_ptr()
+
+    {
+        let mut pool = ObjectPool[TrapOnDropNode].bounded("test.clear.recycle", 3) catch {
+            assert(false)
+            ObjectPool[TrapOnDropNode].new()
+        }
+        let h1 = pool.insert(TrapOnDropNode {
+            id: 1,
+            trap_on_drop: false,
+            drop_count: drops2_ptr,
+            drop_order: order2_ptr,
+            self_drop_count: other2_ptr,
+        })
+        let h2 = pool.insert(TrapOnDropNode {
+            id: 2,
+            trap_on_drop: true,
+            drop_count: drops2_ptr,
+            drop_order: order2_ptr,
+            self_drop_count: trap2_ptr,
+        })
+        let h3 = pool.insert(TrapOnDropNode {
+            id: 3,
+            trap_on_drop: false,
+            drop_count: drops2_ptr,
+            drop_order: order2_ptr,
+            self_drop_count: other2_ptr,
+        })
+
+        let pool_addr = unsafe { builtin.addr(builtin.stack_addr(pool)) }
+        let clear_trap = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ObjectPool[TrapOnDropNode]](pool_addr)
+                (*target).clear()
+            }
+        })
+        assert(clear_trap.is_err())
+        assert_eq(pool.len(), 1)
+
+        // Both slot 1 (top of freelist) and slot 0 must be recycled with bumped generations.
+        let h_re1 = pool.try_insert(TrapOnDropNode {
+            id: 4,
+            trap_on_drop: false,
+            drop_count: drops2_ptr,
+            drop_order: order2_ptr,
+            self_drop_count: other2_ptr,
+        }) catch {
+            assert_msg(false, "re-insert into recycled trapping slot must succeed")
+            PoolHandle[TrapOnDropNode].null()
+        }
+        let h_re2 = pool.try_insert(TrapOnDropNode {
+            id: 5,
+            trap_on_drop: false,
+            drop_count: drops2_ptr,
+            drop_order: order2_ptr,
+            self_drop_count: other2_ptr,
+        }) catch {
+            assert_msg(false, "re-insert into recycled earlier slot must succeed")
+            PoolHandle[TrapOnDropNode].null()
+        }
+        assert_eq(h_re1.slot_index(), h2.slot_index())
+        assert_eq(h_re1.generation, h2.generation + 1)
+        assert_eq(h_re2.slot_index(), h1.slot_index())
+        assert_eq(h_re2.generation, h1.generation + 1)
+        assert_eq(pool.len(), 3)
+        assert(pool.contains(h3))
+        let h2_stale = match pool.validate(h2) {
+            Err(PoolError.StaleHandle) => true,
+            _ => false,
+        }
+        assert(h2_stale)
+    }
+    // ObjectPool::drop visits slots 0 (id=5), 1 (id=4), 2 (id=3) in deterministic index order.
+    assert_eq(load_counter(drops2_ptr), 5)
+    assert_eq(load_counter(trap2_ptr), 1)
+    assert_eq(load_counter(order2_ptr), 12543)
+
+    // 3) Trap on a max-generation slot with an existing hole before it:
+    //    slot must be permanently retired before drop traps, live_len must match remaining slots,
+    //    and ObjectPool::drop must only drop the remaining occupied slots (id=3, id=4).
+    let mut drops3 = out_i64()
+    let mut order3 = out_i64()
+    let mut trap3_drops = out_i64()
+    let mut other3_drops = out_i64()
+    let drops3_ptr = drops3.as_mut_ptr()
+    let order3_ptr = order3.as_mut_ptr()
+    let trap3_ptr = trap3_drops.as_mut_ptr()
+    let other3_ptr = other3_drops.as_mut_ptr()
+
+    {
+        let mut pool = ObjectPool[TrapOnDropNode].new()
+        let h0 = pool.insert(TrapOnDropNode {
+            id: 1,
+            trap_on_drop: false,
+            drop_count: drops3_ptr,
+            drop_order: order3_ptr,
+            self_drop_count: other3_ptr,
+        })
+        let h1_raw = pool.insert(TrapOnDropNode {
+            id: 2,
+            trap_on_drop: true,
+            drop_count: drops3_ptr,
+            drop_order: order3_ptr,
+            self_drop_count: trap3_ptr,
+        })
+        let h2 = pool.insert(TrapOnDropNode {
+            id: 3,
+            trap_on_drop: false,
+            drop_count: drops3_ptr,
+            drop_order: order3_ptr,
+            self_drop_count: other3_ptr,
+        })
+        let h3 = pool.insert(TrapOnDropNode {
+            id: 4,
+            trap_on_drop: false,
+            drop_count: drops3_ptr,
+            drop_order: order3_ptr,
+            self_drop_count: other3_ptr,
+        })
+
+        // Leave a hole at slot 0 and push slot 1 to u32::MAX generation.
+        assert(pool.delete(h0).is_ok())
+        let Some(h1) = pool.__set_slot_gen_for_test(h1_raw, 4294967295) else {
+            assert(false)
+            return
+        }
+        assert_eq(pool.len(), 3)
+        assert_eq(pool.retired_slots(), 0)
+
+        let pool_addr = unsafe { builtin.addr(builtin.stack_addr(pool)) }
+        let clear_trap = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ObjectPool[TrapOnDropNode]](pool_addr)
+                (*target).clear()
+            }
+        })
+        let Err(failure) = clear_trap else {
+            assert_msg(false, "expected max-gen clear drop trap to fail isolate")
+            return
+        }
+        assert_msg(failure.message == "clear drop trap", "unexpected max-gen clear trap message")
+
+        assert_eq(pool.len(), 2)
+        assert_eq(pool.retired_slots(), 1)
+        assert(!pool.contains(h1))
+        assert(pool.contains(h2))
+        assert(pool.contains(h3))
+        assert_eq(load_counter(drops3_ptr), 2)
+        assert_eq(load_counter(trap3_ptr), 1)
+        assert_eq(load_counter(order3_ptr), 12)
+    }
+    assert_eq(load_counter(drops3_ptr), 4)
+    assert_eq(load_counter(trap3_ptr), 1)
+    assert_eq(load_counter(order3_ptr), 1234)
+}
+
 fn main() -> i64 {
     test_handle_layout_and_null()
     test_basic_crud_and_stale_rejection()
     test_budget_and_generation_wrap_safety()
     test_insert_with_for_each_drain_and_drop_counts()
     test_try_insert_with_trap_rollback_and_retirement()
+    test_clear_drop_trap_no_double_drop_and_remaining_unwind()
     run_lookup_microbench()
     println("m25_a_object_pool_test PASS")
     return 0
