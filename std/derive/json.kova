@@ -1,0 +1,361 @@
+//! Pure-Kova `@derive(Json)` comptime recipes and `@json` annotation schema (RFC-0025).
+package std.derive
+
+import std.collections.{Vec}
+import std.meta
+import std.meta.{TypeKind}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+
+@annotation(targets: [.struct, .enum, .field, .variant])
+pub struct json {
+    pub rename: String = "",
+    pub alias: String = "",
+    pub transparent: bool = false,
+    pub flatten: bool = false,
+    pub omit_none: bool = false,
+    pub skip: bool = false,
+    pub skip_serializing: bool = false,
+    pub skip_deserializing: bool = false,
+    pub default: bool = false,
+    pub decoder: String = "",
+    pub unreflected: bool = false,
+}
+
+struct JsonMember {
+    key: String,
+    raw: String,
+}
+
+fn json_read_object_members(cursor: JsonCursor) -> Result[Vec[JsonMember], JsonDecodeErr] {
+    cursor.expect_object_start()?
+    let mut members = Vec[JsonMember].new()
+    while true {
+        let Some(key) = cursor.next_object_key()? else { break }
+        let raw = cursor.read_raw_value()?
+        members.push(JsonMember { key: key, raw: raw })
+    }
+    return Ok(move members)
+}
+
+fn json_write_elem[T](val: T, mut builder: JsonBuilder) -> void {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if meta.is_secret_string[T]() {
+            builder.elem_str("[REDACTED]")
+        } else comptime if k.is_optional {
+            if let Some(inner) = val {
+                json_write_elem[k.Element](inner, mut builder)
+            } else {
+                builder.elem_raw("null")
+            }
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            builder.begin_array()
+            let mut i: i64 = 0
+            while i < val.len() {
+                json_write_elem[k.Element](val.index_get(i), mut builder)
+                i += 1
+            }
+            builder.end_array()
+        } else comptime if k.is_string {
+            builder.elem_str(val)
+        } else comptime if k.is_bool {
+            builder.elem_bool(val)
+        } else comptime if k.type_name == "f64" {
+            builder.elem_f64(val)
+        } else comptime if k.type_name == "f32" {
+            builder.elem_f64(builtin.to[f64](val))
+        } else comptime if k.type_name == "i128" || k.type_name == "u128" {
+            builder.elem_raw(wide_text[T](val))
+        } else comptime if k.type_name == "u64" || k.type_name == "usize" {
+            builder.elem_u64(builtin.to[u64](val))
+        } else comptime if k.is_int {
+            builder.elem_i64(builtin.to[i64](val))
+        } else comptime if meta.has_method[T]("encode_json") {
+            val.encode_json(mut builder)
+        } else comptime if meta.has_method[T]("to_json") {
+            builder.elem_raw(val.to_json())
+        } else {
+            meta.comptime_error("cannot derive Json for `" + meta.type_name[T]() + "` without `to_json`")
+        }
+    }
+}
+
+fn json_write_field[T](val: T, key: String, mut builder: JsonBuilder) -> void {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if meta.is_secret_string[T]() {
+            builder.field_str(key, "[REDACTED]")
+        } else comptime if k.is_optional {
+            if let Some(inner) = val {
+                json_write_field[k.Element](inner, key, mut builder)
+            } else {
+                builder.field_raw(key, "null")
+            }
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            builder.begin_field_array(key)
+            let mut i: i64 = 0
+            while i < val.len() {
+                json_write_elem[k.Element](val.index_get(i), mut builder)
+                i += 1
+            }
+            builder.end_array()
+        } else comptime if k.is_string {
+            builder.field_str(key, val)
+        } else comptime if k.is_bool {
+            builder.field_bool(key, val)
+        } else comptime if k.type_name == "f64" {
+            builder.field_f64(key, val)
+        } else comptime if k.type_name == "f32" {
+            builder.field_f64(key, builtin.to[f64](val))
+        } else comptime if k.type_name == "i128" || k.type_name == "u128" {
+            builder.field_raw(key, wide_text[T](val))
+        } else comptime if k.type_name == "u64" || k.type_name == "usize" {
+            builder.field_u64(key, builtin.to[u64](val))
+        } else comptime if k.is_int {
+            builder.field_i64(key, builtin.to[i64](val))
+        } else comptime if meta.has_method[T]("to_json") {
+            builder.field_raw(key, val.to_json())
+        } else comptime if meta.has_method[T]("encode_json") {
+            let mut sub_b = JsonBuilder.create()
+            defer sub_b.close()
+            val.encode_json(mut sub_b)
+            builder.field_raw(key, sub_b.finish())
+        } else {
+            meta.comptime_error("cannot derive Json for `" + meta.type_name[T]() + "` without `to_json`")
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_json_encode_fields[T](val: T, mut builder: JsonBuilder) -> void {
+    comptime for f in meta.fields[T]() {
+        comptime if f.sensitive && f.flatten {
+            meta.comptime_error("cannot flatten a sensitive field")
+        } else comptime if f.flatten && (!f.attr_bool("json", "skip") && (!f.attr_bool("json", "skip_serializing") || !f.attr_bool("json", "skip_deserializing"))) && meta.has_unreflected_members[f.Type]() {
+            meta.comptime_error("cannot flatten a type with unreflected members")
+        }
+        comptime if !f.attr_bool("json", "skip") && !f.attr_bool("json", "skip_serializing") {
+            comptime if f.omit_none && f.is_optional {
+                if !meta.field_get(val, f).is_none() {
+                    comptime if f.sensitive {
+                        builder.field_str(f.wire_name, "[REDACTED]")
+                    } else comptime if f.flatten {
+                        derive_json_encode_fields[f.Type](meta.field_get(val, f), mut builder)
+                    } else {
+                        json_write_field[f.Type](meta.field_get(val, f), f.wire_name, mut builder)
+                    }
+                }
+            } else {
+                comptime if f.sensitive {
+                    builder.field_str(f.wire_name, "[REDACTED]")
+                } else comptime if f.flatten {
+                    derive_json_encode_fields[f.Type](meta.field_get(val, f), mut builder)
+                } else {
+                    json_write_field[f.Type](meta.field_get(val, f), f.wire_name, mut builder)
+                }
+            }
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_json_encode[T](val: T, mut builder: JsonBuilder) -> void {
+    comptime if meta.is_transparent[T]() {
+        comptime for f in meta.fields[T]() {
+            comptime if f.sensitive {
+                builder.elem_str("[REDACTED]")
+            } else {
+                json_write_elem[f.Type](meta.field_get(val, f), mut builder)
+            }
+        }
+    } else comptime if meta.kind[T]() == TypeKind.Struct {
+        builder.begin_object()
+        derive_json_encode_fields[T](val, mut builder)
+        builder.end_object()
+    } else comptime if meta.is_unit_only_enum[T]() {
+        meta.match_variant(val, |v, _payloads| {
+            builder.elem_str(v.wire_name)
+        })
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        meta.match_variant(val, |v, payloads| {
+            builder.begin_array()
+            builder.elem_str(v.wire_name)
+            comptime for p in payloads {
+                json_write_elem[p.Type](p.value, mut builder)
+            }
+            builder.end_array()
+        })
+    } else {
+        json_write_elem[T](val, mut builder)
+    }
+}
+
+@comptime_derive
+pub fn derive_json_to_string[T](val: T) -> String {
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    derive_json_encode[T](val, mut builder)
+    return builder.finish()
+}
+
+fn json_decode_struct_from_members[T](members: []JsonMember) -> Result[T, JsonDecodeErr] {
+    let mut out = meta.builder[T]()
+    comptime for f in meta.fields[T]() {
+        comptime if f.flatten && !f.sensitive && !f.attr_bool("json", "skip") && !f.attr_bool("json", "skip_deserializing") {
+            let sub = json_decode_struct_from_members[f.Type](members)?
+            out.set(f, move sub)
+        } else {
+            let mut found: Option[String] = None
+            comptime if !f.attr_bool("json", "skip") && !f.attr_bool("json", "skip_deserializing") {
+                let single_alias = f.attr_str("json", "alias") ?? ""
+                let mut i: i64 = 0
+                while i < members.len() {
+                    let item = members[i]
+                    if item.key == f.wire_name || (single_alias != "" && item.key == single_alias) || alias_matches(f.aliases_json, item.key) {
+                        if !found.is_none() { return Err(JsonDecodeErr.InvalidSyntax) }
+                        found = Some(item.raw)
+                    }
+                    i += 1
+                }
+            }
+            if let Some(raw_text) = found {
+                comptime if f.custom_decoder {
+                    let dec = f.decode(raw_text) catch { return Err(JsonDecodeErr.TypeMismatch) }
+                    out.set(f, move dec)
+                } else {
+                    let fcur = JsonCursor.create(raw_text)
+                    let dec = json_decode_child[f.Type](fcur)?
+                    out.set(f, move dec)
+                }
+            } else {
+                comptime if f.has_default {
+                    out.set(f, f.default_value)
+                } else comptime if f.is_optional {
+                    out.set(f, None)
+                } else comptime if f.attr_bool("json", "default") {
+                    out.set(f, derive_default[f.Type]())
+                } else {
+                    return Err(JsonDecodeErr.MissingField)
+                }
+            }
+        }
+    }
+    return Ok(out.finish())
+}
+
+fn json_decode_child[T](cursor: JsonCursor) -> Result[T, JsonDecodeErr] {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string {
+            return Ok(cursor.read_string()?)
+        } else comptime if meta.is_secret_string[T]() {
+            return Ok(T.create(cursor.read_string()?))
+        } else comptime if k.is_bool {
+            return Ok(cursor.read_bool()?)
+        } else comptime if k.type_name == "i128" || k.type_name == "u128" {
+            let raw = cursor.read_raw_value()?
+            let parsed = read_wide[T](raw, k.type_name == "i128") catch { return Err(JsonDecodeErr.InvalidNumber) }
+            return Ok(parsed)
+        } else comptime if k.type_name == "i64" {
+            return Ok(cursor.read_i64()?)
+        } else comptime if k.type_name == "u64" {
+            return Ok(cursor.read_u64()?)
+        } else comptime if k.type_name == "usize" {
+            let v = cursor.read_u64()?
+            let n = builtin.lossy_to[usize](v)
+            if builtin.to[u64](n) != v { return Err(JsonDecodeErr.InvalidNumber) }
+            return Ok(n)
+        } else comptime if k.type_name == "f64" {
+            return Ok(cursor.read_f64()?)
+        } else comptime if k.type_name == "f32" {
+            return Ok(builtin.lossy_to[f32](cursor.read_f64()?))
+        } else comptime if k.is_int {
+            let v = cursor.read_i64()?
+            let n = builtin.lossy_to[T](v)
+            if builtin.to[i64](n) != v { return Err(JsonDecodeErr.InvalidNumber) }
+            return Ok(n)
+        } else comptime if k.is_optional {
+            if cursor.is_null() {
+                cursor.read_null()?
+                return Ok(None)
+            }
+            let inner = json_decode_child[k.Element](cursor)?
+            return Ok(Some(move inner))
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            let mut items = Vec[k.Element].new()
+            cursor.expect_array_start()?
+            while cursor.next_array_elem()? {
+                let item = json_decode_child[k.Element](cursor)?
+                items.push(move item)
+            }
+            return Ok(move items)
+        } else comptime if meta.has_method[T]("decode_json") {
+            return T.decode_json(cursor)
+        } else {
+            meta.comptime_error("cannot derive Json decode for `" + meta.type_name[T]() + "` without `decode_json`")
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_json_decode[T](cursor: JsonCursor) -> Result[T, JsonDecodeErr] {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if meta.is_transparent[T]() {
+            let value = meta.construct_struct[T](|f| json_decode_child[f.Type](cursor)?)
+            return Ok(move value)
+        } else comptime if meta.kind[T]() == TypeKind.Struct {
+            let members = json_read_object_members(cursor)?
+            defer members.drop()
+            return json_decode_struct_from_members[T](members.as_slice())
+        } else comptime if meta.is_unit_only_enum[T]() {
+            let mut tag = ""
+            if cursor.peek_byte() == 91 {
+                cursor.expect_array_start()?
+                if !(cursor.next_array_elem()?) { return Err(JsonDecodeErr.MissingField) }
+                tag = cursor.read_string()?
+                if cursor.next_array_elem()? { return Err(JsonDecodeErr.InvalidSyntax) }
+            } else {
+                tag = cursor.read_string()?
+            }
+            comptime for v in meta.variants[T]() {
+                let v_alias = v.attr_str("json", "alias") ?? ""
+                if tag == v.wire_name || (v_alias != "" && tag == v_alias) || alias_matches(v.aliases_json, tag) {
+                    return Ok(meta.construct_variant[T](v, |_p| 0))
+                }
+            }
+            return Err(JsonDecodeErr.TypeMismatch)
+        } else comptime if meta.kind[T]() == TypeKind.Enum {
+            cursor.expect_array_start()?
+            if !(cursor.next_array_elem()?) { return Err(JsonDecodeErr.MissingField) }
+            let tag = cursor.read_string()?
+            comptime for v in meta.variants[T]() {
+                let v_alias = v.attr_str("json", "alias") ?? ""
+                if tag == v.wire_name || (v_alias != "" && tag == v_alias) || alias_matches(v.aliases_json, tag) {
+                    let value = meta.construct_variant[T](v, |p| {
+                        if !(cursor.next_array_elem()?) { return Err(JsonDecodeErr.MissingField) }
+                        json_decode_child[p.Type](cursor)?
+                    })
+                    if cursor.next_array_elem()? { return Err(JsonDecodeErr.InvalidSyntax) }
+                    return Ok(move value)
+                }
+            }
+            return Err(JsonDecodeErr.TypeMismatch)
+        } else {
+            return json_decode_child[T](cursor)
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_json_from_typed[T](raw: String) -> Result[T, JsonDecodeErr] {
+    let cursor = JsonCursor.create(raw)
+    let value = derive_json_decode[T](cursor)?
+    cursor.expect_eof()?
+    return Ok(move value)
+}
+
+@comptime_derive
+pub fn derive_json_from_string[T](raw: String) -> Result[T, String] {
+    let res = derive_json_from_typed[T](raw)
+    return match move res {
+        Ok(v) => Ok(move v),
+        Err(_) => Err(meta.type_name[T]() + ": JSON decode error"),
+    }
+}

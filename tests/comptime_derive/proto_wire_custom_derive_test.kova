@@ -1,0 +1,259 @@
+//! End-to-end proof that a third-party custom `@annotation` (`@proto`) and
+//! `@comptime_derive` trait (`ProtoWire`) compile and run with zero compiler changes (RFC-0025).
+package proto_wire_test
+
+import std.collections.{Vec}
+import std.meta
+import std.meta.{TypeKind}
+import std.derive.{comptime_derive}
+
+@annotation(targets: [.field, .variant])
+pub struct proto {
+    pub tag: i64,
+    pub omit_empty: bool = false,
+}
+
+@comptime_derive
+pub trait ProtoWire {
+    fn proto_schema(self) -> String
+    fn encode_proto(self) -> String
+    fn decode_proto(raw: String) -> Result[Self, String]
+}
+
+fn validate_proto_tags[T]() -> void {
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime for a in meta.fields[T]() {
+            comptime if !a.has_attr("proto") {
+                meta.comptime_error("`@derive(ProtoWire)` requires `@proto(tag: ...)` on field `" + a.name + "`")
+            }
+            comptime if (a.attr_int("proto", "tag") ?? 0) <= 0 {
+                meta.comptime_error("`@proto(tag: ...)` must be positive on field `" + a.name + "`")
+            }
+            comptime for b in meta.fields[T]() {
+                comptime if b.index > a.index && (a.attr_int("proto", "tag") ?? 0) == (b.attr_int("proto", "tag") ?? 0) {
+                    meta.comptime_error("duplicate `@proto` tag on fields `" + a.name + "` and `" + b.name + "`")
+                }
+            }
+        }
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        comptime for a in meta.variants[T]() {
+            comptime if !a.has_attr("proto") {
+                meta.comptime_error("`@derive(ProtoWire)` requires `@proto(tag: ...)` on variant `" + a.name + "`")
+            }
+            comptime for b in meta.variants[T]() {
+                comptime if b.index > a.index && (a.attr_int("proto", "tag") ?? 0) == (b.attr_int("proto", "tag") ?? 0) {
+                    meta.comptime_error("duplicate `@proto` tag on variants `" + a.name + "` and `" + b.name + "`")
+                }
+            }
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_proto_wire_proto_schema[T](_value: T) -> String {
+    validate_proto_tags[T]()
+    let mut out = meta.type_name[T]() + "("
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime for (i, f) in meta.fields[T]() {
+            comptime if i != 0 { out = out + "," }
+            let tag = f.attr_int("proto", "tag") ?? 0
+            out = out + f"{tag}:" + f.name + ":" + f.type_name
+            comptime if f.attr_bool("proto", "omit_empty") {
+                out = out + "?"
+            }
+        }
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        comptime for (i, v) in meta.variants[T]() {
+            comptime if i != 0 { out = out + "," }
+            let tag = v.attr_int("proto", "tag") ?? 0
+            out = out + f"{tag}:" + v.name
+        }
+    }
+    return out + ")"
+}
+
+fn proto_encode_scalar[T](val: T) -> String {
+    comptime if meta.is_string[T]() {
+        return val
+    } else {
+        return f"{val}"
+    }
+}
+
+fn proto_parse_i64(text: String) -> Result[i64, String] {
+    let bytes = text.as_bytes()
+    if bytes.len() == 0 { return Err("empty integer") }
+    let mut neg = false
+    let mut i: i64 = 0
+    if bytes[0] == 45 {
+        neg = true
+        i = 1
+    }
+    if i == bytes.len() { return Err("missing digits") }
+    let mut acc: i64 = 0
+    while i < bytes.len() {
+        if bytes[i] < 48 || bytes[i] > 57 { return Err("invalid integer") }
+        acc = acc * 10 + builtin.to[i64](bytes[i] - 48)
+        i += 1
+    }
+    return Ok(if neg { -acc } else { acc })
+}
+
+fn proto_decode_scalar[T](raw: String) -> Result[T, String] {
+    comptime if meta.is_string[T]() {
+        return Ok(raw)
+    } else comptime if meta.is_bool[T]() {
+        if raw == "true" { return Ok(true) }
+        if raw == "false" { return Ok(false) }
+        return Err("invalid bool")
+    } else comptime if meta.is_int[T]() {
+        let n = proto_parse_i64(raw)?
+        return Ok(builtin.lossy_to[T](n))
+    } else {
+        return T.decode_proto(raw)
+    }
+}
+
+@comptime_derive
+pub fn derive_proto_wire_encode_proto[T](value: T) -> String {
+    validate_proto_tags[T]()
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        let mut out = ""
+        comptime for f in meta.fields[T]() {
+            let tag = f.attr_int("proto", "tag") ?? 0
+            let encoded = proto_encode_scalar[f.Type](meta.field_get(value, f))
+            let omit = f.attr_bool("proto", "omit_empty") && encoded == ""
+            if !omit {
+                if out != "" { out = out + ";" }
+                out = out + f"{tag}=" + encoded
+            }
+        }
+        return out
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        return meta.match_variant(value, |v, _payloads| {
+            let tag = v.attr_int("proto", "tag") ?? 0
+            f"{tag}"
+        })
+    } else {
+        return ""
+    }
+}
+
+struct ProtoEntry {
+    tag: i64,
+    val: String,
+}
+
+fn proto_split_entries(raw: String) -> Result[Vec[ProtoEntry], String] {
+    let mut out = Vec[ProtoEntry].new()
+    if raw == "" { return Ok(move out) }
+    let bytes = raw.as_bytes()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 59 {
+            let mut eq: i64 = -1
+            let mut k = start
+            while k < i {
+                if bytes[k] == 61 { eq = k; break }
+                k += 1
+            }
+            if eq <= start { return Err("malformed proto frame") }
+            let tag_str = raw[start..eq]
+            let val_str = raw[eq + 1..i]
+            let tag = proto_parse_i64(tag_str)?
+            out.push(ProtoEntry { tag: tag, val: val_str })
+            start = i + 1
+        }
+        i += 1
+    }
+    return Ok(move out)
+}
+
+@comptime_derive
+pub fn derive_proto_wire_decode_proto[T](raw: String) -> Result[T, String] {
+    validate_proto_tags[T]()
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        let entries = proto_split_entries(raw)?
+        defer entries.drop()
+        let mut out = meta.builder[T]()
+        comptime for f in meta.fields[T]() {
+            let want_tag = f.attr_int("proto", "tag") ?? 0
+            let mut found: Option[String] = None
+            let mut i: i64 = 0
+            while i < entries.len() {
+                let item = entries.index_get(i)
+                if item.tag == want_tag { found = Some(item.val) }
+                i += 1
+            }
+            if let Some(text) = found {
+                out.set(f, proto_decode_scalar[f.Type](text)?)
+            } else {
+                comptime if f.attr_bool("proto", "omit_empty") && f.is_string {
+                    out.set(f, "")
+                } else {
+                    return Err("missing proto tag " + f"{want_tag}")
+                }
+            }
+        }
+        return Ok(out.finish())
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        let tag = proto_parse_i64(raw)?
+        comptime for v in meta.variants[T]() {
+            let want_tag = v.attr_int("proto", "tag") ?? 0
+            if tag == want_tag {
+                return Ok(meta.construct_variant[T](v, |_p| 0))
+            }
+        }
+        return Err("unknown proto variant tag")
+    } else {
+        return Err("unsupported proto type")
+    }
+}
+
+@derive(ProtoWire)
+struct HeartbeatMsg {
+    @proto(tag: 1)
+    pub node_id: i64,
+    @proto(tag: 2)
+    pub healthy: bool,
+    @proto(tag: 3, omit_empty: true)
+    pub note: String,
+}
+
+@derive(ProtoWire)
+enum ProtoStatus {
+    @proto(tag: 10)
+    Ready,
+    @proto(tag: 20)
+    Draining,
+}
+
+@test("third-party @proto + @derive(ProtoWire) struct roundtrip and omit_empty")
+fn proto_wire_struct() {
+    let msg = HeartbeatMsg { node_id: 42, healthy: true, note: "" }
+    assert(msg.proto_schema() == "HeartbeatMsg(1:node_id:i64,2:healthy:bool,3:note:String?)")
+    let wire = msg.encode_proto()
+    assert(wire == "1=42;2=true")
+    let decoded = HeartbeatMsg.decode_proto(wire) catch { assert(false); return }
+    assert(decoded.node_id == 42 && decoded.healthy && decoded.note == "")
+
+    let full = HeartbeatMsg { node_id: 7, healthy: false, note: "ok" }
+    let full_wire = full.encode_proto()
+    assert(full_wire == "1=7;2=false;3=ok")
+    let full_dec = HeartbeatMsg.decode_proto(full_wire) catch { assert(false); return }
+    assert(full_dec.node_id == 7 && !full_dec.healthy && full_dec.note == "ok")
+}
+
+@test("third-party @proto + @derive(ProtoWire) enum variant tags")
+fn proto_wire_enum() {
+    let st = ProtoStatus.Draining
+    assert(st.proto_schema() == "ProtoStatus(10:Ready,20:Draining)")
+    let wire = st.encode_proto()
+    assert(wire == "20")
+    let decoded = ProtoStatus.decode_proto(wire) catch { assert(false); return }
+    match decoded {
+        ProtoStatus.Draining => {},
+        ProtoStatus.Ready => { assert(false) },
+    }
+}

@@ -218,7 +218,14 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
         // N.lossy_to[T]() is a value conversion, not a static method on N.
         let tp = hir.pool.type_row(tp_tid)
         if tp.kind == HIR_TY_PARAM && tp.tag_bits == 1 { return (false, HIR_NONE, HIR_NONE) }
-        base_tid = tp_tid
+        if tp.def_id != HIR_NONE && hir_i64(tp.def_id) < hir.types.len() && idx_node_id == AST_NONE && tp.extra_len > 0 {
+            for tai in 0..hir_i64(tp.extra_len) {
+                out_targs.push(hir.pool.extra_at(tp.extra_start + hir_u32(tai)))
+            }
+            base_tid = hir.types.index_get(hir_i64(tp.def_id)).type_id
+        } else {
+            base_tid = tp_tid
+        }
     } else if let Some(al) = ctx.alias_by_name.get(lookup) {
         let bdef = hir_base_type_def_id(hir, al)
         base_tid = if bdef != HIR_NONE { hir.types.index_get(hir_i64(bdef)).type_id } else { al }
@@ -2901,6 +2908,15 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                         templates = upstream_hirs.index_get(src >> 32).meta_templates
                     }
                     let first_site = hir.mono_sites.len()
+                    let mo_pkg = hir.module.pkg_name + "$"
+                    if let Some(parent_key) = hir.attributes.get(mo_pkg + "$mo_site$" + hir_fmt_u32(call_eid)) {
+                        if let Some(pf) = hir.attributes.get(mo_pkg + "$mo_f$" + parent_key) {
+                            let ck = hir_fmt_u32(spec_fid)
+                            let _ = hir.attributes.insert(mo_pkg + "$mo_f$" + ck, pf)
+                            let _ = hir.attributes.insert(mo_pkg + "$mo_s$" + ck, hir.attributes.get(mo_pkg + "$mo_s$" + parent_key) ?? "0")
+                            let _ = hir.attributes.insert(mo_pkg + "$mo_e$" + ck, hir.attributes.get(mo_pkg + "$mo_e$" + parent_key) ?? "0")
+                        }
+                    }
                     if let Some(check) = checker {
                         for template in templates {
                             if template.link == link {
@@ -2922,8 +2938,13 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                         spec_fid = HIR_NONE
                     } else {
                         // Checking the concrete body can expose further generic calls.
+                        let sp_key = hir_fmt_u32(spec_fid)
+                        let has_mo = hir.attributes.contains(mo_pkg + "$mo_f$" + sp_key)
                         for idx in first_site..hir.mono_sites.len() {
                             let site = hir.mono_sites.index_get(idx)
+                            if has_mo {
+                                let _ = hir.attributes.insert(mo_pkg + "$mo_site$" + hir_fmt_u32(site.expr_id), sp_key)
+                            }
                             let _ = site_by_expr.insert(hir_i64(site.expr_id), idx)
                             let r_targs = DomainVec[u32].with_capacity(hir_i64(site.targ_len))
                             let mut rti: i64 = 0

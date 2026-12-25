@@ -236,54 +236,6 @@ fn hdrv_has_method(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
     return false
 }
 
-fn hdrv_method_is_valid(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
-    let mut i: i64 = 0
-    while i < hir.funcs.len() {
-        let f = hir.funcs.index_get(i)
-        if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), name) {
-            if f.param_len != 1 { return false }
-            let first_param = hir.params.index_get(hir_i64(f.param_start))
-            if !first_param.is_self || first_param.is_mut || first_param.is_move { return false }
-            return hir.pool.type_row(f.ret_type).kind == HIR_TY_STRING
-        }
-        i += 1
-    }
-    return false
-}
-
-fn hdrv_validate_method(hir: TypedHir, owner_tid: TypeId, name: String, span: AstSpan) -> bool {
-    let mut i: i64 = 0
-    while i < hir.funcs.len() {
-        let f = hir.funcs.index_get(i)
-        if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), name) {
-            if f.param_len != 1 {
-                hir.diags.error("E0827", span,
-                    "@derive(Error) requires `kind." + name + "` to accept only `self`")
-                return false
-            }
-            let first_param = hir.params.index_get(hir_i64(f.param_start))
-            if !first_param.is_self {
-                hir.diags.error("E0827", span,
-                    "@derive(Error) requires `kind." + name + "` to accept only `self`")
-                return false
-            }
-            if first_param.is_mut || first_param.is_move {
-                hir.diags.error("E0827", span,
-                    "@derive(Error) requires `kind." + name + "` to accept shared `self`")
-                return false
-            }
-            if hir.pool.type_row(f.ret_type).kind != HIR_TY_STRING {
-                hir.diags.error("E0827", span,
-                    "@derive(Error) requires `kind." + name + "` to return String")
-                return false
-            }
-            return true
-        }
-        i += 1
-    }
-    return false
-}
-
 fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_I8 { return "i8" }
@@ -343,7 +295,7 @@ fn hdrv_is_int_kind(k: u8) -> bool {
     return (k >= HIR_TY_I8 && k <= HIR_TY_I64) || (k >= HIR_TY_U8 && k <= HIR_TY_U64) || k == HIR_TY_ISIZE || k == HIR_TY_USIZE
 }
 
-// ── @derive(Json) Synthesis for TypedHir ──────────────────────────────────────
+// ── Thin Dispatchers to Pure-Kova `std.derive` Comptime Recipes (RFC-0025) ───
 
 fn hdrv_is_secret_string_type(hir: TypedHir, tid: TypeId) -> bool {
     if tid == HIR_NONE { return false }
@@ -356,73 +308,36 @@ fn hdrv_is_sensitive_member(hir: TypedHir, td: HirTypeDef, name: String, tid: Ty
     return hir.attributes.contains(prefix + "sensitive") || hdrv_is_secret_string_type(hir, tid)
 }
 
-fn hdrv_emit_json_write_val(hir: TypedHir, out: i64, tid: TypeId, key: String, expr: String, depth: i64) {
-    let row = hir.pool.type_row(tid)
-    let vec_el = hdrv_vec_elem(hir, tid)
-    let is_elem = str_eq(key, "")
-    let open = if is_elem { "builder.elem_" } else { "builder.field_" }
-    let key_arg = if is_elem { "" } else { hdrv_quote(key) + ", " }
-    if hdrv_is_secret_string_type(hir, tid) {
-        buf_push_str(out, open + "str(" + key_arg + hdrv_quote("[REDACTED]") + ")\n")
-    } else if row.kind == HIR_TY_OPT {
-        let local = "__jopt_" + i64_text(depth)
-        buf_push_str(out, "match " + expr + " { Some(" + local + ") => {\n")
-        hdrv_emit_json_write_val(hir, out, row.first, key, local, depth + 1)
-        buf_push_str(out, "}, None => { " + open + "raw(" + key_arg + "\"null\") } }\n")
-    } else if vec_el != HIR_NONE {
-        let idx = "__ji_" + i64_text(depth)
-        let slc = "__js_" + i64_text(depth)
-        if is_elem { buf_push_str(out, "builder.begin_array()\n") }
-        else { buf_push_str(out, "builder.begin_field_array(" + hdrv_quote(key) + ")\n") }
-        buf_push_str(out, "let " + slc + " = " + expr + ".as_slice()\nlet mut " + idx + ": i64 = 0\nwhile " + idx + " < " + slc + ".len() {\n")
-        hdrv_emit_json_write_val(hir, out, vec_el, "", slc + "[" + idx + "]", depth + 1)
-        buf_push_str(out, idx + " += 1\n}\nbuilder.end_array()\n")
-    } else if row.kind == HIR_TY_STRING {
-        buf_push_str(out, open + "str(" + key_arg + expr + ")\n")
-    } else if row.kind == HIR_TY_BOOL {
-        buf_push_str(out, open + "bool(" + key_arg + expr + ")\n")
-    } else if row.kind == HIR_TY_F64 || row.kind == HIR_TY_F32 {
-        let fexpr = if row.kind == HIR_TY_F32 { "builtin.to[f64](" + expr + ")" } else { expr }
-        buf_push_str(out, open + "f64(" + key_arg + fexpr + ")\n")
-    } else if row.kind == HIR_TY_U64 || row.kind == HIR_TY_USIZE {
-        buf_push_str(out, open + "u64(" + key_arg + "builtin.to[u64](" + expr + "))\n")
-    } else if hdrv_is_int_kind(row.kind) {
-        buf_push_str(out, open + "i64(" + key_arg + "builtin.to[i64](" + expr + "))\n")
-    } else {
-        buf_push_str(out, open + "raw(" + key_arg + expr + ".to_json())\n")
+fn hdrv_impl_types_unbounded(arena: AstArena, params: u32, name: String) -> (String, String) {
+    if params == AST_NONE { return ("", name) }
+    let list = arena.node(params)
+    let bounds = buf_new()
+    let mut target = name + "["
+    buf_push_str(bounds, "[")
+    for i in 0..hir_i64(list.data1) {
+        let tp = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+        let param = arena.str_at(tp.data0)
+        if i > 0 {
+            buf_push_str(bounds, ", ")
+            target = target + ", "
+        }
+        target = target + param
+        if (tp.flags & AST_FLAG_CONST) != 0 {
+            buf_push_str(bounds, "const " + param + ": ")
+            hdrv_emit_ast_type(arena, tp.data1, name, bounds)
+            continue
+        }
+        buf_push_str(bounds, param)
+        if tp.data2 > 0 {
+            buf_push_str(bounds, ": ")
+            for j in 0..hir_i64(tp.data2) {
+                let id = arena.extra_at(tp.data1 + hir_u32(j))
+                if j > 0 { buf_push_str(bounds, " + ") }
+                hdrv_emit_ast_type(arena, id, name, bounds)
+            }
+        }
     }
-}
-
-fn hdrv_emit_json_decode_val(hir: TypedHir, out: i64, tid: TypeId) {
-    let row = hir.pool.type_row(tid)
-    let vec_el = hdrv_vec_elem(hir, tid)
-    if row.kind == HIR_TY_STRING { buf_push_str(out, "(cursor.read_string()?)") }
-    else if hdrv_is_secret_string_type(hir, tid) {
-        buf_push_str(out, "(" + hdrv_type_spelling(hir, tid) + ".create(cursor.read_string()?))")
-    }
-    else if row.kind == HIR_TY_BOOL { buf_push_str(out, "(cursor.read_bool()?)") }
-    else if row.kind == HIR_TY_I64 { buf_push_str(out, "(cursor.read_i64()?)") }
-    else if row.kind == HIR_TY_U64 { buf_push_str(out, "(cursor.read_u64()?)") }
-    else if row.kind == HIR_TY_USIZE {
-        buf_push_str(out, "({ let __v = cursor.read_u64()?; let __n = builtin.lossy_to[usize](__v); if builtin.to[u64](__n) != __v { return Err(JsonDecodeErr.InvalidNumber) }; __n })")
-    }
-    else if row.kind == HIR_TY_F64 { buf_push_str(out, "(cursor.read_f64()?)") }
-    else if row.kind == HIR_TY_F32 { buf_push_str(out, "builtin.lossy_to[f32](cursor.read_f64()?)") }
-    else if hdrv_is_int_kind(row.kind) {
-        buf_push_str(out, "({ let __v = cursor.read_i64()?; let __n = builtin.lossy_to[" + hdrv_type_spelling(hir, tid) + "](__v); if builtin.to[i64](__n) != __v { return Err(JsonDecodeErr.InvalidNumber) }; __n })")
-    } else if row.kind == HIR_TY_OPT {
-        buf_push_str(out, "(if cursor.is_null() { cursor.read_null()?; None } else { Some(")
-        hdrv_emit_json_decode_val(hir, out, row.first)
-        buf_push_str(out, ") })")
-    } else if vec_el != HIR_NONE {
-        let ty_sp = hdrv_type_spelling(hir, tid)
-        let el_sp = hdrv_type_spelling(hir, vec_el)
-        buf_push_str(out, "({ let mut __jv = " + ty_sp + ".new()\ncursor.expect_array_start()?\nwhile cursor.next_array_elem()? {\nlet __jel: " + el_sp + " = ")
-        hdrv_emit_json_decode_val(hir, out, vec_el)
-        buf_push_str(out, "\n__jv.push(__jel)\n}\n__jv })")
-    } else {
-        buf_push_str(out, "(" + hdrv_type_spelling(hir, tid) + ".decode_json(cursor)?)")
-    }
+    return (buf_as_str(bounds) + "]", target + "]")
 }
 
 fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64) {
@@ -537,653 +452,131 @@ fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64) {
 }
 
 fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
-    if td.type_param_len > 0 { return }
-    if hdrv_has_method(hir, td.type_id, "to_json") { return }
+    if !ctx.func_by_name.contains("derive_json_to_string") {
+        // Fallback only for cycle-blocked bootstrap packages (e.g. `package std.json`) where `std.derive` cannot be auto-imported.
+        if td.type_param_len == 0 && !hdrv_has_method(hir, td.type_id, "to_json") {
+            hdrv_emit_json_standalone_str(hir, td, out)
+        }
+        return
+    }
     let has_builder = ctx.type_by_name.contains("JsonBuilder")
     let has_cursor = ctx.type_by_name.contains("JsonCursor")
     let has_err = ctx.type_by_name.contains("JsonDecodeErr")
-    if !has_builder || !has_cursor || !has_err {
-        hdrv_emit_json_standalone_str(hir, td, out)
-        return
+    let decl = arena.node(decl_id)
+    let params = arena.extra_at(decl.data1 + 1)
+    let (bounds, target) = hdrv_impl_types_unbounded(arena, params, hir.pool.sym_text(td.name_sym))
+    let body = buf_new()
+    if has_builder && !hdrv_has_method(hir, td.type_id, "encode_json") {
+        buf_push_str(body, "    pub fn encode_json(self, mut builder: JsonBuilder) -> void { derive_json_encode[" + target + "](self, mut builder) }\n")
     }
-    let tname = hir.pool.sym_text(td.name_sym)
-
-    buf_push_str(out, "impl " + tname + " {\n    pub fn encode_json(self, mut builder: JsonBuilder) -> void {\n")
-    let transparent = hir_wire_kind(hir, td) == "transparent" && td.field_len == 1
-    let mut encode_flattened = false
-    if transparent {
-        let f = hir.fields.index_get(hir_i64(td.field_start))
-        let fname = hir.pool.sym_text(f.name_sym)
-        if hdrv_is_sensitive_member(hir, td, fname, f.type_id) {
-            buf_push_str(out, "        builder.elem_str(" + hdrv_quote("[REDACTED]") + ")\n")
-        } else {
-            hdrv_emit_json_write_val(hir, out, f.type_id, "", "self." + fname, 0)
-        }
-    } else if td.kind == HIR_TY_STRUCT {
-        buf_push_str(out, "        builder.begin_object()\n        self.__json_fields(mut builder)\n        builder.end_object()\n    }\n    pub fn __json_fields(self, mut builder: JsonBuilder) {\n")
-        let mut i: i64 = 0
-        while i < hir_i64(td.field_len) {
-            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-            let fname = hir.pool.sym_text(f.name_sym)
-            let prefix = hir_attr_prefix(hir, td, fname)
-            let key = prefix + "json."
-            let wire = hir.attributes.get(key + "rename") ?? fname
-            let is_sensitive = hdrv_is_sensitive_member(hir, td, fname, f.type_id)
-            let is_flatten = (hir.attributes.get(key + "flatten") ?? "") == "true"
-            let skip_all = (hir.attributes.get(key + "skip") ?? "") == "true"
-            let skip_ser = skip_all || (hir.attributes.get(key + "skip_serializing") ?? "") == "true"
-            let skip_de = skip_all || (hir.attributes.get(key + "skip_deserializing") ?? "") == "true"
-            if is_sensitive && is_flatten {
-                hir.diags.error("E0827", td.span, "cannot flatten a sensitive field")
-            } else if is_flatten && (!skip_ser || !skip_de) {
-                let nested = hir.pool.type_row(f.type_id).def_id
-                if nested != HIR_NONE {
-                    let child = hir.types.index_get(hir_i64(nested))
-                    if (hir.attributes.get(hir_attr_prefix(hir, child, "") + "json.unreflected") ?? "") == "true" {
-                        hir.diags.error("E0827", td.span, "cannot flatten a type with unreflected members")
-                    }
-                }
-            }
-            if !skip_ser {
-                let omit = (hir.attributes.get(key + "omit_none") ?? "") == "true" && hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
-                if omit { buf_push_str(out, "if !self." + fname + ".is_none() {\n") }
-                if is_sensitive {
-                    buf_push_str(out, "builder.field_str(" + hdrv_quote(wire) + ", " + hdrv_quote("[REDACTED]") + ")\n")
-                } else if is_flatten {
-                    encode_flattened = true
-                    buf_push_str(out, "self." + fname + ".__json_fields(mut builder)\n")
-                } else {
-                    hdrv_emit_json_write_val(hir, out, f.type_id, wire, "self." + fname, 0)
-                }
-                if omit { buf_push_str(out, "}\n") }
-            }
-            i += 1
-        }
-    } else {
-        let unit_only = hdrv_is_unit_only_enum(hir, td)
-        buf_push_str(out, "        match self {\n")
-        let mut i: i64 = 0
-        while i < hir_i64(td.variant_len) {
-            let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
-            let vname = hir.pool.sym_text(v.name_sym)
-            let wire = hir.attributes.get(hir_attr_prefix(hir, td, vname) + "json.rename") ?? vname
-            buf_push_str(out, "            ." + vname)
-            if v.payload_len > 0 {
-                buf_push_str(out, "(")
-                let mut j: i64 = 0
-                while j < hir_i64(v.payload_len) {
-                    if j > 0 { buf_push_str(out, ", ") }
-                    buf_push_str(out, "__p" + i64_text(j))
-                    j += 1
-                }
-                buf_push_str(out, ")")
-            }
-            if unit_only {
-                buf_push_str(out, " => { builder.elem_str(" + hdrv_quote(wire) + ") },\n")
-            } else {
-                buf_push_str(out, " => {\n                builder.begin_array()\n                builder.elem_str(" + hdrv_quote(wire) + ")\n")
-                let mut j: i64 = 0
-                while j < hir_i64(v.payload_len) {
-                    let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
-                    hdrv_emit_json_write_val(hir, out, ptid, "", "__p" + i64_text(j), 0)
-                    j += 1
-                }
-                buf_push_str(out, "                builder.end_array()\n            },\n")
-            }
-            i += 1
-        }
-        buf_push_str(out, "        }\n")
+    if !hdrv_has_method(hir, td.type_id, "to_json") {
+        buf_push_str(body, "    pub fn to_json(self) -> String { return derive_json_to_string[" + target + "](self) }\n")
     }
-    buf_push_str(out, "    }\n    pub fn to_json(self) -> String {\n        let mut builder = JsonBuilder.create()\n        defer builder.close()\n        self.encode_json(mut builder)\n        return builder.finish()\n    }\n")
-
-    let _ = encode_flattened
-    // decode_json(cursor: JsonCursor) -> Result[T, JsonDecodeErr]
-    let mut decode_flattened = false
-    if !transparent && td.kind == HIR_TY_STRUCT {
-        let mut di: i64 = 0
-        while di < hir_i64(td.field_len) {
-            let df = hir.fields.index_get(hir_i64(td.field_start) + di)
-            let dfname = hir.pool.sym_text(df.name_sym)
-            let dkey = hir_attr_prefix(hir, td, dfname) + "json."
-            let dskip = (hir.attributes.get(dkey + "skip_deserializing") ?? "") == "true" || (hir.attributes.get(dkey + "skip") ?? "") == "true"
-            let dflat = (hir.attributes.get(dkey + "flatten") ?? "") == "true" && !hdrv_is_sensitive_member(hir, td, dfname, df.type_id)
-            if !dskip && dflat {
-                decode_flattened = true
-                break
-            }
-            di += 1
-        }
+    if has_cursor && has_err && !hdrv_has_method(hir, td.type_id, "decode_json") {
+        buf_push_str(body, "    pub fn decode_json(cursor: JsonCursor) -> Result[" + target + ", JsonDecodeErr] { return derive_json_decode[" + target + "](cursor) }\n")
     }
-    let input = if decode_flattened { "__input" } else { "cursor" }
-    buf_push_str(out, "    pub fn decode_json(" + input + ": JsonCursor) -> Result[" + tname + ", JsonDecodeErr] {\n")
-    if transparent {
-        let f = hir.fields.index_get(hir_i64(td.field_start))
-        buf_push_str(out, "return Ok(" + tname + " { " + hir.pool.sym_text(f.name_sym) + ": ")
-        hdrv_emit_json_decode_val(hir, out, f.type_id)
-        buf_push_str(out, " })\n")
-    } else if td.kind == HIR_TY_STRUCT {
-        if decode_flattened {
-            buf_push_str(out, "        let __object = __input.read_raw_value()?\n        let cursor = JsonCursor.create(__object)\n")
-        }
-        buf_push_str(out, "        cursor.expect_object_start()?\n")
-        let mut i: i64 = 0
-        while i < hir_i64(td.field_len) {
-            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-            buf_push_str(out, "        let mut __jf" + i64_text(i) + ": Option[" + hdrv_type_spelling(hir, f.type_id) + "] = None\n")
-            i += 1
-        }
-        buf_push_str(out, "        while true {\n            let key = (cursor.next_object_key()?) ?? { break }\n")
-        i = 0
-        while i < hir_i64(td.field_len) {
-            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-            let fname = hir.pool.sym_text(f.name_sym)
-            let key = hir_attr_prefix(hir, td, fname) + "json."
-            let wire = hir.attributes.get(key + "rename") ?? fname
-            if (hir.attributes.get(key + "skip_deserializing") ?? "") == "true" || (hir.attributes.get(key + "skip") ?? "") == "true" {
-                i += 1
-                continue
-            }
-            if (hir.attributes.get(key + "flatten") ?? "") == "true" && !hdrv_is_sensitive_member(hir, td, fname, f.type_id) { i += 1; continue }
-            let aliases = hdrv_extract_quoted_args(hir.attributes.get(key + "aliases") ?? "")
-            defer aliases.destroy()
-            let mut cond = "key == " + hdrv_quote(wire)
-            for alias in aliases { cond = cond + " || key == " + hdrv_quote(hir_unescape_str(alias)) }
-            buf_push_str(out, "            if " + cond + " {\n")
-            buf_push_str(out, "                if !__jf" + i64_text(i) + ".is_none() { return Err(JsonDecodeErr.InvalidSyntax) }\n")
-            buf_push_str(out, "                __jf" + i64_text(i) + " = Some(")
-            if let Some(decoder) = hir.attributes.get(key + "decoder") {
-                buf_push_str(out, hdrv_type_spelling(hir, f.type_id) + "." + decoder + "(cursor.read_raw_value()?) catch { return Err(JsonDecodeErr.TypeMismatch) }")
-            } else {
-                hdrv_emit_json_decode_val(hir, out, f.type_id)
-            }
-            buf_push_str(out, ")\n                continue\n            }\n")
-            i += 1
-        }
-        buf_push_str(out, "            cursor.skip_value()?\n        }\n        return Ok(" + tname + " {\n")
-        i = 0
-        while i < hir_i64(td.field_len) {
-            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-            let fname = hir.pool.sym_text(f.name_sym)
-            let fkey = hir_attr_prefix(hir, td, fname) + "json."
-            let fskip = (hir.attributes.get(fkey + "skip_deserializing") ?? "") == "true" || (hir.attributes.get(fkey + "skip") ?? "") == "true"
-            let fflat = (hir.attributes.get(fkey + "flatten") ?? "") == "true" && !hdrv_is_sensitive_member(hir, td, fname, f.type_id)
-            if !fskip && fflat {
-                buf_push_str(out, "            " + fname + ": " + hdrv_type_spelling(hir, f.type_id) + ".from_json_typed(__object)?,\n")
-                i += 1
-                continue
-            }
-            let is_opt = hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
-            let mut fallback = if is_opt { "None" } else { "{ return Err(JsonDecodeErr.MissingField) }" }
-            if let Some(raw) = hir.attributes.get(hir_attr_prefix(hir, td, fname) + "=default") {
-                fallback = if f.type_id == HIR_TID_STRING { hdrv_quote(raw) } else { raw }
-            } else if let Some(expr) = hir.attributes.get(hir_attr_prefix(hir, td, fname) + "=expr") {
-                fallback = "(" + expr + ")"
-            }
-            buf_push_str(out, "            " + fname + ": __jf" + i64_text(i) + " ?? " + fallback + ",\n")
-            i += 1
-        }
-        buf_push_str(out, "        })\n")
-    } else if hdrv_is_unit_only_enum(hir, td) {
-        buf_push_str(out, "        let tag = cursor.read_string()?\n")
-        let mut i: i64 = 0
-        while i < hir_i64(td.variant_len) {
-            let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
-            let vname = hir.pool.sym_text(v.name_sym)
-            let wire = hir.attributes.get(hir_attr_prefix(hir, td, vname) + "json.rename") ?? vname
-            buf_push_str(out, "        if tag == " + hdrv_quote(wire) + " { return Ok(" + tname + "." + vname + ") }\n")
-            i += 1
-        }
-        buf_push_str(out, "        return Err(JsonDecodeErr.TypeMismatch)\n")
-    } else {
-        buf_push_str(out, "        cursor.expect_array_start()?\n        if !(cursor.next_array_elem()?) { return Err(JsonDecodeErr.MissingField) }\n        let tag = cursor.read_string()?\n")
-        let mut i: i64 = 0
-        while i < hir_i64(td.variant_len) {
-            let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
-            let vname = hir.pool.sym_text(v.name_sym)
-            let key = hir_attr_prefix(hir, td, vname) + "json."
-            let aliases = hdrv_extract_quoted_args(hir.attributes.get(key + "aliases") ?? "")
-            defer aliases.destroy()
-            let mut cond = "tag == " + hdrv_quote(hir.attributes.get(key + "rename") ?? vname)
-            for alias in aliases { cond = cond + " || tag == " + hdrv_quote(hir_unescape_str(alias)) }
-            buf_push_str(out, "        if " + cond + " {\n")
-            let mut j: i64 = 0
-            while j < hir_i64(v.payload_len) {
-                let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
-                buf_push_str(out, "            if !(cursor.next_array_elem()?) { return Err(JsonDecodeErr.MissingField) }\n            let __p" + i64_text(j) + " = ")
-                hdrv_emit_json_decode_val(hir, out, ptid)
-                buf_push_str(out, "\n")
-                j += 1
-            }
-            buf_push_str(out, "            if cursor.next_array_elem()? { return Err(JsonDecodeErr.InvalidSyntax) }\n            return Ok(" + tname + "." + vname)
-            if v.payload_len > 0 {
-                buf_push_str(out, "(")
-                j = 0
-                while j < hir_i64(v.payload_len) {
-                    if j > 0 { buf_push_str(out, ", ") }
-                    buf_push_str(out, "__p" + i64_text(j))
-                    j += 1
-                }
-                buf_push_str(out, ")")
-            }
-            buf_push_str(out, ")\n        }\n")
-            i += 1
-        }
-        buf_push_str(out, "        return Err(JsonDecodeErr.TypeMismatch)\n")
+    if has_cursor && has_err && !hdrv_has_method(hir, td.type_id, "from_json_typed") {
+        buf_push_str(body, "    pub fn from_json_typed(raw: String) -> Result[" + target + ", JsonDecodeErr] { return derive_json_from_typed[" + target + "](raw) }\n")
     }
-    buf_push_str(out, "    }\n    pub fn from_json_typed(raw: String) -> Result[" + tname + ", JsonDecodeErr] {\n        let cursor = JsonCursor.create(raw)\n        let value = " + tname + ".decode_json(cursor)?\n        cursor.expect_eof()?\n        return Ok(value)\n    }\n    pub fn from_json(raw: String) -> Result[" + tname + ", String] {\n        let res = " + tname + ".from_json_typed(raw)\n        return match move res { Ok(v) => Ok(v), Err(_) => Err(" + hdrv_quote(tname + ": JSON decode error") + ") }\n    }\n}\n")
-}
-
-// ── @derive(Error) Synthesis for TypedHir ─────────────────────────────────────
-
-fn hdrv_find_struct_field(hir: TypedHir, td: HirTypeDef, name: String) -> Option[HirFieldDef] {
-    let mut i: i64 = 0
-    while i < hir_i64(td.field_len) {
-        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
-        if str_eq(hir.pool.sym_text(field.name_sym), name) { return Some(field) }
-        i += 1
+    if has_cursor && has_err && !hdrv_has_method(hir, td.type_id, "from_json") {
+        buf_push_str(body, "    pub fn from_json(raw: String) -> Result[" + target + ", String] { return derive_json_from_string[" + target + "](raw) }\n")
     }
-    return None
-}
-
-fn hdrv_emit_error_struct(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
-    let tname = hir.pool.sym_text(td.name_sym)
-    if td.type_param_len > 0 {
-        hir.diags.error("E0827", td.span, "@derive(Error) does not support generic structs")
-        return
+    let methods = buf_as_str(body)
+    if methods != "" {
+        buf_push_str(out, "impl" + bounds + " " + target + " {\n" + methods + "}\n")
     }
-    let message = hdrv_find_struct_field(hir, td, "message")
-    let mut message_field = ""
-    if let Some(field) = message {
-        if hir.pool.type_row(field.type_id).kind != HIR_TY_STRING {
-            hir.diags.error("E0827", td.span, "@derive(Error) requires `message: String`")
-            return
-        }
-        message_field = "message"
-    } else {
-        hir.diags.error("E0827", td.span, "@derive(Error) requires a `message: String` field")
-        return
-    }
-
-    let code = hdrv_find_struct_field(hir, td, "code")
-    let kind = hdrv_find_struct_field(hir, td, "kind")
-    let mut code_expr = ""
-    if let Some(field) = code {
-        if hir.pool.type_row(field.type_id).kind != HIR_TY_STRING {
-            hir.diags.error("E0827", td.span, "@derive(Error) requires `code: String`")
-            return
-        }
-        code_expr = "self.code"
-    } else if let Some(field) = kind {
-        let row = hir.pool.type_row(field.type_id)
-        if row.kind == HIR_TY_STRING {
-            code_expr = "self.kind"
-        } else if hdrv_method_is_valid(hir, field.type_id, "error_code") {
-            code_expr = "self.kind.error_code()"
-        } else if hdrv_method_is_valid(hir, field.type_id, "to_string") {
-            code_expr = "self.kind.to_string()"
-        } else {
-            if hdrv_has_method(hir, field.type_id, "error_code") {
-                hdrv_validate_method(hir, field.type_id, "error_code", td.span)
-            } else if hdrv_has_method(hir, field.type_id, "to_string") {
-                hdrv_validate_method(hir, field.type_id, "to_string", td.span)
-            } else {
-                hir.diags.error("E0827", td.span, "@derive(Error) requires `kind` to implement ErrorDisplay or Display")
-            }
-            return
-        }
-    } else {
-        hir.diags.error("E0827", td.span, "@derive(Error) requires a `kind` or `code` field")
-        return
-    }
-
-    let impl_head = if ctx.trait_by_name.contains("ErrorDisplay") { "impl ErrorDisplay for " + tname } else { "impl " + tname }
-    buf_push_str(out, impl_head + " {\n    pub fn error_code(self) -> String { return " + code_expr + " }\n    pub fn error_message(self) -> String { return self." + message_field + " }\n}\n")
-
-    if let Some(status) = hdrv_find_struct_field(hir, td, "status") {
-        let status_row = hir.pool.type_row(status.type_id)
-        if (status_row.kind != HIR_TY_STRUCT && status_row.kind != HIR_TY_ENUM) ||
-           hir.pool.sym_text(status_row.pkg_sym) != "std.err" ||
-           hir.pool.sym_text(status_row.name_sym) != "ErrorStatus" {
-            hir.diags.error("E0827", td.span, "@derive(Error) requires `status: ErrorStatus`")
-            return
-        }
-        let provider_id = ctx.trait_by_name.get("std.err.ErrorStatusProvider") ?? HIR_NONE
-        let provider_is_std_err = provider_id != HIR_NONE &&
-            hir_i64(provider_id) < hir.traits.len() &&
-            hir.traits.index_get(hir_i64(provider_id)).is_imported &&
-            hir.pool.sym_text(hir.traits.index_get(hir_i64(provider_id)).name_sym) == "ErrorStatusProvider"
-        if !provider_is_std_err {
-            hir.diags.error("E0827", td.span,
-                "@derive(Error) with `status: ErrorStatus` requires importing `std.err.ErrorStatusProvider`")
-            return
-        }
-        buf_push_str(out, "impl std.err.ErrorStatusProvider for " + tname + " {\n    pub fn error_status(self) -> std.err.ErrorStatus { return self.status }\n}\n")
-    }
-}
-
-fn hdrv_emit_error_msg_expr(hir: TypedHir, out: i64, tmpl: String, v: HirVariantDef) {
-    buf_push_str(out, "let mut __m = \"\"\n")
-    let mut lit = buf_new()
-    let len = str_len(tmpl)
-    let mut i: i64 = 0
-    while i < len {
-        let ch = str_at(tmpl, i)
-        if ch == 123 {
-            let chunk = buf_as_str(lit)
-            if str_len(chunk) > 0 {
-                buf_push_str(out, "__m = __m + " + hdrv_quote(chunk) + "\n")
-                lit = buf_new()
-            }
-            let first = i + 1
-            let mut stop = first
-            while stop < len && str_at(tmpl, stop) != 125 { stop += 1 }
-            let word = str_slice(tmpl, first, stop)
-            let idx = hir_parse_int_literal(word) ?? 0
-            if idx >= 0 && idx < hir_i64(v.payload_len) {
-                let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + idx)
-                let prow = hir.pool.type_row(ptid)
-                if prow.kind == HIR_TY_STRING {
-                    buf_push_str(out, "__m = __m + __p" + i64_text(idx) + "\n")
-                } else if hdrv_is_int_kind(prow.kind) || prow.kind == HIR_TY_F64 || prow.kind == HIR_TY_BOOL {
-                    buf_push_str(out, "__m = __m + f\"{__p" + i64_text(idx) + "}\"\n")
-                } else {
-                    buf_push_str(out, "__m = __m + __p" + i64_text(idx) + ".error_message()\n")
-                }
-            }
-            i = if stop < len { stop + 1 } else { len }
-        } else {
-            buf_push_byte(lit, ch)
-            i += 1
-        }
-    }
-    let tail = buf_as_str(lit)
-    if str_len(tail) > 0 {
-        buf_push_str(out, "__m = __m + " + hdrv_quote(tail) + "\n")
-    }
-    buf_push_str(out, "return __m\n")
 }
 
 fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
     if td.kind != HIR_TY_ENUM && td.kind != HIR_TY_STRUCT { return }
-    if td.kind == HIR_TY_STRUCT {
-        hdrv_emit_error_struct(hir, ctx, td, out)
+    if td.kind == HIR_TY_STRUCT && td.type_param_len > 0 {
+        hir.diags.error("E0827", td.span, "@derive(Error) does not support generic structs")
         return
     }
     if td.type_param_len > 0 { return }
+    if !ctx.func_by_name.contains("derive_error_code") {
+        // Lightweight std-free LSP sessions do not load `std.derive`; keep basic struct shape check on `td.span`.
+        if td.kind == HIR_TY_STRUCT {
+            let mut has_msg = false
+            for fi in 0..hir_i64(td.field_len) {
+                let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                if str_eq(hir.pool.sym_text(f.name_sym), "message") && hir.pool.type_row(f.type_id).kind == HIR_TY_STRING {
+                    has_msg = true
+                    break
+                }
+            }
+            if !has_msg { hir.diags.error("E0827", td.span, "@derive(Error) requires a `message: String` field") }
+        }
+        return
+    }
     let tname = hir.pool.sym_text(td.name_sym)
+    let impl_head = if ctx.trait_by_name.contains("ErrorDisplay") { "impl ErrorDisplay for " + tname } else { "impl " + tname }
+    buf_push_str(out, impl_head + " {\n")
+    if !hdrv_has_method(hir, td.type_id, "error_code") {
+        buf_push_str(out, "    pub fn error_code(self) -> String { return derive_error_code[" + tname + "](self) }\n")
+    }
+    if !hdrv_has_method(hir, td.type_id, "error_message") {
+        buf_push_str(out, "    pub fn error_message(self) -> String { return derive_error_message[" + tname + "](self) }\n")
+    }
+    buf_push_str(out, "}\n")
+
+    if td.kind == HIR_TY_STRUCT {
+        let mut has_valid_status = false
+        for fi in 0..hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if str_eq(hir.pool.sym_text(f.name_sym), "status") {
+                let srow = hir.pool.type_row(f.type_id)
+                if (srow.kind == HIR_TY_STRUCT || srow.kind == HIR_TY_ENUM) &&
+                   hir.pool.sym_text(srow.pkg_sym) == "std.err" &&
+                   hir.pool.sym_text(srow.name_sym) == "ErrorStatus" {
+                    let imp_pkg = hir.module.pkg_name + "$"
+                    if hir.attributes.contains(imp_pkg + "$tr_imp$std.err.ErrorStatusProvider") ||
+                       hir.attributes.contains(imp_pkg + "$tr_local$std.err.ErrorStatusProvider") {
+                        has_valid_status = true
+                    }
+                }
+            }
+        }
+        if has_valid_status && !hdrv_has_method(hir, td.type_id, "error_status") {
+            buf_push_str(out, "impl std.err.ErrorStatusProvider for " + tname + " {\n    pub fn error_status(self) -> std.err.ErrorStatus { return derive_error_status[" + tname + ", std.err.ErrorStatus](self) }\n}\n")
+        }
+        return
+    }
+
+    // Emit `impl From[Inner] for T` for each distinct single-payload `@from` variant;
+    // invalid/duplicate `@from` diagnostics are emitted by pure-Kova `derive_error_validate`.
     let decl = arena.node(decl_id)
     let hdr = hir_i64(decl.data1)
     let v_ast_start = hir_i64(arena.extra_at(hir_u32(hdr + 2)))
-    let impl_head = if ctx.trait_by_name.contains("ErrorDisplay") { "impl ErrorDisplay for " + tname } else { "impl " + tname }
-
-    buf_push_str(out, impl_head + " {\n    pub fn error_code(self) -> String {\n        match self {\n")
-    let mut i: i64 = 0
-    while i < hir_i64(td.variant_len) {
-        let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
-        let vname = hir.pool.sym_text(v.name_sym)
-        let vn_ast = arena.node(arena.extra_at(hir_u32(v_ast_start + i)))
-        let (has_e, eraw) = hdrv_find_ann_raw(arena, vn_ast.data3, "error")
-        let mut code = derive_snake_case(vname)
-        if has_e {
-            let qargs = hdrv_extract_quoted_args(eraw)
-            if qargs.len() >= 2 { code = qargs.index_get(0) }
-            qargs.destroy()
-        }
-        buf_push_str(out, "            ." + vname)
-        if v.payload_len > 0 {
-            buf_push_str(out, "(")
-            let mut j: i64 = 0
-            while j < hir_i64(v.payload_len) {
-                if j > 0 { buf_push_str(out, ", ") }
-                buf_push_str(out, "_")
-                j += 1
-            }
-            buf_push_str(out, ")")
-        }
-        buf_push_str(out, " => { return " + hdrv_quote(code) + " },\n")
-        i += 1
-    }
-    buf_push_str(out, "        }\n    }\n    pub fn error_message(self) -> String {\n        match self {\n")
-    i = 0
-    while i < hir_i64(td.variant_len) {
-        let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
-        let vname = hir.pool.sym_text(v.name_sym)
-        let vn_ast = arena.node(arena.extra_at(hir_u32(v_ast_start + i)))
-        let (has_e, eraw) = hdrv_find_ann_raw(arena, vn_ast.data3, "error")
-        let mut tmpl = tname + "." + vname
-        if has_e {
-            let qargs = hdrv_extract_quoted_args(eraw)
-            if qargs.len() >= 2 { tmpl = qargs.index_get(1) }
-            else if qargs.len() == 1 { tmpl = qargs.index_get(0) }
-            qargs.destroy()
-        }
-        buf_push_str(out, "            ." + vname)
-        if v.payload_len > 0 {
-            buf_push_str(out, "(")
-            let mut j: i64 = 0
-            while j < hir_i64(v.payload_len) {
-                if j > 0 { buf_push_str(out, ", ") }
-                buf_push_str(out, "__p" + i64_text(j))
-                j += 1
-            }
-            buf_push_str(out, ")")
-        }
-        buf_push_str(out, " => {\n")
-        hdrv_emit_error_msg_expr(hir, out, tmpl, v)
-        buf_push_str(out, "            },\n")
-        i += 1
-    }
-    buf_push_str(out, "        }\n    }\n}\n")
-
-    // Emit `@from` conversions (`impl From[Inner] for T` for every `@from` variant, plus inherent `from` if single)
-    let mut from_count: i64 = 0
-    let mut single_vname = ""
-    let mut single_inner = ""
-    i = 0
-    while i < hir_i64(td.variant_len) {
+    let seen_from = DomainSet[String].new()
+    defer seen_from.destroy()
+    for i in 0..hir_i64(td.variant_len) {
         let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
         let vn_ast = arena.node(arena.extra_at(hir_u32(v_ast_start + i)))
         let (has_f, _) = hdrv_find_ann_raw(arena, vn_ast.data3, "from")
         if has_f && v.payload_len == 1 {
-            from_count += 1
             let vname = hir.pool.sym_text(v.name_sym)
             let inner_sp = hdrv_type_spelling(hir, hir.extra_u32.index_get(hir_i64(v.payload_start)))
-            single_vname = vname
-            single_inner = inner_sp
-            buf_push_str(out, "impl From[" + inner_sp + "] for " + tname + " {\n    pub fn from(value: " + inner_sp + ") -> " + tname + " {\n        return " + tname + "." + vname + "(value)\n    }\n}\n")
+            if !seen_from.contains(inner_sp) {
+                let _ = seen_from.insert(inner_sp)
+                buf_push_str(out, "impl From[" + inner_sp + "] for " + tname + " {\n    pub fn from(value: " + inner_sp + ") -> " + tname + " {\n        return " + tname + "." + vname + "(value)\n    }\n}\n")
+            }
         }
-        i += 1
     }
-    // Note: each `@from` variant already emits `impl From[Inner] for T { pub fn from(...) }`;
-    // avoid emitting a duplicate inherent `impl T { pub fn from(...) }` that collides on `T.from$t$Inner`.
 }
-
-// ── @derive(SqlRow) Synthesis for TypedHir ────────────────────────────────────
 
 fn hdrv_emit_sql_row(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
     if td.kind != HIR_TY_STRUCT || td.type_param_len > 0 { return }
-    if !ctx.trait_by_name.contains("SqlRowModel") { return }
+    if !ctx.trait_by_name.contains("SqlRowModel") || !ctx.func_by_name.contains("derive_sql_fields") { return }
     let tname = hir.pool.sym_text(td.name_sym)
-    let decl = arena.node(decl_id)
-    let hdr = hir_i64(decl.data1)
-    let f_ast_start = hir_i64(arena.extra_at(hir_u32(hdr + 2)))
-
-    buf_push_str(out, "impl SqlRowModel for " + tname + " {\n    pub fn sql_fields(mut fields: Vec[SqlRowField]) -> void {\n")
-    let mut i: i64 = 0
-    while i < hir_i64(td.field_len) {
-        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-        let fname = hir.pool.sym_text(f.name_sym)
-        let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
-        let (has_s, sraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "sql")
-        let is_flatten = has_s && hdrv_has_named_true(sraw, "flatten")
-        if is_flatten {
-            let frow = hir.pool.type_row(f.type_id)
-            if frow.def_id != HIR_NONE && hir_i64(frow.def_id) < hir.types.len() {
-                let ftd = hir.types.index_get(hir_i64(frow.def_id))
-                let mut fj: i64 = 0
-                while fj < hir_i64(ftd.field_len) {
-                    let sf = hir.fields.index_get(hir_i64(ftd.field_start) + fj)
-                    let sfname = hir.pool.sym_text(sf.name_sym)
-                    let sf_opt = hir.pool.type_row(sf.type_id).kind == HIR_TY_OPT
-                    buf_push_str(out, "        fields.push(SqlRowField { name: " + hdrv_quote(sfname) + ", nullable: " + (if sf_opt { "true" } else { "false" }) + " })\n")
-                    fj += 1
-                }
-            }
-        } else {
-            let mut col = fname
-            if has_s {
-                if let Some(c) = hdrv_extract_named_str(sraw, "name") { col = c }
-                else if let Some(c2) = hdrv_extract_named_str(sraw, "column") { col = c2 }
-            }
-            let is_opt = hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
-            buf_push_str(out, "        fields.push(SqlRowField { name: " + hdrv_quote(col) + ", nullable: " + (if is_opt { "true" } else { "false" }) + " })\n")
-        }
-        i += 1
-    }
-    buf_push_str(out, "    }\n    @io\n    pub fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[" + tname + ", ScanErr] {\n")
-    let dec_ctor = buf_new()
-    let mut dec_ci: i64 = 0
-    i = 0
-    while i < hir_i64(td.field_len) {
-        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-        let fname = hir.pool.sym_text(f.name_sym)
-        let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
-        let (has_s, sraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "sql")
-        let is_flatten = has_s && hdrv_has_named_true(sraw, "flatten")
-        let is_json = has_s && hdrv_has_named_true(sraw, "json")
-        if i > 0 { buf_push_str(dec_ctor, ", ") }
-        if is_flatten {
-            let frow = hir.pool.type_row(f.type_id)
-            let fsp = hdrv_type_spelling(hir, f.type_id)
-            buf_push_str(dec_ctor, fname + ": " + fsp + " { ")
-            if frow.def_id != HIR_NONE && hir_i64(frow.def_id) < hir.types.len() {
-                let ftd = hir.types.index_get(hir_i64(frow.def_id))
-                let mut fj: i64 = 0
-                while fj < hir_i64(ftd.field_len) {
-                    let sf = hir.fields.index_get(hir_i64(ftd.field_start) + fj)
-                    let sfname = hir.pool.sym_text(sf.name_sym)
-                    let sfsp = hdrv_type_spelling(hir, sf.type_id)
-                    buf_push_str(out, "        let __sr" + i64_text(dec_ci) + " = read(columns[" + i64_text(dec_ci) + "])?\n")
-                    buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": " + sfsp + " = " + sfsp + ".scan_value(__sr" + i64_text(dec_ci) + ")?\n")
-                    if fj > 0 { buf_push_str(dec_ctor, ", ") }
-                    buf_push_str(dec_ctor, sfname + ": __sf" + i64_text(dec_ci))
-                    dec_ci += 1
-                    fj += 1
-                }
-            }
-            buf_push_str(dec_ctor, " }")
-        } else {
-            let frow = hir.pool.type_row(f.type_id)
-            let is_opt = frow.kind == HIR_TY_OPT
-            let inner_ty = if is_opt { frow.first } else { f.type_id }
-            let inner_sp = hdrv_type_spelling(hir, inner_ty)
-            buf_push_str(out, "        let __sr" + i64_text(dec_ci) + " = read(columns[" + i64_text(dec_ci) + "])?\n")
-            if is_json {
-                if is_opt {
-                    buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": Option[" + inner_sp + "] = match __sr" + i64_text(dec_ci) + " { .Null => None, __nn => { let __js = String.scan_value(__nn)?; let __jv = " + inner_sp + ".from_json_typed(__js) catch { return Err(ScanErr.InvalidValue) }; Some(__jv) } }\n")
-                } else {
-                    buf_push_str(out, "        let __js" + i64_text(dec_ci) + " = String.scan_value(__sr" + i64_text(dec_ci) + ")?\n")
-                    buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": " + inner_sp + " = " + inner_sp + ".from_json_typed(__js" + i64_text(dec_ci) + ") catch { return Err(ScanErr.InvalidValue) }\n")
-                }
-            } else if is_opt {
-                buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": Option[" + inner_sp + "] = match __sr" + i64_text(dec_ci) + " { .Null => None, __nn => Some(" + inner_sp + ".scan_value(__nn)?) }\n")
-            } else {
-                buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": " + inner_sp + " = " + inner_sp + ".scan_value(__sr" + i64_text(dec_ci) + ")?\n")
-            }
-            buf_push_str(dec_ctor, fname + ": __sf" + i64_text(dec_ci))
-            dec_ci += 1
-        }
-        i += 1
-    }
-    buf_push_str(out, "        return Ok(" + tname + " { " + buf_as_str(dec_ctor) + " })\n    }\n}\n")
-    // Emit `impl T { @io pub fn from_row[R: SqlRow](row: R) -> Result[T, ScanErr] { ... } }`
+    buf_push_str(out, "impl SqlRowModel for " + tname + " {\n")
+    buf_push_str(out, "    pub fn sql_fields(mut fields: Vec[SqlRowField]) -> void { derive_sql_fields[" + tname + ", SqlRowField](mut fields) }\n")
+    buf_push_str(out, "    @io\n")
+    buf_push_str(out, "    pub fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[" + tname + ", ScanErr] { return derive_sql_decode[" + tname + ", SqlValue, ScanErr](columns, read) }\n")
+    buf_push_str(out, "}\n")
     if ctx.trait_by_name.contains("SqlRow") && !hdrv_has_method(hir, td.type_id, "from_row") {
-        let col_names = DomainVec[String].with_capacity(hir_i64(td.field_len) + 4)
-        defer col_names.destroy()
-        let decodes = buf_new()
-        let ctor = buf_new()
-        let mut ci_idx: i64 = 0
-        i = 0
-        while i < hir_i64(td.field_len) {
-            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-            let fname = hir.pool.sym_text(f.name_sym)
-            let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
-            let (has_s, sraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "sql")
-            let is_flatten = has_s && hdrv_has_named_true(sraw, "flatten")
-            let is_json = has_s && hdrv_has_named_true(sraw, "json")
-            if i > 0 { buf_push_str(ctor, ", ") }
-            if is_flatten {
-                let frow = hir.pool.type_row(f.type_id)
-                let fsp = hdrv_type_spelling(hir, f.type_id)
-                buf_push_str(ctor, fname + ": " + fsp + " { ")
-                if frow.def_id != HIR_NONE && hir_i64(frow.def_id) < hir.types.len() {
-                    let ftd = hir.types.index_get(hir_i64(frow.def_id))
-                    let mut fj: i64 = 0
-                    while fj < hir_i64(ftd.field_len) {
-                        let sf = hir.fields.index_get(hir_i64(ftd.field_start) + fj)
-                        let sfname = hir.pool.sym_text(sf.name_sym)
-                        let sfsp = hdrv_type_spelling(hir, sf.type_id)
-                        col_names.push(sfname)
-                        buf_push_str(decodes, "        let __sv_" + i64_text(ci_idx) + " = row.value_at(__sql_col_" + i64_text(ci_idx) + ")?\n")
-                        buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": " + sfsp + " = " + sfsp + ".scan_value(__sv_" + i64_text(ci_idx) + ")?\n")
-                        if fj > 0 { buf_push_str(ctor, ", ") }
-                        buf_push_str(ctor, sfname + ": __sf_" + i64_text(ci_idx))
-                        ci_idx += 1
-                        fj += 1
-                    }
-                }
-                buf_push_str(ctor, " }")
-            } else {
-                let mut col = fname
-                if has_s {
-                    if let Some(c) = hdrv_extract_named_str(sraw, "name") { col = c }
-                    else if let Some(c2) = hdrv_extract_named_str(sraw, "column") { col = c2 }
-                }
-                col_names.push(col)
-                let frow = hir.pool.type_row(f.type_id)
-                let is_opt = frow.kind == HIR_TY_OPT
-                let inner_ty = if is_opt { frow.first } else { f.type_id }
-                let inner_sp = hdrv_type_spelling(hir, inner_ty)
-                buf_push_str(decodes, "        let __sv_" + i64_text(ci_idx) + " = row.value_at(__sql_col_" + i64_text(ci_idx) + ")?\n")
-                if is_json {
-                    if is_opt {
-                        buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": Option[" + inner_sp + "] = match __sv_" + i64_text(ci_idx) + " { .Null => None, __nn => { let __js = String.scan_value(__nn)?; let __jv = " + inner_sp + ".from_json_typed(__js) catch { return Err(ScanErr.InvalidValue) }; Some(__jv) } }\n")
-                    } else {
-                        buf_push_str(decodes, "        let __js_" + i64_text(ci_idx) + " = String.scan_value(__sv_" + i64_text(ci_idx) + ")?\n")
-                        buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": " + inner_sp + " = " + inner_sp + ".from_json_typed(__js_" + i64_text(ci_idx) + ") catch { return Err(ScanErr.InvalidValue) }\n")
-                    }
-                } else if is_opt {
-                    buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": Option[" + inner_sp + "] = match __sv_" + i64_text(ci_idx) + " { .Null => None, __nn => Some(" + inner_sp + ".scan_value(__nn)?) }\n")
-                } else {
-                    buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": " + inner_sp + " = " + inner_sp + ".scan_value(__sv_" + i64_text(ci_idx) + ")?\n")
-                }
-                buf_push_str(ctor, fname + ": __sf_" + i64_text(ci_idx))
-                ci_idx += 1
-            }
-            i += 1
-        }
-        buf_push_str(out, "impl " + tname + " {\n    @io\n    pub fn from_row[R: SqlRow](row: R) -> Result[" + tname + ", ScanErr] {\n        let width = row.column_count()\n")
-        let mut ci: i64 = 0
-        while ci < col_names.len() {
-            buf_push_str(out, "        let mut __sql_col_" + i64_text(ci) + ": i64 = -1\n")
-            ci += 1
-        }
-        buf_push_str(out, "        let mut __sql_ci: i64 = 0\n        while __sql_ci < width {\n            if let Some(__sql_cname) = row.column_name(__sql_ci) {\n")
-        ci = 0
-        while ci < col_names.len() {
-            let cname = col_names.index_get(ci)
-            buf_push_str(out, "                if __sql_cname == " + hdrv_quote(cname) + " { if __sql_col_" + i64_text(ci) + " >= 0 { return Err(ScanErr.AmbiguousColumn(" + hdrv_quote(cname) + ")) }; __sql_col_" + i64_text(ci) + " = __sql_ci }\n")
-            ci += 1
-        }
-        buf_push_str(out, "            }\n            __sql_ci += 1\n        }\n")
-        ci = 0
-        while ci < col_names.len() {
-            let cname = col_names.index_get(ci)
-            buf_push_str(out, "        if __sql_col_" + i64_text(ci) + " < 0 { return Err(ScanErr.MissingColumn(" + hdrv_quote(cname) + ")) }\n")
-            ci += 1
-        }
-        buf_push_str(out, buf_as_str(decodes))
-        buf_push_str(out, "        return Ok(" + tname + " { " + buf_as_str(ctor) + " })\n    }\n}\n")
+        let row_ty = if ctx.type_by_name.contains("SqlRowView") { "SqlRowView[R]" } else { "R" }
+        buf_push_str(out, "impl " + tname + " {\n    @io\n    pub fn from_row[R: SqlRow](row: " + row_ty + ") -> Result[" + tname + ", ScanErr] { return derive_sql_from_row[" + tname + ", " + row_ty + ", SqlValue, ScanErr](row) }\n}\n")
     }
 }
 
@@ -1878,11 +1271,93 @@ fn hdrv_forward(hir: TypedHir, target: String, method: String, callee: String,
     buf_push_str(out, callee + "[" + target + "](" + buf_as_str(args) + ") }\n")
 }
 
+fn hdrv_type_is_uncloneable_unique(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 16 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if (r.sema_flags & HIR_TSEMA_UNIQUE) == 0 { return false }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hdrv_type_is_uncloneable_unique(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hdrv_type_is_uncloneable_unique(hir, r.first, depth + 1) ||
+            hdrv_type_is_uncloneable_unique(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        for i in 0..hir_i64(r.extra_len) {
+            if hdrv_type_is_uncloneable_unique(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) { return true }
+        }
+        return false
+    }
+    if r.def_id == HIR_NONE || hir_i64(r.def_id) >= hir.types.len() { return true }
+    let child = hir.types.index_get(hir_i64(r.def_id))
+    let cname = hir.pool.sym_text(child.name_sym)
+    let cpkg = hir.pool.sym_text(child.pkg_sym)
+    // Standard RAII containers (`Vec[T]`, `Bytes`) are move-only for ownership
+    // yet support structural deep-clone via `std.derive.derive_clone`.
+    if cname == "Vec" && cpkg == "std.collections" {
+        if r.extra_len == 1 { return hdrv_type_is_uncloneable_unique(hir, hir.pool.extra_at(r.extra_start), depth + 1) }
+        return false
+    }
+    if cname == "Bytes" && cpkg == "std.bytes" { return false }
+    if child.is_imported || hir.attributes.contains(hir_attr_prefix(hir, child, "") + "unique") { return true }
+    let sub_args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+    defer sub_args.destroy()
+    for ai in 0..hir_i64(r.extra_len) {
+        sub_args.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+    }
+    if child.kind == HIR_TY_STRUCT {
+        if child.field_len == 0 { return true }
+        for i in 0..hir_i64(child.field_len) {
+            let f = hir.fields.index_get(hir_i64(child.field_start) + i)
+            let ftid = if sub_args.len() > 0 { hir_subst_type_list(hir, f.type_id, sub_args) } else { f.type_id }
+            if hdrv_type_is_uncloneable_unique(hir, ftid, depth + 1) { return true }
+        }
+        return false
+    }
+    if child.kind == HIR_TY_ENUM {
+        if child.variant_len == 0 { return true }
+        for i in 0..hir_i64(child.variant_len) {
+            let v = hir.variants.index_get(hir_i64(child.variant_start) + i)
+            for j in 0..hir_i64(v.payload_len) {
+                let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
+                let stid = if sub_args.len() > 0 { hir_subst_type_list(hir, ptid, sub_args) } else { ptid }
+                if hdrv_type_is_uncloneable_unique(hir, stid, depth + 1) { return true }
+            }
+        }
+        return false
+    }
+    return true
+}
+
+fn hdrv_decl_is_uncloneable_unique(hir: TypedHir, td: HirTypeDef) -> bool {
+    if (td.sema_flags & HIR_TSEMA_UNIQUE) == 0 { return false }
+    if hir.attributes.contains(hir_attr_prefix(hir, td, "") + "unique") { return true }
+    if td.kind == HIR_TY_STRUCT {
+        for i in 0..hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if hdrv_type_is_uncloneable_unique(hir, f.type_id, 0) { return true }
+        }
+        return false
+    }
+    if td.kind == HIR_TY_ENUM {
+        for i in 0..hir_i64(td.variant_len) {
+            let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            for j in 0..hir_i64(v.payload_len) {
+                let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
+                if hdrv_type_is_uncloneable_unique(hir, ptid, 0) { return true }
+            }
+        }
+        return false
+    }
+    return true
+}
+
 fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params: u32,
                               hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, tr_name: String, out: i64) {
     let lookup = ctx.resolve_import_alias(arena.file_id, tr_name)
     let name = hir_last_dot_segment(lookup)
-    if (name == "Clone" || name == "Copy") && (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+    if (name == "Copy" && (td.sema_flags & HIR_TSEMA_UNIQUE) != 0) ||
+       (name == "Clone" && hdrv_decl_is_uncloneable_unique(hir, td)) {
         hir.diags.error("E0827", td.span,
             "cannot derive `" + name + "` for `@unique` type `" + hir.pool.sym_text(td.name_sym) + "`")
         return
@@ -1900,7 +1375,13 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
             let method = hir.pool.sym_text(tm.name_sym)
             if hdrv_has_method(hir, td.type_id, method) { continue }
             let callee = hdrv_companion(hir, ctx, name, method, tr.method_len == 1)
-            if callee == "" { continue }
+            if callee == "" {
+                if name == "Eq" && method == "ne" && forwarded.contains("eq") {
+                    buf_push_str(body, "    pub fn ne(self, other: " + target + ") -> bool { return !self.eq(other) }\n")
+                    let _ = forwarded.insert(method, true)
+                }
+                continue
+            }
             hdrv_forward(hir, target, method, callee, tm.param_start, tm.param_len, tm.ret_type, tm.has_self, body)
             let _ = forwarded.insert(method, true)
         }
@@ -2100,6 +1581,26 @@ pub fn hir_wire_shape(hir: TypedHir, td: HirTypeDef, read: bool) -> (String, i64
     return (json + "],\"has_unreflected_members\":" + (if hidden { "true" } else { "false" }) + "}", visible)
 }
 
+fn hdrv_parse_attr_value(tokens: SyntaxTokenStream, start: i64) -> (String, i64) {
+    let mut i = start
+    let mut value = tokens.texts.index_get(i)
+    if tokens.kinds.index_get(i) == TOK_STR {
+        value = hir_unescape_str(value)
+    } else if value == "-" && i + 1 < tokens.len() {
+        i += 1
+        value = "-" + tokens.texts.index_get(i)
+    } else if value == "[" {
+        i += 1
+        while i < tokens.len() && tokens.texts.index_get(i) != "]" {
+            let text = tokens.texts.index_get(i)
+            value = value + if tokens.kinds.index_get(i) == TOK_STR { hdrv_json_quote(hir_unescape_str(text)) } else { text }
+            i += 1
+        }
+        value = value + "]"
+    }
+    return (value, i)
+}
+
 fn hdrv_index_attrs(arena: AstArena, hir: TypedHir, prefix: String, list: u32) -> void {
     if list == AST_NONE { return }
     let anns = arena.node(list)
@@ -2108,35 +1609,39 @@ fn hdrv_index_attrs(arena: AstArena, hir: TypedHir, prefix: String, list: u32) -
         let ann = arena.node(arena.extra_at(anns.data0 + hir_u32(j)))
         if ann.kind != AST_ANNOTATION || ann.data0 == AST_NONE { continue }
         let key = prefix + hir_last_dot_segment(arena.str_at(ann.data0))
-        let _ = hir.attributes.insert(key, "")
+        let raw_args = if ann.data3 != AST_NONE { arena.str_at(ann.data3) } else { "" }
+        let _ = hir.attributes.insert(key, raw_args)
         if ann.data3 == AST_NONE { continue }
-        let tokens = lex_syntax_source(arena.str_at(ann.data3), "<attribute>", 0)
+        let tokens = lex_syntax_source(raw_args, "<attribute>", 0)
         defer tokens.destroy()
         let mut i: i64 = 0
-        while i + 2 < tokens.len() {
-            let sep = tokens.texts.index_get(i + 1)
-            if sep != ":" && sep != "=" { break }
-            let name = tokens.texts.index_get(i)
-            i += 2
-            let mut value = tokens.texts.index_get(i)
-            if tokens.kinds.index_get(i) == TOK_STR {
-                value = hir_unescape_str(value)
-            } else if value == "-" && i + 1 < tokens.len() {
+        let mut pos_idx: i64 = 0
+        while i < tokens.len() {
+            let tk = tokens.kinds.index_get(i)
+            if tk == TOK_EOF { break }
+            let tt = tokens.texts.index_get(i)
+            if tt == "," { i += 1; continue }
+            if i + 2 < tokens.len() && (tokens.texts.index_get(i + 1) == ":" || tokens.texts.index_get(i + 1) == "=") {
+                let name = tt
+                let (value, end_i) = hdrv_parse_attr_value(tokens, i + 2)
+                let _ = hir.attributes.insert(key + "." + name, value)
+                i = end_i + 1
+            } else if tk == TOK_STR || tk == TOK_INT || tk == TOK_FLOAT || tt == "-" || tt == "[" || tt == "true" || tt == "false" {
+                let (value, end_i) = hdrv_parse_attr_value(tokens, i)
+                let _ = hir.attributes.insert(key + "." + i64_text(pos_idx), value)
+                pos_idx += 1
+                i = end_i + 1
+            } else if tk == TOK_IDENT {
+                // Bare flag argument such as `@sql(flatten)` or `@sql(json)` sets a boolean flag without occupying a positional slot.
+                let _ = hir.attributes.insert(key + "." + tt, "true")
                 i += 1
-                value = "-" + tokens.texts.index_get(i)
-            } else if value == "[" {
+            } else {
                 i += 1
-                while i < tokens.len() && tokens.texts.index_get(i) != "]" {
-                    let text = tokens.texts.index_get(i)
-                    value = value + if tokens.kinds.index_get(i) == TOK_STR { hdrv_quote(hir_unescape_str(text)) } else { text }
-                    i += 1
-                }
-                value = value + "]"
             }
-            let _ = hir.attributes.insert(key + "." + name, value)
-            i += 1
-            if i >= tokens.len() || tokens.texts.index_get(i) != "," { break }
-            i += 1
+            if i < tokens.len() && tokens.texts.index_get(i) == "," { i += 1 }
+        }
+        if pos_idx > 0 {
+            let _ = hir.attributes.insert(key + ".#argc", i64_text(pos_idx))
         }
     }
 }
@@ -2218,6 +1723,61 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     defer budgets.destroy()
     defer test_names.destroy()
     let mut first_test_span: Option[AstSpan] = None
+    // Snapshot explicit imports and package-local/imported traits using unclobbered
+    // `ctx.trait_by_name` (never `$tr_pkg$<i>`, which upstream attribute merges can overwrite).
+    let scope_pkg = hir.module.pkg_name + "$"
+    for ifi in 0..asts.len() {
+        let iarena = asts.index_get(ifi)
+        if iarena.root == AST_NONE { continue }
+        let iroot = iarena.node(iarena.root)
+        let id_start = hir_i64(iroot.data1)
+        let id_len = hir_i64(iroot.data2)
+        for idi in 0..id_len {
+            let idecl = iarena.node(iarena.extra_at(hir_u32(id_start + idi)))
+            if idecl.kind != AST_IMPORT_DECL { continue }
+            let ipath = iarena.str_at(idecl.data0)
+            let item_start = hir_i64(idecl.data2)
+            let item_len = hir_i64(idecl.data3)
+            if item_len > 0 {
+                for ij in 0..item_len {
+                    let it = iarena.node(iarena.extra_at(hir_u32(item_start + ij)))
+                    let orig = iarena.str_at(it.data0)
+                    let qname = ipath + "." + orig
+                    let _ = hir.attributes.insert(scope_pkg + "$imp_sym$" + qname, "1")
+                    if let Some(tid) = ctx.trait_by_name.get(qname) {
+                        if hir_i64(tid) < hir.traits.len() && hir.traits.index_get(hir_i64(tid)).is_imported {
+                            let _ = hir.attributes.insert(scope_pkg + "$tr_imp$" + orig, "1")
+                            let _ = hir.attributes.insert(scope_pkg + "$tr_imp$" + qname, "1")
+                        }
+                    }
+                }
+            } else if ipath != "" {
+                let _ = hir.attributes.insert(scope_pkg + "$imp_pkg$" + ipath, "1")
+                for ti in 0..hir.traits.len() {
+                    let tr = hir.traits.index_get(ti)
+                    if !tr.is_imported { continue }
+                    let tr_name = hir.pool.sym_text(tr.name_sym)
+                    let qname = ipath + "." + tr_name
+                    if let Some(tid) = ctx.trait_by_name.get(qname) {
+                        if tid == tr.def_id {
+                            let _ = hir.attributes.insert(scope_pkg + "$tr_imp$" + tr_name, "1")
+                            let _ = hir.attributes.insert(scope_pkg + "$tr_imp$" + qname, "1")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ti in 0..hir.traits.len() {
+        let tr = hir.traits.index_get(ti)
+        if !tr.is_imported {
+            let tr_name = hir.pool.sym_text(tr.name_sym)
+            let _ = hir.attributes.insert(scope_pkg + "$tr_local$" + tr_name, "1")
+            if hir.module.pkg_name != "" {
+                let _ = hir.attributes.insert(scope_pkg + "$tr_local$" + hir.module.pkg_name + "." + tr_name, "1")
+            }
+        }
+    }
     let mut fi: i64 = 0
     while fi < asts.len() {
         let arena = asts.index_get(fi)
@@ -2571,7 +2131,7 @@ fn derive_builtin_recipe(name: String) -> bool {
         name == "Json" || name == "Error" || name == "SqlRow" || name == "Validate"
 }
 
-fn derive_snake_case(name: String) -> String {
+pub fn derive_snake_case(name: String) -> String {
     let out = buf_new()
     let len = str_len(name)
     let mut i: i64 = 0

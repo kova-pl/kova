@@ -1,0 +1,232 @@
+//! Pure-Kova `@derive(Error)` comptime recipes and `@error` / `@from` annotation schemas (RFC-0025).
+package std.derive
+
+import std.meta
+import std.meta.{TypeKind}
+import std.text.{byte_slice}
+
+@annotation(targets: [.variant])
+pub struct error {
+    pub code: String = "",
+    pub message: String = "",
+}
+
+@annotation(targets: [.variant])
+pub struct from {}
+
+fn error_validate_kind_method[T, K]() -> void {
+    comptime if meta.method_contract[K]("error_code") == "valid" || meta.method_contract[K]("to_string") == "valid" {
+        return
+    } else comptime if meta.has_method[K]("error_code") {
+        comptime if meta.method_contract[K]("error_code") == "extra_param" {
+            meta.comptime_error("@derive(Error) requires `kind.error_code` to accept only `self`")
+        } else comptime if meta.method_contract[K]("error_code") == "non_self" {
+            meta.comptime_error("@derive(Error) requires `kind.error_code` to accept only `self`")
+        } else comptime if meta.method_contract[K]("error_code") == "mut_or_move" {
+            meta.comptime_error("@derive(Error) requires `kind.error_code` to accept shared `self`")
+        } else {
+            meta.comptime_error("@derive(Error) requires `kind.error_code` to return String")
+        }
+    } else comptime if meta.has_method[K]("to_string") {
+        comptime if meta.method_contract[K]("to_string") == "extra_param" {
+            meta.comptime_error("@derive(Error) requires `kind.to_string` to accept only `self`")
+        } else comptime if meta.method_contract[K]("to_string") == "non_self" {
+            meta.comptime_error("@derive(Error) requires `kind.to_string` to accept only `self`")
+        } else comptime if meta.method_contract[K]("to_string") == "mut_or_move" {
+            meta.comptime_error("@derive(Error) requires `kind.to_string` to accept shared `self`")
+        } else {
+            meta.comptime_error("@derive(Error) requires `kind.to_string` to return String")
+        }
+    } else {
+        meta.comptime_error("@derive(Error) requires `kind` to implement ErrorDisplay or Display")
+    }
+}
+
+@comptime_derive
+pub fn derive_error_validate[T]() -> void {
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime if meta.type_param_count[T]() > 0 {
+            meta.comptime_error("@derive(Error) does not support generic structs")
+        } else comptime if !meta.has_field[T]("message") {
+            meta.comptime_error("@derive(Error) requires a `message: String` field")
+        } else {
+            comptime for f in meta.fields[T]() {
+                comptime if f.name == "message" && !f.is_string {
+                    meta.comptime_error("@derive(Error) requires `message: String`")
+                }
+            }
+            comptime if meta.has_field[T]("code") {
+                comptime for f in meta.fields[T]() {
+                    comptime if f.name == "code" && !f.is_string {
+                        meta.comptime_error("@derive(Error) requires `code: String`")
+                    }
+                }
+            } else comptime if meta.has_field[T]("kind") {
+                comptime for f in meta.fields[T]() {
+                    comptime if f.name == "kind" && !f.is_string {
+                        error_validate_kind_method[T, f.Type]()
+                    }
+                }
+            } else {
+                meta.comptime_error("@derive(Error) requires a `kind` or `code` field")
+            }
+            comptime if meta.has_field[T]("status") {
+                comptime for f in meta.fields[T]() {
+                    comptime if f.name == "status" {
+                        comptime if f.type_pkg != "std.err" || f.type_name != "ErrorStatus" {
+                            meta.comptime_error("@derive(Error) requires `status: ErrorStatus`")
+                        } else comptime if !meta.trait_in_scope("std.err.ErrorStatusProvider") {
+                            meta.comptime_error("@derive(Error) with `status: ErrorStatus` requires importing `std.err.ErrorStatusProvider`")
+                        }
+                    }
+                }
+            }
+        }
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        comptime for a in meta.variants[T]() {
+            comptime if a.has_attr("from") {
+                comptime if a.arity != 1 {
+                    meta.comptime_error("`@from` requires a single-payload enum variant")
+                } else {
+                    comptime for pa in meta.variant_payloads(a) {
+                        comptime for b in meta.variants[T]() {
+                            comptime if b.index > a.index && b.has_attr("from") && b.arity == 1 {
+                                comptime for pb in meta.variant_payloads(b) {
+                                    comptime if pa.type_key == pb.type_key {
+                                        meta.comptime_error("duplicate `@from` conversion for type `" + pa.type_name + "`")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn error_format_payload[P](val: P) -> String {
+    comptime if meta.is_string[P]() {
+        return val
+    } else comptime if meta.type_name[P]() == "i128" || meta.type_name[P]() == "u128" {
+        return wide_text[P](val)
+    } else comptime if meta.is_int[P]() || meta.is_float[P]() || meta.is_bool[P]() {
+        return f"{val}"
+    } else comptime if meta.has_method[P]("error_message") {
+        return val.error_message()
+    } else comptime if meta.has_method[P]("to_string") {
+        return val.to_string()
+    } else {
+        return derive_display[P](val)
+    }
+}
+
+@comptime_derive
+pub fn derive_error_code[T](val: T) -> String {
+    derive_error_validate[T]()
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime if meta.has_field[T]("code") {
+            comptime for f in meta.fields[T]() {
+                comptime if f.name == "code" && f.is_string {
+                    return meta.field_get(val, f)
+                }
+            }
+        } else comptime if meta.has_field[T]("kind") {
+            comptime for f in meta.fields[T]() {
+                comptime if f.name == "kind" {
+                    comptime if f.is_string {
+                        return meta.field_get(val, f)
+                    } else comptime if meta.method_contract[f.Type]("error_code") == "valid" {
+                        return meta.field_get(val, f).error_code()
+                    } else comptime if meta.method_contract[f.Type]("to_string") == "valid" {
+                        return meta.field_get(val, f).to_string()
+                    }
+                }
+            }
+        }
+        return ""
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        return meta.match_variant(val, |v, _payloads| {
+            comptime if v.attr_str("error", "code") != None {
+                v.attr_str("error", "code") ?? ""
+            } else comptime if v.attr_argc("error") >= 2 {
+                v.attr_pos("error", 0) ?? ""
+            } else {
+                meta.snake_case(v.name)
+            }
+        })
+    } else {
+        return ""
+    }
+}
+
+@comptime_derive
+pub fn derive_error_message[T](val: T) -> String {
+    derive_error_validate[T]()
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime for f in meta.fields[T]() {
+            comptime if f.name == "message" && f.is_string {
+                return meta.field_get(val, f)
+            }
+        }
+        return ""
+    } else comptime if meta.kind[T]() == TypeKind.Enum {
+        return meta.match_variant(val, |v, payloads| {
+            let tmpl = comptime if v.attr_str("error", "message") != None {
+                v.attr_str("error", "message") ?? ""
+            } else comptime if v.attr_argc("error") >= 2 {
+                v.attr_pos("error", 1) ?? ""
+            } else comptime if v.attr_argc("error") == 1 {
+                v.attr_pos("error", 0) ?? ""
+            } else {
+                meta.type_name[T]() + "." + v.name
+            }
+            comptime if v.arity == 0 {
+                tmpl
+            } else {
+                let mut out = ""
+                let n = tmpl.len()
+                let mut i: i64 = 0
+                let mut lit_start: i64 = 0
+                while i < n {
+                    if tmpl[i] == 123 {
+                        if i > lit_start { out = out + byte_slice(tmpl, lit_start, i) }
+                        let mut stop = i + 1
+                        while stop < n && tmpl[stop] != 125 { stop += 1 }
+                        let key = byte_slice(tmpl, i + 1, stop)
+                        comptime for p in payloads {
+                            if key == f"{p.index}" || (p.name != "" && key == p.name) {
+                                out = out + error_format_payload[p.Type](p.value)
+                            }
+                        }
+                        i = if stop < n { stop + 1 } else { n }
+                        lit_start = i
+                    } else {
+                        i += 1
+                    }
+                }
+                if n > lit_start { out = out + byte_slice(tmpl, lit_start, n) }
+                out
+            }
+        })
+    } else {
+        return ""
+    }
+}
+
+@comptime_derive
+pub fn derive_error_status[T, S](val: T) -> S {
+    derive_error_validate[T]()
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime for f in meta.fields[T]() {
+            comptime if f.name == "status" && f.type_pkg == "std.err" && f.type_name == "ErrorStatus" {
+                return meta.field_get(val, f)
+            }
+        }
+    }
+    comptime for v in meta.variants[S]() {
+        comptime if v.index == 0 {
+            return meta.construct_variant[S](v, |_p| 0)
+        }
+    }
+}

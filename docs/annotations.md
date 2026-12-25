@@ -1,43 +1,88 @@
 # Public annotations
 
-Application source can use these 27 built-in annotations.
+Kova separates annotations into **core language primitives** (compiler-verified
+semantics and ABI/layout contracts) and **standard library `@annotation` schemas**
+consumed at compile time by pure-Kova `@comptime_derive` recipes (`std.meta` +
+`std.derive`, RFC-0025).
+
+## Core built-in primitives (15)
+
+These 15 primitives carry compiler-verified type-system, effect, concurrency,
+ABI, or metaprogramming semantics that cannot be forged by user libraries:
 
 | Annotation | Purpose |
 | --- | --- |
-| `@allow` | Suppress a lint in the annotated scope. |
-| `@annotation` | Declare a user-defined annotation schema on a pure struct. |
-| `@budget(max_heap_allocs: 0)` | Fail a [native test](deterministic-testing.md) if its thread allocates on the heap. |
-| `@callback_send(job)` | Require Send evidence for the callback environment. |
-| `@callback_sync(job)` | Require Sync evidence for the callback environment. |
+| `@annotation` | Declare a user-defined compile-time annotation schema on a pure struct. |
 | `@cfg` | Include a declaration for the matching build configuration. |
-| `@deny` | Promote a matching lint to an error. |
-| `@deprecated` | Warn when callers use a declaration scheduled for removal. |
-| `@derive` | Generate implementations for supported traits and recipes (`Eq`, `Hash`, `Clone`, `Debug`, `Display`, `Json`, `Error`, `SqlRow`, `AnyBitPattern`). |
+| `@derive` | Dispatch structural trait/method generation to `@comptime_derive` recipes and compiler-only layout witnesses (`BitwiseCopy`, `AnyBitPattern`, `NoPadding`, `Send`, `Sync`). |
 | `@effects_of(cb, ...)` | Propagate the suspension/effect profile of named callable parameters so higher-order functions specialize cleanly for sync vs suspending callers. |
-| `@error` | Configure error code and message template on an enum variant under `@derive(Error)`. |
-| `@expect` | Suppress an expected lint and report when it no longer occurs. |
 | `@export` | Export a function to the C ABI, optionally as `@export("symbol")`. |
-| `@from` | Generate automatic conversion from a single-payload enum variant under `@derive(Error)`. |
-| `@hot` | Mark a frequently executed function for optimization and performance lints. |
 | `@io` | Declare that a function performs I/O. |
-| `@json` | Configure JSON derivation (`@derive(Json)`). |
 | `@must_use` | Require callers to inspect a value or explicitly discard it. |
 | `@no_alloc` | Disallow allocation by a function or callback. |
 | `@no_suspend` | Disallow suspension by a function, `impl` block, or callback (enforced across C FFI boundaries by `E0976`/`E0977`). |
 | `@pure` | Declare a function or callback free of observable side effects. |
-| `@repr` | Specify representation for a struct or enum. |
-| `@scoped(job)` | Require a callback to stay within the invocation, including its joined children. |
-| `@sql` | Configure SQL column mapping on a struct field under `@derive(SqlRow)`. |
-| `@test` | Register a function for test discovery. |
-| `@thread_bound` | Deny Send and Sync on a struct or enum and on values that contain it. This restriction does not grant any ownership or scheduling rights. |
+| `@repr` | Specify representation for a struct or enum (`.c`, `.packed`, `.transparent`, explicit tag). |
+| `@scoped(job)` | Require a callback to stay within the invocation, including its joined children (`@callback_send(job)` and `@callback_sync(job)` constrain callback environment capabilities). |
+| `@test` | Register a function for test discovery (`@budget(max_heap_allocs: 0)` enforces a zero-heap-allocation native test gate). |
+| `@thread_bound` | Deny `Send` and `Sync` on a struct or enum and on values that contain it. This restriction does not grant any ownership or scheduling rights. |
 | `@unique` | Mark a resource-owning type as move-only. |
+
+> **Compiler-only witnesses**: `BitwiseCopy`, `AnyBitPattern`, `NoPadding`,
+> `Send`, and `Sync` are verified strictly by the compiler's layout and
+> concurrency checker and cannot be forged by user `@comptime_derive` recipes.
+
+## Standard library `@annotation` derive schemas (`std.derive`)
+
+Domain-specific wire, error, validation, and SQL mapping annotations are pure
+Kova `@annotation` structs read by `@comptime_derive` recipes through `std.meta`
+(`meta.fields`, `meta.variants`, `meta.variant_payloads`, `d.attr_str`,
+`d.attr_bool`, `d.attr_int`, `d.attr_list`, `meta.comptime_error`) with zero
+hardcoded domain lowering in the compiler frontend:
+
+| Annotation | Defining module | Purpose |
+| --- | --- | --- |
+| `@comptime_derive` | `std.derive` | Mark a trait or generic companion function as a compile-time derive recipe. |
+| `@json` | `std.derive` | Configure JSON wire layout under `@derive(Json)` / `@derive(Codec)`. |
+| `@error` | `std.derive` | Configure error code and message template on an enum variant under `@derive(Error)`. |
+| `@from` | `std.derive` | Generate `impl From[Inner]` conversion from a single-payload enum variant under `@derive(Error)`. |
+| `@sql` | `std.derive` | Configure SQL column mapping (`name`, `column`, `flatten`, `json`) under `@derive(SqlRow)`. |
+| `@codec` | `std.derive` | Configure binary frame tags and skipping under `@derive(Codec)`. |
+| `@validate` | `std.validate` | Configure declarative field validation rules under `@derive(Validate)`. |
+
+Third-party libraries can define their own `@annotation(targets: [.field, .variant])`
+structs and `@comptime_derive` traits/companions (e.g., `@proto(tag: 1)` +
+`@derive(ProtoWire)`) with zero compiler changes.
+
+## Tooling, lint, and codegen directives
+
+| Annotation | Purpose |
+| --- | --- |
+| `@allow` / `@deny` / `@expect` | Control lint diagnostics in the annotated scope (`@expect` reports when the suppressed lint no longer fires). |
+| `@deprecated` | Warn when callers use a declaration scheduled for removal. |
+| `@inline(always\|never)` / `@cold` / `@hot` | Pure LLVM codegen optimization hints (see `@hot` decoupling below). |
+| `@callback_send(job)` / `@callback_sync(job)` | Require `Send` or `Sync` evidence for a callback environment. |
+| `@budget(max_heap_allocs: 0)` | Fail a [native test](deterministic-testing.md) if its thread allocates on the heap. |
+
+### Decoupling `@hot` from performance lints
+
+`@hot` (alongside `@inline(always|never)` and `@cold`) is strictly a **codegen
+layout and inlining hint** for the backend. It no longer couples to static
+performance lint gating:
+
+- Use `@inline(always|never)`, `@cold`, or `@hot` exclusively for backend code
+  placement and inlining preferences.
+- Use `@budget(max_heap_allocs: 0)` and `@no_alloc` (plus the performance
+  sidecar gates) for deterministic performance enforcement.
+- Existing `@hot` annotations remain accepted for backward compatibility without
+  introducing new lint coupling.
 
 Use `key: value` for named arguments. For example, write
 `@expect(must_use, reason: "exercising the discard path")`.
 
 The compiler reports `E0920` with a migration hint for annotations that
 have left the public inventory. The bundled compiler, standard library,
-core and runtime can still use implementation annotations in their
+and runtime can still use implementation annotations in their
 distribution sources.
 
 ## Error propagation (`expr?`)

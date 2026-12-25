@@ -1,0 +1,274 @@
+//! Pure-Kova `@derive(SqlRow)` comptime recipes and `@sql` annotation schema (RFC-0025).
+package std.derive
+
+import std.collections.{Vec}
+import std.meta
+import std.meta.{TypeKind}
+
+@annotation(targets: [.field])
+pub struct sql {
+    pub name: String = "",
+    pub column: String = "",
+    pub flatten: bool = false,
+    pub json: bool = false,
+}
+
+fn sql_is_null[V](sv: V) -> bool {
+    return meta.match_variant(sv, |v, _p| {
+        comptime if v.name == "Null" { true } else { false }
+    })
+}
+
+fn sql_err_invalid[E]() -> E {
+    comptime for v in meta.variants[E]() {
+        comptime if v.name == "InvalidValue" {
+            return meta.construct_variant[E](v, |_p| 0)
+        }
+    }
+    comptime for v in meta.variants[E]() {
+        comptime if v.index == 0 {
+            return meta.construct_variant[E](v, |_p| 0)
+        }
+    }
+}
+
+fn sql_err_missing[E](col: String) -> E {
+    comptime for v in meta.variants[E]() {
+        comptime if v.name == "MissingColumn" {
+            return meta.construct_variant[E](v, |_p| col)
+        }
+    }
+    return sql_err_invalid[E]()
+}
+
+fn sql_err_ambiguous[E](col: String) -> E {
+    comptime for v in meta.variants[E]() {
+        comptime if v.name == "AmbiguousColumn" {
+            return meta.construct_variant[E](v, |_p| col)
+        }
+    }
+    return sql_err_invalid[E]()
+}
+
+fn sql_scan_leaf[U, V, E](sv: V) -> Result[U, E] {
+    comptime if meta.has_method[U]("scan_value") {
+        return U.scan_value(sv)
+    } else comptime if meta.is_int[U]() {
+        let v64 = i64.scan_value(sv)?
+        comptime if meta.is_unsigned_int[U]() {
+            if v64 < 0 { return Err(sql_err_invalid[E]()) }
+        }
+        let n = builtin.lossy_to[U](v64)
+        if builtin.to[i64](n) != v64 { return Err(sql_err_invalid[E]()) }
+        return Ok(n)
+    } else comptime if meta.is_float[U]() {
+        let vf = f64.scan_value(sv)?
+        return Ok(builtin.lossy_to[U](vf))
+    } else {
+        return U.scan_value(sv)
+    }
+}
+
+@comptime_derive
+pub fn derive_sql_fields[T, F](mut fields: Vec[F]) -> void {
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime for f in meta.fields[T]() {
+            comptime if f.attr_bool("sql", "flatten") {
+                comptime if f.attr_str("sql", "name") != None || f.attr_str("sql", "column") != None || f.attr_pos("sql", 0) != None || f.attr_bool("sql", "json") {
+                    meta.comptime_error("`@sql(flatten: true)` cannot be combined with column rename or `json`")
+                } else comptime if meta.kind[f.Type]() != TypeKind.Struct {
+                    meta.comptime_error("`@sql(flatten: true)` requires a struct field type")
+                } else {
+                    derive_sql_fields[f.Type, F](mut fields)
+                }
+            } else {
+                let col = comptime if f.attr_str("sql", "name") != None {
+                    f.attr_str("sql", "name") ?? ""
+                } else comptime if f.attr_str("sql", "column") != None {
+                    f.attr_str("sql", "column") ?? ""
+                } else comptime if f.attr_pos("sql", 0) != None {
+                    f.attr_pos("sql", 0) ?? ""
+                } else {
+                    f.name
+                }
+                let nullable = f.is_optional || f.type_name == "Null"
+                let entry = meta.construct_struct[F](|sf| {
+                    comptime if sf.name == "name" { col } else { nullable }
+                })
+                fields.push(entry)
+            }
+        }
+    }
+}
+
+fn sql_collect_col_names[T](mut names: Vec[String]) -> void {
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime for f in meta.fields[T]() {
+            comptime if f.attr_bool("sql", "flatten") {
+                comptime if f.attr_str("sql", "name") != None || f.attr_str("sql", "column") != None || f.attr_pos("sql", 0) != None || f.attr_bool("sql", "json") {
+                    meta.comptime_error("`@sql(flatten: true)` cannot be combined with column rename or `json`")
+                } else comptime if meta.kind[f.Type]() != TypeKind.Struct {
+                    meta.comptime_error("`@sql(flatten: true)` requires a struct field type")
+                } else {
+                    sql_collect_col_names[f.Type](mut names)
+                }
+            } else {
+                let col = comptime if f.attr_str("sql", "name") != None {
+                    f.attr_str("sql", "name") ?? ""
+                } else comptime if f.attr_str("sql", "column") != None {
+                    f.attr_str("sql", "column") ?? ""
+                } else comptime if f.attr_pos("sql", 0) != None {
+                    f.attr_pos("sql", 0) ?? ""
+                } else {
+                    f.name
+                }
+                names.push(col)
+            }
+        }
+    }
+}
+
+@io
+fn sql_decode_at[T, V, E](columns: []i64, read: fn(i64) -> Result[V, E], mut cursor: i64) -> Result[(T, i64), E] {
+    let mut out = meta.builder[T]()
+    comptime for f in meta.fields[T]() {
+        comptime if f.attr_bool("sql", "flatten") {
+            comptime if f.attr_str("sql", "name") != None || f.attr_str("sql", "column") != None || f.attr_pos("sql", 0) != None || f.attr_bool("sql", "json") {
+                meta.comptime_error("`@sql(flatten: true)` cannot be combined with column rename or `json`")
+            } else comptime if meta.kind[f.Type]() != TypeKind.Struct {
+                meta.comptime_error("`@sql(flatten: true)` requires a struct field type")
+            } else {
+                let (sub, next_c) = sql_decode_at[f.Type, V, E](columns, read, cursor)?
+                cursor = next_c
+                out.set(f, sub)
+            }
+        } else {
+            let raw_val = read(columns[cursor])?
+            cursor += 1
+            comptime if f.attr_bool("sql", "json") {
+                comptime if f.is_optional {
+                    if sql_is_null[V](raw_val) {
+                        out.set(f, None)
+                    } else {
+                        let js = String.scan_value(raw_val)?
+                        let jv = f.Element.from_json_typed(js) catch { return Err(sql_err_invalid[E]()) }
+                        out.set(f, Some(jv))
+                    }
+                } else {
+                    let js = String.scan_value(raw_val)?
+                    let jv = f.Type.from_json_typed(js) catch { return Err(sql_err_invalid[E]()) }
+                    out.set(f, jv)
+                }
+            } else comptime if f.is_optional {
+                if sql_is_null[V](raw_val) {
+                    out.set(f, None)
+                } else {
+                    out.set(f, Some(sql_scan_leaf[f.Element, V, E](raw_val)?))
+                }
+            } else comptime if f.type_name == "Null" {
+                if sql_is_null[V](raw_val) {
+                    let empty: Option[f.Element] = None
+                    out.set(f, meta.construct_struct[f.Type](|_nf| empty))
+                } else {
+                    let filled: Option[f.Element] = Some(sql_scan_leaf[f.Element, V, E](raw_val)?)
+                    out.set(f, meta.construct_struct[f.Type](|_nf| filled))
+                }
+            } else {
+                out.set(f, sql_scan_leaf[f.Type, V, E](raw_val)?)
+            }
+        }
+    }
+    return Ok((out.finish(), cursor))
+}
+
+@io
+@comptime_derive
+pub fn derive_sql_decode[T, V, E](columns: []i64, read: fn(i64) -> Result[V, E]) -> Result[T, E] {
+    let (val, _) = sql_decode_at[T, V, E](columns, read, 0)?
+    return Ok(move val)
+}
+
+@io
+fn sql_decode_row_at[T, R, V, E](row: R, cols: []i64, mut cursor: i64) -> Result[(T, i64), E] {
+    let mut out = meta.builder[T]()
+    comptime for f in meta.fields[T]() {
+        comptime if f.attr_bool("sql", "flatten") {
+            comptime if f.attr_str("sql", "name") != None || f.attr_str("sql", "column") != None || f.attr_pos("sql", 0) != None || f.attr_bool("sql", "json") {
+                meta.comptime_error("`@sql(flatten: true)` cannot be combined with column rename or `json`")
+            } else comptime if meta.kind[f.Type]() != TypeKind.Struct {
+                meta.comptime_error("`@sql(flatten: true)` requires a struct field type")
+            } else {
+                let (sub, next_c) = sql_decode_row_at[f.Type, R, V, E](row, cols, cursor)?
+                cursor = next_c
+                out.set(f, sub)
+            }
+        } else {
+            let raw_val = row.value_at(cols[cursor])?
+            cursor += 1
+            comptime if f.attr_bool("sql", "json") {
+                comptime if f.is_optional {
+                    if sql_is_null[V](raw_val) {
+                        out.set(f, None)
+                    } else {
+                        let js = String.scan_value(raw_val)?
+                        let jv = f.Element.from_json_typed(js) catch { return Err(sql_err_invalid[E]()) }
+                        out.set(f, Some(jv))
+                    }
+                } else {
+                    let js = String.scan_value(raw_val)?
+                    let jv = f.Type.from_json_typed(js) catch { return Err(sql_err_invalid[E]()) }
+                    out.set(f, jv)
+                }
+            } else comptime if f.is_optional {
+                if sql_is_null[V](raw_val) {
+                    out.set(f, None)
+                } else {
+                    out.set(f, Some(sql_scan_leaf[f.Element, V, E](raw_val)?))
+                }
+            } else comptime if f.type_name == "Null" {
+                if sql_is_null[V](raw_val) {
+                    let empty: Option[f.Element] = None
+                    out.set(f, meta.construct_struct[f.Type](|_nf| empty))
+                } else {
+                    let filled: Option[f.Element] = Some(sql_scan_leaf[f.Element, V, E](raw_val)?)
+                    out.set(f, meta.construct_struct[f.Type](|_nf| filled))
+                }
+            } else {
+                out.set(f, sql_scan_leaf[f.Type, V, E](raw_val)?)
+            }
+        }
+    }
+    return Ok((out.finish(), cursor))
+}
+
+@io
+@comptime_derive
+pub fn derive_sql_from_row[T, R, V, E](row: R) -> Result[T, E] {
+    comptime if meta.kind[T]() != TypeKind.Struct {
+        meta.comptime_error("`@derive(SqlRow)` requires a struct type")
+    }
+    let mut names = Vec[String].new()
+    defer names.drop()
+    sql_collect_col_names[T](mut names)
+    let mut cols = Vec[i64].new()
+    defer cols.drop()
+    let width = row.column_count()
+    let mut ni: i64 = 0
+    while ni < names.len() {
+        let want = names.index_get(ni)
+        let mut found: i64 = -1
+        let mut ci: i64 = 0
+        while ci < width {
+            if row.column_name(ci) == Some(want) {
+                if found >= 0 { return Err(sql_err_ambiguous[E](want)) }
+                found = ci
+            }
+            ci += 1
+        }
+        if found < 0 { return Err(sql_err_missing[E](want)) }
+        cols.push(found)
+        ni += 1
+    }
+    let (val, _) = sql_decode_row_at[T, R, V, E](row, cols.as_slice(), 0)?
+    return Ok(move val)
+}

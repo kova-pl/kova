@@ -1211,7 +1211,27 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
             }
         }
     }
-    if op != "payload" && op != "fields" && op != "variants" && op != "serialize_shape" && op != "deserialize_shape" { return (false, st) }
+    if op == "variant_payloads" {
+        if iter.kind == AST_EXPR_CALL && iter.data2 == 1 {
+            let (varg, _) = unwrap_call_arg(arena, arena.extra_at(iter.data1))
+            let vnode = arena.node(varg)
+            if vnode.kind == AST_EXPR_IDENT {
+                let vname = arena.str_at(vnode.data0)
+                let mut di = st.descriptors.len()
+                while di > 0 {
+                    di -= 1
+                    let vd = st.descriptors.index_get(di)
+                    if vd.name == vname && vd.operation == "variants" {
+                        owner = vd.owner
+                        tag = vd.index
+                        break
+                    }
+                }
+            }
+        }
+        if owner == HIR_NONE || tag == HIR_NONE { return (false, st) }
+    }
+    if op != "payload" && op != "variant_payloads" && op != "fields" && op != "variants" && op != "serialize_shape" && op != "deserialize_shape" { return (false, st) }
     let def = hir_base_type_def_id(hir, owner)
     if def == HIR_NONE {
         hir.diags.error("E0201", iter.span, "reflection requires a concrete struct or enum")
@@ -1219,7 +1239,7 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
     }
     let td = hir.types.index_get(hir_i64(def))
     let variants = td.kind == HIR_TY_ENUM
-    if (op == "fields" && variants) || (op == "variants" && !variants) {
+    if (op == "fields" && variants) || ((op == "variants" || op == "variant_payloads") && !variants) {
         hir.diags.error("E0202", iter.span, "wrong reflection operation for " + hir_meta_name(hir, owner))
         return (true, st)
     }
@@ -1234,7 +1254,10 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
         return (true, st)
     }
     let name = arena.str_at(pat.data0)
-    let count = if op == "payload" { slots } else if variants { td.variant_len } else { td.field_len }
+    let count = if op == "payload" { slots }
+        else if op == "variant_payloads" { hir.variants.index_get(hir_i64(td.variant_start + tag)).payload_len }
+        else if variants { td.variant_len }
+        else { td.field_len }
     let args = DomainVec[u32].new()
     defer args.destroy()
     let row = hir.pool.type_row(owner)
@@ -1250,6 +1273,16 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
         if op == "payload" {
             local = first + idx
             ty = hir.locals.index_get(hir_i64(local)).type_id
+            if tag != HIR_NONE && tag < td.variant_len {
+                let v = hir.variants.index_get(hir_i64(td.variant_start + tag))
+                let vname = hir.pool.sym_text(v.name_sym)
+                member = hir.attributes.get(hir_attr_prefix(hir, td, vname) + "=payload." + hir_fmt_i64(j)) ?? ""
+            }
+        } else if op == "variant_payloads" {
+            let v = hir.variants.index_get(hir_i64(td.variant_start + tag))
+            let vname = hir.pool.sym_text(v.name_sym)
+            ty = hir_subst_type_list(hir, hir.extra_u32.index_get(hir_i64(v.payload_start) + j), args)
+            member = hir.attributes.get(hir_attr_prefix(hir, td, vname) + "=payload." + hir_fmt_i64(j)) ?? ""
         } else if variants {
             let v = hir.variants.index_get(hir_i64(td.variant_start) + j)
             member = hir.pool.sym_text(v.name_sym)
@@ -1265,8 +1298,13 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
                 else if !public { continue }
             }
         }
+        let prefix = if op == "payload" || op == "variant_payloads" {
+            if tag != HIR_NONE && tag < td.variant_len {
+                hir_attr_prefix(hir, td, hir.pool.sym_text(hir.variants.index_get(hir_i64(td.variant_start + tag)).name_sym))
+            } else { hir_attr_prefix(hir, td, "") }
+        } else { hir_attr_prefix(hir, td, member) }
         let (old_ty, old_elem) = st.push_meta(hir, MetaBinding { payload_local: local, payload_variant: tag,
-            owner: owner, prefix: hir_attr_prefix(hir, td, member), operation: op, name: name, index_name: index_name, index: idx, member: member,
+            owner: owner, prefix: prefix, operation: op, name: name, index_name: index_name, index: idx, member: member,
             type_id: ty, arity: arity, is_pub: public, has_default: has_default })
         let (blk, _, next) = check_block(arena, stream, hir, ctx, st, arena.extra_at(hdr + 3), HIR_TID_VOID)
         st = next
@@ -2338,11 +2376,13 @@ fn retain_meta_template(hir: TypedHir, f: HirFunc, span: AstSpan, stream: Option
     let end = hir_i64(span.tok_end)
     if end > src.len() { return false }
     let mut i = start
-    while i + 1 < end {
-        if src.texts.index_get(i) == "meta" && src.kinds.index_get(i + 1) == TOK_DOT { break }
+    while i < end {
+        let txt = src.texts.index_get(i)
+        if txt == "comptime_error" { break }
+        if i + 1 < end && txt == "meta" && src.kinds.index_get(i + 1) == TOK_DOT { break }
         i += 1
     }
-    if i + 1 >= end { return false }
+    if i >= end { return false }
     let tokens = SyntaxTokenStream.new(src.file)
     for j in start..end {
         tokens.push_with_len(src.kinds.index_get(j), src.texts.index_get(j), src.lines.index_get(j),
@@ -2369,6 +2409,31 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
     let block = syn_parse_block(parser)
     let mut st = FnCheckState.new(fid, f.body_id, f, ctx.meta_for_fn(fid), body.local_start)
     st.template_pkg = Some(template.pkg)
+    let mo_pkg = hir.module.pkg_name + "$"
+    let mo_key = hir_fmt_u32(fid)
+    if let Some(mf_s) = hir.attributes.get(mo_pkg + "$mo_f$" + mo_key) {
+        let f_id = builtin.lossy_to[u16](hir_parse_int_literal(mf_s) ?? 0)
+        let t_s = hir_u32(hir_parse_int_literal(hir.attributes.get(mo_pkg + "$mo_s$" + mo_key) ?? "0") ?? 0)
+        let t_e = hir_u32(hir_parse_int_literal(hir.attributes.get(mo_pkg + "$mo_e$" + mo_key) ?? "0") ?? 0)
+        st.meta_origin_span = Some(AstSpan { tok_start: t_s, tok_end: t_e, file_id: f_id })
+    }
+    if st.meta_origin_span.is_none() && args.len() > 0 {
+        let origin_did = hir_base_type_def_id(hir, args.index_get(0))
+        if origin_did != HIR_NONE && hir_i64(origin_did) < hir.types.len() {
+            let otd = hir.types.index_get(hir_i64(origin_did))
+            if !otd.is_imported && !hir_is_synthetic_span(otd.span) {
+                st.meta_origin_span = Some(otd.span)
+            }
+        }
+    }
+    if st.meta_origin_span.is_none() && !hir_is_synthetic_span(f.span) {
+        st.meta_origin_span = Some(f.span)
+    }
+    if let Some(os) = st.meta_origin_span {
+        let _ = hir.attributes.insert(mo_pkg + "$mo_f$" + mo_key, hir_fmt_i64(builtin.to[i64](os.file_id)))
+        let _ = hir.attributes.insert(mo_pkg + "$mo_s$" + mo_key, hir_fmt_u32(os.tok_start))
+        let _ = hir.attributes.insert(mo_pkg + "$mo_e$" + mo_key, hir_fmt_u32(os.tok_end))
+    }
     for i in 0..template.names.len() {
         if i < args.len() { let _ = st.tparams.insert(template.names.index_get(i), args.index_get(i)) }
     }
