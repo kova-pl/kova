@@ -685,3 +685,143 @@ fn option_struct_index_store_reports_e0241() {
     assert_eq(report.diagnostics.index_get(0).code, "E0241")
     assert_eq(report.diagnostics.index_get(0).span.offset, 860)
 }
+
+fn mgr_return(module: LiaModule, value: i64) -> i64 {
+    return mgr_node(module, LiaKind.Return, -1, "", value, -1, -1, empty_range(), 0, empty_span())
+}
+
+@test("self-nested loop assignment converges and deep field read still reports E0240")
+fn self_nested_loop_converges_and_deep_read_reports_e0240() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "x", mgr_new(m, 1, mgr_var(m, "request")))
+
+    // while 1 { x = Node { child: x } }
+    let wrap = mgr_struct_lit(m, 2, "child", mgr_var(m, "x"))
+    let assign_x = mgr_assign(m, mgr_var(m, "x"), wrap, empty_span())
+    let loop_body = mgr_block(m, mgr_ids(m.ids, [assign_x]))
+    let cond = mgr_int(m, 3, 1)
+    let loop_node = mgr_node(m, LiaKind.While, -1, "", cond, loop_body, -1, empty_range(), 0, empty_span())
+
+    // Deep read beyond LIA_MAX_FIELD_DEPTH (10 hops): return x.child.child...(10x)
+    let mut deep = mgr_var(m, "x")
+    for _i in 0..10 {
+        deep = mgr_field(m, deep, "child", 2)
+    }
+    let ret_deep = mgr_return(m, deep)
+    let ret_x = mgr_return(m, mgr_var(m, "x"))
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, loop_node, ret_deep, ret_x])
+    m.functions.push(mgr_function("escape_self", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_msg(report.diagnostics.len() >= 1, "expected E0240 diagnostic from self-nested loop escape")
+    let mut saw_e0240 = false
+    for i in 0..report.diagnostics.len() {
+        let diag = report.diagnostics.index_get(i)
+        assert_eq(diag.code, "E0240")
+        saw_e0240 = true
+    }
+    assert_eq(saw_e0240, true)
+}
+
+@test("mutually nested loop assignment converges and reports E0240")
+fn mutually_nested_loop_converges_and_reports_e0240() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let a_decl = mgr_let(m, "a", mgr_other(m, 2))
+    let b_decl = mgr_let(m, "b", mgr_new(m, 1, mgr_var(m, "request")))
+
+    // while 1 { a = Box { f: b }; b = Box { f: a } }
+    let wrap_a = mgr_struct_lit(m, 2, "f", mgr_var(m, "b"))
+    let assign_a = mgr_assign(m, mgr_var(m, "a"), wrap_a, empty_span())
+    let wrap_b = mgr_struct_lit(m, 2, "f", mgr_var(m, "a"))
+    let assign_b = mgr_assign(m, mgr_var(m, "b"), wrap_b, empty_span())
+    let loop_body = mgr_block(m, mgr_ids(m.ids, [assign_a, assign_b]))
+    let cond = mgr_int(m, 3, 1)
+    let loop_node = mgr_node(m, LiaKind.While, -1, "", cond, loop_body, -1, empty_range(), 0, empty_span())
+
+    // Deep read through mutual nesting (10 hops)
+    let mut deep = mgr_var(m, "a")
+    for _i in 0..10 {
+        deep = mgr_field(m, deep, "f", 2)
+    }
+    let ret_deep = mgr_return(m, deep)
+
+    let body = mgr_ids(m.ids, [req_mgr, a_decl, b_decl, loop_node, ret_deep])
+    m.functions.push(mgr_function("escape_mutual", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_msg(report.diagnostics.len() >= 1, "expected E0240 diagnostic from mutually nested loop")
+    assert_eq(report.diagnostics.index_get(0).code, "E0240")
+}
+
+@test("shallow nested structs preserve exact field sensitivity without wildcard blur")
+fn shallow_nested_field_sensitivity_preserved() {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.types.push(mgr_type(LiaTypeKind.Manager, "ArenaMgr", "ArenaMgr"))
+    m.types.push(mgr_type(LiaTypeKind.Ref, "ref Node", "ref:Node"))
+    m.types.push(mgr_type(LiaTypeKind.Struct, "Node", "Node"))
+    m.types.push(mgr_type(LiaTypeKind.Other, "i64", "i64"))
+
+    // Function 1: return d1.clean (sibling of depth-4 arena ref) -> 0 E0240
+    let create1 = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr1 = mgr_let(m, "request", create1)
+    let req_ref1 = mgr_let(m, "req_ref", mgr_new(m, 1, mgr_var(m, "request")))
+    let safe_val1 = mgr_let(m, "safe_val", mgr_int(m, 3, 42))
+    let d4_1 = mgr_let(m, "d4", mgr_struct_lit(m, 2, "d", mgr_var(m, "req_ref")))
+    let d3_1 = mgr_let(m, "d3", mgr_struct_lit(m, 2, "c", mgr_var(m, "d4")))
+    let d2_1 = mgr_let(m, "d2", mgr_struct_lit(m, 2, "b", mgr_var(m, "d3")))
+    let start1 = m.fields.len()
+    m.fields.push(LiaField { name: "a", value: mgr_var(m, "d2") })
+    m.fields.push(LiaField { name: "clean", value: mgr_var(m, "safe_val") })
+    let d1_lit1 = mgr_node(m, LiaKind.StructLit, 2, "", -1, -1, -1, LiaRange { start: start1, count: 2 }, 0, empty_span())
+    let d1_1 = mgr_let(m, "d1", d1_lit1)
+    let ret_clean = mgr_return(m, mgr_field(m, mgr_var(m, "d1"), "clean", 3))
+    let body_clean = mgr_ids(m.ids, [req_mgr1, req_ref1, safe_val1, d4_1, d3_1, d2_1, d1_1, ret_clean])
+    m.functions.push(mgr_function("clean_shallow", "example", body_clean))
+
+    // Function 2: return d1.a.b.c.d (depth-4 arena ref) -> 1 E0240
+    let create2 = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr2 = mgr_let(m, "request", create2)
+    let req_ref2 = mgr_let(m, "req_ref", mgr_new(m, 1, mgr_var(m, "request")))
+    let safe_val2 = mgr_let(m, "safe_val", mgr_int(m, 3, 42))
+    let d4_2 = mgr_let(m, "d4", mgr_struct_lit(m, 2, "d", mgr_var(m, "req_ref")))
+    let d3_2 = mgr_let(m, "d3", mgr_struct_lit(m, 2, "c", mgr_var(m, "d4")))
+    let d2_2 = mgr_let(m, "d2", mgr_struct_lit(m, 2, "b", mgr_var(m, "d3")))
+    let start2 = m.fields.len()
+    m.fields.push(LiaField { name: "a", value: mgr_var(m, "d2") })
+    m.fields.push(LiaField { name: "clean", value: mgr_var(m, "safe_val") })
+    let d1_lit2 = mgr_node(m, LiaKind.StructLit, 2, "", -1, -1, -1, LiaRange { start: start2, count: 2 }, 0, empty_span())
+    let d1_2 = mgr_let(m, "d1", d1_lit2)
+    let read_a = mgr_field(m, mgr_var(m, "d1"), "a", 2)
+    let read_b = mgr_field(m, read_a, "b", 2)
+    let read_c = mgr_field(m, read_b, "c", 2)
+    let read_d = mgr_field(m, read_c, "d", 1)
+    let ret_dirty = mgr_return(m, read_d)
+    let body_dirty = mgr_ids(m.ids, [req_mgr2, req_ref2, safe_val2, d4_2, d3_2, d2_2, d1_2, ret_dirty])
+    m.functions.push(mgr_function("dirty_shallow", "example", body_dirty))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.diagnostics.len(), 1)
+    assert_eq(report.diagnostics.index_get(0).code, "E0240")
+}

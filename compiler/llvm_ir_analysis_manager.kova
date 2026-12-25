@@ -39,12 +39,13 @@ fn lia_manager_append_fields(flow: LiaManagerFlow, head: i64, name: String) -> i
 }
 
 fn lia_manager_append_place(flow: LiaManagerFlow, value: LiaManagerValue, name: String) -> LiaManagerValue {
-    return LiaManagerValue {
-        refs: lia_manager_append_origins(flow, value.refs, name),
-        managers: value.managers,
-        homes: value.homes,
-        fields: lia_manager_append_fields(flow, value.fields, name),
-    }
+    let capped = lia_cap_field_depth(flow, value, 0)
+    return lia_cap_field_depth(flow, LiaManagerValue {
+        refs: lia_manager_append_origins(flow, capped.refs, name),
+        managers: capped.managers,
+        homes: capped.homes,
+        fields: lia_manager_append_fields(flow, capped.fields, name),
+    }, 0)
 }
 
 
@@ -600,7 +601,9 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
                 let field = module.fields.index_get(i)
                 fields = lia_field_set(flow, fields, field.name, lia_manager_eval(flow, run, field.value))
             }
-            return LiaManagerValue { refs: spread.refs, managers: spread.managers, homes: run.ambient, fields: fields }
+            return lia_cap_field_depth(flow, LiaManagerValue {
+                refs: spread.refs, managers: spread.managers, homes: run.ambient, fields: fields,
+            }, 0)
         },
         .Elements => {
             let mut refs = -1
@@ -627,7 +630,17 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
         },
         .Field => {
             let base = lia_manager_eval(flow, run, node.a)
-            let local = lia_field_find(flow, base.fields, node.name) ?? { lia_empty_value() }
+            let exact = lia_field_find(flow, base.fields, node.name) ?? { lia_empty_value() }
+            let local = match lia_field_find(flow, base.fields, "*") {
+                Some(wild) => {
+                    let merged = lia_merge_value(flow, exact, wild)
+                    let with_wild = lia_field_set(flow, merged.fields, "*", wild)
+                    lia_cap_field_depth(flow, LiaManagerValue {
+                        refs: merged.refs, managers: merged.managers, homes: merged.homes, fields: with_wild,
+                    }, 0)
+                },
+                None => { exact },
+            }
             let value = lia_read_heap_fields(flow, id, node.name, base.refs, local)
             return LiaManagerValue { refs: value.refs, managers: value.managers, homes: if base.refs < 0 { base.homes } else { base.refs }, fields: value.fields }
         },
@@ -740,9 +753,10 @@ fn lia_update_heap_fields(flow: LiaManagerFlow, refs: i64, name: String, input: 
     let value = lia_merge_value(flow, prior, input)
     let next_fields = lia_field_set(flow, object.fields, name, value)
     if existing_object.is_none() || next_fields != object.fields {
-        let _old = flow.heap.insert(link.origin.site, LiaManagerValue {
+        let capped = lia_cap_field_depth(flow, LiaManagerValue {
             refs: object.refs, managers: object.managers, homes: object.homes, fields: next_fields,
-        })
+        }, 0)
+        let _old = flow.heap.insert(link.origin.site, capped)
         if existing_object.is_none() || existing_field.is_none() ||
            lia_merge_added_origins(flow, prior, value) ||
            lia_added_field_names(flow, prior.fields, value.fields) {
@@ -762,12 +776,12 @@ fn lia_update_place(flow: LiaManagerFlow, run: LiaManagerRun, place: i64, value:
                 let next = if weak {
                     lia_merge_value(flow, slot.value, value)
                 } else {
-                    LiaManagerValue {
+                    lia_cap_field_depth(flow, LiaManagerValue {
                         refs: slot.value.refs,
                         managers: slot.value.managers,
                         homes: slot.value.homes,
                         fields: value.fields,
-                    }
+                    }, 0)
                 }
                 let _set = run.locals.set(i, LiaLocal { name: slot.name, value: next })
             }
@@ -783,12 +797,12 @@ fn lia_update_place(flow: LiaManagerFlow, run: LiaManagerRun, place: i64, value:
                 } else {
                     value
                 }
-                let next = LiaManagerValue {
+                let next = lia_cap_field_depth(flow, LiaManagerValue {
                     refs: base.refs,
                     managers: base.managers,
                     homes: base.homes,
                     fields: lia_field_set(flow, base.fields, node.name, field_val),
-                }
+                }, 0)
                 lia_update_place(flow, run, node.a, next, weak)
             }
         },
@@ -799,12 +813,12 @@ fn lia_update_place(flow: LiaManagerFlow, run: LiaManagerRun, place: i64, value:
             if base_node.kind == LiaKind.Var || base.refs < 0 {
                 let prior = lia_field_find(flow, base.fields, "[]") ?? { lia_empty_value() }
                 let merged = lia_merge_value(flow, prior, value)
-                let next = LiaManagerValue {
+                let next = lia_cap_field_depth(flow, LiaManagerValue {
                     refs: base.refs,
                     managers: base.managers,
                     homes: base.homes,
                     fields: lia_field_set(flow, base.fields, "[]", merged),
-                }
+                }, 0)
                 lia_update_place(flow, run, node.a, next, true)
             }
         },
