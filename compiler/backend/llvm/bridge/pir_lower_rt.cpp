@@ -257,7 +257,8 @@ void PirLowerer::apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name
                name == "keel_cancel_shield_enter" || name == "keel_cancel_shield_leave" ||
                name == "keel_bench_profile_enter" || name == "keel_bench_profile_leave" ||
                name == "keel_rt_set_args" || name == "keel_tls_register" ||
-               name == "keel_str_value_cstr") {
+               name == "keel_str_value_cstr" ||
+               name == "kova_rt_ffi_trap_enter" || name == "kova_rt_ffi_trap_exit") {
         known_runtime = true;
         fn->addFnAttr(llvm::Attribute::NoUnwind);
         fn->addFnAttr(llvm::Attribute::WillReturn);
@@ -549,6 +550,14 @@ static bool transparent_field(PirTypeCache& types, uint32_t tid, uint32_t& inner
     return false;
 }
 
+bool PirLowerer::unwrap_transparent_type(uint32_t& tid, llvm::SmallVectorImpl<unsigned>& path, std::string& err) {
+    while (const auto* t = types_.raw_type(tid)) {
+        if (t->kind != CBPIR_TY_STRUCT || !(t->flags & CBPIR_TYF_TRANSPARENT)) break;
+        if (!transparent_field(types_, tid, tid, &path, err)) return false;
+    }
+    return true;
+}
+
 bool PirLowerer::classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, int& fpr_left,
                                 CAbiArg& out, std::string& err) {
     out = {};
@@ -780,12 +789,38 @@ bool PirLowerer::build_c_abi_fn_type(const CbpirFuncDecl& f, bool /*include_attr
     return true;
 }
 
+bool PirLowerer::build_c_abi_fn_type(uint32_t ret_tid, const uint32_t* param_tids, uint32_t n,
+                                     llvm::FunctionType*& out_ft, CAbiArg& out_ret,
+                                     std::vector<CAbiArg>& out_params, std::string& err) {
+    int gpr_left = 6, fpr_left = 8;
+    if (!classify_c_abi(ret_tid, true, gpr_left, fpr_left, out_ret, err)) return false;
+    llvm::Type* ret_ty = c_abi_ret_llvm_type(out_ret);
+    llvm::SmallVector<llvm::Type*, 12> param_tys;
+    if (out_ret.mode == CAbiPass::Sret) param_tys.push_back(types_.ptr_type());
+    out_params.assign(n, CAbiArg{});
+    for (uint32_t pi = 0; pi < n; ++pi) {
+        if (!classify_c_abi(param_tids[pi], false, gpr_left, fpr_left, out_params[pi], err)) return false;
+        if (out_params[pi].mode != CAbiPass::Direct) param_tys.push_back(types_.ptr_type());
+        else for (const auto& piece : out_params[pi].pieces) param_tys.push_back(piece.llvm_ty);
+    }
+    out_ft = llvm::FunctionType::get(ret_ty, param_tys, false);
+    return true;
+}
+
 void PirLowerer::apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArg& ret_abi,
                                       const std::vector<CAbiArg>& param_abis) {
     std::string tmp_err;
     (void)apply_c_abi_target_attrs(fn, false, c_abi_family() == CAbiFamily::SysV, ctx_, types_,
                                    fn->getReturnType()->isVoidTy(), ret_abi.layout.align,
                                    ret_abi, param_abis, tmp_err);
+}
+
+bool PirLowerer::apply_c_abi_call_attrs(llvm::CallInst* call, uint64_t sret_align,
+                                        const CAbiArg& ret_abi, const std::vector<CAbiArg>& param_abis,
+                                        std::string& err) {
+    return apply_c_abi_target_attrs(call, true, c_abi_family() == CAbiFamily::SysV, ctx_, types_,
+                                    call->getType()->isVoidTy(), sret_align,
+                                    ret_abi, param_abis, err);
 }
 
 bool PirLowerer::emit_text_ffi(FnCtx& fctx, std::string_view name, const CbpirInst& ins,
@@ -876,13 +911,6 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
     }
 
     // Text and tag-only enums need value conversions before crossing the ABI.
-    auto unwrap = [&](uint32_t& tid, llvm::SmallVectorImpl<unsigned>& path) {
-        while (const auto* t = types_.raw_type(tid)) {
-            if (t->kind != CBPIR_TY_STRUCT || !(t->flags & CBPIR_TYF_TRANSPARENT)) break;
-            if (!transparent_field(types_, tid, tid, &path, err)) return false;
-        }
-        return true;
-    };
     const bool ret_is_text = ret_abi.is_text;
     const CAbiFamily fam = c_abi_family();
     auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
@@ -900,7 +928,7 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
 
         if (pa.is_text || pa.enum_tag_ty) {
             llvm::SmallVector<unsigned, 4> path;
-            if (!unwrap(av.type_id, path)) return false;
+            if (!unwrap_transparent_type(av.type_id, path, err)) return false;
             if (!path.empty()) av.v = builder_.CreateExtractValue(av.v, path);
         }
         if (pa.is_text) {
@@ -995,7 +1023,7 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
     if (ret_abi.is_text || ret_abi.enum_tag_ty) {
         llvm::SmallVector<unsigned, 4> path;
         uint32_t inner = cf.ret_type;
-        if (!unwrap(inner, path)) return false;
+        if (!unwrap_transparent_type(inner, path, err)) return false;
         llvm::Value* value = call;
         if (ret_abi.is_text) {
             if (value->getType()->isIntegerTy()) value = builder_.CreateIntToPtr(value, types_.ptr_type());

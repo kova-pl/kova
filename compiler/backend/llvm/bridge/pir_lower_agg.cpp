@@ -639,11 +639,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             out = it->second;
             return true;
         }
-        auto tit = tls_by_sym_.find(ins.op0);
-        if (tit != tls_by_sym_.end()) {
-            out = tit->second;
-            return true;
-        }
+        if (find_tls_place(ins.op0, out)) return true;
         err = "cbpir: unknown local variable";
         return false;
     }

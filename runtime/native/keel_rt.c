@@ -111,6 +111,7 @@ static void keel_trap_write(const char* text, size_t len) {
 static KEEL_THREAD_LOCAL keel_scope_stacks_t g_tls_scopes;
 static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
 static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
+static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_ffi_cleanup_floor;
 
 static keel_cleanup_node_t** cleanup_slot(void) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
@@ -371,6 +372,27 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
     return result;
 }
 
+void kova_rt_ffi_trap_enter(void* guard) {
+    kova_ffi_trap_guard_t* g = (kova_ffi_trap_guard_t*)guard;
+    keel_isolation_state_t* state = current_isolation_state();
+    keel_scope_stacks_t* scopes = current_scopes();
+    g->saved_isolation_top = state->isolation_top;
+    g->saved_err_top = scopes->err_top;
+    g->saved_cleanup_floor = g_tls_ffi_cleanup_floor;
+    state->isolation_top = NULL;
+    scopes->err_top = NULL;
+    g_tls_ffi_cleanup_floor = *cleanup_slot();
+}
+
+void kova_rt_ffi_trap_exit(void* guard) {
+    const kova_ffi_trap_guard_t* g = (const kova_ffi_trap_guard_t*)guard;
+    keel_isolation_state_t* state = current_isolation_state();
+    keel_scope_stacks_t* scopes = current_scopes();
+    state->isolation_top = (keel_isolation_frame_t*)g->saved_isolation_top;
+    scopes->err_top = (keel_evidence_frame_t*)g->saved_err_top;
+    g_tls_ffi_cleanup_floor = (keel_cleanup_node_t*)g->saved_cleanup_floor;
+}
+
 static uint64_t default_domain_id(void) {
     return atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
 }
@@ -474,6 +496,15 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
     return info->holding_shared_lock ? KEEL_TRAP_DECISION_POISON_AND_ABORT : decision;
 }
 
+static keel_cleanup_node_t* active_ffi_cleanup_floor(void) {
+    keel_cleanup_node_t* floor = g_tls_ffi_cleanup_floor;
+    if (!floor) return NULL;
+    for (keel_cleanup_node_t* node = *cleanup_slot(); node; node = node->prev) {
+        if (node == floor) return floor;
+    }
+    return NULL;
+}
+
 static _Noreturn void raise_trap_info(keel_trap_info_t info) {
     keel_isolation_state_t* state = current_isolation_state();
     keel_fatal_trap_summary_t summary = {0};
@@ -500,13 +531,15 @@ static _Noreturn void raise_trap_info(keel_trap_info_t info) {
 #endif
     info.message = state->last_trap;
 
+    keel_cleanup_node_t* ffi_floor = recover ? NULL : active_ffi_cleanup_floor();
     state->unwinding_trap = true;
-    const bool tracked = cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP,
-                                           recover && target->unwind ? target : NULL);
+    const bool tracked = cleanup_unwind_to(
+        recover ? &target->cleanup_mark : ffi_floor, KEEL_CLEANUP_TRAP,
+        recover && target->unwind ? target : NULL);
     if (!tracked) {
         /* Language destructors need exact identities. Finish runtime rollback before exiting. */
         free_detached_cleanup_blocks(target);
-        keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_TRAP);
+        keel_cleanup_unwind_to(active_ffi_cleanup_floor(), KEEL_CLEANUP_TRAP);
         keel_rt_fatal_trap("out of memory tracking detached cleanup nodes");
     }
     state->unwinding_trap = false;

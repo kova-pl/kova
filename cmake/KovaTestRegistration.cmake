@@ -380,6 +380,7 @@ foreach(_suite IN ITEMS
     progressive_lint_phase2_cfg
     lsp_semantic_tokens_positions
     pir_scc_e0912_and_sema_json
+    llvm_ffi_abi_boundaries
     llvm_zero_ll_bootstrap)
     add_test(NAME kova_${_suite}
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
