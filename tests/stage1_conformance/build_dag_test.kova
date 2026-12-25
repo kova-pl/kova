@@ -1,11 +1,11 @@
-package kova_stage1
-// Library conformance harness: copy this file beside compiler/build_*.kova in an
-// isolated temporary source directory, then run `kova run build_dag_test.kova`.
-// Keeping the import root there avoids changes to the compiler or CMake wiring.
-import build_dag
-import build_cas
-import std.collections.{Vec}
-import std.bytes.{Bytes}
+package main
+// Standalone conformance test for stage1.build_dag, stage1.build_cas, and stage1.build_dag_json.
+// Build and run directly with `kova build --release tests/stage1_conformance/build_dag_test.kova`.
+import stage1.build_dag
+import stage1.build_dag_json
+import stage1.build_cas
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes}
 import std.mem.{ByteSize, ArenaMgr}
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_remove_dir(path: String) -> i64
@@ -21,16 +21,16 @@ fn expect_void(result: Result[void, String]) {
 fn expect_error[T](result: Result[T, String]) {
     match result { Ok(_) => { assert_msg(false, "expected failure") }, Err(_) => {} }
 }
-fn test_blob(text: String) -> Bytes { let bytes = build_bytes(); bytes.append_str(text) catch { assert_msg(false, "byte allocation failed") }
+fn test_blob(text: String) -> DomainBytes { let bytes = build_bytes(); bytes.append_str(text) catch { assert_msg(false, "byte allocation failed") }
     return bytes
 }
 fn test_usage(symbol: BuildSymbol) -> BuildUsedSymbols {
-    let used = BuildUsedSymbols { pkg: "math", referenced: Vec[BuildUsedSymbol].new(), negative: Vec[String].new() }
+    let used = BuildUsedSymbols { pkg: "math", referenced: DomainVec[BuildUsedSymbol].new(), negative: DomainVec[String].new() }
     used.referenced.push(BuildUsedSymbol { name: symbol.name, digest: symbol.digest }); used.negative.push("future")
     return used
 }
 fn test_metadata(artifact: String, unused_body: String) -> BuildBmeta {
-    let symbols = Vec[BuildSymbol].new(); symbols.push(build_symbol(0, "map", "pub fn map[T](T) -> T", true, false, unused_body))
+    let symbols = DomainVec[BuildSymbol].new(); symbols.push(build_symbol(0, "map", "pub fn map[T](T) -> T", true, false, unused_body))
     symbols.push(build_symbol(0, "answer", "pub fn answer() -> i64", false, false, ""))
     return expect_ok(build_bmeta("math", symbols, build_blake3_hex(artifact)))
 }
@@ -80,7 +80,7 @@ fn test_codec() { let original = test_metadata("object-v1", "{ return value }")
         ",\"pkg\":\"math\",\"semantic_fingerprint\":\"" + original.semantic +
         "\",\"link_fingerprint\":\"" + original.link + "\"}"
     let reordered_binary = expect_ok(build_bmeta_encode(expect_ok(build_bmeta_parse_json(reordered)))); defer reordered_binary.drop()
-    assert_msg(binary.eq(reordered_binary), "JSON field order and whitespace normalize"); let reversed = Vec[BuildSymbol].new()
+    assert_msg(binary.eq(reordered_binary), "JSON field order and whitespace normalize"); let reversed = DomainVec[BuildSymbol].new()
     reversed.push(original.symbols.index_get(1)); reversed.push(original.symbols.index_get(0))
     let reversed_binary = expect_ok(build_bmeta_encode(expect_ok(build_bmeta("math", reversed, build_blake3_hex("object-v1")))))
     defer reversed_binary.drop(); assert_msg(binary.eq(reversed_binary), "symbol input order normalizes"); let mut stale_payload = BuildBmeta { ..original }
@@ -94,7 +94,7 @@ fn test_codec() { let original = test_metadata("object-v1", "{ return value }")
         "{\"a\\u0000b\":\"x\\u0000y\"}"), "escaped NULs preserve JSON semantics")
     let whitespace = expect_ok(build_bmeta_parse_json(" \n" + reordered + "\n"))
     assert_msg(build_str_eq(whitespace.semantic, original.semantic), "leading and trailing JSON whitespace"); expect_error(build_bmeta_parse_json("[]"))
-    expect_error(build_bmeta_parse_json("{\"symbols\":[{\"name\":\"a\",\"kind\":\"fn\",\"symbol_digest\":\"BAD\"}]}")); let duplicate = Vec[BuildSymbol].new()
+    expect_error(build_bmeta_parse_json("{\"symbols\":[{\"name\":\"a\",\"kind\":\"fn\",\"symbol_digest\":\"BAD\"}]}")); let duplicate = DomainVec[BuildSymbol].new()
     duplicate.push(original.symbols.index_get(0)); duplicate.push(original.symbols.index_get(0)); expect_error(build_bmeta("math", duplicate, ""))
     let truncated = binary.slice(0, binary.len() - 1) catch { assert_msg(false, "slice setup"); return }; defer truncated.drop()
     expect_error(build_bmeta_decode(truncated)); let corrupt = binary.slice(0, binary.len()) catch { assert_msg(false, "slice setup"); return }
@@ -123,10 +123,10 @@ fn test_cutoff() { let previous = test_metadata("object-v1", "{ return value }")
     assert_msg(build_str_eq(previous.semantic, link_only.semantic), "private edits preserve semantic hash"); assert_msg(!build_str_eq(previous.link, link_only.link), "private edits change link hash")
     assert_eq(build_early_cutoff(previous, link_only, usage, false), 1); assert_eq(build_early_cutoff(previous, unused_changed, usage, true), 2)
     assert_eq(build_early_cutoff(previous, unused_changed, usage, false), 0); let used_map = test_usage(previous.symbols.index_get(1))
-    assert_eq(build_early_cutoff(previous, unused_changed, used_map, true), 0); let added = Vec[BuildSymbol].new(); added.push(previous.symbols.index_get(0)); added.push(previous.symbols.index_get(1))
+    assert_eq(build_early_cutoff(previous, unused_changed, used_map, true), 0); let added = DomainVec[BuildSymbol].new(); added.push(previous.symbols.index_get(0)); added.push(previous.symbols.index_get(1))
     added.push(build_symbol(0, "future", "pub fn future()", false, false, ""))
     let shadow = expect_ok(build_bmeta("math", added, build_blake3_hex("object-v3"))); assert_eq(build_early_cutoff(previous, shadow, usage, true), 0)
-    let removed = Vec[BuildSymbol].new(); removed.push(previous.symbols.index_get(1)); let removal = expect_ok(build_bmeta("math", removed, "")); assert_eq(build_early_cutoff(previous, removal, usage, true), 0)
+    let removed = DomainVec[BuildSymbol].new(); removed.push(previous.symbols.index_get(1)); let removal = expect_ok(build_bmeta("math", removed, "")); assert_eq(build_early_cutoff(previous, removal, usage, true), 0)
 }
 fn test_cas_and_incremental() { let root = unsafe { keel_make_temp_dir("stage1-build-dag-") }; assert_msg(!build_str_eq(root, ""), "temporary cache root")
     defer { let _removed = unsafe { keel_remove_dir(root) } }
@@ -139,9 +139,9 @@ fn test_cas_and_incremental() { let root = unsafe { keel_make_temp_dir("stage1-b
     expect_error(build_cas_get(cache, "../bad")); let empty = build_bytes(); defer empty.drop(); let empty_digest = expect_ok(build_cas_put(cache, empty))
     let Some(empty_hit) = expect_ok(build_cas_get(other, empty_digest)) else { assert_msg(false, "empty CAS miss"); return }; assert_eq(empty_hit.len(), 0)
     empty_hit.drop(); let previous = test_metadata("object-v1", "{ return value }"); let link_only = test_metadata("object-v2", "{ return value }")
-    let unused_changed = test_metadata("object-v3", "{ return other }"); let dependencies = Vec[BuildBmeta].new(); dependencies.push(previous)
-    let usage = test_usage(previous.symbols.index_get(0)); let calls = Vec[i64].new(); calls.push(0)
-    let compile: fn() -> Result[BuildActionOutput, String] = || { calls.set(0, calls.index_get(0) + 1); let used = Vec[BuildUsedSymbols].new(); used.push(usage)
+    let unused_changed = test_metadata("object-v3", "{ return other }"); let dependencies = DomainVec[BuildBmeta].new(); dependencies.push(previous)
+    let usage = test_usage(previous.symbols.index_get(0)); let calls = DomainVec[i64].new(); calls.push(0)
+    let compile: fn() -> Result[BuildActionOutput, String] = || { calls.set(0, calls.index_get(0) + 1); let used = DomainVec[BuildUsedSymbols].new(); used.push(usage)
         return Ok(BuildActionOutput { bytes: test_blob("compiled consumer"), used: used })
     }
     let first = expect_ok(build_cached_action(cache, "source-v1;toolchain-v1;arm64", dependencies, compile)); assert_msg(!first.hit, "cold incremental miss")
@@ -150,7 +150,7 @@ fn test_cas_and_incremental() { let root = unsafe { keel_make_temp_dir("stage1-b
     let level1 = expect_ok(build_cached_action(cache, "source-v1;toolchain-v1;arm64", dependencies, compile)); assert_eq(level1.cutoff, 1)
     assert_msg(level1.hit, "link-only dependency cutoff"); level1.bytes.drop(); dependencies.set(0, unused_changed)
     let level2 = expect_ok(build_cached_action(cache, "source-v1;toolchain-v1;arm64", dependencies, compile)); assert_eq(level2.cutoff, 2)
-    assert_msg(level2.hit, "unused export cutoff"); level2.bytes.drop(); let changed_symbols = Vec[BuildSymbol].new()
+    assert_msg(level2.hit, "unused export cutoff"); level2.bytes.drop(); let changed_symbols = DomainVec[BuildSymbol].new()
     changed_symbols.push(build_symbol(0, "answer", "pub fn answer() -> i32", false, false, "")); changed_symbols.push(previous.symbols.index_get(1))
     dependencies.set(0, expect_ok(build_bmeta("math", changed_symbols, build_blake3_hex("object-v4"))))
     let changed = expect_ok(build_cached_action(cache, "source-v1;toolchain-v1;arm64", dependencies, compile))
@@ -162,7 +162,7 @@ fn test_cas_and_incremental() { let root = unsafe { keel_make_temp_dir("stage1-b
     let repaired = expect_ok(build_cached_action(cache, "source-v2;toolchain-v1;arm64", dependencies, compile))
     assert_msg(!repaired.hit, "corrupt CAS data recompiles"); assert_eq(calls.index_get(0), 4); repaired.bytes.drop()
     let no_usage: fn() -> Result[BuildActionOutput, String] = || { calls.set(0, calls.index_get(0) + 1)
-        return Ok(BuildActionOutput { bytes: test_blob("untracked consumer"), used: Vec[BuildUsedSymbols].new() })
+        return Ok(BuildActionOutput { bytes: test_blob("untracked consumer"), used: DomainVec[BuildUsedSymbols].new() })
     }
     dependencies.set(0, previous); let untracked_first = expect_ok(build_cached_action(cache, "untracked", dependencies, no_usage)); untracked_first.bytes.drop(); dependencies.set(0, unused_changed)
     let untracked_changed = expect_ok(build_cached_action(cache, "untracked", dependencies, no_usage))
@@ -170,11 +170,101 @@ fn test_cas_and_incremental() { let root = unsafe { keel_make_temp_dir("stage1-b
     expect_error(build_cached_action(cache, "failed-source", dependencies, fail))
     let retry = expect_ok(build_cached_action(cache, "failed-source", dependencies, compile)); assert_msg(!retry.hit, "failed execution does not publish"); retry.bytes.drop()
 }
-fn main() -> i64 {
+pub fn main() -> i64 {
     // The implicit runtime arena is one 64 KiB chunk. Give the full suite
     // its own allocation scope, released after every conformance case finishes.
     let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
-    with (mem: arena) { test_hash_vectors(); test_topology(); test_codec(); test_cutoff(); test_cas_and_incremental()
+    with (mem: arena) { test_hash_vectors(); test_topology(); test_codec(); test_cutoff(); test_cas_and_incremental(); test_usage_normalization_and_conflicts(); test_canonical_json_and_bmeta_leaks()
     }
+    println("build dag conformance PASS")
     return 0
+}
+
+fn test_usage_normalization_and_conflicts() {
+    let art = build_blake3_hex("artifact-f5")
+    let d_a = build_blake3_hex("sym-a")
+    let d_b = build_blake3_hex("sym-b")
+    let d_b2 = build_blake3_hex("sym-b-conflict")
+
+    // 1. Duplicate pkg entries with unsorted & duplicate referenced/negative symbols
+    let used = DomainVec[BuildUsedSymbols].new()
+    let r1 = DomainVec[BuildUsedSymbol].new()
+    r1.push(BuildUsedSymbol { name: "zebra", digest: d_b })
+    r1.push(BuildUsedSymbol { name: "alpha", digest: d_a })
+    let n1 = DomainVec[String].new()
+    n1.push("neg_z"); n1.push("neg_a")
+    used.push(BuildUsedSymbols { pkg: "pkg_a", referenced: r1, negative: n1 })
+
+    let r2 = DomainVec[BuildUsedSymbol].new()
+    r2.push(BuildUsedSymbol { name: "alpha", digest: d_a })
+    r2.push(BuildUsedSymbol { name: "mid", digest: d_b })
+    let n2 = DomainVec[String].new()
+    n2.push("neg_a"); n2.push("neg_m")
+    used.push(BuildUsedSymbols { pkg: "pkg_a", referenced: r2, negative: n2 })
+
+    let rendered = build_cache_render_action(art, 123, used)
+    build_cache_usage_destroy(used)
+    let expected = "keel.action.v3\n-\t-\n" + art + "\tartifact\t123\n@used-symbols\n" +
+        "U\t" + build_cache_hex("pkg_a") + "\t3\t3\n" +
+        "P\t" + build_cache_hex("alpha") + "\t" + d_a + "\n" +
+        "P\t" + build_cache_hex("mid") + "\t" + d_b + "\n" +
+        "P\t" + build_cache_hex("zebra") + "\t" + d_b + "\n" +
+        "N\t" + build_cache_hex("neg_a") + "\n" +
+        "N\t" + build_cache_hex("neg_m") + "\n" +
+        "N\t" + build_cache_hex("neg_z") + "\n"
+    assert_msg(build_str_eq(rendered, expected), "duplicate pkg usage must merge into exact canonical action text")
+    let parsed = expect_ok(build_cache_parse_action(rendered))
+    assert_eq(parsed.used.len(), 1)
+    assert_eq(parsed.used.index_get(0).referenced.len(), 3)
+    assert_eq(parsed.used.index_get(0).negative.len(), 3)
+    build_cache_usage_destroy(parsed.used)
+
+    // 2. Conflicting digests for the same (pkg, symbol) must be preserved during normalize and rejected on parse
+    let bad_used = DomainVec[BuildUsedSymbols].new()
+    let br1 = DomainVec[BuildUsedSymbol].new()
+    br1.push(BuildUsedSymbol { name: "dup_sym", digest: d_b })
+    bad_used.push(BuildUsedSymbols { pkg: "pkg_c", referenced: br1, negative: DomainVec[String].new() })
+    let br2 = DomainVec[BuildUsedSymbol].new()
+    br2.push(BuildUsedSymbol { name: "dup_sym", digest: d_b2 })
+    bad_used.push(BuildUsedSymbols { pkg: "pkg_c", referenced: br2, negative: DomainVec[String].new() })
+    let bad_rendered = build_cache_render_action(art, 99, bad_used)
+    build_cache_usage_destroy(bad_used)
+    match build_cache_parse_action(bad_rendered) {
+        Ok(rec) => { build_cache_usage_destroy(rec.used); assert_msg(false, "conflicting symbol digest must fail parse") },
+        Err(msg) => { assert_msg(build_str_eq(msg, "conflicting symbol reference digest"), msg) },
+    }
+}
+
+fn test_canonical_json_and_bmeta_leaks() {
+    // 1. Exact key sorting, whitespace stripping, escapes, and surrogate pair decoding
+    let raw = " { \"z\": [ 3 , 2 , 1 ], \"a\": \"hi\\n\\u0041\\uD83D\\uDE00\", \"m\": { \"b\": true, \"a\": null } } "
+    let expected = "{\"a\":\"hi\\nA\xf0\x9f\x98\x80\",\"m\":{\"a\":null,\"b\":true},\"z\":[3,2,1]}"
+    assert_msg(build_str_eq(expect_ok(build_canonical_json(raw)), expected), "canonical json exact match")
+
+    // 2. Depth 64 (valid) vs depth 65 (rejected)
+    let mut open64 = ""; let mut close64 = ""; let mut d = 0
+    while d < 64 { open64 = open64 + "["; close64 = close64 + "]"; d += 1 }
+    let valid64 = open64 + "0" + close64
+    assert_msg(build_str_eq(expect_ok(build_canonical_json(valid64)), valid64), "depth 64 allowed")
+    let valid64_empty = open64 + close64
+    assert_msg(build_str_eq(expect_ok(build_canonical_json(valid64_empty)), valid64_empty), "depth 64 empty allowed")
+    let invalid65 = "[" + open64 + "0" + close64 + "]"
+    expect_error(build_canonical_json(invalid65))
+    let invalid65_empty = "[" + open64 + close64 + "]"
+    expect_error(build_canonical_json(invalid65_empty))
+
+    // 3. Duplicate keys & malformed JSON error paths
+    expect_error(build_canonical_json("{\"a\":1,\"a\":2}"))
+    expect_error(build_canonical_json("[1,2,]"))
+    expect_error(build_canonical_json("{\"a\":1,}"))
+    expect_error(build_canonical_json("{\"a\":1} trailing"))
+    expect_error(build_canonical_json("\"\\uD83D\""))
+    expect_error(build_canonical_json("\"\\uDC00\""))
+
+    // 4. Full build_bmeta_parse_json round-trip with struct + enum layouts
+    let bmeta_json = "{\"version\":1,\"summary\":{\"package\":\"demo\",\"structs\":[{\"name\":\"Point\",\"repr_c\":true,\"repr\":\"c\",\"align\":8,\"layout_fingerprint\":\"fp1\",\"has_private_fields\":false,\"pub_fields\":[{\"name\":\"x\",\"type\":\"i64\",\"align\":8}]}],\"enums\":[{\"name\":\"Opt\",\"variants\":[\"None\",\"Some\"],\"variant_payloads\":{\"None\":[],\"Some\":[\"i64\"]}}]}}"
+    let parsed = expect_ok(build_bmeta_parse_json(bmeta_json))
+    assert_msg(build_str_eq(parsed.pkg, "demo"), "bmeta pkg")
+    assert_eq(parsed.symbols.len(), 2)
+    parsed.symbols.drop()
 }

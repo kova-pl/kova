@@ -364,14 +364,25 @@ pub fn build_find_symbol(metadata: BuildBmeta, name: String) -> i64 {
     return -1
 }
 // JSON cursor and canonicalization helpers live in stage1.build_dag_json.
-pub fn build_layout(collection: String, item: String) -> Result[String, String] { let out = build_buf_new()
+pub fn build_layout(collection: String, item: String) -> Result[String, String] {
+    let out = build_buf_new()
+    let mut out_owned = true
+    defer { if out_owned { unsafe { keel_buf_free(out) } } }
     build_buf_push_str(out, "layout;collection=" + collection + ";repr_c=" +
         (if build_json_flag(item, "repr_c") { "true" } else { "false" }) +
         ";repr=" + build_json_text(item, "repr") + ";align=" + build_json_raw(item, "align") +
         ";layout_fingerprint=" + build_json_text(item, "layout_fingerprint") +
         ";has_private_fields=" + (if build_json_flag(item, "has_private_fields") { "true" } else { "false" }) + ";fields=[")
-    let mut fields = build_json_array(build_json_raw(item, "layout"))?; let has_layout = !fields.is_empty()
-    if !has_layout { fields = build_json_array(build_json_raw(item, "pub_fields"))? }
+    let mut fields = build_json_array(build_json_raw(item, "layout"))?
+    let mut fields_owned = true
+    defer { if fields_owned { fields.drop() } }
+    let has_layout = !fields.is_empty()
+    if !has_layout {
+        fields.drop()
+        fields_owned = false
+        fields = build_json_array(build_json_raw(item, "pub_fields"))?
+        fields_owned = true
+    }
     let mut i = 0
     while i < fields.len() { let field = fields.index_get(i)
         if i > 0 { build_buf_push_str(out, ",") }
@@ -379,20 +390,29 @@ pub fn build_layout(collection: String, item: String) -> Result[String, String] 
             (if has_layout && !build_json_flag(field, "public") { "priv" } else { "pub" }) + ":" + build_json_raw(field, "align"))
         i += 1
     }
-    build_buf_push_str(out, "];variants=["); let variants = build_json_array(build_json_raw(item, "variants"))?; i = 0
+    build_buf_push_str(out, "];variants=[")
+    let variants = build_json_array(build_json_raw(item, "variants"))?
+    defer variants.drop()
+    i = 0
     while i < variants.len() {
         let cursor = BuildJsonCursor.create(variants.index_get(i)); defer cursor.close(); let name = cursor.read_string() catch { return Err("invalid bmeta variant") }
         if i > 0 { build_buf_push_str(out, ",") }
         let payloads = build_json_raw(build_json_raw(item, "variant_payloads"), name); build_buf_push_str(out, name + ":[" + (build_string_array(payloads, ",")?) + "]"); i += 1
     }
     build_buf_push_str(out, "]")
+    out_owned = false
     return Ok(build_buf_as_str(out))
 }
 pub fn build_legacy_symbols(summary: String) -> Result[DomainVec[BuildSymbol], String] {
-    let collections = DomainVec[String].new(); collections.push("fns"); collections.push("methods"); collections.push("structs"); collections.push("enums")
-    collections.push("traits"); collections.push("aliases"); collections.push("keys"); collections.push("consts"); collections.push("impls"); let symbols = DomainVec[BuildSymbol].new(); let mut c = 0
+    let collections = DomainVec[String].new(); defer collections.drop()
+    collections.push("fns"); collections.push("methods"); collections.push("structs"); collections.push("enums")
+    collections.push("traits"); collections.push("aliases"); collections.push("keys"); collections.push("consts"); collections.push("impls")
+    let symbols = DomainVec[BuildSymbol].new()
+    let mut ok = false
+    defer { if !ok { symbols.drop() } }
+    let mut c = 0
     while c < collections.len() {
-        let collection = collections.index_get(c); let items = build_json_array(build_json_raw(summary, collection))?; let mut i = 0
+        let collection = collections.index_get(c); let items = build_json_array(build_json_raw(summary, collection))?; defer items.drop(); let mut i = 0
         while i < items.len() { let item = items.index_get(i); let name = build_json_text(item, "name")
             if !build_str_eq(name, "") { let kind = if c == 0 { 0 } else if c == 1 { 6 } else if c < 4 { 1 }
                     else if c == 4 { 2 } else if c == 5 { 3 } else if c < 8 { 4 } else { 7 }
@@ -419,6 +439,7 @@ pub fn build_legacy_symbols(summary: String) -> Result[DomainVec[BuildSymbol], S
         }
         c += 1
     }
+    ok = true
     return Ok(symbols)
 }
 pub fn build_contains(text: String, needle: String) -> bool { let mut i = 0
@@ -459,8 +480,11 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
     let version = build_json_raw(canonical, "version")
     if version != "" && version != "1" && version != "3" { return Err(BMETA_VERSION_ERROR) }
     bmeta_validate_fact_section(summary, pkg, version == "3" && summary != "")?
-    let mut symbols = DomainVec[BuildSymbol].new(); let table = build_json_raw(canonical, "symbols")
-    if build_str_starts_with(table, "[") { let entries = build_json_array(table)?; let mut i = 0
+    let mut symbols = DomainVec[BuildSymbol].new()
+    let mut symbols_owned = true
+    defer { if symbols_owned { symbols.drop() } }
+    let table = build_json_raw(canonical, "symbols")
+    if build_str_starts_with(table, "[") { let entries = build_json_array(table)?; defer entries.drop(); let mut i = 0
         while i < entries.len() { let entry = entries.index_get(i)
             let mut symbol = build_symbol(build_kind_id(build_json_text(entry, "kind")), build_json_text(entry, "name"),
                 build_json_text(entry, "signature"), build_json_flag(entry, "is_template"),
@@ -475,12 +499,13 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
     } else {
         if !build_str_starts_with(summary, "{") || build_str_eq(pkg, "") { return Err("legacy bmeta is missing its summary or package") }
         symbols.drop()
+        symbols_owned = false
         let declarations = if build_json_raw(summary, "semantic_facts") == "" { source_summary } else { summary }
         symbols = build_legacy_symbols(declarations)?
+        symbols_owned = true
     }
     let mut artifact = build_json_text(canonical, "artifact_digest")
     if !build_digest_valid(artifact) { artifact = "" }
-    defer symbols.drop()
     let mut metadata = build_bmeta(pkg, symbols, artifact)?
     let mut complete = false
     defer { if !complete { metadata.symbols.drop() } }

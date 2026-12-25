@@ -318,3 +318,97 @@ def test_global_cache_env_fallback_without_explicit_root(tmp_path: Path):
     assert built.returncode == 0, built.stdout + built.stderr
     run = subprocess.run([str(app / "bin_out")], capture_output=True, text=True, timeout=30)
     assert run.returncode == 0
+
+
+def _create_git_subdir_pkg(repo: Path, subdir: str, pkg_name: str, ret_val: int) -> str:
+    pkg_dir = repo / subdir
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    (pkg_dir / "mod.kova").write_text(
+        f'Mod {{ name: "{pkg_name}", version: "0.1.0" }}\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / f"{pkg_name}.kova").write_text(
+        f"package {pkg_name}\npub fn val() -> i64 {{ return {ret_val} }}\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init subdir pkg")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _symlink_dir_or_skip(target: Path, link_path: Path) -> None:
+    try:
+        os.symlink(str(target), str(link_path), target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt":
+            pytest.skip(f"directory symlink unavailable on Windows host: {exc}")
+        raise
+
+
+def test_global_cache_subdir_symlink_to_valid_package_rejected(tmp_path: Path):
+    repo = tmp_path / "subdir_repo"
+    rev = _create_git_subdir_pkg(repo, "pkgs/sub", "sublib", 11)
+
+    app = tmp_path / "app_symlink"
+    app.mkdir()
+    (app / "mod.kova").write_text(
+        f'Mod {{\n  name: "app",\n  version: "0.1.0",\n  deps: {{\n'
+        f'    sublib: {{ git: "{repo.as_posix()}", rev: "{rev}", subdir: "pkgs/sub" }}\n  }}\n}}\n',
+        encoding="utf-8",
+    )
+
+    cas_dir = tmp_path / "cas_symlink"
+    env_cas = {"KOVA_GLOBAL_CACHE": "1", "KOVA_GLOBAL_CACHE_DIR": str(cas_dir)}
+    fetched = _run_kova(app, "fetch", env_extra=env_cas)
+    assert fetched.returncode == 0, fetched.stdout + fetched.stderr
+
+    lock_data = json.loads((app / "kova.lock").read_text(encoding="utf-8"))
+    hex_digest = lock_data["packages"][0]["hash"].removeprefix("blake3-")
+    pkg_dir = cas_dir / "p" / hex_digest[:2] / hex_digest
+    assert (pkg_dir / "mod.kova").is_file()
+
+    # Replace cached subdir package with a symlink to a valid external copy
+    escaped_dir = tmp_path / "external_valid_pkg"
+    shutil.move(str(pkg_dir), str(escaped_dir))
+    _symlink_dir_or_skip(escaped_dir, pkg_dir)
+
+    offline = _run_kova(app, "fetch", "--offline", env_extra=env_cas)
+    assert offline.returncode != 0, "symlink in global CAS must be rejected"
+    combined = offline.stdout + offline.stderr
+    assert "symbolic link or missing dependency directory" in combined, combined
+
+
+def test_global_cache_subdir_dangling_symlink_rejected(tmp_path: Path):
+    repo = tmp_path / "subdir_repo_dangling"
+    rev = _create_git_subdir_pkg(repo, "pkgs/sub", "sublib", 12)
+
+    app = tmp_path / "app_dangling"
+    app.mkdir()
+    (app / "mod.kova").write_text(
+        f'Mod {{\n  name: "app",\n  version: "0.1.0",\n  deps: {{\n'
+        f'    sublib: {{ git: "{repo.as_posix()}", rev: "{rev}", subdir: "pkgs/sub" }}\n  }}\n}}\n',
+        encoding="utf-8",
+    )
+
+    cas_dir = tmp_path / "cas_dangling"
+    env_cas = {"KOVA_GLOBAL_CACHE": "1", "KOVA_GLOBAL_CACHE_DIR": str(cas_dir)}
+    fetched = _run_kova(app, "fetch", env_extra=env_cas)
+    assert fetched.returncode == 0, fetched.stdout + fetched.stderr
+
+    lock_data = json.loads((app / "kova.lock").read_text(encoding="utf-8"))
+    hex_digest = lock_data["packages"][0]["hash"].removeprefix("blake3-")
+    pkg_dir = cas_dir / "p" / hex_digest[:2] / hex_digest
+    assert (pkg_dir / "mod.kova").is_file()
+
+    # Replace cached subdir package with a dangling symlink
+    for p in pkg_dir.rglob("*"):
+        if p.is_file():
+            os.chmod(p, 0o600)
+    shutil.rmtree(pkg_dir)
+    _symlink_dir_or_skip(tmp_path / "nonexistent_target", pkg_dir)
+
+    offline = _run_kova(app, "fetch", "--offline", env_extra=env_cas)
+    assert offline.returncode != 0, "dangling symlink in global CAS must be rejected"
+    combined = offline.stdout + offline.stderr
+    assert "symbolic link or missing dependency directory" in combined, combined

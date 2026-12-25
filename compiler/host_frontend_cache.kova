@@ -5,6 +5,7 @@ package kova_stage1
 import build_cas
 import host_cache_accel
 import host_project_build
+import opt.input_discovery_index.{InputFileStamp}
 import runtime_abi
 import session_config.{compile_session_config_from_env}
 import stage1.storage.bytes.{DomainBytes}
@@ -49,7 +50,7 @@ fn hfc_basename(path: String) -> String {
     return str_slice(path, start, str_len(path))
 }
 
-fn hfc_canonical(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
+pub fn hfc_canonical(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
 
 pub fn hfc_read_bytes(path: String, limit: i64) -> Result[DomainBytes, String] {
     let fs = BuildCacheFs.open(hfc_dirname(path))?
@@ -103,12 +104,96 @@ pub fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
     return scope.gc_queue
 }
 
+fn hfc_is_lower_hex64(text: String) -> bool {
+    if str_len(text) != 64 { return false }
+    let mut i = 0
+    while i < 64 {
+        let ch = str_at(text, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn hfc_stamp_cacheable(stamp: InputFileStamp) -> bool {
+    if stamp.size <= 0 || stamp.mtime_ns == 0 { return false }
+    if stamp.inode == 0 && stamp.ctime_ns == 0 { return false }
+    return true
+}
+
+fn hfc_stamp_equal(a: InputFileStamp, b: InputFileStamp) -> bool {
+    return a.device == b.device && a.inode == b.inode && a.size == b.size &&
+        a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns
+}
+
+fn hfc_sidecar_prefix(stamp: InputFileStamp) -> String {
+    return f"v1\t{stamp.device}\t{stamp.inode}\t{stamp.size}\t{stamp.mtime_ns}\t{stamp.ctime_ns}\t"
+}
+
+fn hfc_parse_compiler_sidecar(text: String, expected: InputFileStamp) -> String {
+    let prefix = hfc_sidecar_prefix(expected)
+    let plen = str_len(prefix)
+    if str_len(text) != plen + 65 { return "" }
+    if str_slice(text, 0, plen) != prefix { return "" }
+    if str_at(text, plen + 64) != 10 { return "" }
+    let digest = str_slice(text, plen, plen + 64)
+    if !hfc_is_lower_hex64(digest) { return "" }
+    return digest
+}
+
+fn hfc_read_compiler_sidecar(root: String, rel: String, expected: InputFileStamp) -> String {
+    let fs = BuildCacheFs.open(root) catch { return "" }
+    let raw = build_read_cache_text_limit(fs, rel, 256)
+    fs.destroy()
+    if raw == "" { return "" }
+    return hfc_parse_compiler_sidecar(raw, expected)
+}
+
+fn hfc_write_compiler_sidecar(root: String, rel: String, stamp: InputFileStamp, digest: String) {
+    let fs = build_cache_directory(root) catch { return }
+    let payload = hfc_sidecar_prefix(stamp) + digest + "\n"
+    build_publish_cache_text_limit(fs, rel, payload, 256) catch {}
+    fs.destroy()
+}
+
+pub fn hfc_file_digest_cached(path: String, override: String) -> Result[String, String] {
+    let target = hfc_canonical(path)
+    if target == "" { return Err("cannot resolve compiler executable") }
+    let no_cache = compile_session_config_from_env().no_cache || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1"
+    let mut cache_root = ""
+    let mut rel = ""
+    let mut stamp_before = InputFileStamp { target: "", device: 0, inode: 0, size: 0, mtime_ns: 0, ctime_ns: 0 }
+    if !no_cache {
+        let resolved = build_cas_resolve_root(override, hfc_os())
+        if resolved.error == "" && resolved.path != "" {
+            if let Ok(meta) = hca_file_stamp(target) {
+                if hfc_stamp_cacheable(meta) {
+                    cache_root = resolved.path
+                    rel = "compiler-digest/" + sha256_hex(target) + ".v1"
+                    stamp_before = meta
+                    let cached = hfc_read_compiler_sidecar(cache_root, rel, stamp_before)
+                    if cached != "" { return Ok(cached) }
+                }
+            }
+        }
+    }
+    let bytes = hfc_read_bytes(target, HFC_INPUT_LIMIT)?
+    defer bytes.drop()
+    let digest = hca_sha256(bytes)
+    if cache_root != "" {
+        if let Ok(after) = hca_file_stamp(target) {
+            if hfc_stamp_equal(after, stamp_before) {
+                hfc_write_compiler_sidecar(cache_root, rel, stamp_before, digest)
+            }
+        }
+    }
+    return Ok(digest)
+}
+
 pub fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
     let executable = hfc_canonical(unsafe { keel_rt_host_executable() })
     if executable == "" { return Err("cannot resolve compiler executable") }
-    let bytes = hfc_read_bytes(executable, HFC_INPUT_LIMIT)?
-    defer bytes.drop()
-    return Ok(hca_sha256(bytes))
+    return hfc_file_digest_cached(executable, override)
 }
 
 pub fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], override: String) -> Result[String, String] {
