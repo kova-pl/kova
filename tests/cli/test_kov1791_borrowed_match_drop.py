@@ -529,6 +529,24 @@ fn main() -> i64 {
     }
     assert_eq(unsafe { *p4 }, 1)
 
+    let mut d5a = out_i64()
+    let p5a = d5a.as_mut_ptr()
+    let mut d5b = out_i64()
+    let p5b = d5b.as_mut_ptr()
+    let mut s5: i64 = 0
+    {
+        let cond = true
+        let opt1: Option[DropCounter] = Some(DropCounter { id: 55, drops: p5a })
+        let opt2: Option[DropCounter] = Some(DropCounter { id: 66, drops: p5b })
+        while let Some(x) = match cond { true => opt1, false => opt2 } {
+            s5 += x.id
+            break
+        }
+    }
+    assert_eq(s5, 55)
+    assert_eq(unsafe { *p5a }, 1)
+    assert_eq(unsafe { *p5b }, 1)
+
     println("while-let-forward-ok")
     return 0
 }
@@ -633,6 +651,34 @@ fn bad(opt: Option[Option[DropCounter]]) -> Option[i64] {
     return Some(0)
 }
 fn main() -> i64 { return 0 }
+"""),
+            ("consume_match_while_let_borrowed_param", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(cond: bool, opt1: Option[DropCounter], opt2: Option[DropCounter]) -> i64 {
+    while let Some(x) = match cond { true => opt1, false => opt2 } {
+        let _ = consume(x)
+        break
+    }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("move_pat_match_while_let_local", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(cond: bool) -> i64 {
+    let opt1: Option[DropCounter] = Some(DropCounter { id: 1 })
+    let opt2: Option[DropCounter] = Some(DropCounter { id: 2 })
+    while let Some(move x) = match cond { true => opt1, false => opt2 } {
+        let _ = consume(move x)
+        break
+    }
+    return 0
+}
+fn main() -> i64 { return bad(true) }
 """),
         )
         for name, body in cases:

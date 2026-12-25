@@ -1692,6 +1692,28 @@ fn bad() -> Option[i64] {
 }
 fn main() -> i64 { return 0 }
 """),
+            ("match_catch_borrowed_param_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(cond: bool, r1: Result[i64, DropCounter], r2: Result[i64, DropCounter]) -> i64 {
+    if ((match cond { true => r1, false => r2 }) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("match_catch_local_non_consuming_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(cond: bool) -> i64 {
+    let r1: Result[i64, DropCounter] = Err(DropCounter { id: 1 })
+    let r2: Result[i64, DropCounter] = Err(DropCounter { id: 2 })
+    if ((match cond { true => r1, false => r2 }) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return bad(true) }
+"""),
         )
         for name, src in bad_cases:
             with self.subTest(case=name):
@@ -1825,6 +1847,24 @@ fn main() -> i64 {
     assert_eq(unsafe { *p6a }, 1)
     assert_eq(unsafe { *p6b }, 1)
     assert_eq(unsafe { *p6c }, 1)
+
+    // 7) (match cond { true => r1, false => r2 }) catch |e| in non-consuming condition
+    let mut d7a = out_i64()
+    let p7a = d7a.as_mut_ptr()
+    let mut d7b = out_i64()
+    let p7b = d7b.as_mut_ptr()
+    let mut hit7: i64 = 0
+    {
+        let cond = true
+        let r1: Result[i64, DropCounter] = Err(DropCounter { id: 41, drops: p7a })
+        let r2: Result[i64, DropCounter] = Err(DropCounter { id: 42, drops: p7b })
+        if ((match cond { true => r1, false => r2 }) catch |e| { e.id }) == 41 {
+            hit7 = 41
+        }
+    }
+    assert_eq(hit7, 41)
+    assert_eq(unsafe { *p7a }, 1)
+    assert_eq(unsafe { *p7b }, 1)
 
     println("borrow-forward-catch-ok")
     return 0
