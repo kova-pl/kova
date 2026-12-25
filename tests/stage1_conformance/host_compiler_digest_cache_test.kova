@@ -1,0 +1,131 @@
+package main
+
+// Standalone conformance test for FINDING-4: framed disk sidecar cache for
+// hfc_file_digest_cached / hfc_shared_compiler_digest.
+import stage1.build_cas.{BuildCacheFs, build_read_cache_text_limit}
+import stage1.build_dag_json.{build_str_slice}
+import stage1.host_frontend_cache.{hfc_file_digest_cached, hfc_shared_compiler_digest}
+import std.crypto.{sha256_hex}
+import std.process.{Cmd, env_or}
+
+extern "C" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "C" fn chmod(path: String, mode: u32) -> i32
+
+fn must_ok[T](result: Result[T, String]) -> T {
+    return match result {
+        Ok(value) => value,
+        Err(error) => { assert_msg(false, error); must_ok(result) },
+    }
+}
+
+fn set_env(name: String, value: String) -> String {
+    let old = env_or(name, "")
+    assert_eq(unsafe { setenv(name, value, 1) }, builtin.truncate[i32](0))
+    return old
+}
+
+fn run_cmd(program: String, a1: String, a2: String) {
+    let cmd = Cmd.new(program) catch { assert_msg(false, "cmd new"); return }
+    let out = cmd.arg(a1).arg(a2).output_checked() catch { assert_msg(false, "cmd failed: " + program); return }
+    out.drop()
+}
+
+fn run_cmd3(program: String, a1: String, a2: String, a3: String) {
+    let cmd = Cmd.new(program) catch { assert_msg(false, "cmd new"); return }
+    let out = cmd.arg(a1).arg(a2).arg(a3).output_checked() catch { assert_msg(false, "cmd failed: " + program); return }
+    out.drop()
+}
+
+pub fn main() -> i64 {
+    let old_no_cache = set_env("KOVA_NO_CACHE", "0")
+    defer { let _ = set_env("KOVA_NO_CACHE", old_no_cache) }
+    let old_cache_dir = set_env("KOVA_CACHE_DIR", "")
+    defer { let _ = set_env("KOVA_CACHE_DIR", old_cache_dir) }
+
+    let mk = Cmd.new("mktemp") catch { assert_msg(false, "mktemp"); return 1 }
+    let mk_out = mk.arg("-d").arg("/tmp/kova-digest-cache-XXXXXX").output_checked() catch { assert_msg(false, "mktemp failed"); return 1 }
+    let raw_dir = mk_out.stdout_str() catch { "" }
+    mk_out.drop()
+    let root = if raw_dir.len() > 0 && raw_dir[raw_dir.len() - 1] == 10 {
+        build_str_slice(raw_dir, 0, raw_dir.len() - 1)
+    } else { raw_dir }
+    assert_msg(root != "", "temp dir")
+    defer {
+        let _ = unsafe { chmod(root + "/ro_cache", 493) }
+        run_cmd("rm", "-rf", root)
+    }
+
+    let root_fs = BuildCacheFs.open(root) catch { assert_msg(false, "open root"); return 1 }
+    defer root_fs.destroy()
+    root_fs.mkdir_all("cache_a") catch { assert_msg(false, "mkdir cache_a"); return 1 }
+    root_fs.mkdir_all("cache_b") catch { assert_msg(false, "mkdir cache_b"); return 1 }
+    root_fs.mkdir_all("ro_cache") catch { assert_msg(false, "mkdir ro_cache"); return 1 }
+
+    let sample_content = "kova-compiler-binary-payload-v1"
+    root_fs.write_atomic("fake_kova", sample_content) catch { assert_msg(false, "write fake_kova"); return 1 }
+    let target = root + "/fake_kova"
+    let expected_v1 = sha256_hex(sample_content)
+    let sidecar_rel = "compiler-digest/" + sha256_hex(target) + ".v1"
+
+    // 1. Cold miss computes exact SHA-256 and populates sidecar under override dir
+    let cache_a = root + "/cache_a"
+    let d1 = must_ok(hfc_file_digest_cached(target, cache_a))
+    assert_eq(d1, expected_v1)
+
+    let fs_a = BuildCacheFs.open(cache_a) catch { assert_msg(false, "open cache_a"); return 1 }
+    defer fs_a.destroy()
+    let rec1 = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
+    assert_msg(rec1 != "", "sidecar record written")
+
+    // 2. Warm hit returns identical SHA-256
+    let d2 = must_ok(hfc_file_digest_cached(target, cache_a))
+    assert_eq(d2, expected_v1)
+
+    // 3. Corrupted / tampered sidecar falls back to recompute and repairs sidecar
+    fs_a.write_atomic(sidecar_rel, "corrupted-frame\n") catch { assert_msg(false, "corrupt sidecar"); return 1 }
+    let d3 = must_ok(hfc_file_digest_cached(target, cache_a))
+    assert_eq(d3, expected_v1)
+    let rec_repaired = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
+    assert_eq(rec_repaired, rec1)
+
+    // 4. Modifying target file size & content invalidates sidecar and refreshes it
+    let sample_v2 = "kova-compiler-binary-payload-v2-longer"
+    let expected_v2 = sha256_hex(sample_v2)
+    root_fs.write_atomic("fake_kova", sample_v2) catch { assert_msg(false, "write v2"); return 1 }
+    let d4 = must_ok(hfc_file_digest_cached(target, cache_a))
+    assert_eq(d4, expected_v2)
+    let rec_v2 = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
+    assert_msg(rec_v2 != "" && rec_v2 != rec1, "sidecar refreshed on size/content change")
+
+    // 5. Modifying mtime only (same size) also invalidates and recomputes cleanly
+    run_cmd3("touch", "-d", "2020-01-01 00:00:00", target)
+    let d5 = must_ok(hfc_file_digest_cached(target, cache_a))
+    assert_eq(d5, expected_v2)
+    let rec_mtime = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
+    assert_msg(rec_mtime != "" && rec_mtime != rec_v2, "sidecar refreshed on mtime change")
+
+    // 6. Read-only cache directory must not cause an error
+    let ro_cache = root + "/ro_cache"
+    assert_eq(unsafe { chmod(ro_cache, 365) }, builtin.truncate[i32](0))
+    let d_ro = must_ok(hfc_file_digest_cached(target, ro_cache))
+    assert_eq(d_ro, expected_v2)
+
+    // 7. KOVA_NO_CACHE=1 bypasses sidecar read and write
+    let cache_b = root + "/cache_b"
+    let _ = set_env("KOVA_NO_CACHE", "1")
+    let d_nc = must_ok(hfc_file_digest_cached(target, cache_b))
+    assert_eq(d_nc, expected_v2)
+    let fs_b = BuildCacheFs.open(cache_b) catch { assert_msg(false, "open cache_b"); return 1 }
+    defer fs_b.destroy()
+    assert_eq(build_read_cache_text_limit(fs_b, sidecar_rel, 256), "")
+
+    // 8. hfc_shared_compiler_digest(override) succeeds and is consistent across cold/warm calls
+    let _ = set_env("KOVA_NO_CACHE", "0")
+    let self_cold = must_ok(hfc_shared_compiler_digest(cache_b))
+    let self_warm = must_ok(hfc_shared_compiler_digest(cache_b))
+    assert_eq(self_cold.len(), 64)
+    assert_eq(self_warm, self_cold)
+
+    println("host_compiler_digest_cache_test PASS")
+    return 0
+}

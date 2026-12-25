@@ -103,12 +103,83 @@ pub fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
     return scope.gc_queue
 }
 
+fn hfc_is_lower_hex64(text: String) -> bool {
+    if str_len(text) != 64 { return false }
+    let mut i = 0
+    while i < 64 {
+        let ch = str_at(text, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn hfc_parse_compiler_sidecar(text: String, expected_size: i64, expected_stamp: i64) -> String {
+    let prefix = f"v1\t{expected_size}\t{expected_stamp}\t"
+    let plen = str_len(prefix)
+    if str_len(text) != plen + 65 { return "" }
+    if str_slice(text, 0, plen) != prefix { return "" }
+    if str_at(text, plen + 64) != 10 { return "" }
+    let digest = str_slice(text, plen, plen + 64)
+    if !hfc_is_lower_hex64(digest) { return "" }
+    return digest
+}
+
+fn hfc_read_compiler_sidecar(root: String, rel: String, size: i64, stamp: i64) -> String {
+    let fs = BuildCacheFs.open(root) catch { return "" }
+    let raw = build_read_cache_text_limit(fs, rel, 256)
+    fs.destroy()
+    if raw == "" { return "" }
+    return hfc_parse_compiler_sidecar(raw, size, stamp)
+}
+
+fn hfc_write_compiler_sidecar(root: String, rel: String, size: i64, stamp: i64, digest: String) {
+    let fs = build_cache_directory(root) catch { return }
+    let payload = f"v1\t{size}\t{stamp}\t{digest}\n"
+    build_publish_cache_text_limit(fs, rel, payload, 256) catch {}
+    fs.destroy()
+}
+
+pub fn hfc_file_digest_cached(path: String, override: String) -> Result[String, String] {
+    let target = hfc_canonical(path)
+    if target == "" { return Err("cannot resolve compiler executable") }
+    let no_cache = compile_session_config_from_env().no_cache
+    let mut cache_root = ""
+    let mut rel = ""
+    let mut size_before: i64 = 0
+    let mut stamp_before: i64 = 0
+    if !no_cache {
+        let resolved = build_cas_resolve_root(override, hfc_os())
+        if resolved.error == "" && resolved.path != "" {
+            if let Ok(meta) = hca_portable_file_stamp(target) {
+                if meta.size > 0 && meta.mtime_ns != 0 {
+                    cache_root = resolved.path
+                    rel = "compiler-digest/" + sha256_hex(target) + ".v1"
+                    size_before = meta.size
+                    stamp_before = meta.mtime_ns
+                    let cached = hfc_read_compiler_sidecar(cache_root, rel, size_before, stamp_before)
+                    if cached != "" { return Ok(cached) }
+                }
+            }
+        }
+    }
+    let bytes = hfc_read_bytes(target, HFC_INPUT_LIMIT)?
+    defer bytes.drop()
+    let digest = hca_sha256(bytes)
+    if cache_root != "" {
+        if let Ok(after) = hca_portable_file_stamp(target) {
+            if after.size == size_before && after.mtime_ns == stamp_before {
+                hfc_write_compiler_sidecar(cache_root, rel, size_before, stamp_before, digest)
+            }
+        }
+    }
+    return Ok(digest)
+}
+
 pub fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
     let executable = hfc_canonical(unsafe { keel_rt_host_executable() })
     if executable == "" { return Err("cannot resolve compiler executable") }
-    let bytes = hfc_read_bytes(executable, HFC_INPUT_LIMIT)?
-    defer bytes.drop()
-    return Ok(hca_sha256(bytes))
+    return hfc_file_digest_cached(executable, override)
 }
 
 pub fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], override: String) -> Result[String, String] {
