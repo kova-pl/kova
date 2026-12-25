@@ -62,6 +62,10 @@ keel_io_err_t keel_osfs_read_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t
 /* Scalar ABI taking an owned root ID for Keel callers across native targets. */
 keel_io_err_t keel_osfs_read_at_bytes(int64_t fs, const char* path, size_t path_len,
                                     uint64_t offset, uint8_t* data, size_t len, size_t* out_n);
+int64_t keel_osfs_open_read_info(int64_t fs, const char* path, size_t path_len,
+                                 int64_t max_bytes, uint64_t* size_out);
+int64_t keel_osfs_read_fd(int64_t fd, int64_t offset, void* data, size_t size);
+void keel_osfs_close_fd(int64_t fd);
 keel_io_err_t keel_osfs_write_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
                                 const uint8_t* data, size_t len, size_t* out_n);
 keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t* fs, keel_path_view_t path);

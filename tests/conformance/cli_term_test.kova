@@ -419,3 +419,61 @@ fn test_progress_bar_extreme_values_no_overflow() -> void {
     assert_msg(ends_with(huge_all, "] 100%"), "huge all 100% should end with ] 100%")
     assert_eq(byte_len(huge_all), 1031)
 }
+
+@cfg(target_os: "linux")
+extern "C" fn __sysv_signal(sig: i32, handler: fn(i32) -> void) -> usize
+@cfg(target_os: "linux")
+extern "C" fn fork() -> i32
+@cfg(target_os: "linux")
+extern "C" fn getpid() -> i32
+@cfg(target_os: "linux")
+extern "C" fn kill(pid: i32, sig: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn usleep(usec: u32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn _exit(code: i32) -> void
+
+@cfg(target_os: "linux")
+fn eintr_noop_handler(_sig: i32) -> void {}
+
+@cfg(target_os: "linux")
+@test("prompt read_line_from_fd retries on EINTR without returning IoError")
+fn test_prompt_read_line_retries_on_eintr() -> void {
+    // SIGWINCH = 28 on Linux. __sysv_signal installs handler without SA_RESTART
+    // so blocking read(2) on the pipe returns -1 / EINTR (PAL -2).
+    let sigwinch: i32 = 28
+    let _ = unsafe { __sysv_signal(sigwinch, eintr_noop_handler) }
+
+    let fds: []mut i32 = [0, 0]
+    assert_msg(os_pipe(fds.as_mut_ptr()) == 0, "pipe() failed")
+    let read_fd = fds[0]
+    let write_fd = fds[1]
+    let parent_pid = unsafe { getpid() }
+    let child = unsafe { fork() }
+    assert_msg(child >= 0, "fork() failed")
+
+    if child == 0 {
+        let _ = os_close(read_fd)
+        let _ = unsafe { usleep(25000) }
+        let _ = unsafe { kill(parent_pid, sigwinch) }
+        let _ = unsafe { usleep(25000) }
+        let msg = "after-eintr\n"
+        let bytes = msg.as_bytes()
+        let _ = os_write(write_fd, bytes.as_ptr(), builtin.lossy_to[usize](bytes.len()))
+        let _ = os_close(write_fd)
+        unsafe { _exit(0) }
+    }
+
+    let _ = os_close(write_fd)
+    defer { let _ = os_close(read_fd) }
+
+    let line = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "read_line_from_fd failed instead of retrying EINTR")
+        return
+    }
+    let status: []mut i32 = [0]
+    let _ = unsafe { waitpid(child, status.as_mut_ptr(), 0) }
+    assert_eq(line, "after-eintr")
+}

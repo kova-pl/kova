@@ -651,3 +651,78 @@ fn test_r1_security_and_parity_hardening() -> void {
     defer zd.drop()
     assert(zd.eq(hi))
 }
+
+@test("lz4_block_compress_with_level fast-level dispatch (0/1/2), HC levels (3/9), and error contracts")
+fn test_lz4_block_levels_and_errors() -> void {
+    set_native_enabled(true)
+    let kinds: [2]i64 = [2, 3]
+    for ki in 0..2 {
+        let payload = make_payload(kinds[ki])
+        defer payload.drop()
+        let src = payload.as_slice()
+        let src_len = builtin.lossy_to[usize](src.len())
+        let cap = builtin.lossy_to[i64](lz4_block_compress_bound(src_len))
+
+        let mut buf0 = Bytes.with_capacity(cap)
+        defer buf0.drop()
+        buf0.set_len(cap)
+        let mut buf1 = Bytes.with_capacity(cap)
+        defer buf1.drop()
+        buf1.set_len(cap)
+        let mut buf2 = Bytes.with_capacity(cap)
+        defer buf2.drop()
+        buf2.set_len(cap)
+        let mut buf_hc = Bytes.with_capacity(cap)
+        defer buf_hc.drop()
+        buf_hc.set_len(cap)
+        let mut dec_buf = Bytes.with_capacity(src.len())
+        defer dec_buf.drop()
+        dec_buf.set_len(src.len())
+
+        // Fast levels 0, 1, 2 must all roundtrip cleanly and emit byte-identical streams
+        let n0 = lz4_block_compress_with_level(src, 0, buf0.as_mut_slice()) catch { assert(false); 0 }
+        let n1 = lz4_block_compress_with_level(src, 1, buf1.as_mut_slice()) catch { assert(false); 0 }
+        let n2 = lz4_block_compress_with_level(src, 2, buf2.as_mut_slice()) catch { assert(false); 0 }
+        assert(n0 > 0 && n0 < src_len)
+        assert_eq(n1, n0)
+        assert_eq(n2, n0)
+        let c0 = buf0.as_slice()[0..builtin.lossy_to[i64](n0)]
+        let c1 = buf1.as_slice()[0..builtin.lossy_to[i64](n1)]
+        let c2 = buf2.as_slice()[0..builtin.lossy_to[i64](n2)]
+        assert(slices_eq(c0, c1))
+        assert(slices_eq(c0, c2))
+
+        let d0 = lz4_block_decompress_bounded(c0, dec_buf.as_mut_slice()) catch { assert(false); 0 }
+        assert_eq(d0, src_len)
+        assert(dec_buf.eq(src))
+        let d1 = lz4_block_decompress_bounded(c1, dec_buf.as_mut_slice()) catch { assert(false); 0 }
+        assert_eq(d1, src_len)
+        assert(dec_buf.eq(src))
+        let d2 = lz4_block_decompress_bounded(c2, dec_buf.as_mut_slice()) catch { assert(false); 0 }
+        assert_eq(d2, src_len)
+        assert(dec_buf.eq(src))
+
+        // HC levels 3 and 9 must roundtrip cleanly
+        let hc_levels: [2]i32 = [3, 9]
+        for hi in 0..2 {
+            let hc_level = hc_levels[hi]
+            let nhc = lz4_block_compress_with_level(src, hc_level, buf_hc.as_mut_slice()) catch { assert(false); 0 }
+            assert(nhc > 0 && nhc < src_len)
+            let dhc = lz4_block_decompress_bounded(
+                buf_hc.as_slice()[0..builtin.lossy_to[i64](nhc)],
+                dec_buf.as_mut_slice(),
+            ) catch { assert(false); 0 }
+            assert_eq(dhc, src_len)
+            assert(dec_buf.eq(src))
+        }
+
+        // Invalid levels -> CompressErr.InvalidLevel
+        assert(is_invalid_level(lz4_block_compress_with_level(src, -1, buf0.as_mut_slice())))
+        assert(is_invalid_level(lz4_block_compress_with_level(src, 13, buf0.as_mut_slice())))
+
+        // Undersized destination buffer -> CompressErr.OutputTooLarge
+        let tiny: []mut u8 = [0, 0, 0, 0]
+        assert(is_output_too_large(lz4_block_compress_with_level(src, 1, tiny)))
+        assert(is_output_too_large(lz4_block_compress_with_level(src, 3, tiny)))
+    }
+}

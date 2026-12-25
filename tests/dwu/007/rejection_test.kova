@@ -1,7 +1,8 @@
 package dwu.w1_007.rejection_test
 
-import x.archive.tar.{TAR_BLOCK_BYTES, TarErr, TarHeader, TarReader, TarType, pax_record,
-    tar_encode_header, tar_header_zero, tar_rewrite_header_checksum,
+import x.archive.tar.{TAR_BLOCK_BYTES, TarEntry, TarErr, TarHeader, TarReader, TarType, TarWriter,
+    pax_record, tar_encode_header, tar_entry_paths_valid, tar_header_zero, tar_link_target_safe,
+    tar_path_safe, tar_rewrite_header_checksum,
 }
 import std.bytes.{Bytes}
 import std.text.{repeat}
@@ -14,7 +15,7 @@ fn require(condition: bool, message: String) -> void {
 }
 
 fn new_buffer() -> Result[Bytes, TarErr] {
-    let data = Bytes.with_capacity(0) catch { return Err(TarErr.OutOfMemory) }
+    let data = Bytes.try_with_capacity(0) catch { return Err(TarErr.OutOfMemory) }
     return Ok(data)
 }
 
@@ -23,37 +24,37 @@ fn text_bytes(value: String) -> Result[Bytes, TarErr] {
     return Ok(data)
 }
 
-fn append(output: Bytes, data: Bytes) -> Result[void, TarErr] {
-    output.append_bytes(data) catch { return Err(TarErr.OutOfMemory) }
+fn append(mut output: Bytes, data: Bytes) -> Result[void, TarErr] {
+    output.append_bytes(data.as_slice()) catch { return Err(TarErr.OutOfMemory) }
     return Ok(void)
 }
 
-fn append_byte(output: Bytes, value: i64) -> Result[void, TarErr] {
+fn append_byte(mut output: Bytes, value: i64) -> Result[void, TarErr] {
     output.push_byte(builtin.truncate[u8](value)) catch { return Err(TarErr.OutOfMemory) }
     return Ok(void)
 }
 
-fn append_zeroes(output: Bytes, count: i64) -> Result[void, TarErr] {
+fn append_zeroes(mut output: Bytes, count: i64) -> Result[void, TarErr] {
     let mut index = 0
     while index < count {
-        append_byte(output, 0)?
+        append_byte(mut output, 0)?
         index += 1
     }
     return Ok(void)
 }
 
-fn append_header(output: Bytes, header: TarHeader) -> Result[void, TarErr] {
+fn append_header(mut output: Bytes, header: TarHeader) -> Result[void, TarErr] {
     let block = tar_encode_header(header)?
     defer block.drop()
-    return append(output, block)
+    return append(mut output, block)
 }
 
-fn append_padding(output: Bytes, size: i64) -> Result[void, TarErr] {
-    return append_zeroes(output, (TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
+fn append_padding(mut output: Bytes, size: i64) -> Result[void, TarErr] {
+    return append_zeroes(mut output, (TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
 }
 
-fn append_end(output: Bytes) -> Result[void, TarErr] {
-    return append_zeroes(output, 1024)
+fn append_end(mut output: Bytes) -> Result[void, TarErr] {
+    return append_zeroes(mut output, 1024)
 }
 
 fn regular_header(path: String, size: i64) -> TarHeader {
@@ -83,7 +84,7 @@ fn link_header(path: String, target: String, kind: TarType) -> TarHeader {
 }
 
 fn first_error(archive: Bytes) -> Option[TarErr] {
-    let mut reader = TarReader.create(archive)
+    let mut reader = TarReader.create(archive.as_slice())
     return match reader.next() {
         Err(error) => Some(error),
         _ => None,
@@ -104,15 +105,15 @@ fn test_eof_rules() -> Result[void, TarErr] {
     defer empty.drop()
     expect_error(empty, TarErr.TruncatedHeader, "empty input lacks an end marker")
 
-    let one_zero = new_buffer()?
+    let mut one_zero = new_buffer()?
     defer one_zero.drop()
-    append_zeroes(one_zero, TAR_BLOCK_BYTES)?
+    append_zeroes(mut one_zero, TAR_BLOCK_BYTES)?
     expect_error(one_zero, TarErr.TruncatedHeader, "one zero block is not EOF")
 
-    let valid_end = new_buffer()?
+    let mut valid_end = new_buffer()?
     defer valid_end.drop()
-    append_end(valid_end)?
-    let mut reader = TarReader.create(valid_end)
+    append_end(mut valid_end)?
+    let mut reader = TarReader.create(valid_end.as_slice())
     require(match reader.next()? { None => true, _ => false },
         "two zero blocks are explicit EOF",
     )
@@ -120,43 +121,43 @@ fn test_eof_rules() -> Result[void, TarErr] {
         "EOF is stable across repeated reads",
     )
 
-    let trailing = new_buffer()?
+    let mut trailing = new_buffer()?
     defer trailing.drop()
-    append_end(trailing)?
-    append_byte(trailing, 1)?
+    append_end(mut trailing)?
+    append_byte(mut trailing, 1)?
     expect_error(trailing, TarErr.TrailingData, "nonzero bytes after EOF are rejected")
 
-    let bad_second = new_buffer()?
+    let mut bad_second = new_buffer()?
     defer bad_second.drop()
-    append_zeroes(bad_second, TAR_BLOCK_BYTES)?
-    let block = tar_header_zero()?
+    append_zeroes(mut bad_second, TAR_BLOCK_BYTES)?
+    let mut block = tar_header_zero()?
     defer block.drop()
     block.set(0, 1) catch { return Err(TarErr.OutOfMemory) }
-    append(bad_second, block)?
+    append(mut bad_second, block)?
     expect_error(bad_second, TarErr.InvalidHeader, "second EOF block must be zero")
     return Ok(void)
 }
 
 fn test_padding_rejection() -> Result[void, TarErr] {
-    let archive = new_buffer()?
+    let mut archive = new_buffer()?
     defer archive.drop()
-    append_header(archive, regular_header("padded.bin", 1))?
-    append_byte(archive, 65)?
+    append_header(mut archive, regular_header("padded.bin", 1))?
+    append_byte(mut archive, 65)?
     let mut index = 0
     while index < TAR_BLOCK_BYTES - 1 {
-        append_byte(archive, 66)?
+        append_byte(mut archive, 66)?
         index += 1
     }
-    append_end(archive)?
+    append_end(mut archive)?
     expect_error(archive, TarErr.InvalidPadding, "nonzero payload padding is rejected")
     return Ok(void)
 }
 
 fn pax_archive(records: String, end: bool) -> Result[Bytes, TarErr] {
-    let archive = new_buffer()?
+    let mut archive = new_buffer()?
     let payload = text_bytes(records)?
     defer payload.drop()
-    append_header(archive, TarHeader {
+    append_header(mut archive, TarHeader {
         path: "PaxHeaders/entry",
         link_path: "",
         kind: TarType.PaxExtended,
@@ -167,16 +168,16 @@ fn pax_archive(records: String, end: bool) -> Result[Bytes, TarErr] {
         mtime: 0,
     },
     )?
-    append(archive, payload)?
-    append_padding(archive, payload.len())?
+    append(mut archive, payload)?
+    append_padding(mut archive, payload.len())?
     if end {
-        append_end(archive)?
+        append_end(mut archive)?
     }
     return Ok(archive)
 }
 
 fn test_pax_rejection() -> Result[void, TarErr] {
-    let malformed = pax_archive(pax_record("path", "safe.txt")?, false)?
+    let mut malformed = pax_archive(pax_record("path", "safe.txt")?, false)?
     defer malformed.drop()
     malformed.set(TAR_BLOCK_BYTES, 120) catch { return Err(TarErr.OutOfMemory) }
     expect_error(malformed, TarErr.InvalidPax, "corrupt PAX length syntax is rejected")
@@ -189,9 +190,9 @@ fn test_pax_rejection() -> Result[void, TarErr] {
     defer empty_pending.drop()
     expect_error(empty_pending, TarErr.InvalidPax, "empty PAX header still requires an entry")
 
-    let truncated = new_buffer()?
+    let mut truncated = new_buffer()?
     defer truncated.drop()
-    append_header(truncated, TarHeader {
+    append_header(mut truncated, TarHeader {
         path: "PaxHeaders/cut",
         link_path: "",
         kind: TarType.PaxExtended,
@@ -202,48 +203,48 @@ fn test_pax_rejection() -> Result[void, TarErr] {
         mtime: 0,
     },
     )?
-    append_byte(truncated, 49)?
+    append_byte(mut truncated, 49)?
     expect_error(truncated, TarErr.TruncatedData, "truncated PAX payload is rejected")
     return Ok(void)
 }
 
 fn test_data_truncation_and_checksum() -> Result[void, TarErr] {
-    let archive = new_buffer()?
+    let mut archive = new_buffer()?
     defer archive.drop()
-    append_header(archive, regular_header("cut.bin", 5))?
-    append_byte(archive, 1)?
-    append_byte(archive, 2)?
+    append_header(mut archive, regular_header("cut.bin", 5))?
+    append_byte(mut archive, 1)?
+    append_byte(mut archive, 2)?
     expect_error(archive, TarErr.TruncatedData, "truncated file data is rejected")
 
-    let checksum = new_buffer()?
+    let mut checksum = new_buffer()?
     defer checksum.drop()
-    append_header(checksum, regular_header("checksum.bin", 0))?
+    append_header(mut checksum, regular_header("checksum.bin", 0))?
     checksum.set(0, 97) catch { return Err(TarErr.OutOfMemory) }
-    append_end(checksum)?
+    append_end(mut checksum)?
     expect_error(checksum, TarErr.InvalidChecksum, "bad header checksum is rejected")
     return Ok(void)
 }
 
 fn test_invalid_headers() -> Result[void, TarErr] {
-    let bad_type = tar_encode_header(regular_header("type.bin", 0))?
+    let mut bad_type = tar_encode_header(regular_header("type.bin", 0))?
     defer bad_type.drop()
     bad_type.set(156, 57) catch { return Err(TarErr.OutOfMemory) }
     tar_rewrite_header_checksum(bad_type)?
     expect_error(bad_type, TarErr.InvalidTypeFlag, "invalid typeflag is rejected")
 
-    let bad_size = tar_encode_header(regular_header("size.bin", 0))?
+    let mut bad_size = tar_encode_header(regular_header("size.bin", 0))?
     defer bad_size.drop()
     bad_size.set(134, 58) catch { return Err(TarErr.OutOfMemory) }
     tar_rewrite_header_checksum(bad_size)?
     expect_error(bad_size, TarErr.InvalidSize, "malformed size field is rejected")
 
-    let symlink_size = tar_encode_header(regular_header("symlink", 1))?
+    let mut symlink_size = tar_encode_header(regular_header("symlink", 1))?
     defer symlink_size.drop()
     symlink_size.set(156, 50) catch { return Err(TarErr.OutOfMemory) }
     tar_rewrite_header_checksum(symlink_size)?
     expect_error(symlink_size, TarErr.InvalidSize, "symlink with data size is rejected")
 
-    let negative_base256 = tar_encode_header(regular_header("negative.bin", 0))?
+    let mut negative_base256 = tar_encode_header(regular_header("negative.bin", 0))?
     defer negative_base256.drop()
     negative_base256.set(124, 255) catch { return Err(TarErr.OutOfMemory) }
     tar_rewrite_header_checksum(negative_base256)?
@@ -252,10 +253,10 @@ fn test_invalid_headers() -> Result[void, TarErr] {
 }
 
 fn pax_override_archive(kind: TarType, record: String, header: TarHeader) -> Result[Bytes, TarErr] {
-    let archive = new_buffer()?
+    let mut archive = new_buffer()?
     let payload = text_bytes(record)?
     defer payload.drop()
-    append_header(archive, TarHeader {
+    append_header(mut archive, TarHeader {
         path: "PaxHeaders/entry",
         link_path: "",
         kind: kind,
@@ -266,30 +267,30 @@ fn pax_override_archive(kind: TarType, record: String, header: TarHeader) -> Res
         mtime: 0,
     },
     )?
-    append(archive, payload)?
-    append_padding(archive, payload.len())?
-    append_header(archive, header)?
-    append_end(archive)?
+    append(mut archive, payload)?
+    append_padding(mut archive, payload.len())?
+    append_header(mut archive, header)?
+    append_end(mut archive)?
     return Ok(archive)
 }
 
 fn test_unsafe_paths() -> Result[void, TarErr] {
-    let parent = new_buffer()?
+    let mut parent = new_buffer()?
     defer parent.drop()
-    append_header(parent, regular_header("../escape", 0))?
-    append_end(parent)?
+    append_header(mut parent, regular_header("../escape", 0))?
+    append_end(mut parent)?
     expect_error(parent, TarErr.InvalidPath, "parent-directory entry path is rejected")
 
-    let nested_parent = new_buffer()?
+    let mut nested_parent = new_buffer()?
     defer nested_parent.drop()
-    append_header(nested_parent, regular_header("safe/../escape", 0))?
-    append_end(nested_parent)?
+    append_header(mut nested_parent, regular_header("safe/../escape", 0))?
+    append_end(mut nested_parent)?
     expect_error(nested_parent, TarErr.InvalidPath, "nested parent-directory path is rejected")
 
-    let absolute = new_buffer()?
+    let mut absolute = new_buffer()?
     defer absolute.drop()
-    append_header(absolute, regular_header("/absolute", 0))?
-    append_end(absolute)?
+    append_header(mut absolute, regular_header("/absolute", 0))?
+    append_end(mut absolute)?
     expect_error(absolute, TarErr.InvalidPath, "absolute entry path is rejected")
 
     let pax_path = pax_override_archive(
@@ -300,28 +301,28 @@ fn test_unsafe_paths() -> Result[void, TarErr] {
     defer pax_path.drop()
     expect_error(pax_path, TarErr.InvalidPath, "PAX path traversal is rejected after resolution")
 
-    let escaping_link = new_buffer()?
+    let mut escaping_link = new_buffer()?
     defer escaping_link.drop()
-    append_header(escaping_link, link_header("links/out", "../../escape", TarType.Symlink))?
-    append_end(escaping_link)?
+    append_header(mut escaping_link, link_header("links/out", "../../escape", TarType.Symlink))?
+    append_end(mut escaping_link)?
     expect_error(escaping_link, TarErr.InvalidPath, "escaping symlink target is rejected")
 
-    let dotted_link = new_buffer()?
+    let mut dotted_link = new_buffer()?
     defer dotted_link.drop()
-    append_header(dotted_link, link_header("./out", "../escape", TarType.Symlink))?
-    append_end(dotted_link)?
+    append_header(mut dotted_link, link_header("./out", "../escape", TarType.Symlink))?
+    append_end(mut dotted_link)?
     expect_error(dotted_link, TarErr.InvalidPath, "dot components do not give symlinks parent depth")
 
-    let absolute_link = new_buffer()?
+    let mut absolute_link = new_buffer()?
     defer absolute_link.drop()
-    append_header(absolute_link, link_header("links/out", "/absolute", TarType.Symlink))?
-    append_end(absolute_link)?
+    append_header(mut absolute_link, link_header("links/out", "/absolute", TarType.Symlink))?
+    append_end(mut absolute_link)?
     expect_error(absolute_link, TarErr.InvalidPath, "absolute symlink target is rejected")
 
-    let hard_parent = new_buffer()?
+    let mut hard_parent = new_buffer()?
     defer hard_parent.drop()
-    append_header(hard_parent, link_header("hard", "../escape", TarType.HardLink))?
-    append_end(hard_parent)?
+    append_header(mut hard_parent, link_header("hard", "../escape", TarType.HardLink))?
+    append_end(mut hard_parent)?
     expect_error(hard_parent, TarErr.InvalidPath, "parent-directory hardlink target is rejected")
 
     let pax_link = pax_override_archive(
@@ -348,11 +349,11 @@ fn test_unsafe_paths() -> Result[void, TarErr] {
     defer global_link.drop()
     expect_error(global_link, TarErr.InvalidPath, "global PAX linkpath traversal is rejected")
 
-    let confined = new_buffer()?
+    let mut confined = new_buffer()?
     defer confined.drop()
-    append_header(confined, link_header("./links/./in", "../file", TarType.Symlink))?
-    append_end(confined)?
-    let mut reader = TarReader.create(confined)
+    append_header(mut confined, link_header("./links/./in", "../file", TarType.Symlink))?
+    append_end(mut confined)?
+    let mut reader = TarReader.create(confined.as_slice())
     let next = reader.next()?
     let entry = next ?? {
         require(false, "missing confined symlink entry")
@@ -365,11 +366,11 @@ fn test_unsafe_paths() -> Result[void, TarErr] {
 }
 
 fn test_terminal_truncation() -> Result[void, TarErr] {
-    let archive = new_buffer()?
+    let mut archive = new_buffer()?
     defer archive.drop()
-    append_header(archive, regular_header("cut.bin", 2000))?
-    append_end(archive)?
-    let mut reader = TarReader.create(archive)
+    append_header(mut archive, regular_header("cut.bin", 2000))?
+    append_end(mut archive)?
+    let mut reader = TarReader.create(archive.as_slice())
     let first = match reader.next() {
         Err(TarErr.TruncatedData) => true,
         _ => false,
@@ -385,6 +386,80 @@ fn test_terminal_truncation() -> Result[void, TarErr] {
         _ => false,
     }
     require(third, "terminal truncation error is stable")
+    return Ok(void)
+}
+
+
+fn test_tar_symlink_and_windows_path_hardening() -> Result[void, TarErr] {
+    // 1. Trailing slash symlink escape must be rejected
+    require(!tar_link_target_safe("link/", "../etc/passwd"), "link/ trailing slash escape rejected")
+    require(!tar_link_target_safe("a/b/", "../../etc/passwd"), "a/b/ trailing slash escape rejected")
+    require(!tar_link_target_safe("a/b///", "../../etc/passwd"), "a/b/// trailing slashes escape rejected")
+    require(!tar_entry_paths_valid("link/", "../etc/passwd", TarType.Symlink), "entry_paths_valid rejects link/")
+    require(!tar_entry_paths_valid("a/b/", "../ok", TarType.Symlink), "entry_paths_valid rejects symlink with trailing /")
+    require(!tar_entry_paths_valid("a/b/", "target", TarType.HardLink), "entry_paths_valid rejects hardlink with trailing /")
+
+    // 2. Windows traversal, drive letters, UNC paths, and control characters
+    require(!tar_path_safe("..\\..\\evil.txt"), "backslash traversal rejected in tar_path_safe")
+    require(!tar_path_safe("C:\\Windows\\evil.dll"), "Windows drive path rejected in tar_path_safe")
+    require(!tar_path_safe("\\\\attacker\\share\\payload"), "UNC path rejected in tar_path_safe")
+    require(!tar_path_safe("dir/a\nb"), "control char LF rejected in tar_path_safe")
+    require(!tar_path_safe("dir/a:b"), "colon rejected in tar_path_safe")
+
+    require(!tar_link_target_safe("sub/link", "..\\..\\evil.txt"), "backslash traversal rejected in tar_link_target_safe")
+    require(!tar_link_target_safe("sub/link", "C:\\Windows\\evil.dll"), "Windows drive rejected in tar_link_target_safe")
+    require(!tar_link_target_safe("sub/link", "\\\\attacker\\share\\payload"), "UNC rejected in tar_link_target_safe")
+    require(!tar_link_target_safe("sub/link", "dir/a\nb"), "control char rejected in tar_link_target_safe")
+    require(!tar_link_target_safe("sub/link", "dir/a:b"), "colon rejected in tar_link_target_safe")
+
+    // 3. End-to-end TarWriter -> TarReader rejects trailing-slash escaping symlink
+    let mut trailing_sym = new_buffer()?
+    defer trailing_sym.drop()
+    append_header(mut trailing_sym, link_header("link/", "../etc/passwd", TarType.Symlink))?
+    append_end(mut trailing_sym)?
+    expect_error(trailing_sym, TarErr.InvalidPath, "reader rejects trailing-slash escaping symlink")
+
+    let mut win_path = new_buffer()?
+    defer win_path.drop()
+    append_header(mut win_path, regular_header("..\\..\\evil.txt", 0))?
+    append_end(mut win_path)?
+    expect_error(win_path, TarErr.InvalidPath, "reader rejects Windows backslash traversal")
+
+    let mut bad_writer = TarWriter.new()?
+    let bad_entry = TarEntry.symlink("link/", "../etc/passwd")?
+    let writer_rejected = match bad_writer.add(move bad_entry) {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    require(writer_rejected, "TarWriter.add rejects trailing-slash escaping symlink")
+
+    // 4. Positive regressions: valid relative symlinks and Directory with trailing /
+    require(tar_link_target_safe("a/b/link", "../target"), "valid relative symlink accepted")
+    require(tar_link_target_safe("a/b/link", "../../ok"), "valid root-confined symlink accepted")
+    require(tar_entry_paths_valid("a/b/link", "../target", TarType.Symlink), "valid symlink entry accepted")
+    require(tar_entry_paths_valid("a/b/link", "../../ok", TarType.Symlink), "valid root-confined symlink entry accepted")
+    require(tar_entry_paths_valid("dir/sub/", "", TarType.Directory), "directory with trailing slash accepted")
+
+    let mut writer = TarWriter.new()?
+    writer.add(move TarEntry.directory("dir/sub/")?)?
+    writer.add(move TarEntry.symlink("a/b/link", "../target")?)?
+    let raw = writer.finish()?
+    defer raw.drop()
+    let mut reader = TarReader.new(raw.as_slice())
+    let first = reader.next()?
+    let first_entry = first ?? {
+        require(false, "missing directory entry")
+        return Ok(void)
+    }
+    require(first_entry.path == "dir/sub/", "directory trailing slash roundtrip")
+    first_entry.drop()
+    let second = reader.next()?
+    let second_entry = second ?? {
+        require(false, "missing valid symlink entry")
+        return Ok(void)
+    }
+    require(second_entry.path == "a/b/link" && second_entry.link_path == "../target", "valid symlink roundtrip")
+    second_entry.drop()
     return Ok(void)
 }
 
@@ -417,7 +492,11 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth && fifth && sixth && seventh, "rejection test failed")
+    let eighth = match test_tar_symlink_and_windows_path_hardening() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth && sixth && seventh && eighth, "rejection test failed")
     println("dwu w1-007 rejection PASS")
     return 0
 }

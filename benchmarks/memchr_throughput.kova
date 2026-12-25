@@ -1,0 +1,79 @@
+//! Throughput benchmark for `std.text` byte search primitives
+//! (`memchr`, `memchr2`, `memchr3`, `memrchr`, `memchr_count`).
+
+import std.bytes.{Bytes}
+import std.text.{memchr, memchr2, memchr3, memrchr, memchr_count}
+import std.time.{Instant}
+
+fn print_rate(label: String, total_bytes: i64, elapsed_ns: i64) -> void {
+    let ns = if elapsed_ns > 0 { elapsed_ns } else { 1 }
+    let gb_x100 = total_bytes * 100 / ns
+    let gb_whole = gb_x100 / 100
+    let gb_frac = gb_x100 % 100
+    let pad = if gb_frac < 10 { "0" } else { "" }
+    println(f"{label}: {gb_whole}.{pad}{gb_frac} GB/s ({elapsed_ns} ns)")
+}
+
+fn bench_family(buf_size: i64, iters: i64, title: String) -> i64 {
+    let mut buf = Bytes.try_with_capacity(buf_size) catch { return 1 }
+    defer buf.drop()
+    for i in 0..buf_size {
+        buf.push_byte(97) catch { return 2 }
+    }
+    let slice = buf.as_slice()
+    let total_bytes = buf_size * iters
+
+    // Warmup
+    let _ = memchr(122, slice)
+    let _ = memchr2(121, 122, slice)
+    let _ = memchr3(120, 121, 122, slice)
+    let _ = memrchr(122, slice)
+    let _ = memchr_count(122, slice)
+
+    println(title)
+
+    let mut sink: i64 = 0
+
+    let t0 = Instant.now()
+    for i in 0..iters {
+        sink += match memchr(122, slice) { Some(pos) => pos, None => 1 }
+    }
+    print_rate("  memchr      ", total_bytes, t0.elapsed_ns())
+
+    let t1 = Instant.now()
+    for i in 0..iters {
+        sink += match memchr2(121, 122, slice) { Some(pos) => pos, None => 1 }
+    }
+    print_rate("  memchr2     ", total_bytes, t1.elapsed_ns())
+
+    let t2 = Instant.now()
+    for i in 0..iters {
+        sink += match memchr3(120, 121, 122, slice) { Some(pos) => pos, None => 1 }
+    }
+    print_rate("  memchr3     ", total_bytes, t2.elapsed_ns())
+
+    let t3 = Instant.now()
+    for i in 0..iters {
+        sink += match memrchr(122, slice) { Some(pos) => pos, None => 1 }
+    }
+    print_rate("  memrchr     ", total_bytes, t3.elapsed_ns())
+
+    let t4 = Instant.now()
+    for i in 0..iters {
+        sink += memchr_count(122, slice)
+    }
+    print_rate("  memchr_count", total_bytes, t4.elapsed_ns())
+
+    if sink == -999999999 {
+        println("sink")
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    let rc1 = bench_family(1048576, 512, "std.text.memchr family (1 MiB buffer, 512 iters = 512 MiB)")
+    if rc1 != 0 { return rc1 }
+    let rc2 = bench_family(65536, 4096, "std.text.memchr family (64 KiB buffer, 4096 iters = 256 MiB)")
+    if rc2 != 0 { return rc2 }
+    return 0
+}

@@ -9,6 +9,8 @@ import cursor
 import document
 
 const JSON_VALID_HASH_THRESHOLD: i64 = 16
+const JSON_VALID_MAX_PROBES: i64 = 64
+const JSON_VALID_MAX_RESEEDS: i64 = 2
 
 fn json_write_compact(buffer: i64, source: String, data: JsonData) -> void {
     if data.kind == JsonKind.Object || data.kind == JsonKind.Array {
@@ -83,7 +85,7 @@ fn json_write_pretty_value(buffer: i64, source: String, data: JsonData, depth: i
     unsafe { keel_buf_push_byte(buffer, if object { 125 } else { 93 }) }
 }
 
-fn json_valid_rehash_keys(input: JsonInput, keys: Vec[JsonSpan], new_cap: i64) -> Vec[i64] {
+fn json_valid_rehash_keys(input: JsonInput, keys: Vec[JsonSpan], new_cap: i64, seed: u64) -> Vec[i64] {
     let mut table = Vec[i64].with_capacity(new_cap)
     for _i in 0..new_cap {
         table.push(0)
@@ -91,7 +93,7 @@ fn json_valid_rehash_keys(input: JsonInput, keys: Vec[JsonSpan], new_cap: i64) -
     let mask = builtin.bitcast[u64](new_cap - 1)
     for ki in 0..keys.len() {
         let key = keys.index_get(ki)
-        let mut slot = builtin.bitcast[i64](json_hash_quoted_key(input, key, 0) & mask)
+        let mut slot = builtin.bitcast[i64](json_hash_quoted_key(input, key, seed) & mask)
         while table.index_get(slot) != 0 {
             slot = (slot + 1) & (new_cap - 1)
         }
@@ -104,6 +106,8 @@ fn json_valid_object(input: JsonInput, cursor: JsonCursor) -> Result[void, JsonD
     cursor.expect_object_start()?
     let mut keys = Vec[JsonSpan].new()
     let mut buckets = Vec[i64].new()
+    let mut seed: u64 = 0
+    let mut reseeds: i64 = 0
     let mut next = cursor.next_member(true)
     while next > 0 {
         let key_start = cursor.state[0].pos
@@ -111,15 +115,17 @@ fn json_valid_object(input: JsonInput, cursor: JsonCursor) -> Result[void, JsonD
         if key_end < 0 { return Err(json_cursor_error(key_end)) }
         let key = JsonSpan { start: key_start, end: key_end }
         if buckets.len() == 0 && keys.len() >= JSON_VALID_HASH_THRESHOLD {
-            buckets = json_valid_rehash_keys(input, keys, 64)
+            seed = json_index_seed(input)
+            buckets = json_valid_rehash_keys(input, keys, 64, seed)
         }
         if buckets.len() > 0 {
             if (keys.len() + 1) * 4 >= buckets.len() * 3 {
-                buckets = json_valid_rehash_keys(input, keys, buckets.len() * 2)
+                buckets = json_valid_rehash_keys(input, keys, buckets.len() * 2, seed)
             }
             let cap = buckets.len()
             let mask = builtin.bitcast[u64](cap - 1)
-            let mut slot = builtin.bitcast[i64](json_hash_quoted_key(input, key, 0) & mask)
+            let mut slot = builtin.bitcast[i64](json_hash_quoted_key(input, key, seed) & mask)
+            let mut probes: i64 = 0
             while true {
                 let entry = buckets.index_get(slot)
                 if entry == 0 {
@@ -129,7 +135,17 @@ fn json_valid_object(input: JsonInput, cursor: JsonCursor) -> Result[void, JsonD
                 if json_key_matches(input, keys.index_get(entry - 1), input, key, true) {
                     return Err(JsonDecodeErr.InvalidSyntax)
                 }
-                slot = (slot + 1) & (cap - 1)
+                probes += 1
+                if probes >= JSON_VALID_MAX_PROBES && reseeds < JSON_VALID_MAX_RESEEDS {
+                    reseeds += 1
+                    let next_seed = json_mix_u64(seed ^ 0x9e3779b97f4a7c15 ^ builtin.bitcast[u64](reseeds))
+                    seed = if next_seed == 0 { 0x9e3779b97f4a7c15 } else { next_seed }
+                    buckets = json_valid_rehash_keys(input, keys, cap, seed)
+                    slot = builtin.bitcast[i64](json_hash_quoted_key(input, key, seed) & mask)
+                    probes = 0
+                } else {
+                    slot = (slot + 1) & (cap - 1)
+                }
             }
         } else {
             for ki in 0..keys.len() {

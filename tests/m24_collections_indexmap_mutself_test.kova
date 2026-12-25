@@ -206,7 +206,7 @@ fn test_index_set_top_level() -> Result[void, CollectionErrorKind] {
 
 fn test_bounded_vec_mut_self() -> void {
     let mut bv = BoundedVec[i64].with_capacity(2)
-    defer bv.destroy()
+    defer bv.drop()
 
     assert(bv.is_empty())
     assert_eq(bv.capacity(), 2)
@@ -223,7 +223,7 @@ fn test_bounded_vec_mut_self() -> void {
         Ok(_) => assert_msg(false, "expected overflow"),
         Err(rej) => assert_eq(rej.value, 30),
     }
-    assert(!bv.try_push(40))
+    assert(bv.try_push(40).is_err())
 
     // In-place replace and out-of-range rejection
     match bv.replace(1, 25) {
@@ -240,7 +240,7 @@ fn test_bounded_vec_mut_self() -> void {
     assert_eq(bv.get(1) ?? { -1 }, 25)
     assert_eq(bv.pop() ?? { -1 }, 25)
     assert_eq(bv.len(), 1)
-    assert(bv.try_push(35))
+    assert(bv.try_push(35).is_ok())
     assert_eq(bv.get(1) ?? { -1 }, 35)
 
     bv.clear()
@@ -288,10 +288,96 @@ fn test_other_mut_self_collections() -> Result[void, CollectionErrorKind] {
     return Ok(void)
 }
 
+@unique
+struct TrackedBoundedItem {
+    id: i64,
+    drops: []mut i64,
+}
+
+impl Drop for TrackedBoundedItem {
+    fn drop(move self) -> void {
+        let mut counts = self.drops
+        counts[0] += 1
+    }
+}
+
+@test("BoundedVec drops all unique elements on scope exit and returns rejected value on try_push")
+fn test_bounded_vec_unique_drop_and_try_push_recovery() -> void {
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+    let drops: []mut i64 = [0]
+    {
+        let mut vec = BoundedVec[TrackedBoundedItem].with_capacity(2)
+        assert(vec.try_push(TrackedBoundedItem { id: 1, drops: drops }).is_ok())
+        assert(vec.try_push(TrackedBoundedItem { id: 2, drops: drops }).is_ok())
+        assert_eq(drops[0], 0)
+
+        let rejected: Result[void, CapacityRejected[TrackedBoundedItem]] = vec.try_push(TrackedBoundedItem { id: 3, drops: drops })
+        match rejected {
+            Ok(_) => assert_msg(false, "expected CapacityRejected on full BoundedVec"),
+            Err(move err) => {
+                let recovered = move err.value
+                assert_eq(recovered.id, 3)
+                assert_eq(drops[0], 0)
+            },
+        }
+        // The recovered TrackedBoundedItem(3) was dropped at the end of the Err arm; 1 and 2 remain live in vec.
+        assert_eq(drops[0], 1)
+    }
+    // Leaving scope must drop TrackedBoundedItem(2) and TrackedBoundedItem(1) and release the heap buffer.
+    assert_eq(drops[0], 3)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+}
+
+@test("BoundedVec zero capacity, replace, and clear uphold unique drop accounting")
+fn test_bounded_vec_zero_cap_replace_and_clear() -> void {
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+    let drops: []mut i64 = [0]
+    {
+        let mut empty = BoundedVec[TrackedBoundedItem].with_capacity(0)
+        assert(empty.is_full())
+        match empty.try_push(TrackedBoundedItem { id: 10, drops: drops }) {
+            Ok(_) => assert_msg(false, "zero-cap BoundedVec must reject push"),
+            Err(move err) => {
+                let recovered = move err.value
+                assert_eq(recovered.id, 10)
+            },
+        }
+        assert_eq(drops[0], 1)
+    }
+    assert_eq(drops[0], 1)
+
+    {
+        let mut vec = BoundedVec[TrackedBoundedItem].with_capacity(2)
+        assert(vec.push(TrackedBoundedItem { id: 11, drops: drops }).is_ok())
+        assert(vec.push(TrackedBoundedItem { id: 12, drops: drops }).is_ok())
+        match vec.replace(0, TrackedBoundedItem { id: 13, drops: drops }) {
+            Ok(move prev) => assert_eq(prev.id, 11),
+            Err(_) => assert_msg(false, "replace in bounds must succeed"),
+        }
+        assert_eq(drops[0], 2)
+        let bad: Result[TrackedBoundedItem, ReplaceRejected[TrackedBoundedItem]] = vec.replace(5, TrackedBoundedItem { id: 14, drops: drops })
+        match bad {
+            Ok(_) => assert_msg(false, "replace out of bounds must fail"),
+            Err(move err) => {
+                let recovered = move err.value
+                assert_eq(recovered.id, 14)
+            },
+        }
+        assert_eq(drops[0], 3)
+        vec.clear()
+        assert_eq(drops[0], 5)
+        assert(vec.is_empty())
+    }
+    assert_eq(drops[0], 5)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+}
+
 fn run_all() -> Result[void, CollectionErrorKind] {
     test_index_map_top_level()?
     test_index_set_top_level()?
     test_bounded_vec_mut_self()
+    test_bounded_vec_unique_drop_and_try_push_recovery()
+    test_bounded_vec_zero_cap_replace_and_clear()
     test_other_mut_self_collections()?
     return Ok(void)
 }

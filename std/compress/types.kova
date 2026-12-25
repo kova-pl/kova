@@ -7,6 +7,11 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.io.{IoErr, Reader, Writer, read_append, write_buffer}
 import std.bytes.bytesize.{ByteSize}
+import std.hash.{
+    crc32_ieee_bytes as hash_crc32_ieee_bytes,
+    crc32_ieee_update_bytes as hash_crc32_ieee_update_bytes,
+    crc32c_bytes as hash_crc32c_bytes,
+}
 
 pub enum CompressErr {
     Malformed,
@@ -563,28 +568,9 @@ fn vec_i64_zeros(size: i64) -> Result[Vec[i64], CompressErr] {
 // ============================================================================
 
 @no_alloc
-@pure
-fn crc32_ieee_step(mut crc: u32, byte: u8) -> u32 {
-    crc ^= u8_to_u32(byte)
-    let mut bit = 0
-    while bit < 8 {
-        let mask: u32 = if (crc & 1) != 0 { 0xedb88320 } else { 0 }
-        crc = (crc >> 1) ^ mask
-        bit += 1
-    }
-    return crc
-}
-
-@no_alloc
-@pure
+@no_suspend
 pub fn crc32_ieee_slice(data: []u8) -> u32 {
-    let mut crc: u32 = 0xffffffff
-    let mut i = 0
-    while i < data.len() {
-        crc = crc32_ieee_step(crc, data[i])
-        i += 1
-    }
-    return crc ^ 0xffffffff
+    return hash_crc32_ieee_bytes(data)
 }
 
 // Intersect the requested half-open range with the slice before any arithmetic.
@@ -597,55 +583,31 @@ fn checksum_range(size: i64, first: i64, last: i64) -> (i64, i64) {
     return (start, end)
 }
 
-pub fn crc32_ieee_update(mut crc: u32, buf: []u8, first: i64, last: i64) -> u32 {
+@no_alloc
+@no_suspend
+pub fn crc32_ieee_update(crc: u32, buf: []u8, first: i64, last: i64) -> u32 {
     let (start, end) = checksum_range(buf.len(), first, last)
-    let mut state = crc ^ 0xffffffff
-    let mut i = start
-    while i < end {
-        state = crc32_ieee_step(state, buf[i])
-        i += 1
-    }
-    return state ^ 0xffffffff
+    return hash_crc32_ieee_update_bytes(crc, buf[start..end])
 }
 
+@no_alloc
+@no_suspend
 pub fn crc32_ieee_bytes(buf: []u8, start: i64, end: i64) -> u32 {
-    return crc32_ieee_update(0, buf, start, end)
+    let (lo, hi) = checksum_range(buf.len(), start, end)
+    return hash_crc32_ieee_bytes(buf[lo..hi])
 }
 
 @no_alloc
-@pure
-fn crc32c_step(mut crc: u32, byte: u8) -> u32 {
-    crc ^= u8_to_u32(byte)
-    let mut bit = 0
-    while bit < 8 {
-        let mask: u32 = if (crc & 1) != 0 { 0x82f63b78 } else { 0 }
-        crc = (crc >> 1) ^ mask
-        bit += 1
-    }
-    return crc
-}
-
-@no_alloc
-@pure
+@no_suspend
 pub fn crc32c_slice(data: []u8) -> u32 {
-    let mut crc: u32 = 0xffffffff
-    let mut i = 0
-    while i < data.len() {
-        crc = crc32c_step(crc, data[i])
-        i += 1
-    }
-    return crc ^ 0xffffffff
+    return hash_crc32c_bytes(data)
 }
 
+@no_alloc
+@no_suspend
 pub fn crc32c_bytes(buf: []u8, first: i64, last: i64) -> u32 {
     let (start, end) = checksum_range(buf.len(), first, last)
-    let mut crc: u32 = 0xffffffff
-    let mut i = start
-    while i < end {
-        crc = crc32c_step(crc, buf[i])
-        i += 1
-    }
-    return crc ^ 0xffffffff
+    return hash_crc32c_bytes(buf[start..end])
 }
 
 // Largest chunk length before u32 overflow on worst-case 0xff bytes with
@@ -1238,14 +1200,18 @@ fn native_compress_into(
     return Err(CompressErr.Malformed)
 }
 
-fn native_decompress_into(
+const NATIVE_DECOMPRESS_OK: i32 = 0
+const NATIVE_DECOMPRESS_UNAVAILABLE: i32 = 1
+const NATIVE_DECOMPRESS_INVALID: i32 = 2
+
+fn native_decompress_try_into(
     codec: i32,
     mut out: Bytes,
     input: []u8,
     start: i64,
     end: i64,
     limits: DecompressLimits,
-) -> Result[void, CompressErr] {
+) -> Result[i32, CompressErr] {
     let max_out = native_effective_max_output(end - start, limits)?
     let mut p_slot: [1]*mut u8 = [unsafe { ptr.from_addr[*mut u8](0) }]
     let mut n_slot: [1]usize = [0; 1]
@@ -1260,17 +1226,17 @@ fn native_decompress_into(
         n_addr,
     )
     if rc == COMPRESS_NATIVE_OK {
-        return native_copy_and_free(mut out, p_slot[0], n_slot[0])
+        native_copy_and_free(mut out, p_slot[0], n_slot[0])?
+        return Ok(NATIVE_DECOMPRESS_OK)
     }
     if rc == COMPRESS_NATIVE_LIMIT_EXCEEDED || rc == COMPRESS_NATIVE_SYSTEM {
         return Err(CompressErr.QuotaExceeded)
     }
-    return Err(CompressErr.Malformed)
+    if rc == COMPRESS_NATIVE_UNAVAILABLE {
+        return Ok(NATIVE_DECOMPRESS_UNAVAILABLE)
+    }
+    return Ok(NATIVE_DECOMPRESS_INVALID)
 }
-
-const NATIVE_GZIP_OK: i32 = 0
-const NATIVE_GZIP_UNAVAILABLE: i32 = 1
-const NATIVE_GZIP_INVALID: i32 = 2
 
 @no_alloc
 @no_suspend
@@ -1321,15 +1287,15 @@ fn native_gzip_decompress_try_into(
     )
     if rc == COMPRESS_NATIVE_OK {
         native_copy_and_free(mut out, p_slot[0], n_slot[0])?
-        return Ok(NATIVE_GZIP_OK)
+        return Ok(NATIVE_DECOMPRESS_OK)
     }
     if rc == COMPRESS_NATIVE_LIMIT_EXCEEDED || rc == COMPRESS_NATIVE_SYSTEM {
         return Err(CompressErr.QuotaExceeded)
     }
     if rc == COMPRESS_NATIVE_UNAVAILABLE {
-        return Ok(NATIVE_GZIP_UNAVAILABLE)
+        return Ok(NATIVE_DECOMPRESS_UNAVAILABLE)
     }
-    return Ok(NATIVE_GZIP_INVALID)
+    return Ok(NATIVE_DECOMPRESS_INVALID)
 }
 
 // ============================================================================

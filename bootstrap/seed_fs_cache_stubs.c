@@ -169,6 +169,30 @@ keel_io_err_t keel_osfs_read_at_bytes(int64_t fs, const char *path, size_t path_
     return seed_read_at(keel_osfs_acquire_handle(fs), (keel_path_view_t){path, path_len},
                         offset, out, size, count);
 }
+int64_t keel_osfs_open_read_info(int64_t fs, const char *path, size_t path_len,
+                                 int64_t max_bytes, uint64_t *size_out) {
+    if (max_bytes < 0) return -KEEL_IO_LIMIT_EXCEEDED;
+    if (!keel_cap_require(KEEL_CAP_FS_READ)) return -KEEL_IO_PERMISSION_DENIED;
+    int64_t fd = seed_open(keel_osfs_acquire_handle(fs), (keel_path_view_t){path, path_len}, PAL_FS_READ);
+    if (fd < 0) return fd;
+    keel_pal_fs_info info;
+    int status = keel_pal_fs_stat(fd, NULL, &info);
+    if (!status && info.kind != 1) status = KEEL_IO_INVALID_PATH;
+    if (!status && info.size > (uint64_t)max_bytes) status = KEEL_IO_LIMIT_EXCEEDED;
+    if (status) {
+        seed_close(fd);
+        return -status;
+    }
+    if (size_out) *size_out = info.size;
+    return fd;
+}
+int64_t keel_osfs_read_fd(int64_t fd, int64_t offset, void *data, size_t size) {
+    if (size == 0) return 0;
+    if (!data) return -KEEL_IO_OTHER;
+    if (offset < 0) return -KEEL_IO_LIMIT_EXCEEDED;
+    return seed_read(fd, (uint64_t)offset, (uint8_t *)data, size);
+}
+void keel_osfs_close_fd(int64_t fd) { seed_close(fd); }
 keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t *fs, keel_path_view_t path) {
     (void)fs; (void)path; return KEEL_IO_CLOSED;
 }

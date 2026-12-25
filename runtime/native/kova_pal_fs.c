@@ -369,7 +369,7 @@ int keel_pal_fs_unlink(int64_t opened, int64_t parent, const char *name, bool di
     // The pathname may have changed since the walk classified this entry.
     keel_pal_fs_info entry;
     int status = keel_pal_fs_stat(file, NULL, &entry);
-    if (!status && entry.kind != (directory ? 2 : 1)) status = KEEL_IO_INVALID_PATH;
+    if (!status && (directory ? entry.kind != 2 : (entry.kind != 1 && (opened >= 0 || entry.kind != 3)))) status = KEEL_IO_INVALID_PATH;
     if (status) {
         if (opened < 0) CloseHandle(HANDLE_OF(file));
         return status;

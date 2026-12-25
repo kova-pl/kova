@@ -1,4 +1,4 @@
-//! Word-at-a-time 32-byte unrolled SWAR byte search primitives with no C ABI dependency.
+//! Native SIMD-accelerated (AVX2/SSE2/NEON) byte search primitives with pure-Kova 32-byte unrolled SWAR fallback.
 //!
 //! Each aligned 64-bit load inspects eight bytes (unrolled 4x to 32 bytes/iter)
 //! using carry-free zero-byte detection
@@ -19,6 +19,28 @@ const LANE_HI32: u64 = 0xffffffff00000000
 const LANE_HI16: u64 = 0x00000000ffff0000
 const LANE_HI8: u64 = 0x000000000000ff00
 const SHORT_NEEDLE_MAX: i64 = 8
+const RT_MEMCHR_SIMD_MIN_LEN: i64 = 32
+const RT_MEMCHR_NOT_FOUND: i64 = -1
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_memchr(needle: u8, data: *const u8, len: usize) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_memchr2(n1: u8, n2: u8, data: *const u8, len: usize) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_memchr3(n1: u8, n2: u8, n3: u8, data: *const u8, len: usize) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_memrchr(needle: u8, data: *const u8, len: usize) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_memchr_count(needle: u8, data: *const u8, len: usize) -> i64
 
 struct TwoWayFactor {
     split: i64,
@@ -121,6 +143,14 @@ fn mchr_word_aligned(address: i64, offset: i64) -> u64 {
 fn find_byte_from(needle: u8, address: i64, size: i64, start: i64) -> Option[i64] {
     let mut i = if start < 0 { 0 } else { start }
     if i >= size { return None }
+    let rem = size - i
+    if rem >= RT_MEMCHR_SIMD_MIN_LEN {
+        let hit = unsafe {
+            kova_rt_memchr(needle, ptr.from_addr[*const u8](builtin.lossy_to[usize](address + i)), builtin.lossy_to[usize](rem))
+        }
+        if hit >= 0 { return Some(i + hit) }
+        if hit == RT_MEMCHR_NOT_FOUND { return None }
+    }
     while i < size && ((address + i) & 7) != 0 {
         if mchr_byte(address, i) == needle { return Some(i) }
         i += 1
@@ -158,6 +188,14 @@ fn find_byte_from(needle: u8, address: i64, size: i64, start: i64) -> Option[i64
 fn find_two_from(first: u8, second: u8, address: i64, size: i64, start: i64) -> Option[i64] {
     let mut i = if start < 0 { 0 } else { start }
     if i >= size { return None }
+    let rem = size - i
+    if rem >= RT_MEMCHR_SIMD_MIN_LEN {
+        let hit = unsafe {
+            kova_rt_memchr2(first, second, ptr.from_addr[*const u8](builtin.lossy_to[usize](address + i)), builtin.lossy_to[usize](rem))
+        }
+        if hit >= 0 { return Some(i + hit) }
+        if hit == RT_MEMCHR_NOT_FOUND { return None }
+    }
     while i < size && ((address + i) & 7) != 0 {
         let byte = mchr_byte(address, i)
         if byte == first || byte == second { return Some(i) }
@@ -198,6 +236,14 @@ fn find_two_from(first: u8, second: u8, address: i64, size: i64, start: i64) -> 
 fn find_three_from(first: u8, second: u8, third: u8, address: i64, size: i64, start: i64) -> Option[i64] {
     let mut i = if start < 0 { 0 } else { start }
     if i >= size { return None }
+    let rem = size - i
+    if rem >= RT_MEMCHR_SIMD_MIN_LEN {
+        let hit = unsafe {
+            kova_rt_memchr3(first, second, third, ptr.from_addr[*const u8](builtin.lossy_to[usize](address + i)), builtin.lossy_to[usize](rem))
+        }
+        if hit >= 0 { return Some(i + hit) }
+        if hit == RT_MEMCHR_NOT_FOUND { return None }
+    }
     while i < size && ((address + i) & 7) != 0 {
         let byte = mchr_byte(address, i)
         if byte == first || byte == second || byte == third { return Some(i) }
@@ -269,6 +315,11 @@ pub fn memchr3(n1: u8, n2: u8, n3: u8, haystack: []u8) -> Option[i64] {
 pub fn memrchr(needle: u8, haystack: []u8) -> Option[i64] {
     let size = haystack.len()
     if size <= 0 { return None }
+    if size >= RT_MEMCHR_SIMD_MIN_LEN {
+        let hit = unsafe { kova_rt_memrchr(needle, haystack.as_ptr(), builtin.lossy_to[usize](size)) }
+        if hit >= 0 { return Some(hit) }
+        if hit == RT_MEMCHR_NOT_FOUND { return None }
+    }
     let address = slice_address(haystack)
     let mut i = size
     while i > 0 && ((address + i) & 7) != 0 {
@@ -504,6 +555,10 @@ pub fn memmem(needle: []u8, haystack: []u8) -> Option[i64] {
 pub fn memchr_count(needle: u8, haystack: []u8) -> i64 {
     let size = haystack.len()
     if size <= 0 { return 0 }
+    if size >= RT_MEMCHR_SIMD_MIN_LEN {
+        let hit = unsafe { kova_rt_memchr_count(needle, haystack.as_ptr(), builtin.lossy_to[usize](size)) }
+        if hit >= 0 { return hit }
+    }
     let address = slice_address(haystack)
     let mut count: i64 = 0
     let mut i: i64 = 0

@@ -1,0 +1,348 @@
+package tests.std_units.text
+
+import std.collections.{Vec}
+import std.text.{
+    AhoCorasick,
+    ParseNumberError,
+    byte_at,
+    byte_len,
+    byte_slice,
+    ends_with,
+    join,
+    parse_f32,
+    repeat,
+    replace_all,
+    split_vec,
+    starts_with,
+    to_lower,
+    to_upper,
+}
+
+fn assert_bytes_eq(actual: String, expected: []u8) -> void {
+    let actual_bytes = actual.as_bytes()
+    assert_eq(actual_bytes.len(), expected.len())
+    let mut i: i64 = 0
+    while i < expected.len() {
+        assert_eq(actual_bytes[i], expected[i])
+        i += 1
+    }
+}
+
+@test
+fn test_text_ops_preserve_embedded_nul() -> void {
+    // to_lower: transform path & zero-change fast path
+    let lower_changed = to_lower("ABC\0DEF")
+    assert_eq(byte_len(lower_changed), 7)
+    let exp_lower: [7]u8 = [97, 98, 99, 0, 100, 101, 102]
+    assert_bytes_eq(lower_changed, exp_lower[..])
+    assert_eq(byte_at(lower_changed, 3), 0)
+
+    let lower_noop = to_lower("abc\0def")
+    assert_eq(byte_len(lower_noop), 7)
+    assert_bytes_eq(lower_noop, exp_lower[..])
+    assert_eq(to_lower(""), "")
+
+    // to_upper: transform path & zero-change fast path
+    let upper_changed = to_upper("abc\0def")
+    assert_eq(byte_len(upper_changed), 7)
+    let exp_upper: [7]u8 = [65, 66, 67, 0, 68, 69, 70]
+    assert_bytes_eq(upper_changed, exp_upper[..])
+
+    let upper_noop = to_upper("ABC\0DEF")
+    assert_eq(byte_len(upper_noop), 7)
+    assert_bytes_eq(upper_noop, exp_upper[..])
+    assert_eq(to_upper(""), "")
+
+    // repeat: embedded NUL, count == 1, count <= 0, empty input
+    let rep3 = repeat("a\0b", 3)
+    assert_eq(byte_len(rep3), 9)
+    let exp_rep3: [9]u8 = [97, 0, 98, 97, 0, 98, 97, 0, 98]
+    assert_bytes_eq(rep3, exp_rep3[..])
+    assert_eq(byte_len(repeat("a\0b", 1)), 3)
+    assert_eq(repeat("a\0b", 0), "")
+    assert_eq(repeat("a\0b", -3), "")
+    assert_eq(repeat("", 5), "")
+
+    // join: embedded NUL in items, separator, consecutive NULs, 0/1 items
+    let mut items = Vec[String].new()
+    items.push("a\0b")
+    items.push("c\0d")
+    let joined = join(items, ",")
+    assert_eq(byte_len(joined), 7)
+    let exp_joined: [7]u8 = [97, 0, 98, 44, 99, 0, 100]
+    assert_bytes_eq(joined, exp_joined[..])
+
+    let mut nul_items = Vec[String].new()
+    nul_items.push("\0\0")
+    nul_items.push("\0")
+    let joined_nul = join(nul_items, "\0")
+    assert_eq(byte_len(joined_nul), 4)
+    let exp_nuls: [4]u8 = [0, 0, 0, 0]
+    assert_bytes_eq(joined_nul, exp_nuls[..])
+
+    let empty_items = Vec[String].new()
+    assert_eq(join(empty_items, "\0"), "")
+    let mut one_item = Vec[String].new()
+    one_item.push("x\0y")
+    assert_eq(byte_len(join(one_item, ",")), 3)
+
+    // replace_all: zero-match fast path, NUL in input, NUL in replacement, old == ""
+    let rep_noop = replace_all("a\0b", "x", "y")
+    assert_eq(byte_len(rep_noop), 3)
+    let exp_ab: [3]u8 = [97, 0, 98]
+    assert_bytes_eq(rep_noop, exp_ab[..])
+
+    let rep_double_nul = replace_all("a\0b\0c", "\0", "\0\0")
+    assert_eq(byte_len(rep_double_nul), 7)
+    let exp_dn: [7]u8 = [97, 0, 0, 98, 0, 0, 99]
+    assert_bytes_eq(rep_double_nul, exp_dn[..])
+
+    let rep_insert_nul = replace_all("abc", "b", "x\0y")
+    assert_eq(byte_len(rep_insert_nul), 5)
+    let exp_in: [5]u8 = [97, 120, 0, 121, 99]
+    assert_bytes_eq(rep_insert_nul, exp_in[..])
+
+    let rep_empty_old = replace_all("a\0b", "", "\0")
+    assert_eq(byte_len(rep_empty_old), 7)
+    let exp_eo: [7]u8 = [0, 97, 0, 0, 0, 98, 0]
+    assert_bytes_eq(rep_empty_old, exp_eo[..])
+
+    let rep_empty_both = replace_all("a\0b", "", "")
+    assert_eq(byte_len(rep_empty_both), 3)
+    assert_bytes_eq(rep_empty_both, exp_ab[..])
+
+    // AhoCorasick.replace_all: match with NUL in text & replacement, and zero-match fast path
+    let Ok(ac) = AhoCorasick.build(["foo"]) else {
+        assert(false)
+        return
+    }
+    let ac_res = ac.replace_all("foo\0bar", ["baz"])
+    assert_eq(byte_len(ac_res), 7)
+    let exp_ac1: [7]u8 = [98, 97, 122, 0, 98, 97, 114]
+    assert_bytes_eq(ac_res, exp_ac1[..])
+
+    let ac_res2 = ac.replace_all("foo\0bar", ["x\0y"])
+    assert_eq(byte_len(ac_res2), 7)
+    let exp_ac2: [7]u8 = [120, 0, 121, 0, 98, 97, 114]
+    assert_bytes_eq(ac_res2, exp_ac2[..])
+
+    let ac_noop = ac.replace_all("abc\0def", ["baz"])
+    assert_eq(byte_len(ac_noop), 7)
+    assert_bytes_eq(ac_noop, exp_lower[..])
+}
+
+@test
+fn test_split_sso_empty_and_nul_delimiters() -> void {
+    // Runtime SSO delimiter
+    let delim = byte_slice("x,y", 1, 2)
+    let parts = split_vec("a,b,,c", delim)
+    assert_eq(parts.len(), 4)
+    assert_eq(parts[0], "a")
+    assert_eq(parts[1], "b")
+    assert_eq(parts[2], "")
+    assert_eq(parts[3], "c")
+
+    // Embedded NUL input and runtime SSO NUL delimiter
+    let nul_delim = byte_slice("x\0y", 1, 2)
+    let nul_parts = split_vec("a\0b\0\0c", nul_delim)
+    assert_eq(nul_parts.len(), 4)
+    assert_eq(nul_parts[0], "a")
+    assert_eq(nul_parts[1], "b")
+    assert_eq(nul_parts[2], "")
+    assert_eq(nul_parts[3], "c")
+
+    // Empty delimiter: multi-byte UTF-8 and malformed leading byte
+    let utf8_parts = split_vec("a猫b", "")
+    assert_eq(utf8_parts.len(), 3)
+    assert_eq(utf8_parts[0], "a")
+    assert_eq(utf8_parts[1], "猫")
+    assert_eq(utf8_parts[2], "b")
+
+    let bad_utf8 = byte_slice("猫", 0, 1) + "a"
+    let bad_parts = split_vec(bad_utf8, "")
+    assert_eq(bad_parts.len(), 2)
+    assert_eq(byte_len(bad_parts[0]), 1)
+    assert_eq(bad_parts[1], "a")
+
+    // Empty input
+    let empty_nonempty = split_vec("", delim)
+    assert_eq(empty_nonempty.len(), 1)
+    assert_eq(empty_nonempty[0], "")
+    let empty_empty = split_vec("", "")
+    assert_eq(empty_empty.len(), 0)
+}
+
+@test
+fn test_parse_f32_extreme_boundaries_and_pathological_inputs() -> void {
+    // Smallest subnormal 2^-149
+    let Ok(min_sub) = parse_f32("1.401298464324817e-45") else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](min_sub), 0x00000001)
+
+    // Exact midpoint 2^-150 ties to even (+0.0)
+    let mid_150 = "700649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-150"
+    let Ok(tie_zero) = parse_f32(mid_150) else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](tie_zero), 0x00000000)
+
+    // 2^-150 + 10^-200: sticky digit beyond 128 significant digits breaks tie upward to 2^-149
+    let mid_150_plus = "700649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625" + repeat("0", 49) + "1e-200"
+    let Ok(above_mid) = parse_f32(mid_150_plus) else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](above_mid), 0x00000001)
+
+    // Max subnormal / min normal midpoint (2^24 - 1) * 2^-150 (113 sig digits):
+    // 0x007fffff is odd, so tie-to-even rounds up to min normal 0x00800000.
+    let mid_sub_norm = "11754942807573642917278829910357665133228589927589904276829631184250030649651730385585324256680905818939208984375e-150"
+    let Ok(min_norm) = parse_f32(mid_sub_norm) else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](min_norm), 0x00800000)
+
+    // (2^24 - 3) * 2^-150 (113 sig digits): 0x007ffffe is even, so tie-to-even stays 0x007ffffe.
+    let mid_even = "11754941406275178592461758986628081843312458647327962400313859427181746759860647699724722770042717456817626953125e-150"
+    let Ok(even_sub) = parse_f32(mid_even) else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](even_sub), 0x007ffffe)
+
+    // f32::MAX and overflow boundary
+    let Ok(fmax) = parse_f32("3.4028234663852886e38") else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](fmax), 0x7f7fffff)
+    match parse_f32("3.4028235677973367e38") {
+        Err(ParseNumberError.Overflow) => {},
+        _ => { assert(false) },
+    }
+
+    // Pathological long inputs must complete in O(N) with exact results
+    let Ok(p_zeros) = parse_f32("1." + repeat("0", 50000)) else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](p_zeros), 0x3f800000)
+
+    let Ok(p_exp) = parse_f32("1" + repeat("0", 50000) + "e-50000") else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](p_exp), 0x3f800000)
+
+    let Ok(p_twos) = parse_f32("1." + repeat("2", 50000)) else {
+        assert(false)
+        return
+    }
+    let Ok(ref_twos) = parse_f32("1.2222222222222222") else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](p_twos), builtin.bitcast[u32](ref_twos))
+
+    let Ok(p_tail) = parse_f32("1." + repeat("0", 50000) + "1") else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](p_tail), 0x3f800000)
+
+    // Huge explicit exponents without i64 overflow
+    match parse_f32("1e99999999999999999999") {
+        Err(ParseNumberError.Overflow) => {},
+        _ => { assert(false) },
+    }
+    let Ok(under) = parse_f32("1e-99999999999999999999") else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](under), 0x00000000)
+    let Ok(neg_zero) = parse_f32("-0.0e99999999999999999999") else {
+        assert(false)
+        return
+    }
+    assert_eq(builtin.bitcast[u32](neg_zero), 0x80000000)
+}
+
+@test
+fn test_text_starts_ends_with_edge_cases() -> void {
+    assert(starts_with("", ""))
+    assert(ends_with("", ""))
+    assert(starts_with("abc", ""))
+    assert(ends_with("abc", ""))
+    assert(!starts_with("", "a"))
+    assert(!ends_with("", "a"))
+    assert(starts_with("a", "a"))
+    assert(!starts_with("a", "b"))
+    assert(ends_with("a", "a"))
+    assert(!ends_with("a", "b"))
+
+    // Embedded NUL
+    assert(starts_with("a\0bc", "a\0b"))
+    assert(!starts_with("a\0bc", "a\0x"))
+    assert(ends_with("a\0bc", "\0bc"))
+    assert(!ends_with("a\0bc", "\0bx"))
+
+    // Long string tail mismatch
+    let long_a = repeat("x", 4096) + "a"
+    let long_b = repeat("x", 4096) + "b"
+    assert(starts_with(long_a, long_a))
+    assert(!starts_with(long_a, long_b))
+    assert(ends_with(long_a, long_a))
+    assert(!ends_with(long_a, long_b))
+}
+
+@test
+fn test_join_and_aho_corasick_replace_all_runtime_sso_inputs() -> void {
+    // Runtime SSO elements and separator (including empty items and embedded NUL)
+    let sso_a = byte_slice("xaby", 1, 3)
+    let sso_b = byte_slice("p\0q", 0, 3)
+    let sso_sep = byte_slice("z,w", 1, 2)
+    let sso_nul_sep = byte_slice("z\0w", 1, 2)
+
+    let mut items = Vec[String].new()
+    items.push(sso_a)
+    items.push("")
+    items.push(sso_b)
+    let joined = join(items, sso_sep)
+    assert_eq(byte_len(joined), 7)
+    let exp_joined: [7]u8 = [97, 98, 44, 44, 112, 0, 113]
+    assert_bytes_eq(joined, exp_joined[..])
+
+    let mut many = Vec[String].new()
+    let mut i: i64 = 0
+    while i < 64 {
+        many.push(sso_a)
+        i += 1
+    }
+    let joined_many = join(many, sso_nul_sep)
+    assert_eq(byte_len(joined_many), 64 * 2 + 63)
+    assert_eq(byte_at(joined_many, 0), 97)
+    assert_eq(byte_at(joined_many, 1), 98)
+    assert_eq(byte_at(joined_many, 2), 0)
+    assert_eq(byte_at(joined_many, 3), 97)
+
+    // AhoCorasick.replace_all with runtime SSO replacement strings (including embedded NUL and repeated matches)
+    let Ok(ac) = AhoCorasick.build(["aa", "bb"]) else {
+        assert(false)
+        return
+    }
+    let rep_sso_1 = byte_slice("xZy", 1, 2)
+    let rep_sso_2 = byte_slice("u\0v!", 0, 3)
+    let replaced = ac.replace_all("aa-bb-aa-bb", [rep_sso_1, rep_sso_2])
+    assert_eq(byte_len(replaced), 11)
+    let exp_rep: [11]u8 = [90, 45, 117, 0, 118, 45, 90, 45, 117, 0, 118]
+    assert_bytes_eq(replaced, exp_rep[..])
+
+    // Repeated matches with empty runtime SSO replacement
+    let rep_empty = byte_slice("abc", 1, 1)
+    let stripped = ac.replace_all("aa1bb2aa3bb", [rep_empty, rep_sso_1])
+    assert_eq(stripped, "1Z23Z")
+}

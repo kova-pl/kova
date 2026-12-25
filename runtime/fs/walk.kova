@@ -1,8 +1,8 @@
 package rt.fs.walk
 
 import rt.fs.beneath.{
-    DIRECTORY, Root, check_parent, close_fd, entry_kind, info, keel_pal_fs_mkdir, keel_pal_fs_sync,
-    keel_pal_fs_unlink, open_child,
+    DIRECTORY, Root, UNSUPPORTED, check_parent, close_fd, entry_kind, info, keel_pal_fs_mkdir,
+    keel_pal_fs_sync, keel_pal_fs_unlink, open_beneath_dir, open_child,
 }
 import rt.fs.root.{acquire_handle, release_handle, root_of}
 import rt.fs.views.{
@@ -112,30 +112,67 @@ pub fn walk(fs: usize, path: PathView, create: bool, durable: bool) -> Result[Wa
         return Err(INVALID)
     }
     let parents = if create { components } else { components - 1 }
-    let chain: usize = if parents == 0 { 0 } else { unsafe { malloc(parents * 8) } }
-    if parents != 0 && chain == 0 {
-        unsafe { free(relative) }
-        return Err(OTHER)
-    }
     let root = load[Root](address)
     let mut parent = root.handle
     let mut name = relative
     let mut depth: usize = 0
-    while depth < parents {
-        let mut slash = name
-        while load[u8](slash) != 0 && load[u8](slash) != 47 { slash += 1 }
-        let separator = load[u8](slash)
-        store[u8](slash, 0)
-        let child = descend(root, parent, relative, name, create, durable)
-        store[u8](slash, separator)
-        if child < 0 {
-            cleanup(relative, chain, depth)
-            return Err(builtin.lossy_to[i32](-child))
+    let mut chain: usize = 0
+    let mut resolved_fast = false
+    if !create && parents > 0 {
+        let mut last_slash: usize = 0
+        let mut scan = relative
+        while load[u8](scan) != 0 {
+            if load[u8](scan) == 47 { last_slash = scan }
+            scan += 1
         }
-        store[i64](chain + depth * 8, child)
-        depth += 1
-        parent = child
-        name = slash + 1
+        if last_slash != 0 {
+            let pfd = open_beneath_dir(root, relative, last_slash)
+            if pfd >= 0 {
+                let details = info(pfd, 0)
+                if details.kind != 2 || details.device != root.device {
+                    close_fd(pfd)
+                    unsafe { free(relative) }
+                    return Err(if details.kind < 0 { -details.kind } else { DENIED })
+                }
+                chain = unsafe { malloc(8) }
+                if chain == 0 {
+                    close_fd(pfd)
+                    unsafe { free(relative) }
+                    return Err(OTHER)
+                }
+                store[i64](chain, pfd)
+                depth = 1
+                parent = pfd
+                name = last_slash + 1
+                resolved_fast = true
+            } else if pfd != -builtin.to[i64](UNSUPPORTED) {
+                unsafe { free(relative) }
+                return Err(builtin.lossy_to[i32](-pfd))
+            }
+        }
+    }
+    if !resolved_fast && parents > 0 {
+        chain = unsafe { malloc(parents * 8) }
+        if chain == 0 {
+            unsafe { free(relative) }
+            return Err(OTHER)
+        }
+        while depth < parents {
+            let mut slash = name
+            while load[u8](slash) != 0 && load[u8](slash) != 47 { slash += 1 }
+            let separator = load[u8](slash)
+            store[u8](slash, 0)
+            let child = descend(root, parent, relative, name, create, durable)
+            store[u8](slash, separator)
+            if child < 0 {
+                cleanup(relative, chain, depth)
+                return Err(builtin.lossy_to[i32](-child))
+            }
+            store[i64](chain + depth * 8, child)
+            depth += 1
+            parent = child
+            name = slash + 1
+        }
     }
     return Ok(Walk { root: root, parent: parent, relative: relative, leaf: name, chain: chain, depth: depth })
 }

@@ -72,3 +72,51 @@ fn json_valid_large_streaming_document() -> void {
     assert_eq(doc.len() > 1600000, true)
     assert_eq(json_valid(doc), true)
 }
+
+fn test_mix_u64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return x ^ (x >> 31)
+}
+
+fn test_hash_key_seed0(key: String) -> u64 {
+    let bytes = key.as_bytes()
+    let mut h: u64 = 0xcbf29ce484222325
+    for i in 0..bytes.len() {
+        h = (h ^ builtin.to[u64](bytes[i])).wrapping_mul(1099511628211)
+    }
+    return test_mix_u64(h)
+}
+
+@test("json_valid handles seed=0 collision set and still rejects duplicates and escaped duplicates")
+fn json_valid_seed0_collision_and_escaped_dup() -> void {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    let mut found: i64 = 0
+    let mut first_key = ""
+    let mut n: i64 = 0
+    while found < 1024 {
+        let candidate = f"c{n}"
+        if (test_hash_key_seed0(candidate) & 1023) == 0 {
+            if found == 0 {
+                first_key = candidate
+            }
+            b.field_i64(candidate, found)
+            found += 1
+        }
+        n += 1
+    }
+    b.field_i64("k7", 7)
+    b.end_object()
+    let valid_doc = b.finish()
+    assert_eq(json_valid(valid_doc), true)
+
+    // Exact duplicate of a colliding key must still be rejected.
+    let dup_doc = valid_doc[0..valid_doc.len() - 1] + ",\"" + first_key + "\":999}"
+    assert_eq(json_valid(dup_doc), false)
+
+    // Escaped-equivalent duplicate ("\u006b7" == "k7") must still be rejected under randomized seed.
+    let esc_dup = valid_doc[0..valid_doc.len() - 1] + ",\"\\u006b7\":999}"
+    assert_eq(json_valid(esc_dup), false)
+}

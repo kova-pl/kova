@@ -60,29 +60,37 @@ struct OpenJob {
     mode: u32,
 }
 
-fn open_leaf(job: OpenJob) -> i64 {
-    let location = walk(job.fs, job.path, false, false) catch error { return -builtin.to[i64](error) }
+struct OpenedLeaf {
+    fd: i64,
+    directory: bool,
+}
+
+fn open_leaf(job: OpenJob) -> OpenedLeaf {
+    let location = walk(job.fs, job.path, false, false) catch error {
+        return OpenedLeaf { fd: -builtin.to[i64](error), directory: false }
+    }
     defer walk_close(location)
     let fd = open_child(location.root, location.parent, location.relative, location.leaf, location.leaf, job.mode)
-    if fd < 0 { return fd }
+    if fd < 0 { return OpenedLeaf { fd: fd, directory: false } }
     let details = info(fd, 0)
     if details.kind < 0 || details.kind == 3 || details.device != location.root.device {
         close_fd(fd)
-        return if details.kind < 0 { builtin.to[i64](details.kind) } else { -builtin.to[i64](DENIED) }
+        let err = if details.kind < 0 { builtin.to[i64](details.kind) } else { -builtin.to[i64](DENIED) }
+        return OpenedLeaf { fd: err, directory: false }
     }
     if (details.kind != 1 && details.kind != 2) ||
         (details.kind == 2 && (job.mode & (WRITE | CREATE)) != 0) {
         close_fd(fd)
-        return -builtin.to[i64](NOT_FILE)
+        return OpenedLeaf { fd: -builtin.to[i64](NOT_FILE), directory: false }
     }
     if (job.mode & TRUNCATE) != 0 {
         let status = unsafe { keel_pal_fs_truncate(fd) }
         if status != OK {
             close_fd(fd)
-            return -builtin.to[i64](status)
+            return OpenedLeaf { fd: -builtin.to[i64](status), directory: false }
         }
     }
-    return fd
+    return OpenedLeaf { fd: fd, directory: details.kind == 2 }
 }
 
 extern "C" fn strchr(text: String, byte: i32) -> usize
@@ -90,13 +98,17 @@ extern "C" fn strchr(text: String, byte: i32) -> usize
 fn open_job(address: usize) -> i64 {
     let job = load[OpenJob](address)
     let mut fd: i64 = 0
+    let mut directory = false
     if job.path.size == 1 && load[u8](job.path.address) == 46 {
         if job.mode != READ { return -builtin.to[i64](NOT_FILE) }
         let root = load[Root](root_of(job.fs))
         let dot = unsafe { strchr(".", 46) }
         fd = unsafe { keel_pal_fs_open_child(root.handle, dot, DIRECTORY | READ) }
+        directory = true
     } else {
-        fd = open_leaf(job)
+        let opened = open_leaf(job)
+        fd = opened.fd
+        directory = opened.directory
     }
     if fd < 0 { return if fd == -builtin.to[i64](BUSY) { -ALREADY_EXISTS } else { fd } }
     let stream = unsafe { malloc(builtin.lossy_to[usize](builtin.size_of[Stream]())) }
@@ -104,13 +116,7 @@ fn open_job(address: usize) -> i64 {
         close_fd(fd)
         return -builtin.to[i64](OTHER)
     }
-    let details = info(fd, 0)
-    if details.kind < 0 {
-        close_fd(fd)
-        unsafe { free(stream) }
-        return builtin.to[i64](details.kind)
-    }
-    store[Stream](stream, Stream { fd: fd, cursor: 0, mode: job.mode, directory: details.kind == 2 })
+    store[Stream](stream, Stream { fd: fd, cursor: 0, mode: job.mode, directory: directory })
     return builtin.lossy_to[i64](stream)
 }
 

@@ -3,7 +3,7 @@ package rt.fs.dir
 import rt.fs.beneath.{DIRECTORY, READ, close_fd, info, open_child}
 import rt.fs.root.{acquire_handle, release_handle}
 import rt.fs.views.{
-    FS_READ, LIMIT, OK, OTHER, c_path, calloc, free, keel_cap_require, load, malloc, memcpy,
+    FS_READ, LIMIT, OK, OTHER, c_path, calloc, free, keel_cap_require, load, memcpy,
     realloc, store, strcmp, strlen,
 }
 import rt.fs.walk.{walk, walk_close}
@@ -20,14 +20,12 @@ extern "C" fn keel_rt_alloc_cstr(size: usize) -> usize
 extern "C" fn keel_utf8_validate(data: usize, size: usize) -> bool
 @no_suspend
 extern "C" fn keel_pal_fs_empty() -> usize
-type Compare = extern "C" fn(usize, usize) -> i32
-extern "C" fn qsort(entries: usize, count: usize, size: usize, compare: Compare)
 
 pub fn empty_cstr() -> usize { return unsafe { keel_pal_fs_empty() } }
 
 @repr(.c)
 struct Entry {
-    name: usize,
+    offset: usize,
     kind: i32,
 }
 
@@ -37,6 +35,8 @@ struct Names {
     capacity: usize,
     entries: usize,
     bytes: usize,
+    arena: usize,
+    arena_cap: usize,
 }
 
 fn entry_at(entries: usize, index: usize) -> usize {
@@ -60,10 +60,25 @@ fn add_name(list: usize, name: usize, kind: i32, limit: usize) -> i32 {
         names.capacity = capacity
         store[Names](list, names)
     }
-    let copy = unsafe { malloc(size) }
-    if copy == 0 { return OTHER }
-    unsafe { let _ = memcpy(copy, name, size) }
-    store[Entry](entry_at(names.entries, names.count), Entry { name: copy, kind: kind })
+    if total > names.arena_cap {
+        let mut arena_cap: usize = if names.arena_cap == 0 { 256 } else { names.arena_cap }
+        while arena_cap < total {
+            let doubled = arena_cap.wrapping_add(arena_cap)
+            if doubled <= arena_cap {
+                arena_cap = total
+                break
+            }
+            arena_cap = doubled
+        }
+        let buf = unsafe { realloc(names.arena, arena_cap) }
+        if buf == 0 { return OTHER }
+        names.arena = buf
+        names.arena_cap = arena_cap
+        store[Names](list, names)
+    }
+    let offset = names.bytes
+    unsafe { let _ = memcpy(names.arena + offset, name, size) }
+    store[Entry](entry_at(names.entries, names.count), Entry { offset: offset, kind: kind })
     names.count += 1
     names.bytes = total
     store[Names](list, names)
@@ -73,12 +88,7 @@ fn add_name(list: usize, name: usize, kind: i32, limit: usize) -> i32 {
 pub fn destroy_names(list: usize) {
     if list == 0 { return }
     let names = load[Names](list)
-    let mut i: usize = 0
-    while i < names.count {
-        unsafe { free(load[Entry](entry_at(names.entries, i)).name) }
-        i += 1
-    }
-    unsafe { free(names.entries); free(list) }
+    unsafe { free(names.arena); free(names.entries); free(list) }
 }
 
 pub fn scan_names(fd: i64, limit: usize) -> i64 {
@@ -118,19 +128,65 @@ pub fn count(list: usize) -> i64 {
     return if list == 0 { 0 } else { builtin.lossy_to[i64](load[Names](list).count) }
 }
 
-fn entry(list: usize, index: i64) -> Entry {
-    if index < 0 || index >= count(list) { return Entry { name: 0, kind: 0 } }
-    let names = load[Names](list)
-    return load[Entry](entry_at(names.entries, builtin.lossy_to[usize](index)))
-}
-
 pub fn dir_name(list: usize, index: i64) -> usize {
-    let item = entry(list, index)
-    if item.name != 0 && unsafe { keel_utf8_validate(item.name, strlen(item.name)) } { return item.name }
+    if index < 0 || index >= count(list) { return empty_cstr() }
+    let names = load[Names](list)
+    if names.arena == 0 { return empty_cstr() }
+    let item = load[Entry](entry_at(names.entries, builtin.lossy_to[usize](index)))
+    let ptr = names.arena + item.offset
+    if unsafe { keel_utf8_validate(ptr, strlen(ptr)) } { return ptr }
     return empty_cstr()
 }
 
-pub fn dir_kind(list: usize, index: i64) -> i64 { return builtin.to[i64](entry(list, index).kind) }
+pub fn dir_kind(list: usize, index: i64) -> i64 {
+    if index < 0 || index >= count(list) { return 0 }
+    let names = load[Names](list)
+    return builtin.to[i64](load[Entry](entry_at(names.entries, builtin.lossy_to[usize](index))).kind)
+}
+
+fn entry_less(entries: usize, arena: usize, a: usize, b: usize) -> bool {
+    let ea = load[Entry](entry_at(entries, a))
+    let eb = load[Entry](entry_at(entries, b))
+    return unsafe { strcmp(arena + ea.offset, arena + eb.offset) } < 0
+}
+
+fn swap_entries(entries: usize, a: usize, b: usize) {
+    let pa = entry_at(entries, a)
+    let pb = entry_at(entries, b)
+    let tmp = load[Entry](pa)
+    store[Entry](pa, load[Entry](pb))
+    store[Entry](pb, tmp)
+}
+
+fn sift_down(entries: usize, arena: usize, start: usize, end: usize) {
+    let mut root = start
+    while true {
+        let left = root * 2 + 1
+        if left >= end { break }
+        let mut largest = root
+        if entry_less(entries, arena, largest, left) { largest = left }
+        let right = left + 1
+        if right < end && entry_less(entries, arena, largest, right) { largest = right }
+        if largest == root { break }
+        swap_entries(entries, root, largest)
+        root = largest
+    }
+}
+
+fn sort_names(entries: usize, arena: usize, n: usize) {
+    if n <= 1 { return }
+    let mut start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down(entries, arena, start, n)
+    }
+    let mut end = n - 1
+    while end > 0 {
+        swap_entries(entries, 0, end)
+        sift_down(entries, arena, 0, end)
+        end -= 1
+    }
+}
 
 pub fn read_dir(id: i64, path: usize) -> usize {
     if !unsafe { keel_cap_require(FS_READ) } { return empty_cstr() }
@@ -152,18 +208,14 @@ pub fn read_dir(id: i64, path: usize) -> usize {
     let names = load[Names](address)
     let out = unsafe { keel_rt_alloc_cstr(names.bytes) }
     if out == 0 { return empty_cstr() }
-    let compare: Compare = |left: usize, right: usize| {
-        let a = load[Entry](left)
-        let b = load[Entry](right)
-        return unsafe { strcmp(a.name, b.name) }
-    }
-    if names.count > 1 { unsafe { qsort(names.entries, names.count, entry_at(0, 1), compare) } }
+    if names.count > 1 { sort_names(names.entries, names.arena, names.count) }
     let mut dest = out
     let mut i: usize = 0
     while i < names.count {
         let item = load[Entry](entry_at(names.entries, i))
-        let size = unsafe { strlen(item.name) }
-        unsafe { let _ = memcpy(dest, item.name, size) }
+        let name_ptr = names.arena + item.offset
+        let size = unsafe { strlen(name_ptr) }
+        unsafe { let _ = memcpy(dest, name_ptr, size) }
         dest += size
         store[u8](dest, 10)
         dest += 1

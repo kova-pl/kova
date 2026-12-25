@@ -9,6 +9,10 @@ import std.mem.buffer
 extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
 @no_suspend
 extern "C" fn memmove(dst: i64, src: i64, bytes: i64) -> i64
+@pure
+@no_alloc
+@no_suspend
+extern "C" fn memcmp(a: i64, b: i64, n: usize) -> i32
 extern "C" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
 
 @repr(.c)
@@ -217,6 +221,37 @@ impl Bytes {
         return self.header()
     }
 
+    /// Uninitialized raw data pointer for controlled stdlib kernel-write or
+    /// read-only `[0..len)` FFI paths. Kernel writers must pair this with
+    /// `__assume_init_set_len(count)`.
+    @internal
+    pub fn __as_uninit_mut_ptr(mut self) -> *mut u8 {
+        let address = if self.capacity() == 0 { 0 } else { self.data }
+        return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
+    }
+
+    /// Runtime descriptor handle without pre-zeroing spare capacity.
+    @internal
+    pub fn __runtime_handle_uninit(self) -> i64 {
+        return self.header()
+    }
+
+    /// Advance the initialized high-water mark to `max(retained, length)` and
+    /// publish `length` after a kernel write into `[0..length)`.
+    @internal
+    pub fn __assume_init_set_len(mut self, length: i64) -> void {
+        assert_msg(length >= 0 && length <= self.capacity(), "Bytes length exceeds capacity")
+        if self.capacity() > 0 {
+            unsafe {
+                let retained = ptr_load[i64](self.data - 8, 0)
+                if length > retained {
+                    ptr_store[i64](self.data - 8, 0, length)
+                }
+            }
+        }
+        self.publish_len(length)
+    }
+
     /// Preserve previously written bytes and zero newly exposed storage.
     pub fn set_len(mut self, length: i64) -> void {
         assert_msg(length >= 0 && length <= self.capacity(), "Bytes length exceeds capacity")
@@ -332,7 +367,17 @@ impl Bytes {
     }
 
     pub fn push_byte(mut self, byte: u8) -> Result[void, BytesErr] {
-        self.try_reserve(1) catch kind { return Err(kind) }
+        if self.capacity() == 0 && !self.is_arena_backed() {
+            match self.try_reserve(16) {
+                Ok(_) => {},
+                Err(BytesErr.OutOfMemory) => {
+                    self.try_reserve(1) catch kind { return Err(kind) }
+                },
+                Err(kind) => { return Err(kind) },
+            }
+        } else {
+            self.try_reserve(1) catch kind { return Err(kind) }
+        }
         unsafe { ptr_store[u8](self.data, self.count, byte) }
         self.publish_len(self.count + 1)
         return Ok(void)
@@ -408,22 +453,20 @@ impl Bytes {
     }
 
     pub fn starts_with(self, prefix: []u8) -> bool {
-        if prefix.len() > self.count { return false }
-        let data = self.as_slice()
-        for i in 0..prefix.len() {
-            if data[i] != prefix[i] { return false }
-        }
-        return true
+        let n = prefix.len()
+        if n > self.count { return false }
+        if n == 0 { return true }
+        let b = unsafe { builtin.lossy_to[i64](builtin.addr(prefix.as_ptr())) }
+        return unsafe { memcmp(self.data, b, builtin.lossy_to[usize](n)) } == 0
     }
 
     pub fn ends_with(self, suffix: []u8) -> bool {
-        let offset = self.count - suffix.len()
+        let n = suffix.len()
+        let offset = self.count - n
         if offset < 0 { return false }
-        let data = self.as_slice()
-        for i in 0..suffix.len() {
-            if data[offset + i] != suffix[i] { return false }
-        }
-        return true
+        if n == 0 { return true }
+        let b = unsafe { builtin.lossy_to[i64](builtin.addr(suffix.as_ptr())) }
+        return unsafe { memcmp(self.data + offset, b, builtin.lossy_to[usize](n)) } == 0
     }
 
     pub fn index_of_byte(self, byte: u8, start: i64) -> Option[i64] {
