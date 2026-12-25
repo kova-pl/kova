@@ -1,0 +1,643 @@
+//! Regression tests for w1-kova-alloc-mem-sync:
+//! - FINDING-1: Channel stack output slot + lazy one-way permit activation
+//! - FINDING-2: RwLock admission checks outside SpinGate + poison/deadline precedence
+//! - FINDING-3: Once / OnceLock / LazyLock Acquire/Release atomic fast paths
+//! - FINDING-4: PagePool embedded open-addressing hash index + backward-shift deletion + memset/memcpy
+//! - FINDING-6: MPMC channel queue/hint 64-byte cache-line separation
+
+import rt.sync.mpmc.{kova_channel_hint, kova_channel_queue}
+import std.mem.{PageError, PageId, PagePool}
+import std.mem.ledger.{ByteSize, MemLedger}
+import std.sync.{Channel, LazyLock, Once, OnceLock, SyncErr}
+import std.sync.atomic.{SyncAtomicI64, SyncAtomicU32}
+import std.sync.rwlock.{RwLock, RwLockErr}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import std.time.{Deadline}
+
+// --- FINDING-6: 64-byte cache-line isolation between hint and queue ---
+@test
+fn mpmc_queue_cache_line_separation() {
+    let hint_send = kova_channel_hint(0, true)
+    let queue_recv = kova_channel_queue(0, false)
+    assert(queue_recv >= hint_send + 64)
+    assert_eq(hint_send % 64, 0)
+    assert_eq(queue_recv % 64, 0)
+}
+
+// --- FINDING-1: concurrent send + reserve lazy upgrade (cap=1 and cap=8) ---
+fn run_send_reserve_upgrade(cap: i64, msgs_per_worker: i64) {
+    let ch = Channel[i64].new(cap)
+    defer ch.destroy()
+    let mgr = TaskMgr.isolated(2, 6)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    let total_expected = msgs_per_worker * 3
+    let received_sum = SyncAtomicI64.new(0)
+    defer received_sum.drop()
+    let received_count = SyncAtomicI64.new(0)
+    defer received_count.drop()
+
+    // Producer 1: plain lock-free send() racing with permit upgrade
+    assert(scope.spawn(move || {
+        for i in 0..msgs_per_worker {
+            assert(ch.send(1000 + i).is_ok())
+        }
+    }).is_ok())
+
+    // Producer 2: plain lock-free send() racing with permit upgrade
+    assert(scope.spawn(move || {
+        for i in 0..msgs_per_worker {
+            assert(ch.send(2000 + i).is_ok())
+        }
+    }).is_ok())
+
+    // Producer 3: reserve() triggering one-way PERMITS_ACTIVE_BIT upgrade
+    assert(scope.spawn(move || {
+        for i in 0..msgs_per_worker {
+            match ch.reserve() {
+                Ok(move permit) => { permit.send(3000 + i) },
+                Err(_) => { assert_msg(false, "reserve failed unexpectedly") },
+            }
+        }
+    }).is_ok())
+
+    // Consumer: blocking recv() across lock-free and upgraded modes
+    let sum_ref = received_sum.retain()
+    let cnt_ref = received_count.retain()
+    assert(scope.spawn(move || {
+        defer sum_ref.drop()
+        defer cnt_ref.drop()
+        for _ in 0..total_expected {
+            match ch.recv() {
+                Ok(v) => {
+                    let _ = sum_ref.fetch_add(v, .Relaxed)
+                    let _ = cnt_ref.fetch_add(1, .Relaxed)
+                },
+                Err(_) => { assert_msg(false, "recv failed before all messages arrived") },
+            }
+        }
+    }).is_ok())
+
+    assert(scope.join().is_ok())
+    assert_eq(received_count.load(.Acquire) catch { -1 }, total_expected)
+    let mut expected_sum: i64 = 0
+    for i in 0..msgs_per_worker {
+        expected_sum += (1000 + i) + (2000 + i) + (3000 + i)
+    }
+    assert_eq(received_sum.load(.Acquire) catch { -1 }, expected_sum)
+}
+
+@test
+fn channel_send_reserve_upgrade_cap1() {
+    run_send_reserve_upgrade(1, 200)
+}
+
+@test
+fn channel_send_reserve_upgrade_cap8() {
+    run_send_reserve_upgrade(8, 300)
+}
+
+// --- FINDING-1: close() + in-flight SendPermit must not return Closed early ---
+@test
+fn channel_close_with_inflight_permit_blocks_until_commit() {
+    let ch = Channel[i64].new(2)
+    defer ch.destroy()
+
+    let permit = match ch.reserve() {
+        Ok(move p) => p,
+        Err(_) => {
+            assert_msg(false, "initial reserve failed")
+            return
+        },
+    }
+    ch.close()
+    // Empty ring with an in-flight permit must not falsely yield a value.
+    assert(ch.try_recv().is_none())
+
+    let mgr = TaskMgr.isolated(2, 2)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    let got = SyncAtomicI64.new(0)
+    defer got.drop()
+    let got_closed = SyncAtomicU32.new(0)
+    defer got_closed.drop()
+
+    let got_ref = got.retain()
+    let closed_ref = got_closed.retain()
+    assert(scope.spawn(move || {
+        defer got_ref.drop()
+        defer closed_ref.drop()
+        match ch.recv() {
+            Ok(v) => { let _ = got_ref.store(v, .Release) },
+            Err(_) => { assert_msg(false, "recv returned error before permit send") },
+        }
+        match ch.recv() {
+            Err(SyncErr.Closed) => { let _ = closed_ref.store(1, .Release) },
+            _ => { assert_msg(false, "expected Closed after permit drained") },
+        }
+    }).is_ok())
+
+    // Commit the in-flight permit; the blocked receiver must wake and receive 777.
+    permit.send(777)
+    assert(scope.join().is_ok())
+    assert_eq(got.load(.Acquire) catch { 0 }, 777)
+    assert_eq(got_closed.load(.Acquire) catch { 0 }, 1)
+}
+
+// --- FINDING-1: blocking recv/send wakeup with PERMITS_ACTIVE_BIT == 0 ---
+@test
+fn channel_blocking_wakeup_lockfree_mode() {
+    let ch = Channel[i64].new(2)
+    defer ch.destroy()
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    let count: i64 = 400
+    let sum = SyncAtomicI64.new(0)
+    defer sum.drop()
+    let sum_ref = sum.retain()
+
+    // Receiver starts first and blocks on empty lock-free channel.
+    assert(scope.spawn(move || {
+        defer sum_ref.drop()
+        for _ in 0..count {
+            match ch.recv() {
+                Ok(v) => { let _ = sum_ref.fetch_add(v, .Relaxed) },
+                Err(_) => { assert_msg(false, "unexpected recv error") },
+            }
+        }
+    }).is_ok())
+
+    // Sender fills capacity=2 repeatedly and blocks on full lock-free channel.
+    assert(scope.spawn(move || {
+        for i in 0..count {
+            assert(ch.send(i).is_ok())
+        }
+    }).is_ok())
+
+    assert(scope.join().is_ok())
+    assert_eq(sum.load(.Acquire) catch { -1 }, (count * (count - 1)) / 2)
+}
+
+// --- FINDING-2: RwLock Poisoned precedence over expired explicit deadline ---
+@test
+fn rwlock_poisoned_precedes_expired_explicit_deadline() {
+    let lock = RwLock[i64].new(10)
+    defer lock.destroy()
+
+    let wg = match lock.write() {
+        Ok(move g) => g,
+        Err(_) => {
+            assert_msg(false, "initial write lock failed")
+            return
+        },
+    }
+    wg.poison()
+
+    let expired = Deadline.at_ns(1)
+    match lock.read_until(expired) {
+        Err(RwLockErr.Poisoned) => {},
+        _ => { assert_msg(false, "expected Poisoned to take precedence over expired explicit deadline on read_until") },
+    }
+    match lock.write_until(expired) {
+        Err(RwLockErr.Poisoned) => {},
+        _ => { assert_msg(false, "expected Poisoned to take precedence over expired explicit deadline on write_until") },
+    }
+    match lock.upgradable_read_until(expired) {
+        Err(RwLockErr.Poisoned) => {},
+        _ => { assert_msg(false, "expected Poisoned to take precedence over expired explicit deadline on upgradable_read_until") },
+    }
+}
+
+// --- FINDING-2: high-contention multi-worker RwLock + cancel/timeout stress ---
+@test
+fn rwlock_contention_cancel_timeout_stress() {
+    let lock = RwLock[i64].new(0)
+    defer lock.destroy()
+    let mgr = TaskMgr.isolated(2, 6)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    let writes_done = SyncAtomicI64.new(0)
+    defer writes_done.drop()
+    let reads_done = SyncAtomicI64.new(0)
+    defer reads_done.drop()
+
+    // 2 writers
+    for _ in 0..2 {
+        let wref = writes_done.retain()
+        assert(scope.spawn(move || {
+            defer wref.drop()
+            for _ in 0..100 {
+                match lock.write() {
+                    Ok(move g) => {
+                        let v = g.get()
+                        g.set(v + 1)
+                        g.drop()
+                        let _ = wref.fetch_add(1, .Relaxed)
+                    },
+                    Err(_) => {},
+                }
+            }
+        }).is_ok())
+    }
+
+    // 2 readers
+    for _ in 0..2 {
+        let rref = reads_done.retain()
+        assert(scope.spawn(move || {
+            defer rref.drop()
+            for _ in 0..200 {
+                match lock.read() {
+                    Ok(move g) => {
+                        let _ = g.get()
+                        g.drop()
+                        let _ = rref.fetch_add(1, .Relaxed)
+                    },
+                    Err(_) => {},
+                }
+            }
+        }).is_ok())
+    }
+
+    // 1 expired-deadline / canceled probe worker
+    assert(scope.spawn(move || {
+        for _ in 0..50 {
+            let past = Deadline.at_ns(monotonic_now_ns() - 1)
+            match lock.write_until(past) {
+                Err(RwLockErr.TimedOut) => {},
+                Ok(move g) => { g.drop() },
+                Err(_) => {},
+            }
+        }
+        cancel_current()
+        match lock.read() {
+            Err(RwLockErr.Canceled) => {},
+            _ => { assert_msg(false, "canceled worker must observe Canceled") },
+        }
+    }).is_ok())
+
+    assert(scope.join().is_ok())
+    assert_eq(writes_done.load(.Acquire) catch { 0 }, 200)
+    assert_eq(reads_done.load(.Acquire) catch { 0 }, 400)
+    let snap = lock.snapshot()
+    assert(!snap.writer && !snap.upgrader && snap.readers == 0 && snap.waiting == 0)
+}
+
+// --- FINDING-3: Once / OnceLock / LazyLock concurrent init, Err retry & visibility ---
+fn try_fail() -> Result[i64, i64] { return Err(-1) }
+fn try_ok() -> Result[i64, i64] { return Ok(99) }
+
+@test
+fn once_and_oncelock_concurrent_fast_path() {
+    let once = Once.new()
+    defer once.destroy()
+    let init_runs = SyncAtomicU32.new(0)
+    defer init_runs.drop()
+    let payload = SyncAtomicI64.new(0)
+    defer payload.drop()
+
+    let ol = OnceLock[i64].new()
+    defer ol.destroy()
+    // Err retry must NOT set ready bit.
+    assert(ol.get_or_try_init[i64](try_fail).is_err())
+    assert(ol.get().is_none())
+    assert(ol.get_or_try_init[i64](try_fail).is_err())
+    assert(ol.get().is_none())
+
+    let lazy = LazyLock[i64].new(|| { return 1234 })
+    defer lazy.destroy()
+
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    for t in 0..4 {
+        let runs_ref = init_runs.retain()
+        let pay_ref = payload.retain()
+        let ol_ref = ol.retain()
+        let lazy_ref = lazy.retain()
+        assert(scope.spawn(move || {
+            defer runs_ref.drop()
+            defer pay_ref.drop()
+            defer ol_ref.destroy()
+            defer lazy_ref.destroy()
+
+            let _ = once.call_once(|| {
+                let _ = pay_ref.store(4242, .Release)
+                let _ = runs_ref.fetch_add(1, .Relaxed)
+            })
+            assert(once.is_done())
+            assert_eq(pay_ref.load(.Acquire) catch { 0 }, 4242)
+
+            let v = ol_ref.get_or_try_init[i64](try_ok) catch { -1 }
+            assert_eq(v, 99)
+            assert_eq(ol_ref.get() ?? -1, 99)
+            let visited = ol_ref.with_or_init[i64](|| { return t }, |x| { return x + 1 })
+            assert_eq(visited, 100)
+
+            assert_eq(lazy_ref.force(), 1234)
+            assert_eq(lazy_ref.get() ?? -1, 1234)
+        }).is_ok())
+    }
+
+    assert(scope.join().is_ok())
+    assert_eq(init_runs.load(.Acquire) catch { 0 }, 1)
+    assert(once.is_done())
+    assert_eq(ol.get() ?? -1, 99)
+    assert_eq(lazy.get() ?? -1, 1234)
+}
+
+// --- FINDING-4: PagePool backward-shift deletion, zero-len IO, overflow & budget ---
+@test
+fn page_pool_hash_churn_zero_len_and_bounds() {
+    let cap: i64 = 32
+    let pool = match PagePool.new(256, cap) {
+        Ok(move p) => p,
+        Err(_) => {
+            assert_msg(false, "PagePool.new failed")
+            return
+        },
+    }
+    defer pool.drop()
+
+    // Track live ids in a fixed array of size 32.
+    let mut live: [32]PageId = [0; 32]
+    let check_buf: []mut u8 = [1, 1, 1, 1, 1, 1, 1, 1]
+    let empty_dst: []mut u8 = []
+    let empty_src: []u8 = []
+    for i in 0..cap {
+        let (id, move wg) = match pool.alloc_page() {
+            Ok(pair) => pair,
+            Err(_) => {
+                assert_msg(false, "initial alloc_page failed")
+                return
+            },
+        }
+        assert(wg.write_u64_le(0, id).is_ok())
+        // Zero-length write_bytes boundary check (must not hit memcpy NULL UB).
+        assert(wg.write_bytes(0, empty_src).is_ok())
+        wg.drop()
+        live[i] = id
+    }
+    // Flush dirty flags so pages become evictable.
+    for i in 0..cap {
+        assert(pool.flush_page(live[i], |_, _| { return Ok(void) }).is_ok())
+    }
+
+    // Churn > 5 * capacity evictions and reallocations.
+    let rounds: i64 = cap * 6
+    for r in 0..rounds {
+        let evicted = match pool.evict_one() {
+            Some(id) => id,
+            None => {
+                assert_msg(false, "evict_one returned None on clean unpinned pool")
+                return
+            },
+        }
+        // Evicted id must NOT be found (no phantom hit).
+        match pool.pin_read(evicted) {
+            Err(PageError.PageNotFound) => {},
+            _ => { assert_msg(false, "phantom hit on evicted page") },
+        }
+
+        // Replace evicted slot in our live tracker and verify all remaining live pages still resolve (no false miss).
+        let (new_id, move wg) = match pool.alloc_page() {
+            Ok(pair) => pair,
+            Err(_) => {
+                assert_msg(false, "realloc after evict failed")
+                return
+            },
+        }
+        // Verify alloc_page zeroed the page via memset.
+        for b in 0..8 { check_buf[b] = 1 }
+        wg.drop()
+        {
+            let rg = match pool.pin_read(new_id) {
+                Ok(move g) => g,
+                Err(_) => {
+                    assert_msg(false, "pin_read on newly allocated page failed")
+                    return
+                },
+            }
+            assert(rg.read_bytes(0, check_buf).is_ok())
+            for b in 0..8 { assert_eq(check_buf[b], 0) }
+            // Zero-length read_bytes boundary check.
+            assert(rg.read_bytes(0, empty_dst).is_ok())
+            rg.drop()
+        }
+        {
+            let wg2 = match pool.pin_write(new_id) {
+                Ok(move g) => g,
+                Err(_) => {
+                    assert_msg(false, "pin_write on newly allocated page failed")
+                    return
+                },
+            }
+            assert(wg2.write_u64_le(0, new_id).is_ok())
+            wg2.drop()
+        }
+        assert(pool.flush_page(new_id, |_, _| { return Ok(void) }).is_ok())
+
+        for i in 0..cap {
+            if live[i] == evicted {
+                live[i] = new_id
+            }
+        }
+        // Periodically verify EVERY live page resolves with exact payload.
+        if r % 16 == 0 {
+            for i in 0..cap {
+                let rg = match pool.pin_read(live[i]) {
+                    Ok(move g) => g,
+                    Err(_) => {
+                        assert_msg(false, "false miss on live page after backward-shift deletion")
+                        return
+                    },
+                }
+                let stored = rg.read_u64_le(0) catch { 0 }
+                assert_eq(stored, live[i])
+                rg.drop()
+            }
+        }
+    }
+
+    // Overflow capacity (> 0x7FFF_FFFF) must return InvalidSize.
+    match PagePool.new(4096, 2147483648) {
+        Err(PageError.InvalidSize) => {},
+        _ => { assert_msg(false, "expected InvalidSize for capacity > 0x7FFF_FFFF") },
+    }
+
+    // MemLedger budget exceeded must return PoolExhausted.
+    let tiny_ledger = match MemLedger.root("tiny", ByteSize.b(1024)) {
+        Ok(move l) => l,
+        Err(_) => {
+            assert_msg(false, "MemLedger.root failed")
+            return
+        },
+    }
+    match PagePool.with_ledger("over_budget", 4096, 4, move tiny_ledger) {
+        Err(PageError.PoolExhausted) => {},
+        _ => { assert_msg(false, "expected PoolExhausted when MemLedger budget exceeded") },
+    }
+}
+
+// --- ISSUE-1 regression: RwLock concurrent read/write + async poison Release-Acquire ---
+@test
+fn rwlock_concurrent_rw_and_async_poison() {
+    let lock = RwLock[i64].new(0)
+    defer lock.destroy()
+    let ops_before_poison = SyncAtomicU32.new(0)
+    defer ops_before_poison.drop()
+    let poison_marker = SyncAtomicU32.new(0)
+    defer poison_marker.drop()
+    let poisoned_hits = SyncAtomicU32.new(0)
+    defer poisoned_hits.drop()
+
+    let mgr = TaskMgr.isolated(4, 8)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    // 2 concurrent writers racing with lock-free is_poisoned_atomic reads
+    for _ in 0..2 {
+        let ops_ref = ops_before_poison.retain()
+        let marker_ref = poison_marker.retain()
+        let hits_ref = poisoned_hits.retain()
+        assert(scope.spawn(move || {
+            defer ops_ref.drop()
+            defer marker_ref.drop()
+            defer hits_ref.drop()
+            for _ in 0..200 {
+                match lock.write() {
+                    Ok(move g) => {
+                        let v = g.get()
+                        g.set(v + 1)
+                        g.drop()
+                        let _ = ops_ref.fetch_add(1, .Relaxed)
+                    },
+                    Err(RwLockErr.Poisoned) => {
+                        assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                        let _ = hits_ref.fetch_add(1, .Relaxed)
+                        break
+                    },
+                    Err(_) => {
+                        assert_msg(false, "unexpected RwLock write error during poison stress")
+                    },
+                }
+            }
+        }).is_ok())
+    }
+
+    // 3 concurrent readers
+    for _ in 0..3 {
+        let ops_ref = ops_before_poison.retain()
+        let marker_ref = poison_marker.retain()
+        let hits_ref = poisoned_hits.retain()
+        assert(scope.spawn(move || {
+            defer ops_ref.drop()
+            defer marker_ref.drop()
+            defer hits_ref.drop()
+            for _ in 0..300 {
+                if lock.is_poisoned() {
+                    assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                    let _ = hits_ref.fetch_add(1, .Relaxed)
+                    break
+                }
+                match lock.read() {
+                    Ok(move g) => {
+                        let _ = g.get()
+                        g.drop()
+                        let _ = ops_ref.fetch_add(1, .Relaxed)
+                    },
+                    Err(RwLockErr.Poisoned) => {
+                        assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                        let _ = hits_ref.fetch_add(1, .Relaxed)
+                        break
+                    },
+                    Err(_) => {
+                        assert_msg(false, "unexpected RwLock read error during poison stress")
+                    },
+                }
+            }
+        }).is_ok())
+    }
+
+    // 1 upgrader racing read->upgrade with poison
+    {
+        let marker_ref = poison_marker.retain()
+        let hits_ref = poisoned_hits.retain()
+        assert(scope.spawn(move || {
+            defer marker_ref.drop()
+            defer hits_ref.drop()
+            for _ in 0..100 {
+                match lock.upgradable_read() {
+                    Ok(move ug) => {
+                        match ug.upgrade() {
+                            Ok(move wg) => {
+                                wg.set(wg.get() + 1)
+                                wg.drop()
+                            },
+                            Err(RwLockErr.Poisoned) => {
+                                assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                                let _ = hits_ref.fetch_add(1, .Relaxed)
+                                break
+                            },
+                            Err(_) => {
+                                assert_msg(false, "unexpected RwLock upgrade error")
+                            },
+                        }
+                    },
+                    Err(RwLockErr.Poisoned) => {
+                        assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                        let _ = hits_ref.fetch_add(1, .Relaxed)
+                        break
+                    },
+                    Err(_) => {
+                        assert_msg(false, "unexpected RwLock upgradable_read error")
+                    },
+                }
+            }
+        }).is_ok())
+    }
+
+    // Async poisoner triggers once concurrent traffic is underway
+    {
+        let ops_ref = ops_before_poison.retain()
+        let marker_ref = poison_marker.retain()
+        assert(scope.spawn(move || {
+            defer ops_ref.drop()
+            defer marker_ref.drop()
+            let mut spins: i64 = 0
+            while (ops_ref.load(.Relaxed) catch { 0 }) < 10 && spins < 100000 {
+                spins += 1
+            }
+            let _ = marker_ref.store(1, .Relaxed)
+            lock.poison()
+        }).is_ok())
+    }
+
+    assert(scope.join().is_ok())
+    assert(lock.is_poisoned())
+    let snap = lock.snapshot()
+    assert(snap.poisoned)
+    assert(!snap.writer && !snap.upgrader && snap.readers == 0 && snap.waiting == 0)
+    assert(lock.try_read().is_none())
+    assert(lock.try_write().is_none())
+    assert(lock.try_upgradable_read().is_none())
+    match lock.read() {
+        Err(RwLockErr.Poisoned) => {},
+        _ => { assert_msg(false, "read after poison must fail with Poisoned") },
+    }
+    match lock.write() {
+        Err(RwLockErr.Poisoned) => {},
+        _ => { assert_msg(false, "write after poison must fail with Poisoned") },
+    }
+}

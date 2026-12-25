@@ -92,7 +92,9 @@ done
 run_private_fixture() {
     source=$1
     instrumentation=$2
-    target="$BUILD_TMP/$(basename "$source")"
+    fixture_dir="$BUILD_TMP/$(basename "$source" .kova).pkg"
+    mkdir -p "$fixture_dir"
+    target="$fixture_dir/$(basename "$source")"
     {
         printf 'package std.sync.rwlock\n\n'
         sed -n '/^import /p' "$source"
@@ -110,17 +112,16 @@ run_private_fixture tests/dwu/045/admission_cancel.kova '
 '
 run_private_fixture tests/dwu/045/try_upgrade_gate.kova '/^package / { next } { print }'
 
-# Fail the probe completion allocation and track the lock's raw allocations.
+# Fail the gate allocation and track the lock's raw allocations.
 run_private_fixture tests/dwu/045/constructor_rollback.kova '
     /^package / { next }
     {
-        replaced += sub(/unsafe [{] keel_sync_completion_create[(][)] [}]/, "test_completion(counter)")
-        sub(/fn create[(][)] -> (SpinGate|AdmissionProbe)/, "fn create(counter: i64) -> " (index($0, "SpinGate") ? "SpinGate" : "AdmissionProbe"))
+        replaced += sub(/__alloc_state[(]builtin[.]size_of\[GateWords\][(][)][)]/, "test_gate_alloc(counter, builtin.size_of[GateWords]())")
+        sub(/fn try_create[(][)] -> Option\[SpinGate\]/, "fn try_create(counter: i64) -> Option[SpinGate]")
         sub(/fn new[(]move initial: T[)]/, "fn new(move initial: T, counter: i64)")
         sub(/RwLock\[T\][.]new[(]move initial[)]/, "RwLock[T].new(move initial, 0)")
-        sub(/SpinGate[.]create[(][)]/, "SpinGate.create(counter)")
-        sub(/AdmissionProbe[.]create[(][)]/, "AdmissionProbe.create(counter)")
-        if ($0 ~ /__alloc_state[(]sizeof\[(GateWords|AdmissionProbe|SelectCompletionArm|RwLockState)\]/) {
+        sub(/SpinGate[.]try_create[(][)]/, "SpinGate.try_create(counter)")
+        if ($0 ~ /__alloc_state[(](builtin[.])?size_?of\[(GateWords|RwLockState)\]/) {
             sub(/__alloc_state[(]/, "track_state_alloc(counter, ")
         } else {
             gsub(/__alloc_state[(]/, "track_state_alloc(0, ")

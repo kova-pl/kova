@@ -14,7 +14,7 @@ import rt.sync.once.{once_init_abi}
 import rt.sync.select.{select_wait}
 import rt.sync.mpmc_wait.{mpmc_notify, mpmc_finish_permit, mpmc_close, try_channel, wait_channel,
                           arm_channel, arm_channel_ex, cancel_channel}
-import rt.sync.mpmc.{mpmc_ring, mpmc_create, mpmc_pop}
+import rt.sync.mpmc.{mpmc_ring, mpmc_create, mpmc_pop, mpmc_permits_active}
 
 import rt.sync.resources.{Predicate, resource_lock, resource_publish, resource_publish_one,
                            resource_preceded, wait_native, wait_native_uninterruptible,
@@ -537,10 +537,15 @@ fn channel_try_recv(ch: *mut void, out: *mut i64) -> bool {
     unsafe { kova_sched_consume_op() }
     let address = builtin.addr(ch)
     let ring = mpmc_ring(address)
-    if ring.capacity == 0 || ring.permits {
+    if ring.capacity == 0 || mpmc_permits_active(address) {
         return unsafe { try_channel(builtin.addr(ch), 0, builtin.addr(out), false) } == READY
     }
-    if !mpmc_pop(address, builtin.addr(out)) { return false }
+    if !mpmc_pop(address, builtin.addr(out)) {
+        if mpmc_permits_active(address) {
+            return unsafe { try_channel(builtin.addr(ch), 0, builtin.addr(out), false) } == READY
+        }
+        return false
+    }
     mpmc_notify(address, false)
     return true
 }

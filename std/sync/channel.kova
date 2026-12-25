@@ -11,9 +11,6 @@ import std.time.{Deadline}
 
 extern "C" fn keel_vthread_chan_close(channel: i64) -> void
 extern "C" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
-extern "C" fn keel_vthread_slot_create() -> i64
-extern "C" fn keel_vthread_slot_value(slot: i64) -> i64
-extern "C" fn keel_vthread_slot_destroy(slot: i64) -> void
 extern "C" fn keel_sync_chan_create_with_permits(capacity: i64) -> i64
 extern "C" fn keel_sync_chan_reserve(
     channel: i64,
@@ -130,8 +127,8 @@ impl[T] Channel[T] {
     // outstanding permits to finish before receivers observe terminal closure.
     pub fn reserve_deadline(self, limit: Deadline) -> Result[SendPermit[T], SyncErr] {
         let deadline_ns = limit.as_ns()
-        let slot = unsafe { keel_vthread_slot_create() }
-        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let mut out: i64 = 0
+        let slot = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(out))) }
         let reserve_size = if builtin.size_of[T]() <= 8 { builtin.size_of[T]() } else { builtin.size_of[T]() + builtin.align_of[T]() }
         let reserve_align = if builtin.size_of[T]() <= 8 { builtin.align_of[T]() } else { 1 }
         let status = unsafe { keel_sync_chan_reserve(
@@ -142,7 +139,7 @@ impl[T] Channel[T] {
             slot,
         ) }
         if status != 1 { return Err(wait_error(status)) }
-        return Ok(SendPermit[T] { handle: unsafe { keel_vthread_slot_value(slot) } })
+        return Ok(SendPermit[T] { handle: out })
     }
 
     pub fn send(self, move value: T) -> Result[void, SyncErr] {
@@ -155,20 +152,20 @@ impl[T] Channel[T] {
     }
 
     pub fn recv(self) -> Result[T, SyncErr] {
-        let slot = unsafe { keel_vthread_slot_create() }
-        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let mut out: i64 = 0
+        let slot = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(out))) }
         let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
         if status == 1 {
-            return Ok(channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+            return Ok(channel_unpack[T](out))
         }
         return Err(wait_error(status))
     }
 
     pub fn try_recv(self) -> Option[T] {
-        let slot = unsafe { keel_vthread_slot_create() }
-        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let mut out: i64 = 0
+        let slot = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(out))) }
         if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
-            return Some(channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+            return Some(channel_unpack[T](out))
         }
         return None
     }
@@ -182,10 +179,10 @@ impl[T] Channel[T] {
         let h = self.handle
         {
             self.close()
-            let slot = unsafe { keel_vthread_slot_create() }
-            defer { unsafe { keel_vthread_slot_destroy(slot) } }
+            let mut out: i64 = 0
+            let slot = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(out))) }
             while unsafe { keel_vthread_chan_try_recv(h, slot) } == 1 {
-                channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
+                channel_discard[T](out)
             }
         }
         unsafe { keel_sync_chan_destroy(h) }

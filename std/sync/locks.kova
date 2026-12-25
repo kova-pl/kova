@@ -3,6 +3,7 @@
 
 package std.sync
 
+import core.atomic.{atomic_load_i64, atomic_store_i64}
 import std.time.{Deadline}
 import channel
 import std.sync.atomic.owners.{LockRefs}
@@ -306,20 +307,21 @@ impl Once {
     pub fn create() -> Once { return Once.new() }
 
     pub fn call_once(self, f: fn() -> void) -> bool {
+        if atomic_load_i64(builtin.lossy_to[usize](self.done.address), .Acquire) != 0 {
+            return false
+        }
         self.gate.lock()
         defer self.gate.unlock()
-        if self.done.get() != 0 {
+        if atomic_load_i64(builtin.lossy_to[usize](self.done.address), .Relaxed) != 0 {
             return false
         }
         f()
-        self.done.set(1)
+        atomic_store_i64(builtin.lossy_to[usize](self.done.address), 1, .Release)
         return true
     }
 
     pub fn is_done(self) -> bool {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.done.get() != 0
+        return atomic_load_i64(builtin.lossy_to[usize](self.done.address), .Acquire) != 0
     }
 
     pub fn destroy(move self) -> void {
@@ -427,11 +429,15 @@ impl SyncRwLockWriteGuard {
 @trusted_sync
 pub struct OnceState[T] {
     slot: Mutex[Option[T]],
+    ready: LockSlot[i64],
 }
 
 impl[T] OnceState[T] {
     @internal
-    pub fn destroy(move self) { self.slot.destroy() }
+    pub fn destroy(move self) {
+        self.ready.destroy()
+        self.slot.destroy()
+    }
 }
 
 /// Publish only after the initializer returns. The guard unlocks on error
@@ -462,19 +468,39 @@ impl[T] OnceLock[T] {
     pub fn new() -> OnceLock[T] {
         let slot = Mutex[Option[T]].new(None)
         errdefer slot.destroy()
-        return OnceLock[T] { refs: LockRefs.new(), state: OnceState[T] { slot: slot } }
+        let ready = LockSlot[i64].new(0)
+        errdefer ready.destroy()
+        return OnceLock[T] { refs: LockRefs.new(), state: OnceState[T] { slot: slot, ready: ready } }
     }
 
-    pub fn get(self) -> Option[T] { return self.state.slot.get() }
+    @no_suspend
+    fn is_ready(self) -> bool {
+        return atomic_load_i64(builtin.lossy_to[usize](self.state.ready.address), .Acquire) != 0
+    }
 
-    /// Borrow an initialized payload, including unique values, under the
-    /// gate. Neither callback may reenter the same lock.
+    pub fn get(self) -> Option[T] {
+        if self.is_ready() {
+            return self.state.slot.cell.get()
+        }
+        return None
+    }
+
+    /// Borrow an initialized payload, including unique values, via the
+    /// lock-free Acquire fast path once initialized (acquiring the gate only
+    /// on first initialization). Neither callback may reenter the same lock.
     pub fn with_or_init[R](self, init: fn() -> T, visit: fn(T) -> R) -> R {
         let slot = self.state.slot
+        if self.is_ready() {
+            return slot.cell.read[R](|current| {
+                let Some(value) = current else { while true { assert_msg(false, "once payload missing") } }
+                return visit(value)
+            })
+        }
         let guard = slot.lock()
         defer guard.drop()
         if !slot.cell.read[bool](|current| { current.is_some() }) {
             slot.cell.set(Some(init()))
+            atomic_store_i64(builtin.lossy_to[usize](self.state.ready.address), 1, .Release)
         }
         return slot.cell.read[R](|current| {
             let Some(value) = current else { while true { assert_msg(false, "once payload missing under lock") } }
@@ -484,21 +510,29 @@ impl[T] OnceLock[T] {
 
     pub fn get_or_init(self, init: fn() -> T) -> T {
         let slot = self.state.slot
+        if self.is_ready() {
+            if let Some(value) = slot.cell.get() { return value }
+        }
         let guard = slot.lock()
         defer guard.drop()
         if let Some(value) = slot.cell.get() { return value }
         let value = init()
         slot.cell.set(Some(value))
+        atomic_store_i64(builtin.lossy_to[usize](self.state.ready.address), 1, .Release)
         return value
     }
 
     pub fn get_or_try_init[E](self, init: fn() -> Result[T, E]) -> Result[T, E] {
         let slot = self.state.slot
+        if self.is_ready() {
+            if let Some(value) = slot.cell.get() { return Ok(value) }
+        }
         let guard = slot.lock()
         defer guard.drop()
         if let Some(value) = slot.cell.get() { return Ok(value) }
         let value = init()?
         slot.cell.set(Some(value))
+        atomic_store_i64(builtin.lossy_to[usize](self.state.ready.address), 1, .Release)
         return Ok(value)
     }
 }

@@ -8,6 +8,8 @@ import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mut
 import rt.sync.storage.{WaitSource}
 
 const CAPACITY_LIMIT: u64 = 9223372036854775807
+pub const PERMITS_ACTIVE_BIT: u64 = 9223372036854775808
+pub const ENQUEUE_POS_MASK: u64 = 9223372036854775807
 
 @repr(.c)
 pub struct Ring {
@@ -66,7 +68,7 @@ pub fn kova_channel_hint(ch: usize, send: bool) -> usize {
 }
 
 pub fn kova_channel_queue(ch: usize, send: bool) -> usize {
-    let recv = kova_channel_hint(ch, true) + builtin.size_of[u64]() as usize
+    let recv = kova_channel_hint(ch, true) + builtin.size_of[KovaChannelCursor]() as usize
     return if send { recv + builtin.size_of[KovaChannelQueue]() as usize } else { recv }
 }
 
@@ -142,6 +144,21 @@ pub fn mpmc_closed(ch: usize, capacity: u64) -> bool {
     return (atomic_load_u64(kova_channel_enqueue(ch), .Acquire) & 1) != 0
 }
 
+pub fn mpmc_permits_active(ch: usize) -> bool {
+    return (atomic_load_u64(kova_channel_enqueue(ch), .Acquire) & PERMITS_ACTIVE_BIT) != 0
+}
+
+pub fn mpmc_activate_permits_locked(ch: usize) {
+    let r = mpmc_ring(ch)
+    if r.capacity == 0 { return }
+    let cursor = kova_channel_enqueue(ch)
+    let mut head = atomic_load_u64(cursor, .Acquire)
+    while (head & PERMITS_ACTIVE_BIT) == 0 {
+        if atomic_cmpxchg_weak_u64_raw(cursor, head, head | PERMITS_ACTIVE_BIT, 0) { break }
+        head = atomic_load_u64(cursor, .Acquire)
+    }
+}
+
 pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
     if capacity > CAPACITY_LIMIT { return 0 }
     let mut size: u64 = 0
@@ -209,18 +226,19 @@ pub fn mpmc_close_locked(ch: usize) {
 }
 
 pub fn mpmc_ring_count(ch: usize) -> u64 {
-    let head = atomic_load_u64(kova_channel_enqueue(ch), .Relaxed) >> 1
+    let head = (atomic_load_u64(kova_channel_enqueue(ch), .Relaxed) & ENQUEUE_POS_MASK) >> 1
     return head.wrapping_sub(atomic_load_u64(kova_channel_dequeue(ch), .Relaxed))
 }
 
-pub fn mpmc_publish(ch: usize, value: i64, permitted: bool) -> bool {
+fn mpmc_publish_inner(ch: usize, value: i64, permitted: bool, reject_permits: bool) -> bool {
     let r = mpmc_ring(ch)
     let cursor = kova_channel_enqueue(ch)
     let limit: u64 = if r.capacity == 0 { 1 } else { r.capacity }
     let mut head = atomic_load_u64(cursor, .Acquire)
     while true {
         if (head & 1) != 0 && !permitted { return false }
-        let position = head >> 1
+        if reject_permits && (head & PERMITS_ACTIVE_BIT) != 0 { return false }
+        let position = (head & ENQUEUE_POS_MASK) >> 1
         // Full-queue early return happens before reading the slot sequence, so this
         // capacity check must participate in the SeqCst waiter-hint total order.
         let tail = atomic_load_u64(kova_channel_dequeue(ch), .SeqCst)
@@ -240,7 +258,15 @@ pub fn mpmc_publish(ch: usize, value: i64, permitted: bool) -> bool {
     return false
 }
 
-struct Pop { taken: bool, position: u64 }
+pub fn mpmc_publish(ch: usize, value: i64, permitted: bool) -> bool {
+    return mpmc_publish_inner(ch, value, permitted, false)
+}
+
+pub fn mpmc_publish_lockfree(ch: usize, value: i64) -> bool {
+    return mpmc_publish_inner(ch, value, false, true)
+}
+
+pub struct Pop { pub taken: bool, pub position: u64 }
 
 fn pop(ch: usize, r: Ring, out: usize) -> Pop {
     let cursor = kova_channel_dequeue(ch)
@@ -270,6 +296,10 @@ fn pop(ch: usize, r: Ring, out: usize) -> Pop {
 
 pub fn mpmc_pop(ch: usize, out: usize) -> bool { return pop(ch, mpmc_ring(ch), out).taken }
 
+pub fn mpmc_pop_pos(ch: usize, out: usize) -> Pop { return pop(ch, mpmc_ring(ch), out) }
+
+pub fn mpmc_enqueue_head(ch: usize) -> u64 { return atomic_load_u64(kova_channel_enqueue(ch), .Acquire) }
+
 // Returns the carrier's pending, completed or closed outcome.
 pub fn mpmc_apply(ch: usize, send: bool, reserve: bool, value: i64, out: usize, receiver: usize) -> i32 {
     let r = mpmc_ring(ch)
@@ -293,8 +323,13 @@ pub fn mpmc_apply(ch: usize, send: bool, reserve: bool, value: i64, out: usize, 
             return if used < r.capacity && mpmc_publish(ch, value, false) { 1 } else { 0 }
         }
         if !send {
-            if pop(ch, r, out).taken { return 1 }
+            let result = pop(ch, r, out)
+            if result.taken { return 1 }
             if !mpmc_closed(ch, r.capacity) || reserved != 0 { return 0 }
+            if r.capacity != 0 {
+                let head = atomic_load_u64(kova_channel_enqueue(ch), .Acquire)
+                if result.position < ((head & ENQUEUE_POS_MASK) >> 1) { return 0 }
+            }
         }
     } else if r.capacity != 0 {
         if send {
@@ -304,7 +339,7 @@ pub fn mpmc_apply(ch: usize, send: bool, reserve: bool, value: i64, out: usize, 
             let result = pop(ch, r, out)
             if result.taken { return 1 }
             let head = atomic_load_u64(kova_channel_enqueue(ch), .Acquire)
-            if (head & 1) == 0 || result.position < (head >> 1) { return 0 }
+            if (head & 1) == 0 || result.position < ((head & ENQUEUE_POS_MASK) >> 1) { return 0 }
         }
     } else if !mpmc_closed(ch, r.capacity) { return 0 }
     return 4
@@ -317,8 +352,9 @@ pub fn mpmc_claim_direct(ch: usize, value: i64) -> i32 {
     let enqueue = kova_channel_enqueue(ch)
     let dequeue = kova_channel_dequeue(ch)
     let head = atomic_load_u64(enqueue, .Acquire)
-    let position = head >> 1
-    if (head & 1) != 0 || position != atomic_load_u64(dequeue, .Acquire) { return 0 }
+    if (head & (1 | PERMITS_ACTIVE_BIT)) != 0 { return 0 }
+    let position = (head & ENQUEUE_POS_MASK) >> 1
+    if position != atomic_load_u64(dequeue, .Acquire) { return 0 }
     let slot = slot_for(r, position)
     if atomic_load_u64(slot, .SeqCst) != (position << 1) { return 0 }
     if !atomic_cmpxchg_weak_u64_raw(enqueue, head, head.wrapping_add(2), 0) { return 0 }

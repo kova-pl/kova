@@ -4,7 +4,7 @@ package std.mem
 
 import std.mem.{Le32, Le64, BitwiseCopy, AnyBitPattern, NoPadding}
 import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
-import core.atomic.{atomic_cmpxchg_u64_raw, atomic_store_u64}
+import core.atomic.{atomic_cmpxchg_u64_raw, atomic_load_u64, atomic_store_u64}
 import std.internal.rt.{keel_resource_next_incarnation}
 
 pub type PageId = u64
@@ -19,12 +19,22 @@ pub enum PageError { PoolExhausted, PageNotFound, WriteLocked, OutOfBounds, Misa
 const PAGE_HEADER: i64 = 64
 const FRAME_SIZE: i64 = 32
 const PAGE_FREE_NONE: i64 = -1
+const HASH_EMPTY: u32 = 4294967295
+const MAX_CAPACITY_PAGES: i64 = 2147483647
+const FIB_HASH_MULT: u64 = 11400714819323198485
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_mem_spin_pause() -> void
 
 @unique
 pub struct PagePool {
     pub name: String,
     ctrl: i64,
     data: i64,
+    hash_table: i64,
+    hash_mask: u64,
+    hash_shift: u64,
     size: i64,
     page_stride: i64,
     capacity: i64,
@@ -45,7 +55,12 @@ pub struct PageWriteGuard { pin: PagePin }
 @no_alloc
 @no_suspend
 fn page_lock(ctrl: i64) -> void {
-    while !atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](ctrl), 0, 1, 0) {}
+    let addr = builtin.lossy_to[usize](ctrl)
+    while !atomic_cmpxchg_u64_raw(addr, 0, 1, 0) {
+        while atomic_load_u64(addr, .Relaxed) != 0 {
+            unsafe { keel_mem_spin_pause() }
+        }
+    }
 }
 
 @no_alloc
@@ -106,18 +121,33 @@ fn page_pool_init(
     capacity_pages: i64,
     ledger_ctrl: i64,
 ) -> Result[PagePool, PageError] {
-    if page_size <= 0 || capacity_pages <= 0 || page_size > 9223372036854775807 - FRAME_SIZE - 4095 {
+    if page_size <= 0 || capacity_pages <= 0 || capacity_pages > MAX_CAPACITY_PAGES ||
+       page_size > 9223372036854775807 - FRAME_SIZE - 4095 {
         __ledger_raw_release(ledger_ctrl)
         return Err(PageError.InvalidSize)
     }
+    let target = capacity_pages * 2
+    let mut hash_cap: i64 = 4
+    let mut hash_bits: u64 = 2
+    while hash_cap < target {
+        hash_cap <<= 1
+        hash_bits += 1
+    }
+    let hash_bytes = hash_cap * 4
     let alignment = if page_size >= 4096 { 4096 } else { 64 }
     let page_stride = (page_size + alignment - 1) & (0 - alignment)
     let stride = page_stride + FRAME_SIZE
-    if capacity_pages > (9223372036854775807 - PAGE_HEADER - 4095) / stride {
+    let fixed_overhead = PAGE_HEADER + 4095
+    if hash_bytes > 9223372036854775807 - fixed_overhead {
         __ledger_raw_release(ledger_ctrl)
         return Err(PageError.InvalidSize)
     }
-    let alloc_bytes = PAGE_HEADER + 4095 + capacity_pages * stride
+    let header_and_hash = fixed_overhead + hash_bytes
+    if capacity_pages > (9223372036854775807 - header_and_hash) / stride {
+        __ledger_raw_release(ledger_ctrl)
+        return Err(PageError.InvalidSize)
+    }
+    let alloc_bytes = header_and_hash + capacity_pages * stride
     let ctrl = match __try_alloc_ledger_sized(ledger_ctrl, alloc_bytes) {
         Ok(addr) => addr,
         Err(is_budget) => {
@@ -125,7 +155,8 @@ fn page_pool_init(
             return Err(if is_budget { PageError.PoolExhausted } else { PageError.OutOfMemory })
         },
     }
-    let end = ctrl + PAGE_HEADER + capacity_pages * FRAME_SIZE
+    let hash_table = ctrl + PAGE_HEADER + capacity_pages * FRAME_SIZE
+    let end = hash_table + hash_bytes
     let data = (end + 4095) & (0 - 4096)
     for i in 0..5 { page_store(ctrl, i, 0) }
     page_store(ctrl, 1, 1)
@@ -139,7 +170,18 @@ fn page_pool_init(
         page_store(frame, 2, 0)
         page_store(frame, 3, 0)
     }
-    return Ok(PagePool { name: name, ctrl: ctrl, data: data, size: page_size, page_stride: page_stride, capacity: capacity_pages })
+    let _ = unsafe { memset(hash_table, -1, hash_bytes) }
+    return Ok(PagePool {
+        name: name,
+        ctrl: ctrl,
+        data: data,
+        hash_table: hash_table,
+        hash_mask: builtin.lossy_to[u64](hash_cap - 1),
+        hash_shift: 64 - hash_bits,
+        size: page_size,
+        page_stride: page_stride,
+        capacity: capacity_pages,
+    })
 }
 
 impl PagePool {
@@ -183,6 +225,71 @@ impl PagePool {
     @no_suspend
     fn frame(self, i: i64) -> i64 { return self.ctrl + PAGE_HEADER + i * FRAME_SIZE }
 
+    @no_alloc
+    @no_suspend
+    fn hash_slot(self, id: PageId) -> u64 {
+        return (id.wrapping_mul(FIB_HASH_MULT) >> self.hash_shift) & self.hash_mask
+    }
+
+    @no_alloc
+    @no_suspend
+    fn hash_insert(self, id: PageId, frame_idx: i64) -> void {
+        let mut slot = self.hash_slot(id)
+        while true {
+            let cur = unsafe { ptr_load[u32](self.hash_table, builtin.lossy_to[i64](slot)) }
+            if cur == HASH_EMPTY {
+                unsafe { ptr_store[u32](self.hash_table, builtin.lossy_to[i64](slot), builtin.lossy_to[u32](frame_idx)) }
+                return
+            }
+            slot = (slot + 1) & self.hash_mask
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn hash_find(self, id: PageId) -> i64 {
+        let mut slot = self.hash_slot(id)
+        while true {
+            let cur = unsafe { ptr_load[u32](self.hash_table, builtin.lossy_to[i64](slot)) }
+            if cur == HASH_EMPTY { return -1 }
+            let idx = cur as i64
+            if unsafe { ptr_load[u64](self.frame(idx), 0) } == id {
+                return idx
+            }
+            slot = (slot + 1) & self.hash_mask
+        }
+        return -1
+    }
+
+    @no_alloc
+    @no_suspend
+    fn hash_remove(self, id: PageId) -> void {
+        let mut hole = self.hash_slot(id)
+        while true {
+            let cur = unsafe { ptr_load[u32](self.hash_table, builtin.lossy_to[i64](hole)) }
+            if cur == HASH_EMPTY { return }
+            if unsafe { ptr_load[u64](self.frame(cur as i64), 0) } == id { break }
+            hole = (hole + 1) & self.hash_mask
+        }
+        let mut cur_slot = (hole + 1) & self.hash_mask
+        while true {
+            let entry = unsafe { ptr_load[u32](self.hash_table, builtin.lossy_to[i64](cur_slot)) }
+            if entry == HASH_EMPTY {
+                unsafe { ptr_store[u32](self.hash_table, builtin.lossy_to[i64](hole), HASH_EMPTY) }
+                return
+            }
+            let entry_id = unsafe { ptr_load[u64](self.frame(entry as i64), 0) }
+            let home = self.hash_slot(entry_id)
+            let dist_hole = hole.wrapping_sub(home) & self.hash_mask
+            let dist_cur = cur_slot.wrapping_sub(home) & self.hash_mask
+            if dist_hole < dist_cur {
+                unsafe { ptr_store[u32](self.hash_table, builtin.lossy_to[i64](hole), entry) }
+                hole = cur_slot
+            }
+            cur_slot = (cur_slot + 1) & self.hash_mask
+        }
+    }
+
     // Caller holds the directory lock and has checked compatibility.
     @no_suspend
     fn attach(self, i: i64, writer: bool) -> PagePin {
@@ -208,10 +315,11 @@ impl PagePool {
         unsafe { ptr_store[u64](frame, 0, id) }
         page_store(frame, 1, 0)
         page_store(frame, 3, 0)
+        self.hash_insert(id, idx)
         page_adjust(self.ctrl, 2, 1)
         let pin = self.attach(idx, true)
         page_unlock(self.ctrl)
-        for j in 0..self.size { unsafe { ptr_store[u8](pin.data, j, 0) } }
+        let _ = unsafe { memset(pin.data, 0, self.size) }
         return Ok((id, PageWriteGuard { pin: pin }))
     }
 
@@ -219,18 +327,17 @@ impl PagePool {
     fn pin_page(self, id: PageId, writer: bool) -> Result[PagePin, PageError] {
         if id == 0 { return Err(PageError.PageNotFound) }
         page_lock(self.ctrl)
-        for i in 0..self.capacity {
+        let i = self.hash_find(id)
+        if i >= 0 {
             let frame = self.frame(i)
-            if unsafe { ptr_load[u64](frame, 0) } == id {
-                let n = page_word(frame, 1)
-                if n < 0 || (writer && n != 0) {
-                    page_unlock(self.ctrl)
-                    return Err(PageError.WriteLocked)
-                }
-                let pin = self.attach(i, writer)
+            let n = page_word(frame, 1)
+            if n < 0 || (writer && n != 0) {
                 page_unlock(self.ctrl)
-                return Ok(pin)
+                return Err(PageError.WriteLocked)
             }
+            let pin = self.attach(i, writer)
+            page_unlock(self.ctrl)
+            return Ok(pin)
         }
         page_unlock(self.ctrl)
         return Err(PageError.PageNotFound)
@@ -279,6 +386,7 @@ impl PagePool {
                 page_store(frame, 2, 0)
                 continue
             }
+            self.hash_remove(id)
             page_store(frame, 0, 0)
             page_store(frame, 1, page_word(self.ctrl, 7))
             page_store(self.ctrl, 7, i)
@@ -323,7 +431,11 @@ impl PagePin {
 
     fn copy_to(self, offset: i64, dst: []mut u8) -> Result[void, PageError] {
         let p = self.address(offset, dst.len(), 1)?
-        for i in 0..dst.len() { dst[i] = unsafe { ptr_load[u8](p, i) } }
+        if dst.len() > 0 {
+            let dst_ptr = unsafe { ptr.from_addr[*mut u8](builtin.addr(dst.as_ptr())) }
+            let src_ptr = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](p)) }
+            let _ = unsafe { memcpy(dst_ptr, src_ptr, builtin.lossy_to[usize](dst.len())) }
+        }
         return Ok(void)
     }
 }
@@ -378,7 +490,11 @@ impl PageWriteGuard {
 
     pub fn write_bytes(self, offset: i64, src: []u8) -> Result[void, PageError] {
         let p = self.pin.address(offset, src.len(), 1)?
-        for i in 0..src.len() { unsafe { ptr_store[u8](p, i, src[i]) } }
+        if src.len() > 0 {
+            let dst_ptr = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](p)) }
+            let src_ptr = unsafe { ptr.from_addr[*const u8](builtin.addr(src.as_ptr())) }
+            let _ = unsafe { memcpy(dst_ptr, src_ptr, builtin.lossy_to[usize](src.len())) }
+        }
         self.mark_dirty()
         return Ok(void)
     }
