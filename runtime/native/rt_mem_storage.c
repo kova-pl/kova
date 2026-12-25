@@ -12,6 +12,16 @@ static struct {
 
 KEEL_WASM_ABI void* keel_mem_foreign_shards(void) { return foreign_shards; }
 
+static KEEL_RT_ATOMIC(void*) kova_text_root_arena;
+KEEL_WASM_ABI void* kova_text_root_arena_load(void) {
+    return keel_rt_atomic_load(&kova_text_root_arena, memory_order_acquire);
+}
+KEEL_WASM_ABI bool kova_text_root_arena_cas(void* created) {
+    void* expected = NULL;
+    return keel_rt_atomic_cas(&kova_text_root_arena, &expected, created,
+                              memory_order_acq_rel, memory_order_acquire);
+}
+
 KEEL_WASM_ABI void keel_mem_spin_pause(void) {
 #if !defined(__wasm__)
     keel_wait_spin_pause();

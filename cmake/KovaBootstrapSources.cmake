@@ -311,6 +311,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     set(_keel_seed_cold_inputs)
     set(_keel_seed_mem_inputs)
+    set(_keel_seed_types_inputs)
     set(_keel_seed_cancel_inputs)
     set(_keel_seed_sched_inputs)
     set(_keel_seed_debug_os_inputs)
@@ -323,6 +324,13 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         add_library(keel_seed_mem_stubs OBJECT bootstrap/seed_mem_stubs.c)
         target_include_directories(keel_seed_mem_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_mem_inputs "$<TARGET_OBJECTS:keel_seed_mem_stubs>")
+        add_library(keel_seed_types_stubs OBJECT bootstrap/seed_types_stubs.c)
+        target_include_directories(keel_seed_types_stubs PRIVATE runtime/abi/include)
+        target_compile_options(keel_seed_types_stubs PRIVATE ${_keel_rt_atomic_flags})
+        if(MSVC)
+            target_compile_options(keel_seed_types_stubs PRIVATE /experimental:c11atomics)
+        endif()
+        set(_keel_seed_types_inputs "$<TARGET_OBJECTS:keel_seed_types_stubs>")
         add_library(keel_seed_cancel_stubs OBJECT bootstrap/seed_cancel_stubs.c)
         target_include_directories(keel_seed_cancel_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_cancel_inputs "$<TARGET_OBJECTS:keel_seed_cancel_stubs>")
@@ -354,6 +362,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_causal_inputs}
             ${_keel_seed_cold_inputs}
             ${_keel_seed_mem_inputs}
+            ${_keel_seed_types_inputs}
             ${_keel_seed_cancel_inputs}
             ${_keel_seed_net_inputs}
             ${_keel_seed_sched_inputs}
@@ -372,8 +381,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(kova-seed-boot bootstrap/boot_from_bc.c
         $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
-        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
-        ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
+        ${_keel_seed_types_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs}
+        ${_keel_seed_io_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} kova_llvm_bridge kova_rt)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(kova-seed-boot PRIVATE bootstrap/seed_flight_compat.c)
@@ -392,6 +401,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
             bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c
             bootstrap/seed_core_compat.c bootstrap/seed_sim_stubs.c)
+        if(NOT _keel_seed_types_inputs)
+            target_sources(kova-seed-boot PRIVATE bootstrap/seed_types_stubs.c)
+            if(MSVC)
+                target_compile_options(kova-seed-boot PRIVATE /experimental:c11atomics)
+            endif()
+        endif()
         target_include_directories(kova-seed-boot PRIVATE runtime/abi/include)
         target_compile_options(kova-seed-boot PRIVATE ${_keel_rt_atomic_flags})
     endif()
@@ -854,13 +869,13 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=2 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_types_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
                 "${_keel_seed_context_lib}"
                 "${_keel_seed_rt_core_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot kova_rt kova_crypto_rt kova_rt_compact
                 "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_types_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS

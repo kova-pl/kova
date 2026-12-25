@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# Combined C runtime after Waves 4A through 4E.
-DEFAULT_MAX_LINES = 30_876
+# Combined C runtime after Waves 4A through 4E, lowered for KOV-1735 (rt_types_core.c -> pure Kova).
+DEFAULT_MAX_LINES = 30_542
 
 
 def main():

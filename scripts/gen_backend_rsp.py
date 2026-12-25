@@ -19,6 +19,7 @@ ENTRY_OBJECTS = {
     "seed_cold_stubs.c.o", "seed_cold_stubs.c.obj",
     "seed_cancel_stubs.c.o", "seed_cancel_stubs.c.obj",
     "seed_mem_stubs.c.o", "seed_mem_stubs.c.obj",
+    "seed_types_stubs.c.o", "seed_types_stubs.c.obj",
     "seed_flight_compat.c.o", "seed_flight_compat.c.obj",
     "seed_sched_stubs.c.o", "seed_sched_stubs.c.obj",
     "seed_fs_cache_stubs.c.o", "seed_fs_cache_stubs.c.obj",

@@ -128,7 +128,10 @@ list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/manager.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/os_scheduler.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/select_abi.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/resource_abi.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/resource_abi.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_hooks_native.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_strings.kova")
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -244,7 +247,9 @@ file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" 
 # packs after Stage-1 exists so the packs do not feed back into bootstrap.
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     set(_kova_wasm_pieces "${_kova_rt_island_exports}"
-        "${_kova_rt_wasm_arena}" ${_kova_wasm_err_roots})
+        "${_kova_rt_wasm_arena}" ${_kova_wasm_err_roots}
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_hooks_wasm.kova")
     if(KOVA_RT_PURE_TYPES)
         list(APPEND _kova_wasm_pieces "${_kova_pure_micro}" "${_kova_pure_collections}"
              "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -260,7 +265,10 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
             if(variant STREQUAL "pic")
                 set(archive_mode layered)
             else()
-                list(APPEND variant_pieces "${CMAKE_CURRENT_SOURCE_DIR}/runtime/debug/sim_wasm.kova")
+                list(APPEND variant_pieces
+                    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_strings.kova"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_buf_wasm.kova"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/debug/sim_wasm.kova")
             endif()
             foreach(piece IN LISTS variant_pieces)
                 get_filename_component(stem "${piece}" NAME_WE)
@@ -331,6 +339,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_causal_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cold_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_types_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sched_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_io_stubs.c"
@@ -386,7 +395,8 @@ else()
             piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "coro_stackless" OR
             piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi" OR
             piece_name STREQUAL "fs_c_abi_exports" OR piece_name STREQUAL "host_cache_c_abi_exports" OR
-            piece_name STREQUAL "net_c_abi_exports" OR piece_name STREQUAL "http_c_abi_exports"))
+            piece_name STREQUAL "net_c_abi_exports" OR piece_name STREQUAL "http_c_abi_exports" OR
+            piece_name STREQUAL "types_text_core" OR piece_name STREQUAL "types_json_strings"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
