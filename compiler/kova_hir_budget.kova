@@ -1,0 +1,1771 @@
+//! Function-level `@budget(...)` static analyzer and runtime guard injector (RFC-0028).
+//!
+//! Enforces:
+//! - `E0290`: `@budget(max_heap_allocs: 0)` compile-time zero-allocation check integrated with
+//!   whole-call-graph `HIR_EFF_MAY_ALLOC` effect analysis, static rejection when guaranteed
+//!   allocations exceed `N > 0`, fail-closed rejection of recursive or dynamically-allocating
+//!   callees under `N > 0`, and pure-HIR runtime counter guard injection for direct dynamic
+//!   allocations under `N > 0`.
+//! - `E0291`: `@budget(max_stack_bytes: B)` static local + generic-substituted + call-graph
+//!   stack frame size estimation, rejecting large stack buffers and unbounded recursion unless
+//!   `allow_recursion: true` is explicitly specified.
+//!
+//! Statically proved `max_heap_allocs: 0` and `max_stack_bytes: B` budgets emit zero
+//! runtime instructions.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import std.collections.{HashMap, HashSet, Vec}
+import std.text.{starts_with}
+
+const BUDGET_BASE_FRAME_BYTES: i64 = 16
+const BUDGET_MAX_BYTES_CLAMP: i64 = 1073741824
+
+struct BudgetSpec {
+    fn_id: DefId,
+    fn_span: AstSpan,
+    ann_span: AstSpan,
+    has_test: bool,
+    has_max_heap: bool,
+    max_heap_allocs: i64,
+    has_max_stack: bool,
+    max_stack_bytes: i64,
+    allow_recursion: bool,
+    is_valid: bool,
+    err_msg: String,
+}
+
+struct BudgetLayout {
+    size: i64,
+    align: i64,
+}
+
+struct BudgetTok {
+    kind: i64,
+    text: String,
+}
+
+fn budget_span_eq(a: AstSpan, b: AstSpan) -> bool {
+    return a.file_id == b.file_id && a.tok_start == b.tok_start && a.tok_end == b.tok_end
+}
+
+fn budget_suppress_legacy_e0803(hir: TypedHir, fn_span: AstSpan) -> void {
+    let mut kept = Vec[HirDiag].with_capacity(hir.diags.items.len())
+    let mut removed = false
+    let mut i: i64 = 0
+    while i < hir.diags.items.len() {
+        let d = hir.diags.items.index_get(i)
+        if str_eq(d.code, "E0803") && budget_span_eq(d.span, fn_span) &&
+           starts_with(d.msg, "expected @budget(max_heap_allocs: 0)") {
+            removed = true
+        } else {
+            kept.push(d)
+        }
+        i += 1
+    }
+    if !removed { return }
+    let items = hir.diags.items
+    items.clear()
+    let kept_slice = kept.as_slice()
+    let mut k: i64 = 0
+    while k < kept_slice.len() {
+        items.push(kept_slice[k])
+        k += 1
+    }
+}
+
+fn budget_collect_ann_tokens(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann: AstNode,
+                             mut out: Vec[BudgetTok]) -> void {
+    if ann.flags == 0 { return }
+    if let Some(st) = stream_opt {
+        let mut k = hir_i64(ann.data1)
+        let end = hir_i64(ann.data2)
+        while k < end && k < st.len() {
+            let tk = st.kinds.index_get(k)
+            if tk != TOK_COMMENT {
+                out.push(BudgetTok { kind: tk, text: st.texts.index_get(k) })
+            }
+            k += 1
+        }
+        return
+    }
+    if ann.data3 == AST_NONE { return }
+    let raw = arena.str_at(ann.data3)
+    let n = str_len(raw)
+    let mut pos: i64 = 0
+    while pos < n {
+        while pos < n && str_at(raw, pos) == 32 { pos += 1 }
+        if pos >= n { break }
+        let start = pos
+        while pos < n && str_at(raw, pos) != 32 { pos += 1 }
+        let piece = str_slice(raw, start, pos)
+        let tk = if str_eq(piece, ":") { TOK_COLON }
+            else if str_eq(piece, ",") { TOK_COMMA }
+            else if str_eq(piece, "=") { TOK_EQ }
+            else if str_at(piece, 0) >= 48 && str_at(piece, 0) <= 57 { TOK_INT }
+            else { TOK_IDENT }
+        out.push(BudgetTok { kind: tk, text: piece })
+    }
+}
+
+fn budget_parse_spec(arena: AstArena, stream_opt: Option[SyntaxTokenStream], fn_id: DefId,
+                     fn_span: AstSpan, ann: AstNode, has_test: bool) -> BudgetSpec {
+    let mut spec = BudgetSpec {
+        fn_id: fn_id,
+        fn_span: fn_span,
+        ann_span: ann.span,
+        has_test: has_test,
+        has_max_heap: false,
+        max_heap_allocs: -1,
+        has_max_stack: false,
+        max_stack_bytes: -1,
+        allow_recursion: false,
+        is_valid: false,
+        err_msg: "",
+    }
+    let mut toks = Vec[BudgetTok].with_capacity(16)
+    budget_collect_ann_tokens(arena, stream_opt, ann, mut toks)
+    let ts = toks.as_slice()
+    if ts.len() == 0 {
+        spec.err_msg = "@budget requires at least one constraint (`max_heap_allocs` or `max_stack_bytes`)"
+        return spec
+    }
+    let mut i: i64 = 0
+    let mut saw_allow_rec = false
+    while i < ts.len() {
+        let key_tok = ts[i]
+        if key_tok.kind != TOK_IDENT {
+            spec.err_msg = "expected `@budget` option name (e.g. `max_heap_allocs`, `max_stack_bytes`, `allow_recursion`)"
+            return spec
+        }
+        if i + 2 >= ts.len() || ts[i + 1].kind != TOK_COLON {
+            spec.err_msg = "expected `:` and value after `@budget` key `" + key_tok.text + "`"
+            return spec
+        }
+        let val_tok = ts[i + 2]
+        if str_eq(key_tok.text, "max_heap_allocs") {
+            if spec.has_max_heap {
+                spec.err_msg = "duplicate `max_heap_allocs` option in `@budget`"
+                return spec
+            }
+            if val_tok.kind != TOK_INT {
+                spec.err_msg = "`max_heap_allocs` in `@budget` requires a non-negative integer literal"
+                return spec
+            }
+            let Some(v) = hir_parse_int_literal(val_tok.text) else {
+                spec.err_msg = "invalid integer literal for `max_heap_allocs` in `@budget`"
+                return spec
+            }
+            if v < 0 {
+                spec.err_msg = "`max_heap_allocs` in `@budget` must be non-negative"
+                return spec
+            }
+            spec.has_max_heap = true
+            spec.max_heap_allocs = v
+        } else if str_eq(key_tok.text, "max_stack_bytes") {
+            if spec.has_max_stack {
+                spec.err_msg = "duplicate `max_stack_bytes` option in `@budget`"
+                return spec
+            }
+            if val_tok.kind != TOK_INT {
+                spec.err_msg = "`max_stack_bytes` in `@budget` requires a non-negative integer literal"
+                return spec
+            }
+            let Some(v) = hir_parse_int_literal(val_tok.text) else {
+                spec.err_msg = "invalid integer literal for `max_stack_bytes` in `@budget`"
+                return spec
+            }
+            if v < 0 {
+                spec.err_msg = "`max_stack_bytes` in `@budget` must be non-negative"
+                return spec
+            }
+            spec.has_max_stack = true
+            spec.max_stack_bytes = v
+        } else if str_eq(key_tok.text, "allow_recursion") {
+            if saw_allow_rec {
+                spec.err_msg = "duplicate `allow_recursion` option in `@budget`"
+                return spec
+            }
+            if str_eq(val_tok.text, "true") {
+                spec.allow_recursion = true
+            } else if str_eq(val_tok.text, "false") {
+                spec.allow_recursion = false
+            } else {
+                spec.err_msg = "`allow_recursion` in `@budget` requires `true` or `false`"
+                return spec
+            }
+            saw_allow_rec = true
+        } else {
+            spec.err_msg = "unknown `@budget` option `" + key_tok.text + "`; expected `max_heap_allocs`, `max_stack_bytes`, or `allow_recursion`"
+            return spec
+        }
+        i += 3
+        if i < ts.len() {
+            if ts[i].kind != TOK_COMMA {
+                spec.err_msg = "expected `,` between `@budget` options"
+                return spec
+            }
+            i += 1
+        }
+    }
+    if !spec.has_max_heap && !spec.has_max_stack {
+        spec.err_msg = "@budget must specify `max_heap_allocs` and/or `max_stack_bytes`"
+        return spec
+    }
+    spec.is_valid = true
+    return spec
+}
+
+fn budget_find_ann(arena: AstArena, ann_list: u32, target: String) -> Option[AstNode] {
+    if ann_list == AST_NONE { return None }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return None }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), target) {
+            return Some(ann)
+        }
+        i += 1
+    }
+    return None
+}
+
+fn budget_decl_ann_list(arena: AstArena, decl: AstNode) -> u32 {
+    if decl.kind == AST_STRUCT_DECL || decl.kind == AST_ENUM_DECL ||
+       decl.kind == AST_TRAIT_DECL || decl.kind == AST_FN_DECL {
+        return arena.extra_at(hir_u32(hir_i64(decl.data1)))
+    }
+    if decl.kind == AST_IMPL_DECL {
+        return arena.extra_at(hir_u32(hir_i64(decl.data0)))
+    }
+    return AST_NONE
+}
+
+// Clear legacy E0803 on valid function-level `@budget(...)` before `hir_eval_const_fn_globals`.
+pub fn hir_budget_prepare(asts: HirAstList, streams: HirStreamList,
+                          hir: TypedHir, ctx: HirResolveContext) -> TypedHir {
+    let mut pi: i64 = 0
+    while pi < ctx.pending_bodies.len() {
+        let pb = ctx.pending_bodies.index_get(pi)
+        if pb.file_idx < asts.len() {
+            let arena = asts.index_get(pb.file_idx)
+            let stream_opt: Option[SyntaxTokenStream] = if pb.file_idx < streams.len() {
+                Some(streams.index_get(pb.file_idx))
+            } else {
+                arena.reflection_tokens
+            }
+            let fn_ast = arena.node(pb.ast_fn_node)
+            if fn_ast.kind == AST_FN_DECL {
+                let hdr = hir_i64(fn_ast.data1)
+                let ann_list = arena.extra_at(hir_u32(hdr))
+                if let Some(bann) = budget_find_ann(arena, ann_list, "budget") {
+                    let has_test = budget_find_ann(arena, ann_list, "test").is_some()
+                    let spec = budget_parse_spec(arena, stream_opt, pb.fn_def_id, fn_ast.span, bann, has_test)
+                    if spec.is_valid || !has_test {
+                        budget_suppress_legacy_e0803(hir, fn_ast.span)
+                    }
+                }
+            }
+        }
+        pi += 1
+    }
+    return hir
+}
+
+// ── Heap Allocation Classification ────────────────────────────────────────────
+
+fn budget_strip_mono(raw: String) -> String {
+    let n = str_len(raw)
+    let mut i: i64 = 0
+    while i + 2 < n {
+        if str_at(raw, i) == 36 && str_at(raw, i + 1) == 109 && str_at(raw, i + 2) == 36 {
+            return str_slice(raw, 0, i)
+        }
+        i += 1
+    }
+    return raw
+}
+
+fn budget_last_segment(s: String) -> String {
+    let n = str_len(s)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(s, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot < 0 { return s }
+    return str_slice(s, last_dot + 1, n)
+}
+
+fn budget_prev_segment(s: String) -> String {
+    let n = str_len(s)
+    let mut last_dot: i64 = -1
+    let mut prev_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(s, i) == 46 {
+            prev_dot = last_dot
+            last_dot = i
+        }
+        i += 1
+    }
+    if last_dot <= 0 { return "" }
+    return str_slice(s, prev_dot + 1, last_dot)
+}
+
+fn budget_is_heap_container(owner: String) -> bool {
+    return str_eq(owner, "Vec") || str_eq(owner, "Bytes") || str_eq(owner, "HashMap") ||
+           str_eq(owner, "HashSet") || str_eq(owner, "String") || str_eq(owner, "Buf") ||
+           str_eq(owner, "Box") || str_eq(owner, "Arc") || str_eq(owner, "Rc") ||
+           str_eq(owner, "DomainVec") || str_eq(owner, "DomainMap") ||
+           str_eq(owner, "BTreeMap") || str_eq(owner, "BTreeSet") ||
+           str_eq(owner, "IndexMap") || str_eq(owner, "Deque") ||
+           str_eq(owner, "ArenaMgr") || str_eq(owner, "PoolMgr") || str_eq(owner, "ScopeArena")
+}
+
+// Returns: 0 = non-allocating, 1 = unconditional heap allocation, 2 = grow-on-demand heap allocation.
+fn budget_classify_call_name(owner_raw: String, name_raw: String) -> i64 {
+    let name = budget_strip_mono(name_raw)
+    let method = budget_last_segment(name)
+    let mut owner = budget_strip_mono(owner_raw)
+    if str_eq(owner, "") {
+        owner = budget_prev_segment(name)
+    } else {
+        owner = budget_last_segment(owner)
+    }
+
+    if str_eq(method, "malloc") || str_eq(method, "calloc") || str_eq(method, "realloc") ||
+       str_eq(method, "aligned_alloc") || str_eq(method, "heap_alloc") ||
+       str_eq(method, "alloc_bytes") || str_eq(method, "alloc_raw") ||
+       str_eq(method, "strdup") || str_eq(method, "strndup") {
+        return 1
+    }
+    if budget_is_heap_container(owner) {
+        if str_eq(method, "with_capacity") || str_eq(method, "from_str") ||
+           str_eq(method, "from_slice") || str_eq(method, "from_bytes") ||
+           str_eq(method, "from_utf8") || str_eq(method, "clone") ||
+           str_eq(method, "to_string") || str_eq(method, "to_owned") ||
+           str_eq(method, "to_vec") || str_eq(method, "alloc") {
+            return 1
+        }
+        if str_eq(method, "new") &&
+           (str_eq(owner, "Box") || str_eq(owner, "Arc") || str_eq(owner, "Rc") ||
+            str_eq(owner, "HashMap") || str_eq(owner, "HashSet") || str_eq(owner, "Buf") ||
+            str_eq(owner, "ArenaMgr") || str_eq(owner, "PoolMgr")) {
+            return 1
+        }
+        if str_eq(method, "push") || str_eq(method, "push_byte") || str_eq(method, "push_str") ||
+           str_eq(method, "append") || str_eq(method, "append_str") || str_eq(method, "extend") ||
+           str_eq(method, "reserve") || str_eq(method, "insert") || str_eq(method, "resize") ||
+           str_eq(method, "try_push") || str_eq(method, "grow") {
+            return 2
+        }
+    }
+    if str_eq(method, "format") || str_eq(method, "fmt_i64") || str_eq(method, "fmt_u64") ||
+       str_eq(method, "to_string") {
+        return 1
+    }
+    return 0
+}
+
+fn budget_call_display_name(hir: TypedHir, e: HirExpr) -> String {
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        if e.data3 != HIR_NONE { return hir.pool.sym_text(e.data3) }
+        return "<builtin>"
+    }
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        if hir_i64(e.data3) < hir.trait_methods.len() {
+            return hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(e.data3)).name_sym)
+        }
+        return "<trait-method>"
+    }
+    if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+        let f = hir.funcs.index_get(hir_i64(e.data0))
+        let nm = hir.pool.sym_text(f.name_sym)
+        if f.owner_type_id != HIR_NONE {
+            return hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym) + "." + nm
+        }
+        return nm
+    }
+    return "<call>"
+}
+
+fn budget_classify_call_expr(hir: TypedHir, e: HirExpr) -> i64 {
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        if e.data3 == HIR_NONE { return 0 }
+        return budget_classify_call_name("", hir.pool.sym_text(e.data3))
+    }
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        if hir_i64(e.data3) >= hir.trait_methods.len() { return 0 }
+        let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+        let nm = hir.pool.sym_text(tm.name_sym)
+        if str_eq(nm, "clone") || str_eq(nm, "to_string") { return 1 }
+        return 0
+    }
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return 0 }
+    let f = hir.funcs.index_get(hir_i64(e.data0))
+    let nm = hir.pool.sym_text(f.name_sym)
+    let owner = if f.owner_type_id != HIR_NONE {
+        hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
+    } else {
+        ""
+    }
+    return budget_classify_call_name(owner, nm)
+}
+
+fn budget_call_receiver_local(hir: TypedHir, e: HirExpr) -> u32 {
+    if e.kind != HIR_EXPR_METHOD_CALL || e.data2 == 0 { return HIR_NONE }
+    let recv_id = hir.extra_u32.index_get(hir_i64(e.data1))
+    if recv_id == HIR_NONE || hir_i64(recv_id) >= hir.exprs.len() { return HIR_NONE }
+    let recv = hir.exprs.index_get(hir_i64(recv_id))
+    if recv.kind == HIR_EXPR_LOCAL { return recv.data0 }
+    return HIR_NONE
+}
+
+fn budget_is_single_push_method(hir: TypedHir, e: HirExpr) -> bool {
+    if e.kind != HIR_EXPR_METHOD_CALL { return false }
+    let dname = budget_strip_mono(budget_call_display_name(hir, e))
+    let m = budget_last_segment(dname)
+    return str_eq(m, "push") || str_eq(m, "push_byte") || str_eq(m, "try_push")
+}
+
+// Returns constant integer capacity C > 0 for `*.with_capacity(C)`, else -1.
+fn budget_const_with_capacity(hir: TypedHir, expr_id: ExprId) -> i64 {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return -1 }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { return -1 }
+    let dname = budget_strip_mono(budget_call_display_name(hir, e))
+    if !str_eq(budget_last_segment(dname), "with_capacity") { return -1 }
+    if e.data2 < 1 { return -1 }
+    let cap_arg = hir.extra_u32.index_get(hir_i64(e.data1) + hir_i64(e.data2) - 1)
+    if cap_arg == HIR_NONE || hir_i64(cap_arg) >= hir.exprs.len() { return -1 }
+    let ce = hir.exprs.index_get(hir_i64(cap_arg))
+    if ce.kind != HIR_EXPR_INT { return -1 }
+    let Some(v) = hir_parse_int_literal(hir.pool.sym_text(ce.data0)) else { return -1 }
+    if v <= 0 { return -1 }
+    return v
+}
+
+fn budget_map_get(m: HashMap[i64, i64], key: i64, fallback: i64) -> i64 {
+    if let Some(s) = m.get(key) { return s[0] }
+    return fallback
+}
+
+// ── Type Layout Estimation (with Generic Type Argument Substitution) ──────────
+
+fn budget_align_up(offset: i64, align: i64) -> i64 {
+    let a = if align <= 1 { 1 } else { align }
+    let rem = offset % a
+    if rem == 0 { return offset }
+    let added = offset + (a - rem)
+    if added > BUDGET_MAX_BYTES_CLAMP || added < offset { return BUDGET_MAX_BYTES_CLAMP }
+    return added
+}
+
+fn budget_saturating_add(a: i64, b: i64) -> i64 {
+    if a >= BUDGET_MAX_BYTES_CLAMP || b >= BUDGET_MAX_BYTES_CLAMP { return BUDGET_MAX_BYTES_CLAMP }
+    let s = a + b
+    if s > BUDGET_MAX_BYTES_CLAMP || s < a { return BUDGET_MAX_BYTES_CLAMP }
+    return s
+}
+
+fn budget_saturating_mul(a: i64, b: i64) -> i64 {
+    if a <= 0 || b <= 0 { return 0 }
+    if a >= BUDGET_MAX_BYTES_CLAMP || b >= BUDGET_MAX_BYTES_CLAMP { return BUDGET_MAX_BYTES_CLAMP }
+    if a > BUDGET_MAX_BYTES_CLAMP / b { return BUDGET_MAX_BYTES_CLAMP }
+    return a * b
+}
+
+fn budget_type_layout_with_args(hir: TypedHir, ty: TypeId, ptr_size: i64,
+                                targ_layouts: []BudgetLayout, depth: i64) -> BudgetLayout {
+    if ty == HIR_NONE || ty == HIR_TID_VOID || ty == HIR_TID_ERROR || depth > 24 {
+        return BudgetLayout { size: 0, align: 1 }
+    }
+    let row = hir.pool.type_row(ty)
+    let k = row.kind
+    if k == HIR_TY_PARAM && !str_starts_with(hir.pool.sym_text(row.name_sym), "$const$") {
+        let idx = hir_i64(row.first)
+        if idx >= 0 && idx < targ_layouts.len() {
+            return targ_layouts[idx]
+        }
+        return BudgetLayout { size: ptr_size, align: ptr_size }
+    }
+    if k == HIR_TY_VOID { return BudgetLayout { size: 0, align: 1 } }
+    if k == HIR_TY_BOOL || k == HIR_TY_I8 || k == HIR_TY_U8 { return BudgetLayout { size: 1, align: 1 } }
+    if k == HIR_TY_I16 || k == HIR_TY_U16 { return BudgetLayout { size: 2, align: 2 } }
+    if k == HIR_TY_I32 || k == HIR_TY_U32 || k == HIR_TY_F32 || k == HIR_TY_CHAR {
+        return BudgetLayout { size: 4, align: 4 }
+    }
+    if k == HIR_TY_I64 || k == HIR_TY_U64 || k == HIR_TY_F64 { return BudgetLayout { size: 8, align: 8 } }
+    if k == HIR_TY_I128 || k == HIR_TY_U128 { return BudgetLayout { size: 16, align: 16 } }
+    if k == HIR_TY_ISIZE || k == HIR_TY_USIZE || k == HIR_TY_PTR || k == HIR_TY_PTR_MUT ||
+       k == HIR_TY_REF || k == HIR_TY_FNPTR {
+        return BudgetLayout { size: ptr_size, align: ptr_size }
+    }
+    if k == HIR_TY_STRING || k == HIR_TY_BYTES || k == HIR_TY_SLICE || k == HIR_TY_SLICE_MUT ||
+       k == HIR_TY_DYN || k == HIR_TY_CLOSURE {
+        return BudgetLayout { size: ptr_size * 2, align: ptr_size }
+    }
+    if k == HIR_TY_ARRAY {
+        if (row.second & 2147483648) != 0 {
+            return BudgetLayout { size: ptr_size, align: ptr_size }
+        }
+        let elem = budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
+        let stride = budget_align_up(elem.size, elem.align)
+        return BudgetLayout { size: budget_saturating_mul(stride, hir_i64(row.second)), align: elem.align }
+    }
+    if k == HIR_TY_MAYBE_UNINIT {
+        return budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
+    }
+    if k == HIR_TY_OPT {
+        let inner = budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
+        let a = if inner.align > 1 { inner.align } else { 1 }
+        let payload_off = budget_align_up(1, a)
+        return BudgetLayout { size: budget_align_up(budget_saturating_add(payload_off, inner.size), a), align: a }
+    }
+    if k == HIR_TY_RES {
+        let ok_l = budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
+        let err_l = budget_type_layout_with_args(hir, row.second, ptr_size, targ_layouts, depth + 1)
+        let a = if ok_l.align >= err_l.align { ok_l.align } else { err_l.align }
+        let sz = if ok_l.size >= err_l.size { ok_l.size } else { err_l.size }
+        let payload_off = budget_align_up(1, a)
+        return BudgetLayout { size: budget_align_up(budget_saturating_add(payload_off, sz), a), align: a }
+    }
+    if k == HIR_TY_TUPLE {
+        let mut off: i64 = 0
+        let mut max_a: i64 = 1
+        let mut ti: i64 = 0
+        while ti < hir_i64(row.extra_len) {
+            let ety = hir.pool.extra_u32.index_get(hir_i64(row.extra_start) + ti)
+            let el = budget_type_layout_with_args(hir, ety, ptr_size, targ_layouts, depth + 1)
+            if el.align > max_a { max_a = el.align }
+            off = budget_align_up(off, el.align)
+            off = budget_saturating_add(off, el.size)
+            ti += 1
+        }
+        return BudgetLayout { size: budget_align_up(off, max_a), align: max_a }
+    }
+    if k == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        // Compute concrete layouts for each generic argument in the outer scope so nested
+        // compound instantiations (e.g. Outer[T] -> Inner[[T; 4096]]) never capture outer params.
+        let mut sub_layouts = Vec[BudgetLayout].with_capacity(hir_i64(row.extra_len))
+        let mut ai: i64 = 0
+        while ai < hir_i64(row.extra_len) {
+            let raw_arg = hir.pool.extra_u32.index_get(hir_i64(row.extra_start) + ai)
+            sub_layouts.push(budget_type_layout_with_args(hir, raw_arg, ptr_size, targ_layouts, depth + 1))
+            ai += 1
+        }
+        let sub_slice = sub_layouts.as_slice()
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        let mut off: i64 = 0
+        let mut max_a: i64 = if row.align > 0 { hir_i64(row.align) } else { 1 }
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fl = budget_type_layout_with_args(hir, fd.type_id, ptr_size, sub_slice, depth + 1)
+            if fl.align > max_a { max_a = fl.align }
+            off = budget_align_up(off, fl.align)
+            off = budget_saturating_add(off, fl.size)
+            fi += 1
+        }
+        return BudgetLayout { size: budget_align_up(off, max_a), align: max_a }
+    }
+    if k == HIR_TY_ENUM && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        let mut sub_layouts = Vec[BudgetLayout].with_capacity(hir_i64(row.extra_len))
+        let mut ai: i64 = 0
+        while ai < hir_i64(row.extra_len) {
+            let raw_arg = hir.pool.extra_u32.index_get(hir_i64(row.extra_start) + ai)
+            sub_layouts.push(budget_type_layout_with_args(hir, raw_arg, ptr_size, targ_layouts, depth + 1))
+            ai += 1
+        }
+        let sub_slice = sub_layouts.as_slice()
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        let mut max_payload: i64 = 0
+        let mut max_a: i64 = 4
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut poff: i64 = 0
+            let mut pi: i64 = 0
+            while pi < hir_i64(vd.payload_len) {
+                let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                let pl = budget_type_layout_with_args(hir, pty, ptr_size, sub_slice, depth + 1)
+                if pl.align > max_a { max_a = pl.align }
+                poff = budget_align_up(poff, pl.align)
+                poff = budget_saturating_add(poff, pl.size)
+                pi += 1
+            }
+            if poff > max_payload { max_payload = poff }
+            vi += 1
+        }
+        if max_payload == 0 { return BudgetLayout { size: 4, align: 4 } }
+        let tag_end = budget_align_up(4, max_a)
+        return BudgetLayout { size: budget_align_up(budget_saturating_add(tag_end, max_payload), max_a), align: max_a }
+    }
+    return BudgetLayout { size: ptr_size, align: ptr_size }
+}
+
+fn budget_type_layout(hir: TypedHir, ty: TypeId, ptr_size: i64) -> BudgetLayout {
+    let empty = Vec[BudgetLayout].new()
+    return budget_type_layout_with_args(hir, ty, ptr_size, empty.as_slice(), 0)
+}
+
+// ── Per-Function Static Heap & Control-Flow Scan ──────────────────────────────
+
+struct FnScanAccum {
+    direct_may_alloc: bool,
+    direct_uncond_allocs: i64,
+    direct_max_allocs: i64,
+    direct_unbounded: bool,
+    has_unbounded_indirect: bool,
+    reason: String,
+    anon_array_bytes: i64,
+    may_exit: bool,
+}
+
+fn budget_record_alloc(mut acc: FnScanAccum, uncond: bool, in_loop: bool,
+                       kind: i64, desc: String) -> FnScanAccum {
+    acc.direct_may_alloc = true
+    if str_eq(acc.reason, "") { acc.reason = desc }
+    if in_loop {
+        acc.direct_unbounded = true
+    } else if uncond && kind == 1 {
+        acc.direct_uncond_allocs += 1
+        acc.direct_max_allocs += 1
+    } else {
+        acc.direct_max_allocs += 1
+    }
+    return acc
+}
+
+fn budget_scan_exprs(hir: TypedHir, start: u32, count: u32, uncond: bool, in_loop: bool,
+                     ptr_size: i64, bound_to_local: bool, mut acc: FnScanAccum,
+                     mut uncond_callees: Vec[u32], mut all_callees: Vec[u32]) -> FnScanAccum {
+    let mut still_uncond = uncond
+    let mut i: i64 = 0
+    while i < hir_i64(count) {
+        let eid = hir.extra_u32.index_get(hir_i64(start) + i)
+        acc = budget_scan_expr(hir, eid, still_uncond, in_loop, ptr_size, bound_to_local, acc, mut uncond_callees, mut all_callees)
+        if acc.may_exit { still_uncond = false }
+        i += 1
+    }
+    return acc
+}
+
+fn budget_scan_expr(hir: TypedHir, id: ExprId, uncond: bool, in_loop: bool, ptr_size: i64,
+                    bound_to_local: bool, mut acc: FnScanAccum, mut uncond_callees: Vec[u32],
+                    mut all_callees: Vec[u32]) -> FnScanAccum {
+    if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return acc }
+    let e = hir.exprs.index_get(hir_i64(id))
+    let k = e.kind
+    if k == HIR_EXPR_NEW {
+        acc = budget_record_alloc(acc, uncond, in_loop, 1, "`new` heap allocation")
+        return budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_TEMPLATE {
+        acc = budget_record_alloc(acc, uncond, in_loop, 1, "string template formatting allocation")
+        return budget_scan_exprs(hir, e.data0, e.data1, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_CLOSURE {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+            let cl = hir.closures.index_get(hir_i64(e.data0))
+            if cl.capture_len > 0 {
+                acc = budget_record_alloc(acc, uncond, in_loop, 1, "capturing closure environment allocation")
+            }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        acc = budget_scan_exprs(hir, e.data1, e.data2, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        let call_uncond = uncond && !acc.may_exit
+        let cls = budget_classify_call_expr(hir, e)
+        if cls == 1 {
+            let dname = budget_call_display_name(hir, e)
+            acc = budget_record_alloc(acc, call_uncond, in_loop, 1, "heap-allocating call `" + dname + "`")
+        } else if cls == 2 {
+            let dname = budget_call_display_name(hir, e)
+            acc = budget_record_alloc(acc, call_uncond, in_loop, 2, "potentially allocating call `" + dname + "`")
+        }
+        if (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+           e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            all_callees.push(e.data0)
+            if call_uncond && !in_loop {
+                uncond_callees.push(e.data0)
+            } else if in_loop {
+                let callee = hir.funcs.index_get(hir_i64(e.data0))
+                if (callee.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                    acc.direct_unbounded = true
+                }
+            }
+        } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            if cls > 0 && in_loop { acc.direct_unbounded = true }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_INDIRECT_CALL {
+        acc = budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        acc = budget_scan_exprs(hir, e.data1, e.data2, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            let cty = hir.pool.type_row(hir.exprs.index_get(hir_i64(e.data0)).type_id)
+            if (cty.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 {
+                acc = budget_record_alloc(acc, false, in_loop, 2, "indirect call without `@no_alloc`")
+                acc.direct_unbounded = true
+                acc.has_unbounded_indirect = true
+            }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        acc = budget_scan_expr(hir, e.data1, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        let rhs_uncond = if op == TOK_ANDAND || op == TOK_OROR { false } else { uncond && !acc.may_exit }
+        acc = budget_scan_expr(hir, e.data2, rhs_uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        if op == TOK_PLUS && e.type_id == HIR_TID_STRING {
+            acc = budget_record_alloc(acc, uncond && !acc.may_exit, in_loop, 1, "string concatenation `+`")
+        }
+        return acc
+    }
+    if k == HIR_EXPR_FIELD_OP {
+        acc = budget_scan_expr(hir, e.data1, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        return budget_scan_expr(hir, e.data2, uncond && !acc.may_exit, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
+        return budget_scan_block(hir, e.data0, uncond, in_loop, ptr_size, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_IF {
+        acc = budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        acc = budget_scan_block(hir, e.data1, false, in_loop, ptr_size, acc, mut uncond_callees, mut all_callees)
+        acc = budget_scan_expr(hir, e.data2, false, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        return acc
+    }
+    if k == HIR_EXPR_MATCH {
+        acc = budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            acc = budget_scan_expr(hir, hir.extra_u32.index_get(arm + 1), false, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            acc = budget_scan_expr(hir, hir.extra_u32.index_get(arm + 2), false, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            i += 1
+        }
+        return acc
+    }
+    if k == HIR_EXPR_TRY {
+        acc = budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        acc.may_exit = true
+        return acc
+    }
+    if k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
+        acc = budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        acc = budget_scan_expr(hir, e.data1, false, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        return acc
+    }
+    if k == HIR_EXPR_INDEX {
+        acc = budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        acc = budget_scan_expr(hir, e.data1, uncond && !acc.may_exit, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            acc = budget_scan_expr(hir, e.data2, uncond && !acc.may_exit, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        }
+        return acc
+    }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_FIELD {
+        return budget_scan_expr(hir, e.data0, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_UNARY {
+        return budget_scan_expr(hir, e.data1, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_STRUCT_LIT {
+        return budget_scan_exprs(hir, e.data1, e.data2, uncond, in_loop, ptr_size, bound_to_local, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            return budget_scan_exprs(hir, e.data1, e.data2, uncond, in_loop, ptr_size, bound_to_local, acc, mut uncond_callees, mut all_callees)
+        }
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let tag = hir.pool.sym_text(e.data0)
+            if e.data2 == 1 || (ek == HIR_TY_OPT && str_eq(tag, "Some")) ||
+               (ek == HIR_TY_RES && (str_eq(tag, "Ok") || str_eq(tag, "Err"))) {
+                return budget_scan_expr(hir, e.data1, uncond, in_loop, ptr_size, bound_to_local, acc, mut uncond_callees, mut all_callees)
+            }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_ARRAY_LIT {
+        if !bound_to_local {
+            let al = budget_type_layout(hir, e.type_id, ptr_size)
+            acc.anon_array_bytes = budget_saturating_add(acc.anon_array_bytes, al.size)
+        }
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return budget_scan_expr(hir, e.data2, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        }
+        return budget_scan_exprs(hir, e.data0, e.data1, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_TUPLE_LIT {
+        return budget_scan_exprs(hir, e.data0, e.data1, uncond, in_loop, ptr_size, bound_to_local, acc, mut uncond_callees, mut all_callees)
+    }
+    if k == HIR_EXPR_SUSPEND {
+        return budget_scan_exprs(hir, e.data1, e.data2, uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+    }
+    return acc
+}
+
+fn budget_scan_block(hir: TypedHir, blk_id: u32, uncond: bool, in_loop: bool,
+                     ptr_size: i64, mut acc: FnScanAccum, mut uncond_callees: Vec[u32],
+                     mut all_callees: Vec[u32]) -> FnScanAccum {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return acc }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut still_uncond = uncond
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        let prev_exit = acc.may_exit
+        acc.may_exit = false
+        if st.kind == HIR_STMT_LET {
+            acc = budget_scan_expr(hir, st.data1, still_uncond, in_loop, ptr_size, true, acc, mut uncond_callees, mut all_callees)
+            if st.data3 != HIR_NONE {
+                acc = budget_scan_block(hir, st.data3, false, in_loop, ptr_size, acc, mut uncond_callees, mut all_callees)
+                still_uncond = false
+                acc.may_exit = true
+            }
+        } else if st.kind == HIR_STMT_ASSIGN {
+            acc = budget_scan_expr(hir, st.data1, still_uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            acc = budget_scan_expr(hir, st.data2, still_uncond && !acc.may_exit, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            if hir_i64(st.data0) == TOK_PLUS_EQ &&
+               st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() &&
+               hir.exprs.index_get(hir_i64(st.data1)).type_id == HIR_TID_STRING {
+                acc = budget_record_alloc(acc, still_uncond && !acc.may_exit, in_loop, 1, "string append `+=`")
+            }
+        } else if st.kind == HIR_STMT_WHILE {
+            acc = budget_scan_expr(hir, st.data0, false, true, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            acc = budget_scan_block(hir, st.data1, false, true, ptr_size, acc, mut uncond_callees, mut all_callees)
+            still_uncond = false
+        } else if st.kind == HIR_STMT_FOR {
+            acc = budget_scan_expr(hir, st.data0, still_uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            acc = budget_scan_expr(hir, st.data2, still_uncond && !acc.may_exit, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            acc = budget_scan_block(hir, st.data1, false, true, ptr_size, acc, mut uncond_callees, mut all_callees)
+            still_uncond = false
+        } else if st.kind == HIR_STMT_RETURN {
+            acc = budget_scan_expr(hir, st.data0, still_uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+            still_uncond = false
+            acc.may_exit = true
+        } else if st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
+            still_uncond = false
+            acc.may_exit = true
+        } else if st.kind == HIR_STMT_DEFER {
+            acc = budget_scan_expr(hir, st.data0, still_uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        } else if st.kind == HIR_STMT_ERRDEFER {
+            acc = budget_scan_expr(hir, st.data0, false, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        } else if st.kind == HIR_STMT_EXPR {
+            acc = budget_scan_expr(hir, st.data0, still_uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+        }
+        if acc.may_exit { still_uncond = false }
+        acc.may_exit = prev_exit || acc.may_exit
+        i += 1
+    }
+    return budget_scan_expr(hir, blk.tail_expr, still_uncond, in_loop, ptr_size, false, acc, mut uncond_callees, mut all_callees)
+}
+
+// ── Call-Graph Stack Frame & Recursion DFS ────────────────────────────────────
+
+struct StackDfsMeta {
+    found_cycle: bool,
+    cycle_fn_name: String,
+    allow_recursion: bool,
+}
+
+fn budget_stack_dfs(hir: TypedHir, u: i64, own_frames: []i64,
+                    edge_starts: []i64, edge_lens: []i64, edge_targets: []u32,
+                    mut color: Vec[u8], mut memo: Vec[i64], mut meta: StackDfsMeta) -> (i64, StackDfsMeta) {
+    if u < 0 || u >= color.len() { return (0, meta) }
+    let c = color.get_or(u, 0)
+    if c == 1 {
+        meta.found_cycle = true
+        if str_eq(meta.cycle_fn_name, "") && u < hir.funcs.len() {
+            meta.cycle_fn_name = hir.pool.sym_text(hir.funcs.index_get(u).name_sym)
+        }
+        return (0, meta)
+    }
+    if c == 2 {
+        return (memo.get_or(u, 0), meta)
+    }
+    let _ = color.set(u, 1)
+    let mut max_child: i64 = 0
+    let start = edge_starts[u]
+    let len = edge_lens[u]
+    let mut ei: i64 = 0
+    while ei < len {
+        let v = hir_i64(edge_targets[start + ei])
+        let (child_sz, next_meta) = budget_stack_dfs(
+            hir, v, own_frames, edge_starts, edge_lens, edge_targets, mut color, mut memo, meta,
+        )
+        meta = next_meta
+        if child_sz > max_child { max_child = child_sz }
+        ei += 1
+    }
+    let total = budget_saturating_add(own_frames[u], max_child)
+    let _ = color.set(u, 2)
+    let _ = memo.set(u, total)
+    return (total, meta)
+}
+
+fn budget_reaches_cycle_dfs(u: i64, edge_starts: []i64, edge_lens: []i64,
+                            edge_targets: []u32, mut color: Vec[u8]) -> bool {
+    if u < 0 || u >= color.len() { return false }
+    let c = color.get_or(u, 0)
+    if c == 1 { return true }
+    if c == 2 { return false }
+    let _ = color.set(u, 1)
+    let start = edge_starts[u]
+    let len = edge_lens[u]
+    let mut ei: i64 = 0
+    while ei < len {
+        let v = hir_i64(edge_targets[start + ei])
+        if budget_reaches_cycle_dfs(v, edge_starts, edge_lens, edge_targets, mut color) {
+            return true
+        }
+        ei += 1
+    }
+    let _ = color.set(u, 2)
+    return false
+}
+
+// ── Pure-HIR Runtime Counter Guard Injection (for N > 0) ──────────────────────
+
+struct BudgetGuardInfo {
+    fn_name: String,
+    limit: i64,
+    counter_lid: LocalId,
+}
+
+fn budget_make_inc_and_assert_stmts(hir: TypedHir, info: BudgetGuardInfo, cost: i64,
+                                    span: AstSpan) -> (StmtId, StmtId) {
+    let lhs = hir.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_I64, span, info.counter_lid, 0, 0, 0)
+    let cur = hir.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_I64, span, info.counter_lid, 0, 0, 0)
+    let step = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, hir.pool.intern_sym(hir_fmt_i64(cost)), 0, 0, 0)
+    let sum = hir.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_I64, span, hir_u32(TOK_PLUS), cur, step, 0)
+    let inc_stmt = hir.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, span, hir_u32(TOK_EQ), lhs, sum, 0)
+
+    let cur2 = hir.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_I64, span, info.counter_lid, 0, 0, 0)
+    let lim = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, hir.pool.intern_sym(hir_fmt_i64(info.limit)), 0, 0, 0)
+    let cond = hir.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_BOOL, span, hir_u32(TOK_LE), cur2, lim, 0)
+    let msg_txt = "BudgetExceeded: function `" + info.fn_name + "` exceeded @budget(max_heap_allocs: " +
+        hir_fmt_i64(info.limit) + ")"
+    let msg_e = hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(msg_txt), 0, 0, 0)
+    let args_start = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(cond)
+    hir.extra_u32.push(msg_e)
+    let call_e = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, HIR_TID_VOID, span,
+        HIR_NONE, args_start, 2, hir.pool.intern_sym("assert_msg"))
+    let assert_stmt = hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, span, call_e, 0, 0, 0)
+    return (inc_stmt, assert_stmt)
+}
+
+fn budget_wrap_expr_with_guard(hir: TypedHir, expr_id: ExprId, info: BudgetGuardInfo, cost: i64) -> void {
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    let orig_id = hir.alloc_expr(e.kind, e.flags, e.type_id, e.span, e.data0, e.data1, e.data2, e.data3)
+    let (inc_stmt, assert_stmt) = budget_make_inc_and_assert_stmts(hir, info, cost, e.span)
+    let s_start = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(inc_stmt)
+    hir.extra_u32.push(assert_stmt)
+    let blk_id = hir_u32(hir.blocks.len())
+    hir.blocks.push(HirBlock {
+        block_id: blk_id,
+        stmt_start: s_start,
+        stmt_len: 2,
+        tail_expr: orig_id,
+        scope_depth: 1,
+        span: e.span,
+    })
+    let mut exprs = hir.exprs
+    exprs.index_set(hir_i64(expr_id), HirExpr {
+        kind: HIR_EXPR_BLOCK,
+        flags: 0,
+        type_id: e.type_id,
+        span: e.span,
+        data0: blk_id,
+        data1: 0,
+        data2: 0,
+        data3: 0,
+    })
+}
+
+fn budget_clone_rem(src: HashMap[i64, i64], keys: Vec[i64], count: i64) -> HashMap[i64, i64] {
+    let mut dst = HashMap[i64, i64].with_capacity(count + 4)
+    let mut i: i64 = 0
+    while i < count {
+        let k = keys.get_or(i, -1)
+        if k >= 0 {
+            let _ = dst.insert(k, budget_map_get(src, k, 0))
+        }
+        i += 1
+    }
+    return dst
+}
+
+fn budget_merge_min_rem(mut dst: HashMap[i64, i64], other: HashMap[i64, i64], keys: Vec[i64], count: i64) -> void {
+    let mut i: i64 = 0
+    while i < count {
+        let k = keys.get_or(i, -1)
+        if k >= 0 {
+            let a = budget_map_get(dst, k, 0)
+            let b = budget_map_get(other, k, 0)
+            if b < a {
+                let _ = dst.insert(k, b)
+            }
+        }
+        i += 1
+    }
+}
+
+fn budget_invalidate_mut_call_args(hir: TypedHir, e: HirExpr, skip_recv: bool,
+                                   mut prealloc_rem: HashMap[i64, i64]) -> void {
+    let argc = hir_i64(e.data2)
+    let mut ai: i64 = if skip_recv { 1 } else { 0 }
+    while ai < argc {
+        let aid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+        if aid != HIR_NONE && hir_i64(aid) < hir.exprs.len() {
+            let ae = hir.exprs.index_get(hir_i64(aid))
+            if ae.kind == HIR_EXPR_LOCAL {
+                let mut invalid = (ae.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_DEFERRED_MUT_ARG)) != 0
+                if !invalid && (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+                   e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+                    let callee = hir.funcs.index_get(hir_i64(e.data0))
+                    let nm = hir.pool.sym_text(callee.name_sym)
+                    if ai == 0 && (str_eq(nm, "drop") || str_eq(nm, "destroy") || str_eq(nm, "clear") ||
+                                   str_eq(nm, "shrink_to_fit") || str_eq(nm, "truncate") ||
+                                   str_eq(nm, "extend") || str_eq(nm, "append") || str_eq(nm, "resize") ||
+                                   str_eq(nm, "into_slice") || str_eq(nm, "into_string")) {
+                        invalid = true
+                    } else if ai < hir_i64(callee.param_len) &&
+                              hir.params.index_get(hir_i64(callee.param_start) + ai).is_mut {
+                        invalid = true
+                    }
+                }
+                if invalid {
+                    let lid_k = hir_i64(ae.data0)
+                    if budget_map_get(prealloc_rem, lid_k, 0) > 0 {
+                        let _ = prealloc_rem.insert(lid_k, 0)
+                    }
+                }
+            }
+        }
+        ai += 1
+    }
+}
+
+fn budget_expr_alloc_cost(hir: TypedHir, e: HirExpr, fn_may_alloc: []bool,
+                          fn_min_allocs: []i64, loop_depth: i64,
+                          mut prealloc_rem: HashMap[i64, i64],
+                          prealloc_depth: HashMap[i64, i64]) -> i64 {
+    let k = e.kind
+    if k == HIR_EXPR_NEW || k == HIR_EXPR_TEMPLATE { return 1 }
+    if k == HIR_EXPR_CLOSURE {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() &&
+           hir.closures.index_get(hir_i64(e.data0)).capture_len > 0 {
+            return 1
+        }
+        return 0
+    }
+    if k == HIR_EXPR_BINARY && hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+        return 1
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        let cls = budget_classify_call_expr(hir, e)
+        if cls == 1 {
+            budget_invalidate_mut_call_args(hir, e, false, mut prealloc_rem)
+            return 1
+        }
+        if cls == 2 {
+            if budget_is_single_push_method(hir, e) {
+                budget_invalidate_mut_call_args(hir, e, true, mut prealloc_rem)
+                let recv_lid = budget_call_receiver_local(hir, e)
+                if recv_lid != HIR_NONE {
+                    let lid_k = hir_i64(recv_lid)
+                    let decl_d = budget_map_get(prealloc_depth, lid_k, -1)
+                    let rem = budget_map_get(prealloc_rem, lid_k, 0)
+                    if decl_d == loop_depth && rem > 0 {
+                        let _ = prealloc_rem.insert(lid_k, rem - 1)
+                        return 0
+                    }
+                }
+            } else {
+                budget_invalidate_mut_call_args(hir, e, false, mut prealloc_rem)
+            }
+            return 1
+        }
+        budget_invalidate_mut_call_args(hir, e, false, mut prealloc_rem)
+        if (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+           e.data0 != HIR_NONE && hir_i64(e.data0) < fn_may_alloc.len() {
+            let cid = hir_i64(e.data0)
+            if fn_may_alloc[cid] {
+                let exact_c = fn_min_allocs[cid]
+                return if exact_c > 0 { exact_c } else { 1 }
+            }
+        }
+    }
+    return 0
+}
+
+fn budget_rewrite_exprs(hir: TypedHir, start: u32, count: u32, info: BudgetGuardInfo,
+                        fn_may_alloc: []bool, fn_min_allocs: []i64, loop_depth: i64,
+                        mut prealloc_rem: HashMap[i64, i64],
+                        mut prealloc_depth: HashMap[i64, i64],
+                        mut prealloc_keys: Vec[i64]) -> void {
+    let mut i: i64 = 0
+    while i < hir_i64(count) {
+        budget_rewrite_expr(
+            hir, hir.extra_u32.index_get(hir_i64(start) + i), info,
+            fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys,
+        )
+        i += 1
+    }
+}
+
+fn budget_rewrite_expr(hir: TypedHir, id: ExprId, info: BudgetGuardInfo,
+                       fn_may_alloc: []bool, fn_min_allocs: []i64, loop_depth: i64,
+                       mut prealloc_rem: HashMap[i64, i64],
+                       mut prealloc_depth: HashMap[i64, i64],
+                       mut prealloc_keys: Vec[i64]) -> void {
+    if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(id))
+    let k = e.kind
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_INDIRECT_CALL || k == HIR_EXPR_SUSPEND {
+        if k == HIR_EXPR_INDIRECT_CALL {
+            budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        }
+        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
+        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
+        budget_rewrite_block(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_IF {
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        let snap_len = prealloc_keys.len()
+        let mut then_rem = budget_clone_rem(prealloc_rem, prealloc_keys, snap_len)
+        let mut else_rem = budget_clone_rem(prealloc_rem, prealloc_keys, snap_len)
+        budget_rewrite_block(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut then_rem, mut prealloc_depth, mut prealloc_keys)
+        if e.data2 != HIR_NONE {
+            budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut else_rem, mut prealloc_depth, mut prealloc_keys)
+        }
+        budget_merge_min_rem(mut prealloc_rem, then_rem, prealloc_keys, snap_len)
+        budget_merge_min_rem(mut prealloc_rem, else_rem, prealloc_keys, snap_len)
+    } else if k == HIR_EXPR_MATCH {
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        let snap_len = prealloc_keys.len()
+        let base_rem = budget_clone_rem(prealloc_rem, prealloc_keys, snap_len)
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            let mut arm_rem = budget_clone_rem(base_rem, prealloc_keys, snap_len)
+            budget_rewrite_expr(hir, hir.extra_u32.index_get(arm + 1), info, fn_may_alloc, fn_min_allocs, loop_depth, mut arm_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_expr(hir, hir.extra_u32.index_get(arm + 2), info, fn_may_alloc, fn_min_allocs, loop_depth, mut arm_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_merge_min_rem(mut prealloc_rem, arm_rem, prealloc_keys, snap_len)
+            i += 1
+        }
+    } else if k == HIR_EXPR_INDEX || k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        if k == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        }
+    } else if k == HIR_EXPR_CAST || k == HIR_EXPR_TRY || k == HIR_EXPR_FIELD || k == HIR_EXPR_NEW {
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_UNARY {
+        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_STRUCT_LIT {
+        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let tag = hir.pool.sym_text(e.data0)
+            if e.data2 == 1 || (ek == HIR_TY_OPT && str_eq(tag, "Some")) ||
+               (ek == HIR_TY_RES && (str_eq(tag, "Ok") || str_eq(tag, "Err"))) {
+                budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            }
+        }
+    } else if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    } else if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_TEMPLATE {
+        budget_rewrite_exprs(hir, e.data0, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+    }
+
+    let cost = budget_expr_alloc_cost(
+        hir, hir.exprs.index_get(hir_i64(id)), fn_may_alloc, fn_min_allocs,
+        loop_depth, mut prealloc_rem, prealloc_depth,
+    )
+    if cost > 0 {
+        budget_wrap_expr_with_guard(hir, id, info, cost)
+    }
+}
+
+fn budget_rewrite_block(hir: TypedHir, blk_id: u32, info: BudgetGuardInfo,
+                        fn_may_alloc: []bool, fn_min_allocs: []i64, loop_depth: i64,
+                        mut prealloc_rem: HashMap[i64, i64],
+                        mut prealloc_depth: HashMap[i64, i64],
+                        mut prealloc_keys: Vec[i64]) -> void {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut needs_rebuild = false
+    let mut new_stmts = Vec[u32].with_capacity(hir_i64(blk.stmt_len) + 4)
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_LET {
+            let cap = if st.data2 != HIR_NONE { budget_const_with_capacity(hir, st.data1) } else { 0 }
+            budget_rewrite_expr(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            if st.data2 != HIR_NONE && cap > 0 {
+                let lk = hir_i64(st.data2)
+                let _ = prealloc_rem.insert(lk, cap)
+                let _ = prealloc_depth.insert(lk, loop_depth)
+                prealloc_keys.push(lk)
+            }
+            budget_rewrite_block(hir, st.data3, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        } else if st.kind == HIR_STMT_ASSIGN {
+            let rhs_cap = budget_const_with_capacity(hir, st.data2)
+            budget_rewrite_expr(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_expr(hir, st.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
+                let lhs = hir.exprs.index_get(hir_i64(st.data1))
+                if lhs.kind == HIR_EXPR_LOCAL {
+                    let lk = hir_i64(lhs.data0)
+                    if rhs_cap > 0 {
+                        let _ = prealloc_rem.insert(lk, rhs_cap)
+                        let _ = prealloc_depth.insert(lk, loop_depth)
+                        prealloc_keys.push(lk)
+                    } else {
+                        let _ = prealloc_rem.insert(lk, 0)
+                    }
+                }
+            }
+            if hir_i64(st.data0) == TOK_PLUS_EQ &&
+               st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() &&
+               hir.exprs.index_get(hir_i64(st.data1)).type_id == HIR_TID_STRING {
+                let (inc_s, assert_s) = budget_make_inc_and_assert_stmts(hir, info, 1, st.span)
+                new_stmts.push(inc_s)
+                new_stmts.push(assert_s)
+                needs_rebuild = true
+            }
+        } else if st.kind == HIR_STMT_WHILE {
+            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_block(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        } else if st.kind == HIR_STMT_FOR {
+            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_expr(hir, st.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_block(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                  st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        }
+        new_stmts.push(sid)
+        i += 1
+    }
+    if needs_rebuild {
+        let mut updated = hir.blocks.index_get(hir_i64(blk_id))
+        let s_start = hir_u32(hir.extra_u32.len())
+        let ns = new_stmts.as_slice()
+        let mut k: i64 = 0
+        while k < ns.len() {
+            hir.extra_u32.push(ns[k])
+            k += 1
+        }
+        updated.stmt_start = s_start
+        updated.stmt_len = hir_u32(ns.len())
+        let mut blks = hir.blocks
+        blks.index_set(hir_i64(blk_id), updated)
+    }
+    budget_rewrite_expr(hir, blk.tail_expr, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+}
+
+fn budget_inject_runtime_guard(hir: TypedHir, fn_id: DefId, fn_name: String, limit: i64,
+                               fn_may_alloc: []bool, fn_min_allocs: []i64) -> void {
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    if f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    if body.root_block == HIR_NONE || hir_i64(body.root_block) >= hir.blocks.len() { return }
+
+    let mut prealloc_rem = HashMap[i64, i64].with_capacity(8)
+    let mut prealloc_depth = HashMap[i64, i64].with_capacity(8)
+    let mut prealloc_keys = Vec[i64].with_capacity(8)
+
+    let counter_lid = hir_u32(hir.locals.len())
+    hir.locals.push(HirLocal {
+        local_id: counter_lid,
+        name_sym: hir.pool.intern_sym("__kova_budget_allocs"),
+        type_id: HIR_TID_I64,
+        is_mut: true,
+        is_param: false,
+        is_unique: false,
+        is_tls_ref: false,
+        is_effects_of_cb: false,
+        closure_id: HIR_NONE,
+        field_proj_id: HIR_NONE,
+        loan_owner_local: HIR_NONE,
+        span: f.span,
+    })
+
+    let info = BudgetGuardInfo { fn_name: fn_name, limit: limit, counter_lid: counter_lid }
+    budget_rewrite_block(hir, body.root_block, info, fn_may_alloc, fn_min_allocs, 0, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+
+    let zero_e = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, f.span, hir.pool.intern_sym("0"), 0, 0, 0)
+    let let_stmt = hir.alloc_stmt(HIR_STMT_LET, 0, HIR_TID_I64, f.span, HIR_NONE, zero_e, counter_lid, HIR_NONE)
+    let root = hir.blocks.index_get(hir_i64(body.root_block))
+    let s_start = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(let_stmt)
+    let mut si: i64 = 0
+    while si < hir_i64(root.stmt_len) {
+        hir.extra_u32.push(hir.extra_u32.index_get(hir_i64(root.stmt_start) + si))
+        si += 1
+    }
+    let mut updated_root = root
+    updated_root.stmt_start = s_start
+    updated_root.stmt_len = root.stmt_len + 1
+    let mut blks = hir.blocks
+    blks.index_set(hir_i64(body.root_block), updated_root)
+}
+
+// ── Public HIR Post-Check Pass Entrypoint ─────────────────────────────────────
+
+pub fn hir_run_budget_pass(asts: HirAstList, streams: HirStreamList,
+                           hir: TypedHir, ctx: HirResolveContext) -> TypedHir {
+    // Reject `@budget` placed on non-function top-level declarations (struct/enum/trait/impl).
+    let mut afi: i64 = 0
+    while afi < asts.len() {
+        let arena = asts.index_get(afi)
+        if arena.root != AST_NONE {
+            let root = arena.node(arena.root)
+            let d_start = hir_i64(root.data1)
+            let d_len = hir_i64(root.data2)
+            let mut di: i64 = 0
+            while di < d_len {
+                let decl = arena.node(arena.extra_at(hir_u32(d_start + di)))
+                if decl.kind != AST_FN_DECL {
+                    let al = budget_decl_ann_list(arena, decl)
+                    if let Some(bann) = budget_find_ann(arena, al, "budget") {
+                        hir.diags.error("E0290", bann.span,
+                            "@budget is only valid on functions and impl methods")
+                    }
+                }
+                di += 1
+            }
+        }
+        afi += 1
+    }
+
+    let mut specs = Vec[BudgetSpec].with_capacity(4)
+
+    let mut pi: i64 = 0
+    while pi < ctx.pending_bodies.len() {
+        let pb = ctx.pending_bodies.index_get(pi)
+        if pb.file_idx < asts.len() {
+            let arena = asts.index_get(pb.file_idx)
+            let stream_opt: Option[SyntaxTokenStream] = if pb.file_idx < streams.len() {
+                Some(streams.index_get(pb.file_idx))
+            } else {
+                arena.reflection_tokens
+            }
+            let fn_ast = arena.node(pb.ast_fn_node)
+            if fn_ast.kind == AST_FN_DECL {
+                let hdr = hir_i64(fn_ast.data1)
+                let ann_list = arena.extra_at(hir_u32(hdr))
+                if let Some(bann) = budget_find_ann(arena, ann_list, "budget") {
+                    let has_test = budget_find_ann(arena, ann_list, "test").is_some()
+                    let spec = budget_parse_spec(arena, stream_opt, pb.fn_def_id, fn_ast.span, bann, has_test)
+                    if spec.is_valid {
+                        budget_suppress_legacy_e0803(hir, fn_ast.span)
+                        specs.push(spec)
+                    } else if !has_test {
+                        budget_suppress_legacy_e0803(hir, fn_ast.span)
+                        hir.diags.error("E0290", spec.ann_span, spec.err_msg)
+                    }
+                }
+            }
+        }
+        pi += 1
+    }
+
+    if specs.len() == 0 {
+        return hir
+    }
+
+    let fn_count = hir.funcs.len()
+    let ptr_size = if ctx.target.ptr_size > 0 { hir_i64(ctx.target.ptr_size) } else { 8 }
+    let mut own_frames = Vec[i64].with_capacity(fn_count)
+    let mut fn_may_alloc = Vec[bool].with_capacity(fn_count)
+    let mut fn_direct_uncond = Vec[i64].with_capacity(fn_count)
+    let mut fn_min_allocs = Vec[i64].with_capacity(fn_count)
+    let mut fn_direct_max = Vec[i64].with_capacity(fn_count)
+    let mut fn_max_allocs = Vec[i64].with_capacity(fn_count)
+    let mut fn_has_unbounded_indirect = Vec[bool].with_capacity(fn_count)
+    let mut fn_reasons = Vec[String].with_capacity(fn_count)
+
+    let mut uncond_starts = Vec[i64].with_capacity(fn_count)
+    let mut uncond_lens = Vec[i64].with_capacity(fn_count)
+    let mut uncond_targets = Vec[u32].with_capacity(fn_count * 2)
+
+    let mut body_edge_starts = Vec[i64].with_capacity(fn_count)
+    let mut body_edge_lens = Vec[i64].with_capacity(fn_count)
+    let mut body_edge_targets = Vec[u32].with_capacity(fn_count * 2)
+
+    // 1. Scan every function body and integrate `HIR_EFF_MAY_ALLOC` from effect SCC pass.
+    let mut fi: i64 = 0
+    while fi < fn_count {
+        let f = hir.funcs.index_get(fi)
+        let mut acc = FnScanAccum {
+            direct_may_alloc: false,
+            direct_uncond_allocs: 0,
+            direct_max_allocs: 0,
+            direct_unbounded: false,
+            has_unbounded_indirect: false,
+            reason: "",
+            anon_array_bytes: 0,
+            may_exit: false,
+        }
+        let u_start = uncond_targets.len()
+        let e_start = body_edge_targets.len()
+        let mut frame_bytes: i64 = 0
+        let has_local_body = !f.is_imported && f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len()
+        if has_local_body {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            acc = budget_scan_block(
+                hir, body.root_block, true, false, ptr_size, acc,
+                mut uncond_targets, mut body_edge_targets,
+            )
+            frame_bytes = BUDGET_BASE_FRAME_BYTES
+            let mut li: i64 = 0
+            while li < hir_i64(body.local_len) {
+                let loc = hir.locals.index_get(hir_i64(body.local_start) + li)
+                let lay = budget_type_layout(hir, loc.type_id, ptr_size)
+                frame_bytes = budget_align_up(frame_bytes, lay.align)
+                frame_bytes = budget_saturating_add(frame_bytes, lay.size)
+                li += 1
+            }
+            frame_bytes = budget_saturating_add(frame_bytes, acc.anon_array_bytes)
+        } else {
+            let nm = hir.pool.sym_text(f.name_sym)
+            let owner = if f.owner_type_id != HIR_NONE {
+                hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
+            } else {
+                ""
+            }
+            let cls = budget_classify_call_name(owner, nm)
+            if cls > 0 {
+                acc.direct_may_alloc = true
+                if cls == 1 {
+                    acc.direct_uncond_allocs = 1
+                    acc.direct_max_allocs = 1
+                } else {
+                    acc.direct_unbounded = true
+                }
+                acc.reason = "heap-allocating call `" + nm + "`"
+            }
+        }
+        if (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+            acc.direct_may_alloc = true
+            if str_eq(acc.reason, "") {
+                let nm = hir.pool.sym_text(f.name_sym)
+                acc.reason = "heap-allocating operation or call in `" + nm + "`"
+            }
+            if !has_local_body && acc.direct_uncond_allocs == 0 {
+                acc.direct_unbounded = true
+            }
+        }
+        let max_val = if acc.direct_unbounded { -1 } else { acc.direct_max_allocs }
+        uncond_starts.push(u_start)
+        uncond_lens.push(uncond_targets.len() - u_start)
+        body_edge_starts.push(e_start)
+        body_edge_lens.push(body_edge_targets.len() - e_start)
+        own_frames.push(frame_bytes)
+        fn_may_alloc.push(acc.direct_may_alloc)
+        fn_direct_uncond.push(acc.direct_uncond_allocs)
+        fn_min_allocs.push(acc.direct_uncond_allocs)
+        fn_direct_max.push(max_val)
+        fn_max_allocs.push(max_val)
+        fn_has_unbounded_indirect.push(acc.has_unbounded_indirect)
+        fn_reasons.push(acc.reason)
+        fi += 1
+    }
+
+    // 2. Build deduplicated CSR call graph combining body call scans + `hir.call_edges`.
+    let mut ce_counts = Vec[i64].with_capacity(fn_count)
+    fi = 0
+    while fi < fn_count { ce_counts.push(0); fi += 1 }
+    let mut cei: i64 = 0
+    while cei < hir.call_edges.len() {
+        let ce = hir.call_edges.index_get(cei)
+        let u = hir_i64(ce.caller_fn_id)
+        let v = hir_i64(ce.callee_fn_id)
+        if u >= 0 && u < fn_count && v >= 0 && v < fn_count {
+            let _ = ce_counts.set(u, ce_counts.get_or(u, 0) + 1)
+        }
+        cei += 1
+    }
+    let mut ce_starts = Vec[i64].with_capacity(fn_count)
+    let mut ce_cursor = Vec[i64].with_capacity(fn_count)
+    let mut ce_total: i64 = 0
+    fi = 0
+    while fi < fn_count {
+        ce_starts.push(ce_total)
+        ce_cursor.push(ce_total)
+        ce_total += ce_counts.get_or(fi, 0)
+        fi += 1
+    }
+    let mut ce_flat = Vec[u32].with_capacity(ce_total)
+    let mut ci0: i64 = 0
+    while ci0 < ce_total { ce_flat.push(0); ci0 += 1 }
+    cei = 0
+    while cei < hir.call_edges.len() {
+        let ce = hir.call_edges.index_get(cei)
+        let u = hir_i64(ce.caller_fn_id)
+        let v = hir_i64(ce.callee_fn_id)
+        if u >= 0 && u < fn_count && v >= 0 && v < fn_count {
+            let pos = ce_cursor.get_or(u, 0)
+            let _ = ce_flat.set(pos, ce.callee_fn_id)
+            let _ = ce_cursor.set(u, pos + 1)
+        }
+        cei += 1
+    }
+
+    let mut edge_starts = Vec[i64].with_capacity(fn_count)
+    let mut edge_lens = Vec[i64].with_capacity(fn_count)
+    let mut edge_targets = Vec[u32].with_capacity(ce_total + body_edge_targets.len())
+    fi = 0
+    while fi < fn_count {
+        let start = edge_targets.len()
+        let mut seen = HashSet[i64].with_capacity(8)
+        let bs = body_edge_starts.get_or(fi, 0)
+        let bl = body_edge_lens.get_or(fi, 0)
+        let mut k: i64 = 0
+        while k < bl {
+            let tgt = body_edge_targets.get_or(bs + k, 0)
+            if !seen.contains(hir_i64(tgt)) {
+                let _ = seen.insert(hir_i64(tgt))
+                edge_targets.push(tgt)
+            }
+            k += 1
+        }
+        let cs = ce_starts.get_or(fi, 0)
+        let cl = ce_counts.get_or(fi, 0)
+        k = 0
+        while k < cl {
+            let tgt = ce_flat.get_or(cs + k, 0)
+            if !seen.contains(hir_i64(tgt)) {
+                let _ = seen.insert(hir_i64(tgt))
+                edge_targets.push(tgt)
+            }
+            k += 1
+        }
+        edge_starts.push(start)
+        edge_lens.push(edge_targets.len() - start)
+        fi += 1
+    }
+
+    // 3. Fixed-point propagation of `fn_may_alloc`, `fn_min_allocs`, and `fn_max_allocs`.
+    let mut changed = true
+    let mut iter: i64 = 0
+    while changed && iter < fn_count + 4 {
+        changed = false
+        iter += 1
+        let mut u: i64 = 0
+        while u < fn_count {
+            let start = edge_starts.get_or(u, 0)
+            let len = edge_lens.get_or(u, 0)
+            let mut k: i64 = 0
+            while k < len {
+                let v = hir_i64(edge_targets.get_or(start + k, 0))
+                if fn_may_alloc.get_or(v, false) && !fn_may_alloc.get_or(u, false) {
+                    let _ = fn_may_alloc.set(u, true)
+                    let vname = hir.pool.sym_text(hir.funcs.index_get(v).name_sym)
+                    let vreason = fn_reasons.get_or(v, "")
+                    let _ = fn_reasons.set(u, "transitive call to `" + vname + "` (" + vreason + ")")
+                    changed = true
+                }
+                k += 1
+            }
+            let mut min_total = fn_direct_uncond.get_or(u, 0)
+            let us = uncond_starts.get_or(u, 0)
+            let ul = uncond_lens.get_or(u, 0)
+            let mut uc: i64 = 0
+            while uc < ul {
+                let v = hir_i64(uncond_targets.get_or(us + uc, 0))
+                if v != u && v < fn_count {
+                    min_total = budget_saturating_add(min_total, fn_min_allocs.get_or(v, 0))
+                }
+                uc += 1
+            }
+            if min_total > fn_min_allocs.get_or(u, 0) {
+                let _ = fn_min_allocs.set(u, min_total)
+                changed = true
+            }
+            // Upper bound: `-1` if directly unbounded or calls any unbounded/recursive allocating callee.
+            let mut max_total = fn_direct_max.get_or(u, 0)
+            if max_total >= 0 {
+                let bs = body_edge_starts.get_or(u, 0)
+                let bl = body_edge_lens.get_or(u, 0)
+                let mut bc: i64 = 0
+                while bc < bl {
+                    let v = hir_i64(body_edge_targets.get_or(bs + bc, 0))
+                    if v < fn_count && fn_may_alloc.get_or(v, false) {
+                        let vmax = fn_max_allocs.get_or(v, -1)
+                        if v == u || vmax < 0 {
+                            max_total = -1
+                            break
+                        }
+                        max_total = budget_saturating_add(max_total, vmax)
+                    }
+                    bc += 1
+                }
+            }
+            let prev_max = fn_max_allocs.get_or(u, 0)
+            if max_total != prev_max && (max_total < 0 || (prev_max >= 0 && max_total > prev_max)) {
+                let _ = fn_max_allocs.set(u, max_total)
+                changed = true
+            }
+            u += 1
+        }
+    }
+
+    // 4. Validate each @budget-annotated function and inject runtime guard if needed.
+    let spec_slice = specs.as_slice()
+    let may_slice = fn_may_alloc.as_slice()
+    let min_slice = fn_min_allocs.as_slice()
+    let max_slice = fn_max_allocs.as_slice()
+    let frame_slice = own_frames.as_slice()
+    let estart_slice = edge_starts.as_slice()
+    let elen_slice = edge_lens.as_slice()
+    let etgt_slice = edge_targets.as_slice()
+
+    let mut si: i64 = 0
+    while si < spec_slice.len() {
+        let spec = spec_slice[si]
+        let fid_i = hir_i64(spec.fn_id)
+        if fid_i < 0 || fid_i >= fn_count {
+            si += 1
+            continue
+        }
+        let f = hir.funcs.index_get(fid_i)
+        let fn_name = hir.pool.sym_text(f.name_sym)
+
+        if spec.has_max_heap {
+            let legacy_test_zero = spec.has_test && spec.max_heap_allocs == 0 && !spec.has_max_stack
+            if !legacy_test_zero {
+                if spec.max_heap_allocs == 0 {
+                    if may_slice[fid_i] {
+                        hir.diags.error("E0290", spec.fn_span,
+                            "function `" + fn_name + "` violates @budget(max_heap_allocs: 0): " +
+                            fn_reasons.get_or(fid_i, ""))
+                    }
+                } else {
+                    let min_a = min_slice[fid_i]
+                    if min_a > spec.max_heap_allocs {
+                        hir.diags.error("E0290", spec.fn_span,
+                            "function `" + fn_name + "` statically performs at least " +
+                            hir_fmt_i64(min_a) + " heap allocations, exceeding @budget(max_heap_allocs: " +
+                            hir_fmt_i64(spec.max_heap_allocs) + ")")
+                    } else if may_slice[fid_i] {
+                        // Fail-closed check: reject recursion, non-@no_alloc indirect calls, and
+                        // dynamically/opaquely allocating callees whose count cannot be metered
+                        // accurately by the per-activation pure-HIR guard.
+                        let mut blocked = false
+                        if fn_has_unbounded_indirect.get_or(fid_i, false) {
+                            hir.diags.error("E0290", spec.fn_span,
+                                "function `" + fn_name + "` performs an indirect call without `@no_alloc` under @budget(max_heap_allocs: " +
+                                hir_fmt_i64(spec.max_heap_allocs) + ")")
+                            blocked = true
+                        }
+                        if !blocked {
+                            let mut rcolor = Vec[u8].with_capacity(fn_count)
+                            let mut ri: i64 = 0
+                            while ri < fn_count { rcolor.push(0); ri += 1 }
+                            if budget_reaches_cycle_dfs(fid_i, estart_slice, elen_slice, etgt_slice, mut rcolor) {
+                                hir.diags.error("E0290", spec.fn_span,
+                                    "recursive function `" + fn_name + "` with heap allocations cannot be bounded by @budget(max_heap_allocs: " +
+                                    hir_fmt_i64(spec.max_heap_allocs) + ")")
+                                blocked = true
+                            }
+                        }
+                        if !blocked {
+                            let es = estart_slice[fid_i]
+                            let el = elen_slice[fid_i]
+                            let mut ek: i64 = 0
+                            while ek < el {
+                                let v = hir_i64(etgt_slice[es + ek])
+                                if v != fid_i && v < fn_count && may_slice[v] {
+                                    let vf = hir.funcs.index_get(v)
+                                    let vnm = hir.pool.sym_text(vf.name_sym)
+                                    let vowner = if vf.owner_type_id != HIR_NONE {
+                                        hir.pool.sym_text(hir.pool.type_row(vf.owner_type_id).name_sym)
+                                    } else { "" }
+                                    let direct_cls = budget_classify_call_name(vowner, vnm)
+                                    if direct_cls == 0 && (max_slice[v] < 0 || min_slice[v] != max_slice[v]) {
+                                        hir.diags.error("E0290", spec.fn_span,
+                                            "function `" + fn_name + "` calls `" + vnm +
+                                            "` whose dynamic heap allocation count cannot be statically bounded under @budget(max_heap_allocs: " +
+                                            hir_fmt_i64(spec.max_heap_allocs) + ")")
+                                        blocked = true
+                                        break
+                                    }
+                                }
+                                ek += 1
+                            }
+                        }
+                        if !blocked {
+                            budget_inject_runtime_guard(
+                                hir, spec.fn_id, fn_name, spec.max_heap_allocs, may_slice, min_slice,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if spec.has_max_stack {
+            let mut color = Vec[u8].with_capacity(fn_count)
+            let mut memo = Vec[i64].with_capacity(fn_count)
+            let mut ci: i64 = 0
+            while ci < fn_count {
+                color.push(0)
+                memo.push(0)
+                ci += 1
+            }
+            let meta0 = StackDfsMeta {
+                found_cycle: false,
+                cycle_fn_name: "",
+                allow_recursion: spec.allow_recursion,
+            }
+            let (total_bytes, meta_done) = budget_stack_dfs(
+                hir, fid_i, frame_slice, estart_slice, elen_slice, etgt_slice, mut color, mut memo, meta0,
+            )
+            if meta_done.found_cycle && !spec.allow_recursion {
+                hir.diags.error("E0291", spec.fn_span,
+                    "unbounded recursion via `" + meta_done.cycle_fn_name + "` in `" + fn_name +
+                    "` violates @budget(max_stack_bytes: " + hir_fmt_i64(spec.max_stack_bytes) +
+                    "); add `allow_recursion: true` to opt in")
+            } else if total_bytes > spec.max_stack_bytes {
+                hir.diags.error("E0291", spec.fn_span,
+                    "estimated stack frame of `" + fn_name + "` is " + hir_fmt_i64(total_bytes) +
+                    " bytes, exceeding @budget(max_stack_bytes: " +
+                    hir_fmt_i64(spec.max_stack_bytes) + ")")
+            }
+        }
+
+        si += 1
+    }
+
+    return hir
+}
