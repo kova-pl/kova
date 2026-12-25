@@ -640,6 +640,241 @@ pub fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
     return lil_find_debug_runtime_dylib_for(libs, compile_session_config_from_env())
 }
 
+fn lil_has_static_link_flag(libraries: String) -> bool {
+    let lines = domain_split(libraries, "\n")
+    defer lines.drop()
+    for line in lines {
+        let arg = if str_len(line) > 0 && str_at(line, str_len(line) - 1) == 13 { lil_slice(line, 0, str_len(line) - 1) } else { line }
+        if arg == "-static" || arg == "-Bstatic" || arg == "-Wl,-static" || arg == "-Wl,-Bstatic" {
+            return true
+        }
+    }
+    return false
+}
+
+fn lil_trim_trailing_ws(text: String) -> String {
+    let mut end = str_len(text)
+    while end > 0 {
+        let ch = str_at(text, end - 1)
+        if ch == 10 || ch == 13 || ch == 32 || ch == 9 { end -= 1 } else { break }
+    }
+    return if end == str_len(text) { text } else { str_slice(text, 0, end) }
+}
+
+fn lil_major_version(name: String) -> i64 {
+    let mut end: i64 = 0
+    let n = str_len(name)
+    while end < n {
+        let ch = str_at(name, end)
+        if ch < 48 || ch > 57 { break }
+        end += 1
+    }
+    if end == 0 { return -1 }
+    return parse_i64(str_slice(name, 0, end)) ?? { -1 }
+}
+
+fn lil_find_clang_rt_in_prefix(prefix: String, subdir: String, file_name: String) -> String {
+    if prefix == "" { return "" }
+    let clang_root = host_path_join(host_path_join(prefix, "lib"), "clang")
+    if !lil_dir_exists(clang_root) { return "" }
+    let versions = DomainVec[String].new()
+    defer versions.drop()
+    lil_list_names(clang_root, versions) catch { return "" }
+    let mut best_major: i64 = -1
+    let mut best_path = ""
+    for ver in versions {
+        let major = lil_major_version(ver)
+        if major < 0 { continue }
+        let lib_dir = host_path_join(host_path_join(host_path_join(clang_root, ver), "lib"), subdir)
+        let candidate = host_path_join(lib_dir, file_name)
+        if lil_file_exists(candidate) && (major > best_major || best_path == "") {
+            best_major = major
+            best_path = candidate
+        }
+    }
+    return best_path
+}
+
+fn lil_clang_resource_dir(clang_path: String) -> String {
+    if clang_path == "" { return "" }
+    let cmd = Cmd.new(clang_path) catch { return "" }
+    let result = cmd.arg("--print-resource-dir").output() catch { return "" }
+    defer result.drop()
+    if result.signaled || result.exit_code != 0 { return "" }
+    let out = result.stdout_str() catch { return "" }
+    return lil_trim_trailing_ws(out)
+}
+
+fn lil_clang_print_file_name(clang_path: String, file_name: String) -> String {
+    if clang_path == "" || file_name == "" { return "" }
+    let cmd = Cmd.new(clang_path) catch { return "" }
+    let result = cmd.arg("--print-file-name=" + file_name).output() catch { return "" }
+    defer result.drop()
+    if result.signaled || result.exit_code != 0 { return "" }
+    let out = lil_trim_trailing_ws(result.stdout_str() catch { return "" })
+    if out != "" && contains(out, "/") && lil_file_exists(out) { return out }
+    return ""
+}
+
+fn lil_find_macos_sanitizer_dylib(sanitizer: u32, roots: LilRoots, sess: CompileSessionConfig) -> Result[String, String] {
+    let file_name = if sanitizer == 1 || sanitizer == 4 { "libclang_rt.asan_osx_dynamic.dylib" }
+        else if sanitizer == 3 { "libclang_rt.lsan_osx_dynamic.dylib" }
+        else if sanitizer == 2 { "libclang_rt.tsan_osx_dynamic.dylib" }
+        else { return Err("unknown sanitizer id") }
+    let override_dir = lil_normal_path(sess.sanitizer_rt_dir)
+    if override_dir != "" {
+        for sub in ["", "darwin", "lib/darwin"] {
+            let dir = if sub == "" { override_dir } else { host_path_join(override_dir, sub) }
+            let candidate = host_path_join(dir, file_name)
+            if lil_file_exists(candidate) { return Ok(lil_canonical_path(candidate)) }
+        }
+    }
+    let prefixes = DomainVec[String].new()
+    defer prefixes.drop()
+    if sess.llvm_tools_dir != "" {
+        lil_add_path(prefixes, host_path_dirname(lil_normal_path(sess.llvm_tools_dir)))
+    }
+    lil_add_path(prefixes, "/opt/homebrew/opt/llvm")
+    lil_add_path(prefixes, "/usr/local/opt/llvm")
+    lil_add_path(prefixes, "/opt/homebrew/opt/llvm@23")
+    lil_add_path(prefixes, "/usr/local/opt/llvm@23")
+    let installed = lil_backend_installed_root(roots)
+    if installed != "" { lil_add_path(prefixes, installed) }
+    for prefix in prefixes {
+        let found = lil_find_clang_rt_in_prefix(prefix, "darwin", file_name)
+        if found != "" { return Ok(lil_canonical_path(found)) }
+    }
+    let clang = lil_symbol_tool("clang", "")
+    let res_dir = lil_clang_resource_dir(clang)
+    if res_dir != "" {
+        let candidate = host_path_join(host_path_join(host_path_join(res_dir, "lib"), "darwin"), file_name)
+        if lil_file_exists(candidate) { return Ok(lil_canonical_path(candidate)) }
+    }
+    if sanitizer == 3 {
+        return Err("macOS standalone --sanitize=leak requires upstream LLVM `" + file_name +
+            "` (AppleClang does not ship standalone LSan); install Homebrew LLVM or set KOVA_SANITIZER_RT_DIR")
+    }
+    return Err("macOS sanitizer runtime `" + file_name +
+        "` not found; install Homebrew LLVM (matching LLVM 23) or set KOVA_SANITIZER_RT_DIR")
+}
+
+fn lil_find_linux_rt_file(dir: String, stem: String, arch: String) -> String {
+    if dir == "" { return "" }
+    let arch_file = host_path_join(dir, stem + "-" + arch + ".a")
+    if lil_file_exists(arch_file) { return arch_file }
+    let plain_file = host_path_join(dir, stem + ".a")
+    if lil_file_exists(plain_file) { return plain_file }
+    return ""
+}
+
+fn lil_find_linux_sanitizer_dir(stem: String, arch: String, roots: LilRoots, sess: CompileSessionConfig) -> String {
+    let override_dir = lil_normal_path(sess.sanitizer_rt_dir)
+    let subdirs = ["linux", arch + "-unknown-linux-gnu", arch + "-linux-gnu", arch + "-pc-linux-gnu"]
+    if override_dir != "" {
+        if lil_find_linux_rt_file(override_dir, stem, arch) != "" { return override_dir }
+        for sub in subdirs {
+            let d1 = host_path_join(override_dir, sub)
+            if lil_find_linux_rt_file(d1, stem, arch) != "" { return d1 }
+            let d2 = host_path_join(host_path_join(override_dir, "lib"), sub)
+            if lil_find_linux_rt_file(d2, stem, arch) != "" { return d2 }
+        }
+    }
+    let prefixes = DomainVec[String].new()
+    defer prefixes.drop()
+    if sess.llvm_tools_dir != "" {
+        lil_add_path(prefixes, host_path_dirname(lil_normal_path(sess.llvm_tools_dir)))
+    }
+    for p in ["/opt/kova-host-tools", "/opt/kova-sdk",
+              "/usr/lib/llvm-23", "/usr/lib/llvm-22", "/usr/lib/llvm-21", "/usr/lib/llvm-20",
+              "/usr/lib/llvm-19", "/usr/lib/llvm-18", "/usr", "/usr/local"] {
+        lil_add_path(prefixes, p)
+    }
+    let installed = lil_backend_installed_root(roots)
+    if installed != "" { lil_add_path(prefixes, installed) }
+    for prefix in prefixes {
+        for sub in subdirs {
+            let found_arch = lil_find_clang_rt_in_prefix(prefix, sub, stem + "-" + arch + ".a")
+            if found_arch != "" { return host_path_dirname(found_arch) }
+            let found_plain = lil_find_clang_rt_in_prefix(prefix, sub, stem + ".a")
+            if found_plain != "" { return host_path_dirname(found_plain) }
+        }
+    }
+    let clangs = DomainVec[String].new()
+    defer clangs.drop()
+    if sess.llvm_tools_dir != "" {
+        lil_add_path(clangs, host_path_join(lil_normal_path(sess.llvm_tools_dir), "clang"))
+    }
+    lil_add_path(clangs, "/opt/kova-host-tools/bin/clang")
+    lil_add_path(clangs, "/opt/kova-sdk/bin/clang")
+    let cc_env = lil_normal_path(unsafe { keel_env_get("CC") })
+    if cc_env != "" && contains(host_path_basename(cc_env), "clang") {
+        lil_add_path(clangs, cc_env)
+    }
+    let tool_clang = lil_symbol_tool("clang", "")
+    if tool_clang != "" { lil_add_path(clangs, tool_clang) }
+    for clang in clangs {
+        if !lil_file_exists(clang) { continue }
+        let res_dir = lil_clang_resource_dir(clang)
+        if res_dir != "" {
+            for sub in subdirs {
+                let d = host_path_join(host_path_join(res_dir, "lib"), sub)
+                if lil_find_linux_rt_file(d, stem, arch) != "" { return d }
+            }
+        }
+        let printed_arch = lil_clang_print_file_name(clang, stem + "-" + arch + ".a")
+        if printed_arch != "" { return host_path_dirname(printed_arch) }
+        let printed_plain = lil_clang_print_file_name(clang, stem + ".a")
+        if printed_plain != "" { return host_path_dirname(printed_plain) }
+    }
+    return ""
+}
+
+fn lil_append_linux_sanitizer_runtime(args: DomainVec[String], sanitizer: u32, arch: String,
+                                      roots: LilRoots, sess: CompileSessionConfig) -> Result[void, String] {
+    let is_asan = sanitizer == 1 || sanitizer == 4
+    let stem = if is_asan { "libclang_rt.asan" }
+        else if sanitizer == 3 { "libclang_rt.lsan" }
+        else if sanitizer == 2 { "libclang_rt.tsan" }
+        else { return Err("unknown sanitizer id") }
+    let rt_dir = lil_find_linux_sanitizer_dir(stem, arch, roots, sess)
+    if rt_dir == "" {
+        return Err("Linux sanitizer runtime `" + stem + "` not found for " + arch +
+            "; install clang/compiler-rt (e.g. libclang-rt-dev) or set KOVA_SANITIZER_RT_DIR")
+    }
+    let main_lib = lil_find_linux_rt_file(rt_dir, stem, arch)
+    if main_lib == "" {
+        return Err("Linux sanitizer runtime archive missing in " + rt_dir)
+    }
+    args.push("--export-dynamic")
+    if is_asan {
+        let static_lib = lil_find_linux_rt_file(rt_dir, "libclang_rt.asan_static", arch)
+        if static_lib != "" {
+            args.push("--whole-archive")
+            args.push(static_lib)
+            args.push("--no-whole-archive")
+        }
+    }
+    args.push("--whole-archive")
+    args.push(main_lib)
+    args.push("--no-whole-archive")
+    let syms = main_lib + ".syms"
+    if lil_file_exists(syms) {
+        args.push("--dynamic-list=" + syms)
+    }
+    return Ok(void)
+}
+
+fn lil_write_sanitizer_dsym(executable: String) {
+    let os = unsafe { keel_rt_host_os() }
+    if os != "macos" && os != "darwin" { return }
+    let dsymutil = lil_symbol_tool("dsymutil", "")
+    if dsymutil == "" { return }
+    let safe_exec = lil_symbol_tool_path(executable)
+    let cmd = Cmd.new(dsymutil) catch { return }
+    let res = cmd.arg("-o").arg(safe_exec + ".dSYM").arg(safe_exec).output() catch { return }
+    res.drop()
+}
+
 fn lil_append_runtime_archive(args: DomainVec[String], library: String, format: String, shared: bool, is_macos: bool) {
     if library == "" { return }
     if shared {
@@ -654,14 +889,21 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     let sess = compile_session_config_resolve(options.session)
     let format = unsafe { keel_rt_host_os() }
     let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
+                  options.sanitizer == 0 &&
                   !sess.crash_out_set &&
                   !sess.bench_build
     let libs = lil_find_native_runtime_libs_for(roots, compact, sess)?
-    let static_sysroot = if format == "linux" && !shared {
+    if format == "linux" && options.sanitizer != 0 && !shared {
+        if options.libc_mode == "musl" || contains(target.triple, "musl") ||
+           lil_has_static_link_flag(options.libraries) {
+            return Err("--sanitize cannot be combined with Linux musl -static linking (sanitizer runtimes require dynamic libc/pthread interposition); pass --libc=gnu or --libc=system, or remove --sanitize")
+        }
+    }
+    let static_sysroot = if format == "linux" && !shared && options.sanitizer == 0 {
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode, sess)
     } else { "" }
     let is_macos = format == "macos" || format == "darwin"
-    let enable_icf = options.opt_level > 0 && !sess.no_icf
+    let enable_icf = options.opt_level > 0 && !sess.no_icf && options.sanitizer == 0
     let debug_fast_link = !options.test_heap_budget && options.opt_level == 0 && !shared && !options.self_link &&
                           options.freestanding_archive == "" && options.sanitizer == 0 &&
                           static_sysroot == "" &&
@@ -676,8 +918,8 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     if is_macos {
         let sdk = lil_sdk_root_for(roots, sess)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
-        if !debug_fast_link { args.push("-dead_strip") }
-        if options.macho_hotpatch { args.push("-no_deduplicate") }
+        if !debug_fast_link && options.sanitizer == 0 { args.push("-dead_strip") }
+        if options.macho_hotpatch || options.sanitizer != 0 { args.push("-no_deduplicate") }
         else if enable_icf { args.push("--icf=safe") }
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
@@ -688,7 +930,19 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
                 args.push(debug_dylib_dir)
             }
         }
+        if options.sanitizer != 0 {
+            let san_dylib = lil_find_macos_sanitizer_dylib(options.sanitizer, roots, sess)?
+            let san_dir = host_path_dirname(san_dylib)
+            args.push(san_dylib)
+            if san_dir != "" {
+                args.push("-rpath")
+                args.push(san_dir)
+            }
+        }
     } else if format == "windows" {
+        if options.sanitizer != 0 {
+            return Err("native executable linking with --sanitize=address|leak is currently supported on macOS and Linux; use --emit-obj on Windows")
+        }
         if !shared {
             args.push("/subsystem:console")
             // Match the runtime worker stack and leave extra room for self-hosting.
@@ -731,21 +985,26 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
                 let crt = lil_linux_library(target, roots, "Scrt1.o")
                 if crt != "" { args.push(crt) }
             }
-            args.push("--gc-sections")
+            if options.sanitizer == 0 { args.push("--gc-sections") }
             let crti = lil_linux_library(target, roots, "crti.o")
             if crti != "" { args.push(crti) }
-            if shared {
-                // Bind atexit callbacks to this DSO and run them before dlclose
-                // unmaps the runtime linked into it.
+            if shared || options.sanitizer != 0 {
+                // Bind atexit callbacks (__dso_handle) cleanly for shared libraries
+                // and static compiler-rt sanitizer runtimes linked against dynamic glibc.
                 let crtbegin = host_path_join(gcc, "crtbeginS.o")
-                crtend = host_path_join(gcc, "crtendS.o")
-                if gcc == "" || !lil_file_exists(crtbegin) || !lil_file_exists(crtend) {
+                let candidate_end = host_path_join(gcc, "crtendS.o")
+                if gcc != "" && lil_file_exists(crtbegin) && lil_file_exists(candidate_end) {
+                    args.push(crtbegin)
+                    crtend = candidate_end
+                } else if shared {
                     return Err("GNU shared libraries require crtbeginS.o and crtendS.o from the target GCC installation")
                 }
-                args.push(crtbegin)
             }
         }
     } else { return Err("unsupported native linker host " + format) }
+    if format == "linux" && options.sanitizer != 0 && !shared {
+        lil_append_linux_sanitizer_runtime(args, options.sanitizer, lil_linux_arch(target), roots, sess)?
+    }
     for object in objects { args.push(object) }
     if options.test_heap_budget {
         // Reuse the benchmark wrappers so direct malloc calls (including
@@ -807,7 +1066,8 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             if lil_file_exists(builtins) { args.push(builtins) }
             args.push(host_path_join(static_sysroot, "crtn.o"))
         } else {
-            if shared { args.push("-lpthread") }
+            if shared || options.sanitizer != 0 { args.push("-lpthread") }
+            if options.sanitizer != 0 { args.push("-lrt") }
             lil_append_linux_libraries(args, target, roots, gcc, crtend)
         }
     }
@@ -953,6 +1213,7 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
         lil_wasm_inputs(args, objects, options, cgu.target, backend.roots, kind == 4)?
     }
     if kind == 1 && !options.self_link && !options.release_symbols &&
+        options.sanitizer == 0 &&
         (options.keep_object == "" || options.macho_hotpatch) &&
         options.split_dwarf_output == "" && !options.require_materialization {
         if let Some(services) = backend.cache_services {
@@ -979,7 +1240,12 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
         if archive_debug_map { unsafe { keel_remove_file(options.keep_object) } }
         return Err(message)
     }
-    if kind == 1 { kova_obs_emit_symbols(output, options.obs_mode) }
+    if kind == 1 {
+        kova_obs_emit_symbols(output, options.obs_mode)
+        if options.sanitizer != 0 && !options.release_symbols {
+            lil_write_sanitizer_dsym(output)
+        }
+    }
     if retain_archive && !archive_debug_map {
         lil_archive(cgu, options.keep_object, objects, storage)?
     }
@@ -1176,5 +1442,6 @@ pub fn lil_link_single_object(object: String, output: String, options: LilBacken
     lil_bridge_link(cgu, 1, output, args, storage)?
     kova_obs_emit_symbols(output, options.obs_mode)
     if options.release_symbols { lil_write_release_sidecar(output)? }
+    else if options.sanitizer != 0 { lil_write_sanitizer_dsym(output) }
     return Ok(void)
 }

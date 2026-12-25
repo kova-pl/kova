@@ -1241,6 +1241,8 @@ static bool promote_const_sret_getters(llvm::Module& mod) {
 void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer) {
     // LLVM 23 represents Os/Oz as O2 with size attributes, including on ABI wrappers.
     const auto level = opt >= 4 ? llvm::OptimizationLevel::O2 : static_cast<llvm::OptimizationLevel>(opt);
+    const bool is_asan = (sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS ||
+                          sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS_LEAK);
     if (opt >= 4 || sanitizer) {
         for (auto& fn : *cgu.module) {
             if (fn.isDeclaration()) continue;
@@ -1248,9 +1250,28 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
                 fn.addFnAttr(llvm::Attribute::OptimizeForSize);
                 if (opt == 5) fn.addFnAttr(llvm::Attribute::MinSize);
             }
-            if (sanitizer && !fn.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
-                fn.addFnAttr(sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS
-                    ? llvm::Attribute::SanitizeAddress : llvm::Attribute::SanitizeThread);
+            if (sanitizer) {
+                fn.addFnAttr("frame-pointer", "all");
+                if (!fn.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation)) {
+                    if (is_asan)
+                        fn.addFnAttr(llvm::Attribute::SanitizeAddress);
+                    else if (sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_THREAD)
+                        fn.addFnAttr(llvm::Attribute::SanitizeThread);
+                }
+            }
+        }
+    }
+    if (sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS_LEAK) {
+        if (auto* main_fn = cgu.module->getFunction("main");
+            main_fn && !main_fn->isDeclaration() && !cgu.module->getFunction("__asan_default_options")) {
+            auto& ctx = cgu.module->getContext();
+            auto* fn_ty = llvm::FunctionType::get(llvm::PointerType::getUnqual(ctx), false);
+            auto* opt_fn = llvm::Function::Create(
+                fn_ty, llvm::GlobalValue::ExternalLinkage, "__asan_default_options", cgu.module.get());
+            opt_fn->addFnAttr(llvm::Attribute::NoUnwind);
+            opt_fn->addFnAttr(llvm::Attribute::DisableSanitizerInstrumentation);
+            llvm::IRBuilder<> irb(llvm::BasicBlock::Create(ctx, "entry", opt_fn));
+            irb.CreateRet(irb.CreateGlobalString("detect_leaks=1", ".kova.asan_default_options"));
         }
     }
     llvm::SmallVector<llvm::WeakVH, 8> const_sret_fns;
@@ -1270,7 +1291,7 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     if (level != llvm::OptimizationLevel::O0 && sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_NONE &&
         !std::getenv("KOVA_NO_MERGE_FUNCTIONS"))
         pipeline.addPass(llvm::MergeFunctionsPass());
-    if (sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS)
+    if (is_asan)
         pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
     if (sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_THREAD) {
         pipeline.addPass(llvm::ModuleThreadSanitizerPass());
@@ -1546,7 +1567,7 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         if (!pir_blob || pir_size == 0 || !options)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CBPIR blob and options");
         if (options->opt_level > 5 || options->opt_level == 1 ||
-            options->sanitizer > KOVA_LLVM_BRIDGE_SANITIZER_THREAD ||
+            options->sanitizer > KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS_LEAK ||
             (options->shard_fn_count > 0 && !options->shard_fn_ids))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PIR lowering options");
 
@@ -1588,6 +1609,18 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
             if (!kova::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
                 return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR,
                             lower_err.empty() ? "CBPIR lowering failed" : lower_err);
+            if ((options->flags & KOVA_LLVM_BRIDGE_PIR_FLAG_SANITIZE_MEM) != 0u) {
+                if (auto* main_fn = module->getFunction("main");
+                    main_fn && !main_fn->isDeclaration() && !main_fn->empty()) {
+                    auto& ctx = module->getContext();
+                    auto* fn_ty = llvm::FunctionType::get(
+                        llvm::Type::getVoidTy(ctx), {llvm::Type::getInt1Ty(ctx)}, false);
+                    auto callee = module->getOrInsertFunction("keel_mem_set_sanitize", fn_ty);
+                    llvm::IRBuilder<> irb(&*main_fn->getEntryBlock().getFirstInsertionPt());
+                    auto* call = irb.CreateCall(callee, {llvm::ConstantInt::getTrue(ctx)});
+                    call->addParamAttr(0, llvm::Attribute::ZExt);
+                }
+            }
             return verify_loaded_module(*cgu, *module, error);
         });
         if (lower_status != KOVA_LLVM_BRIDGE_OK)
@@ -1634,7 +1667,7 @@ Status kova_llvm_bridge_cgu_optimize_sanitized(
     return call_bridge(error, [&]() -> Status {
         if (!cgu || opt_level > 5)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 5");
-        if (sanitizer > KOVA_LLVM_BRIDGE_SANITIZER_THREAD)
+        if (sanitizer > KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS_LEAK)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown LLVM sanitizer");
         if (cgu->state != State::Loaded)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");

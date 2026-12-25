@@ -10,7 +10,8 @@ import rt.mem.arena_layout.{at, store, align_to, zero_chain, contains, is_arena,
     ARENA, ARENA_LARGE, BOUND, BYTE_ALIGN, CHUNK_BYTES, LARGE_THRESHOLD, PINNED,
     POISON, PRIVATE, PRIVATE_BUSY, RETIRED_CACHED, RETIRED_SHARED, SHARED, SHARED_BUSY,
     SLOT_ALIGN, TRACK_CHUNK}
-import rt.mem.arena_pool.{acquire_arena_chunk, append, arena_id, cache_count, cache_manager,
+import rt.mem.arena_pool.{acquire_arena_chunk, append, arena_id, asan_active, asan_poison, asan_unpoison,
+    cache_count, cache_manager,
     next_id, delete_chunk, delete_first_chunk, find_chunk, keel_alloc_track_domain_release,
     keel_mem_current_cache, keel_mem_lock_chunks, keel_mem_unlock_chunks, keel_perf_count,
     pool_global, quarantine_enabled, release_lease, remove, return_arena_chunk, return_borrowed_chunk, sanitize_enabled,
@@ -130,6 +131,10 @@ fn bind_chunk(mgr: *mut Manager, address: usize, shared: bool) {
     let owner = lease_addr(builtin.addr(mgr))
     unsafe {
         let base = (*entry).base
+        if asan_active() {
+            asan_unpoison(base, START)
+            if (*entry).span_bytes > START { asan_poison(base + START, (*entry).span_bytes - START) }
+        }
         let hdr = at[Header](base)
         *hdr = Header {
             mgr_id: (*mgr).arena.mgr_id, generation: (*mgr).arena.generation,
@@ -186,6 +191,9 @@ fn create_impl(budget: i64, modal: bool) -> usize {
 @export("keel_chunk_mgr_create")
 fn create(budget: i64) -> usize { return create_impl(budget, false) }
 
+@export("kova_arena_create_budget")
+fn kova_create_budget(budget: i64) -> usize { return create_impl(budget, false) }
+
 @export("keel_mem_island_arena_create")
 fn create_island(budget: i64) -> usize { return create_impl(budget, true) }
 
@@ -200,9 +208,23 @@ fn poison_chunk(entry: *mut ChunkRecord) {
     unsafe {
         let base = (*entry).base
         let hdr = at[Header](base)
-        let _ = memset(base + START, POISON, (*hdr).used_bytes as usize - START)
+        let used = (*hdr).used_bytes as usize
+        if asan_active() && used > START { asan_unpoison(base + START, used - START) }
+        if used > START { let _ = memset(base + START, POISON, used - START) }
+        if asan_active() && (*entry).span_bytes > START { asan_poison(base + START, (*entry).span_bytes - START) }
         store[bool](builtin.addr(hdr) + HEADER_DESTROYED_OFFSET, true)
         store[i64](builtin.addr(hdr) + HEADER_LIVE_OBJECTS_OFFSET, 0)
+    }
+}
+
+fn asan_poison_chain(chain: Chain) {
+    let mut address = chain.first
+    unsafe {
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            if (*entry).span_bytes > START { asan_poison((*entry).base + START, (*entry).span_bytes - START) }
+            address = (*entry).arena_next
+        }
     }
 }
 
@@ -243,6 +265,7 @@ fn retire_cached(mgr: *mut Manager, cache: usize, count: u32) {
             address = (*entry).arena_next
         }
         if sanitize_enabled() { poison_chain((*lease).available) }
+        else if asan_active() { asan_poison_chain((*lease).available) }
         clear_handle(mgr)
         store[usize](builtin.addr(lease) + LEASE_REFS_OFFSET, 1)
         publish(lease_addr(manager), RETIRED_CACHED)
@@ -277,6 +300,9 @@ fn retire_shared(mgr: *mut Manager) {
         if poison {
             poison_chain((*lease).available)
             poison_chain((*lease).oversized)
+        } else if asan_active() {
+            asan_poison_chain((*lease).available)
+            asan_poison_chain((*lease).oversized)
         }
         clear_handle(mgr)
         publish(address, RETIRED_SHARED)
@@ -334,6 +360,119 @@ fn destroy(manager: usize) { finish(manager, false) }
 @export("keel_chunk_mgr_dispose")
 fn dispose(manager: usize) { finish(manager, true) }
 
+@export("kova_arena_destroy_mgr")
+fn kova_destroy_mgr(manager: usize) { finish(manager, true) }
+
+@repr(.c)
+struct ChunkMark {
+    chunk: usize,
+    used_bytes: i64,
+}
+
+@export("keel_chunk_mgr_mark")
+fn mark(manager: usize) -> ChunkMark {
+    if manager == 0 { return ChunkMark { chunk: 0, used_bytes: 0 } }
+    let mgr = at[Manager](manager)
+    let address = lease_addr(manager)
+    let state = admit_manager(mgr)
+    if !live(state) { return ChunkMark { chunk: 0, used_bytes: 0 } }
+    let current = unsafe { (*mgr).current }
+    let used = if current != 0 {
+        unsafe { (*at[Header]((*at[ChunkRecord](current)).base)).used_bytes }
+    } else { 0 }
+    leave(address, state)
+    return ChunkMark { chunk: current, used_bytes: used }
+}
+
+@export("kova_arena_mark")
+fn kova_mark(manager: usize) -> ChunkMark { return mark(manager) }
+
+@export("keel_chunk_mgr_rewind")
+fn rewind(manager: usize, saved: ChunkMark) -> bool {
+    if manager == 0 || saved.chunk == 0 || saved.used_bytes < START as i64 { return false }
+    let mgr = at[Manager](manager)
+    let address = lease_addr(manager)
+    let state = admit_manager(mgr)
+    if !live(state) { return false }
+    let lease = at[Lease](address)
+    unsafe {
+        if (*lease).stats.active_borrows != 0 || (*mgr).modal {
+            leave(address, state)
+            return false
+        }
+        let mut cursor = (*lease).available.first
+        let mut found = false
+        while cursor != 0 {
+            if cursor == saved.chunk { found = true; break }
+            cursor = (*at[ChunkRecord](cursor)).arena_next
+        }
+        if !found {
+            leave(address, state)
+            return false
+        }
+        let mark_entry = at[ChunkRecord](saved.chunk)
+        let mark_base = (*mark_entry).base
+        let mark_hdr = at[Header](mark_base)
+        let old_used = (*mark_hdr).used_bytes
+        if saved.used_bytes > old_used || saved.used_bytes > (*mark_entry).span_bytes as i64 {
+            leave(address, state)
+            return false
+        }
+        let poison_mem = sanitize_enabled()
+        let poison_asan = asan_active()
+        let mut reclaimed_bytes: i64 = 0
+        if (*lease).available.last != saved.chunk {
+            keel_mem_lock_chunks()
+            let pool = pool_global()
+            while (*lease).available.last != 0 && (*lease).available.last != saved.chunk {
+                let tail_addr = (*lease).available.last
+                let tail_entry = at[ChunkRecord](tail_addr)
+                let tail_hdr = at[Header]((*tail_entry).base)
+                if (*tail_hdr).used_bytes > START as i64 {
+                    reclaimed_bytes += (*tail_hdr).used_bytes
+                }
+                let _old_binding = atomic_fetch_and_u32(builtin.addr(tail_entry) + CHUNK_RECORD_BINDING_OFFSET, ~BOUND)
+                if poison_mem { poison_chunk(tail_entry) }
+                else if poison_asan && (*tail_entry).span_bytes > START {
+                    asan_poison((*tail_entry).base + START, (*tail_entry).span_bytes - START)
+                }
+                remove(address, tail_addr)
+                if state == SHARED_BUSY {
+                    store[usize](builtin.addr(lease) + LEASE_REFS_OFFSET,
+                        *at[usize](builtin.addr(lease) + LEASE_REFS_OFFSET) - (1))
+                }
+                store[usize](builtin.addr(tail_entry) + CHUNK_RECORD_ARENA_OFFSET, 0)
+                store[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET,
+                    *at[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET) - (1))
+                keel_alloc_track_domain_release((*tail_entry).base, TRACK_CHUNK)
+                return_arena_chunk(tail_addr, poison_mem, false)
+            }
+            keel_mem_unlock_chunks()
+        }
+        if old_used > saved.used_bytes {
+            let delta = (old_used - saved.used_bytes) as usize
+            reclaimed_bytes += old_used - saved.used_bytes
+            if poison_mem {
+                if poison_asan { asan_unpoison(mark_base + saved.used_bytes as usize, delta) }
+                let _ = memset(mark_base + saved.used_bytes as usize, POISON, delta)
+            }
+            if poison_asan { asan_poison(mark_base + saved.used_bytes as usize, delta) }
+        }
+        store[i64](builtin.addr(mark_hdr) + HEADER_USED_BYTES_OFFSET, saved.used_bytes)
+        set_logical_end(mark_entry, CHUNK_BYTES as u32)
+        store[usize](builtin.addr(mgr) + MANAGER_CURRENT_OFFSET, saved.chunk)
+        store[usize](builtin.addr(mgr), mark_base)
+        let cur_stats = (*lease).stats.used_bytes
+        let next_stats = if cur_stats > reclaimed_bytes { cur_stats - reclaimed_bytes } else { START as i64 }
+        store[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET, next_stats)
+    }
+    leave(address, state)
+    return true
+}
+
+@export("kova_arena_rewind")
+fn kova_rewind(manager: usize, saved: ChunkMark) -> bool { return rewind(manager, saved) }
+
 @export("keel_chunk_mgr_stats")
 fn stats(manager: usize) -> Stats {
     if manager == 0 { return empty_stats() }
@@ -346,11 +485,13 @@ fn stats(manager: usize) -> Stats {
 
 fn bump(mgr: *mut Manager, hdr: *mut Header, start: i64, bytes: i64, charge: i64) -> ManagedRef {
     unsafe {
+        let payload = builtin.addr(hdr) + start as usize
+        if asan_active() && bytes > 0 { asan_unpoison(payload, bytes as usize) }
         store[i64](builtin.addr(hdr) + HEADER_USED_BYTES_OFFSET, start + bytes)
         store[i64](builtin.addr(hdr) + HEADER_LIVE_OBJECTS_OFFSET, *at[i64](builtin.addr(hdr) + HEADER_LIVE_OBJECTS_OFFSET) + (1))
         store[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET, *at[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET) + (charge))
         store[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET + STATS_LIVE_OBJECTS_OFFSET, *at[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET + STATS_LIVE_OBJECTS_OFFSET) + (1))
-        return ManagedRef { payload: builtin.addr(hdr) + start as usize, generation: (*hdr).generation }
+        return ManagedRef { payload: payload, generation: (*hdr).generation }
     }
 }
 
@@ -540,6 +681,11 @@ fn alloc_aligned(manager: usize, size: usize, alignment: usize, caller_pc: u64) 
     return base + ((0 as usize).wrapping_sub(base) & (alignment - 1))
 }
 
+@export("kova_arena_alloc_aligned")
+fn kova_alloc_aligned(manager: usize, size: usize, alignment: usize) -> usize {
+    return alloc_aligned(manager, size, alignment, 0)
+}
+
 @export("keel_island_root_fits_budget")
 fn root_fits_budget(budget: i64, size: usize, alignment: usize) -> bool {
     if (alignment & alignment.wrapping_sub(1)) != 0 { return false }
@@ -654,6 +800,9 @@ fn adjust_borrows(address: usize, delta: i32, state: i32) {
             } else {
                 let poison = sanitize_enabled()
                 if poison { poison_chunk(entry) }
+                else if asan_active() && (*entry).span_bytes > START {
+                    asan_poison(base + START, (*entry).span_bytes - START)
+                }
                 let pool = pool_global()
                 store[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET, *at[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET) - (1))
                 keel_alloc_track_domain_release(base, TRACK_CHUNK)

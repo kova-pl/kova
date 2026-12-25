@@ -386,6 +386,7 @@ foreach(_suite IN ITEMS
     comptime_pir_vm_kov1488
     hir_facts_7d_bmeta_kov1442
     tls_sanitizers_freestanding_kov1433
+    cli_sanitizer_e2e_kov1705
     contract_ensures_and_comptime_hof
     progressive_lint_phase2_cfg
     lint_batch_arena_reclaim

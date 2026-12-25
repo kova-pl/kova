@@ -132,7 +132,7 @@ extern "C" fn kova_llvm_bridge_jit_run_objects(
 ) -> i32
 
 struct QbuildBackendConfig {
-    cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
+    cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32, sanitize_mem: bool = false,
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
@@ -288,6 +288,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) +
         "\ncpu=" + cfg.env.cpu +
         "\ncoro=" + cfg.coro_mode + "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
+        (if cfg.sanitize_mem { "\nsan_mem=1" } else { "" }) +
         "\nshared=" + (if cfg.shared { "1" } else { "0" }) +
         "\nexp=" + (if cfg.export_only { "1" } else { "0" }) +
         "\nself=" + (if cfg.self_link { "1" } else { "0" }) +
@@ -421,7 +422,7 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
 
 fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOptions {
     return LilBackendOptions {
-        target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
+        target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer, sanitize_mem: cfg.sanitize_mem,
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend, wasm_debug: cfg.wasm_debug, freestanding_archive: cfg.freestanding_archive,
@@ -463,7 +464,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     let direct_trace = cfg.env.direct_trace
     if direct_mode != DirectMode.Off && (!want_split_dwarf || direct_mode == DirectMode.DirectStrict) {
         let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
-        if cfg.opt_level != 0 || cfg.sanitizer != 0 ||
+        if cfg.opt_level != 0 || cfg.sanitizer != 0 || cfg.sanitize_mem ||
             cfg.shared || !direct_supported_target(eff_triple) {
             if direct_mode == DirectMode.DirectStrict {
                 return Err("direct-strict requires Debug (-O0), non-shared, supported direct target")
@@ -1293,6 +1294,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         ";cpu=" + backend_opts.cpu +
         ";obs_mode=" + backend_opts.obs_mode +
         ";sanitizer=" + i64_text(builtin.to[i64](backend_opts.sanitizer)) +
+        (if backend_opts.sanitize_mem { ";sanitize_mem=1" } else { "" }) +
         ";self_link=" + (if backend_opts.self_link { "1" } else { "0" }) +
         ";release_symbols=" + (if backend_opts.release_symbols { "1" } else { "0" }) +
         ";libraries=" + backend_opts.libraries + ";libc=" + backend_opts.libc_mode
@@ -1441,6 +1443,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     if cfg.wasm_bridge { buf_push_str(b, "\nwasm-bridge=full") }
     buf_push_str(b, "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) + "\nopt=" + i64_text(cfg.opt_level))
     buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)))
+    if cfg.sanitize_mem { buf_push_str(b, "\nsan_mem=1") }
     buf_push_str(b, "\nshared=" + (if cfg.shared { "1" } else { "0" }))
     buf_push_str(b, "\nself=" + (if cfg.self_link { "1" } else { "0" }))
     buf_push_str(b, "\nexp=" + (if cfg.export_only { "1" } else { "0" }))
@@ -3280,14 +3283,16 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         defer lil_free_storage(storage)
         let loaded = qbuild_profile_cgu(raw, options, storage, pkg, profile, false)?
         defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
-        if cfg.opt_level > 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
+        if cfg.opt_level > 0 || cfg.sanitizer != 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
         return lil_cgu_render_ir(loaded)
     }
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
         entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
         wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
-        line_tables: cfg.wasm_debug, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
+        line_tables: cfg.wasm_debug || cfg.sanitizer != 0, sanitizer: cfg.sanitizer,
+        coro_mode: cfg.coro_mode,
+        optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
         split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
     })
     if result.diagnostic != "" { return Err(result.diagnostic) }
@@ -3342,9 +3347,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let obs_mode = driver_option(plan, "--obs") ?? { "lite" }
     let pgo_profile = driver_option(plan, "--pgo-profile") ?? { "" }
     let sanitizer_str = driver_option(plan, "--sanitize") ?? { "" }
-    let sanitizer: u32 = if sanitizer_str == "address" { 1 } else if sanitizer_str == "thread" { 2 } else { 0 }
-    let sanitize_mem = sanitizer_str == "mem" || sanitizer_str == "mem,quarantine"
-    let sanitize_quarantine = sanitizer_str == "mem,quarantine"
+    let san_flags = driver_parse_sanitize(sanitizer_str)
+    let sanitizer: u32 = if san_flags.address && san_flags.leak { 4 }
+        else if san_flags.address { 1 }
+        else if san_flags.thread { 2 }
+        else if san_flags.leak { 3 }
+        else { 0 }
+    let sanitize_mem = san_flags.mem
+    let sanitize_quarantine = san_flags.quarantine
     let shared = driver_has_option(plan, "--shared")
     let self_link = driver_has_option(plan, "--self-link")
     let export_only = driver_has_option(plan, "--export-only")
@@ -3457,7 +3467,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         pgo_build_id: "",
         pgo_use: pgo_use,
         wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
-        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer, sanitize_mem: sanitize_mem,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
         is_test: is_test_cmd,
@@ -3859,7 +3869,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     ) catch err { return qbuild_err(err) })
     let backend_opts = LilBackendOptions {
         test_heap_budget: test_budget,
-        target: target_triple, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
+        target: target_triple, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, sanitize_mem: sanitize_mem, obs_mode: obs_mode, self_link: self_link,
         wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
@@ -3877,11 +3887,33 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let run_dir = unsafe { keel_make_temp_dir("kova-m22-run-") }
         if str_eq(run_dir, "") { return qbuild_err("cannot create scratch dir for run") }
         let exe_path = host_path_join(run_dir, "program" + unsafe { host_executable_suffix() })
-        defer { let _sym = unsafe { keel_remove_file(exe_path + ".kova_sym") }; let _ = unsafe { keel_remove_file(exe_path) }; let _ = unsafe { keel_remove_dir(run_dir) } }
+        defer {
+            let dsym = exe_path + ".dSYM"
+            let dsym_contents = host_path_join(dsym, "Contents")
+            let dsym_res = host_path_join(dsym_contents, "Resources")
+            let dsym_dwarf = host_path_join(dsym_res, "DWARF")
+            let dsym_reloc = host_path_join(dsym_res, "Relocations")
+            let dsym_reloc_arm64 = host_path_join(dsym_reloc, "aarch64")
+            let dsym_reloc_x64 = host_path_join(dsym_reloc, "x86_64")
+            let exe_base = host_path_basename(exe_path)
+            let _ = unsafe { keel_remove_file(host_path_join(dsym_dwarf, exe_base)) }
+            let _ = unsafe { keel_remove_file(host_path_join(dsym_reloc_arm64, exe_base + ".yml")) }
+            let _ = unsafe { keel_remove_file(host_path_join(dsym_reloc_x64, exe_base + ".yml")) }
+            let _ = unsafe { keel_remove_file(host_path_join(dsym_contents, "Info.plist")) }
+            let _ = unsafe { keel_remove_dir(dsym_dwarf) }
+            let _ = unsafe { keel_remove_dir(dsym_reloc_arm64) }
+            let _ = unsafe { keel_remove_dir(dsym_reloc_x64) }
+            let _ = unsafe { keel_remove_dir(dsym_reloc) }
+            let _ = unsafe { keel_remove_dir(dsym_res) }
+            let _ = unsafe { keel_remove_dir(dsym_contents) }
+            let _ = unsafe { keel_remove_dir(dsym) }
+            let _sym = unsafe { keel_remove_file(exe_path + ".kova_sym") }
+            let _ = unsafe { keel_remove_file(exe_path) }
+            let _ = unsafe { keel_remove_dir(run_dir) }
+        }
         qbuild_link_native_timed(objects, exe_path, 1, backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses, sess.zero_kir_trace)
-        if sanitize_mem { unsafe { keel_rt_set_env("KOVA_SANITIZE_MEM", "1") } }
-        if sanitize_quarantine { unsafe { keel_rt_set_env("KOVA_SANITIZE_QUARANTINE", "1") } }
+        let asan_opts_override = ""
         let replay = driver_option(plan, "--replay") ?? { "" }
         let test_json = driver_has_option(plan, "--json")
         let test_rts = driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")
@@ -3890,7 +3922,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let cmd = Cmd.new(exe_path) catch { return qbuild_err("cannot start test program") }
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
-            let configured = if track == "" { child } else { child.env("KOVA_TRACK_ALLOC", track) }
+            let mut configured = if track == "" { child } else { child.env("KOVA_TRACK_ALLOC", track) }
+            if sanitize_mem {
+                configured = configured.env("KOVA_SANITIZE_MEM", "1").env("KEEL_SANITIZE_MEM", "1")
+            }
+            if sanitize_quarantine {
+                configured = configured.env("KOVA_SANITIZE_QUARANTINE", "1").env("KEEL_SANITIZE_QUARANTINE", "1")
+            }
+            if asan_opts_override != "" {
+                configured = configured.env("ASAN_OPTIONS", asan_opts_override)
+            }
             // Each target has a private scratch directory. Diagnostics are user-controlled.
             let ack = host_path_join(run_dir, "replay.ack")
             defer { if replay != "" { let _ = unsafe { keel_remove_file(ack) } } }
@@ -3943,7 +3984,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr + diagnostic) + "}}")
             return status
         }
-        return host_run_inherited_with_obs(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" }, sess.obs_runtime_dir)
+        return host_run_inherited_with_env(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" }, sess.obs_runtime_dir, sanitize_mem, sanitize_quarantine, asan_opts_override)
     }
 
     let output = output_early
@@ -3974,7 +4015,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
             let keep_backend_opts = LilBackendOptions {
-                target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level, sanitizer: backend_opts.sanitizer,
+                target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level,
+                sanitizer: backend_opts.sanitizer, sanitize_mem: backend_opts.sanitize_mem,
                 obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
                 release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
                 libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,

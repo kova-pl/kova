@@ -11,6 +11,7 @@
 #endif
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
 #include "kova/runtime/rt_perf_counters.h"
+#include "rt_mem_internal.h"
 #include "rt_stackless_internal.h"
 bool keel_debug_crash_output_requested(void);
 void keel_debug_wait_crash_packet(void);
@@ -1071,6 +1072,12 @@ static void pool_dispose_list(scope_idle_t* list) {
     while (list) {
         scope_idle_t* next = list->next;
         atomic_fetch_add(&pool_frees, 1);
+#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+        if (keel_mem_asan_active() && (size_t)list->bytes > sizeof(scope_idle_t)) {
+            keel_mem_asan_unpoison((char*)list + sizeof(scope_idle_t),
+                                   (size_t)list->bytes - sizeof(scope_idle_t));
+        }
+#endif
         list->dispose(list->root, (int64_t)(uintptr_t)list, list->bytes);
         list = next;
     }
@@ -1259,6 +1266,12 @@ int64_t keel_scope_pool_acquire(int64_t cls) {
     }
     atomic_fetch_sub(&g_pool_idle_bytes, block->bytes);
     atomic_fetch_add(&pool_hits, 1);
+#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    if (keel_mem_asan_active() && (size_t)block->bytes > sizeof(scope_idle_t)) {
+        keel_mem_asan_unpoison((char*)block + sizeof(scope_idle_t),
+                               (size_t)block->bytes - sizeof(scope_idle_t));
+    }
+#endif
     return (int64_t)(uintptr_t)block;
 }
 
@@ -1296,6 +1309,12 @@ void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_
     int64_t bytes = pool_sizes[cls];
     scope_idle_t* block = (scope_idle_t*)(uintptr_t)addr;
     *block = (scope_idle_t){NULL, root, dispose, bytes};
+#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    if (keel_mem_asan_active() && (size_t)bytes > sizeof(scope_idle_t)) {
+        keel_mem_asan_poison((char*)block + sizeof(scope_idle_t),
+                             (size_t)bytes - sizeof(scope_idle_t));
+    }
+#endif
     if (!atomic_load_explicit(&pool_process_exiting, memory_order_acquire)) {
         if (pool_reserve(&g_pool_idle_bytes, bytes, POOL_LIMIT)) {
             scope_cache_t* cache = cls < 2 ? pool_local() : NULL;

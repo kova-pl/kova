@@ -140,6 +140,20 @@ KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#if defined(__SANITIZE_ADDRESS__)
+#define KOVA_RT_COMPILE_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KOVA_RT_COMPILE_ASAN 1
+#endif
+#endif
+#if defined(KOVA_RT_COMPILE_ASAN)
+void __asan_poison_memory_region(const volatile void* addr, size_t size);
+void __asan_unpoison_memory_region(const volatile void* addr, size_t size);
+#elif defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+extern void __asan_poison_memory_region(const volatile void* addr, size_t size) __attribute__((weak));
+extern void __asan_unpoison_memory_region(const volatile void* addr, size_t size) __attribute__((weak));
+#endif
 #if defined(__GLIBC__)
 #include <execinfo.h>
 #elif !defined(__APPLE__) && !defined(_WIN32)
@@ -196,6 +210,77 @@ void keel_mem_lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
 #endif
 
 void keel_mem_unlock_chunks(void) { keel_os_mutex_unlock(&chunk_gate); }
+
+#if defined(KOVA_RT_COMPILE_ASAN)
+bool keel_mem_asan_active(void) { return true; }
+void keel_mem_asan_poison(void* addr, size_t size) {
+    if (addr && size) __asan_poison_memory_region(addr, size);
+}
+void keel_mem_asan_unpoison(void* addr, size_t size) {
+    if (addr && size) __asan_unpoison_memory_region(addr, size);
+}
+#else
+typedef void (*kova_asan_region_fn)(const volatile void*, size_t);
+static KEEL_RT_ATOMIC(int32_t) g_asan_probe_state = 0; /* 0=uninit, 1=absent, 2=present */
+static KEEL_RT_ATOMIC(uintptr_t) g_asan_poison_fn = 0;
+static KEEL_RT_ATOMIC(uintptr_t) g_asan_unpoison_fn = 0;
+
+static bool kova_asan_probe_slow(void) {
+    uintptr_t poison = 0;
+    uintptr_t unpoison = 0;
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    if (__asan_poison_memory_region && __asan_unpoison_memory_region) {
+        kova_asan_region_fn pf = __asan_poison_memory_region;
+        kova_asan_region_fn uf = __asan_unpoison_memory_region;
+        memcpy(&poison, &pf, sizeof(poison));
+        memcpy(&unpoison, &uf, sizeof(unpoison));
+    }
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+    if (!poison || !unpoison) {
+        void* p = dlsym(RTLD_DEFAULT, "__asan_poison_memory_region");
+        void* u = dlsym(RTLD_DEFAULT, "__asan_unpoison_memory_region");
+        if (p && u) {
+            poison = (uintptr_t)p;
+            unpoison = (uintptr_t)u;
+        }
+    }
+#endif
+    int32_t resolved = (poison && unpoison) ? 2 : 1;
+    if (resolved == 2) {
+        keel_rt_atomic_store(&g_asan_poison_fn, poison, memory_order_relaxed);
+        keel_rt_atomic_store(&g_asan_unpoison_fn, unpoison, memory_order_relaxed);
+    }
+    int32_t expected = 0;
+    if (!keel_rt_atomic_cas(&g_asan_probe_state, &expected, resolved,
+                            memory_order_release, memory_order_acquire)) {
+        resolved = expected;
+    }
+    return resolved == 2;
+}
+
+bool keel_mem_asan_active(void) {
+    int32_t state = keel_rt_atomic_load(&g_asan_probe_state, memory_order_acquire);
+    if (state != 0) return state == 2;
+    return kova_asan_probe_slow();
+}
+
+void keel_mem_asan_poison(void* addr, size_t size) {
+    if (!addr || size == 0 || !keel_mem_asan_active()) return;
+    uintptr_t raw = keel_rt_atomic_load(&g_asan_poison_fn, memory_order_relaxed);
+    kova_asan_region_fn fn = NULL;
+    memcpy(&fn, &raw, sizeof(fn));
+    if (fn) fn(addr, size);
+}
+
+void keel_mem_asan_unpoison(void* addr, size_t size) {
+    if (!addr || size == 0 || !keel_mem_asan_active()) return;
+    uintptr_t raw = keel_rt_atomic_load(&g_asan_unpoison_fn, memory_order_relaxed);
+    kova_asan_region_fn fn = NULL;
+    memcpy(&fn, &raw, sizeof(fn));
+    if (fn) fn(addr, size);
+}
+#endif
 
 void* keel_mem_page_alloc(size_t size) {
 #if defined(_WIN32)
@@ -307,7 +392,8 @@ static bool parse_strict_u64_env(const char* text, uint64_t* out) {
 static bool sanitize_flag_enabled_local(void) {
     int32_t value = keel_rt_atomic_load(&pool_storage.sanitize, memory_order_relaxed);
     if (value == 0) {
-        const char* text = getenv("KEEL_SANITIZE_MEM");
+        const char* text = getenv("KOVA_SANITIZE_MEM");
+        if (!text) text = getenv("KEEL_SANITIZE_MEM");
         bool enabled = false;
         if (text && text[0] != '\0') {
             enabled = !(text[0] == '0' && text[1] == '\0');
