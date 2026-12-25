@@ -667,7 +667,13 @@ class KovaDevTests(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(list(isolated_tmp.glob("kova-dev-*")), [])
+        once_events = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+        once_builds = [e for e in once_events if e.get("event") == "build"]
+        self.assertEqual(len(once_builds), 1, f"once_events={once_events!r}")
+        once_staging_dir = Path(once_builds[0]["output"]).parent.resolve()
+        self.assertEqual(once_staging_dir.parent, isolated_tmp.resolve())
+        self.assertFalse(once_staging_dir.exists(), f"staging dir still exists: {once_staging_dir}")
+        self.assertEqual(list(isolated_tmp.iterdir()), [])
 
         marker = self.root / "cleanup_marker.txt"
         _write_marker_source(src, marker, "v1")
@@ -688,7 +694,13 @@ class KovaDevTests(unittest.TestCase):
         rc, stderr = _drain_ndjson(proc, events, timeout=60.0)
         self.assertEqual(rc, 0, f"events={events!r} stderr={stderr!r}")
         _wait_file_text(marker, "v2")
-        self.assertEqual(list(isolated_tmp.glob("kova-dev-*")), [])
+        restart_builds = [e for e in events if e.get("event") == "build"]
+        self.assertEqual(len(restart_builds), 2, f"events={events!r}")
+        for build_ev in restart_builds:
+            staging_dir = Path(build_ev["output"]).parent.resolve()
+            self.assertEqual(staging_dir.parent, isolated_tmp.resolve())
+            self.assertFalse(staging_dir.exists(), f"staging dir still exists: {staging_dir}")
+        self.assertEqual(list(isolated_tmp.iterdir()), [])
 
 if __name__ == "__main__":
     unittest.main()
