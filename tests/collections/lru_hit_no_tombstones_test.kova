@@ -1,0 +1,83 @@
+import std.collections.lru.{LruCache}
+
+@test("LruCache.put hit hot path preserves recency and creates zero index holes")
+fn test_lru_put_hit_zero_tombstones_i64() -> void {
+    let mut cache = LruCache[i64, i64].with_capacity(16)
+    defer cache.drop()
+
+    let mut i = 0
+    while i < 16 {
+        assert(cache.put(i, i).is_none())
+        i += 1
+    }
+    assert_eq(cache.len(), 16)
+    assert_eq(cache.index_holes_for_test(), 0)
+
+    let mut step = 0
+    while step < 2000 {
+        let key = step & 15
+        let expected_old = if step < 16 { key } else { step - 16 }
+        let Some(old) = cache.put(key, step) else {
+            assert_msg(false, "expected hit replacement")
+            return
+        }
+        assert_eq(old.key, key)
+        assert_eq(old.value, expected_old)
+        step += 1
+    }
+
+    assert_eq(cache.len(), 16)
+    assert_eq(cache.index_holes_for_test(), 0)
+
+    // Last 16 steps updated keys 0..15 in order, so 15 is newest and 0 is oldest.
+    match cache.peek_newest() {
+        Some(entry) => {
+            assert_eq(entry.key, 15)
+            assert_eq(entry.value[0], 1999)
+        },
+        None => assert_msg(false, "expected newest entry"),
+    }
+    match cache.peek_oldest() {
+        Some(entry) => {
+            assert_eq(entry.key, 0)
+            assert_eq(entry.value[0], 1984)
+        },
+        None => assert_msg(false, "expected oldest entry"),
+    }
+}
+
+@test("LruCache.put hit hot path with String keys creates zero index holes")
+fn test_lru_put_hit_zero_tombstones_string() -> void {
+    let mut cache = LruCache[String, i64].with_capacity(8)
+    defer cache.drop()
+
+    let mut keys: [8]String = [""; 8]
+    let mut i = 0
+    while i < 8 {
+        keys[i] = f"cache-key-{i}"
+        assert(cache.put(keys[i], i).is_none())
+        i += 1
+    }
+
+    let mut step = 0
+    while step < 1200 {
+        let idx = step & 7
+        let Some(old) = cache.put(keys[idx], step + 100) else {
+            assert_msg(false, "expected string key hit")
+            return
+        }
+        assert_eq(old.key, keys[idx])
+        step += 1
+    }
+
+    assert_eq(cache.len(), 8)
+    assert_eq(cache.index_holes_for_test(), 0)
+    match cache.peek_newest() {
+        Some(entry) => assert_eq(entry.key, keys[7]),
+        None => assert_msg(false, "expected newest string entry"),
+    }
+    match cache.peek_oldest() {
+        Some(entry) => assert_eq(entry.key, keys[0]),
+        None => assert_msg(false, "expected oldest string entry"),
+    }
+}

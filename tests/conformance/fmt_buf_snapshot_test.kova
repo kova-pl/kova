@@ -1,0 +1,68 @@
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{BoundedWriter, Buf, format_to}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@test("Buf.finish covers empty, SSO, 64 KiB heap, and repeated non-destructive snapshots")
+fn test_buf_finish_snapshot_paths() -> void {
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+
+    // Empty Buf
+    {
+        let alloc0 = unsafe { keel_rt_audit_alloc_total() }
+        let empty = Buf.new()
+        assert_eq(empty.finish(), "")
+        assert_eq(empty.as_str(), "")
+        assert_eq(unsafe { keel_rt_audit_alloc_total() }, alloc0)
+    }
+
+    // Short SSO path (<= 23B) including embedded NUL, then continue writing and finish again
+    {
+        let mut b = Buf.new()
+        b.push_str("hi\0sso")
+        let s1 = b.finish()
+        assert_eq(s1, "hi\0sso")
+        b.push_str("-tail")
+        let s2 = b.finish()
+        assert_eq(s1, "hi\0sso")
+        assert_eq(s2, "hi\0sso-tail")
+        assert_eq(b.as_str(), "hi\0sso-tail")
+    }
+
+    // Long heap path (64 KiB) with zero intermediate Buf handle allocations
+    {
+        let mut b = Buf.with_capacity(65536)
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let mut i = 0
+        while i < 1024 {
+            b.push_str(chunk)
+            i += 1
+        }
+        assert_eq(b.len(), 65536)
+        let alloc0 = unsafe { keel_rt_audit_alloc_total() }
+        let snap1 = b.finish()
+        assert_eq(unsafe { keel_rt_audit_alloc_total() }, alloc0)
+        assert_eq(snap1.len(), 65536)
+
+        // Source Buf remains writable and previous snapshot stays intact
+        b.push_str("!")
+        let snap2 = b.finish()
+        assert_eq(snap1.len(), 65536)
+        assert_eq(snap2.len(), 65537)
+    }
+
+    // BoundedWriter.finish()
+    {
+        let mut w = BoundedWriter.new(ByteSize.b(64))
+        assert_eq(w.finish(), "")
+        assert(format_to(mut w, "bounded-").is_ok())
+        let first = w.finish()
+        assert_eq(first, "bounded-")
+        assert(format_to(mut w, "ok").is_ok())
+        assert_eq(w.finish(), "bounded-ok")
+        assert_eq(first, "bounded-")
+    }
+
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+}
