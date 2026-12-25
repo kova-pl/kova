@@ -629,18 +629,23 @@ fn lower_suspend_op(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let orig_aids = DomainVec[u32].with_capacity(argc + 1); defer orig_aids.drop()
     let eval_vals = DomainVec[u32].with_capacity(argc + 1); defer eval_vals.drop()
     let eval_blks = DomainVec[u32].with_capacity(argc + 1); defer eval_blks.drop()
+    let eval_sites = DomainVec[u32].with_capacity(argc + 1); defer eval_sites.drop()
     let raw_arg_tys = DomainVec[u32].with_capacity(argc + 1); defer raw_arg_tys.drop()
     for i in 0..argc {
         let aid = pool.extra_u32.index_get(cf_i64(ins.op0) + i)
         orig_aids.push(aid)
         if coro_callee_param_is_mut(pool, ins, i) {
             let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, aid)?
-            eval_vals.push(pl.0); eval_blks.push(b.cur_blk)
+            if b.is_term() { return Ok(CBPIR_NONE) }
+            eval_vals.push(pl.0); eval_blks.push(b.cur_blk); eval_sites.push(rctx.next_site)
             raw_arg_tys.push(coro_intern_ptr_mut(pool, pl.1)?)
             continue
         }
-        eval_vals.push(lower_val(pool, abi, rt, plan, mut rctx, mut b, aid)?)
+        let av = lower_val(pool, abi, rt, plan, mut rctx, mut b, aid)?
+        if b.is_term() { return Ok(CBPIR_NONE) }
+        eval_vals.push(av)
         eval_blks.push(b.cur_blk)
+        eval_sites.push(rctx.next_site)
         let al = rctx.resolve_inst_local(aid)
         let aty = if cf_i64(al) < cf_i64(rctx.orig_pod.insts_len) {
             pool.insts.index_get(cf_i64(rctx.orig_pod.insts_start) + cf_i64(al)).type_id
@@ -650,9 +655,14 @@ fn lower_suspend_op(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let call_args = DomainVec[u32].with_capacity(argc + 2); defer call_args.drop()
     call_args.push(rctx.p_ctx)
     for i in 0..argc {
-        if coro_callee_param_is_mut(pool, ins, i) && eval_blks.index_get(i) != b.cur_blk {
-            let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, orig_aids.index_get(i))?
-            call_args.push(pl.0)
+        if coro_callee_param_is_mut(pool, ins, i) {
+            if eval_sites.index_get(i) != rctx.next_site {
+                let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, orig_aids.index_get(i))?
+                if b.is_term() { return Ok(CBPIR_NONE) }
+                call_args.push(pl.0)
+            } else {
+                call_args.push(eval_vals.index_get(i))
+            }
         } else {
             call_args.push(reload_if_moved(pool, plan, rctx, b, orig_aids.index_get(i), eval_vals.index_get(i), eval_blks.index_get(i)))
         }
@@ -1438,27 +1448,40 @@ fn lower_non_suspend_expr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFn
         let oids = DomainVec[u32].with_capacity(argc + 1); defer oids.drop()
         let args = DomainVec[u32].with_capacity(argc + 1); defer args.drop()
         let blks = DomainVec[u32].with_capacity(argc + 1); defer blks.drop()
+        let sites = DomainVec[u32].with_capacity(argc + 1); defer sites.drop()
         for i in 0..argc {
             let aid = pool.extra_u32.index_get(cf_i64(ins.op0) + i)
             oids.push(aid)
             if coro_callee_param_is_mut(pool, ins, i) {
                 let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, aid)?
-                args.push(pl.0); blks.push(b.cur_blk)
+                if b.is_term() { return Ok(CBPIR_NONE) }
+                args.push(pl.0); blks.push(b.cur_blk); sites.push(rctx.next_site)
             } else {
-                args.push(lower_val(pool, abi, rt, plan, mut rctx, mut b, aid)?); blks.push(b.cur_blk)
+                let av = lower_val(pool, abi, rt, plan, mut rctx, mut b, aid)?
+                if b.is_term() { return Ok(CBPIR_NONE) }
+                args.push(av); blks.push(b.cur_blk); sites.push(rctx.next_site)
+            }
+        }
+        let final_args = DomainVec[u32].with_capacity(argc + 1); defer final_args.drop()
+        for i in 0..args.len() {
+            if coro_callee_param_is_mut(pool, ins, i) {
+                if sites.index_get(i) != rctx.next_site {
+                    let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, oids.index_get(i))?
+                    if b.is_term() { return Ok(CBPIR_NONE) }
+                    final_args.push(pl.0)
+                } else {
+                    final_args.push(args.index_get(i))
+                }
+            } else {
+                final_args.push(reload_if_moved(pool, plan, rctx, b, oids.index_get(i), args.index_get(i), blks.index_get(i)))
             }
         }
         let es = cf_u32(pool.extra_u32.len())
-        for i in 0..args.len() {
-            if coro_callee_param_is_mut(pool, ins, i) && blks.index_get(i) != b.cur_blk {
-                let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, oids.index_get(i))?
-                let _ = pool.push_extra(pl.0)?
-            } else {
-                let _ = pool.push_extra(reload_if_moved(pool, plan, rctx, b, oids.index_get(i), args.index_get(i), blks.index_get(i)))?
-            }
+        for i in 0..final_args.len() {
+            let _ = pool.push_extra(final_args.index_get(i))?
         }
-        if coro_is_void_ty(pool, ins.type_id) { return Ok(b.emit_void(op, ins.flags, ins.type_id, es, cf_u32(args.len()), ins.op2)) }
-        return Ok(b.emit(op, ins.flags, ins.type_id, es, cf_u32(args.len()), ins.op2))
+        if coro_is_void_ty(pool, ins.type_id) { return Ok(b.emit_void(op, ins.flags, ins.type_id, es, cf_u32(final_args.len()), ins.op2)) }
+        return Ok(b.emit(op, ins.flags, ins.type_id, es, cf_u32(final_args.len()), ins.op2))
     }
     if op == CBPIR_OP_INVOKE {
         let c0 = lower_val(pool, abi, rt, plan, mut rctx, mut b, ins.op2)?; let cb = b.cur_blk
