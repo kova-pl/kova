@@ -111,9 +111,52 @@ fn crc_streaming_and_zero_alloc() {
     }
 }
 
+@test("CRC-32C 256B and 1024B stripe boundaries, 0..7 unaligned offsets, and non-zero remainder streaming")
+fn crc32c_pclmul_stripes_and_nonzero_remainder() {
+    let total: i64 = 4608
+    let mut buf = Bytes.try_with_capacity(total) catch { assert(false); return }
+    defer buf.drop()
+    for i in 0..total {
+        buf.push_byte(builtin.truncate[u8]((i * 97 + 31) & 255)) catch { assert(false); return }
+    }
+    let full = buf.as_slice()
+
+    let lengths: [13]i64 = [
+        767, 768, 769, 1023, 1024, 1025, 1536, 2304, 3071, 3072, 3073, 3840, 4096,
+    ]
+    for idx in 0..13 {
+        let len = lengths[idx]
+        for offset in 0..8 {
+            let sub = full[offset..(offset + len)]
+            let exp_crc32c = ref_crc32_bytewise(sub, 0x82f63b78)
+            assert_eq(crc32c_bytes(sub), exp_crc32c)
+        }
+    }
+
+    // Streaming Crc32cState with non-zero initial remainder across stripe step sizes
+    let stream_len: i64 = 4500
+    let prefix_len: i64 = 13
+    let target = full[0..stream_len]
+    let expected = ref_crc32_bytewise(target, 0x82f63b78)
+    assert_eq(crc32c_bytes(target), expected)
+
+    for step in [1, 17, 256, 767, 768, 769, 1024, 3072] {
+        let mut st = Crc32cState.new()
+        st.update_bytes(full[0..prefix_len])
+        let mut pos: i64 = prefix_len
+        while pos < stream_len {
+            let end = if pos + step < stream_len { pos + step } else { stream_len }
+            st.update_bytes(full[pos..end])
+            pos = end
+        }
+        assert_eq(st.digest(), expected)
+    }
+}
+
 fn main() -> i64 {
     crc_standard_vectors()
     crc_stripe_and_alignment_equivalence()
     crc_streaming_and_zero_alloc()
+    crc32c_pclmul_stripes_and_nonzero_remainder()
     return 0
 }
