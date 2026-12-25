@@ -1004,6 +1004,7 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
                 if prim != HIR_NONE { dst_target_tid = prim }
             }
             if dst_target_tid != HIR_NONE {
+                let dimpl_id = hir_u32(hir.impls.len())
                 let mids = DomainVec[u32].with_capacity(hir_i64(sim.method_len))
                 let mut smi: i64 = 0
                 while smi < hir_i64(sim.method_len) {
@@ -1012,19 +1013,58 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
                         let sf = src_hir.funcs.index_get(hir_i64(sfid))
                         let slink = src_hir.pool.sym_text(sf.link_sym)
                         if let Some(dfid) = dst_fn_by_link.get(slink) {
+                            let mut df = hir.funcs.index_get(hir_i64(dfid))
+                            let mut changed = false
+                            if df.impl_id == HIR_NONE {
+                                df.impl_id = dimpl_id
+                                changed = true
+                            }
+                            let sf_name = src_hir.pool.sym_text(sf.name_sym)
+                            if !str_eq(hir.pool.sym_text(df.name_sym), sf_name) {
+                                df.name_sym = hir.pool.intern_sym(sf_name)
+                                changed = true
+                            }
+                            if changed {
+                                let mut funcs_ref = hir.funcs
+                                funcs_ref.index_set(hir_i64(dfid), df)
+                            }
                             mids.push(dfid)
                         }
                     }
                     smi += 1
                 }
-                let dimpl_id = hir_u32(hir.impls.len())
+                let dst_targs = DomainVec[u32].with_capacity(hir_i64(sim.trait_arg_len))
+                let mut tai: i64 = 0
+                while tai < hir_i64(sim.trait_arg_len) {
+                    let sidx = hir_i64(sim.trait_arg_start) + tai
+                    if sidx < src_hir.extra_u32.len() {
+                        let darg = mono_remap_src_impl_head(hir, src_hir, src_hir.extra_u32.index_get(sidx), dst_type_by_name)
+                        if darg != HIR_NONE {
+                            dst_targs.push(darg)
+                        }
+                    }
+                    tai += 1
+                }
+                if dst_targs.len() == 0 && sim.trait_arg_len == 0 && sim.trait_arg_type_id != HIR_NONE {
+                    let darg = mono_remap_src_impl_head(hir, src_hir, sim.trait_arg_type_id, dst_type_by_name)
+                    if darg != HIR_NONE {
+                        dst_targs.push(darg)
+                    }
+                }
+                let dta_start = if dst_targs.len() > 0 { hir.push_extra_vec(dst_targs) } else { hir_u32(0) }
+                let dta_len = hir_u32(dst_targs.len())
+                let dta_first = if dst_targs.len() > 0 { dst_targs.index_get(0) } else { HIR_NONE }
+                dst_targs.destroy()
                 let dms = if mids.len() > 0 { hir.push_extra_vec(mids) } else { hir_u32(0) }
                 hir.impls.push(HirImplDef {
                     def_id: dimpl_id,
                     trait_sym: hir.pool.intern_sym(src_identity),
-                    trait_arg_type_id: HIR_NONE,
+                    trait_arg_type_id: dta_first,
+                    trait_arg_start: dta_start,
+                    trait_arg_len: dta_len,
                     target_type_id: dst_target_tid,
                     is_no_suspend: sim.is_no_suspend,
+                    is_imported: true,
                     method_start: dms,
                     method_len: hir_u32(mids.len()),
                     span: sim.span,
@@ -1049,25 +1089,78 @@ fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefI
         if b.owner_fn_id == ufi && b.trait_id != HIR_NONE {
             let dst_tr_id = mono_find_or_import_src_trait(hir, src_hir, b.trait_id, dst_type_by_name, dst_fn_by_link)
             if dst_tr_id != HIR_NONE {
+                let dst_bargs = DomainVec[u32].with_capacity(hir_i64(b.trait_arg_len))
+                let mut bai: i64 = 0
+                while bai < hir_i64(b.trait_arg_len) {
+                    let sidx = hir_i64(b.trait_arg_start) + bai
+                    if sidx < src_hir.extra_u32.len() {
+                        let st = src_hir.extra_u32.index_get(sidx)
+                        let dt = mono_remap_src_impl_head(hir, src_hir, st, dst_type_by_name)
+                        if dt != HIR_NONE {
+                            dst_bargs.push(dt)
+                        }
+                    }
+                    bai += 1
+                }
+                let ba_valid = dst_bargs.len() == hir_i64(b.trait_arg_len)
+                let ba_len = if ba_valid { hir_u32(dst_bargs.len()) } else { hir_u32(0) }
+                let tname = hir.pool.sym_text(hir.traits.index_get(hir_i64(dst_tr_id)).name_sym)
+                let short_tname = hir_last_dot_segment(tname)
                 let mut exists = false
                 let mut di: i64 = 0
                 while di < hir.type_param_bounds.len() {
-                    let db = hir.type_param_bounds.index_get(di)
-                    if db.owner_fn_id == gen_fid && db.param_idx == b.param_idx && db.trait_id == dst_tr_id {
-                        exists = true
-                        break
+                    let mut db = hir.type_param_bounds.index_get(di)
+                    if db.owner_fn_id == gen_fid && db.param_idx == b.param_idx {
+                        let mut matches_trait = db.trait_id == dst_tr_id
+                        if !matches_trait && db.trait_id == HIR_NONE {
+                            let db_name = hir.pool.sym_text(db.trait_sym)
+                            if str_eq(db_name, tname) || str_eq(hir_last_dot_segment(db_name), short_tname) {
+                                matches_trait = true
+                            }
+                        }
+                        if matches_trait {
+                            let mut same_args = false
+                            if db.trait_arg_len == 0 && ba_len > 0 {
+                                let ba_start = hir.push_extra_vec(dst_bargs)
+                                db.trait_arg_start = ba_start
+                                db.trait_arg_len = ba_len
+                                same_args = true
+                            } else if db.trait_arg_len == ba_len {
+                                same_args = true
+                                let mut ak: i64 = 0
+                                while ak < hir_i64(ba_len) {
+                                    if hir.extra_u32.index_get(hir_i64(db.trait_arg_start) + ak) != dst_bargs.index_get(ak) {
+                                        same_args = false
+                                        break
+                                    }
+                                    ak += 1
+                                }
+                            }
+                            if same_args {
+                                if db.trait_id != dst_tr_id || (ba_len > 0 && db.trait_arg_len == ba_len) {
+                                    db.trait_id = dst_tr_id
+                                    let mut bref = hir.type_param_bounds
+                                    bref.index_set(di, db)
+                                }
+                                exists = true
+                                break
+                            }
+                        }
                     }
                     di += 1
                 }
                 if !exists {
-                    let tname = hir.pool.sym_text(hir.traits.index_get(hir_i64(dst_tr_id)).name_sym)
+                    let ba_start = if ba_len > 0 { hir.push_extra_vec(dst_bargs) } else { hir_u32(0) }
                     hir.type_param_bounds.push(HirTypeParamBound {
                         owner_fn_id: gen_fid,
                         param_idx: b.param_idx,
                         trait_id: dst_tr_id,
                         trait_sym: hir.pool.intern_sym(tname),
+                        trait_arg_start: ba_start,
+                        trait_arg_len: ba_len,
                     })
                 }
+                dst_bargs.destroy()
             }
         }
         bi += 1
@@ -1688,16 +1781,27 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                         orig_param_idx = orow.first
                     }
                 }
+                let req_trait_args = DomainVec[u32].with_capacity(4)
                 if orig_param_idx != HIR_NONE && mctx.orig_fn_id != HIR_NONE {
-                    let bound_tm_idx = hir.find_trait_method_for_param(mctx.orig_fn_id, orig_param_idx, mname)
-                    if bound_tm_idx != HIR_NONE && hir_i64(bound_tm_idx) < hir.trait_methods.len() {
-                        let btm = hir.trait_methods.index_get(hir_i64(bound_tm_idx))
-                        if btm.trait_id != HIR_NONE {
-                            resolved_trait_id = btm.trait_id
+                    let bound_idx = hir.find_trait_bound_for_param(mctx.orig_fn_id, orig_param_idx, mname)
+                    if bound_idx >= 0 && bound_idx < hir.type_param_bounds.len() {
+                        let b = hir.type_param_bounds.index_get(bound_idx)
+                        if b.trait_id != HIR_NONE {
+                            resolved_trait_id = b.trait_id
+                        }
+                        let mut bai: i64 = 0
+                        while bai < hir_i64(b.trait_arg_len) {
+                            let idx = hir_i64(b.trait_arg_start) + bai
+                            if idx < hir.extra_u32.len() {
+                                let raw_arg = hir.extra_u32.index_get(idx)
+                                req_trait_args.push(mono_subst_type(hir, mctx, raw_arg))
+                            }
+                            bai += 1
                         }
                     }
                 }
-                let concrete_fid = hir.find_trait_impl_method(resolved_trait_id, target_ty, mname)
+                let concrete_fid = hir.find_trait_impl_method_with_args(resolved_trait_id, target_ty, mname, req_trait_args)
+                req_trait_args.destroy()
                 if concrete_fid != HIR_NONE {
                     d0 = concrete_fid
                     d3 = 0
@@ -2453,19 +2557,24 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
             continue
         }
         let mut orig_f = hir.funcs.index_get(hir_i64(gen_fid))
-        if orig_f.body_id == HIR_NONE && orig_f.is_imported && upstream_hirs.len() > 0 {
+        if orig_f.is_imported && upstream_hirs.len() > 0 &&
+           (orig_f.body_id == HIR_NONE || hir.fn_has_unresolved_trait_bound(gen_fid)) {
             let lstr = hir.pool.sym_text(orig_f.link_sym)
             if let Some(packed) = upstream_by_link.get(lstr) {
                 let uhi = packed >> 32
                 let ufi = hir_u32(packed & 4294967295)
                 if uhi >= 0 && uhi < upstream_hirs.len() {
                     let src_hir = upstream_hirs.index_get(uhi)
-                    let src_site_by_expr = xpkg_session.get_or_build_src_site_index(uhi, src_hir)
-                    if mono_import_src_func_body(hir, src_hir, ufi, gen_fid, dst_type_by_name, dst_fn_by_link, site_by_expr, src_site_by_expr) {
+                    if orig_f.body_id == HIR_NONE {
+                        let src_site_by_expr = xpkg_session.get_or_build_src_site_index(uhi, src_hir)
+                        if mono_import_src_func_body(hir, src_hir, ufi, gen_fid, dst_type_by_name, dst_fn_by_link, site_by_expr, src_site_by_expr) {
+                            mono_import_src_type_param_bounds(hir, src_hir, ufi, gen_fid, dst_type_by_name, dst_fn_by_link)
+                            xpkg_session.note_imported_body()
+                        }
+                        orig_f = hir.funcs.index_get(hir_i64(gen_fid))
+                    } else {
                         mono_import_src_type_param_bounds(hir, src_hir, ufi, gen_fid, dst_type_by_name, dst_fn_by_link)
-                        xpkg_session.note_imported_body()
                     }
-                    orig_f = hir.funcs.index_get(hir_i64(gen_fid))
                 }
             }
         }
