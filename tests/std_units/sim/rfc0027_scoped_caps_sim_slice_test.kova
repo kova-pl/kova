@@ -1,0 +1,649 @@
+//! RFC-0027 Part A (KOV-1807) unit test suite:
+//! 1. Unified `with (mem, clock, rng, obs)` RAII capability slots (host fast path,
+//!    deterministic replay, nested shadowing, early `return`, `?`, and panic isolation).
+//! 2. Contract violation -> `SimUniverse` / `ScheduleShrinker` automatic counterexample shrinking.
+//! 3. Lexical non-escaping zero-copy `std.core.slice.{view_at, view_mut_at}` (zero `'a` lifetimes)
+//!    verified at 1,000,000 accesses on `NonCopy` structs containing `Vec` with 0 heap allocations.
+
+import std.collections.{Vec}
+import std.contracts.sim_caps.{
+    ClockCap,
+    OBS_EVENT_CONTRACT_VIOLATION,
+    RngCap,
+    active_clock,
+    active_obs,
+    active_rng,
+    obs_record_active,
+}
+import std.core.slice.{view_at, view_mut_at}
+import std.err.{isolate}
+import std.mem.audit.{audit_snapshot}
+import std.rand.{next_range, next_u64}
+import std.sync.{Channel}
+import std.task.{TaskMgr, scope}
+import std.testing.sim.{
+    CLOCK_ADVANCE,
+    DecisionLog,
+    DecisionLogView,
+    NET_DELIVER,
+    NODE_CRASH,
+    NET_DROP,
+    SimUniverse,
+}
+import std.testing.sim.contract_bridge.{
+    check_sim_contract,
+    shrink_contract_counterexample,
+    summarize_shrink,
+}
+import std.testing.sim.scoped.{
+    SimWorld,
+    clock_cap_slot,
+    obs_cap_slot,
+    rng_cap_slot,
+}
+import std.time.{Deadline, Duration, Instant, now_mono, now_mono_ns}
+
+struct BusinessSample {
+    pub t0: i64,
+    pub t1: i64,
+    pub r0: u64,
+    pub r1: u64,
+    pub bucket: i64,
+}
+
+/// Pure business-lane function: zero capability parameters, calls `std.time` / `std.rand` directly.
+fn run_business_workload() -> BusinessSample {
+    let t0 = now_mono().as_ns()
+    let r0 = next_u64()
+    obs_record_active(1, 42, r0)
+    let t1 = Instant.now().as_ns()
+    let r1 = next_u64()
+    let bucket = next_range(1000)
+    let dl = Deadline.after(Duration.from_ns(500))
+    assert(dl.as_ns() >= t1)
+    return BusinessSample { t0: t0, t1: t1, r0: r0, r1: r1, bucket: bucket }
+}
+
+fn early_return_in_sim(seed: u64) -> i64 {
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let t = now_mono_ns()
+        let _ = next_u64()
+        obs_record_active(2, 7, builtin.bitcast[u64](t))
+        return t
+    }
+}
+
+fn fallible_step(should_fail: bool) -> Result[i64, String] {
+    if should_fail {
+        return Err("injected-err")
+    }
+    return Ok(now_mono_ns())
+}
+
+fn qmark_exit_in_sim(seed: u64, should_fail: bool) -> Result[i64, String] {
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let v = fallible_step(should_fail)?
+        return Ok(v)
+    }
+}
+
+@test("host fast path has zero heap allocations when unbound")
+fn test_host_fast_path_zero_alloc() -> void {
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+    let before = audit_snapshot()
+    let t0 = now_mono_ns()
+    let t1 = now_mono().as_ns()
+    assert(t1 >= t0)
+    let _ = next_u64()
+    obs_record_active(1, 0, 0)
+    let after = audit_snapshot()
+    assert_eq(after.alloc_count, before.alloc_count)
+}
+
+@test("unified 4-slot with(mem, clock, rng, obs) deterministic replay")
+fn test_unified_four_slot_deterministic_replay() -> void {
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    let sim_a = SimWorld.seeded(0xC0DEC0DE)
+    defer sim_a.destroy()
+    let sample_a = with (mem: sim_a.fault_alloc, clock: sim_a.clock, rng: sim_a.rng, obs: sim_a.ledger) {
+        assert(active_clock().is_sim())
+        assert(active_rng().is_sim())
+        assert(active_obs().is_sim())
+        run_business_workload()
+    }
+    let hash_a = sim_a.transcript_hash()
+
+    // Outside `with`, all capabilities are strictly restored to live host defaults.
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+
+    // Same seed produces bit-identical timestamps, RNG outputs, and transcript hash.
+    let sim_b = SimWorld.seeded(0xC0DEC0DE)
+    defer sim_b.destroy()
+    let sample_b = with (mem: sim_b.fault_alloc, clock: sim_b.clock, rng: sim_b.rng, obs: sim_b.ledger) {
+        run_business_workload()
+    }
+    let hash_b = sim_b.transcript_hash()
+
+    assert_eq(sample_a.t0, sample_b.t0)
+    assert_eq(sample_a.t1, sample_b.t1)
+    assert_eq(sample_a.r0, sample_b.r0)
+    assert_eq(sample_a.r1, sample_b.r1)
+    assert_eq(sample_a.bucket, sample_b.bucket)
+    assert_eq(hash_a, hash_b)
+    assert(hash_a != 0)
+
+    // Different seed diverges cleanly.
+    let sim_c = SimWorld.seeded(0xDEADBEEF)
+    defer sim_c.destroy()
+    let sample_c = with (mem: sim_c.fault_alloc, clock: sim_c.clock, rng: sim_c.rng, obs: sim_c.ledger) {
+        run_business_workload()
+    }
+    assert(sample_c.r0 != sample_a.r0)
+    assert(sim_c.transcript_hash() != hash_a)
+}
+
+@test("nested with scopes, early return, ? propagation, and panic isolation restore slots")
+fn test_nested_early_return_qmark_and_panic_recovery() -> void {
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    let outer = SimWorld.seeded(101)
+    defer outer.destroy()
+    let inner = SimWorld.seeded(202)
+    defer inner.destroy()
+
+    with (mem: outer.fault_alloc, clock: outer.clock, rng: outer.rng, obs: outer.ledger) {
+        let outer_t1 = now_mono_ns()
+        assert_eq(outer_t1, 1000001000)
+
+        with (mem: inner.fault_alloc, clock: inner.clock, rng: inner.rng, obs: inner.ledger) {
+            let inner_t1 = now_mono_ns()
+            assert_eq(inner_t1, 1000001000)
+            let inner_t2 = now_mono_ns()
+            assert_eq(inner_t2, 1000002000)
+        }
+
+        // Outer clock resumes cleanly from dispatch #2 without leaking inner's state.
+        let outer_t2 = now_mono_ns()
+        assert_eq(outer_t2, 1000002000)
+        assert_eq(active_clock().chaos_handle, outer.clock.chaos_handle)
+        assert_eq(active_rng().chaos_handle, outer.rng.chaos_handle)
+        assert_eq(active_obs().chaos_handle, outer.ledger.chaos_handle)
+    }
+
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+
+    // Early `return` inside `with (...)` restores all slots.
+    let early_t = early_return_in_sim(303)
+    assert_eq(early_t, 1000001000)
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+
+    // `?` error propagation inside `with (...)` restores all slots.
+    let err_res = qmark_exit_in_sim(404, true)
+    assert(err_res.is_err())
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+
+    let ok_res = qmark_exit_in_sim(404, false)
+    assert_eq(ok_res catch { -1 }, 1000001000)
+    assert(!active_clock().is_sim())
+
+    // Same-thread caught panic inside `with (...)` restores all capability slots.
+    let iso_res = isolate(|| -> i64 {
+        let iso_sim = SimWorld.seeded(454)
+        defer iso_sim.destroy()
+        let clock = clock_cap_slot()
+        let rng = rng_cap_slot()
+        let obs = obs_cap_slot()
+        with (mem: iso_sim.fault_alloc, clock: iso_sim.clock, rng: iso_sim.rng, obs: iso_sim.ledger) {
+            assert(active_clock().is_sim())
+            assert(active_rng().is_sim())
+            assert(active_obs().is_sim())
+            assert_eq(now_mono_ns(), 1000001000)
+            assert_msg(false, "rfc0027-same-thread-isolated-panic")
+        }
+        return 1
+    })
+    assert(iso_res.is_err())
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+
+    // Child task `with (...)` + synchronized cancellation leaves outer slots untouched.
+    let entered = Channel[i64].create(1)
+    defer entered.destroy()
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let outcome = scope[i64](mgr, Deadline.none(), |group| {
+        assert(group.spawn(move || {
+            let child = SimWorld.seeded(505)
+            defer child.destroy()
+            let clock = clock_cap_slot()
+            let rng = rng_cap_slot()
+            let obs = obs_cap_slot()
+            with (mem: child.fault_alloc, clock: child.clock, rng: child.rng, obs: child.ledger) {
+                assert(active_clock().is_sim())
+                let _ = now_mono_ns()
+                let _ = next_u64()
+                entered.send(1) catch {}
+            }
+            assert(!active_clock().is_sim())
+        }).is_ok())
+        assert_eq(entered.recv() catch { 0 }, 1)
+        group.cancel()
+        return 1
+    })
+    assert(outcome.is_err())
+    assert(mgr.join(Deadline.none()))
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+}
+
+@test("SimWorld chaos cell stays alive across child inheritance after drop and concurrent access")
+fn test_sim_world_child_inheritance_post_drop_and_concurrent_access() -> void {
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    // 1. Child task inherits `with (clock, rng, obs)` and accesses them AFTER parent drops `SimWorld`.
+    let ready = Channel[i64].create(1)
+    defer ready.destroy()
+    let proceed = Channel[i64].create(1)
+    defer proceed.destroy()
+    let done = Channel[i64].create(1)
+    defer done.destroy()
+    let mgr1 = TaskMgr.isolated(2, 4)
+    defer mgr1.destroy()
+
+    let sim_drop = SimWorld.seeded(808)
+    with (clock: sim_drop.clock, rng: sim_drop.rng, obs: sim_drop.ledger) {
+        mgr1.spawn(move || {
+            ready.send(1) catch { assert_msg(false, "ready send") }
+            assert_eq(proceed.recv() catch { 0 }, 1)
+            assert(active_clock().is_sim())
+            assert(active_rng().is_sim())
+            assert(active_obs().is_sim())
+            let t = now_mono_ns()
+            let r = next_u64()
+            obs_record_active(OBS_EVENT_CONTRACT_VIOLATION, 808, r)
+            assert(t >= 1000001000)
+            assert(active_obs().replay_hash() != 0)
+            done.send(t) catch { assert_msg(false, "done send") }
+        }) catch {
+            assert_msg(false, "spawn post-drop child")
+        }
+        assert_eq(ready.recv() catch { 0 }, 1)
+    }
+    // Destroy SimWorld BEFORE releasing child — refcounted chaos cell must remain valid.
+    sim_drop.destroy()
+    proceed.send(1) catch { assert_msg(false, "proceed send") }
+    let child_t = done.recv() catch { 0 }
+    assert(child_t >= 1000001000)
+    assert(mgr1.join(Deadline.none()))
+
+    // 2. Concurrent multi-worker parent + child access on shared SimWorld is synchronized.
+    let sim_conc = SimWorld.seeded(909)
+    defer sim_conc.destroy()
+    let mgr2 = TaskMgr.isolated(4, 16)
+    defer mgr2.destroy()
+    let finished = Channel[i64].create(8)
+    defer finished.destroy()
+
+    with (clock: sim_conc.clock, rng: sim_conc.rng, obs: sim_conc.ledger) {
+        let mut w: i64 = 0
+        while w < 4 {
+            let wid = w
+            mgr2.spawn(move || {
+                let mut k: i64 = 0
+                while k < 200 {
+                    let t = now_mono_ns()
+                    let r = next_u64()
+                    obs_record_active(OBS_EVENT_CONTRACT_VIOLATION, builtin.bitcast[u64](wid), r)
+                    assert(t >= 1000001000)
+                    k += 1
+                }
+                finished.send(1) catch { assert_msg(false, "worker done send") }
+            }) catch {
+                assert_msg(false, "spawn concurrent worker")
+            }
+            w += 1
+        }
+        let mut p: i64 = 0
+        while p < 200 {
+            let t = now_mono_ns()
+            let _ = next_u64()
+            assert(t >= 1000001000)
+            p += 1
+        }
+        let mut collected: i64 = 0
+        while collected < 4 {
+            assert_eq(finished.recv() catch { 0 }, 1)
+            collected += 1
+        }
+    }
+    assert(mgr2.join(Deadline.none()))
+    assert(sim_conc.transcript_hash() != 0)
+    assert_eq(sim_conc.cancels_delivered(), 0)
+}
+
+const INV_EPOCH_MONOTONIC: u64 = 7001
+const SITE_EPOCH_CHECK: u64 = 9001
+
+/// Deterministic replay callback used by `ScheduleShrinker`.
+/// Fails contract `INV_EPOCH_MONOTONIC` iff node 7 crashes and then receives payload 99.
+fn replay_contract_schedule(candidate_handle: i64, seed_ctx: i64, outcome: i64) -> i32 {
+    let view = DecisionLogView.from_replay(candidate_handle)
+    let sim = SimWorld.seeded(builtin.bitcast[u64](seed_ctx))
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut crashed_node7 = false
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            let Some(step) = view.get(i) else { return 0 }
+            let _ = now_mono_ns()
+            if step.kind == NODE_CRASH && step.subject == 7 {
+                crashed_node7 = true
+            } else if step.kind == NET_DELIVER && step.subject == 7 && step.value == 99 {
+                let viol = check_sim_contract(
+                    !crashed_node7,
+                    outcome,
+                    INV_EPOCH_MONOTONIC,
+                    SITE_EPOCH_CHECK,
+                    step.value,
+                    0,
+                )
+                if viol.violated {
+                    return 1
+                }
+            }
+            i += 1
+        }
+    }
+    return 1
+}
+
+fn build_noisy_failing_log() -> DecisionLog {
+    let log = DecisionLog.new()
+    assert(log.push(CLOCK_ADVANCE, 0, 250))
+    assert(log.push(NET_DROP, 1, 10))
+    assert(log.push(CLOCK_ADVANCE, 0, 500))
+    assert(log.push(NET_DROP, 2, 11))
+    assert(log.push(NODE_CRASH, 7, 1))
+    assert(log.push(NET_DROP, 3, 20))
+    assert(log.push(CLOCK_ADVANCE, 0, 1000))
+    assert(log.push(NET_DROP, 4, 22))
+    assert(log.push(NET_DELIVER, 7, 99))
+    assert(log.push(CLOCK_ADVANCE, 0, 2000))
+    return log
+}
+
+@test("contract violation auto-shrinks to minimal deterministic counterexample")
+fn test_contract_to_sim_universe_auto_shrink() -> void {
+    // Also sanity-check SimUniverse itself with the same seed.
+    let u1 = SimUniverse.new(777, Duration.from_ns(100))
+    defer u1.destroy()
+    let u2 = SimUniverse.new(777, Duration.from_ns(100))
+    defer u2.destroy()
+    assert_eq(u1.next_u64(), u2.next_u64())
+
+    let log_a = build_noisy_failing_log()
+    defer log_a.destroy()
+    let Some(res_a) = shrink_contract_counterexample(
+        log_a,
+        INV_EPOCH_MONOTONIC,
+        SITE_EPOCH_CHECK,
+        replay_contract_schedule,
+        777,
+    ) else {
+        assert_msg(false, "expected contract shrinker to find minimal counterexample")
+        return
+    }
+    defer res_a.destroy()
+    let sum_a = summarize_shrink(777, INV_EPOCH_MONOTONIC, SITE_EPOCH_CHECK, res_a)
+    assert_eq(sum_a.original_steps, 10)
+    assert_eq(sum_a.shrunk_steps, 2)
+    assert(sum_a.candidates_tested > 0)
+
+    let shrunk_view = res_a.log()
+    let Some(d0) = shrunk_view.get(0) else { assert(false); return }
+    let Some(d1) = shrunk_view.get(1) else { assert(false); return }
+    assert_eq(d0.kind, NODE_CRASH)
+    assert_eq(d0.subject, 7)
+    assert_eq(d1.kind, NET_DELIVER)
+    assert_eq(d1.subject, 7)
+    assert_eq(d1.value, 99)
+
+    // Determinism: second shrink with identical seed & log matches hash and step count.
+    let log_b = build_noisy_failing_log()
+    defer log_b.destroy()
+    let Some(res_b) = shrink_contract_counterexample(
+        log_b,
+        INV_EPOCH_MONOTONIC,
+        SITE_EPOCH_CHECK,
+        replay_contract_schedule,
+        777,
+    ) else {
+        assert_msg(false, "expected second deterministic shrink to succeed")
+        return
+    }
+    defer res_b.destroy()
+    assert_eq(res_b.shrunk_steps(), 2)
+    assert_eq(res_b.transcript_hash(), res_a.transcript_hash())
+
+    // Contract violation event code must not pollute Chaos.cancels_delivered.
+    let sim_chk = SimWorld.seeded(616)
+    defer sim_chk.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    let before_chk_hash = sim_chk.transcript_hash()
+    with (mem: sim_chk.fault_alloc, clock: sim_chk.clock, rng: sim_chk.rng, obs: sim_chk.ledger) {
+        let v = check_sim_contract(false, 0, INV_EPOCH_MONOTONIC, SITE_EPOCH_CHECK, 12, 34)
+        assert(v.violated)
+    }
+    assert(sim_chk.transcript_hash() != before_chk_hash)
+    assert_eq(sim_chk.cancels_delivered(), 0)
+
+    // Negative path: clean schedule without contract violation yields None.
+    let clean_log = DecisionLog.new()
+    defer clean_log.destroy()
+    assert(clean_log.push(NET_DROP, 1, 10))
+    assert(clean_log.push(NET_DELIVER, 7, 99))
+    let clean_res = shrink_contract_counterexample(
+        clean_log,
+        INV_EPOCH_MONOTONIC,
+        SITE_EPOCH_CHECK,
+        replay_contract_schedule,
+        777,
+    )
+    assert(clean_res.is_none())
+}
+
+struct NonCopyBucket {
+    pub id: i64,
+    pub total: i64,
+    pub items: Vec[i64],
+}
+
+@test("slice view_at 1M accesses on NonCopy struct with 0 heap allocs")
+fn test_slice_view_at_noncopy_budget_zero_alloc() -> void {
+    let mut b0 = NonCopyBucket { id: 0, total: 10, items: Vec[i64].new() }
+    let mut b1 = NonCopyBucket { id: 1, total: 20, items: Vec[i64].new() }
+    let mut b2 = NonCopyBucket { id: 2, total: 30, items: Vec[i64].new() }
+    let mut b3 = NonCopyBucket { id: 3, total: 40, items: Vec[i64].new() }
+    let buckets: [4]NonCopyBucket = [move b0, move b1, move b2, move b3]
+
+    let before = audit_snapshot()
+    let mut sum: i64 = 0
+    let mut i: i64 = 0
+    while i < 1000000 {
+        let idx = i & 3
+        let cur = view_at(buckets[0..4], idx, |elem| { elem.total + elem.items.len() }) ?? -1
+        sum += cur
+        i += 1
+    }
+    let after = audit_snapshot()
+    assert_eq(after.alloc_count, before.alloc_count)
+    // Average of (10, 20, 30, 40) is 25; 1,000,000 * 25 = 25,000,000.
+    assert_eq(sum, 25000000)
+
+    // Out-of-bounds negative & >= len checks do not invoke visit.
+    let min_i64: i64 = -9223372036854775807 - 1
+    let max_i64: i64 = 9223372036854775807
+    assert(view_at(buckets[0..4], -1, |elem| { assert_msg(false, "oob view_at -1"); return elem.id }).is_none())
+    assert(view_at(buckets[0..4], 4, |elem| { assert_msg(false, "oob view_at len"); return elem.id }).is_none())
+    assert(view_at(buckets[0..4], min_i64, |elem| { assert_msg(false, "oob view_at i64::MIN"); return elem.id }).is_none())
+    assert(view_at(buckets[0..4], max_i64, |elem| { assert_msg(false, "oob view_at i64::MAX"); return elem.id }).is_none())
+    assert(view_at(buckets[0..0], 0, |elem| { assert_msg(false, "oob view_at empty"); return elem.id }).is_none())
+}
+
+@test("slice view_at and view_mut_at 1M accesses on populated NonCopy Vec with 0 heap allocs")
+fn test_slice_view_mut_at_populated_noncopy_zero_alloc() -> void {
+    let mut buckets = Vec[NonCopyBucket].with_capacity(4)
+    defer buckets.drop()
+    for k in 0..4 {
+        let mut items = Vec[i64].with_capacity(8)
+        for j in 0..8 {
+            items.push(k * 10 + j)
+        }
+        buckets.push(NonCopyBucket { id: k, total: k * 100, items: move items })
+    }
+
+    let before = audit_snapshot()
+    let mut sum: i64 = 0
+    let mut i: i64 = 0
+    while i < 1000000 {
+        let idx = i & 3
+        let cur = view_at(buckets.as_slice(), idx, |elem| { elem.total + elem.items.len() }) ?? 0
+        sum += cur
+        let _ = view_mut_at(buckets.as_mut_slice(), idx, |mut elem| {
+            elem.total += 1
+            return elem.total
+        })
+        i += 1
+    }
+    let after = audit_snapshot()
+    assert_eq(after.alloc_count, before.alloc_count)
+
+    // Verify in-place mutation persisted across all 4 NonCopy elements.
+    assert_eq(view_at(buckets.as_slice(), 0, |elem| { elem.total }) ?? -1, 250000)
+    assert_eq(view_at(buckets.as_slice(), 1, |elem| { elem.total }) ?? -1, 250100)
+    assert_eq(view_at(buckets.as_slice(), 2, |elem| { elem.total }) ?? -1, 250200)
+    assert_eq(view_at(buckets.as_slice(), 3, |elem| { elem.total }) ?? -1, 250300)
+    assert_eq(view_at(buckets.as_slice(), 2, |elem| { elem.items.len() }) ?? -1, 8)
+    assert(sum > 0)
+
+    // Out-of-bounds view_mut_at returns None without invoking visit.
+    let min_i64: i64 = -9223372036854775807 - 1
+    let max_i64: i64 = 9223372036854775807
+    assert(view_mut_at(buckets.as_mut_slice(), -1, |mut elem| { assert_msg(false, "oob view_mut_at -1"); elem.total = 0; return 0 }).is_none())
+    assert(view_mut_at(buckets.as_mut_slice(), 4, |mut elem| { assert_msg(false, "oob view_mut_at len"); elem.total = 0; return 0 }).is_none())
+    assert(view_mut_at(buckets.as_mut_slice(), min_i64, |mut elem| { assert_msg(false, "oob view_mut_at i64::MIN"); elem.total = 0; return 0 }).is_none())
+    assert(view_mut_at(buckets.as_mut_slice(), max_i64, |mut elem| { assert_msg(false, "oob view_mut_at i64::MAX"); elem.total = 0; return 0 }).is_none())
+    let mut empty_buckets = Vec[NonCopyBucket].new()
+    defer empty_buckets.drop()
+    assert(view_mut_at(empty_buckets.as_mut_slice(), 0, |mut elem| { assert_msg(false, "oob view_mut_at empty"); elem.total = 0; return 0 }).is_none())
+}
+
+type ReentrantEventSink = extern "C" fn(usize, u64, u64, u64)
+
+@repr(.c)
+struct ReentrantEventProbe {
+    pub chaos_handle: u64,
+    pub saw_violation: i64,
+    pub clock_ns: i64,
+    pub rng_val: u64,
+}
+
+@export("reentrant_on_event_cb")
+pub fn reentrant_on_event_cb(arg: usize, event: u64, subject: u64, detail: u64) -> void {
+    let _ = subject
+    let _ = detail
+    if event != builtin.to[u64](OBS_EVENT_CONTRACT_VIOLATION) {
+        return
+    }
+    unsafe {
+        let probe = ptr.from_addr[*mut ReentrantEventProbe](arg)
+        let h = (*probe).chaos_handle
+        let t = ClockCap.from_sim_chaos(h).now_mono_ns()
+        let r = RngCap.from_sim_chaos(h).next_u64()
+        (*probe).saw_violation += 1
+        (*probe).clock_ns = t
+        (*probe).rng_val = r
+    }
+}
+
+@test("on_event callback reentering same SimWorld clock and rng does not deadlock")
+fn test_on_event_reentrant_clock_and_rng_no_deadlock() -> void {
+    assert_eq(OBS_EVENT_CONTRACT_VIOLATION, 32)
+    let sim = SimWorld.seeded(12345)
+    defer sim.destroy()
+    let mut probe = ReentrantEventProbe {
+        chaos_handle: sim.ledger.chaos_handle,
+        saw_violation: 0,
+        clock_ns: 0,
+        rng_val: 0,
+    }
+    let raw = builtin.lossy_to[usize](sim.ledger.chaos_handle - 1)
+    let cb: ReentrantEventSink = reentrant_on_event_cb
+    let arg_ptr: usize = unsafe { builtin.addr(&probe) }
+    unsafe {
+        *ptr.from_addr[*mut ReentrantEventSink](raw + 96) = cb
+        *ptr.from_addr[*mut usize](raw + 104) = arg_ptr
+    }
+
+    // Both observe_event and trace_event release the spinlock before invoking on_event.
+    sim.ledger.record(OBS_EVENT_CONTRACT_VIOLATION, 7001, 9001)
+    assert_eq(probe.saw_violation, 1)
+    assert_eq(probe.clock_ns, 1000001000)
+    assert(probe.rng_val != 0)
+
+    sim.ledger.trace(builtin.to[u64](OBS_EVENT_CONTRACT_VIOLATION), 7002, 9002)
+    assert_eq(probe.saw_violation, 2)
+    assert_eq(probe.clock_ns, 1000002000)
+    assert_eq(sim.cancels_delivered(), 0)
+
+    unsafe {
+        *ptr.from_addr[*mut usize](raw + 96) = 0
+        *ptr.from_addr[*mut usize](raw + 104) = 0
+    }
+
+    // Safe FFI guard: handle == 1 must not dereference NULL + 112/120 during retain/release or calls.
+    let clock = clock_cap_slot()
+    with (clock: ClockCap.from_sim_chaos(1)) {
+        assert(active_clock().is_sim())
+        let t_safe = now_mono_ns()
+        assert(t_safe >= 0)
+    }
+    assert(!active_clock().is_sim())
+    let _ = RngCap.from_sim_chaos(1).next_u64()
+    assert_eq(sim.ledger.chaos_handle & 1, 1)
+}

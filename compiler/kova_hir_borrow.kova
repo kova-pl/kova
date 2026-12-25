@@ -1527,6 +1527,54 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
         }
         i += 1
     }
+    let cids = DomainVec[u32].with_capacity(4)
+    defer cids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, val_e, cids, 0)
+    let mut ci_idx: i64 = 0
+    while ci_idx < cids.len() {
+        let cid = cids.index_get(ci_idx)
+        if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
+            let ci = hir.closures.index_get(hir_i64(cid))
+            let mut k: i64 = 0
+            while k < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + k < hir.captures.len() {
+                let cap = hir.captures.index_get(hir_i64(ci.capture_start) + k)
+                if !cap.by_move && hir.pool.is_unique(cap.type_id) {
+                    hir.diags.error("E0713", span,
+                        "cannot return closure that borrows non-Copy `" +
+                        hir.pool.sym_text(cap.name_sym) +
+                        "`; capture it with `move` or keep the closure within the enclosing scope")
+                    return
+                }
+                if hir_type_contains_borrowed_slice(hir, cap.type_id, 0) {
+                    hir.diags.error("E0712", span,
+                        "cannot return closure that captures a borrowed slice or reference from `" +
+                        hir.pool.sym_text(cap.name_sym) + "`")
+                    return
+                }
+                if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() {
+                    let cap_cid = hir.locals.index_get(hir_i64(cap.local_id)).closure_id
+                    if cap_cid != HIR_NONE {
+                        push_unique_u32_b(cids, cap_cid)
+                    }
+                    let mut lci: i64 = 0
+                    while lci < bs.local_closure_lids.len() {
+                        if bs.local_closure_lids.index_get(lci) == cap.local_id {
+                            push_unique_u32_b(cids, bs.local_closure_cids.index_get(lci))
+                        }
+                        lci += 1
+                    }
+                }
+                if cap.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(cap.type_id) {
+                    let ctr = hir.pool.type_row(cap.type_id)
+                    if ctr.kind == HIR_TY_CLOSURE && ctr.second != HIR_NONE {
+                        push_unique_u32_b(cids, ctr.second)
+                    }
+                }
+                k += 1
+            }
+        }
+        ci_idx += 1
+    }
 }
 
 fn local_borrows_from(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, target_owner: LocalId) -> bool {
@@ -3384,6 +3432,10 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
     defer shared.destroy()
     let shared_args = DomainVec[i64].with_capacity(4)
     defer shared_args.destroy()
+    let shared_slices = DomainVec[LoanedPlace].with_capacity(2)
+    defer shared_slices.destroy()
+    let shared_slice_args = DomainVec[i64].with_capacity(2)
+    defer shared_slice_args.destroy()
     let steps = DomainVec[PlaceStep].with_capacity(8)
     defer steps.destroy()
 
@@ -3457,12 +3509,42 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
                         }
                     }
                 }
+            } else if !consumes_arg && ae.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(ae.type_id) &&
+                (hir.pool.type_row(ae.type_id).kind == HIR_TY_SLICE ||
+                 hir_type_contains_any_slice_depth(hir, ae.type_id, 0)) {
+                let step_start = steps.len()
+                let root = extract_place_path(hir, ae_id, steps)
+                if root != HIR_NONE {
+                    shared_slices.push(LoanedPlace {
+                        root_id: root,
+                        step_start: step_start,
+                        step_len: steps.len() - step_start,
+                    })
+                    shared_slice_args.push(i)
+                } else {
+                    while steps.len() > step_start {
+                        let _ = steps.pop()
+                    }
+                    let owners = DomainVec[u32].with_capacity(2)
+                    defer owners.destroy()
+                    collect_expr_borrow_owners(hir, ae_id, owners, true, true, 0)
+                    let mut oi: i64 = 0
+                    while oi < owners.len() {
+                        shared_slices.push(LoanedPlace {
+                            root_id: owners.index_get(oi),
+                            step_start: 0,
+                            step_len: 0,
+                        })
+                        shared_slice_args.push(i)
+                        oi += 1
+                    }
+                }
             }
         }
         i += 1
     }
 
-    if loaned.len() == 0 && moved.len() == 0 && shared.len() == 0 { return }
+    if loaned.len() == 0 && moved.len() == 0 && shared.len() == 0 && shared_slices.len() == 0 { return }
 
     for m in moved {
         for loan in loaned {
@@ -3533,7 +3615,7 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
         j += 1
     }
 
-    if loaned.len() == 0 && shared.len() == 0 { return }
+    if loaned.len() == 0 && shared.len() == 0 && shared_slices.len() == 0 { return }
 
     // 2. Check every closure argument (including wrapped block/branch/match/aggregate closures) against loaned and shared root locals.
     let cids = DomainVec[u32].with_capacity(4)
@@ -3558,6 +3640,9 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
         }
         if shared.len() > 0 {
             check_closure_against_shared_places(hir, bs, e.span, cid, shared, shared_args, -1)
+        }
+        if shared_slices.len() > 0 {
+            check_closure_against_shared_places(hir, bs, e.span, cid, shared_slices, shared_slice_args, -1)
         }
         ci_idx += 1
     }
@@ -4095,6 +4180,21 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             inner.local_loan_owners.push(bs.local_loan_owners.index_get(cli))
             cli += 1
         }
+        if ci.lifted_fn_id != HIR_NONE && hir_i64(ci.lifted_fn_id) < hir.funcs.len() {
+            let lfn = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
+            let mut lpi: i64 = 0
+            while lpi < hir_i64(lfn.param_len) && hir_i64(lfn.param_start) + lpi < hir.params.len() {
+                let pm = hir.params.index_get(hir_i64(lfn.param_start) + lpi)
+                if !pm.is_move && pm.local_id != HIR_NONE {
+                    let pslot = inner.slot(pm.local_id)
+                    if pslot >= 0 {
+                        let mut bp_mut = inner.borrowed_param_kind
+                        bp_mut.index_set(pslot, BORROW_PARAM_ARG)
+                    }
+                }
+                lpi += 1
+            }
+        }
         let mut i: i64 = 0
         while i < hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
@@ -4111,10 +4211,18 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs = borrow_use_local(hir, bs, cap.local_id, e.span, true, false)
             } else {
                 bs = borrow_use_local(hir, bs, cap.local_id, e.span, false, cap.by_mut)
+                if bs.is_borrowed_param(cap.local_id) {
+                    let cslot = inner.slot(cap.local_id)
+                    if cslot >= 0 {
+                        let mut cbp_mut = inner.borrowed_param_kind
+                        cbp_mut.index_set(cslot, BORROW_PARAM_ARG)
+                    }
+                }
             }
             i += 1
         }
         inner = borrow_check_expr(hir, inner, e.data1, true)
+        check_return_borrow_escape(hir, inner, e.data1, e.span)
         validate_live_loans(hir, inner, e.span)
         inner.destroy()
         return bs
