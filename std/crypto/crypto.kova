@@ -7,6 +7,7 @@ import std.time.civil.{Timestamp}
 import std.bytes.{Bytes, BytesErr}
 import std.encoding
 import random
+import rsa
 import sha1
 import sha256
 import std.hash.blake3.{Blake3Hasher, blake3}
@@ -580,13 +581,13 @@ fn jwt_validate_object(json: String) -> Result[void, CryptoErr] {
     return Ok(void)
 }
 
-fn jwt_validate_header(header: String) -> Result[void, CryptoErr] {
+fn jwt_validate_header(header: String, expected_alg: String) -> Result[void, CryptoErr] {
     let alg = json_get_path(header, "$.alg") catch err {
         if err.reason == "field not found" { return Err(CryptoErr.UnsupportedAlgorithm) }
         return Err(CryptoErr.InvalidToken)
     }
     let name = alg.as_string() catch { return Err(CryptoErr.UnsupportedAlgorithm) }
-    if name != "HS256" { return Err(CryptoErr.UnsupportedAlgorithm) }
+    if name != expected_alg { return Err(CryptoErr.UnsupportedAlgorithm) }
 
     // Only ordinary base64url JWS is supported. Reject critical extensions
     // and the unencoded-payload option.
@@ -708,10 +709,44 @@ pub fn jwt_verify_hs256(token: String, secret: String, now: Timestamp) -> Result
     if second < 0 { return Err(CryptoErr.InvalidToken) }
 
     let header = jwt_base64url_decode(token[0..first])?
-    jwt_validate_header(header)?
+    jwt_validate_header(header, "HS256")?
     if second == 0 || token.len() - second != 44 { return Err(CryptoErr.AuthenticationFailed) }
     let expected = jwt_signature(token[0..second], secret)?
     if !ct_eq(expected, token[second + 1..token.len()]) { return Err(CryptoErr.AuthenticationFailed) }
+
+    let payload = jwt_base64url_decode(token[first + 1..second])?
+    jwt_validate_object(payload)?
+    let now_unix_secs = now.epoch_s()
+    if now_unix_secs > 0 {
+        jwt_check_date(payload, "$.exp", now_unix_secs, true)?
+        jwt_check_date(payload, "$.nbf", now_unix_secs, false)?
+    }
+    return Ok(payload)
+}
+
+/// Verify a compact RS256 JWS/JWT (such as an OIDC ID token) against an RSA public key.
+///
+/// Validates `alg == "RS256"`, rejects `crit`/`b64` extensions, verifies the strict
+/// RSASSA-PKCS1-v1_5 SHA-256 signature over the signing input, and checks `exp`/`nbf`
+/// claims when `now.epoch_s() > 0`.
+pub fn jwt_verify_rs256(token: String, key: RsaPublicKey, now: Timestamp) -> Result[String, CryptoErr] {
+    let first = jwt_find_dot(token, 0)
+    if first < 0 { return Err(CryptoErr.InvalidToken) }
+    let second = jwt_find_dot(token, first + 1)
+    if second < 0 { return Err(CryptoErr.InvalidToken) }
+    if jwt_find_dot(token, second + 1) >= 0 { return Err(CryptoErr.AuthenticationFailed) }
+
+    let header = jwt_base64url_decode(token[0..first])?
+    jwt_validate_header(header, "RS256")?
+    if second == 0 || second + 1 >= token.len() { return Err(CryptoErr.AuthenticationFailed) }
+
+    let signature = rsa_base64url_decode_bytes(token[second + 1..token.len()]) catch {
+        return Err(CryptoErr.AuthenticationFailed)
+    }
+    let signing_input = token[0..second]
+    if !key.verify_rs256(signing_input.as_bytes(), signature.as_slice()) {
+        return Err(CryptoErr.AuthenticationFailed)
+    }
 
     let payload = jwt_base64url_decode(token[first + 1..second])?
     jwt_validate_object(payload)?
