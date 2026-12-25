@@ -4050,12 +4050,22 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
-        let mut catch_owns_src = consume_value
+        let mut catch_owns_src = false
+        let mut consume_src = consume_value
         if e.kind == HIR_EXPR_CATCH {
+            let ok_is_unique = hir.pool.is_unique(e.type_id)
             let (is_place, is_borrowed_root, has_exp_move) = scrutinee_ownership_mode(hir, bs, e.data0)
-            catch_owns_src = consume_value || !is_place || (!is_borrowed_root && has_exp_move)
+            let has_err_bind = e.data2 != HIR_NONE && hir_i64(e.data2) < hir.locals.len()
+            consume_src = (consume_value && (ok_is_unique || (has_err_bind && !is_borrowed_root))) || has_exp_move
+            catch_owns_src = !is_place || (!is_borrowed_root && consume_src)
+            if catch_owns_src && has_err_bind && hir.locals.index_get(hir_i64(e.data2)).is_unique {
+                let mut em = e
+                em.flags = em.flags | HIR_EFLAG_ARM_MOVE
+                let mut es = hir.exprs
+                es.index_set(hir_i64(expr_id), em)
+            }
         }
-        bs = borrow_check_expr(hir, bs, e.data0, consume_value)
+        bs = borrow_check_expr(hir, bs, e.data0, consume_src)
         if e.data1 != HIR_NONE {
             let ok_blk = bs.cur_cfg_block
             let before = clone_own_states(bs.own_states)
@@ -4093,6 +4103,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if src_row.kind == HIR_TY_RES && hir.pool.is_unique(src_row.second) {
                 err_is_unique = true
             }
+        }
+        if err_is_unique && !consume_value {
+            return borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
         }
         return borrow_check_expr(hir, bs, e.data0, consume_value || err_is_unique)
     }

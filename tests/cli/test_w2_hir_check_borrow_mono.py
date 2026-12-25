@@ -1431,8 +1431,24 @@ fn propagate_err(drops: *mut i64) -> Result[i64, DropCounter] {
     return Ok(0)
 }
 
+fn read_id(d: DropCounter) -> i64 {
+    return d.id
+}
+
 fn borrow_ok_copy_err(r: Result[DropCounter, i64]) -> Result[i64, i64] {
-    return Ok(r?.id)
+    return Ok(read_id(r?))
+}
+
+fn borrow_ok_unique_err_ok_branch(drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[DropCounter, DropCounter] = Ok(DropCounter { id: 29, drops: drops })
+    let v = read_id(r?)
+    return Ok(v)
+}
+
+fn borrow_ok_unique_err_err_branch(drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[DropCounter, DropCounter] = Err(DropCounter { id: 37, drops: drops })
+    let v = read_id(r?)
+    return Ok(v)
 }
 
 fn borrow_orelse_unique(opt: Option[DropCounter], fallback: DropCounter) -> i64 {
@@ -1461,6 +1477,26 @@ fn main() -> i64 {
         }
     }
     assert_eq(unsafe { *p2 }, 1)
+
+    let mut d2b = out_i64()
+    let p2b = d2b.as_mut_ptr()
+    {
+        match borrow_ok_unique_err_ok_branch(p2b) {
+            Ok(v) => assert_eq(v, 29),
+            Err(_) => assert(false),
+        }
+    }
+    assert_eq(unsafe { *p2b }, 1)
+
+    let mut d2c = out_i64()
+    let p2c = d2c.as_mut_ptr()
+    {
+        match borrow_ok_unique_err_err_branch(p2c) {
+            Ok(_) => assert(false),
+            Err(e) => assert_eq(e.id, 37),
+        }
+    }
+    assert_eq(unsafe { *p2c }, 1)
 
     let mut d3 = out_i64()
     let p3 = d3.as_mut_ptr()
@@ -1516,6 +1552,15 @@ impl Drop for DropCounter {
 
 fn consume(move c: DropCounter) -> i64 { return c.id }
 
+fn read_or_err_id(r: Result[i64, DropCounter]) -> i64 {
+    let out = r catch |e| { e.id }
+    return out
+}
+
+fn make_err(id: i64, drops: *mut i64) -> Result[i64, DropCounter] {
+    return Err(DropCounter { id: id, drops: drops })
+}
+
 fn main() -> i64 {
     let mut d1 = out_i64()
     let p1 = d1.as_mut_ptr()
@@ -1538,6 +1583,42 @@ fn main() -> i64 {
         }
     }
     assert_eq(unsafe { *p2 }, 1)
+
+    let mut d3 = out_i64()
+    let p3 = d3.as_mut_ptr()
+    let mut v3: i64 = 0
+    {
+        let r3: Result[i64, DropCounter] = Err(DropCounter { id: 51, drops: p3 })
+        let out = r3 catch |e| { e.id }
+        v3 = out
+    }
+    assert_eq(v3, 51)
+    assert_eq(unsafe { *p3 }, 1)
+
+    let mut d4 = out_i64()
+    let p4 = d4.as_mut_ptr()
+    {
+        let r4: Result[i64, DropCounter] = Err(DropCounter { id: 61, drops: p4 })
+        move r4 catch |e| { e.id }
+    }
+    assert_eq(unsafe { *p4 }, 1)
+
+    let mut d5 = out_i64()
+    let p5 = d5.as_mut_ptr()
+    let mut v5: i64 = 0
+    {
+        let r5: Result[i64, DropCounter] = Err(DropCounter { id: 71, drops: p5 })
+        v5 = read_or_err_id(r5)
+    }
+    assert_eq(v5, 71)
+    assert_eq(unsafe { *p5 }, 1)
+
+    let mut d6 = out_i64()
+    let p6 = d6.as_mut_ptr()
+    let v6 = make_err(81, p6) catch |e| { e.id }
+    assert_eq(v6, 81)
+    assert_eq(unsafe { *p6 }, 1)
+
     println("catch-unique-ok")
     return 0
 }
