@@ -161,7 +161,8 @@ static void test_reactor_timer_heap_mixed_and_monotonic(void) {
         check(monotonic_now_ns() < wait_limit);
         keel_reactor_sleep_ns(reactor, 5ULL * 1000000ULL, NULL);
     }
-    check(atomic_load_explicit(&mctx.canceled_fired, memory_order_relaxed) == 0);
+    size_t canceled_fired = atomic_load_explicit(&mctx.canceled_fired, memory_order_relaxed);
+    check(canceled_fired == 0);
     check(mctx.order_len == expected_fired);
     for (size_t i = 0; i < MONOTONIC_COUNT; i++) {
         check(mctx.seen[i] == (slots[i].canceled ? 0U : 1U));
@@ -190,7 +191,8 @@ static void test_reactor_timer_heap_mixed_and_monotonic(void) {
         check(monotonic_now_ns() < early_limit);
         keel_reactor_sleep_ns(reactor, 5ULL * 1000000ULL, NULL);
     }
-    check(atomic_load_explicit(&early_ctx.status, memory_order_relaxed) == (int32_t)KEEL_IO_OK);
+    int32_t early_status = atomic_load_explicit(&early_ctx.status, memory_order_relaxed);
+    check(early_status == (int32_t)KEEL_IO_OK);
     keel_io_err_t late_res = KEEL_IO_OTHER;
     check(!keel_reactor_timer_poll(late_timer, &late_res));
     keel_reactor_timer_release(early_timer);
