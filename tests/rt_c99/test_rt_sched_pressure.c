@@ -519,6 +519,63 @@ static void test_local_permit_drain(void) {
     keel_local_sched_destroy(local);
 }
 
+
+typedef struct {
+    keel_ws_sched_t* sched;
+    atomic_bool stop;
+    atomic_uint_least64_t samples;
+} stats_poll_ctx_t;
+
+static void stats_poller_thread(void* raw) {
+    stats_poll_ctx_t* ctx = raw;
+    size_t workers = keel_ws_sched_num_workers(ctx->sched);
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        RuntimePressureVector pressure = {0};
+        CHECK(keel_ws_sched_pressure(ctx->sched, &pressure));
+        for (size_t i = 0; i < workers; ++i) {
+            keel_ws_worker_stats_t ws = {0};
+            CHECK(keel_ws_sched_worker_stats(ctx->sched, i, &ws));
+        }
+        atomic_fetch_add_explicit(&ctx->samples, 1, memory_order_release);
+    }
+}
+
+static void burst_noop_task(void* raw) {
+    atomic_uint* done = raw;
+    atomic_fetch_add_explicit(done, 1, memory_order_relaxed);
+}
+
+static void test_concurrent_park_wakeup_and_stats_poll(void) {
+    keel_ws_sched_t* sched = keel_ws_sched_create(4, 0);
+    CHECK(sched);
+    stats_poll_ctx_t ctx = {.sched = sched};
+    atomic_init(&ctx.stop, false);
+    atomic_init(&ctx.samples, 0);
+    keel_os_thread_t poller;
+    CHECK(keel_os_thread_start(&poller, stats_poller_thread, &ctx));
+    while (atomic_load_explicit(&ctx.samples, memory_order_acquire) == 0) {
+        keel_wait_spin_yield();
+    }
+
+    atomic_uint done;
+    enum { ROUNDS = 128, BURST = 12 };
+    for (unsigned r = 0; r < ROUNDS; ++r) {
+        atomic_init(&done, 0);
+        for (unsigned b = 0; b < BURST; ++b) {
+            CHECK(keel_ws_sched_spawn(sched, burst_noop_task, &done) == KEEL_SPAWN_OK);
+        }
+        CHECK(keel_ws_sched_wait_idle(sched, 0));
+        unsigned completed = atomic_load_explicit(&done, memory_order_acquire);
+        CHECK(completed == BURST);
+    }
+
+    atomic_store_explicit(&ctx.stop, true, memory_order_release);
+    keel_os_thread_join(poller);
+    uint_least64_t sampled = atomic_load_explicit(&ctx.samples, memory_order_acquire);
+    CHECK(sampled > 0);
+    keel_ws_sched_destroy(sched);
+}
+
 int main(void) {
     test_parked_sibling_pin(true);
     test_parked_sibling_pin(false);
@@ -542,5 +599,6 @@ int main(void) {
     test_budget(IO, false);
     test_backlog(8);
     test_backlog(2048);
+    test_concurrent_park_wakeup_and_stats_poll();
     return 0;
 }

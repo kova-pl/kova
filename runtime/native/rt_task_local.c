@@ -212,7 +212,10 @@ KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
 KEEL_WASM_ABI int64_t keel_task_local_push_owned_buffer(int64_t id, int64_t value_address,
                                                          int64_t buffer) {
     const int64_t binding = keel_task_local_push(id, value_address);
-    if (!binding) return 0;
+    if (!binding) {
+        if (buffer) keel_buf_free(buffer);
+        return 0;
+    }
     ((keel_task_local_t*)(intptr_t)binding)->owned_buffer = buffer;
     return binding;
 }
