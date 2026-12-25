@@ -37,6 +37,155 @@ fn hir_reject_fast_math(hir: TypedHir, cbpir_fn_flags: u32, span: AstSpan) -> vo
     }
 }
 
+fn hir_is_internal_stdlib_or_compiler_pkg(pkg: String) -> bool {
+    return str_eq(pkg, "std") || str_starts_with(pkg, "std.") ||
+        str_eq(pkg, "rt") || str_starts_with(pkg, "rt.") ||
+        str_eq(pkg, "runtime") || str_starts_with(pkg, "runtime.") ||
+        str_eq(pkg, "stage1") || str_starts_with(pkg, "stage1.") ||
+        str_eq(pkg, "kova_stage1")
+}
+
+fn hir_add_fn_cap_to_param_type(hir: TypedHir, pty: TypeId, cap_bit: u16) -> TypeId {
+    if pty == HIR_NONE { return pty }
+    let r = hir.pool.type_row(pty)
+    if r.kind != HIR_TY_FNPTR { return pty }
+    if (r.tag_bits & cap_bit) != 0 { return pty }
+    let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+    let mut k: i64 = 0
+    while k < hir_i64(r.extra_len) {
+        ps.push(hir.pool.extra_at(r.extra_start + hir_u32(k)))
+        k += 1
+    }
+    let out = hir.pool.intern_fn_type(r.tag_bits | cap_bit, ps, r.first)
+    ps.destroy()
+    return out
+}
+
+fn hir_desugar_legacy_cb_caps(hir: TypedHir, p_start: u32, p_len: i64, ann: ParsedAnnInfo, fn_name: String, span: AstSpan) -> void {
+    let suppress_warn = hir_is_internal_stdlib_or_compiler_pkg(hir.module.pkg_name)
+    if ann.is_callback_send {
+        if !suppress_warn {
+            hir.diags.warn("W0921", span,
+                "`@callback_send` on `" + fn_name + "` is deprecated; use `send fn(...)` directly on the callback parameter type")
+        }
+        let mut pi: i64 = 0
+        while pi < p_len {
+            let pidx = hir_i64(p_start) + pi
+            let mut pm = hir.params.index_get(pidx)
+            let mut matched = ann.callback_send_names.len() == 0 && pm.is_callback
+            if !matched {
+                let pname = hir.pool.sym_text(pm.name_sym)
+                let mut ni: i64 = 0
+                while ni < ann.callback_send_names.len() {
+                    if str_eq(pname, ann.callback_send_names.index_get(ni)) { matched = true; break }
+                    ni += 1
+                }
+            }
+            if matched {
+                pm.type_id = hir_add_fn_cap_to_param_type(hir, pm.type_id, HIR_FN_KIND_SEND)
+                let mut pms = hir.params
+                pms.index_set(pidx, pm)
+            }
+            pi += 1
+        }
+    }
+    if ann.is_callback_sync {
+        if !suppress_warn {
+            hir.diags.warn("W0921", span,
+                "`@callback_sync` on `" + fn_name + "` is deprecated; use `sync fn(...)` directly on the callback parameter type")
+        }
+        let mut pi: i64 = 0
+        while pi < p_len {
+            let pidx = hir_i64(p_start) + pi
+            let mut pm = hir.params.index_get(pidx)
+            let mut matched = ann.callback_sync_names.len() == 0 && pm.is_callback
+            if !matched {
+                let pname = hir.pool.sym_text(pm.name_sym)
+                let mut ni: i64 = 0
+                while ni < ann.callback_sync_names.len() {
+                    if str_eq(pname, ann.callback_sync_names.index_get(ni)) { matched = true; break }
+                    ni += 1
+                }
+            }
+            if matched {
+                pm.type_id = hir_add_fn_cap_to_param_type(hir, pm.type_id, HIR_FN_KIND_SYNC)
+                let mut pms = hir.params
+                pms.index_set(pidx, pm)
+            }
+            pi += 1
+        }
+    }
+    if ann.has_scoped_ann {
+        if !suppress_warn {
+            hir.diags.warn("W0921", span,
+                "`@scoped` on `" + fn_name + "` is deprecated; use `scoped fn(...)` directly on the callback parameter type")
+        }
+        let mut pi: i64 = 0
+        while pi < p_len {
+            let pidx = hir_i64(p_start) + pi
+            let mut pm = hir.params.index_get(pidx)
+            let mut matched = ann.scoped_names.len() == 0 && pm.is_callback
+            if !matched {
+                let pname = hir.pool.sym_text(pm.name_sym)
+                let mut ni: i64 = 0
+                while ni < ann.scoped_names.len() {
+                    if str_eq(pname, ann.scoped_names.index_get(ni)) { matched = true; break }
+                    ni += 1
+                }
+            }
+            if matched {
+                pm.type_id = hir_add_fn_cap_to_param_type(hir, pm.type_id, HIR_FN_KIND_SCOPED)
+                let mut pms = hir.params
+                pms.index_set(pidx, pm)
+            }
+            pi += 1
+        }
+    }
+}
+
+fn hir_resolve_effects_of_mask(hir: TypedHir, p_start: u32, p_len: i64, ann: ParsedAnnInfo, fn_name: String, span: AstSpan) -> u64 {
+    let mut effects_of_mask: u64 = 0
+    if !ann.has_effects_of { return 0 }
+    if ann.effects_of_names.len() == 0 {
+        let mut pi: i64 = 0
+        while pi < p_len && pi < 64 {
+            if hir.params.index_get(hir_i64(p_start) + pi).is_callback {
+                effects_of_mask = effects_of_mask | (1 << builtin.bitcast[u64](pi))
+            }
+            pi += 1
+        }
+        return effects_of_mask
+    }
+    let mut ei: i64 = 0
+    while ei < ann.effects_of_names.len() {
+        let target_name = ann.effects_of_names.index_get(ei)
+        let mut found_idx: i64 = -1
+        let mut pi: i64 = 0
+        while pi < p_len {
+            let pm = hir.params.index_get(hir_i64(p_start) + pi)
+            if str_eq(hir.pool.sym_text(pm.name_sym), target_name) {
+                found_idx = pi
+                break
+            }
+            pi += 1
+        }
+        if found_idx < 0 {
+            hir.diags.error("E0972", span,
+                "`@effects_of` references unknown parameter `" + target_name + "` in `" + fn_name + "`")
+        } else {
+            let pm = hir.params.index_get(hir_i64(p_start) + found_idx)
+            if !pm.is_callback {
+                hir.diags.error("E0972", span,
+                    "`@effects_of` parameter `" + target_name + "` must have a function/closure type")
+            } else if found_idx < 64 {
+                effects_of_mask = effects_of_mask | (1 << builtin.bitcast[u64](found_idx))
+            }
+        }
+        ei += 1
+    }
+    return effects_of_mask
+}
+
 // ── Pass 1 & 2: Collect Top-Level Declarations ────────────────────────────────
 
 fn hir_parse_csv_names(csv: String, out: DomainVec[String]) {
@@ -178,48 +327,11 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
     }
     if has_mut_self { cbpir_flags = cbpir_flags | CBPIR_FN_BORROW_MUT_SELF }
 
+    // Desugar legacy `@callback_send(p)` / `@callback_sync(p)` / `@scoped(p)` onto parameter fn types (with W0921 warning)
+    hir_desugar_legacy_cb_caps(hir, p_start, p_len_ast, ann, name, fn_node.span)
+
     // Validate `@effects_of(a, b)` parameter mask!
-    let mut effects_of_mask: u64 = 0
-    if ann.has_effects_of {
-        if ann.effects_of_names.len() == 0 {
-            // Bare `@effects_of` without token stream -> cover all callback parameters
-            let mut pi: i64 = 0
-            while pi < p_len_ast && pi < 64 {
-                if hir.params.index_get(hir_i64(p_start) + pi).is_callback {
-                    effects_of_mask = effects_of_mask | (1 << builtin.bitcast[u64](pi))
-                }
-                pi += 1
-            }
-        } else {
-            let mut ei: i64 = 0
-            while ei < ann.effects_of_names.len() {
-                let target_name = ann.effects_of_names.index_get(ei)
-                let mut found_idx: i64 = -1
-                let mut pi: i64 = 0
-                while pi < p_len_ast {
-                    let pm = hir.params.index_get(hir_i64(p_start) + pi)
-                    if str_eq(hir.pool.sym_text(pm.name_sym), target_name) {
-                        found_idx = pi
-                        break
-                    }
-                    pi += 1
-                }
-                if found_idx < 0 {
-                    hir.diags.error("E0972", fn_node.span,
-                        "`@effects_of` references unknown parameter `" + target_name + "` in `" + name + "`")
-                } else {
-                    let pm = hir.params.index_get(hir_i64(p_start) + found_idx)
-                    if !pm.is_callback {
-                        hir.diags.error("E0972", fn_node.span,
-                            "`@effects_of` parameter `" + target_name + "` must have a function/closure type")
-                    } else if found_idx < 64 {
-                        effects_of_mask = effects_of_mask | (1 << builtin.bitcast[u64](found_idx))
-                    }
-                }
-                ei += 1
-            }
-        }
-    }
+    let effects_of_mask: u64 = hir_resolve_effects_of_mask(hir, p_start, p_len_ast, ann, name, fn_node.span)
 
     let ret_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, eff_self_ty, ret_node)
     let def_id = hir_u32(hir.funcs.len())
@@ -515,6 +627,7 @@ fn hir_decode_imported_trait_meta(hir: TypedHir,
                         let eff = parts.index_get(3)
                         let tr_tp = hir_u32(builtin.to[i64](parts.index_get(4)))
                         let own_tp = hir_u32(builtin.to[i64](parts.index_get(5)))
+                        let eff_of_mask = if parts.len() >= 7 { parts.index_get(6) } else { 0 }
                         let has_self = (flags & 1) != 0
                         let is_mut_self = (flags & 2) != 0
                         let self_is_move = (flags & 4) != 0
@@ -524,8 +637,10 @@ fn hir_decode_imported_trait_meta(hir: TypedHir,
                         tm.has_self = has_self
                         tm.is_mut_self = is_mut_self
                         tm.is_no_suspend = (eff & HIR_EFF_NO_SUSPEND) != 0
+                        tm.effects_of_param_mask = eff_of_mask
                         let mut tms = hir.trait_methods
                         tms.index_set(tm_idx, tm)
+                        let _ = hir.attributes.insert("$trm_meta$" + hir_fmt_i64(tm_idx), meta_str)
 
                         let mut pk: i64 = 0
                         while pk < hir_i64(tm.param_len) {
@@ -899,6 +1014,7 @@ struct PendingTraitImplCheck {
     target_tid: TypeId,
     impl_tp_len: u32,
     impl_no_susp: bool,
+    impl_eff_flags: u64,
     file_idx: i64,
     tparams_node: u32,
     eff_start: i64,
@@ -1049,10 +1165,26 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                             let def_no_susp = chk.impl_no_susp || tr.is_no_suspend || tm.is_no_suspend
                             let def_fid = register_fn_decl_with_parent_arena(def_arena, def_stream_opt, parent_arena, hir, ctx, def_fi, def_node,
                                 chk.owner_tid, chk.target_tid, chk.impl_id, def_no_susp, parent_tp, chk.trait_id)
+                            let tm_eff = trait_method_eff_flags.get(tm_idx) ?? (if tm.is_no_suspend { HIR_EFF_NO_SUSPEND } else { HIR_EFF_NONE })
                             let mut mf_pub = hir.funcs.index_get(hir_i64(def_fid))
+                            let mut def_changed = false
                             if !mf_pub.is_pub {
                                 mf_pub.is_pub = true
                                 mf_pub.cbpir_flags = mf_pub.cbpir_flags | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI
+                                def_changed = true
+                            }
+                            let req_def_eff = (tm_eff | chk.impl_eff_flags) & (HIR_EFF_LATTICE_CONTRACT_MASK | HIR_EFF_IO)
+                            if (mf_pub.effect_flags & req_def_eff) != req_def_eff {
+                                mf_pub.effect_flags = mf_pub.effect_flags | req_def_eff
+                                def_changed = true
+                            }
+                            if tm.effects_of_param_mask != 0 {
+                                mf_pub.effects_of_param_mask = mf_pub.effects_of_param_mask | tm.effects_of_param_mask
+                                mf_pub.effect_flags = mf_pub.effect_flags | HIR_EFF_EFFECTS_OF
+                                def_changed = true
+                                let _ = hir.attributes.insert("$impl_trait_effects_of$" + hir_fmt_u32(def_fid), hir_fmt_u64_dec(tm_eff))
+                            }
+                            if def_changed {
                                 let mut fs_pub = hir.funcs
                                 fs_pub.index_set(hir_i64(def_fid), mf_pub)
                             }
@@ -1173,10 +1305,34 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
                     "` weakens `@no_alloc` effect contract required by trait `" + chk.trait_name + "`")
             }
+            if (tm_eff & HIR_EFF_NO_IO) != 0 && (decl_eff & (HIR_EFF_NO_IO | HIR_EFF_PURE)) == 0 {
+                hir.diags.error("E0724", mf.span,
+                    "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                    "` weakens `@no_io` effect contract required by trait `" + chk.trait_name + "`")
+            }
+            if (tm_eff & HIR_EFF_NO_PANIC) != 0 && (decl_eff & HIR_EFF_NO_PANIC) == 0 {
+                hir.diags.error("E0724", mf.span,
+                    "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                    "` weakens `@no_panic` effect contract required by trait `" + chk.trait_name + "`")
+            }
             if (tm_eff & HIR_EFF_IO) == 0 && (decl_eff & HIR_EFF_IO) != 0 {
                 hir.diags.error("E0724", mf.span,
                     "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
                     "` adds `@io` effect not permitted by trait `" + chk.trait_name + "`")
+            }
+            if tm.effects_of_param_mask != 0 {
+                if mf.effects_of_param_mask != 0 && mf.effects_of_param_mask != tm.effects_of_param_mask {
+                    hir.diags.error("E0724", mf.span,
+                        "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                        "` has incompatible `@effects_of` parameter set with trait `" + chk.trait_name + "`")
+                } else {
+                    let mut mf_upd = hir.funcs.index_get(hir_i64(mf_id))
+                    mf_upd.effects_of_param_mask = mf_upd.effects_of_param_mask | tm.effects_of_param_mask
+                    mf_upd.effect_flags = mf_upd.effect_flags | HIR_EFF_EFFECTS_OF
+                    let mut fs_eff = hir.funcs
+                    fs_eff.index_set(hir_i64(mf_id), mf_upd)
+                }
+                let _ = hir.attributes.insert("$impl_trait_effects_of$" + hir_fmt_u32(mf_id), hir_fmt_u64_dec(tm_eff))
             }
         }
         tmi += 1
@@ -2297,7 +2453,6 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let tr_base_eff = trait_eff_flags.get(hir_i64(tr_def_id)) ?? HIR_EFF_NONE
                         let tm_eff = tr_base_eff | mann.effect_flags
                         let m_no_susp = tr_is_no_susp || (tm_eff & HIR_EFF_NO_SUSPEND) != 0
-                        mann.destroy()
                         let mbody_node = arena.extra_at(hir_u32(mhdr + 5))
                         let mtparams_node = arena.extra_at(hir_u32(mhdr + 1))
                         let mp_start_ast = hir_i64(arena.extra_at(hir_u32(mhdr + 2)))
@@ -2353,6 +2508,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             })
                             pi += 1
                         }
+                        hir_desugar_legacy_cb_caps(hir, mp_start, mp_len_ast, mann, mname, mn.span)
+                        let tm_effects_of_mask = hir_resolve_effects_of_mask(hir, mp_start, mp_len_ast, mann, mname, mn.span)
+                        mann.destroy()
                         let mret = hir_resolve_ast_type(arena, stream_opt, hir, ctx, mtmap, self_param_tid, mret_node)
                         mtmap.destroy()
                         let new_tm_idx = hir.trait_methods.len()
@@ -2371,7 +2529,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         if has_def { mflags = mflags | 8 }
                         let meta_str = hir_fmt_u64_dec(mflags) + "_" + hir_fmt_u64_dec(mut_mask) + "_" +
                             hir_fmt_u64_dec(move_mask) + "_" + hir_fmt_u64_dec(tm_eff) + "_" +
-                            hir_fmt_u64_dec(builtin.to[u64](ttp_l)) + "_" + hir_fmt_u64_dec(builtin.to[u64](own_tp_l))
+                            hir_fmt_u64_dec(builtin.to[u64](ttp_l)) + "_" + hir_fmt_u64_dec(builtin.to[u64](own_tp_l)) + "_" +
+                            hir_fmt_u64_dec(tm_effects_of_mask)
                         let _ = hir.attributes.insert("$trm_meta$" + hir_fmt_i64(new_tm_idx), meta_str)
                         hir.trait_methods.push(HirTraitMethodDef {
                             trait_id: tr_def_id,
@@ -2382,6 +2541,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             has_self: has_self,
                             is_mut_self: is_mut_self,
                             is_no_suspend: m_no_susp,
+                            effects_of_param_mask: tm_effects_of_mask,
                             span: mn.span,
                         })
                         tm_count += 1
@@ -2661,14 +2821,20 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             }
                         }
                         let fid = register_fn_decl(arena, stream_opt, mut hir, mut ctx, fi, m_id, owner_tid, target_tid, impl_id, m_no_susp, tparams_node)
-                        if !str_eq(trait_name, "") {
-                            let mut mf_pub = hir.funcs.index_get(hir_i64(fid))
-                            if !mf_pub.is_pub {
-                                mf_pub.is_pub = true
-                                mf_pub.cbpir_flags = mf_pub.cbpir_flags | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI
-                                let mut fs_pub = hir.funcs
-                                fs_pub.index_set(hir_i64(fid), mf_pub)
-                            }
+                        let mut mf_upd = hir.funcs.index_get(hir_i64(fid))
+                        let mut mf_changed = false
+                        if impl_eff_flags != 0 && (mf_upd.effect_flags & impl_eff_flags) != impl_eff_flags {
+                            mf_upd.effect_flags = mf_upd.effect_flags | impl_eff_flags
+                            mf_changed = true
+                        }
+                        if !str_eq(trait_name, "") && !mf_upd.is_pub {
+                            mf_upd.is_pub = true
+                            mf_upd.cbpir_flags = mf_upd.cbpir_flags | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI
+                            mf_changed = true
+                        }
+                        if mf_changed {
+                            let mut fs_pub = hir.funcs
+                            fs_pub.index_set(hir_i64(fid), mf_upd)
                         }
                         method_ids.push(fid)
                         all_impl_method_decl_effs.push(m_decl_eff)
@@ -2717,6 +2883,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         target_tid: target_tid,
                         impl_tp_len: itp_l,
                         impl_no_susp: impl_no_susp,
+                        impl_eff_flags: impl_eff_flags,
                         file_idx: fi,
                         tparams_node: tparams_node,
                         eff_start: eff_start,

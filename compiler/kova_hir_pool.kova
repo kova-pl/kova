@@ -157,6 +157,11 @@ pub const HIR_FN_KIND_NO_SUSPEND: u16 = 8
 pub const HIR_FN_KIND_EXTERN_C: u16 = 16
 pub const HIR_FN_KIND_PURE: u16 = 32
 pub const HIR_FN_KIND_NO_ALLOC: u16 = 64
+pub const HIR_FN_KIND_NO_IO: u16 = 128
+pub const HIR_FN_KIND_NO_PANIC: u16 = 256
+pub const HIR_FN_KIND_SCOPED: u16 = 512
+pub const HIR_FN_KIND_SEND: u16 = 1024
+pub const HIR_FN_KIND_SYNC: u16 = 2048
 
 // Reference modifier flags packed in `HirTypeRow.tag_bits` for `HIR_TY_REF`
 pub const HIR_REF_SHARED: u16 = 0
@@ -866,10 +871,22 @@ impl HirInternPool {
         let mut sema = HIR_TSEMA_NONE
         if (fn_kind & HIR_FN_KIND_ONCE_FN) != 0 {
             sema = HIR_TSEMA_UNIQUE
+            if (fn_kind & (HIR_FN_KIND_SEND | HIR_FN_KIND_EXTERN_C)) != 0 {
+                sema = sema | HIR_TSEMA_SEND
+            }
+            if (fn_kind & (HIR_FN_KIND_SYNC | HIR_FN_KIND_EXTERN_C)) != 0 {
+                sema = sema | HIR_TSEMA_SYNC
+            }
         } else if (fn_kind & HIR_FN_KIND_MUT_FN) != 0 {
             sema = HIR_TSEMA_THREAD_BOUND
         } else {
-            sema = HIR_TSEMA_COPY | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
+            sema = HIR_TSEMA_COPY
+            if (fn_kind & (HIR_FN_KIND_SEND | HIR_FN_KIND_EXTERN_C)) != 0 {
+                sema = sema | HIR_TSEMA_SEND
+            }
+            if (fn_kind & (HIR_FN_KIND_SYNC | HIR_FN_KIND_EXTERN_C)) != 0 {
+                sema = sema | HIR_TSEMA_SYNC
+            }
         }
         return self.intern_raw(key, HirTypeRow {
             kind: HIR_TY_FNPTR,
@@ -1245,7 +1262,12 @@ impl HirInternPool {
             if act_once && !exp_once { return false }
             if act_mut && !exp_mut && !exp_once { return false }
             if (er.tag_bits & HIR_FN_KIND_PURE) != 0 && (ar.tag_bits & HIR_FN_KIND_PURE) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_NO_IO) != 0 && (ar.tag_bits & (HIR_FN_KIND_NO_IO | HIR_FN_KIND_PURE)) == 0 { return false }
             if (er.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_NO_PANIC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_PANIC) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_SEND) != 0 && (ar.tag_bits & HIR_FN_KIND_SEND) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_SYNC) != 0 && (ar.tag_bits & HIR_FN_KIND_SYNC) == 0 { return false }
+            if (ar.tag_bits & HIR_FN_KIND_SCOPED) != 0 && (er.tag_bits & HIR_FN_KIND_SCOPED) == 0 { return false }
             return true
         }
         // `fn` and `fn` with compatible params/ret
@@ -1266,7 +1288,12 @@ impl HirInternPool {
             if act_once && !exp_once { return false }
             if act_mut && !exp_mut && !exp_once { return false }
             if (er.tag_bits & HIR_FN_KIND_PURE) != 0 && (ar.tag_bits & HIR_FN_KIND_PURE) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_NO_IO) != 0 && (ar.tag_bits & (HIR_FN_KIND_NO_IO | HIR_FN_KIND_PURE)) == 0 { return false }
             if (er.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_NO_PANIC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_PANIC) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_SEND) != 0 && (ar.tag_bits & HIR_FN_KIND_SEND) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_SYNC) != 0 && (ar.tag_bits & HIR_FN_KIND_SYNC) == 0 { return false }
+            if (ar.tag_bits & HIR_FN_KIND_SCOPED) != 0 && (er.tag_bits & HIR_FN_KIND_SCOPED) == 0 { return false }
             return true
         }
         // Field[Root, Leaf] structural match (invariant in both Root and Leaf)
@@ -1376,10 +1403,14 @@ impl HirInternPool {
             let act_once = (ar.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
             let exp_mut = (er.tag_bits & HIR_FN_KIND_MUT_FN) != 0
             let act_mut = (ar.tag_bits & HIR_FN_KIND_MUT_FN) != 0
+            if (er.tag_bits & HIR_FN_KIND_SEND) != 0 && (ar.tag_bits & HIR_FN_KIND_SEND) == 0 { return true }
+            if (er.tag_bits & HIR_FN_KIND_SYNC) != 0 && (ar.tag_bits & HIR_FN_KIND_SYNC) == 0 { return true }
             if act_once && !exp_once { return false }
             if act_mut && !exp_mut && !exp_once { return false }
             if (er.tag_bits & HIR_FN_KIND_PURE) != 0 && (ar.tag_bits & HIR_FN_KIND_PURE) == 0 { return true }
+            if (er.tag_bits & HIR_FN_KIND_NO_IO) != 0 && (ar.tag_bits & (HIR_FN_KIND_NO_IO | HIR_FN_KIND_PURE)) == 0 { return true }
             if (er.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { return true }
+            if (er.tag_bits & HIR_FN_KIND_NO_PANIC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_PANIC) == 0 { return true }
             return false
         }
         if er.kind == HIR_TY_OPT && ar.kind == HIR_TY_OPT {
@@ -1445,6 +1476,59 @@ impl HirInternPool {
         return false
     }
 
+    pub fn is_callable_scoped_escape(self, expected: TypeId, actual: TypeId) -> bool {
+        if expected == actual { return false }
+        if self.is_error_or_unknown(expected) || self.is_error_or_unknown(actual) { return false }
+        let er = self.type_row(expected)
+        let ar = self.type_row(actual)
+        if er.kind == HIR_TY_FNPTR && (ar.kind == HIR_TY_FNPTR || ar.kind == HIR_TY_CLOSURE) {
+            return (ar.tag_bits & HIR_FN_KIND_SCOPED) != 0 && (er.tag_bits & HIR_FN_KIND_SCOPED) == 0
+        }
+        if er.kind == HIR_TY_OPT && ar.kind == HIR_TY_OPT {
+            return self.is_callable_scoped_escape(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
+            return self.is_callable_scoped_escape(er.first, ar.first) ||
+                   self.is_callable_scoped_escape(er.second, ar.second)
+        }
+        if er.kind == HIR_TY_TUPLE && ar.kind == HIR_TY_TUPLE && er.extra_len == ar.extra_len {
+            let mut ti: i64 = 0
+            while ti < hir_i64(er.extra_len) {
+                if self.is_callable_scoped_escape(self.extra_at(er.extra_start + hir_u32(ti)),
+                                                  self.extra_at(ar.extra_start + hir_u32(ti))) {
+                    return true
+                }
+                ti += 1
+            }
+            return false
+        }
+        if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
+           (ar.kind == HIR_TY_ARRAY || ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT) {
+            return self.is_callable_scoped_escape(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
+            return self.is_callable_scoped_escape(er.first, ar.first)
+        }
+        if (er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT) && (ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT) {
+            return self.is_callable_scoped_escape(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_REF && ar.kind == HIR_TY_REF {
+            return self.is_callable_scoped_escape(er.first, ar.first)
+        }
+        if (er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM) && er.kind == ar.kind &&
+           er.def_id != HIR_NONE && er.def_id == ar.def_id && er.extra_len > 0 && er.extra_len == ar.extra_len {
+            let mut gi: i64 = 0
+            while gi < hir_i64(er.extra_len) {
+                if self.is_callable_scoped_escape(self.extra_at(er.extra_start + hir_u32(gi)),
+                                                  self.extra_at(ar.extra_start + hir_u32(gi))) {
+                    return true
+                }
+                gi += 1
+            }
+        }
+        return false
+    }
+
     pub fn canonical_type_key(self, tid: TypeId) -> String {
         if tid == HIR_NONE { return "void" }
         let r = self.type_row(tid)
@@ -1492,9 +1576,14 @@ impl HirInternPool {
         if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
             let mut pfx = ""
             if (r.tag_bits & HIR_FN_KIND_EXTERN_C) != 0 { pfx = pfx + "extern \"C\" " }
+            if (r.tag_bits & HIR_FN_KIND_SCOPED) != 0 { pfx = pfx + "scoped " }
+            if (r.tag_bits & HIR_FN_KIND_SEND) != 0 { pfx = pfx + "send " }
+            if (r.tag_bits & HIR_FN_KIND_SYNC) != 0 { pfx = pfx + "sync " }
             if (r.tag_bits & HIR_FN_KIND_PURE) != 0 { pfx = pfx + "@pure " }
+            if (r.tag_bits & HIR_FN_KIND_NO_IO) != 0 { pfx = pfx + "@no_io " }
             if (r.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 { pfx = pfx + "@no_alloc " }
             if (r.tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 { pfx = pfx + "@no_suspend " }
+            if (r.tag_bits & HIR_FN_KIND_NO_PANIC) != 0 { pfx = pfx + "@no_panic " }
             if (r.tag_bits & HIR_FN_KIND_ONCE_FN) != 0 { pfx = pfx + "once " }
             else if (r.tag_bits & HIR_FN_KIND_MUT_FN) != 0 { pfx = pfx + "mut " }
             let mut s = pfx + "fn("
