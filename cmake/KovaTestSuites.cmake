@@ -1199,6 +1199,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_dev_tests
         kova_inspect_profile_tests
         kova_driver_inspect_tests
+        kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
         kova_rt_abi_parity_checker
         kova_llvm_bridge_abi_tests

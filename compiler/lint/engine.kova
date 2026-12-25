@@ -19,7 +19,7 @@ import std.collections.{PriorityQueue}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.json.{JsonCursor, JsonDecodeErr}
-import std.mem.{ByteSize, ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr, __current_arena}
 import std.text.{starts_with, byte_slice, byte_len, trim, contains}
 
 fn valid_policy_reason(width: i64, string_literal: bool, text: String) -> bool {
@@ -1265,15 +1265,21 @@ struct DriverLintOrderedFinding {
     finding: DriverLintFinding,
 }
 
-@allow(W1210, reason: "Scratch scales with the lint batch and is freed after processing it")
+// Bounded per-file batch arena (read-only file tables + cross-origin `seen`)
+// and per-origin scratch arena (transient items, findings index, orders,
+// ordinals, and temporary strings from progressive/metadata passes). Both
+// allocate chunks lazily on demand; per-origin scratch is destroyed after each
+// origin group so temporary allocations never accumulate across origins.
+const LINT_BATCH_ARENA_BUDGET_BYTES: u64 = 268435456
+const LINT_ORIGIN_SCRATCH_BUDGET_BYTES: u64 = 67108864
+
 fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested: DriverLintOptions,
     ordered: DomainVec[DriverLintOrderedFinding], trace: bool) {
     if batch.work.is_empty() { return }
-    let scratch = ArenaMgr.unbounded()
-    defer scratch.destroy()
-    let local_ordered = DomainVec[DriverLintOrderedFinding].new()
-    defer local_ordered.drop()
-    with (mem: scratch) {
+    let caller_arena = __current_arena()
+    let batch_arena = ArenaMgr.create(ByteSize.b(LINT_BATCH_ARENA_BUDGET_BYTES))
+    defer batch_arena.destroy()
+    with (mem: batch_arena) {
         let path = batch.path
         let loaded = if let Some(original) = batch.source { original.to_str() catch { "" } }
             else { driver_tool_read(path) catch { "" } }
@@ -1285,50 +1291,54 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
         let policy = driver_lint_config(driver_find_project_root(path), requested) catch { requested }
         let relative = driver_lint_relative(path, root)
         let seen = DomainSet[String].new(); defer seen.drop()
-        let items = DomainVec[DriverToolDiagnostic].new(); defer items.drop()
-        let findings = driver_finding_index(items); defer findings.slots.drop()
-        let orders = DomainVec[(i64, i64)].new(); defer orders.drop()
-        let ordinals = DomainMap[String, i64].new(); defer ordinals.drop()
 
         let mut start = 0
         while start < batch.work.len() {
             let origin = batch.work.index_get(start).origin
             let mut end = start
             while end < batch.work.len() && batch.work.index_get(end).origin == origin {
-                let work = batch.work.index_get(end)
-                let first = items.len()
-                match work.task {
-                    DriverLintFileTask.Finding(item) => { driver_push_finding(findings, item) },
-                    DriverLintFileTask.Check(check) => {
-                        stage_mem_mark(trace, "lint_file_check")
-                        driver_lint_progressive(check, path, loaded, tokens, symbols, findings)
-                    },
-                }
-                for i in first..items.len() { orders.push((work.order, i - first)) }
                 end += 1
             }
-            for i in 0..items.len() {
-                let item = items.index_get(i)
-                let level = driver_lint_rule_level(item.rule, policy)
-                if level == 0 || !seen.insert(driver_finding_key(item)) { continue }
-                let name = driver_lint_symbol_at(symbols, ranges, item.offset)
-                let snippet = driver_lint_line(loaded, lines, item.line)
-                let mut finding = driver_lint_metadata(item, relative, name, snippet, tokens, ordinals)
-                finding.denied = level == 2
-                let (order, index) = orders.index_get(i)
-                local_ordered.push(DriverLintOrderedFinding { origin: origin, order: order, index: index,
-                    finding: driver_lint_inline(finding, allows, tokens, symbols) })
+            let origin_scratch = ArenaMgr.create(ByteSize.b(LINT_ORIGIN_SCRATCH_BUDGET_BYTES))
+            defer origin_scratch.destroy()
+            with (mem: origin_scratch) {
+                let items = DomainVec[DriverToolDiagnostic].new(); defer items.drop()
+                let findings = driver_finding_index(items); defer findings.slots.drop()
+                let orders = DomainVec[(i64, i64)].new(); defer orders.drop()
+                let ordinals = DomainMap[String, i64].new(); defer ordinals.drop()
+                let mut pos = start
+                while pos < end {
+                    let work = batch.work.index_get(pos)
+                    let first = items.len()
+                    match work.task {
+                        DriverLintFileTask.Finding(item) => { driver_push_finding(findings, item) },
+                        DriverLintFileTask.Check(check) => {
+                            stage_mem_mark(trace, "lint_file_check")
+                            driver_lint_progressive(check, path, loaded, tokens, symbols, findings)
+                        },
+                    }
+                    for i in first..items.len() { orders.push((work.order, i - first)) }
+                    pos += 1
+                }
+                for i in 0..items.len() {
+                    let item = items.index_get(i)
+                    let level = driver_lint_rule_level(item.rule, policy)
+                    if level == 0 { continue }
+                    let key = driver_finding_key(item)
+                    if seen.contains(key) { continue }
+                    let _added = with (mem: batch_arena) { seen.insert(origin_scratch.evacuate(key)) }
+                    let name = driver_lint_symbol_at(symbols, ranges, item.offset)
+                    let snippet = driver_lint_line(loaded, lines, item.line)
+                    let mut finding = driver_lint_metadata(item, relative, name, snippet, tokens, ordinals)
+                    finding.denied = level == 2
+                    let (order, index) = orders.index_get(i)
+                    let entry = DriverLintOrderedFinding { origin: origin, order: order, index: index,
+                        finding: driver_lint_inline(finding, allows, tokens, symbols) }
+                    with (mem: caller_arena) { ordered.push(origin_scratch.evacuate(entry)) }
+                }
             }
-            items.clear()
-            orders.clear()
-            findings.slots.reset()
-            ordinals.reset()
             start = end
         }
-    }
-    // Evacuate outside `with (mem: scratch)` so strings land in the caller's outer arena.
-    for entry in local_ordered {
-        ordered.push(scratch.evacuate(entry))
     }
 }
 

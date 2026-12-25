@@ -378,6 +378,7 @@ foreach(_suite IN ITEMS
     tls_sanitizers_freestanding_kov1433
     contract_ensures_and_comptime_hof
     progressive_lint_phase2_cfg
+    lint_batch_arena_reclaim
     lsp_semantic_tokens_positions
     pir_scc_e0912_and_sema_json
     llvm_ffi_abi_boundaries
@@ -415,6 +416,7 @@ set_tests_properties(kova_compiler_and_lint_memory_budget
     ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300 PROCESSORS 2)
 
 set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
+set_tests_properties(kova_lint_batch_arena_reclaim PROPERTIES TIMEOUT 600)
 add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_zero_ll_stage23_bootstrap.py)
 set_tests_properties(kova_llvm_zero_ll_stage23_bootstrap PROPERTIES
