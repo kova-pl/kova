@@ -1,0 +1,232 @@
+package main
+
+// Standalone conformance test for PR #931:
+// - Diamond dependency deduplication, multi-candidate upgrades, and importer alias isolation.
+// - Default-heap (non-ArenaMgr) ownership roundtrip under MALLOC_PERTURB_.
+import stage1.build_cas.{BuildCacheFs}
+import stage1.build_dag_json.{build_quote, build_str_slice}
+import stage1.build_fetch.{
+    FetchOptions,
+    fetch_dependencies,
+    fetch_tree_digest,
+    load_dependency_sources,
+    loaded_dependency_sources_destroy,
+}
+import std.mem.{ArenaMgr, ByteSize}
+import std.process.{Cmd, env_or}
+
+extern "C" fn setenv(name: String, value: String, overwrite: i32) -> i32
+
+fn set_env(name: String, value: String) -> String {
+    let old = env_or(name, "")
+    assert_eq(unsafe { setenv(name, value, 1) }, builtin.truncate[i32](0))
+    return old
+}
+
+fn must_ok[T](result: Result[T, String]) -> T {
+    return match result {
+        Ok(value) => value,
+        Err(error) => { assert_msg(false, error); must_ok(result) },
+    }
+}
+
+fn must_void(result: Result[void, String]) {
+    result catch error { assert_msg(false, error) }
+}
+
+fn str_contains(haystack: String, needle: String) -> bool {
+    if needle.len() == 0 { return true }
+    if haystack.len() < needle.len() { return false }
+    let mut i = 0
+    while i + needle.len() <= haystack.len() {
+        if build_str_slice(haystack, i, i + needle.len()) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn expect_err[T](result: Result[T, String], fragment: String) {
+    match result {
+        Ok(_) => { assert_msg(false, "expected error: " + fragment) },
+        Err(error) => { assert_msg(str_contains(error, fragment), error) },
+    }
+}
+
+fn make_temp_dir(template: String) -> String {
+    let mk = Cmd.new("mktemp") catch { assert_msg(false, "mktemp new"); return "" }
+    let out = mk.arg("-d").arg(template).output_checked() catch { assert_msg(false, "mktemp failed"); return "" }
+    let raw = out.stdout_str() catch { "" }
+    out.drop()
+    let trimmed = if raw.len() > 0 && raw[raw.len() - 1] == 10 {
+        build_str_slice(raw, 0, raw.len() - 1)
+    } else { raw }
+    assert_msg(trimmed != "", "temp dir")
+    return trimmed
+}
+
+fn remove_dir_tree(path: String) {
+    let rm = Cmd.new("rm") catch { return }
+    let out = rm.arg("-rf").arg(path).output_checked() catch { return }
+    out.drop()
+}
+
+fn fixture_dir(fs: BuildCacheFs, path: String) {
+    fs.mkdir_all(path) catch { assert_msg(false, "mkdir fixture: " + path) }
+}
+
+fn fixture_write(fs: BuildCacheFs, path: String, text: String) {
+    fs.write_atomic(path, text) catch { assert_msg(false, "write fixture: " + path) }
+}
+
+fn fixture_read(fs: BuildCacheFs, path: String) -> String {
+    return fs.read_to_string(path, 16777216) catch { assert_msg(false, "read fixture: " + path); "" }
+}
+
+fn test_fetch_heap_ownership_roundtrip() {
+    // Runs on default heap (outside ArenaMgr) so UAF / double-free under MALLOC_PERTURB_ fails immediately.
+    let root = make_temp_dir("/tmp/kova-fetch-heap-XXXXXX")
+    defer remove_dir_tree(root)
+    let fs = BuildCacheFs.open(root) catch { assert_msg(false, "heap fixture fs"); return }
+    defer fs.destroy()
+
+    fixture_dir(fs, "app")
+    fixture_dir(fs, "lib")
+    fixture_dir(fs, "leaf")
+    fixture_write(fs, "app/mod.kova", "Mod {name: \"app\", version: \"0.1.0\", capabilities: [.fs], grants: [{via: [\"local\"]}], deps: {local: {package: \"lib\", path: \"../lib\", version: \"1.2.3\", options: {enabled: true}}}}")
+    fixture_write(fs, "lib/mod.kova", "Mod {name: \"lib\", version: \"1.2.3\", capabilities: [.fs], deps: {leaf: {path: \"../leaf\"}}}")
+    fixture_write(fs, "leaf/mod.kova", "Mod {name: \"leaf\", version: \"0.4.0\"}")
+    fixture_write(fs, "leaf/lib.kova", "pub fn val() -> i64 { return 7 }")
+
+    let lib_hash = must_ok(fetch_tree_digest(root + "/lib", false))
+    let leaf_hash = must_ok(fetch_tree_digest(root + "/leaf", false))
+    let online = FetchOptions { update: false, offline: false }
+    must_void(fetch_dependencies(root + "/app", online))
+    let actual_lock = fixture_read(fs, "app/kova.lock")
+    let expected_lock = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"leaf\",\"vers\":\"0.4.0\",\"hash\":" + build_quote(leaf_hash) + ",\"url\":\"path:../leaf\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}},\n" +
+        "    {\"name\":\"lib\",\"vers\":\"1.2.3\",\"hash\":" + build_quote(lib_hash) + ",\"url\":\"path:../lib\",\"lazy\":false,\"capabilities\":[\"fs\"],\"options\":{\"enabled\":true},\"deps\":{\"leaf\":\"0.4.0\"}}\n" +
+        "  ]\n}\n"
+    assert_eq(actual_lock, expected_lock)
+    let loaded = must_ok(load_dependency_sources(root + "/app"))
+    defer loaded_dependency_sources_destroy(loaded)
+    assert_eq(loaded.sources.len(), 2)
+}
+
+fn test_fetch_diamond_dependencies(root: String, fs: BuildCacheFs) {
+    fixture_dir(fs, "diamond/app")
+    fixture_dir(fs, "diamond/lib_a")
+    fixture_dir(fs, "diamond/sub/lib_b")
+    fixture_dir(fs, "diamond/shared")
+    fixture_write(fs, "diamond/shared/mod.kova", "Mod {name: \"shared\", version: \"1.2.0\"}")
+    fixture_write(fs, "diamond/shared/lib.kova", "pub fn id() -> i64 { return 120 }")
+    fixture_write(fs, "diamond/lib_a/mod.kova", "Mod {name: \"lib_a\", version: \"1.0.0\", deps: {shared: {path: \"../shared\", version: \"1.2.0\"}}}")
+    fixture_write(fs, "diamond/sub/lib_b/mod.kova", "Mod {name: \"lib_b\", version: \"1.0.0\", deps: {shared: {path: \"../../shared\", version: \"1.2.0\"}}}")
+    fixture_write(fs, "diamond/app/mod.kova", "Mod {name: \"dapp\", version: \"0.1.0\", deps: {lib_a: {path: \"../lib_a\"}, lib_b: {path: \"../sub/lib_b\"}}}")
+
+    let online = FetchOptions { update: false, offline: false }
+    must_void(fetch_dependencies(root + "/diamond/app", online))
+    let h_a = must_ok(fetch_tree_digest(root + "/diamond/lib_a", false))
+    let h_b = must_ok(fetch_tree_digest(root + "/diamond/sub/lib_b", false))
+    let h_s = must_ok(fetch_tree_digest(root + "/diamond/shared", false))
+    let expected = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"lib_a\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_a) + ",\"url\":\"path:../lib_a\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"shared\":\"1.2.0\"}},\n" +
+        "    {\"name\":\"lib_b\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_b) + ",\"url\":\"path:../sub/lib_b\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"shared\":\"1.2.0\"}},\n" +
+        "    {\"name\":\"shared\",\"vers\":\"1.2.0\",\"hash\":" + build_quote(h_s) + ",\"url\":\"path:../shared\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}}\n" +
+        "  ]\n}\n"
+    assert_eq(fixture_read(fs, "diamond/app/kova.lock"), expected)
+    let loaded = must_ok(load_dependency_sources(root + "/diamond/app"))
+    defer loaded_dependency_sources_destroy(loaded)
+    assert_eq(loaded.sources.len(), 3)
+
+    // Multi-candidate diamond upgrade: lib_a (alias sh_a) and lib_b (alias sh_b) both point at shared@1.2.0
+    // with range >=1.0.0 <3.0.0, while lib_c introduces shared@2.0.0 selected by PubGrub.
+    fixture_dir(fs, "diamond/shared_v2")
+    fixture_dir(fs, "diamond/lib_c")
+    fixture_write(fs, "diamond/shared_v2/mod.kova", "Mod {name: \"shared\", version: \"2.0.0\"}")
+    fixture_write(fs, "diamond/shared_v2/lib.kova", "pub fn id() -> i64 { return 200 }")
+    fixture_write(fs, "diamond/lib_a/mod.kova", "Mod {name: \"lib_a\", version: \"1.0.0\", deps: {sh_a: {package: \"shared\", path: \"../shared\"}}}")
+    fixture_write(fs, "diamond/sub/lib_b/mod.kova", "Mod {name: \"lib_b\", version: \"1.0.0\", deps: {sh_b: {package: \"shared\", path: \"../../shared\"}}}")
+    fixture_write(fs, "diamond/lib_c/mod.kova", "Mod {name: \"lib_c\", version: \"1.0.0\", deps: {sh_c: {package: \"shared\", path: \"../shared_v2\", version: \"2.0.0\"}}}")
+    fixture_write(fs, "diamond/app/mod.kova", "Mod {name: \"dapp\", version: \"0.1.0\", deps: {lib_a: {path: \"../lib_a\"}, lib_b: {path: \"../sub/lib_b\"}, lib_c: {path: \"../lib_c\"}}}")
+    must_void(fetch_dependencies(root + "/diamond/app", online))
+    let h_a2 = must_ok(fetch_tree_digest(root + "/diamond/lib_a", false))
+    let h_b2 = must_ok(fetch_tree_digest(root + "/diamond/sub/lib_b", false))
+    let h_c2 = must_ok(fetch_tree_digest(root + "/diamond/lib_c", false))
+    let h_s2 = must_ok(fetch_tree_digest(root + "/diamond/shared_v2", false))
+    let expected_up = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"lib_a\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_a2) + ",\"url\":\"path:../lib_a\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"sh_a\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"lib_b\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_b2) + ",\"url\":\"path:../sub/lib_b\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"sh_b\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"lib_c\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_c2) + ",\"url\":\"path:../lib_c\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"sh_c\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"shared\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_s2) + ",\"url\":\"path:../shared_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}}\n" +
+        "  ]\n}\n"
+    assert_eq(fixture_read(fs, "diamond/app/kova.lock"), expected_up)
+
+    // Multi-candidate importer with the same alias pointing to different packages:
+    // mid@1.0.0 maps alias `helper` -> old_helper@1.0.0; mid@2.0.0 maps `helper` -> new_helper@2.0.0.
+    // PubGrub visits mid@1.0.0 first and selects mid@2.0.0.
+    // Case A: old_helper is not selected anywhere (must not fail with "solver omitted package old_helper").
+    fixture_dir(fs, "diamond/old_helper")
+    fixture_dir(fs, "diamond/new_helper")
+    fixture_dir(fs, "diamond/mid_v1")
+    fixture_dir(fs, "diamond/mid_v2")
+    fixture_dir(fs, "diamond/use_mid_v1")
+    fixture_dir(fs, "diamond/use_mid_v2")
+    fixture_dir(fs, "diamond/mid_app")
+    fixture_write(fs, "diamond/old_helper/mod.kova", "Mod {name: \"old_helper\", version: \"1.0.0\"}")
+    fixture_write(fs, "diamond/old_helper/lib.kova", "pub fn id() -> i64 { return 1 }")
+    fixture_write(fs, "diamond/new_helper/mod.kova", "Mod {name: \"new_helper\", version: \"2.0.0\"}")
+    fixture_write(fs, "diamond/new_helper/lib.kova", "pub fn id() -> i64 { return 2 }")
+    fixture_write(fs, "diamond/mid_v1/mod.kova", "Mod {name: \"mid\", version: \"1.0.0\", deps: {helper: {package: \"old_helper\", path: \"../old_helper\", version: \"1.0.0\"}}}")
+    fixture_write(fs, "diamond/mid_v2/mod.kova", "Mod {name: \"mid\", version: \"2.0.0\", deps: {helper: {package: \"new_helper\", path: \"../new_helper\", version: \"2.0.0\"}}}")
+    fixture_write(fs, "diamond/use_mid_v1/mod.kova", "Mod {name: \"use_mid_v1\", version: \"1.0.0\", deps: {mid: {package: \"mid\", path: \"../mid_v1\"}}}")
+    fixture_write(fs, "diamond/use_mid_v2/mod.kova", "Mod {name: \"use_mid_v2\", version: \"1.0.0\", deps: {mid: {package: \"mid\", path: \"../mid_v2\", version: \"2.0.0\"}}}")
+    fixture_write(fs, "diamond/mid_app/mod.kova", "Mod {name: \"mid_app\", version: \"0.1.0\", deps: {a: {package: \"use_mid_v1\", path: \"../use_mid_v1\"}, b: {package: \"use_mid_v2\", path: \"../use_mid_v2\"}}}")
+    must_void(fetch_dependencies(root + "/diamond/mid_app", online))
+    let h_oh = must_ok(fetch_tree_digest(root + "/diamond/old_helper", false))
+    let h_nh = must_ok(fetch_tree_digest(root + "/diamond/new_helper", false))
+    let h_m2 = must_ok(fetch_tree_digest(root + "/diamond/mid_v2", false))
+    let h_u1 = must_ok(fetch_tree_digest(root + "/diamond/use_mid_v1", false))
+    let h_u2 = must_ok(fetch_tree_digest(root + "/diamond/use_mid_v2", false))
+    let expected_mid_a = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"mid\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_m2) + ",\"url\":\"path:../mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"helper\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"new_helper\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_nh) + ",\"url\":\"path:../new_helper\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}},\n" +
+        "    {\"name\":\"use_mid_v1\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u1) + ",\"url\":\"path:../use_mid_v1\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"use_mid_v2\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u2) + ",\"url\":\"path:../use_mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}}\n" +
+        "  ]\n}\n"
+    assert_eq(fixture_read(fs, "diamond/mid_app/kova.lock"), expected_mid_a)
+
+    // Case B: old_helper@1.0.0 is also selected via another root dependency;
+    // mid@2.0.0 must still record helper -> 2.0.0 (new_helper), not 1.0.0 (old_helper).
+    fixture_write(fs, "diamond/mid_app/mod.kova", "Mod {name: \"mid_app\", version: \"0.1.0\", deps: {a: {package: \"use_mid_v1\", path: \"../use_mid_v1\"}, b: {package: \"use_mid_v2\", path: \"../use_mid_v2\"}, legacy: {package: \"old_helper\", path: \"../old_helper\"}}}")
+    must_void(fetch_dependencies(root + "/diamond/mid_app", online))
+    let expected_mid_b = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"mid\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_m2) + ",\"url\":\"path:../mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"helper\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"new_helper\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_nh) + ",\"url\":\"path:../new_helper\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}},\n" +
+        "    {\"name\":\"old_helper\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_oh) + ",\"url\":\"path:../old_helper\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}},\n" +
+        "    {\"name\":\"use_mid_v1\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u1) + ",\"url\":\"path:../use_mid_v1\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"use_mid_v2\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u2) + ",\"url\":\"path:../use_mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}}\n" +
+        "  ]\n}\n"
+    assert_eq(fixture_read(fs, "diamond/mid_app/kova.lock"), expected_mid_b)
+
+    // Conflicting lazy flags on the same candidate must still fail.
+    fixture_write(fs, "diamond/app/mod.kova", "Mod {name: \"dapp\", version: \"0.1.0\", deps: {one: {package: \"shared\", path: \"../shared\", lazy: true}, two: {package: \"shared\", path: \"../shared\", lazy: false}}}")
+    expect_err(fetch_dependencies(root + "/diamond/app", online), "conflicting dependency selections")
+}
+
+pub fn main() -> i64 {
+    let old_kova = set_env("KOVA_CACHE_DIR", "")
+    defer { let _old = set_env("KOVA_CACHE_DIR", old_kova) }
+
+    let arena = ArenaMgr.create(ByteSize.b(67108864))
+    defer arena.destroy()
+    with (mem: arena) {
+        let root = make_temp_dir("/tmp/kova-fetch-diamond-XXXXXX")
+        defer remove_dir_tree(root)
+        let fs = BuildCacheFs.open(root) catch { assert_msg(false, "diamond fixture fs"); return 1 }
+        defer fs.destroy()
+        test_fetch_diamond_dependencies(root, fs)
+    }
+    test_fetch_heap_ownership_roundtrip()
+    println("build fetch diamond heap conformance PASS")
+    return 0
+}
