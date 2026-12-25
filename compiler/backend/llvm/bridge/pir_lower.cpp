@@ -1430,8 +1430,10 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     } else {
         uint64_t buf_sz = ret_abi.layout.size;
         for (const auto& pc : ret_abi.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
+        auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
         uint64_t al = std::max<uint64_t>(8u, ret_abi.layout.align);
-        llvm::Value* slot = create_entry_alloca(wctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.retpack");
+        llvm::Value* slot = create_entry_alloca(wctx, buf_ty, al, "cabi.retpack");
+        builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
         builder_.CreateAlignedStore(res, slot, llvm::Align(ret_abi.layout.align));
         if (ret_abi.pieces.size() == 1u) {
             const auto& pc = ret_abi.pieces[0];
