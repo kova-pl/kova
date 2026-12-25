@@ -11,7 +11,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{SmtParamInfo}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.process.{Cmd, ProcessErr, env_get}
-import std.text.{byte_at, byte_len, byte_slice, contains, starts_with, trim}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, trim}
 import std.time.{Duration, unix_now_ms}
 
 pub const VERIFY_STATUS_PROVED: i64 = 0
@@ -305,6 +305,71 @@ fn z3_extract_value_for_symbol(model_text: String, sym: String) -> Option[String
     return None
 }
 
+fn z3_parse_dec_i64(raw: String) -> i64 {
+    let s = trim(raw)
+    let n = byte_len(s)
+    if n == 0 { return -1 }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return -1 }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    return acc
+}
+
+fn z3_parse_minimize_directive(smt2: String) -> (String, i64) {
+    let tag = "; minimize_steps_sym: "
+    let Some(pos) = find_byte_offset(smt2, tag, 0) else { return ("", -1) }
+    let start = pos + byte_len(tag)
+    let n = byte_len(smt2)
+    let mut end = start
+    while end < n && byte_at(smt2, end) != 10 && byte_at(smt2, end) != 13 {
+        end += 1
+    }
+    let line = trim(byte_slice(smt2, start, end))
+    let Some(sp) = find_byte_offset(line, " ", 0) else { return ("", -1) }
+    let sym = trim(byte_slice(line, 0, sp))
+    let bound = z3_parse_dec_i64(byte_slice(line, sp + 1, byte_len(line)))
+    if sym == "" || bound < 0 { return ("", -1) }
+    let clamped = if bound > 64 { 64 } else { bound }
+    return (sym, clamped)
+}
+
+fn z3_find_shortest_step_k(solver: String, smt2: String, step_sym: String, max_k: i64, timeout_ms: i64) -> i64 {
+    let Some(cs_pos) = find_byte_offset(smt2, "(check-sat)", 0) else { return -1 }
+    let prefix = byte_slice(smt2, 0, cs_pos)
+    let mut probe = prefix
+    let mut k: i64 = 0
+    while k <= max_k {
+        probe = probe + "(push 1)\n(assert (= " + step_sym + " (_ bv" + fmt_i64(k) + " 64)))\n(check-sat)\n(pop 1)\n"
+        k += 1
+    }
+    let Ok((_c, stdout_s, _e, to)) = z3_exec_stdin(solver, probe, timeout_ms) else { return -1 }
+    if to { return -1 }
+    let lines = domain_split(stdout_s, "\n")
+    defer lines.drop()
+    let mut idx: i64 = 0
+    let mut li: i64 = 0
+    while li < lines.len() && idx <= max_k {
+        let ln = trim(lines.index_get(li))
+        li += 1
+        if ln == "" || starts_with(ln, ";") { continue }
+        if ln == "sat" { return idx }
+        idx += 1
+    }
+    return -1
+}
+
+fn z3_inject_step_constraint(value_smt2: String, step_sym: String, k: i64) -> String {
+    let Some(cs_pos) = find_byte_offset(value_smt2, "(check-sat)", 0) else { return value_smt2 }
+    let head = byte_slice(value_smt2, 0, cs_pos)
+    let tail = byte_slice(value_smt2, cs_pos, byte_len(value_smt2))
+    return head + "(assert (= " + step_sym + " (_ bv" + fmt_i64(k) + " 64)))\n" + tail
+}
+
 pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
                    params: DomainVec[SmtParamInfo], timeout_ms: i64) -> Z3RunResult {
     let t0 = unix_now_ms()
@@ -349,8 +414,19 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
     }
     if verdict == "sat" {
         // Run concrete counterexample extraction via `(get-value (...))`.
-        if params.len() > 0 && value_smt2 != "" {
-            if let Ok((_c2, model_out, _e2, _to2)) = z3_exec_stdin(solver, value_smt2, timeout_ms) {
+        // For bounded loops with `; minimize_steps_sym: <sym> <bound>`, pin to the
+        // provably shortest failing step length `min_k` before model extraction.
+        let mut query_smt2 = value_smt2
+        let mut min_k: i64 = -1
+        let (step_sym, max_k) = z3_parse_minimize_directive(smt2)
+        if step_sym != "" && max_k >= 0 {
+            min_k = z3_find_shortest_step_k(solver, smt2, step_sym, max_k, timeout_ms)
+            if min_k >= 0 && query_smt2 != "" {
+                query_smt2 = z3_inject_step_constraint(query_smt2, step_sym, min_k)
+            }
+        }
+        if params.len() > 0 && query_smt2 != "" {
+            if let Ok((_c2, model_out, _e2, _to2)) = z3_exec_stdin(solver, query_smt2, timeout_ms) {
                 let mut pi: i64 = 0
                 while pi < params.len() {
                     let p = params.index_get(pi)
@@ -365,6 +441,13 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
                     }
                 }
             }
+        }
+        if min_k >= 0 {
+            ce.push(CounterexampleBinding {
+                name: "trace_steps",
+                kova_type: "i64",
+                value: fmt_i64(min_k),
+            })
         }
         return Z3RunResult {
             status: VERIFY_STATUS_FAILED,

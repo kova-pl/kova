@@ -1575,6 +1575,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
         kova_kov1923_small_domain_enum
+        kova_verify_g1_enum_termination_ghost
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)

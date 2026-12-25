@@ -1,0 +1,879 @@
+//! Recursion & Loop Termination Verification (`@decreases`) for `kova verify`.
+//!
+//! Provides:
+//! - Call-graph reachability for single and mutual recursion detection.
+//! - `@decreases(...)` annotation extraction for functions and `while` loops.
+//! - Pure recursive-descent 64-bit two's-complement BitVector measure encoding
+//!   with exact signed overflow / division well-definedness tracking so negative
+//!   underflow wrapping can never spoof a well-founded decreasing measure.
+package stage1.verify.termination
+
+import runtime_abi.{host_path_basename, host_path_dirname}
+import stage1.kova_hir_model.{
+    TypedHir,
+    HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN,
+    HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL,
+    HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD,
+    HIR_EXPR_GHOST, HIR_EXPR_IF, HIR_EXPR_INDEX, HIR_EXPR_MATCH,
+    HIR_EXPR_METHOD_CALL, HIR_EXPR_ORELSE, HIR_EXPR_STRUCT_LIT,
+    HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_WITH,
+    HIR_STMT_ASSIGN, HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET,
+    HIR_STMT_RETURN, HIR_STMT_WHILE,
+}
+import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.storage.text.{domain_split}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{
+    smt_and, smt_bv_from_lit, smt_ite, smt_no_overflow_add,
+    smt_no_overflow_mul, smt_no_overflow_neg, smt_no_overflow_sub,
+    smt_not, smt_or, smt_safe_div,
+}
+import std.fs.{OsFs}
+import std.io.{ByteSize}
+import std.text.{byte_at, byte_len, byte_slice, contains, starts_with, trim}
+
+// ── Call-Graph Reachability (Single & Mutual Recursion) ───────────────────────
+
+fn vec_contains_u32(v: DomainVec[u32], target: u32) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == target { return true }
+        i += 1
+    }
+    return false
+}
+
+fn collect_direct_callees_expr(hir: TypedHir, eid: u32, out: DomainVec[u32], depth: i64) -> void {
+    if depth > 48 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            if !vec_contains_u32(out, e.data0) {
+                out.push(e.data0)
+            }
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), out, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_IF {
+        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
+        collect_direct_callees_block(hir, e.data1, out, depth + 1)
+        collect_direct_callees_expr(hir, e.data2, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
+        collect_direct_callees_block(hir, e.data0, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
+        let astart = hir_i64(e.data1)
+        let alen = hir_i64(e.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            collect_direct_callees_expr(hir, hir.extra_u32.index_get(astart + ai * 3 + 1), out, depth + 1)
+            collect_direct_callees_expr(hir, hir.extra_u32.index_get(astart + ai * 3 + 2), out, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        collect_direct_callees_expr(hir, e.data1, out, depth + 1)
+        collect_direct_callees_expr(hir, e.data2, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_INDEX {
+        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
+        collect_direct_callees_expr(hir, e.data1, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        collect_direct_callees_expr(hir, e.data1, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let mut i: i64 = 0
+            while i < hir_i64(e.data2) {
+                collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), out, depth + 1)
+                i += 1
+            }
+        } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            collect_direct_callees_expr(hir, e.data1, out, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD {
+        collect_direct_callees_expr(hir, e.data0, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), out, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data0) + i), out, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            collect_direct_callees_expr(hir, e.data2, out, depth + 1)
+        } else {
+            let mut i: i64 = 0
+            while i < hir_i64(e.data1) {
+                collect_direct_callees_expr(hir, hir.extra_u32.index_get(hir_i64(e.data0) + i), out, depth + 1)
+                i += 1
+            }
+        }
+    }
+}
+
+fn collect_direct_callees_block(hir: TypedHir, blk_id: u32, out: DomainVec[u32], depth: i64) -> void {
+    if depth > 48 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut si: i64 = 0
+    while si < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
+        si += 1
+        if sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { continue }
+        let s = hir.stmts.index_get(hir_i64(sid))
+        if s.kind == HIR_STMT_LET {
+            collect_direct_callees_expr(hir, s.data1, out, depth + 1)
+            if s.data3 != HIR_NONE {
+                collect_direct_callees_block(hir, s.data3, out, depth + 1)
+            }
+        } else if s.kind == HIR_STMT_ASSIGN {
+            collect_direct_callees_expr(hir, s.data1, out, depth + 1)
+            collect_direct_callees_expr(hir, s.data2, out, depth + 1)
+        } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN {
+            collect_direct_callees_expr(hir, s.data0, out, depth + 1)
+        } else if s.kind == HIR_STMT_WHILE {
+            collect_direct_callees_expr(hir, s.data0, out, depth + 1)
+            collect_direct_callees_block(hir, s.data1, out, depth + 1)
+        } else if s.kind == HIR_STMT_FOR {
+            collect_direct_callees_expr(hir, s.data0, out, depth + 1)
+            collect_direct_callees_expr(hir, s.data2, out, depth + 1)
+            collect_direct_callees_block(hir, s.data1, out, depth + 1)
+        }
+    }
+    collect_direct_callees_expr(hir, blk.tail_expr, out, depth + 1)
+}
+
+pub fn hir_fn_can_reach(hir: TypedHir, from_fn: u32, target_fn: u32) -> bool {
+    if from_fn == HIR_NONE || target_fn == HIR_NONE ||
+       hir_i64(from_fn) >= hir.funcs.len() || hir_i64(target_fn) >= hir.funcs.len() {
+        return false
+    }
+    let work = DomainVec[u32].with_capacity(16)
+    let visited = DomainVec[u32].with_capacity(16)
+    defer work.destroy()
+    defer visited.destroy()
+    work.push(from_fn)
+    visited.push(from_fn)
+    let mut wi: i64 = 0
+    while wi < work.len() {
+        let cur = work.index_get(wi)
+        wi += 1
+        let f = hir.funcs.index_get(hir_i64(cur))
+        if f.is_extern || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { continue }
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let callees = DomainVec[u32].with_capacity(8)
+        collect_direct_callees_block(hir, body.root_block, callees, 0)
+        let mut ci: i64 = 0
+        while ci < callees.len() {
+            let cid = callees.index_get(ci)
+            ci += 1
+            if cid == target_fn {
+                callees.destroy()
+                return true
+            }
+            if !vec_contains_u32(visited, cid) {
+                visited.push(cid)
+                work.push(cid)
+            }
+        }
+        callees.destroy()
+    }
+    return false
+}
+
+pub fn hir_fn_is_recursive(hir: TypedHir, fn_id: u32) -> bool {
+    return hir_fn_can_reach(hir, fn_id, fn_id)
+}
+
+// ── `@decreases(...)` Annotation Source Extraction ────────────────────────────
+
+pub struct DecreasesScanResult {
+    pub found: bool,
+    pub expr_text: String,
+    pub error: String,
+}
+
+pub fn read_verify_source_file(file_path: String) -> String {
+    if file_path == "" || file_path == "<input>" { return "" }
+    let dir = host_path_dirname(file_path)
+    let base = host_path_basename(file_path)
+    if base == "" { return "" }
+    let root = if dir == "" { "." } else { dir }
+    let fs = OsFs.open(root) catch { return "" }
+    defer fs.destroy()
+    return fs.read_to_string(base, ByteSize.new(8388608)) catch { "" }
+}
+
+fn find_decreases_in_text(text: String) -> DecreasesScanResult {
+    let n = byte_len(text)
+    let needle = "@decreases"
+    let nlen = byte_len(needle)
+    let mut found_expr = ""
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i + nlen <= n {
+        if byte_slice(text, i, i + nlen) == needle {
+            let mut j = i + nlen
+            while j < n && (byte_at(text, j) == 32 || byte_at(text, j) == 9) {
+                j += 1
+            }
+            if j < n && byte_at(text, j) == 40 {
+                // Balanced parentheses extraction (respecting string literals).
+                let start = j + 1
+                j = start
+                let mut depth: i64 = 1
+                let mut in_str = false
+                while j < n && depth > 0 {
+                    let c = byte_at(text, j)
+                    if in_str {
+                        if c == 92 && j + 1 < n { j += 2; continue }
+                        if c == 34 { in_str = false }
+                    } else {
+                        if c == 34 { in_str = true }
+                        else if c == 40 { depth += 1 }
+                        else if c == 41 { depth -= 1 }
+                    }
+                    j += 1
+                }
+                if depth != 0 {
+                    return DecreasesScanResult {
+                        found: false,
+                        expr_text: "",
+                        error: "unclosed `@decreases(...)` annotation",
+                    }
+                }
+                let mut inner = trim(byte_slice(text, start, j - 1))
+                // Support legacy `@decreases(measure: "...")` syntax transparently.
+                if starts_with(inner, "measure:") {
+                    inner = trim(byte_slice(inner, 8, byte_len(inner)))
+                    let ilen = byte_len(inner)
+                    if ilen >= 2 && byte_at(inner, 0) == 34 && byte_at(inner, ilen - 1) == 34 {
+                        inner = trim(byte_slice(inner, 1, ilen - 1))
+                    }
+                }
+                if inner == "" {
+                    return DecreasesScanResult {
+                        found: false,
+                        expr_text: "",
+                        error: "empty `@decreases(...)` expression",
+                    }
+                }
+                count += 1
+                found_expr = inner
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    if count > 1 {
+        return DecreasesScanResult {
+            found: true,
+            expr_text: "",
+            error: "duplicate `@decreases(...)` annotation on single declaration or loop",
+        }
+    }
+    return DecreasesScanResult {
+        found: count == 1,
+        expr_text: found_expr,
+        error: "",
+    }
+}
+
+fn line_paren_delta(line: String) -> i64 {
+    let n = byte_len(line)
+    let mut delta: i64 = 0
+    let mut in_str = false
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(line, i)
+        if !in_str && c == 47 && i + 1 < n && byte_at(line, i + 1) == 47 {
+            break
+        }
+        if in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            else if c == 40 { delta += 1 }
+            else if c == 41 { delta -= 1 }
+        }
+        i += 1
+    }
+    return delta
+}
+
+pub fn extract_decreases_for_line(source_text: String, target_line_1based: i64) -> DecreasesScanResult {
+    if source_text == "" || target_line_1based <= 0 {
+        return DecreasesScanResult { found: false, expr_text: "", error: "" }
+    }
+    let lines = domain_split(source_text, "\n")
+    defer lines.drop()
+    let target_idx = target_line_1based - 1
+    if target_idx < 0 || target_idx >= lines.len() {
+        return DecreasesScanResult { found: false, expr_text: "", error: "" }
+    }
+
+    // Collect the annotation header immediately preceding `target_idx` (and inline prefix on `target_idx`).
+    let mut start_idx = target_idx
+    let mut open_close_balance: i64 = 0
+    let mut cur = target_idx - 1
+    while cur >= 0 {
+        let raw = lines.index_get(cur)
+        let t = trim(raw)
+        if t == "" || starts_with(t, "//") {
+            cur -= 1
+            continue
+        }
+        let d = line_paren_delta(raw)
+        if open_close_balance > 0 {
+            open_close_balance -= d
+            start_idx = cur
+            cur -= 1
+            continue
+        }
+        if starts_with(t, "@") {
+            start_idx = cur
+            cur -= 1
+            continue
+        }
+        if d < 0 {
+            // Closing line of a multi-line `@requires(...)` / `@ensures(...)` block above.
+            open_close_balance = -d
+            start_idx = cur
+            cur -= 1
+            continue
+        }
+        break
+    }
+
+    // Also scan forward from `target_idx` through any contiguous annotation block
+    // (because annotated statements like `@loop_invariant(...) while ...` record
+    // `span.line` on their first annotation line rather than the `while` keyword line).
+    let mut end_idx = target_idx
+    let mut fwd_balance: i64 = 0
+    let mut fi = target_idx
+    while fi < lines.len() {
+        let raw = lines.index_get(fi)
+        let t = trim(raw)
+        if t == "" || starts_with(t, "//") {
+            fi += 1
+            continue
+        }
+        let d = line_paren_delta(raw)
+        if fwd_balance > 0 {
+            fwd_balance += d
+            end_idx = fi
+            fi += 1
+            continue
+        }
+        if starts_with(t, "@") {
+            end_idx = fi
+            if d > 0 { fwd_balance = d }
+            fi += 1
+            continue
+        }
+        if fi == target_idx && contains(raw, "@decreases") {
+            end_idx = fi
+        }
+        break
+    }
+
+    let mut header = ""
+    let mut li = start_idx
+    while li <= end_idx && li < lines.len() {
+        let raw = lines.index_get(li)
+        let t = trim(raw)
+        if li < target_idx || starts_with(t, "@") || contains(raw, "@decreases") {
+            header = header + raw + "\n"
+        }
+        li += 1
+    }
+    return find_decreases_in_text(header)
+}
+
+// ── Pure Measure Expression Parser (`@decreases(expr) -> BV64 + Well-Defined`) ─
+
+pub struct MeasureEnv {
+    pub names: DomainVec[String],
+    pub exprs: DomainVec[String],
+    pub is_bools: DomainVec[bool],
+    pub slice_names: DomainVec[String],
+    pub slice_lens: DomainVec[String],
+}
+
+impl MeasureEnv {
+    pub fn new() -> MeasureEnv {
+        return MeasureEnv {
+            names: DomainVec[String].with_capacity(16),
+            exprs: DomainVec[String].with_capacity(16),
+            is_bools: DomainVec[bool].with_capacity(16),
+            slice_names: DomainVec[String].with_capacity(4),
+            slice_lens: DomainVec[String].with_capacity(4),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.names.destroy()
+        self.exprs.destroy()
+        self.is_bools.destroy()
+        self.slice_names.destroy()
+        self.slice_lens.destroy()
+    }
+
+    pub fn bind(self, name: String, smt_expr: String, is_bool: bool) -> void {
+        let mut i: i64 = 0
+        while i < self.names.len() {
+            if self.names.index_get(i) == name {
+                let mut ex = self.exprs
+                let mut ib = self.is_bools
+                ex.index_set(i, smt_expr)
+                ib.index_set(i, is_bool)
+                return
+            }
+            i += 1
+        }
+        self.names.push(name)
+        self.exprs.push(smt_expr)
+        self.is_bools.push(is_bool)
+    }
+
+    pub fn bind_slice_len(self, name: String, len_expr: String) -> void {
+        let mut i: i64 = 0
+        while i < self.slice_names.len() {
+            if self.slice_names.index_get(i) == name {
+                let mut sl = self.slice_lens
+                sl.index_set(i, len_expr)
+                return
+            }
+            i += 1
+        }
+        self.slice_names.push(name)
+        self.slice_lens.push(len_expr)
+    }
+
+    pub fn lookup(self, name: String) -> Option[(String, bool)] {
+        let mut i: i64 = 0
+        while i < self.names.len() {
+            if self.names.index_get(i) == name {
+                return Some((self.exprs.index_get(i), self.is_bools.index_get(i)))
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn lookup_slice_len(self, name: String) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.slice_names.len() {
+            if self.slice_names.index_get(i) == name {
+                return Some(self.slice_lens.index_get(i))
+            }
+            i += 1
+        }
+        return None
+    }
+}
+
+pub struct MeasureEvalResult {
+    pub ok: bool,
+    pub smt_expr: String,
+    pub is_bool: bool,
+    pub well_defined: String,
+    pub error: String,
+}
+
+struct MeasureParser {
+    src: String,
+    pos: i64,
+    len: i64,
+    env: MeasureEnv,
+    wd: String,
+    err: String,
+}
+
+fn mp_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn mp_is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn mp_is_ident_start(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+fn mp_is_ident_cont(c: i64) -> bool {
+    return mp_is_ident_start(c) || mp_is_digit(c)
+}
+
+impl MeasureParser {
+    fn skip_ws(mut self) -> MeasureParser {
+        while self.pos < self.len && mp_is_ws(byte_at(self.src, self.pos)) {
+            self.pos += 1
+        }
+        return self
+    }
+
+    fn fail(mut self, msg: String) -> MeasureParser {
+        if self.err == "" { self.err = msg }
+        return self
+    }
+
+    fn peek(self) -> i64 {
+        if self.pos >= self.len { return -1 }
+        return byte_at(self.src, self.pos)
+    }
+
+    fn starts_tok(self, tok: String) -> bool {
+        let tlen = byte_len(tok)
+        if self.pos + tlen > self.len { return false }
+        return byte_slice(self.src, self.pos, self.pos + tlen) == tok
+    }
+
+    fn starts_kw(self, kw: String) -> bool {
+        if !self.starts_tok(kw) { return false }
+        let after = self.pos + byte_len(kw)
+        if after < self.len && mp_is_ident_cont(byte_at(self.src, after)) { return false }
+        return true
+    }
+
+    fn add_wd(mut self, pred: String) -> MeasureParser {
+        self.wd = smt_and(self.wd, pred)
+        return self
+    }
+}
+
+fn mp_parse_expr(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    p = p.skip_ws()
+    if p.err != "" { return ("(_ bv0 64)", false, p) }
+    if p.starts_kw("if") {
+        p.pos += 2
+        let (cond_e, cond_b, p1) = mp_parse_or(p)
+        p = p1
+        p = p.skip_ws()
+        if p.err != "" { return ("(_ bv0 64)", false, p) }
+        if !cond_b { return ("(_ bv0 64)", false, p.fail("`@decreases` `if` condition must be bool")) }
+        if p.peek() != 123 { return ("(_ bv0 64)", false, p.fail("expected `{` in `@decreases` `if` expression")) }
+        p.pos += 1
+        let saved_wd = p.wd
+        p.wd = "true"
+        let (te, tb, p2) = mp_parse_expr(p)
+        p = p2
+        p = p.skip_ws()
+        let then_wd = p.wd
+        if p.err != "" { return ("(_ bv0 64)", false, p) }
+        if p.peek() != 125 { return ("(_ bv0 64)", false, p.fail("expected `}` in `@decreases` `if` branch")) }
+        p.pos += 1
+        p = p.skip_ws()
+        if !p.starts_kw("else") { return ("(_ bv0 64)", false, p.fail("expected `else` in `@decreases` `if` expression")) }
+        p.pos += 4
+        p = p.skip_ws()
+        if p.peek() != 123 { return ("(_ bv0 64)", false, p.fail("expected `{` after `else` in `@decreases`")) }
+        p.pos += 1
+        p.wd = "true"
+        let (ee, eb, p3) = mp_parse_expr(p)
+        p = p3
+        p = p.skip_ws()
+        let else_wd = p.wd
+        if p.err != "" { return ("(_ bv0 64)", false, p) }
+        if p.peek() != 125 { return ("(_ bv0 64)", false, p.fail("expected `}` after `else` branch in `@decreases`")) }
+        p.pos += 1
+        if tb != eb { return ("(_ bv0 64)", false, p.fail("mismatched branch types in `@decreases` `if`")) }
+        p.wd = smt_and(saved_wd, smt_ite(cond_e, then_wd, else_wd))
+        return (smt_ite(cond_e, te, ee), tb, p)
+    }
+    return mp_parse_or(p)
+}
+
+fn mp_parse_or(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    let (mut lhs, mut lb, p1) = mp_parse_and(p)
+    p = p1
+    while p.err == "" {
+        p = p.skip_ws()
+        if p.starts_tok("||") {
+            p.pos += 2
+            let (rhs, rb, p2) = mp_parse_and(p)
+            p = p2
+            if !lb || !rb { return ("false", true, p.fail("`||` requires bool operands in `@decreases`")) }
+            lhs = smt_or(lhs, rhs)
+            lb = true
+        } else {
+            break
+        }
+    }
+    return (lhs, lb, p)
+}
+
+fn mp_parse_and(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    let (mut lhs, mut lb, p1) = mp_parse_cmp(p)
+    p = p1
+    while p.err == "" {
+        p = p.skip_ws()
+        if p.starts_tok("&&") {
+            p.pos += 2
+            let (rhs, rb, p2) = mp_parse_cmp(p)
+            p = p2
+            if !lb || !rb { return ("false", true, p.fail("`&&` requires bool operands in `@decreases`")) }
+            lhs = smt_and(lhs, rhs)
+            lb = true
+        } else {
+            break
+        }
+    }
+    return (lhs, lb, p)
+}
+
+fn mp_parse_cmp(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    let (lhs, lb, p1) = mp_parse_add(p)
+    p = p1
+    p = p.skip_ws()
+    if p.err != "" { return (lhs, lb, p) }
+    let mut op = ""
+    if p.starts_tok("==") { op = "=="; p.pos += 2 }
+    else if p.starts_tok("!=") { op = "!="; p.pos += 2 }
+    else if p.starts_tok("<=") { op = "<="; p.pos += 2 }
+    else if p.starts_tok(">=") { op = ">="; p.pos += 2 }
+    else if p.peek() == 60 { op = "<"; p.pos += 1 }
+    else if p.peek() == 62 { op = ">"; p.pos += 1 }
+    if op == "" { return (lhs, lb, p) }
+    let (rhs, rb, p2) = mp_parse_add(p)
+    p = p2
+    if p.err != "" { return ("false", true, p) }
+    if op == "==" {
+        if lb != rb { return ("false", true, p.fail("type mismatch in `==` in `@decreases`")) }
+        return ("(= " + lhs + " " + rhs + ")", true, p)
+    }
+    if op == "!=" {
+        if lb != rb { return ("false", true, p.fail("type mismatch in `!=` in `@decreases`")) }
+        return ("(not (= " + lhs + " " + rhs + "))", true, p)
+    }
+    if lb || rb { return ("false", true, p.fail("ordered comparison requires integer operands in `@decreases`")) }
+    let sop = if op == "<" { "bvslt" } else if op == "<=" { "bvsle" } else if op == ">" { "bvsgt" } else { "bvsge" }
+    return ("(" + sop + " " + lhs + " " + rhs + ")", true, p)
+}
+
+fn mp_parse_add(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    let (mut lhs, lb, p1) = mp_parse_mul(p)
+    p = p1
+    if lb { return (lhs, true, p) }
+    while p.err == "" {
+        p = p.skip_ws()
+        let c = p.peek()
+        if c == 43 || c == 45 {
+            p.pos += 1
+            let (rhs, rb, p2) = mp_parse_mul(p)
+            p = p2
+            if p.err != "" { return ("(_ bv0 64)", false, p) }
+            if rb { return ("(_ bv0 64)", false, p.fail("arithmetic requires integer operands in `@decreases`")) }
+            if c == 43 {
+                p = p.add_wd(smt_no_overflow_add(lhs, rhs, 64, true))
+                lhs = "(bvadd " + lhs + " " + rhs + ")"
+            } else {
+                p = p.add_wd(smt_no_overflow_sub(lhs, rhs, 64, true))
+                lhs = "(bvsub " + lhs + " " + rhs + ")"
+            }
+        } else {
+            break
+        }
+    }
+    return (lhs, false, p)
+}
+
+fn mp_parse_mul(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    let (mut lhs, lb, p1) = mp_parse_unary(p)
+    p = p1
+    if lb { return (lhs, true, p) }
+    while p.err == "" {
+        p = p.skip_ws()
+        let c = p.peek()
+        if c == 42 || c == 47 || c == 37 {
+            p.pos += 1
+            let (rhs, rb, p2) = mp_parse_unary(p)
+            p = p2
+            if p.err != "" { return ("(_ bv0 64)", false, p) }
+            if rb { return ("(_ bv0 64)", false, p.fail("arithmetic requires integer operands in `@decreases`")) }
+            if c == 42 {
+                p = p.add_wd(smt_no_overflow_mul(lhs, rhs, 64, true))
+                lhs = "(bvmul " + lhs + " " + rhs + ")"
+            } else if c == 47 {
+                p = p.add_wd(smt_safe_div(lhs, rhs, 64, true))
+                lhs = "(bvsdiv " + lhs + " " + rhs + ")"
+            } else {
+                p = p.add_wd(smt_safe_div(lhs, rhs, 64, true))
+                lhs = "(bvsrem " + lhs + " " + rhs + ")"
+            }
+        } else {
+            break
+        }
+    }
+    return (lhs, false, p)
+}
+
+fn mp_parse_unary(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    p = p.skip_ws()
+    if p.err != "" { return ("(_ bv0 64)", false, p) }
+    let c = p.peek()
+    if c == 33 {
+        p.pos += 1
+        let (v, vb, p1) = mp_parse_unary(p)
+        p = p1
+        if !vb { return ("false", true, p.fail("`!` requires bool operand in `@decreases`")) }
+        return (smt_not(v), true, p)
+    }
+    if c == 45 {
+        // Check for negative integer literal directly (`-1`, `-9223372036854775808`).
+        let saved = p.pos
+        p.pos += 1
+        p = p.skip_ws()
+        if p.pos < p.len && mp_is_digit(byte_at(p.src, p.pos)) {
+            let dstart = p.pos
+            while p.pos < p.len && (mp_is_digit(byte_at(p.src, p.pos)) || byte_at(p.src, p.pos) == 95) {
+                p.pos += 1
+            }
+            let raw = "-" + byte_slice(p.src, dstart, p.pos)
+            if let Some(lit) = smt_bv_from_lit(raw, 64) {
+                return (lit, false, p)
+            }
+            return ("(_ bv0 64)", false, p.fail("invalid negative integer literal `" + raw + "` in `@decreases`"))
+        }
+        p.pos = saved + 1
+        let (v, vb, p1) = mp_parse_unary(p)
+        p = p1
+        if vb { return ("(_ bv0 64)", false, p.fail("unary `-` requires integer operand in `@decreases`")) }
+        p = p.add_wd(smt_no_overflow_neg(v, 64, true))
+        return ("(bvneg " + v + ")", false, p)
+    }
+    return mp_parse_atom(p)
+}
+
+fn mp_parse_atom(mut p: MeasureParser) -> (String, bool, MeasureParser) {
+    p = p.skip_ws()
+    if p.err != "" { return ("(_ bv0 64)", false, p) }
+    let c = p.peek()
+    if c == 40 {
+        p.pos += 1
+        let (v, vb, p1) = mp_parse_expr(p)
+        p = p1
+        p = p.skip_ws()
+        if p.err != "" { return (v, vb, p) }
+        if p.peek() != 41 { return ("(_ bv0 64)", false, p.fail("expected `)` in `@decreases` expression")) }
+        p.pos += 1
+        return (v, vb, p)
+    }
+    if c >= 0 && mp_is_digit(c) {
+        let start = p.pos
+        while p.pos < p.len && (mp_is_ident_cont(byte_at(p.src, p.pos))) {
+            p.pos += 1
+        }
+        let raw = byte_slice(p.src, start, p.pos)
+        let Some(lit) = smt_bv_from_lit(raw, 64) else {
+            return ("(_ bv0 64)", false, p.fail("invalid integer literal `" + raw + "` in `@decreases`"))
+        }
+        return (lit, false, p)
+    }
+    if c >= 0 && mp_is_ident_start(c) {
+        let start = p.pos
+        while p.pos < p.len && mp_is_ident_cont(byte_at(p.src, p.pos)) {
+            p.pos += 1
+        }
+        let mut path = byte_slice(p.src, start, p.pos)
+        if path == "true" { return ("true", true, p) }
+        if path == "false" { return ("false", true, p) }
+        while true {
+            p = p.skip_ws()
+            if p.peek() != 46 { break }
+            p.pos += 1
+            p = p.skip_ws()
+            let fstart = p.pos
+            while p.pos < p.len && mp_is_ident_cont(byte_at(p.src, p.pos)) {
+                p.pos += 1
+            }
+            let fld = byte_slice(p.src, fstart, p.pos)
+            p = p.skip_ws()
+            if fld == "len" && p.starts_tok("()") {
+                p.pos += 2
+                if let Some(le) = p.env.lookup_slice_len(path) {
+                    return (le, false, p)
+                }
+                return ("(_ bv0 64)", false, p.fail("unknown slice/array `" + path + ".len()` in `@decreases`"))
+            }
+            path = path + "." + fld
+        }
+        if let Some((se, sb)) = p.env.lookup(path) {
+            return (se, sb, p)
+        }
+        return ("(_ bv0 64)", false, p.fail("unresolved symbol `" + path + "` in `@decreases` expression"))
+    }
+    return ("(_ bv0 64)", false, p.fail("unexpected token in `@decreases` expression near `" + byte_slice(p.src, p.pos, p.len) + "`"))
+}
+
+pub fn eval_decreases_measure(raw_expr: String, env: MeasureEnv) -> MeasureEvalResult {
+    let p = MeasureParser {
+        src: trim(raw_expr),
+        pos: 0,
+        len: byte_len(trim(raw_expr)),
+        env: env,
+        wd: "true",
+        err: "",
+    }
+    let (expr, is_b, mut done) = mp_parse_expr(p)
+    done = done.skip_ws()
+    if done.err != "" {
+        return MeasureEvalResult { ok: false, smt_expr: "", is_bool: false, well_defined: "true", error: done.err }
+    }
+    if done.pos != done.len {
+        return MeasureEvalResult {
+            ok: false,
+            smt_expr: "",
+            is_bool: false,
+            well_defined: "true",
+            error: "trailing tokens in `@decreases` expression: `" + byte_slice(done.src, done.pos, done.len) + "`",
+        }
+    }
+    if is_b {
+        return MeasureEvalResult {
+            ok: false,
+            smt_expr: "",
+            is_bool: true,
+            well_defined: "true",
+            error: "`@decreases` measure expression must evaluate to an integer, not `bool`",
+        }
+    }
+    return MeasureEvalResult {
+        ok: true,
+        smt_expr: expr,
+        is_bool: false,
+        well_defined: done.wd,
+        error: "",
+    }
+}
