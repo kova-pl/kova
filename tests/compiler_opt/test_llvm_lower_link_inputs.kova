@@ -1,0 +1,123 @@
+package compiler_opt_llvm_lower_link_inputs_tests
+
+import stage1.llvm_lower_link.{LilRoots, lil_native_inputs}
+import stage1.llvm_lower_cgu.{LilBackendOptions, LilTarget}
+import stage1.storage.vec.{DomainVec}
+import std.bytes.{Bytes}
+import std.fs.{OsFs}
+import std.os.{host_os}
+
+fn write_empty_file(fs: OsFs, path: String) -> Result[void, String] {
+    let mut empty = Bytes.new()
+    defer empty.drop()
+    fs.write_bytes_atomic(path, mut empty) catch { return Err("write mock archive " + path) }
+    return Ok(void)
+}
+
+fn collect_runtime_archives(args: DomainVec[String], full: String, core: String, crypto: String) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    for arg in args {
+        if arg == full || arg == core || arg == crypto {
+            out.push(arg)
+        }
+    }
+    return out
+}
+
+@test("lil_native_inputs rescans libkova_rt.a after libkova_rt_core.a on Linux dual-archive roots")
+fn linux_dual_archive_rescan_order() {
+    if host_os() != "linux" { return }
+
+    let fs = OsFs.open(".") catch { assert_msg(false, "open fs"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create temp dir"); return }
+    defer { fs.remove(dir) catch {} }
+
+    let full = dir + "/libkova_rt.a"
+    let core = dir + "/libkova_rt_core.a"
+    let crypto = dir + "/libkova_crypto_rt.a"
+    let fake_exe = dir + "/kova"
+    let fake_obj = dir + "/main.o"
+    defer { fs.remove(full) catch {} }
+    defer { fs.remove(core) catch {} }
+    defer { fs.remove(crypto) catch {} }
+    defer { fs.remove(fake_exe) catch {} }
+    defer { fs.remove(fake_obj) catch {} }
+
+    write_empty_file(fs, full) catch { assert_msg(false, "write full"); return }
+    write_empty_file(fs, core) catch { assert_msg(false, "write core"); return }
+    write_empty_file(fs, crypto) catch { assert_msg(false, "write crypto"); return }
+    write_empty_file(fs, fake_exe) catch { assert_msg(false, "write exe"); return }
+    write_empty_file(fs, fake_obj) catch { assert_msg(false, "write obj"); return }
+
+    let args = DomainVec[String].new()
+    defer args.drop()
+    let objects = DomainVec[String].new()
+    defer objects.drop()
+    objects.push(fake_obj)
+
+    let opts = LilBackendOptions { obs_mode: "off" }
+    let target = LilTarget { kind: 1, triple: "x86_64-unknown-linux-gnu", data_layout: "" }
+    let roots = LilRoots { executable: fake_exe }
+
+    lil_native_inputs(args, objects, opts, target, roots, false, dir + "/app") catch err {
+        assert_msg(false, "lil_native_inputs failed: " + err)
+        return
+    }
+
+    let seen = collect_runtime_archives(args, full, core, crypto)
+    defer seen.drop()
+
+    assert_eq(seen.len(), 4)
+    assert_eq(seen.index_get(0), full)
+    assert_eq(seen.index_get(1), core)
+    assert_eq(seen.index_get(2), full)
+    assert_eq(seen.index_get(3), crypto)
+}
+
+@test("lil_native_inputs emits libkova_rt.a once on Linux single-archive roots")
+fn linux_single_archive_no_rescan() {
+    if host_os() != "linux" { return }
+
+    let fs = OsFs.open(".") catch { assert_msg(false, "open fs"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create temp dir"); return }
+    defer { fs.remove(dir) catch {} }
+
+    let full = dir + "/libkova_rt.a"
+    let core = dir + "/libkova_rt_core.a"
+    let crypto = dir + "/libkova_crypto_rt.a"
+    let fake_exe = dir + "/kova"
+    let fake_obj = dir + "/main.o"
+    defer { fs.remove(full) catch {} }
+    defer { fs.remove(crypto) catch {} }
+    defer { fs.remove(fake_exe) catch {} }
+    defer { fs.remove(fake_obj) catch {} }
+
+    write_empty_file(fs, full) catch { assert_msg(false, "write full"); return }
+    write_empty_file(fs, crypto) catch { assert_msg(false, "write crypto"); return }
+    write_empty_file(fs, fake_exe) catch { assert_msg(false, "write exe"); return }
+    write_empty_file(fs, fake_obj) catch { assert_msg(false, "write obj"); return }
+
+    let args = DomainVec[String].new()
+    defer args.drop()
+    let objects = DomainVec[String].new()
+    defer objects.drop()
+    objects.push(fake_obj)
+
+    let opts = LilBackendOptions { obs_mode: "off" }
+    let target = LilTarget { kind: 1, triple: "x86_64-unknown-linux-gnu", data_layout: "" }
+    let roots = LilRoots { executable: fake_exe }
+
+    lil_native_inputs(args, objects, opts, target, roots, false, dir + "/app") catch err {
+        assert_msg(false, "lil_native_inputs failed: " + err)
+        return
+    }
+
+    let seen = collect_runtime_archives(args, full, core, crypto)
+    defer seen.drop()
+
+    assert_eq(seen.len(), 2)
+    assert_eq(seen.index_get(0), full)
+    assert_eq(seen.index_get(1), crypto)
+}
