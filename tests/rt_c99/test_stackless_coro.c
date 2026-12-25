@@ -448,11 +448,13 @@ static void ready_coro_destroy(void* handle) {
     (void)handle;
 }
 
-#if !defined(_WIN32)
 // Internal compiler ABI, exercised without a frontend-generated wrapper.
 void keel_sl_cleanup_claim(void);
 void keel_sl_cleanup_enter(void);
+void keel_sl_cleanup_leave(void);
+void keel_sl_cleanup_finish(void);
 
+#if !defined(_WIN32)
 static void pending_cleanup_resume(void* handle) {
     ready_coro* task = handle;
     ++*task->resumed;
@@ -3889,6 +3891,725 @@ static void test_udp_recv_bytes_stackless_suspend_and_empty(void) {
     keel_udp_close(recv_fd);
 }
 
+
+typedef struct {
+    keel_os_mutex_t mu;
+    keel_os_cond_t cv;
+    bool started;
+    bool release;
+    uint64_t magic;
+    keel_atomic_i64_t runs;
+    keel_atomic_i64_t magic_ok;
+} sl_offload_cancel_gate_t;
+
+static const uint64_t SL_OFFLOAD_BORROW_MAGIC = UINT64_C(0x5A17C0DECAFEBABE);
+
+static void sl_pause_1ms(void) {
+    keel_os_mutex_t mu;
+    keel_os_cond_t cv;
+    require(keel_os_mutex_init(&mu), "pause mutex init failed");
+    require(keel_os_cond_init(&cv), "pause cond init failed");
+    keel_os_mutex_lock(&mu);
+    (void)keel_os_cond_wait(&cv, &mu, keel_monotonic_now_ns() + UINT64_C(1000000));
+    keel_os_mutex_unlock(&mu);
+    keel_os_cond_destroy(&cv);
+    keel_os_mutex_destroy(&mu);
+}
+
+static void sl_gate_pause_1ms(sl_offload_cancel_gate_t* gate) {
+    keel_os_mutex_lock(&gate->mu);
+    (void)keel_os_cond_wait(&gate->cv, &gate->mu, keel_monotonic_now_ns() + UINT64_C(1000000));
+    keel_os_mutex_unlock(&gate->mu);
+}
+
+static int64_t sl_offload_cancel_gate_worker(void* raw) {
+    sl_offload_cancel_gate_t* gate = (sl_offload_cancel_gate_t*)raw;
+    keel_os_mutex_lock(&gate->mu);
+    gate->started = true;
+    keel_os_cond_broadcast(&gate->cv);
+    while (!gate->release) {
+        keel_os_cond_wait(&gate->cv, &gate->mu, 0);
+    }
+    const bool ok = gate->magic == SL_OFFLOAD_BORROW_MAGIC;
+    keel_os_mutex_unlock(&gate->mu);
+    if (ok) keel_atomic_i64_fetch_add(&gate->magic_ok, 1, KEEL_MEM_ACQ_REL);
+    keel_atomic_i64_fetch_add(&gate->runs, 1, KEEL_MEM_ACQ_REL);
+    return 42;
+}
+
+static int64_t sl_offload_must_not_run_worker(void* raw) {
+    keel_atomic_i64_t* runs = (keel_atomic_i64_t*)raw;
+    keel_atomic_i64_fetch_add(runs, 1, KEEL_MEM_ACQ_REL);
+    return 99;
+}
+
+static void sl_gate_init(sl_offload_cancel_gate_t* gate) {
+    memset(gate, 0, sizeof(*gate));
+    require(keel_os_mutex_init(&gate->mu), "gate mutex init failed");
+    require(keel_os_cond_init(&gate->cv), "gate cond init failed");
+    gate->magic = SL_OFFLOAD_BORROW_MAGIC;
+}
+
+static void sl_gate_wait_started(sl_offload_cancel_gate_t* gate) {
+    keel_os_mutex_lock(&gate->mu);
+    while (!gate->started) {
+        keel_os_cond_wait(&gate->cv, &gate->mu, 0);
+    }
+    keel_os_mutex_unlock(&gate->mu);
+}
+
+static void sl_gate_release(sl_offload_cancel_gate_t* gate) {
+    keel_os_mutex_lock(&gate->mu);
+    gate->release = true;
+    keel_os_cond_broadcast(&gate->cv);
+    keel_os_mutex_unlock(&gate->mu);
+}
+
+static void sl_gate_destroy(sl_offload_cancel_gate_t* gate) {
+    gate->magic = 0;
+    keel_os_cond_destroy(&gate->cv);
+    keel_os_mutex_destroy(&gate->mu);
+}
+
+static void test_reactor_ambient_cancel_no_repark(void) {
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    keel_task_ctx_t* ctx = keel_task_ctx_create(64u * 1024u);
+    require(ctx != NULL, "task ctx creation failed");
+    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
+
+    keel_cancel_state_t ambient;
+    keel_cancel_init(&ambient, NULL, 0);
+    keel_context_frame_t* cf = keel_current_frame();
+    keel_cancel_state_t* prev_cancel = cf->cancel_state;
+    cf->cancel_state = &ambient;
+
+    /* 1. Reactor sleep: ambient cancel honored without re-entering KEEL_SL_PARK_REACTOR,
+     *    while cancel shield and cleanup_depth != 0 prevent false cancellation. */
+    int32_t sleep_out = -1;
+    keel_coro_frame_hdr_t* sleep_frame = keel_sl_reactor_sleep_init(
+        ctx, reactor, UINT64_C(10000000000), NULL, &sleep_out);
+    require(sleep_frame != NULL, "reactor sleep init should return a frame");
+
+    const int64_t susp0 = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "uncanceled reactor sleep should park");
+    require(keel_sl_global_stats().suspends == susp0 + 1,
+            "uncanceled reactor sleep should record one suspension");
+
+    keel_cancel_trigger(&ambient);
+    uint64_t prev_shield = keel_cancel_shield_enter(UINT64_MAX);
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "shielded reactor sleep must not cancel");
+    require(keel_sl_global_stats().suspends == susp0 + 2,
+            "shielded reactor sleep should remain parked");
+    require(sleep_out == -1, "shielded reactor sleep must not write canceled status");
+    keel_cancel_shield_leave(prev_shield);
+
+    keel_sl_cleanup_claim();
+    keel_sl_cleanup_enter();
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "cleanup-shielded reactor sleep must not cancel");
+    require(keel_sl_global_stats().suspends == susp0 + 3,
+            "cleanup-shielded reactor sleep should remain parked");
+    require(sleep_out == -1, "cleanup-shielded reactor sleep must not write canceled status");
+    keel_sl_cleanup_leave();
+    keel_sl_cleanup_finish();
+
+    const int64_t susp_before_cancel = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+            "canceled reactor sleep must complete immediately");
+    require(keel_sl_global_stats().suspends == susp_before_cancel,
+            "canceled reactor sleep must not re-enter KEEL_SL_PARK_REACTOR");
+    require(sleep_out == (int32_t)KEEL_IO_CANCELED,
+            "canceled reactor sleep must write KEEL_IO_CANCELED");
+
+    /* 2. Explicit shielded cancel token isolates reactor sleep from ambient cancel,
+     *    while still honoring explicit trigger of the shielded token itself. */
+    keel_cancel_state_t explicit_shielded;
+    keel_cancel_init_shielded(&explicit_shielded, 0);
+    int32_t shielded_out = -1;
+    keel_coro_frame_hdr_t* shielded_frame = keel_sl_reactor_sleep_init(
+        ctx, reactor, UINT64_C(10000000000), &explicit_shielded, &shielded_out);
+    require(shielded_frame != NULL, "shielded reactor sleep init should return a frame");
+
+    const int64_t sh_susp0 = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "reactor sleep with explicit shielded token must ignore ambient cancel");
+    require(keel_sl_global_stats().suspends == sh_susp0 + 1,
+            "reactor sleep with explicit shielded token should park");
+    require(shielded_out == -1,
+            "reactor sleep with explicit shielded token must not write canceled status");
+
+    keel_cancel_trigger(&explicit_shielded);
+    const uint64_t sh_deadline = keel_monotonic_now_ns() + UINT64_C(2000000000);
+    while (keel_sl_trampoline_run(ctx) != KEEL_POLL_READY) {
+        require(keel_monotonic_now_ns() < sh_deadline,
+                "triggering explicit shielded token must cancel reactor sleep");
+        sl_pause_1ms();
+    }
+    require(shielded_out == (int32_t)KEEL_IO_CANCELED,
+            "explicitly canceled shielded reactor sleep must write KEEL_IO_CANCELED");
+
+    /* 3. Direct frame resume + destroy_fn check on reactor sleep via dedicated ctx. */
+    keel_task_ctx_t* direct_ctx = keel_task_ctx_create(64u * 1024u);
+    require(direct_ctx != NULL, "direct task ctx creation failed");
+    int32_t direct_out = -1;
+    keel_coro_frame_hdr_t* direct_frame = keel_sl_reactor_sleep_init(
+        direct_ctx, reactor, UINT64_C(10000000000), NULL, &direct_out);
+    require(direct_frame != NULL, "direct reactor sleep init should return a frame");
+    const int64_t susp_direct = keel_sl_global_stats().suspends;
+    require(direct_frame->resume_fn(direct_frame, direct_ctx) == KEEL_POLL_READY,
+            "direct canceled reactor sleep resume must return KEEL_POLL_READY");
+    require(keel_sl_global_stats().suspends == susp_direct,
+            "direct canceled reactor sleep must not park");
+    require(direct_out == (int32_t)KEEL_IO_CANCELED,
+            "direct canceled reactor sleep must write KEEL_IO_CANCELED");
+    require(direct_frame->resume_fn == NULL && direct_frame->state == 0xFFFFFFFFu &&
+                (direct_frame->flags & KEEL_CORO_HDR_COMPLETED) != 0,
+            "canceled reactor frame must be marked completed");
+    require(direct_frame->destroy_fn(direct_frame, direct_ctx) == KEEL_POLL_READY,
+            "direct canceled reactor frame destroy_fn must return KEEL_POLL_READY");
+    keel_task_ctx_free(direct_ctx);
+
+#if !defined(_WIN32)
+    /* 4. Reactor wait_fd: ambient cancel honored, shield respected, no re-park. */
+    int fds[2] = {-1, -1};
+    require(pipe(fds) == 0, "pipe creation failed");
+    keel_cancel_state_t fd_ambient;
+    keel_cancel_init(&fd_ambient, NULL, 0);
+    cf->cancel_state = &fd_ambient;
+
+    int32_t fd_out = -1;
+    keel_coro_frame_hdr_t* fd_frame = keel_sl_reactor_wait_fd_init(
+        ctx, reactor, (int64_t)fds[0], KEEL_REACTOR_READ, NULL, 0, &fd_out);
+    require(fd_frame != NULL, "reactor wait_fd init should return a frame");
+
+    const int64_t fd_susp0 = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "uncanceled reactor wait_fd should park");
+    require(keel_sl_global_stats().suspends == fd_susp0 + 1,
+            "uncanceled reactor wait_fd should record one suspension");
+
+    keel_cancel_trigger(&fd_ambient);
+    prev_shield = keel_cancel_shield_enter(UINT64_MAX);
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "shielded reactor wait_fd must not cancel");
+    require(keel_sl_global_stats().suspends == fd_susp0 + 2,
+            "shielded reactor wait_fd should remain parked");
+    keel_cancel_shield_leave(prev_shield);
+
+    const int64_t fd_susp_before_cancel = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+            "canceled reactor wait_fd must complete immediately");
+    require(keel_sl_global_stats().suspends == fd_susp_before_cancel,
+            "canceled reactor wait_fd must not re-enter KEEL_SL_PARK_REACTOR");
+    require(fd_out == (int32_t)KEEL_IO_CANCELED,
+            "canceled reactor wait_fd must write KEEL_IO_CANCELED");
+
+    close(fds[0]);
+    close(fds[1]);
+#endif
+
+    cf->cancel_state = prev_cancel;
+    keel_sl_swap_ctx(prev_ctx);
+    keel_task_ctx_free(ctx);
+    keel_reactor_destroy(reactor);
+}
+
+static void test_offload_ambient_cancel_no_repark(void) {
+    keel_offload_pool_t* pool = keel_offload_pool_create(1, 8);
+    require(pool != NULL, "offload pool creation failed");
+
+    sl_offload_cancel_gate_t blocker_gate;
+    sl_gate_init(&blocker_gate);
+
+    /* Occupy the single worker so queued-job cancellation is deterministic. */
+    keel_task_ctx_t* blocker_ctx = keel_task_ctx_create(64u * 1024u);
+    require(blocker_ctx != NULL, "blocker task ctx creation failed");
+    int64_t blocker_res = 0;
+    int32_t blocker_status = -1;
+    keel_coro_frame_hdr_t* blocker_frame = keel_sl_offload_run_init(
+        blocker_ctx, pool, sl_offload_cancel_gate_worker, &blocker_gate, NULL,
+        &blocker_res, &blocker_status);
+    require(blocker_frame != NULL, "blocker offload init failed");
+    sl_gate_wait_started(&blocker_gate);
+
+    keel_task_ctx_t* ctx = keel_task_ctx_create(64u * 1024u);
+    require(ctx != NULL, "task ctx creation failed");
+    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
+
+    keel_cancel_state_t ambient;
+    keel_cancel_init(&ambient, NULL, 0);
+    keel_context_frame_t* cf = keel_current_frame();
+    keel_cancel_state_t* prev_cancel = cf->cancel_state;
+    cf->cancel_state = &ambient;
+
+    /* 1. QUEUED offload job: respects cancel shield & cleanup_depth != 0, then cancels
+     *    immediately on ambient cancel without re-parking or invoking callback. */
+    keel_atomic_i64_t queued_runs = {0};
+    int64_t queued_res = 777;
+    int32_t queued_status = -1;
+    keel_coro_frame_hdr_t* queued_frame = keel_sl_offload_run_init(
+        ctx, pool, sl_offload_must_not_run_worker, &queued_runs, NULL,
+        &queued_res, &queued_status);
+    require(queued_frame != NULL, "queued offload run init should return a frame");
+
+    const int64_t susp0 = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "uncanceled queued offload run should park");
+    require(keel_sl_global_stats().suspends == susp0 + 1,
+            "uncanceled queued offload run should record one suspension");
+
+    keel_cancel_trigger(&ambient);
+    uint64_t prev_shield = keel_cancel_shield_enter(UINT64_MAX);
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "shielded queued offload run must not cancel");
+    require(keel_sl_global_stats().suspends == susp0 + 2,
+            "shielded queued offload run should remain parked");
+    require(queued_status == -1, "shielded queued offload run must not write canceled status");
+    keel_cancel_shield_leave(prev_shield);
+
+    keel_sl_cleanup_claim();
+    keel_sl_cleanup_enter();
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "cleanup-shielded queued offload run must not cancel");
+    require(keel_sl_global_stats().suspends == susp0 + 3,
+            "cleanup-shielded queued offload run should remain parked");
+    require(queued_status == -1,
+            "cleanup-shielded queued offload run must not write canceled status");
+    keel_sl_cleanup_leave();
+    keel_sl_cleanup_finish();
+
+    const int64_t susp_before_cancel = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+            "canceled queued offload run must complete immediately");
+    require(keel_sl_global_stats().suspends == susp_before_cancel,
+            "canceled queued offload run must not re-enter KEEL_SL_PARK_OFFLOAD");
+    require(queued_status == (int32_t)KEEL_IO_CANCELED,
+            "canceled queued offload run must write KEEL_IO_CANCELED");
+    require(queued_res == 777,
+            "canceled queued offload run must not overwrite result_out");
+    require(keel_atomic_i64_load(&queued_runs, KEEL_MEM_ACQUIRE) == 0,
+            "canceled queued offload callback must never run");
+
+    /* 2. Explicit shielded cancel token on queued offload ignores ambient cancel,
+     *    and cancels promptly when the explicit shielded token is triggered. */
+    keel_cancel_state_t explicit_shielded;
+    keel_cancel_init_shielded(&explicit_shielded, 0);
+    keel_atomic_i64_t shielded_runs = {0};
+    int64_t shielded_res = 666;
+    int32_t shielded_status = -1;
+    keel_coro_frame_hdr_t* shielded_frame = keel_sl_offload_run_init(
+        ctx, pool, sl_offload_must_not_run_worker, &shielded_runs, &explicit_shielded,
+        &shielded_res, &shielded_status);
+    require(shielded_frame != NULL, "shielded offload init should return a frame");
+
+    const int64_t sh_susp0 = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "offload with explicit shielded token must ignore ambient cancel");
+    require(keel_sl_global_stats().suspends == sh_susp0 + 1,
+            "offload with explicit shielded token should park");
+    require(shielded_status == -1,
+            "offload with explicit shielded token must not write canceled status");
+
+    keel_cancel_trigger(&explicit_shielded);
+    const int64_t sh_susp_before_explicit = keel_sl_global_stats().suspends;
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+            "triggering explicit shielded token must cancel queued offload");
+    require(keel_sl_global_stats().suspends == sh_susp_before_explicit,
+            "explicitly canceled shielded offload must not re-park");
+    require(shielded_status == (int32_t)KEEL_IO_CANCELED,
+            "explicitly canceled shielded offload must write KEEL_IO_CANCELED");
+    require(shielded_res == 666, "explicitly canceled shielded offload must not overwrite result");
+    require(keel_atomic_i64_load(&shielded_runs, KEEL_MEM_ACQUIRE) == 0,
+            "explicitly canceled queued offload callback must never run");
+
+    /* 3. Direct frame resume + destroy_fn check on queued offload via dedicated ctx. */
+    keel_task_ctx_t* direct_ctx = keel_task_ctx_create(64u * 1024u);
+    require(direct_ctx != NULL, "direct offload task ctx creation failed");
+    keel_atomic_i64_t direct_runs = {0};
+    int64_t direct_res = 888;
+    int32_t direct_status = -1;
+    keel_coro_frame_hdr_t* direct_frame = keel_sl_offload_run_init(
+        direct_ctx, pool, sl_offload_must_not_run_worker, &direct_runs, NULL,
+        &direct_res, &direct_status);
+    require(direct_frame != NULL, "direct offload run init should return a frame");
+    const int64_t susp_direct = keel_sl_global_stats().suspends;
+    require(direct_frame->resume_fn(direct_frame, direct_ctx) == KEEL_POLL_READY,
+            "direct canceled queued offload resume must return KEEL_POLL_READY");
+    require(keel_sl_global_stats().suspends == susp_direct,
+            "direct canceled queued offload resume must not park");
+    require(direct_status == (int32_t)KEEL_IO_CANCELED,
+            "direct canceled queued offload resume must write KEEL_IO_CANCELED");
+    require(direct_res == 888,
+            "direct canceled queued offload resume must not overwrite result_out");
+    require(direct_frame->resume_fn == NULL && direct_frame->state == 0xFFFFFFFFu &&
+                (direct_frame->flags & KEEL_CORO_HDR_COMPLETED) != 0,
+            "canceled offload frame must be marked completed");
+    require(direct_frame->destroy_fn(direct_frame, direct_ctx) == KEEL_POLL_READY,
+            "direct canceled offload frame destroy_fn must return KEEL_POLL_READY");
+    keel_task_ctx_free(direct_ctx);
+
+    /* Release the blocker job and wait for it to drain cleanly. */
+    sl_gate_release(&blocker_gate);
+    keel_sl_swap_ctx(blocker_ctx);
+    const uint64_t blocker_deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (keel_sl_trampoline_run(blocker_ctx) != KEEL_POLL_READY) {
+        require(keel_monotonic_now_ns() < blocker_deadline,
+                "blocker offload job did not drain within 5s");
+        sl_gate_pause_1ms(&blocker_gate);
+    }
+    keel_sl_swap_ctx(ctx);
+    require(blocker_status == (int32_t)KEEL_IO_OK && blocker_res == 42,
+            "blocker offload job should complete normally");
+    keel_task_ctx_free(blocker_ctx);
+    sl_gate_destroy(&blocker_gate);
+
+    /* 4. RUNNING offload job with heap-allocated borrowed arg: ambient cancel MUST keep
+     *    the frame parked until callback(arg) exits (zero UAF), then complete CANCELED. */
+    sl_offload_cancel_gate_t* borrowed = (sl_offload_cancel_gate_t*)calloc(1, sizeof(*borrowed));
+    require(borrowed != NULL, "borrowed offload arg alloc failed");
+    sl_gate_init(borrowed);
+
+    int64_t running_res = 999;
+    int32_t running_status = -1;
+    keel_coro_frame_hdr_t* running_frame = keel_sl_offload_run_init(
+        ctx, pool, sl_offload_cancel_gate_worker, borrowed, NULL,
+        &running_res, &running_status);
+    require(running_frame != NULL, "running offload init should return a frame");
+    sl_gate_wait_started(borrowed);
+
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "ambient cancel on RUNNING borrowed-arg offload must stay parked until worker exits");
+    require(running_status == -1,
+            "RUNNING borrowed-arg offload must not write status before worker finishes");
+
+    sl_gate_release(borrowed);
+    const uint64_t borrowed_deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (keel_sl_trampoline_run(ctx) != KEEL_POLL_READY) {
+        require(keel_monotonic_now_ns() < borrowed_deadline,
+                "RUNNING borrowed-arg offload did not drain within 5s");
+        sl_gate_pause_1ms(borrowed);
+    }
+    require(running_status == (int32_t)KEEL_IO_CANCELED,
+            "RUNNING offload job canceled during execution must report KEEL_IO_CANCELED");
+    require(running_res == 999,
+            "RUNNING offload job canceled during execution must not overwrite result_out");
+    require(keel_atomic_i64_load(&borrowed->runs, KEEL_MEM_ACQUIRE) == 1 &&
+                keel_atomic_i64_load(&borrowed->magic_ok, KEEL_MEM_ACQUIRE) == 1,
+            "worker must finish reading live borrowed arg before caller resumes");
+    /* Immediately poison and free borrowed arg to verify worker no longer touches it. */
+    sl_gate_destroy(borrowed);
+    free(borrowed);
+
+    /* 5. keel_sl_ffi_offload_blocking_init must stay uninterruptible under ambient cancel
+     *    and always write *result_out = callback(arg). */
+    sl_offload_cancel_gate_t* ffi_arg = (sl_offload_cancel_gate_t*)calloc(1, sizeof(*ffi_arg));
+    require(ffi_arg != NULL, "ffi offload arg alloc failed");
+    sl_gate_init(ffi_arg);
+
+    int64_t ffi_res = -12345;
+    keel_coro_frame_hdr_t* ffi_frame = keel_sl_ffi_offload_blocking_init(
+        ctx, sl_offload_cancel_gate_worker, ffi_arg, &ffi_res);
+    require(ffi_frame != NULL, "ffi offload init should return a frame");
+    sl_gate_wait_started(ffi_arg);
+
+    require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+            "ffi_offload_blocking must remain uninterruptible under ambient cancel");
+    require(ffi_res == -12345,
+            "ffi_offload_blocking must not complete prematurely under ambient cancel");
+
+    sl_gate_release(ffi_arg);
+    const uint64_t ffi_deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (keel_sl_trampoline_run(ctx) != KEEL_POLL_READY) {
+        require(keel_monotonic_now_ns() < ffi_deadline,
+                "ffi_offload_blocking did not drain within 5s");
+        sl_gate_pause_1ms(ffi_arg);
+    }
+    require(ffi_res == 42,
+            "ffi_offload_blocking must write worker result even under ambient cancel");
+    require(keel_atomic_i64_load(&ffi_arg->runs, KEEL_MEM_ACQUIRE) == 1 &&
+                keel_atomic_i64_load(&ffi_arg->magic_ok, KEEL_MEM_ACQUIRE) == 1,
+            "ffi_offload_blocking worker must finish cleanly before caller frees arg");
+    sl_gate_destroy(ffi_arg);
+    free(ffi_arg);
+
+    /* 6. keel_sl_tcp_connect_addr_init owns its refcounted request and honors ambient cancel
+     *    immediately, writing -1 without re-parking. */
+    cf->cancel_state = NULL;
+    keel_task_ctx_t* conn_ctx = keel_task_ctx_create(64u * 1024u);
+    require(conn_ctx != NULL, "connect task ctx creation failed");
+    keel_sl_swap_ctx(conn_ctx);
+    int64_t conn_fd = 123;
+    keel_coro_frame_hdr_t* conn_frame = keel_sl_tcp_connect_addr_init(
+        conn_ctx, "127.0.0.1", 0, &conn_fd);
+    if (conn_frame != NULL) {
+        keel_context_frame_t* conn_cf = keel_current_frame();
+        keel_cancel_state_t* conn_prev_cancel = conn_cf->cancel_state;
+        conn_cf->cancel_state = &ambient;
+        const int64_t conn_susp0 = keel_sl_global_stats().suspends;
+        require(keel_sl_trampoline_run(conn_ctx) == KEEL_POLL_READY,
+                "canceled tcp_connect_addr must complete immediately");
+        require(keel_sl_global_stats().suspends == conn_susp0,
+                "canceled tcp_connect_addr must not re-park");
+        require(conn_fd == -1, "canceled tcp_connect_addr must write -1");
+        conn_cf->cancel_state = conn_prev_cancel;
+    } else {
+        require(conn_fd == -1, "immediate failed tcp_connect_addr must write -1");
+    }
+    keel_sl_swap_ctx(ctx);
+    keel_task_ctx_free(conn_ctx);
+
+    cf->cancel_state = prev_cancel;
+    keel_sl_swap_ctx(prev_ctx);
+    keel_task_ctx_free(ctx);
+
+    keel_offload_pool_destroy(pool);
+    require(keel_atomic_i64_load(&queued_runs, KEEL_MEM_ACQUIRE) == 0 &&
+                keel_atomic_i64_load(&shielded_runs, KEEL_MEM_ACQUIRE) == 0 &&
+                keel_atomic_i64_load(&direct_runs, KEEL_MEM_ACQUIRE) == 0,
+            "canceled queued offload jobs must never execute");
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_reactor_t* reactor;
+    keel_offload_pool_t* pool;
+    int64_t (*offload_fn)(void*);
+    void* offload_arg;
+    keel_task_ctx_t** observed_ctx;
+    keel_atomic_i64_t* started;
+    keel_atomic_i64_t* exited;
+    keel_atomic_i64_t* out_status;
+    int64_t offload_res;
+    int32_t tmp_status;
+    bool use_offload;
+} sched_park_cancel_frame_t;
+
+static int32_t sched_park_cancel_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    sched_park_cancel_frame_t* f = (sched_park_cancel_frame_t*)h;
+    if (h->state == 0) {
+        if (f->observed_ctx) *f->observed_ctx = ctx;
+        if (f->started) keel_atomic_i64_store(f->started, 1, KEEL_MEM_RELEASE);
+        keel_coro_frame_hdr_t* child = NULL;
+        if (f->use_offload) {
+            child = keel_sl_offload_run_init(
+                ctx, f->pool, f->offload_fn, f->offload_arg, NULL,
+                &f->offload_res, &f->tmp_status);
+        } else {
+            child = keel_sl_reactor_sleep_init(
+                ctx, f->reactor, UINT64_C(10000000000), NULL, &f->tmp_status);
+        }
+        if (child) {
+            h->state = 1;
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    if (f->out_status) keel_atomic_i64_store(f->out_status, f->tmp_status, KEEL_MEM_RELEASE);
+    if (f->exited) keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sched_park_cancel_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    sched_park_cancel_frame_t* f = (sched_park_cancel_frame_t*)h;
+    if (f->exited && (h->flags & KEEL_CORO_HDR_COMPLETED) == 0) {
+        keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+    }
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+typedef struct {
+    keel_reactor_t* reactor;
+    keel_offload_pool_t* pool;
+    int64_t (*offload_fn)(void*);
+    void* offload_arg;
+    keel_task_ctx_t** observed_ctx;
+    keel_atomic_i64_t* started;
+    keel_atomic_i64_t* exited;
+    keel_atomic_i64_t* out_status;
+    bool use_offload;
+} sched_park_cancel_arg_t;
+
+static keel_coro_frame_hdr_t* sched_park_cancel_init(keel_task_ctx_t* ctx, void* arg_ptr, void* out_ptr) {
+    (void)out_ptr;
+    sched_park_cancel_arg_t* arg = (sched_park_cancel_arg_t*)arg_ptr;
+    uint32_t flags = 0;
+    sched_park_cancel_frame_t* f = (sched_park_cancel_frame_t*)keel_task_frame_alloc(
+        ctx, sizeof(*f), &flags);
+    require(f != NULL, "sched_park_cancel_frame_t alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->reactor = arg->reactor;
+    f->pool = arg->pool;
+    f->offload_fn = arg->offload_fn;
+    f->offload_arg = arg->offload_arg;
+    f->observed_ctx = arg->observed_ctx;
+    f->started = arg->started;
+    f->exited = arg->exited;
+    f->out_status = arg->out_status;
+    f->tmp_status = -1;
+    f->use_offload = arg->use_offload;
+    keel_coro_frame_link(ctx, &f->hdr, sched_park_cancel_resume, sched_park_cancel_destroy,
+                         "test.sched_park_cancel", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_scheduled_reactor_and_offload_ambient_cancel_unlink(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    int64_t mgr = keel_vthread_isolated_create(1, 64);
+    require(mgr != 0, "vthread manager create failed");
+    int64_t scope = keel_vthread_scope_create(mgr, 0);
+    require(scope != 0, "vthread scope create failed");
+    int64_t scope_running = keel_vthread_scope_create(mgr, 0);
+    require(scope_running != 0, "vthread running scope create failed");
+
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(8);
+    require(sched != NULL, "local scheduler create failed");
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor create failed");
+    keel_offload_pool_t* pool = keel_offload_pool_create(1, 4);
+    require(pool != NULL, "offload pool create failed");
+
+    sl_offload_cancel_gate_t running_gate;
+    sl_gate_init(&running_gate);
+    keel_atomic_i64_t queued_runs = {0};
+
+    keel_task_ctx_t* reactor_ctx = NULL;
+    keel_atomic_i64_t reactor_started = {0};
+    keel_atomic_i64_t reactor_exited = {0};
+    keel_atomic_i64_t reactor_status = {0};
+    sched_park_cancel_arg_t reactor_arg = {
+        .reactor = reactor,
+        .observed_ctx = &reactor_ctx,
+        .started = &reactor_started,
+        .exited = &reactor_exited,
+        .out_status = &reactor_status,
+        .use_offload = false,
+    };
+
+    keel_task_ctx_t* running_ctx = NULL;
+    keel_atomic_i64_t running_started = {0};
+    keel_atomic_i64_t running_exited = {0};
+    keel_atomic_i64_t running_status = {0};
+    sched_park_cancel_arg_t running_arg = {
+        .pool = pool,
+        .offload_fn = sl_offload_cancel_gate_worker,
+        .offload_arg = &running_gate,
+        .observed_ctx = &running_ctx,
+        .started = &running_started,
+        .exited = &running_exited,
+        .out_status = &running_status,
+        .use_offload = true,
+    };
+
+    keel_task_ctx_t* queued_ctx = NULL;
+    keel_atomic_i64_t queued_started = {0};
+    keel_atomic_i64_t queued_exited = {0};
+    keel_atomic_i64_t queued_status = {0};
+    sched_park_cancel_arg_t queued_arg = {
+        .pool = pool,
+        .offload_fn = sl_offload_must_not_run_worker,
+        .offload_arg = &queued_runs,
+        .observed_ctx = &queued_ctx,
+        .started = &queued_started,
+        .exited = &queued_exited,
+        .out_status = &queued_status,
+        .use_offload = true,
+    };
+
+    int32_t out_a = 0, out_b = 0, out_c = 0;
+    require(kova_vscope_spawn_stackless_sched(scope, sched, sched_park_cancel_init, &reactor_arg, &out_a) ==
+                KEEL_SPAWN_OK,
+            "spawn scheduled reactor cancel task failed");
+    require(kova_vscope_spawn_stackless_sched(scope_running, sched, sched_park_cancel_init, &running_arg, &out_b) ==
+                KEEL_SPAWN_OK,
+            "spawn scheduled running offload task failed");
+
+    /* Step until reactor task parks and running offload task occupies the single worker. */
+    while (kova_sl_local_step(sched) != 0) {}
+    sl_gate_wait_started(&running_gate);
+
+    /* Now spawn the queued offload task so it is deterministically QUEUED behind running_gate. */
+    require(kova_vscope_spawn_stackless_sched(scope, sched, sched_park_cancel_init, &queued_arg, &out_c) ==
+                KEEL_SPAWN_OK,
+            "spawn scheduled queued offload task failed");
+    while (kova_sl_local_step(sched) != 0) {}
+
+    require(keel_atomic_i64_load(&reactor_started, KEEL_MEM_ACQUIRE) == 1 && reactor_ctx != NULL,
+            "reactor task did not park");
+    require(keel_atomic_i64_load(&running_started, KEEL_MEM_ACQUIRE) == 1 && running_ctx != NULL,
+            "running offload task did not park");
+    require(keel_atomic_i64_load(&queued_started, KEEL_MEM_ACQUIRE) == 1 && queued_ctx != NULL,
+            "queued offload task did not park");
+    require(keel_atomic_i64_load(&reactor_exited, KEEL_MEM_ACQUIRE) == 0 &&
+                keel_atomic_i64_load(&running_exited, KEEL_MEM_ACQUIRE) == 0 &&
+                keel_atomic_i64_load(&queued_exited, KEEL_MEM_ACQUIRE) == 0,
+            "tasks should remain parked before ambient cancel");
+
+    /* Trigger ambient scope cancel and wake reactor + queued offload: both must finish
+     * immediately without re-parking. */
+    keel_vthread_scope_cancel(scope);
+    const int64_t susp_before_wake = keel_sl_global_stats().suspends;
+    keel_sl_park_notify(reactor_ctx, 0, 0);
+    keel_sl_park_notify(queued_ctx, 0, 0);
+    while (kova_sl_local_step(sched) != 0) {}
+
+    require(keel_sl_global_stats().suspends == susp_before_wake,
+            "canceled scheduled reactor and queued offload tasks must not re-park");
+    require(keel_atomic_i64_load(&reactor_exited, KEEL_MEM_ACQUIRE) == 1,
+            "scheduled reactor task did not complete on ambient cancel");
+    require(keel_atomic_i64_load(&queued_exited, KEEL_MEM_ACQUIRE) == 1,
+            "scheduled queued offload task did not complete on ambient cancel");
+    require(keel_atomic_i64_load(&reactor_status, KEEL_MEM_ACQUIRE) == KEEL_IO_CANCELED,
+            "scheduled reactor task must report KEEL_IO_CANCELED");
+    require(keel_atomic_i64_load(&queued_status, KEEL_MEM_ACQUIRE) == KEEL_IO_CANCELED,
+            "scheduled queued offload task must report KEEL_IO_CANCELED");
+    require(keel_atomic_i64_load(&queued_runs, KEEL_MEM_ACQUIRE) == 0,
+            "canceled scheduled queued offload callback must never run");
+
+    /* Canceling and waking the RUNNING offload task while worker is still inside callback(arg)
+     * must keep it parked until the worker exits. */
+    keel_vthread_scope_cancel(scope_running);
+    keel_sl_park_notify(running_ctx, 0, 0);
+    while (kova_sl_local_step(sched) != 0) {}
+    require(keel_atomic_i64_load(&running_exited, KEEL_MEM_ACQUIRE) == 0,
+            "RUNNING scheduled offload task must wait for worker before completing");
+
+    sl_gate_release(&running_gate);
+    const uint64_t running_deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (keel_atomic_i64_load(&running_exited, KEEL_MEM_ACQUIRE) == 0) {
+        require(keel_monotonic_now_ns() < running_deadline,
+                "RUNNING scheduled offload task did not drain within 5s");
+        if (kova_sl_local_step(sched) == 0) {
+            sl_gate_pause_1ms(&running_gate);
+        }
+    }
+    require(keel_atomic_i64_load(&running_status, KEEL_MEM_ACQUIRE) == KEEL_IO_CANCELED,
+            "RUNNING scheduled offload task must report KEEL_IO_CANCELED after draining");
+    require(keel_atomic_i64_load(&running_gate.runs, KEEL_MEM_ACQUIRE) == 1 &&
+                keel_atomic_i64_load(&running_gate.magic_ok, KEEL_MEM_ACQUIRE) == 1,
+            "RUNNING scheduled offload worker must observe live borrowed arg");
+
+    (void)keel_vthread_scope_join(scope);
+    (void)keel_vthread_scope_join(scope_running);
+    keel_sl_sched_destroy(sched);
+    keel_vthread_scope_destroy(scope);
+    keel_vthread_scope_destroy(scope_running);
+    require(keel_vthread_destroy_checked(mgr) == 0, "vthread destroy failed");
+
+    keel_offload_pool_destroy(pool);
+    keel_reactor_destroy(reactor);
+    sl_gate_destroy(&running_gate);
+
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "scheduled reactor/offload cancel leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "scheduled reactor/offload cancel leaked frame slab bytes");
+}
 int main(int argc, char** argv) {
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
@@ -3955,6 +4676,9 @@ int main(int argc, char** argv) {
     test_mixed_pinned_and_unpinned_multiworker_and_parked_shutdown();
 #endif
     test_udp_recv_bytes_stackless_suspend_and_empty();
+    test_reactor_ambient_cancel_no_repark();
+    test_offload_ambient_cancel_no_repark();
+    test_scheduled_reactor_and_offload_ambient_cancel_unlink();
     puts("stackless coroutine tests passed");
     return 0;
 }
