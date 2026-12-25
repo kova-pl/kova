@@ -9,7 +9,7 @@
 
 enum { SEED_STR_UNTERM = 0x01, SEED_BUF_INIT_CAP = 64 };
 typedef struct { char* data; size_t len, cap; void* arena; bool transferable; } seed_buf_t;
-typedef struct { seed_buf_t buf; keel_str_t result; char small[KEEL_STR_INLINE_CAP + 1]; } seed_sink_t;
+typedef struct { seed_buf_t buf; keel_str_t result; char inline_buf[KEEL_STR_INLINE_CAP + 1]; } seed_sink_t;
 
 static _Atomic(keel_chunk_mgr_t*) seed_text_arena;
 static keel_chunk_mgr_t* seed_root_arena(void) {
@@ -210,16 +210,16 @@ int64_t keel_buf_text_reserve(int64_t h, int64_t total) {
     seed_sink_t* sk = (seed_sink_t*)(uintptr_t)h;
     if (!sk) {
         sk = keel_rt_audit_calloc(sizeof(*sk)); if (!sk) return 0;
-        sk->buf = (seed_buf_t){.data = sk->small, .cap = sizeof(sk->small), .transferable = true};
+        sk->buf = (seed_buf_t){.data = sk->inline_buf, .cap = sizeof(sk->inline_buf), .transferable = true};
         keel_rt_audit_change_handles(1);
     }
     seed_buf_t* b = &sk->buf;
     if ((size_t)total >= b->cap) {
         size_t cap = (size_t)total + 1; if (b->cap <= UINT32_MAX / 2 && cap < b->cap * 2) cap = b->cap * 2;
-        bool sm = b->data == sk->small;
+        bool sm = b->data == sk->inline_buf;
         char* d = sm ? keel_rt_audit_malloc(cap) : keel_rt_audit_realloc(b->data, b->cap, cap);
         if (!d) { if (!h) keel_buf_free((int64_t)(uintptr_t)b); return 0; }
-        if (sm) memcpy(d, sk->small, b->len + 1);
+        if (sm) memcpy(d, sk->inline_buf, b->len + 1);
         b->data = d; b->cap = cap;
     }
     return (int64_t)(uintptr_t)b;
@@ -244,7 +244,7 @@ const char* keel_buf_take_str(int64_t h) {
 void keel_buf_free_with_prefix(int64_t h, int64_t pref) {
     seed_buf_t* b = (seed_buf_t*)(intptr_t)h; if (!b) return;
     if (b->transferable) {
-        if (b->data != ((seed_sink_t*)b)->small) keel_rt_audit_free(b->data, b->cap);
+        if (b->data != ((seed_sink_t*)b)->inline_buf) keel_rt_audit_free(b->data, b->cap);
         keel_rt_audit_free(b, sizeof(seed_sink_t)); keel_rt_audit_change_handles(-1); return;
     }
     if (b->arena) return;
