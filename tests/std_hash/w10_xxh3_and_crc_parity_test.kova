@@ -1,0 +1,176 @@
+//! Regression tests for FINDING-2 (Xxh3State.update_bytes / update_u64_le / DefaultHasher parity)
+//! and FINDING-3 (std.hash.crc32_ieee_update_bytes & std.compress CRC32 delegation).
+
+package tests.std_hash.w10_xxh3_and_crc_parity_test
+
+import std.bytes.{Bytes}
+import std.compress.{
+    crc32_ieee_bytes as comp_crc32_ieee_bytes,
+    crc32_ieee_slice as comp_crc32_ieee_slice,
+    crc32_ieee_update as comp_crc32_ieee_update,
+    crc32c_bytes as comp_crc32c_bytes,
+    crc32c_slice as comp_crc32c_slice,
+}
+import std.encoding.{ByteString}
+import std.hash.{
+    DefaultHasher,
+    Hasher,
+    Xxh3State,
+    crc32_ieee_bytes,
+    crc32_ieee_update_bytes,
+    crc32c_bytes,
+    xxh3_128,
+    xxh3_64,
+    xxh3_64_with_seed,
+}
+
+fn fill_pattern(n: i64) -> Bytes {
+    let mut b = Bytes.try_with_capacity(n) catch { assert_eq(0, 1); return Bytes.new() }
+    let mut i: i64 = 0
+    while i < n {
+        let v = builtin.lossy_to[u8]((i * 37 + (i >> 5) * 19 + 11) & 0xff)
+        b.push_byte(v) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    return b
+}
+
+@no_alloc
+@no_suspend
+fn verify_xxh3_no_alloc(slice: []u8) -> u64 {
+    let mut st = Xxh3State.new()
+    st.update_bytes(slice)
+    st.update_u64_le(0x0123456789abcdef)
+    return st.digest64()
+}
+
+@test("FINDING-2: update_bytes and DefaultHasher match ByteString update across 0..=2048 and chunk boundaries")
+fn test_xxh3_update_bytes_and_default_hasher_parity() {
+    let full = fill_pattern(2048)
+    defer full.drop()
+    let data = full.as_slice()
+    let seed: u64 = 0x123456789abcdef0
+
+    // 1. Exhaustive length sweep 0..=2048 (step 1 up to 300, then key sizes + step 17 up to 2048)
+    let mut len: i64 = 0
+    while len <= 2048 {
+        let slice = data[0..len]
+        let bs = ByteString.from_slice(slice)
+
+        let ref64 = xxh3_64(bs)
+        let ref64_s = xxh3_64_with_seed(bs, seed)
+        let ref128 = xxh3_128(bs)
+
+        let mut st0 = Xxh3State.new()
+        st0.update_bytes(slice)
+        assert_eq(st0.digest64(), ref64)
+        let d128 = st0.digest128()
+        assert_eq(d128.low, ref128.low)
+        assert_eq(d128.high, ref128.high)
+
+        let mut sts = Xxh3State.with_seed(seed)
+        sts.update_bytes(slice)
+        assert_eq(sts.digest64(), ref64_s)
+
+        let mut dh = DefaultHasher.new()
+        dh.write(slice)
+        assert_eq(dh.finish(), ref64)
+
+        if len < 300 || (len >= 1020 && len <= 1030) || len >= 2040 {
+            len += 1
+        } else {
+            len += 17
+        }
+    }
+
+    // 2. Multi-chunk streaming splits across 64B / 240B / 256B / 1024B boundaries
+    let ref_all_bs = ByteString.from_slice(data)
+    let ref_all_64 = xxh3_64(ref_all_bs)
+    let ref_all_128 = xxh3_128(ref_all_bs)
+    let chunk_sizes: [8]i64 = [1, 7, 31, 64, 65, 240, 256, 1024]
+    let mut ci = 0
+    while ci < 8 {
+        let step = chunk_sizes[ci]
+        let mut st = Xxh3State.new()
+        let mut dh = DefaultHasher.new()
+        let mut pos: i64 = 0
+        while pos < data.len() {
+            let end = if pos + step < data.len() { pos + step } else { data.len() }
+            st.update_bytes(data[pos..end])
+            dh.write(data[pos..end])
+            pos = end
+        }
+        assert_eq(st.digest64(), ref_all_64)
+        let d = st.digest128()
+        assert_eq(d.low, ref_all_128.low)
+        assert_eq(d.high, ref_all_128.high)
+        assert_eq(dh.finish(), ref_all_64)
+        ci += 1
+    }
+
+    // 3. write_u64 / update_u64_le equivalence with manual LE bytes across short->long transition
+    let mut u64_bytes = Bytes.try_with_capacity(800) catch { assert_eq(0, 1); return }
+    defer u64_bytes.drop()
+    let mut st_u64 = Xxh3State.new()
+    let mut dh_u64 = DefaultHasher.new()
+    let mut k: u64 = 0
+    while k < 100 {
+        let v = k.wrapping_mul(0x9e3779b97f4a7c15) ^ 0xa5a5a5a55a5a5a5a
+        st_u64.update_u64_le(v)
+        dh_u64.write_u64(v)
+        let mut b = 0
+        while b < 8 {
+            u64_bytes.push_byte(builtin.truncate[u8](v >> builtin.bitcast[u64](b * 8))) catch { assert_eq(0, 1) }
+            b += 1
+        }
+        // Check intermediate digests at short, boundary, and long positions
+        if k == 0 || k == 3 || k == 29 || k == 30 || k == 31 || k == 63 || k == 99 {
+            let ref_step = xxh3_64(ByteString.from_slice(u64_bytes.as_slice()))
+            assert_eq(st_u64.digest64(), ref_step)
+            assert_eq(dh_u64.finish(), ref_step)
+        }
+        k += 1
+    }
+
+    // 4. @no_alloc verification
+    let _ = verify_xxh3_no_alloc(data[0..300])
+}
+
+@test("FINDING-3: crc32_ieee_update_bytes chunked parity and std.compress checksum_range bounds")
+fn test_crc32_update_bytes_and_compress_delegation() {
+    let full = fill_pattern(4096)
+    defer full.drop()
+    let data = full.as_slice()
+
+    let expected_ieee = crc32_ieee_bytes(data)
+    let expected_c = crc32c_bytes(data)
+
+    // Direct delegation parity
+    assert_eq(comp_crc32_ieee_slice(data), expected_ieee)
+    assert_eq(comp_crc32_ieee_bytes(data, 0, data.len()), expected_ieee)
+    assert_eq(comp_crc32c_slice(data), expected_c)
+    assert_eq(comp_crc32c_bytes(data, 0, data.len()), expected_c)
+
+    // Incremental chunked concatenation equivalence
+    let splits: [5]i64 = [0, 1, 17, 1023, 4096]
+    let mut crc_hash: u32 = 0
+    let mut crc_comp: u32 = 0
+    let mut idx = 0
+    while idx < 4 {
+        let lo = splits[idx]
+        let hi = splits[idx + 1]
+        crc_hash = crc32_ieee_update_bytes(crc_hash, data[lo..hi])
+        crc_comp = comp_crc32_ieee_update(crc_comp, data, lo, hi)
+        idx += 1
+    }
+    assert_eq(crc_hash, expected_ieee)
+    assert_eq(crc_comp, expected_ieee)
+
+    // Out-of-bounds and reversed checksum_range boundaries
+    assert_eq(comp_crc32_ieee_bytes(data, -50, data.len() + 99), expected_ieee)
+    assert_eq(comp_crc32c_bytes(data, -50, data.len() + 99), expected_c)
+    assert_eq(comp_crc32_ieee_bytes(data, 100, 50), 0)
+    assert_eq(comp_crc32c_bytes(data, 100, 50), 0)
+    assert_eq(comp_crc32_ieee_update(0x12345678, data, 100, 50), 0x12345678)
+    assert_eq(crc32_ieee_update_bytes(0x12345678, data[0..0]), 0x12345678)
+}
