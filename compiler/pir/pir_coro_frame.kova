@@ -12,18 +12,18 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
     CBPIR_GLOBALF_SUSPEND_VTABLE,
     CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_MEM_CTX_PUSH, CBPIR_MEM_PUSH, CBPIR_NONE,
-    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALLOCA, CBPIR_OP_BRANCH, CBPIR_OP_CALL,
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_BRANCH, CBPIR_OP_CALL,
     CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CATCH, CBPIR_OP_CLOSURE, CBPIR_OP_CONST,
-    CBPIR_OP_DEFER,
+    CBPIR_OP_DEFER, CBPIR_OP_DEREF,
     CBPIR_OP_DYN_CALL, CBPIR_OP_FIELD, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
-    CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
+    CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
     CBPIR_OP_MEM_OP, CBPIR_OP_NOP, CBPIR_OP_ORELSE, CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_RETURN,
-    CBPIR_OP_SELECT_WAIT, CBPIR_OP_STORE, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET, CBPIR_OP_SLICE_INDEX, CBPIR_OP_STORE, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
-    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_TRY, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM,
     CBPIR_TYF_STRUCT_C, CBPIR_TY_BOOL, CBPIR_TY_I32, CBPIR_TY_I64,
-    CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_U32, CBPIR_TY_U64,
+    CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_U32, CBPIR_TY_U64,
     CBPIR_TY_U8, CBPIR_TY_VOID, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
@@ -426,6 +426,10 @@ pub struct PirCoroPlan {
     pub inst_cleanup_idx: DomainVec[u32],
     pub borrow_mut_params: DomainVec[CoroBorrowMutParam],
     pub borrow_mut_by_sym: DomainMap[u32, i64],
+    pub err_flag_slot: u32,
+    pub place_tmp_slot: DomainVec[u32],
+    pub place_addr_slot: DomainVec[u32],
+    pub mut_arg_addr_slot: DomainMap[i64, u32],
     pub abi_facts: CoroSplitAbiFacts,
 }
 
@@ -441,6 +445,9 @@ impl PirCoroPlan {
         self.inst_cleanup_idx.drop()
         self.borrow_mut_params.drop()
         self.borrow_mut_by_sym.drop()
+        self.place_tmp_slot.drop()
+        self.place_addr_slot.drop()
+        self.mut_arg_addr_slot.drop()
     }
 
     pub fn find_borrow_mut(self, sym: u32) -> Option[CoroBorrowMutParam] {
@@ -503,6 +510,95 @@ fn add_cleanup_site(cleanups: DomainVec[CoroCleanupSite], fn_name: String,
         return Err("pir_coro_frame: oom cleanup site")
     }
     return Ok(bit)
+}
+
+pub fn coro_callee_param_is_mut(pool: CbpirInternPool, ins: CbpirInst, arg_idx: i64) -> bool {
+    if (ins.flags & CBPIR_IF_AUX_A) != 0 { return false }
+    if ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED { return false }
+    let fid = cf_i64(ins.op2)
+    if fid < 0 || fid >= pool.funcs.len() { return false }
+    let cf = pool.funcs.index_get(fid)
+    if arg_idx == 0 && (cf.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 { return true }
+    if arg_idx >= 0 && arg_idx < cf_i64(cf.params_len) {
+        let pm = pool.fields.index_get(cf_i64(cf.params_start) + arg_idx)
+        if (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 { return true }
+    }
+    return false
+}
+
+pub fn coro_callee_param_type(pool: CbpirInternPool, ins: CbpirInst, arg_idx: i64) -> u32 {
+    if (ins.flags & CBPIR_IF_AUX_A) != 0 { return CBPIR_NONE }
+    if ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED { return CBPIR_NONE }
+    let fid = cf_i64(ins.op2)
+    if fid < 0 || fid >= pool.funcs.len() { return CBPIR_NONE }
+    let cf = pool.funcs.index_get(fid)
+    if arg_idx >= 0 && arg_idx < cf_i64(cf.params_len) {
+        return pool.fields.index_get(cf_i64(cf.params_start) + arg_idx).type_id
+    }
+    return CBPIR_NONE
+}
+
+fn ensure_place_slots(pool: CbpirInternPool, abi: CoroAbiTypes,
+                      insts_start: i64, insts_len: i64,
+                      result_to_inst: DomainVec[u32],
+                      slots: DomainVec[CoroFrameSlot],
+                      field_rows: DomainVec[CbpirField],
+                      inst_slot_by_local: DomainVec[u32],
+                      mut place_tmp_slot: DomainVec[u32],
+                      mut place_addr_slot: DomainVec[u32],
+                      mut next_slot_seq: i64,
+                      orig_ref: u32, depth: i64) -> Result[void, String] {
+    if orig_ref == CBPIR_NONE || depth >= 64 { return Ok(void) }
+    let mut local = orig_ref
+    let vid = cf_i64(orig_ref)
+    if vid >= 0 && vid < result_to_inst.len() {
+        let m = result_to_inst.index_get(vid)
+        if m != CBPIR_NONE { local = m }
+    }
+    let li = cf_i64(local)
+    if li < 0 || li >= insts_len { return Ok(void) }
+    let ins = pool.insts.index_get(insts_start + li)
+    let op = ins.opcode
+    if op == CBPIR_OP_VAR || op == CBPIR_OP_PARAM || op == CBPIR_OP_DEREF ||
+       op == CBPIR_OP_LOAD || op == CBPIR_OP_SLICE_INDEX {
+        return Ok(void)
+    }
+    if op == CBPIR_OP_FIELD {
+        return ensure_place_slots(
+            pool, abi, insts_start, insts_len, result_to_inst,
+            slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
+            mut next_slot_seq, ins.op0, depth + 1,
+        )
+    }
+    if op == CBPIR_OP_ARRAY_GET && cf_i64(ins.op1) >= 4 {
+        if place_addr_slot.index_get(li) == CBPIR_NONE {
+            let af = add_payload_slot(
+                pool, slots, field_rows, "$arr_base_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, abi.t_ptr_void, CORO_SLOT_TEMP, local,
+            )?
+            next_slot_seq += 1
+            place_addr_slot.index_set(li, af)
+        }
+        let base_ref = pool.extra_u32.index_get(cf_i64(ins.op0) + 1)
+        return ensure_place_slots(
+            pool, abi, insts_start, insts_len, result_to_inst,
+            slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
+            mut next_slot_seq, base_ref, depth + 1,
+        )
+    }
+    if ins.type_id != CBPIR_NONE && cf_i64(ins.type_id) < pool.types.len() && !is_void_type(pool, ins.type_id) {
+        let tk = pool.types.index_get(cf_i64(ins.type_id)).kind
+        if tk != CBPIR_TY_PTR && tk != CBPIR_TY_PTR_MUT && tk != CBPIR_TY_REF &&
+           inst_slot_by_local.index_get(li) == CBPIR_NONE && place_tmp_slot.index_get(li) == CBPIR_NONE {
+            let tf = add_payload_slot(
+                pool, slots, field_rows, "$ptmp_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, ins.type_id, CORO_SLOT_TEMP, local,
+            )?
+            next_slot_seq += 1
+            place_tmp_slot.index_set(li, tf)
+        }
+    }
+    return Ok(void)
 }
 
 // Analyze a pod and materialize its `@repr(.c)` `F$Frame` struct in `pool`.
@@ -568,6 +664,9 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     let mut inst_loop_end_slot = DomainVec[u32].with_capacity(insts_len + 1)
     let cleanups = DomainVec[CoroCleanupSite].with_capacity(4)
     let mut inst_cleanup_idx = DomainVec[u32].with_capacity(insts_len + 1)
+    let mut place_tmp_slot = DomainVec[u32].with_capacity(insts_len + 1)
+    let mut place_addr_slot = DomainVec[u32].with_capacity(insts_len + 1)
+    let mut_arg_addr_slot = DomainMap[i64, u32].with_capacity(8)
     defer {
         if !plan_ok {
             slots.drop()
@@ -578,6 +677,9 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             inst_loop_end_slot.drop()
             cleanups.drop()
             inst_cleanup_idx.drop()
+            place_tmp_slot.drop()
+            place_addr_slot.drop()
+            mut_arg_addr_slot.drop()
         }
     }
 
@@ -586,6 +688,8 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         inst_child_slot.push(CBPIR_NONE)
         inst_loop_end_slot.push(CBPIR_NONE)
         inst_cleanup_idx.push(CBPIR_NONE)
+        place_tmp_slot.push(CBPIR_NONE)
+        place_addr_slot.push(CBPIR_NONE)
     }
 
     // 1. Frozen 48-byte KeelCoroFrameHeader (fields 0..7) + out_ptr (8) + cleanup_mask (9).
@@ -652,6 +756,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     // 3. Scan pod instructions for promoted locals, loop vars, control-flow results,
     //    suspend child-out slots, SSA spills, and cleanup scopes.
     let mut next_slot_seq: i64 = 0
+    let mut has_errdefer = false
     for i in 0..insts_len {
         let ins = pool.insts.index_get(insts_start + i)
         let op = ins.opcode
@@ -761,6 +866,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
 
         if op == CBPIR_OP_DEFER {
             let ckind = if (ins.flags & CBPIR_IF_AUX_A) != 0 { CORO_CLEANUP_ERRDEFER } else { CORO_CLEANUP_DEFER }
+            if ckind == CORO_CLEANUP_ERRDEFER { has_errdefer = true }
             let bit = add_cleanup_site(cleanups, fn_name, ckind, ins.op0, i_u32)?
             inst_cleanup_idx.index_set(i, bit)
             continue
@@ -959,6 +1065,117 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         }
     }
 
+    let mut err_flag_slot: u32 = CBPIR_NONE
+    if has_errdefer {
+        err_flag_slot = add_payload_slot(
+            pool, slots, field_rows, "$is_err_" + fmt_i64(next_slot_seq),
+            CBPIR_NONE, abi.t_bool, CORO_SLOT_TEMP, CBPIR_NONE,
+        )?
+        next_slot_seq += 1
+    }
+
+    // Reserve frame slots for place-address spills (mut call args, array bases, and temporary rvalues)
+    // so mut argument addresses are evaluated once and never backed by resume-stack ALLOCA.
+    for i in 0..insts_len {
+        let ins = pool.insts.index_get(insts_start + i)
+        let op = ins.opcode
+        let i_u32 = cf_u32(i)
+        if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+            let argc = cf_i64(ins.op1)
+            for ai in 0..argc {
+                if coro_callee_param_is_mut(pool, ins, ai) {
+                    let aid = pool.extra_u32.index_get(cf_i64(ins.op0) + ai)
+                    ensure_place_slots(
+                        pool, abi, insts_start, insts_len, result_to_inst,
+                        slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
+                        mut next_slot_seq, aid, 0,
+                    )?
+                    let mkey = (i << 20) | ai
+                    if !mut_arg_addr_slot.contains(mkey) {
+                        let mf = add_payload_slot(
+                            pool, slots, field_rows, "$mut_addr_" + fmt_i64(next_slot_seq),
+                            CBPIR_NONE, abi.t_ptr_void, CORO_SLOT_TEMP, i_u32,
+                        )?
+                        next_slot_seq += 1
+                        let _ = mut_arg_addr_slot.insert(mkey, mf)
+                    }
+                }
+            }
+        } else if op == CBPIR_OP_SET && cf_i64(ins.op1) >= 2 {
+            let es = cf_i64(ins.op0)
+            let t0_tag = pool.extra_u32.index_get(es)
+            let t0_pay = pool.extra_u32.index_get(es + 1)
+            if t0_tag != CBPIR_XTAG_SYM && t0_tag != CBPIR_XTAG_BINDING {
+                ensure_place_slots(
+                    pool, abi, insts_start, insts_len, result_to_inst,
+                    slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
+                    mut next_slot_seq, t0_pay, 0,
+                )?
+                if place_addr_slot.index_get(i) == CBPIR_NONE {
+                    let af = add_payload_slot(
+                        pool, slots, field_rows, "$set_addr_" + fmt_i64(next_slot_seq),
+                        CBPIR_NONE, abi.t_ptr_void, CORO_SLOT_TEMP, i_u32,
+                    )?
+                    next_slot_seq += 1
+                    place_addr_slot.index_set(i, af)
+                }
+            }
+        } else if op == CBPIR_OP_UPDATE && cf_i64(ins.op1) >= 2 {
+            let es = cf_i64(ins.op0)
+            let idx: i64 = if cf_i64(ins.op1) >= 6 && pool.extra_u32.index_get(es) == CBPIR_XTAG_SYM { 2 } else { 0 }
+            let t_tag = pool.extra_u32.index_get(es + idx)
+            let t_pay = pool.extra_u32.index_get(es + idx + 1)
+            let mut upd_val_tid: u32 = CBPIR_NONE
+            if t_tag != CBPIR_XTAG_SYM && t_tag != CBPIR_XTAG_BINDING {
+                ensure_place_slots(
+                    pool, abi, insts_start, insts_len, result_to_inst,
+                    slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
+                    mut next_slot_seq, t_pay, 0,
+                )?
+                if place_addr_slot.index_get(i) == CBPIR_NONE {
+                    let af = add_payload_slot(
+                        pool, slots, field_rows, "$upd_addr_" + fmt_i64(next_slot_seq),
+                        CBPIR_NONE, abi.t_ptr_void, CORO_SLOT_TEMP, i_u32,
+                    )?
+                    next_slot_seq += 1
+                    place_addr_slot.index_set(i, af)
+                }
+                let mut tloc = t_pay
+                let tvid = cf_i64(t_pay)
+                if tvid >= 0 && tvid < result_to_inst.len() {
+                    let m = result_to_inst.index_get(tvid)
+                    if m != CBPIR_NONE { tloc = m }
+                }
+                let tli = cf_i64(tloc)
+                if tli >= 0 && tli < insts_len {
+                    upd_val_tid = pool.insts.index_get(insts_start + tli).type_id
+                }
+            } else {
+                if let Some(bm_idx) = borrow_mut_by_sym.get(t_pay) {
+                    upd_val_tid = borrow_mut_params.index_get(bm_idx).val_tid
+                } else if let Some(fidx) = local_slot_by_sym.get(t_pay) {
+                    upd_val_tid = slots.index_get(cf_i64(fidx) - cf_i64(CORO_FLD_FIRST_PAYLOAD)).type_id
+                }
+            }
+            if upd_val_tid != CBPIR_NONE && !is_void_type(pool, upd_val_tid) && place_tmp_slot.index_get(i) == CBPIR_NONE {
+                let vf = add_payload_slot(
+                    pool, slots, field_rows, "$upd_old_" + fmt_i64(next_slot_seq),
+                    CBPIR_NONE, upd_val_tid, CORO_SLOT_TEMP, i_u32,
+                )?
+                next_slot_seq += 1
+                place_tmp_slot.index_set(i, vf)
+            }
+        } else if op == CBPIR_OP_ADDR_LOCAL {
+            if ins.op1 != 0 || (!borrow_mut_by_sym.contains(ins.op0) && !local_slot_by_sym.contains(ins.op0)) {
+                ensure_place_slots(
+                    pool, abi, insts_start, insts_len, result_to_inst,
+                    slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
+                    mut next_slot_seq, ins.op0, 0,
+                )?
+            }
+        }
+    }
+
     // 4. Materialize `@repr(.c)` `F$Frame` struct type in pool.fields & pool.types.
     let fstart = cf_u32(pool.fields.len())
     for fi in 0..field_rows.len() {
@@ -1006,6 +1223,10 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         inst_cleanup_idx: inst_cleanup_idx,
         borrow_mut_params: borrow_mut_params,
         borrow_mut_by_sym: borrow_mut_by_sym,
+        err_flag_slot: err_flag_slot,
+        place_tmp_slot: place_tmp_slot,
+        place_addr_slot: place_addr_slot,
+        mut_arg_addr_slot: mut_arg_addr_slot,
         abi_facts: abi_facts,
     })
 }
