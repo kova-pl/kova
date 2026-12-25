@@ -222,5 +222,100 @@ fn main() -> i64 {
                 self.assertNotEqual(result.returncode, 0)
 
 
+    def test_outer_loop_backedge_negative_assign_disables_overflow_proof(self):
+        source = r'''
+fn outer_neg(s: String) -> i64 {
+    let mut i: i64 = 0
+    let mut k: i64 = 2
+    let mut sum: i64 = 0
+    while k != 0 {
+        while i < s.len() {
+            sum += 1
+            i += 1
+        }
+        i = -100000
+        k -= 1
+    }
+    return sum
+}
+
+fn main() -> i64 {
+    assert(outer_neg("ab") == 100004)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-rfc04-outer-neg-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            result = self.run_kova(work, "check", "--opt=0", "--emit-llvm", "--prove-stats", entry)
+            self.assertIn("overflow=0", result.stderr)
+            fn_ir = re.split(r"define [^\n]*i64 @kova_fn_outer_neg", result.stdout, maxsplit=1)[1].split("\ndefine", 1)[0]
+            self.assertNotIn("add nsw", fn_ir)
+        result = self.build_and_run(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_outer_loop_backedge_negative_assign_keeps_slice_bounds_trap(self):
+        source = r'''
+fn main() -> i64 {
+    let s = "ab"
+    let mut i: i64 = 0
+    let mut k: i64 = 0
+    let mut sum: i64 = 0
+    while k < 2 {
+        while i < s.len() {
+            sum += s[i] as i64
+            i += 1
+        }
+        i = -100000
+        k += 1
+    }
+    return sum
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-rfc04-outer-oob-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            result = self.run_kova(work, "check", "--opt=0", "--emit-llvm", "--prove-stats", entry)
+            self.assertIn("bounds=0", result.stderr)
+            self.assertIn("@keel_trap_with_kind(i32 2", result.stdout)
+        result = self.build_and_run(source)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_nested_loop_redeclared_inner_iv_still_proves_bce(self):
+        source = r'''
+fn nested_checksum(s: String) -> i64 {
+    let mut total: i64 = 0
+    let mut k: i64 = 0
+    while k < 3 {
+        let mut j: i64 = 0
+        while j < s.len() {
+            total += s[j] as i64
+            j += 1
+        }
+        k += 1
+    }
+    return total
+}
+
+fn main() -> i64 {
+    assert(nested_checksum("abc") == 882)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-rfc04-nested-ok-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            result = self.run_kova(work, "check", "--opt=0", "--emit-llvm", "--prove-stats", entry)
+            m = re.search(r"bounds=(\d+)\s+overflow=(\d+)", result.stderr)
+            self.assertIsNotNone(m, result.stderr)
+            self.assertGreaterEqual(int(m.group(1)), 1, result.stderr)
+            self.assertGreaterEqual(int(m.group(2)), 1, result.stderr)
+        result = self.build_and_run(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
