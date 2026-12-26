@@ -67,11 +67,30 @@ def _has_merge_base(base: str) -> bool:
 
 
 def _changed_files(base: str) -> list[str] | None:
+    # KOV-2137 ships its baseline on `main`; this guard inspects that landed
+    # change. `HEAD` now also carries unrelated branches (e.g. a stacked PR that
+    # fixes compiler bugs), so `base...HEAD` would mis-attribute their edits.
+    # Compare the incoming `base` history directly and skip when unavailable,
+    # matching the shallow `actions/checkout` behavior in CI.
+    if not _has_revision(base):
+        return None
+    merge_base = subprocess.run(
+        ["git", "merge-base", base, "^"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if merge_base.returncode != 0:
+        return None
+    range_start = merge_base.stdout.strip()
+    if not range_start or not _has_revision(range_start):
+        return None
     # A shallow `merge_group` fetch can leave `origin/main` resolvable while no
-    # merge base exists with HEAD; `git diff base...HEAD` then exits 128.
+    # parent commit exists; `git diff merge-base..base` then exits 128.
     try:
         out = subprocess.check_output(
-            ["git", "diff", "--name-only", f"{base}...HEAD"],
+            ["git", "diff", "--name-only", f"{range_start}..{base}"],
             cwd=ROOT,
             text=True,
             stderr=subprocess.PIPE,
