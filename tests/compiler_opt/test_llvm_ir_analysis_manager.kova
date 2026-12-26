@@ -1,7 +1,8 @@
 package compiler_opt_llvm_ir_analysis_manager_tests
 
 import stage1.llvm_ir_analysis_types.{
-    LiaField, LiaFunction, LiaKind, LiaModule, LiaNode, LiaPolicy, LiaRange, LiaSpan, LiaType, LiaTypeKind,
+    LiaField, LiaFunction, LiaKind, LiaModule, LiaNode, LiaPattern, LiaPatternKind, LiaPolicy, LiaRange, LiaSpan,
+    LiaType, LiaTypeKind,
 }
 import stage1.llvm_ir_analysis_passes.{
     lia_analyze_manager_flow, lia_manager_report_destroy, lia_module_destroy, lia_module_new,
@@ -824,4 +825,204 @@ fn shallow_nested_field_sensitivity_preserved() {
 
     assert_eq(report.diagnostics.len(), 1)
     assert_eq(report.diagnostics.index_get(0).code, "E0240")
+}
+
+fn mgr_new_payload(module: LiaModule, ty: i64, manager: i64, payload: i64) -> i64 {
+    return mgr_node(module, LiaKind.New, ty, "", manager, payload, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_let_pattern(module: LiaModule, pattern_id: i64, init: i64) -> i64 {
+    let id = module.nodes.len()
+    module.nodes.push(LiaNode {
+        kind: LiaKind.LetPattern,
+        ty: -1,
+        name: "",
+        concrete: "",
+        a: init,
+        b: -1,
+        c: -1,
+        items: empty_range(),
+        bindings: empty_range(),
+        pattern: pattern_id,
+        integer: 0,
+        slot: 0,
+        mem_position: 0,
+        push_manager: false,
+        span: empty_span(),
+    })
+    return id
+}
+
+fn setup_no_policy_module() -> LiaModule {
+    let m = lia_module_new()
+    m.types.push(mgr_type(LiaTypeKind.Manager, "ArenaMgr", "ArenaMgr"))
+    m.types.push(mgr_type(LiaTypeKind.Ref, "ref Node", "ref:Node"))
+    m.types.push(mgr_type(LiaTypeKind.Struct, "Node", "Node"))
+    m.types.push(mgr_type(LiaTypeKind.Other, "i64", "i64"))
+    return m
+}
+
+fn mgr_build_collapsed_wildcard_prefix(m: LiaModule, stmts: DomainVec[i64]) {
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    stmts.push(mgr_let(m, "request", create))
+    stmts.push(mgr_let(m, "d0", mgr_new(m, 1, mgr_var(m, "request"))))
+    // Wrap 9 times so depth 8 collapses d1.fields into {"*": wild}.
+    stmts.push(mgr_let(m, "d1", mgr_struct_lit(m, 2, "child", mgr_var(m, "d0"))))
+    stmts.push(mgr_let(m, "d2", mgr_struct_lit(m, 2, "child", mgr_var(m, "d1"))))
+    stmts.push(mgr_let(m, "d3", mgr_struct_lit(m, 2, "child", mgr_var(m, "d2"))))
+    stmts.push(mgr_let(m, "d4", mgr_struct_lit(m, 2, "child", mgr_var(m, "d3"))))
+    stmts.push(mgr_let(m, "d5", mgr_struct_lit(m, 2, "child", mgr_var(m, "d4"))))
+    stmts.push(mgr_let(m, "d6", mgr_struct_lit(m, 2, "child", mgr_var(m, "d5"))))
+    stmts.push(mgr_let(m, "d7", mgr_struct_lit(m, 2, "child", mgr_var(m, "d6"))))
+    stmts.push(mgr_let(m, "d8", mgr_struct_lit(m, 2, "child", mgr_var(m, "d7"))))
+    stmts.push(mgr_let(m, "d9", mgr_struct_lit(m, 2, "child", mgr_var(m, "d8"))))
+    // Read 8 hops: deep.refs == -1 and deep.fields contains only "*" -> request ref.
+    let mut deep = mgr_var(m, "d9")
+    for _i in 0..8 {
+        deep = mgr_field(m, deep, "child", 2)
+    }
+    stmts.push(mgr_let(m, "deep", deep))
+}
+
+@test("depth-collapsed wildcard preserves E0240 through Struct pattern destructuring")
+fn wildcard_collapsed_struct_pattern_destructure_reports_e0240() {
+    let m = setup_no_policy_module()
+    defer lia_module_destroy(m)
+
+    let stmts = DomainVec[i64].new()
+    defer stmts.drop()
+    mgr_build_collapsed_wildcard_prefix(m, stmts)
+
+    // let Node { child: extracted } = deep
+    let bind_pat = m.patterns.len()
+    m.patterns.push(LiaPattern {
+        kind: LiaPatternKind.Bind,
+        ty: 1,
+        binding: "extracted",
+        field: "child",
+        children: empty_range(),
+    })
+    let struct_pat = m.patterns.len()
+    let children = mgr_ids(m.ids, [bind_pat])
+    m.patterns.push(LiaPattern {
+        kind: LiaPatternKind.Struct,
+        ty: 2,
+        binding: "",
+        field: "",
+        children: children,
+    })
+    stmts.push(mgr_let_pattern(m, struct_pat, mgr_var(m, "deep")))
+    stmts.push(mgr_return(m, mgr_var(m, "extracted")))
+
+    let start = m.ids.len()
+    for s in stmts { m.ids.push(s) }
+    m.functions.push(mgr_function("escape_pattern", "example", LiaRange { start: start, count: stmts.len() }))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.diagnostics.len(), 1)
+    assert_eq(report.diagnostics.index_get(0).code, "E0240")
+}
+
+@test("depth-collapsed wildcard preserves E0240 through Index read")
+fn wildcard_collapsed_index_read_reports_e0240() {
+    let m = setup_no_policy_module()
+    defer lia_module_destroy(m)
+
+    let stmts = DomainVec[i64].new()
+    defer stmts.drop()
+    mgr_build_collapsed_wildcard_prefix(m, stmts)
+
+    // return deep[0]  (deep.refs == -1, deep.fields has only "*")
+    let elem = mgr_index(m, mgr_var(m, "deep"), mgr_int(m, 3, 0), 1)
+    stmts.push(mgr_return(m, elem))
+
+    let start = m.ids.len()
+    for s in stmts { m.ids.push(s) }
+    m.functions.push(mgr_function("escape_index", "example", LiaRange { start: start, count: stmts.len() }))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.diagnostics.len(), 1)
+    assert_eq(report.diagnostics.index_get(0).code, "E0240")
+}
+
+@test("depth-collapsed wildcard stored via New preserves E0240 and E0241 on heap Field read")
+fn wildcard_collapsed_heap_field_read_reports_e0240_and_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let stmts = DomainVec[i64].new()
+    defer stmts.drop()
+    mgr_build_collapsed_wildcard_prefix(m, stmts)
+
+    // Store wildcard-bearing payload into a Global heap allocation, then read .child from the heap ref.
+    stmts.push(mgr_let(m, "holder", mgr_new_payload(m, 1, -1, mgr_var(m, "deep"))))
+    stmts.push(mgr_let(m, "global_sink", mgr_new(m, 1, -1)))
+    let leaked = mgr_field(m, mgr_var(m, "holder"), "child", 1)
+    let sink_field = mgr_field(m, mgr_var(m, "global_sink"), "held", 1)
+    stmts.push(mgr_assign(m, sink_field, leaked, LiaSpan { offset: 910, length: 28 }))
+    stmts.push(mgr_return(m, mgr_field(m, mgr_var(m, "holder"), "child", 1)))
+
+    let start = m.ids.len()
+    for s in stmts { m.ids.push(s) }
+    m.functions.push(mgr_function("escape_heap_field", "example", LiaRange { start: start, count: stmts.len() }))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    let mut saw_e0240 = false
+    let mut saw_e0241_at_sink = false
+    for i in 0..report.diagnostics.len() {
+        let diag = report.diagnostics.index_get(i)
+        if diag.code == "E0240" { saw_e0240 = true }
+        if diag.code == "E0241" && diag.span.offset == 910 { saw_e0241_at_sink = true }
+    }
+    assert_eq(saw_e0240, true)
+    assert_eq(saw_e0241_at_sink, true)
+}
+
+@test("depth-collapsed wildcard stored via New preserves E0240 and E0241 on heap Index read")
+fn wildcard_collapsed_heap_index_read_reports_e0240_and_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let stmts = DomainVec[i64].new()
+    defer stmts.drop()
+    mgr_build_collapsed_wildcard_prefix(m, stmts)
+
+    // Store wildcard-bearing payload into a Global heap allocation, then read [0] from the heap ref.
+    stmts.push(mgr_let(m, "holder", mgr_new_payload(m, 1, -1, mgr_var(m, "deep"))))
+    stmts.push(mgr_let(m, "global_sink", mgr_new(m, 1, -1)))
+    let leaked = mgr_index(m, mgr_var(m, "holder"), mgr_int(m, 3, 0), 1)
+    let sink_field = mgr_field(m, mgr_var(m, "global_sink"), "held", 1)
+    stmts.push(mgr_assign(m, sink_field, leaked, LiaSpan { offset: 920, length: 28 }))
+    stmts.push(mgr_return(m, mgr_index(m, mgr_var(m, "holder"), mgr_int(m, 3, 0), 1)))
+
+    let start = m.ids.len()
+    for s in stmts { m.ids.push(s) }
+    m.functions.push(mgr_function("escape_heap_index", "example", LiaRange { start: start, count: stmts.len() }))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    let mut saw_e0240 = false
+    let mut saw_e0241_at_sink = false
+    for i in 0..report.diagnostics.len() {
+        let diag = report.diagnostics.index_get(i)
+        if diag.code == "E0240" { saw_e0240 = true }
+        if diag.code == "E0241" && diag.span.offset == 920 { saw_e0241_at_sink = true }
+    }
+    assert_eq(saw_e0240, true)
+    assert_eq(saw_e0241_at_sink, true)
 }

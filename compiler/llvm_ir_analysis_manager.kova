@@ -431,6 +431,24 @@ fn lia_manager_call(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, node: Lia
     return lia_unknown(flow, id, node.name + "()")
 }
 
+fn lia_field_read_with_wildcard(flow: LiaManagerFlow, fields: i64, name: String) -> LiaManagerValue {
+    let exact = lia_field_find(flow, fields, name) ?? { lia_empty_value() }
+    return match lia_field_find(flow, fields, "*") {
+        Some(wild) => {
+            let merged = lia_merge_value(flow, exact, wild)
+            let next_wild = match lia_field_find(flow, merged.fields, "*") {
+                Some(existing_wild) => { lia_merge_value(flow, existing_wild, wild) },
+                None => { wild },
+            }
+            let with_wild = lia_field_set(flow, merged.fields, "*", next_wild)
+            lia_cap_field_depth(flow, LiaManagerValue {
+                refs: merged.refs, managers: merged.managers, homes: merged.homes, fields: with_wild,
+            }, 0)
+        },
+        None => { exact },
+    }
+}
+
 fn lia_manager_pattern(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, value: LiaManagerValue) {
     if id < 0 { return }
     let pattern = flow.module.patterns.index_get(id)
@@ -443,7 +461,7 @@ fn lia_manager_pattern(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, value:
     for i in pattern.children.start..lia_end(pattern.children) {
         let child = flow.module.ids.index_get(i)
         let input = if pattern.kind == LiaPatternKind.Struct {
-            lia_field_find(flow, value.fields, flow.module.patterns.index_get(child).field) ?? { lia_empty_value() }
+            lia_field_read_with_wildcard(flow, value.fields, flow.module.patterns.index_get(child).field)
         } else { value }
         lia_manager_pattern(flow, run, child, input)
     }
@@ -542,7 +560,8 @@ fn lia_read_heap_fields(flow: LiaManagerFlow, id: i64, name: String, refs: i64,
     let link = flow.origins.index_get(refs)
     let older = lia_read_heap_fields(flow, id, name, link.next, base)
     if let Some(object) = flow.heap.get(link.origin.site) {
-        if let Some(field) = lia_field_find(flow, object.fields, name) { return lia_merge_value(flow, older, field) }
+        let field = lia_field_read_with_wildcard(flow, object.fields, name)
+        if !lia_same_manager_value(field, lia_empty_value()) { return lia_merge_value(flow, older, field) }
         return older
     }
     return lia_merge_value(flow, older, lia_unknown(flow, id, lia_manager_place_name(flow.module, id)))
@@ -554,7 +573,8 @@ fn lia_read_heap_index(flow: LiaManagerFlow, refs: i64, base: LiaManagerValue) -
     let older = lia_read_heap_index(flow, link.next, base)
     if link.origin.site < 0 { return older }
     if let Some(object) = flow.heap.get(link.origin.site) {
-        if let Some(field) = lia_field_find(flow, object.fields, "[]") {
+        let field = lia_field_read_with_wildcard(flow, object.fields, "[]")
+        if !lia_same_manager_value(field, lia_empty_value()) {
             return lia_merge_value(flow, older, field)
         }
     }
@@ -616,7 +636,7 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
             let slice = lia_manager_eval(flow, run, node.a)
             let _index = lia_manager_eval(flow, run, node.b)
             let homes = if slice.refs < 0 { slice.homes } else { slice.refs }
-            let local = lia_field_find(flow, slice.fields, "[]") ?? { lia_empty_value() }
+            let local = lia_field_read_with_wildcard(flow, slice.fields, "[]")
             let indexed = lia_read_heap_index(flow, slice.refs, local)
             if lia_may_contain_ref(module, node.ty) {
                 let merged = lia_merge_value(flow, indexed, LiaManagerValue {
@@ -630,17 +650,7 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
         },
         .Field => {
             let base = lia_manager_eval(flow, run, node.a)
-            let exact = lia_field_find(flow, base.fields, node.name) ?? { lia_empty_value() }
-            let local = match lia_field_find(flow, base.fields, "*") {
-                Some(wild) => {
-                    let merged = lia_merge_value(flow, exact, wild)
-                    let with_wild = lia_field_set(flow, merged.fields, "*", wild)
-                    lia_cap_field_depth(flow, LiaManagerValue {
-                        refs: merged.refs, managers: merged.managers, homes: merged.homes, fields: with_wild,
-                    }, 0)
-                },
-                None => { exact },
-            }
+            let local = lia_field_read_with_wildcard(flow, base.fields, node.name)
             let value = lia_read_heap_fields(flow, id, node.name, base.refs, local)
             return LiaManagerValue { refs: value.refs, managers: value.managers, homes: if base.refs < 0 { base.homes } else { base.refs }, fields: value.fields }
         },
