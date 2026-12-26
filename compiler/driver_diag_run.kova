@@ -35,21 +35,48 @@ fn agent_test_failure(stderr: String, mut diagnostics: DomainVec[AgentDiagnostic
     let lines = domain_split(stderr, "\n")
     defer lines.drop()
     let mut name = ""
+    let mut witness = ""
+    let mut trap_line = ""
     for line in lines {
-        if starts_with(line, "[kova-test] ") {
-            let (_, display) = split_once(line, "] ") ?? ("", "")
+        let trimmed = trim(line)
+        if starts_with(trimmed, "[kova-test] ") {
+            let (_, display) = split_once(trimmed, "] ") ?? ("", "")
             name = display
+            witness = ""
+            trap_line = ""
             continue
         }
-        if name == "" || !starts_with(line, "keel runtime trap: [kova-assert] ") { continue }
-        let (_, site) = split_once(line, "] ") ?? ("", "")
-        let (row, rest) = split_once(site, ":") ?? ("", "")
-        let (column, detail) = split_once(rest, ":") ?? ("", "")
-        let (file, message) = split_once(detail, "\t") ?? ("", "")
-        if file == "" { continue }
-        diagnostics.push(AgentDiagnostic { original: "", code: "E0000", file: file,
-            line: parse_i64(row) ?? 1, col: parse_i64(column) ?? 1, message: name + ": " + message,
-            trace: "", warning: false, order: diagnostics.len(), cascade: false })
+        if starts_with(trimmed, "schedule failed ") || starts_with(trimmed, "property failed ") {
+            witness = trimmed
+            continue
+        }
+        if starts_with(trimmed, "keel runtime trap: [kova-assert] ") {
+            if name != "" {
+                let (_, site) = split_once(trimmed, "] ") ?? ("", "")
+                let (row, rest) = split_once(site, ":") ?? ("", "")
+                let (column, detail) = split_once(rest, ":") ?? ("", "")
+                let (file, message) = split_once(detail, "\t") ?? ("", "")
+                if file != "" {
+                    diagnostics.push(AgentDiagnostic { original: "", code: "E0000", file: file,
+                        line: parse_i64(row) ?? 1, col: parse_i64(column) ?? 1, message: name + ": " + message,
+                        trace: witness, warning: false, order: diagnostics.len(), cascade: false })
+                    return true
+                }
+            }
+            if trap_line == "" { trap_line = trimmed }
+            continue
+        }
+        if starts_with(trimmed, "keel runtime trap: ") && trap_line == "" {
+            trap_line = trimmed
+        }
+    }
+    if witness != "" {
+        let base_msg = if trap_line != "" { trap_line } else { witness }
+        let msg = if name != "" && !starts_with(base_msg, name + ": ") { name + ": " + base_msg } else { base_msg }
+        let original = "{\"code\":\"E0000\",\"severity\":\"error\",\"message\":" + bmeta_quote(msg) +
+            ",\"file\":\"<cli>\",\"offset\":0,\"length\":0,\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1}"
+        diagnostics.push(AgentDiagnostic { original: original, code: "E0000", file: "<cli>", line: 1, col: 1,
+            message: msg, trace: witness, warning: false, order: diagnostics.len(), cascade: false })
         return true
     }
     return false

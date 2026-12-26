@@ -80,7 +80,7 @@ fn hoc_audit(path: String, record: String) -> bool {
 
 fn hoc_usage() {
     println("usage: kova obs <command> [--target <endpoint>] [--format text|agent|json] [--json]")
-    println("  inspect <file.kobs> [--format text|json]")
+    println("  inspect <file.kobs> [--format text|json|agent]")
     println("  decode <file.kobs> [--format text|jsonl]")
     println("  decode and inspect accept --card=auto|incident|memory|diff|compile|ui [--format agent|json|text]")
     println("  verify <file.kobs> --symbols <file.kova_sym>")
@@ -499,7 +499,8 @@ fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> 
         }
     }
     let window = kova_obs_window_us(end-start,h.ticks_per_second)?
-    let mut e = kova_obs_envelope(f"{h.run_id}-{h.worker_id}-{h.next_seq}",window,h.dropped_events)
+    let lost = kova_obs_header_lost(h)
+    let mut e = kova_obs_envelope(f"{h.run_id}-{h.worker_id}-{h.next_seq}",window,lost)
     if !kova_obs_print_card(o,mut e,h.identity.id,source,site,slots.as_slice()) {
         return Err("--max-tokens cannot fit the mandatory card envelope")
     }
@@ -922,6 +923,8 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         if command == "inspect" && (stores.len() > 0 || get("--symbols","") != "") { return Err("inspect symbols require --card") }
         if command == "decode" {
             if format != "text" && format != "jsonl" { return Err("expected --format text|jsonl") }
+        } else if command == "inspect" {
+            if format != "text" && format != "json" && format != "agent" { return Err("expected --format text|json|agent") }
         } else if format != "text" && format != "json" { return Err("expected --format text|json") }
         let status = kova_obs_offline(command,recording,format,symbols,stores.as_slice())?
         return Ok(status)
@@ -1186,17 +1189,36 @@ fn kova_obs_resolve_id(source: KovaObsLookup, id: u32) -> KovaObsSymbolResult {
     return KovaObsSymbolResult { status: source.reason }
 }
 
+fn kova_obs_header_lost(h: KovaObsHeader) -> u64 {
+    // Merged recordings (worker_id == UINT32_MAX, see runtime/native/kova_obs_ring.c:kova_obs_merged)
+    // reserve slot 0 for a synthetic TIME_EPOCH origin marker and set next_seq == slot_count when
+    // no events wrapped past the merged buffer; exact cumulative drops live in h.dropped_events.
+    if h.worker_id == 4294967295 && h.next_seq == h.slot_count { return h.dropped_events }
+    return if h.dropped_events > h.first_seq { h.dropped_events } else { h.first_seq }
+}
+
 fn kova_obs_inspect(h: KovaObsHeader, format: String) -> String {
     let key = h.identity
     let kept = h.next_seq-h.first_seq
+    let lost = kova_obs_header_lost(h)
+    let degraded = lost > 0
+    let coverage = if degraded { "partial" } else { "complete" }
+    let confidence = if degraded { "low" } else { "high" }
+    if format == "agent" {
+        return f"{{\"schema\":\"kova.obs.inspect.agent.v1\",\"abi_major\":2,\"abi_minor\":0,\"build_id\":\"{key.id}\"," +
+            f"\"worker_id\":{h.worker_id},\"retained\":{kept},\"first_seq\":{h.first_seq},\"next_seq\":{h.next_seq}," +
+            f"\"dropped_events\":{h.dropped_events},\"lost\":{lost},\"coverage\":\"{coverage}\"," +
+            f"\"confidence\":\"{confidence}\",\"degraded\":{degraded},\"run_id\":\"{h.run_id}\"}}"
+    }
     if format == "json" {
         return f"{{\"abi_major\":2,\"abi_minor\":0,\"header_bytes\":128,\"slot_bytes\":32,\"build_id_kind\":{key.kind},\"build_id\":\"{key.id}\",\"machine\":{key.machine}," +
             f"\"worker_id\":{h.worker_id},\"slot_count\":{h.slot_count},\"next_seq\":{h.next_seq},\"dropped_events\":{h.dropped_events}," +
-            f"\"first_seq\":{h.first_seq},\"retained\":{kept},\"ticks_per_second\":{h.ticks_per_second},\"origin_ticks\":{h.origin_ticks}," +
+            f"\"first_seq\":{h.first_seq},\"retained\":{kept},\"lost\":{lost},\"coverage\":\"{coverage}\",\"confidence\":\"{confidence}\",\"degraded\":{degraded}," +
+            f"\"ticks_per_second\":{h.ticks_per_second},\"origin_ticks\":{h.origin_ticks}," +
             f"\"origin_unix_ns\":{h.origin_unix_ns},\"registry_version\":{h.registry_version},\"text_rva\":{h.text_rva},\"clock_kind\":{h.clock_kind},\"flags\":{h.flags},\"run_id\":\"{h.run_id}\"}}"
     }
     return f"KOBS v2.0  build_id_kind={key.kind} build_id={key.id} machine={key.machine}\n" +
-        f"worker_id={h.worker_id} slot_count={h.slot_count} next_seq={h.next_seq} dropped_events={h.dropped_events}\n" +
+        f"worker_id={h.worker_id} slot_count={h.slot_count} next_seq={h.next_seq} dropped_events={h.dropped_events} lost={lost} coverage={coverage} confidence={confidence} degraded={degraded}\n" +
         f"retained={kept} [{h.first_seq},{h.next_seq}) ticks_per_second={h.ticks_per_second} origin_ticks={h.origin_ticks}"
 }
 

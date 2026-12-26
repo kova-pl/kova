@@ -653,3 +653,10 @@ set_tests_properties(kova_kov1903_evidence PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 240)
+
+add_test(NAME kova_shared_evidence_interop_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_shared_evidence_interop.py)
+set_tests_properties(kova_shared_evidence_interop_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
+    TIMEOUT 240)
