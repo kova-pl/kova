@@ -1,5 +1,7 @@
 package player_manager
 
+import std.obs.{in_span}
+import std.obs.span.{MemorySpanCollector, field_i64, span_event, with_memory_collector}
 import std.os.{args}
 import player_manager_rules.{permitted, retire}
 
@@ -13,6 +15,8 @@ struct PlayerManager {
 fn activate(mut mgr: PlayerManager, score: i64) -> i64 {
     mgr.score[0] = score
     mgr.live = true
+    let event = if mgr.generation == 1 { "player.activated" } else { "player.reused" }
+    span_event(event, [field_i64("generation", mgr.generation), field_i64("score", score)])
     return mgr.generation
 }
 
@@ -27,10 +31,15 @@ fn read_score(mgr: PlayerManager, handle: i64) -> i64 {
 fn despawn(mut mgr: PlayerManager, handle: i64) -> void {
     mgr.live = false
     mgr.generation = retire(handle)
+    span_event("player.retired", [field_i64("generation", handle), field_i64("next", mgr.generation)])
 }
 
-fn main() -> i64 {
-    let argv = args()
+struct Lifecycle {
+    mgr: PlayerManager,
+    old: i64,
+}
+
+fn lifecycle(fail: bool) -> Lifecycle {
     let mut mgr = PlayerManager { score: [0], generation: 1, live: false }
     let old = activate(mgr, 7)
     assert(read_score(mgr, old) == 7)
@@ -38,10 +47,26 @@ fn main() -> i64 {
     assert(!permitted(mgr.live, old, mgr.generation))
     let fresh = activate(mgr, 42)
     assert(!permitted(mgr.live, old, mgr.generation))
-    if argv.len() > 1 && argv[1] == "--fail" { return read_score(mgr, old) }
     let score = read_score(mgr, fresh)
-    despawn(mgr, fresh)
-    assert(!mgr.live && score == 42)
-    println(f"retired={old} reused={fresh} score={score}")
+    assert(score == 42)
+    if !fail {
+        despawn(mgr, fresh)
+        assert(!mgr.live)
+    }
+    return Lifecycle { mgr: mgr, old: old }
+}
+
+fn main() -> i64 {
+    let argv = args()
+    let fail = argv.len() > 1 && argv[1] == "--fail"
+    let collector = MemorySpanCollector.new()
+    let state = with_memory_collector[Lifecycle](collector, || {
+        return in_span[Lifecycle]("player.lifecycle", [field_i64("slot", 0)], || {
+            return lifecycle(fail)
+        })
+    })
+    println(collector.to_json())
+    // Close the observation scopes before deliberately trapping on the stale handle.
+    if fail { return read_score(state.mgr, state.old) }
     return 0
 }
