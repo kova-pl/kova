@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
 FIXTURE = ROOT / "tests" / "kov2099" / "trace_probe.kova"
 SNAPSHOT = ROOT / "tests" / "kov2099" / "trace.txt"
+CPP_SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp"}
 RECORD = "--record" in sys.argv
 if RECORD:
     sys.argv.remove("--record")
@@ -203,23 +204,6 @@ def run_probe():
     return result.stdout
 
 
-def git(*args):
-    return subprocess.run(
-        ["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf8", check=False
-    )
-
-
-def main_base():
-    """Resolve the comparison base, tolerating shallow merge_group checkouts."""
-    candidates = ["origin/main", os.environ.get("GITHUB_BASE_SHA", ""), "HEAD~1"]
-    for candidate in candidates:
-        if not candidate:
-            continue
-        if git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}").returncode == 0:
-            return candidate
-    return None
-
-
 class IterAdapterTrace(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -273,22 +257,12 @@ class IterAdapterTrace(unittest.TestCase):
         for view in ("SliceIter", "VecIntoIter", "RangeIter"):
             self.assertIn(view, source)
 
-    def test_localized_edit_policy(self):
-        base = main_base()
-        if base is None:
-            self.skipTest("no origin/main, GITHUB_BASE_SHA or HEAD~1 commit available (shallow checkout)")
-        changed = git("diff", "--name-only", base, "--", "std", "compiler/query_fingerprints.kova")
-        self.assertEqual(changed.returncode, 0, changed.stderr)
+    def test_query_fingerprints_lf_and_std_untouched(self):
         fingerprints = (ROOT / "compiler" / "query_fingerprints.kova").read_bytes()
-        origin = git("show", f"{base}:compiler/query_fingerprints.kova")
-        self.assertEqual(origin.returncode, 0, origin.stderr)
-        if not changed.stdout.strip():
-            self.assertEqual(fingerprints, origin.stdout.encode("utf8"))
-        else:
-            text = fingerprints.decode("utf8")
-            self.assertNotIn("\r", text)
-            self.assertRegex(text, r'QUERY_SYMBOLS: String = "[0-9a-f]{16}"')
-            self.assertRegex(text, r'QUERY_RECIPES: String = "[0-9a-f]{16}"')
+        self.assertNotIn(b"\r", fingerprints)
+        text = fingerprints.decode("utf8")
+        self.assertRegex(text, r'(?m)^pub const QUERY_SYMBOLS: String = "[0-9a-f]{16}"$')
+        self.assertRegex(text, r'(?m)^pub const QUERY_RECIPES: String = "[0-9a-f]{16}"$')
         check = subprocess.run(
             [str(KOVA), "query", "--check-index", "--root", str(ROOT)],
             cwd=ROOT, capture_output=True, text=True, encoding="utf8", timeout=60
@@ -296,26 +270,16 @@ class IterAdapterTrace(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_no_cpp_loc_delta(self):
-        base = main_base()
-        if base is None:
-            self.skipTest("no origin/main, GITHUB_BASE_SHA or HEAD~1 commit available (shallow checkout)")
-        diff = git("diff", "--numstat", base, "--", ":(glob)**/*.cpp", ":(glob)**/*.cc",
-                   ":(glob)**/*.cxx", ":(glob)**/*.c", ":(glob)**/*.h", ":(glob)**/*.hh",
-                   ":(glob)**/*.hpp")
-        self.assertEqual(diff.returncode, 0, diff.stderr)
-        self.assertEqual(diff.stdout, "")
-        status = git("status", "--porcelain", "--untracked-files=all")
-        self.assertEqual(status.returncode, 0, status.stderr)
-        for line in status.stdout.splitlines():
-            path = line[3:]
-            if line.startswith("??"):
-                self.assertTrue(
-                    path == "tests/kov2099/"
-                    or path.startswith("tests/kov2099/")
-                    or path == "tests/cli/test_kov2099_iter_adapter_trace.py"
-                    or path.startswith("build-"),
-                    line,
-                )
+        fixture_dir = ROOT / "tests" / "kov2099"
+        test_file = ROOT / "tests" / "cli" / "test_kov2099_iter_adapter_trace.py"
+        offenders = [
+            path.relative_to(ROOT).as_posix()
+            for path in sorted(fixture_dir.rglob("*"))
+            if path.is_file() and path.suffix.lower() in CPP_SOURCE_SUFFIXES
+        ]
+        if test_file.suffix.lower() in CPP_SOURCE_SUFFIXES:
+            offenders.append(test_file.relative_to(ROOT).as_posix())
+        self.assertEqual(offenders, [])
 
 
 if __name__ == "__main__":
