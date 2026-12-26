@@ -1302,6 +1302,13 @@ set_tests_properties(kova_kov2097_collection_cost PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2099_iter_adapter_trace
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2099_iter_adapter_trace.py)
+set_tests_properties(kova_kov2099_iter_adapter_trace PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov1989_callback_matrix
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov1989_callback_matrix)
 set_tests_properties(kova_kov1989_callback_matrix PROPERTIES
@@ -1583,6 +1590,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
         kova_kov1923_small_domain_enum
+        kova_kov2099_iter_adapter_trace
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
