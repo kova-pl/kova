@@ -1,0 +1,36 @@
+import std.task.{TaskMgr, SpawnErr}
+import std.time.{Deadline}
+
+@unique
+struct Owned { id: i64 }
+
+impl Drop for Owned {
+    fn drop(move self) { println(f"drop{self.id}") }
+}
+
+fn abandon(manager: TaskMgr) {
+    let permit = manager.try_spawn_permit[Owned]() catch { assert(false); return }
+    assert(manager.active() == 1)
+    assert(match manager.try_spawn_permit[Owned]() { Err(SpawnErr.Overloaded) => true, _ => false })
+}
+
+fn handoff(manager: TaskMgr) {
+    let item = Owned { id: 17 }
+    assert(manager.spawn(move || {
+        let captured = move item
+        defer captured.drop()
+        println("run")
+    }).is_ok())
+    manager.close()
+}
+
+fn main() {
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    abandon(manager)
+    assert(manager.active() == 0)
+    handoff(manager)
+    assert(match manager.try_spawn_permit[Owned]() { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert(manager.join(Deadline.none()))
+    assert(manager.completed() == 1)
+}
