@@ -1189,6 +1189,13 @@ set_tests_properties(kova_kov2018_qualified_imports_migration PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_nominal_identity_layout
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/nominal-identity-layout)
+set_tests_properties(kova_nominal_identity_layout PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1791_borrowed_match_drop
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
 set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
