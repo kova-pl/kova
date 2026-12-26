@@ -1178,6 +1178,13 @@ add_test(NAME kova_sync_visibility
 set_tests_properties(kova_sync_visibility PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
 
+add_test(NAME kova_kov1939_herd7_oncelock
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/herd7/once_lock/test_oncelock_litmus.py)
+set_tests_properties(kova_kov1939_herd7_oncelock PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 30)
+
 add_test(NAME kova_sim_bounded_conc_cancel
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_sim_bounded_conc_cancel.py)
 set_tests_properties(kova_sim_bounded_conc_cancel PROPERTIES
