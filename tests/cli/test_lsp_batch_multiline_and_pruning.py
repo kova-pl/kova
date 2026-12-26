@@ -2,8 +2,10 @@
 
 import json
 import os
-import selectors
+import queue
+import threading
 import time
+import weakref
 from pathlib import Path
 import subprocess
 import sys
@@ -32,43 +34,71 @@ def _decode_semantic_tokens(data):
 
 
 
+class _LspFrameReader:
+    """Cross-platform (Windows + POSIX) LSP frame reader backed by a daemon thread and Queue."""
+
+    def __init__(self, stdout):
+        self._stdout = stdout
+        self._queue: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name="lsp-frame-reader", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            while True:
+                header = b""
+                while b"\r\n\r\n" not in header:
+                    ch = self._stdout.read(1)
+                    if not ch:
+                        self._queue.put(("eof_header", header))
+                        return
+                    header += ch
+                length = None
+                for line in header.decode("ascii").split("\r\n"):
+                    if line.lower().startswith("content-length:"):
+                        length = int(line.split(":", 1)[1].strip())
+                if length is None:
+                    self._queue.put(("error", ValueError(f"Missing Content-Length header: {header!r}")))
+                    return
+                body = b""
+                while len(body) < length:
+                    chunk = self._stdout.read(length - len(body))
+                    if not chunk:
+                        self._queue.put(("eof_body", (len(body), length)))
+                        return
+                    body += chunk
+                self._queue.put(("frame", json.loads(body.decode("utf-8"))))
+        except Exception as exc:
+            self._queue.put(("error", exc))
+
+    def read_frame(self, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"Timed out waiting for LSP frame after {timeout}s")
+        try:
+            kind, payload = self._queue.get(timeout=rem)
+        except queue.Empty:
+            raise TimeoutError(f"Timed out waiting for LSP frame after {timeout}s") from None
+        if kind == "frame":
+            return payload
+        if kind == "eof_header":
+            raise EOFError(f"Unexpected EOF reading LSP header; partial={payload!r}")
+        if kind == "eof_body":
+            got, expected = payload
+            raise EOFError(f"Unexpected EOF reading LSP body ({got}/{expected})")
+        raise payload
+
+
+_LSP_READERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
 def _read_lsp_frame(proc, timeout=30.0):
-    deadline = time.monotonic() + timeout
-    fd = proc.stdout.fileno()
-    sel = selectors.DefaultSelector()
-    sel.register(fd, selectors.EVENT_READ)
-    try:
-        header = b""
-        while b"\r\n\r\n" not in header:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError(f"Timed out waiting for LSP header; partial={header!r}")
-            if not sel.select(rem):
-                raise TimeoutError(f"Timed out waiting for LSP header; partial={header!r}")
-            ch = os.read(fd, 1)
-            if not ch:
-                raise EOFError(f"Unexpected EOF reading LSP header; partial={header!r}")
-            header += ch
-        length = None
-        for line in header.decode("ascii").split("\r\n"):
-            if line.lower().startswith("content-length:"):
-                length = int(line.split(":", 1)[1].strip())
-        if length is None:
-            raise ValueError(f"Missing Content-Length header: {header!r}")
-        body = b""
-        while len(body) < length:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError(f"Timed out waiting for LSP body ({len(body)}/{length})")
-            if not sel.select(rem):
-                raise TimeoutError(f"Timed out waiting for LSP body ({len(body)}/{length})")
-            chunk = os.read(fd, length - len(body))
-            if not chunk:
-                raise EOFError(f"Unexpected EOF reading LSP body ({len(body)}/{length})")
-            body += chunk
-        return json.loads(body.decode("utf-8"))
-    finally:
-        sel.close()
+    reader = _LSP_READERS.get(proc)
+    if reader is None:
+        reader = _LspFrameReader(proc.stdout)
+        _LSP_READERS[proc] = reader
+    return reader.read_frame(timeout=timeout)
 
 
 def _send_lsp(proc, frame: bytes):
@@ -312,6 +342,10 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
                     "textDocument": {"uri": f_helper.as_uri(), "version": 2},
                     "contentChanges": [{"text": helper_v2}],
                 })
+                + lsp_frame("textDocument/didChange", params={
+                    "textDocument": {"uri": f_helper.as_uri(), "version": 3},
+                    "contentChanges": [{"text": helper_src}],
+                })
                 + lsp_frame("shutdown", request_id=2)
                 + lsp_frame("exit")
             )
@@ -326,17 +360,34 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
             # After that:
             # - didChange on ind1 (body-only, graph clean) -> ONLY 1 publish (ind1, version 2)
             # - didSave on ind1 with text (body-only, graph clean) -> ONLY 1 publish (ind1, version 2 preserved!)
-            # - didChange on helper (body-only, graph clean) -> ONLY 2 publishes (helper v2 + main v1)
+            # - didChange on helper (body-only, graph clean) -> ONLY 2 publishes (helper v2 + main v1 with E0202)
+            # - didChange reverting helper to -> i64 -> ONLY 2 publishes (helper v3 + main v1 recovered to [])
             tail = publishes[10:]
-            self.assertEqual(len(tail), 4, tail)
+            self.assertEqual(len(tail), 6, tail)
             self.assertEqual((tail[0]["uri"], tail[0]["version"]), (f_ind1.as_uri(), 2))
             self.assertEqual((tail[1]["uri"], tail[1]["version"]), (f_ind1.as_uri(), 2))
             self.assertEqual(
                 sorted(p["uri"] for p in tail[2:4]),
                 sorted([f_helper.as_uri(), f_main.as_uri()]),
             )
+            helper_diag_v2 = [p for p in tail[2:4] if p["uri"] == f_helper.as_uri()][0]
+            self.assertEqual(helper_diag_v2["version"], 2)
+            self.assertEqual(helper_diag_v2["diagnostics"], [])
             main_diag = [p for p in tail[2:4] if p["uri"] == f_main.as_uri()][0]
-            self.assertTrue(len(main_diag["diagnostics"]) >= 1, main_diag)
+            self.assertEqual(
+                [diag.get("code") for diag in main_diag["diagnostics"]],
+                ["E0202"],
+                main_diag,
+            )
+            self.assertEqual(
+                sorted(p["uri"] for p in tail[4:6]),
+                sorted([f_helper.as_uri(), f_main.as_uri()]),
+            )
+            helper_diag_v3 = [p for p in tail[4:6] if p["uri"] == f_helper.as_uri()][0]
+            self.assertEqual(helper_diag_v3["version"], 3)
+            self.assertEqual(helper_diag_v3["diagnostics"], [])
+            main_diag_recovered = [p for p in tail[4:6] if p["uri"] == f_main.as_uri()][0]
+            self.assertEqual(main_diag_recovered["diagnostics"], [], main_diag_recovered)
 
             # Verify didClose on unsaved overlay still broadcasts E0151 to importers
             f_helper.unlink()
@@ -541,6 +592,91 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
                 shut_reply = _read_lsp_frame(proc)
                 self.assertEqual(shut_reply.get("id"), 3)
 
+                _send_lsp(proc, lsp_frame("exit"))
+                rc = proc.wait(timeout=30)
+                stderr = proc.stderr.read().decode("utf-8", errors="replace")
+                self.assertEqual(rc, 0, stderr[-8000:])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+
+    def test_equal_length_multibyte_utf16_didchange_cold_warm_equivalence(self):
+        # All 4 versions have identical UTF-8 byte length; v1 -> v2 swaps 7 ASCII bytes
+        # for Chinese (3B / 1 UTF-16 unit) + emoji surrogate pair (4B / 2 UTF-16 units),
+        # while v2 -> v3 preserves both UTF-8 byte length and UTF-16 code-unit length.
+        v1_src = "package demo\nfn main() -> i64 { /* aaaaaaa */ return 1     }\n"
+        v2_src = "package demo\nfn main() -> i64 { /* 中😀 */ return \"bad\" }\n"
+        v3_src = "package demo\nfn main() -> i64 { /* 文🚀 */  return \"no\" }\n"
+        v4_src = "package demo\nfn main() -> i64 { /* 文🚀 */ return 0     }\n"
+        self.assertEqual(len(v1_src.encode("utf-8")), len(v2_src.encode("utf-8")))
+        self.assertEqual(len(v2_src.encode("utf-8")), len(v3_src.encode("utf-8")))
+        self.assertEqual(len(v3_src.encode("utf-8")), len(v4_src.encode("utf-8")))
+        self.assertEqual(len(v2_src.encode("utf-16-le")), len(v3_src.encode("utf-16-le")))
+
+        with tempfile.TemporaryDirectory(prefix="kova-lsp-utf16-eqlen-") as directory:
+            f_main = Path(directory) / "main.kova"
+            f_main.write_text(v1_src, encoding="utf-8")
+            main_uri = f_main.as_uri()
+
+            proc = subprocess.Popen(
+                [COMPILER, "lsp"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=directory,
+            )
+            try:
+                _send_lsp(proc, lsp_frame("initialize", request_id=1, params={}))
+                self.assertEqual(_read_lsp_frame(proc).get("id"), 1)
+                _send_lsp(proc, lsp_frame("initialized", params={}))
+
+                _send_lsp(proc, lsp_frame("textDocument/didOpen", params={
+                    "textDocument": {"uri": main_uri, "version": 1, "languageId": "kova", "text": v1_src}
+                }))
+                pub1 = _read_lsp_frame(proc)["params"]
+                self.assertEqual((pub1["uri"], pub1["version"]), (main_uri, 1))
+                self.assertEqual(pub1["diagnostics"], [])
+
+                _send_lsp(proc, lsp_frame("textDocument/didChange", params={
+                    "textDocument": {"uri": main_uri, "version": 2},
+                    "contentChanges": [{"text": v2_src}],
+                }))
+                pub2 = _read_lsp_frame(proc)["params"]
+                self.assertEqual((pub2["uri"], pub2["version"]), (main_uri, 2))
+                self.assertEqual([d.get("code") for d in pub2["diagnostics"]], ["E0202"], pub2)
+                cold2 = _cold_open_diagnostics(directory, [(main_uri, 2, v2_src)])
+                self.assertEqual(pub2["diagnostics"], cold2[main_uri])
+
+                _send_lsp(proc, lsp_frame("textDocument/didChange", params={
+                    "textDocument": {"uri": main_uri, "version": 3},
+                    "contentChanges": [{"text": v3_src}],
+                }))
+                pub3 = _read_lsp_frame(proc)["params"]
+                self.assertEqual((pub3["uri"], pub3["version"]), (main_uri, 3))
+                self.assertEqual([d.get("code") for d in pub3["diagnostics"]], ["E0202"], pub3)
+                self.assertEqual(
+                    pub3["diagnostics"][0]["range"]["start"]["character"],
+                    pub2["diagnostics"][0]["range"]["start"]["character"] + 1,
+                )
+                cold3 = _cold_open_diagnostics(directory, [(main_uri, 3, v3_src)])
+                self.assertEqual(pub3["diagnostics"], cold3[main_uri])
+
+                _send_lsp(proc, lsp_frame("textDocument/didChange", params={
+                    "textDocument": {"uri": main_uri, "version": 4},
+                    "contentChanges": [{"text": v4_src}],
+                }))
+                pub4 = _read_lsp_frame(proc)["params"]
+                self.assertEqual((pub4["uri"], pub4["version"]), (main_uri, 4))
+                self.assertEqual(pub4["diagnostics"], [])
+                cold4 = _cold_open_diagnostics(directory, [(main_uri, 4, v4_src)])
+                self.assertEqual(pub4["diagnostics"], cold4[main_uri])
+
+                _send_lsp(proc, lsp_frame("shutdown", request_id=2))
+                self.assertEqual(_read_lsp_frame(proc).get("id"), 2)
                 _send_lsp(proc, lsp_frame("exit"))
                 rc = proc.wait(timeout=30)
                 stderr = proc.stderr.read().decode("utf-8", errors="replace")
