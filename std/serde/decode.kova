@@ -7,56 +7,57 @@ import std.json.{JsonFieldKey}
 struct PendingField { index: i64, text: String, number: i64 }
 
 pub fn deserialize_value[T, D: Decoder](dec: D) -> Result[T, SerdePathError] {
-    let value = read_value[T, D]((dec, "$"), 0)?
+    let value = read_value[T, D](dec, 0) catch err { return Err(with_root(err)) }
     dec.finish() catch { return Err(failure("$", "trailing data")) }
     return Ok(move value)
 }
 
-fn read_value[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError] {
-    let (dec, path) = input
-    if depth > 32 { return Err(failure(path, "depth limit")) }
+fn read_value[T, D](dec: D, depth: i64) -> Result[T, SerdePathError] {
+    if depth > 32 { return Err(failure("", "depth limit")) }
     comptime for slot in meta.fields(comptime SerdeSlot[T]) {
         comptime if slot.is_string {
-            return Ok(dec.text() catch { return Err(failure(path, "expected string")) })
+            return Ok(dec.text() catch { return Err(failure("", "expected string")) })
         } else comptime if slot.is_bool {
-            return Ok(dec.boolean() catch { return Err(failure(path, "expected boolean")) })
+            return Ok(dec.boolean() catch { return Err(failure("", "expected boolean")) })
         } else comptime if slot.is_int {
             comptime if slot.type_name == "u64" || slot.type_name == "usize" {
-                let n = dec.unsigned() catch { return Err(failure(path, "expected unsigned integer")) }
-                let Some(value) = builtin.try_to[T](n) else { return Err(failure(path, "integer overflow")) }
+                let n = dec.unsigned() catch { return Err(failure("", "expected unsigned integer")) }
+                let Some(value) = builtin.try_to[T](n) else { return Err(failure("", "integer overflow")) }
                 return Ok(value)
             } else {
-                let n = dec.integer() catch { return Err(failure(path, "expected integer")) }
-                let Some(value) = builtin.try_to[T](n) else { return Err(failure(path, "integer overflow")) }
+                let n = dec.integer() catch { return Err(failure("", "expected integer")) }
+                let Some(value) = builtin.try_to[T](n) else { return Err(failure("", "integer overflow")) }
                 return Ok(value)
             }
         } else comptime if slot.is_float {
-            let n = dec.float_value() catch { return Err(failure(path, "expected float")) }
+            let n = dec.float_value() catch { return Err(failure("", "expected float")) }
             let value = builtin.lossy_to[T](n)
-            if value - value != 0.0 { return Err(failure(path, "float overflow")) }
+            if value - value != 0.0 { return Err(failure("", "float overflow")) }
             return Ok(value)
         } else comptime if slot.is_optional {
-            let absent = dec.take_null() catch { return Err(failure(path, "invalid option")) }
+            let absent = dec.take_null() catch { return Err(failure("", "invalid option")) }
             if absent { return Ok(None) }
-            return Ok(Some(read_value[slot.Element, D]((dec, path), depth + 1)?))
+            return Ok(Some(read_value[slot.Element, D](dec, depth + 1)?))
         } else comptime if slot.is_vec {
-            dec.begin_seq() catch { return Err(failure(path, "expected sequence")) }
+            dec.begin_seq() catch { return Err(failure("", "expected sequence")) }
             let mut values = Vec[slot.Element].new()
-            while dec.next_element() catch { return Err(failure(path, "invalid sequence")) } {
+            while dec.next_element() catch { return Err(failure("", "invalid sequence")) } {
                 let i = values.len()
-                let item = read_value[slot.Element, D]((dec, path + f"[{i}]"), depth + 1)?
+                let item = read_value[slot.Element, D](dec, depth + 1) catch err {
+                    return Err(prepend_index(i, err))
+                }
                 values.push(move item)
             }
             return Ok(move values)
         } else comptime if slot.is_struct {
             comptime if (meta.attr[T, serde]() ?? EMPTY).custom {
-                let value = CustomReader[T].get[D](dec) catch err { return Err(at_path(path, err)) }
+                let value = CustomReader[T].get[D](dec) catch err { return Err(normalize_rel(err)) }
                 return Ok(move value)
             } else {
-                return read_struct[T, D]((dec, path), depth)
+                return read_struct[T, D](dec, depth)
             }
         } else {
-            let name = dec.text() catch { return Err(failure(path, "expected variant")) }
+            let name = dec.text() catch { return Err(failure("", "expected variant")) }
             comptime for variant in meta.variants[T]() {
                 comptime if variant.arity != 0 { meta.compile_error("serde requires unit variants") }
                 let rule = comptime (variant.attr[serde]() ?? EMPTY)
@@ -64,25 +65,23 @@ fn read_value[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError]
                     if let Some(value) = EnumReader[T].get(variant.index) { return Ok(value) }
                 }
             }
-            return Err(failure(path, "unknown variant"))
+            return Err(failure("", "unknown variant"))
         }
     }
 }
 
 // A detached field must contain exactly one complete value, even for a
 // custom decoder. Check this before transferring ownership to the builder.
-fn read_field[T, D: Decoder](input: (D, String), depth: i64) -> Result[T, SerdePathError] {
-    let (dec, path) = input
-    let value = read_value[T, D](input, depth)?
-    dec.finish() catch { return Err(failure(path, "trailing field data")) }
+fn read_field[T, D: Decoder](dec: D, depth: i64) -> Result[T, SerdePathError] {
+    let value = read_value[T, D](dec, depth)?
+    dec.finish() catch { return Err(failure("", "trailing field data")) }
     return Ok(move value)
 }
 
 enum FieldKind { Detached, Text, Flag, Integer, Unsigned }
 
-fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError] {
-    let (dec, path) = input
-    dec.begin_map() catch { return Err(failure(path, "expected object")) }
+fn read_struct[T, D](dec: D, depth: i64) -> Result[T, SerdePathError] {
+    dec.begin_map() catch { return Err(failure("", "expected object")) }
     let policy = comptime (meta.attr[T, serde]() ?? EMPTY)
     // The builder needs declaration order. Keep common JSON scalars in
     // indexed slots and detach only values requiring a separate decoder.
@@ -93,9 +92,9 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
         let mut key: Option[JsonFieldKey] = None
         comptime for adapter in meta.fields(comptime SerdeSlot[D]) {
             comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled {
-                key = dec.next_key() catch { return Err(failure(path, "invalid field")) }
+                key = dec.next_key() catch { return Err(failure("", "invalid field")) }
             } else {
-                let field = dec.next_field() catch { return Err(failure(path, "invalid field")) }
+                let field = dec.next_field() catch { return Err(failure("", "invalid field")) }
                 if let Some(label) = field { key = Some(JsonFieldKey.owned(label)) }
             }
         }
@@ -111,7 +110,7 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
                 if rule.skip {
                     skipped = true
                 } else {
-                    if index != -1 { return Err(failure(path + "." + name.text(), "ambiguous field")) }
+                    if index != -1 { return Err(failure("." + name.text(), "ambiguous field")) }
                     index = i
                     comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled {
                         comptime if f.is_string { kind = FieldKind.Text }
@@ -123,40 +122,40 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
             }
         }
         if index < 0 {
-            if !skipped && policy.deny_unknown_fields { return Err(failure(path + "." + name.text(), "unknown field")) }
-            dec.skip_value() catch { return Err(failure(path + "." + name.text(), "invalid skipped value")) }
+            if !skipped && policy.deny_unknown_fields { return Err(failure("." + name.text(), "unknown field")) }
+            dec.skip_value() catch { return Err(failure("." + name.text(), "invalid skipped value")) }
             continue
         }
         if index < 64 {
             let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](index)
-            if (seen & bit) != 0 { return Err(failure(path + "." + name.text(), "duplicate field")) }
+            if (seen & bit) != 0 { return Err(failure("." + name.text(), "duplicate field")) }
             seen = seen | bit
         } else {
             let mut j: i64 = 0
             while j < overflow.len() {
-                if overflow.index_get(j).index == index { return Err(failure(path + "." + name.text(), "duplicate field")) }
+                if overflow.index_get(j).index == index { return Err(failure("." + name.text(), "duplicate field")) }
                 j += 1
             }
         }
-        if kind != FieldKind.Detached && depth >= 32 { return Err(failure(path + "." + name.text(), "depth limit")) }
+        if kind != FieldKind.Detached && depth >= 32 { return Err(failure("." + name.text(), "depth limit")) }
         let mut entry = PendingField { index: index, text: "", number: 0 }
         match kind {
             FieldKind.Text => {
-                entry.text = dec.text() catch { return Err(failure(path + "." + name.text(), "expected string")) }
+                entry.text = dec.text() catch { return Err(failure("." + name.text(), "expected string")) }
             },
             FieldKind.Flag => {
-                let flag = dec.boolean() catch { return Err(failure(path + "." + name.text(), "expected boolean")) }
+                let flag = dec.boolean() catch { return Err(failure("." + name.text(), "expected boolean")) }
                 entry.number = if flag { 1 } else { 0 }
             },
             FieldKind.Integer => {
-                entry.number = dec.integer() catch { return Err(failure(path + "." + name.text(), "expected integer")) }
+                entry.number = dec.integer() catch { return Err(failure("." + name.text(), "expected integer")) }
             },
             FieldKind.Unsigned => {
-                let value = dec.unsigned() catch { return Err(failure(path + "." + name.text(), "expected unsigned integer")) }
+                let value = dec.unsigned() catch { return Err(failure("." + name.text(), "expected unsigned integer")) }
                 entry.number = builtin.bitcast[i64](value)
             },
             FieldKind.Detached => {
-                entry.text = dec.take_value() catch { return Err(failure(path + "." + name.text(), "invalid value")) }
+                entry.text = dec.take_value() catch { return Err(failure("." + name.text(), "invalid value")) }
             },
         }
         if index < 64 { slots[index] = entry }
@@ -186,8 +185,10 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
                 else comptime if f.type_name == "u64" { decoded = Some(builtin.bitcast[u64](entry.number)) }
                 else { decoded = Some(entry.number) }
             } else {
-                let child = path + "." + wire_name(f.name, rule)
-                decoded = Some(read_field[f.Type, D]((dec.reopen(entry.text), child), depth + 1)?)
+                let v = read_field[f.Type, D](dec.reopen(entry.text), depth + 1) catch err {
+                    return Err(prepend_field(wire_name(f.name, rule), err))
+                }
+                decoded = Some(move v)
             }
         }
         comptime if f.has_default {
@@ -199,7 +200,9 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
         } else {
             let value: f.Type = match decoded {
                 Some(move v) => move v,
-                None => missing[f.Type](path + "." + wire_name(f.name, rule), rule.default || rule.skip || policy.default)?,
+                None => missing[f.Type](rule.default || rule.skip || policy.default) catch err {
+                    return Err(prepend_field(wire_name(f.name, rule), err))
+                },
             }
             builder.set(f, move value)
         }
@@ -207,16 +210,16 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
     return Ok(builder.finish())
 }
 
-fn missing[T](path: String, allowed: bool) -> Result[T, SerdePathError] {
+fn missing[T](allowed: bool) -> Result[T, SerdePathError] {
     comptime for slot in meta.fields(comptime SerdeSlot[T]) {
         comptime if slot.is_optional { return Ok(None) }
-        if !allowed { return Err(failure(path, "missing field")) }
+        if !allowed { return Err(failure("", "missing field")) }
         comptime if slot.is_string { return Ok("") }
         else comptime if slot.is_bool { return Ok(false) }
         else comptime if slot.is_int { return Ok(0) }
         else comptime if slot.is_float { return Ok(0.0) }
         else comptime if slot.is_vec { return Ok(Vec[slot.Element].new()) }
-        else { return Err(failure(path, "missing default")) }
+        else { return Err(failure("", "missing default")) }
     }
 }
 

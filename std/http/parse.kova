@@ -248,24 +248,33 @@ pub fn parse_http_response(raw: String) -> Result[HttpResponse, HttpErr] {
         check_body_length(size, expected)?
         http_copy_bytes(string_base(raw) + head.body_offset, size)?
     }
+    let headers = additional_response_headers(head) catch error {
+        body.drop()
+        return Err(error)
+    }
     return Ok(HttpResponse {
-        status: status, content_type: head.fields.content_type, headers: additional_response_headers(head), body: move body,
+        status: status, content_type: head.fields.content_type, headers: headers, body: move body,
     })
 }
 
-fn additional_response_headers(head: WireHead) -> String {
-    let mut headers = ""
+fn additional_response_headers(head: WireHead) -> Result[String, HttpErr] {
     let size = byte_len(head.headers)
+    if size == 0 { return Ok("") }
+    let mut wire = Bytes.try_with_capacity(size + 2) catch { return Err(HttpErr.OutOfMemory) }
+    defer wire.drop()
     let mut pos = 0
     while pos < size {
         let end = find_byte_offset(head.headers, "\r\n", pos) ?? size
         let colon = find_byte_offset(head.headers, ":", pos) ?? end
         if !response_header_managed(http_slice(head.headers, pos, colon)) {
-            headers = headers + http_slice(head.headers, pos, end) + "\r\n"
+            wire.append_str(http_slice(head.headers, pos, end)) catch { return Err(HttpErr.OutOfMemory) }
+            wire.append_str("\r\n") catch { return Err(HttpErr.OutOfMemory) }
         }
         pos = end + 2
     }
-    return headers
+    if wire.is_empty() { return Ok("") }
+    let assembled = wire.to_str() catch { return Err(HttpErr.OutOfMemory) }
+    return Ok(assembled)
 }
 
 fn connection_line(keep_alive: bool) -> String {

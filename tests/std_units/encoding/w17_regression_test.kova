@@ -1,0 +1,722 @@
+package tests.std_units.encoding.w17_regression
+
+import std.bytes.Bytes
+import std.encoding.{
+    ByteString,
+    crc32_str,
+    hex_encode,
+    hex_encode_bytes,
+    hex_decode,
+    base64_encode,
+    base64_encode_bytes,
+    base64_decode,
+}
+import std.mem.{ArenaMgr, ByteSize}
+import std.encoding.bases.{Base, EncodingErr, encoded_len, encode_into, decode_into}
+import std.path.components.{PathView}
+import std.url.{
+    Url,
+    UrlErr,
+    QueryParams,
+    percent_encode,
+    percent_decode,
+    query_escape,
+    query_unescape,
+}
+
+@test("F1: dynamic SSO strings avoid arena leaks and produce exact URL, encoding, and CRC32 results")
+fn test_f1_sso_url_encoding_and_crc32_exact() {
+    let mut i: i64 = 0
+    while i < 2000 {
+        let suffix = f"{i % 100}"
+        let raw_url = "http://a.co/" + suffix
+        match Url.parse(raw_url) {
+            Ok(u) => {
+                assert_eq(u.scheme, "http")
+                assert_eq(u.host, "a.co")
+                assert_eq(u.path, "/" + suffix)
+                assert_eq(u.to_string(), raw_url)
+            },
+            Err(_) => { assert_msg(false, "Url.parse failed for dynamic SSO URL") },
+        }
+
+        let raw_q = "k=" + suffix + "&m=ok"
+        match QueryParams.parse(raw_q) {
+            Ok(q) => {
+                assert_eq(q.get("k"), Some(suffix))
+                assert_eq(q.get("m"), Some("ok"))
+                assert_eq(q.encode(), raw_q)
+            },
+            Err(_) => { assert_msg(false, "QueryParams.parse failed for dynamic SSO query") },
+        }
+
+        let dyn_hex = "616263" + f"3{i % 10}"
+        match hex_decode(dyn_hex) {
+            Ok(bs) => {
+                assert_eq(bs.len(), 4)
+                assert_eq(bs.as_text(), Some("abc" + f"{i % 10}"))
+            },
+            Err(_) => { assert_msg(false, "hex_decode failed for dynamic SSO hex") },
+        }
+
+        let dyn_b64 = "YWJ" + "j"
+        match base64_decode(dyn_b64) {
+            Ok(bs) => {
+                assert_eq(bs.as_text(), Some("abc"))
+            },
+            Err(_) => { assert_msg(false, "base64_decode failed for dynamic SSO base64") },
+        }
+
+        i += 1
+    }
+
+    // Dynamic 9-byte SSO string CRC32 check against standard IEEE 802.3 vector ("123456789" -> 0xCBF43926).
+    let dyn_check = "1234" + "56789"
+    assert_eq(crc32_str(dyn_check), 3421780262)
+
+    // Dynamic 20-byte SSO string (> 16B packed threshold, <= 23B SSO cap).
+    let dyn_20 = "0123456789" + "abcdefghij"
+    let bs20 = ByteString.from_str(dyn_20)
+    assert_eq(bs20.len(), 20)
+    assert_eq(bs20.as_text(), Some("0123456789abcdefghij"))
+    assert_eq(crc32_str(dyn_20), crc32_str("0123456789abcdefghij"))
+}
+
+@test("F2: PathView.has_root and is_absolute are O(1) and exact across Posix and Windows edge cases")
+fn test_f2_path_view_has_root_and_is_absolute_boundaries() {
+    // Posix cases
+    assert_eq(PathView.posix("").has_root(), false)
+    assert_eq(PathView.posix("").is_absolute(), false)
+    assert_eq(PathView.posix("rel/path/file").has_root(), false)
+    assert_eq(PathView.posix("rel/path/file").is_absolute(), false)
+    assert_eq(PathView.posix("/").has_root(), true)
+    assert_eq(PathView.posix("/").is_absolute(), true)
+    assert_eq(PathView.posix("/a/b/c").has_root(), true)
+    assert_eq(PathView.posix("/a/b/c").is_absolute(), true)
+
+    // Windows cases
+    assert_eq(PathView.windows("").has_root(), false)
+    assert_eq(PathView.windows("").is_absolute(), false)
+    assert_eq(PathView.windows("rel\\path").has_root(), false)
+    assert_eq(PathView.windows("rel\\path").is_absolute(), false)
+    assert_eq(PathView.windows("\\rooted\\only").has_root(), true)
+    assert_eq(PathView.windows("\\rooted\\only").is_absolute(), false)
+    assert_eq(PathView.windows("/slash/rooted").has_root(), true)
+    assert_eq(PathView.windows("/slash/rooted").is_absolute(), false)
+    assert_eq(PathView.windows("C:relative").has_root(), false)
+    assert_eq(PathView.windows("C:relative").is_absolute(), false)
+    assert_eq(PathView.windows("C:\\abs\\path").has_root(), true)
+    assert_eq(PathView.windows("C:\\abs\\path").is_absolute(), true)
+    assert_eq(PathView.windows("C:/abs/path").has_root(), true)
+    assert_eq(PathView.windows("C:/abs/path").is_absolute(), true)
+    assert_eq(PathView.windows("\\\\server\\share\\file").has_root(), true)
+    assert_eq(PathView.windows("\\\\server\\share\\file").is_absolute(), true)
+    assert_eq(PathView.windows("\\\\?\\C:\\dir\\file").has_root(), true)
+    assert_eq(PathView.windows("\\\\?\\C:\\dir\\file").is_absolute(), true)
+    assert_eq(PathView.windows("\\\\?\\UNC\\server\\share\\file").has_root(), true)
+    assert_eq(PathView.windows("\\\\?\\UNC\\server\\share\\file").is_absolute(), true)
+    assert_eq(PathView.windows("\\\\.\\COM1").has_root(), false)
+    assert_eq(PathView.windows("\\\\.\\COM1").is_absolute(), false)
+
+    // Deep relative and absolute paths
+    let mut deep_rel = "seg"
+    let mut i: i64 = 0
+    while i < 128 {
+        deep_rel = deep_rel + "/seg"
+        i += 1
+    }
+    let deep_abs = "/" + deep_rel
+    assert_eq(PathView.posix(deep_rel).has_root(), false)
+    assert_eq(PathView.posix(deep_rel).is_absolute(), false)
+    assert_eq(PathView.posix(deep_abs).has_root(), true)
+    assert_eq(PathView.posix(deep_abs).is_absolute(), true)
+}
+
+fn check_bases_roundtrip(base: Base, size: i64) {
+    let mut src = Bytes.with_capacity(size)
+    src.set_len(size)
+    let src_mut = src.as_mut_slice()
+    let mut i: i64 = 0
+    while i < size {
+        src_mut[i] = builtin.truncate[u8]((i * 37 + 11) % 256)
+        i += 1
+    }
+    let enc_len = match encoded_len(base, size) {
+        Ok(n) => n,
+        Err(_) => {
+            assert_msg(false, "encoded_len failed")
+            0
+        },
+    }
+    let mut enc = Bytes.with_capacity(enc_len)
+    enc.set_len(enc_len)
+    let written = match encode_into(base, src.as_slice(), enc.as_mut_slice()) {
+        Ok(n) => n,
+        Err(_) => {
+            assert_msg(false, "encode_into failed")
+            0
+        },
+    }
+    assert_eq(written, enc_len)
+
+    let mut dec = Bytes.with_capacity(size)
+    dec.set_len(size)
+    let decoded = match decode_into(base, enc.as_slice(), dec.as_mut_slice()) {
+        Ok(n) => n,
+        Err(_) => {
+            assert_msg(false, "decode_into failed")
+            0
+        },
+    }
+    assert_eq(decoded, size)
+    let mut j: i64 = 0
+    while j < size {
+        assert_eq(dec.as_slice()[j], src.as_slice()[j])
+        j += 1
+    }
+}
+
+fn check_bases_invalid_leaves_dst_untouched(base: Base, size: i64) {
+    let mut src = Bytes.with_capacity(size)
+    src.set_len(size)
+    let src_mut = src.as_mut_slice()
+    let mut i: i64 = 0
+    while i < size {
+        src_mut[i] = builtin.truncate[u8]((i * 19 + 5) % 256)
+        i += 1
+    }
+    let enc_len = match encoded_len(base, size) {
+        Ok(n) => n,
+        Err(_) => {
+            assert_msg(false, "encoded_len failed")
+            0
+        },
+    }
+    let mut enc = Bytes.with_capacity(enc_len)
+    enc.set_len(enc_len)
+    let _ = encode_into(base, src.as_slice(), enc.as_mut_slice())
+
+    // Corrupt a character near the end (before any padding) to ensure full-pass error handling.
+    let corrupt_idx = if enc_len > 8 { enc_len - 5 } else { 0 }
+    enc.as_mut_slice()[corrupt_idx] = builtin.truncate[u8](33)
+
+    let mut dst = Bytes.with_capacity(size)
+    dst.set_len(size)
+    let dst_mut = dst.as_mut_slice()
+    let mut k: i64 = 0
+    while k < size {
+        dst_mut[k] = builtin.truncate[u8](165)
+        k += 1
+    }
+    match decode_into(base, enc.as_slice(), dst.as_mut_slice()) {
+        Ok(_) => { assert_msg(false, "expected decode_into to fail on invalid character") },
+        Err(err) => { assert_eq(err, EncodingErr.InvalidCharacter) },
+    }
+    let mut m: i64 = 0
+    while m < size {
+        assert_eq(dst.as_slice()[m], builtin.truncate[u8](165))
+        m += 1
+    }
+}
+
+@test("F3: bases codecs round-trip across 512B stack-decode boundary and preserve untouched dst on error")
+fn test_f3_bases_stack_boundary_and_untouched_dst_on_error() {
+    let sizes: [12]i64 = [0, 1, 2, 3, 4, 5, 16, 96, 511, 512, 513, 600]
+    let mut i: i64 = 0
+    while i < 12 {
+        let s = sizes[i]
+        check_bases_roundtrip(Base.Base16Lower, s)
+        check_bases_roundtrip(Base.Base16Upper, s)
+        check_bases_roundtrip(Base.Base32Padded, s)
+        check_bases_roundtrip(Base.Base32Unpadded, s)
+        check_bases_roundtrip(Base.Base32HexPadded, s)
+        check_bases_roundtrip(Base.Base32HexUnpadded, s)
+        check_bases_roundtrip(Base.Base64Padded, s)
+        check_bases_roundtrip(Base.Base64Unpadded, s)
+        check_bases_roundtrip(Base.Base64UrlPadded, s)
+        check_bases_roundtrip(Base.Base64UrlUnpadded, s)
+        i += 1
+    }
+
+    // Untouched-dst invariant for both stack-buffered (<= 512) and two-pass (> 512) paths.
+    check_bases_invalid_leaves_dst_untouched(Base.Base16Lower, 64)
+    check_bases_invalid_leaves_dst_untouched(Base.Base16Lower, 600)
+    check_bases_invalid_leaves_dst_untouched(Base.Base32Padded, 64)
+    check_bases_invalid_leaves_dst_untouched(Base.Base32Padded, 600)
+    check_bases_invalid_leaves_dst_untouched(Base.Base32HexUnpadded, 64)
+    check_bases_invalid_leaves_dst_untouched(Base.Base32HexUnpadded, 600)
+    check_bases_invalid_leaves_dst_untouched(Base.Base64Padded, 64)
+    check_bases_invalid_leaves_dst_untouched(Base.Base64Padded, 600)
+    check_bases_invalid_leaves_dst_untouched(Base.Base64UrlUnpadded, 64)
+    check_bases_invalid_leaves_dst_untouched(Base.Base64UrlUnpadded, 600)
+}
+
+@test("F4: ByteString stores raw bytes with embedded NULs and chunked hex/base64 encoders match exact output")
+fn test_f4_bytestring_raw_bytes_embedded_nul_and_chunked_encoding() {
+    let lengths: [9]i64 = [0, 1, 16, 17, 23, 24, 256, 257, 600]
+    let mut li: i64 = 0
+    while li < 9 {
+        let n = lengths[li]
+        let mut raw = Bytes.with_capacity(n)
+        raw.set_len(n)
+        let raw_mut = raw.as_mut_slice()
+        let mut i: i64 = 0
+        while i < n {
+            // Include embedded 0x00 bytes and high non-UTF8 bytes.
+            let b: u8 = if i % 7 == 0 {
+                builtin.truncate[u8](0)
+            } else {
+                builtin.truncate[u8]((i * 53 + 129) % 256)
+            }
+            raw_mut[i] = b
+            i += 1
+        }
+        let bs = ByteString.from_slice(raw.as_slice())
+        assert_eq(bs.len(), n)
+        let mut j: i64 = 0
+        while j < n {
+            assert_eq(bs.at(j), Some(raw.as_slice()[j]))
+            j += 1
+        }
+        assert_eq(bs.at(n), None)
+
+        match bs.to_bytes() {
+            Ok(round) => {
+                assert_eq(round.len(), n)
+                let mut k: i64 = 0
+                while k < n {
+                    assert_eq(round.as_slice()[k], raw.as_slice()[k])
+                    k += 1
+                }
+            },
+            Err(_) => { assert_msg(false, "ByteString.to_bytes failed") },
+        }
+
+        if n > 0 {
+            // Contains embedded NUL at index 0, so as_text must reject it.
+            assert_eq(bs.as_text(), None)
+        } else {
+            assert_eq(bs.as_text(), Some(""))
+        }
+
+        // Verify hex_encode_bytes and base64_encode_bytes exact parity across chunk boundaries.
+        let hex_s = hex_encode_bytes(bs)
+        assert_eq(hex_s.len(), n * 2)
+        match hex_decode(hex_s) {
+            Ok(decoded_hex) => {
+                assert_eq(decoded_hex.len(), n)
+                match decoded_hex.to_bytes() {
+                    Ok(hex_back) => {
+                        let mut m: i64 = 0
+                        while m < n {
+                            assert_eq(hex_back.as_slice()[m], raw.as_slice()[m])
+                            m += 1
+                        }
+                    },
+                    Err(_) => { assert_msg(false, "hex_decode to_bytes failed") },
+                }
+            },
+            Err(_) => { assert_msg(false, "hex_decode roundtrip failed") },
+        }
+
+        let b64_s = base64_encode_bytes(bs)
+        match base64_decode(b64_s) {
+            Ok(decoded_b64) => {
+                assert_eq(decoded_b64.len(), n)
+                match decoded_b64.to_bytes() {
+                    Ok(b64_back) => {
+                        let mut m: i64 = 0
+                        while m < n {
+                            assert_eq(b64_back.as_slice()[m], raw.as_slice()[m])
+                            m += 1
+                        }
+                    },
+                    Err(_) => { assert_msg(false, "base64_decode to_bytes failed") },
+                }
+            },
+            Err(_) => { assert_msg(false, "base64_decode roundtrip failed") },
+        }
+
+        li += 1
+    }
+
+    // Valid UTF-8 ByteString from_owned_bytes across 300B (> 256B chunk boundary).
+    let mut ascii_300 = Bytes.with_capacity(300)
+    ascii_300.set_len(300)
+    let ascii_mut = ascii_300.as_mut_slice()
+    let mut expected_300 = ""
+    let mut idx: i64 = 0
+    while idx < 30 {
+        expected_300 = expected_300 + "0123456789"
+        let mut d: i64 = 0
+        while d < 10 {
+            ascii_mut[idx * 10 + d] = builtin.truncate[u8](48 + d)
+            d += 1
+        }
+        idx += 1
+    }
+    let bs_owned = ByteString.from_owned_bytes(ascii_300)
+    assert_eq(bs_owned.len(), 300)
+    assert_eq(bs_owned.as_text(), Some(expected_300))
+}
+
+@test("F5: URL fast paths, lookup tables, and buffer reuse produce exact output")
+fn test_f5_url_fast_paths_lookup_tables_and_buffer_reuse() {
+    // Unreserved fast path across both short SSO and > 256B strings.
+    let mut clean_long = ""
+    let mut i: i64 = 0
+    while i < 32 {
+        clean_long = clean_long + "AZaz09-._~"
+        i += 1
+    }
+    assert_eq(percent_encode(clean_long), clean_long)
+    assert_eq(query_escape(clean_long), clean_long)
+    match percent_decode(clean_long) {
+        Ok(v) => { assert_eq(v, clean_long) },
+        Err(_) => { assert_msg(false, "percent_decode failed on clean_long") },
+    }
+    match query_unescape(clean_long) {
+        Ok(v) => { assert_eq(v, clean_long) },
+        Err(_) => { assert_msg(false, "query_unescape failed on clean_long") },
+    }
+
+    // Mixed reserved bytes exceeding 256B stack flush chunk boundary.
+    let mut mixed_in = ""
+    let mut mixed_pct = ""
+    let mut mixed_qry = ""
+    let mut j: i64 = 0
+    while j < 40 {
+        mixed_in = mixed_in + "a b+c/d%e"
+        mixed_pct = mixed_pct + "a%20b%2Bc%2Fd%25e"
+        mixed_qry = mixed_qry + "a+b%2Bc%2Fd%25e"
+        j += 1
+    }
+    assert_eq(percent_encode(mixed_in), mixed_pct)
+    assert_eq(query_escape(mixed_in), mixed_qry)
+    match percent_decode(mixed_pct) {
+        Ok(v) => { assert_eq(v, mixed_in) },
+        Err(_) => { assert_msg(false, "percent_decode failed on mixed_pct") },
+    }
+    match query_unescape(mixed_qry) {
+        Ok(v) => { assert_eq(v, mixed_in) },
+        Err(_) => { assert_msg(false, "query_unescape failed on mixed_qry") },
+    }
+
+    // Uppercase scheme lowercasing and full Url.to_string buffer reuse.
+    match Url.parse("HTTPS://user:pass@EXAMPLE.COM:8443/v1/items?a=1&b=2#top") {
+        Ok(u) => {
+            assert_eq(u.scheme, "https")
+            assert_eq(u.to_string(), "https://user:pass@EXAMPLE.COM:8443/v1/items?a=1&b=2#top")
+        },
+        Err(_) => { assert_msg(false, "Url.parse failed on uppercase scheme URL") },
+    }
+
+    // QueryParams.encode buffer reuse exact equality.
+    let mut qp = QueryParams.new()
+    qp.append("k1", "v 1")
+    qp.append("k2", "a&b")
+    qp.append("k3", "")
+    qp.append("k4", "100%")
+    assert_eq(qp.encode(), "k1=v+1&k2=a%26b&k3=&k4=100%25")
+
+    // Negative paths for invalid percent encoding.
+    match percent_decode("abc%2") {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for truncated escape") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match percent_decode("abc%ZZ") {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for non-hex escape") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match query_unescape("abc%00") {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for NUL escape") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+}
+
+@test("F1/F4: 20B/24B Base64 and 22B/24B Hex SSO boundary exact assertions")
+fn test_sso_boundary_hex_and_base64_exact() {
+    // Base64 20B encoded (<= 23B SSO cap, base == 0): 13B (==), 14B (=), 15B (no pad).
+    let raw_13 = "abcdefghijklm"
+    let b64_20_pad2 = "YWJjZGVmZ2hpamtsbQ=="
+    assert_eq(b64_20_pad2.len(), 20)
+    assert_eq(base64_encode(raw_13), b64_20_pad2)
+    match base64_decode(b64_20_pad2) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 13)
+            assert_eq(bs.as_text(), Some(raw_13))
+            assert_eq(base64_encode_bytes(bs), b64_20_pad2)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 20B (==) SSO boundary") },
+    }
+
+    let raw_14 = "abcdefghijklmn"
+    let b64_20_pad1 = "YWJjZGVmZ2hpamtsbW4="
+    assert_eq(b64_20_pad1.len(), 20)
+    assert_eq(base64_encode(raw_14), b64_20_pad1)
+    match base64_decode(b64_20_pad1) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 14)
+            assert_eq(bs.as_text(), Some(raw_14))
+            assert_eq(base64_encode_bytes(bs), b64_20_pad1)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 20B (=) SSO boundary") },
+    }
+
+    let raw_15 = "abcdefghijklmno"
+    let b64_20_nopad = "YWJjZGVmZ2hpamtsbW5v"
+    assert_eq(b64_20_nopad.len(), 20)
+    assert_eq(base64_encode(raw_15), b64_20_nopad)
+    match base64_decode(b64_20_nopad) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 15)
+            assert_eq(bs.as_text(), Some(raw_15))
+            assert_eq(base64_encode_bytes(bs), b64_20_nopad)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 20B (unpadded) SSO boundary") },
+    }
+
+    // Base64 24B encoded (> 23B SSO cap, heap-backed base != 0): 16B (==), 17B (=), 18B (no pad).
+    let raw_16 = "abcdefghijklmnop"
+    let b64_24_pad2 = "YWJjZGVmZ2hpamtsbW5vcA=="
+    assert_eq(b64_24_pad2.len(), 24)
+    assert_eq(base64_encode(raw_16), b64_24_pad2)
+    match base64_decode(b64_24_pad2) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 16)
+            assert_eq(bs.as_text(), Some(raw_16))
+            assert_eq(base64_encode_bytes(bs), b64_24_pad2)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 24B (==) heap boundary") },
+    }
+
+    let raw_17 = "abcdefghijklmnopq"
+    let b64_24_pad1 = "YWJjZGVmZ2hpamtsbW5vcHE="
+    assert_eq(b64_24_pad1.len(), 24)
+    assert_eq(base64_encode(raw_17), b64_24_pad1)
+    match base64_decode(b64_24_pad1) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 17)
+            assert_eq(bs.as_text(), Some(raw_17))
+            assert_eq(base64_encode_bytes(bs), b64_24_pad1)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 24B (=) heap boundary") },
+    }
+
+    let raw_18 = "abcdefghijklmnopqr"
+    let b64_24_nopad = "YWJjZGVmZ2hpamtsbW5vcHFy"
+    assert_eq(b64_24_nopad.len(), 24)
+    assert_eq(base64_encode(raw_18), b64_24_nopad)
+    match base64_decode(b64_24_nopad) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 18)
+            assert_eq(bs.as_text(), Some(raw_18))
+            assert_eq(base64_encode_bytes(bs), b64_24_nopad)
+        },
+        Err(_) => { assert_msg(false, "base64_decode failed on 24B (unpadded) heap boundary") },
+    }
+
+    // Hex 22B encoded (<= 23B SSO cap, base == 0 -> 11B raw) vs 24B encoded (> 23B -> 12B raw).
+    let raw_11 = "0123456789j"
+    let hex_22_lower = "303132333435363738396a"
+    let hex_22_upper = "303132333435363738396A"
+    assert_eq(hex_22_lower.len(), 22)
+    assert_eq(hex_encode(raw_11), hex_22_lower)
+    match hex_decode(hex_22_upper) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 11)
+            assert_eq(bs.as_text(), Some(raw_11))
+            assert_eq(hex_encode_bytes(bs), hex_22_lower)
+        },
+        Err(_) => { assert_msg(false, "hex_decode failed on 22B SSO boundary") },
+    }
+
+    let raw_12 = "0123456789jk"
+    let hex_24_lower = "303132333435363738396a6b"
+    let hex_24_upper = "303132333435363738396A6B"
+    assert_eq(hex_24_lower.len(), 24)
+    assert_eq(hex_encode(raw_12), hex_24_lower)
+    match hex_decode(hex_24_upper) {
+        Ok(bs) => {
+            assert_eq(bs.len(), 12)
+            assert_eq(bs.as_text(), Some(raw_12))
+            assert_eq(hex_encode_bytes(bs), hex_24_lower)
+        },
+        Err(_) => { assert_msg(false, "hex_decode failed on 24B heap boundary") },
+    }
+}
+
+@test("F4: >256B Hex and Base64 as_text() chunked flush path exact assertions")
+fn test_hex_and_base64_as_text_chunked_flush() {
+    let mut base_256 = ""
+    let mut i: i64 = 0
+    while i < 16 {
+        base_256 = base_256 + "0123456789abcdef"
+        i += 1
+    }
+    let text_257 = base_256 + "Z"
+    let text_300 = base_256 + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefgh"
+    assert_eq(base_256.len(), 256)
+    assert_eq(text_257.len(), 257)
+    assert_eq(text_300.len(), 300)
+
+    let cases: [3]String = [base_256, text_257, text_300]
+    let mut ci: i64 = 0
+    while ci < 3 {
+        let expected = cases[ci]
+        let hex_encoded = hex_encode(expected)
+        match hex_decode(hex_encoded) {
+            Ok(bs_hex) => {
+                assert_eq(bs_hex.len(), expected.len())
+                assert_eq(bs_hex.as_text(), Some(expected))
+            },
+            Err(_) => { assert_msg(false, "hex_decode failed on >=256B payload") },
+        }
+
+        let b64_encoded = base64_encode(expected)
+        match base64_decode(b64_encoded) {
+            Ok(bs_b64) => {
+                assert_eq(bs_b64.len(), expected.len())
+                assert_eq(bs_b64.as_text(), Some(expected))
+            },
+            Err(_) => { assert_msg(false, "base64_decode failed on >=256B payload") },
+        }
+        ci += 1
+    }
+}
+
+@test("F1/F4/F5: ArenaMgr.scoped >=64B and >256B encoding and URL codecs are memory-safe and exact")
+fn test_scoped_arena_large_encoding_and_url_codecs() {
+    let mut payload_80 = ""
+    let mut i: i64 = 0
+    while i < 8 {
+        payload_80 = payload_80 + "0123456789"
+        i += 1
+    }
+    let mut payload_300 = ""
+    i = 0
+    while i < 30 {
+        payload_300 = payload_300 + "abcdefghij"
+        i += 1
+    }
+    let mut url_in_90 = ""
+    let mut url_pct_90 = ""
+    let mut url_qry_90 = ""
+    i = 0
+    while i < 10 {
+        url_in_90 = url_in_90 + "a b+c/d%e"
+        url_pct_90 = url_pct_90 + "a%20b%2Bc%2Fd%25e"
+        url_qry_90 = url_qry_90 + "a+b%2Bc%2Fd%25e"
+        i += 1
+    }
+    let mut url_in_360 = ""
+    let mut url_pct_360 = ""
+    let mut url_qry_360 = ""
+    i = 0
+    while i < 40 {
+        url_in_360 = url_in_360 + "a b+c/d%e"
+        url_pct_360 = url_pct_360 + "a%20b%2Bc%2Fd%25e"
+        url_qry_360 = url_qry_360 + "a+b%2Bc%2Fd%25e"
+        i += 1
+    }
+
+    let expected_hex_80 = hex_encode(payload_80)
+    let expected_b64_80 = base64_encode(payload_80)
+    let expected_hex_300 = hex_encode(payload_300)
+    let expected_b64_300 = base64_encode(payload_300)
+
+    let checked = ArenaMgr.scoped(ByteSize.b(262144), || -> i64 {
+        // 1) snapshot_raw_bytes (>=64B and >256B)
+        let mut raw_80 = Bytes.with_capacity(80)
+        raw_80.set_len(80)
+        let mut raw_80_mut = raw_80.as_mut_slice()
+        let mut k: i64 = 0
+        while k < 80 {
+            raw_80_mut[k] = builtin.truncate[u8](48 + (k % 10))
+            k += 1
+        }
+        let bs_slice_80 = ByteString.from_slice(raw_80.as_slice())
+        assert_eq(bs_slice_80.len(), 80)
+        assert_eq(bs_slice_80.as_text(), Some(payload_80))
+
+        let mut raw_300 = Bytes.with_capacity(300)
+        raw_300.set_len(300)
+        let mut raw_300_mut = raw_300.as_mut_slice()
+        k = 0
+        while k < 300 {
+            raw_300_mut[k] = builtin.truncate[u8](97 + (k % 10))
+            k += 1
+        }
+        let bs_owned_300 = ByteString.from_owned_bytes(raw_300)
+        assert_eq(bs_owned_300.len(), 300)
+        assert_eq(bs_owned_300.as_text(), Some(payload_300))
+
+        // 2) hex_encode_bytes + hex_decode + ByteSource.Hex.as_text() (>=64B and >256B)
+        let hex_80 = hex_encode_bytes(bs_slice_80)
+        assert_eq(hex_80, expected_hex_80)
+        match hex_decode(hex_80) {
+            Ok(dec_hex_80) => {
+                assert_eq(dec_hex_80.len(), 80)
+                assert_eq(dec_hex_80.as_text(), Some(payload_80))
+            },
+            Err(_) => { assert_msg(false, "scoped hex_decode failed on 80B") },
+        }
+
+        let hex_300 = hex_encode_bytes(bs_owned_300)
+        assert_eq(hex_300, expected_hex_300)
+        match hex_decode(hex_300) {
+            Ok(dec_hex_300) => {
+                assert_eq(dec_hex_300.len(), 300)
+                assert_eq(dec_hex_300.as_text(), Some(payload_300))
+            },
+            Err(_) => { assert_msg(false, "scoped hex_decode failed on 300B") },
+        }
+
+        // 3) base64_encode_bytes + base64_decode + ByteSource.Base64.as_text() (>=64B and >256B)
+        let b64_80 = base64_encode_bytes(bs_slice_80)
+        assert_eq(b64_80, expected_b64_80)
+        match base64_decode(b64_80) {
+            Ok(dec_b64_80) => {
+                assert_eq(dec_b64_80.len(), 80)
+                assert_eq(dec_b64_80.as_text(), Some(payload_80))
+            },
+            Err(_) => { assert_msg(false, "scoped base64_decode failed on 80B") },
+        }
+
+        let b64_300 = base64_encode_bytes(bs_owned_300)
+        assert_eq(b64_300, expected_b64_300)
+        match base64_decode(b64_300) {
+            Ok(dec_b64_300) => {
+                assert_eq(dec_b64_300.len(), 300)
+                assert_eq(dec_b64_300.as_text(), Some(payload_300))
+            },
+            Err(_) => { assert_msg(false, "scoped base64_decode failed on 300B") },
+        }
+
+        // 4) percent_encode, percent_decode, query_escape, query_unescape (>=64B and >256B)
+        assert_eq(percent_encode(url_in_90), url_pct_90)
+        assert_eq(query_escape(url_in_90), url_qry_90)
+        match percent_decode(url_pct_90) {
+            Ok(v) => { assert_eq(v, url_in_90) },
+            Err(_) => { assert_msg(false, "scoped percent_decode failed on 90B") },
+        }
+        match query_unescape(url_qry_90) {
+            Ok(v) => { assert_eq(v, url_in_90) },
+            Err(_) => { assert_msg(false, "scoped query_unescape failed on 90B") },
+        }
+
+        assert_eq(percent_encode(url_in_360), url_pct_360)
+        assert_eq(query_escape(url_in_360), url_qry_360)
+        match percent_decode(url_pct_360) {
+            Ok(v) => { assert_eq(v, url_in_360) },
+            Err(_) => { assert_msg(false, "scoped percent_decode failed on 360B") },
+        }
+        match query_unescape(url_qry_360) {
+            Ok(v) => { assert_eq(v, url_in_360) },
+            Err(_) => { assert_msg(false, "scoped query_unescape failed on 360B") },
+        }
+
+        return 1
+    })
+    assert_eq(checked, 1)
+}

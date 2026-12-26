@@ -416,19 +416,52 @@ pub fn ws_encode_frame(mut frame: WsFrame) -> Result[Bytes, WsErr] {
             index += 1
         }
     }
-    let mut index = 0
-    while index < payload_size {
-        let mut byte = frame.payload.at(index) ?? 0
-        if frame.masked {
-            let shift = builtin.truncate[u32]((3 - index % 4) * 8)
-            byte = byte ^ builtin.truncate[u8]((frame.mask_key >> shift) & 255)
-        }
-        output.push_byte(byte) catch {
+    if payload_size > 0 {
+        let payload_start = output.len()
+        output.append(frame.payload.as_slice()) catch {
             output.drop()
             return Err(WsErr.BufferError)
         }
-        index += 1
+        if frame.masked {
+            ws_xor_mask_in_place(output.as_mut_slice(), payload_start, payload_size, frame.mask_key)
+        }
     }
     return Ok(output)
+}
+
+@no_alloc
+@no_suspend
+fn ws_xor_mask_in_place(dst: []mut u8, start: i64, len: i64, mask_key: u32) -> void {
+    let m0 = builtin.truncate[u8]((mask_key >> 24) & 255)
+    let m1 = builtin.truncate[u8]((mask_key >> 16) & 255)
+    let m2 = builtin.truncate[u8]((mask_key >> 8) & 255)
+    let m3 = builtin.truncate[u8](mask_key & 255)
+    let mut i: i64 = 0
+    while i + 8 <= len {
+        let p = start + i
+        dst[p] = dst[p] ^ m0
+        dst[p + 1] = dst[p + 1] ^ m1
+        dst[p + 2] = dst[p + 2] ^ m2
+        dst[p + 3] = dst[p + 3] ^ m3
+        dst[p + 4] = dst[p + 4] ^ m0
+        dst[p + 5] = dst[p + 5] ^ m1
+        dst[p + 6] = dst[p + 6] ^ m2
+        dst[p + 7] = dst[p + 7] ^ m3
+        i += 8
+    }
+    if i + 4 <= len {
+        let p = start + i
+        dst[p] = dst[p] ^ m0
+        dst[p + 1] = dst[p + 1] ^ m1
+        dst[p + 2] = dst[p + 2] ^ m2
+        dst[p + 3] = dst[p + 3] ^ m3
+        i += 4
+    }
+    while i < len {
+        let lane = i & 3
+        let mask = if lane == 0 { m0 } else if lane == 1 { m1 } else if lane == 2 { m2 } else { m3 }
+        dst[start + i] = dst[start + i] ^ mask
+        i += 1
+    }
 }
 

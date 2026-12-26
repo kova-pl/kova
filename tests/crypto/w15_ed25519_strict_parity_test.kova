@@ -1,0 +1,114 @@
+//! Regression tests for Ed25519 strict verification parity across native OpenSSL 3
+//! and the pure-Kova fallback (RFC 8032 strict: canonical encodings, reject 8 pure
+//! small-order points, uncofactored equation [S]B = R + [k]A).
+
+import std.bytes.{Bytes}
+import std.crypto.ed25519.{public_key, sign_bytes, verify_bytes, verify_bytes_pure_for_test}
+import std.encoding.{hex_decode}
+
+fn from_hex(text: String) -> Result[Bytes, i64] {
+    let view = hex_decode(text) catch { return Err(1) }
+    let bytes = view.to_bytes() catch { return Err(2) }
+    return Ok(bytes)
+}
+
+fn assert_both(pk: []u8, msg: []u8, sig: []u8, expected: bool) -> void {
+    let native_ok = verify_bytes(pk, msg, sig)
+    let pure_ok = verify_bytes_pure_for_test(pk, msg, sig)
+    assert_eq(native_ok, expected)
+    assert_eq(pure_ok, expected)
+    assert_eq(native_ok, pure_ok)
+}
+
+@test
+fn ed25519_rejects_all_8_small_order_points_on_both_backends() {
+    let seed = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") catch { assert(false); return }
+    defer seed.drop()
+    let valid_pk = public_key(seed.as_slice()) catch { assert(false); return }
+    defer valid_pk.drop()
+    let msg = "strict-small-order-test"
+    let valid_sig = sign_bytes(seed.as_slice(), msg.as_bytes()) catch { assert(false); return }
+    defer valid_sig.drop()
+
+    assert_both(valid_pk.as_slice(), msg.as_bytes(), valid_sig.as_slice(), true)
+
+    // All 8 pure small-order torsion points on Ed25519 (orders 1, 2, 4, 8)
+    // plus negative-zero encodings for (0, 1) and (0, p - 1).
+    let small_order_hexes: [10]String = [
+        // order 1: (0, 1)
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        // negative zero of (0, 1)
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        // order 2: (0, p - 1)
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // negative zero of (0, p - 1)
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        // order 4: (+sqrt(-1), 0) and (-sqrt(-1), 0)
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        // order 8 pair 1 (+x, -x)
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        // order 8 pair 2 (+x, -x)
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    ]
+
+    let zero_s_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+    let mut i: i64 = 0
+    while i < 10 {
+        let pt = from_hex(small_order_hexes[i]) catch { assert(false); return }
+        defer pt.drop()
+        // Forged signature with R = pt, S = 0, A = pt (satisfies [0]B = R + [k]A if small-order allowed)
+        let sig_both = from_hex(small_order_hexes[i] + zero_s_hex) catch { assert(false); return }
+        defer sig_both.drop()
+        assert_both(pt.as_slice(), msg.as_bytes(), sig_both.as_slice(), false)
+        // Small-order A with valid signature
+        assert_both(pt.as_slice(), msg.as_bytes(), valid_sig.as_slice(), false)
+        // Small-order R with valid public key
+        assert_both(valid_pk.as_slice(), msg.as_bytes(), sig_both.as_slice(), false)
+        i += 1
+    }
+}
+
+@test
+fn ed25519_rejects_non_canonical_y_and_s_on_both_backends() {
+    let seed = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") catch { assert(false); return }
+    defer seed.drop()
+    let valid_pk = public_key(seed.as_slice()) catch { assert(false); return }
+    defer valid_pk.drop()
+    let msg = "canonical-check"
+    let valid_sig = sign_bytes(seed.as_slice(), msg.as_bytes()) catch { assert(false); return }
+    defer valid_sig.drop()
+
+    // Non-canonical y = p (2^255 - 19) and y = 2^255 - 1
+    let non_canon_y1 = from_hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") catch { assert(false); return }
+    defer non_canon_y1.drop()
+    let non_canon_y2 = from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") catch { assert(false); return }
+    defer non_canon_y2.drop()
+    assert_both(non_canon_y1.as_slice(), msg.as_bytes(), valid_sig.as_slice(), false)
+    assert_both(non_canon_y2.as_slice(), msg.as_bytes(), valid_sig.as_slice(), false)
+
+    // Non-canonical S = L (curve order)
+    let r_part = valid_sig.slice_copy(0, 32) catch { assert(false); return }
+    defer r_part.drop()
+    let order_l = from_hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010") catch { assert(false); return }
+    defer order_l.drop()
+    let mut bad_sig = Bytes.try_with_capacity(64) catch { assert(false); return }
+    defer bad_sig.drop()
+    bad_sig.append_bytes(r_part.as_slice()) catch { assert(false); return }
+    bad_sig.append_bytes(order_l.as_slice()) catch { assert(false); return }
+    assert_both(valid_pk.as_slice(), msg.as_bytes(), bad_sig.as_slice(), false)
+}
+
+@test
+fn ed25519_mixed_order_public_key_parity_between_native_and_pure() {
+    // Mixed-order public key A' = A + (0, p - 1) with even challenge k = H(R, A', "msg-0") mod L.
+    // Both Native OpenSSL 3 and pure-Kova RFC 8032 strict verification must agree (true).
+    let pk_mixed = from_hex("ea5ef8400c31ef41e28f22e718b43f66981b29cf645af2a0e223799bedaace47") catch { assert(false); return }
+    defer pk_mixed.drop()
+    let sig = from_hex("17ffad8068dc0de9935d36636f3ad1b5de6de3413b12388e453b05f2a4c1d3db6aac85afb511224335d421cfb6e45d47ece4acdb2e784f8ea0f9efd1b875a905") catch { assert(false); return }
+    defer sig.drop()
+    let msg = "msg-0"
+    assert_both(pk_mixed.as_slice(), msg.as_bytes(), sig.as_slice(), true)
+}

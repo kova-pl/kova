@@ -2,12 +2,15 @@
 
 package std.json
 
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.internal.rt
 import builder
 import cursor
 import document
 
+const JSON_INDENT_SPACES: String = "                                                                "
+const JSON_INDENT_CHUNK: i64 = 64
 const JSON_VALID_HASH_THRESHOLD: i64 = 16
 const JSON_VALID_MAX_PROBES: i64 = 64
 const JSON_VALID_MAX_RESEEDS: i64 = 2
@@ -41,8 +44,9 @@ fn json_write_indent(buffer: i64, depth: i64, indent_spaces: i64) -> void {
     let spaces = if indent_spaces < 0 { 0 } else { indent_spaces }
     let mut remaining = depth * spaces
     while remaining > 0 {
-        unsafe { keel_buf_push_byte(buffer, 32) }
-        remaining -= 1
+        let chunk = if remaining > JSON_INDENT_CHUNK { JSON_INDENT_CHUNK } else { remaining }
+        unsafe { keel_buf_push_text_slice(buffer, JSON_INDENT_SPACES, 0, chunk) }
+        remaining -= chunk
     }
 }
 
@@ -195,15 +199,46 @@ pub fn json_valid(text: String) -> bool {
     }
 }
 
-pub fn json_minify(text: String) -> Result[String, JsonDecodeErr] {
+fn json_format_scratch_budget(text: String) -> ByteSize {
+    let size = unsafe { keel_str_byte_len(text) }
+    let limit = if size <= 0 {
+        1048576
+    } else if size > (9223372036854775807 - 1048576) / 512 {
+        9223372036854775807
+    } else {
+        size * 512 + 1048576
+    }
+    return ByteSize.b(builtin.lossy_to[u64](limit))
+}
+
+fn json_format_in_current(text: String, buffer: i64, pretty: bool, indent_spaces: i64) -> Result[void, JsonDecodeErr] {
     let root = json_document(text) catch error {
         return Err(json_decode_from_path(error))
     }
+    if pretty {
+        json_write_pretty_value(buffer, text, root, 0, indent_spaces)
+        unsafe { keel_buf_push_byte(buffer, 10) }
+    } else {
+        json_write_compact(buffer, text, root)
+    }
+    return Ok(void)
+}
+
+fn json_format_in_scratch(text: String, buffer: i64, pretty: bool, indent_spaces: i64) -> Result[void, JsonDecodeErr] {
+    let Some(scratch) = ArenaMgr.try_create(json_format_scratch_budget(text)) else {
+        json_builder_require(false, "out of memory formatting JSON")
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    defer scratch.destroy()
+    return with (mem: scratch) { json_format_in_current(text, buffer, pretty, indent_spaces) }
+}
+
+pub fn json_minify(text: String) -> Result[String, JsonDecodeErr] {
     let buffer = unsafe { keel_buf_new() }
     json_builder_require(buffer != 0, "out of memory minifying JSON")
     defer { unsafe { keel_buf_free(buffer) } }
-    json_write_compact(buffer, text, root)
-    return Ok(unsafe { keel_buf_as_str(buffer) } + "")
+    json_format_in_scratch(text, buffer, false, 0)?
+    return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
 }
 
 pub fn json_pretty(text: String, indent_spaces: i64) -> Result[String, JsonDecodeErr] {
@@ -212,13 +247,9 @@ pub fn json_pretty(text: String, indent_spaces: i64) -> Result[String, JsonDecod
     if indent_spaces > 64 {
         return Err(JsonDecodeErr.InvalidSyntax)
     }
-    let root = json_document(text) catch error {
-        return Err(json_decode_from_path(error))
-    }
     let buffer = unsafe { keel_buf_new() }
     json_builder_require(buffer != 0, "out of memory formatting JSON")
     defer { unsafe { keel_buf_free(buffer) } }
-    json_write_pretty_value(buffer, text, root, 0, indent_spaces)
-    unsafe { keel_buf_push_byte(buffer, 10) }
-    return Ok(unsafe { keel_buf_as_str(buffer) } + "")
+    json_format_in_scratch(text, buffer, true, indent_spaces)?
+    return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
 }

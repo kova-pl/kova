@@ -1,0 +1,72 @@
+import std.collections.{HashKey}
+import std.collections.cmap.{ConcurrentMap}
+import std.mem.{ArenaMgr}
+
+// Force all keys into a single hash bucket (C >= 32) to exercise collision
+// snapshot, lookup, upsert, remove, and retain paths thoroughly.
+struct CollidingKey {
+    id: i64,
+}
+
+impl HashKey for CollidingKey {
+    @no_suspend
+    fn hash(self) -> i64 { return 42 }
+
+    @no_suspend
+    fn equal(self, other: CollidingKey) -> bool { return self.id == other.id }
+}
+
+@test("ConcurrentMap forced-collision bucket get, insert, remove, upsert, and retain")
+fn test_cmap_forced_collision_bucket() -> void {
+    let map = ConcurrentMap[CollidingKey, i64].with_shards(1)
+    defer map.destroy()
+
+    let arena = ArenaMgr.unbounded()
+    defer arena.destroy()
+    with (mem: arena) {
+        let count: i64 = 40
+        // 1. Insert 40 colliding keys (C = 39 in collision vec + 1 in first)
+        for i in 0..count {
+            let prev = map.insert(CollidingKey { id: i }, i * 10)
+            assert(prev.is_none())
+        }
+
+        // 2. Verify exact lookup for every colliding key and a missing key
+        for i in 0..count {
+            assert_eq(map.get_cloned(CollidingKey { id: i }) ?? -1, i * 10)
+        }
+        assert(map.get_cloned(CollidingKey { id: 999 }).is_none())
+
+        // 3. Upsert existing colliding keys and a brand-new colliding key
+        for i in 0..count {
+            let updated = map.upsert_with(CollidingKey { id: i }, |old| {
+                return (old ?? -1) + 5
+            })
+            assert_eq(updated, i * 10 + 5)
+        }
+        let inserted_new = map.upsert_with(CollidingKey { id: 40 }, |old| {
+            assert(old.is_none())
+            return 405
+        })
+        assert_eq(inserted_new, 405)
+
+        // 4. Remove bucket head (id 0), middle (id 20), and tail (id 40)
+        assert_eq(map.remove(CollidingKey { id: 0 }) ?? -1, 5)
+        assert_eq(map.remove(CollidingKey { id: 20 }) ?? -1, 205)
+        assert_eq(map.remove(CollidingKey { id: 40 }) ?? -1, 405)
+        assert(map.remove(CollidingKey { id: 20 }).is_none())
+
+        // 5. Retain only even ids via snapshot()
+        map.retain(|k, _v| { return k.id % 2 == 0 })
+
+        // 6. Verify exact remaining values across the entire key range
+        for i in 0..41 {
+            let got = map.get_cloned(CollidingKey { id: i })
+            if i == 0 || i == 20 || i == 40 || (i % 2 != 0) {
+                assert(got.is_none())
+            } else {
+                assert_eq(got ?? -1, i * 10 + 5)
+            }
+        }
+    }
+}
