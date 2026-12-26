@@ -138,6 +138,54 @@ class Joint(Acceptance):
         self.assertIn(page["loc"], text)
         self.assertIn("[FAILED] {function}::{goal}".format(**failed), text)
 
+    def assert_bounded_page(self, report, page):
+        self.assertTrue(page["truncated"])
+        for key in ("verdict", "status", "exit_code", "receipt_fresh"):
+            self.assertEqual(page[key], report[key])
+        for key, value in report["summary"].items():
+            if key.startswith("goals_") or key == "skipped_targets":
+                self.assertEqual(page[key], value)
+        self.assertEqual(page["solver_available"], bool(report["solver"]))
+        self.assertEqual(page["export_only"], report["scope"]["export_only"])
+
+    def test_oversized_path(self):
+        # Exercise a long UTF-8 path without requiring Windows long-path support.
+        folder = self.work
+        if os.name != "nt":
+            for _ in range(4):
+                folder /= "目录" * 25
+            folder.mkdir(parents=True)
+        source = folder / "pending.kova"
+        name = "pending_" + ("x" * 900 if os.name == "nt" else "generic")
+        source.write_text(self.rules.read_text(encoding="utf-8") +
+                          f"\n@ensures(r => r == n)\npub fn {name}[T](_tag: T, n: i64) -> i64 {{ return n }}\n",
+                          encoding="utf-8")
+        _, report, (page,) = self.formats("verify", "--emit-only", source)
+        self.assert_bounded_page(report, page)
+        skipped, = report["skipped_targets"]
+        self.assertEqual(page["verdict"], "NOT_CHECKED")
+        self.assertGreater(page["goals_emitted"], 0)
+        self.assertEqual(page["skipped_targets"], 1)
+        self.assertTrue(page["skipped"].startswith("pending_"))
+        self.assertTrue(page["file"].endswith(source.name))
+        self.assertEqual(page["loc"], page["file"] + ":{line}:{col}".format(**skipped))
+
+    def test_oversized_diagnostics(self):
+        missing = "missing-" + "z" * 1500
+        _, report, (page,) = self.formats("verify", "--solver", missing, self.rules, code=2)
+        self.assert_bounded_page(report, page)
+        self.assertFalse(page["solver_available"])
+        self.assertIn("UNAVAILABLE", page["error"])
+        receipt = self.work / "receipt.json"
+        self.invoke(KOVA, "verify", "--emit-only", "--emit-receipt", receipt, self.rules)
+        profile = '变更"\\' * 200
+        _, report, (page,) = self.formats("verify", "--emit-only", "--check-receipt", receipt,
+                                         "--assertion-profile", profile, self.rules, code=11)
+        self.assert_bounded_page(report, page)
+        self.assertEqual(page["verdict"], "STALE")
+        self.assertIn("config_digest", page["stale_reason"])
+        self.assertEqual(page["stale_reason_count"], len(report["stale_reasons"]))
+
     def test_stale_receipt(self):
         source = self.work / self.rules.name
         receipt = self.work / "receipt.json"
