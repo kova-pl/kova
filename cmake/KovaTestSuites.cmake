@@ -1309,6 +1309,20 @@ set_tests_properties(kova_kov2099_iter_adapter_trace PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
+add_test(NAME kova_kov1959_dma_inflight_cancel
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1959_dma_transfer.py")
+set_tests_properties(kova_kov1959_dma_inflight_cancel PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}")
+
+add_test(NAME kova_kov1959_dma_transfer_adapter
+    COMMAND "${_keel_public_exe}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/kov1959_dma_transfer.kova"
+        --sanitize=mem)
+set_tests_properties(kova_kov1959_dma_transfer_adapter PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
 add_test(NAME kova_kov1989_callback_matrix
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov1989_callback_matrix)
 set_tests_properties(kova_kov1989_callback_matrix PROPERTIES
@@ -1503,6 +1517,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_bounded_conc_cancel
         kova_fixed_int_semantics
         kova_fixed_width_numeric_trap_matrix
+        kova_kov2099_iter_adapter_trace
+        kova_kov1959_dma_inflight_cancel
+        kova_kov1959_dma_transfer_adapter
         kova_sim_bounded_conc_cancel_unit
         kova_kov1794_const_match
         kova_kov2035_numeric_typing
@@ -1608,7 +1625,6 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
         kova_kov1923_small_domain_enum
-        kova_kov2099_iter_adapter_trace
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
@@ -1633,20 +1649,6 @@ endforeach()
 
 add_test(NAME kova_kov1953_object_storage
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_events.py")
-
-add_test(NAME kova_kov1959_dma_inflight_cancel
-    COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1959_dma_transfer.py")
-set_tests_properties(kova_kov1959_dma_inflight_cancel PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}")
-
-add_test(NAME kova_kov1959_dma_transfer_adapter
-    COMMAND "${_keel_public_exe}" run
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/kov1959_dma_transfer.kova"
-        --sanitize=mem)
-set_tests_properties(kova_kov1959_dma_transfer_adapter PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
 
 add_test(NAME kova_kov1954_file_completion
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/fs/kov1954_faults.py"
