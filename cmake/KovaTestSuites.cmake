@@ -1345,3 +1345,6 @@ foreach(_keel_test IN LISTS _keel_registered_tests)
         set_property(TEST "${_keel_test}" PROPERTY PROCESSORS 2)
     endif()
 endforeach()
+
+add_test(NAME kova_kov1953_object_storage
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_events.py")
