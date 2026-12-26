@@ -72,6 +72,11 @@ add_test(NAME kova_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
 set_tests_properties(kova_bc04_numeric_rejections PROPERTIES TIMEOUT 120
     ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 
+add_test(NAME kova_kov2065_construction_storage
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/cli/test_kov2065.py" "${_keel_public_exe}")
+set_tests_properties(kova_kov2065_construction_storage PROPERTIES
+    TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
+
 # Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
 # codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
 if(KEEL_CACHE_STAGE1_OBJECTS)
