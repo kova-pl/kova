@@ -17,6 +17,11 @@ ROOT = Path(__file__).resolve().parents[2]
 EXE = ".exe" if os.name == "nt" else ""
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{EXE}")).resolve()
 FALLBACK_RE = re.compile(r"^kova [^\s]+ fallback cgu=([^:\s]+):", re.MULTILINE)
+REMAINDER_FALLBACK_RE = re.compile(
+    r"fallback cgu=[^:\s]+: [^:\s]+_fallback: "
+    r"(?:float remainder|floating-point remainder \(frem\))(?: in [^\r\n]+)?",
+    re.MULTILINE,
+)
 
 PROBE_PROGRAM = """package main
 
@@ -228,6 +233,9 @@ class CguShardDirectFallbackTests(unittest.TestCase):
             run_env = dict(
                 os.environ,
                 KOVA_NO_CACHE="1",
+                KEEL_NO_CACHE="1",
+                KEEL_CGU_CACHE="0",
+                KEEL_GLOBAL_CACHE_DIR=str(work / "keel-cache"),
                 KOVA_DEBUG_BACKEND="direct",
                 KOVA_DIRECT_TRACE="1",
                 KOVA_CGU_MODE="consistent-hash",
@@ -252,6 +260,11 @@ class CguShardDirectFallbackTests(unittest.TestCase):
             self.assertTrue(
                 out_archive.is_file() and out_archive.stat().st_size > 0,
                 f"expected non-empty archive at {out_archive}",
+            )
+            self.assertRegex(
+                run.stderr,
+                REMAINDER_FALLBACK_RE,
+                f"expected direct AArch64/X64 floating-point remainder fallback:\n{run.stderr}",
             )
 
             counts = Counter(FALLBACK_RE.findall(run.stderr))
