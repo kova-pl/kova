@@ -427,7 +427,10 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
                 link = d / "link.kova"
                 target_a.write_text(v1_src, encoding="utf-8")
                 target_b.write_text("package demo\nfn main() -> i64 { return 2 }\n", encoding="utf-8")
-                os.symlink(target_a, link)
+                try:
+                    os.symlink(target_a, link)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"symlink creation unavailable: {exc}")
                 link_uri = link.as_uri()
 
                 proc = subprocess.Popen(
