@@ -1490,6 +1490,11 @@ add_test(NAME kov1912_order_refund
 set_tests_properties(kov1912_order_refund PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
 
+add_test(NAME kov1961_std_api_manifest
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_std_api_manifest.py")
+set_tests_properties(kov1961_std_api_manifest PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+
 add_test(NAME kov1905_trust_manifest
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_trust_manifest.py")
 set_tests_properties(kov1905_trust_manifest PROPERTIES
