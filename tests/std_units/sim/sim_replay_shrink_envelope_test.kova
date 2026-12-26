@@ -1,0 +1,876 @@
+//! KOV-1823 (RFC-0027 Sim + RFC-0037) test suite:
+//! 1. Contract & assertion failure shrinking with exact predicate-identity preservation,
+//!    first-failure latching, and spurious-shrink rejection (different predicate / pass).
+//! 2. Input-sequence delta-debugging shrinker with predicate preservation & baseline checks.
+//! 3. Replay envelope metadata (seed, virtual clock trace, schedule trace, input sequence,
+//!    target platform/arch, verified predicate, uncontrolled_inputs) + bit-identical determinism.
+//! 4. Uncontrolled inputs / unmanaged FFI / wall-clock / OS-RNG honesty & fidelity downgrade.
+//! 5. Nested `with (mem, clock, rng, obs)` capability restoration across normal exit,
+//!    `?` error unwind, early return, panic isolation, partial override, and task/scope cancellation.
+
+import std.collections.{Vec}
+import std.contracts.sim_caps.{
+    active_clock,
+    active_obs,
+    active_rng,
+    obs_record_active,
+}
+import std.err.{isolate}
+import std.os.{host_arch, host_os}
+import std.rand.{next_u64}
+import std.sync.{Channel}
+import std.task.{TaskMgr, is_canceled, scope, with_cancel_shield}
+import std.testing.sim.{
+    CLOCK_ADVANCE,
+    DecisionLog,
+    DecisionLogView,
+    INJECT_CANCEL,
+    NET_DELIVER,
+    NET_DROP,
+    NODE_CRASH,
+    NODE_REBOOT,
+    STEP_TASK,
+}
+import std.testing.sim.contract_bridge.{
+    PredicateGuardHandle,
+    PredicateIdentity,
+    PredicateKind,
+    ShrinkRejectionReason,
+    shrink_rejection_name,
+    shrink_verified_schedule,
+}
+import std.testing.sim.replay.{
+    REPLAY_ENVELOPE_SCHEMA,
+    ReplayEnvelope,
+    ReplayFidelity,
+    ReplayInput,
+    UncontrolledInputKind,
+    replay_fidelity_name,
+    shrink_input_sequence,
+    uncontrolled_kind_name,
+}
+import std.testing.sim.scoped.{
+    SimWorld,
+    clock_cap_slot,
+    obs_cap_slot,
+    rng_cap_slot,
+}
+import std.text.{contains}
+import std.time.{Deadline, Duration, now_mono_ns}
+
+const INV_TARGET_COMMIT: u64 = 8101
+const SITE_TARGET_COMMIT: u64 = 9101
+const INV_SPURIOUS_UNINIT: u64 = 8102
+const SITE_SPURIOUS_UNINIT: u64 = 9102
+const ASSERT_QUORUM_ID: u64 = 8201
+const SITE_ASSERT_QUORUM: u64 = 9201
+
+/// Replay callback with a deliberate spurious-shrink trap:
+/// - `NODE_REBOOT(subject=7)` initializes node 7.
+/// - `NODE_CRASH(subject=7)` crashes node 7 after init.
+/// - `NET_DELIVER(subject=7, value=99)` checks:
+///   1) If node 7 was NEVER initialized (e.g. shrinker tried dropping `NODE_REBOOT`),
+///      fires SPURIOUS assertion `INV_SPURIOUS_UNINIT`!
+///      Even if we continue and also evaluate the target contract, first-failure
+///      latching MUST reject this candidate!
+///   2) If node 7 was initialized AND crashed, fires TARGET contract `INV_TARGET_COMMIT`.
+/// - `NET_DROP(subject=999)` marks the replay illegal (returns 0).
+fn replay_spurious_trap(candidate_handle: i64, ctx: i64, outcome: i64) -> i32 {
+    let guard = PredicateGuardHandle.from_ctx(ctx)
+    guard.begin_replay()
+    let view = DecisionLogView.from_replay(candidate_handle)
+    let sim = SimWorld.seeded(builtin.bitcast[u64](guard.user_ctx()))
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut initialized = false
+        let mut crashed = false
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            let Some(step) = view.get(i) else { return guard.finish_replay(false) }
+            let _ = now_mono_ns()
+            if step.kind == NET_DROP && step.subject == 999 {
+                return guard.finish_replay(false)
+            }
+            if step.kind == NODE_REBOOT && step.subject == 7 {
+                initialized = true
+            } else if step.kind == NODE_CRASH && step.subject == 7 {
+                crashed = true
+            } else if step.kind == NET_DELIVER && step.subject == 7 && step.value == 99 {
+                // Spurious failure if shrinker removes NODE_REBOOT!
+                let sp = guard.check_assert(
+                    initialized,
+                    outcome,
+                    INV_SPURIOUS_UNINIT,
+                    SITE_SPURIOUS_UNINIT,
+                    "node7_initialized_before_deliver",
+                    0,
+                    1,
+                )
+                // Deliberately evaluate the target contract AFTER the spurious failure
+                // to verify first-failure latching prevents overwriting!
+                let tgt = guard.check_contract(
+                    !crashed,
+                    outcome,
+                    INV_TARGET_COMMIT,
+                    SITE_TARGET_COMMIT,
+                    "crashed_node7_must_not_commit",
+                    step.value,
+                    0,
+                )
+                if sp.violated || tgt.violated {
+                    return guard.finish_replay(true)
+                }
+            }
+            i += 1
+        }
+    }
+    return guard.finish_replay(true)
+}
+
+/// Replay callback testing assertion-kind shrinking with cancellation (`INJECT_CANCEL`).
+fn replay_cancel_assertion(candidate_handle: i64, ctx: i64, outcome: i64) -> i32 {
+    let guard = PredicateGuardHandle.from_ctx(ctx)
+    guard.begin_replay()
+    let view = DecisionLogView.from_replay(candidate_handle)
+    let sim = SimWorld.seeded(builtin.bitcast[u64](guard.user_ctx()))
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut cancelled = false
+        let mut steps: u64 = 0
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            let Some(step) = view.get(i) else { return guard.finish_replay(false) }
+            let _ = now_mono_ns()
+            if step.kind == STEP_TASK && step.subject == 3 {
+                steps += step.value
+            } else if step.kind == INJECT_CANCEL && step.subject == 3 {
+                cancelled = true
+            }
+            i += 1
+        }
+        if steps >= 2 {
+            // If cancelled: assertion fails. If NOT cancelled: different (contract) predicate
+            // fails at SAME numeric IDs to prove PredicateKind + label are checked too!
+            if cancelled {
+                let _ = guard.check_assert(
+                    false,
+                    outcome,
+                    ASSERT_QUORUM_ID,
+                    SITE_ASSERT_QUORUM,
+                    "cancelled_task_must_halt",
+                    steps,
+                    2,
+                )
+            } else if steps >= 4 {
+                let _ = guard.check_contract(
+                    false,
+                    outcome,
+                    ASSERT_QUORUM_ID,
+                    SITE_ASSERT_QUORUM,
+                    "different_kind_same_ids",
+                    steps,
+                    4,
+                )
+            }
+        }
+    }
+    return guard.finish_replay(true)
+}
+
+fn build_spurious_trap_log() -> DecisionLog {
+    let log = DecisionLog.new()
+    assert(log.push(CLOCK_ADVANCE, 0, 100))
+    assert(log.push(NET_DROP, 1, 10))
+    assert(log.push(NODE_REBOOT, 7, 1))
+    assert(log.push(CLOCK_ADVANCE, 0, 200))
+    assert(log.push(NET_DROP, 2, 20))
+    assert(log.push(NODE_CRASH, 7, 1))
+    assert(log.push(NET_DROP, 3, 30))
+    assert(log.push(CLOCK_ADVANCE, 0, 300))
+    assert(log.push(NET_DELIVER, 7, 99))
+    assert(log.push(CLOCK_ADVANCE, 0, 400))
+    return log
+}
+
+@test("contract and assertion shrinking preserves exact predicate and rejects spurious shrinks")
+fn test_predicate_preserving_shrink_and_spurious_rejection() -> void {
+    let expected = PredicateIdentity.contract(
+        INV_TARGET_COMMIT,
+        SITE_TARGET_COMMIT,
+        "crashed_node7_must_not_commit",
+    )
+
+    let log_a = build_spurious_trap_log()
+    defer log_a.destroy()
+    let Ok(move verified_a) = shrink_verified_schedule(
+        log_a,
+        4242,
+        expected,
+        4242,
+        replay_spurious_trap,
+    ) else {
+        assert_msg(false, "expected predicate-preserving shrink to succeed")
+        return
+    }
+    defer verified_a.destroy()
+
+    // Must keep NODE_REBOOT + NODE_CRASH + NET_DELIVER (3 steps), NOT drop NODE_REBOOT
+    // (which would trigger INV_SPURIOUS_UNINIT instead of INV_TARGET_COMMIT!).
+    assert_eq(verified_a.original_steps(), 10)
+    assert_eq(verified_a.shrunk_steps(), 3)
+    assert(verified_a.pre_shrink_verified)
+    assert(verified_a.post_shrink_verified)
+    assert(verified_a.predicate_identity_preserved)
+    assert(verified_a.rejected_different_predicate > 0)
+    assert(verified_a.rejected_passing_candidates > 0)
+
+    let v = verified_a.log()
+    let Some(s0) = v.get(0) else { assert(false); return }
+    let Some(s1) = v.get(1) else { assert(false); return }
+    let Some(s2) = v.get(2) else { assert(false); return }
+    assert_eq(s0.kind, NODE_REBOOT)
+    assert_eq(s0.subject, 7)
+    assert_eq(s1.kind, NODE_CRASH)
+    assert_eq(s1.subject, 7)
+    assert_eq(s2.kind, NET_DELIVER)
+    assert_eq(s2.subject, 7)
+    assert_eq(s2.value, 99)
+    assert_eq(verified_a.replay_token(), "sim-v1:8101:9101:10,7,1.9,7,1.6,7,99")
+
+    // Determinism across repeated runs.
+    let log_b = build_spurious_trap_log()
+    defer log_b.destroy()
+    let Ok(move verified_b) = shrink_verified_schedule(
+        log_b,
+        4242,
+        expected,
+        4242,
+        replay_spurious_trap,
+    ) else {
+        assert_msg(false, "expected deterministic second shrink to succeed")
+        return
+    }
+    defer verified_b.destroy()
+    assert_eq(verified_b.shrunk_steps(), verified_a.shrunk_steps())
+    assert_eq(verified_b.transcript_hash(), verified_a.transcript_hash())
+    assert_eq(verified_b.replay_token(), verified_a.replay_token())
+
+    // Assertion-kind shrink with INJECT_CANCEL + same-ID different-kind rejection!
+    let cancel_log = DecisionLog.new()
+    defer cancel_log.destroy()
+    assert(cancel_log.push(STEP_TASK, 3, 2))
+    assert(cancel_log.push(CLOCK_ADVANCE, 0, 50))
+    assert(cancel_log.push(STEP_TASK, 3, 3))
+    assert(cancel_log.push(NET_DROP, 1, 5))
+    assert(cancel_log.push(INJECT_CANCEL, 3, 0))
+    assert(cancel_log.push(CLOCK_ADVANCE, 0, 99))
+
+    let expected_assert = PredicateIdentity.assertion(
+        ASSERT_QUORUM_ID,
+        SITE_ASSERT_QUORUM,
+        "cancelled_task_must_halt",
+    )
+    let Ok(move verified_cancel) = shrink_verified_schedule(
+        cancel_log,
+        5151,
+        expected_assert,
+        5151,
+        replay_cancel_assertion,
+    ) else {
+        assert_msg(false, "expected assertion shrink with INJECT_CANCEL to succeed")
+        return
+    }
+    defer verified_cancel.destroy()
+    assert_eq(verified_cancel.shrunk_steps(), 2)
+    assert(verified_cancel.pre_shrink_verified)
+    assert(verified_cancel.post_shrink_verified)
+    assert(verified_cancel.predicate_identity_preserved)
+    // Dropping INJECT_CANCEL hit the Contract predicate with same numeric IDs -> must be rejected!
+    assert(verified_cancel.rejected_different_predicate > 0)
+    let Some(c0) = verified_cancel.log().get(0) else { assert(false); return }
+    let Some(c1) = verified_cancel.log().get(1) else { assert(false); return }
+    assert_eq(c0.kind, STEP_TASK)
+    assert_eq(c0.value, 2)
+    assert_eq(c1.kind, INJECT_CANCEL)
+
+    // Negative baseline tests:
+    // 1. Baseline passes -> BaselinePassed.
+    let pass_log = DecisionLog.new()
+    defer pass_log.destroy()
+    assert(pass_log.push(NODE_REBOOT, 7, 1))
+    assert(pass_log.push(NET_DELIVER, 7, 99))
+    match shrink_verified_schedule(pass_log, 4242, expected, 4242, replay_spurious_trap) {
+        Ok(move r) => {
+            r.destroy()
+            assert_msg(false, "expected BaselinePassed")
+        },
+        Err(reason) => assert_eq(shrink_rejection_name(reason), "baseline_passed"),
+    }
+
+    // 2. Baseline fails a DIFFERENT predicate -> BaselinePredicateMismatch.
+    let mismatch_log = DecisionLog.new()
+    defer mismatch_log.destroy()
+    assert(mismatch_log.push(NODE_CRASH, 7, 1))
+    assert(mismatch_log.push(NET_DELIVER, 7, 99))
+    match shrink_verified_schedule(mismatch_log, 4242, expected, 4242, replay_spurious_trap) {
+        Ok(move r) => {
+            r.destroy()
+            assert_msg(false, "expected BaselinePredicateMismatch")
+        },
+        Err(reason) => assert_eq(shrink_rejection_name(reason), "baseline_predicate_mismatch"),
+    }
+
+    // 3. Baseline replay is illegal -> BaselineIllegal.
+    let illegal_log = DecisionLog.new()
+    defer illegal_log.destroy()
+    assert(illegal_log.push(NET_DROP, 999, 1))
+    match shrink_verified_schedule(illegal_log, 4242, expected, 4242, replay_spurious_trap) {
+        Ok(move r) => {
+            r.destroy()
+            assert_msg(false, "expected BaselineIllegal")
+        },
+        Err(reason) => assert_eq(shrink_rejection_name(reason), "baseline_illegal"),
+    }
+}
+
+@repr(.c)
+struct FlakyPostCheckState {
+    pub calls: i64,
+    pub skip_on_call: i64,
+}
+
+/// Callback that returns 1 early WITHOUT calling `guard.begin_replay()` on a chosen call
+/// (e.g. Step 3 post-shrink verification), verifying stale `guard.first_failure_*` is cleared.
+fn replay_early_return_without_begin(candidate_handle: i64, ctx: i64, outcome: i64) -> i32 {
+    let guard = PredicateGuardHandle.from_ctx(ctx)
+    let state_addr = guard.user_ctx()
+    let mut call_num: i64 = 0
+    let mut skip_at: i64 = 0
+    unsafe {
+        let st = ptr.from_addr[*mut FlakyPostCheckState](builtin.lossy_to[usize](state_addr))
+        (*st).calls += 1
+        call_num = (*st).calls
+        skip_at = (*st).skip_on_call
+    }
+    if call_num == skip_at {
+        return 1
+    }
+    guard.begin_replay()
+    let view = DecisionLogView.from_replay(candidate_handle)
+    if view.len() >= 1 {
+        let _ = guard.check_contract(
+            false,
+            outcome,
+            INV_TARGET_COMMIT,
+            SITE_TARGET_COMMIT,
+            "crashed_node7_must_not_commit",
+            1,
+            0,
+        )
+    }
+    return guard.finish_replay(true)
+}
+
+@test("post-shrink verification clears stale guard state before independent replay")
+fn test_post_shrink_clears_stale_guard_state() -> void {
+    let expected = PredicateIdentity.contract(
+        INV_TARGET_COMMIT,
+        SITE_TARGET_COMMIT,
+        "crashed_node7_must_not_commit",
+    )
+    let log = DecisionLog.new()
+    defer log.destroy()
+    // Single non-removable NET_DELIVER step:
+    // call 1 = Step 1 baseline, call 2 = Step 2 initial verify, call 3 = Step 2 final verify,
+    // call 4 = Step 3 independent post-shrink verification!
+    assert(log.push(NET_DELIVER, 7, 99))
+    let mut st = FlakyPostCheckState { calls: 0, skip_on_call: 4 }
+    let st_addr = builtin.lossy_to[i64](unsafe { builtin.addr(&st) })
+    match shrink_verified_schedule(log, 123, expected, st_addr, replay_early_return_without_begin) {
+        Ok(move r) => {
+            r.destroy()
+            assert_msg(false, "expected PostShrinkPassed when Step 3 returns without begin_replay")
+        },
+        Err(reason) => assert_eq(shrink_rejection_name(reason), "post_shrink_passed"),
+    }
+    assert_eq(st.calls, 4)
+}
+
+fn eval_input_sequence(inputs: []ReplayInput) -> Option[PredicateIdentity] {
+    let mut armed = false
+    let mut i: i64 = 0
+    while i < inputs.len() {
+        let item = inputs[i]
+        if item.kind == "arm" && item.subject == 1 {
+            armed = true
+        } else if item.kind == "trigger" && item.subject == 1 {
+            if !armed {
+                // Spurious failure if shrinker removes "arm"!
+                return Some(PredicateIdentity.assertion(901, 401, "trigger_without_arm"))
+            }
+            if item.value >= 10 {
+                return Some(PredicateIdentity.contract(902, 402, "armed_trigger_overflow"))
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+@test("input-sequence shrinker preserves exact predicate and minimizes payload values")
+fn test_input_sequence_shrink_preserves_predicate() -> void {
+    let expected = PredicateIdentity.contract(902, 402, "armed_trigger_overflow")
+    let mut seq = Vec[ReplayInput].new()
+    defer seq.drop()
+    seq.push(ReplayInput { seq: 0, kind: "noise", subject: 0, value: 7, detail: "a" })
+    seq.push(ReplayInput { seq: 1, kind: "noise", subject: 2, value: 9, detail: "b" })
+    seq.push(ReplayInput { seq: 2, kind: "arm", subject: 1, value: -50, detail: "guard" })
+    seq.push(ReplayInput { seq: 3, kind: "noise", subject: 3, value: 11, detail: "c" })
+    seq.push(ReplayInput { seq: 4, kind: "trigger", subject: 1, value: 250, detail: "boom" })
+    seq.push(ReplayInput { seq: 5, kind: "noise", subject: 4, value: 12, detail: "d" })
+
+    let Ok(move shrunk) = shrink_input_sequence(seq.as_slice(), expected, eval_input_sequence) else {
+        assert_msg(false, "expected input-sequence shrink to succeed")
+        return
+    }
+    defer shrunk.destroy()
+
+    assert_eq(shrunk.original_len, 6)
+    assert_eq(shrunk.shrunk_len(), 2)
+    assert(shrunk.pre_shrink_verified)
+    assert(shrunk.post_shrink_verified)
+    assert(shrunk.predicate_identity_preserved)
+    assert(shrunk.rejected_different_predicate > 0)
+    assert(shrunk.rejected_passing_candidates > 0)
+
+    let Some(r0) = shrunk.get(0) else { assert(false); return }
+    let Some(r1) = shrunk.get(1) else { assert(false); return }
+    assert_eq(r0.kind, "arm")
+    assert_eq(r0.value, 0)
+    assert_eq(r1.kind, "trigger")
+    assert_eq(r1.value, 10)
+
+    // Negative: passing baseline rejected.
+    let mut clean = Vec[ReplayInput].new()
+    defer clean.drop()
+    clean.push(ReplayInput { seq: 0, kind: "arm", subject: 1, value: 0, detail: "" })
+    clean.push(ReplayInput { seq: 1, kind: "trigger", subject: 1, value: 5, detail: "" })
+    match shrink_input_sequence(clean.as_slice(), expected, eval_input_sequence) {
+        Ok(move r) => {
+            r.destroy()
+            assert_msg(false, "expected BaselinePassed")
+        },
+        Err(reason) => assert_eq(shrink_rejection_name(reason), "baseline_passed"),
+    }
+
+    // Negative: mismatched predicate baseline rejected.
+    let mut wrong = Vec[ReplayInput].new()
+    defer wrong.drop()
+    wrong.push(ReplayInput { seq: 0, kind: "trigger", subject: 1, value: 50, detail: "" })
+    match shrink_input_sequence(wrong.as_slice(), expected, eval_input_sequence) {
+        Ok(move r) => {
+            r.destroy()
+            assert_msg(false, "expected BaselinePredicateMismatch")
+        },
+        Err(reason) => assert_eq(shrink_rejection_name(reason), "baseline_predicate_mismatch"),
+    }
+}
+
+fn run_controlled_envelope(seed: u64) -> String {
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut env = ReplayEnvelope.new(seed)
+        defer env.destroy()
+        with (mem: sim.fault_alloc) {
+            assert(env.audit_active_capabilities("controlled_run"))
+            let t0 = env.record_clock_tick("boot")
+            let r0 = env.record_rng_draw("init_nonce")
+            let _ = env.record_input("cmd", 7, builtin.bitcast[i64](r0 & 0xFFFF), "deliver")
+            let t1 = env.record_clock_tick("commit")
+            assert(t1 > t0)
+            obs_record_active(1, 7, r0)
+            env.attach_sim_world_hash(sim.transcript_hash())
+
+            let expected = PredicateIdentity.contract(
+                INV_TARGET_COMMIT,
+                SITE_TARGET_COMMIT,
+                "crashed_node7_must_not_commit",
+            )
+            let log = build_spurious_trap_log()
+            defer log.destroy()
+            let Ok(move verified) = shrink_verified_schedule(
+                log,
+                seed,
+                expected,
+                builtin.bitcast[i64](seed),
+                replay_spurious_trap,
+            ) else {
+                assert_msg(false, "controlled run shrink failed")
+                return ""
+            }
+            defer verified.destroy()
+            env.attach_verified_shrink(verified)
+
+            assert_eq(env.seed(), seed)
+            assert_eq(env.target_os(), host_os())
+            assert_eq(env.target_arch(), host_arch())
+            assert_eq(env.target_platform(), host_os() + "-" + host_arch())
+            assert(env.is_controlled_sim_deterministic())
+            assert(!env.has_uncontrolled_inputs())
+            // NEVER promise full production deterministic replay!
+            assert(!env.full_production_replay_guaranteed())
+            assert_eq(replay_fidelity_name(env.fidelity()), "controlled_sim_only")
+            let report = env.format_limitations_report()
+            assert(contains(report, "full_production_replay_guaranteed=false"))
+            assert(contains(report, "controlled_sim_only"))
+        }
+        // Serialize OUTSIDE `with (mem: sim.fault_alloc)` (while `sim` and `env` are still
+        // alive) so the returned JSON String lives on the caller's allocator instead of
+        // `sim.fault_alloc` (which `defer sim.destroy()` frees and poisons under --sanitize=mem).
+        return env.to_json()
+    }
+}
+
+@test("replay envelope records complete metadata deterministically and stays honest about scope")
+fn test_replay_envelope_completeness_and_determinism() -> void {
+    let json_a = run_controlled_envelope(0x1234ABCD)
+    let json_b = run_controlled_envelope(0x1234ABCD)
+    assert(json_a != "")
+    assert_eq(json_a, json_b)
+    assert(contains(json_a, REPLAY_ENVELOPE_SCHEMA))
+    assert(contains(json_a, "\"replay_fidelity\":\"controlled_sim_only\""))
+    assert(contains(json_a, "\"full_production_replay_guaranteed\":false"))
+    assert(contains(json_a, "\"target\":\"" + host_os() + "-" + host_arch() + "\""))
+    assert(contains(json_a, "\"identity_preserved\":true"))
+    assert(contains(json_a, "\"uncontrolled_inputs\":[]"))
+    assert(contains(json_a, "sim-v1:8101:9101:10,7,1.9,7,1.6,7,99"))
+}
+
+@test("uncontrolled inputs and unmanaged FFI downgrade replay fidelity and report limitations")
+fn test_uncontrolled_inputs_and_unmanaged_ffi_honesty() -> void {
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    // 1. Unmanaged FFI inside a controlled SimWorld -> UnreproducibleExternal.
+    let sim_ffi = SimWorld.seeded(1001)
+    defer sim_ffi.destroy()
+    with (mem: sim_ffi.fault_alloc, clock: sim_ffi.clock, rng: sim_ffi.rng, obs: sim_ffi.ledger) {
+        let mut env = ReplayEnvelope.new(1001)
+        defer env.destroy()
+        let _ = env.record_clock_tick("before_ffi")
+        env.record_unmanaged_ffi(
+            "libssl::RAND_bytes",
+            "crypto_bridge.kova:88",
+            "direct C FFI call bypasses SimWorld capabilities",
+        )
+        assert(env.has_uncontrolled_inputs())
+        assert_eq(env.uncontrolled_count(), 1)
+        assert(!env.is_controlled_sim_deterministic())
+        assert(!env.full_production_replay_guaranteed())
+        assert_eq(replay_fidelity_name(env.fidelity()), "unreproducible_external")
+        let Some(u0) = env.uncontrolled_at(0) else { assert(false); return }
+        assert_eq(uncontrolled_kind_name(u0.kind), "unmanaged_ffi")
+        assert_eq(u0.symbol, "libssl::RAND_bytes")
+        assert(u0.at_virtual_ns >= 1000001000)
+        let json = env.to_json()
+        assert(contains(json, "\"replay_fidelity\":\"unreproducible_external\""))
+        assert(contains(json, "\"kind\":\"unmanaged_ffi\""))
+        assert(contains(json, "libssl::RAND_bytes"))
+    }
+
+    // 2. Host wall-clock read inside SimWorld -> PartialWithLimitations.
+    let sim_wall = SimWorld.seeded(1002)
+    defer sim_wall.destroy()
+    with (mem: sim_wall.fault_alloc, clock: sim_wall.clock, rng: sim_wall.rng, obs: sim_wall.ledger) {
+        let mut env = ReplayEnvelope.new(1002)
+        defer env.destroy()
+        let _ = env.record_clock_tick("tick0")
+        env.record_wall_clock_access(
+            "std.time.unix_now_secs",
+            "audit_log.kova:42",
+            "wall-clock UTC timestamp is not controlled by virtual clock",
+        )
+        assert_eq(replay_fidelity_name(env.fidelity()), "partial_with_limitations")
+        assert(!env.is_controlled_sim_deterministic())
+        assert(!env.full_production_replay_guaranteed())
+        let lims = env.replay_limitations()
+        defer lims.drop()
+        assert(lims.len() >= 2)
+        let json = env.to_json()
+        assert(contains(json, "\"kind\":\"host_wall_clock\""))
+        assert(contains(json, "std.time.unix_now_secs"))
+    }
+
+    // 3. Unbound capabilities outside `with(...)` auto-detected -> UnreproducibleExternal.
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    let mut unbound_env = ReplayEnvelope.new(1003)
+    defer unbound_env.destroy()
+    assert(!unbound_env.audit_active_capabilities("unbound_entry"))
+    let _ = unbound_env.record_clock_tick("live_clock")
+    let _ = unbound_env.record_rng_draw("live_rng")
+    assert(!unbound_env.clock_managed())
+    assert(!unbound_env.rng_managed())
+    assert(!unbound_env.obs_managed())
+    assert(unbound_env.uncontrolled_count() >= 4)
+    assert_eq(replay_fidelity_name(unbound_env.fidelity()), "unreproducible_external")
+    let report = unbound_env.format_limitations_report()
+    assert(contains(report, "host_monotonic_clock"))
+    assert(contains(report, "host_os_rng"))
+    assert(contains(report, "Unbound clock capability"))
+    assert(contains(report, "Unbound rng capability"))
+
+    // 4. External I/O inside SimWorld -> UnreproducibleExternal.
+    let sim_io = SimWorld.seeded(1004)
+    defer sim_io.destroy()
+    with (mem: sim_io.fault_alloc, clock: sim_io.clock, rng: sim_io.rng, obs: sim_io.ledger) {
+        let mut env = ReplayEnvelope.new(1004)
+        defer env.destroy()
+        env.record_external_io("tcp::connect", "net_client.kova:19", "live OS socket outside SimUniverse")
+        assert_eq(replay_fidelity_name(env.fidelity()), "unreproducible_external")
+    }
+}
+
+fn nested_inner_err(should_fail: bool) -> Result[i64, String] {
+    let inner = SimWorld.seeded(3333)
+    defer inner.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: inner.fault_alloc, clock: inner.clock, rng: inner.rng, obs: inner.ledger) {
+        assert_eq(active_clock().chaos_handle, inner.clock.chaos_handle)
+        let t = now_mono_ns()
+        assert_eq(t, 1000001000)
+        if should_fail {
+            return Err("inner-qmark-unwind")
+        }
+        return Ok(t)
+    }
+}
+
+fn nested_partial_override_err(outer_rng: u64, outer_obs: u64, should_fail: bool) -> Result[i64, String] {
+    let inner_clk = SimWorld.seeded(4444)
+    defer inner_clk.destroy()
+    let clock = clock_cap_slot()
+    with (clock: inner_clk.clock) {
+        assert_eq(active_clock().chaos_handle, inner_clk.clock.chaos_handle)
+        // `rng` and `obs` MUST still be inherited from outer scope!
+        assert_eq(active_rng().chaos_handle, outer_rng)
+        assert_eq(active_obs().chaos_handle, outer_obs)
+        assert_eq(now_mono_ns(), 1000001000)
+        if should_fail {
+            return Err("partial-override-unwind")
+        }
+        return Ok(now_mono_ns())
+    }
+}
+
+fn nested_middle_with_qmark(should_fail: bool) -> Result[i64, String] {
+    let middle = SimWorld.seeded(2222)
+    defer middle.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: middle.fault_alloc, clock: middle.clock, rng: middle.rng, obs: middle.ledger) {
+        let m_t1 = now_mono_ns()
+        assert_eq(m_t1, 1000001000)
+        // Normal exit from inner restores middle.
+        let inner_ok = nested_inner_err(false)?
+        assert_eq(inner_ok, 1000001000)
+        assert_eq(active_clock().chaos_handle, middle.clock.chaos_handle)
+        assert_eq(active_rng().chaos_handle, middle.rng.chaos_handle)
+        assert_eq(active_obs().chaos_handle, middle.ledger.chaos_handle)
+        // Middle clock resumes at dispatch #2!
+        assert_eq(now_mono_ns(), 1000002000)
+
+        // Error unwind from inner via `?` must restore middle (caught locally) AND then
+        // if `should_fail` is true, propagate out of middle to restore outer!
+        let inner_err = nested_inner_err(true)
+        assert(inner_err.is_err())
+        assert_eq(active_clock().chaos_handle, middle.clock.chaos_handle)
+        assert_eq(active_rng().chaos_handle, middle.rng.chaos_handle)
+        assert_eq(active_obs().chaos_handle, middle.ledger.chaos_handle)
+        assert_eq(now_mono_ns(), 1000003000)
+
+        // Propagate `?` directly out of middle `with(...)`!
+        let _ = nested_inner_err(should_fail)?
+        return Ok(now_mono_ns())
+    }
+}
+
+@test("3-level nested with(...) restores outer capabilities on normal, ?, panic, and partial override")
+fn test_nested_with_restoration_normal_error_panic_and_partial() -> void {
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    let outer = SimWorld.seeded(1111)
+    defer outer.destroy()
+
+    with (mem: outer.fault_alloc, clock: outer.clock, rng: outer.rng, obs: outer.ledger) {
+        let outer_clk_h = outer.clock.chaos_handle
+        let outer_rng_h = outer.rng.chaos_handle
+        let outer_obs_h = outer.ledger.chaos_handle
+
+        assert_eq(now_mono_ns(), 1000001000)
+
+        // 1. 3-level nested `?` unwind restores outer exact handles (not host live, not middle/inner!).
+        let err_out = nested_middle_with_qmark(true)
+        assert(err_out.is_err())
+        assert_eq(active_clock().chaos_handle, outer_clk_h)
+        assert_eq(active_rng().chaos_handle, outer_rng_h)
+        assert_eq(active_obs().chaos_handle, outer_obs_h)
+        assert_eq(now_mono_ns(), 1000002000)
+
+        // 2. 3-level nested normal return restores outer exact handles.
+        let ok_out = nested_middle_with_qmark(false)
+        assert(ok_out.is_ok())
+        assert_eq(active_clock().chaos_handle, outer_clk_h)
+        assert_eq(active_rng().chaos_handle, outer_rng_h)
+        assert_eq(active_obs().chaos_handle, outer_obs_h)
+        assert_eq(now_mono_ns(), 1000003000)
+
+        // 3. Partial override `with (clock: ...)` normal & error unwind restore outer clock cleanly.
+        assert(nested_partial_override_err(outer_rng_h, outer_obs_h, false).is_ok())
+        assert_eq(active_clock().chaos_handle, outer_clk_h)
+        assert_eq(active_rng().chaos_handle, outer_rng_h)
+        assert_eq(active_obs().chaos_handle, outer_obs_h)
+
+        assert(nested_partial_override_err(outer_rng_h, outer_obs_h, true).is_err())
+        assert_eq(active_clock().chaos_handle, outer_clk_h)
+        assert_eq(active_rng().chaos_handle, outer_rng_h)
+        assert_eq(active_obs().chaos_handle, outer_obs_h)
+        assert_eq(now_mono_ns(), 1000004000)
+
+        // 4. Nested isolated panic inside inner `with(...)` restores outer exact handles!
+        let iso = isolate(|| -> i64 {
+            let panic_sim = SimWorld.seeded(5555)
+            defer panic_sim.destroy()
+            let clock = clock_cap_slot()
+            let rng = rng_cap_slot()
+            let obs = obs_cap_slot()
+            with (mem: panic_sim.fault_alloc, clock: panic_sim.clock, rng: panic_sim.rng, obs: panic_sim.ledger) {
+                assert_eq(active_clock().chaos_handle, panic_sim.clock.chaos_handle)
+                assert_msg(false, "nested-inner-panic-restore-check")
+            }
+            return 0
+        })
+        assert(iso.is_err())
+        assert_eq(active_clock().chaos_handle, outer_clk_h)
+        assert_eq(active_rng().chaos_handle, outer_rng_h)
+        assert_eq(active_obs().chaos_handle, outer_obs_h)
+        assert_eq(now_mono_ns(), 1000005000)
+    }
+
+    // Outside outer `with(...)`, all capabilities strictly restored to host live.
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+}
+
+fn cancelled_child_inner_with(
+    outer_clk_h: u64,
+    outer_rng_h: u64,
+    outer_obs_h: u64,
+    child_entered: Channel[i64],
+    cancel_armed: Channel[i64],
+) -> Result[i64, String] {
+    // Child inherits outer capabilities cleanly before pushing inner override.
+    assert_eq(active_clock().chaos_handle, outer_clk_h)
+    assert_eq(active_rng().chaos_handle, outer_rng_h)
+    assert_eq(active_obs().chaos_handle, outer_obs_h)
+
+    let inner = SimWorld.seeded(8888)
+    defer inner.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: inner.fault_alloc, clock: inner.clock, rng: inner.rng, obs: inner.ledger) {
+        assert_eq(active_clock().chaos_handle, inner.clock.chaos_handle)
+        assert_eq(now_mono_ns(), 1000001000)
+        child_entered.send(1) catch {}
+        // Wait until parent invokes `group.cancel()` and closes the barrier channel.
+        let _ = cancel_armed.recv() catch { 0 }
+        assert(is_canceled())
+        return Err("canceled-inside-inner-with")
+    }
+}
+
+@test("task scope cancellation unwinds nested with(...) and restores outer capabilities cleanly")
+fn test_task_scope_cancellation_restores_nested_capabilities() -> void {
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    let outer = SimWorld.seeded(7777)
+    defer outer.destroy()
+
+    let child_entered = Channel[i64].create(1)
+    defer child_entered.destroy()
+    let cancel_armed = Channel[i64].create(1)
+    defer cancel_armed.destroy()
+    let child_restored_ok = Channel[i64].create(1)
+    defer child_restored_ok.destroy()
+    let mgr = TaskMgr.isolated(2, 8)
+    defer mgr.destroy()
+
+    with (mem: outer.fault_alloc, clock: outer.clock, rng: outer.rng, obs: outer.ledger) {
+        let outer_clk_h = outer.clock.chaos_handle
+        let outer_rng_h = outer.rng.chaos_handle
+        let outer_obs_h = outer.ledger.chaos_handle
+
+        assert_eq(now_mono_ns(), 1000001000)
+
+        let cancel_outcome = scope[i64](mgr, Deadline.none(), |group| {
+            assert(group.spawn(move || {
+                let inner_res = cancelled_child_inner_with(
+                    outer_clk_h,
+                    outer_rng_h,
+                    outer_obs_h,
+                    child_entered,
+                    cancel_armed,
+                )
+                assert(inner_res.is_err())
+
+                // After unwinding inner `with(...)` under cancellation, child MUST restore outer handles!
+                let restored = active_clock().chaos_handle == outer_clk_h &&
+                    active_rng().chaos_handle == outer_rng_h &&
+                    active_obs().chaos_handle == outer_obs_h
+                with_cancel_shield(Duration.from_ms(500), || {
+                    child_restored_ok.send(if restored { 1 } else { 0 }) catch {}
+                })
+            }).is_ok())
+
+            assert_eq(child_entered.recv() catch { 0 }, 1)
+            group.cancel()
+            cancel_armed.close()
+            return 1
+        })
+        assert(cancel_outcome.is_err())
+        assert(mgr.join(Deadline.none()))
+        assert_eq(child_restored_ok.recv() catch { 0 }, 1)
+
+        // Parent's outer capabilities MUST remain intact after cancelled child scope!
+        assert_eq(active_clock().chaos_handle, outer_clk_h)
+        assert_eq(active_rng().chaos_handle, outer_rng_h)
+        assert_eq(active_obs().chaos_handle, outer_obs_h)
+        assert_eq(now_mono_ns(), 1000002000)
+    }
+
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+}

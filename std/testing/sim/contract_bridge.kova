@@ -1,9 +1,11 @@
-//! Contract violation -> SimUniverse automatic counterexample shrinker bridge (RFC-0027).
+//! Contract and assertion violation -> SimUniverse counterexample shrinker bridge
+//! (RFC-0027 / RFC-0037).
 //!
-//! Captures contract/invariant violations during deterministic simulation replay,
-//! records them into the active `ObsCap` ledger, reports the failure coordinates to
-//! `std.testing.sim.ScheduleShrinker`, and shrinks to a minimal deterministic
-//! reproducing decision schedule for the same seed.
+//! Captures contract, invariant, and assertion violations during deterministic
+//! simulation replay, records them into the active `ObsCap` ledger, enforces
+//! exact failing-predicate identity preservation across shrinking (rejecting
+//! passing candidates and spurious shrinks that fail a different predicate), and
+//! independently verifies pre-shrink vs post-shrink predicate identity.
 
 @experimental(reason: "Test and simulation interfaces may change")
 package std.testing.sim.contract_bridge
@@ -14,11 +16,121 @@ import std.contracts.sim_caps.{
     check_scalar_invariant_oob,
     obs_record_active,
 }
+import std.fmt.{fmt_u64}
+import std.process.{env_get}
 import std.testing.sim.{
     DecisionLog,
+    DecisionLogView,
     ReplayFn,
     ScheduleShrinkResult,
     ScheduleShrinker,
+}
+import std.text.{starts_with}
+
+/// Distinguishes contract, assertion, and invariant predicate failures.
+pub enum PredicateKind {
+    Contract,
+    Assertion,
+    Invariant,
+}
+
+/// Returns the canonical lowercase name for a `PredicateKind`.
+pub fn predicate_kind_name(kind: PredicateKind) -> String {
+    return match kind {
+        PredicateKind.Contract => "contract",
+        PredicateKind.Assertion => "assertion",
+        PredicateKind.Invariant => "invariant",
+    }
+}
+
+/// Returns the stable numeric tag for a `PredicateKind`.
+@no_alloc
+@no_suspend
+pub fn predicate_kind_code(kind: PredicateKind) -> u32 {
+    return match kind {
+        PredicateKind.Contract => 1,
+        PredicateKind.Assertion => 2,
+        PredicateKind.Invariant => 3,
+    }
+}
+
+fn fnv1a_word(initial: u64, word: u64) -> u64 {
+    let mut hash = initial
+    let mut shift: u64 = 0
+    while shift < 64 {
+        hash = (hash ^ ((word >> shift) & 255)).wrapping_mul(1099511628211)
+        shift += 8
+    }
+    return hash
+}
+
+fn fnv1a_bytes(initial: u64, data: []u8) -> u64 {
+    let mut hash = initial
+    let mut i: i64 = 0
+    while i < data.len() {
+        hash = (hash ^ builtin.to[u64](data[i])).wrapping_mul(1099511628211)
+        i += 1
+    }
+    return hash
+}
+
+/// Canonical identity of a failing contract, assertion, or invariant predicate.
+///
+/// Used to guarantee that shrinking preserves the exact same failing predicate
+/// rather than drifting onto a different failure site, kind, or assertion.
+pub struct PredicateIdentity {
+    pub kind: PredicateKind,
+    pub invariant_id: u64,
+    pub fail_site: u64,
+    pub label: String,
+    pub fingerprint: u64,
+}
+
+impl PredicateIdentity {
+    /// Builds a `PredicateIdentity` with a deterministic FNV-1a fingerprint.
+    pub fn new(
+        kind: PredicateKind,
+        invariant_id: u64,
+        fail_site: u64,
+        label: String,
+    ) -> PredicateIdentity {
+        let mut fp: u64 = 14695981039346656037
+        fp = fnv1a_word(fp, builtin.to[u64](predicate_kind_code(kind)))
+        fp = fnv1a_word(fp, invariant_id)
+        fp = fnv1a_word(fp, fail_site)
+        fp = fnv1a_bytes(fp, label.as_bytes())
+        return PredicateIdentity {
+            kind: kind,
+            invariant_id: invariant_id,
+            fail_site: fail_site,
+            label: label,
+            fingerprint: fp,
+        }
+    }
+
+    /// Convenience constructor for a contract predicate.
+    pub fn contract(invariant_id: u64, fail_site: u64, label: String) -> PredicateIdentity {
+        return PredicateIdentity.new(PredicateKind.Contract, invariant_id, fail_site, label)
+    }
+
+    /// Convenience constructor for an assertion predicate.
+    pub fn assertion(assertion_id: u64, fail_site: u64, label: String) -> PredicateIdentity {
+        return PredicateIdentity.new(PredicateKind.Assertion, assertion_id, fail_site, label)
+    }
+
+    /// Convenience constructor for an invariant predicate.
+    pub fn invariant(invariant_id: u64, fail_site: u64, label: String) -> PredicateIdentity {
+        return PredicateIdentity.new(PredicateKind.Invariant, invariant_id, fail_site, label)
+    }
+
+    /// Returns `true` iff `self` and `other` represent the exact same failing predicate.
+    pub fn matches(self, other: PredicateIdentity) -> bool {
+        return predicate_kind_code(self.kind) == predicate_kind_code(other.kind) &&
+            self.invariant_id == other.invariant_id &&
+            self.fail_site == other.fail_site &&
+            self.fingerprint == other.fingerprint &&
+            self.label == other.label
+    }
 }
 
 /// Structured capture of a contract violation observed during simulation replay.
@@ -26,6 +138,15 @@ pub struct ContractViolation {
     pub violated: bool,
     pub invariant_id: u64,
     pub fail_site: u64,
+    pub lhs_val: u64,
+    pub rhs_val: u64,
+    pub transcript_hash: u64,
+}
+
+/// Structured capture of a typed contract/assertion/invariant predicate check.
+pub struct PredicateCheckOutcome {
+    pub violated: bool,
+    pub predicate: PredicateIdentity,
     pub lhs_val: u64,
     pub rhs_val: u64,
     pub transcript_hash: u64,
@@ -40,6 +161,291 @@ pub struct ContractShrinkSummary {
     pub shrunk_steps: i64,
     pub candidates_tested: i64,
     pub transcript_hash: u64,
+}
+
+/// Reason a predicate-preserving shrink run rejected the baseline or minimized schedule.
+pub enum ShrinkRejectionReason {
+    BaselinePassed,
+    BaselineIllegal,
+    BaselinePredicateMismatch,
+    ShrinkFailed,
+    PostShrinkPassed,
+    PostShrinkPredicateDiverged,
+}
+
+/// Returns a canonical string slug for a `ShrinkRejectionReason`.
+pub fn shrink_rejection_name(reason: ShrinkRejectionReason) -> String {
+    return match reason {
+        ShrinkRejectionReason.BaselinePassed => "baseline_passed",
+        ShrinkRejectionReason.BaselineIllegal => "baseline_illegal",
+        ShrinkRejectionReason.BaselinePredicateMismatch => "baseline_predicate_mismatch",
+        ShrinkRejectionReason.ShrinkFailed => "shrink_failed",
+        ShrinkRejectionReason.PostShrinkPassed => "post_shrink_passed",
+        ShrinkRejectionReason.PostShrinkPredicateDiverged => "post_shrink_predicate_diverged",
+    }
+}
+
+/// Internal POD state threaded via `replay_ctx` during `shrink_verified_schedule`.
+///
+/// Enforces first-failure latching so a later matching failure in the same replay
+/// can never mask an earlier spurious failure of a different predicate.
+@repr(.c)
+pub struct PredicateShrinkGuard {
+    pub user_ctx: i64,
+    pub expected_kind_code: u32,
+    pub _pad0: u32,
+    pub expected_invariant_id: u64,
+    pub expected_fail_site: u64,
+    pub expected_fingerprint: u64,
+    pub first_failure_recorded: u32,
+    pub first_failure_kind_code: u32,
+    pub first_failure_invariant_id: u64,
+    pub first_failure_fail_site: u64,
+    pub first_failure_fingerprint: u64,
+    pub total_replays: i64,
+    pub matching_replays: i64,
+    pub rejected_different_predicate: i64,
+    pub rejected_passing_candidates: i64,
+    pub rejected_illegal_replays: i64,
+}
+
+/// Safe replay-callback handle wrapping the `replay_ctx` pointer passed by
+/// `shrink_verified_schedule`.
+pub struct PredicateGuardHandle {
+    ptr_addr: i64,
+}
+
+impl PredicateGuardHandle {
+    /// Wraps the `replay_ctx` argument supplied to a `ReplayFn` invoked by
+    /// `shrink_verified_schedule`.
+    pub fn from_ctx(ctx: i64) -> PredicateGuardHandle {
+        return PredicateGuardHandle { ptr_addr: ctx }
+    }
+
+    /// Returns the caller-supplied `user_ctx` value carried by the guard.
+    pub fn user_ctx(self) -> i64 {
+        if self.ptr_addr == 0 {
+            return 0
+        }
+        unsafe {
+            let guard = ptr.from_addr[*mut PredicateShrinkGuard](builtin.lossy_to[usize](self.ptr_addr))
+            return (*guard).user_ctx
+        }
+    }
+
+    /// Resets per-replay first-failure latching at the start of a `ReplayFn`.
+    pub fn begin_replay(self) -> void {
+        if self.ptr_addr == 0 {
+            return
+        }
+        unsafe {
+            let guard = ptr.from_addr[*mut PredicateShrinkGuard](builtin.lossy_to[usize](self.ptr_addr))
+            (*guard).first_failure_recorded = 0
+            (*guard).first_failure_kind_code = 0
+            (*guard).first_failure_invariant_id = 0
+            (*guard).first_failure_fail_site = 0
+            (*guard).first_failure_fingerprint = 0
+            (*guard).total_replays += 1
+        }
+    }
+
+    /// Evaluates a typed predicate under the guard.
+    ///
+    /// Only the FIRST failure in a replay is latched. If that first failure matches
+    /// the expected `PredicateIdentity` (kind, invariant_id, fail_site, fingerprint),
+    /// it is reported to `ScheduleShrinker`. Otherwise it is counted as a spurious
+    /// different-predicate rejection and withheld from `outcome` so the shrinker
+    /// strictly rejects the candidate.
+    pub fn check_predicate(
+        self,
+        cond: bool,
+        outcome: i64,
+        predicate: PredicateIdentity,
+        lhs_val: u64,
+        rhs_val: u64,
+    ) -> PredicateCheckOutcome {
+        let obs = active_obs()
+        let hash = obs.replay_hash()
+        let snap = check_scalar_invariant_oob(
+            cond,
+            builtin.truncate[u32](predicate.fail_site),
+            0,
+            0,
+            hash,
+            lhs_val,
+            rhs_val,
+        )
+        if !snap.triggered {
+            return PredicateCheckOutcome {
+                violated: false,
+                predicate: predicate,
+                lhs_val: lhs_val,
+                rhs_val: rhs_val,
+                transcript_hash: hash,
+            }
+        }
+        obs_record_active(OBS_EVENT_CONTRACT_VIOLATION, predicate.invariant_id, predicate.fail_site)
+        let kcode = predicate_kind_code(predicate.kind)
+        if self.ptr_addr != 0 {
+            unsafe {
+                let guard = ptr.from_addr[*mut PredicateShrinkGuard](builtin.lossy_to[usize](self.ptr_addr))
+                if (*guard).first_failure_recorded == 0 {
+                    (*guard).first_failure_recorded = 1
+                    (*guard).first_failure_kind_code = kcode
+                    (*guard).first_failure_invariant_id = predicate.invariant_id
+                    (*guard).first_failure_fail_site = predicate.fail_site
+                    (*guard).first_failure_fingerprint = predicate.fingerprint
+                    let exact_match = kcode == (*guard).expected_kind_code &&
+                        predicate.invariant_id == (*guard).expected_invariant_id &&
+                        predicate.fail_site == (*guard).expected_fail_site &&
+                        predicate.fingerprint == (*guard).expected_fingerprint
+                    if exact_match {
+                        ScheduleShrinker.report_failure(outcome, predicate.invariant_id, predicate.fail_site)
+                    } else {
+                        (*guard).rejected_different_predicate += 1
+                    }
+                }
+            }
+        } else {
+            ScheduleShrinker.report_failure(outcome, predicate.invariant_id, predicate.fail_site)
+        }
+        return PredicateCheckOutcome {
+            violated: true,
+            predicate: predicate,
+            lhs_val: lhs_val,
+            rhs_val: rhs_val,
+            transcript_hash: active_obs().replay_hash(),
+        }
+    }
+
+    /// Evaluates a contract predicate under the guard.
+    pub fn check_contract(
+        self,
+        cond: bool,
+        outcome: i64,
+        invariant_id: u64,
+        fail_site: u64,
+        label: String,
+        lhs_val: u64,
+        rhs_val: u64,
+    ) -> PredicateCheckOutcome {
+        let pred = PredicateIdentity.contract(invariant_id, fail_site, label)
+        return self.check_predicate(cond, outcome, pred, lhs_val, rhs_val)
+    }
+
+    /// Evaluates an assertion predicate under the guard.
+    pub fn check_assert(
+        self,
+        cond: bool,
+        outcome: i64,
+        assertion_id: u64,
+        fail_site: u64,
+        label: String,
+        lhs_val: u64,
+        rhs_val: u64,
+    ) -> PredicateCheckOutcome {
+        let pred = PredicateIdentity.assertion(assertion_id, fail_site, label)
+        return self.check_predicate(cond, outcome, pred, lhs_val, rhs_val)
+    }
+
+    /// Finalizes a `ReplayFn` execution and returns `1` for legal replay or `0`
+    /// for illegal replay while accounting for passing vs matching candidates.
+    pub fn finish_replay(self, legal: bool) -> i32 {
+        if self.ptr_addr == 0 {
+            return if legal { 1 } else { 0 }
+        }
+        unsafe {
+            let guard = ptr.from_addr[*mut PredicateShrinkGuard](builtin.lossy_to[usize](self.ptr_addr))
+            if !legal {
+                (*guard).rejected_illegal_replays += 1
+                return 0
+            }
+            if (*guard).first_failure_recorded == 0 {
+                (*guard).rejected_passing_candidates += 1
+                return 1
+            }
+            let exact_match = (*guard).first_failure_kind_code == (*guard).expected_kind_code &&
+                (*guard).first_failure_invariant_id == (*guard).expected_invariant_id &&
+                (*guard).first_failure_fail_site == (*guard).expected_fail_site &&
+                (*guard).first_failure_fingerprint == (*guard).expected_fingerprint
+            if exact_match {
+                (*guard).matching_replays += 1
+            }
+        }
+        return 1
+    }
+}
+
+/// Verified minimized counterexample schedule with pre-shrink and post-shrink
+/// predicate-identity attestation.
+@unique
+pub struct VerifiedContractShrink {
+    result: ScheduleShrinkResult,
+    pub seed: u64,
+    pub expected_predicate: PredicateIdentity,
+    pub pre_shrink_verified: bool,
+    pub post_shrink_verified: bool,
+    pub predicate_identity_preserved: bool,
+    pub rejected_different_predicate: i64,
+    pub rejected_passing_candidates: i64,
+    pub rejected_illegal_replays: i64,
+}
+
+impl VerifiedContractShrink {
+    /// Returns a borrowed view of the minimized reproducing decision schedule.
+    pub fn log(self) -> DecisionLogView {
+        return self.result.log()
+    }
+
+    /// Returns the number of steps before shrinking.
+    pub fn original_steps(self) -> i64 {
+        return self.result.original_steps()
+    }
+
+    /// Returns the number of steps after shrinking.
+    pub fn shrunk_steps(self) -> i64 {
+        return self.result.shrunk_steps()
+    }
+
+    /// Returns the number of candidate schedules evaluated by the shrinker.
+    pub fn candidates_tested(self) -> i64 {
+        return self.result.candidates_tested()
+    }
+
+    /// Returns the deterministic transcript hash of the minimized schedule.
+    pub fn transcript_hash(self) -> u64 {
+        return self.result.transcript_hash()
+    }
+
+    /// Returns the CLI `--replay` token (`sim-v1:...`) for the minimized schedule.
+    pub fn replay_token(self) -> String {
+        return self.result.replay_token(
+            self.expected_predicate.invariant_id,
+            self.expected_predicate.fail_site,
+        )
+    }
+
+    /// Explicitly destroys the owned `ScheduleShrinkResult`.
+    pub fn destroy(move self) -> void {
+        self.drop()
+    }
+}
+
+impl Drop for VerifiedContractShrink {
+    fn drop(move self) -> void {
+        let VerifiedContractShrink {
+            result: move result,
+            seed: _,
+            expected_predicate: _,
+            pre_shrink_verified: _,
+            post_shrink_verified: _,
+            predicate_identity_preserved: _,
+            rejected_different_predicate: _,
+            rejected_passing_candidates: _,
+            rejected_illegal_replays: _,
+        } = move self
+        result.destroy()
+    }
 }
 
 /// Checks a contract condition inside a `ScheduleShrinker` replay callback.
@@ -89,6 +495,62 @@ pub fn check_sim_contract(
     }
 }
 
+/// Checks an assertion predicate inside a `ScheduleShrinker` replay callback.
+///
+/// When `cond` is `false`, records the violation in `active_obs()` and reports
+/// `(assertion_id, fail_site)` to `ScheduleShrinker`.
+pub fn check_sim_assert(
+    cond: bool,
+    outcome: i64,
+    assertion_id: u64,
+    fail_site: u64,
+    label: String,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> PredicateCheckOutcome {
+    let pred = PredicateIdentity.assertion(assertion_id, fail_site, label)
+    return check_sim_predicate(cond, outcome, pred, lhs_val, rhs_val)
+}
+
+/// Checks a typed `PredicateIdentity` inside a `ScheduleShrinker` replay callback.
+pub fn check_sim_predicate(
+    cond: bool,
+    outcome: i64,
+    predicate: PredicateIdentity,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> PredicateCheckOutcome {
+    let obs = active_obs()
+    let hash = obs.replay_hash()
+    let snap = check_scalar_invariant_oob(
+        cond,
+        builtin.truncate[u32](predicate.fail_site),
+        0,
+        0,
+        hash,
+        lhs_val,
+        rhs_val,
+    )
+    if !snap.triggered {
+        return PredicateCheckOutcome {
+            violated: false,
+            predicate: predicate,
+            lhs_val: lhs_val,
+            rhs_val: rhs_val,
+            transcript_hash: hash,
+        }
+    }
+    obs_record_active(OBS_EVENT_CONTRACT_VIOLATION, predicate.invariant_id, predicate.fail_site)
+    ScheduleShrinker.report_failure(outcome, predicate.invariant_id, predicate.fail_site)
+    return PredicateCheckOutcome {
+        violated: true,
+        predicate: predicate,
+        lhs_val: lhs_val,
+        rhs_val: rhs_val,
+        transcript_hash: active_obs().replay_hash(),
+    }
+}
+
 /// Shrinks a failing simulation decision log to a minimal deterministic
 /// counterexample schedule reproducing `(invariant_id, fail_site)`.
 pub fn shrink_contract_counterexample(
@@ -99,6 +561,145 @@ pub fn shrink_contract_counterexample(
     replay_ctx: i64,
 ) -> Option[ScheduleShrinkResult] {
     return ScheduleShrinker.shrink(log, invariant_id, fail_site, replay, replay_ctx)
+}
+
+fn guard_matches_expected(guard: PredicateShrinkGuard) -> bool {
+    return guard.first_failure_recorded == 1 &&
+        guard.first_failure_kind_code == guard.expected_kind_code &&
+        guard.first_failure_invariant_id == guard.expected_invariant_id &&
+        guard.first_failure_fail_site == guard.expected_fail_site &&
+        guard.first_failure_fingerprint == guard.expected_fingerprint
+}
+
+/// Shrinks a failing decision schedule while strictly verifying pre-shrink and
+/// post-shrink predicate identity preservation.
+///
+/// The `replay` callback MUST wrap its `ctx` parameter using
+/// `PredicateGuardHandle.from_ctx(ctx)`, invoke `guard.begin_replay()`, evaluate
+/// contracts/assertions via `guard.check_contract(...)` / `guard.check_assert(...)`
+/// / `guard.check_predicate(...)`, and return `guard.finish_replay(legal)`.
+pub fn shrink_verified_schedule(
+    log: DecisionLog,
+    seed: u64,
+    expected: PredicateIdentity,
+    user_ctx: i64,
+    replay: ReplayFn,
+) -> Result[VerifiedContractShrink, ShrinkRejectionReason] {
+    let mut guard = PredicateShrinkGuard {
+        user_ctx: user_ctx,
+        expected_kind_code: predicate_kind_code(expected.kind),
+        _pad0: 0,
+        expected_invariant_id: expected.invariant_id,
+        expected_fail_site: expected.fail_site,
+        expected_fingerprint: expected.fingerprint,
+        first_failure_recorded: 0,
+        first_failure_kind_code: 0,
+        first_failure_invariant_id: 0,
+        first_failure_fail_site: 0,
+        first_failure_fingerprint: 0,
+        total_replays: 0,
+        matching_replays: 0,
+        rejected_different_predicate: 0,
+        rejected_passing_candidates: 0,
+        rejected_illegal_replays: 0,
+    }
+    let guard_addr = builtin.lossy_to[i64](unsafe { builtin.addr(&guard) })
+
+    // When `kova test --replay sim-v1:<invariant_id>:<fail_site>:...` is active for this
+    // predicate, `ScheduleShrinker.shrink` replays the decoded CLI token instead of the
+    // default `log`. Bypass Step 1 on the unrelated default `log` so `--replay` works even
+    // when the default test log passes, while still enforcing guard validation in Step 2
+    // and independent post-shrink verification in Step 3.
+    let replay_prefix = "sim-v1:" + fmt_u64(expected.invariant_id) + ":" + fmt_u64(expected.fail_site) + ":"
+    let replay_env = env_get("KOVA_TEST_REPLAY") ?? { "" }
+    let replay_mode = starts_with(replay_env, replay_prefix)
+
+    let mut pre_kind_code = predicate_kind_code(expected.kind)
+    let mut pre_inv = expected.invariant_id
+    let mut pre_site = expected.fail_site
+    let mut pre_fp = expected.fingerprint
+
+    if !replay_mode {
+        // 1. Pre-shrink baseline replay: verify the unshrunk log fails the EXACT expected predicate.
+        let pre_legal = unsafe { replay(log.raw_handle(), guard_addr, 0) }
+        if pre_legal != 1 {
+            return Err(ShrinkRejectionReason.BaselineIllegal)
+        }
+        if guard.first_failure_recorded == 0 {
+            return Err(ShrinkRejectionReason.BaselinePassed)
+        }
+        if !guard_matches_expected(guard) {
+            return Err(ShrinkRejectionReason.BaselinePredicateMismatch)
+        }
+        pre_kind_code = guard.first_failure_kind_code
+        pre_inv = guard.first_failure_invariant_id
+        pre_site = guard.first_failure_fail_site
+        pre_fp = guard.first_failure_fingerprint
+    }
+
+    // Reset latched state and counters so Step 2 starts clean and statistics exclude Step 1.
+    guard.first_failure_recorded = 0
+    guard.first_failure_kind_code = 0
+    guard.first_failure_invariant_id = 0
+    guard.first_failure_fail_site = 0
+    guard.first_failure_fingerprint = 0
+    guard.total_replays = 0
+    guard.matching_replays = 0
+    guard.rejected_different_predicate = 0
+    guard.rejected_passing_candidates = 0
+    guard.rejected_illegal_replays = 0
+
+    // 2. Run ScheduleShrinker with guard enforcing first-failure exact predicate matching.
+    let Some(move shrunk) = ScheduleShrinker.shrink(
+        log,
+        expected.invariant_id,
+        expected.fail_site,
+        replay,
+        guard_addr,
+    ) else {
+        return Err(ShrinkRejectionReason.ShrinkFailed)
+    }
+
+    // Snapshot shrink rejection statistics before running independent post-shrink verification.
+    let rej_diff = guard.rejected_different_predicate
+    let rej_pass = guard.rejected_passing_candidates
+    let rej_illegal = guard.rejected_illegal_replays
+
+    // 3. Independent post-shrink verification: clear latched first-failure fields first so a
+    //    callback returning early before `guard.begin_replay()` cannot inherit Step 2 state,
+    //    then confirm the minimized schedule still fails the exact same predicate as pre-shrink.
+    guard.first_failure_recorded = 0
+    guard.first_failure_kind_code = 0
+    guard.first_failure_invariant_id = 0
+    guard.first_failure_fail_site = 0
+    guard.first_failure_fingerprint = 0
+
+    let post_legal = unsafe { replay(shrunk.log().raw_handle(), guard_addr, 0) }
+    if post_legal != 1 || guard.first_failure_recorded == 0 {
+        shrunk.destroy()
+        return Err(ShrinkRejectionReason.PostShrinkPassed)
+    }
+    let same_as_pre = guard.first_failure_kind_code == pre_kind_code &&
+        guard.first_failure_invariant_id == pre_inv &&
+        guard.first_failure_fail_site == pre_site &&
+        guard.first_failure_fingerprint == pre_fp &&
+        guard_matches_expected(guard)
+    if !same_as_pre {
+        shrunk.destroy()
+        return Err(ShrinkRejectionReason.PostShrinkPredicateDiverged)
+    }
+
+    return Ok(VerifiedContractShrink {
+        result: move shrunk,
+        seed: seed,
+        expected_predicate: expected,
+        pre_shrink_verified: true,
+        post_shrink_verified: true,
+        predicate_identity_preserved: true,
+        rejected_different_predicate: rej_diff,
+        rejected_passing_candidates: rej_pass,
+        rejected_illegal_replays: rej_illegal,
+    })
 }
 
 /// Builds a summary snapshot from a verified `ScheduleShrinkResult`.
