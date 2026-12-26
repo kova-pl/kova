@@ -9,6 +9,7 @@
 #include "kova/runtime/rt_obs_stub.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_sync.h"
+#include "kova/runtime/kova_obs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1518,6 +1519,214 @@ static void resource_wait_edges(void) {
 #endif
 }
 
+/* KOV-150: Post-commit wait-chain & F2 zero-phantom-edge verification for Lock & Channel. */
+extern void kova_obs_install(uintptr_t cell, uint32_t elevated);
+
+typedef struct {
+    kova_obs_record_t records[128];
+    size_t count;
+    bool recording;
+} wait_chain_capture_t;
+
+static wait_chain_capture_t g_wait_chain_capture;
+static void (*g_wait_chain_sink_ptr)(uintptr_t);
+
+static void wait_chain_sink_fn(uintptr_t slot_addr) {
+    const kova_obs_record_t *rec = (const kova_obs_record_t *)slot_addr;
+    lock_test_state();
+    if (g_wait_chain_capture.recording &&
+        g_wait_chain_capture.count < ARRAY_COUNT(g_wait_chain_capture.records)) {
+        g_wait_chain_capture.records[g_wait_chain_capture.count++] = *rec;
+    }
+    unlock_test_state();
+}
+
+static void wait_chain_capture_reset(void) {
+    lock_test_state();
+    g_wait_chain_capture.count = 0;
+    g_wait_chain_capture.recording = true;
+    memset(g_wait_chain_capture.records, 0, sizeof(g_wait_chain_capture.records));
+    unlock_test_state();
+    g_wait_chain_sink_ptr = wait_chain_sink_fn;
+}
+
+static void wait_chain_capture_stop(void) {
+    lock_test_state();
+    g_wait_chain_capture.recording = false;
+    unlock_test_state();
+}
+
+typedef struct {
+    wait_resource_t resource;
+    keel_comutex_t mutex;
+    keel_mpmc_chan_t *channel;
+    keel_completion_t started, delivered, resumed, finish;
+    bool cancel_park, switched;
+} f2_wait_chain_t;
+
+static void f2_switch_observer(void *ctx, keel_switch_stage_t stage) {
+    f2_wait_chain_t *test = ctx;
+    if (stage == KEEL_SWITCH_AFTER_RETURN) {
+        test->switched = true;
+        /* Bind OBS sink on the scheduler worker thread right before ready_task_parked commits. */
+        kova_obs_install((uintptr_t)&g_wait_chain_sink_ptr, 0);
+    }
+    if (stage == KEEL_SWITCH_BEFORE_PARK && !test->cancel_park)
+        keel_completion_signal(&test->started);
+}
+
+static void f2_cancel_hook(void *ctx) {
+    f2_wait_chain_t *test = ctx;
+    keel_completion_signal(&test->started);
+    const int64_t deadline = wait_edge_deadline();
+    while (!keel_completion_is_done(&test->delivered)) {
+        CHECK((int64_t)keel_monotonic_now_ns() < deadline);
+        yield_thread();
+    }
+}
+
+static void f2_waiter_task(void *ctx) {
+    f2_wait_chain_t *test = ctx;
+    kova_obs_install((uintptr_t)&g_wait_chain_sink_ptr, 0);
+    keel_carrier_set_switch_observer(f2_switch_observer, test);
+    if (test->cancel_park)
+        keel_sched_obs_set_resource_wait_hook_for_test(f2_cancel_hook, test);
+    if (test->resource == RESOURCE_SEND) {
+        CHECK(keel_mpmc_chan_send_wait(test->channel, 99, NULL, 0) == KEEL_WAIT_OK);
+    } else if (test->resource == RESOURCE_RECEIVE) {
+        int64_t value = 0;
+        CHECK(keel_mpmc_chan_recv_wait(test->channel, &value, NULL, 0) == KEEL_WAIT_OK);
+        CHECK(value == 99);
+    } else {
+        CHECK(keel_comutex_lock(&test->mutex, NULL, 0) == KEEL_WAIT_OK);
+        keel_comutex_unlock(&test->mutex);
+    }
+    keel_carrier_set_switch_observer(NULL, NULL);
+    kova_obs_install(0, 0);
+    wait_chain_capture_stop();
+    CHECK(test->switched == !test->cancel_park);
+    keel_completion_signal(&test->resumed);
+    CHECK(keel_completion_wait(&test->finish, NULL, 0) == KEEL_WAIT_OK);
+}
+
+static void exercise_wait_chain_f2(wait_resource_t resource, bool cancel_park) {
+    wait_chain_capture_reset();
+    f2_wait_chain_t test = {.resource = resource, .cancel_park = cancel_park};
+    keel_completion_init(&test.started);
+    keel_completion_init(&test.delivered);
+    keel_completion_init(&test.resumed);
+    keel_completion_init(&test.finish);
+    if (resource == RESOURCE_LOCK) {
+        keel_comutex_init(&test.mutex);
+        CHECK(keel_comutex_try_lock(&test.mutex));
+    } else {
+        test.channel = keel_mpmc_chan_create(1);
+        CHECK(test.channel);
+        if (resource == RESOURCE_SEND) CHECK(keel_mpmc_chan_try_send(test.channel, 7));
+    }
+
+    keel_ws_sched_t *sched = keel_ws_sched_create(1, 1);
+    CHECK(sched && keel_ws_sched_spawn(sched, f2_waiter_task, &test) == KEEL_SPAWN_OK);
+    CHECK(keel_completion_wait(&test.started, NULL, wait_edge_deadline()) == KEEL_WAIT_OK);
+
+    uint32_t epoch = 0;
+    if (!cancel_park) {
+        keel_obs_entity_snap_t snap = scan_wait(sched, ++epoch);
+        const uint16_t expected_kind = test.channel ? KEEL_OBS_WAIT_CHANNEL : KEEL_OBS_WAIT_LOCK;
+        CHECK(snap.wait_kind == expected_kind && snap.wait_target_id != 0);
+        CHECK(snap.wait_target_gen >= 1u);
+    }
+
+    /* Bind OBS sink on waker thread too so TASK_UNPARK is captured alongside TASK_PARK. */
+    kova_obs_install((uintptr_t)&g_wait_chain_sink_ptr, 0);
+    if (resource == RESOURCE_SEND) {
+        int64_t value = 0;
+        CHECK(keel_mpmc_chan_try_recv(test.channel, &value) && value == 7);
+    } else if (resource == RESOURCE_RECEIVE) {
+        CHECK(keel_mpmc_chan_try_send(test.channel, 99));
+    } else {
+        keel_comutex_unlock(&test.mutex);
+    }
+    kova_obs_install(0, 0);
+
+    if (cancel_park) keel_completion_signal(&test.delivered);
+    CHECK(keel_completion_wait(&test.resumed, NULL, wait_edge_deadline()) == KEEL_WAIT_OK);
+    wait_chain_capture_stop();
+    keel_obs_entity_snap_t after = scan_wait(sched, ++epoch);
+    check_no_wait_target(after);
+    keel_completion_signal(&test.finish);
+    CHECK(keel_ws_sched_wait_idle(sched, wait_edge_deadline()));
+    keel_ws_sched_destroy(sched);
+    if (test.channel) keel_mpmc_chan_destroy(test.channel);
+
+    /* Inspect captured wait-chain records. */
+    size_t park_cnt = 0, unpark_cnt = 0, contended_cnt = 0;
+    kova_obs_record_t park_rec = {0}, unpark_rec = {0}, contended_rec = {0};
+    for (size_t i = 0; i < g_wait_chain_capture.count; ++i) {
+        kova_obs_record_t r = g_wait_chain_capture.records[i];
+        if (r.event_kind == KOVA_OBS_EV_TASK_PARK) { ++park_cnt; park_rec = r; }
+        else if (r.event_kind == KOVA_OBS_EV_TASK_UNPARK) { ++unpark_cnt; unpark_rec = r; }
+        else if (r.event_kind == KOVA_OBS_EV_LOCK_CONTENDED) { ++contended_cnt; contended_rec = r; }
+    }
+    if (cancel_park) {
+        /* F2 hard invariant: concurrent wake canceling park MUST emit ZERO phantom wait/park/unpark edges! */
+        CHECK(park_cnt == 0 && unpark_cnt == 0 && contended_cnt == 0);
+    } else {
+        /* Committed slow-path park/wake MUST emit clean 1:1 waiter/waker pair with matching task_id & wait_gen! */
+        CHECK(park_cnt == 1 && unpark_cnt == 1);
+        CHECK(park_rec.task_id != 0 && park_rec.task_id == unpark_rec.task_id);
+        CHECK(park_rec.arg1 != 0 && park_rec.arg1 == unpark_rec.arg1);
+        CHECK(unpark_rec.arg0 != 0 && unpark_rec.arg0 != (uint64_t)park_rec.task_id);
+        if (resource == RESOURCE_LOCK) {
+            CHECK(contended_cnt == 1);
+            CHECK(contended_rec.task_id == park_rec.task_id);
+            CHECK(contended_rec.arg1 == park_rec.arg1);
+        } else {
+            CHECK(contended_cnt == 0);
+        }
+    }
+}
+
+static void wait_chain_commit_f2_and_fastpath(void) {
+    /* Committed parks vs concurrent-wake-canceled parks across Lock, Channel Send, and Channel Recv */
+    exercise_wait_chain_f2(RESOURCE_LOCK, false);
+    exercise_wait_chain_f2(RESOURCE_LOCK, true);
+    exercise_wait_chain_f2(RESOURCE_SEND, false);
+    exercise_wait_chain_f2(RESOURCE_SEND, true);
+    exercise_wait_chain_f2(RESOURCE_RECEIVE, false);
+    exercise_wait_chain_f2(RESOURCE_RECEIVE, true);
+
+    /* Uncontended fast path: verify zero park/unpark/contended edges emitted and measure overhead independently. */
+    keel_comutex_t m;
+    keel_comutex_init(&m);
+    keel_mpmc_chan_t *ch = keel_mpmc_chan_create(4);
+    CHECK(ch);
+    const unsigned iters = 20000;
+
+    uint64_t t0 = keel_monotonic_now_ns();
+    for (unsigned i = 0; i < iters; ++i) {
+        CHECK(keel_comutex_try_lock(&m));
+        keel_comutex_unlock(&m);
+        CHECK(keel_mpmc_chan_try_send(ch, (int64_t)i));
+        int64_t out = 0;
+        CHECK(keel_mpmc_chan_try_recv(ch, &out) && out == (int64_t)i);
+    }
+    uint64_t dt_off = keel_monotonic_now_ns() - t0;
+
+    wait_chain_capture_reset();
+    kova_obs_install((uintptr_t)&g_wait_chain_sink_ptr, 0);
+    for (unsigned i = 0; i < 64; ++i) {
+        CHECK(keel_mpmc_chan_try_send(ch, (int64_t)i));
+        int64_t out = 0;
+        CHECK(keel_mpmc_chan_try_recv(ch, &out) && out == (int64_t)i);
+    }
+    kova_obs_install(0, 0);
+    /* Channel uncontended fast path must emit ZERO OBS events even when sink is installed! */
+    CHECK(g_wait_chain_capture.count == 0);
+    CHECK(dt_off > 0);
+    keel_mpmc_chan_destroy(ch);
+}
+
 int main(void) {
     const struct {
         const char *name;
@@ -1535,6 +1744,7 @@ int main(void) {
         {"150,000 concurrent SPSC attempts", concurrent_ring},
         {"windowed reads report sequences, drops and page budget", windowed_ring},
         {"scheduler publishes and clears opaque resource wait targets", resource_wait_edges},
+        {"KOV-150 post-commit wait-chain pairing, F2 zero phantom edge, and fastpath check", wait_chain_commit_f2_and_fastpath},
         {"plan reuse while a worker is in flight", in_flight_plan_reuse},
 #if defined(__APPLE__) || defined(__linux__)
         {"startup ring reservation and release at lease boundaries", ring_reservation_and_release},

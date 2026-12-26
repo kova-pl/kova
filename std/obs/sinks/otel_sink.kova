@@ -9,9 +9,9 @@
 @experimental(reason: "Observation and tracing interfaces may change")
 package std.obs.sinks.otel_sink
 
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
-import std.json.{JsonBuilder}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.mem.{SharedHandle}
 import std.obs.causal_graph.{
     CausalSliceView, OBS_MAP_KIND_COUNTER, OBS_MAP_KIND_GAUGE, OBS_MAP_KIND_HISTOGRAM,
@@ -20,26 +20,42 @@ import std.obs.causal_graph.{
     event_kind_name, severity_name, span_op_code,
 }
 import std.obs.exporter.{ObsExportErr, ObsExporter}
-import std.text.{byte_len, byte_slice}
+import std.obs.redaction.{RedactionPolicy, sanitize_event_record, sanitize_message}
+import std.text.{byte_at, byte_len, byte_slice, ends_with}
+
+/// Default maximum distinct attribute values retained by `OtelSink` before folding to `__overflow__`.
+pub const OTEL_DEFAULT_CARDINALITY_LIMIT: i64 = 64
+
+/// Sentinel emitted when an attribute value exceeds the configured cardinality cap.
+pub const OTEL_OVERFLOW_ATTR_VALUE: String = "__overflow__"
 
 @unique
 struct OtelSinkState {
     service_name: String,
     service_version: String,
     deployment_env: String,
+    enabled: bool,
+    cardinality_limit: i64,
+    seen_attr_values: HashSet[String],
     payloads: Vec[String],
     exported_spans: u64,
     exported_logs: u64,
     exported_metrics: u64,
     exported_slices: u64,
     skipped_fine_grained: u64,
+    cardinality_overflow_hits: u64,
+    truncated_attr_records: u64,
+    dropped_reported: u64,
+    empty_batches_seen: u64,
+    disabled_skipped_batches: u64,
     flushes: u64,
 }
 
 impl Drop for OtelSinkState {
     fn drop(move self) -> void {
-        let OtelSinkState { payloads: move payloads, .. } = move self
+        let OtelSinkState { payloads: move payloads, seen_attr_values: move seen, .. } = move self
         payloads.drop()
+        seen.drop()
     }
 }
 
@@ -91,13 +107,38 @@ fn otel_write_bool_attr(mut b: JsonBuilder, key: String, val: bool) -> void {
     b.end_object()
 }
 
-fn otel_write_record_attrs(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+fn fold_cardinality_attr(mut s: OtelSinkState, key: String, val: String) -> String {
+    if s.cardinality_limit <= 0 {
+        return val
+    }
+    // Preserve correlation & internal telemetry keys without folding.
+    if key == "trace_id" || key == "span_id" || key == "parent_span_id" ||
+        key == "cancelled" || key == "cancel_reason" ||
+        key == "http.method" || key == "status" {
+        return val
+    }
+    let composite = key + "=" + val
+    if s.seen_attr_values.contains(composite) {
+        return val
+    }
+    if s.seen_attr_values.len() < s.cardinality_limit {
+        let _ = s.seen_attr_values.insert(composite)
+        return val
+    }
+    s.cardinality_overflow_hits = s.cardinality_overflow_hits.wrapping_add(1)
+    return OTEL_OVERFLOW_ATTR_VALUE
+}
+
+fn otel_write_record_attrs(mut b: JsonBuilder, mut s: OtelSinkState, rec: ObsEventRecord) -> void {
     let count = builtin.to[i64](rec.attr_count)
     let mut i: i64 = 0
     while i < count && i < OBS_MAX_RECORD_ATTRS {
         let attr = rec.attrs[i]
         match attr.value {
-            ObsAttrValue.Text(text) => otel_write_str_attr(mut b, attr.key, text),
+            ObsAttrValue.Text(text) => {
+                let bounded = fold_cardinality_attr(mut s, attr.key, text)
+                otel_write_str_attr(mut b, attr.key, bounded)
+            },
             ObsAttrValue.Int(n) => otel_write_int_attr(mut b, attr.key, n),
             ObsAttrValue.Uint(u) => otel_write_str_attr(mut b, attr.key, fmt_u64(u)),
             ObsAttrValue.Bool(flag) => otel_write_bool_attr(mut b, attr.key, flag),
@@ -105,6 +146,22 @@ fn otel_write_record_attrs(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
         }
         i += 1
     }
+}
+
+@no_suspend
+fn record_is_cancelled(rec: ObsEventRecord) -> bool {
+    let count = builtin.to[i64](rec.attr_count)
+    let mut i: i64 = 0
+    while i < count && i < OBS_MAX_RECORD_ATTRS {
+        if rec.attrs[i].key == "cancelled" {
+            match rec.attrs[i].value {
+                ObsAttrValue.Bool(flag) => { if flag { return true } },
+                _ => {},
+            }
+        }
+        i += 1
+    }
+    return false
 }
 
 @pure
@@ -121,7 +178,7 @@ fn is_exportable_otel_span(rec: ObsEventRecord) -> bool {
     }
 }
 
-fn otel_write_span(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+fn otel_write_span(mut b: JsonBuilder, mut s: OtelSinkState, rec: ObsEventRecord) -> void {
     b.begin_object()
     b.field_str("traceId", otel_trace_id_hex(rec.trace_id_hi, rec.trace_id_lo))
     b.field_str("spanId", otel_hex_u64(rec.span_id))
@@ -137,15 +194,23 @@ fn otel_write_span(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
     b.begin_field_array("attributes")
     otel_write_str_attr(mut b, "kova.event_kind", event_kind_name(rec.kind))
     otel_write_int_attr(mut b, "kova.site_id", builtin.to[i64](rec.site_id))
-    otel_write_record_attrs(mut b, rec)
+    otel_write_record_attrs(mut b, mut s, rec)
     b.end_array()
+    if rec.has_truncated_attrs() {
+        b.field_i64("droppedAttributesCount", 1)
+    }
     b.begin_field_object("status")
-    b.field_i64("code", 1)
+    if record_is_cancelled(rec) {
+        b.field_i64("code", 2)
+        b.field_str("message", "cancelled")
+    } else {
+        b.field_i64("code", 1)
+    }
     b.end_object()
     b.end_object()
 }
 
-fn otel_write_log(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+fn otel_write_log(mut b: JsonBuilder, mut s: OtelSinkState, rec: ObsEventRecord) -> void {
     b.begin_object()
     b.field_str("timeUnixNano", fmt_u64(rec.mono_ns))
     b.field_str("severityText", severity_name(rec.severity))
@@ -164,21 +229,38 @@ fn otel_write_log(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
         otel_write_str_attr(mut b, "kova.target", rec.label)
     }
     otel_write_int_attr(mut b, "kova.site_id", builtin.to[i64](rec.site_id))
-    otel_write_record_attrs(mut b, rec)
+    otel_write_record_attrs(mut b, mut s, rec)
     b.end_array()
+    if rec.has_truncated_attrs() {
+        b.field_i64("droppedAttributesCount", 1)
+    }
     b.end_object()
+}
+
+/// Infer standard UCUM unit string for OTLP metric metadata.
+@no_suspend
+pub fn infer_otlp_metric_unit(name: String) -> String {
+    if ends_with(name, "_ns") { return "ns" }
+    if ends_with(name, "_ms") { return "ms" }
+    if ends_with(name, "_s") || ends_with(name, "_seconds") { return "s" }
+    if ends_with(name, "_bytes") || ends_with(name, "_by") { return "By" }
+    return "1"
 }
 
 fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
     b.begin_object()
     b.field_str("name", snap.name)
+    b.field_str("unit", infer_otlp_metric_unit(snap.name))
     if snap.metric_kind == OBS_MAP_KIND_HISTOGRAM {
         b.begin_field_object("histogram")
+        b.field_i64("aggregationTemporality", 2)
         b.begin_field_array("dataPoints")
         b.begin_object()
         b.field_str("timeUnixNano", fmt_u64(snap.captured_ns))
         b.field_str("count", fmt_u64(snap.count))
         b.field_i64("sum", snap.sum)
+        b.field_i64("min", snap.min_val)
+        b.field_i64("max", snap.max_val)
         b.begin_field_array("explicitBounds")
         let mut bi: i64 = 0
         while bi < OBS_MAP_SNAPSHOT_BUCKETS {
@@ -208,6 +290,7 @@ fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
         b.end_object()
     } else {
         b.begin_field_object("sum")
+        b.field_i64("aggregationTemporality", 2)
         b.field_bool("isMonotonic", snap.metric_kind == OBS_MAP_KIND_COUNTER)
         b.begin_field_array("dataPoints")
         b.begin_object()
@@ -228,19 +311,114 @@ pub struct OtelSink {
 
 impl OtelSink {
     pub fn new(service_name: String, service_version: String, deployment_env: String) -> OtelSink {
+        return OtelSink.with_options(service_name, service_version, deployment_env, true, OTEL_DEFAULT_CARDINALITY_LIMIT)
+    }
+
+    /// Construct an OTLP sink initialized in the independently-disabled state.
+    pub fn new_disabled(service_name: String, service_version: String, deployment_env: String) -> OtelSink {
+        return OtelSink.with_options(service_name, service_version, deployment_env, false, OTEL_DEFAULT_CARDINALITY_LIMIT)
+    }
+
+    pub fn with_options(
+        service_name: String,
+        service_version: String,
+        deployment_env: String,
+        enabled: bool,
+        cardinality_limit: i64,
+    ) -> OtelSink {
+        let cap = if cardinality_limit > 0 { cardinality_limit } else { OTEL_DEFAULT_CARDINALITY_LIMIT }
         let state = OtelSinkState {
             service_name: service_name,
             service_version: service_version,
             deployment_env: deployment_env,
+            enabled: enabled,
+            cardinality_limit: cap,
+            seen_attr_values: HashSet[String].new(),
             payloads: Vec[String].new(),
             exported_spans: 0,
             exported_logs: 0,
             exported_metrics: 0,
             exported_slices: 0,
             skipped_fine_grained: 0,
+            cardinality_overflow_hits: 0,
+            truncated_attr_records: 0,
+            dropped_reported: 0,
+            empty_batches_seen: 0,
+            disabled_skipped_batches: 0,
             flushes: 0,
         }
         return OtelSink { state: SharedHandle[OtelSinkState].new(move state) }
+    }
+
+    /// Enable or disable the external OTLP adapter independently without affecting sibling sinks.
+    pub fn set_enabled(self, enabled: bool) -> void {
+        let _ = self.state.with_lock(|mut s| -> void { s.enabled = enabled })
+    }
+
+    pub fn is_enabled(self) -> bool {
+        return self.state.with_lock(|mut s| -> bool { return s.enabled }) catch { false }
+    }
+
+    pub fn set_cardinality_limit(self, max_unique: i64) -> void {
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.cardinality_limit = if max_unique > 0 { max_unique } else { OTEL_DEFAULT_CARDINALITY_LIMIT }
+        })
+    }
+
+    pub fn cardinality_overflow_hits(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.cardinality_overflow_hits }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn truncated_attr_records(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.truncated_attr_records }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn empty_batches_seen(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.empty_batches_seen }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn disabled_skipped_batches(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.disabled_skipped_batches }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    /// Total observable aggregation loss (skipped fine-grained + cardinality folds + truncated attrs + dropped).
+    pub fn aggregation_loss_count(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 {
+            return s.skipped_fine_grained
+                .wrapping_add(s.cardinality_overflow_hits)
+                .wrapping_add(s.truncated_attr_records)
+                .wrapping_add(s.dropped_reported)
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
     }
 
     pub fn clone_handle(self) -> OtelSink {
@@ -364,14 +542,29 @@ impl ObsExporter for OtelSink {
 
     @no_suspend
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let default_redaction = RedactionPolicy.default()
         let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+            if !s.enabled {
+                s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
+                return Ok(void)
+            }
+            s.dropped_reported = batch.dropped_events
+            if batch.records.len() == 0 && batch.map_snapshots.len() == 0 {
+                s.empty_batches_seen = s.empty_batches_seen.wrapping_add(1)
+                return Ok(void)
+            }
+
             let mut span_count: u64 = 0
             let mut log_count: u64 = 0
             let mut skipped: u64 = 0
+            let mut trunc_recs: u64 = 0
 
             let mut i: i64 = 0
             while i < batch.records.len() {
                 let rec = batch.records[i]
+                if rec.has_truncated_attrs() {
+                    trunc_recs = trunc_recs.wrapping_add(1)
+                }
                 if rec.is_log_record() {
                     log_count = log_count.wrapping_add(1)
                 } else if is_exportable_otel_span(rec) {
@@ -384,6 +577,7 @@ impl ObsExporter for OtelSink {
 
             let metric_count = builtin.lossy_to[u64](batch.map_snapshots.len())
             s.skipped_fine_grained = s.skipped_fine_grained.wrapping_add(skipped)
+            s.truncated_attr_records = s.truncated_attr_records.wrapping_add(trunc_recs)
 
             if span_count == 0 && log_count == 0 && metric_count == 0 {
                 return Ok(void)
@@ -405,9 +599,9 @@ impl ObsExporter for OtelSink {
                 b.begin_field_array("spans")
                 i = 0
                 while i < batch.records.len() {
-                    let rec = batch.records[i]
+                    let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
                     if is_exportable_otel_span(rec) {
-                        otel_write_span(mut b, rec)
+                        otel_write_span(mut b, mut s, rec)
                     }
                     i += 1
                 }
@@ -431,9 +625,9 @@ impl ObsExporter for OtelSink {
                 b.begin_field_array("logRecords")
                 i = 0
                 while i < batch.records.len() {
-                    let rec = batch.records[i]
+                    let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
                     if rec.is_log_record() {
-                        otel_write_log(mut b, rec)
+                        otel_write_log(mut b, mut s, rec)
                     }
                     i += 1
                 }
@@ -482,7 +676,12 @@ impl ObsExporter for OtelSink {
 
     @no_suspend
     fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let safe_reason = sanitize_message(slice.header.trigger_reason, RedactionPolicy.default()).value
         let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+            if !s.enabled {
+                s.disabled_skipped_batches = s.disabled_skipped_batches.wrapping_add(1)
+                return Ok(void)
+            }
             let mut b = JsonBuilder.new()
             b.begin_object()
             b.begin_field_array("resourceLogs")
@@ -500,7 +699,7 @@ impl ObsExporter for OtelSink {
             b.field_str("severityText", "WARN")
             b.field_i64("severityNumber", 13)
             b.begin_field_object("body")
-            b.field_str("stringValue", "hindsight_causal_slice: " + slice.header.trigger_reason)
+            b.field_str("stringValue", "hindsight_causal_slice: " + safe_reason)
             b.end_object()
             b.begin_field_array("attributes")
             otel_write_str_attr(mut b, "kova.slice_id", fmt_u64(slice.header.slice_id))
@@ -540,5 +739,521 @@ impl Drop for OtelSink {
     fn drop(move self) -> void {
         let OtelSink { state: move state } = move self
         state.drop()
+    }
+}
+
+
+// ============================================================================
+// 100% Offline OTLP / Structured Log / Local Slice Receiver & Comparator
+// (KOV-1885: tolerates unknown optional fields, zero network calls)
+// ============================================================================
+
+/// Summary parsed by the offline OTLP JSON receiver (ignoring unknown optional fields).
+pub struct OfflineOtlpSummary {
+    pub span_count: i64,
+    pub log_count: i64,
+    pub metric_count: i64,
+    pub unknown_fields_ignored: i64,
+    pub first_trace_id: String,
+    pub first_span_id: String,
+    pub first_log_trace_id: String,
+    pub first_log_span_id: String,
+    pub first_span_start_ns: u64,
+    pub first_span_end_ns: u64,
+    pub first_log_time_ns: u64,
+    pub first_metric_name: String,
+    pub first_metric_unit: String,
+    pub histogram_count: u64,
+    pub histogram_bucket_total: u64,
+    pub histogram_sum: i64,
+    pub histogram_bounds_len: i64,
+    pub histogram_buckets_len: i64,
+    pub overflow_attr_count: i64,
+    pub dropped_attrs_total: i64,
+}
+
+/// Summary parsed from a `.kova-capsule` local incident slice JSON payload.
+pub struct OfflineSliceSummary {
+    pub schema: String,
+    pub slice_id: u64,
+    pub frozen_ns: u64,
+    pub dropped_before_freeze: u64,
+    pub record_count: i64,
+    pub map_snapshot_count: i64,
+    pub unknown_fields_ignored: i64,
+    pub first_trace_id: String,
+    pub first_span_id: String,
+    pub histogram_count: u64,
+    pub histogram_bucket_total: u64,
+    pub histogram_sum: i64,
+}
+
+/// Summary parsed from a single `LogSink` JSON line.
+pub struct OfflineLogSummary {
+    pub level: String,
+    pub kind: String,
+    pub mono_ns: u64,
+    pub trace_id: String,
+    pub span_id: String,
+    pub msg: String,
+    pub attrs_truncated: bool,
+    pub unknown_fields_ignored: i64,
+}
+
+/// Cross-surface compatibility verdict comparing OTLP, LogSink JSON, and `.kova-capsule` slice.
+pub struct OfflineCompatReport {
+    pub trace_ids_match: bool,
+    pub span_ids_match: bool,
+    pub timestamps_ordered: bool,
+    pub histogram_totals_match: bool,
+    pub histogram_otlp_spec_valid: bool,
+    pub units_present: bool,
+    pub unknown_fields_tolerated: i64,
+    pub overflow_attrs_observed: i64,
+}
+
+fn parse_u64_decimal(text: String) -> u64 {
+    let n = byte_len(text)
+    let mut val: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(text, i)
+        if ch < 48 || ch > 57 { return val }
+        val = val.wrapping_mul(10).wrapping_add(builtin.lossy_to[u64](ch - 48))
+        i += 1
+    }
+    return val
+}
+
+fn scan_otel_attrs_array(c: JsonCursor, mut out_overflow: i64) -> Result[i64, JsonDecodeErr] {
+    c.expect_array_start()?
+    while c.next_array_elem()? {
+        c.expect_object_start()?
+        while let Some(k) = c.next_object_key()? {
+            if k == "value" {
+                c.expect_object_start()?
+                while let Some(vk) = c.next_object_key()? {
+                    if vk == "stringValue" {
+                        let v = c.read_string()?
+                        if v == OTEL_OVERFLOW_ATTR_VALUE {
+                            out_overflow += 1
+                        }
+                    } else {
+                        c.skip_value()?
+                    }
+                }
+            } else {
+                c.skip_value()?
+            }
+        }
+    }
+    return Ok(out_overflow)
+}
+
+/// Parse an OTLP/HTTP JSON payload offline (zero network), tolerating unknown optional fields.
+pub fn parse_otlp_payload_summary(payload: String) -> Result[OfflineOtlpSummary, JsonDecodeErr] {
+    let mut out = OfflineOtlpSummary {
+        span_count: 0,
+        log_count: 0,
+        metric_count: 0,
+        unknown_fields_ignored: 0,
+        first_trace_id: "",
+        first_span_id: "",
+        first_log_trace_id: "",
+        first_log_span_id: "",
+        first_span_start_ns: 0,
+        first_span_end_ns: 0,
+        first_log_time_ns: 0,
+        first_metric_name: "",
+        first_metric_unit: "",
+        histogram_count: 0,
+        histogram_bucket_total: 0,
+        histogram_sum: 0,
+        histogram_bounds_len: 0,
+        histogram_buckets_len: 0,
+        overflow_attr_count: 0,
+        dropped_attrs_total: 0,
+    }
+    let c = JsonCursor.new(payload)
+    c.expect_object_start()?
+    while let Some(top_key) = c.next_object_key()? {
+        if top_key == "resourceSpans" {
+            c.expect_array_start()?
+            while c.next_array_elem()? {
+                c.expect_object_start()?
+                while let Some(rk) = c.next_object_key()? {
+                    if rk == "scopeSpans" {
+                        c.expect_array_start()?
+                        while c.next_array_elem()? {
+                            c.expect_object_start()?
+                            while let Some(sk) = c.next_object_key()? {
+                                if sk == "spans" {
+                                    c.expect_array_start()?
+                                    while c.next_array_elem()? {
+                                        out.span_count += 1
+                                        c.expect_object_start()?
+                                        while let Some(fk) = c.next_object_key()? {
+                                            if fk == "traceId" {
+                                                let tid = c.read_string()?
+                                                if out.first_trace_id == "" { out.first_trace_id = tid }
+                                            } else if fk == "spanId" {
+                                                let sid = c.read_string()?
+                                                if out.first_span_id == "" { out.first_span_id = sid }
+                                            } else if fk == "startTimeUnixNano" {
+                                                let t = parse_u64_decimal(c.read_string()?)
+                                                if out.first_span_start_ns == 0 { out.first_span_start_ns = t }
+                                            } else if fk == "endTimeUnixNano" {
+                                                let t = parse_u64_decimal(c.read_string()?)
+                                                if out.first_span_end_ns == 0 { out.first_span_end_ns = t }
+                                            } else if fk == "attributes" {
+                                                out.overflow_attr_count = scan_otel_attrs_array(c, out.overflow_attr_count)?
+                                            } else if fk == "droppedAttributesCount" {
+                                                out.dropped_attrs_total += c.read_i64()?
+                                            } else if fk == "parentSpanId" || fk == "name" || fk == "kind" || fk == "status" {
+                                                c.skip_value()?
+                                            } else {
+                                                out.unknown_fields_ignored += 1
+                                                c.skip_value()?
+                                            }
+                                        }
+                                    }
+                                } else if sk == "scope" {
+                                    c.skip_value()?
+                                } else {
+                                    out.unknown_fields_ignored += 1
+                                    c.skip_value()?
+                                }
+                            }
+                        }
+                    } else if rk == "resource" {
+                        c.skip_value()?
+                    } else {
+                        out.unknown_fields_ignored += 1
+                        c.skip_value()?
+                    }
+                }
+            }
+        } else if top_key == "resourceLogs" {
+            c.expect_array_start()?
+            while c.next_array_elem()? {
+                c.expect_object_start()?
+                while let Some(rk) = c.next_object_key()? {
+                    if rk == "scopeLogs" {
+                        c.expect_array_start()?
+                        while c.next_array_elem()? {
+                            c.expect_object_start()?
+                            while let Some(sk) = c.next_object_key()? {
+                                if sk == "logRecords" {
+                                    c.expect_array_start()?
+                                    while c.next_array_elem()? {
+                                        out.log_count += 1
+                                        c.expect_object_start()?
+                                        while let Some(fk) = c.next_object_key()? {
+                                            if fk == "traceId" {
+                                                let tid = c.read_string()?
+                                                if out.first_log_trace_id == "" { out.first_log_trace_id = tid }
+                                            } else if fk == "spanId" {
+                                                let sid = c.read_string()?
+                                                if out.first_log_span_id == "" { out.first_log_span_id = sid }
+                                            } else if fk == "timeUnixNano" {
+                                                let t = parse_u64_decimal(c.read_string()?)
+                                                if out.first_log_time_ns == 0 { out.first_log_time_ns = t }
+                                            } else if fk == "attributes" {
+                                                out.overflow_attr_count = scan_otel_attrs_array(c, out.overflow_attr_count)?
+                                            } else if fk == "droppedAttributesCount" {
+                                                out.dropped_attrs_total += c.read_i64()?
+                                            } else if fk == "severityText" || fk == "severityNumber" || fk == "body" {
+                                                c.skip_value()?
+                                            } else {
+                                                out.unknown_fields_ignored += 1
+                                                c.skip_value()?
+                                            }
+                                        }
+                                    }
+                                } else if sk == "scope" {
+                                    c.skip_value()?
+                                } else {
+                                    out.unknown_fields_ignored += 1
+                                    c.skip_value()?
+                                }
+                            }
+                        }
+                    } else if rk == "resource" {
+                        c.skip_value()?
+                    } else {
+                        out.unknown_fields_ignored += 1
+                        c.skip_value()?
+                    }
+                }
+            }
+        } else if top_key == "resourceMetrics" {
+            c.expect_array_start()?
+            while c.next_array_elem()? {
+                c.expect_object_start()?
+                while let Some(rk) = c.next_object_key()? {
+                    if rk == "scopeMetrics" {
+                        c.expect_array_start()?
+                        while c.next_array_elem()? {
+                            c.expect_object_start()?
+                            while let Some(sk) = c.next_object_key()? {
+                                if sk == "metrics" {
+                                    c.expect_array_start()?
+                                    while c.next_array_elem()? {
+                                        out.metric_count += 1
+                                        c.expect_object_start()?
+                                        while let Some(mk) = c.next_object_key()? {
+                                            if mk == "name" {
+                                                let nm = c.read_string()?
+                                                if out.first_metric_name == "" { out.first_metric_name = nm }
+                                            } else if mk == "unit" {
+                                                let u = c.read_string()?
+                                                if out.first_metric_unit == "" { out.first_metric_unit = u }
+                                            } else if mk == "histogram" {
+                                                c.expect_object_start()?
+                                                while let Some(hk) = c.next_object_key()? {
+                                                    if hk == "dataPoints" {
+                                                        c.expect_array_start()?
+                                                        while c.next_array_elem()? {
+                                                            c.expect_object_start()?
+                                                            while let Some(dk) = c.next_object_key()? {
+                                                                if dk == "count" {
+                                                                    out.histogram_count = parse_u64_decimal(c.read_string()?)
+                                                                } else if dk == "sum" {
+                                                                    out.histogram_sum = c.read_i64()?
+                                                                } else if dk == "explicitBounds" {
+                                                                    c.expect_array_start()?
+                                                                    let mut bn: i64 = 0
+                                                                    while c.next_array_elem()? {
+                                                                        let _ = c.read_u64()?
+                                                                        bn += 1
+                                                                    }
+                                                                    out.histogram_bounds_len = bn
+                                                                } else if dk == "bucketCounts" {
+                                                                    c.expect_array_start()?
+                                                                    let mut btot: u64 = 0
+                                                                    let mut blen: i64 = 0
+                                                                    while c.next_array_elem()? {
+                                                                        btot = btot.wrapping_add(parse_u64_decimal(c.read_string()?))
+                                                                        blen += 1
+                                                                    }
+                                                                    out.histogram_bucket_total = btot
+                                                                    out.histogram_buckets_len = blen
+                                                                } else if dk == "timeUnixNano" || dk == "min" || dk == "max" {
+                                                                    c.skip_value()?
+                                                                } else {
+                                                                    out.unknown_fields_ignored += 1
+                                                                    c.skip_value()?
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if hk == "aggregationTemporality" {
+                                                        c.skip_value()?
+                                                    } else {
+                                                        out.unknown_fields_ignored += 1
+                                                        c.skip_value()?
+                                                    }
+                                                }
+                                            } else if mk == "sum" || mk == "gauge" {
+                                                c.skip_value()?
+                                            } else {
+                                                out.unknown_fields_ignored += 1
+                                                c.skip_value()?
+                                            }
+                                        }
+                                    }
+                                } else if sk == "scope" {
+                                    c.skip_value()?
+                                } else {
+                                    out.unknown_fields_ignored += 1
+                                    c.skip_value()?
+                                }
+                            }
+                        }
+                    } else if rk == "resource" {
+                        c.skip_value()?
+                    } else {
+                        out.unknown_fields_ignored += 1
+                        c.skip_value()?
+                    }
+                }
+            }
+        } else {
+            out.unknown_fields_ignored += 1
+            c.skip_value()?
+        }
+    }
+    return Ok(out)
+}
+
+/// Parse a `LogSink` JSON line offline, tolerating unknown optional fields.
+pub fn parse_log_json_summary(line: String) -> Result[OfflineLogSummary, JsonDecodeErr] {
+    let mut out = OfflineLogSummary {
+        level: "",
+        kind: "",
+        mono_ns: 0,
+        trace_id: "",
+        span_id: "",
+        msg: "",
+        attrs_truncated: false,
+        unknown_fields_ignored: 0,
+    }
+    let c = JsonCursor.new(line)
+    c.expect_object_start()?
+    while let Some(k) = c.next_object_key()? {
+        if k == "level" { out.level = c.read_string()? }
+        else if k == "kind" { out.kind = c.read_string()? }
+        else if k == "mono_ns" { out.mono_ns = c.read_u64()? }
+        else if k == "trace_id" { out.trace_id = c.read_string()? }
+        else if k == "span_id" { out.span_id = c.read_string()? }
+        else if k == "msg" { out.msg = c.read_string()? }
+        else if k == "attrs_truncated" { out.attrs_truncated = c.read_bool()? }
+        else if k == "op" || k == "seq" || k == "site_id" || k == "task_id" || k == "domain_id" ||
+            k == "target" || k == "arg0" || k == "arg1" || k == "fields" {
+            c.skip_value()?
+        } else {
+            out.unknown_fields_ignored += 1
+            c.skip_value()?
+        }
+    }
+    return Ok(out)
+}
+
+/// Parse a `.kova-capsule` local incident slice JSON payload offline, tolerating unknown optional fields.
+pub fn parse_slice_capsule_summary(capsule: String) -> Result[OfflineSliceSummary, JsonDecodeErr] {
+    let mut out = OfflineSliceSummary {
+        schema: "",
+        slice_id: 0,
+        frozen_ns: 0,
+        dropped_before_freeze: 0,
+        record_count: 0,
+        map_snapshot_count: 0,
+        unknown_fields_ignored: 0,
+        first_trace_id: "",
+        first_span_id: "",
+        histogram_count: 0,
+        histogram_bucket_total: 0,
+        histogram_sum: 0,
+    }
+    let c = JsonCursor.new(capsule)
+    c.expect_object_start()?
+    while let Some(k) = c.next_object_key()? {
+        if k == "schema" {
+            out.schema = c.read_string()?
+        } else if k == "header" {
+            c.expect_object_start()?
+            while let Some(hk) = c.next_object_key()? {
+                if hk == "slice_id" { out.slice_id = c.read_u64()? }
+                else if hk == "frozen_ns" { out.frozen_ns = c.read_u64()? }
+                else if hk == "dropped_before_freeze" { out.dropped_before_freeze = c.read_u64()? }
+                else if hk == "record_count" { out.record_count = c.read_i64()? }
+                else if hk == "map_snapshot_count" { out.map_snapshot_count = c.read_i64()? }
+                else if hk == "trigger_reason" || hk == "trigger_site_id" || hk == "trigger_task_id" {
+                    c.skip_value()?
+                } else {
+                    out.unknown_fields_ignored += 1
+                    c.skip_value()?
+                }
+            }
+        } else if k == "events" {
+            c.expect_array_start()?
+            while c.next_array_elem()? {
+                let mut t_hi: u64 = 0
+                let mut t_lo: u64 = 0
+                let mut s_id: u64 = 0
+                c.expect_object_start()?
+                while let Some(ek) = c.next_object_key()? {
+                    if ek == "trace_id_hi" { t_hi = c.read_u64()? }
+                    else if ek == "trace_id_lo" { t_lo = c.read_u64()? }
+                    else if ek == "span_id" { s_id = c.read_u64()? }
+                    else if ek == "seq" || ek == "mono_ns" || ek == "kind" || ek == "op" || ek == "severity" ||
+                        ek == "site_id" || ek == "task_id" || ek == "peer_task_id" || ek == "domain_id" ||
+                        ek == "parent_span_id" || ek == "flags" || ek == "attrs_truncated" ||
+                        ek == "arg0" || ek == "arg1" || ek == "value_i64" || ek == "label" ||
+                        ek == "detail" || ek == "attrs" {
+                        c.skip_value()?
+                    } else {
+                        out.unknown_fields_ignored += 1
+                        c.skip_value()?
+                    }
+                }
+                if out.first_trace_id == "" && (t_hi != 0 || t_lo != 0) {
+                    out.first_trace_id = otel_trace_id_hex(t_hi, t_lo)
+                }
+                if out.first_span_id == "" && s_id != 0 {
+                    out.first_span_id = otel_hex_u64(s_id)
+                }
+            }
+        } else if k == "map_snapshots" {
+            c.expect_array_start()?
+            while c.next_array_elem()? {
+                let mut mk: u64 = 0
+                let mut cnt: u64 = 0
+                let mut sm: i64 = 0
+                let mut btot: u64 = 0
+                c.expect_object_start()?
+                while let Some(fk) = c.next_object_key()? {
+                    if fk == "metric_kind" { mk = c.read_u64()? }
+                    else if fk == "count" { cnt = c.read_u64()? }
+                    else if fk == "sum" { sm = c.read_i64()? }
+                    else if fk == "bucket_counts" {
+                        c.expect_array_start()?
+                        while c.next_array_elem()? {
+                            btot = btot.wrapping_add(c.read_u64()?)
+                        }
+                    } else if fk == "map_id" || fk == "name" || fk == "min" || fk == "max" ||
+                        fk == "bucket_le" || fk == "captured_ns" {
+                        c.skip_value()?
+                    } else {
+                        out.unknown_fields_ignored += 1
+                        c.skip_value()?
+                    }
+                }
+                if mk == builtin.to[u64](OBS_MAP_KIND_HISTOGRAM) {
+                    out.histogram_count = cnt
+                    out.histogram_sum = sm
+                    out.histogram_bucket_total = btot
+                }
+            }
+        } else if k == "artifact_ext" || k == "replay_boundary_records" {
+            c.skip_value()?
+        } else {
+            out.unknown_fields_ignored += 1
+            c.skip_value()?
+        }
+    }
+    return Ok(out)
+}
+
+/// Cross-check correlation IDs, timestamps, units, histogram totals, and unknown-field
+/// tolerance across OTLP, `LogSink` JSON, and `.kova-capsule` offline slices.
+pub fn compare_otlp_log_slice(
+    otlp: OfflineOtlpSummary,
+    log: OfflineLogSummary,
+    slice: OfflineSliceSummary,
+) -> OfflineCompatReport {
+    let trace_ok = otlp.first_trace_id != "" &&
+        otlp.first_trace_id == log.trace_id &&
+        otlp.first_trace_id == slice.first_trace_id &&
+        (otlp.first_log_trace_id == "" || otlp.first_log_trace_id == otlp.first_trace_id)
+    let span_ok = otlp.first_span_id != "" &&
+        otlp.first_span_id == log.span_id &&
+        otlp.first_span_id == slice.first_span_id
+    let time_ok = otlp.first_span_start_ns <= otlp.first_span_end_ns &&
+        log.mono_ns > 0 &&
+        slice.frozen_ns >= log.mono_ns
+    let hist_spec_ok = otlp.histogram_buckets_len == otlp.histogram_bounds_len + 1 &&
+        otlp.histogram_bucket_total == otlp.histogram_count
+    let hist_match = otlp.histogram_count == slice.histogram_count &&
+        otlp.histogram_sum == slice.histogram_sum &&
+        otlp.histogram_bucket_total == slice.histogram_bucket_total
+    return OfflineCompatReport {
+        trace_ids_match: trace_ok,
+        span_ids_match: span_ok,
+        timestamps_ordered: time_ok,
+        histogram_totals_match: hist_match,
+        histogram_otlp_spec_valid: hist_spec_ok,
+        units_present: byte_len(otlp.first_metric_unit) > 0,
+        unknown_fields_tolerated: otlp.unknown_fields_ignored + log.unknown_fields_ignored + slice.unknown_fields_ignored,
+        overflow_attrs_observed: otlp.overflow_attr_count,
     }
 }

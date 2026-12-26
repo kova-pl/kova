@@ -18,6 +18,7 @@ import std.obs.causal_graph.{
     ObsSeverity, event_kind_name, event_op_name, severity_code, severity_name,
 }
 import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.obs.redaction.{RedactionPolicy, sanitize_event_record, sanitize_message}
 import std.text.{byte_at, byte_len, byte_slice, is_valid_utf8}
 
 /// Output format for off-hot-path `LogSink` rendering.
@@ -289,6 +290,9 @@ fn format_record_pretty(rec: ObsEventRecord) -> String {
         let _ = buf.append_str(" span_id=")
         let _ = buf.append_str(span_hex)
     }
+    if rec.has_truncated_attrs() {
+        let _ = buf.append_str(" attrs_truncated=true")
+    }
     let count = builtin.to[i64](rec.attr_count)
     let mut i: i64 = 0
     while i < count && i < OBS_MAX_RECORD_ATTRS {
@@ -343,6 +347,9 @@ fn format_record_logfmt(rec: ObsEventRecord) -> String {
         let _ = buf.append_str(" span_id=")
         let _ = buf.append_str(span_hex)
     }
+    if rec.has_truncated_attrs() {
+        let _ = buf.append_str(" attrs_truncated=true")
+    }
     let count = builtin.to[i64](rec.attr_count)
     let mut i: i64 = 0
     while i < count && i < OBS_MAX_RECORD_ATTRS {
@@ -367,12 +374,13 @@ fn format_record_logfmt(rec: ObsEventRecord) -> String {
 }
 
 fn format_slice_summary(slice: CausalSliceView) -> String {
+    let safe_reason = sanitize_message(slice.header.trigger_reason, RedactionPolicy.default()).value
     let mut b = JsonBuilder.new()
     b.begin_object()
     b.field_str("level", "warn")
     b.field_str("event", "hindsight_causal_slice")
     b.field_u64("slice_id", slice.header.slice_id)
-    b.field_str("reason", slice.header.trigger_reason)
+    b.field_str("reason", safe_reason)
     b.field_u64("trigger_site_id", builtin.to[u64](slice.header.trigger_site_id))
     b.field_u64("trigger_task", slice.header.trigger_task.raw)
     b.field_u64("frozen_ns", slice.header.frozen_ns)
@@ -557,11 +565,12 @@ impl ObsExporter for LogSink {
             Err(_) => return Err(ObsExportErr.ExporterClosed),
         }
 
+        let default_redaction = RedactionPolicy.default()
         let mut rendered = Vec[String].with_capacity(batch.records.len())
         defer rendered.drop()
         let mut i: i64 = 0
         while i < batch.records.len() {
-            let rec = batch.records[i]
+            let (rec, _audit) = sanitize_event_record(batch.records[i], default_redaction)
             let allow_kind = cfg.include_non_log_events || rec.is_log_record()
             if allow_kind && rec.severity >= cfg.min_severity {
                 let line = match cfg.format {

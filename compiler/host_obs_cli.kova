@@ -10,6 +10,7 @@ import build_cas
 import build_dag
 import kova_obs_cards
 import kova_obs_core
+import kova_obs_why_diff
 import stage1.kova_obs_profile.{
     ObsProfileKobsHeader, ObsProfileKobsRecord, ObsProfileScenario,
     obs_profile_default_diff_options, obs_profile_destroy, obs_profile_diff,
@@ -89,7 +90,9 @@ fn hoc_usage() {
     println("  profile-to-sim <profile.json> [--diff <diff.json> | --baseline <base.json>] [--envelope <replay_envelope.json>] [--seed <u64>] [--latency-sla-us <n>] [--mem-budget-bytes <n>] [--min-samples <n>] [--host-platform <os-arch>] [--strict] [--format text|json|agent] [--json] [--out <file>]")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
     println("  incident [--capture <id>]")
+    println("  why [<file.kobs>] [--capture file:<file.kobs>] [--stuck|--slow|--mem] [--task <id>] [--budget <n>]")
     println("  diff --operation <op> [--p99-vs-p50] [--capture <id>]")
+    println("  diff <base.kobs> <head.kobs> [--base <file>] [--head <file>] [--budget <n>]")
     println("  memory [--arena <id>] [--capture <id>]")
     println("  Cards accept --max-tokens <n> and --capture file:<file.kobs>")
     println("  overview | probe open | drill-down | causal-slice | probe close")
@@ -845,6 +848,79 @@ fn kova_obs_profile_to_sim_cmd(argv: DomainVec[String]) -> Result[i64, String] {
     return Ok(res.exit_code)
 }
 
+fn kova_obs_loc_or_empty(source: KovaObsLookup, site: u32) -> KovaObsLocEnrichment {
+    if let Some(info) = kova_obs_enrichment(source, site) {
+        return info
+    }
+    return KovaObsLocEnrichment { loc: "", fn_name: "" }
+}
+
+fn kova_obs_strip_file_prefix(path: String) -> String {
+    if str_starts_with(path, "file:") { return str_slice(path, 5, str_len(path)) }
+    return path
+}
+
+fn kova_obs_run_why(raw_path: String, mode: String, task_id: u32, format: String, tokens: i64,
+    symbols: String, stores: []String) -> Result[i64, String] {
+    let path = kova_obs_strip_file_prefix(raw_path)
+    if path == "" { return Err("why requires a .kobs capture path or --capture file:<file.kobs>") }
+    let owner = hfc_read_bytes(hps_real(path), 4194304) catch { return Err("cannot read local OBS capture") }
+    defer owner.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
+    let [..data] = buffer_slice[u8](address, owner.len())
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let h = kova_obs_decode(data, mut events)?
+    let source = kova_obs_lookup(h.identity, path, symbols, stores)?
+    defer kova_obs_close_lookup(source)
+    let out = kova_obs_render_why(host_path_basename(path), h, mut events, mode, task_id, format, tokens,
+        |site: u32| -> KovaObsLocEnrichment { return kova_obs_loc_or_empty(source, site) })
+    return kova_obs_output(out)
+}
+
+fn kova_obs_run_diff_pair(raw_base: String, raw_head: String, format: String, tokens: i64,
+    symbols: String, stores: []String) -> Result[i64, String] {
+    let base_path = kova_obs_strip_file_prefix(raw_base)
+    let head_path = kova_obs_strip_file_prefix(raw_head)
+    if base_path == "" || head_path == "" {
+        return Err("diff requires both base and head .kobs recordings")
+    }
+    let base_owner = hfc_read_bytes(hps_real(base_path), 4194304) catch { return Err("cannot read base .kobs capture") }
+    defer base_owner.drop()
+    let head_owner = hfc_read_bytes(hps_real(head_path), 4194304) catch { return Err("cannot read head .kobs capture") }
+    defer head_owner.drop()
+    let base_addr = unsafe { builtin.lossy_to[i64](builtin.addr(base_owner.as_mut_ptr())) }
+    let head_addr = unsafe { builtin.lossy_to[i64](builtin.addr(head_owner.as_mut_ptr())) }
+    let [..base_data] = buffer_slice[u8](base_addr, base_owner.len())
+    let [..head_data] = buffer_slice[u8](head_addr, head_owner.len())
+
+    let bc = kova_obs_probe_compat(host_path_basename(base_path), base_data)
+    let hc = kova_obs_probe_compat(host_path_basename(head_path), head_data)
+    let base_id = KovaObsIdentity { machine: bc.machine, kind: bc.build_id_kind, id: bc.build_id }
+    let head_id = KovaObsIdentity { machine: hc.machine, kind: hc.build_id_kind, id: hc.build_id }
+    let sym_mode = if bc.valid_magic && hc.valid_magic && bc.abi_major == 2 && hc.abi_major == 2 &&
+        bc.registry_version == 2 && hc.registry_version == 2 && bc.build_id != "" && bc.build_id == hc.build_id {
+        symbols
+    } else {
+        "off"
+    }
+    let base_sym = if sym_mode == "off" { KovaObsLookup {} } else { kova_obs_lookup(base_id, base_path, sym_mode, stores)? }
+    defer kova_obs_close_lookup(base_sym)
+    let head_sym = if sym_mode == "off" { KovaObsLookup {} } else { kova_obs_lookup(head_id, head_path, sym_mode, stores)? }
+    defer kova_obs_close_lookup(head_sym)
+
+    let res = kova_obs_render_diff_pair(
+        host_path_basename(base_path), base_data,
+        host_path_basename(head_path), head_data,
+        format, tokens,
+        |site: u32| -> KovaObsLocEnrichment { return kova_obs_loc_or_empty(base_sym, site) },
+        |site: u32| -> KovaObsLocEnrichment { return kova_obs_loc_or_empty(head_sym, site) },
+    )?
+    if res.output == "" { return Err("--max-tokens cannot fit the mandatory diff envelope") }
+    println(res.output)
+    return Ok(if res.ok { 0 } else { 1 })
+}
+
 fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let argc = argv.len()
     if argc < 3 { hoc_usage(); return Ok(2) }
@@ -854,22 +930,38 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     if command == "profile-diff" { return kova_obs_profile_diff_cmd(argv) }
     if command == "profile-to-sim" || command == "sim-import" { return kova_obs_profile_to_sim_cmd(argv) }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
+    let is_why = command == "why"
     let card = command == "incident" || command == "diff" || command == "memory"
     let offline = command == "inspect" || command == "decode" || command == "verify"
     let mut recording = ""
-    if offline && index < argc && !str_starts_with(argv.index_get(index), "--") {
+    let mut diff_base_pos = ""
+    let mut diff_head_pos = ""
+    if (offline || is_why) && index < argc && !str_starts_with(argv.index_get(index), "--") {
         recording = argv.index_get(index)
         index += 1
+    } else if command == "diff" && index < argc && !str_starts_with(argv.index_get(index), "--") {
+        diff_base_pos = argv.index_get(index)
+        index += 1
+        if index < argc && !str_starts_with(argv.index_get(index), "--") {
+            diff_head_pos = argv.index_get(index)
+            index += 1
+        }
     }
     let mut stores = Vec[String].new()
     defer stores.drop()
-    if !offline && !card && command != "overview" && command != "open" && command != "close" && command != "drill-down" && command != "causal-slice" { return Err("unknown observability command") }
+    if !offline && !card && !is_why && command != "overview" && command != "open" && command != "close" && command != "drill-down" && command != "causal-slice" { return Err("unknown observability command") }
     let keys = DomainVec[String].new(); defer keys.drop(); let values = DomainVec[String].new(); defer values.drop()
+    let mut why_mode = ""
     while index < argc {
         let arg = argv.index_get(index); index += 1
         if arg == "--p99-vs-p50" && command == "diff" {
             for prior in keys { if prior == arg { return Err("duplicate " + arg) } }
             keys.push(arg); values.push("true"); continue
+        }
+        if is_why && (arg == "--stuck" || arg == "--slow" || arg == "--mem") {
+            if why_mode != "" { return Err("duplicate why mode flag") }
+            why_mode = str_slice(arg, 2, str_len(arg))
+            continue
         }
         if arg == "--json" {
             for prior in keys { if prior == "--format" { return Err("duplicate --format") } }
@@ -879,19 +971,23 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         let equals = hoc_split(arg, 61); let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
         let file_card = command == "decode" || command == "inspect"
         let card_option = file_card && key == "--card"
-        let symbol_option = (offline || card) && key == "--symbols"
-        let store_option = (file_card || card) && key == "--symbol-store"
+        let symbol_option = (offline || card || is_why) && key == "--symbols"
+        let store_option = (file_card || card || is_why) && key == "--symbol-store"
+        let budget_option = (card || is_why) && key == "--budget"
         if offline && !card_option && !symbol_option && !store_option && key != "--format" { return Err("invalid offline observability option " + key) }
-        let specific = card_option || symbol_option || store_option || (card && key == "--capture") || (command == "diff" && key == "--operation") || (command == "memory" && key == "--arena")
+        let why_option = is_why && (key == "--capture" || key == "--task")
+        let diff_pair_option = command == "diff" && (key == "--base" || key == "--head")
+        let specific = card_option || symbol_option || store_option || budget_option || why_option || diff_pair_option || (card && key == "--capture") || (command == "diff" && key == "--operation") || (command == "memory" && key == "--arena")
         if !specific && key != "--format" && key != "--target" && key != "--token" && key != "--build-id" && key != "--audit" && key != "--lease" && key != "--max-tokens" && key != "--entity" && key != "--request-tag" && key != "--plan" && key != "--ttl" && key != "--idempotency-key" && key != "--cert" && key != "--key" && key != "--ca" && key != "--cursor" { return Err("invalid observability option " + key) }
-        for prior in keys { if prior == key { return Err("duplicate " + key) } }
+        let norm_key = if budget_option { "--max-tokens" } else { key }
+        for prior in keys { if prior == norm_key { return Err("duplicate " + norm_key) } }
         let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
             if index >= argc { return Err("missing value for " + key) }
             let value = argv.index_get(index); index += 1; value
         }
         if value == "" || str_starts_with(value, "--") || hoc_split(value, 0) >= 0 { return Err("missing value for " + key) }
         if store_option { stores.push(value); continue }
-        keys.push(key); values.push(value)
+        keys.push(norm_key); values.push(value)
     }
     let get: fn(String, String) -> String = move |key: String, fallback: String| -> String {
         for i in 0..keys.len() { if keys.index_get(i) == key { return values.index_get(i) } }; return fallback
@@ -900,13 +996,31 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     if command == "verify" {
         if symbols == "auto" || symbols == "off" { return Err("verify requires --symbols <file.kova_sym>") }
     }
-    if offline && symbols != "auto" && symbols != "off" && !str_starts_with(symbols,"file:") {
+    let is_diff_pair = command == "diff" && (diff_base_pos != "" || diff_head_pos != "" || get("--base", "") != "" || get("--head", "") != "")
+    if (offline || is_why || is_diff_pair) && symbols != "auto" && symbols != "off" && !str_starts_with(symbols,"file:") {
         symbols = "file:" + symbols
     }
     if symbols != "auto" && symbols != "off" && (!str_starts_with(symbols,"file:") || str_len(symbols) == 5) {
         return Err("expected --symbols auto|off|file:<path>")
     }
     let format = get("--format", "text")
+    if is_why {
+        if format != "agent" && format != "json" && format != "text" { return Err("expected --format agent|json|text") }
+        let requested_budget = hoc_number(get("--max-tokens", "1200"), 18446744073709551615)?
+        let budget = builtin.lossy_to[i64](if requested_budget > 65536 { 65536 } else { requested_budget })
+        let target_task = builtin.lossy_to[u32](hoc_number(get("--task", "0"), 4294967295)?)
+        let cap_path = if recording != "" { recording } else { get("--capture", "") }
+        let mode = if why_mode != "" { why_mode } else { "stuck" }
+        return kova_obs_run_why(cap_path, mode, target_task, format, budget, symbols, stores.as_slice())
+    }
+    if is_diff_pair {
+        if format != "agent" && format != "json" && format != "text" { return Err("expected --format agent|json|text") }
+        let requested_budget = hoc_number(get("--max-tokens", "1200"), 18446744073709551615)?
+        let budget = builtin.lossy_to[i64](if requested_budget > 65536 { 65536 } else { requested_budget })
+        let base_path = if diff_base_pos != "" { diff_base_pos } else { get("--base", "") }
+        let head_path = if diff_head_pos != "" { diff_head_pos } else { get("--head", "") }
+        return kova_obs_run_diff_pair(base_path, head_path, format, budget, symbols, stores.as_slice())
+    }
     if offline {
         if recording == "" { return Err("expected a .kobs recording") }
         let selected = get("--card", "")

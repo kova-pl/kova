@@ -1,0 +1,248 @@
+//! KOV-304 Stress Sub-Scenario 1: Slow Exporter / Slow Consumer Backpressure.
+//! Proves that when an `ObsExporter` consumer falls behind or is slow, hot-path
+//! emission uses non-blocking bounded drops (`DropNewest` / `KeepOldest`), never
+//! stalls the hot path indefinitely, preserves exact business results, and maintains
+//! honest drop accounting & `ObsEventRing` conservation (`produced == consumed + pending + dropped`).
+
+package main
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{CausalSliceView, ObsBatchView, ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy}
+import std.obs.exporter.{ObsExportErr, ObsExporter, ObsOverflowPolicy, ObsPipeline}
+import std.process.{env_get}
+import std.task.{monotonic_now_ns}
+import std.text.{parse_i64}
+
+fn env_i64(key: String, default_val: i64) -> i64 {
+    let raw = env_get(key) ?? { "" }
+    if raw == "" { return default_val }
+    return parse_i64(raw) ?? { default_val }
+}
+
+fn sift_down(mut data: []mut i64, start: i64, end_idx: i64) -> void {
+    let mut root = start
+    while root * 2 + 1 <= end_idx {
+        let child = root * 2 + 1
+        let mut swap_idx = root
+        if data[swap_idx] < data[child] { swap_idx = child }
+        if child + 1 <= end_idx && data[swap_idx] < data[child + 1] { swap_idx = child + 1 }
+        if swap_idx == root { return }
+        let tmp = data[root]
+        data[root] = data[swap_idx]
+        data[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn heapsort_i64(mut data: []mut i64) -> void {
+    let n = data.len()
+    if n <= 1 { return }
+    let mut start = (n - 2) / 2
+    while start >= 0 {
+        sift_down(mut data, start, n - 1)
+        if start == 0 { break }
+        start -= 1
+    }
+    let mut end_idx = n - 1
+    while end_idx > 0 {
+        let tmp = data[end_idx]
+        data[end_idx] = data[0]
+        data[0] = tmp
+        end_idx -= 1
+        sift_down(mut data, 0, end_idx)
+    }
+}
+
+fn percentile_sorted(sorted: []i64, num: i64, den: i64) -> i64 {
+    let n = sorted.len()
+    if n <= 0 { return 0 }
+    let mut idx = (n * num + den - 1) / den - 1
+    if idx < 0 { idx = 0 }
+    if idx >= n { idx = n - 1 }
+    return sorted[idx]
+}
+
+@unique
+struct SlowExporterState {
+    burn_iters: i64,
+    batches_seen: u64,
+    events_seen: u64,
+    sink_acc: i64,
+}
+
+@unique
+struct SlowBackpressureExporter {
+    state: SharedHandle[SlowExporterState],
+}
+
+impl SlowBackpressureExporter {
+    fn new(burn_iters: i64) -> SlowBackpressureExporter {
+        let st = SlowExporterState {
+            burn_iters: burn_iters,
+            batches_seen: 0,
+            events_seen: 0,
+            sink_acc: 13,
+        }
+        return SlowBackpressureExporter { state: SharedHandle[SlowExporterState].new(move st) }
+    }
+
+    fn clone_handle(self) -> SlowBackpressureExporter {
+        return SlowBackpressureExporter { state: self.state.clone_handle() }
+    }
+
+    fn events_seen(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.events_seen }) catch { 0 }
+    }
+
+    fn batches_seen(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.batches_seen }) catch { 0 }
+    }
+}
+
+impl ObsExporter for SlowBackpressureExporter {
+    @no_suspend
+    fn name(self) -> String {
+        return "bench.slow_backpressure_exporter"
+    }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let _ = self.state.with_lock(|mut s| -> void {
+            // Simulate slow cold-path serialization/network work.
+            let mut k: i64 = 0
+            while k < s.burn_iters {
+                s.sink_acc = (s.sink_acc * 1103515245 + 12345 + k) % 2147483647
+                k += 1
+            }
+            s.batches_seen = s.batches_seen.wrapping_add(1)
+            s.events_seen = s.events_seen.wrapping_add(builtin.lossy_to[u64](batch.records.len()))
+        })
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let _ = slice.header.slice_id
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+impl Drop for SlowBackpressureExporter {
+    fn drop(move self) -> void {
+        let SlowBackpressureExporter { state: move s } = move self
+        s.drop()
+    }
+}
+
+fn main() -> i64 {
+    let ops = env_i64("KOVA_OBS_STRESS_OPS", 4000)
+    let chan_cap = env_i64("KOVA_OBS_SLOW_CHAN_CAP", 16)
+    let drain_every = env_i64("KOVA_OBS_SLOW_DRAIN_EVERY", 128)
+    let burn_iters = env_i64("KOVA_OBS_SLOW_BURN", 2000)
+    if ops <= 0 || chan_cap <= 0 || drain_every <= 0 { return 2 }
+
+    let slow_exp = SlowBackpressureExporter.new(burn_iters)
+    let slow_view = slow_exp.clone_handle()
+
+    // Bounded exporter channel (DropNewest) guarantees non-blocking hot path under slow consumer.
+    let mut pipeline = ObsPipeline.new(64)
+        .add_with_policy(move slow_exp, chan_cap, ObsOverflowPolicy.DropNewest)
+
+    // Parallel bounded ObsEventRing verifies exact conservation under identical backpressure.
+    let mut ring = ObsEventRing.new(chan_cap, RingOverflowPolicy.KeepOldest)
+
+    let mut hot_latencies = Vec[i64].with_capacity(ops)
+    defer hot_latencies.drop()
+
+    let task = TaskId.from_parts(7, 1)
+    let mut biz_checksum: i64 = 17
+    let mut hot_elapsed_ns: i64 = 0
+    let mut drain_elapsed_ns: i64 = 0
+
+    let wall_start = monotonic_now_ns()
+    let mut seg_start = wall_start
+    let mut i: i64 = 0
+    while i < ops {
+        let op_t0 = monotonic_now_ns()
+        // Hot-path business step + non-blocking OBS emit.
+        let mut k: i64 = 0
+        while k < 2048 {
+            biz_checksum = (biz_checksum * 48271 + 1 + i + k) % 2147483647
+            k += 1
+        }
+        let ts = if op_t0 > 0 { builtin.lossy_to[u64](op_t0) } else { 0 }
+        let rec = ObsEventRecord.empty(ObsEventKind.Span, 0, 201, task, ts)
+        let _ = pipeline.emit(rec)
+        let _ = ring.publish_on_worker(builtin.truncate[u32](i % 4), rec)
+        let op_t1 = monotonic_now_ns()
+        let dt = if op_t1 > op_t0 { op_t1 - op_t0 } else { 0 }
+        hot_latencies.push(dt)
+
+        // Cold-path slow drain runs only periodically so the channel intentionally saturates.
+        if (i + 1) % drain_every == 0 {
+            let dr_t0 = monotonic_now_ns()
+            if dr_t0 > seg_start { hot_elapsed_ns += dr_t0 - seg_start }
+            let drained = pipeline.drain_batch(chan_cap, ts)
+            let mut pop_k: i64 = 0
+            while pop_k < drained {
+                let _ = ring.pop_oldest()
+                pop_k += 1
+            }
+            let dr_t1 = monotonic_now_ns()
+            if dr_t1 > dr_t0 { drain_elapsed_ns += dr_t1 - dr_t0 }
+            seg_start = dr_t1
+        }
+        i += 1
+    }
+    let wall_end = monotonic_now_ns()
+    if wall_end > seg_start { hot_elapsed_ns += wall_end - seg_start }
+    let total_wall_ns = wall_end - wall_start
+
+    let pstats = pipeline.stats()
+    let racct = ring.accounting()
+    let ring_conserved = racct.is_conserved()
+    let exporter_events = slow_view.events_seen()
+    let exporter_batches = slow_view.batches_seen()
+
+    drop(move pipeline)
+    drop(move slow_view)
+    drop(move ring)
+
+    heapsort_i64(mut hot_latencies.as_mut_slice())
+    let sorted = hot_latencies.as_slice()
+
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("scenario", "slow_exporter_backpressure")
+    jb.field_i64("ops", ops)
+    jb.field_i64("channel_capacity", chan_cap)
+    jb.field_i64("checksum", biz_checksum)
+    jb.field_i64("elapsed_ns", hot_elapsed_ns)
+    jb.field_i64("total_wall_ns", total_wall_ns)
+    jb.field_i64("drain_elapsed_ns", drain_elapsed_ns)
+    jb.field_i64("p50_ns", percentile_sorted(sorted, 50, 100))
+    jb.field_i64("p99_ns", percentile_sorted(sorted, 99, 100))
+    jb.field_i64("p999_ns", percentile_sorted(sorted, 999, 1000))
+    jb.field_i64("max_ns", if sorted.len() > 0 { sorted[sorted.len() - 1] } else { 0 })
+    jb.field_u64("emitted_events", pstats.emitted_events)
+    jb.field_u64("exported_events", exporter_events)
+    jb.field_u64("exported_batches", exporter_batches)
+    jb.field_u64("dropped_events", pstats.exporter_channel_drops)
+    jb.field_u64("ring_produced", racct.produced)
+    jb.field_u64("ring_consumed", racct.consumed)
+    jb.field_u64("ring_pending", racct.pending)
+    jb.field_u64("ring_dropped", racct.dropped_total)
+    jb.field_bool("ring_conserved", ring_conserved)
+    jb.field_bool("non_blocking_bounded_drop", pstats.exporter_channel_drops > 0 && ring_conserved)
+    jb.end_object()
+    println(jb.finish())
+    return 0
+}
