@@ -25,3 +25,16 @@ The permutation, storage, unsafe read and lifecycle sequence are exercised at
 runtime. No whole-program or product proof is claimed. Without Z3 the harness
 enumerates goals with `--emit-only` and requires NOT_CHECKED with zero proved.
 It also inserts an unauthorized print in a temporary copy of each pure rule.
+
+## Joint acceptance
+
+Run `python3 -B tests/cli/test_joint_acceptance.py -v Joint` with the same compiler.
+The tests compare text, JSON and Agent results for source drift, an unavailable
+solver, missing proof targets, a skipped generic, incident loss and an impure
+call. The incident uses a KOBS v2 wire fixture with a controlled loss counter.
+The sample trace above comes from the running program.
+
+The checker owns E0209. Lint reports its own clean result on both revisions.
+CTest saves the source, diagnostics and removed codes in `p1_66_delta.json`
+in the build directory. Direct unittest runs print the delta and optionally
+write it to `KOVA_ACCEPTANCE_DELTA`.
