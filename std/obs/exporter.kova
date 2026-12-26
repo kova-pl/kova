@@ -20,7 +20,9 @@ import std.obs.control_plane.{ObsControlPlane, TriggerAction}
 import std.obs.redaction.{
     RedactionPolicy, sanitize_event_record, sanitize_message,
 }
-import std.task.{Local, monotonic_now_ns}
+import std.task.{Local, is_canceled, monotonic_now_ns}
+
+extern "C" fn kova_carrier_yield_once() -> void
 
 /// Maximum number of queued cold-path `ObsMapSnapshot`s retained before drop-oldest.
 pub const OBS_MAX_PENDING_MAPS: i64 = 256
@@ -2655,6 +2657,10 @@ impl IsolatedSinkHandle {
     /// Run a worker drain loop until the sink is closed or cancelled (draining remaining items on close).
     pub fn run_worker_loop(self, max_batch_size: i64) -> void {
         while true {
+            if is_canceled() {
+                let _ = self.cancel()
+                break
+            }
             let (cancelled, closed, has_work) = self.queue.with_lock(|mut q| -> (bool, bool, bool) {
                 let work = q.pending.len() > 0 || q.pending_maps.len() > 0 || q.pending_slices.len() > 0 || q.flush_requested
                 return (q.cancelled, q.closed, work)
@@ -2665,9 +2671,7 @@ impl IsolatedSinkHandle {
                 continue
             }
             if closed { break }
-            // Cooperative brief spin-yield before rechecking queue state.
-            let spin_until = monotonic_u64().saturating_add(50_000)
-            while monotonic_u64() < spin_until {}
+            unsafe { kova_carrier_yield_once() }
         }
         self.mark_worker_exited()
     }

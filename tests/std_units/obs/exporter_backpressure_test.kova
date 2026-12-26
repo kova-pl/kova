@@ -225,43 +225,53 @@ fn test_isolated_hub_fast_slow_erroring_sinks() {
     let fw = fast_worker.clone_handle()
     let sw = slow_worker.clone_handle()
     let ew = err_worker.clone_handle()
-    assert(mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok())
-    assert(mgr.spawn(move || { sw.run_worker_loop(2); sw.drop() }).is_ok())
-    assert(mgr.spawn(move || { ew.run_worker_loop(4); ew.drop() }).is_ok())
+    let fast_started = mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok()
+    let slow_started = mgr.spawn(move || { sw.run_worker_loop(2); sw.drop() }).is_ok()
+    let error_started = mgr.spawn(move || { ew.run_worker_loop(4); ew.drop() }).is_ok()
 
     // Business producer emits 20 events rapidly while slow sink blocks 25ms/batch and error sink fails.
     let t = TaskId.from_parts(42, 1)
+    let mut all_admitted = true
+    let mut ordered = true
     let emit_t0 = now_u64()
     let mut k: u64 = 1
     while k <= 20 {
         let ev = ObsEventRecord.boundary_event(882, t, BoundaryOp.Io, "biz.op", "req", k, 0, builtin.bitcast[i64](k), 0)
         let out = hub.emit(ev)
-        assert(out.admitted)
-        assert_eq(out.seq, k)
+        all_admitted = all_admitted && out.admitted
+        ordered = ordered && out.seq == k
         k += 1
     }
     let emit_elapsed = now_u64().saturating_sub(emit_t0)
     // Business emit must NEVER be stalled by the 25ms/batch slow sink (well under 20ms total).
-    assert(emit_elapsed < 20_000_000)
-    assert(hub.emit_total_ns() > 0)
+    let emit_total = hub.emit_total_ns()
 
     // Wait briefly (up to 40ms) for fast sink to drain all 20 events while slow sink is still busy!
     let wait_until = now_u64().saturating_add(40_000_000)
     while fast_view.event_count() < 20 && now_u64() < wait_until {}
-    assert_eq(fast_view.event_count(), 20)
+    let fast_count = fast_view.event_count()
 
     // Slow sink has capacity 4 (DropOldest) and takes 25ms/batch, so it dropped events independently
     // while fast sink received 100% of events with 0 drops!
     let fast_st_mid = hub.sink_stats(0) ?? fast_worker.stats()
-    assert_eq(fast_st_mid.dropped_events, 0)
-    assert_eq(fast_st_mid.error_count, 0)
-    assert(fast_st_mid.peak_pending_events >= 0)
 
     // Cancel the slow sink mid-flight and verify clean shutdown releases all remaining batches.
     let _ = hub.cancel_sink(1)
     let shut = hub.shutdown_with_timeout(200_000_000)
+    let joined = mgr.join(Deadline.after(Duration.from_millis(500)))
+    assert(fast_started)
+    assert(slow_started)
+    assert(error_started)
+    assert(all_admitted)
+    assert(ordered)
+    assert(emit_elapsed < 20_000_000)
+    assert(emit_total > 0)
+    assert_eq(fast_count, 20)
+    assert_eq(fast_st_mid.dropped_events, 0)
+    assert_eq(fast_st_mid.error_count, 0)
+    assert(fast_st_mid.peak_pending_events >= 0)
     assert_eq(shut.in_flight_after_shutdown, 0)
-    assert(mgr.join(Deadline.after(Duration.from_millis(500))))
+    assert(joined)
 
     let fast_st = hub.sink_stats(0) ?? fast_worker.stats()
     let slow_st = hub.sink_stats(1) ?? slow_worker.stats()
