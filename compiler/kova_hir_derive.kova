@@ -1710,6 +1710,20 @@ fn hdrv_cycle_member(hir: TypedHir, owner: HirTypeDef, tid: TypeId, pending: Dom
     return false
 }
 
+fn hdrv_extract_first_quoted(raw: String) -> Option[String] {
+    let len = str_len(raw)
+    let mut i: i64 = 0
+    while i < len && (str_at(raw, i) == 32 || str_at(raw, i) == 9 || str_at(raw, i) == 10 || str_at(raw, i) == 13) { i += 1 }
+    if i >= len || str_at(raw, i) != 34 { return None }
+    i += 1
+    let start = i
+    while i < len && str_at(raw, i) != 34 {
+        if str_at(raw, i) == 92 && i + 1 < len { i += 2 } else { i += 1 }
+    }
+    if i >= len { return None }
+    return Some(hir_unescape_str(str_slice(raw, start, i)))
+}
+
 pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                            mut hir: TypedHir, ctx: HirResolveContext) -> (TypedHir, Option[AstArena], Option[SyntaxTokenStream]) {
     let pending = DomainMap[u32, bool].with_capacity(16)
@@ -1719,8 +1733,12 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     hdrv_index_recipes(asts, hir)
     let synth = buf_new()
     let test_names = DomainVec[String].new()
+    let test_labels = DomainVec[String].new()
     let budgets = DomainSet[String].new()
+    let should_panic_expected = DomainMap[String, String].with_capacity(8)
+    defer should_panic_expected.drop()
     defer budgets.destroy()
+    defer test_labels.drop()
     defer test_names.destroy()
     let mut first_test_span: Option[AstSpan] = None
     // Snapshot explicit imports and package-local/imported traits using unclobbered
@@ -1898,10 +1916,14 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let (budget, limit) = hdrv_find_ann_raw(arena, ann_list, "budget")
-                if !test_mode && !budget { i += 1; continue }
+                let (has_sp, sp_raw) = hdrv_find_ann_raw(arena, ann_list, "should_panic")
+                if !test_mode && !budget && !has_sp { i += 1; continue }
                 let (has_t, traw) = hdrv_find_ann_raw(arena, ann_list, "test")
                 if budget && (!has_t || limit != "max_heap_allocs : 0") {
                     hir.diags.error("E0803", decl.span, "expected @budget(max_heap_allocs: 0) on a @test function")
+                }
+                if has_sp && !has_t {
+                    hir.diags.error("E0803", decl.span, "expected @should_panic on a @test function")
                 }
                 if !test_mode { i += 1; continue }
                 let stream_opt = if fi < streams.len() { Some(streams.index_get(fi)) } else { None }
@@ -1910,7 +1932,16 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 ann_check.destroy()
                 if has_t && !cfg_off && hdrv_extract_named_str(traw, "todo").is_none() {
                     test_names.push(fname)
+                    test_labels.push(hdrv_extract_first_quoted(traw) ?? { "" })
                     if budget { let _ = budgets.insert(fname) }
+                    if has_sp {
+                        let exp = if let Some(named) = hdrv_extract_named_str(sp_raw, "expected") {
+                            hir_unescape_str(named)
+                        } else {
+                            hdrv_extract_first_quoted(sp_raw) ?? { "" }
+                        }
+                        let _ = should_panic_expected.insert(fname, exp)
+                    }
                     if first_test_span.is_none() && !hir_is_synthetic_span(decl.span) {
                         first_test_span = Some(decl.span)
                     }
@@ -1939,6 +1970,17 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         if ctx.func_by_name.get("keel_argv").is_none() {
             buf_push_str(synth, "extern \"C\" fn keel_argv(idx: i64) -> String\n")
         }
+        if ctx.func_by_name.get("keel_exit").is_none() {
+            buf_push_str(synth, "extern \"C\" fn keel_exit(code: i64) -> void\n")
+        }
+        if should_panic_expected.len() > 0 {
+            if ctx.func_by_name.get("keel_rt_isolate_call").is_none() {
+                buf_push_str(synth, "extern \"C\" fn keel_rt_isolate_call(entry: extern \"C\" fn(i64) -> i64, arg: i64, decide: i64, decide_ctx: i64, result_out: i64, trap_out: i64) -> bool\n")
+            }
+            if ctx.func_by_name.get("keel_rt_last_trap_message").is_none() {
+                buf_push_str(synth, "extern \"C\" fn keel_rt_last_trap_message() -> String\n")
+            }
+        }
         buf_push_str(synth, "fn __kova_test_matches_at(s: String, start: i64, target: String) -> bool {\n")
         buf_push_str(synth, "    if start + target.len() > s.len() { return false }\n")
         buf_push_str(synth, "    let mut k: i64 = 0\n")
@@ -1948,36 +1990,97 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         buf_push_str(synth, "    }\n")
         buf_push_str(synth, "    return true\n")
         buf_push_str(synth, "}\n")
-        buf_push_str(synth, "fn __kova_test_selected(name: String, qualified: String) -> bool {\n")
-        buf_push_str(synth, "    let mut filters = unsafe { keel_env_get(\"KOVA_RTS_SELECTED\") }\n")
-        buf_push_str(synth, "    let mut offset: i64 = 0\n")
+        buf_push_str(synth, "fn __kova_test_contains_range(hay: String, pat: String, pstart: i64, plen: i64) -> bool {\n")
+        buf_push_str(synth, "    if plen == 0 { return true }\n")
+        buf_push_str(synth, "    if plen > hay.len() { return false }\n")
+        buf_push_str(synth, "    let mut pos: i64 = 0\n")
+        buf_push_str(synth, "    let limit = hay.len() - plen\n")
+        buf_push_str(synth, "    while pos <= limit {\n")
+        buf_push_str(synth, "        let mut k: i64 = 0\n")
+        buf_push_str(synth, "        let mut ok = true\n")
+        buf_push_str(synth, "        while k < plen {\n")
+        buf_push_str(synth, "            if hay[pos + k] != pat[pstart + k] { ok = false; break }\n")
+        buf_push_str(synth, "            k += 1\n")
+        buf_push_str(synth, "        }\n")
+        buf_push_str(synth, "        if ok { return true }\n")
+        buf_push_str(synth, "        pos += 1\n")
+        buf_push_str(synth, "    }\n")
+        buf_push_str(synth, "    return false\n")
+        buf_push_str(synth, "}\n")
+        buf_push_str(synth, "@allow(W0961, reason: \"test harness CLI argument parsing\")\n")
+        buf_push_str(synth, "fn __kova_test_user_filters() -> String {\n")
+        buf_push_str(synth, "    let mut filters = \"\"\n")
+        buf_push_str(synth, "    let mut ai: i64 = 1\n")
+        buf_push_str(synth, "    let argc = unsafe { keel_argc() }\n")
+        buf_push_str(synth, "    while ai < argc {\n")
+        buf_push_str(synth, "        let arg = unsafe { keel_argv(ai) }\n")
+        buf_push_str(synth, "        if arg == \"--internal-filter-multi\" || __kova_test_matches_at(arg, 0, \"--rts-filter=\") {\n")
+        buf_push_str(synth, "            ai += 1\n")
+        buf_push_str(synth, "            continue\n")
+        buf_push_str(synth, "        } else if __kova_test_matches_at(arg, 0, \"--filter=\") {\n")
+        buf_push_str(synth, "            let pat = arg.slice(9, arg.len())\n")
+        buf_push_str(synth, "            if pat.len() > 0 {\n")
+        buf_push_str(synth, "                filters = if filters.len() == 0 { pat } else { filters + \",\" + pat }\n")
+        buf_push_str(synth, "            }\n")
+        buf_push_str(synth, "        } else if arg == \"--filter\" && ai + 1 < argc {\n")
+        buf_push_str(synth, "            ai += 1\n")
+        buf_push_str(synth, "            let pat = unsafe { keel_argv(ai) }\n")
+        buf_push_str(synth, "            if pat.len() > 0 {\n")
+        buf_push_str(synth, "                filters = if filters.len() == 0 { pat } else { filters + \",\" + pat }\n")
+        buf_push_str(synth, "            }\n")
+        buf_push_str(synth, "        } else if arg.len() > 0 && !__kova_test_matches_at(arg, 0, \"--\") {\n")
+        buf_push_str(synth, "            filters = if filters.len() == 0 { arg } else { filters + \",\" + arg }\n")
+        buf_push_str(synth, "        }\n")
+        buf_push_str(synth, "        ai += 1\n")
+        buf_push_str(synth, "    }\n")
+        buf_push_str(synth, "    return filters\n")
+        buf_push_str(synth, "}\n")
+        buf_push_str(synth, "fn __kova_test_is_multi_filter() -> bool {\n")
+        buf_push_str(synth, "    let mut ai: i64 = 1\n")
+        buf_push_str(synth, "    let argc = unsafe { keel_argc() }\n")
+        buf_push_str(synth, "    while ai < argc {\n")
+        buf_push_str(synth, "        if unsafe { keel_argv(ai) } == \"--internal-filter-multi\" { return true }\n")
+        buf_push_str(synth, "        ai += 1\n")
+        buf_push_str(synth, "    }\n")
+        buf_push_str(synth, "    return false\n")
+        buf_push_str(synth, "}\n")
+        buf_push_str(synth, "fn __kova_test_selected(name: String, qualified: String, label: String) -> bool {\n")
+        buf_push_str(synth, "    let mut rts = unsafe { keel_env_get(\"KOVA_RTS_SELECTED\") }\n")
+        buf_push_str(synth, "    let mut rts_offset: i64 = 0\n")
         buf_push_str(synth, "    let mut ai: i64 = 1\n")
         buf_push_str(synth, "    while ai < unsafe { keel_argc() } {\n")
         buf_push_str(synth, "        let arg = unsafe { keel_argv(ai) }\n")
         buf_push_str(synth, "        if __kova_test_matches_at(arg, 0, \"--rts-filter=\") {\n")
-        buf_push_str(synth, "            filters = arg\n")
-        buf_push_str(synth, "            offset = 13\n")
-        buf_push_str(synth, "        } else if __kova_test_matches_at(arg, 0, \"--filter=\") {\n")
-        buf_push_str(synth, "            filters = arg\n")
-        buf_push_str(synth, "            offset = 9\n")
-        buf_push_str(synth, "        } else if arg.len() > 0 && !__kova_test_matches_at(arg, 0, \"--\") {\n")
-        buf_push_str(synth, "            if filters.len() == offset {\n")
-        buf_push_str(synth, "                filters = arg\n")
-        buf_push_str(synth, "                offset = 0\n")
-        buf_push_str(synth, "            } else {\n")
-        buf_push_str(synth, "                filters = filters + \",\" + arg\n")
-        buf_push_str(synth, "            }\n")
+        buf_push_str(synth, "            rts = arg\n")
+        buf_push_str(synth, "            rts_offset = 13\n")
         buf_push_str(synth, "        }\n")
         buf_push_str(synth, "        ai += 1\n")
         buf_push_str(synth, "    }\n")
-        buf_push_str(synth, "    if filters.len() == offset { return true }\n")
-        buf_push_str(synth, "    let mut start = offset\n")
+        buf_push_str(synth, "    if rts.len() > rts_offset {\n")
+        buf_push_str(synth, "        let mut matched_rts = false\n")
+        buf_push_str(synth, "        let mut start = rts_offset\n")
+        buf_push_str(synth, "        while start < rts.len() {\n")
+        buf_push_str(synth, "            let mut end = start\n")
+        buf_push_str(synth, "            while end < rts.len() && rts[end] != 44 { end += 1 }\n")
+        buf_push_str(synth, "            let size = end - start\n")
+        buf_push_str(synth, "            if size == name.len() && __kova_test_matches_at(rts, start, name) { matched_rts = true; break }\n")
+        buf_push_str(synth, "            if size == qualified.len() && __kova_test_matches_at(rts, start, qualified) { matched_rts = true; break }\n")
+        buf_push_str(synth, "            start = end + 1\n")
+        buf_push_str(synth, "        }\n")
+        buf_push_str(synth, "        if !matched_rts { return false }\n")
+        buf_push_str(synth, "    }\n")
+        buf_push_str(synth, "    let filters = __kova_test_user_filters()\n")
+        buf_push_str(synth, "    if filters.len() == 0 { return true }\n")
+        buf_push_str(synth, "    let mut start: i64 = 0\n")
         buf_push_str(synth, "    while start < filters.len() {\n")
         buf_push_str(synth, "        let mut end = start\n")
         buf_push_str(synth, "        while end < filters.len() && filters[end] != 44 { end += 1 }\n")
         buf_push_str(synth, "        let size = end - start\n")
-        buf_push_str(synth, "        if size == name.len() && __kova_test_matches_at(filters, start, name) { return true }\n")
-        buf_push_str(synth, "        if size == qualified.len() && __kova_test_matches_at(filters, start, qualified) { return true }\n")
+        buf_push_str(synth, "        if size > 0 {\n")
+        buf_push_str(synth, "            if __kova_test_contains_range(name, filters, start, size) { return true }\n")
+        buf_push_str(synth, "            if __kova_test_contains_range(qualified, filters, start, size) { return true }\n")
+        buf_push_str(synth, "            if label.len() > 0 && __kova_test_contains_range(label, filters, start, size) { return true }\n")
+        buf_push_str(synth, "        }\n")
         buf_push_str(synth, "        start = end + 1\n")
         buf_push_str(synth, "    }\n")
         buf_push_str(synth, "    return false\n")
@@ -1990,19 +2093,42 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         }
         buf_push_str(synth, "fn main() -> void {\n")
         if budgets.len() > 0 { buf_push_str(synth, "    unsafe { keel_bench_native_start() }\n") }
+        buf_push_str(synth, "    let mut __kova_tests_run: i64 = 0\n")
         let mut ti: i64 = 0
         while ti < test_names.len() {
             let tn = test_names.index_get(ti)
+            let tl = test_labels.index_get(ti)
             let mut is_res = false
             if let Some(tfid) = ctx.func_by_name.get(tn) {
                 let tf = hir.funcs.index_get(hir_i64(tfid))
                 if hir.pool.type_row(tf.ret_type).kind == HIR_TY_RES { is_res = true }
             }
-            buf_push_str(synth, "    if __kova_test_selected(" + hdrv_quote(tn) + ", " + hdrv_quote(hir.module.pkg_name + "::" + tn) + ") {\n")
+            buf_push_str(synth, "    if __kova_test_selected(" + hdrv_quote(tn) + ", " + hdrv_quote(hir.module.pkg_name + "::" + tn) + ", " + hdrv_quote(tl) + ") {\n")
+            buf_push_str(synth, "        __kova_tests_run += 1\n")
             if budgets.contains(tn) {
                 buf_push_str(synth, "        let before_" + tn + " = unsafe { keel_bench_thread_native_calls() }\n")
             }
-            if is_res {
+            if let Some(sp_exp) = should_panic_expected.get(tn) {
+                buf_push_str(synth, "        let __sp_entry_" + hir_fmt_i64(ti) + ": extern \"C\" fn(i64) -> i64 = |_arg: i64| {\n")
+                if is_res {
+                    buf_push_str(synth, "            let _ = " + tn + "() catch { return 1 }\n")
+                } else {
+                    buf_push_str(synth, "            " + tn + "()\n")
+                }
+                buf_push_str(synth, "            return 0\n")
+                buf_push_str(synth, "        }\n")
+                buf_push_str(synth, "        let __sp_ok_" + hir_fmt_i64(ti) + " = unsafe { keel_rt_isolate_call(__sp_entry_" + hir_fmt_i64(ti) + ", 0, 0, 0, 0, 0) }\n")
+                buf_push_str(synth, "        if __sp_ok_" + hir_fmt_i64(ti) + " {\n")
+                buf_push_str(synth, "            assert_msg(false, " + hdrv_quote("test `" + tn + "` was expected to panic, but completed without panicking") + ")\n")
+                buf_push_str(synth, "        }\n")
+                if str_len(sp_exp) > 0 {
+                    buf_push_str(synth, "        let __sp_msg_" + hir_fmt_i64(ti) + " = unsafe { keel_rt_last_trap_message() }\n")
+                    buf_push_str(synth, "        let __sp_exp_" + hir_fmt_i64(ti) + " = " + hdrv_quote(sp_exp) + "\n")
+                    buf_push_str(synth, "        if !__kova_test_contains_range(__sp_msg_" + hir_fmt_i64(ti) + ", __sp_exp_" + hir_fmt_i64(ti) + ", 0, __sp_exp_" + hir_fmt_i64(ti) + ".len()) {\n")
+                    buf_push_str(synth, "            assert_msg(false, " + hdrv_quote("test `" + tn + "` panicked with unexpected message (expected `" + sp_exp + "`): ") + " + __sp_msg_" + hir_fmt_i64(ti) + ")\n")
+                    buf_push_str(synth, "        }\n")
+                }
+            } else if is_res {
                 buf_push_str(synth, "        let _ = " + tn + "() catch { assert_msg(false, " + hdrv_quote("test failed: " + tn) + ") }\n")
             } else {
                 buf_push_str(synth, "        " + tn + "()\n")
@@ -2015,6 +2141,14 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             buf_push_str(synth, "    }\n")
             ti += 1
         }
+        buf_push_str(synth, "    let __kova_user_f = __kova_test_user_filters()\n")
+        buf_push_str(synth, "    if __kova_tests_run == 0 && __kova_user_f.len() > 0 {\n")
+        buf_push_str(synth, "        if __kova_test_is_multi_filter() {\n")
+        buf_push_str(synth, "            unsafe { keel_exit(78) }\n")
+        buf_push_str(synth, "        }\n")
+        buf_push_str(synth, "        eprintln(\"kova test: 0 tests matched filter `\" + __kova_user_f + \"`\")\n")
+        buf_push_str(synth, "        unsafe { keel_exit(1) }\n")
+        buf_push_str(synth, "    }\n")
         buf_push_str(synth, "}\n")
     }
 

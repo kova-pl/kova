@@ -1262,6 +1262,85 @@ fn dag_native_worker_entry(arg: *mut void) -> void {
     }
 }
 
+fn dag_extract_source_line(content: String, target_line: i64) -> String {
+    if target_line <= 0 { return "" }
+    let n = str_len(content)
+    let mut cur_line: i64 = 1
+    let mut start: i64 = 0
+    let mut pos: i64 = 0
+    while pos < n {
+        if str_at(content, pos) == 10 {
+            if cur_line == target_line {
+                let end = if pos > start && str_at(content, pos - 1) == 13 { pos - 1 } else { pos }
+                return str_slice(content, start, end)
+            }
+            cur_line += 1
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if cur_line == target_line && start <= n {
+        let end = if n > start && str_at(content, n - 1) == 13 { n - 1 } else { n }
+        return str_slice(content, start, end)
+    }
+    return ""
+}
+
+pub fn dag_format_diagnostic(db: QueryDb, rec: PkgRecord, hir: TypedHir, d: HirDiag) -> String {
+    let eff_span = if hir_is_synthetic_span(d.span) {
+        hir.resolve_synthetic_origin(d.span) ?? { d.span }
+    } else {
+        d.span
+    }
+    let dfid = builtin.to[i64](eff_span.file_id)
+    let mut file_path = ""
+    let mut file_content = ""
+    let mut has_exact_file = false
+    if dfid >= 0 && dfid < db.files.len() {
+        let frec = db.files.index_get(dfid)
+        file_path = frec.path
+        file_content = frec.content
+        has_exact_file = true
+    } else if rec.file_ids.len() > 0 {
+        let f0 = qdb_i64(rec.file_ids.index_get(0))
+        if f0 >= 0 && f0 < db.files.len() {
+            file_path = db.files.index_get(f0).path
+        }
+    }
+    if str_eq(file_path, "") { file_path = rec.pkg_name }
+    let line = if has_exact_file && eff_span.line > 0 { builtin.to[i64](eff_span.line) } else { 1 }
+    let col = if has_exact_file && eff_span.col > 0 { builtin.to[i64](eff_span.col) } else { 1 }
+    let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+    let header = file_path + ":" + hir_fmt_i64(line) + ":" + hir_fmt_i64(col) + ": " + sev + "[" + d.code + "]: " + d.msg
+    if !has_exact_file || str_eq(file_content, "") { return header }
+    let src_line = dag_extract_source_line(file_content, line)
+    if str_eq(src_line, "") { return header }
+    let line_num_str = hir_fmt_i64(line)
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, header + "\n")
+    let mut pad_i: i64 = 0
+    while pad_i < str_len(line_num_str) { buf_push_byte(b, 32); pad_i += 1 }
+    buf_push_str(b, " |\n" + line_num_str + " | " + src_line + "\n")
+    pad_i = 0
+    while pad_i < str_len(line_num_str) { buf_push_byte(b, 32); pad_i += 1 }
+    buf_push_str(b, " | ")
+    let mut ci: i64 = 0
+    let slen = str_len(src_line)
+    let raw_col = if col > 1 { col - 1 } else { 0 }
+    let target_col = if raw_col > slen { slen } else { raw_col }
+    while ci < target_col {
+        if ci < slen && str_at(src_line, ci) == 9 {
+            buf_push_byte(b, 9)
+        } else {
+            buf_push_byte(b, 32)
+        }
+        ci += 1
+    }
+    buf_push_byte(b, 94)
+    return copy_string(buf_as_str(b))
+}
+
 // ── Top-Level Parallel DAG Incremental Executor ───────────────────────────────
 
 pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagExecReport, String] {
@@ -1665,7 +1744,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 let mut di: i64 = 0
                 while di < fe_out.new_hir.diags.items.len() {
                     let d = fe_out.new_hir.diags.items.index_get(di)
-                    diagnostics.push(rec.pkg_name + ": [" + d.code + "] " + d.msg)
+                    diagnostics.push(dag_format_diagnostic(db, rec, fe_out.new_hir, d))
                     di += 1
                 }
             }
