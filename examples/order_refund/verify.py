@@ -52,7 +52,11 @@ def enumerate_traces():
 
 
 def verify(kova):
-    rows = list(zip(fixture("input.csv"), fixture("expected.csv"), strict=True))
+    inputs = fixture("input.csv")
+    expectations = fixture("expected.csv")
+    if len(inputs) != len(expectations):
+        raise AssertionError(f"{len(inputs)} input rows but {len(expectations)} expected rows")
+    rows = list(zip(inputs, expectations))
     rows.extend(enumerate_traces())
     program = [(HERE / "order.kova").read_text(), (HERE / "ledger.kova.in").read_text(),
                """@io
@@ -85,7 +89,9 @@ fn swapped(id: OrderId, user: UserId, total: Money) -> Order {
         source.write_text("\n".join(program))
         subprocess.run([kova, "build", source, "--opt=0", "-o", binary], check=True)
         output = subprocess.check_output([binary], text=True).splitlines()
-    for (raw, expected), actual in zip(rows, output, strict=True):
+    if len(rows) != len(output):
+        raise AssertionError(f"expected {len(rows)} ledger entries, got {len(output)}")
+    for (raw, expected), actual in zip(rows, output):
         if actual != ",".join(expected[1:]):
             raise AssertionError((raw, expected, actual))
     print(f"{len(rows)} ledger entries passed, including 125 length-three traces")
