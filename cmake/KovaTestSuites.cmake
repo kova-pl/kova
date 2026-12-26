@@ -1429,6 +1429,11 @@ set_tests_properties(kov1905_trust_manifest PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}" TIMEOUT 240)
 
+add_test(NAME kova_kov1991_resource_facts_identity
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/resource-facts-identity/test_identity.py" "${_keel_public_alias}")
+set_tests_properties(kova_kov1991_resource_facts_identity PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
 add_test(NAME kova_kov1976_checked_constructors_immutable
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/checked-constructors-immutable)
 set_tests_properties(kova_kov1976_checked_constructors_immutable PROPERTIES
