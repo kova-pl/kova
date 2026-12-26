@@ -1608,6 +1608,20 @@ endforeach()
 add_test(NAME kova_kov1953_object_storage
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_events.py")
 
+add_test(NAME kova_kov1959_dma_inflight_cancel
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1959_dma_transfer.py")
+set_tests_properties(kova_kov1959_dma_inflight_cancel PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}")
+
+add_test(NAME kova_kov1959_dma_transfer_adapter
+    COMMAND "${_keel_public_exe}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/kov1959_dma_transfer.kova"
+        --sanitize=mem)
+set_tests_properties(kova_kov1959_dma_transfer_adapter PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
 add_test(NAME kova_kov1954_file_completion
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/fs/kov1954_faults.py"
             "${_keel_public_alias}")
