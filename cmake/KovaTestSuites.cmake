@@ -700,6 +700,10 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${_keel_public_exe}" "${_keel_stage1_test_exe}")
 endif()
 
+add_test(NAME kova_cross_worktree_singleflight COMMAND "${CMAKE_COMMAND}" -E env
+    "KOVA_BIN=${_keel_public_exe}" "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_cross_worktree_singleflight.py")
+
 function(kova_link_test_runtime target)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Adapters can both supply and consume runtime symbols. CMake 3.20
