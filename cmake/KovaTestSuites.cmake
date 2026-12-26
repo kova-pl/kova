@@ -1278,6 +1278,13 @@ set_tests_properties(kova_kov2045_text_baseline PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
+add_test(NAME kova_kov2137_object_copy_ownership
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2137_object_copy_ownership.py)
+set_tests_properties(kova_kov2137_object_copy_ownership PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
 add_test(NAME kova_kov1792_borrowed_escapes
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1792_borrowed_escapes.py)
 set_tests_properties(kova_kov1792_borrowed_escapes PROPERTIES
@@ -1415,6 +1422,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2077_match_evolution
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
+        kova_kov2137_object_copy_ownership
         kova_kov1791_1792_borrow_drop_runtime
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
