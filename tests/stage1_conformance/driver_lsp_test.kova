@@ -15,7 +15,7 @@ import stage1.driver_lsp_semantic.{lsp_semantic_query}
 import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr}
 import std.json.{JsonBuilder, json_get_raw, json_get_i64, json_get_string}
-import std.text.{byte_len, byte_slice, contains, find_byte_offset}
+import std.text.{byte_len, byte_slice, contains, copy_string, find_byte_offset}
 import std.testing.{TestDomain}
 
 fn test_raw(json: String, path: String) -> String {
@@ -515,7 +515,7 @@ fn test_cross_pkg_exact_owner_name_resolution() {
     }
 }
 
-@test("8. LspLineIndex matches lsp_position/lsp_range_json across LF, CRLF, UTF-8, emoji, and bounds")
+@test("9. LspLineIndex matches lsp_position/lsp_range_json across LF, CRLF, UTF-8, emoji, and bounds")
 fn test_line_index_parity() {
     let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
     with (mem: arena) {
@@ -539,5 +539,87 @@ fn test_line_index_parity() {
                 )
             }
         }
+    }
+}
+
+@test("10. lsp_dispatch_messages copies affected paths out of query_arena before mid-broadcast rotation")
+fn test_dispatch_messages_affected_paths_survive_query_arena_rotation() {
+    let arena = ArenaMgr.create(ByteSize.b(33554432)); defer arena.destroy()
+    with (mem: arena) {
+        let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+        server.use_semantic_cache = true
+        let _init = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+
+        let helper_uri = "file:///__lsp_qrot__/helper.kova"
+        let ind_uri = "file:///__lsp_qrot__/ind.kova"
+        let main_uri = "file:///__lsp_qrot__/main.kova"
+        let helper_v1 = "package helper\npub fn val() -> i64 { return 10 }\n"
+        let ind_src = "package ind\nfn other() -> i64 { return 1 }\n"
+        let main_src = "package app\nimport helper\nfn main() -> i64 { return val() }\n"
+
+        let open_h = lsp_dispatch_messages_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(helper_uri) + ",\"version\":1,\"text\":" + test_quote(helper_v1) + "}}}")
+        defer open_h.drop()
+        let open_i = lsp_dispatch_messages_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(ind_uri) + ",\"version\":1,\"text\":" + test_quote(ind_src) + "}}}")
+        defer open_i.drop()
+        let open_m = lsp_dispatch_messages_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(main_uri) + ",\"version\":1,\"text\":" + test_quote(main_src) + "}}}")
+        defer open_m.drop()
+
+        let Some(qa) = server.query_arena else {
+            assert_msg(false, "expected query_arena before rotation test")
+            return
+        }
+        // Prime query_arena just below LSP_QUERY_ARENA_ROTATE_BYTES so did_change
+        // keeps the existing engine (building `affected`), while the first
+        // lsp_diagnose (helper.kova) crosses the threshold and destroys query_arena
+        // before ind.kova and main.kova are checked against `affected`.
+        with (mem: qa) {
+            let mut chunk = "0123456789abcdef"
+            for _k in 0..16 { chunk = chunk + chunk }
+            let target_used = LSP_QUERY_ARENA_ROTATE_BYTES - 4096
+            let mut guard = 0
+            while qa.used() + 1048576 <= target_used && guard < 512 {
+                let _pad = copy_string(chunk)
+                guard += 1
+            }
+            let small = byte_slice(chunk, 0, 4096)
+            while qa.used() + 4096 <= target_used && guard < 1024 {
+                let _pad = copy_string(small)
+                guard += 1
+            }
+        }
+        assert_msg(qa.used() <= LSP_QUERY_ARENA_ROTATE_BYTES, "query_arena must start at or below rotation threshold")
+        assert_msg(qa.used() >= LSP_QUERY_ARENA_ROTATE_BYTES - 8192, "query_arena must be primed near rotation threshold")
+
+        let helper_v2 = "package helper\npub fn val() -> String { return \"oops\" }\n"
+        let msgs = lsp_dispatch_messages_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(helper_uri) + ",\"version\":2},\"contentChanges\":[{\"text\":" + test_quote(helper_v2) + "}]}}")
+        defer msgs.drop()
+
+        // Must prune unrelated ind.kova (proving `has_filter` was active) and still
+        // broadcast to both helper.kova and main.kova after mid-loop query_arena rotation.
+        assert_eq(msgs.len(), 2)
+        assert_eq(test_str(msgs.index_get(0), "params.uri"), helper_uri)
+        assert_eq(test_int(msgs.index_get(0), "params.version"), 2)
+        assert_eq(test_raw(msgs.index_get(0), "params.diagnostics"), "[]")
+        assert_eq(test_str(msgs.index_get(1), "params.uri"), main_uri)
+        assert_eq(test_int(msgs.index_get(1), "params.version"), 1)
+        assert_msg(test_raw(msgs.index_get(1), "params.diagnostics") != "[]", "main.kova must receive type error diagnostic after rotation")
+
+        // Confirm query_arena actually rotated during the broadcast loop.
+        let Some(qa_after) = server.query_arena else {
+            assert_msg(false, "expected fresh query_arena after main.kova diagnose")
+            return
+        }
+        assert_msg(qa_after.used() < 67108864, f"expected rotated query_arena, got used={qa_after.used()}")
+
+        let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")
+        let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
     }
 }
