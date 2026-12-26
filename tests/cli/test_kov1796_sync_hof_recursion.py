@@ -324,7 +324,14 @@ fn main() -> i32 {
         )
         exe = proj / f"xpkg_sync{EXE}"
         counters = proj / "xpkg_sync.counters.json"
-        rb = self._run([str(KOVA), "build", str(main_sync), "-o", str(exe)], cwd=proj)
+        # At -O0 each Windows x64 call uses ~8 KiB for BigExpr copies and spills.
+        # Keep all 1800 levels within Kova's 8 MiB native stack. The mixed case
+        # below still exercises cross-package specialization at default -O0.
+        build = [str(KOVA), "build", str(main_sync), "-o", str(exe)]
+        if os.name == "nt":
+            build.append("--opt=2")
+        # Optimized builds need the full runtime to emit the counters below.
+        rb = self._run(build, cwd=proj, extra_env={"KOVA_BENCH_BUILD": "1"})
         self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
         rr = self._run([str(exe)], cwd=proj, extra_env={"KOVA_BENCH_COUNTERS_OUT": str(counters)})
         self.assertEqual(rr.returncode, 0, rr.stdout + rr.stderr)
