@@ -20,7 +20,7 @@ import kova_hir_check_closures
 import kova_hir_check_expr
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{ends_with}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, find_byte_offset}
 
 // ── Source Text & Legacy Syntax Helpers ───────────────────────────────────────
 
@@ -67,7 +67,348 @@ fn is_legacy_string_contract(stream: SyntaxTokenStream, start: i64, end: i64) ->
     return false
 }
 
-// ── Contract Purity Validation ────────────────────────────────────────────────
+// ── Contract Purity, `@no_alloc` & `old(...)` Validation ─────────────────────
+
+fn is_std_contracts_fn(hir: TypedHir, fn_id: u32) -> bool {
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    if f.is_extern || f.is_method || f.owner_type_id != HIR_NONE { return false }
+    let orig_id = hir.mono_origin_fn.get(hir_i64(fn_id)) ?? fn_id
+    if hir_i64(orig_id) >= hir.funcs.len() { return false }
+    let orig_f = hir.funcs.index_get(hir_i64(orig_id))
+    if orig_f.is_extern || orig_f.is_method || orig_f.owner_type_id != HIR_NONE { return false }
+    if orig_f.is_imported {
+        let prov = hir.generic_providers.get(hir_i64(orig_id)) ?? ""
+        return str_eq(prov, "std.contracts")
+    }
+    return str_eq(hir.module.pkg_name, "std.contracts")
+}
+
+fn contract_short_fn_name(raw: String) -> String {
+    let mut s = raw
+    if let Some(mpos) = find_byte_offset(s, "$m$", 0) {
+        s = byte_slice(s, 0, mpos)
+    }
+    if let Some(tpos) = find_byte_offset(s, "$t$", 0) {
+        s = byte_slice(s, 0, tpos)
+    }
+    let n = byte_len(s)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(s, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot >= 0 && last_dot + 1 < n {
+        return byte_slice(s, last_dot + 1, n)
+    }
+    return s
+}
+
+fn contract_is_std_old_call(hir: TypedHir, e: HirExpr) -> bool {
+    if e.kind != HIR_EXPR_CALL || (e.flags & HIR_EFLAG_BUILTIN) != 0 { return false }
+    if !is_std_contracts_fn(hir, e.data0) { return false }
+    let f = hir.funcs.index_get(hir_i64(e.data0))
+    return str_eq(contract_short_fn_name(hir.pool.sym_text(f.name_sym)), "old")
+}
+
+fn contract_is_entry_param_local(hir: TypedHir, f_opt: Option[HirFunc], lid: u32) -> bool {
+    let Some(f) = f_opt else { return false }
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        if pm.local_id == lid { return true }
+        pi += 1
+    }
+    return false
+}
+
+fn contract_check_old_locals(hir: TypedHir, f_opt: Option[HirFunc], eid: u32, depth: i64) -> bool {
+    if depth > 32 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return true }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_LOCAL {
+        if !contract_is_entry_param_local(hir, f_opt, e.data0) {
+            let lname = if hir_i64(e.data0) < hir.locals.len() {
+                hir.pool.sym_text(hir.locals.index_get(hir_i64(e.data0)).name_sym)
+            } else { "local" }
+            hir.diags.error("E0988", e.span,
+                "`old(...)` can only reference function entry parameters; `" + lname + "` is not an entry parameter")
+            return false
+        }
+        return true
+    }
+    if e.kind == HIR_EXPR_CLOSURE {
+        hir.diags.error("E0988", e.span, "closures are not allowed inside `old(...)`")
+        return false
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        let a = contract_check_old_locals(hir, f_opt, e.data1, depth + 1)
+        let b = contract_check_old_locals(hir, f_opt, e.data2, depth + 1)
+        return a && b
+    }
+    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_ENUM_CTOR {
+        return contract_check_old_locals(hir, f_opt, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD {
+        return contract_check_old_locals(hir, f_opt, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
+        let a = contract_check_old_locals(hir, f_opt, e.data0, depth + 1)
+        let b = contract_check_old_locals(hir, f_opt, e.data1, depth + 1)
+        return a && b
+    }
+    if e.kind == HIR_EXPR_IF {
+        let a = contract_check_old_locals(hir, f_opt, e.data0, depth + 1)
+        let b = if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            contract_check_old_locals(hir, f_opt, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, depth + 1)
+        } else { true }
+        let c = contract_check_old_locals(hir, f_opt, e.data2, depth + 1)
+        return a && b && c
+    }
+    if e.kind == HIR_EXPR_BLOCK {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            return contract_check_old_locals(hir, f_opt, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, depth + 1)
+        }
+        return true
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut ok = true
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            if !contract_check_old_locals(hir, f_opt, hir.extra_u32.index_get(hir_i64(e.data1) + ai), depth + 1) {
+                ok = false
+            }
+            ai += 1
+        }
+        return ok
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        let mut ok = true
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            if !contract_check_old_locals(hir, f_opt, hir.extra_u32.index_get(hir_i64(e.data0) + ai), depth + 1) {
+                ok = false
+            }
+            ai += 1
+        }
+        return ok
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return contract_check_old_locals(hir, f_opt, e.data2, depth + 1)
+        }
+        let mut ok = true
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            if !contract_check_old_locals(hir, f_opt, hir.extra_u32.index_get(hir_i64(e.data0) + ai), depth + 1) {
+                ok = false
+            }
+            ai += 1
+        }
+        return ok
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let mut ok = contract_check_old_locals(hir, f_opt, e.data0, depth + 1)
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let gid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 1)
+            let bid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 2)
+            if !contract_check_old_locals(hir, f_opt, gid, depth + 1) { ok = false }
+            if !contract_check_old_locals(hir, f_opt, bid, depth + 1) { ok = false }
+            ai += 1
+        }
+        return ok
+    }
+    return true
+}
+
+fn contract_is_scalar_or_value_view_type(hir: TypedHir, raw_tid: TypeId) -> bool {
+    let mut tid = raw_tid
+    let mut depth: i64 = 0
+    while depth < 4 && tid != HIR_NONE && hir_i64(tid) < hir.pool.types.len() {
+        let r = hir.pool.type_row(tid)
+        if r.kind == HIR_TY_REF && r.first != HIR_NONE {
+            tid = r.first
+            depth += 1
+        } else {
+            break
+        }
+    }
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_BOOL || row.kind == HIR_TY_CHAR ||
+       row.kind == HIR_TY_I8 || row.kind == HIR_TY_I16 || row.kind == HIR_TY_I32 ||
+       row.kind == HIR_TY_I64 || row.kind == HIR_TY_ISIZE ||
+       row.kind == HIR_TY_U8 || row.kind == HIR_TY_U16 || row.kind == HIR_TY_U32 ||
+       row.kind == HIR_TY_U64 || row.kind == HIR_TY_USIZE ||
+       row.kind == HIR_TY_F32 || row.kind == HIR_TY_F64 ||
+       row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT {
+        return true
+    }
+    if row.kind == HIR_TY_ENUM && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            if hir.variants.index_get(hir_i64(td.variant_start) + vi).payload_len > 0 {
+                return false
+            }
+            vi += 1
+        }
+        return true
+    }
+    return false
+}
+
+fn contract_expr_references_local(hir: TypedHir, eid: u32, target_lid: u32, depth: i64) -> bool {
+    if depth > 32 || target_lid == HIR_NONE || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_LOCAL { return e.data0 == target_lid }
+    if e.kind == HIR_EXPR_BINARY {
+        return contract_expr_references_local(hir, e.data1, target_lid, depth + 1) ||
+               contract_expr_references_local(hir, e.data2, target_lid, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_ENUM_CTOR {
+        return contract_expr_references_local(hir, e.data1, target_lid, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD {
+        return contract_expr_references_local(hir, e.data0, target_lid, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
+        return contract_expr_references_local(hir, e.data0, target_lid, depth + 1) ||
+               contract_expr_references_local(hir, e.data1, target_lid, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        return contract_expr_references_local(hir, e.data0, target_lid, depth + 1) ||
+               (e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() &&
+                contract_expr_references_local(hir, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, target_lid, depth + 1)) ||
+               contract_expr_references_local(hir, e.data2, target_lid, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BLOCK {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            return contract_expr_references_local(hir, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, target_lid, depth + 1)
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_CLOSURE {
+        return contract_expr_references_local(hir, e.data1, target_lid, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            if contract_expr_references_local(hir, hir.extra_u32.index_get(hir_i64(e.data1) + ai), target_lid, depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            if contract_expr_references_local(hir, hir.extra_u32.index_get(hir_i64(e.data0) + ai), target_lid, depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        if contract_expr_references_local(hir, e.data0, target_lid, depth + 1) { return true }
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let gid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 1)
+            let bid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 2)
+            if contract_expr_references_local(hir, gid, target_lid, depth + 1) ||
+               contract_expr_references_local(hir, bid, target_lid, depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+    }
+    return false
+}
+
+fn contract_expr_contains_old(hir: TypedHir, eid: u32, depth: i64) -> bool {
+    if depth > 32 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if contract_is_std_old_call(hir, e) { return true }
+    if e.kind == HIR_EXPR_BINARY {
+        return contract_expr_contains_old(hir, e.data1, depth + 1) ||
+               contract_expr_contains_old(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_ENUM_CTOR {
+        return contract_expr_contains_old(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD {
+        return contract_expr_contains_old(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
+        return contract_expr_contains_old(hir, e.data0, depth + 1) ||
+               contract_expr_contains_old(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        return contract_expr_contains_old(hir, e.data0, depth + 1) ||
+               (e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() &&
+                contract_expr_contains_old(hir, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, depth + 1)) ||
+               contract_expr_contains_old(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BLOCK {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            return contract_expr_contains_old(hir, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, depth + 1)
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_CLOSURE {
+        return contract_expr_contains_old(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            if contract_expr_contains_old(hir, hir.extra_u32.index_get(hir_i64(e.data1) + ai), depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            if contract_expr_contains_old(hir, hir.extra_u32.index_get(hir_i64(e.data0) + ai), depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return contract_expr_contains_old(hir, e.data2, depth + 1)
+        }
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            if contract_expr_contains_old(hir, hir.extra_u32.index_get(hir_i64(e.data0) + ai), depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        if contract_expr_contains_old(hir, e.data0, depth + 1) { return true }
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let gid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 1)
+            let bid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 2)
+            if contract_expr_contains_old(hir, gid, depth + 1) ||
+               contract_expr_contains_old(hir, bid, depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+    }
+    return false
+}
 
 fn is_pure_contract_builtin(bname: String) -> bool {
     return str_eq(bname, "$prim.len") ||
@@ -123,6 +464,12 @@ fn is_synthetic_const_getter(hir: TypedHir, ctx: HirResolveContext, cname: Strin
 
 pub fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: i64, stmt_start: i64,
                          pat_start: i64, kind_name: String) -> bool {
+    return check_contract_purity_with_result(hir, ctx, expr_start, stmt_start, pat_start, kind_name, HIR_NONE, None)
+}
+
+fn check_contract_purity_with_result(hir: TypedHir, ctx: HirResolveContext, expr_start: i64, stmt_start: i64,
+                                     pat_start: i64, kind_name: String, result_local: u32,
+                                     enclosing_fn: Option[HirFunc]) -> bool {
     let mut ok = true
     let mut pi_pat = pat_start
     while pi_pat < hir.pats.len() {
@@ -167,6 +514,56 @@ pub fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: 
             hir.diags.error("E0988", e.span,
                 "impure operation in @" + kind_name + " contract; contracts require a pure expression")
             ok = false
+        } else if k == HIR_EXPR_TEMPLATE {
+            hir.diags.error("E0988", e.span,
+                "allocating format string in @" + kind_name + " contract is not allowed; contracts require @no_alloc")
+            ok = false
+        } else if k == HIR_EXPR_BINARY && hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+            hir.diags.error("E0988", e.span,
+                "allocating string concatenation in @" + kind_name + " contract is not allowed; contracts require @no_alloc")
+            ok = false
+        } else if k == HIR_EXPR_CLOSURE {
+            if contract_expr_contains_old(hir, e.data1, 0) {
+                hir.diags.error("E0988", e.span,
+                    "`old(...)` is not allowed inside a closure in @" + kind_name + " contract")
+                ok = false
+            }
+            if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+                let cl = hir.closures.index_get(hir_i64(e.data0))
+                if cl.may_suspend || cl.invoke_mode != HIR_INVOKE_SHARED || cl.consumes_unique_capture {
+                    hir.diags.error("E0988", e.span,
+                        "mutating, consuming, or suspending closure in @" + kind_name + " contract is not allowed; contracts require @pure @no_alloc @no_suspend")
+                    ok = false
+                }
+                if cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < hir.funcs.len() {
+                    let lf = hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
+                    if (lf.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                        hir.diags.error("E0988", e.span,
+                            "allocating closure in @" + kind_name + " contract is not allowed; contracts require @no_alloc")
+                        ok = false
+                    }
+                    if (lf.effect_flags & HIR_EFF_IMPURE) != 0 {
+                        hir.diags.error("E0988", e.span,
+                            "impure closure in @" + kind_name + " contract is not allowed; contracts require @pure")
+                        ok = false
+                    }
+                }
+            }
+        } else if k == HIR_EXPR_FN_REF {
+            if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+                let target = hir.funcs.index_get(hir_i64(e.data0))
+                let tname = hir.pool.sym_text(target.name_sym)
+                let is_pure = target.is_const_fn || (target.effect_flags & HIR_EFF_PURE) != 0 || (target.effect_flags & HIR_EFF_GHOST) != 0
+                let is_no_susp = target.is_const_fn || (target.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (target.effect_flags & HIR_EFF_GHOST) != 0
+                let has_io = (target.effect_flags & HIR_EFF_IO) != 0
+                let may_susp = (target.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
+                let may_alloc = (target.effect_flags & HIR_EFF_GHOST) == 0 && (target.effect_flags & HIR_EFF_MAY_ALLOC) != 0
+                if !is_pure || !is_no_susp || has_io || may_susp || may_alloc {
+                    hir.diags.error("E0988", e.span,
+                        "contract function reference `" + tname + "` in @" + kind_name + " must be @pure, @no_suspend, and @no_alloc")
+                    ok = false
+                }
+            }
         } else if k == HIR_EXPR_GLOBAL {
             if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
                 let g = hir.globals.index_get(hir_i64(e.data0))
@@ -225,10 +622,50 @@ pub fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: 
                     let is_no_susp = callee.is_const_fn || (callee.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (callee.effect_flags & HIR_EFF_GHOST) != 0
                     let has_io = (callee.effect_flags & HIR_EFF_IO) != 0
                     let may_susp = (callee.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
+                    let may_alloc = (callee.effect_flags & HIR_EFF_GHOST) == 0 && (callee.effect_flags & HIR_EFF_MAY_ALLOC) != 0
                     if !is_pure || !is_no_susp || has_io || may_susp {
                         hir.diags.error("E0988", e.span,
                             "contract call `" + cname + "` in @" + kind_name + " must be @pure and @no_suspend")
                         ok = false
+                    }
+                    if may_alloc {
+                        hir.diags.error("E0988", e.span,
+                            "allocating contract call `" + cname + "` in @" + kind_name + " is not allowed; contracts require @no_alloc")
+                        ok = false
+                    }
+                    if contract_is_std_old_call(hir, e) {
+                        if !str_eq(kind_name, "ensures") {
+                            hir.diags.error("E0988", e.span,
+                                "`old(...)` is only allowed inside @ensures postconditions")
+                            ok = false
+                        } else if hir_i64(e.data2) != 1 {
+                            hir.diags.error("E0988", e.span,
+                                "`old(...)` requires exactly one scalar/value-view argument")
+                            ok = false
+                        } else {
+                            let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1))
+                            if contract_expr_contains_old(hir, arg_eid, 0) {
+                                hir.diags.error("E0988", e.span,
+                                    "nested `old(old(...))` is not allowed in @ensures")
+                                ok = false
+                            }
+                            if result_local != HIR_NONE && contract_expr_references_local(hir, arg_eid, result_local, 0) {
+                                hir.diags.error("E0988", e.span,
+                                    "`old(...)` cannot reference postcondition return binding; `old` evaluates at function entry")
+                                ok = false
+                            } else if !contract_check_old_locals(hir, enclosing_fn, arg_eid, 0) {
+                                ok = false
+                            }
+                            if arg_eid != HIR_NONE && hir_i64(arg_eid) < hir.exprs.len() {
+                                let arg_ty = hir.exprs.index_get(hir_i64(arg_eid)).type_id
+                                if !hir.pool.is_error_or_unknown(arg_ty) && !contract_is_scalar_or_value_view_type(hir, arg_ty) {
+                                    hir.diags.error("E0988", e.span,
+                                        "`old(...)` only supports scalar/value-view types in runtime/DST contracts; got `" +
+                                        hir.pool.canonical_type_key(arg_ty) + "`")
+                                    ok = false
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -240,6 +677,162 @@ pub fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: 
         ei += 1
     }
     return ok
+}
+
+fn contract_kind_label(kind: u32) -> String {
+    if kind == HIR_CONTRACT_REQUIRES { return "requires" }
+    if kind == HIR_CONTRACT_ENSURES { return "ensures" }
+    if kind == HIR_CONTRACT_INVARIANT { return "invariant" }
+    if kind == HIR_CONTRACT_TRUSTED_PREMISE { return "trusted_premise" }
+    return "contract"
+}
+
+fn contract_check_expr_post_effects(hir: TypedHir, eid: u32, kind_name: String, depth: i64) -> void {
+    if depth > 48 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    let k = e.kind
+    if k == HIR_EXPR_GHOST { return }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE &&
+           (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+            let callee = hir.funcs.index_get(hir_i64(e.data0))
+            if (callee.effect_flags & HIR_EFF_GHOST) == 0 {
+                let cname = hir.pool.sym_text(callee.name_sym)
+                if (callee.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                    hir.diags.error("E0988", e.span,
+                        "allocating call `" + cname + "` is not allowed in @" + kind_name +
+                        " contract; contracts require @no_alloc")
+                }
+                if (callee.effect_flags & HIR_EFF_MAY_IO) != 0 {
+                    hir.diags.error("E0988", e.span,
+                        "I/O call `" + cname + "` is not allowed in @" + kind_name +
+                        " contract; contracts require @pure")
+                }
+            }
+        }
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            contract_check_expr_post_effects(hir, hir.extra_u32.index_get(hir_i64(e.data1) + ai), kind_name, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_CLOSURE {
+        if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.funcs.len() {
+            let lf = hir.funcs.index_get(hir_i64(e.data3))
+            if (lf.effect_flags & HIR_EFF_GHOST) == 0 && (lf.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                hir.diags.error("E0988", e.span,
+                    "allocating closure is not allowed in @" + kind_name +
+                    " contract; contracts require @no_alloc")
+            }
+        }
+        contract_check_expr_post_effects(hir, e.data1, kind_name, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_FN_REF {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            let target = hir.funcs.index_get(hir_i64(e.data0))
+            if (target.effect_flags & HIR_EFF_GHOST) == 0 && (target.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                let tname = hir.pool.sym_text(target.name_sym)
+                hir.diags.error("E0988", e.span,
+                    "allocating function reference `" + tname + "` is not allowed in @" + kind_name +
+                    " contract; contracts require @no_alloc")
+            }
+        }
+        return
+    }
+    if k == HIR_EXPR_BINARY {
+        contract_check_expr_post_effects(hir, e.data1, kind_name, depth + 1)
+        contract_check_expr_post_effects(hir, e.data2, kind_name, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_UNARY || k == HIR_EXPR_ENUM_CTOR {
+        contract_check_expr_post_effects(hir, e.data1, kind_name, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_FIELD {
+        contract_check_expr_post_effects(hir, e.data0, kind_name, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_INDEX || k == HIR_EXPR_ORELSE {
+        contract_check_expr_post_effects(hir, e.data0, kind_name, depth + 1)
+        contract_check_expr_post_effects(hir, e.data1, kind_name, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_IF {
+        contract_check_expr_post_effects(hir, e.data0, kind_name, depth + 1)
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            contract_check_expr_post_effects(hir, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, kind_name, depth + 1)
+        }
+        contract_check_expr_post_effects(hir, e.data2, kind_name, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_BLOCK {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            contract_check_expr_post_effects(hir, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, kind_name, depth + 1)
+        }
+        return
+    }
+    if k == HIR_EXPR_MATCH {
+        contract_check_expr_post_effects(hir, e.data0, kind_name, depth + 1)
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let gid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 1)
+            let bid = hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 2)
+            contract_check_expr_post_effects(hir, gid, kind_name, depth + 1)
+            contract_check_expr_post_effects(hir, bid, kind_name, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_STRUCT_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            contract_check_expr_post_effects(hir, hir.extra_u32.index_get(hir_i64(e.data1) + ai), kind_name, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_TUPLE_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            contract_check_expr_post_effects(hir, hir.extra_u32.index_get(hir_i64(e.data0) + ai), kind_name, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_ARRAY_LIT {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            contract_check_expr_post_effects(hir, e.data2, kind_name, depth + 1)
+        } else {
+            let mut ai: i64 = 0
+            while ai < hir_i64(e.data1) {
+                contract_check_expr_post_effects(hir, hir.extra_u32.index_get(hir_i64(e.data0) + ai), kind_name, depth + 1)
+                ai += 1
+            }
+        }
+    }
+}
+
+/// Post-SCC-effect validation for contracts: enforces `@no_alloc` (`HIR_EFF_MAY_ALLOC == 0`)
+/// and `@pure` on every non-ghost helper called inside `@requires`, `@ensures`, `@invariant`,
+/// and `@trusted_premise` once whole-call-graph effect propagation has completed.
+pub fn check_contracts_post_effects(hir: TypedHir) -> void {
+    let mut ci: i64 = 0
+    while ci < hir.contracts.len() {
+        let c = hir.contracts.index_get(ci)
+        let kname = contract_kind_label(c.kind)
+        contract_check_expr_post_effects(hir, c.expr_id, kname, 0)
+        ci += 1
+    }
+    let mut si: i64 = 0
+    while si < hir.stmts.len() {
+        let s = hir.stmts.index_get(si)
+        if s.kind == HIR_STMT_TRUSTED_PREMISE {
+            contract_check_expr_post_effects(hir, s.data0, "trusted_premise", 0)
+        }
+        si += 1
+    }
 }
 
 // ── Function Contracts (`@requires` and `@ensures`) ───────────────────────────
@@ -398,7 +991,7 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
         hir.diags.error("E0891", cond_expr.span, "@" + kind_name + " requires one boolean expression")
         return st
     }
-    if !check_contract_purity(hir, ctx, expr_start, stmt_start, pat_start, kind_name) {
+    if !check_contract_purity_with_result(hir, ctx, expr_start, stmt_start, pat_start, kind_name, result_local, Some(f)) {
         return st
     }
 
@@ -408,7 +1001,7 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
         expr_id: cond,
         result_local: result_local,
         span: ann.span,
-        source_text: contract_source_text(stream, expr_tok_start, expr_tok_end),
+        source_text: contract_source_text(stream, start, expr_tok_end),
         reason: reason_txt,
     })
     return st

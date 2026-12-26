@@ -693,12 +693,33 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
         let cl = ctx.hir.closures.index_get(ci)
         if cl.owner_fn_id != HIR_NONE && hir_i64(cl.owner_fn_id) < ctx.hir.funcs.len() {
             let ofn = ctx.hir.funcs.index_get(hir_i64(cl.owner_fn_id))
-            if ofn.is_generic && ofn.type_param_len > 0 {
+            if (ofn.is_generic && ofn.type_param_len > 0) || (ofn.effect_flags & HIR_EFF_GHOST) != 0 {
                 ci += 1
                 continue
             }
         }
+        let mut closure_is_ghost = false
+        if let Some(body_eid) = ctx.closure_body_exprs.get(hir_i64(cl.closure_id)) {
+            if h2c_expr_mentions_ghost(ctx.hir, body_eid, 0) {
+                closure_is_ghost = true
+            }
+        }
+        if !closure_is_ghost {
+            let mut ck: i64 = 0
+            while ck < hir_i64(cl.capture_len) {
+                let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + ck)
+                if h2c_is_ghost_type_id(ctx.hir, cap.type_id) || ctx.hir.is_ghost_local(cap.local_id) {
+                    closure_is_ghost = true
+                    break
+                }
+                ck += 1
+            }
+        }
         let cb_fn_id = ctx.fn_map.index_get(hir_i64(cl.lifted_fn_id))
+        if closure_is_ghost || cb_fn_id == CBPIR_NONE {
+            ci += 1
+            continue
+        }
         let mut pb = PodBuilder.create(cb_fn_id)
         pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if cl.may_suspend { pb.may_suspend = true; pb.has_coro = true }

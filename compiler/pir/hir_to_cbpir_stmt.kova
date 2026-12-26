@@ -4,7 +4,7 @@
 package stage1.pir.hir_to_cbpir_stmt
 
 import stage1.kova_hir_model.{
-    HirBlock, HirExpr, HirStmt, TypedHir,
+    HirBlock, HirExpr, HirFunc, HirStmt, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_DYN_SYNC,
@@ -76,7 +76,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 }
 import stage1.pir.hir_to_cbpir_builtin.{h2c_is_unreachable_inst}
 import stage1.storage.vec.{DomainVec}
-import std.text.{byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
 
 
 pub fn h2c_block_mentions_ghost(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
@@ -189,6 +189,9 @@ pub fn h2c_expr_mentions_ghost(hir: TypedHir, eid: u32, depth: i64) -> bool {
         }
         return false
     }
+    if e.kind == HIR_EXPR_CLOSURE {
+        return h2c_expr_mentions_ghost(hir, e.data1, depth + 1)
+    }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
             let cf = hir.funcs.index_get(hir_i64(e.data0))
@@ -246,6 +249,17 @@ fn h2c_scoped_par_cb_mask(ctx: H2cCtx, fn_id: u32) -> u64 {
     if orig_fid == HIR_NONE || hir_i64(orig_fid) >= ctx.hir.funcs.len() { return 0 }
     let orig_f = ctx.hir.funcs.index_get(hir_i64(orig_fid))
     if orig_f.is_extern { return 0 }
+    let is_sc_pkg = if orig_f.is_imported {
+        (ctx.hir.generic_providers.get(hir_i64(orig_fid)) ?? "") == "std.contracts"
+    } else {
+        ctx.hir.module.pkg_name == "std.contracts"
+    }
+    if is_sc_pkg && !orig_f.is_extern && !orig_f.is_method && orig_f.owner_type_id == HIR_NONE {
+        let sc_name = ctx.hir.pool.sym_text(orig_f.name_sym)
+        if sc_name == "forall_range" || sc_name == "exists_range" {
+            return 4
+        }
+    }
     if !orig_f.is_imported {
         let pkg = ctx.hir.module.pkg_name
         if !(pkg == "std.par" || pkg == "std.par.pool" || starts_with(pkg, "std.par.")) {
@@ -2940,6 +2954,130 @@ fn h2c_contract_loc_str(ctx: H2cCtx, span: AstSpan) -> String {
     return path + ":" + hir_fmt_i64(builtin.to[i64](span.line))
 }
 
+fn h2c_is_std_contracts_fn(hir: TypedHir, fn_id: u32) -> bool {
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    if f.is_extern || f.is_method || f.owner_type_id != HIR_NONE { return false }
+    let orig_id = hir.mono_origin_fn.get(hir_i64(fn_id)) ?? fn_id
+    if hir_i64(orig_id) >= hir.funcs.len() { return false }
+    let orig_f = hir.funcs.index_get(hir_i64(orig_id))
+    if orig_f.is_extern || orig_f.is_method || orig_f.owner_type_id != HIR_NONE { return false }
+    if orig_f.is_imported {
+        return (hir.generic_providers.get(hir_i64(orig_id)) ?? "") == "std.contracts"
+    }
+    return hir.module.pkg_name == "std.contracts"
+}
+
+fn h2c_std_contract_fn_short(hir: TypedHir, fn_id: u32) -> String {
+    if !h2c_is_std_contracts_fn(hir, fn_id) { return "" }
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    let mut s = hir.pool.sym_text(f.name_sym)
+    if let Some(mpos) = find_byte_offset(s, "$m$", 0) {
+        s = byte_slice(s, 0, mpos)
+    }
+    if let Some(tpos) = find_byte_offset(s, "$t$", 0) {
+        s = byte_slice(s, 0, tpos)
+    }
+    let n = byte_len(s)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(s, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot >= 0 && last_dot + 1 < n {
+        return byte_slice(s, last_dot + 1, n)
+    }
+    return s
+}
+
+fn h2c_snapshot_ensures_olds(mut ctx: H2cCtx, mut pb: PodBuilder, eid: u32,
+                             stmt_insts: DomainVec[u32], depth: i64) -> Result[PodBuilder, String] {
+    if depth > 48 || eid == HIR_NONE || hir_i64(eid) >= ctx.hir.exprs.len() { return Ok(pb) }
+    let e = ctx.hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_GHOST || e.kind == HIR_EXPR_CLOSURE { return Ok(pb) }
+    if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) == 0 &&
+       e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() && hir_i64(e.data2) == 1 {
+        if h2c_std_contract_fn_short(ctx.hir, e.data0) == "old" {
+            if !pb.old_syms.contains(hir_i64(eid)) {
+                let arg_eid = ctx.hir.extra_u32.index_get(hir_i64(e.data1))
+                let arg_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(arg_eid)).type_id)
+                let rv = pb.invoke_lower_expr(mut ctx, arg_eid)?
+                pb = rv.1
+                let osym = ctx.pool.intern_sym(f"$old_{eid}_{pb.insts.len()}")?
+                let lsid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, osym, rv.0, arg_ty, e.span)
+                stmt_insts.push(lsid)
+                let _ = pb.old_syms.insert(hir_i64(eid), osym)
+            }
+            return Ok(pb)
+        }
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            pb = h2c_snapshot_ensures_olds(mut ctx, pb, ctx.hir.extra_u32.index_get(hir_i64(e.data1) + ai), stmt_insts, depth + 1)?
+            ai += 1
+        }
+        return Ok(pb)
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        pb = h2c_snapshot_ensures_olds(mut ctx, pb, e.data1, stmt_insts, depth + 1)?
+        return h2c_snapshot_ensures_olds(mut ctx, pb, e.data2, stmt_insts, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_ENUM_CTOR {
+        return h2c_snapshot_ensures_olds(mut ctx, pb, e.data1, stmt_insts, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD {
+        return h2c_snapshot_ensures_olds(mut ctx, pb, e.data0, stmt_insts, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
+        pb = h2c_snapshot_ensures_olds(mut ctx, pb, e.data0, stmt_insts, depth + 1)?
+        return h2c_snapshot_ensures_olds(mut ctx, pb, e.data1, stmt_insts, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        pb = h2c_snapshot_ensures_olds(mut ctx, pb, e.data0, stmt_insts, depth + 1)?
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < ctx.hir.blocks.len() {
+            pb = h2c_snapshot_ensures_olds(mut ctx, pb, ctx.hir.blocks.index_get(hir_i64(e.data1)).tail_expr, stmt_insts, depth + 1)?
+        }
+        return h2c_snapshot_ensures_olds(mut ctx, pb, e.data2, stmt_insts, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BLOCK {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.blocks.len() {
+            return h2c_snapshot_ensures_olds(mut ctx, pb, ctx.hir.blocks.index_get(hir_i64(e.data0)).tail_expr, stmt_insts, depth + 1)
+        }
+        return Ok(pb)
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            pb = h2c_snapshot_ensures_olds(mut ctx, pb, ctx.hir.extra_u32.index_get(hir_i64(e.data0) + ai), stmt_insts, depth + 1)?
+            ai += 1
+        }
+        return Ok(pb)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        pb = h2c_snapshot_ensures_olds(mut ctx, pb, e.data0, stmt_insts, depth + 1)?
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            pb = h2c_snapshot_ensures_olds(mut ctx, pb, ctx.hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 1), stmt_insts, depth + 1)?
+            pb = h2c_snapshot_ensures_olds(mut ctx, pb, ctx.hir.extra_u32.index_get(hir_i64(e.data1) + ai * 3 + 2), stmt_insts, depth + 1)?
+            ai += 1
+        }
+        return Ok(pb)
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return h2c_snapshot_ensures_olds(mut ctx, pb, e.data2, stmt_insts, depth + 1)
+        }
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data1) {
+            pb = h2c_snapshot_ensures_olds(mut ctx, pb, ctx.hir.extra_u32.index_get(hir_i64(e.data0) + ai), stmt_insts, depth + 1)?
+            ai += 1
+        }
+    }
+    return Ok(pb)
+}
+
 fn h2c_emit_contract_assert(mut ctx: H2cCtx, mut pb: PodBuilder, cond_val: u32,
                             kind_name: String, src: String, span: AstSpan,
                             stmt_insts: DomainVec[u32]) -> Result[PodBuilder, String] {
@@ -2988,7 +3126,7 @@ pub fn h2c_emit_ensures_and_return(mut ctx: H2cCtx, mut pb: PodBuilder, rv_id: u
     let mut ci: i64 = 0
     while ci < ctx.hir.contracts.len() {
         let c = ctx.hir.contracts.index_get(ci)
-        if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == pb.hir_fn_id {
+        if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == pb.hir_fn_id && !h2c_expr_mentions_ghost(ctx.hir, c.expr_id, 0) {
             let rc = pb.invoke_lower_expr(mut ctx, c.expr_id)?
             pb = rc.1
             pb = h2c_emit_contract_assert(mut ctx, pb, rc.0, "ensures", c.source_text, c.span, stmt_insts)?
@@ -3074,6 +3212,16 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                     pb = h2c_emit_contract_assert(mut ctx, pb, rc.0, cname, c.source_text, c.span, stmt_insts)?
                 }
                 rci += 1
+            }
+            if pb.has_ensures {
+                let mut eci: i64 = 0
+                while eci < ctx.hir.contracts.len() {
+                    let ec = ctx.hir.contracts.index_get(eci)
+                    if ec.kind == HIR_CONTRACT_ENSURES && ec.owner_id == pb.hir_fn_id && !h2c_expr_mentions_ghost(ctx.hir, ec.expr_id, 0) {
+                        pb = h2c_snapshot_ensures_olds(mut ctx, pb, ec.expr_id, stmt_insts, 0)?
+                    }
+                    eci += 1
+                }
             }
         }
     }

@@ -393,6 +393,7 @@ foreach(_suite IN ITEMS
     tls_sanitizers_freestanding_kov1433
     cli_sanitizer_e2e_kov1705
     contract_ensures_and_comptime_hof
+    contract_ir_wdvc_kov1690
     progressive_lint_phase2_cfg
     lint_batch_arena_reclaim
     lsp_semantic_tokens_positions
