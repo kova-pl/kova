@@ -1353,3 +1353,8 @@ add_test(NAME kova_kov1954_file_completion
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/fs/kov1954_faults.py"
             "${_keel_public_alias}")
 set_tests_properties(kova_kov1954_file_completion PROPERTIES TIMEOUT 240)
+
+add_test(NAME kova_kov1955_scope_arena
+    COMMAND "${_keel_public_alias}" test tests/std_units/core/kov1955_scope_arena_test.kova)
+set_tests_properties(kova_kov1955_scope_arena PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
