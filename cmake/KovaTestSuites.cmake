@@ -1487,6 +1487,13 @@ set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_substitutability_semantic_diff_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_substitutability_semantic_diff.py)
+set_tests_properties(kova_substitutability_semantic_diff_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 keel_source_path(_kova_driver_inspect_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/driver_inspect_test")
 add_test(NAME kova_driver_inspect_tests
     COMMAND "${_keel_public_exe}" test "${_kova_driver_inspect_test}" --opt=0)
@@ -1574,6 +1581,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_obs_profile_unit_tests
         kova_kov1968_query_api_contracts_tests
         kova_workspace_api_index_recipes_tests
+        kova_substitutability_semantic_diff_tests
         kova_driver_inspect_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
