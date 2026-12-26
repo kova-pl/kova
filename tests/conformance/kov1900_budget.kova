@@ -1,0 +1,120 @@
+// RFC 0052 / RFC 0010 R3. Each parent token reserves one 64-byte block.
+// Count logical blocks only. Allocator overhead and RSS are unknown.
+import std.mem.{PoolMgr}
+import std.mem.shared_handle.{SharedHandle}
+
+@unique
+struct Pin {
+    pool: PoolMgr,
+    slot: i64,
+}
+
+impl Drop for Pin {
+    fn drop(move self) -> void {
+        assert(self.pool.free_slot(self.slot))
+    }
+}
+
+struct Block {
+    token: i64,
+    slot: i64,
+}
+
+struct Meter {
+    parent: PoolMgr,
+    a: PoolMgr,
+    b: PoolMgr,
+    overhead_bytes: Option[i64],
+    peak: i64,
+    failures: i64,
+    tick: i64,
+}
+
+impl Meter {
+    // Each deterministic sample checks both columns against the event ledger.
+    fn sample(mut self, active: i64, reserved: i64) {
+        self.tick += 1
+        let live = self.a.live_slots() + self.b.live_slots()
+        let charged = self.parent.live_slots()
+        assert_eq(live, active)
+        assert_eq(charged, reserved)
+        assert(live <= charged)
+        assert(charged <= 2)
+        if live > self.peak { self.peak = live }
+    }
+
+    fn acquire(mut self, pool: PoolMgr) -> Option[Block] {
+        let token = self.parent.alloc_slot()
+        if token != 0 {
+            let slot = pool.alloc_slot()
+            if slot != 0 { return Some(Block { token: token, slot: slot }) }
+            assert(self.parent.free_slot(token))
+        }
+        self.failures += 1
+        return None
+    }
+
+    // Keep the parent reservation while moving the active slot from B to A.
+    fn handoff(mut self, src: i64) -> i64 {
+        assert(self.b.free_slot(src))
+        self.sample(1, 2)
+        let dst = self.a.alloc_slot()
+        assert(dst != 0)
+        self.sample(2, 2)
+        return dst
+    }
+}
+
+@test("parent admission, rollback, shared pin and retained backing")
+fn compete() {
+    let parent = PoolMgr.new(64, 2)
+    let a = PoolMgr.new(64, 2)
+    let b = PoolMgr.new(64, 2)
+    defer parent.destroy()
+    defer a.destroy()
+    defer b.destroy()
+    let mut m = Meter { parent: parent, a: a, b: b, overhead_bytes: None, peak: 0, failures: 0, tick: 0 }
+
+    let Some(first) = m.acquire(a) else { assert(false); return }
+    m.sample(1, 1)
+
+    // B requests two blocks. The first is live even though the batch fails.
+    let Some(partial) = m.acquire(b) else { assert(false); return }
+    m.sample(2, 2)
+    assert(match m.acquire(b) { None => true, _ => false })
+    assert_eq(m.failures, 1)
+    assert_eq(m.peak, 2)
+    assert(b.free_slot(partial.slot))
+    assert(parent.free_slot(partial.token))
+    assert(!parent.free_slot(partial.token))
+    m.sample(1, 1)
+
+    let Some(second) = m.acquire(b) else { assert(false); return }
+    let owner = SharedHandle[Pin].new(Pin { pool: b, slot: second.slot })
+    let lease = owner.clone_handle()
+    m.sample(2, 2)
+    drop(move owner)
+    m.sample(2, 2)
+    drop(move lease)
+    m.sample(1, 2)
+    assert(match m.acquire(a) { None => true, _ => false })
+    assert_eq(m.failures, 2)
+
+    // Reuse B's retained reservation, then transfer its charge to A.
+    let reused = b.alloc_slot()
+    assert(reused != 0)
+    m.sample(2, 2)
+    let moved = m.handoff(reused)
+    assert_eq(m.tick, 9)
+    assert_eq(a.live_slots(), 2)
+    assert_eq(b.live_slots(), 0)
+    assert(!b.free_slot(reused))
+    assert(a.free_slot(moved))
+    assert(a.free_slot(first.slot))
+    m.sample(0, 2)
+    assert(parent.free_slot(first.token))
+    assert(parent.free_slot(second.token))
+    m.sample(0, 0)
+    assert(match m.overhead_bytes { None => true, _ => false })
+    assert_eq(m.peak, 2)
+}

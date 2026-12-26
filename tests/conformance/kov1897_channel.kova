@@ -1,0 +1,43 @@
+import std.sync.{Channel, SyncErr}
+
+@unique
+struct Parcel {
+    drops: i64,
+}
+
+impl Drop for Parcel {
+    fn drop(move self) -> void {
+        unsafe {
+            let count = ptr_load[i64](self.drops, 0)
+            ptr_store[i64](self.drops, 0, count + 1)
+        }
+    }
+}
+
+// RFC 0043 R5 / KOV-1966. The counters outlive the channel and both moves.
+@test("unadmitted does not imply unconsumed")
+fn takeover() {
+    let mut retained: i64 = 0
+    let mut consumed: i64 = 0
+    let a = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(retained))) }
+    let b = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(consumed))) }
+    let ch = Channel[Parcel].new(1)
+    ch.close()
+
+    // reserve only takes a slot. Takeover would occur at permit.send.
+    let parcel = Parcel { drops: a }
+    assert(match ch.reserve() { Err(SyncErr.Closed) => true, _ => false })
+    assert_eq(parcel.drops, a)
+    assert_eq(retained, 0)
+
+    // Legacy send takes the value on entry, even when admission fails.
+    let failed = ch.send(Parcel { drops: b })
+    assert(match failed { Err(SyncErr.Closed) => true, _ => false })
+    assert_eq(consumed, 1)
+    assert_eq(retained, 0)
+    assert(match ch.try_recv() { None => true, _ => false })
+    ch.destroy()
+    drop(move parcel)
+    assert_eq(retained, 1)
+    assert_eq(consumed, 1)
+}
