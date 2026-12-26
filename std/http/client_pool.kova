@@ -182,6 +182,10 @@ impl PooledConn {
         content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         // Local validation leaves both the wire and the previous lease outcome intact.
         let request = self.entry.conn.prepare_with_headers(method, path, headers, content_type, body)?
+        return self.exchange(method, move request)
+    }
+
+    fn exchange(mut self, method: HttpMethod, move request: PreparedRequest) -> Result[HttpResponse, HttpErr] {
         let response = self.entry.conn.exchange(method, move request) catch error {
             self.outcome = LeaseOutcome.Failed
             self.entry.conn.socket.disconnect()
@@ -371,10 +375,10 @@ impl HttpClientPool {
         return Ok(PooledConn { pool: self.retain(), target: target, entry: move lease, fresh: fresh, outcome: LeaseOutcome.Unused })
     }
 
-    fn attempt(self, method: HttpMethod, target: HttpUrl, headers: String, content_type: String,
-        body: String) -> Result[HttpResponse, PoolErr] {
+    fn attempt(self, target: HttpUrl, request: HttpOutboundRequest) -> Result[HttpResponse, PoolErr] {
+        let wire = request.prepare_target(target) catch error { return Err(PoolErr.Http(error)) }
         let mut lease = self.checkout(target)?
-        let response = lease.request(method, target.path, headers, content_type, body) catch error {
+        let response = lease.exchange(request.method, move wire) catch error {
             return Err(PoolErr.Http(error))
         }
         return Ok(move response)
@@ -382,16 +386,21 @@ impl HttpClientPool {
 
     pub fn request(self, method: HttpMethod, url: String, headers: String, content_type: String,
         body: String) -> Result[HttpResponse, PoolErr] {
-        let target = parse_http_url(url) catch error { return Err(PoolErr.Http(error)) }
+        let request = HttpOutboundRequest.create(method).with_headers(headers).with_content_type(content_type).with_body(body)
+        return self.execute(HttpTargetUrl { value: url }, request)
+    }
+
+    pub fn execute(self, url: HttpTargetUrl, request: HttpOutboundRequest) -> Result[HttpResponse, PoolErr] {
+        let target = parse_http_url(url.value) catch error { return Err(PoolErr.Http(error)) }
         let config: PoolConfig = self.config
         let retry = config.retry
         let mut retries = 0
         while true {
-            let result = self.attempt(method, target, headers, content_type, body)
+            let result = self.attempt(target, request)
             match move result {
                 Ok(response) => { return Ok(move response) },
                 Err(PoolErr.Http(error)) => {
-                    if !retry.should_retry(method, retries, error) { return Err(PoolErr.Http(error)) }
+                    if !retry.should_retry(request.method, retries, error) { return Err(PoolErr.Http(error)) }
                     retry.pause(retries) catch failure { return Err(PoolErr.Http(failure)) }
                     retries += 1
                 },
