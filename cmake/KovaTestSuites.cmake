@@ -1356,6 +1356,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_bounded_conc_cancel
         kova_fixed_int_semantics
         kova_sim_bounded_conc_cancel_unit
+        kova_kov1794_const_match
+        kova_kov1796_sync_hof_recursion
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
         kova_kov1791_borrowed_match_drop

@@ -2341,11 +2341,23 @@ fn mono_template_scope(hir: TypedHir, src: TypedHir, ctx: HirResolveContext, tem
 pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
     let ctx = HirResolveContext.new(HirTargetLayout.host_default())
     defer ctx.destroy()
-    return hir_mono_with_checker(hir, upstream_hirs, ctx, None)
+    return hir_mono_with_checker_from(hir, upstream_hirs, ctx, None, 0, false)
+}
+
+pub fn hir_run_monomorphize_new_sites(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], start_site_idx: i64) -> TypedHir {
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    return hir_mono_with_checker_from(hir, upstream_hirs, ctx, None, start_site_idx, true)
 }
 
 pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], ctx: HirResolveContext,
     checker: Option[fn(TypedHir, HirResolveContext, DefId, DomainVec[u32], HirMetaTemplate) -> u32]) -> TypedHir {
+    return hir_mono_with_checker_from(hir, upstream_hirs, ctx, checker, 0, false)
+}
+
+fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], ctx: HirResolveContext,
+    checker: Option[fn(TypedHir, HirResolveContext, DefId, DomainVec[u32], HirMetaTemplate) -> u32],
+    start_site_idx: i64, skip_existing_drops: bool) -> TypedHir {
     if hir.mono_sites.len() == 0 {
         let mut has_generic_drop = false
         let mut fi_d: i64 = 0
@@ -2430,6 +2442,10 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
     while si < hir.mono_sites.len() {
         let s = hir.mono_sites.index_get(si)
         let _old = site_by_expr.insert(hir_i64(s.expr_id), si)
+        if si < start_site_idx {
+            si += 1
+            continue
+        }
         let targs = DomainVec[u32].with_capacity(hir_i64(s.targ_len))
         let mut ti: i64 = 0
         while ti < hir_i64(s.targ_len) {
@@ -2477,7 +2493,7 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
     // Seed generic `Drop.drop` specializations for concrete generic `@unique` struct & enum types.
     let seeded_drops = DomainMap[String, bool].with_capacity(16)
     defer seeded_drops.destroy()
-    let mut drop_scan_from: i64 = 0
+    let mut drop_scan_from: i64 = if skip_existing_drops { hir.pool.types.len() } else { 0 }
     let max_specs: i64 = mono_parse_pos_i64(unsafe { keel_env_get("KOVA_MONO_MAX_SPECS") }, 65536)
     let max_depth: i64 = mono_parse_pos_i64(unsafe { keel_env_get("KOVA_MONO_MAX_DEPTH") }, 128)
     let mut spec_count: i64 = 0

@@ -61,7 +61,7 @@ import stage1.pir.cbpir_format.{
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.pir.kova_layout.{NicheInfo, niche_none, niche_scalar_kind, NICHE_BOOL, NICHE_NONE, NICHE_ENUM, NICHE_STRUCT}
-import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, parse_f64, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, parse_f32, parse_f64, starts_with}
 
 // Token operator constants matching `compiler/kinds.kova` (zero dependency on kova_stage1 internals).
 pub const H2C_TOK_EQEQ: i64 = 11
@@ -388,45 +388,62 @@ pub fn h2c_parse_int_u64(raw: String) -> u64 {
     return parsed.lo
 }
 
-pub fn h2c_parse_f64_bits(raw: String) -> u64 {
+fn h2c_strip_float_lit(raw: String) -> String {
     let n = byte_len(raw)
-    if n == 0 { return 0 }
+    if n == 0 { return "" }
     // Strip optional f32 / f64 type suffix.
     let mut end = n
     if ends_with(raw, "f64") || ends_with(raw, "f32") {
         end = n - 3
     }
-    // Strip optional '_' digit separators into a clean decimal string for correctly rounded strtod.
+    // Strip optional '_' digit separators into a clean decimal string.
     let mut has_us = false
     let mut i: i64 = 0
     while i < end {
         if byte_at(raw, i) == 95 { has_us = true; break }
         i += 1
     }
-    let clean = if !has_us {
-        if end == n { raw } else { byte_slice(raw, 0, end) }
-    } else {
-        let mut out = ""
-        let mut seg_start: i64 = 0
-        let mut j: i64 = 0
-        while j < end {
-            if byte_at(raw, j) == 95 {
-                if j > seg_start { out = out + byte_slice(raw, seg_start, j) }
-                seg_start = j + 1
-            }
-            j += 1
-        }
-        if end > seg_start { out = out + byte_slice(raw, seg_start, end) }
-        out
+    if !has_us {
+        return if end == n { raw } else { byte_slice(raw, 0, end) }
     }
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut j: i64 = 0
+    while j < end {
+        if byte_at(raw, j) == 95 {
+            if j > seg_start { out = out + byte_slice(raw, seg_start, j) }
+            seg_start = j + 1
+        }
+        j += 1
+    }
+    if end > seg_start { out = out + byte_slice(raw, seg_start, end) }
+    return out
+}
+
+pub fn h2c_parse_f64_bits(raw: String) -> u64 {
+    let clean = h2c_strip_float_lit(raw)
+    if byte_len(clean) == 0 { return 0 }
     if let Some(val) = parse_f64(clean) {
         return builtin.bitcast[u64](val)
     }
     // Overflow to +/-inf when a decimal literal exceeds f64::MAX (parse_f64 rejects non-finite).
-    if byte_len(clean) > 0 && byte_at(clean, 0) == 45 {
+    if byte_at(clean, 0) == 45 {
         return 0xfff0000000000000
     }
     return 0x7ff0000000000000
+}
+
+pub fn h2c_parse_f32_bits(raw: String) -> u32 {
+    let clean = h2c_strip_float_lit(raw)
+    if byte_len(clean) == 0 { return 0 }
+    if let Ok(val) = parse_f32(clean) {
+        return builtin.bitcast[u32](val)
+    }
+    // Overflow to +/-inf when a decimal literal exceeds f32::MAX.
+    if byte_at(clean, 0) == 45 {
+        return 0xff800000
+    }
+    return 0x7f800000
 }
 
 pub fn h2c_parse_char_code(raw: String) -> u64 {
