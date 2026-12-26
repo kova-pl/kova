@@ -432,17 +432,60 @@ def finalize(report: dict, capture: Path | None, errors: list[str]) -> tuple[dic
     return report, errors
 
 
+def _clamp_limit(value: int, hard: int, infinity: int) -> int:
+    if hard == infinity:
+        return value
+    if value == infinity or value > hard:
+        return hard
+    return value
+
+
+def _apply_process_limits(budget: dict, *, resource_module=None,
+                          platform: str | None = None) -> None:
+    """Best-effort rlimits for the child pre-exec hook.
+
+    Darwin rejects RLIMIT_AS and any request above the current hard limit with
+    ValueError/OSError. Requests are clamped to the hard limit, RLIMIT_AS is
+    skipped on Darwin, and every rejection is swallowed: an exception escaping
+    preexec_fn aborts the launch as ``subprocess.SubprocessError``.
+    """
+    if resource_module is None:
+        import resource as resource_module
+    if platform is None:
+        platform = sys.platform
+    infinity = getattr(resource_module, "RLIM_INFINITY", None)
+    cpu = budget["timeout_seconds"]
+    requested = [("RLIMIT_CPU", cpu, cpu + 1)]
+    if platform != "darwin":
+        memory = budget["memory_mib"] * 1024 * 1024
+        requested.append(("RLIMIT_AS", memory, memory))
+    for name, soft, hard in requested:
+        res = getattr(resource_module, name, None)
+        if res is None:
+            continue
+        try:
+            _, current_hard = resource_module.getrlimit(res)
+        except (ValueError, OSError):
+            continue
+        if infinity is not None:
+            soft = _clamp_limit(soft, current_hard, infinity)
+            hard = _clamp_limit(hard, current_hard, infinity)
+        try:
+            resource_module.setrlimit(res, (soft, hard))
+        except (ValueError, OSError):
+            pass
+
+
+def _posix_preexec(budget: dict):
+    def preexec() -> None:
+        _apply_process_limits(budget)
+
+    return preexec
+
+
 def _run_process(argv: list[str], cwd: Path, budget: dict,
                  timeout: float) -> subprocess.CompletedProcess:
-    preexec = None
-    if os.name == "posix":
-        def preexec() -> None:
-            import resource
-
-            cpu = budget["timeout_seconds"]
-            memory = budget["memory_mib"] * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
-            resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+    preexec = _posix_preexec(budget) if os.name == "posix" else None
 
     return subprocess.run(
         argv,

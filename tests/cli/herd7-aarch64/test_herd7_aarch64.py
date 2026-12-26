@@ -347,6 +347,86 @@ class Herd7EnvironmentLockTests(RunnerCase):
         self.assertTrue((self.root / "ok.json").is_file())
 
 
+class ProcessLimitTests(unittest.TestCase):
+    class FakeResource:
+        RLIM_INFINITY = 10**9
+        RLIMIT_CPU = 0
+        RLIMIT_AS = 1
+
+        def __init__(self, hard, *, setrlimit_error=None, failing=None):
+            self.hard = hard
+            self.setrlimit_error = setrlimit_error
+            self.failing = failing
+            self.calls = []
+
+        def getrlimit(self, res):
+            return (-1, self.hard)
+
+        def setrlimit(self, res, limits):
+            if self.setrlimit_error is not None:
+                if self.failing is None or res == self.failing:
+                    raise self.setrlimit_error
+            self.calls.append((res, limits))
+
+    BUDGET = {"timeout_seconds": 10, "memory_mib": 64}
+    MEMORY = 64 * 1024 * 1024
+
+    def test_darwin_setrlimit_rejection_is_swallowed(self):
+        fake = self.FakeResource(10**9, setrlimit_error=ValueError("invalid rlimit"))
+        RUNNER["_apply_process_limits"](self.BUDGET, resource_module=fake,
+                                        platform="darwin")
+        self.assertEqual(fake.calls, [])
+
+    def test_oserror_rejection_is_swallowed(self):
+        fake = self.FakeResource(10**9, setrlimit_error=OSError("unsupported"))
+        RUNNER["_apply_process_limits"](self.BUDGET, resource_module=fake,
+                                        platform="linux")
+        self.assertEqual(fake.calls, [])
+
+    def test_as_rejection_does_not_block_cpu_limit(self):
+        fake = self.FakeResource(10**9, setrlimit_error=OSError("unsupported"),
+                                 failing=1)
+        RUNNER["_apply_process_limits"](self.BUDGET, resource_module=fake,
+                                        platform="linux")
+        self.assertEqual(fake.calls, [(fake.RLIMIT_CPU, (10, 11))])
+
+    def test_darwin_skips_rlimit_as(self):
+        fake = self.FakeResource(10**9)
+        RUNNER["_apply_process_limits"](self.BUDGET, resource_module=fake,
+                                        platform="darwin")
+        self.assertEqual([res for res, _ in fake.calls], [fake.RLIMIT_CPU])
+
+    def test_linux_clamps_requests_to_current_hard_limit(self):
+        fake = self.FakeResource(2)
+        RUNNER["_apply_process_limits"](self.BUDGET, resource_module=fake,
+                                        platform="linux")
+        self.assertEqual(len(fake.calls), 2)
+        self.assertTrue(all(soft == hard == 2 for _, (soft, hard) in fake.calls))
+
+    def test_requests_within_hard_limit_are_unchanged(self):
+        fake = self.FakeResource(10**9)
+        RUNNER["_apply_process_limits"](self.BUDGET, resource_module=fake,
+                                        platform="linux")
+        self.assertEqual(fake.calls, [
+            (fake.RLIMIT_CPU, (10, 11)),
+            (fake.RLIMIT_AS, (self.MEMORY, self.MEMORY)),
+        ])
+
+    def test_child_launch_survives_darwin_setrlimit_failure(self):
+        """Darwin preexec_fn raising SubprocessError is the PR #996 failure."""
+        if os.name != "posix":
+            self.skipTest("preexec_fn is POSIX-only")
+        fake = self.FakeResource(10**9, setrlimit_error=ValueError("invalid rlimit"))
+        with unittest.mock.patch.dict(sys.modules, {"resource": fake}):
+            with unittest.mock.patch.object(sys, "platform", "darwin"):
+                with tempfile.TemporaryDirectory(prefix="kov1938-limit-") as directory:
+                    result = RUNNER["_run_process"](
+                        [sys.executable, "-c", "print('survived')"],
+                        Path(directory), self.BUDGET, 30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("survived", result.stdout)
+
+
 class SchemaTests(unittest.TestCase):
     def test_schema_locks_five_statuses_and_model_evidence(self):
         schema = json.loads((BASELINE / "schema-v1.json").read_text(encoding="utf-8"))
