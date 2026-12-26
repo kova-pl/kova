@@ -1190,6 +1190,11 @@ set_tests_properties(kova_pooled_sync_edges PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_NO_CACHE=1"
     TIMEOUT 300)
 
+add_test(NAME kova_herd7_aarch64_env_lock
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/herd7-aarch64)
+set_tests_properties(kova_herd7_aarch64_env_lock PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
 add_test(NAME kova_sim_bounded_conc_cancel
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_sim_bounded_conc_cancel.py)
 set_tests_properties(kova_sim_bounded_conc_cancel PROPERTIES
@@ -1414,6 +1419,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
         kova_m22_zero_kir_build
+        kova_herd7_aarch64_env_lock
         kova_ui_nightly_regressions
         kova_with_scoped_caps_and_sim
         kova_sim_replay_shrink_and_envelope
