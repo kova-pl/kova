@@ -1529,6 +1529,13 @@ set_tests_properties(kova_annotation_permissions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 300)
 
+add_test(NAME kova_sql_custom_annotations_noninterference
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/sql-custom-annotations-noninterference/test_sql_custom_annotations_noninterference.py")
+set_tests_properties(kova_sql_custom_annotations_noninterference PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 900)
+
 keel_source_path(_kova_obs_profile_unit_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/obs/kova_obs_profile_test")
 add_test(NAME kova_obs_profile_unit_tests
     COMMAND "${_keel_public_exe}" test "${_kova_obs_profile_unit_test}" --opt=0)
@@ -1685,6 +1692,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rfc0052_progress_and_budgets_cli
         kova_kov1899_retry
         kova_kov1897_outcomes
+        kova_sql_custom_annotations_noninterference
         kova_kov1897_channel
         kova_kov1966_channel
         kova_kov1699_string_snapshot_conformance
