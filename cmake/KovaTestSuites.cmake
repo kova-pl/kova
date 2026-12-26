@@ -593,6 +593,7 @@ endif()
 
 set(_keel_parallel_migrated_l3_suites
     build_system doc_tool ephemeral_probe governance_cli lint_check llvm_perf
+    positional_call_labels
     obs_agent_stream obs_manifest_gov runtime wasm_size_timings wasm_split)
 if(KEEL_SPLIT_SLOW_CTESTS)
     list(REMOVE_ITEM _keel_parallel_migrated_l3_suites build_system lint_check)
