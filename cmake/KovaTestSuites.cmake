@@ -1238,6 +1238,13 @@ set_tests_properties(kova_effects_core_5d_scc PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_fixed_width_numeric_trap_matrix
+    COMMAND ${Python3_EXECUTABLE} -B -m unittest discover
+        -s tests/cli/fixed-width-numeric-trap-matrix)
+set_tests_properties(kova_fixed_width_numeric_trap_matrix PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
 add_test(NAME kova_fixed_int_semantics
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/fixed-int-semantics/test_fixed_int_semantics.py)
 set_tests_properties(kova_fixed_int_semantics PROPERTIES
@@ -1474,6 +1481,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_replay_shrink_and_envelope
         kova_sim_bounded_conc_cancel
         kova_fixed_int_semantics
+        kova_fixed_width_numeric_trap_matrix
         kova_sim_bounded_conc_cancel_unit
         kova_kov1794_const_match
         kova_kov1796_sync_hof_recursion
