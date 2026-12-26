@@ -1251,6 +1251,16 @@ set_tests_properties(kova_fixed_width_numeric_trap_matrix PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
+
+add_test(NAME kova_kov1904_same_effect_business_trace
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov1904_same_effect_business_trace.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_kov1904_same_effect_business_trace PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 240)
+
 add_test(NAME kova_fixed_int_semantics
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/fixed-int-semantics/test_fixed_int_semantics.py)
 set_tests_properties(kova_fixed_int_semantics PROPERTIES
@@ -1570,6 +1580,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_inferred_vs_public_effect_promises
         kova_effects_hof_trait_ffi_xpkg
         kova_effects_core_5d_scc
+        kova_kov1904_same_effect_business_trace
         kova_std_http_wire_demo
         kova_lsp_semantic_tokens_positions
         kova_fmt_layout_and_imports_regressions
