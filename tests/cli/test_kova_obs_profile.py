@@ -203,6 +203,18 @@ class KovaObsProfileTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
+    def assert_sim_import(self, profile_path, platform, measured_status):
+        result = self.run_obs("profile-to-sim", profile_path, "--host-platform", platform, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["schema"], "kova.sim.profile_acceptance.v1")
+        self.assertTrue(report["compatible"])
+        tiers = report["evidence_tiers"]
+        self.assertEqual(tiers["measured"]["status"], measured_status)
+        self.assertGreater(tiers["estimated"]["synthesized_steps"], 0)
+        self.assertEqual(tiers["simulated"]["status"], "NOT_RUN")
+        self.assertEqual(tiers["proved"]["status"], "NOT_PROVED")
+
     def test_e2e_export_from_rfc31_capsule_and_scenario(self):
         src = self.root / "producer.kova"
         exe = self.root / "producer"
@@ -271,6 +283,8 @@ class KovaObsProfileTests(unittest.TestCase):
         self.assertEqual(prof["baseline_gate"]["status"], "NOT_CHECKED")
         self.assertNotIn('"PASS"', res.stdout)
 
+        self.assert_sim_import(out_path, "macos-arm64", "DEGRADED")
+
     def test_e2e_export_from_native_kobs(self):
         src = self.root / "kobs_main.kova"
         exe = self.root / "kobs_app"
@@ -316,6 +330,10 @@ class KovaObsProfileTests(unittest.TestCase):
         # Latency samples absent from memory-only trace must be explicitly uncovered!
         uncovered = {(u["premise"], u["reason"]) for u in prof["premises"]["uncovered"]}
         self.assertIn(("latency_distribution", "MISSING_SAMPLES"), uncovered)
+
+        out_path = self.root / "native.profile.json"
+        out_path.write_text(res.stdout, encoding="utf-8")
+        self.assert_sim_import(out_path, prof["metadata"]["platform"], "MISSING_SAMPLES")
 
     def test_opt_in_baseline_gate_disabled_vs_enabled_clean(self):
         base = self.write_json("base.json", make_profile_dict())
