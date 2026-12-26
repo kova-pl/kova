@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "source": {
+    "kova_api": "std/sync/atomic/atomic.kova",
+    "atomic_methods": ["load", "store", "compare_exchange"],
+    "mapping": {
+      "Relaxed": "MemoryOrder.Relaxed -> AArch64 STR/LDR",
+      "Release": "MemoryOrder.Release -> AArch64 STLR",
+      "Acquire": "MemoryOrder.Acquire -> AArch64 LDAR",
+      "success": "compare_exchange.success selects the CAS success arm",
+      "failure": "compare_exchange.failure selects the mismatch load, not a write"
+    }
+  },
+  "evidence_policy": {
+    "model": "Expected outcomes come from Arm AArch64 memory-model rules and the CAS pseudocode, never from observed runs.",
+    "hardware": "Hardware observations, if collected, are separate evidence and cannot change the model verdicts.",
+    "herd7": "herd7 is an optional execution check only; CI validates files and specs without requiring it."
+  },
+  "cases": [
+    {
+      "name": "MP+rel+acq",
+      "file": "litmus/mp/MP+rel+acq.litmus",
+      "suite": "mp",
+      "verdict": "forbidden",
+      "instructions": ["STLR", "LDAR"],
+      "condition": "1:X0=1 /\\ 1:X2=0",
+      "justification": "STLR is release and LDAR is acquire; matching flag read-from gives release/acquire synchronization, ordering the payload load after payload store. The flag=1 && x=0 outcome is forbidden.",
+      "model_rel": ["rel", "acq"]
+    },
+    {
+      "name": "MP+relaxed+relaxed",
+      "file": "litmus/mp/MP+relaxed+relaxed.litmus",
+      "suite": "mp",
+      "verdict": "allowed",
+      "instructions": ["STR", "LDR"],
+      "condition": "1:X0=1 /\\ 1:X2=0",
+      "justification": "Plain STR/LDR accesses are not release/acquire; with no synchronization edge the P1 payload load can precede the P0 payload store while the P1 flag load observes the later flag store.",
+      "model_rel": []
+    },
+    {
+      "name": "MP+rel+ldr",
+      "file": "litmus/mp/MP+rel+ldr.litmus",
+      "suite": "mp",
+      "verdict": "allowed",
+      "instructions": ["STLR", "LDR"],
+      "condition": "1:X0=1 /\\ 1:X2=0",
+      "justification": "STLR alone does not synchronize with a plain LDR; release ordering does not make the observing relaxed load acquire, so no payload visibility edge is created.",
+      "model_rel": ["rel"]
+    },
+    {
+      "name": "MP+str+ldar",
+      "file": "litmus/mp/MP+str+ldar.litmus",
+      "suite": "mp",
+      "verdict": "allowed",
+      "instructions": ["STR", "LDAR"],
+      "condition": "1:X0=1 /\\ 1:X2=0",
+      "justification": "LDAR alone does not synchronize with a plain STR; acquire ordering does not make the publishing store release, so no payload visibility edge is created.",
+      "model_rel": ["acq"]
+    },
+    {
+      "name": "CAS-success-releases-before-store",
+      "file": "litmus/cas/CAS-success-releases-before-store.litmus",
+      "suite": "cas",
+      "verdict": "forbidden",
+      "instructions": ["CASL", "LDAR"],
+      "condition": "1:X0=1 /\\ 1:X2=0",
+      "justification": "CASL succeeds only when its compare matches, and success performs the release store to flag. The matching LDAR creates release/acquire synchronization, so flag=1 must imply payload=1.",
+      "model_rel": ["rmw", "rel", "acq"],
+      "cas": {"outcome": "success", "release": "performed", "failure_ordering": "not-used"}
+    },
+    {
+      "name": "CAS-failure-no-release-write",
+      "file": "litmus/cas/CAS-failure-no-release-write.litmus",
+      "suite": "cas",
+      "verdict": "allowed",
+      "instructions": ["CASL"],
+      "condition": "flag=0 /\\ x=1 /\\ 1:X0=0 /\\ 1:X2=1",
+      "justification": "This CASL compares expected 1 against flag=0, so it fails and performs no exchanged store. The relaxed P1 load still sees the prior payload store x=1 while flag remains 0; a failed CAS is not a successful release/write.",
+      "model_rel": ["rmw", "rel"],
+      "cas": {"outcome": "failure", "release": "not-performed", "failure_ordering": "no-write"}
+    },
+    {
+      "name": "CAS-failure-observes-before-flag",
+      "file": "litmus/cas/CAS-failure-observes-before-flag.litmus",
+      "suite": "cas",
+      "verdict": "forbidden",
+      "instructions": ["CASA", "LDAR", "STLR"],
+      "condition": "1:X0=1 /\\ 1:X2=0",
+      "justification": "P1 LDAR reads flag=1 from P0 STLR, so the payload store is ordered before the CASA read. The failed CASA observes the acquired x=1 and has mismatch on the zero-initialized flag, so it performs no write and cannot return stale 0.",
+      "model_rel": ["rel", "acq", "rmw"],
+      "cas": {"outcome": "failure", "release": "not-applicable", "failure_ordering": "acquire"}
+    },
+    {
+      "name": "CAS-failure-observes-before-payload",
+      "file": "litmus/cas/CAS-failure-observes-before-payload.litmus",
+      "suite": "cas",
+      "verdict": "forbidden",
+      "instructions": ["CASA", "LDAR", "STLR"],
+      "condition": "x=1 /\\ 1:X0=1",
+      "justification": "P1 LDAR observes the release store flag=1. The failed CASA returns the already-published payload value 1 and sees the mismatch, so it performs no write. Reading x=1 rather than its initial 0 separates observed read source from the failed write path.",
+      "model_rel": ["rel", "acq", "rmw"],
+      "cas": {"outcome": "failure", "release": "not-applicable", "failure_ordering": "acquire"}
+    },
+    {
+      "name": "CAS-failure-no-acquire-zr",
+      "file": "litmus/cas/CAS-failure-no-acquire-zr.litmus",
+      "suite": "cas",
+      "verdict": "allowed",
+      "instructions": ["CASA", "LDR", "STLR"],
+      "condition": "1:X0=1 /\\ 1:X2=0",
+      "justification": "CASA with WZR as the destination has no acquire semantics (Arm pseudocode requires s != 31). The failed compare still observes flag=0 but creates no acquire edge to payload, so the stale payload outcome is allowed.",
+      "model_rel": ["rel"],
+      "cas": {"outcome": "failure", "release": "not-applicable", "failure_ordering": "none"}
+    },
+    {
+      "name": "CAS-failure-no-write-payload",
+      "file": "litmus/cas/CAS-failure-no-write-payload.litmus",
+      "suite": "cas",
+      "verdict": "allowed",
+      "instructions": ["CASL", "LDR"],
+      "condition": "x=0 /\\ 1:X2=0 /\\ 1:X4=0",
+      "justification": "CASL compares expected 1 against the initial flag=0, so the compare fails and no write is guaranteed. The subsequent relaxed load reads the untouched payload; the target asserts x=0 and the observed CAS source is 0.",
+      "model_rel": ["rmw"],
+      "cas": {"outcome": "failure", "release": "not-performed", "failure_ordering": "none"}
+    }
+  ],
+  "coverage": {
+    "mp": ["MP+rel+acq", "MP+relaxed+relaxed", "MP+rel+ldr", "MP+str+ldar"],
+    "cas": ["CAS-success-releases-before-store", "CAS-failure-no-release-write",
+            "CAS-failure-observes-before-flag", "CAS-failure-observes-before-payload",
+            "CAS-failure-no-acquire-zr", "CAS-failure-no-write-payload"]
+  }
+}

@@ -1,5 +1,11 @@
 # verify_cmd: cmake -S . -B /tmp/kova-verify -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/kova-verify --target kova && ctest --test-dir /tmp/kova-verify -N -R '^kova_llvm_bridge_abi_tests$'
 
+add_test(NAME kova_bmc_model_v1
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kov1922_bmc_model.py")
+add_test(NAME kova_kov1923_small_domain_enum
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kov1923_small_domain_enum.py")
+set_tests_properties(kova_kov1923_small_domain_enum PROPERTIES TIMEOUT 60)
+
 # Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
 # Check the diagnostic as well as the exit code so unrelated failures cannot pass.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" [=[
@@ -1177,6 +1183,22 @@ add_test(NAME kova_sync_visibility
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/sync-visibility)
 set_tests_properties(kova_sync_visibility PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+add_test(NAME kova_pooled_sync_edges
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/pooled-sync)
+set_tests_properties(kova_pooled_sync_edges PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_NO_CACHE=1"
+    TIMEOUT 300)
+
+add_test(NAME kova_herd7_aarch64_env_lock
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/herd7-aarch64)
+set_tests_properties(kova_herd7_aarch64_env_lock PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
+add_test(NAME kova_herd7_atomic_litmus
+    COMMAND "${Python3_EXECUTABLE}" -B tests/herd7/atomic/test_herd7_atomic_litmus.py)
+set_tests_properties(kova_herd7_atomic_litmus PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
 
 add_test(NAME kova_sim_bounded_conc_cancel
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_sim_bounded_conc_cancel.py)
@@ -1250,6 +1272,13 @@ set_tests_properties(kova_kov2097_collection_cost PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov1989_callback_matrix
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov1989_callback_matrix)
+set_tests_properties(kova_kov1989_callback_matrix PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONUTF8=1"
+    TIMEOUT 300)
+
 add_test(NAME kova_kov1962_buf_memorywriter_views
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1962_buf_memorywriter_views.py)
 set_tests_properties(kova_kov1962_buf_memorywriter_views PROPERTIES
@@ -1270,6 +1299,13 @@ set_tests_properties(kova_kov2045_text_baseline PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
+
+add_test(NAME kova_kov2107_closure_capture_env
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2107_closure_capture_env.py)
+set_tests_properties(kova_kov2107_closure_capture_env PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
 
 add_test(NAME kova_kov1792_borrowed_escapes
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1792_borrowed_escapes.py)
@@ -1391,10 +1427,18 @@ set_tests_properties(kova_manager_lifecycle_witness PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_dual_manager_witness
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kova_dual_manager_witness.py)
+set_tests_properties(kova_dual_manager_witness PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 180)
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
         kova_m22_zero_kir_build
+        kova_herd7_aarch64_env_lock
         kova_ui_nightly_regressions
         kova_with_scoped_caps_and_sim
         kova_sim_replay_shrink_and_envelope
@@ -1412,6 +1456,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
         kova_host_test_runner_tests
+        kova_herd7_atomic_litmus
         kova_dev_tests
         kova_inspect_profile_tests
         kova_obs_profile_cli_tests
@@ -1497,6 +1542,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_prod_profile_to_sim_kov1890
         kova_manager_lifecycle_witness
         kova_shared_evidence_interop_tests
+        kova_dual_manager_witness
+        kova_kov1923_small_domain_enum
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
