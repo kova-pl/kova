@@ -403,36 +403,26 @@ fn fmt_top_level_commas(pieces: FmtPieces, open: i64, close: i64, commas: i64) -
     return count
 }
 
-fn fmt_mark_continuation(pieces: FmtPieces, matches: i64, begin: i64, end: i64,
-                         layout: FmtLayout) -> bool {
+fn fmt_mark_continuation(pieces: FmtPieces, matches: i64, enclosing_open: i64,
+                         begin: i64, end: i64, layout: FmtLayout) -> bool {
     let count: i64 = ivec_len(pieces.kinds)
+    if end >= count { return false }
     let mut enclosing: i64 = -1
-    let mut open: i64 = 0
-    while open < count {
-        if ivec_get(pieces.comments, open) == 0 && fmt_is_open(ivec_get(pieces.kinds, open)) {
-            let close: i64 = ivec_get(matches, open)
-            if close >= 0 && open < end && close >= end &&
-                (enclosing < 0 || open > enclosing) {
-                enclosing = open
-            }
-        }
-        open += 1
+    if ivec_get(pieces.comments, end) == 0 &&
+        fmt_is_close(ivec_get(pieces.kinds, end)) &&
+        ivec_get(matches, end) >= 0 {
+        enclosing = ivec_get(matches, end)
+    } else {
+        enclosing = ivec_get(enclosing_open, end)
     }
     if enclosing < 0 { return false }
-    let close: i64 = ivec_get(matches, enclosing)
     let commas: i64 = ivec_new()
-    let mut depth: i64 = 0
-    let mut i: i64 = enclosing + 1
-    while i < close {
-        if ivec_get(pieces.comments, i) == 0 {
-            let kind: i64 = ivec_get(pieces.kinds, i)
-            if fmt_is_open(kind) {
-                depth += 1
-            } else if fmt_is_close(kind) {
-                if depth > 0 { depth -= 1 }
-            } else if depth == 0 && kind == TOK_COMMA && i >= begin && i < end {
-                let _comma: i64 = ivec_push(commas, i)
-            }
+    let mut i: i64 = begin
+    while i < end {
+        if ivec_get(pieces.comments, i) == 0 &&
+            ivec_get(pieces.kinds, i) == TOK_COMMA &&
+            ivec_get(enclosing_open, i) == enclosing {
+            let _comma: i64 = ivec_push(commas, i)
         }
         i += 1
     }
@@ -473,7 +463,8 @@ fn fmt_mark_split(pieces: FmtPieces, open: i64, close: i64, layout: FmtLayout) {
     }
 }
 
-fn fmt_find_split(pieces: FmtPieces, matches: i64, depth_at: i64, begin: i64, end: i64) -> i64 {
+fn fmt_find_split(pieces: FmtPieces, matches: i64, depth_at: i64,
+                  has_top_level_comma: i64, begin: i64, end: i64) -> i64 {
     let mut best_open: i64 = -1
     let mut best_depth: i64 = 0
     let mut open: i64 = begin
@@ -482,7 +473,7 @@ fn fmt_find_split(pieces: FmtPieces, matches: i64, depth_at: i64, begin: i64, en
             fmt_is_open(ivec_get(pieces.kinds, open)) {
             let close: i64 = ivec_get(matches, open)
             if close >= 0 && close < end && close > open + 1 &&
-                fmt_top_level_commas(pieces, open, close, -1) > 0 {
+                ivec_get(has_top_level_comma, open) != 0 {
                 let depth: i64 = ivec_get(depth_at, open)
                 if best_open < 0 || depth < best_depth ||
                     (depth == best_depth && open < best_open) {
@@ -601,12 +592,34 @@ fn fmt_compute_layout(src: String, pieces: FmtPieces, matches: i64, hints: FmtHi
     }
     fmt_scan_pipe_binders(pieces, hints)
     let depth_at: i64 = fmt_zeros(count)
+    let enclosing_open: i64 = fmt_zeros(count)
+    let has_top_level_comma: i64 = fmt_zeros(count)
+    let open_stack: i64 = ivec_new()
+    let mut stack_top: i64 = 0
     let mut depth: i64 = 0
     i = 0
     while i < count {
-        if fmt_is_close(ivec_get(pieces.kinds, i)) && depth > 0 { depth -= 1 }
+        let comment: bool = ivec_get(pieces.comments, i) != 0
+        let kind: i64 = ivec_get(pieces.kinds, i)
+        if fmt_is_close(kind) && depth > 0 { depth -= 1 }
         ivec_set(depth_at, i, depth)
-        if fmt_is_open(ivec_get(pieces.kinds, i)) { depth += 1 }
+        if fmt_is_open(kind) { depth += 1 }
+        if !comment && fmt_is_close(kind) && ivec_get(matches, i) >= 0 && stack_top > 0 {
+            stack_top -= 1
+        }
+        let current_enclosing: i64 = if stack_top > 0 { ivec_get(open_stack, stack_top - 1) } else { -1 }
+        ivec_set(enclosing_open, i, current_enclosing)
+        if !comment && kind == TOK_COMMA && current_enclosing >= 0 {
+            ivec_set(has_top_level_comma, current_enclosing, 1)
+        }
+        if !comment && fmt_is_open(kind) && ivec_get(matches, i) >= 0 {
+            if stack_top == ivec_len(open_stack) {
+                let _pushed: i64 = ivec_push(open_stack, i)
+            } else {
+                ivec_set(open_stack, stack_top, i)
+            }
+            stack_top += 1
+        }
         i += 1
     }
     let limit: i64 = count * FMT_LAYOUT_ITERATION_FACTOR + FMT_LAYOUT_ITERATION_SLACK
@@ -620,10 +633,10 @@ fn fmt_compute_layout(src: String, pieces: FmtPieces, matches: i64, hints: FmtHi
             let end: i64 = ivec_get(rendered.ends, line)
             let width: i64 = ivec_get(rendered.widths, line)
             if ivec_get(rendered.complex, line) == 0 && width > FMT_COLUMN_LIMIT {
-                if fmt_mark_continuation(pieces, matches, begin, end, layout) {
+                if fmt_mark_continuation(pieces, matches, enclosing_open, begin, end, layout) {
                     changed = true
                 } else {
-                    let split: i64 = fmt_find_split(pieces, matches, depth_at, begin, end)
+                    let split: i64 = fmt_find_split(pieces, matches, depth_at, has_top_level_comma, begin, end)
                     if split >= 0 {
                         fmt_mark_split(pieces, split, ivec_get(matches, split), layout)
                         changed = true
@@ -653,7 +666,7 @@ fn fmt_compute_layout(src: String, pieces: FmtPieces, matches: i64, hints: FmtHi
             if ivec_get(pieces.comments, open) == 0 &&
                 fmt_is_open(ivec_get(pieces.kinds, open)) && close >= 0 &&
                 ivec_get(line_of, open) != ivec_get(line_of, close) &&
-                fmt_top_level_commas(pieces, open, close, -1) > 0 {
+                ivec_get(has_top_level_comma, open) != 0 {
                 let mut last: i64 = close
                 while last > open + 1 {
                     last -= 1

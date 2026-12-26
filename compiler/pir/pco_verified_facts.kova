@@ -1,0 +1,1171 @@
+//! Proof-Carrying Optimization (PCO) VerifiedFactsV1 loader, strict Mode-A
+//! soundness validator, and bit-exact HIR function fingerprinter (RFC-0023 Pillar 7).
+//!
+//! Matches the exact `kova.verify.facts.v1` JSON schema emitted by
+//! `kova verify --emit-facts <path>` (`stage1.verify.verify_driver`).
+//!
+//! Soundness invariants (fail-closed — zero elision on ANY violation):
+//!   1. `schema == "kova.verify.facts.v1"` AND top-level `mode_a_only == true`.
+//!   2. Duplicate JSON keys in any object fail closed as Mode-B taint; every
+//!      security flag is sticky fail-closed (never last-write-wins).
+//!   3. Every function record MUST declare `trusted_premise_count == 0`,
+//!      `has_trusted_premises != true`, `uses_builtin_assume != true`,
+//!      optional `mode == "mode_a"`, and sound Mode-A `proof_mode`
+//!      (`"exact"`, `"inductive"`, or `"mode_a"` — NEVER `"bounded"` or `"mode_b"`).
+//!   4. Mode-B taint propagates across canonical name, bare suffix, AND
+//!      `fn_hir_fingerprint` to defeat duplicate/alias smuggling.
+//!   5. `fn_hir_fingerprint` MUST match the live `TypedHir` (+ loop invariants)
+//!      fingerprint of the function being compiled.
+//!   6. Defense-in-depth: the live `TypedHir` of the function (all stmt/expr
+//!      kinds including defer/errdefer/catch/try/closures/callees) MUST NOT
+//!      contain `@trusted_premise` or `builtin.assume`, failing closed on
+//!      depth/callee limits or unknown HIR nodes.
+package stage1.pir.pco_verified_facts
+
+import kova_hir_model.{
+    HIR_CONTRACT_INVARIANT, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN,
+    HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
+    HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR,
+    HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR, HIR_EXPR_ERROR, HIR_EXPR_FIELD,
+    HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_OP, HIR_EXPR_FIELD_PROJ,
+    HIR_EXPR_FLOAT, HIR_EXPR_FN_REF, HIR_EXPR_GLOBAL, HIR_EXPR_IF,
+    HIR_EXPR_INDEX, HIR_EXPR_INDIRECT_CALL, HIR_EXPR_INT, HIR_EXPR_LOCAL,
+    HIR_EXPR_MATCH, HIR_EXPR_METHOD_CALL, HIR_EXPR_NEW, HIR_EXPR_ORELSE,
+    HIR_EXPR_SELECT, HIR_EXPR_STR, HIR_EXPR_STRUCT_LIT, HIR_EXPR_SUSPEND,
+    HIR_EXPR_TEMPLATE, HIR_EXPR_TRY, HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY,
+    HIR_EXPR_UNSAFE, HIR_EXPR_VOID, HIR_EXPR_WITH,
+    HIR_FOP_SET, HIR_FOP_WRITE,
+    HIR_PAT_LIT, HIR_PAT_OR, HIR_PAT_STRUCT, HIR_PAT_TUPLE, HIR_PAT_VARIANT,
+    HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_DEFER,
+    HIR_STMT_DROP, HIR_STMT_EMPTY, HIR_STMT_ERRDEFER, HIR_STMT_ERROR,
+    HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN,
+    HIR_STMT_WHILE,
+    HirContract, HirFunc, TypedHir,
+}
+import kova_hir_pool.{HIR_NONE, HIR_TY_PARAM, hir_i64, hir_mangle_fn_link}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with}
+
+pub const PCO_SCHEMA_V1: String = "kova.verify.facts.v1"
+
+pub const PCO_FACT_UNKNOWN: u8 = 0
+pub const PCO_FACT_INBOUNDS: u8 = 1
+pub const PCO_FACT_NO_OVERFLOW: u8 = 2
+pub const PCO_FACT_NONNULL: u8 = 3
+pub const PCO_FACT_NONZERO_DIV: u8 = 4
+
+// RFC-0023 v2 HIR tag constants (kept as local constants for zero merge conflict
+// across compiler/kova_hir_model.kova before/after #930 lands).
+const PCO_HIR_STMT_TRUSTED_PREMISE: u16 = 13
+const PCO_HIR_EXPR_GHOST: u16 = 38
+pub const PCO_HIR_CONTRACT_LOOP_INVARIANT: u32 = 4
+const PCO_HIR_CONTRACT_TRUSTED_PREMISE: u32 = 5
+
+pub struct PcoFactEntry {
+    pub kind: u8,
+    pub vc_goal: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub expr_fingerprint: String,
+}
+
+pub struct PcoFnFacts {
+    pub fn_name: String,
+    pub file: String,
+    pub fn_hir_fingerprint: String,
+    pub proof_mode: String,
+    pub mode: String,
+    pub trusted_premise_count: i64,
+    pub facts: DomainVec[PcoFactEntry],
+}
+
+impl PcoFnFacts {
+    pub fn destroy(self) {
+        self.facts.drop()
+    }
+}
+
+pub struct PcoVerifiedFacts {
+    pub schema_valid: bool,
+    pub mode_a_only: bool,
+    pub verifier_version: String,
+    pub rejected_schema: i64,
+    pub rejected_mode_b: i64,
+    pub functions: DomainVec[PcoFnFacts],
+    pub tainted_names: DomainMap[String, bool],
+    pub tainted_fps: DomainMap[String, bool],
+}
+
+impl PcoVerifiedFacts {
+    pub fn is_tainted(self, fname: String, cname: String, actual_fp: String) -> bool {
+        if actual_fp != "" && self.tainted_fps.contains(actual_fp) { return true }
+        if fname != "" && self.tainted_names.contains(fname) { return true }
+        if cname != "" && self.tainted_names.contains(cname) { return true }
+        let fb = pco_bare_suffix(fname)
+        if fb != "" && self.tainted_names.contains(fb) { return true }
+        let cb = pco_bare_suffix(cname)
+        if cb != "" && self.tainted_names.contains(cb) { return true }
+        return false
+    }
+
+    pub fn destroy(self) {
+        let mut i: i64 = 0
+        while i < self.functions.len() {
+            self.functions.index_get(i).destroy()
+            i += 1
+        }
+        self.functions.drop()
+        self.tainted_names.drop()
+        self.tainted_fps.drop()
+    }
+}
+
+pub struct PcoElideStats {
+    pub bounds_elided: i64,
+    pub overflow_elided: i64,
+    pub nonnull_elided: i64,
+    pub nonzero_div_elided: i64,
+    pub rejected_mode_b: i64,
+    pub rejected_stale: i64,
+    pub rejected_schema: i64,
+    pub stale_notes: DomainVec[String],
+}
+
+impl PcoElideStats {
+    pub fn new() -> PcoElideStats {
+        return PcoElideStats {
+            bounds_elided: 0,
+            overflow_elided: 0,
+            nonnull_elided: 0,
+            nonzero_div_elided: 0,
+            rejected_mode_b: 0,
+            rejected_stale: 0,
+            rejected_schema: 0,
+            stale_notes: DomainVec[String].new(),
+        }
+    }
+
+    pub fn total_elided(self) -> i64 {
+        return self.bounds_elided + self.overflow_elided + self.nonnull_elided + self.nonzero_div_elided
+    }
+
+    pub fn add_from(mut self, other: PcoElideStats) -> PcoElideStats {
+        self.bounds_elided += other.bounds_elided
+        self.overflow_elided += other.overflow_elided
+        self.nonnull_elided += other.nonnull_elided
+        self.nonzero_div_elided += other.nonzero_div_elided
+        self.rejected_mode_b += other.rejected_mode_b
+        self.rejected_stale += other.rejected_stale
+        self.rejected_schema += other.rejected_schema
+        let mut i: i64 = 0
+        while i < other.stale_notes.len() {
+            self.stale_notes.push(other.stale_notes.index_get(i))
+            i += 1
+        }
+        return self
+    }
+
+    pub fn destroy(self) {
+        self.stale_notes.drop()
+    }
+}
+
+// ── Fact Kind & Mode-A Purity Classification ─────────────────────────────────
+
+pub fn pco_fact_kind_from_str(name: String) -> u8 {
+    if name == "proved_in_bounds" || name == "VERIFIED_INBOUNDS" {
+        return PCO_FACT_INBOUNDS
+    }
+    if name == "proved_no_overflow" || name == "VERIFIED_NSW" || name == "VERIFIED_NUW" {
+        return PCO_FACT_NO_OVERFLOW
+    }
+    if name == "proved_nonnull" || name == "proved_is_some" || name == "VERIFIED_NONNULL" {
+        return PCO_FACT_NONNULL
+    }
+    if name == "proved_nonzero_div" || name == "VERIFIED_NONZERO_DIV" {
+        return PCO_FACT_NONZERO_DIV
+    }
+    return PCO_FACT_UNKNOWN
+}
+
+fn pco_is_sound_proof_mode(pm: String) -> bool {
+    // Reject "bounded" (finite loop unrolling is NOT sound for all iterations),
+    // "mode_b", "trusted_premise", empty, or any unknown proof mode.
+    return pm == "exact" || pm == "inductive" || pm == "mode_a"
+}
+
+fn pco_is_hex16(s: String) -> bool {
+    if byte_len(s) != 16 { return false }
+    let mut i: i64 = 0
+    while i < 16 {
+        let c = byte_at(s, i)
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok { return false }
+        i += 1
+    }
+    return true
+}
+
+fn pco_bare_suffix(name: String) -> String {
+    let n = byte_len(name)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(name, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot >= 0 && last_dot + 1 < n {
+        return byte_slice(name, last_dot + 1, n)
+    }
+    return name
+}
+
+fn pco_mark_tainted(tainted_names: DomainMap[String, bool], tainted_fps: DomainMap[String, bool],
+                    fn_name: String, fn_fp: String) {
+    if fn_name != "" {
+        let _ = tainted_names.insert(fn_name, true)
+        let bare = pco_bare_suffix(fn_name)
+        if bare != "" { let _ = tainted_names.insert(bare, true) }
+    }
+    if fn_fp != "" {
+        let _ = tainted_fps.insert(fn_fp, true)
+    }
+}
+
+// ── JSON Parser (`kova.verify.facts.v1`) ─────────────────────────────────────
+
+fn pco_json_err_str(err: JsonDecodeErr) -> String {
+    return match err {
+        JsonDecodeErr.UnexpectedEof => "unexpected EOF",
+        JsonDecodeErr.InvalidSyntax => "invalid syntax",
+        JsonDecodeErr.InvalidEscape => "invalid escape",
+        JsonDecodeErr.InvalidNumber => "invalid number",
+        JsonDecodeErr.TypeMismatch => "type mismatch",
+        JsonDecodeErr.MissingField => "missing field",
+        JsonDecodeErr.TrailingGarbage => "trailing garbage",
+        JsonDecodeErr.MaxDepthExceeded => "max depth exceeded",
+    }
+}
+
+fn pco_parse_fact_object(cursor: JsonCursor) -> Result[(bool, bool, PcoFactEntry), String] {
+    cursor.expect_object_start() catch err { return Err("fact object: " + pco_json_err_str(err)) }
+    let seen = DomainMap[String, bool].new()
+    defer seen.drop()
+    let mut fact_str = ""
+    let mut vc_goal = ""
+    let mut file = ""
+    let mut line: i64 = 0
+    let mut col: i64 = 0
+    let mut expr_fp = ""
+    let mut tainted_mode_b = false
+
+    while let Some(key) = (cursor.next_object_key() catch err { return Err("fact key: " + pco_json_err_str(err)) }) {
+        if seen.contains(key) {
+            tainted_mode_b = true
+        } else {
+            let _ = seen.insert(key, true)
+        }
+        if key == "fact" {
+            fact_str = cursor.read_string() catch err { return Err("fact.fact: " + pco_json_err_str(err)) }
+        } else if key == "vc_goal" {
+            vc_goal = cursor.read_string() catch err { return Err("fact.vc_goal: " + pco_json_err_str(err)) }
+        } else if key == "file" {
+            file = cursor.read_string() catch err { return Err("fact.file: " + pco_json_err_str(err)) }
+        } else if key == "line" {
+            line = cursor.read_i64() catch err { return Err("fact.line: " + pco_json_err_str(err)) }
+        } else if key == "col" {
+            col = cursor.read_i64() catch err { return Err("fact.col: " + pco_json_err_str(err)) }
+        } else if key == "expr_fingerprint" {
+            expr_fp = cursor.read_string() catch err { return Err("fact.expr_fingerprint: " + pco_json_err_str(err)) }
+        } else if key == "trusted_premise_count" {
+            let tpc = cursor.read_i64() catch err { return Err("fact.trusted_premise_count: " + pco_json_err_str(err)) }
+            if tpc != 0 { tainted_mode_b = true }
+        } else if key == "has_trusted_premises" {
+            let htp = cursor.read_bool() catch err { return Err("fact.has_trusted_premises: " + pco_json_err_str(err)) }
+            if htp { tainted_mode_b = true }
+        } else if key == "mode" {
+            let fm = cursor.read_string() catch err { return Err("fact.mode: " + pco_json_err_str(err)) }
+            if fm != "mode_a" { tainted_mode_b = true }
+        } else if key == "proof_mode" {
+            let fpm = cursor.read_string() catch err { return Err("fact.proof_mode: " + pco_json_err_str(err)) }
+            if !pco_is_sound_proof_mode(fpm) { tainted_mode_b = true }
+        } else {
+            cursor.skip_value() catch err { return Err("fact." + key + ": " + pco_json_err_str(err)) }
+        }
+    }
+
+    let kind = pco_fact_kind_from_str(fact_str)
+    let entry = PcoFactEntry {
+        kind: kind,
+        vc_goal: vc_goal,
+        file: file,
+        line: line,
+        col: col,
+        expr_fingerprint: expr_fp,
+    }
+    if tainted_mode_b {
+        return Ok((false, true, entry))
+    }
+    if kind == PCO_FACT_UNKNOWN || line <= 0 || col < 0 {
+        return Ok((false, false, entry))
+    }
+    return Ok((true, false, entry))
+}
+
+fn pco_parse_fn_object(cursor: JsonCursor) -> Result[(bool, bool, i64, PcoFnFacts), String] {
+    cursor.expect_object_start() catch err { return Err("function object: " + pco_json_err_str(err)) }
+    let seen = DomainMap[String, bool].new()
+    defer seen.drop()
+    let mut fn_name = ""
+    let mut file = ""
+    let mut fn_fp = ""
+    let mut hir_hash_alias = ""
+    let mut proof_mode = ""
+    let mut has_proof_mode = false
+    let mut mode = ""
+    let mut has_mode = false
+    let mut trusted_premise_count: i64 = -1
+    let mut has_trusted_premise_count = false
+    let mut sticky_mode_b = false
+    let mut fact_mode_b_rejects: i64 = 0
+    let facts = DomainVec[PcoFactEntry].new()
+
+    while let Some(key) = (cursor.next_object_key() catch err { facts.drop(); return Err("function key: " + pco_json_err_str(err)) }) {
+        if seen.contains(key) {
+            sticky_mode_b = true
+        } else {
+            let _ = seen.insert(key, true)
+        }
+        if key == "function" {
+            fn_name = cursor.read_string() catch err { facts.drop(); return Err("function.function: " + pco_json_err_str(err)) }
+        } else if key == "file" {
+            file = cursor.read_string() catch err { facts.drop(); return Err("function.file: " + pco_json_err_str(err)) }
+        } else if key == "fn_hir_fingerprint" {
+            fn_fp = cursor.read_string() catch err { facts.drop(); return Err("function.fn_hir_fingerprint: " + pco_json_err_str(err)) }
+        } else if key == "hir_hash" {
+            hir_hash_alias = cursor.read_string() catch err { facts.drop(); return Err("function.hir_hash: " + pco_json_err_str(err)) }
+        } else if key == "proof_mode" {
+            proof_mode = cursor.read_string() catch err { facts.drop(); return Err("function.proof_mode: " + pco_json_err_str(err)) }
+            has_proof_mode = true
+            if !pco_is_sound_proof_mode(proof_mode) { sticky_mode_b = true }
+        } else if key == "mode" {
+            mode = cursor.read_string() catch err { facts.drop(); return Err("function.mode: " + pco_json_err_str(err)) }
+            has_mode = true
+            if mode != "mode_a" { sticky_mode_b = true }
+        } else if key == "trusted_premise_count" {
+            let tpc = cursor.read_i64() catch err { facts.drop(); return Err("function.trusted_premise_count: " + pco_json_err_str(err)) }
+            trusted_premise_count = tpc
+            has_trusted_premise_count = true
+            if tpc != 0 { sticky_mode_b = true }
+        } else if key == "has_trusted_premises" {
+            let htp = cursor.read_bool() catch err { facts.drop(); return Err("function.has_trusted_premises: " + pco_json_err_str(err)) }
+            if htp { sticky_mode_b = true }
+        } else if key == "uses_builtin_assume" {
+            let uba = cursor.read_bool() catch err { facts.drop(); return Err("function.uses_builtin_assume: " + pco_json_err_str(err)) }
+            if uba { sticky_mode_b = true }
+        } else if key == "facts" {
+            cursor.expect_array_start() catch err { facts.drop(); return Err("function.facts: " + pco_json_err_str(err)) }
+            while (cursor.next_array_elem() catch err { facts.drop(); return Err("function.facts elem: " + pco_json_err_str(err)) }) {
+                let parsed = pco_parse_fact_object(cursor) catch err { facts.drop(); return Err(err) }
+                if parsed.1 {
+                    fact_mode_b_rejects += 1
+                } else if parsed.0 {
+                    facts.push(parsed.2)
+                }
+            }
+        } else {
+            cursor.skip_value() catch err { facts.drop(); return Err("function." + key + ": " + pco_json_err_str(err)) }
+        }
+    }
+
+    let resolved_fp = if fn_fp != "" { fn_fp } else { hir_hash_alias }
+    let record = PcoFnFacts {
+        fn_name: fn_name,
+        file: file,
+        fn_hir_fingerprint: resolved_fp,
+        proof_mode: proof_mode,
+        mode: mode,
+        trusted_premise_count: trusted_premise_count,
+        facts: facts,
+    }
+
+    // Strict Mode-A purity gate (sticky, fail-closed):
+    //   - No duplicate keys anywhere in the function object.
+    //   - `trusted_premise_count` MUST be explicitly present and equal to 0.
+    //   - `has_trusted_premises` and `uses_builtin_assume` MUST NOT be true.
+    //   - If `mode` is present, it MUST equal `"mode_a"`.
+    //   - If `proof_mode` is present, it MUST be sound Mode-A (`exact` | `inductive` | `mode_a`).
+    //   - At least one of `proof_mode` or `mode` MUST be present.
+    let mut mode_b_violation = sticky_mode_b
+    if !has_trusted_premise_count || trusted_premise_count != 0 { mode_b_violation = true }
+    if has_mode && mode != "mode_a" { mode_b_violation = true }
+    if has_proof_mode && !pco_is_sound_proof_mode(proof_mode) { mode_b_violation = true }
+    if !has_mode && !has_proof_mode { mode_b_violation = true }
+
+    if mode_b_violation {
+        return Ok((false, true, fact_mode_b_rejects + 1, record))
+    }
+    if fn_name == "" || !pco_is_hex16(resolved_fp) {
+        return Ok((false, false, fact_mode_b_rejects, record))
+    }
+    return Ok((true, false, fact_mode_b_rejects, record))
+}
+
+pub fn pco_parse_verified_facts_json(raw: String) -> Result[PcoVerifiedFacts, String] {
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_object_start() catch err {
+        return Err("invalid VerifiedFactsV1 JSON: " + pco_json_err_str(err))
+    }
+
+    let seen = DomainMap[String, bool].new()
+    defer seen.drop()
+    let mut schema = ""
+    let mut verifier_version = ""
+    let mut mode_a_only = true
+    let mut has_mode_a_only = false
+    let mut top_mode_ok = true
+    let mut top_tpc_ok = true
+    let mut top_dup_key = false
+    let mut rejected_mode_b: i64 = 0
+    let mut rejected_schema: i64 = 0
+    let pending_fns = DomainVec[PcoFnFacts].new()
+    let tainted_names = DomainMap[String, bool].new()
+    let tainted_fps = DomainMap[String, bool].new()
+
+    while let Some(key) = (cursor.next_object_key() catch err {
+        let mut ci: i64 = 0
+        while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+        pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+        return Err("invalid VerifiedFactsV1 JSON key: " + pco_json_err_str(err))
+    }) {
+        if seen.contains(key) {
+            top_dup_key = true
+        } else {
+            let _ = seen.insert(key, true)
+        }
+        if key == "schema" {
+            schema = cursor.read_string() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 schema: " + pco_json_err_str(err))
+            }
+        } else if key == "verifier_version" {
+            verifier_version = cursor.read_string() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 verifier_version: " + pco_json_err_str(err))
+            }
+        } else if key == "mode_a_only" {
+            let v = cursor.read_bool() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 mode_a_only: " + pco_json_err_str(err))
+            }
+            if !v { mode_a_only = false }
+            has_mode_a_only = true
+        } else if key == "mode" {
+            let tm = cursor.read_string() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 mode: " + pco_json_err_str(err))
+            }
+            if tm != "mode_a" { top_mode_ok = false }
+        } else if key == "trusted_premise_count" {
+            let tpc = cursor.read_i64() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 trusted_premise_count: " + pco_json_err_str(err))
+            }
+            if tpc != 0 { top_tpc_ok = false }
+        } else if key == "functions" {
+            cursor.expect_array_start() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 functions array: " + pco_json_err_str(err))
+            }
+            while (cursor.next_array_elem() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 functions element: " + pco_json_err_str(err))
+            }) {
+                let parsed = pco_parse_fn_object(cursor) catch err {
+                    let mut ci: i64 = 0
+                    while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                    pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                    return Err("invalid VerifiedFactsV1: " + err)
+                }
+                rejected_mode_b += parsed.2
+                if parsed.1 {
+                    pco_mark_tainted(tainted_names, tainted_fps, parsed.3.fn_name, parsed.3.fn_hir_fingerprint)
+                    parsed.3.destroy()
+                } else if parsed.0 {
+                    pending_fns.push(parsed.3)
+                } else {
+                    rejected_schema += 1
+                    parsed.3.destroy()
+                }
+            }
+        } else {
+            cursor.skip_value() catch err {
+                let mut ci: i64 = 0
+                while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+                pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+                return Err("invalid VerifiedFactsV1 field `" + key + "`: " + pco_json_err_str(err))
+            }
+        }
+    }
+
+    cursor.expect_eof() catch err {
+        let mut ci: i64 = 0
+        while ci < pending_fns.len() { pending_fns.index_get(ci).destroy(); ci += 1 }
+        pending_fns.drop(); tainted_names.drop(); tainted_fps.drop()
+        return Err("invalid VerifiedFactsV1 trailing tokens: " + pco_json_err_str(err))
+    }
+
+    let schema_ok = schema == PCO_SCHEMA_V1
+    let mode_a_file_ok = has_mode_a_only && mode_a_only && top_mode_ok && top_tpc_ok && !top_dup_key
+
+    if !schema_ok {
+        rejected_schema += 1
+    }
+    if !mode_a_file_ok {
+        rejected_mode_b += 1
+    }
+
+    let accepted = DomainVec[PcoFnFacts].new()
+    let mut i: i64 = 0
+    while i < pending_fns.len() {
+        let pf = pending_fns.index_get(i)
+        i += 1
+        let is_tainted = tainted_names.contains(pf.fn_name) ||
+            tainted_names.contains(pco_bare_suffix(pf.fn_name)) ||
+            tainted_fps.contains(pf.fn_hir_fingerprint)
+        if !schema_ok || !mode_a_file_ok || is_tainted {
+            if is_tainted && schema_ok && mode_a_file_ok {
+                rejected_mode_b += 1
+            }
+            pf.destroy()
+        } else {
+            accepted.push(pf)
+        }
+    }
+    pending_fns.drop()
+
+    return Ok(PcoVerifiedFacts {
+        schema_valid: schema_ok,
+        mode_a_only: mode_a_file_ok,
+        verifier_version: verifier_version,
+        rejected_schema: rejected_schema,
+        rejected_mode_b: rejected_mode_b,
+        functions: accepted,
+        tainted_names: tainted_names,
+        tainted_fps: tainted_fps,
+    })
+}
+
+// ── Bit-Exact HIR Function Fingerprint (Matches #930 `hir_fn_fingerprint`) ───
+
+fn pco_fnv64_mix(h: u64, v: u64) -> u64 {
+    return (h ^ v).wrapping_mul(0x00000100000001b3)
+}
+
+fn pco_fnv64_str(mut h: u64, s: String) -> u64 {
+    let n = byte_len(s)
+    h = pco_fnv64_mix(h, builtin.lossy_to[u64](n))
+    let mut i: i64 = 0
+    while i < n {
+        h = pco_fnv64_mix(h, builtin.lossy_to[u64](byte_at(s, i)))
+        i += 1
+    }
+    return h
+}
+
+fn pco_u64_to_hex16(v: u64) -> String {
+    let hex = "0123456789abcdef"
+    let mut out = ""
+    let mut shift: i64 = 60
+    while shift >= 0 {
+        let nib = builtin.lossy_to[i64]((v >> builtin.lossy_to[u64](shift)) & 15)
+        out = out + byte_slice(hex, nib, nib + 1)
+        shift -= 4
+    }
+    return out
+}
+
+fn pco_fn_vec_contains(v: DomainVec[u32], id: u32) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == id { return true }
+        i += 1
+    }
+    return false
+}
+
+fn pco_hash_hir_pat(hir: TypedHir, pid: u32, mut h: u64, depth: i64) -> u64 {
+    if depth > 32 || pid == HIR_NONE || hir_i64(pid) >= hir.pats.len() { return pco_fnv64_mix(h, 0) }
+    let p = hir.pats.index_get(hir_i64(pid))
+    h = pco_fnv64_mix(h, builtin.to[u64](p.kind))
+    h = pco_fnv64_mix(h, builtin.to[u64](p.flags))
+    h = pco_fnv64_mix(h, builtin.to[u64](p.type_id))
+    if p.kind == HIR_PAT_LIT {
+        h = pco_fnv64_mix(h, builtin.to[u64](p.data0))
+        if p.data0 != HIR_NONE && hir_i64(p.data0) < hir.exprs.len() {
+            let le = hir.exprs.index_get(hir_i64(p.data0))
+            if le.kind == HIR_EXPR_INT || le.kind == HIR_EXPR_CHAR || le.kind == HIR_EXPR_STR {
+                h = pco_fnv64_str(h, hir.pool.sym_text(le.data0))
+            } else {
+                h = pco_fnv64_mix(h, builtin.to[u64](le.data0))
+            }
+        }
+        return h
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        h = pco_fnv64_str(h, hir.pool.sym_text(p.data0))
+        let slen = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < slen {
+            h = pco_hash_hir_pat(hir, hir.extra_u32.index_get(hir_i64(p.data1) + i), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR {
+        let plen = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < plen {
+            h = pco_hash_hir_pat(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let pcnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < pcnt {
+            h = pco_fnv64_str(h, hir.pool.sym_text(hir.extra_u32.index_get(hir_i64(p.data0) + i * 2)))
+            h = pco_hash_hir_pat(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    return pco_fnv64_mix(h, builtin.to[u64](p.local_id))
+}
+
+fn pco_hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                     eid: u32, mut h: u64, depth: i64) -> u64 {
+    if depth > 48 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return pco_fnv64_mix(h, 0) }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    h = pco_fnv64_mix(h, builtin.to[u64](e.kind))
+    h = pco_fnv64_mix(h, builtin.to[u64](e.flags))
+    h = pco_fnv64_mix(h, builtin.to[u64](e.type_id))
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_FLOAT {
+        return pco_fnv64_str(h, hir.pool.sym_text(e.data0))
+    }
+    if e.kind == HIR_EXPR_BOOL {
+        return pco_fnv64_mix(h, builtin.to[u64](e.data0))
+    }
+    if e.kind == HIR_EXPR_LOCAL {
+        return pco_fnv64_mix(h, builtin.to[u64](e.data0))
+    }
+    if e.kind == HIR_EXPR_GLOBAL {
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data0))
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+            let g = hir.globals.index_get(hir_i64(e.data0))
+            h = pco_fnv64_str(h, hir.pool.sym_text(g.name_sym))
+            h = pco_fnv64_mix(h, if g.is_const { 1 } else { 0 })
+            h = pco_fnv64_mix(h, if g.has_const_int { 1 } else { 0 })
+            h = pco_fnv64_mix(h, builtin.bitcast[u64](g.const_int))
+            if g.const_str_sym != HIR_NONE {
+                h = pco_fnv64_str(h, hir.pool.sym_text(g.const_str_sym))
+            }
+            if g.init_expr != HIR_NONE {
+                h = pco_hash_hir_expr(hir, contracts, visited_fns, g.init_expr, h, depth + 1)
+            }
+        }
+        return h
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data0))
+        return pco_hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data0))
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
+        return pco_hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        return pco_fnv64_str(h, hir.pool.sym_text(e.data1))
+    }
+    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        return pco_hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST {
+        return pco_hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        h = pco_hash_hir_block(hir, contracts, visited_fns, e.data1, h, depth + 1)
+        return pco_hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        let astart = hir_i64(e.data1)
+        let alen = hir_i64(e.data2)
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data2))
+        let mut ai: i64 = 0
+        while ai < alen {
+            h = pco_hash_hir_pat(hir, hir.extra_u32.index_get(astart + ai * 3), h, depth + 1)
+            h = pco_hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(astart + ai * 3 + 1), h, depth + 1)
+            h = pco_hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(astart + ai * 3 + 2), h, depth + 1)
+            ai += 1
+        }
+        return h
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        h = pco_fnv64_str(h, hir.pool.sym_text(e.data0))
+        return pco_hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data1))
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            h = pco_hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data0) + i), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data1))
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return pco_hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            h = pco_hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data0) + i), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE || e.kind == PCO_HIR_EXPR_GHOST {
+        return pco_hash_hir_block(hir, contracts, visited_fns, e.data0, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data0))
+        h = pco_fnv64_mix(h, builtin.to[u64](e.data2))
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            h = pco_hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data1) + i), h, depth + 1)
+            i += 1
+        }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) &&
+           (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() &&
+           visited_fns.len() < 16 && !pco_fn_vec_contains(visited_fns, e.data0) {
+            visited_fns.push(e.data0)
+            let cf = hir.funcs.index_get(hir_i64(e.data0))
+            h = pco_fnv64_str(h, hir.pool.sym_text(cf.link_sym))
+            if cf.body_id != HIR_NONE && hir_i64(cf.body_id) < hir.bodies.len() {
+                let cbody = hir.bodies.index_get(hir_i64(cf.body_id))
+                h = pco_hash_hir_block(hir, contracts, visited_fns, cbody.root_block, h, depth + 1)
+            }
+            let mut ci: i64 = 0
+            while ci < contracts.len() {
+                let c = contracts.index_get(ci)
+                if c.owner_id == e.data0 {
+                    h = pco_fnv64_mix(h, builtin.to[u64](c.kind))
+                    h = pco_fnv64_str(h, c.source_text)
+                    h = pco_hash_hir_expr(hir, contracts, visited_fns, c.expr_id, h, depth + 1)
+                }
+                ci += 1
+            }
+        }
+        return h
+    }
+    return h
+}
+
+fn pco_hash_hir_stmt(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                     sid: u32, mut h: u64, depth: i64) -> u64 {
+    if depth > 48 || sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { return h }
+    let s = hir.stmts.index_get(hir_i64(sid))
+    h = pco_fnv64_mix(h, builtin.to[u64](s.kind))
+    h = pco_fnv64_mix(h, builtin.to[u64](s.flags))
+    if s.kind == HIR_STMT_LET {
+        h = pco_hash_hir_pat(hir, s.data0, h, depth + 1)
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, s.data1, h, depth + 1)
+        if s.data3 != HIR_NONE { h = pco_hash_hir_block(hir, contracts, visited_fns, s.data3, h, depth + 1) }
+    } else if s.kind == HIR_STMT_ASSIGN {
+        h = pco_fnv64_mix(h, builtin.to[u64](s.data0))
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, s.data1, h, depth + 1)
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, s.data2, h, depth + 1)
+    } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN || s.kind == PCO_HIR_STMT_TRUSTED_PREMISE {
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, s.data0, h, depth + 1)
+    } else if s.kind == HIR_STMT_WHILE {
+        let mut ci: i64 = 0
+        while ci < contracts.len() {
+            let c = contracts.index_get(ci)
+            if c.kind == PCO_HIR_CONTRACT_LOOP_INVARIANT && c.owner_id == sid {
+                h = pco_fnv64_mix(h, builtin.to[u64](c.kind))
+                h = pco_fnv64_str(h, c.source_text)
+                h = pco_hash_hir_expr(hir, contracts, visited_fns, c.expr_id, h, depth + 1)
+            }
+            ci += 1
+        }
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, s.data0, h, depth + 1)
+        h = pco_hash_hir_block(hir, contracts, visited_fns, s.data1, h, depth + 1)
+    } else if s.kind == HIR_STMT_FOR {
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, s.data0, h, depth + 1)
+        h = pco_hash_hir_expr(hir, contracts, visited_fns, s.data2, h, depth + 1)
+        h = pco_hash_hir_block(hir, contracts, visited_fns, s.data1, h, depth + 1)
+    }
+    return h
+}
+
+fn pco_hash_hir_block(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                      blk_id: u32, mut h: u64, depth: i64) -> u64 {
+    if depth > 48 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return h }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    h = pco_fnv64_mix(h, builtin.to[u64](blk.stmt_len))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        h = pco_hash_hir_stmt(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i), h, depth + 1)
+        i += 1
+    }
+    return pco_hash_hir_expr(hir, contracts, visited_fns, blk.tail_expr, h, depth + 1)
+}
+
+pub fn pco_hir_fn_fingerprint(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32) -> String {
+    let mut h: u64 = 0xcbf29ce484222325
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return pco_u64_to_hex16(h) }
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    h = pco_fnv64_str(h, hir.pool.sym_text(f.name_sym))
+    h = pco_fnv64_mix(h, builtin.to[u64](f.param_len))
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        h = pco_fnv64_str(h, hir.pool.sym_text(pm.name_sym))
+        h = pco_fnv64_mix(h, builtin.to[u64](pm.type_id))
+        pi += 1
+    }
+    h = pco_fnv64_mix(h, builtin.to[u64](f.ret_type))
+    let visited_fns = DomainVec[u32].with_capacity(8)
+    visited_fns.push(fn_id)
+    if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        h = pco_hash_hir_block(hir, contracts, visited_fns, body.root_block, h, 0)
+    }
+    let mut ci: i64 = 0
+    while ci < contracts.len() {
+        let c = contracts.index_get(ci)
+        if c.owner_id == fn_id || c.kind == HIR_CONTRACT_INVARIANT {
+            h = pco_fnv64_mix(h, builtin.to[u64](c.kind))
+            h = pco_fnv64_str(h, c.source_text)
+            h = pco_hash_hir_expr(hir, contracts, visited_fns, c.expr_id, h, 0)
+        }
+        ci += 1
+    }
+    visited_fns.drop()
+    return pco_u64_to_hex16(h)
+}
+
+// ── Fail-Closed Defense-in-Depth HIR Purity Check ────────────────────────────
+
+fn pco_is_assume_name(name: String) -> bool {
+    return name == "builtin.assume" || name == "assume" ||
+        name == "std.hint.assume" || name == "$prim.assume"
+}
+
+fn pco_fn_has_taint(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                    fn_id: u32, depth: i64) -> bool {
+    if depth > 48 { return true }
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return true }
+    if pco_fn_vec_contains(visited_fns, fn_id) { return false }
+    if visited_fns.len() >= 16 { return true }
+    visited_fns.push(fn_id)
+    let mut ci: i64 = 0
+    while ci < contracts.len() {
+        let c = contracts.index_get(ci)
+        if c.owner_id == fn_id && c.kind == PCO_HIR_CONTRACT_TRUSTED_PREMISE {
+            return true
+        }
+        ci += 1
+    }
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    if pco_is_assume_name(hir.pool.sym_text(f.name_sym)) { return true }
+    if f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() {
+        // Imported/extern functions without local bodies cannot be inspected for
+        // assume calls unless their name matches an assume intrinsic.
+        return !(f.is_imported || f.is_extern)
+    }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    return pco_block_has_taint(hir, contracts, visited_fns, body.root_block, depth + 1)
+}
+
+fn pco_expr_has_taint(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                      eid: u32, depth: i64) -> bool {
+    if eid == HIR_NONE { return false }
+    if depth > 48 || hir_i64(eid) >= hir.exprs.len() { return true }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR ||
+       e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_BOOL || e.kind == HIR_EXPR_VOID ||
+       e.kind == HIR_EXPR_LOCAL ||
+       e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_FIELD_COMPOSE {
+        return false
+    }
+    if e.kind == HIR_EXPR_FN_REF {
+        if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return true }
+        return pco_fn_has_taint(hir, contracts, visited_fns, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_GLOBAL {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+            let g = hir.globals.index_get(hir_i64(e.data0))
+            if g.init_expr != HIR_NONE {
+                return pco_expr_has_taint(hir, contracts, visited_fns, g.init_expr, depth + 1)
+            }
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == PCO_HIR_EXPR_GHOST {
+        return pco_block_has_taint(hir, contracts, visited_fns, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_WITH {
+        if e.data1 != 0 && e.data2 != HIR_NONE {
+            if pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1) { return true }
+        }
+        return pco_block_has_taint(hir, contracts, visited_fns, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        return pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1) ||
+            pco_block_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) ||
+            pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        if pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1) { return true }
+        let astart = hir_i64(e.data1)
+        let alen = hir_i64(e.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            if pco_expr_has_taint(hir, contracts, visited_fns, hir.extra_u32.index_get(astart + ai * 3 + 1), depth + 1) ||
+               pco_expr_has_taint(hir, contracts, visited_fns, hir.extra_u32.index_get(astart + ai * 3 + 2), depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        return pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1) ||
+            pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        return pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) ||
+            pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_ENUM_CTOR {
+        return pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_NEW {
+        return pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_FIELD_OP {
+        if pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) { return true }
+        if e.data3 == HIR_FOP_SET || e.data3 == HIR_FOP_WRITE {
+            return pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            if pco_expr_has_taint(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data0) + i), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            if pco_expr_has_taint(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data0) + i), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_CLOSURE {
+        if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.closures.len() { return true }
+        let ci = hir.closures.index_get(hir_i64(e.data0))
+        return pco_fn_has_taint(hir, contracts, visited_fns, ci.lifted_fn_id, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        // Opaque indirect calls may invoke `builtin.assume` or `@trusted_premise`
+        // (and PR #930 rejects indirect calls as unsupported); fail closed.
+        return true
+    }
+    if e.kind == HIR_EXPR_SUSPEND {
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            if pco_expr_has_taint(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) && (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            if pco_is_assume_name(hir.pool.sym_text(e.data3)) {
+                return true
+            }
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            if pco_expr_has_taint(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) && (e.flags & HIR_EFLAG_BUILTIN) == 0 {
+            if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return true }
+            return pco_fn_has_taint(hir, contracts, visited_fns, e.data0, depth + 1)
+        }
+        return false
+    }
+    // Fail closed on HIR_EXPR_ERROR, HIR_EXPR_SELECT, or any unknown expression kind.
+    if e.kind == HIR_EXPR_ERROR || e.kind == HIR_EXPR_SELECT { return true }
+    return true
+}
+
+fn pco_block_has_taint(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                       blk_id: u32, depth: i64) -> bool {
+    if blk_id == HIR_NONE { return false }
+    if depth > 48 || hir_i64(blk_id) >= hir.blocks.len() { return true }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        i += 1
+        if sid == HIR_NONE { continue }
+        if hir_i64(sid) >= hir.stmts.len() { return true }
+        let s = hir.stmts.index_get(hir_i64(sid))
+        if s.kind == PCO_HIR_STMT_TRUSTED_PREMISE || s.kind == HIR_STMT_ERROR { return true }
+        if s.kind == HIR_STMT_EMPTY || s.kind == HIR_STMT_BREAK || s.kind == HIR_STMT_CONTINUE || s.kind == HIR_STMT_DROP {
+            continue
+        }
+        if s.kind == HIR_STMT_LET {
+            if pco_expr_has_taint(hir, contracts, visited_fns, s.data1, depth + 1) { return true }
+            if s.data3 != HIR_NONE && pco_block_has_taint(hir, contracts, visited_fns, s.data3, depth + 1) { return true }
+        } else if s.kind == HIR_STMT_ASSIGN {
+            if pco_expr_has_taint(hir, contracts, visited_fns, s.data1, depth + 1) ||
+               pco_expr_has_taint(hir, contracts, visited_fns, s.data2, depth + 1) {
+                return true
+            }
+        } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN ||
+                  s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+            if pco_expr_has_taint(hir, contracts, visited_fns, s.data0, depth + 1) { return true }
+        } else if s.kind == HIR_STMT_WHILE {
+            if pco_expr_has_taint(hir, contracts, visited_fns, s.data0, depth + 1) ||
+               pco_block_has_taint(hir, contracts, visited_fns, s.data1, depth + 1) {
+                return true
+            }
+        } else if s.kind == HIR_STMT_FOR {
+            if pco_expr_has_taint(hir, contracts, visited_fns, s.data0, depth + 1) ||
+               pco_expr_has_taint(hir, contracts, visited_fns, s.data2, depth + 1) ||
+               pco_block_has_taint(hir, contracts, visited_fns, s.data1, depth + 1) {
+                return true
+            }
+        } else {
+            // Fail closed on any unknown statement kind.
+            return true
+        }
+    }
+    return pco_expr_has_taint(hir, contracts, visited_fns, blk.tail_expr, depth + 1)
+}
+
+pub fn pco_hir_fn_is_mode_a_pure(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32) -> bool {
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return false }
+    let visited_fns = DomainVec[u32].with_capacity(8)
+    let tainted = pco_fn_has_taint(hir, contracts, visited_fns, fn_id, 0)
+    visited_fns.drop()
+    return !tainted
+}
+
+// ── Canonical Function Name & Exact CBPIR Link Symbol ────────────────────────
+
+pub fn pco_hir_canonical_fn_name(hir: TypedHir, f: HirFunc) -> String {
+    let mut base = hir.pool.sym_text(f.name_sym)
+    if f.is_method && !f.is_generic {
+        if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < hir.impls.len() {
+            let im = hir.impls.index_get(hir_i64(f.impl_id))
+            if im.trait_arg_len > 1 {
+                let mut tag = ""
+                let mut ai: i64 = 0
+                while ai < hir_i64(im.trait_arg_len) {
+                    let idx = hir_i64(im.trait_arg_start) + ai
+                    if idx < hir.extra_u32.len() {
+                        let atid = hir.extra_u32.index_get(idx)
+                        let tar = hir.pool.type_row(atid)
+                        let part = if tar.kind != HIR_TY_PARAM && tar.name_sym != HIR_NONE {
+                            hir.pool.sym_text(tar.name_sym)
+                        } else { "" }
+                        if part != "" {
+                            if tag != "" { tag = tag + "_" }
+                            tag = tag + part
+                        }
+                    }
+                    ai += 1
+                }
+                if tag != "" { base = base + "$t$" + tag }
+            }
+        }
+        if !contains(base, ".") && f.owner_type_id != HIR_NONE {
+            let trow = hir.pool.type_row(f.owner_type_id)
+            if trow.name_sym != HIR_NONE {
+                let owner = hir.pool.sym_text(trow.name_sym)
+                if owner != "" {
+                    return owner + "." + base
+                }
+            }
+        }
+    }
+    return base
+}
+
+pub fn pco_hir_cbpir_link_sym(hir: TypedHir, f: HirFunc) -> String {
+    // Matches `h2c_emit_func_decls` in `compiler/pir/hir_to_cbpir.kova` 1:1.
+    let full_name = pco_hir_canonical_fn_name(hir, f)
+    let hir_link = hir.pool.sym_text(f.link_sym)
+    let is_entry_main = !f.is_extern && !f.is_method && full_name == "main"
+    let is_vthread_entry = !f.is_extern && !f.is_method && full_name == "keel_vthread_entry"
+    let has_disambig = contains(full_name, "$t$")
+    if f.is_extern { return full_name }
+    if is_entry_main { return "kova_fn_main" }
+    if is_vthread_entry { return "kova_fn_keel_vthread_entry" }
+    if (!has_disambig || contains(hir_link, "$tr$") || contains(hir_link, "$inst$")) && starts_with(hir_link, "kova_fn_") {
+        return hir_link
+    }
+    if f.is_imported && has_disambig && starts_with(hir_link, "kova_fn_") {
+        if contains(hir_link, "$t$") { return hir_link }
+        if let Some(t_off) = find_byte_offset(full_name, "$t$", 0) {
+            return hir_link + byte_slice(full_name, t_off, byte_len(full_name))
+        }
+        return hir_link
+    }
+    return hir_mangle_fn_link(hir.module.pkg_name, full_name, false, f.is_method, f.is_poly_witness)
+}

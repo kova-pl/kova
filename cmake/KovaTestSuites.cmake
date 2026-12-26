@@ -1302,6 +1302,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_effects_hof_trait_ffi_xpkg
         kova_std_http_wire_demo
         kova_lsp_semantic_tokens_positions
+        kova_fmt_layout_and_imports_regressions
+        kova_lsp_batch_multiline_and_pruning
         kova_rt_atomic_nosuspend
         kova_rt_sys_posix
         kova_rt_mem_arena_frozen_slot
@@ -1378,3 +1380,16 @@ foreach(_keel_test IN LISTS _keel_registered_tests)
         set_property(TEST "${_keel_test}" PROPERTY PROCESSORS 2)
     endif()
 endforeach()
+
+add_test(NAME kova_kov1953_object_storage
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_events.py")
+
+add_test(NAME kova_kov1954_file_completion
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/fs/kov1954_faults.py"
+            "${_keel_public_alias}")
+set_tests_properties(kova_kov1954_file_completion PROPERTIES TIMEOUT 240)
+
+add_test(NAME kova_kov1955_scope_arena
+    COMMAND "${_keel_public_alias}" test tests/std_units/core/kov1955_scope_arena_test.kova)
+set_tests_properties(kova_kov1955_scope_arena PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)

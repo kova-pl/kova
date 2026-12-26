@@ -1,0 +1,52 @@
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{BufFileWriter, File, FsErr, OsFs}
+import std.fs.capability.{OpenOptions}
+import std.io.{IoErr}
+
+// RFC 0043 R5. Keep the primary flush error and the independent close result.
+// Applying ? to flushed before close would lose the explicit close outcome.
+fn finish(move writer: BufFileWriter) -> (Result[void, IoErr], Result[void, FsErr]) {
+    let (move file, flushed) = writer.into_inner()
+    let closed = file.close()
+    return (move flushed, move closed)
+}
+
+fn pending(move file: File) -> BufFileWriter {
+    let mut writer = BufFileWriter.new(move file, 8)
+    assert(writer.write_byte(120).is_ok())
+    assert_eq(writer.buffered(), 1)
+    return move writer
+}
+
+fn exercise(close_fault: bool) -> Result[void, FsErr] {
+    let fs = OsFs.open(".")?
+    defer fs.destroy()
+    let dir = fs.temp_dir()?
+    let path = dir + "/data"
+    defer { fs.remove_all(dir) catch {} }
+
+    let output = File.new(fs, path, OpenOptions.create_new())?
+    let (ok, first_close) = finish(pending(move output))
+    assert(ok.is_ok())
+    assert(first_close.is_err() == close_fault)
+
+    // Buffering succeeds, but flushing to a read-only descriptor fails.
+    let input = File.new(fs, path, OpenOptions.read_only())?
+    let (primary, second_close) = finish(pending(move input))
+    assert(primary.is_err())
+    assert(second_close.is_err() == close_fault)
+
+    // Both compatibility paths consume the file, even on a failed write.
+    let denied = File.new(fs, path, OpenOptions.read_only())?
+    pending(move denied).drop()
+    let writable = File.new(fs, path, OpenOptions.read_write())?
+    let mut writer = BufFileWriter.new(move writable, 8)
+    assert(writer.write_byte(121).is_ok())
+    writer.drop()
+    let bytes = fs.read_bytes(path, ByteSize.b(8))?
+    assert_eq(bytes.to_str() catch { "" }, "y")
+    bytes.drop()
+    return Ok(void)
+}
+
+fn main() { assert(exercise(false).is_ok()) }
