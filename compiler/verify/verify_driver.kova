@@ -24,16 +24,21 @@ import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{
-    FnVerifyBundle, TrustedPremiseRecord, VerifyVcGoal,
-    hir_build_fn_vcs, hir_fn_has_contracts,
+    BuiltinAssumeRecord, DebugGuardRecord, FnParamSpec, FnVerifyBundle,
+    TrustedPremiseRecord, UsedAxiomRecord, VERIFY_AXIOM_KERNEL_VERSION,
+    VerifyVcGoal,
+    hir_build_fn_vcs_with_rlimit, hir_fn_has_contracts,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
     ParsedVerifyReceipt, VERIFY_RECEIPT_SCHEMA, VERIFY_VERIFIER_VERSION,
     VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
+    verify_axiom_definition_digest, verify_check_cached_axioms,
     verify_check_receipt_freshness, verify_compute_invalidation,
-    verify_compute_receipt_digest, verify_parse_receipt_json,
-    verify_write_shared_receipt_fields,
+    verify_compute_receipt_digest, verify_compute_tcb_evidence_digest,
+    verify_fmt_debug_guard_line, verify_fmt_target_line,
+    verify_fmt_tcb_axiom_line, verify_fmt_tcb_tep_line,
+    verify_parse_receipt_json, verify_write_shared_receipt_fields,
 }
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
@@ -126,20 +131,100 @@ pub struct VerifyOptions {
     pub check_receipt_path: String,
     pub solver_path: String,
     pub timeout_ms: i64,
+    pub rlimit: i64,
     pub fn_filter: String,
     pub pattern_filter: String,
     pub unroll_bound: i64,
     pub emit_only: bool,
+    pub replay_counterexamples: bool,
     pub assertion_profile: String,
 }
 
 pub struct TrustedPremiseReport {
     pub fn_name: String,
+    pub origin_fn: String,
+    pub call_chain: String,
+    pub propagated: bool,
+    pub has_debug_guard: bool,
     pub expr: String,
     pub reason: String,
     pub file: String,
     pub line: i64,
     pub col: i64,
+}
+
+pub struct BuiltinAssumeReport {
+    pub fn_name: String,
+    pub origin_fn: String,
+    pub call_chain: String,
+    pub propagated: bool,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+}
+
+pub struct DebugGuardReport {
+    pub fn_name: String,
+    pub kind: String,
+    pub expr: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub enforced_in_debug: bool,
+    pub enforced_in_release: bool,
+}
+
+pub struct TargetReplayReport {
+    pub status: String,
+    pub model_divergence: bool,
+    pub smt_result: String,
+    pub runtime_result: String,
+    pub runtime_exit_code: i64,
+    pub detail: String,
+}
+
+impl TargetReplayReport {
+    pub fn not_run() -> TargetReplayReport {
+        return TargetReplayReport {
+            status: "not_run",
+            model_divergence: false,
+            smt_result: "",
+            runtime_result: "",
+            runtime_exit_code: 0,
+            detail: "",
+        }
+    }
+}
+
+pub struct VerifyTargetReport {
+    pub fn_name: String,
+    pub ret_type: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub proof_mode: String,
+    pub trust_mode: String,
+    pub verdict: String,
+    pub raw_verdict: String,
+    pub solver_version: String,
+    pub goals_total: i64,
+    pub goals_proved: i64,
+    pub goals_failed: i64,
+    pub trusted_premise_count: i64,
+    pub builtin_assume_count: i64,
+    pub debug_guard_count: i64,
+    pub model_divergence: bool,
+    pub inputs: DomainVec[FnParamSpec],
+    pub used_axioms: DomainVec[UsedAxiomRecord],
+    pub trusted_entry_points: DomainVec[String],
+}
+
+impl VerifyTargetReport {
+    pub fn destroy(self) -> void {
+        self.inputs.destroy()
+        self.used_axioms.destroy()
+        self.trusted_entry_points.destroy()
+    }
 }
 
 pub struct SkippedTargetReport {
@@ -179,6 +264,11 @@ pub struct VerifyGoalReport {
     pub goal_name: String,
     pub kind: String,
     pub proof_mode: String,
+    pub trust_mode: String,
+    pub goal_verdict: String,
+    pub raw_solver_verdict: String,
+    pub raw_solver_output: String,
+    pub solver_version: String,
     pub detail: String,
     pub file: String,
     pub line: i64,
@@ -188,12 +278,16 @@ pub struct VerifyGoalReport {
     pub error_msg: String,
     pub smt2_path: String,
     pub has_trusted_premises: bool,
+    pub uses_builtin_assume: bool,
     pub counterexample: DomainVec[CounterexampleBinding],
+    pub used_axioms: DomainVec[UsedAxiomRecord],
+    pub replay: TargetReplayReport,
 }
 
 impl VerifyGoalReport {
     pub fn destroy(self) -> void {
         self.counterexample.destroy()
+        self.used_axioms.destroy()
     }
 }
 
@@ -214,20 +308,28 @@ pub struct VerifyReport {
     pub goals_emitted: i64,
     pub goals_infra_error: i64,
     pub builtin_assume_count: i64,
+    pub replay_confirmed: i64,
+    pub replay_diverged: i64,
     pub is_stale: bool,
     pub receipt_fresh: bool,
     pub cached_verdict: i64,
     pub error_message: String,
+    pub axioms_source: String,
+    pub axioms_source_path: String,
     pub scope_fn_filter: String,
     pub scope_pattern_filter: String,
     pub scope_export_only: bool,
     pub identity: VerifyIdentity,
     pub invalidation: VerifyInvalidation,
     pub results: DomainVec[VerifyGoalReport],
+    pub targets: DomainVec[VerifyTargetReport],
     pub skipped_targets: DomainVec[SkippedTargetReport],
     pub trusted_premises: DomainVec[TrustedPremiseReport],
+    pub builtin_assumes: DomainVec[BuiltinAssumeReport],
+    pub debug_guards: DomainVec[DebugGuardReport],
     pub pco_functions: DomainVec[PcoFnFactsReport],
     pub stale_reasons: DomainVec[String],
+    pub affected_targets: DomainVec[String],
     pub target_files: DomainVec[String],
     pub target_functions: DomainVec[String],
     pub skipped_keys: DomainVec[String],
@@ -257,20 +359,28 @@ impl VerifyReport {
             goals_emitted: 0,
             goals_infra_error: 0,
             builtin_assume_count: 0,
+            replay_confirmed: 0,
+            replay_diverged: 0,
             is_stale: false,
             receipt_fresh: false,
             cached_verdict: VERIFY_VERDICT_NO_GOALS,
             error_message: "",
+            axioms_source: "",
+            axioms_source_path: "",
             scope_fn_filter: "",
             scope_pattern_filter: "",
             scope_export_only: false,
             identity: VerifyIdentity.empty(),
             invalidation: VerifyInvalidation.empty(),
             results: DomainVec[VerifyGoalReport].with_capacity(16),
+            targets: DomainVec[VerifyTargetReport].with_capacity(16),
             skipped_targets: DomainVec[SkippedTargetReport].with_capacity(8),
             trusted_premises: DomainVec[TrustedPremiseReport].with_capacity(8),
+            builtin_assumes: DomainVec[BuiltinAssumeReport].with_capacity(4),
+            debug_guards: DomainVec[DebugGuardReport].with_capacity(8),
             pco_functions: DomainVec[PcoFnFactsReport].with_capacity(8),
             stale_reasons: DomainVec[String].with_capacity(4),
+            affected_targets: DomainVec[String].with_capacity(4),
             target_files: DomainVec[String].with_capacity(4),
             target_functions: DomainVec[String].with_capacity(16),
             skipped_keys: DomainVec[String].with_capacity(8),
@@ -289,8 +399,16 @@ impl VerifyReport {
             i += 1
         }
         self.results.destroy()
+        i = 0
+        while i < self.targets.len() {
+            self.targets.index_get(i).destroy()
+            i += 1
+        }
+        self.targets.destroy()
         self.skipped_targets.destroy()
         self.trusted_premises.destroy()
+        self.builtin_assumes.destroy()
+        self.debug_guards.destroy()
         i = 0
         while i < self.pco_functions.len() {
             self.pco_functions.index_get(i).destroy()
@@ -298,6 +416,7 @@ impl VerifyReport {
         }
         self.pco_functions.destroy()
         self.stale_reasons.destroy()
+        self.affected_targets.destroy()
         self.target_files.destroy()
         self.target_functions.destroy()
         self.skipped_keys.destroy()
@@ -558,27 +677,122 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
 
         report.functions_checked += 1
         report.target_functions.push(fname)
-        let bundle = hir_build_fn_vcs(hir, contracts, fid, fpath, unroll)
+        let bundle = hir_build_fn_vcs_with_rlimit(hir, contracts, fid, fpath, unroll, opts.rlimit)
         report.target_fn_fingerprints.push(fname + "=" + bundle.fn_hir_fingerprint)
-        if bundle.uses_builtin_assume {
-            report.builtin_assume_count += 1
-        }
 
         let fn_has_tp = bundle.trusted_premises.len() > 0
+        let fn_has_assume = bundle.uses_builtin_assume
+        let fn_trust_mode = if fn_has_tp || fn_has_assume { "mode_b" } else { "mode_a" }
+        let mut fn_tp_unique: i64 = 0
         let mut tpi: i64 = 0
         while tpi < bundle.trusted_premises.len() {
             let tp = bundle.trusted_premises.index_get(tpi)
             tpi += 1
             let tp_file = verify_file_for_id(file_paths, tp.span.file_id)
-            report.trusted_premises.push(TrustedPremiseReport {
-                fn_name: tp.fn_name,
-                expr: tp.expr,
-                reason: tp.reason,
-                file: tp_file,
-                line: builtin.to[i64](tp.span.line),
-                col: builtin.to[i64](tp.span.col),
+            let tp_line = builtin.to[i64](tp.span.line)
+            let tp_col = builtin.to[i64](tp.span.col)
+            let mut dup_tp = false
+            let mut di: i64 = 0
+            while di < report.trusted_premises.len() {
+                let cur = report.trusted_premises.index_get(di)
+                if cur.fn_name == tp.fn_name && cur.origin_fn == tp.origin_fn &&
+                   cur.call_chain == tp.call_chain && cur.expr == tp.expr &&
+                   cur.reason == tp.reason && cur.file == tp_file &&
+                   cur.line == tp_line && cur.col == tp_col {
+                    dup_tp = true
+                    break
+                }
+                di += 1
+            }
+            if !dup_tp {
+                fn_tp_unique += 1
+                report.trusted_premises.push(TrustedPremiseReport {
+                    fn_name: tp.fn_name,
+                    origin_fn: tp.origin_fn,
+                    call_chain: tp.call_chain,
+                    propagated: tp.propagated,
+                    has_debug_guard: tp.has_debug_guard,
+                    expr: tp.expr,
+                    reason: tp.reason,
+                    file: tp_file,
+                    line: tp_line,
+                    col: tp_col,
+                })
+                report.premise_entries.push(tp.fn_name + "<-" + tp.origin_fn + ":" + tp.expr + ":" + tp.reason)
+            }
+        }
+
+        let mut fn_ba_unique: i64 = 0
+        let mut bai: i64 = 0
+        while bai < bundle.builtin_assumes.len() {
+            let ba = bundle.builtin_assumes.index_get(bai)
+            bai += 1
+            let ba_file = verify_file_for_id(file_paths, ba.span.file_id)
+            let ba_line = builtin.to[i64](ba.span.line)
+            let ba_col = builtin.to[i64](ba.span.col)
+            let mut dup_ba = false
+            let mut dbi: i64 = 0
+            while dbi < report.builtin_assumes.len() {
+                let cur_ba = report.builtin_assumes.index_get(dbi)
+                if cur_ba.fn_name == ba.fn_name && cur_ba.origin_fn == ba.origin_fn &&
+                   cur_ba.call_chain == ba.call_chain && cur_ba.file == ba_file &&
+                   cur_ba.line == ba_line && cur_ba.col == ba_col {
+                    dup_ba = true
+                    break
+                }
+                dbi += 1
+            }
+            if !dup_ba {
+                fn_ba_unique += 1
+                report.builtin_assume_count += 1
+                report.builtin_assumes.push(BuiltinAssumeReport {
+                    fn_name: ba.fn_name,
+                    origin_fn: ba.origin_fn,
+                    call_chain: ba.call_chain,
+                    propagated: ba.propagated,
+                    file: ba_file,
+                    line: ba_line,
+                    col: ba_col,
+                })
+                report.premise_entries.push("assume:" + ba.fn_name + "<-" + ba.origin_fn + ":" + ba_file + ":" + fmt_i64(ba_line))
+            }
+        }
+
+        let mut dgi: i64 = 0
+        while dgi < bundle.debug_guards.len() {
+            let dg = bundle.debug_guards.index_get(dgi)
+            dgi += 1
+            let dg_file = verify_file_for_id(file_paths, dg.span.file_id)
+            report.debug_guards.push(DebugGuardReport {
+                fn_name: dg.fn_name,
+                kind: dg.kind,
+                expr: dg.expr,
+                file: dg_file,
+                line: builtin.to[i64](dg.span.line),
+                col: builtin.to[i64](dg.span.col),
+                enforced_in_debug: dg.enforced_in_debug,
+                enforced_in_release: dg.enforced_in_release,
             })
-            report.premise_entries.push(tp.fn_name + ":" + tp.expr + ":" + tp.reason)
+        }
+
+        let target_inputs = DomainVec[FnParamSpec].with_capacity(bundle.inputs.len())
+        let mut ini: i64 = 0
+        while ini < bundle.inputs.len() {
+            target_inputs.push(bundle.inputs.index_get(ini))
+            ini += 1
+        }
+        let target_axioms = DomainVec[UsedAxiomRecord].with_capacity(bundle.used_axioms.len())
+        let mut axi: i64 = 0
+        while axi < bundle.used_axioms.len() {
+            target_axioms.push(bundle.used_axioms.index_get(axi))
+            axi += 1
+        }
+        let target_teps = DomainVec[String].with_capacity(4)
+        if target_axioms.len() > 0 { target_teps.push("axiom_kernel") }
+        if fn_has_tp { target_teps.push("trusted_premise") }
+        if fn_has_assume { target_teps.push("builtin_assume") }
+        if !export_only && !checking_receipt && report.solver_available {
+            target_teps.push("smt_solver:" + report.solver_version)
         }
 
         if bundle.unsupported_reason != "" {
@@ -590,11 +804,23 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 "unsupported",
                 bundle.unsupported_reason,
             )
+            let g_ax_copy = DomainVec[UsedAxiomRecord].with_capacity(target_axioms.len())
+            axi = 0
+            while axi < target_axioms.len() {
+                g_ax_copy.push(target_axioms.index_get(axi))
+                axi += 1
+            }
+            let unsup_tmode = if fn_has_tp || fn_has_assume { "mode_b" } else { "unproved" }
             report.results.push(VerifyGoalReport {
                 fn_name: fname,
                 goal_name: "translate",
                 kind: "unsupported",
                 proof_mode: bundle.proof_mode,
+                trust_mode: unsup_tmode,
+                goal_verdict: "unknown",
+                raw_solver_verdict: "unsupported",
+                raw_solver_output: "",
+                solver_version: report.solver_version,
                 detail: bundle.unsupported_reason,
                 file: fpath,
                 line: builtin.to[i64](bundle.span.line),
@@ -604,13 +830,45 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 error_msg: bundle.unsupported_reason,
                 smt2_path: "",
                 has_trusted_premises: fn_has_tp,
+                uses_builtin_assume: fn_has_assume,
                 counterexample: DomainVec[CounterexampleBinding].new(),
+                used_axioms: g_ax_copy,
+                replay: TargetReplayReport.not_run(),
+            })
+            report.targets.push(VerifyTargetReport {
+                fn_name: fname,
+                ret_type: bundle.ret_type_name,
+                file: fpath,
+                line: builtin.to[i64](bundle.span.line),
+                col: builtin.to[i64](bundle.span.col),
+                proof_mode: bundle.proof_mode,
+                trust_mode: unsup_tmode,
+                verdict: "unknown",
+                raw_verdict: "unsupported",
+                solver_version: report.solver_version,
+                goals_total: 1,
+                goals_proved: 0,
+                goals_failed: 0,
+                trusted_premise_count: fn_tp_unique,
+                builtin_assume_count: fn_ba_unique,
+                debug_guard_count: bundle.debug_guards.len(),
+                model_divergence: false,
+                inputs: target_inputs,
+                used_axioms: target_axioms,
+                trusted_entry_points: target_teps,
             })
             bundle.destroy()
             continue
         }
 
         let mut fn_all_proved = !export_only && !checking_receipt && bundle.goals.len() > 0
+        let mut fn_goals_proved: i64 = 0
+        let mut fn_goals_failed: i64 = 0
+        let mut fn_goals_timeout: i64 = 0
+        let mut fn_goals_unknown: i64 = 0
+        let mut fn_goals_infra: i64 = 0
+        let mut fn_goals_emitted: i64 = 0
+        let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || checking_receipt { "not_run" } else { "unsat" }
         let fn_pco_facts = DomainVec[PcoFactItem].with_capacity(4)
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
@@ -627,6 +885,9 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 let base_name = fstem + "__" + smt_sanitize_ident(fname) + "__" + smt_sanitize_ident(g.goal_name) + "_" + fmt_i64(gi) + ".smt2"
                 smt_out_path = host_path_join(opts.emit_smt2_dir, base_name)
                 write_file(smt_out_path, g.smt2) catch err {
+                    target_inputs.destroy()
+                    target_axioms.destroy()
+                    target_teps.destroy()
                     fn_pco_facts.destroy()
                     bundle.destroy()
                     report.exit_code = VERIFY_EXIT_USAGE
@@ -639,14 +900,28 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 continue
             }
 
+            let g_ax = DomainVec[UsedAxiomRecord].with_capacity(g.used_axioms.len())
+            let mut gai: i64 = 0
+            while gai < g.used_axioms.len() {
+                g_ax.push(g.used_axioms.index_get(gai))
+                gai += 1
+            }
+
             if export_only {
                 fn_all_proved = false
+                fn_goals_emitted += 1
+                fn_raw_verdict = "not_run"
                 report.goals_emitted += 1
                 report.results.push(VerifyGoalReport {
                     fn_name: fname,
                     goal_name: g.goal_name,
                     kind: g.kind,
                     proof_mode: g.proof_mode,
+                    trust_mode: fn_trust_mode,
+                    goal_verdict: "not_checked",
+                    raw_solver_verdict: "not_run",
+                    raw_solver_output: "",
+                    solver_version: report.solver_version,
                     detail: g.detail,
                     file: gpath,
                     line: builtin.to[i64](g.span.line),
@@ -656,7 +931,10 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     error_msg: "",
                     smt2_path: smt_out_path,
                     has_trusted_premises: fn_has_tp,
+                    uses_builtin_assume: fn_has_assume,
                     counterexample: DomainVec[CounterexampleBinding].new(),
+                    used_axioms: g_ax,
+                    replay: TargetReplayReport.not_run(),
                 })
                 continue
             }
@@ -664,12 +942,17 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             let zres = z3_run_smt2(report.solver_resolved, g.smt2, g.value_smt2, g.params, timeout_ms)
             let ce_copy = clone_ce(zres.counterexample)
             let st_code = zres.status
+            let raw_v = zres.raw_verdict
+            let raw_out = zres.raw_output
             let el_ms = zres.elapsed_ms
             let emsg = zres.error_msg
             zres.destroy()
 
+            let mut g_verdict = "unknown"
             if st_code == VERIFY_STATUS_PROVED {
                 report.goals_proved += 1
+                fn_goals_proved += 1
+                g_verdict = if fn_trust_mode == "mode_b" { "conditionally_proved" } else { "proved" }
                 if g.pco_fact_kind != "" {
                     fn_pco_facts.push(PcoFactItem {
                         fact_kind: g.pco_fact_kind,
@@ -682,15 +965,27 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 }
             } else if st_code == VERIFY_STATUS_FAILED {
                 fn_all_proved = false
+                fn_goals_failed += 1
+                fn_raw_verdict = raw_v
+                g_verdict = "failed"
                 report.goals_failed += 1
             } else if st_code == VERIFY_STATUS_TIMEOUT {
                 fn_all_proved = false
+                fn_goals_timeout += 1
+                if fn_goals_failed == 0 && fn_goals_infra == 0 { fn_raw_verdict = raw_v }
+                g_verdict = "timeout"
                 report.goals_timeout += 1
             } else if st_code == VERIFY_STATUS_SOLVER_ERROR || st_code == VERIFY_STATUS_MISSING_SOLVER {
                 fn_all_proved = false
+                fn_goals_infra += 1
+                if fn_goals_failed == 0 { fn_raw_verdict = raw_v }
+                g_verdict = "infra_error"
                 report.goals_infra_error += 1
             } else {
                 fn_all_proved = false
+                fn_goals_unknown += 1
+                if fn_goals_failed == 0 && fn_goals_infra == 0 && fn_goals_timeout == 0 { fn_raw_verdict = raw_v }
+                g_verdict = "unknown"
                 report.goals_unknown += 1
             }
 
@@ -699,6 +994,11 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 goal_name: g.goal_name,
                 kind: g.kind,
                 proof_mode: g.proof_mode,
+                trust_mode: fn_trust_mode,
+                goal_verdict: g_verdict,
+                raw_solver_verdict: raw_v,
+                raw_solver_output: raw_out,
+                solver_version: report.solver_version,
                 detail: g.detail,
                 file: gpath,
                 line: builtin.to[i64](g.span.line),
@@ -708,9 +1008,62 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 error_msg: emsg,
                 smt2_path: smt_out_path,
                 has_trusted_premises: fn_has_tp,
+                uses_builtin_assume: fn_has_assume,
                 counterexample: ce_copy,
+                used_axioms: g_ax,
+                replay: TargetReplayReport.not_run(),
             })
         }
+
+        let target_verdict = if bundle.goals.len() == 0 {
+            "no_goals"
+        } else if checking_receipt {
+            "checked_receipt"
+        } else if fn_goals_failed > 0 {
+            "failed"
+        } else if fn_goals_infra > 0 {
+            "infra_error"
+        } else if fn_goals_timeout > 0 {
+            "timeout"
+        } else if fn_goals_unknown > 0 {
+            "unknown"
+        } else if fn_goals_emitted > 0 && fn_goals_proved == 0 {
+            "not_checked"
+        } else if fn_all_proved {
+            if fn_trust_mode == "mode_b" { "conditionally_proved" } else { "proved" }
+        } else {
+            "unknown"
+        }
+        let target_tmode = if fn_all_proved {
+            fn_trust_mode
+        } else if fn_has_tp || fn_has_assume {
+            "mode_b"
+        } else {
+            "unproved"
+        }
+        report.targets.push(VerifyTargetReport {
+            fn_name: fname,
+            ret_type: bundle.ret_type_name,
+            file: fpath,
+            line: builtin.to[i64](bundle.span.line),
+            col: builtin.to[i64](bundle.span.col),
+            proof_mode: bundle.proof_mode,
+            trust_mode: target_tmode,
+            verdict: target_verdict,
+            raw_verdict: fn_raw_verdict,
+            solver_version: report.solver_version,
+            goals_total: bundle.goals.len(),
+            goals_proved: fn_goals_proved,
+            goals_failed: fn_goals_failed,
+            trusted_premise_count: fn_tp_unique,
+            builtin_assume_count: fn_ba_unique,
+            debug_guard_count: bundle.debug_guards.len(),
+            model_divergence: false,
+            inputs: target_inputs,
+            used_axioms: target_axioms,
+            trusted_entry_points: target_teps,
+        })
+
         // Strict Mode A soundness gate: ONLY export PCO proved facts when ALL goals
         // of the function are Z3-proved AND zero `@trusted_premise` / `builtin.assume` exist.
         if fn_all_proved && !fn_has_tp && !bundle.uses_builtin_assume && fn_pco_facts.len() > 0 {
@@ -751,6 +1104,7 @@ pub fn verify_finalize_report(
         solver_version: report.solver_version,
         timeout_ms: timeout_ms,
         unroll_bound: unroll,
+        rlimit: opts.rlimit,
         assertion_profile: profile,
     }
     report.invalidation = verify_compute_invalidation(
@@ -768,44 +1122,75 @@ pub fn verify_finalize_report(
         report.premise_entries,
     )
 
-    if opts.check_receipt_path != "" && report.error_message == "" {
+    if opts.check_receipt_path != "" {
         let raw_opt = read_file(opts.check_receipt_path)
         if let Ok(raw) = raw_opt {
             let parsed_res = verify_parse_receipt_json(raw)
             if let Ok(cached) = parsed_res {
-                let live = VerifyLiveCounts {
-                    functions_checked: report.functions_checked,
-                    goals_total: report.goals_total,
-                    goals_unsupported: report.goals_unsupported,
-                    skipped_count: report.skipped_targets.len(),
-                    trusted_premise_count: report.trusted_premises.len(),
-                    builtin_assume_count: report.builtin_assume_count,
-                    export_only: export_only,
-                }
-                let fresh = verify_check_receipt_freshness(
-                    cached, report.invalidation, report.identity, live, report.stale_reasons,
-                )
-                if !fresh {
-                    report.is_stale = true
-                    report.receipt_fresh = false
+                if report.error_message != "" {
+                    // Even if removing a depended axiom caused a compile error, pinpoint affected targets!
+                    verify_check_cached_axioms(cached, report.axioms_source, report.stale_reasons, report.affected_targets)
+                    cached.destroy()
                 } else {
-                    report.is_stale = false
-                    report.receipt_fresh = true
-                    report.cached_verdict = verify_verdict_from_name(cached.verdict)
-                    report.goals_total = cached.goals_total
-                    report.goals_proved = cached.goals_proved
-                    report.goals_failed = cached.goals_failed
-                    report.goals_timeout = cached.goals_timeout
-                    report.goals_unknown = cached.goals_unknown
-                    report.goals_unsupported = cached.goals_unsupported
-                    report.goals_emitted = cached.goals_emitted
-                    report.goals_infra_error = cached.goals_infra_error
+                    let live = VerifyLiveCounts {
+                        functions_checked: report.functions_checked,
+                        goals_total: report.goals_total,
+                        goals_unsupported: report.goals_unsupported,
+                        skipped_count: report.skipped_targets.len(),
+                        trusted_premise_count: report.trusted_premises.len(),
+                        builtin_assume_count: report.builtin_assume_count,
+                        export_only: export_only,
+                    }
+                    let live_ax_pairs = DomainVec[String].with_capacity(8)
+                    let mut ti: i64 = 0
+                    while ti < report.targets.len() {
+                        let t = report.targets.index_get(ti)
+                        ti += 1
+                        let mut ai: i64 = 0
+                        while ai < t.used_axioms.len() {
+                            let pair = t.used_axioms.index_get(ai).symbol + "|" + t.fn_name
+                            ai += 1
+                            let mut dup = false
+                            let mut di: i64 = 0
+                            while di < live_ax_pairs.len() {
+                                if live_ax_pairs.index_get(di) == pair { dup = true; break }
+                                di += 1
+                            }
+                            if !dup { live_ax_pairs.push(pair) }
+                        }
+                    }
+                    let fresh = verify_check_receipt_freshness(
+                        cached, report.invalidation, report.identity, live,
+                        report.axioms_source, live_ax_pairs, report.stale_reasons, report.affected_targets,
+                    )
+                    live_ax_pairs.destroy()
+                    if !fresh {
+                        report.is_stale = true
+                        report.receipt_fresh = false
+                    } else {
+                        report.is_stale = false
+                        report.receipt_fresh = true
+                        report.cached_verdict = verify_verdict_from_name(cached.verdict)
+                        report.goals_total = cached.goals_total
+                        report.goals_proved = cached.goals_proved
+                        report.goals_failed = cached.goals_failed
+                        report.goals_timeout = cached.goals_timeout
+                        report.goals_unknown = cached.goals_unknown
+                        report.goals_unsupported = cached.goals_unsupported
+                        report.goals_emitted = cached.goals_emitted
+                        report.goals_infra_error = cached.goals_infra_error
+                    }
+                    cached.destroy()
                 }
             } else if let Err(perr) = parsed_res {
-                report.error_message = "invalid --check-receipt `" + opts.check_receipt_path + "`: " + perr
+                if report.error_message == "" {
+                    report.error_message = "invalid --check-receipt `" + opts.check_receipt_path + "`: " + perr
+                }
             }
         } else if let Err(rerr) = raw_opt {
-            report.error_message = "cannot read --check-receipt `" + opts.check_receipt_path + "`: " + rerr
+            if report.error_message == "" {
+                report.error_message = "cannot read --check-receipt `" + opts.check_receipt_path + "`: " + rerr
+            }
         }
     }
 
@@ -814,11 +1199,29 @@ pub fn verify_finalize_report(
     return report
 }
 
+fn verify_trust_mode_and_classification(report: VerifyReport, verdict: i64) -> (String, String) {
+    if verdict == VERIFY_VERDICT_PROVED { return ("mode_a", "proved") }
+    if verdict == VERIFY_VERDICT_PREMISED { return ("mode_b", "conditionally_proved") }
+    let tmode = if report.trusted_premises.len() > 0 || report.builtin_assume_count > 0 { "mode_b" } else { "unproved" }
+    return (tmode, verify_status_slug(verdict))
+}
+
 pub fn verify_format_human(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
     let vname = verify_verdict_name(verdict)
     if report.error_message != "" {
-        return "kova verify: " + vname + ": " + report.error_message + "\n"
+        let mut eout = "kova verify: " + vname + ": " + report.error_message + "\n"
+        if report.affected_targets.len() > 0 {
+            let mut ai: i64 = 0
+            let mut alist = ""
+            while ai < report.affected_targets.len() {
+                if ai > 0 { alist = alist + ", " }
+                alist = alist + report.affected_targets.index_get(ai)
+                ai += 1
+            }
+            eout = eout + "  [AFFECTED] " + alist + "\n"
+        }
+        return eout
     }
     let mut out = ""
     let mut i: i64 = 0
@@ -832,8 +1235,11 @@ pub fn verify_format_human(report: VerifyReport) -> String {
             else if r.status == VERIFY_STATUS_SOLVER_ERROR || r.status == VERIFY_STATUS_MISSING_SOLVER { "INFRA_ERROR" }
             else { "UNKNOWN" }
         let loc = r.file + ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col)
+        let mode_note = if r.status == VERIFY_STATUS_PROVED && r.trust_mode == "mode_b" {
+            ", Mode B: conditionally_proved"
+        } else { "" }
         out = out + "  [" + tag + "] " + r.fn_name + "::" + r.goal_name +
-            " (" + r.proof_mode + ", " + loc + ") — " + r.detail
+            " (" + r.proof_mode + mode_note + ", " + loc + ") — " + r.detail
         if r.status != VERIFY_STATUS_EMITTED {
             out = out + " [" + fmt_i64(r.elapsed_ms) + " ms]"
         }
@@ -851,6 +1257,10 @@ pub fn verify_format_human(report: VerifyReport) -> String {
                 ci += 1
             }
             out = out + "    counterexample: " + ce_str + "\n"
+        }
+        if r.replay.status != "not_run" {
+            let rtag = if r.replay.model_divergence { "MODEL_DIVERGENCE" } else if r.replay.status == "confirmed" { "CONFIRMED" } else { r.replay.status }
+            out = out + "    replay [" + rtag + "]: " + r.replay.detail + "\n"
         }
         if r.error_msg != "" {
             out = out + "    note: " + r.error_msg + "\n"
@@ -874,6 +1284,7 @@ pub fn verify_format_human(report: VerifyReport) -> String {
             out = out + "    - " + tp.fn_name + " (" + tp.file + ":" + fmt_i64(tp.line) + ":" + fmt_i64(tp.col) +
                 "): " + tp.expr
             if tp.reason != "" { out = out + " [" + tp.reason + "]" }
+            if tp.propagated { out = out + " (propagated from " + tp.origin_fn + " via " + tp.call_chain + ")" }
             out = out + "\n"
         }
     }
@@ -882,6 +1293,16 @@ pub fn verify_format_human(report: VerifyReport) -> String {
         while sri < report.stale_reasons.len() {
             out = out + "  [STALE] " + report.stale_reasons.index_get(sri) + "\n"
             sri += 1
+        }
+        if report.affected_targets.len() > 0 {
+            let mut ai: i64 = 0
+            let mut alist = ""
+            while ai < report.affected_targets.len() {
+                if ai > 0 { alist = alist + ", " }
+                alist = alist + report.affected_targets.index_get(ai)
+                ai += 1
+            }
+            out = out + "  [AFFECTED] " + alist + "\n"
         }
         out = out + "kova verify: STALE — cached verification receipt invalidated (" +
             fmt_i64(report.stale_reasons.len()) + " mismatch(es))\n"
@@ -900,7 +1321,7 @@ pub fn verify_format_human(report: VerifyReport) -> String {
             " goal(s) proved, " + fmt_i64(report.skipped_targets.len()) + " target(s) skipped/unsupported (" +
             fmt_i64(report.functions_checked) + " function(s), solver: " + solver_label + ")\n"
     } else if verdict == VERIFY_VERDICT_PREMISED {
-        out = out + "kova verify: PREMISED — " + fmt_i64(report.goals_proved) + "/" + fmt_i64(report.goals_total) +
+        out = out + "kova verify: PREMISED (Mode B: conditionally_proved) — " + fmt_i64(report.goals_proved) + "/" + fmt_i64(report.goals_total) +
             " goal(s) proved subject to " + fmt_i64(report.trusted_premises.len()) + " @trusted_premise / " +
             fmt_i64(report.builtin_assume_count) + " builtin.assume assumption(s) (" +
             fmt_i64(report.functions_checked) + " function(s), solver: " + solver_label + ")\n"
@@ -912,6 +1333,232 @@ pub fn verify_format_human(report: VerifyReport) -> String {
             " function(s), solver: " + solver_label + ")\n"
     }
     return out
+}
+
+fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport) -> void {
+    // Collect deduplicated union of used axioms across verified targets (NEVER unused axioms!).
+    let ax_syms = DomainVec[String].with_capacity(8)
+    let ax_ids = DomainVec[String].with_capacity(8)
+    let ax_fams = DomainVec[String].with_capacity(8)
+    let ax_locs = DomainVec[String].with_capacity(8)
+    let ax_vers = DomainVec[String].with_capacity(8)
+    let mut ti: i64 = 0
+    while ti < report.targets.len() {
+        let t = report.targets.index_get(ti)
+        ti += 1
+        let mut ai: i64 = 0
+        while ai < t.used_axioms.len() {
+            let u = t.used_axioms.index_get(ai)
+            ai += 1
+            let mut exists = false
+            let mut ei: i64 = 0
+            while ei < ax_syms.len() {
+                if ax_syms.index_get(ei) == u.symbol { exists = true; break }
+                ei += 1
+            }
+            if !exists {
+                ax_syms.push(u.symbol)
+                ax_ids.push(u.axiom_id)
+                ax_fams.push(u.family)
+                ax_locs.push(u.source_loc)
+                ax_vers.push(u.kernel_version)
+            }
+        }
+    }
+
+    jb.begin_field_object("tcb")
+    jb.field_str("kernel_version", VERIFY_AXIOM_KERNEL_VERSION)
+    jb.field_str("axiom_catalog_source", "std/contracts/axioms.kova")
+    jb.field_i64("rfc_axiom_count", 16)
+    jb.field_i64("implemented_axiom_symbols", 18)
+    jb.field_i64("used_axioms_count", ax_syms.len())
+    jb.field_bool("unused_axioms_excluded", true)
+    jb.begin_field_array("used_axioms")
+    let mut ui: i64 = 0
+    while ui < ax_syms.len() {
+        let sym = ax_syms.index_get(ui)
+        let aid = ax_ids.index_get(ui)
+        let fam = ax_fams.index_get(ui)
+        let default_loc = ax_locs.index_get(ui)
+        let ver = ax_vers.index_get(ui)
+        ui += 1
+        let (def_dig, live_line) = verify_axiom_definition_digest(report.axioms_source, sym)
+        let src_loc = if live_line > 0 { "std/contracts/axioms.kova:" + fmt_i64(live_line) } else { default_loc }
+        jb.begin_object()
+        jb.field_str("axiom_id", aid)
+        jb.field_str("symbol", sym)
+        jb.field_str("family", fam)
+        jb.field_str("source", src_loc)
+        jb.field_str("version", ver)
+        jb.field_str("definition_digest", def_dig)
+        jb.begin_field_array("targets")
+        ti = 0
+        while ti < report.targets.len() {
+            let t = report.targets.index_get(ti)
+            ti += 1
+            let mut has_ax = false
+            let mut tai: i64 = 0
+            while tai < t.used_axioms.len() {
+                if t.used_axioms.index_get(tai).symbol == sym { has_ax = true; break }
+                tai += 1
+            }
+            if has_ax { jb.elem_str(t.fn_name) }
+        }
+        jb.end_array()
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("trusted_entry_points")
+    if ax_syms.len() > 0 {
+        jb.begin_object()
+        jb.field_str("kind", "axiom_kernel")
+        jb.field_str("name", "std.contracts.axioms")
+        jb.field_str("version", VERIFY_AXIOM_KERNEL_VERSION)
+        jb.field_i64("used_count", ax_syms.len())
+        jb.end_object()
+    }
+    if report.trusted_premises.len() > 0 {
+        jb.begin_object()
+        jb.field_str("kind", "trusted_premise")
+        jb.field_str("name", "@trusted_premise")
+        jb.field_str("version", report.identity.verifier_version)
+        jb.field_i64("used_count", report.trusted_premises.len())
+        jb.end_object()
+    }
+    if report.builtin_assume_count > 0 {
+        jb.begin_object()
+        jb.field_str("kind", "builtin_assume")
+        jb.field_str("name", "builtin.assume")
+        jb.field_str("version", report.identity.verifier_version)
+        jb.field_i64("used_count", report.builtin_assume_count)
+        jb.end_object()
+    }
+    if report.solver_available && !report.scope_export_only {
+        jb.begin_object()
+        jb.field_str("kind", "smt_solver")
+        jb.field_str("name", report.solver_resolved)
+        jb.field_str("version", report.solver_version)
+        jb.field_i64("used_count", report.goals_proved + report.goals_failed + report.goals_timeout + report.goals_unknown)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+
+    ax_syms.destroy()
+    ax_ids.destroy()
+    ax_fams.destroy()
+    ax_locs.destroy()
+    ax_vers.destroy()
+
+    // Separate formal proofs from debug runtime guards explicitly in `evidence`.
+    let mut mode_a_cnt: i64 = 0
+    let mut mode_b_cnt: i64 = 0
+    let mut unverified_cnt: i64 = 0
+    ti = 0
+    while ti < report.targets.len() {
+        let t = report.targets.index_get(ti)
+        ti += 1
+        if t.verdict == "proved" { mode_a_cnt += 1 }
+        else if t.verdict == "conditionally_proved" { mode_b_cnt += 1 }
+        else { unverified_cnt += 1 }
+    }
+    jb.begin_field_object("evidence")
+    jb.field_bool("debug_runtime_guards_do_not_prove", true)
+    jb.begin_field_object("formal_proof")
+    jb.field_i64("goals_total", report.goals_total)
+    jb.field_i64("goals_proved", report.goals_proved)
+    jb.field_i64("goals_failed", report.goals_failed)
+    jb.field_i64("goals_timeout", report.goals_timeout)
+    jb.field_i64("goals_unknown", report.goals_unknown)
+    jb.field_i64("goals_unsupported", report.goals_unsupported)
+    jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("mode_a_targets", mode_a_cnt)
+    jb.field_i64("mode_b_targets", mode_b_cnt)
+    jb.field_i64("unverified_targets", unverified_cnt)
+    jb.end_object()
+    jb.begin_field_array("debug_runtime_guards")
+    let mut dgi: i64 = 0
+    while dgi < report.debug_guards.len() {
+        let dg = report.debug_guards.index_get(dgi)
+        dgi += 1
+        jb.begin_object()
+        jb.field_str("function", dg.fn_name)
+        jb.field_str("kind", dg.kind)
+        jb.field_str("expr", dg.expr)
+        jb.field_str("file", dg.file)
+        jb.field_i64("line", dg.line)
+        jb.field_i64("col", dg.col)
+        jb.field_bool("enforced_in_debug", dg.enforced_in_debug)
+        jb.field_bool("enforced_in_release", dg.enforced_in_release)
+        jb.field_bool("proves_obligation", false)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+
+    // Per-target summary (preserving raw verdict, inputs, solver version, used axioms & trusted entry points).
+    jb.begin_field_array("targets")
+    ti = 0
+    while ti < report.targets.len() {
+        let t = report.targets.index_get(ti)
+        ti += 1
+        jb.begin_object()
+        jb.field_str("function", t.fn_name)
+        jb.field_str("ret_type", t.ret_type)
+        jb.field_str("file", t.file)
+        jb.field_i64("line", t.line)
+        jb.field_i64("col", t.col)
+        jb.field_str("proof_mode", t.proof_mode)
+        jb.field_str("trust_mode", t.trust_mode)
+        jb.field_str("verdict", t.verdict)
+        jb.field_str("raw_verdict", t.raw_verdict)
+        jb.field_str("solver_version", t.solver_version)
+        jb.field_i64("goals_total", t.goals_total)
+        jb.field_i64("goals_proved", t.goals_proved)
+        jb.field_i64("goals_failed", t.goals_failed)
+        jb.field_i64("trusted_premise_count", t.trusted_premise_count)
+        jb.field_i64("builtin_assume_count", t.builtin_assume_count)
+        jb.field_i64("debug_guard_count", t.debug_guard_count)
+        jb.field_bool("model_divergence", t.model_divergence)
+        jb.begin_field_array("inputs")
+        let mut ini: i64 = 0
+        while ini < t.inputs.len() {
+            let inp = t.inputs.index_get(ini)
+            ini += 1
+            jb.begin_object()
+            jb.field_str("name", inp.name)
+            jb.field_str("type", inp.kova_type)
+            jb.field_str("file", inp.file)
+            jb.field_i64("line", inp.line)
+            jb.field_i64("col", inp.col)
+            jb.end_object()
+        }
+        jb.end_array()
+        jb.begin_field_array("used_axioms")
+        let mut ai: i64 = 0
+        while ai < t.used_axioms.len() {
+            let u = t.used_axioms.index_get(ai)
+            ai += 1
+            jb.begin_object()
+            jb.field_str("axiom_id", u.axiom_id)
+            jb.field_str("symbol", u.symbol)
+            jb.field_str("family", u.family)
+            jb.field_str("source", u.source_loc)
+            jb.field_str("version", u.kernel_version)
+            jb.end_object()
+        }
+        jb.end_array()
+        jb.begin_field_array("trusted_entry_points")
+        let mut tei: i64 = 0
+        while tei < t.trusted_entry_points.len() {
+            jb.elem_str(t.trusted_entry_points.index_get(tei))
+            tei += 1
+        }
+        jb.end_array()
+        jb.end_object()
+    }
+    jb.end_array()
 }
 
 fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) -> void {
@@ -928,6 +1575,9 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
     jb.field_i64("skipped_targets", report.skipped_targets.len())
     jb.field_i64("trusted_premise_count", report.trusted_premises.len())
     jb.field_i64("builtin_assume_count", report.builtin_assume_count)
+    jb.field_i64("debug_guard_count", report.debug_guards.len())
+    jb.field_i64("replay_confirmed", report.replay_confirmed)
+    jb.field_i64("replay_diverged", report.replay_diverged)
     jb.end_object()
 
     jb.begin_field_array("skipped_targets")
@@ -953,6 +1603,10 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
         ti += 1
         jb.begin_object()
         jb.field_str("function", tp.fn_name)
+        jb.field_str("origin_function", tp.origin_fn)
+        jb.field_str("call_chain", tp.call_chain)
+        jb.field_bool("propagated", tp.propagated)
+        jb.field_bool("has_debug_guard", tp.has_debug_guard)
         jb.field_str("expr", tp.expr)
         jb.field_str("reason", tp.reason)
         jb.field_str("file", tp.file)
@@ -961,19 +1615,162 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
         jb.end_object()
     }
     jb.end_array()
+
+    jb.begin_field_array("builtin_assumes")
+    let mut bi: i64 = 0
+    while bi < report.builtin_assumes.len() {
+        let ba = report.builtin_assumes.index_get(bi)
+        bi += 1
+        jb.begin_object()
+        jb.field_str("function", ba.fn_name)
+        jb.field_str("origin_function", ba.origin_fn)
+        jb.field_str("call_chain", ba.call_chain)
+        jb.field_bool("propagated", ba.propagated)
+        jb.field_str("file", ba.file)
+        jb.field_i64("line", ba.line)
+        jb.field_i64("col", ba.col)
+        jb.end_object()
+    }
+    jb.end_array()
+}
+
+fn verify_compute_report_tcb_evidence_digest(report: VerifyReport) -> String {
+    let ax_syms = DomainVec[String].with_capacity(8)
+    let ax_ids = DomainVec[String].with_capacity(8)
+    let mut ti: i64 = 0
+    while ti < report.targets.len() {
+        let t = report.targets.index_get(ti)
+        ti += 1
+        let mut ai: i64 = 0
+        while ai < t.used_axioms.len() {
+            let u = t.used_axioms.index_get(ai)
+            ai += 1
+            let mut exists = false
+            let mut ei: i64 = 0
+            while ei < ax_syms.len() {
+                if ax_syms.index_get(ei) == u.symbol { exists = true; break }
+                ei += 1
+            }
+            if !exists {
+                ax_syms.push(u.symbol)
+                ax_ids.push(u.axiom_id)
+            }
+        }
+    }
+    let used_ax_lines = DomainVec[String].with_capacity(ax_syms.len())
+    let mut ui: i64 = 0
+    while ui < ax_syms.len() {
+        let sym = ax_syms.index_get(ui)
+        let aid = ax_ids.index_get(ui)
+        ui += 1
+        let (def_dig, _live_line) = verify_axiom_definition_digest(report.axioms_source, sym)
+        let tgts_for_ax = DomainVec[String].with_capacity(4)
+        ti = 0
+        while ti < report.targets.len() {
+            let t = report.targets.index_get(ti)
+            ti += 1
+            let mut has_ax = false
+            let mut tai: i64 = 0
+            while tai < t.used_axioms.len() {
+                if t.used_axioms.index_get(tai).symbol == sym { has_ax = true; break }
+                tai += 1
+            }
+            if has_ax { tgts_for_ax.push(t.fn_name) }
+        }
+        used_ax_lines.push(verify_fmt_tcb_axiom_line(aid, sym, def_dig, tgts_for_ax))
+        tgts_for_ax.destroy()
+    }
+
+    let tep_lines = DomainVec[String].with_capacity(4)
+    if ax_syms.len() > 0 {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "axiom_kernel", "std.contracts.axioms", VERIFY_AXIOM_KERNEL_VERSION, ax_syms.len(),
+        ))
+    }
+    if report.trusted_premises.len() > 0 {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "trusted_premise", "@trusted_premise", report.identity.verifier_version, report.trusted_premises.len(),
+        ))
+    }
+    if report.builtin_assume_count > 0 {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "builtin_assume", "builtin.assume", report.identity.verifier_version, report.builtin_assume_count,
+        ))
+    }
+    if report.solver_available && !report.scope_export_only {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "smt_solver", report.solver_resolved, report.solver_version,
+            report.goals_proved + report.goals_failed + report.goals_timeout + report.goals_unknown,
+        ))
+    }
+
+    let mut mode_a_cnt: i64 = 0
+    let mut mode_b_cnt: i64 = 0
+    let mut unverified_cnt: i64 = 0
+    let target_lines = DomainVec[String].with_capacity(report.targets.len())
+    ti = 0
+    while ti < report.targets.len() {
+        let t = report.targets.index_get(ti)
+        ti += 1
+        if t.verdict == "proved" { mode_a_cnt += 1 }
+        else if t.verdict == "conditionally_proved" { mode_b_cnt += 1 }
+        else { unverified_cnt += 1 }
+        let t_ax_syms = DomainVec[String].with_capacity(t.used_axioms.len())
+        let mut tai: i64 = 0
+        while tai < t.used_axioms.len() {
+            t_ax_syms.push(t.used_axioms.index_get(tai).symbol)
+            tai += 1
+        }
+        target_lines.push(verify_fmt_target_line(
+            t.fn_name, t.ret_type, t.file, t.line, t.col, t.proof_mode, t.trust_mode,
+            t.verdict, t.raw_verdict, t.solver_version, t.goals_total, t.goals_proved,
+            t.goals_failed, t.trusted_premise_count, t.builtin_assume_count,
+            t.debug_guard_count, t.model_divergence, t_ax_syms, t.trusted_entry_points,
+        ))
+        t_ax_syms.destroy()
+    }
+
+    let dg_lines = DomainVec[String].with_capacity(report.debug_guards.len())
+    let mut dgi: i64 = 0
+    while dgi < report.debug_guards.len() {
+        let dg = report.debug_guards.index_get(dgi)
+        dgi += 1
+        dg_lines.push(verify_fmt_debug_guard_line(
+            dg.fn_name, dg.kind, dg.expr, dg.file, dg.line, dg.col,
+            dg.enforced_in_debug, dg.enforced_in_release, false,
+        ))
+    }
+
+    let dig = verify_compute_tcb_evidence_digest(
+        VERIFY_AXIOM_KERNEL_VERSION, ax_syms.len(), true,
+        used_ax_lines, tep_lines, true,
+        report.goals_total, report.goals_proved, report.goals_failed,
+        report.goals_timeout, report.goals_unknown, report.goals_unsupported,
+        report.goals_emitted, mode_a_cnt, mode_b_cnt, unverified_cnt,
+        dg_lines, target_lines,
+    )
+    ax_syms.destroy()
+    ax_ids.destroy()
+    used_ax_lines.destroy()
+    tep_lines.destroy()
+    target_lines.destroy()
+    dg_lines.destroy()
+    return dig
 }
 
 pub fn verify_format_json(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
+    let (tmode, pclass) = verify_trust_mode_and_classification(report, verdict)
+    let te_digest = verify_compute_report_tcb_evidence_digest(report)
     let rdigest = verify_compute_receipt_digest(
         vname, vslug, report.exit_code,
         report.functions_checked, report.goals_total, report.goals_proved,
         report.goals_failed, report.goals_timeout, report.goals_unknown,
         report.goals_unsupported, report.goals_emitted, report.goals_infra_error,
         report.skipped_targets.len(), report.trusted_premises.len(), report.builtin_assume_count,
-        report.invalidation.invalidation_digest,
+        report.invalidation.invalidation_digest, te_digest,
     )
     let mut jb = JsonBuilder.create()
     defer jb.close()
@@ -984,6 +1781,9 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     jb.field_str("solver_version", report.solver_version)
     jb.field_str("verdict", vname)
     jb.field_str("status", vslug)
+    jb.field_str("trust_mode", tmode)
+    jb.field_str("proof_classification", pclass)
+    jb.field_bool("model_divergence", report.replay_diverged > 0)
     jb.field_i64("exit_code", report.exit_code)
     jb.field_str("receipt_digest", rdigest)
     jb.field_bool("receipt_fresh", report.receipt_fresh)
@@ -997,6 +1797,13 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         sri += 1
     }
     jb.end_array()
+    jb.begin_field_array("affected_targets")
+    let mut afi: i64 = 0
+    while afi < report.affected_targets.len() {
+        jb.elem_str(report.affected_targets.index_get(afi))
+        afi += 1
+    }
+    jb.end_array()
 
     verify_write_shared_receipt_fields(
         jb, report.identity, report.invalidation,
@@ -1004,6 +1811,7 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         report.scope_export_only, report.target_functions, report.skipped_keys,
     )
     verify_write_summary_and_audits(jb, report)
+    verify_write_tcb_and_evidence(jb, report)
 
     jb.begin_field_array("results")
     let mut i: i64 = 0
@@ -1015,7 +1823,13 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.field_str("goal", r.goal_name)
         jb.field_str("kind", r.kind)
         jb.field_str("proof_mode", r.proof_mode)
+        jb.field_str("trust_mode", r.trust_mode)
+        jb.field_str("goal_verdict", r.goal_verdict)
+        jb.field_str("raw_solver_verdict", r.raw_solver_verdict)
+        jb.field_str("raw_solver_output", r.raw_solver_output)
+        jb.field_str("solver_version", r.solver_version)
         jb.field_bool("has_trusted_premises", r.has_trusted_premises)
+        jb.field_bool("uses_builtin_assume", r.uses_builtin_assume)
         jb.field_str("detail", r.detail)
         jb.field_str("file", r.file)
         jb.field_i64("line", r.line)
@@ -1024,6 +1838,19 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.field_i64("elapsed_ms", r.elapsed_ms)
         if r.smt2_path != "" { jb.field_str("smt2_path", r.smt2_path) }
         if r.error_msg != "" { jb.field_str("error", r.error_msg) }
+        jb.begin_field_array("used_axioms")
+        let mut uai: i64 = 0
+        while uai < r.used_axioms.len() {
+            let ua = r.used_axioms.index_get(uai)
+            uai += 1
+            jb.begin_object()
+            jb.field_str("axiom_id", ua.axiom_id)
+            jb.field_str("symbol", ua.symbol)
+            jb.field_str("family", ua.family)
+            jb.field_str("source", ua.source_loc)
+            jb.end_object()
+        }
+        jb.end_array()
         jb.begin_field_array("counterexample")
         let mut ci: i64 = 0
         while ci < r.counterexample.len() {
@@ -1033,9 +1860,21 @@ pub fn verify_format_json(report: VerifyReport) -> String {
             jb.field_str("name", b.name)
             jb.field_str("type", b.kova_type)
             jb.field_str("value", b.value)
+            jb.field_str("kind", b.kind)
+            jb.field_str("file", b.file)
+            jb.field_i64("line", b.line)
+            jb.field_i64("col", b.col)
             jb.end_object()
         }
         jb.end_array()
+        jb.begin_field_object("replay")
+        jb.field_str("status", r.replay.status)
+        jb.field_bool("model_divergence", r.replay.model_divergence)
+        jb.field_str("smt_result", r.replay.smt_result)
+        jb.field_str("runtime_result", r.replay.runtime_result)
+        jb.field_i64("runtime_exit_code", r.replay.runtime_exit_code)
+        jb.field_str("detail", r.replay.detail)
+        jb.end_object()
         jb.end_object()
     }
     jb.end_array()
@@ -1047,21 +1886,28 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
+    let (tmode, pclass) = verify_trust_mode_and_classification(report, verdict)
+    let te_digest = verify_compute_report_tcb_evidence_digest(report)
     let rdigest = verify_compute_receipt_digest(
         vname, vslug, report.exit_code,
         report.functions_checked, report.goals_total, report.goals_proved,
         report.goals_failed, report.goals_timeout, report.goals_unknown,
         report.goals_unsupported, report.goals_emitted, report.goals_infra_error,
         report.skipped_targets.len(), report.trusted_premises.len(), report.builtin_assume_count,
-        report.invalidation.invalidation_digest,
+        report.invalidation.invalidation_digest, te_digest,
     )
     let mut jb = JsonBuilder.create()
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", VERIFY_RECEIPT_SCHEMA)
     jb.field_str("verifier_version", report.identity.verifier_version)
+    jb.field_str("solver", report.solver_resolved)
+    jb.field_str("solver_version", report.solver_version)
     jb.field_str("verdict", vname)
     jb.field_str("status", vslug)
+    jb.field_str("trust_mode", tmode)
+    jb.field_str("proof_classification", pclass)
+    jb.field_bool("model_divergence", report.replay_diverged > 0)
     jb.field_i64("exit_code", report.exit_code)
     jb.field_str("receipt_digest", rdigest)
     verify_write_shared_receipt_fields(
@@ -1070,6 +1916,7 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
         report.scope_export_only, report.target_functions, report.skipped_keys,
     )
     verify_write_summary_and_audits(jb, report)
+    verify_write_tcb_and_evidence(jb, report)
     jb.end_object()
     return jb.finish() + "\n"
 }
