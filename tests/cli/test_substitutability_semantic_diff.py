@@ -21,6 +21,19 @@ MATRIX = HERE / "fixtures" / "matrix.json"
 EXE = "kova.exe" if os.name == "nt" else "kova"
 DEFAULT_BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build" / EXE)).absolute()
 
+
+def consume_compiler_arg() -> None:
+    """Accept a direct compiler path before later modules derive DEFAULT_BIN."""
+    for index, arg in enumerate(sys.argv[1:], start=1):
+        if arg.startswith("-"):
+            continue
+        candidate = Path(arg)
+        if candidate.is_file():
+            os.environ.setdefault("KOVA_BIN", str(candidate.resolve()))
+            sys.argv.pop(index)
+            return
+
+
 sys.path.insert(0, str(TOOL_DIR))
 try:
     import classify
@@ -406,3 +419,8 @@ class SubstitutabilityTests(unittest.TestCase):
             normalized = classify.normalize_snapshot(doc)
             self.assertEqual(normalized["schema"], "kova.api-surface.v1")
             self.assertIn("triple", normalized["target"])
+
+
+if __name__ == "__main__":
+    consume_compiler_arg()
+    unittest.main()

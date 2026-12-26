@@ -1397,7 +1397,8 @@ set_tests_properties(kova_kov2137_object_copy_ownership PROPERTIES
 # KOV-1990 bounded comptime/generic specialization budget: fixtures + benchmark evidence only.
 # The suite drives KOVA_MONO_MAX_SPECS itself; the LLVM SDK is put on PATH only if present.
 add_test(NAME kova_kov1990_bounded_comptime_budget
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov1990/test_kov1990_bounded_budget.py")
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov1990/test_kov1990_bounded_budget.py"
+        "${_keel_public_exe}")
 set_tests_properties(kova_kov1990_bounded_comptime_budget PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
@@ -1425,7 +1426,9 @@ set_tests_properties(kova_kov1977_construction_bypass_matrix PROPERTIES
     TIMEOUT 180)
 
 add_test(NAME kova_kov1981_first_party_newtype_derive_pilot
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/first-party-newtype-derive-pilot)
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/first-party-newtype-derive-pilot/test_first_party_newtype.py"
+        "${_keel_public_exe}")
 set_tests_properties(kova_kov1981_first_party_newtype_derive_pilot PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
@@ -1495,7 +1498,8 @@ set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
     TIMEOUT 300)
 
 add_test(NAME kova_substitutability_semantic_diff_tests
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_substitutability_semantic_diff.py)
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_substitutability_semantic_diff.py"
+        "${_keel_public_exe}")
 set_tests_properties(kova_substitutability_semantic_diff_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
@@ -1530,7 +1534,8 @@ set_tests_properties(kova_annotation_permissions PROPERTIES
     TIMEOUT 300)
 
 add_test(NAME kova_sql_custom_annotations_noninterference
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/sql-custom-annotations-noninterference/test_sql_custom_annotations_noninterference.py")
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/sql-custom-annotations-noninterference/test_sql_custom_annotations_noninterference.py"
+        "${_keel_public_exe}")
 set_tests_properties(kova_sql_custom_annotations_noninterference PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"

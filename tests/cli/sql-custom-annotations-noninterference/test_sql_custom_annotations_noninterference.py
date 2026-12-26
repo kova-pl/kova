@@ -141,6 +141,18 @@ def kova_compiler() -> Path:
     return path
 
 
+def consume_compiler_arg() -> None:
+    """Accept the CTest-style compiler path without letting unittest parse it as a test name."""
+    for index, arg in enumerate(sys.argv[1:], start=1):
+        if arg.startswith("-"):
+            continue
+        candidate = Path(arg)
+        if candidate.is_file():
+            os.environ.setdefault("KOVA_BIN", str(candidate.resolve()))
+            sys.argv.pop(index)
+            return
+
+
 class NonInterferenceTest(unittest.TestCase):
     maxDiff = None
 
@@ -563,4 +575,5 @@ class NonInterferenceTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    consume_compiler_arg()
     unittest.main()
