@@ -1144,6 +1144,13 @@ add_test(NAME kova_stage1_boundary_audit
 set_tests_properties(kova_stage1_boundary_audit PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
 
+add_test(NAME kova_http_outbound
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_http_outbound.py)
+set_tests_properties(kova_http_outbound PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
+    TIMEOUT 180)
+
 add_test(NAME kova_m22_zero_kir_build
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_m22_zero_kir_build.py)
 set_tests_properties(kova_m22_zero_kir_build PROPERTIES
@@ -1459,6 +1466,7 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
+        kova_http_outbound
         kova_m22_zero_kir_build
         kova_herd7_aarch64_env_lock
         kova_ui_nightly_regressions
