@@ -300,7 +300,16 @@ class KovaObsProfileTests(unittest.TestCase):
         prof = json.loads(res.stdout)
         self.assertEqual(prof["schema"], "kova.obs-profile.v1")
         self.assertEqual(prof["metadata"]["source_kind"], "kobs")
-        self.assertTrue(len(prof["metadata"]["build_id"]) > 0)
+        # Check the native identity before any export overrides or fallbacks.
+        with ring_file.open("rb") as ring:
+            header = ring.read(56)
+        kind, length = header[10:12]
+        self.assertGreater(length, 0)
+        self.assertLessEqual(length, 32)
+        if os.name == "nt":
+            self.assertEqual((kind, length), (3, 20))  # RSDS GUID + age
+        self.assertEqual(prof["metadata"]["build_id_kind"], kind)
+        self.assertEqual(prof["metadata"]["build_id"], header[24:24 + length].hex())
         self.assertGreaterEqual(prof["sample_counts"]["mem_samples"], 1)
         self.assertGreater(prof["peaks"]["peak_alloc_bytes"], 0)
         self.assertEqual(prof["baseline_gate"]["status"], "NOT_CHECKED")
