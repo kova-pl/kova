@@ -1,0 +1,96 @@
+//! KOV-1876 / RFC-0023 Negative Bounded Concurrency & Cancellation Verification Fixtures.
+//!
+//! Every function here MUST be disproved by Z3 (`exit 10`, concrete counterexample)
+//! using only Kova's built-in 16-axiom SMT kernel (no `#938` external certificates).
+package conc_cancel_disproved_v2
+
+import std.contracts.axioms.{
+    MutexGhost,
+    UniquePerm,
+    axiom_mutex_lock_valid,
+    axiom_mutex_unlock_valid,
+    axiom_send_transfer_valid,
+    axiom_suspend_barrier_valid,
+}
+
+@invariant(self.bal_a + self.bal_b == 200 && !self.lock.locked && self.lock.inv_holds)
+pub struct SharedVault {
+    pub bal_a: i64,
+    pub bal_b: i64,
+    @ghost pub lock: MutexGhost,
+}
+
+pub struct TaskToken {
+    pub token_id: u64,
+    @ghost pub perm: UniquePerm,
+}
+
+// Negative 1: Holding lock across suspend violates `axiom_suspend_barrier_valid`!
+@requires(axiom_mutex_lock_valid(vault.lock, thread_lvl))
+pub fn buggy_hold_lock_across_suspend(mut vault: SharedVault, thread_lvl: u32) -> void {
+    ghost {
+        vault.lock = MutexGhost { lock_level: vault.lock.lock_level, locked: true, inv_holds: vault.lock.inv_holds }
+        // BUG: 1 linear lock perm still held across suspend barrier!
+        assert(axiom_suspend_barrier_valid(vault.lock.inv_holds && !vault.lock.locked, 1))
+    }
+}
+
+// Negative 2: Cancellation leaks held lock & per-task linear token!
+@requires(
+    axiom_mutex_lock_valid(vault.lock, thread_lvl) &&
+    vault.bal_a >= 25 && vault.bal_a <= 200 &&
+    vault.bal_b >= 0 && vault.bal_b <= 200 &&
+    tok.perm.alive
+)
+@ensures(res => !res.perm.alive && !vault.lock.locked)
+pub fn buggy_cancel_leaks_lock_and_token(mut vault: SharedVault, tok: TaskToken, thread_lvl: u32, cancelled: bool) -> TaskToken {
+    ghost {
+        vault.lock = MutexGhost { lock_level: vault.lock.lock_level, locked: true, inv_holds: vault.lock.inv_holds }
+    }
+    if cancelled {
+        // BUG: early return leaks both vault.lock (stays locked) and tok.perm (stays alive)!
+        return tok
+    }
+    ghost {
+        vault.lock = MutexGhost { lock_level: vault.lock.lock_level, locked: false, inv_holds: true }
+    }
+    return TaskToken {
+        token_id: 0,
+        perm: UniquePerm { owner_id: tok.perm.owner_id, alive: false },
+    }
+}
+
+// Negative 3: Unlocking mid-transfer breaks shared conservation invariant!
+@requires(
+    axiom_mutex_lock_valid(vault.lock, thread_lvl) &&
+    vault.bal_a >= 25 && vault.bal_a <= 200 &&
+    vault.bal_b >= 0 && vault.bal_b <= 200
+)
+pub fn buggy_racy_unlock_mid_transfer(mut vault: SharedVault, thread_lvl: u32) -> void {
+    ghost {
+        vault.lock = MutexGhost { lock_level: vault.lock.lock_level, locked: true, inv_holds: vault.lock.inv_holds }
+    }
+    // BUG: debits bal_a without crediting bal_b before releasing lock!
+    vault.bal_a = vault.bal_a - 25
+    let restored = vault.bal_a + vault.bal_b == 200
+    ghost {
+        assert(axiom_mutex_unlock_valid(vault.lock, restored))
+        vault.lock = MutexGhost { lock_level: vault.lock.lock_level, locked: false, inv_holds: restored }
+    }
+}
+
+// Negative 4: Task migration aliases per-task UniquePerm across workers!
+@requires(src.perm.alive && src.perm.owner_id != dst_worker)
+@ensures(res => axiom_send_transfer_valid(src.perm, res.0.perm, res.1.perm, dst_worker))
+pub fn buggy_migration_aliases_token(src: TaskToken, dst_worker: u64) -> (TaskToken, TaskToken) {
+    // BUG: source slot retains alive = true after migrating to dst_worker!
+    let old_slot = TaskToken {
+        token_id: src.token_id,
+        perm: UniquePerm { owner_id: src.perm.owner_id, alive: true },
+    }
+    let new_slot = TaskToken {
+        token_id: src.token_id,
+        perm: UniquePerm { owner_id: dst_worker, alive: true },
+    }
+    return (old_slot, new_slot)
+}

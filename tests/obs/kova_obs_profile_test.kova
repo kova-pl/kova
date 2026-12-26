@@ -1,0 +1,195 @@
+import stage1.kova_obs_profile.{
+    OBS_PROFILE_SCHEMA, OBS_PROFILE_SCHEMA_VERSION,
+    ObsProfileKobsHeader, ObsProfileKobsRecord,
+    obs_profile_default_diff_options, obs_profile_destroy, obs_profile_diff,
+    obs_profile_from_capsule_json, obs_profile_from_kobs,
+    obs_profile_parse_json, obs_profile_parse_scenario,
+    obs_profile_render_json, obs_profile_render_text,
+    obs_profile_scenario_destroy,
+}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
+
+fn make_capsule(
+    lat_ns_a: i64,
+    lat_ns_b: i64,
+    alloc_b: i64,
+    watermark: i64,
+    include_premise: bool,
+    dropped: i64,
+    repeat: i64,
+) -> String {
+    let mut events = ""
+    let mut seq = 1
+    let mut ts = 1000000
+    for i in 0..repeat {
+        let dur = if i % 2 == 0 { lat_ns_a } else { lat_ns_b }
+        if seq > 1 { events = events + "," }
+        events = events + f"{{\"seq\":{seq},\"mono_ns\":{ts},\"kind\":\"SPAN\",\"op\":\"exit\",\"arg0\":{dur},\"arg1\":0,\"value_i64\":0,\"label\":\"handle_req\"}}"
+        seq += 1; ts += 100000
+        events = events + f",{{\"seq\":{seq},\"mono_ns\":{ts},\"kind\":\"MEM\",\"op\":\"alloc\",\"arg0\":{alloc_b},\"arg1\":65536,\"value_i64\":0,\"label\":\"req_arena\"}}"
+        seq += 1; ts += 100000
+        events = events + f",{{\"seq\":{seq},\"mono_ns\":{ts},\"kind\":\"MEM\",\"op\":\"reclaim\",\"arg0\":{alloc_b},\"arg1\":65536,\"value_i64\":0,\"label\":\"req_arena\"}}"
+        seq += 1; ts += 100000
+        events = events + f",{{\"seq\":{seq},\"mono_ns\":{ts},\"kind\":\"WAIT_WAKE\",\"op\":\"wake\",\"arg0\":7,\"arg1\":20000,\"value_i64\":0,\"label\":\"chan\"}}"
+        seq += 1; ts += 100000
+    }
+    if include_premise {
+        if seq > 1 { events = events + "," }
+        events = events + f"{{\"seq\":{seq},\"mono_ns\":{ts},\"kind\":\"BOUNDARY\",\"op\":\"trusted_premise\",\"arg0\":0,\"arg1\":0,\"value_i64\":0,\"label\":\"order_size_bound\"}}"
+        seq += 1; ts += 100000
+        events = events + f",{{\"seq\":{seq},\"mono_ns\":{ts},\"kind\":\"BOUNDARY\",\"op\":\"budget_watermark\",\"arg0\":{watermark},\"arg1\":0,\"value_i64\":{watermark},\"label\":\"arena_cap\"}}"
+    }
+    return f"{{\"schema\":\"kova.causal-slice/1\",\"artifact_ext\":\".kova-capsule\",\"header\":{{\"slice_id\":9,\"trigger_reason\":\"manual\",\"trigger_site_id\":1,\"trigger_task_id\":1,\"frozen_ns\":9999999,\"dropped_before_freeze\":{dropped},\"record_count\":{seq},\"map_snapshot_count\":0}},\"events\":[{events}],\"replay_boundary_records\":2,\"map_snapshots\":[]}}"
+}
+
+@test
+fn test_export_from_capsule_and_scenario_uncovered() {
+    let cap = make_capsule(50000, 80000, 4096, 100, true, 0, 12)
+    let sc_text = "{\"name\":\"order_burst\",\"min_samples\":20,\"required_premises\":[\"trusted_premise:order_size_bound\",\"trusted_premise:missing_invariant\"]}"
+    let sc = obs_profile_parse_scenario(sc_text) catch { assert(false); return }
+    defer obs_profile_scenario_destroy(sc)
+
+    let p = obs_profile_from_capsule_json(cap, "build-abc-123", "macos-arm64", "macos", "arm64", Some(sc)) catch {
+        assert(false)
+        return
+    }
+    defer obs_profile_destroy(p)
+
+    assert(p.metadata.schema == OBS_PROFILE_SCHEMA)
+    assert(p.metadata.schema_version == OBS_PROFILE_SCHEMA_VERSION)
+    assert(p.metadata.build_id == "build-abc-123")
+    assert(p.metadata.platform == "macos-arm64")
+    assert(p.sample_counts.latency_samples == 12)
+    assert(p.sample_counts.mem_samples == 12)
+    assert(p.peaks.peak_alloc_bytes == 4096)
+    assert(p.peaks.peak_latency_us == 80)
+    assert(p.peaks.max_boundary_watermark == 100)
+
+    let json = obs_profile_render_json(p)
+    assert(contains(json, "\"schema\":\"kova.obs-profile.v1\""))
+    assert(contains(json, "\"premise\":\"trusted_premise:missing_invariant\""))
+    assert(contains(json, "\"reason\":\"SCENARIO_PREMISE_UNCOVERED\""))
+    assert(contains(json, "\"status\":\"NOT_CHECKED\""))
+    assert(!contains(json, "\"PASS\""))
+
+    let text = obs_profile_render_text(p)
+    assert(contains(text, "status=NOT_CHECKED"))
+    assert(contains(text, "trusted_premise:missing_invariant"))
+
+    // Round-trip parse.
+    let reparsed = obs_profile_parse_json(json) catch { assert(false); return }
+    defer obs_profile_destroy(reparsed)
+    assert(reparsed.metadata.build_id == "build-abc-123")
+    assert(reparsed.sample_counts.latency_samples == 12)
+    assert(reparsed.histograms.len() == 3)
+}
+
+@test
+fn test_export_from_kobs_records() {
+    let header = ObsProfileKobsHeader {
+        machine: 1,
+        build_id_kind: 2,
+        build_id: "deadbeef01",
+        ticks_per_second: 1000000,
+        run_id: "run-7",
+        dropped_events: 0,
+    }
+    let events = DomainVec[ObsProfileKobsRecord].new()
+    defer events.drop()
+    events.push(ObsProfileKobsRecord { ticks: 100, kind: 0x1002, loc_id: 10, arg0: 250000, arg1: 1 })
+    events.push(ObsProfileKobsRecord { ticks: 200, kind: 0x2001, loc_id: 11, arg0: 4294967297, arg1: 8192 })
+    events.push(ObsProfileKobsRecord { ticks: 300, kind: 0x2004, loc_id: 11, arg0: 4294967297, arg1: 4096 })
+    events.push(ObsProfileKobsRecord { ticks: 400, kind: 0x5001, loc_id: 77, arg0: 0, arg1: 0 })
+
+    let p = obs_profile_from_kobs(header, events, "", "", "macos", "arm64", None)
+    defer obs_profile_destroy(p)
+    assert(p.metadata.build_id == "deadbeef01")
+    assert(p.metadata.platform == "macos-arm64")
+    assert(p.sample_counts.latency_samples == 1)
+    assert(p.sample_counts.mem_samples == 1)
+    assert(p.peaks.peak_latency_us == 250)
+    assert(p.peaks.peak_alloc_bytes == 8192)
+    assert(p.peaks.peak_retained_bytes == 8192)
+    assert(p.window_us == 300)
+}
+
+@test
+fn test_diff_gate_disabled_vs_enabled_and_regressions() {
+    let base_cap = make_capsule(50000, 60000, 4096, 100, true, 0, 20)
+    let clean_cap = make_capsule(52000, 62000, 4096, 105, true, 0, 20)
+    // Shift latency into >100ms (+Inf) bucket while keeping alloc identical.
+    let shifted_cap = make_capsule(50000, 150000000, 4096, 100, true, 0, 20)
+    // Premise coverage drift + watermark drift.
+    let drift_cap = make_capsule(52000, 62000, 4096, 200, false, 0, 20)
+    // Insufficient samples (only 2 repeats < min_samples 10).
+    let small_cap = make_capsule(50000, 60000, 4096, 100, true, 0, 2)
+
+    let base_p = obs_profile_from_capsule_json(base_cap, "build-same", "linux-x86_64", "linux", "x86_64", None) catch { assert(false); return }
+    defer obs_profile_destroy(base_p)
+    let clean_p = obs_profile_from_capsule_json(clean_cap, "build-same", "linux-x86_64", "linux", "x86_64", None) catch { assert(false); return }
+    defer obs_profile_destroy(clean_p)
+    let shifted_p = obs_profile_from_capsule_json(shifted_cap, "build-same", "linux-x86_64", "linux", "x86_64", None) catch { assert(false); return }
+    defer obs_profile_destroy(shifted_p)
+    let drift_p = obs_profile_from_capsule_json(drift_cap, "build-same", "linux-x86_64", "linux", "x86_64", None) catch { assert(false); return }
+    defer obs_profile_destroy(drift_p)
+    let small_p = obs_profile_from_capsule_json(small_cap, "build-same", "linux-x86_64", "linux", "x86_64", None) catch { assert(false); return }
+    defer obs_profile_destroy(small_p)
+
+    // 1. Gate disabled: MUST NOT claim PASS; explicit NOT_CHECKED.
+    let opts_off = obs_profile_default_diff_options()
+    let r_off = obs_profile_diff(base_p, clean_p, opts_off)
+    assert(r_off.exit_code == 0)
+    assert(!r_off.gate_enabled)
+    assert(r_off.gate_status == "NOT_CHECKED")
+    assert(r_off.verdict == "NOT_CHECKED")
+    assert(!contains(r_off.json, "\"PASS\""))
+    assert(contains(r_off.json, "\"NOT_CHECKED\""))
+
+    // 2. Gate enabled on clean candidate -> PASS.
+    let mut opts_on = obs_profile_default_diff_options()
+    opts_on.baseline_gate_enabled = true
+    let r_pass = obs_profile_diff(base_p, clean_p, opts_on)
+    assert(r_pass.exit_code == 0)
+    assert(r_pass.gate_enabled)
+    assert(r_pass.gate_status == "PASS")
+    assert(r_pass.verdict == "PASS")
+
+    // 3. Bucket shift regression -> FAIL with BUCKET_SHIFT_REGRESSION.
+    let r_shift = obs_profile_diff(base_p, shifted_p, opts_on)
+    assert(r_shift.exit_code == 1)
+    assert(r_shift.gate_status == "FAIL")
+    assert(contains(r_shift.json, "BUCKET_SHIFT_REGRESSION"))
+
+    // 4. Premise drift -> FAIL with DRIFT_DETECTED.
+    let r_drift = obs_profile_diff(base_p, drift_p, opts_on)
+    assert(r_drift.exit_code == 1)
+    assert(r_drift.gate_status == "FAIL")
+    assert(contains(r_drift.json, "DRIFT_DETECTED"))
+    assert(contains(r_drift.json, "PREMISE_COVERAGE_DRIFT"))
+
+    // 5. Insufficient samples -> never silently pass.
+    let r_small = obs_profile_diff(base_p, small_p, opts_on)
+    assert(r_small.exit_code == 1)
+    assert(r_small.gate_status == "FAIL")
+    assert(contains(r_small.json, "INSUFFICIENT_SAMPLES"))
+
+    // 6. Build & platform mismatch -> suppress bogus deltas!
+    let other_build = obs_profile_from_capsule_json(clean_cap, "build-other", "linux-x86_64", "linux", "x86_64", None) catch { assert(false); return }
+    defer obs_profile_destroy(other_build)
+    let r_build = obs_profile_diff(base_p, other_build, opts_on)
+    assert(r_build.exit_code == 1)
+    assert(!r_build.compatible)
+    assert(!r_build.delta_valid)
+    assert(contains(r_build.json, "BUILD_MISMATCH"))
+    assert(contains(r_build.json, "\"deltas\":null"))
+
+    let other_plat = obs_profile_from_capsule_json(clean_cap, "build-same", "macos-arm64", "macos", "arm64", None) catch { assert(false); return }
+    defer obs_profile_destroy(other_plat)
+    let r_plat = obs_profile_diff(base_p, other_plat, opts_on)
+    assert(r_plat.exit_code == 1)
+    assert(!r_plat.compatible)
+    assert(!r_plat.delta_valid)
+    assert(contains(r_plat.json, "PLATFORM_MISMATCH"))
+    assert(contains(r_plat.json, "\"deltas\":null"))
+}

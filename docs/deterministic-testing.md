@@ -119,3 +119,43 @@ Inner `with (mem, clock, rng, obs)` scopes (including partial single-capability
 overrides) restore the enclosing capability handles on normal return, early
 `return`, `?` error propagation, isolated panics, and cancelled child tasks
 inside `std.task.scope(...)`.
+
+## Bounded concurrency & cancellation verification (`std.testing.sim.concurrency`)
+
+Use `std.testing.sim.concurrency` (`KOV-1876`, RFC-0037 / RFC-0023) to run
+deterministic bounded schedule exploration over two tasks, one shared lock, and
+a cancellable await/suspend point across:
+
+- `ReleaseBeforeSuspend` vs `ReleaseAfterSuspend`,
+- task migration across suspend points (`YIELD_JITTER`),
+- race / lock-order / re-ordering interleavings (`RacyReordered`), and
+- cancellation at the await point (`CleanCleanup` vs `LeakyCancel`).
+
+### Separated checks & preserved trace classes
+
+- `check_shared_invariants` inspects only lock-protected shared state invariants
+  (conservation, torn reads, lock-order serialization, suspend-barrier lock rule).
+- `check_per_task_ownership` inspects only per-task linear ownership and cleanup
+  (exclusive lock-guard ownership, exclusive linear resource ownership across
+  migration, and zero lock/resource leaks on cancellation).
+- `explore_bounded_concurrency` preserves reproducible `sim-v1:...` replay tokens
+  and `ReplayEnvelope` JSON traces for all three canonical outcome classes:
+  `reordered_race_violation`, `cancellation_resource_leak`, and `clean_completion`,
+  and integrates with `shrink_concurrency_counterexample` (`shrink_verified_schedule`).
+
+### Honest bounded-exploration metadata
+
+`BoundedExplorationReport` (`schema = "kova.sim.bounded_concurrency.v1"`) always
+reports:
+
+- `exploration_depth` and `max_depth_reached`,
+- `fairness_policy` (`round_robin_bounded`, `preemption_bounded`, or
+  `depth_bounded_exhaustive`) and `fairness_bound`,
+- `unexplored_schedule_count` (broken down by depth bound, fairness bound, and
+  schedule budget),
+- `is_bounded_exploration = true`, `is_universal_proof = false`, and
+  `uses_external_certificates = false`.
+
+Bounded schedule enumeration is **never** reported as an unbounded universal
+concurrency proof (general concurrency proof is tracked separately in `KOV-1815`)
+and does not consume experimental external certificates by default.

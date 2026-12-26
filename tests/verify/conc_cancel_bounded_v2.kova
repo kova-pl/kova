@@ -1,0 +1,111 @@
+//! KOV-1876 / RFC-0023 Bounded Concurrency & Cancellation Verification Fixtures.
+//!
+//! Uses only Kova's built-in 16-axiom SMT kernel (`std.contracts.axioms`, Z3) —
+//! does NOT consume `#938` experimental external certificates.
+//!
+//! Explicitly separates:
+//! - Shared lock-protected invariants (`MutexGhost`, `axiom_mutex_lock_valid`,
+//!   `axiom_mutex_unlock_valid`, conservation `bal_a + bal_b == 200`).
+//! - Per-task linear ownership (`UniquePerm`, `axiom_send_transfer_valid`,
+//!   `axiom_suspend_barrier_valid`).
+package conc_cancel_bounded_v2
+
+import std.contracts.axioms.{
+    MutexGhost,
+    UniquePerm,
+    axiom_mutex_lock_valid,
+    axiom_mutex_unlock_valid,
+    axiom_send_transfer_valid,
+    axiom_suspend_barrier_valid,
+}
+
+@invariant(self.bal_a + self.bal_b == 200 && !self.lock.locked && self.lock.inv_holds)
+pub struct SharedVault {
+    pub bal_a: i64,
+    pub bal_b: i64,
+    @ghost pub lock: MutexGhost,
+}
+
+pub struct TaskToken {
+    pub token_id: u64,
+    @ghost pub perm: UniquePerm,
+}
+
+// 1. Clean release-before-suspend: lock is unlocked with conservation restored and
+//    zero held linear perms at the suspend barrier (`axiom_suspend_barrier_valid`).
+@requires(
+    axiom_mutex_lock_valid(vault.lock, thread_lvl) &&
+    vault.bal_a >= 25 && vault.bal_a <= 200 &&
+    vault.bal_b >= 0 && vault.bal_b <= 200
+)
+@ensures(res => res == 200 && vault.bal_a + vault.bal_b == 200 && !vault.lock.locked && vault.lock.inv_holds)
+pub fn release_before_suspend_clean(mut vault: SharedVault, thread_lvl: u32) -> i64 {
+    ghost {
+        assert(axiom_mutex_lock_valid(vault.lock, thread_lvl))
+        vault.lock = MutexGhost { lock_level: vault.lock.lock_level, locked: true, inv_holds: vault.lock.inv_holds }
+    }
+    vault.bal_a = vault.bal_a - 25
+    vault.bal_b = vault.bal_b + 25
+    let restored = vault.bal_a + vault.bal_b == 200
+    ghost {
+        assert(axiom_mutex_unlock_valid(vault.lock, restored))
+        vault.lock = MutexGhost {
+            lock_level: vault.lock.lock_level,
+            locked: false,
+            inv_holds: axiom_mutex_unlock_valid(vault.lock, restored),
+        }
+        // Suspend barrier check: shared invariant restored, zero held linear perms.
+        assert(axiom_suspend_barrier_valid(vault.lock.inv_holds && !vault.lock.locked, 0))
+    }
+    return vault.bal_a + vault.bal_b
+}
+
+// 2. Clean per-task ownership migration across a suspend point (worker 0 -> worker 1).
+@requires(src.perm.alive && src.perm.owner_id != dst_worker)
+@ensures(res => !res.0.perm.alive && res.1.perm.alive && res.1.perm.owner_id == dst_worker && axiom_send_transfer_valid(src.perm, res.0.perm, res.1.perm, dst_worker))
+pub fn migrate_task_ownership_clean(src: TaskToken, dst_worker: u64) -> (TaskToken, TaskToken) {
+    let old_slot = TaskToken {
+        token_id: 0,
+        perm: UniquePerm { owner_id: src.perm.owner_id, alive: false },
+    }
+    let new_slot = TaskToken {
+        token_id: src.token_id,
+        perm: UniquePerm { owner_id: dst_worker, alive: true },
+    }
+    return (old_slot, new_slot)
+}
+
+// 3. Clean cancellation unwind: rolls back staged debit, restores shared invariant,
+//    releases lock, and drops per-task linear token cleanly.
+@requires(
+    axiom_mutex_lock_valid(vault.lock, thread_lvl) &&
+    vault.bal_a >= 25 && vault.bal_a <= 200 &&
+    vault.bal_b >= 0 && vault.bal_b <= 200 &&
+    tok.perm.alive
+)
+@ensures(res => !res.perm.alive && vault.bal_a + vault.bal_b == 200 && !vault.lock.locked && vault.lock.inv_holds)
+pub fn cancel_unwind_clean(mut vault: SharedVault, tok: TaskToken, thread_lvl: u32, cancelled: bool) -> TaskToken {
+    ghost {
+        vault.lock = MutexGhost { lock_level: vault.lock.lock_level, locked: true, inv_holds: vault.lock.inv_holds }
+    }
+    vault.bal_a = vault.bal_a - 25
+    if cancelled {
+        // Roll back staged debit before unlocking.
+        vault.bal_a = vault.bal_a + 25
+    } else {
+        vault.bal_b = vault.bal_b + 25
+    }
+    let restored = vault.bal_a + vault.bal_b == 200
+    ghost {
+        assert(axiom_mutex_unlock_valid(vault.lock, restored))
+        vault.lock = MutexGhost {
+            lock_level: vault.lock.lock_level,
+            locked: false,
+            inv_holds: axiom_mutex_unlock_valid(vault.lock, restored),
+        }
+    }
+    return TaskToken {
+        token_id: 0,
+        perm: UniquePerm { owner_id: tok.perm.owner_id, alive: false },
+    }
+}

@@ -1,0 +1,2043 @@
+package stage1.kova_obs_profile
+
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{byte_len, byte_at, byte_slice}
+
+pub struct ObsProfileKobsHeader {
+    pub machine: u64,
+    pub build_id_kind: u64,
+    pub build_id: String,
+    pub ticks_per_second: u64,
+    pub run_id: String,
+    pub dropped_events: u64,
+}
+
+pub struct ObsProfileKobsRecord {
+    pub ticks: u64,
+    pub kind: u16,
+    pub loc_id: u32,
+    pub arg0: u64,
+    pub arg1: u64,
+}
+
+pub const OBS_PROFILE_SCHEMA: String = "kova.obs-profile.v1"
+pub const OBS_PROFILE_DIFF_SCHEMA: String = "kova.obs-profile-diff.v1"
+pub const OBS_PROFILE_SCHEMA_VERSION: i64 = 1
+
+pub const OBS_PROFILE_BUCKETS: i64 = 4
+pub const OBS_PROFILE_BUCKET_COUNTS: i64 = 5
+
+pub struct ObsProfileMetadata {
+    pub schema: String,
+    pub schema_version: i64,
+    pub build_id: String,
+    pub build_id_kind: i64,
+    pub platform: String,
+    pub os: String,
+    pub arch: String,
+    pub source_kind: String,
+    pub event_schema: String,
+    pub run_id: String,
+    pub scenario: String,
+}
+
+pub struct ObsProfileSampleCounts {
+    pub total_events: i64,
+    pub dropped_events: i64,
+    pub span_events: i64,
+    pub wait_wake_events: i64,
+    pub mem_events: i64,
+    pub boundary_events: i64,
+    pub latency_samples: i64,
+    pub mem_samples: i64,
+    pub wait_samples: i64,
+}
+
+pub struct ObsProfilePeaks {
+    pub peak_alloc_bytes: i64,
+    pub total_alloc_bytes: i64,
+    pub total_reclaim_bytes: i64,
+    pub peak_retained_bytes: i64,
+    pub arena_escapes: i64,
+    pub quota_crossings: i64,
+    pub pool_misses: i64,
+    pub peak_latency_us: i64,
+    pub peak_wait_us: i64,
+    pub max_boundary_watermark: i64,
+}
+
+pub struct ObsProfileHistogram {
+    pub name: String,
+    pub unit: String,
+    pub sample_count: i64,
+    pub sum: i64,
+    pub min_val: i64,
+    pub max_val: i64,
+    pub bucket_le: [4]i64,
+    pub bucket_counts: [5]i64,
+}
+
+pub struct ObsUncoveredPremise {
+    pub premise: String,
+    pub reason: String,
+}
+
+pub struct ObsProfile {
+    pub metadata: ObsProfileMetadata,
+    pub sample_counts: ObsProfileSampleCounts,
+    pub coverage_status: String,
+    pub window_us: i64,
+    pub peaks: ObsProfilePeaks,
+    pub histograms: DomainVec[ObsProfileHistogram],
+    pub observed_premises: DomainVec[String],
+    pub uncovered_premises: DomainVec[ObsUncoveredPremise],
+}
+
+pub struct ObsProfileScenario {
+    pub name: String,
+    pub min_samples: i64,
+    pub required_premises: DomainVec[String],
+}
+
+pub struct ObsProfileDiffOptions {
+    pub baseline_gate_enabled: bool,
+    pub allow_cross_build: bool,
+    pub min_samples: i64,
+    pub max_peak_growth_pct: i64,
+    pub max_bucket_shift_pct: i64,
+    pub max_drift_pct: i64,
+}
+
+pub struct ObsProfileDiffResult {
+    pub exit_code: i64,
+    pub compatible: bool,
+    pub delta_valid: bool,
+    pub gate_enabled: bool,
+    pub gate_status: String,
+    pub verdict: String,
+    pub json: String,
+    pub text: String,
+}
+
+struct ObsHistogramDiff {
+    name: String,
+    unit: String,
+    base_samples: i64,
+    cand_samples: i64,
+    comparable: bool,
+    bucket_mismatch: bool,
+    shifted: bool,
+    drifted: bool,
+    bucket_le: [4]i64,
+    base_counts: [5]i64,
+    cand_counts: [5]i64,
+    base_share_bps: [5]i64,
+    cand_share_bps: [5]i64,
+    shift_bps: [5]i64,
+    tvd_bps: i64,
+    max_tail_shift_bps: i64,
+    overflow_shift_bps: i64,
+    base_mean: i64,
+    cand_mean: i64,
+    mean_drift_bps: i64,
+}
+
+struct ObsSampleIssue {
+    metric: String,
+    code: String,
+    base_samples: i64,
+    cand_samples: i64,
+    min_samples: i64,
+}
+
+struct ObsPeakDelta {
+    name: String,
+    base_val: i64,
+    cand_val: i64,
+    delta: i64,
+    growth_bps: i64,
+    regressed: bool,
+}
+
+pub fn obs_profile_default_diff_options() -> ObsProfileDiffOptions {
+    return ObsProfileDiffOptions {
+        baseline_gate_enabled: false,
+        allow_cross_build: false,
+        min_samples: 10,
+        max_peak_growth_pct: 15,
+        max_bucket_shift_pct: 10,
+        max_drift_pct: 20,
+    }
+}
+
+pub fn obs_profile_destroy(p: ObsProfile) {
+    p.histograms.drop()
+    p.observed_premises.drop()
+    p.uncovered_premises.drop()
+}
+
+pub fn obs_profile_scenario_destroy(s: ObsProfileScenario) {
+    s.required_premises.drop()
+}
+
+fn obs_prof_clamp_u64(v: u64) -> i64 {
+    if v > 9223372036854775807 { return 9223372036854775807 }
+    return builtin.lossy_to[i64](v)
+}
+
+fn obs_prof_sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > 9223372036854775807 - b { return 9223372036854775807 }
+    if b < 0 && a < -9223372036854775807 - b { return -9223372036854775807 }
+    return a + b
+}
+
+fn obs_prof_sat_sub(a: i64, b: i64) -> i64 {
+    if b == -9223372036854775807 - 1 {
+        return if a >= 0 { 9223372036854775807 } else { a - b }
+    }
+    return obs_prof_sat_add(a, -b)
+}
+
+fn obs_prof_abs(v: i64) -> i64 {
+    if v == -9223372036854775807 - 1 { return 9223372036854775807 }
+    return if v < 0 { -v } else { v }
+}
+
+// Compute (num * 10000) / den safely without signed 64-bit overflow.
+fn obs_prof_bps(num: i64, den: i64) -> i64 {
+    if den == 0 { return 0 }
+    let neg = (num < 0 && den > 0) || (num > 0 && den < 0)
+    let an = obs_prof_abs(num)
+    let ad = obs_prof_abs(den)
+    let mag = if an <= 900000000000000 {
+        (an * 10000) / ad
+    } else {
+        let q = an / ad
+        let r = an % ad
+        let q_part = if q > 922337203685477 { 9223372036854775807 } else { q * 10000 }
+        let raw_r = if r <= 900000000000000 {
+            (r * 10000) / ad
+        } else {
+            let scaled_den = ad / 10000
+            if scaled_den > 0 { r / scaled_den } else { 9999 }
+        }
+        let r_part = if raw_r > 9999 { 9999 } else { raw_r }
+        obs_prof_sat_add(q_part, r_part)
+    }
+    return if neg { -mag } else { mag }
+}
+
+fn obs_prof_push_unique(items: DomainVec[String], value: String) {
+    if value == "" { return }
+    for existing in items {
+        if existing == value { return }
+    }
+    items.push(value)
+}
+
+fn obs_prof_has_string(items: DomainVec[String], value: String) -> bool {
+    for existing in items {
+        if existing == value { return true }
+    }
+    return false
+}
+
+fn obs_prof_push_uncovered(items: DomainVec[ObsUncoveredPremise], premise: String, reason: String) {
+    for existing in items {
+        if existing.premise == premise && existing.reason == reason { return }
+    }
+    items.push(ObsUncoveredPremise { premise: premise, reason: reason })
+}
+
+fn obs_prof_has_uncovered(items: DomainVec[ObsUncoveredPremise], premise: String) -> bool {
+    for existing in items {
+        if existing.premise == premise { return true }
+    }
+    return false
+}
+
+fn obs_prof_hist_new(name: String, unit: String, bounds: [4]i64) -> ObsProfileHistogram {
+    return ObsProfileHistogram {
+        name: name,
+        unit: unit,
+        sample_count: 0,
+        sum: 0,
+        min_val: 0,
+        max_val: 0,
+        bucket_le: bounds,
+        bucket_counts: [0; 5],
+    }
+}
+
+fn obs_prof_hist_record(mut h: ObsProfileHistogram, value: i64) -> ObsProfileHistogram {
+    let v = if value < 0 { 0 } else { value }
+    if h.sample_count == 0 {
+        h.min_val = v
+        h.max_val = v
+    } else {
+        if v < h.min_val { h.min_val = v }
+        if v > h.max_val { h.max_val = v }
+    }
+    h.sample_count = obs_prof_sat_add(h.sample_count, 1)
+    h.sum = obs_prof_sat_add(h.sum, v)
+    let mut placed = false
+    for i in 0..OBS_PROFILE_BUCKETS {
+        if v <= h.bucket_le[i] {
+            h.bucket_counts[i] = obs_prof_sat_add(h.bucket_counts[i], 1)
+            placed = true
+            break
+        }
+    }
+    if !placed {
+        h.bucket_counts[4] = obs_prof_sat_add(h.bucket_counts[4], 1)
+    }
+    return h
+}
+
+fn obs_prof_default_platform(os_name: String, arch_name: String) -> String {
+    if os_name == "" || arch_name == "" { return "" }
+    return os_name + "-" + arch_name
+}
+
+fn obs_prof_split_platform(platform: String, fallback_os: String, fallback_arch: String) -> (String, String) {
+    let n = byte_len(platform)
+    for i in 0..n {
+        if byte_at(platform, i) == 45 {
+            let o = byte_slice(platform, 0, i)
+            let a = byte_slice(platform, i + 1, n)
+            if o != "" && a != "" { return (o, a) }
+        }
+    }
+    return (fallback_os, fallback_arch)
+}
+
+fn obs_prof_finalize_premises(
+    meta: ObsProfileMetadata,
+    counts: ObsProfileSampleCounts,
+    observed: DomainVec[String],
+    uncovered: DomainVec[ObsUncoveredPremise],
+    scenario: Option[ObsProfileScenario],
+) {
+    if meta.build_id == "" {
+        obs_prof_push_uncovered(uncovered, "build_identity", "MISSING_BUILD_ID")
+    } else {
+        obs_prof_push_unique(observed, "build_identity")
+    }
+    if meta.platform == "" || meta.os == "" || meta.arch == "" {
+        obs_prof_push_uncovered(uncovered, "platform_identity", "MISSING_PLATFORM_METADATA")
+    } else {
+        obs_prof_push_unique(observed, "platform_identity")
+    }
+    if counts.dropped_events > 0 {
+        obs_prof_push_uncovered(uncovered, "lossless_capture", "DROPPED_EVENTS")
+    } else if counts.total_events > 0 {
+        obs_prof_push_unique(observed, "lossless_capture")
+    }
+    if counts.latency_samples == 0 {
+        obs_prof_push_uncovered(uncovered, "latency_distribution", "MISSING_SAMPLES")
+    } else {
+        obs_prof_push_unique(observed, "latency_distribution")
+    }
+    if counts.mem_samples == 0 {
+        obs_prof_push_uncovered(uncovered, "memory_allocation_envelope", "MISSING_SAMPLES")
+    } else {
+        obs_prof_push_unique(observed, "memory_allocation_envelope")
+    }
+    if counts.boundary_events == 0 {
+        obs_prof_push_uncovered(uncovered, "boundary_premises", "NO_BOUNDARY_EVENTS")
+    }
+    if let Some(sc) = scenario {
+        for req in sc.required_premises {
+            if !obs_prof_has_string(observed, req) {
+                obs_prof_push_uncovered(uncovered, req, "SCENARIO_PREMISE_UNCOVERED")
+            }
+        }
+        if sc.min_samples > 0 && counts.total_events < sc.min_samples {
+            obs_prof_push_uncovered(uncovered, "scenario_min_samples", "INSUFFICIENT_SAMPLES")
+        }
+    }
+}
+
+pub fn obs_profile_parse_scenario(text: String) -> Result[ObsProfileScenario, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid scenario JSON: expected object") }
+    let mut name = ""
+    let mut min_samples: i64 = 0
+    let required = DomainVec[String].new()
+    while true {
+        let field = cursor.next_object_field() catch {
+            required.drop()
+            return Err("invalid scenario JSON field")
+        }
+        let Some(key) = field else { break }
+        if key == "name" {
+            name = cursor.read_string() catch {
+                required.drop()
+                return Err("invalid scenario.name")
+            }
+        } else if key == "min_samples" {
+            min_samples = cursor.read_i64() catch {
+                required.drop()
+                return Err("invalid scenario.min_samples")
+            }
+            if min_samples < 0 {
+                required.drop()
+                return Err("scenario.min_samples must be non-negative")
+            }
+        } else if key == "required_premises" {
+            cursor.expect_array_start() catch {
+                required.drop()
+                return Err("invalid scenario.required_premises")
+            }
+            while cursor.next_array_elem() catch {
+                required.drop()
+                return Err("invalid scenario.required_premises")
+            } {
+                let item = cursor.read_string() catch {
+                    required.drop()
+                    return Err("invalid scenario.required_premises item")
+                }
+                obs_prof_push_unique(required, item)
+            }
+        } else {
+            cursor.skip_value() catch {
+                required.drop()
+                return Err("invalid scenario JSON value")
+            }
+        }
+    }
+    cursor.expect_eof() catch {
+        required.drop()
+        return Err("trailing content in scenario JSON")
+    }
+    return Ok(ObsProfileScenario {
+        name: name,
+        min_samples: min_samples,
+        required_premises: required,
+    })
+}
+
+pub fn obs_profile_from_kobs(
+    header: ObsProfileKobsHeader,
+    events: DomainVec[ObsProfileKobsRecord],
+    build_override: String,
+    platform_override: String,
+    default_os: String,
+    default_arch: String,
+    scenario: Option[ObsProfileScenario],
+) -> ObsProfile {
+    let base_os = if header.build_id_kind == 2 { "macos" }
+        else if header.build_id_kind == 1 { "linux" }
+        else if header.build_id_kind == 3 { "windows" }
+        else { default_os }
+    let base_arch = if header.machine == 1 { "arm64" }
+        else if header.machine == 2 { "x86_64" }
+        else { default_arch }
+    let build_id = if build_override != "" { build_override } else { header.build_id }
+    let (os_name, arch_name) = if platform_override != "" {
+        obs_prof_split_platform(platform_override, base_os, base_arch)
+    } else {
+        (base_os, base_arch)
+    }
+    let platform = if platform_override != "" { platform_override } else { obs_prof_default_platform(os_name, arch_name) }
+    let scenario_name = match scenario {
+        Some(sc) => sc.name,
+        None => "",
+    }
+    let meta = ObsProfileMetadata {
+        schema: OBS_PROFILE_SCHEMA,
+        schema_version: OBS_PROFILE_SCHEMA_VERSION,
+        build_id: build_id,
+        build_id_kind: obs_prof_clamp_u64(header.build_id_kind),
+        platform: platform,
+        os: os_name,
+        arch: arch_name,
+        source_kind: "kobs",
+        event_schema: "kobs.v2",
+        run_id: header.run_id,
+        scenario: scenario_name,
+    }
+    let mut counts = ObsProfileSampleCounts {
+        total_events: 0,
+        dropped_events: obs_prof_clamp_u64(header.dropped_events),
+        span_events: 0,
+        wait_wake_events: 0,
+        mem_events: 0,
+        boundary_events: 0,
+        latency_samples: 0,
+        mem_samples: 0,
+        wait_samples: 0,
+    }
+    let mut peaks = ObsProfilePeaks {
+        peak_alloc_bytes: 0,
+        total_alloc_bytes: 0,
+        total_reclaim_bytes: 0,
+        peak_retained_bytes: 0,
+        arena_escapes: 0,
+        quota_crossings: 0,
+        pool_misses: 0,
+        peak_latency_us: 0,
+        peak_wait_us: 0,
+        max_boundary_watermark: 0,
+    }
+    let mut lat_hist = obs_prof_hist_new("latency_us", "us", [100, 1000, 10000, 100000])
+    let mut mem_hist = obs_prof_hist_new("alloc_bytes", "bytes", [1024, 16384, 262144, 1048576])
+    let mut wait_hist = obs_prof_hist_new("wait_us", "us", [50, 500, 5000, 50000])
+    let observed = DomainVec[String].new()
+    let uncovered = DomainVec[ObsUncoveredPremise].new()
+    let mut current_retained: i64 = 0
+    let mut start_ticks: u64 = 0
+    let mut end_ticks: u64 = 0
+    let mut have_ticks = false
+
+    for i in 0..events.len() {
+        let ev = events.index_get(i)
+        counts.total_events += 1
+        if !have_ticks {
+            start_ticks = ev.ticks
+            end_ticks = ev.ticks
+            have_ticks = true
+        } else {
+            if ev.ticks < start_ticks { start_ticks = ev.ticks }
+            if ev.ticks > end_ticks { end_ticks = ev.ticks }
+        }
+        let kind = ev.kind
+        if kind == 0x1001 || kind == 0x1002 || (kind >= 0x6001 && kind <= 0x6004) || (kind >= 0x7001 && kind <= 0x7006) {
+            counts.span_events += 1
+            if kind == 0x1002 {
+                let us = obs_prof_clamp_u64(ev.arg0 / 1000)
+                counts.latency_samples += 1
+                lat_hist = obs_prof_hist_record(mut lat_hist, us)
+                if us > peaks.peak_latency_us { peaks.peak_latency_us = us }
+            } else if kind == 0x6002 || kind == 0x7002 {
+                let us = obs_prof_clamp_u64(ev.arg1 / 1000)
+                counts.latency_samples += 1
+                lat_hist = obs_prof_hist_record(mut lat_hist, us)
+                if us > peaks.peak_latency_us { peaks.peak_latency_us = us }
+            }
+        } else if kind >= 0x1003 && kind <= 0x100b {
+            // In .kobs v2, edge arg1 is a generation, never a blocked duration.
+            counts.wait_wake_events += 1
+        } else if kind >= 0x2001 && kind <= 0x2006 {
+            counts.mem_events += 1
+            if kind == 0x2001 {
+                let bytes = obs_prof_clamp_u64(ev.arg1)
+                counts.mem_samples += 1
+                mem_hist = obs_prof_hist_record(mut mem_hist, bytes)
+                if bytes > peaks.peak_alloc_bytes { peaks.peak_alloc_bytes = bytes }
+                peaks.total_alloc_bytes = obs_prof_sat_add(peaks.total_alloc_bytes, bytes)
+                current_retained = obs_prof_sat_add(current_retained, bytes)
+                if current_retained > peaks.peak_retained_bytes { peaks.peak_retained_bytes = current_retained }
+            } else if kind == 0x2002 {
+                peaks.pool_misses += 1
+            } else if kind == 0x2004 {
+                let bytes = obs_prof_clamp_u64(ev.arg1)
+                peaks.total_reclaim_bytes = obs_prof_sat_add(peaks.total_reclaim_bytes, bytes)
+                current_retained = if current_retained > bytes { current_retained - bytes } else { 0 }
+            } else if kind == 0x2005 {
+                peaks.quota_crossings += 1
+            } else if kind == 0x2006 {
+                peaks.arena_escapes += 1
+            }
+        } else if (kind >= 0x3001 && kind <= 0x3004) || kind == 0x4001 || kind == 0x4002 || kind == 0x5001 {
+            counts.boundary_events += 1
+            if kind >= 0x3001 && kind <= 0x3004 {
+                obs_prof_push_unique(observed, "boundary:io")
+            } else if kind == 0x4001 {
+                obs_prof_push_unique(observed, "boundary:fault_trap")
+            } else if kind == 0x4002 {
+                obs_prof_push_unique(observed, "boundary:watchdog_stall")
+            } else {
+                obs_prof_push_unique(observed, f"user_probe:site_{ev.loc_id}")
+            }
+        }
+    }
+
+    let window_us = if have_ticks && header.ticks_per_second > 0 && end_ticks >= start_ticks {
+        let diff = end_ticks - start_ticks
+        let sec = diff / header.ticks_per_second
+        let rem = diff % header.ticks_per_second
+        let rem_us: u64 = if rem <= 18446744073709 {
+            (rem * 1000000) / header.ticks_per_second
+        } else {
+            let divisor = header.ticks_per_second / 1000000
+            if divisor > 0 { rem / divisor } else { 0 }
+        }
+        let us_u64: u64 = if sec > 9223372036854 { 9223372036854775807 } else { sec * 1000000 + rem_us }
+        obs_prof_clamp_u64(us_u64)
+    } else {
+        0
+    }
+    let coverage = if counts.total_events == 0 { "empty" }
+        else if counts.dropped_events > 0 { "partial" }
+        else { "complete" }
+
+    let histograms = DomainVec[ObsProfileHistogram].new()
+    histograms.push(lat_hist)
+    histograms.push(mem_hist)
+    histograms.push(wait_hist)
+    obs_prof_finalize_premises(meta, counts, observed, uncovered, scenario)
+
+    return ObsProfile {
+        metadata: meta,
+        sample_counts: counts,
+        coverage_status: coverage,
+        window_us: window_us,
+        peaks: peaks,
+        histograms: histograms,
+        observed_premises: observed,
+        uncovered_premises: uncovered,
+    }
+}
+
+fn obs_prof_read_i64_array4(cursor: JsonCursor, label: String) -> Result[[4]i64, String] {
+    cursor.expect_array_start() catch { return Err("invalid " + label) }
+    let mut out: [4]i64 = [0; 4]
+    let mut idx = 0
+    while cursor.next_array_elem() catch { return Err("invalid " + label) } {
+        if idx >= 4 { return Err(label + " must contain exactly 4 elements") }
+        let v = cursor.read_i64() catch { return Err("invalid integer in " + label) }
+        if v < 0 { return Err(label + " elements must be non-negative") }
+        out[idx] = v
+        idx += 1
+    }
+    if idx != 4 { return Err(label + " must contain exactly 4 elements") }
+    for i in 1..4 {
+        if out[i] < out[i - 1] { return Err(label + " bounds must be non-decreasing") }
+    }
+    return Ok(out)
+}
+
+fn obs_prof_read_i64_array5(cursor: JsonCursor, label: String) -> Result[[5]i64, String] {
+    cursor.expect_array_start() catch { return Err("invalid " + label) }
+    let mut out: [5]i64 = [0; 5]
+    let mut idx = 0
+    while cursor.next_array_elem() catch { return Err("invalid " + label) } {
+        if idx >= 5 { return Err(label + " must contain exactly 5 elements") }
+        let v = cursor.read_i64() catch { return Err("invalid integer in " + label) }
+        if v < 0 { return Err(label + " elements must be non-negative") }
+        out[idx] = v
+        idx += 1
+    }
+    if idx != 5 { return Err(label + " must contain exactly 5 elements") }
+    return Ok(out)
+}
+
+// Parse an RFC-0031 `.kova-capsule` (`kova.causal-slice/1`) JSON into a canonical `ObsProfile`.
+pub fn obs_profile_from_capsule_json(
+    text: String,
+    build_override: String,
+    platform_override: String,
+    default_os: String,
+    default_arch: String,
+    scenario: Option[ObsProfileScenario],
+) -> Result[ObsProfile, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid .kova-capsule JSON: expected object") }
+
+    let mut schema = ""
+    let mut build_id = ""
+    let mut cap_platform = ""
+    let mut cap_os = ""
+    let mut cap_arch = ""
+    let mut run_id = ""
+    let mut dropped_events: i64 = 0
+
+    let mut counts = ObsProfileSampleCounts {
+        total_events: 0,
+        dropped_events: 0,
+        span_events: 0,
+        wait_wake_events: 0,
+        mem_events: 0,
+        boundary_events: 0,
+        latency_samples: 0,
+        mem_samples: 0,
+        wait_samples: 0,
+    }
+    let mut peaks = ObsProfilePeaks {
+        peak_alloc_bytes: 0,
+        total_alloc_bytes: 0,
+        total_reclaim_bytes: 0,
+        peak_retained_bytes: 0,
+        arena_escapes: 0,
+        quota_crossings: 0,
+        pool_misses: 0,
+        peak_latency_us: 0,
+        peak_wait_us: 0,
+        max_boundary_watermark: 0,
+    }
+    let mut lat_hist = obs_prof_hist_new("latency_us", "us", [100, 1000, 10000, 100000])
+    let mut mem_hist = obs_prof_hist_new("alloc_bytes", "bytes", [1024, 16384, 262144, 1048576])
+    let mut wait_hist = obs_prof_hist_new("wait_us", "us", [50, 500, 5000, 50000])
+    let extra_hists = DomainVec[ObsProfileHistogram].new()
+    let observed = DomainVec[String].new()
+    let uncovered = DomainVec[ObsUncoveredPremise].new()
+    let mut current_retained: i64 = 0
+    let mut min_ns: i64 = 0
+    let mut max_ns: i64 = 0
+    let mut have_ns = false
+
+    while true {
+        let field = cursor.next_object_field() catch {
+            extra_hists.drop(); observed.drop(); uncovered.drop()
+            return Err("invalid .kova-capsule JSON field")
+        }
+        let Some(key) = field else { break }
+        if key == "schema" {
+            schema = cursor.read_string() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule schema")
+            }
+        } else if key == "build_id" {
+            build_id = cursor.read_string() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule build_id")
+            }
+        } else if key == "platform" {
+            cap_platform = cursor.read_string() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule platform")
+            }
+        } else if key == "metadata" {
+            cursor.expect_object_start() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule metadata")
+            }
+            while true {
+                let mf = cursor.next_object_field() catch {
+                    extra_hists.drop(); observed.drop(); uncovered.drop()
+                    return Err("invalid capsule metadata field")
+                }
+                let Some(mkey) = mf else { break }
+                if mkey == "build_id" {
+                    build_id = cursor.read_string() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid metadata.build_id")
+                    }
+                } else if mkey == "platform" {
+                    cap_platform = cursor.read_string() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid metadata.platform")
+                    }
+                } else if mkey == "os" {
+                    cap_os = cursor.read_string() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid metadata.os")
+                    }
+                } else if mkey == "arch" {
+                    cap_arch = cursor.read_string() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid metadata.arch")
+                    }
+                } else if mkey == "run_id" {
+                    run_id = cursor.read_string() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid metadata.run_id")
+                    }
+                } else {
+                    cursor.skip_value() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid metadata value")
+                    }
+                }
+            }
+        } else if key == "header" {
+            cursor.expect_object_start() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule header")
+            }
+            while true {
+                let hf = cursor.next_object_field() catch {
+                    extra_hists.drop(); observed.drop(); uncovered.drop()
+                    return Err("invalid capsule header field")
+                }
+                let Some(hkey) = hf else { break }
+                if hkey == "dropped_before_freeze" {
+                    let d = cursor.read_i64() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid header.dropped_before_freeze")
+                    }
+                    if d < 0 {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("header.dropped_before_freeze must be non-negative")
+                    }
+                    dropped_events = d
+                } else if hkey == "slice_id" {
+                    let sid = cursor.read_u64() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid header.slice_id")
+                    }
+                    if run_id == "" { run_id = f"slice-{sid}" }
+                } else if hkey == "build_id" {
+                    let b = cursor.read_string() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid header.build_id")
+                    }
+                    if build_id == "" { build_id = b }
+                } else if hkey == "platform" {
+                    let p = cursor.read_string() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid header.platform")
+                    }
+                    if cap_platform == "" { cap_platform = p }
+                } else {
+                    cursor.skip_value() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid header value")
+                    }
+                }
+            }
+        } else if key == "events" {
+            cursor.expect_array_start() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule events array")
+            }
+            while cursor.next_array_elem() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule events element")
+            } {
+                cursor.expect_object_start() catch {
+                    extra_hists.drop(); observed.drop(); uncovered.drop()
+                    return Err("invalid capsule event object")
+                }
+                let mut ev_kind = ""
+                let mut ev_op = ""
+                let mut ev_label = ""
+                let mut ev_mono_ns: i64 = 0
+                let mut ev_has_mono = false
+                let mut ev_arg0: u64 = 0
+                let mut ev_arg1: u64 = 0
+                let mut ev_value_i64: i64 = 0
+                while true {
+                    let ef = cursor.next_object_field() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid capsule event field")
+                    }
+                    let Some(ekey) = ef else { break }
+                    if ekey == "kind" {
+                        ev_kind = cursor.read_string() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event.kind")
+                        }
+                    } else if ekey == "op" {
+                        ev_op = cursor.read_string() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event.op")
+                        }
+                    } else if ekey == "label" {
+                        ev_label = cursor.read_string() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event.label")
+                        }
+                    } else if ekey == "mono_ns" {
+                        let mono_u: u64 = cursor.read_u64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event.mono_ns")
+                        }
+                        ev_mono_ns = obs_prof_clamp_u64(mono_u)
+                        ev_has_mono = true
+                    } else if ekey == "arg0" {
+                        ev_arg0 = cursor.read_u64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event.arg0")
+                        }
+                    } else if ekey == "arg1" {
+                        ev_arg1 = cursor.read_u64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event.arg1")
+                        }
+                    } else if ekey == "value_i64" {
+                        ev_value_i64 = cursor.read_i64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event.value_i64")
+                        }
+                    } else {
+                        cursor.skip_value() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid event value")
+                        }
+                    }
+                }
+                counts.total_events += 1
+                if ev_has_mono {
+                    if !have_ns {
+                        min_ns = ev_mono_ns
+                        max_ns = ev_mono_ns
+                        have_ns = true
+                    } else {
+                        if ev_mono_ns < min_ns { min_ns = ev_mono_ns }
+                        if ev_mono_ns > max_ns { max_ns = ev_mono_ns }
+                    }
+                }
+                if ev_kind == "SPAN" {
+                    counts.span_events += 1
+                    if ev_op == "exit" {
+                        let us = obs_prof_clamp_u64(ev_arg0 / 1000)
+                        counts.latency_samples += 1
+                        lat_hist = obs_prof_hist_record(mut lat_hist, us)
+                        if us > peaks.peak_latency_us { peaks.peak_latency_us = us }
+                    }
+                } else if ev_kind == "WAIT_WAKE" {
+                    counts.wait_wake_events += 1
+                    if ev_op == "wake" {
+                        let wait_us = obs_prof_clamp_u64(ev_arg1 / 1000)
+                        counts.wait_samples += 1
+                        wait_hist = obs_prof_hist_record(mut wait_hist, wait_us)
+                        if wait_us > peaks.peak_wait_us { peaks.peak_wait_us = wait_us }
+                    }
+                } else if ev_kind == "MEM" {
+                    counts.mem_events += 1
+                    if ev_op == "alloc" {
+                        let bytes = obs_prof_clamp_u64(ev_arg0)
+                        counts.mem_samples += 1
+                        mem_hist = obs_prof_hist_record(mut mem_hist, bytes)
+                        if bytes > peaks.peak_alloc_bytes { peaks.peak_alloc_bytes = bytes }
+                        peaks.total_alloc_bytes = obs_prof_sat_add(peaks.total_alloc_bytes, bytes)
+                        current_retained = obs_prof_sat_add(current_retained, bytes)
+                        if current_retained > peaks.peak_retained_bytes { peaks.peak_retained_bytes = current_retained }
+                    } else if ev_op == "reclaim" {
+                        let bytes = obs_prof_clamp_u64(ev_arg0)
+                        peaks.total_reclaim_bytes = obs_prof_sat_add(peaks.total_reclaim_bytes, bytes)
+                        current_retained = if current_retained > bytes { current_retained - bytes } else { 0 }
+                    } else if ev_op == "arena_escape" {
+                        peaks.arena_escapes += 1
+                    } else if ev_op == "quota_cross" {
+                        peaks.quota_crossings += 1
+                    }
+                } else if ev_kind == "BOUNDARY" {
+                    counts.boundary_events += 1
+                    if ev_op == "trusted_premise" {
+                        obs_prof_push_unique(observed, if ev_label != "" { "trusted_premise:" + ev_label } else { "trusted_premise" })
+                    } else if ev_op == "budget_watermark" {
+                        obs_prof_push_unique(observed, if ev_label != "" { "budget_watermark:" + ev_label } else { "budget_watermark" })
+                        let wm_u = obs_prof_clamp_u64(ev_arg0)
+                        let wm = if wm_u > 0 { wm_u } else if ev_value_i64 > 0 { ev_value_i64 } else { 0 }
+                        if wm > peaks.max_boundary_watermark { peaks.max_boundary_watermark = wm }
+                    } else if ev_op == "user_probe" {
+                        obs_prof_push_unique(observed, if ev_label != "" { "user_probe:" + ev_label } else { "user_probe" })
+                    } else {
+                        let tag = if ev_label != "" { "boundary:" + ev_op + ":" + ev_label } else { "boundary:" + ev_op }
+                        obs_prof_push_unique(observed, tag)
+                    }
+                }
+            }
+        } else if key == "map_snapshots" {
+            cursor.expect_array_start() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule map_snapshots")
+            }
+            while cursor.next_array_elem() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid capsule map_snapshots element")
+            } {
+                cursor.expect_object_start() catch {
+                    extra_hists.drop(); observed.drop(); uncovered.drop()
+                    return Err("invalid map_snapshot object")
+                }
+                let mut m_name = ""
+                let mut m_kind: i64 = -1
+                let mut m_count: i64 = 0
+                let mut m_sum: i64 = 0
+                let mut m_min: i64 = 0
+                let mut m_max: i64 = 0
+                let mut m_le: [4]i64 = [0; 4]
+                let mut m_bc: [5]i64 = [0; 5]
+                let mut has_le = false
+                let mut has_bc = false
+                while true {
+                    let sf = cursor.next_object_field() catch {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("invalid map_snapshot field")
+                    }
+                    let Some(skey) = sf else { break }
+                    if skey == "name" {
+                        m_name = cursor.read_string() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid map_snapshot.name")
+                        }
+                    } else if skey == "metric_kind" {
+                        m_kind = cursor.read_i64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid map_snapshot.metric_kind")
+                        }
+                    } else if skey == "count" {
+                        m_count = cursor.read_i64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid map_snapshot.count")
+                        }
+                        if m_count < 0 {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("map_snapshot.count must be non-negative")
+                        }
+                    } else if skey == "sum" {
+                        m_sum = cursor.read_i64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid map_snapshot.sum")
+                        }
+                    } else if skey == "min" {
+                        m_min = cursor.read_i64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid map_snapshot.min")
+                        }
+                    } else if skey == "max" {
+                        m_max = cursor.read_i64() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid map_snapshot.max")
+                        }
+                    } else if skey == "bucket_le" {
+                        m_le = obs_prof_read_i64_array4(cursor, "map_snapshot.bucket_le") catch err {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err(err)
+                        }
+                        has_le = true
+                    } else if skey == "bucket_counts" {
+                        m_bc = obs_prof_read_i64_array5(cursor, "map_snapshot.bucket_counts") catch err {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err(err)
+                        }
+                        has_bc = true
+                    } else {
+                        cursor.skip_value() catch {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("invalid map_snapshot value")
+                        }
+                    }
+                }
+                if m_kind == 2 && m_name != "" && has_le && has_bc {
+                    let mut bc_sum: i64 = 0
+                    for bi in 0..5 {
+                        if m_bc[bi] > 9223372036854775807 - bc_sum {
+                            extra_hists.drop(); observed.drop(); uncovered.drop()
+                            return Err("map_snapshot bucket_counts sum overflow")
+                        }
+                        bc_sum += m_bc[bi]
+                    }
+                    if bc_sum != m_count {
+                        extra_hists.drop(); observed.drop(); uncovered.drop()
+                        return Err("map_snapshot bucket_counts sum does not match count")
+                    }
+                    extra_hists.push(ObsProfileHistogram {
+                        name: m_name,
+                        unit: "custom",
+                        sample_count: m_count,
+                        sum: m_sum,
+                        min_val: m_min,
+                        max_val: m_max,
+                        bucket_le: m_le,
+                        bucket_counts: m_bc,
+                    })
+                }
+            }
+        } else {
+            cursor.skip_value() catch {
+                extra_hists.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid .kova-capsule value")
+            }
+        }
+    }
+    cursor.expect_eof() catch {
+        extra_hists.drop(); observed.drop(); uncovered.drop()
+        return Err("trailing content in .kova-capsule JSON")
+    }
+    if schema != "kova.causal-slice/1" {
+        extra_hists.drop(); observed.drop(); uncovered.drop()
+        return Err("unsupported capsule schema: expected kova.causal-slice/1")
+    }
+
+    counts.dropped_events = dropped_events
+    let final_build = if build_override != "" { build_override } else { build_id }
+    let fallback_os = if cap_os != "" { cap_os } else { default_os }
+    let fallback_arch = if cap_arch != "" { cap_arch } else { default_arch }
+    let chosen_platform = if platform_override != "" { platform_override } else if cap_platform != "" { cap_platform } else { obs_prof_default_platform(fallback_os, fallback_arch) }
+    let (final_os, final_arch) = obs_prof_split_platform(chosen_platform, fallback_os, fallback_arch)
+    let scenario_name = match scenario {
+        Some(sc) => sc.name,
+        None => "",
+    }
+    let meta = ObsProfileMetadata {
+        schema: OBS_PROFILE_SCHEMA,
+        schema_version: OBS_PROFILE_SCHEMA_VERSION,
+        build_id: final_build,
+        build_id_kind: if final_build == "" { 0 } else { 4 },
+        platform: chosen_platform,
+        os: final_os,
+        arch: final_arch,
+        source_kind: "kova-capsule",
+        event_schema: "rfc-0031.v1",
+        run_id: run_id,
+        scenario: scenario_name,
+    }
+    let window_us = if have_ns && max_ns >= min_ns { (max_ns - min_ns) / 1000 } else { 0 }
+    let coverage = if counts.total_events == 0 && extra_hists.len() == 0 { "empty" }
+        else if counts.dropped_events > 0 { "partial" }
+        else { "complete" }
+
+    let histograms = DomainVec[ObsProfileHistogram].new()
+    histograms.push(lat_hist)
+    histograms.push(mem_hist)
+    histograms.push(wait_hist)
+    for i in 0..extra_hists.len() {
+        let eh = extra_hists.index_get(i)
+        let mut matched_idx = -1
+        for j in 0..histograms.len() {
+            if histograms.index_get(j).name == eh.name { matched_idx = j; break }
+        }
+        if matched_idx >= 0 {
+            if histograms.index_get(matched_idx).sample_count == 0 && eh.sample_count > 0 {
+                histograms.set(matched_idx, eh)
+                if eh.name == "latency_us" { counts.latency_samples = eh.sample_count }
+                else if eh.name == "alloc_bytes" { counts.mem_samples = eh.sample_count }
+                else if eh.name == "wait_us" { counts.wait_samples = eh.sample_count }
+            }
+        } else {
+            histograms.push(eh)
+        }
+    }
+    extra_hists.drop()
+    obs_prof_finalize_premises(meta, counts, observed, uncovered, scenario)
+
+    return Ok(ObsProfile {
+        metadata: meta,
+        sample_counts: counts,
+        coverage_status: coverage,
+        window_us: window_us,
+        peaks: peaks,
+        histograms: histograms,
+        observed_premises: observed,
+        uncovered_premises: uncovered,
+    })
+}
+
+pub fn obs_profile_render_json(p: ObsProfile) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", p.metadata.schema)
+    jb.field_i64("schema_version", p.metadata.schema_version)
+
+    jb.begin_field_object("metadata")
+    jb.field_str("build_id", p.metadata.build_id)
+    jb.field_i64("build_id_kind", p.metadata.build_id_kind)
+    jb.field_str("platform", p.metadata.platform)
+    jb.field_str("os", p.metadata.os)
+    jb.field_str("arch", p.metadata.arch)
+    jb.field_str("source_kind", p.metadata.source_kind)
+    jb.field_str("event_schema", p.metadata.event_schema)
+    jb.field_str("run_id", p.metadata.run_id)
+    jb.field_str("scenario", p.metadata.scenario)
+    jb.end_object()
+
+    jb.begin_field_object("sample_counts")
+    jb.field_i64("total_events", p.sample_counts.total_events)
+    jb.field_i64("dropped_events", p.sample_counts.dropped_events)
+    jb.field_i64("span_events", p.sample_counts.span_events)
+    jb.field_i64("wait_wake_events", p.sample_counts.wait_wake_events)
+    jb.field_i64("mem_events", p.sample_counts.mem_events)
+    jb.field_i64("boundary_events", p.sample_counts.boundary_events)
+    jb.field_i64("latency_samples", p.sample_counts.latency_samples)
+    jb.field_i64("mem_samples", p.sample_counts.mem_samples)
+    jb.field_i64("wait_samples", p.sample_counts.wait_samples)
+    jb.end_object()
+
+    jb.begin_field_object("coverage")
+    jb.field_str("status", p.coverage_status)
+    jb.field_i64("window_us", p.window_us)
+    jb.end_object()
+
+    jb.begin_field_object("peaks")
+    jb.field_i64("peak_alloc_bytes", p.peaks.peak_alloc_bytes)
+    jb.field_i64("total_alloc_bytes", p.peaks.total_alloc_bytes)
+    jb.field_i64("total_reclaim_bytes", p.peaks.total_reclaim_bytes)
+    jb.field_i64("peak_retained_bytes", p.peaks.peak_retained_bytes)
+    jb.field_i64("arena_escapes", p.peaks.arena_escapes)
+    jb.field_i64("quota_crossings", p.peaks.quota_crossings)
+    jb.field_i64("pool_misses", p.peaks.pool_misses)
+    jb.field_i64("peak_latency_us", p.peaks.peak_latency_us)
+    jb.field_i64("peak_wait_us", p.peaks.peak_wait_us)
+    jb.field_i64("max_boundary_watermark", p.peaks.max_boundary_watermark)
+    jb.end_object()
+
+    jb.begin_field_array("histograms")
+    for i in 0..p.histograms.len() {
+        let h = p.histograms.index_get(i)
+        jb.begin_object()
+        jb.field_str("name", h.name)
+        jb.field_str("unit", h.unit)
+        jb.field_i64("sample_count", h.sample_count)
+        jb.field_i64("sum", h.sum)
+        jb.field_i64("min", h.min_val)
+        jb.field_i64("max", h.max_val)
+        jb.begin_field_array("bucket_le")
+        for bi in 0..4 { jb.elem_i64(h.bucket_le[bi]) }
+        jb.end_array()
+        jb.begin_field_array("bucket_counts")
+        for bi in 0..5 { jb.elem_i64(h.bucket_counts[bi]) }
+        jb.end_array()
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_object("premises")
+    jb.begin_field_array("observed")
+    for item in p.observed_premises { jb.elem_str(item) }
+    jb.end_array()
+    jb.begin_field_array("uncovered")
+    for item in p.uncovered_premises {
+        jb.begin_object()
+        jb.field_str("premise", item.premise)
+        jb.field_str("reason", item.reason)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+
+    jb.begin_field_object("baseline_gate")
+    jb.field_bool("enabled", false)
+    jb.field_str("status", "NOT_CHECKED")
+    jb.field_str("reason", "BASELINE_GATE_DISABLED")
+    jb.end_object()
+
+    jb.end_object()
+    return jb.finish()
+}
+
+pub fn obs_profile_render_text(p: ObsProfile) -> String {
+    let mut out = f"profile schema={p.metadata.schema} v{p.metadata.schema_version} source={p.metadata.source_kind} ({p.metadata.event_schema})\n"
+    out = out + f"  build_id={p.metadata.build_id} platform={p.metadata.platform} coverage={p.coverage_status} window_us={p.window_us}\n"
+    out = out + f"  samples total={p.sample_counts.total_events} dropped={p.sample_counts.dropped_events} span={p.sample_counts.span_events} wait={p.sample_counts.wait_wake_events} mem={p.sample_counts.mem_events} boundary={p.sample_counts.boundary_events}\n"
+    out = out + f"  peaks alloc_b={p.peaks.peak_alloc_bytes} retained_b={p.peaks.peak_retained_bytes} latency_us={p.peaks.peak_latency_us} wait_us={p.peaks.peak_wait_us} escapes={p.peaks.arena_escapes} quota={p.peaks.quota_crossings}\n"
+    for i in 0..p.histograms.len() {
+        let h = p.histograms.index_get(i)
+        out = out + f"  histogram {h.name} ({h.unit}) n={h.sample_count} min={h.min_val} max={h.max_val} le=[{h.bucket_le[0]},{h.bucket_le[1]},{h.bucket_le[2]},{h.bucket_le[3]}] counts=[{h.bucket_counts[0]},{h.bucket_counts[1]},{h.bucket_counts[2]},{h.bucket_counts[3]},{h.bucket_counts[4]}]\n"
+    }
+    out = out + f"  premises observed={p.observed_premises.len()} uncovered={p.uncovered_premises.len()}\n"
+    for item in p.uncovered_premises {
+        out = out + f"    uncovered {item.premise}: {item.reason}\n"
+    }
+    out = out + "  baseline_gate enabled=false status=NOT_CHECKED (BASELINE_GATE_DISABLED)"
+    return out
+}
+
+pub fn obs_profile_parse_json(text: String) -> Result[ObsProfile, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid profile JSON: expected object") }
+
+    let mut meta = ObsProfileMetadata {
+        schema: "",
+        schema_version: 0,
+        build_id: "",
+        build_id_kind: 0,
+        platform: "",
+        os: "",
+        arch: "",
+        source_kind: "",
+        event_schema: "",
+        run_id: "",
+        scenario: "",
+    }
+    let mut counts = ObsProfileSampleCounts {
+        total_events: 0,
+        dropped_events: 0,
+        span_events: 0,
+        wait_wake_events: 0,
+        mem_events: 0,
+        boundary_events: 0,
+        latency_samples: 0,
+        mem_samples: 0,
+        wait_samples: 0,
+    }
+    let mut peaks = ObsProfilePeaks {
+        peak_alloc_bytes: 0,
+        total_alloc_bytes: 0,
+        total_reclaim_bytes: 0,
+        peak_retained_bytes: 0,
+        arena_escapes: 0,
+        quota_crossings: 0,
+        pool_misses: 0,
+        peak_latency_us: 0,
+        peak_wait_us: 0,
+        max_boundary_watermark: 0,
+    }
+    let mut coverage_status = "empty"
+    let mut window_us: i64 = 0
+    let histograms = DomainVec[ObsProfileHistogram].new()
+    let observed = DomainVec[String].new()
+    let uncovered = DomainVec[ObsUncoveredPremise].new()
+
+    while true {
+        let field = cursor.next_object_field() catch {
+            histograms.drop(); observed.drop(); uncovered.drop()
+            return Err("invalid profile JSON field")
+        }
+        let Some(key) = field else { break }
+        if key == "schema" {
+            meta.schema = cursor.read_string() catch {
+                histograms.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid profile.schema")
+            }
+        } else if key == "schema_version" {
+            meta.schema_version = cursor.read_i64() catch {
+                histograms.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid profile.schema_version")
+            }
+        } else if key == "metadata" {
+            cursor.expect_object_start() catch {
+                histograms.drop(); observed.drop(); uncovered.drop()
+                return Err("invalid profile.metadata")
+            }
+            while true {
+                let mf = cursor.next_object_field() catch {
+                    histograms.drop(); observed.drop(); uncovered.drop()
+                    return Err("invalid profile.metadata field")
+                }
+                let Some(mkey) = mf else { break }
+                if mkey == "build_id" {
+                    meta.build_id = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.build_id") }
+                } else if mkey == "build_id_kind" {
+                    meta.build_id_kind = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.build_id_kind") }
+                } else if mkey == "platform" {
+                    meta.platform = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.platform") }
+                } else if mkey == "os" {
+                    meta.os = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.os") }
+                } else if mkey == "arch" {
+                    meta.arch = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.arch") }
+                } else if mkey == "source_kind" {
+                    meta.source_kind = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.source_kind") }
+                } else if mkey == "event_schema" {
+                    meta.event_schema = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.event_schema") }
+                } else if mkey == "run_id" {
+                    meta.run_id = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.run_id") }
+                } else if mkey == "scenario" {
+                    meta.scenario = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata.scenario") }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid metadata value") }
+                }
+            }
+        } else if key == "sample_counts" {
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid profile.sample_counts") }
+            while true {
+                let sf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid sample_counts field") }
+                let Some(skey) = sf else { break }
+                if skey == "total_events" || skey == "dropped_events" || skey == "span_events" ||
+                    skey == "wait_wake_events" || skey == "mem_events" || skey == "boundary_events" ||
+                    skey == "latency_samples" || skey == "mem_samples" || skey == "wait_samples" {
+                    let v = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid sample_counts integer") }
+                    if v < 0 { histograms.drop(); observed.drop(); uncovered.drop(); return Err("sample_counts must be non-negative") }
+                    if skey == "total_events" { counts.total_events = v }
+                    else if skey == "dropped_events" { counts.dropped_events = v }
+                    else if skey == "span_events" { counts.span_events = v }
+                    else if skey == "wait_wake_events" { counts.wait_wake_events = v }
+                    else if skey == "mem_events" { counts.mem_events = v }
+                    else if skey == "boundary_events" { counts.boundary_events = v }
+                    else if skey == "latency_samples" { counts.latency_samples = v }
+                    else if skey == "mem_samples" { counts.mem_samples = v }
+                    else if skey == "wait_samples" { counts.wait_samples = v }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid sample_counts value") }
+                }
+            }
+        } else if key == "coverage" {
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid profile.coverage") }
+            while true {
+                let cf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid coverage field") }
+                let Some(ckey) = cf else { break }
+                if ckey == "status" {
+                    coverage_status = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid coverage.status") }
+                } else if ckey == "window_us" {
+                    window_us = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid coverage.window_us") }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid coverage value") }
+                }
+            }
+        } else if key == "peaks" {
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid profile.peaks") }
+            while true {
+                let pf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid peaks field") }
+                let Some(pkey) = pf else { break }
+                if pkey == "peak_alloc_bytes" || pkey == "total_alloc_bytes" || pkey == "total_reclaim_bytes" ||
+                    pkey == "peak_retained_bytes" || pkey == "arena_escapes" || pkey == "quota_crossings" ||
+                    pkey == "pool_misses" || pkey == "peak_latency_us" || pkey == "peak_wait_us" ||
+                    pkey == "max_boundary_watermark" {
+                    let v = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid peaks integer") }
+                    if v < 0 { histograms.drop(); observed.drop(); uncovered.drop(); return Err("peaks must be non-negative") }
+                    if pkey == "peak_alloc_bytes" { peaks.peak_alloc_bytes = v }
+                    else if pkey == "total_alloc_bytes" { peaks.total_alloc_bytes = v }
+                    else if pkey == "total_reclaim_bytes" { peaks.total_reclaim_bytes = v }
+                    else if pkey == "peak_retained_bytes" { peaks.peak_retained_bytes = v }
+                    else if pkey == "arena_escapes" { peaks.arena_escapes = v }
+                    else if pkey == "quota_crossings" { peaks.quota_crossings = v }
+                    else if pkey == "pool_misses" { peaks.pool_misses = v }
+                    else if pkey == "peak_latency_us" { peaks.peak_latency_us = v }
+                    else if pkey == "peak_wait_us" { peaks.peak_wait_us = v }
+                    else if pkey == "max_boundary_watermark" { peaks.max_boundary_watermark = v }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid peaks value") }
+                }
+            }
+        } else if key == "histograms" {
+            cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid profile.histograms") }
+            while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histograms element") } {
+                cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram object") }
+                let mut h = obs_prof_hist_new("", "", [0; 4])
+                let mut has_le = false
+                let mut has_bc = false
+                while true {
+                    let hf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram field") }
+                    let Some(hkey) = hf else { break }
+                    if hkey == "name" {
+                        h.name = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram.name") }
+                    } else if hkey == "unit" {
+                        h.unit = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram.unit") }
+                    } else if hkey == "sample_count" {
+                        h.sample_count = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram.sample_count") }
+                        if h.sample_count < 0 { histograms.drop(); observed.drop(); uncovered.drop(); return Err("histogram.sample_count must be non-negative") }
+                    } else if hkey == "sum" {
+                        h.sum = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram.sum") }
+                    } else if hkey == "min" {
+                        h.min_val = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram.min") }
+                    } else if hkey == "max" {
+                        h.max_val = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram.max") }
+                    } else if hkey == "bucket_le" {
+                        h.bucket_le = obs_prof_read_i64_array4(cursor, "histogram.bucket_le") catch err {
+                            histograms.drop(); observed.drop(); uncovered.drop(); return Err(err)
+                        }
+                        has_le = true
+                    } else if hkey == "bucket_counts" {
+                        h.bucket_counts = obs_prof_read_i64_array5(cursor, "histogram.bucket_counts") catch err {
+                            histograms.drop(); observed.drop(); uncovered.drop(); return Err(err)
+                        }
+                        has_bc = true
+                    } else {
+                        cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid histogram value") }
+                    }
+                }
+                if h.name == "" || !has_le || !has_bc {
+                    histograms.drop(); observed.drop(); uncovered.drop()
+                    return Err("histogram requires name, bucket_le, and bucket_counts")
+                }
+                let mut bc_sum: i64 = 0
+                for bi in 0..5 {
+                    if h.bucket_counts[bi] > 9223372036854775807 - bc_sum {
+                        histograms.drop(); observed.drop(); uncovered.drop()
+                        return Err("histogram bucket_counts sum overflow")
+                    }
+                    bc_sum += h.bucket_counts[bi]
+                }
+                if bc_sum != h.sample_count {
+                    histograms.drop(); observed.drop(); uncovered.drop()
+                    return Err("histogram bucket_counts sum does not match sample_count")
+                }
+                for prior in 0..histograms.len() {
+                    if histograms.index_get(prior).name == h.name {
+                        histograms.drop(); observed.drop(); uncovered.drop()
+                        return Err("duplicate histogram name: " + h.name)
+                    }
+                }
+                histograms.push(h)
+            }
+        } else if key == "premises" {
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid profile.premises") }
+            while true {
+                let pf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid premises field") }
+                let Some(pkey) = pf else { break }
+                if pkey == "observed" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid premises.observed") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid premises.observed element") } {
+                        let item = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid premises.observed string") }
+                        obs_prof_push_unique(observed, item)
+                    }
+                } else if pkey == "uncovered" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid premises.uncovered") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid premises.uncovered element") } {
+                        cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid uncovered premise object") }
+                        let mut pr = ""
+                        let mut rs = ""
+                        while true {
+                            let uf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid uncovered premise field") }
+                            let Some(ukey) = uf else { break }
+                            if ukey == "premise" {
+                                pr = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid uncovered.premise") }
+                            } else if ukey == "reason" {
+                                rs = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid uncovered.reason") }
+                            } else {
+                                cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid uncovered value") }
+                            }
+                        }
+                        if pr != "" { obs_prof_push_uncovered(uncovered, pr, rs) }
+                    }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid premises value") }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); return Err("invalid profile JSON value") }
+        }
+    }
+    cursor.expect_eof() catch {
+        histograms.drop(); observed.drop(); uncovered.drop()
+        return Err("trailing content in profile JSON")
+    }
+
+    return Ok(ObsProfile {
+        metadata: meta,
+        sample_counts: counts,
+        coverage_status: coverage_status,
+        window_us: window_us,
+        peaks: peaks,
+        histograms: histograms,
+        observed_premises: observed,
+        uncovered_premises: uncovered,
+    })
+}
+
+fn obs_prof_find_hist(items: DomainVec[ObsProfileHistogram], name: String) -> Option[ObsProfileHistogram] {
+    for i in 0..items.len() {
+        let h = items.index_get(i)
+        if h.name == name { return Some(h) }
+    }
+    return None
+}
+
+fn obs_prof_bounds_match(a: [4]i64, b: [4]i64) -> bool {
+    for i in 0..4 {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn obs_prof_peak_delta(name: String, base_val: i64, cand_val: i64, max_growth_bps: i64, strict_zero: bool) -> ObsPeakDelta {
+    let delta = obs_prof_sat_sub(cand_val, base_val)
+    let growth_bps = if base_val > 0 { obs_prof_bps(delta, base_val) } else if cand_val > 0 { 10000 } else { 0 }
+    let regressed = if strict_zero {
+        delta > 0 && (base_val == 0 || growth_bps > max_growth_bps)
+    } else {
+        delta > 0 && base_val > 0 && growth_bps > max_growth_bps
+    }
+    return ObsPeakDelta {
+        name: name,
+        base_val: base_val,
+        cand_val: cand_val,
+        delta: delta,
+        growth_bps: growth_bps,
+        regressed: regressed,
+    }
+}
+
+pub fn obs_profile_diff(baseline: ObsProfile, candidate: ObsProfile, opts: ObsProfileDiffOptions) -> ObsProfileDiffResult {
+    let min_samples = if opts.min_samples < 1 { 1 } else { opts.min_samples }
+    let max_peak_bps = opts.max_peak_growth_pct * 100
+    let max_bucket_bps = opts.max_bucket_shift_pct * 100
+    let max_drift_bps = opts.max_drift_pct * 100
+
+    let findings = DomainVec[String].new()
+    defer findings.drop()
+    let mismatch_reasons = DomainVec[String].new()
+    defer mismatch_reasons.drop()
+    let sample_issues = DomainVec[ObsSampleIssue].new()
+    defer sample_issues.drop()
+    let peak_deltas = DomainVec[ObsPeakDelta].new()
+    defer peak_deltas.drop()
+    let hist_diffs = DomainVec[ObsHistogramDiff].new()
+    defer hist_diffs.drop()
+    let drift_reasons = DomainVec[String].new()
+    defer drift_reasons.drop()
+    let dropped_premises = DomainVec[String].new()
+    defer dropped_premises.drop()
+    let new_uncovered = DomainVec[String].new()
+    defer new_uncovered.drop()
+    let new_premises = DomainVec[String].new()
+    defer new_premises.drop()
+
+    // 1. Compatibility & version mismatch check FIRST (never emit bogus deterministic deltas).
+    if baseline.metadata.schema != OBS_PROFILE_SCHEMA || candidate.metadata.schema != OBS_PROFILE_SCHEMA ||
+        baseline.metadata.schema_version != OBS_PROFILE_SCHEMA_VERSION ||
+        candidate.metadata.schema_version != OBS_PROFILE_SCHEMA_VERSION {
+        obs_prof_push_unique(mismatch_reasons, "SCHEMA_VERSION_MISMATCH")
+        obs_prof_push_unique(findings, "SCHEMA_VERSION_MISMATCH")
+    }
+    if baseline.metadata.platform == "" || candidate.metadata.platform == "" ||
+        baseline.metadata.platform != candidate.metadata.platform ||
+        baseline.metadata.os != candidate.metadata.os ||
+        baseline.metadata.arch != candidate.metadata.arch {
+        obs_prof_push_unique(mismatch_reasons, "PLATFORM_MISMATCH")
+        obs_prof_push_unique(findings, "PLATFORM_MISMATCH")
+    }
+    let build_changed = baseline.metadata.build_id != candidate.metadata.build_id
+    if baseline.metadata.build_id == "" || candidate.metadata.build_id == "" ||
+        (build_changed && !opts.allow_cross_build) {
+        obs_prof_push_unique(mismatch_reasons, "BUILD_MISMATCH")
+        obs_prof_push_unique(findings, "BUILD_MISMATCH")
+    }
+
+    let compatible = mismatch_reasons.is_empty()
+    let mut delta_valid = compatible
+    let mut has_missing_samples = false
+    let mut has_insufficient_samples = false
+    let mut has_bucket_shift = false
+    let mut has_peak_regression = false
+    let mut max_mean_drift_bps: i64 = 0
+    let mut watermark_delta: i64 = 0
+
+    if compatible {
+        // 2. Sample sufficiency & coverage honesty.
+        if baseline.sample_counts.total_events == 0 || candidate.sample_counts.total_events == 0 {
+            has_missing_samples = true
+            obs_prof_push_unique(findings, "MISSING_SAMPLES")
+            sample_issues.push(ObsSampleIssue {
+                metric: "total_events",
+                code: "MISSING_SAMPLES",
+                base_samples: baseline.sample_counts.total_events,
+                cand_samples: candidate.sample_counts.total_events,
+                min_samples: min_samples,
+            })
+        } else if baseline.sample_counts.total_events < min_samples || candidate.sample_counts.total_events < min_samples {
+            has_insufficient_samples = true
+            obs_prof_push_unique(findings, "INSUFFICIENT_SAMPLES")
+            sample_issues.push(ObsSampleIssue {
+                metric: "total_events",
+                code: "INSUFFICIENT_SAMPLES",
+                base_samples: baseline.sample_counts.total_events,
+                cand_samples: candidate.sample_counts.total_events,
+                min_samples: min_samples,
+            })
+        }
+        if baseline.sample_counts.dropped_events > 0 || candidate.sample_counts.dropped_events > 0 {
+            obs_prof_push_unique(findings, "PARTIAL_COVERAGE_DROPPED_EVENTS")
+            obs_prof_push_unique(drift_reasons, "LOSSY_CAPTURE_COVERAGE")
+        }
+
+        // 3. Peak regression checks.
+        let p_items: [8]ObsPeakDelta = [
+            obs_prof_peak_delta("peak_alloc_bytes", baseline.peaks.peak_alloc_bytes, candidate.peaks.peak_alloc_bytes, max_peak_bps, false),
+            obs_prof_peak_delta("peak_retained_bytes", baseline.peaks.peak_retained_bytes, candidate.peaks.peak_retained_bytes, max_peak_bps, false),
+            obs_prof_peak_delta("peak_latency_us", baseline.peaks.peak_latency_us, candidate.peaks.peak_latency_us, max_peak_bps, false),
+            obs_prof_peak_delta("peak_wait_us", baseline.peaks.peak_wait_us, candidate.peaks.peak_wait_us, max_peak_bps, false),
+            obs_prof_peak_delta("arena_escapes", baseline.peaks.arena_escapes, candidate.peaks.arena_escapes, max_peak_bps, true),
+            obs_prof_peak_delta("quota_crossings", baseline.peaks.quota_crossings, candidate.peaks.quota_crossings, max_peak_bps, true),
+            obs_prof_peak_delta("pool_misses", baseline.peaks.pool_misses, candidate.peaks.pool_misses, max_peak_bps, true),
+            obs_prof_peak_delta("max_boundary_watermark", baseline.peaks.max_boundary_watermark, candidate.peaks.max_boundary_watermark, max_drift_bps, true),
+        ]
+        for i in 0..8 {
+            let item = p_items[i]
+            peak_deltas.push(item)
+            if i < 7 && item.regressed {
+                has_peak_regression = true
+                obs_prof_push_unique(findings, "PEAK_REGRESSION")
+            }
+        }
+        watermark_delta = obs_prof_sat_sub(candidate.peaks.max_boundary_watermark, baseline.peaks.max_boundary_watermark)
+        if p_items[7].regressed {
+            obs_prof_push_unique(drift_reasons, "BOUNDARY_WATERMARK_DRIFT")
+        }
+
+        // 4. Histogram bucket shift & distribution drift checks.
+        let hist_names = DomainVec[String].new()
+        defer hist_names.drop()
+        for i in 0..baseline.histograms.len() { obs_prof_push_unique(hist_names, baseline.histograms.index_get(i).name) }
+        for i in 0..candidate.histograms.len() { obs_prof_push_unique(hist_names, candidate.histograms.index_get(i).name) }
+
+        let mut any_hist_with_samples = false
+        let mut comparable_hists: i64 = 0
+
+        for name in hist_names {
+            let b_opt = obs_prof_find_hist(baseline.histograms, name)
+            let c_opt = obs_prof_find_hist(candidate.histograms, name)
+            let b_n = match b_opt { Some(h) => h.sample_count, None => 0 }
+            let c_n = match c_opt { Some(h) => h.sample_count, None => 0 }
+            // Skip metrics that are legitimately unused (0 samples) in BOTH baseline and candidate.
+            if b_n == 0 && c_n == 0 { continue }
+            any_hist_with_samples = true
+
+            if b_n == 0 || c_n == 0 {
+                has_missing_samples = true
+                obs_prof_push_unique(findings, "MISSING_SAMPLES")
+                sample_issues.push(ObsSampleIssue {
+                    metric: name,
+                    code: "MISSING_SAMPLES",
+                    base_samples: b_n,
+                    cand_samples: c_n,
+                    min_samples: min_samples,
+                })
+                continue
+            }
+            let Some(bh) = b_opt else { continue }
+            let Some(ch) = c_opt else { continue }
+            if !obs_prof_bounds_match(bh.bucket_le, ch.bucket_le) {
+                delta_valid = false
+                obs_prof_push_unique(findings, "HISTOGRAM_BUCKET_SCHEMA_MISMATCH")
+                hist_diffs.push(ObsHistogramDiff {
+                    name: name,
+                    unit: bh.unit,
+                    base_samples: b_n,
+                    cand_samples: c_n,
+                    comparable: false,
+                    bucket_mismatch: true,
+                    shifted: false,
+                    drifted: false,
+                    bucket_le: bh.bucket_le,
+                    base_counts: bh.bucket_counts,
+                    cand_counts: ch.bucket_counts,
+                    base_share_bps: [0; 5],
+                    cand_share_bps: [0; 5],
+                    shift_bps: [0; 5],
+                    tvd_bps: 0,
+                    max_tail_shift_bps: 0,
+                    overflow_shift_bps: 0,
+                    base_mean: 0,
+                    cand_mean: 0,
+                    mean_drift_bps: 0,
+                })
+                continue
+            }
+            if b_n < min_samples || c_n < min_samples {
+                has_insufficient_samples = true
+                obs_prof_push_unique(findings, "INSUFFICIENT_SAMPLES")
+                sample_issues.push(ObsSampleIssue {
+                    metric: name,
+                    code: "INSUFFICIENT_SAMPLES",
+                    base_samples: b_n,
+                    cand_samples: c_n,
+                    min_samples: min_samples,
+                })
+            } else {
+                comparable_hists += 1
+            }
+
+            let mut b_share: [5]i64 = [0; 5]
+            let mut c_share: [5]i64 = [0; 5]
+            let mut s_bps: [5]i64 = [0; 5]
+            let mut l1_bps: i64 = 0
+            for bi in 0..5 {
+                b_share[bi] = obs_prof_bps(bh.bucket_counts[bi], b_n)
+                c_share[bi] = obs_prof_bps(ch.bucket_counts[bi], c_n)
+                s_bps[bi] = c_share[bi] - b_share[bi]
+                l1_bps = obs_prof_sat_add(l1_bps, obs_prof_abs(s_bps[bi]))
+            }
+            let tvd_bps = l1_bps / 2
+            let mut max_tail_shift: i64 = 0
+            for cut in 1..5 {
+                let mut b_tail: i64 = 0
+                let mut c_tail: i64 = 0
+                for bi in cut..5 {
+                    b_tail += b_share[bi]
+                    c_tail += c_share[bi]
+                }
+                let t_shift = c_tail - b_tail
+                if t_shift > max_tail_shift { max_tail_shift = t_shift }
+            }
+            let overflow_shift = s_bps[4]
+            let base_mean = bh.sum / b_n
+            let cand_mean = ch.sum / c_n
+            let mean_drift = if base_mean != 0 {
+                obs_prof_bps(obs_prof_sat_sub(cand_mean, base_mean), obs_prof_abs(base_mean))
+            } else if cand_mean > 0 {
+                10000
+            } else if cand_mean < 0 {
+                -10000
+            } else {
+                0
+            }
+            if obs_prof_abs(mean_drift) > obs_prof_abs(max_mean_drift_bps) {
+                max_mean_drift_bps = mean_drift
+            }
+
+            let shifted = max_tail_shift > max_bucket_bps || tvd_bps > max_bucket_bps
+            let mean_drifted = obs_prof_abs(mean_drift) > max_drift_bps
+            let dist_drifted = tvd_bps > max_drift_bps
+            let drifted = mean_drifted || dist_drifted
+            if shifted {
+                has_bucket_shift = true
+                obs_prof_push_unique(findings, "BUCKET_SHIFT_REGRESSION")
+            }
+            if mean_drifted { obs_prof_push_unique(drift_reasons, "MEAN_DRIFT") }
+            if dist_drifted { obs_prof_push_unique(drift_reasons, "DISTRIBUTION_DRIFT") }
+
+            hist_diffs.push(ObsHistogramDiff {
+                name: name,
+                unit: bh.unit,
+                base_samples: b_n,
+                cand_samples: c_n,
+                comparable: b_n >= min_samples && c_n >= min_samples,
+                bucket_mismatch: false,
+                shifted: shifted,
+                drifted: drifted,
+                bucket_le: bh.bucket_le,
+                base_counts: bh.bucket_counts,
+                cand_counts: ch.bucket_counts,
+                base_share_bps: b_share,
+                cand_share_bps: c_share,
+                shift_bps: s_bps,
+                tvd_bps: tvd_bps,
+                max_tail_shift_bps: max_tail_shift,
+                overflow_shift_bps: overflow_shift,
+                base_mean: base_mean,
+                cand_mean: cand_mean,
+                mean_drift_bps: mean_drift,
+            })
+        }
+
+        if !any_hist_with_samples {
+            has_missing_samples = true
+            delta_valid = false
+            obs_prof_push_unique(findings, "MISSING_SAMPLES")
+            sample_issues.push(ObsSampleIssue {
+                metric: "histograms",
+                code: "MISSING_SAMPLES",
+                base_samples: 0,
+                cand_samples: 0,
+                min_samples: min_samples,
+            })
+        }
+
+        // 5. Premise coverage drift.
+        for bp in baseline.observed_premises {
+            if !obs_prof_has_string(candidate.observed_premises, bp) {
+                obs_prof_push_unique(dropped_premises, bp)
+            }
+        }
+        for cp in candidate.observed_premises {
+            if !obs_prof_has_string(baseline.observed_premises, cp) {
+                obs_prof_push_unique(new_premises, cp)
+            }
+        }
+        for cu in candidate.uncovered_premises {
+            if !obs_prof_has_uncovered(baseline.uncovered_premises, cu.premise) {
+                obs_prof_push_unique(new_uncovered, cu.premise)
+            }
+        }
+        if !dropped_premises.is_empty() {
+            obs_prof_push_unique(drift_reasons, "PREMISE_COVERAGE_DRIFT")
+        }
+        if !new_uncovered.is_empty() {
+            obs_prof_push_unique(drift_reasons, "UNCOVERED_PREMISE_DRIFT")
+        }
+        if !drift_reasons.is_empty() {
+            obs_prof_push_unique(findings, "DRIFT_DETECTED")
+        }
+        if has_missing_samples && comparable_hists == 0 {
+            delta_valid = false
+        }
+    }
+
+    let drift_detected = !drift_reasons.is_empty()
+    let has_failure = !findings.is_empty()
+    let primary_reason = if !findings.is_empty() { findings.index_get(0) } else { "ALL_CHECKS_PASSED" }
+
+    // RFC 0012 opt-in baseline gate: when disabled, NEVER claim PASS or safe!
+    let gate_status = if !opts.baseline_gate_enabled {
+        "NOT_CHECKED"
+    } else if has_failure {
+        "FAIL"
+    } else {
+        "PASS"
+    }
+    let gate_reason = if !opts.baseline_gate_enabled {
+        "BASELINE_GATE_DISABLED"
+    } else {
+        primary_reason
+    }
+    let verdict = if !compatible {
+        "INCOMPATIBLE"
+    } else if has_missing_samples || has_insufficient_samples {
+        "INSUFFICIENT_SAMPLES"
+    } else if has_bucket_shift || has_peak_regression {
+        "REGRESSION"
+    } else if drift_detected {
+        "DRIFT_DETECTED"
+    } else if !opts.baseline_gate_enabled {
+        "NOT_CHECKED"
+    } else if has_failure {
+        "FAIL"
+    } else {
+        "PASS"
+    }
+    let exit_code: i64 = if opts.baseline_gate_enabled && has_failure { 1 } else { 0 }
+
+    // Render JSON output.
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", OBS_PROFILE_DIFF_SCHEMA)
+    jb.field_i64("schema_version", OBS_PROFILE_SCHEMA_VERSION)
+    jb.field_str("verdict", verdict)
+    jb.field_bool("compatible", compatible)
+    jb.field_bool("delta_valid", delta_valid)
+    jb.field_bool("cross_build_allowed", opts.allow_cross_build)
+    jb.field_bool("build_changed", build_changed)
+
+    jb.begin_field_object("baseline_gate")
+    jb.field_bool("enabled", opts.baseline_gate_enabled)
+    jb.field_str("status", gate_status)
+    jb.field_str("reason", gate_reason)
+    jb.end_object()
+
+    jb.begin_field_object("thresholds")
+    jb.field_i64("min_samples", min_samples)
+    jb.field_i64("max_peak_growth_pct", opts.max_peak_growth_pct)
+    jb.field_i64("max_bucket_shift_pct", opts.max_bucket_shift_pct)
+    jb.field_i64("max_drift_pct", opts.max_drift_pct)
+    jb.end_object()
+
+    jb.begin_field_object("baseline")
+    jb.field_str("schema", baseline.metadata.schema)
+    jb.field_i64("schema_version", baseline.metadata.schema_version)
+    jb.field_str("build_id", baseline.metadata.build_id)
+    jb.field_str("platform", baseline.metadata.platform)
+    jb.field_i64("total_events", baseline.sample_counts.total_events)
+    jb.field_i64("dropped_events", baseline.sample_counts.dropped_events)
+    jb.end_object()
+
+    jb.begin_field_object("candidate")
+    jb.field_str("schema", candidate.metadata.schema)
+    jb.field_i64("schema_version", candidate.metadata.schema_version)
+    jb.field_str("build_id", candidate.metadata.build_id)
+    jb.field_str("platform", candidate.metadata.platform)
+    jb.field_i64("total_events", candidate.sample_counts.total_events)
+    jb.field_i64("dropped_events", candidate.sample_counts.dropped_events)
+    jb.end_object()
+
+    jb.begin_field_array("findings")
+    for f in findings { jb.elem_str(f) }
+    jb.end_array()
+
+    jb.begin_field_array("mismatch_reasons")
+    for m in mismatch_reasons { jb.elem_str(m) }
+    jb.end_array()
+
+    jb.begin_field_array("sample_issues")
+    for i in 0..sample_issues.len() {
+        let si = sample_issues.index_get(i)
+        jb.begin_object()
+        jb.field_str("metric", si.metric)
+        jb.field_str("code", si.code)
+        jb.field_i64("baseline_samples", si.base_samples)
+        jb.field_i64("candidate_samples", si.cand_samples)
+        jb.field_i64("min_samples", si.min_samples)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    if !compatible {
+        jb.field_null("deltas")
+    } else {
+        jb.begin_field_object("deltas")
+        jb.begin_field_array("peaks")
+        for i in 0..peak_deltas.len() {
+            let pd = peak_deltas.index_get(i)
+            jb.begin_object()
+            jb.field_str("name", pd.name)
+            jb.field_i64("baseline", pd.base_val)
+            jb.field_i64("candidate", pd.cand_val)
+            jb.field_i64("delta", pd.delta)
+            jb.field_i64("growth_bps", pd.growth_bps)
+            jb.field_bool("regressed", pd.regressed)
+            jb.end_object()
+        }
+        jb.end_array()
+
+        jb.begin_field_array("histograms")
+        for i in 0..hist_diffs.len() {
+            let hd = hist_diffs.index_get(i)
+            jb.begin_object()
+            jb.field_str("name", hd.name)
+            jb.field_str("unit", hd.unit)
+            jb.field_i64("baseline_samples", hd.base_samples)
+            jb.field_i64("candidate_samples", hd.cand_samples)
+            jb.field_bool("comparable", hd.comparable)
+            jb.field_bool("bucket_mismatch", hd.bucket_mismatch)
+            jb.field_bool("shifted", hd.shifted)
+            jb.field_bool("drifted", hd.drifted)
+            jb.begin_field_array("bucket_le")
+            for bi in 0..4 { jb.elem_i64(hd.bucket_le[bi]) }
+            jb.end_array()
+            jb.begin_field_array("baseline_counts")
+            for bi in 0..5 { jb.elem_i64(hd.base_counts[bi]) }
+            jb.end_array()
+            jb.begin_field_array("candidate_counts")
+            for bi in 0..5 { jb.elem_i64(hd.cand_counts[bi]) }
+            jb.end_array()
+            jb.begin_field_array("baseline_share_bps")
+            for bi in 0..5 { jb.elem_i64(hd.base_share_bps[bi]) }
+            jb.end_array()
+            jb.begin_field_array("candidate_share_bps")
+            for bi in 0..5 { jb.elem_i64(hd.cand_share_bps[bi]) }
+            jb.end_array()
+            jb.begin_field_array("shift_bps")
+            for bi in 0..5 { jb.elem_i64(hd.shift_bps[bi]) }
+            jb.end_array()
+            jb.field_i64("tvd_bps", hd.tvd_bps)
+            jb.field_i64("max_tail_shift_bps", hd.max_tail_shift_bps)
+            jb.field_i64("overflow_shift_bps", hd.overflow_shift_bps)
+            jb.field_i64("baseline_mean", hd.base_mean)
+            jb.field_i64("candidate_mean", hd.cand_mean)
+            jb.field_i64("mean_drift_bps", hd.mean_drift_bps)
+            jb.end_object()
+        }
+        jb.end_array()
+        jb.end_object()
+    }
+
+    jb.begin_field_object("drift")
+    jb.field_bool("detected", drift_detected)
+    jb.begin_field_array("reasons")
+    for r in drift_reasons { jb.elem_str(r) }
+    jb.end_array()
+    jb.field_i64("max_mean_drift_bps", max_mean_drift_bps)
+    jb.field_i64("watermark_delta", watermark_delta)
+    jb.begin_field_array("dropped_premises")
+    for dp in dropped_premises { jb.elem_str(dp) }
+    jb.end_array()
+    jb.begin_field_array("new_uncovered_premises")
+    for nu in new_uncovered { jb.elem_str(nu) }
+    jb.end_array()
+    jb.begin_field_array("new_premises")
+    for np in new_premises { jb.elem_str(np) }
+    jb.end_array()
+    jb.end_object()
+
+    jb.end_object()
+    let json_out = jb.finish()
+
+    // Render concise human-readable text output.
+    let mut txt = f"profile-diff verdict={verdict} compatible={compatible} delta_valid={delta_valid}\n"
+    txt = txt + f"  baseline_gate enabled={opts.baseline_gate_enabled} status={gate_status} reason={gate_reason}\n"
+    txt = txt + f"  baseline build={baseline.metadata.build_id} platform={baseline.metadata.platform} events={baseline.sample_counts.total_events}\n"
+    txt = txt + f"  candidate build={candidate.metadata.build_id} platform={candidate.metadata.platform} events={candidate.sample_counts.total_events}\n"
+    if !findings.is_empty() {
+        txt = txt + "  findings:"
+        for f in findings { txt = txt + " " + f }
+        txt = txt + "\n"
+    }
+    if !compatible {
+        txt = txt + "  deltas: suppressed (incompatible build/platform/schema)\n"
+    } else {
+        for i in 0..sample_issues.len() {
+            let si = sample_issues.index_get(i)
+            txt = txt + f"  sample_issue {si.metric}: {si.code} (base={si.base_samples}, cand={si.cand_samples}, min={si.min_samples})\n"
+        }
+        for i in 0..hist_diffs.len() {
+            let hd = hist_diffs.index_get(i)
+            txt = txt + f"  histogram {hd.name}: shifted={hd.shifted} drifted={hd.drifted} tail_shift_bps={hd.max_tail_shift_bps} tvd_bps={hd.tvd_bps} overflow_shift_bps={hd.overflow_shift_bps} mean_drift_bps={hd.mean_drift_bps}\n"
+        }
+        if drift_detected {
+            txt = txt + "  drift: DETECTED ("
+            for i in 0..drift_reasons.len() {
+                if i > 0 { txt = txt + "," }
+                txt = txt + drift_reasons.index_get(i)
+            }
+            txt = txt + ")\n"
+        }
+    }
+
+    return ObsProfileDiffResult {
+        exit_code: exit_code,
+        compatible: compatible,
+        delta_valid: delta_valid,
+        gate_enabled: opts.baseline_gate_enabled,
+        gate_status: gate_status,
+        verdict: verdict,
+        json: json_out,
+        text: txt,
+    }
+}

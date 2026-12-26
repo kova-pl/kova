@@ -1152,6 +1152,13 @@ set_tests_properties(kova_sim_replay_shrink_and_envelope PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 300)
 
+add_test(NAME kova_sim_bounded_conc_cancel
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_sim_bounded_conc_cancel.py)
+set_tests_properties(kova_sim_bounded_conc_cancel PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 300)
+
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_test(NAME kova_direct_aarch64_macos_e2e
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
@@ -1238,6 +1245,21 @@ set_tests_properties(kova_driver_inspect_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
     TIMEOUT 600)
 
+add_test(NAME kova_obs_profile_cli_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_obs_profile.py)
+set_tests_properties(kova_obs_profile_cli_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
+keel_source_path(_kova_obs_profile_unit_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/obs/kova_obs_profile_test")
+add_test(NAME kova_obs_profile_unit_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_obs_profile_unit_test}" --opt=0)
+set_tests_properties(kova_obs_profile_unit_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 120)
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
@@ -1245,6 +1267,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_ui_nightly_regressions
         kova_with_scoped_caps_and_sim
         kova_sim_replay_shrink_and_envelope
+        kova_sim_bounded_conc_cancel
+        kova_sim_bounded_conc_cancel_unit
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
         kova_kov1791_borrowed_match_drop
@@ -1255,6 +1279,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_host_test_runner_tests
         kova_dev_tests
         kova_inspect_profile_tests
+        kova_obs_profile_cli_tests
+        kova_obs_profile_unit_tests
         kova_driver_inspect_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
@@ -1324,6 +1350,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1699_string_snapshot_conformance
         kova_kov1699_string_snapshot_vs_borrowed_view
         kova_contract_ir_wdvc_kov1690
+        kova_prod_profile_to_sim_kov1890
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)

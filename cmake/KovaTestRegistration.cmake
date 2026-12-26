@@ -611,3 +611,16 @@ set_tests_properties(kova_kov1699_string_snapshot_vs_borrowed_view PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "${_keel_native_test_runtime_env};KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
+
+add_test(NAME kova_sim_bounded_conc_cancel_unit COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/sim/bounded_conc_cancel_test.kova"
+    --sanitize=mem)
+set_tests_properties(kova_sim_bounded_conc_cancel_unit PROPERTIES TIMEOUT 180
+    ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
+
+add_test(NAME kova_prod_profile_to_sim_kov1890
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_prod_profile_to_sim_kov1890.py)
+set_tests_properties(kova_prod_profile_to_sim_kov1890 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)

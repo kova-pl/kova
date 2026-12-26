@@ -1,0 +1,436 @@
+//! KOV-1876 (RFC-0037 / RFC-0023) Deterministic Bounded Concurrency & Cancellation
+//! Verification Test Suite.
+//!
+//! Covers:
+//! 1. Two-task / one-lock / cancellable-await bounded schedule enumeration across:
+//!    - release before suspend vs release after suspend,
+//!    - task migration across suspend points,
+//!    - race / lock-order / re-ordering paths,
+//!    - cancellation at the await point (leaky cancel vs clean RAII cleanup).
+//! 2. Explicit separation of shared-invariant checks vs per-task ownership checks.
+//! 3. Preservation and deterministic bit-exact replay of all 3 outcome classes:
+//!    - `ReorderedRaceViolation`,
+//!    - `CancellationResourceLeak`,
+//!    - `CleanCompletion`.
+//! 4. Predicate-preserving counterexample shrinking via `#960` (`shrink_verified_schedule`).
+//! 5. Honest bounded-exploration metadata (exploration depth, fairness policy/bound,
+//!    unexplored schedule counts, `is_universal_proof = false`, `uses_external_certificates = false`).
+//! 6. Real runtime two-task + `Mutex` + cancellable await under `SimWorld` & `--sanitize=mem`.
+
+import std.sync.{Channel, Mutex}
+import std.task.{TaskMgr, is_canceled, scope, with_cancel_shield}
+import std.testing.sim.{
+    DecisionLog,
+    INJECT_CANCEL,
+    INJECT_LOCK_CONTEND,
+    STEP_TASK,
+    YIELD_JITTER,
+}
+import std.testing.sim.concurrency.{
+    BOUNDED_CONCURRENCY_SCHEMA,
+    CancelCleanupPolicy,
+    CheckDomain,
+    ConcurrencyFixtureConfig,
+    ConcurrencyModelState,
+    FairnessPolicy,
+    OutcomeClass,
+    ReleasePolicy,
+    SyncDiscipline,
+    TASK_A_ID,
+    TASK_B_ID,
+    check_domain_name,
+    check_per_task_ownership,
+    check_shared_invariants,
+    explore_bounded_concurrency,
+    fairness_policy_name,
+    outcome_class_name,
+    ownership_alias_predicate,
+    ownership_cancel_leak_predicate,
+    replay_concurrency_log,
+    replay_preserved_token,
+    shared_lock_across_suspend_predicate,
+    shared_race_predicate,
+    shrink_concurrency_counterexample,
+}
+import std.testing.sim.scoped.{
+    SimWorld,
+    clock_cap_slot,
+    obs_cap_slot,
+    rng_cap_slot,
+}
+import std.text.{contains}
+import std.time.{Deadline, Duration, now_mono_ns}
+
+@test("clean release-before-suspend fixture completes all schedules with migration and cancel")
+fn test_clean_release_before_suspend_all_schedules() -> void {
+    let cfg = ConcurrencyFixtureConfig.clean_release_before_suspend(187601)
+    let rep1 = explore_bounded_concurrency(cfg)
+    let rep2 = explore_bounded_concurrency(cfg)
+
+    // Deterministic bit-identical reports across runs.
+    assert_eq(rep1.to_json(), rep2.to_json())
+
+    // Zero violations; all explored schedules reach CleanCompletion.
+    assert_eq(rep1.race_violation_count, 0)
+    assert_eq(rep1.cancel_leak_count, 0)
+    assert(rep1.clean_completion_count >= 6)
+    assert_eq(rep1.meta.explored_schedules, rep1.clean_completion_count)
+    assert_eq(rep1.meta.truncated_schedules, 0)
+    assert_eq(rep1.meta.unexplored_schedule_count, 0)
+
+    // Exercised both task migrations and await-point cancellations cleanly.
+    assert(rep1.schedules_with_migration > 0)
+    assert(rep1.schedules_with_cancel > 0)
+    assert(rep1.total_shared_invariant_checks > 0)
+    assert(rep1.total_ownership_checks > 0)
+
+    // Honest bounded metadata: NEVER claims universal proof or external certificates.
+    assert(rep1.meta.is_bounded_exploration)
+    assert(!rep1.meta.is_universal_proof)
+    assert(!rep1.meta.uses_external_certificates)
+    assert(contains(rep1.meta.honesty_notice, "KOV-1815"))
+
+    // Clean trace is preserved and deterministically replayable.
+    assert(rep1.clean_trace.present)
+    assert(!rep1.race_trace.present)
+    assert(!rep1.cancel_leak_trace.present)
+    assert(rep1.clean_trace.release_before_suspend)
+    assert(contains(rep1.clean_trace.envelope_json, "\"replay_fidelity\":\"controlled_sim_only\""))
+    assert(contains(rep1.clean_trace.envelope_json, "\"full_production_replay_guaranteed\":false"))
+
+    let Some(replayed) = replay_preserved_token(cfg, rep1.clean_trace.replay_token) else {
+        assert_msg(false, "clean_trace replay_token must parse and replay")
+        return
+    }
+    assert(replayed.legal)
+    assert_eq(outcome_class_name(replayed.outcome_class), "clean_completion")
+    assert_eq(replayed.transcript_hash, rep1.clean_trace.transcript_hash)
+    assert_eq(replayed.sim_world_hash, rep1.clean_trace.sim_world_hash)
+}
+
+@test("release-after-suspend compares forbid-across-suspend vs clean-cancel vs leaky-cancel")
+fn test_release_after_suspend_modes() -> void {
+    // 1. Clean release-after-suspend with RAII rollback & unlock on cancel: all clean.
+    let clean_cfg = ConcurrencyFixtureConfig.clean_release_after_suspend(187602)
+    let clean_rep = explore_bounded_concurrency(clean_cfg)
+    assert_eq(clean_rep.race_violation_count, 0)
+    assert_eq(clean_rep.cancel_leak_count, 0)
+    assert(clean_rep.clean_completion_count >= 4)
+    assert(clean_rep.schedules_with_cancel > 0)
+    assert(clean_rep.schedules_with_migration > 0)
+    assert(clean_rep.clean_trace.present)
+    assert(!clean_rep.clean_trace.release_before_suspend)
+
+    // 2. Forbidding lock across suspend (RFC-0023 Axiom 15) flags shared-invariant violation.
+    let mut strict_cfg = ConcurrencyFixtureConfig.clean_release_after_suspend(187603)
+    strict_cfg.forbid_lock_across_suspend = true
+    let strict_rep = explore_bounded_concurrency(strict_cfg)
+    assert(strict_rep.race_violation_count > 0)
+    assert_eq(strict_rep.cancel_leak_count, 0)
+    assert(strict_rep.race_trace.present)
+    assert_eq(check_domain_name(strict_rep.race_trace.check_domain), "shared_invariant")
+    assert(strict_rep.race_trace.predicate.matches(shared_lock_across_suspend_predicate()))
+
+    // 3. Leaky cancel while holding lock across await flags per-task ownership leak.
+    let leaky_cfg = ConcurrencyFixtureConfig.leaky_cancel_after_suspend(187604)
+    let leaky_rep = explore_bounded_concurrency(leaky_cfg)
+    assert_eq(leaky_rep.race_violation_count, 0)
+    assert(leaky_rep.cancel_leak_count > 0)
+    assert(leaky_rep.clean_completion_count > 0)
+    assert(leaky_rep.cancel_leak_trace.present)
+    assert_eq(check_domain_name(leaky_rep.cancel_leak_trace.check_domain), "per_task_ownership")
+    assert(leaky_rep.cancel_leak_trace.cancel_injected_at_await)
+    assert(leaky_rep.cancel_leak_trace.predicate.matches(ownership_cancel_leak_predicate()))
+
+    // Replaying the preserved cancel leak token reproduces the exact same failure & hashes.
+    let Some(replayed) = replay_preserved_token(leaky_cfg, leaky_rep.cancel_leak_trace.replay_token) else {
+        assert_msg(false, "cancel_leak_trace replay_token must parse and replay")
+        return
+    }
+    assert(replayed.legal)
+    assert_eq(outcome_class_name(replayed.outcome_class), "cancellation_resource_leak")
+    assert_eq(check_domain_name(replayed.check_domain), "per_task_ownership")
+    assert(replayed.predicate.matches(ownership_cancel_leak_predicate()))
+    assert_eq(replayed.transcript_hash, leaky_rep.cancel_leak_trace.transcript_hash)
+    assert_eq(replayed.sim_world_hash, leaky_rep.cancel_leak_trace.sim_world_hash)
+}
+
+@test("combined fixture preserves reproducible traces for all 3 classes and separates domains")
+fn test_all_three_outcome_classes_and_domain_separation() -> void {
+    let cfg = ConcurrencyFixtureConfig.combined_all_three_classes(187605)
+    let rep = explore_bounded_concurrency(cfg)
+
+    // All 3 canonical outcome classes observed and preserved!
+    assert(rep.clean_completion_count > 0)
+    assert(rep.race_violation_count > 0)
+    assert(rep.cancel_leak_count > 0)
+    assert(rep.clean_trace.present)
+    assert(rep.race_trace.present)
+    assert(rep.cancel_leak_trace.present)
+
+    // Explicit separation: race -> SharedInvariant, cancel leak -> PerTaskOwnership.
+    assert_eq(outcome_class_name(rep.clean_trace.outcome_class), "clean_completion")
+    assert_eq(check_domain_name(rep.clean_trace.check_domain), "none")
+
+    assert_eq(outcome_class_name(rep.race_trace.outcome_class), "reordered_race_violation")
+    assert_eq(check_domain_name(rep.race_trace.check_domain), "shared_invariant")
+    assert(rep.race_trace.predicate.matches(shared_race_predicate()))
+
+    assert_eq(outcome_class_name(rep.cancel_leak_trace.outcome_class), "cancellation_resource_leak")
+    assert_eq(check_domain_name(rep.cancel_leak_trace.check_domain), "per_task_ownership")
+    assert(rep.cancel_leak_trace.predicate.matches(ownership_cancel_leak_predicate()))
+    assert(!rep.race_trace.predicate.matches(rep.cancel_leak_trace.predicate))
+
+    // Replay all 3 preserved traces independently and verify exact hash & outcome match.
+    let Some(r_clean) = replay_preserved_token(cfg, rep.clean_trace.replay_token) else {
+        assert_msg(false, "clean token replay failed")
+        return
+    }
+    assert(r_clean.legal)
+    assert_eq(outcome_class_name(r_clean.outcome_class), "clean_completion")
+    assert_eq(r_clean.transcript_hash, rep.clean_trace.transcript_hash)
+    assert_eq(r_clean.sim_world_hash, rep.clean_trace.sim_world_hash)
+
+    let Some(r_race) = replay_preserved_token(cfg, rep.race_trace.replay_token) else {
+        assert_msg(false, "race token replay failed")
+        return
+    }
+    assert(r_race.legal)
+    assert_eq(outcome_class_name(r_race.outcome_class), "reordered_race_violation")
+    assert_eq(check_domain_name(r_race.check_domain), "shared_invariant")
+    assert_eq(r_race.transcript_hash, rep.race_trace.transcript_hash)
+    assert_eq(r_race.sim_world_hash, rep.race_trace.sim_world_hash)
+
+    let Some(r_leak) = replay_preserved_token(cfg, rep.cancel_leak_trace.replay_token) else {
+        assert_msg(false, "cancel leak token replay failed")
+        return
+    }
+    assert(r_leak.legal)
+    assert_eq(outcome_class_name(r_leak.outcome_class), "cancellation_resource_leak")
+    assert_eq(check_domain_name(r_leak.check_domain), "per_task_ownership")
+    assert_eq(r_leak.transcript_hash, rep.cancel_leak_trace.transcript_hash)
+    assert_eq(r_leak.sim_world_hash, rep.cancel_leak_trace.sim_world_hash)
+
+    // Verify JSON serialization contains honest schema & all 3 preserved traces.
+    let json = rep.to_json()
+    assert(contains(json, BOUNDED_CONCURRENCY_SCHEMA))
+    assert(contains(json, "\"is_bounded_exploration\":true"))
+    assert(contains(json, "\"is_universal_proof\":false"))
+    assert(contains(json, "\"uses_external_certificates\":false"))
+    assert(contains(json, "\"reordered_race_violation\""))
+    assert(contains(json, "\"cancellation_resource_leak\""))
+    assert(contains(json, "\"clean_completion\""))
+}
+
+@test("explicit domain separation: migration aliasing fails only per-task ownership")
+fn test_migration_aliasing_isolated_to_per_task_ownership() -> void {
+    let mut cfg = ConcurrencyFixtureConfig.clean_release_before_suspend(187606)
+    cfg.inject_migration_alias_bug = true
+    let rep = explore_bounded_concurrency(cfg)
+
+    // Shared invariants NEVER fail on a per-task ownership aliasing bug!
+    assert_eq(rep.race_violation_count, 0)
+    assert(rep.cancel_leak_count > 0)
+    assert(rep.clean_completion_count > 0)
+    assert(rep.cancel_leak_trace.present)
+    assert_eq(check_domain_name(rep.cancel_leak_trace.check_domain), "per_task_ownership")
+    assert(rep.cancel_leak_trace.task_migrations > 0)
+    assert(rep.cancel_leak_trace.predicate.matches(ownership_alias_predicate()))
+
+    // Direct unit check on separated checkers: shared invariant ok while ownership fails.
+    let mut st = ConcurrencyModelState.initial()
+    st.ownership.task_a.owns_linear_token = true
+    st.ownership.task_b.owns_linear_token = true
+    st.ownership.double_ownership_detected = true
+    st.ownership.shared_token_owner = -1
+    let sres = check_shared_invariants(st.shared, true, false)
+    let ores = check_per_task_ownership(st.ownership, st.shared.lock_owner, false)
+    assert(sres.ok)
+    assert(!ores.ok)
+    assert(ores.predicate.matches(ownership_alias_predicate()))
+}
+
+@test("predicate-preserving shrink minimizes both race and cancel-leak schedules")
+fn test_shrink_preserves_exact_concurrency_predicates() -> void {
+    // 1. Shrink a race/reordering schedule with extraneous migration step (6 -> 5 steps).
+    let race_cfg = ConcurrencyFixtureConfig.racy_reordered(187607)
+    let race_log = DecisionLog.new()
+    defer race_log.destroy()
+    assert(race_log.push(STEP_TASK, TASK_A_ID, 1))
+    assert(race_log.push(STEP_TASK, TASK_A_ID, 2))
+    assert(race_log.push(STEP_TASK, TASK_A_ID, 3))
+    assert(race_log.push(YIELD_JITTER, TASK_A_ID, 1)) // extraneous migration
+    assert(race_log.push(STEP_TASK, TASK_B_ID, 1))
+    assert(race_log.push(STEP_TASK, TASK_B_ID, 2))
+
+    let race_shrink = shrink_concurrency_counterexample(race_cfg, race_log, shared_race_predicate())
+    let Ok(move v_race) = move race_shrink else {
+        assert_msg(false, "race counterexample shrink must succeed")
+        return
+    }
+    defer v_race.destroy()
+    assert(v_race.pre_shrink_verified)
+    assert(v_race.post_shrink_verified)
+    assert(v_race.predicate_identity_preserved)
+    assert_eq(v_race.original_steps(), 6)
+    assert_eq(v_race.shrunk_steps(), 5)
+    let race_re = replay_concurrency_log(race_cfg, v_race.log())
+    assert(race_re.legal)
+    assert_eq(outcome_class_name(race_re.outcome_class), "reordered_race_violation")
+    assert_eq(check_domain_name(race_re.check_domain), "shared_invariant")
+
+    // 2. Shrink a cancellation lock-leak schedule with extraneous lock contention & migration (6 -> 4 steps).
+    let leak_cfg = ConcurrencyFixtureConfig.leaky_cancel_after_suspend(187608)
+    let leak_log = DecisionLog.new()
+    defer leak_log.destroy()
+    assert(leak_log.push(STEP_TASK, TASK_A_ID, 1))
+    assert(leak_log.push(STEP_TASK, TASK_A_ID, 2))
+    assert(leak_log.push(STEP_TASK, TASK_A_ID, 3))
+    assert(leak_log.push(INJECT_LOCK_CONTEND, TASK_B_ID, 1)) // extraneous lock contention
+    assert(leak_log.push(YIELD_JITTER, TASK_A_ID, 1)) // extraneous migration
+    assert(leak_log.push(INJECT_CANCEL, TASK_A_ID, 1))
+
+    let leak_shrink = shrink_concurrency_counterexample(leak_cfg, leak_log, ownership_cancel_leak_predicate())
+    let Ok(move v_leak) = move leak_shrink else {
+        assert_msg(false, "cancel leak counterexample shrink must succeed")
+        return
+    }
+    defer v_leak.destroy()
+    assert(v_leak.pre_shrink_verified)
+    assert(v_leak.post_shrink_verified)
+    assert(v_leak.predicate_identity_preserved)
+    assert_eq(v_leak.original_steps(), 6)
+    assert_eq(v_leak.shrunk_steps(), 4)
+    let leak_re = replay_concurrency_log(leak_cfg, v_leak.log())
+    assert(leak_re.legal)
+    assert_eq(outcome_class_name(leak_re.outcome_class), "cancellation_resource_leak")
+    assert_eq(check_domain_name(leak_re.check_domain), "per_task_ownership")
+}
+
+@test("bounded exploration metadata honestly reports depth, fairness, and unexplored counts")
+fn test_bounded_metadata_honesty_depth_fairness_and_budget() -> void {
+    // 1. Depth bound truncates long schedules honestly (never counts truncated paths as clean!).
+    let mut depth_cfg = ConcurrencyFixtureConfig.clean_release_before_suspend(187609)
+    depth_cfg.max_depth = 4
+    let depth_rep = explore_bounded_concurrency(depth_cfg)
+    assert_eq(depth_rep.meta.exploration_depth, 4)
+    assert_eq(depth_rep.meta.max_depth_reached, 4)
+    assert(depth_rep.meta.truncated_schedules > 0)
+    assert(depth_rep.meta.unexplored_by_depth_bound > 0)
+    assert_eq(depth_rep.meta.unexplored_schedule_count, depth_rep.meta.unexplored_by_depth_bound)
+    assert_eq(depth_rep.clean_completion_count, 0)
+    assert(!depth_rep.meta.is_universal_proof)
+
+    // 2. Round-robin fairness bound prunes consecutive-step paths and reports unexplored count.
+    let mut rr_cfg = ConcurrencyFixtureConfig.clean_release_before_suspend(187610)
+    rr_cfg.fairness_policy = FairnessPolicy.RoundRobinBounded
+    rr_cfg.fairness_bound = 1
+    let rr_rep = explore_bounded_concurrency(rr_cfg)
+    assert_eq(fairness_policy_name(rr_rep.meta.fairness_policy), "round_robin_bounded")
+    assert_eq(rr_rep.meta.fairness_bound, 1)
+    assert(rr_rep.meta.unexplored_by_fairness_bound > 0)
+    assert(rr_rep.meta.unexplored_schedule_count >= rr_rep.meta.unexplored_by_fairness_bound)
+    assert(!rr_rep.meta.is_universal_proof)
+
+    // 3. Preemption bound prunes high-preemption schedules and reports unexplored count.
+    let mut pre_cfg = ConcurrencyFixtureConfig.racy_reordered(187611)
+    pre_cfg.fairness_policy = FairnessPolicy.PreemptionBounded
+    pre_cfg.fairness_bound = 1
+    let pre_rep = explore_bounded_concurrency(pre_cfg)
+    assert_eq(fairness_policy_name(pre_rep.meta.fairness_policy), "preemption_bounded")
+    assert_eq(pre_rep.meta.fairness_bound, 1)
+    assert(pre_rep.meta.unexplored_by_fairness_bound > 0)
+    assert(!pre_rep.meta.is_universal_proof)
+
+    // 4. Schedule budget cap reports unexplored_by_schedule_budget honestly.
+    let mut budget_cfg = ConcurrencyFixtureConfig.combined_all_three_classes(187612)
+    budget_cfg.max_schedules = 2
+    let budget_rep = explore_bounded_concurrency(budget_cfg)
+    assert_eq(budget_rep.meta.max_schedules_budget, 2)
+    assert_eq(budget_rep.meta.explored_schedules, 2)
+    assert(budget_rep.meta.unexplored_by_schedule_budget > 0)
+    assert(budget_rep.meta.unexplored_schedule_count >= budget_rep.meta.unexplored_by_schedule_budget)
+    assert(!budget_rep.meta.is_universal_proof)
+    assert(!budget_rep.meta.uses_external_certificates)
+}
+
+struct SharedLedger {
+    pub bal_a: i64,
+    pub bal_b: i64,
+    pub commits: i64,
+}
+
+@test("runtime two-task one-lock cancellable-await preserves shared invariant and cleanup under SimWorld")
+fn test_runtime_two_task_mutex_cancel_clean_unwind() -> void {
+    let sim = SimWorld.seeded(187699)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    let ledger = Mutex[SharedLedger].new(SharedLedger { bal_a: 100, bal_b: 100, commits: 0 })
+    defer ledger.destroy()
+    let task_a_at_await = Channel[i64].create(1)
+    defer task_a_at_await.destroy()
+    let await_gate = Channel[i64].create(1)
+    defer await_gate.destroy()
+    let task_a_cleanup = Channel[i64].create(1)
+    defer task_a_cleanup.destroy()
+    let task_b_total = Channel[i64].create(1)
+    defer task_b_total.destroy()
+    let mgr = TaskMgr.isolated(2, 8)
+    defer mgr.destroy()
+
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let _ = now_mono_ns()
+        let outcome = scope[i64](mgr, Deadline.none(), |group| {
+            // Task A: acquires shared lock, performs conserving transfer, releases BEFORE await,
+            // then blocks on cancellable await point and runs RAII cleanup when cancelled.
+            assert(group.spawn(move || {
+                let _ = ledger.with_lock(|mut s| -> i64 {
+                    s.bal_a -= 25
+                    s.bal_b += 25
+                    s.commits += 1
+                    return s.bal_a + s.bal_b
+                })
+                // Lock released before suspend! Notify coordinator and await cancellably.
+                task_a_at_await.send(1) catch {}
+                let _ = await_gate.recv() catch { 0 }
+                let cancelled = is_canceled()
+                with_cancel_shield(Duration.from_ms(500), || {
+                    task_a_cleanup.send(if cancelled { 1 } else { 0 }) catch {}
+                })
+            }).is_ok())
+
+            // Wait until Task A released the lock and reached its cancellable await point.
+            assert_eq(task_a_at_await.recv() catch { 0 }, 1)
+
+            // Task B: interleaves while Task A is suspended at await; acquires lock and checks conservation.
+            assert(group.spawn(move || {
+                let observed = ledger.with_lock(|mut s| -> i64 {
+                    let tot = s.bal_a + s.bal_b
+                    s.bal_a += 10
+                    s.bal_b -= 10
+                    s.commits += 1
+                    return tot
+                })
+                task_b_total.send(observed) catch {}
+            }).is_ok())
+
+            assert_eq(task_b_total.recv() catch { 0 }, 200)
+
+            // Inject cancellation while Task A is still at the await point.
+            group.cancel()
+            await_gate.close()
+            return 1
+        })
+        assert(outcome.is_err())
+        assert(mgr.join(Deadline.none()))
+        assert_eq(task_a_cleanup.recv() catch { 0 }, 1)
+
+        // Lock was never leaked; final shared conservation invariant holds cleanly.
+        let final_state = ledger.get()
+        assert_eq(final_state.bal_a + final_state.bal_b, 200)
+        assert_eq(final_state.commits, 2)
+    }
+}

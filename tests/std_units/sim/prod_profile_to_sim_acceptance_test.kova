@@ -1,0 +1,487 @@
+//! KOV-1890 cross-domain acceptance unit suite:
+//! Production Profile (`kova.obs-profile.v1`, KOV-1814) -> Controlled Simulation &
+//! Predicate-Preserving Counterexample Shrinking (`std.testing.sim`, KOV-1823)
+//! with RFC 0012 Evidence Honesty (`measured` / `estimated` / `simulated` / `proved`).
+
+import std.os.{host_arch, host_os}
+import std.testing.sim.contract_bridge.{PredicateIdentity}
+import std.testing.sim.profile_import.{
+    INV_PROFILE_RESOURCE_SLA,
+    SITE_PROFILE_RESOURCE_SLA,
+    compute_profile_drift,
+    default_scenario_config,
+    default_sim_options,
+    eval_profile_input_sequence,
+    normalize_platform,
+    parse_prod_profile_json,
+    parse_profile_diff_json,
+    run_profile_acceptance,
+    synthesize_sim_scenario,
+}
+import std.testing.sim.replay.{
+    ReplayFidelity,
+    ReplayInput,
+    replay_fidelity_name,
+    shrink_input_sequence,
+}
+import std.text.{contains, starts_with}
+
+fn host_profile_platform() -> String {
+    let os = host_os()
+    let arch = host_arch()
+    let p_arch = if arch == "aarch64" { "arm64" } else { arch }
+    return os + "-" + p_arch
+}
+
+fn make_clean_spike_profile_json() -> String {
+    let os = host_os()
+    let arch = if host_arch() == "aarch64" { "arm64" } else { host_arch() }
+    let plat = os + "-" + arch
+    return "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1," +
+        "\"metadata\":{\"build_id\":\"build-prod-1890\",\"build_id_kind\":2,\"platform\":\"" + plat +
+        "\",\"os\":\"" + os + "\",\"arch\":\"" + arch +
+        "\",\"source_kind\":\"kova-capsule\",\"event_schema\":\"rfc-0031.v1\",\"run_id\":\"[REDACTED]\",\"scenario\":\"checkout_spike\"}," +
+        "\"sample_counts\":{\"total_events\":120,\"dropped_events\":0,\"span_events\":100,\"wait_wake_events\":0,\"mem_events\":20,\"boundary_events\":2,\"latency_samples\":100,\"mem_samples\":20,\"wait_samples\":0}," +
+        "\"coverage\":{\"status\":\"complete\",\"window_us\":60000}," +
+        "\"peaks\":{\"peak_alloc_bytes\":65536,\"total_alloc_bytes\":250000,\"total_reclaim_bytes\":250000,\"peak_retained_bytes\":65536,\"arena_escapes\":0,\"quota_crossings\":0,\"pool_misses\":0,\"peak_latency_us\":28500,\"peak_wait_us\":0,\"max_boundary_watermark\":128}," +
+        "\"histograms\":[" +
+        "{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":100,\"sum\":145000,\"min\":20,\"max\":28500,\"bucket_le\":[100,1000,10000,100000],\"bucket_counts\":[60,20,12,8,0]}," +
+        "{\"name\":\"alloc_bytes\",\"unit\":\"bytes\",\"sample_count\":20,\"sum\":250000,\"min\":512,\"max\":65536,\"bucket_le\":[1024,16384,262144,1048576],\"bucket_counts\":[10,8,2,0,0]}" +
+        "]," +
+        "\"premises\":{\"observed\":[\"build_identity\",\"platform_identity\",\"lossless_capture\",\"latency_distribution\",\"memory_allocation_envelope\"],\"uncovered\":[]}," +
+        "\"baseline_gate\":{\"enabled\":false,\"status\":\"NOT_CHECKED\",\"reason\":\"BASELINE_GATE_DISABLED\"}}"
+}
+
+fn make_within_envelope_profile_json() -> String {
+    let os = host_os()
+    let arch = if host_arch() == "aarch64" { "arm64" } else { host_arch() }
+    let plat = os + "-" + arch
+    return "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1," +
+        "\"metadata\":{\"build_id\":\"build-prod-ok\",\"build_id_kind\":2,\"platform\":\"" + plat +
+        "\",\"os\":\"" + os + "\",\"arch\":\"" + arch +
+        "\",\"source_kind\":\"kova-capsule\",\"event_schema\":\"rfc-0031.v1\",\"run_id\":\"[REDACTED]\",\"scenario\":\"steady_load\"}," +
+        "\"sample_counts\":{\"total_events\":100,\"dropped_events\":0,\"span_events\":80,\"wait_wake_events\":0,\"mem_events\":20,\"boundary_events\":2,\"latency_samples\":80,\"mem_samples\":20,\"wait_samples\":0}," +
+        "\"coverage\":{\"status\":\"complete\",\"window_us\":50000}," +
+        "\"peaks\":{\"peak_alloc_bytes\":16384,\"total_alloc_bytes\":120000,\"total_reclaim_bytes\":120000,\"peak_retained_bytes\":16384,\"arena_escapes\":0,\"quota_crossings\":0,\"pool_misses\":0,\"peak_latency_us\":900,\"peak_wait_us\":0,\"max_boundary_watermark\":64}," +
+        "\"histograms\":[" +
+        "{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":80,\"sum\":16000,\"min\":15,\"max\":900,\"bucket_le\":[100,1000,10000,100000],\"bucket_counts\":[60,20,0,0,0]}," +
+        "{\"name\":\"alloc_bytes\",\"unit\":\"bytes\",\"sample_count\":20,\"sum\":120000,\"min\":256,\"max\":16384,\"bucket_le\":[1024,16384,262144,1048576],\"bucket_counts\":[12,8,0,0,0]}" +
+        "]," +
+        "\"premises\":{\"observed\":[\"build_identity\",\"platform_identity\",\"lossless_capture\",\"latency_distribution\",\"memory_allocation_envelope\"],\"uncovered\":[]}," +
+        "\"baseline_gate\":{\"enabled\":false,\"status\":\"NOT_CHECKED\",\"reason\":\"BASELINE_GATE_DISABLED\"}}"
+}
+
+fn eval_input_cb(cand: []ReplayInput) -> Option[PredicateIdentity] {
+    return eval_profile_input_sequence(cand, 10000, 131072, 0)
+}
+
+@test("clean profile import, predicate-preserving shrink, and identical repeat replay")
+fn test_clean_profile_import_shrink_and_identical_repeat_replay() -> void {
+    let prof_json = make_clean_spike_profile_json()
+    let Ok(move p1) = parse_prod_profile_json(prof_json) else { assert(false); return }
+    defer p1.destroy()
+    let Ok(move p2) = parse_prod_profile_json(prof_json) else { assert(false); return }
+    defer p2.destroy()
+
+    let cfg = default_scenario_config()
+    let opts = default_sim_options()
+
+    let r1 = run_profile_acceptance(p1, None, cfg, opts)
+    defer r1.destroy()
+    let r2 = run_profile_acceptance(p2, None, cfg, opts)
+    defer r2.destroy()
+
+    // Controlled simulation reproduced & shrunk the exact predicate cleanly.
+    assert_eq(r1.verdict, "SIMULATED_COUNTEREXAMPLE_VERIFIED")
+    assert(r1.compatible)
+    assert(!r1.degraded)
+    assert_eq(r1.measured_status, "MEASURED")
+    assert_eq(r1.envelope.status, "ESTIMATED")
+    assert_eq(r1.simulated_status, "SIMULATED_REPRODUCED")
+    assert_eq(r1.proved_status, "NOT_PROVED")
+    assert(!r1.formal_proof_claimed)
+    assert(!r1.full_production_replay_guaranteed())
+    assert_eq(replay_fidelity_name(r1.replay_fidelity()), "controlled_sim_only")
+    assert_eq(r1.uncontrolled_count(), 0)
+
+    assert(r1.predicate_triggered)
+    assert(r1.shrink_verified)
+    assert(r1.repeat_replay_verified)
+    assert(starts_with(r1.replay_token, "sim-v1:189002:189102:"))
+
+    // Repeated independent run MUST produce bit-identical token, hashes, and JSON.
+    assert_eq(r1.replay_token, r2.replay_token)
+    assert_eq(r1.sim_world_hash(), r2.sim_world_hash())
+    assert_eq(r1.schedule_transcript_hash(), r2.schedule_transcript_hash())
+    assert_eq(r1.repeat_world_hash, r1.sim_world_hash())
+    assert_eq(r1.repeat_schedule_hash, r1.schedule_transcript_hash())
+    assert_eq(r1.to_json(), r2.to_json())
+
+    // RFC 0012 four-tier honesty in JSON, CLI text, and Agent summary.
+    let js = r1.to_json()
+    assert(contains(js, "\"schema\":\"kova.sim.profile_acceptance.v1\""))
+    assert(contains(js, "\"measured\":{\"tier\":\"measured\""))
+    assert(contains(js, "\"estimated\":{\"tier\":\"estimated\""))
+    assert(contains(js, "\"simulated\":{\"tier\":\"simulated\""))
+    assert(contains(js, "\"proved\":{\"tier\":\"proved\",\"source\":\"formal_verification\",\"status\":\"NOT_PROVED\",\"formal_proof_claimed\":false"))
+    assert(contains(js, "\"full_production_replay_guaranteed\":false"))
+    assert(contains(js, "\"pre_shrink_verified\":true"))
+    assert(contains(js, "\"post_shrink_verified\":true"))
+    assert(contains(js, "\"identity_preserved\":true"))
+
+    let txt = r1.to_text()
+    assert(contains(txt, "[MEASURED production_profile]"))
+    assert(contains(txt, "[ESTIMATED scenario_envelope]"))
+    assert(contains(txt, "[SIMULATED controlled_replay]"))
+    assert(contains(txt, "[PROVED formal_verification] status=NOT_PROVED"))
+
+    let ag = r1.to_agent_summary()
+    assert(contains(ag, "AGENT_SUMMARY"))
+    assert(contains(ag, "MEASURED(production_profile):"))
+    assert(contains(ag, "ESTIMATED(scenario_envelope):"))
+    assert(contains(ag, "SIMULATED(controlled_replay):"))
+    assert(contains(ag, "PROVED(formal_verification): status=NOT_PROVED"))
+    assert(contains(ag, "full_prod_replay=false"))
+    assert(contains(ag, "formal_proof=NOT_PROVED"))
+}
+
+@test("input sequence shrinking preserves profile predicate and rejects spurious init drop")
+fn test_input_sequence_shrink_from_synthesized_profile_scenario() -> void {
+    let Ok(move p) = parse_prod_profile_json(make_clean_spike_profile_json()) else { assert(false); return }
+    defer p.destroy()
+
+    let sc = synthesize_sim_scenario(p, None, default_scenario_config())
+    defer sc.destroy()
+    assert(sc.compatible)
+    assert(sc.envelope.synthesized_inputs >= 8)
+
+    let expected = PredicateIdentity.contract(
+        INV_PROFILE_RESOURCE_SLA,
+        SITE_PROFILE_RESOURCE_SLA,
+        "profile_resource_pressure_or_latency_sla",
+    )
+    let Ok(move shrunk) = shrink_input_sequence(sc.inputs_slice(), expected, eval_input_cb) else {
+        assert(false)
+        return
+    }
+    defer shrunk.destroy()
+
+    assert(shrunk.pre_shrink_verified)
+    assert(shrunk.post_shrink_verified)
+    assert(shrunk.predicate_identity_preserved)
+    assert(shrunk.shrunk_len() == 3)
+    assert(shrunk.shrunk_len() < shrunk.original_len)
+    assert(shrunk.rejected_different_predicate > 0)
+    assert(shrunk.rejected_passing_candidates > 0)
+}
+
+@test("drifted, lossy, and missing-sample profiles downgrade honestly and surface in Agent summary")
+fn test_drifted_and_lossy_degraded_profiles_downgrade_honestly() -> void {
+    let os = host_os()
+    let arch = if host_arch() == "aarch64" { "arm64" } else { host_arch() }
+    let plat = os + "-" + arch
+
+    // Case A: Dropped events + missing latency samples.
+    let degraded_json = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1," +
+        "\"metadata\":{\"build_id\":\"build-prod-lossy\",\"build_id_kind\":2,\"platform\":\"" + plat +
+        "\",\"os\":\"" + os + "\",\"arch\":\"" + arch +
+        "\",\"source_kind\":\"kova-capsule\",\"event_schema\":\"rfc-0031.v1\",\"run_id\":\"\",\"scenario\":\"lossy_burst\"}," +
+        "\"sample_counts\":{\"total_events\":20,\"dropped_events\":7,\"span_events\":0,\"wait_wake_events\":0,\"mem_events\":20,\"boundary_events\":0,\"latency_samples\":0,\"mem_samples\":20,\"wait_samples\":0}," +
+        "\"coverage\":{\"status\":\"partial\",\"window_us\":10000}," +
+        "\"peaks\":{\"peak_alloc_bytes\":262144,\"total_alloc_bytes\":262144,\"total_reclaim_bytes\":0,\"peak_retained_bytes\":262144,\"arena_escapes\":2,\"quota_crossings\":1,\"pool_misses\":0,\"peak_latency_us\":0,\"peak_wait_us\":0,\"max_boundary_watermark\":200}," +
+        "\"histograms\":[" +
+        "{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":0,\"sum\":0,\"min\":0,\"max\":0,\"bucket_le\":[100,1000,10000,100000],\"bucket_counts\":[0,0,0,0,0]}," +
+        "{\"name\":\"alloc_bytes\",\"unit\":\"bytes\",\"sample_count\":20,\"sum\":262144,\"min\":4096,\"max\":262144,\"bucket_le\":[1024,16384,262144,1048576],\"bucket_counts\":[0,5,15,0,0]}" +
+        "]," +
+        "\"premises\":{\"observed\":[\"build_identity\",\"platform_identity\",\"memory_allocation_envelope\"],\"uncovered\":[{\"premise\":\"lossless_capture\",\"reason\":\"DROPPED_EVENTS\"},{\"premise\":\"latency_distribution\",\"reason\":\"MISSING_SAMPLES\"}]}," +
+        "\"baseline_gate\":{\"enabled\":false,\"status\":\"NOT_CHECKED\",\"reason\":\"BASELINE_GATE_DISABLED\"}}"
+
+    let Ok(move p_lossy) = parse_prod_profile_json(degraded_json) else { assert(false); return }
+    defer p_lossy.destroy()
+
+    let r_lossy = run_profile_acceptance(p_lossy, None, default_scenario_config(), default_sim_options())
+    defer r_lossy.destroy()
+
+    assert_eq(r_lossy.verdict, "DOWNGRADED_DEGRADED_PROFILE")
+    assert(r_lossy.degraded)
+    assert(r_lossy.has_data_loss)
+    assert(r_lossy.has_missing_samples)
+    assert_eq(r_lossy.dropped_events, 7)
+    assert(r_lossy.predicate_triggered)
+    assert(r_lossy.shrink_verified)
+    assert_eq(r_lossy.simulated_status, "SIMULATED_DEGRADED")
+    assert_eq(r_lossy.proved_status, "NOT_PROVED")
+
+    let ag_lossy = r_lossy.to_agent_summary()
+    assert(contains(ag_lossy, "dropped_events=7"))
+    assert(contains(ag_lossy, "missing_samples=true"))
+    assert(contains(ag_lossy, "DROPPED_EVENTS"))
+    assert(contains(ag_lossy, "MISSING_LATENCY_SAMPLES"))
+    assert(contains(ag_lossy, "LOSSY_CAPTURE_COVERAGE"))
+
+    // Case B: Clean profile paired with a #947 kova.obs-profile-diff.v1 drift report.
+    let diff_json = "{\"schema\":\"kova.obs-profile-diff.v1\",\"schema_version\":1,\"verdict\":\"DRIFT_DETECTED\",\"compatible\":true,\"delta_valid\":true," +
+        "\"findings\":[\"BUCKET_SHIFT_REGRESSION\",\"DRIFT_DETECTED\"]," +
+        "\"mismatch_reasons\":[]," +
+        "\"drift\":{\"detected\":true,\"reasons\":[\"MEAN_DRIFT\",\"PREMISE_COVERAGE_DRIFT\"],\"max_mean_drift_bps\":4500,\"watermark_delta\":64,\"dropped_premises\":[\"trusted_premise:order_size_bound\"],\"new_uncovered_premises\":[\"trusted_premise:order_size_bound\"],\"new_premises\":[]}}"
+
+    let Ok(move p_clean) = parse_prod_profile_json(make_clean_spike_profile_json()) else { assert(false); return }
+    defer p_clean.destroy()
+    let Ok(move drift) = parse_profile_diff_json(diff_json) else { assert(false); return }
+
+    let r_drift = run_profile_acceptance(p_clean, Some(move drift), default_scenario_config(), default_sim_options())
+    defer r_drift.destroy()
+
+    assert_eq(r_drift.verdict, "DOWNGRADED_DEGRADED_PROFILE")
+    assert(r_drift.profile_drift_detected)
+    let ag_drift = r_drift.to_agent_summary()
+    assert(contains(ag_drift, "profile_drift=true"))
+    assert(contains(ag_drift, "MEAN_DRIFT"))
+    assert(contains(ag_drift, "PREMISE_COVERAGE_DRIFT"))
+    assert(contains(ag_drift, "BUCKET_SHIFT_REGRESSION"))
+    assert(contains(ag_drift, "trusted_premise:order_size_bound"))
+
+    // Case C: Direct baseline-vs-candidate drift computation.
+    let Ok(move base_p) = parse_prod_profile_json(make_within_envelope_profile_json()) else { assert(false); return }
+    defer base_p.destroy()
+    let Ok(move cand_p) = parse_prod_profile_json(make_clean_spike_profile_json()) else { assert(false); return }
+    defer cand_p.destroy()
+    let computed = compute_profile_drift(base_p, cand_p, 10)
+    defer computed.destroy()
+    // Different build_ids -> BUILD_MISMATCH surfaced cleanly!
+    assert(!computed.compatible)
+}
+
+@test("schema version mismatch is rejected honestly without forging simulated results")
+fn test_schema_version_mismatch_rejected_honestly() -> void {
+    let bad_ver = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":2," +
+        "\"metadata\":{\"build_id\":\"b-v2\",\"build_id_kind\":2,\"platform\":\"" + host_profile_platform() +
+        "\",\"os\":\"" + host_os() + "\",\"arch\":\"arm64\",\"source_kind\":\"kova-capsule\",\"event_schema\":\"rfc-0031.v2\",\"run_id\":\"\",\"scenario\":\"v2_test\"}," +
+        "\"sample_counts\":{\"total_events\":50,\"dropped_events\":0,\"span_events\":50,\"wait_wake_events\":0,\"mem_events\":0,\"boundary_events\":0,\"latency_samples\":50,\"mem_samples\":0,\"wait_samples\":0}," +
+        "\"coverage\":{\"status\":\"complete\",\"window_us\":1000}," +
+        "\"peaks\":{\"peak_alloc_bytes\":0,\"total_alloc_bytes\":0,\"total_reclaim_bytes\":0,\"peak_retained_bytes\":0,\"arena_escapes\":0,\"quota_crossings\":0,\"pool_misses\":0,\"peak_latency_us\":50000,\"peak_wait_us\":0,\"max_boundary_watermark\":0}," +
+        "\"histograms\":[],\"premises\":{\"observed\":[],\"uncovered\":[]}}"
+
+    let Ok(move p_bad) = parse_prod_profile_json(bad_ver) else { assert(false); return }
+    defer p_bad.destroy()
+
+    let rep = run_profile_acceptance(p_bad, None, default_scenario_config(), default_sim_options())
+    defer rep.destroy()
+
+    assert(!rep.compatible)
+    assert_eq(rep.verdict, "REJECTED_INCOMPATIBLE_PROFILE")
+    assert_eq(rep.measured_status, "INCOMPATIBLE")
+    assert_eq(rep.envelope.status, "SUPPRESSED")
+    assert_eq(rep.simulated_status, "NOT_RUN")
+    assert_eq(rep.proved_status, "NOT_PROVED")
+    assert(!rep.predicate_triggered)
+    assert_eq(rep.envelope.synthesized_steps, 0)
+
+    let ag = rep.to_agent_summary()
+    assert(contains(ag, "REJECTED_INCOMPATIBLE_PROFILE"))
+    assert(contains(ag, "SCHEMA_VERSION_MISMATCH"))
+    assert(contains(ag, "PROVED(formal_verification): status=NOT_PROVED"))
+}
+
+@test("uncontrolled external inputs downgrade replay fidelity and surface visibly in Agent summary")
+fn test_uncontrolled_external_inputs_downgrade_honestly() -> void {
+    let Ok(move p1) = parse_prod_profile_json(make_clean_spike_profile_json()) else { assert(false); return }
+    defer p1.destroy()
+    let mut opts_ffi = default_sim_options()
+    opts_ffi.inject_unmanaged_ffi = true
+    opts_ffi.ffi_symbol = "libc::getpid"
+    opts_ffi.ffi_site = "payment_handler.kova:42"
+    opts_ffi.inject_wall_clock = true
+
+    let r_ffi = run_profile_acceptance(p1, None, default_scenario_config(), opts_ffi)
+    defer r_ffi.destroy()
+
+    assert_eq(r_ffi.verdict, "DOWNGRADED_UNCONTROLLED_INPUTS")
+    assert(r_ffi.degraded)
+    assert_eq(r_ffi.simulated_status, "SIMULATED_UNCONTROLLED")
+    assert_eq(replay_fidelity_name(r_ffi.replay_fidelity()), "unreproducible_external")
+    assert_eq(r_ffi.uncontrolled_count(), 2)
+    assert(!r_ffi.full_production_replay_guaranteed())
+    assert_eq(r_ffi.proved_status, "NOT_PROVED")
+
+    let ag = r_ffi.to_agent_summary()
+    assert(contains(ag, "uncontrolled_inputs=2"))
+    assert(contains(ag, "UNCONTROLLED_EXTERNAL_INPUTS:"))
+    assert(contains(ag, "unmanaged_ffi:libc::getpid@payment_handler.kova:42"))
+    assert(contains(ag, "host_wall_clock:std.time.unix_now_secs"))
+
+    // Unbound host clock & OS RNG outside with(...) scope.
+    let Ok(move p2) = parse_prod_profile_json(make_clean_spike_profile_json()) else { assert(false); return }
+    defer p2.destroy()
+    let mut opts_unbound = default_sim_options()
+    opts_unbound.bypass_scoped_caps = true
+
+    let r_unbound = run_profile_acceptance(p2, None, default_scenario_config(), opts_unbound)
+    defer r_unbound.destroy()
+
+    assert_eq(r_unbound.verdict, "DOWNGRADED_UNCONTROLLED_INPUTS")
+    assert_eq(replay_fidelity_name(r_unbound.replay_fidelity()), "unreproducible_external")
+    assert(r_unbound.uncontrolled_count() >= 2)
+}
+
+@test("within-envelope passing simulation never claims formal proof")
+fn test_within_envelope_passing_sim_never_claims_formal_proof() -> void {
+    let Ok(move p) = parse_prod_profile_json(make_within_envelope_profile_json()) else { assert(false); return }
+    defer p.destroy()
+
+    let rep = run_profile_acceptance(p, None, default_scenario_config(), default_sim_options())
+    defer rep.destroy()
+
+    assert(rep.compatible)
+    assert(!rep.degraded)
+    assert_eq(rep.verdict, "SIMULATED_WITHIN_ENVELOPE")
+    assert(!rep.predicate_triggered)
+    assert(rep.repeat_replay_verified)
+    assert_eq(rep.simulated_status, "SIMULATED_NO_FAILURE")
+    assert_eq(rep.proved_status, "NOT_PROVED")
+    assert(!rep.formal_proof_claimed)
+    assert(!rep.full_production_replay_guaranteed())
+    assert(contains(rep.to_json(), "\"status\":\"NOT_PROVED\""))
+    assert(!contains(rep.to_json(), "\"PROVED\""))
+}
+
+@test("malformed profile JSON and corrupted histogram sums are strictly rejected")
+fn test_malformed_profile_and_corrupted_histogram_rejected() -> void {
+    // 1. Truncated JSON
+    let r_trunc = parse_prod_profile_json("{\"schema\":\"kova.obs-profile.v1\"")
+    assert(r_trunc.is_err())
+
+    // 2. Bucket counts sum mismatch
+    let bad_sum = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"histograms\":[{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":10,\"sum\":100,\"min\":1,\"max\":10,\"bucket_le\":[10,20,30,40],\"bucket_counts\":[1,1,1,1,1]}]}"
+    let r_sum = parse_prod_profile_json(bad_sum)
+    assert(r_sum.is_err())
+
+    // 3. Bucket counts overflow
+    let bad_ovf = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"histograms\":[{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":9223372036854775807,\"sum\":0,\"min\":0,\"max\":0,\"bucket_le\":[10,20,30,40],\"bucket_counts\":[9223372036854775807,1,0,0,0]}]}"
+    let r_ovf = parse_prod_profile_json(bad_ovf)
+    assert(r_ovf.is_err())
+
+    // 4. Duplicate JSON key rejected (Blocker 2)
+    let dup_key = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"metadata\":{\"build_id\":\"b1\",\"platform\":\"macos-arm64\"},\"sample_counts\":{\"total_events\":20,\"dropped_events\":99,\"dropped_events\":0,\"latency_samples\":0,\"mem_samples\":0},\"coverage\":{\"status\":\"complete\",\"window_us\":100},\"peaks\":{\"peak_latency_us\":10},\"histograms\":[],\"premises\":{\"observed\":[],\"uncovered\":[]}}"
+    assert(parse_prod_profile_json(dup_key).is_err())
+
+    // 5. Unsorted / negative bucket_le rejected (Blocker 5)
+    let bad_le = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"metadata\":{\"build_id\":\"b1\",\"platform\":\"macos-arm64\"},\"sample_counts\":{\"total_events\":10,\"dropped_events\":0,\"latency_samples\":10,\"mem_samples\":0},\"coverage\":{\"status\":\"complete\",\"window_us\":100},\"peaks\":{\"peak_latency_us\":10},\"histograms\":[{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":10,\"sum\":100,\"min\":1,\"max\":10,\"bucket_le\":[10000,-50,500,10],\"bucket_counts\":[10,0,0,0,0]}],\"premises\":{\"observed\":[],\"uncovered\":[]}}"
+    assert(parse_prod_profile_json(bad_le).is_err())
+
+    // 6. Missing required sections, empty coverage.status, and negative window_us rejected (Blocker 4)
+    let missing_sec = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"metadata\":{\"build_id\":\"b1\",\"platform\":\"macos-arm64\"},\"sample_counts\":{\"total_events\":20,\"dropped_events\":0,\"latency_samples\":10,\"mem_samples\":10},\"coverage\":{\"status\":\"complete\",\"window_us\":100}}"
+    assert(parse_prod_profile_json(missing_sec).is_err())
+    let empty_cov = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"metadata\":{\"build_id\":\"b1\",\"platform\":\"macos-arm64\"},\"sample_counts\":{\"total_events\":20,\"dropped_events\":0,\"latency_samples\":0,\"mem_samples\":0},\"coverage\":{\"status\":\"\",\"window_us\":100},\"peaks\":{},\"histograms\":[],\"premises\":{\"observed\":[],\"uncovered\":[]}}"
+    assert(parse_prod_profile_json(empty_cov).is_err())
+    let neg_win = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"metadata\":{\"build_id\":\"b1\",\"platform\":\"macos-arm64\"},\"sample_counts\":{\"total_events\":20,\"dropped_events\":0,\"latency_samples\":0,\"mem_samples\":0},\"coverage\":{\"status\":\"complete\",\"window_us\":-500},\"peaks\":{},\"histograms\":[],\"premises\":{\"observed\":[],\"uncovered\":[]}}"
+    assert(parse_prod_profile_json(neg_win).is_err())
+
+    // 7. Platform normalization sanity
+    assert_eq(normalize_platform("macos-arm64", "", ""), "macos-aarch64")
+    assert_eq(normalize_platform("linux-amd64", "", ""), "linux-x86_64")
+}
+
+@test("review blockers: exact byte mem budget, forged profile claims, seed 0 override, and #947 peak/wait_us drift")
+fn test_review_blockers_native_regressions() -> void {
+    let os = host_os()
+    let arch = if host_arch() == "aarch64" { "arm64" } else { host_arch() }
+    let plat = os + "-" + arch
+
+    // Blocker 7: peak_retained_bytes=1200 with mem_budget_bytes=1500 MUST stay within envelope!
+    let small_mem = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1," +
+        "\"metadata\":{\"build_id\":\"b-mem\",\"build_id_kind\":2,\"platform\":\"" + plat +
+        "\",\"os\":\"" + os + "\",\"arch\":\"" + arch + "\",\"source_kind\":\"kova-capsule\",\"event_schema\":\"rfc-0031.v1\",\"run_id\":\"\",\"scenario\":\"small_mem\"}," +
+        "\"sample_counts\":{\"total_events\":40,\"dropped_events\":0,\"span_events\":20,\"wait_wake_events\":0,\"mem_events\":20,\"boundary_events\":1,\"latency_samples\":20,\"mem_samples\":20,\"wait_samples\":0}," +
+        "\"coverage\":{\"status\":\"complete\",\"window_us\":1000}," +
+        "\"peaks\":{\"peak_alloc_bytes\":1200,\"total_alloc_bytes\":24000,\"total_reclaim_bytes\":24000,\"peak_retained_bytes\":1200,\"arena_escapes\":0,\"quota_crossings\":0,\"pool_misses\":0,\"peak_latency_us\":200,\"peak_wait_us\":0,\"max_boundary_watermark\":10}," +
+        "\"histograms\":[" +
+        "{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":20,\"sum\":2000,\"min\":50,\"max\":200,\"bucket_le\":[100,1000,10000,100000],\"bucket_counts\":[10,10,0,0,0]}," +
+        "{\"name\":\"alloc_bytes\",\"unit\":\"bytes\",\"sample_count\":20,\"sum\":24000,\"min\":100,\"max\":1200,\"bucket_le\":[1024,16384,262144,1048576],\"bucket_counts\":[10,10,0,0,0]}" +
+        "],\"premises\":{\"observed\":[\"build_identity\",\"platform_identity\",\"lossless_capture\",\"latency_distribution\",\"memory_allocation_envelope\"],\"uncovered\":[]}}"
+    let Ok(move pm1) = parse_prod_profile_json(small_mem) else { assert(false); return }
+    defer pm1.destroy()
+    let mut cfg_1500 = default_scenario_config()
+    cfg_1500.mem_budget_bytes = 1500
+    // Blocker 6: explicit seed_override=0 honored when has_seed_override=true.
+    cfg_1500.has_seed_override = true
+    cfg_1500.seed_override = 0
+    let rep_ok = run_profile_acceptance(pm1, None, cfg_1500, default_sim_options())
+    defer rep_ok.destroy()
+    assert_eq(rep_ok.verdict, "SIMULATED_WITHIN_ENVELOPE")
+    assert(!rep_ok.predicate_triggered)
+    assert_eq(rep_ok.envelope.derived_seed, 0)
+
+    // And 1200 > 1199 MUST trigger INV_PROFILE_RESOURCE_SLA!
+    let Ok(move pm2) = parse_prod_profile_json(small_mem) else { assert(false); return }
+    defer pm2.destroy()
+    let mut cfg_1199 = default_scenario_config()
+    cfg_1199.mem_budget_bytes = 1199
+    let rep_fail = run_profile_acceptance(pm2, None, cfg_1199, default_sim_options())
+    defer rep_fail.destroy()
+    assert_eq(rep_fail.verdict, "SIMULATED_COUNTEREXAMPLE_VERIFIED")
+    assert(rep_fail.predicate_triggered)
+
+    // Blocker 3: Forged full_production_replay_guaranteed / formal_proof_claimed in profile JSON rejected!
+    let forged_prof = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1,\"full_production_replay_guaranteed\":true,\"formal_proof_claimed\":true," +
+        "\"metadata\":{\"build_id\":\"b-forged\",\"build_id_kind\":2,\"platform\":\"" + plat +
+        "\",\"os\":\"" + os + "\",\"arch\":\"" + arch + "\",\"source_kind\":\"kova-capsule\",\"event_schema\":\"rfc-0031.v1\",\"run_id\":\"\",\"scenario\":\"forged\"}," +
+        "\"sample_counts\":{\"total_events\":40,\"dropped_events\":0,\"span_events\":20,\"wait_wake_events\":0,\"mem_events\":20,\"boundary_events\":1,\"latency_samples\":20,\"mem_samples\":20,\"wait_samples\":0}," +
+        "\"coverage\":{\"status\":\"complete\",\"window_us\":1000}," +
+        "\"peaks\":{\"peak_alloc_bytes\":1024,\"total_alloc_bytes\":20480,\"total_reclaim_bytes\":20480,\"peak_retained_bytes\":1024,\"arena_escapes\":0,\"quota_crossings\":0,\"pool_misses\":0,\"peak_latency_us\":200,\"peak_wait_us\":0,\"max_boundary_watermark\":10}," +
+        "\"histograms\":[" +
+        "{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":20,\"sum\":2000,\"min\":50,\"max\":200,\"bucket_le\":[100,1000,10000,100000],\"bucket_counts\":[10,10,0,0,0]}," +
+        "{\"name\":\"alloc_bytes\",\"unit\":\"bytes\",\"sample_count\":20,\"sum\":20480,\"min\":100,\"max\":1024,\"bucket_le\":[1024,16384,262144,1048576],\"bucket_counts\":[20,0,0,0,0]}" +
+        "],\"premises\":{\"observed\":[\"build_identity\"],\"uncovered\":[]}}"
+    let Ok(move pf) = parse_prod_profile_json(forged_prof) else { assert(false); return }
+    defer pf.destroy()
+    let rep_forged = run_profile_acceptance(pf, None, default_scenario_config(), default_sim_options())
+    defer rep_forged.destroy()
+    assert(!rep_forged.compatible)
+    assert_eq(rep_forged.verdict, "REJECTED_FORGED_EVIDENCE_CLAIM")
+    assert(!rep_forged.formal_proof_claimed)
+    assert(!rep_forged.full_production_replay_guaranteed())
+
+    // Blocker 5: Incompatible diff with empty findings/mismatch_reasons still marks incompatible!
+    let incomp_diff = "{\"schema\":\"kova.obs-profile-diff.v1\",\"schema_version\":1,\"verdict\":\"INCOMPATIBLE\",\"compatible\":false,\"delta_valid\":false,\"findings\":[],\"mismatch_reasons\":[]}"
+    let Ok(move p_ok2) = parse_prod_profile_json(small_mem) else { assert(false); return }
+    defer p_ok2.destroy()
+    let Ok(move d_incomp) = parse_profile_diff_json(incomp_diff) else { assert(false); return }
+    let rep_incomp = run_profile_acceptance(p_ok2, Some(move d_incomp), default_scenario_config(), default_sim_options())
+    defer rep_incomp.destroy()
+    assert(!rep_incomp.compatible)
+    assert_eq(rep_incomp.verdict, "REJECTED_INCOMPATIBLE_PROFILE")
+
+    // Blocker 5: Same-build peak regression + wait_us histogram drift detected by compute_profile_drift!
+    let wait_cand = "{\"schema\":\"kova.obs-profile.v1\",\"schema_version\":1," +
+        "\"metadata\":{\"build_id\":\"b-mem\",\"build_id_kind\":2,\"platform\":\"" + plat +
+        "\",\"os\":\"" + os + "\",\"arch\":\"" + arch + "\",\"source_kind\":\"kova-capsule\",\"event_schema\":\"rfc-0031.v1\",\"run_id\":\"\",\"scenario\":\"small_mem\"}," +
+        "\"sample_counts\":{\"total_events\":60,\"dropped_events\":0,\"span_events\":20,\"wait_wake_events\":20,\"mem_events\":20,\"boundary_events\":1,\"latency_samples\":20,\"mem_samples\":20,\"wait_samples\":20}," +
+        "\"coverage\":{\"status\":\"complete\",\"window_us\":1000}," +
+        "\"peaks\":{\"peak_alloc_bytes\":1200,\"total_alloc_bytes\":24000,\"total_reclaim_bytes\":24000,\"peak_retained_bytes\":1200,\"arena_escapes\":5,\"quota_crossings\":2,\"pool_misses\":0,\"peak_latency_us\":95000,\"peak_wait_us\":5000,\"max_boundary_watermark\":10}," +
+        "\"histograms\":[" +
+        "{\"name\":\"latency_us\",\"unit\":\"us\",\"sample_count\":20,\"sum\":2000,\"min\":50,\"max\":200,\"bucket_le\":[100,1000,10000,100000],\"bucket_counts\":[10,10,0,0,0]}," +
+        "{\"name\":\"alloc_bytes\",\"unit\":\"bytes\",\"sample_count\":20,\"sum\":24000,\"min\":100,\"max\":1200,\"bucket_le\":[1024,16384,262144,1048576],\"bucket_counts\":[10,10,0,0,0]}," +
+        "{\"name\":\"wait_us\",\"unit\":\"us\",\"sample_count\":20,\"sum\":40000,\"min\":100,\"max\":5000,\"bucket_le\":[100,1000,10000,100000],\"bucket_counts\":[0,5,15,0,0]}" +
+        "],\"premises\":{\"observed\":[\"build_identity\",\"platform_identity\",\"lossless_capture\",\"latency_distribution\",\"memory_allocation_envelope\"],\"uncovered\":[]}}"
+    let Ok(move base_m) = parse_prod_profile_json(small_mem) else { assert(false); return }
+    defer base_m.destroy()
+    let Ok(move cand_m) = parse_prod_profile_json(wait_cand) else { assert(false); return }
+    defer cand_m.destroy()
+    let comp_drift = compute_profile_drift(base_m, cand_m, 10)
+    defer comp_drift.destroy()
+    assert(comp_drift.compatible)
+    assert(comp_drift.findings_slice().len() > 0)
+    // Must detect PEAK_REGRESSION and MISSING_SAMPLES (wait_us absent on baseline side).
+    let mut saw_peak = false
+    let mut saw_missing = false
+    let fs = comp_drift.findings_slice()
+    let mut fi: i64 = 0
+    while fi < fs.len() {
+        if fs[fi] == "PEAK_REGRESSION" { saw_peak = true }
+        if fs[fi] == "MISSING_SAMPLES" { saw_missing = true }
+        fi += 1
+    }
+    assert(saw_peak)
+    assert(saw_missing)
+}

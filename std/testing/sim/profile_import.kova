@@ -1,0 +1,2963 @@
+//! Production Resource Profile (`kova.obs-profile.v1`, KOV-1814) -> Controlled
+//! Simulation & Predicate-Preserving Counterexample Shrinking (`std.testing.sim`, KOV-1823)
+//! cross-domain acceptance importer and RFC 0012 evidence-honest reporter (KOV-1890).
+//!
+//! Ingests redacted production profiles (peaks, 5-bucket histograms, sample counts,
+//! dropped events, uncovered premises) and optional drift reports (`kova.obs-profile-diff.v1`
+//! or baseline comparison), deterministically synthesizes controlled `SimWorld` /
+//! `DecisionLog` / `ReplayInput` scenario inputs, executes predicate-preserving shrinking
+//! with repeated controlled replay verification, and renders CLI, JSON, and Agent summary
+//! outputs strictly separating:
+//! - `measured` (production profile)
+//! - `estimated` (synthesized scenario envelope)
+//! - `simulated` (controlled replay & shrunken counterexample)
+//! - `proved` (formal verification — ALWAYS `NOT_PROVED`; NEVER fabricated from simulation)
+
+@experimental(reason: "Test and simulation interfaces may change")
+package std.testing.sim.profile_import
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_bool, fmt_i64, fmt_u64}
+import std.json.{JsonBuilder, JsonCursor}
+import std.os.{host_arch, host_os}
+import std.rand.{next_u64}
+import std.testing.sim.{
+    CLOCK_ADVANCE,
+    DecisionLog,
+    DecisionLogView,
+    INJECT_LOCK_CONTEND,
+    INJECT_QUOTA_TRAP,
+    NET_DELIVER,
+    NET_DROP,
+    NODE_REBOOT,
+    STEP_TASK,
+}
+import std.testing.sim.contract_bridge.{
+    PredicateGuardHandle,
+    PredicateIdentity,
+    PredicateKind,
+    ShrinkRejectionReason,
+    predicate_kind_name,
+    shrink_rejection_name,
+    shrink_verified_schedule,
+}
+import std.testing.sim.replay.{
+    ReplayEnvelope,
+    ReplayFidelity,
+    ReplayInput,
+    UncontrolledInputKind,
+    replay_fidelity_name,
+    uncontrolled_kind_name,
+}
+import std.testing.sim.scoped.{
+    SimWorld,
+    clock_cap_slot,
+    obs_cap_slot,
+    rng_cap_slot,
+}
+import std.text.{byte_at, byte_len, byte_slice}
+import std.time.{now_mono_ns}
+
+pub const OBS_PROFILE_SCHEMA: String = "kova.obs-profile.v1"
+pub const OBS_PROFILE_DIFF_SCHEMA: String = "kova.obs-profile-diff.v1"
+pub const OBS_PROFILE_SCHEMA_VERSION: i64 = 1
+pub const PROFILE_ACCEPTANCE_SCHEMA: String = "kova.sim.profile_acceptance.v1"
+
+pub const INV_SCENARIO_UNINITIALIZED: u64 = 189001
+pub const SITE_SCENARIO_UNINITIALIZED: u64 = 189101
+pub const INV_PROFILE_RESOURCE_SLA: u64 = 189002
+pub const SITE_PROFILE_RESOURCE_SLA: u64 = 189102
+
+pub struct ProdProfileMetadata {
+    pub schema: String,
+    pub schema_version: i64,
+    pub build_id: String,
+    pub build_id_kind: i64,
+    pub platform: String,
+    pub os: String,
+    pub arch: String,
+    pub source_kind: String,
+    pub event_schema: String,
+    pub run_id: String,
+    pub scenario: String,
+}
+
+pub struct ProdProfileSampleCounts {
+    pub total_events: i64,
+    pub dropped_events: i64,
+    pub span_events: i64,
+    pub wait_wake_events: i64,
+    pub mem_events: i64,
+    pub boundary_events: i64,
+    pub latency_samples: i64,
+    pub mem_samples: i64,
+    pub wait_samples: i64,
+}
+
+pub struct ProdProfilePeaks {
+    pub peak_alloc_bytes: i64,
+    pub total_alloc_bytes: i64,
+    pub total_reclaim_bytes: i64,
+    pub peak_retained_bytes: i64,
+    pub arena_escapes: i64,
+    pub quota_crossings: i64,
+    pub pool_misses: i64,
+    pub peak_latency_us: i64,
+    pub peak_wait_us: i64,
+    pub max_boundary_watermark: i64,
+}
+
+pub struct ProdProfileHistogram {
+    pub name: String,
+    pub unit: String,
+    pub sample_count: i64,
+    pub sum: i64,
+    pub min_val: i64,
+    pub max_val: i64,
+    pub bucket_le: [4]i64,
+    pub bucket_counts: [5]i64,
+}
+
+pub struct ProdUncoveredPremise {
+    pub premise: String,
+    pub reason: String,
+}
+
+/// Parsed redacted production profile matching `#947` (`kova.obs-profile.v1`).
+@unique
+pub struct RedactedProdProfile {
+    pub metadata: ProdProfileMetadata,
+    pub sample_counts: ProdProfileSampleCounts,
+    pub coverage_status: String,
+    pub window_us: i64,
+    pub peaks: ProdProfilePeaks,
+    pub baseline_gate_enabled: bool,
+    pub baseline_gate_status: String,
+    pub baseline_gate_reason: String,
+    pub forged_full_prod_claim: bool,
+    pub forged_formal_proof_claim: bool,
+    pub embedded_drift_detected: bool,
+    pub embedded_max_mean_drift_bps: i64,
+    pub embedded_watermark_delta: i64,
+    histograms: Vec[ProdProfileHistogram],
+    observed_premises: Vec[String],
+    uncovered_premises: Vec[ProdUncoveredPremise],
+    embedded_drift_reasons: Vec[String],
+}
+
+impl RedactedProdProfile {
+    pub fn histogram_count(self) -> i64 { return self.histograms.len() }
+
+    pub fn histogram_at(self, index: i64) -> Option[ProdProfileHistogram] {
+        if index < 0 || index >= self.histograms.len() { return None }
+        return Some(self.histograms.as_slice()[index])
+    }
+
+    pub fn find_histogram(self, name: String) -> Option[ProdProfileHistogram] {
+        let s = self.histograms.as_slice()
+        let mut i: i64 = 0
+        while i < s.len() {
+            if s[i].name == name { return Some(s[i]) }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn observed_premises_slice(self) -> []String {
+        return self.observed_premises.as_slice()
+    }
+
+    pub fn uncovered_premises_slice(self) -> []ProdUncoveredPremise {
+        return self.uncovered_premises.as_slice()
+    }
+
+    pub fn embedded_drift_reasons_slice(self) -> []String {
+        return self.embedded_drift_reasons.as_slice()
+    }
+
+    pub fn destroy(move self) -> void { self.drop() }
+}
+
+impl Drop for RedactedProdProfile {
+    fn drop(move self) -> void {
+        let RedactedProdProfile {
+            metadata: _,
+            sample_counts: _,
+            coverage_status: _,
+            window_us: _,
+            peaks: _,
+            baseline_gate_enabled: _,
+            baseline_gate_status: _,
+            baseline_gate_reason: _,
+            forged_full_prod_claim: _,
+            forged_formal_proof_claim: _,
+            embedded_drift_detected: _,
+            embedded_max_mean_drift_bps: _,
+            embedded_watermark_delta: _,
+            histograms: move h,
+            observed_premises: move obs,
+            uncovered_premises: move unc,
+            embedded_drift_reasons: move dr,
+        } = move self
+        h.drop()
+        obs.drop()
+        unc.drop()
+        dr.drop()
+    }
+}
+
+/// Parsed or computed drift report matching `#947` (`kova.obs-profile-diff.v1`).
+@unique
+pub struct ProfileDriftReport {
+    pub schema: String,
+    pub schema_version: i64,
+    pub verdict: String,
+    pub compatible: bool,
+    pub delta_valid: bool,
+    pub baseline_gate_status: String,
+    pub forged_full_prod_claim: bool,
+    pub forged_formal_proof_claim: bool,
+    pub drift_detected: bool,
+    pub max_mean_drift_bps: i64,
+    pub watermark_delta: i64,
+    findings: Vec[String],
+    mismatch_reasons: Vec[String],
+    drift_reasons: Vec[String],
+    dropped_premises: Vec[String],
+    new_uncovered_premises: Vec[String],
+}
+
+impl ProfileDriftReport {
+    pub fn findings_slice(self) -> []String { return self.findings.as_slice() }
+    pub fn mismatch_reasons_slice(self) -> []String { return self.mismatch_reasons.as_slice() }
+    pub fn drift_reasons_slice(self) -> []String { return self.drift_reasons.as_slice() }
+    pub fn dropped_premises_slice(self) -> []String { return self.dropped_premises.as_slice() }
+    pub fn new_uncovered_slice(self) -> []String { return self.new_uncovered_premises.as_slice() }
+    pub fn destroy(move self) -> void { self.drop() }
+}
+
+impl Drop for ProfileDriftReport {
+    fn drop(move self) -> void {
+        let ProfileDriftReport {
+            schema: _,
+            schema_version: _,
+            verdict: _,
+            compatible: _,
+            delta_valid: _,
+            baseline_gate_status: _,
+            forged_full_prod_claim: _,
+            forged_formal_proof_claim: _,
+            drift_detected: _,
+            max_mean_drift_bps: _,
+            watermark_delta: _,
+            findings: move f,
+            mismatch_reasons: move m,
+            drift_reasons: move dr,
+            dropped_premises: move dp,
+            new_uncovered_premises: move nu,
+        } = move self
+        f.drop()
+        m.drop()
+        dr.drop()
+        dp.drop()
+        nu.drop()
+    }
+}
+
+/// Configuration thresholds for synthesizing controlled simulation scenarios.
+pub struct ProfileScenarioConfig {
+    pub has_seed_override: bool,
+    pub seed_override: u64,
+    pub latency_sla_us: i64,
+    pub mem_budget_bytes: i64,
+    pub max_arena_escapes: i64,
+    pub max_quota_crossings: i64,
+    pub min_samples: i64,
+    pub expected_platform: String,
+    pub strict_platform_match: bool,
+}
+
+pub fn default_scenario_config() -> ProfileScenarioConfig {
+    return ProfileScenarioConfig {
+        has_seed_override: false,
+        seed_override: 0,
+        latency_sla_us: 10000,
+        mem_budget_bytes: 131072,
+        max_arena_escapes: 0,
+        max_quota_crossings: 0,
+        min_samples: 10,
+        expected_platform: "",
+        strict_platform_match: false,
+    }
+}
+
+/// Execution options for controlled replay, verification, and uncontrolled-input honesty testing.
+pub struct ProfileSimOptions {
+    pub verify_repeat_replay: bool,
+    pub inject_unmanaged_ffi: bool,
+    pub ffi_symbol: String,
+    pub ffi_site: String,
+    pub inject_wall_clock: bool,
+    pub bypass_scoped_caps: bool,
+}
+
+pub fn default_sim_options() -> ProfileSimOptions {
+    return ProfileSimOptions {
+        verify_repeat_replay: true,
+        inject_unmanaged_ffi: false,
+        ffi_symbol: "",
+        ffi_site: "",
+        inject_wall_clock: false,
+        bypass_scoped_caps: false,
+    }
+}
+
+/// Estimated scenario envelope derived deterministically from a redacted production profile.
+pub struct ScenarioEnvelope {
+    pub status: String,
+    pub derived_seed: u64,
+    pub synthesized_steps: i64,
+    pub synthesized_inputs: i64,
+    pub estimated_latency_spike_us: i64,
+    pub estimated_memory_pressure_bytes: i64,
+    pub estimated_quota_traps: i64,
+    pub estimated_wait_us: i64,
+    pub estimated_burst_concurrency: i64,
+    pub tail_bucket_ratio_bps: i64,
+    pub overflow_bucket_ratio_bps: i64,
+    pub latency_sla_us: i64,
+    pub mem_budget_bytes: i64,
+    pub max_quota_traps: i64,
+    pub profile_drift_applied: bool,
+}
+
+/// Synthesized controlled-simulation scenario ready for `SimWorld` replay & shrinking.
+@unique
+pub struct ImportedSimScenario {
+    pub compatible: bool,
+    pub forged_evidence_claim: bool,
+    pub degraded: bool,
+    pub has_data_loss: bool,
+    pub has_missing_samples: bool,
+    pub has_insufficient_samples: bool,
+    pub profile_drift_detected: bool,
+    pub measured_status: String,
+    pub profile_schema: String,
+    pub profile_schema_version: i64,
+    pub build_id: String,
+    pub profile_platform: String,
+    pub host_platform: String,
+    pub scenario_name: String,
+    pub coverage_status: String,
+    pub total_events: i64,
+    pub dropped_events: i64,
+    pub latency_samples: i64,
+    pub mem_samples: i64,
+    pub measured_peaks: ProdProfilePeaks,
+    pub envelope: ScenarioEnvelope,
+    decision_log: DecisionLog,
+    inputs: Vec[ReplayInput],
+    drift_reasons: Vec[String],
+    degradation_reasons: Vec[String],
+    uncovered_premises: Vec[ProdUncoveredPremise],
+    assumptions: Vec[String],
+}
+
+impl ImportedSimScenario {
+    pub fn decision_log_view(self) -> DecisionLogView { return self.decision_log.view() }
+    pub fn inputs_slice(self) -> []ReplayInput { return self.inputs.as_slice() }
+    pub fn drift_reasons_slice(self) -> []String { return self.drift_reasons.as_slice() }
+    pub fn degradation_reasons_slice(self) -> []String { return self.degradation_reasons.as_slice() }
+    pub fn uncovered_premises_slice(self) -> []ProdUncoveredPremise { return self.uncovered_premises.as_slice() }
+    pub fn assumptions_slice(self) -> []String { return self.assumptions.as_slice() }
+    pub fn destroy(move self) -> void { self.drop() }
+}
+
+impl Drop for ImportedSimScenario {
+    fn drop(move self) -> void {
+        let ImportedSimScenario {
+            compatible: _,
+            forged_evidence_claim: _,
+            degraded: _,
+            has_data_loss: _,
+            has_missing_samples: _,
+            has_insufficient_samples: _,
+            profile_drift_detected: _,
+            measured_status: _,
+            profile_schema: _,
+            profile_schema_version: _,
+            build_id: _,
+            profile_platform: _,
+            host_platform: _,
+            scenario_name: _,
+            coverage_status: _,
+            total_events: _,
+            dropped_events: _,
+            latency_samples: _,
+            mem_samples: _,
+            measured_peaks: _,
+            envelope: _,
+            decision_log: move log,
+            inputs: move ins,
+            drift_reasons: move dr,
+            degradation_reasons: move deg,
+            uncovered_premises: move unc,
+            assumptions: move asm,
+        } = move self
+        log.destroy()
+        ins.drop()
+        dr.drop()
+        deg.drop()
+        unc.drop()
+        asm.drop()
+    }
+}
+
+/// Complete cross-domain acceptance report combining measured profile, estimated
+/// scenario envelope, controlled simulation + verified shrink, and honest RFC 0012
+/// `proved = NOT_PROVED` boundary.
+@unique
+pub struct ProfileAcceptanceReport {
+    pub verdict: String,
+    pub compatible: bool,
+    pub degraded: bool,
+    pub has_data_loss: bool,
+    pub has_missing_samples: bool,
+    pub has_insufficient_samples: bool,
+    pub profile_drift_detected: bool,
+    pub measured_status: String,
+    pub simulated_status: String,
+    pub proved_status: String,
+    pub formal_proof_claimed: bool,
+    pub profile_schema: String,
+    pub profile_schema_version: i64,
+    pub build_id: String,
+    pub profile_platform: String,
+    pub host_platform: String,
+    pub scenario_name: String,
+    pub coverage_status: String,
+    pub total_events: i64,
+    pub dropped_events: i64,
+    pub latency_samples: i64,
+    pub mem_samples: i64,
+    pub measured_peaks: ProdProfilePeaks,
+    pub envelope: ScenarioEnvelope,
+    pub predicate_triggered: bool,
+    pub shrink_verified: bool,
+    pub repeat_replay_verified: bool,
+    pub repeat_world_hash: u64,
+    pub repeat_schedule_hash: u64,
+    pub shrink_error: String,
+    pub replay_token: String,
+    replay_envelope: ReplayEnvelope,
+    drift_reasons: Vec[String],
+    degradation_reasons: Vec[String],
+    uncovered_premises: Vec[ProdUncoveredPremise],
+    assumptions: Vec[String],
+    honesty_warnings: Vec[String],
+}
+
+impl ProfileAcceptanceReport {
+    pub fn replay_fidelity(self) -> ReplayFidelity { return self.replay_envelope.fidelity() }
+    pub fn uncontrolled_count(self) -> i64 { return self.replay_envelope.uncontrolled_count() }
+    pub fn full_production_replay_guaranteed(self) -> bool { return false }
+    pub fn sim_world_hash(self) -> u64 { return self.replay_envelope.sim_world_hash() }
+    pub fn schedule_transcript_hash(self) -> u64 { return self.replay_envelope.schedule_transcript_hash() }
+    pub fn replay_envelope_json(self) -> String { return self.replay_envelope.to_json() }
+    pub fn drift_reasons_slice(self) -> []String { return self.drift_reasons.as_slice() }
+    pub fn degradation_reasons_slice(self) -> []String { return self.degradation_reasons.as_slice() }
+    pub fn honesty_warnings_slice(self) -> []String { return self.honesty_warnings.as_slice() }
+
+    /// Renders canonical RFC 0012 JSON (`kova.sim.profile_acceptance.v1`) strictly
+    /// separating `measured`, `estimated`, `simulated`, and `proved`.
+    pub fn to_json(self) -> String {
+        let mut jb = JsonBuilder.create()
+        defer jb.close()
+        jb.begin_object()
+        jb.field_str("schema", PROFILE_ACCEPTANCE_SCHEMA)
+        jb.field_i64("schema_version", 1)
+        jb.field_str("verdict", self.verdict)
+        jb.field_bool("compatible", self.compatible)
+        jb.field_bool("degraded", self.degraded)
+        jb.field_bool("full_production_replay_guaranteed", false)
+        jb.field_bool("formal_proof_claimed", false)
+
+        jb.begin_field_object("evidence_tiers")
+
+        // 1. MEASURED (production profile)
+        jb.begin_field_object("measured")
+        jb.field_str("tier", "measured")
+        jb.field_str("source", "production_profile")
+        jb.field_str("status", self.measured_status)
+        jb.field_str("profile_schema", self.profile_schema)
+        jb.field_i64("profile_schema_version", self.profile_schema_version)
+        jb.field_str("build_id", self.build_id)
+        jb.field_str("platform", self.profile_platform)
+        jb.field_str("scenario", self.scenario_name)
+        jb.field_str("coverage_status", self.coverage_status)
+        jb.field_i64("total_events", self.total_events)
+        jb.field_i64("dropped_events", self.dropped_events)
+        jb.field_i64("latency_samples", self.latency_samples)
+        jb.field_i64("mem_samples", self.mem_samples)
+        jb.begin_field_object("peaks")
+        jb.field_i64("peak_alloc_bytes", self.measured_peaks.peak_alloc_bytes)
+        jb.field_i64("peak_retained_bytes", self.measured_peaks.peak_retained_bytes)
+        jb.field_i64("arena_escapes", self.measured_peaks.arena_escapes)
+        jb.field_i64("quota_crossings", self.measured_peaks.quota_crossings)
+        jb.field_i64("pool_misses", self.measured_peaks.pool_misses)
+        jb.field_i64("peak_latency_us", self.measured_peaks.peak_latency_us)
+        jb.field_i64("peak_wait_us", self.measured_peaks.peak_wait_us)
+        jb.field_i64("max_boundary_watermark", self.measured_peaks.max_boundary_watermark)
+        jb.end_object()
+        jb.end_object()
+
+        // 2. ESTIMATED (scenario envelope)
+        jb.begin_field_object("estimated")
+        jb.field_str("tier", "estimated")
+        jb.field_str("source", "scenario_envelope")
+        jb.field_str("status", self.envelope.status)
+        jb.field_u64("derived_seed", self.envelope.derived_seed)
+        jb.field_i64("synthesized_steps", self.envelope.synthesized_steps)
+        jb.field_i64("synthesized_inputs", self.envelope.synthesized_inputs)
+        jb.field_i64("estimated_latency_spike_us", self.envelope.estimated_latency_spike_us)
+        jb.field_i64("estimated_memory_pressure_bytes", self.envelope.estimated_memory_pressure_bytes)
+        jb.field_i64("estimated_quota_traps", self.envelope.estimated_quota_traps)
+        jb.field_i64("estimated_wait_us", self.envelope.estimated_wait_us)
+        jb.field_i64("estimated_burst_concurrency", self.envelope.estimated_burst_concurrency)
+        jb.field_i64("tail_bucket_ratio_bps", self.envelope.tail_bucket_ratio_bps)
+        jb.field_i64("overflow_bucket_ratio_bps", self.envelope.overflow_bucket_ratio_bps)
+        jb.field_i64("latency_sla_us", self.envelope.latency_sla_us)
+        jb.field_i64("mem_budget_bytes", self.envelope.mem_budget_bytes)
+        jb.field_bool("profile_drift_applied", self.envelope.profile_drift_applied)
+        jb.begin_field_array("assumptions")
+        let asm = self.assumptions.as_slice()
+        let mut i: i64 = 0
+        while i < asm.len() {
+            jb.elem_str(asm[i])
+            i += 1
+        }
+        jb.end_array()
+        jb.end_object()
+
+        // 3. SIMULATED (controlled replay & shrunken counterexample)
+        jb.begin_field_object("simulated")
+        jb.field_str("tier", "simulated")
+        jb.field_str("source", "controlled_sim_replay")
+        jb.field_str("status", self.simulated_status)
+        jb.field_str("host_platform", self.host_platform)
+        jb.field_str("replay_fidelity", replay_fidelity_name(self.replay_envelope.fidelity()))
+        jb.field_bool("full_production_replay_guaranteed", false)
+        jb.field_bool("predicate_triggered", self.predicate_triggered)
+        jb.field_bool("shrink_verified", self.shrink_verified)
+        jb.field_bool("repeat_replay_verified", self.repeat_replay_verified)
+        jb.field_str("replay_token", self.replay_token)
+        jb.field_u64("sim_world_hash", self.replay_envelope.sim_world_hash())
+        jb.field_u64("schedule_transcript_hash", self.replay_envelope.schedule_transcript_hash())
+        jb.field_u64("repeat_world_hash", self.repeat_world_hash)
+        jb.field_u64("repeat_schedule_hash", self.repeat_schedule_hash)
+        if self.shrink_error != "" {
+            jb.field_str("shrink_error", self.shrink_error)
+        } else {
+            jb.field_null("shrink_error")
+        }
+        let pred = self.replay_envelope.predicate_record()
+        if pred.present {
+            jb.begin_field_object("predicate")
+            jb.field_str("kind", predicate_kind_name(pred.kind))
+            jb.field_u64("invariant_id", pred.invariant_id)
+            jb.field_u64("fail_site", pred.fail_site)
+            jb.field_str("label", pred.label)
+            jb.field_u64("fingerprint", pred.fingerprint)
+            jb.field_bool("pre_shrink_verified", pred.pre_shrink_verified)
+            jb.field_bool("post_shrink_verified", pred.post_shrink_verified)
+            jb.field_bool("identity_preserved", pred.identity_preserved)
+            jb.field_i64("original_steps", pred.original_steps)
+            jb.field_i64("shrunk_steps", pred.shrunk_steps)
+            jb.field_i64("candidates_tested", pred.candidates_tested)
+            jb.field_i64("rejected_different_predicate", pred.rejected_different_predicate)
+            jb.field_i64("rejected_passing_candidates", pred.rejected_passing_candidates)
+            jb.end_object()
+        } else {
+            jb.field_null("predicate")
+        }
+        jb.end_object()
+
+        // 4. PROVED (formal verification — NEVER fabricated from simulation)
+        jb.begin_field_object("proved")
+        jb.field_str("tier", "proved")
+        jb.field_str("source", "formal_verification")
+        jb.field_str("status", "NOT_PROVED")
+        jb.field_bool("formal_proof_claimed", false)
+        jb.field_str("reason", "SIMULATION_IS_NOT_FORMAL_PROOF")
+        jb.field_str(
+            "note",
+            "Controlled simulation and counterexample shrinking provide bounded simulated evidence only; formal proofs require kova verify.",
+        )
+        jb.end_object()
+
+        jb.end_object() // end evidence_tiers
+
+        jb.begin_field_object("profile_drift")
+        jb.field_bool("detected", self.profile_drift_detected)
+        jb.begin_field_array("reasons")
+        let dr = self.drift_reasons.as_slice()
+        i = 0
+        while i < dr.len() {
+            jb.elem_str(dr[i])
+            i += 1
+        }
+        jb.end_array()
+        jb.end_object()
+
+        jb.begin_field_object("data_loss")
+        jb.field_bool("has_data_loss", self.has_data_loss)
+        jb.field_i64("dropped_events", self.dropped_events)
+        jb.field_bool("missing_samples", self.has_missing_samples)
+        jb.field_bool("insufficient_samples", self.has_insufficient_samples)
+        jb.field_str("coverage_status", self.coverage_status)
+        jb.begin_field_array("uncovered_premises")
+        let unc = self.uncovered_premises.as_slice()
+        i = 0
+        while i < unc.len() {
+            jb.begin_object()
+            jb.field_str("premise", unc[i].premise)
+            jb.field_str("reason", unc[i].reason)
+            jb.end_object()
+            i += 1
+        }
+        jb.end_array()
+        jb.end_object()
+
+        jb.begin_field_array("degradation_reasons")
+        let deg = self.degradation_reasons.as_slice()
+        i = 0
+        while i < deg.len() {
+            jb.elem_str(deg[i])
+            i += 1
+        }
+        jb.end_array()
+
+        jb.begin_field_array("uncontrolled_inputs")
+        let ucount = self.replay_envelope.uncontrolled_count()
+        i = 0
+        while i < ucount {
+            if let Some(u) = self.replay_envelope.uncontrolled_at(i) {
+                jb.begin_object()
+                jb.field_str("kind", uncontrolled_kind_name(u.kind))
+                jb.field_str("symbol", u.symbol)
+                jb.field_str("source_site", u.source_site)
+                jb.field_str("detail", u.detail)
+                jb.field_i64("at_virtual_ns", u.at_virtual_ns)
+                jb.end_object()
+            }
+            i += 1
+        }
+        jb.end_array()
+
+        jb.begin_field_array("honesty_warnings")
+        let hw = self.honesty_warnings.as_slice()
+        i = 0
+        while i < hw.len() {
+            jb.elem_str(hw[i])
+            i += 1
+        }
+        jb.end_array()
+
+        jb.field_raw("replay_envelope", self.replay_envelope.to_json())
+
+        jb.end_object()
+        return jb.finish()
+    }
+
+    /// Renders a human-readable CLI report separating all four RFC 0012 evidence tiers.
+    pub fn to_text(self) -> String {
+        let mut out = Buf.with_capacity(512)
+        out.push_str("profile-to-sim verdict=" + self.verdict)
+        out.push_str(" compatible=" + fmt_bool(self.compatible))
+        out.push_str(" degraded=" + fmt_bool(self.degraded))
+        out.push_str(" full_production_replay_guaranteed=false formal_proof_claimed=false\n")
+
+        out.push_str("  [MEASURED production_profile] status=" + self.measured_status)
+        out.push_str(" schema=" + self.profile_schema + " v" + fmt_i64(self.profile_schema_version))
+        out.push_str(" build_id=" + self.build_id + " platform=" + self.profile_platform)
+        out.push_str(" coverage=" + self.coverage_status)
+        out.push_str(" events=" + fmt_i64(self.total_events))
+        out.push_str(" dropped=" + fmt_i64(self.dropped_events))
+        out.push_str(" peak_latency_us=" + fmt_i64(self.measured_peaks.peak_latency_us))
+        out.push_str(" peak_retained_b=" + fmt_i64(self.measured_peaks.peak_retained_bytes) + "\n")
+
+        out.push_str("  [ESTIMATED scenario_envelope] status=" + self.envelope.status)
+        out.push_str(" seed=" + fmt_u64(self.envelope.derived_seed))
+        out.push_str(" steps=" + fmt_i64(self.envelope.synthesized_steps))
+        out.push_str(" est_latency_spike_us=" + fmt_i64(self.envelope.estimated_latency_spike_us))
+        out.push_str(" est_mem_b=" + fmt_i64(self.envelope.estimated_memory_pressure_bytes))
+        out.push_str(" tail_bps=" + fmt_i64(self.envelope.tail_bucket_ratio_bps) + "\n")
+
+        out.push_str("  [SIMULATED controlled_replay] status=" + self.simulated_status)
+        out.push_str(" fidelity=" + replay_fidelity_name(self.replay_envelope.fidelity()))
+        out.push_str(" triggered=" + fmt_bool(self.predicate_triggered))
+        out.push_str(" shrink_verified=" + fmt_bool(self.shrink_verified))
+        out.push_str(" repeat_verified=" + fmt_bool(self.repeat_replay_verified))
+        let pred = self.replay_envelope.predicate_record()
+        if pred.present {
+            out.push_str(" steps=" + fmt_i64(pred.original_steps) + "->" + fmt_i64(pred.shrunk_steps))
+            out.push_str(" rejected_spurious=" + fmt_i64(pred.rejected_different_predicate))
+        }
+        if self.replay_token != "" {
+            out.push_str(" token=" + self.replay_token)
+        }
+        out.push_str("\n")
+
+        out.push_str("  [PROVED formal_verification] status=NOT_PROVED formal_proof_claimed=false reason=SIMULATION_IS_NOT_FORMAL_PROOF\n")
+
+        if self.profile_drift_detected {
+            out.push_str("  profile_drift: DETECTED")
+            let dr = self.drift_reasons.as_slice()
+            let mut i: i64 = 0
+            while i < dr.len() {
+                out.push_str(" " + dr[i])
+                i += 1
+            }
+            out.push_str("\n")
+        }
+        if self.has_data_loss || self.has_missing_samples || self.has_insufficient_samples {
+            out.push_str("  data_loss: dropped_events=" + fmt_i64(self.dropped_events))
+            out.push_str(" missing_samples=" + fmt_bool(self.has_missing_samples))
+            out.push_str(" insufficient_samples=" + fmt_bool(self.has_insufficient_samples) + "\n")
+        }
+        if self.replay_envelope.uncontrolled_count() > 0 {
+            out.push_str("  uncontrolled_inputs: count=" + fmt_i64(self.replay_envelope.uncontrolled_count()) + "\n")
+            let mut i: i64 = 0
+            while i < self.replay_envelope.uncontrolled_count() {
+                if let Some(u) = self.replay_envelope.uncontrolled_at(i) {
+                    out.push_str("    - [" + uncontrolled_kind_name(u.kind) + "] " + u.symbol + " @ " + u.source_site + ": " + u.detail + "\n")
+                }
+                i += 1
+            }
+        }
+        let hw = self.honesty_warnings.as_slice()
+        let mut i: i64 = 0
+        while i < hw.len() {
+            out.push_str("  warning: " + hw[i] + "\n")
+            i += 1
+        }
+        return out.into_string()
+    }
+
+    /// Renders a structured, token-efficient RFC 0012 Agent summary explicitly separating
+    /// measured / estimated / simulated / proved tiers and surfacing drift, drops,
+    /// missing samples, and uncontrolled inputs.
+    pub fn to_agent_summary(self) -> String {
+        let mut out = Buf.with_capacity(512)
+        out.push_str("AGENT_SUMMARY schema=" + PROFILE_ACCEPTANCE_SCHEMA)
+        out.push_str(" verdict=" + self.verdict)
+        out.push_str(" fidelity=" + replay_fidelity_name(self.replay_envelope.fidelity()))
+        out.push_str(" full_prod_replay=false formal_proof=NOT_PROVED\n")
+
+        out.push_str("MEASURED(production_profile): status=" + self.measured_status)
+        out.push_str(" build=" + self.build_id + " platform=" + self.profile_platform)
+        out.push_str(" events=" + fmt_i64(self.total_events))
+        out.push_str(" dropped=" + fmt_i64(self.dropped_events))
+        out.push_str(" lat_samples=" + fmt_i64(self.latency_samples))
+        out.push_str(" mem_samples=" + fmt_i64(self.mem_samples))
+        out.push_str(" peak_lat_us=" + fmt_i64(self.measured_peaks.peak_latency_us))
+        out.push_str(" peak_ret_b=" + fmt_i64(self.measured_peaks.peak_retained_bytes))
+        out.push_str(" escapes=" + fmt_i64(self.measured_peaks.arena_escapes))
+        out.push_str(" quota=" + fmt_i64(self.measured_peaks.quota_crossings) + "\n")
+
+        out.push_str("ESTIMATED(scenario_envelope): status=" + self.envelope.status)
+        out.push_str(" seed=" + fmt_u64(self.envelope.derived_seed))
+        out.push_str(" steps=" + fmt_i64(self.envelope.synthesized_steps))
+        out.push_str(" spike_us=" + fmt_i64(self.envelope.estimated_latency_spike_us))
+        out.push_str(" mem_b=" + fmt_i64(self.envelope.estimated_memory_pressure_bytes))
+        out.push_str(" sla_us=" + fmt_i64(self.envelope.latency_sla_us))
+        out.push_str(" mem_budget_b=" + fmt_i64(self.envelope.mem_budget_bytes) + "\n")
+
+        out.push_str("SIMULATED(controlled_replay): status=" + self.simulated_status)
+        out.push_str(" host=" + self.host_platform)
+        out.push_str(" triggered=" + fmt_bool(self.predicate_triggered))
+        out.push_str(" shrink_verified=" + fmt_bool(self.shrink_verified))
+        out.push_str(" repeat_verified=" + fmt_bool(self.repeat_replay_verified))
+        let pred = self.replay_envelope.predicate_record()
+        if pred.present {
+            out.push_str(" pred=" + pred.label + "(" + fmt_u64(pred.invariant_id) + ":" + fmt_u64(pred.fail_site) + ")")
+            out.push_str(" shrunk=" + fmt_i64(pred.original_steps) + "->" + fmt_i64(pred.shrunk_steps))
+            out.push_str(" spurious_rejected=" + fmt_i64(pred.rejected_different_predicate))
+        }
+        out.push_str(" world_hash=" + fmt_u64(self.replay_envelope.sim_world_hash()))
+        if self.replay_token != "" {
+            out.push_str(" replay=" + self.replay_token)
+        }
+        out.push_str("\n")
+
+        out.push_str("PROVED(formal_verification): status=NOT_PROVED formal_proof_claimed=false reason=SIMULATION_IS_NOT_FORMAL_PROOF\n")
+
+        out.push_str("HONESTY_SIGNALS:")
+        out.push_str(" profile_drift=" + fmt_bool(self.profile_drift_detected))
+        out.push_str(" dropped_events=" + fmt_i64(self.dropped_events))
+        out.push_str(" missing_samples=" + fmt_bool(self.has_missing_samples))
+        out.push_str(" insufficient_samples=" + fmt_bool(self.has_insufficient_samples))
+        out.push_str(" uncovered_premises=" + fmt_i64(self.uncovered_premises.len()))
+        out.push_str(" uncontrolled_inputs=" + fmt_i64(self.replay_envelope.uncontrolled_count()) + "\n")
+
+        if self.profile_drift_detected {
+            out.push_str("  DRIFT:")
+            let dr = self.drift_reasons.as_slice()
+            let mut i: i64 = 0
+            while i < dr.len() {
+                out.push_str(" " + dr[i])
+                i += 1
+            }
+            out.push_str("\n")
+        }
+        let deg = self.degradation_reasons.as_slice()
+        if deg.len() > 0 {
+            out.push_str("  DEGRADATIONS:")
+            let mut i: i64 = 0
+            while i < deg.len() {
+                out.push_str(" " + deg[i])
+                i += 1
+            }
+            out.push_str("\n")
+        }
+        let unc = self.uncovered_premises.as_slice()
+        if unc.len() > 0 {
+            out.push_str("  UNCOVERED_PREMISES:")
+            let mut i: i64 = 0
+            while i < unc.len() {
+                out.push_str(" " + unc[i].premise + "(" + unc[i].reason + ")")
+                i += 1
+            }
+            out.push_str("\n")
+        }
+        if self.replay_envelope.uncontrolled_count() > 0 {
+            out.push_str("  UNCONTROLLED_EXTERNAL_INPUTS:")
+            let mut i: i64 = 0
+            while i < self.replay_envelope.uncontrolled_count() {
+                if let Some(u) = self.replay_envelope.uncontrolled_at(i) {
+                    out.push_str(" " + uncontrolled_kind_name(u.kind) + ":" + u.symbol + "@" + u.source_site)
+                }
+                i += 1
+            }
+            out.push_str("\n")
+        }
+        return out.into_string()
+    }
+
+    pub fn destroy(move self) -> void { self.drop() }
+}
+
+impl Drop for ProfileAcceptanceReport {
+    fn drop(move self) -> void {
+        let ProfileAcceptanceReport {
+            verdict: _,
+            compatible: _,
+            degraded: _,
+            has_data_loss: _,
+            has_missing_samples: _,
+            has_insufficient_samples: _,
+            profile_drift_detected: _,
+            measured_status: _,
+            simulated_status: _,
+            proved_status: _,
+            formal_proof_claimed: _,
+            profile_schema: _,
+            profile_schema_version: _,
+            build_id: _,
+            profile_platform: _,
+            host_platform: _,
+            scenario_name: _,
+            coverage_status: _,
+            total_events: _,
+            dropped_events: _,
+            latency_samples: _,
+            mem_samples: _,
+            measured_peaks: _,
+            envelope: _,
+            predicate_triggered: _,
+            shrink_verified: _,
+            repeat_replay_verified: _,
+            repeat_world_hash: _,
+            repeat_schedule_hash: _,
+            shrink_error: _,
+            replay_token: _,
+            replay_envelope: move re,
+            drift_reasons: move dr,
+            degradation_reasons: move deg,
+            uncovered_premises: move unc,
+            assumptions: move asm,
+            honesty_warnings: move hw,
+        } = move self
+        re.destroy()
+        dr.drop()
+        deg.drop()
+        unc.drop()
+        asm.drop()
+        hw.drop()
+    }
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+fn push_unique_str(mut items: Vec[String], val: String) -> void {
+    if val == "" { return }
+    let s = items.as_slice()
+    let mut i: i64 = 0
+    while i < s.len() {
+        if s[i] == val { return }
+        i += 1
+    }
+    items.push(val)
+}
+
+fn check_unique_json_key(mut seen: Vec[String], key: String, ctx: String) -> Result[void, String] {
+    let s = seen.as_slice()
+    let mut i: i64 = 0
+    while i < s.len() {
+        if s[i] == key {
+            return Err("duplicate JSON key in " + ctx + ": " + key)
+        }
+        i += 1
+    }
+    seen.push(key)
+    return Ok(void)
+}
+
+fn has_str(items: []String, val: String) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items[i] == val { return true }
+        i += 1
+    }
+    return false
+}
+
+fn has_uncovered(items: []ProdUncoveredPremise, premise: String) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items[i].premise == premise { return true }
+        i += 1
+    }
+    return false
+}
+
+fn push_unique_uncovered(
+    mut items: Vec[ProdUncoveredPremise],
+    premise: String,
+    reason: String,
+) -> void {
+    if premise == "" { return }
+    let s = items.as_slice()
+    let mut i: i64 = 0
+    while i < s.len() {
+        if s[i].premise == premise && s[i].reason == reason { return }
+        i += 1
+    }
+    items.push(ProdUncoveredPremise { premise: premise, reason: reason })
+}
+
+fn u64_to_nonneg_i64(v: u64) -> i64 {
+    if v > 9223372036854775807 { return 9223372036854775807 }
+    return builtin.lossy_to[i64](v)
+}
+
+fn sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > 9223372036854775807 - b { return 9223372036854775807 }
+    if b < 0 && a < -9223372036854775807 - b { return -9223372036854775807 }
+    return a + b
+}
+
+fn sat_sub(a: i64, b: i64) -> i64 {
+    if b == -9223372036854775807 - 1 {
+        return if a >= 0 { 9223372036854775807 } else { a - b }
+    }
+    return sat_add(a, -b)
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v == -9223372036854775807 - 1 { return 9223372036854775807 }
+    return if v < 0 { -v } else { v }
+}
+
+fn compute_bps(num: i64, den: i64) -> i64 {
+    if den == 0 { return 0 }
+    let neg = (num < 0 && den > 0) || (num > 0 && den < 0)
+    let an = abs_i64(num)
+    let ad = abs_i64(den)
+    let mag = if an <= 900000000000000 {
+        (an * 10000) / ad
+    } else {
+        let q = an / ad
+        let r = an % ad
+        let q_part = if q > 922337203685477 { 9223372036854775807 } else { q * 10000 }
+        let raw_r = if r <= 900000000000000 {
+            (r * 10000) / ad
+        } else {
+            let scaled_den = ad / 10000
+            if scaled_den > 0 { r / scaled_den } else { 9999 }
+        }
+        let r_part = if raw_r > 9999 { 9999 } else { raw_r }
+        sat_add(q_part, r_part)
+    }
+    return if neg { -mag } else { mag }
+}
+
+fn fnv1a_u64(initial: u64, word: u64) -> u64 {
+    let mut hash = initial
+    let mut shift: u64 = 0
+    while shift < 64 {
+        hash = (hash ^ ((word >> shift) & 255)).wrapping_mul(1099511628211)
+        shift += 8
+    }
+    return hash
+}
+
+fn fnv1a_str(initial: u64, text: String) -> u64 {
+    let bytes = text.as_bytes()
+    let mut hash = initial
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        hash = (hash ^ builtin.to[u64](bytes[i])).wrapping_mul(1099511628211)
+        i += 1
+    }
+    return hash
+}
+
+fn normalize_arch(arch: String) -> String {
+    if arch == "arm64" { return "aarch64" }
+    if arch == "amd64" { return "x86_64" }
+    return arch
+}
+
+fn normalize_os(os_name: String) -> String {
+    if os_name == "darwin" { return "macos" }
+    return os_name
+}
+
+/// Normalizes a platform tag (e.g. `macos-arm64` -> `macos-aarch64`) for honest
+/// compatibility comparison with `std.os.host_os()` / `std.os.host_arch()`.
+pub fn normalize_platform(platform: String, os_name: String, arch_name: String) -> String {
+    let mut o = os_name
+    let mut a = arch_name
+    if (o == "" || a == "") && platform != "" {
+        let n = byte_len(platform)
+        let mut i: i64 = 0
+        while i < n {
+            if byte_at(platform, i) == 45 {
+                let p_os = byte_slice(platform, 0, i)
+                let p_arch = byte_slice(platform, i + 1, n)
+                if p_os != "" && p_arch != "" {
+                    if o == "" { o = p_os }
+                    if a == "" { a = p_arch }
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    if o == "" || a == "" { return platform }
+    return normalize_os(o) + "-" + normalize_arch(a)
+}
+
+fn read_i64_array4(cursor: JsonCursor, field_name: String) -> Result[[4]i64, String] {
+    cursor.expect_array_start() catch { return Err("invalid " + field_name + ": expected array") }
+    let mut arr: [4]i64 = [0; 4]
+    let mut idx: i64 = 0
+    while cursor.next_array_elem() catch { return Err("invalid " + field_name + " element") } {
+        if idx >= 4 { return Err(field_name + " must have exactly 4 elements") }
+        let v = cursor.read_i64() catch { return Err("invalid " + field_name + " integer") }
+        if v < 0 { return Err(field_name + " elements must be non-negative") }
+        arr[idx] = v
+        idx += 1
+    }
+    if idx != 4 { return Err(field_name + " must have exactly 4 elements") }
+    let mut bi: i64 = 1
+    while bi < 4 {
+        if arr[bi] < arr[bi - 1] { return Err(field_name + " bounds must be non-decreasing") }
+        bi += 1
+    }
+    return Ok(arr)
+}
+
+fn read_i64_array5(cursor: JsonCursor, field_name: String) -> Result[[5]i64, String] {
+    cursor.expect_array_start() catch { return Err("invalid " + field_name + ": expected array") }
+    let mut arr: [5]i64 = [0; 5]
+    let mut idx: i64 = 0
+    while cursor.next_array_elem() catch { return Err("invalid " + field_name + " element") } {
+        if idx >= 5 { return Err(field_name + " must have exactly 5 elements") }
+        let v = cursor.read_i64() catch { return Err("invalid " + field_name + " integer") }
+        if v < 0 { return Err(field_name + " counts must be non-negative") }
+        arr[idx] = v
+        idx += 1
+    }
+    if idx != 5 { return Err(field_name + " must have exactly 5 elements") }
+    return Ok(arr)
+}
+
+fn parse_histogram_object(cursor: JsonCursor) -> Result[ProdProfileHistogram, String] {
+    cursor.expect_object_start() catch { return Err("invalid histogram object") }
+    let mut seen = Vec[String].new()
+    defer seen.drop()
+    let mut h = ProdProfileHistogram {
+        name: "",
+        unit: "",
+        sample_count: 0,
+        sum: 0,
+        min_val: 0,
+        max_val: 0,
+        bucket_le: [0; 4],
+        bucket_counts: [0; 5],
+    }
+    let mut has_le = false
+    let mut has_bc = false
+    let mut has_sc = false
+    while true {
+        let hf = cursor.next_object_field() catch { return Err("invalid histogram field") }
+        let Some(hkey) = hf else { break }
+        check_unique_json_key(mut seen, hkey, "histogram")?
+        if hkey == "name" {
+            h.name = cursor.read_string() catch { return Err("invalid histogram.name") }
+        } else if hkey == "unit" {
+            h.unit = cursor.read_string() catch { return Err("invalid histogram.unit") }
+        } else if hkey == "sample_count" {
+            h.sample_count = cursor.read_i64() catch { return Err("invalid histogram.sample_count") }
+            if h.sample_count < 0 { return Err("histogram.sample_count must be non-negative") }
+            has_sc = true
+        } else if hkey == "sum" {
+            h.sum = cursor.read_i64() catch { return Err("invalid histogram.sum") }
+        } else if hkey == "min" {
+            h.min_val = cursor.read_i64() catch { return Err("invalid histogram.min") }
+        } else if hkey == "max" {
+            h.max_val = cursor.read_i64() catch { return Err("invalid histogram.max") }
+        } else if hkey == "bucket_le" {
+            h.bucket_le = read_i64_array4(cursor, "histogram.bucket_le")?
+            has_le = true
+        } else if hkey == "bucket_counts" {
+            h.bucket_counts = read_i64_array5(cursor, "histogram.bucket_counts")?
+            has_bc = true
+        } else {
+            cursor.skip_value() catch { return Err("invalid histogram value") }
+        }
+    }
+    if h.name == "" || !has_sc || !has_le || !has_bc {
+        return Err("histogram requires name, sample_count, bucket_le, and bucket_counts")
+    }
+    let mut bc_sum: i64 = 0
+    let mut bi: i64 = 0
+    while bi < 5 {
+        if h.bucket_counts[bi] > 9223372036854775807 - bc_sum {
+            return Err("histogram bucket_counts sum overflow")
+        }
+        bc_sum += h.bucket_counts[bi]
+        bi += 1
+    }
+    if bc_sum != h.sample_count {
+        return Err("histogram bucket_counts sum does not match sample_count")
+    }
+    return Ok(h)
+}
+
+fn parse_uncovered_object(cursor: JsonCursor) -> Result[ProdUncoveredPremise, String] {
+    cursor.expect_object_start() catch { return Err("invalid uncovered premise object") }
+    let mut seen = Vec[String].new()
+    defer seen.drop()
+    let mut pr = ""
+    let mut rs = ""
+    while true {
+        let uf = cursor.next_object_field() catch { return Err("invalid uncovered premise field") }
+        let Some(ukey) = uf else { break }
+        check_unique_json_key(mut seen, ukey, "premises.uncovered")?
+        if ukey == "premise" {
+            pr = cursor.read_string() catch { return Err("invalid uncovered.premise") }
+        } else if ukey == "reason" {
+            rs = cursor.read_string() catch { return Err("invalid uncovered.reason") }
+        } else {
+            cursor.skip_value() catch { return Err("invalid uncovered value") }
+        }
+    }
+    return Ok(ProdUncoveredPremise { premise: pr, reason: rs })
+}
+
+// ============================================================================
+// JSON Parsers (100% schema-exact with #947 kova.obs-profile.v1 & diff v1)
+// ============================================================================
+
+/// Parses a redacted production profile JSON matching `#947` (`kova.obs-profile.v1`).
+/// Rejects duplicate JSON keys, missing required sections, invalid `coverage.status`,
+/// negative `window_us`, negative/unsorted `bucket_le`, and overflowing/mismatched `bucket_counts`.
+pub fn parse_prod_profile_json(text: String) -> Result[RedactedProdProfile, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid profile JSON: expected object") }
+
+    let mut meta = ProdProfileMetadata {
+        schema: "",
+        schema_version: 0,
+        build_id: "",
+        build_id_kind: 0,
+        platform: "",
+        os: "",
+        arch: "",
+        source_kind: "",
+        event_schema: "",
+        run_id: "",
+        scenario: "",
+    }
+    let mut counts = ProdProfileSampleCounts {
+        total_events: 0,
+        dropped_events: 0,
+        span_events: 0,
+        wait_wake_events: 0,
+        mem_events: 0,
+        boundary_events: 0,
+        latency_samples: 0,
+        mem_samples: 0,
+        wait_samples: 0,
+    }
+    let mut peaks = ProdProfilePeaks {
+        peak_alloc_bytes: 0,
+        total_alloc_bytes: 0,
+        total_reclaim_bytes: 0,
+        peak_retained_bytes: 0,
+        arena_escapes: 0,
+        quota_crossings: 0,
+        pool_misses: 0,
+        peak_latency_us: 0,
+        peak_wait_us: 0,
+        max_boundary_watermark: 0,
+    }
+    let mut coverage_status = ""
+    let mut window_us: i64 = 0
+    let mut gate_enabled = false
+    let mut gate_status = "NOT_CHECKED"
+    let mut gate_reason = "BASELINE_GATE_DISABLED"
+    let mut forged_full_prod = false
+    let mut forged_formal_proof = false
+    let mut embedded_drift_detected = false
+    let mut embedded_max_mean_drift_bps: i64 = 0
+    let mut embedded_watermark_delta: i64 = 0
+
+    let mut has_schema = false
+    let mut has_schema_version = false
+    let mut has_metadata = false
+    let mut has_sample_counts = false
+    let mut has_coverage = false
+    let mut has_peaks = false
+    let mut has_histograms = false
+    let mut has_premises = false
+
+    let mut top_seen = Vec[String].new()
+    defer top_seen.drop()
+    let mut histograms = Vec[ProdProfileHistogram].new()
+    let mut observed = Vec[String].new()
+    let mut uncovered = Vec[ProdUncoveredPremise].new()
+    let mut embedded_drift_reasons = Vec[String].new()
+
+    while true {
+        let field = cursor.next_object_field() catch {
+            histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+            return Err("invalid profile JSON field")
+        }
+        let Some(key) = field else { break }
+        check_unique_json_key(mut top_seen, key, "profile") catch err {
+            histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+            return Err(err)
+        }
+        if key == "schema" {
+            meta.schema = cursor.read_string() catch {
+                histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                return Err("invalid profile.schema")
+            }
+            has_schema = true
+        } else if key == "schema_version" {
+            meta.schema_version = cursor.read_i64() catch {
+                histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                return Err("invalid profile.schema_version")
+            }
+            has_schema_version = true
+        } else if key == "full_production_replay_guaranteed" {
+            let v = cursor.read_bool() catch {
+                histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                return Err("invalid profile.full_production_replay_guaranteed")
+            }
+            if v { forged_full_prod = true }
+        } else if key == "formal_proof_claimed" {
+            let v = cursor.read_bool() catch {
+                histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                return Err("invalid profile.formal_proof_claimed")
+            }
+            if v { forged_formal_proof = true }
+        } else if key == "metadata" {
+            has_metadata = true
+            cursor.expect_object_start() catch {
+                histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                return Err("invalid profile.metadata")
+            }
+            let mut m_seen = Vec[String].new()
+            defer m_seen.drop()
+            while true {
+                let mf = cursor.next_object_field() catch {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err("invalid profile.metadata field")
+                }
+                let Some(mkey) = mf else { break }
+                check_unique_json_key(mut m_seen, mkey, "metadata") catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                if mkey == "build_id" {
+                    meta.build_id = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.build_id") }
+                } else if mkey == "build_id_kind" {
+                    meta.build_id_kind = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.build_id_kind") }
+                } else if mkey == "platform" {
+                    meta.platform = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.platform") }
+                } else if mkey == "os" {
+                    meta.os = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.os") }
+                } else if mkey == "arch" {
+                    meta.arch = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.arch") }
+                } else if mkey == "source_kind" {
+                    meta.source_kind = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.source_kind") }
+                } else if mkey == "event_schema" {
+                    meta.event_schema = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.event_schema") }
+                } else if mkey == "run_id" {
+                    meta.run_id = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.run_id") }
+                } else if mkey == "scenario" {
+                    meta.scenario = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata.scenario") }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid metadata value") }
+                }
+            }
+        } else if key == "sample_counts" {
+            has_sample_counts = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile.sample_counts") }
+            let mut s_seen = Vec[String].new()
+            defer s_seen.drop()
+            while true {
+                let sf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid sample_counts field") }
+                let Some(skey) = sf else { break }
+                check_unique_json_key(mut s_seen, skey, "sample_counts") catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                if skey == "total_events" || skey == "dropped_events" || skey == "span_events" ||
+                    skey == "wait_wake_events" || skey == "mem_events" || skey == "boundary_events" ||
+                    skey == "latency_samples" || skey == "mem_samples" || skey == "wait_samples" {
+                    let v = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid sample_counts integer") }
+                    if v < 0 { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("sample_counts must be non-negative") }
+                    if skey == "total_events" { counts.total_events = v }
+                    else if skey == "dropped_events" { counts.dropped_events = v }
+                    else if skey == "span_events" { counts.span_events = v }
+                    else if skey == "wait_wake_events" { counts.wait_wake_events = v }
+                    else if skey == "mem_events" { counts.mem_events = v }
+                    else if skey == "boundary_events" { counts.boundary_events = v }
+                    else if skey == "latency_samples" { counts.latency_samples = v }
+                    else if skey == "mem_samples" { counts.mem_samples = v }
+                    else if skey == "wait_samples" { counts.wait_samples = v }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid sample_counts value") }
+                }
+            }
+        } else if key == "coverage" {
+            has_coverage = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile.coverage") }
+            let mut c_seen = Vec[String].new()
+            defer c_seen.drop()
+            while true {
+                let cf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid coverage field") }
+                let Some(ckey) = cf else { break }
+                check_unique_json_key(mut c_seen, ckey, "coverage") catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                if ckey == "status" {
+                    coverage_status = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid coverage.status") }
+                } else if ckey == "window_us" {
+                    window_us = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid coverage.window_us") }
+                    if window_us < 0 { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("coverage.window_us must be non-negative") }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid coverage value") }
+                }
+            }
+        } else if key == "peaks" {
+            has_peaks = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile.peaks") }
+            let mut p_seen = Vec[String].new()
+            defer p_seen.drop()
+            while true {
+                let pf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid peaks field") }
+                let Some(pkey) = pf else { break }
+                check_unique_json_key(mut p_seen, pkey, "peaks") catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                if pkey == "peak_alloc_bytes" || pkey == "total_alloc_bytes" || pkey == "total_reclaim_bytes" ||
+                    pkey == "peak_retained_bytes" || pkey == "arena_escapes" || pkey == "quota_crossings" ||
+                    pkey == "pool_misses" || pkey == "peak_latency_us" || pkey == "peak_wait_us" ||
+                    pkey == "max_boundary_watermark" {
+                    let v = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid peaks integer") }
+                    if v < 0 { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("peaks must be non-negative") }
+                    if pkey == "peak_alloc_bytes" { peaks.peak_alloc_bytes = v }
+                    else if pkey == "total_alloc_bytes" { peaks.total_alloc_bytes = v }
+                    else if pkey == "total_reclaim_bytes" { peaks.total_reclaim_bytes = v }
+                    else if pkey == "peak_retained_bytes" { peaks.peak_retained_bytes = v }
+                    else if pkey == "arena_escapes" { peaks.arena_escapes = v }
+                    else if pkey == "quota_crossings" { peaks.quota_crossings = v }
+                    else if pkey == "pool_misses" { peaks.pool_misses = v }
+                    else if pkey == "peak_latency_us" { peaks.peak_latency_us = v }
+                    else if pkey == "peak_wait_us" { peaks.peak_wait_us = v }
+                    else if pkey == "max_boundary_watermark" { peaks.max_boundary_watermark = v }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid peaks value") }
+                }
+            }
+        } else if key == "histograms" {
+            has_histograms = true
+            cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile.histograms") }
+            while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid histograms element") } {
+                let h = parse_histogram_object(cursor) catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                let hs = histograms.as_slice()
+                let mut prior: i64 = 0
+                while prior < hs.len() {
+                    if hs[prior].name == h.name {
+                        histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                        return Err("duplicate histogram name: " + h.name)
+                    }
+                    prior += 1
+                }
+                histograms.push(h)
+            }
+        } else if key == "premises" {
+            has_premises = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile.premises") }
+            let mut pr_seen = Vec[String].new()
+            defer pr_seen.drop()
+            while true {
+                let pf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid premises field") }
+                let Some(pkey) = pf else { break }
+                check_unique_json_key(mut pr_seen, pkey, "premises") catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                if pkey == "observed" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid premises.observed") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid premises.observed element") } {
+                        let item = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid premises.observed string") }
+                        push_unique_str(mut observed, item)
+                    }
+                } else if pkey == "uncovered" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid premises.uncovered") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid premises.uncovered element") } {
+                        let u = parse_uncovered_object(cursor) catch err {
+                            histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                            return Err(err)
+                        }
+                        push_unique_uncovered(mut uncovered, u.premise, u.reason)
+                    }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid premises value") }
+                }
+            }
+        } else if key == "baseline_gate" {
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile.baseline_gate") }
+            let mut bg_seen = Vec[String].new()
+            defer bg_seen.drop()
+            while true {
+                let bf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid baseline_gate field") }
+                let Some(bkey) = bf else { break }
+                check_unique_json_key(mut bg_seen, bkey, "baseline_gate") catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                if bkey == "enabled" {
+                    gate_enabled = cursor.read_bool() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid baseline_gate.enabled") }
+                } else if bkey == "status" {
+                    gate_status = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid baseline_gate.status") }
+                } else if bkey == "reason" {
+                    gate_reason = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid baseline_gate.reason") }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid baseline_gate value") }
+                }
+            }
+        } else if key == "drift" {
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile.drift") }
+            let mut d_seen = Vec[String].new()
+            defer d_seen.drop()
+            while true {
+                let df = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift field") }
+                let Some(dkey) = df else { break }
+                check_unique_json_key(mut d_seen, dkey, "drift") catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+                    return Err(err)
+                }
+                if dkey == "detected" {
+                    embedded_drift_detected = cursor.read_bool() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift.detected") }
+                } else if dkey == "max_mean_drift_bps" {
+                    embedded_max_mean_drift_bps = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift.max_mean_drift_bps") }
+                } else if dkey == "watermark_delta" {
+                    embedded_watermark_delta = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift.watermark_delta") }
+                } else if dkey == "reasons" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift.reasons") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift.reasons elem") } {
+                        let r = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift.reasons string") }
+                        push_unique_str(mut embedded_drift_reasons, r)
+                    }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid drift value") }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop(); return Err("invalid profile JSON value") }
+        }
+    }
+    cursor.expect_eof() catch {
+        histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+        return Err("trailing content in profile JSON")
+    }
+
+    if !has_schema || !has_schema_version {
+        histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+        return Err("profile JSON missing required schema or schema_version")
+    }
+    // For matching schema/version, require all canonical #947 sections and valid coverage.status.
+    if meta.schema == OBS_PROFILE_SCHEMA && meta.schema_version == OBS_PROFILE_SCHEMA_VERSION {
+        if !has_metadata || !has_sample_counts || !has_coverage || !has_peaks || !has_histograms || !has_premises {
+            histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+            return Err("profile JSON missing required sections (metadata, sample_counts, coverage, peaks, histograms, premises)")
+        }
+        if coverage_status != "complete" && coverage_status != "partial" && coverage_status != "empty" {
+            histograms.drop(); observed.drop(); uncovered.drop(); embedded_drift_reasons.drop()
+            return Err("invalid coverage.status: expected complete|partial|empty")
+        }
+    }
+
+    return Ok(RedactedProdProfile {
+        metadata: meta,
+        sample_counts: counts,
+        coverage_status: coverage_status,
+        window_us: window_us,
+        peaks: peaks,
+        baseline_gate_enabled: gate_enabled,
+        baseline_gate_status: gate_status,
+        baseline_gate_reason: gate_reason,
+        forged_full_prod_claim: forged_full_prod,
+        forged_formal_proof_claim: forged_formal_proof,
+        embedded_drift_detected: embedded_drift_detected,
+        embedded_max_mean_drift_bps: embedded_max_mean_drift_bps,
+        embedded_watermark_delta: embedded_watermark_delta,
+        histograms: move histograms,
+        observed_premises: move observed,
+        uncovered_premises: move uncovered,
+        embedded_drift_reasons: move embedded_drift_reasons,
+    })
+}
+
+/// Parses a `#947` `kova.obs-profile-diff.v1` JSON report into a `ProfileDriftReport`.
+pub fn parse_profile_diff_json(text: String) -> Result[ProfileDriftReport, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid profile-diff JSON: expected object") }
+
+    let mut schema = ""
+    let mut schema_version: i64 = 0
+    let mut verdict = ""
+    let mut compatible = true
+    let mut delta_valid = true
+    let mut gate_status = "NOT_CHECKED"
+    let mut forged_full_prod = false
+    let mut forged_formal_proof = false
+    let mut drift_detected = false
+    let mut max_mean_drift_bps: i64 = 0
+    let mut watermark_delta: i64 = 0
+
+    let mut top_seen = Vec[String].new()
+    defer top_seen.drop()
+    let mut findings = Vec[String].new()
+    let mut mismatch_reasons = Vec[String].new()
+    let mut drift_reasons = Vec[String].new()
+    let mut dropped_premises = Vec[String].new()
+    let mut new_uncovered = Vec[String].new()
+
+    while true {
+        let field = cursor.next_object_field() catch {
+            findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+            return Err("invalid profile-diff JSON field")
+        }
+        let Some(key) = field else { break }
+        check_unique_json_key(mut top_seen, key, "profile-diff") catch err {
+            findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+            return Err(err)
+        }
+        if key == "schema" {
+            schema = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.schema") }
+        } else if key == "schema_version" {
+            schema_version = cursor.read_i64() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.schema_version") }
+        } else if key == "verdict" {
+            verdict = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.verdict") }
+        } else if key == "compatible" {
+            compatible = cursor.read_bool() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.compatible") }
+        } else if key == "delta_valid" {
+            delta_valid = cursor.read_bool() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.delta_valid") }
+        } else if key == "full_production_replay_guaranteed" {
+            let v = cursor.read_bool() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.full_production_replay_guaranteed") }
+            if v { forged_full_prod = true }
+        } else if key == "formal_proof_claimed" {
+            let v = cursor.read_bool() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.formal_proof_claimed") }
+            if v { forged_formal_proof = true }
+        } else if key == "baseline_gate" {
+            cursor.expect_object_start() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.baseline_gate") }
+            let mut bg_seen = Vec[String].new()
+            defer bg_seen.drop()
+            while true {
+                let bf = cursor.next_object_field() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.baseline_gate field") }
+                let Some(bkey) = bf else { break }
+                check_unique_json_key(mut bg_seen, bkey, "diff.baseline_gate") catch err {
+                    findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+                    return Err(err)
+                }
+                if bkey == "status" {
+                    gate_status = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.baseline_gate.status") }
+                } else if bkey == "enabled" {
+                    let _e = cursor.read_bool() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.baseline_gate.enabled") }
+                } else if bkey == "reason" {
+                    let _r = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.baseline_gate.reason") }
+                } else {
+                    cursor.skip_value() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.baseline_gate value") }
+                }
+            }
+        } else if key == "findings" {
+            cursor.expect_array_start() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.findings") }
+            while cursor.next_array_elem() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.findings elem") } {
+                let f = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.findings string") }
+                push_unique_str(mut findings, f)
+            }
+        } else if key == "mismatch_reasons" {
+            cursor.expect_array_start() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.mismatch_reasons") }
+            while cursor.next_array_elem() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.mismatch_reasons elem") } {
+                let m = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.mismatch_reasons string") }
+                push_unique_str(mut mismatch_reasons, m)
+            }
+        } else if key == "drift" {
+            cursor.expect_object_start() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift") }
+            let mut d_seen = Vec[String].new()
+            defer d_seen.drop()
+            while true {
+                let df = cursor.next_object_field() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift field") }
+                let Some(dkey) = df else { break }
+                check_unique_json_key(mut d_seen, dkey, "diff.drift") catch err {
+                    findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+                    return Err(err)
+                }
+                if dkey == "detected" {
+                    drift_detected = cursor.read_bool() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.detected") }
+                } else if dkey == "max_mean_drift_bps" {
+                    max_mean_drift_bps = cursor.read_i64() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.max_mean_drift_bps") }
+                } else if dkey == "watermark_delta" {
+                    watermark_delta = cursor.read_i64() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.watermark_delta") }
+                } else if dkey == "reasons" {
+                    cursor.expect_array_start() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.reasons") }
+                    while cursor.next_array_elem() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.reasons elem") } {
+                        let r = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.reasons str") }
+                        push_unique_str(mut drift_reasons, r)
+                    }
+                } else if dkey == "dropped_premises" {
+                    cursor.expect_array_start() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.dropped_premises") }
+                    while cursor.next_array_elem() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.dropped_premises elem") } {
+                        let p = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.dropped_premises str") }
+                        push_unique_str(mut dropped_premises, p)
+                    }
+                } else if dkey == "new_uncovered_premises" {
+                    cursor.expect_array_start() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.new_uncovered_premises") }
+                    while cursor.next_array_elem() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.new_uncovered_premises elem") } {
+                        let p = cursor.read_string() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.new_uncovered_premises str") }
+                        push_unique_str(mut new_uncovered, p)
+                    }
+                } else {
+                    cursor.skip_value() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift value") }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid profile-diff value") }
+        }
+    }
+    cursor.expect_eof() catch {
+        findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+        return Err("trailing content in profile-diff JSON")
+    }
+    if schema != OBS_PROFILE_DIFF_SCHEMA || schema_version != OBS_PROFILE_SCHEMA_VERSION {
+        findings.drop(); mismatch_reasons.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+        return Err("unsupported profile-diff schema: expected kova.obs-profile-diff.v1")
+    }
+
+    return Ok(ProfileDriftReport {
+        schema: schema,
+        schema_version: schema_version,
+        verdict: verdict,
+        compatible: compatible,
+        delta_valid: delta_valid,
+        baseline_gate_status: gate_status,
+        forged_full_prod_claim: forged_full_prod,
+        forged_formal_proof_claim: forged_formal_proof,
+        drift_detected: drift_detected,
+        max_mean_drift_bps: max_mean_drift_bps,
+        watermark_delta: watermark_delta,
+        findings: move findings,
+        mismatch_reasons: move mismatch_reasons,
+        drift_reasons: move drift_reasons,
+        dropped_premises: move dropped_premises,
+        new_uncovered_premises: move new_uncovered,
+    })
+}
+
+fn peak_regressed(base_val: i64, cand_val: i64, max_growth_bps: i64, strict_zero: bool) -> bool {
+    let delta = sat_sub(cand_val, base_val)
+    if delta <= 0 { return false }
+    if base_val == 0 { return strict_zero }
+    return compute_bps(delta, base_val) > max_growth_bps
+}
+
+/// Computes drift & regression indicators between a baseline and candidate `RedactedProdProfile`
+/// matching `#947`'s 7 peak regression checks, union-of-all-histograms diffing, per-histogram
+/// `min_samples`, missing-side checks, and premise coverage drift.
+pub fn compute_profile_drift(
+    baseline: RedactedProdProfile,
+    candidate: RedactedProdProfile,
+    min_samples_in: i64,
+) -> ProfileDriftReport {
+    let min_samples = if min_samples_in < 1 { 1 } else { min_samples_in }
+    let mut findings = Vec[String].new()
+    let mut mismatch = Vec[String].new()
+    let mut drift_reasons = Vec[String].new()
+    let mut dropped_premises = Vec[String].new()
+    let mut new_uncovered = Vec[String].new()
+
+    if baseline.metadata.schema != OBS_PROFILE_SCHEMA || candidate.metadata.schema != OBS_PROFILE_SCHEMA ||
+        baseline.metadata.schema_version != OBS_PROFILE_SCHEMA_VERSION ||
+        candidate.metadata.schema_version != OBS_PROFILE_SCHEMA_VERSION {
+        push_unique_str(mut mismatch, "SCHEMA_VERSION_MISMATCH")
+        push_unique_str(mut findings, "SCHEMA_VERSION_MISMATCH")
+    }
+    let bp = normalize_platform(baseline.metadata.platform, baseline.metadata.os, baseline.metadata.arch)
+    let cp = normalize_platform(candidate.metadata.platform, candidate.metadata.os, candidate.metadata.arch)
+    if bp == "" || cp == "" || bp != cp {
+        push_unique_str(mut mismatch, "PLATFORM_MISMATCH")
+        push_unique_str(mut findings, "PLATFORM_MISMATCH")
+    }
+    if baseline.metadata.build_id == "" || candidate.metadata.build_id == "" ||
+        baseline.metadata.build_id != candidate.metadata.build_id {
+        push_unique_str(mut mismatch, "BUILD_MISMATCH")
+        push_unique_str(mut findings, "BUILD_MISMATCH")
+    }
+
+    let compatible = mismatch.len() == 0
+    let mut delta_valid = compatible
+    let mut max_mean_drift_bps: i64 = 0
+    let mut watermark_delta: i64 = 0
+    let mut has_missing = false
+    let mut comparable_hists: i64 = 0
+
+    if compatible {
+        if baseline.sample_counts.dropped_events > 0 || candidate.sample_counts.dropped_events > 0 {
+            push_unique_str(mut findings, "PARTIAL_COVERAGE_DROPPED_EVENTS")
+            push_unique_str(mut drift_reasons, "LOSSY_CAPTURE_COVERAGE")
+        }
+        if baseline.sample_counts.total_events == 0 || candidate.sample_counts.total_events == 0 {
+            has_missing = true
+            push_unique_str(mut findings, "MISSING_SAMPLES")
+        } else if baseline.sample_counts.total_events < min_samples || candidate.sample_counts.total_events < min_samples {
+            push_unique_str(mut findings, "INSUFFICIENT_SAMPLES")
+        }
+
+        // All 7 #947 peak regression checks (15% = 1500 bps default) + boundary watermark drift (2000 bps).
+        if peak_regressed(baseline.peaks.peak_alloc_bytes, candidate.peaks.peak_alloc_bytes, 1500, false) ||
+            peak_regressed(baseline.peaks.peak_retained_bytes, candidate.peaks.peak_retained_bytes, 1500, false) ||
+            peak_regressed(baseline.peaks.peak_latency_us, candidate.peaks.peak_latency_us, 1500, false) ||
+            peak_regressed(baseline.peaks.peak_wait_us, candidate.peaks.peak_wait_us, 1500, false) ||
+            peak_regressed(baseline.peaks.arena_escapes, candidate.peaks.arena_escapes, 1500, true) ||
+            peak_regressed(baseline.peaks.quota_crossings, candidate.peaks.quota_crossings, 1500, true) ||
+            peak_regressed(baseline.peaks.pool_misses, candidate.peaks.pool_misses, 1500, true) {
+            push_unique_str(mut findings, "PEAK_REGRESSION")
+        }
+        watermark_delta = sat_sub(candidate.peaks.max_boundary_watermark, baseline.peaks.max_boundary_watermark)
+        if peak_regressed(baseline.peaks.max_boundary_watermark, candidate.peaks.max_boundary_watermark, 2000, true) {
+            push_unique_str(mut drift_reasons, "BOUNDARY_WATERMARK_DRIFT")
+        }
+
+        // Union of ALL histogram names across baseline and candidate (latency_us, alloc_bytes, wait_us, custom).
+        let mut hist_names = Vec[String].new()
+        defer hist_names.drop()
+        let mut hi: i64 = 0
+        while hi < baseline.histogram_count() {
+            if let Some(h) = baseline.histogram_at(hi) { push_unique_str(mut hist_names, h.name) }
+            hi += 1
+        }
+        hi = 0
+        while hi < candidate.histogram_count() {
+            if let Some(h) = candidate.histogram_at(hi) { push_unique_str(mut hist_names, h.name) }
+            hi += 1
+        }
+
+        let mut any_hist_with_samples = false
+        let h_slice = hist_names.as_slice()
+        let mut ni: i64 = 0
+        while ni < h_slice.len() {
+            let hname = h_slice[ni]
+            let b_opt = baseline.find_histogram(hname)
+            let c_opt = candidate.find_histogram(hname)
+            let b_n = match b_opt { Some(h) => h.sample_count, None => 0 }
+            let c_n = match c_opt { Some(h) => h.sample_count, None => 0 }
+            if b_n == 0 && c_n == 0 {
+                ni += 1
+                continue
+            }
+            any_hist_with_samples = true
+            if b_n == 0 || c_n == 0 {
+                has_missing = true
+                push_unique_str(mut findings, "MISSING_SAMPLES")
+                ni += 1
+                continue
+            }
+            let Some(bh) = b_opt else { ni += 1; continue }
+            let Some(ch) = c_opt else { ni += 1; continue }
+            let mut bounds_ok = true
+            let mut bi: i64 = 0
+            while bi < 4 {
+                if bh.bucket_le[bi] != ch.bucket_le[bi] { bounds_ok = false }
+                bi += 1
+            }
+            if !bounds_ok {
+                delta_valid = false
+                push_unique_str(mut findings, "HISTOGRAM_BUCKET_SCHEMA_MISMATCH")
+                ni += 1
+                continue
+            }
+            if b_n < min_samples || c_n < min_samples {
+                push_unique_str(mut findings, "INSUFFICIENT_SAMPLES")
+            } else {
+                comparable_hists += 1
+            }
+
+            let mut b_share: [5]i64 = [0; 5]
+            let mut c_share: [5]i64 = [0; 5]
+            let mut l1_bps: i64 = 0
+            bi = 0
+            while bi < 5 {
+                b_share[bi] = compute_bps(bh.bucket_counts[bi], b_n)
+                c_share[bi] = compute_bps(ch.bucket_counts[bi], c_n)
+                l1_bps = sat_add(l1_bps, abs_i64(c_share[bi] - b_share[bi]))
+                bi += 1
+            }
+            let tvd_bps = l1_bps / 2
+            let mut max_tail_shift: i64 = 0
+            let mut cut: i64 = 1
+            while cut < 5 {
+                let mut bt: i64 = 0
+                let mut ct: i64 = 0
+                let mut k = cut
+                while k < 5 {
+                    bt += b_share[k]
+                    ct += c_share[k]
+                    k += 1
+                }
+                if ct - bt > max_tail_shift { max_tail_shift = ct - bt }
+                cut += 1
+            }
+            if max_tail_shift > 1000 || tvd_bps > 1000 {
+                push_unique_str(mut findings, "BUCKET_SHIFT_REGRESSION")
+            }
+            if tvd_bps > 2000 {
+                push_unique_str(mut drift_reasons, "DISTRIBUTION_DRIFT")
+            }
+            let b_mean = bh.sum / b_n
+            let c_mean = ch.sum / c_n
+            let m_drift = if b_mean != 0 {
+                compute_bps(sat_sub(c_mean, b_mean), abs_i64(b_mean))
+            } else if c_mean > 0 { 10000 } else if c_mean < 0 { -10000 } else { 0 }
+            if abs_i64(m_drift) > abs_i64(max_mean_drift_bps) {
+                max_mean_drift_bps = m_drift
+            }
+            if abs_i64(m_drift) > 2000 {
+                push_unique_str(mut drift_reasons, "MEAN_DRIFT")
+            }
+            ni += 1
+        }
+        if !any_hist_with_samples {
+            has_missing = true
+            delta_valid = false
+            push_unique_str(mut findings, "MISSING_SAMPLES")
+        }
+        if has_missing && comparable_hists == 0 {
+            delta_valid = false
+        }
+
+        // Premise coverage drift
+        let b_obs = baseline.observed_premises_slice()
+        let c_obs = candidate.observed_premises_slice()
+        let mut pi: i64 = 0
+        while pi < b_obs.len() {
+            if !has_str(c_obs, b_obs[pi]) {
+                push_unique_str(mut dropped_premises, b_obs[pi])
+            }
+            pi += 1
+        }
+        let b_unc = baseline.uncovered_premises_slice()
+        let c_unc = candidate.uncovered_premises_slice()
+        pi = 0
+        while pi < c_unc.len() {
+            if !has_uncovered(b_unc, c_unc[pi].premise) {
+                push_unique_str(mut new_uncovered, c_unc[pi].premise)
+            }
+            pi += 1
+        }
+        if dropped_premises.len() > 0 {
+            push_unique_str(mut drift_reasons, "PREMISE_COVERAGE_DRIFT")
+        }
+        if new_uncovered.len() > 0 {
+            push_unique_str(mut drift_reasons, "UNCOVERED_PREMISE_DRIFT")
+        }
+        if drift_reasons.len() > 0 {
+            push_unique_str(mut findings, "DRIFT_DETECTED")
+        }
+    }
+
+    let detected = drift_reasons.len() > 0
+    let verdict = if !compatible { "INCOMPATIBLE" }
+        else if detected { "DRIFT_DETECTED" }
+        else if findings.len() > 0 { "REGRESSION" }
+        else { "CLEAN" }
+
+    return ProfileDriftReport {
+        schema: OBS_PROFILE_DIFF_SCHEMA,
+        schema_version: OBS_PROFILE_SCHEMA_VERSION,
+        verdict: verdict,
+        compatible: compatible,
+        delta_valid: delta_valid,
+        baseline_gate_status: if findings.len() > 0 { "FAIL" } else { "NOT_CHECKED" },
+        forged_full_prod_claim: baseline.forged_full_prod_claim || candidate.forged_full_prod_claim,
+        forged_formal_proof_claim: baseline.forged_formal_proof_claim || candidate.forged_formal_proof_claim,
+        drift_detected: detected,
+        max_mean_drift_bps: max_mean_drift_bps,
+        watermark_delta: watermark_delta,
+        findings: move findings,
+        mismatch_reasons: move mismatch,
+        drift_reasons: move drift_reasons,
+        dropped_premises: move dropped_premises,
+        new_uncovered_premises: move new_uncovered,
+    }
+}
+
+// ============================================================================
+// Deterministic Scenario Synthesis (Measured Profile -> Estimated Envelope)
+// ============================================================================
+
+fn derive_deterministic_seed(profile: RedactedProdProfile) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    h = fnv1a_str(h, profile.metadata.schema)
+    h = fnv1a_u64(h, builtin.bitcast[u64](profile.metadata.schema_version))
+    h = fnv1a_str(h, profile.metadata.build_id)
+    h = fnv1a_str(h, profile.metadata.platform)
+    h = fnv1a_str(h, profile.metadata.scenario)
+    h = fnv1a_u64(h, builtin.bitcast[u64](profile.sample_counts.total_events))
+    h = fnv1a_u64(h, builtin.bitcast[u64](profile.sample_counts.dropped_events))
+    h = fnv1a_u64(h, builtin.bitcast[u64](profile.peaks.peak_latency_us))
+    h = fnv1a_u64(h, builtin.bitcast[u64](profile.peaks.peak_retained_bytes))
+    h = fnv1a_u64(h, builtin.bitcast[u64](profile.peaks.arena_escapes))
+    h = fnv1a_u64(h, builtin.bitcast[u64](profile.peaks.quota_crossings))
+    let hc = profile.histogram_count()
+    let mut i: i64 = 0
+    while i < hc {
+        if let Some(hist) = profile.histogram_at(i) {
+            h = fnv1a_str(h, hist.name)
+            h = fnv1a_u64(h, builtin.bitcast[u64](hist.sample_count))
+            let mut bi: i64 = 0
+            while bi < 5 {
+                h = fnv1a_u64(h, builtin.bitcast[u64](hist.bucket_counts[bi]))
+                bi += 1
+            }
+        }
+        i += 1
+    }
+    if h == 0 { return 1890 }
+    return h
+}
+
+/// Synthesizes a deterministic `ImportedSimScenario` (`DecisionLog` + `Vec[ReplayInput]`
+/// + `ScenarioEnvelope`) from a redacted production profile and optional drift report.
+pub fn synthesize_sim_scenario(
+    profile: RedactedProdProfile,
+    drift_opt: Option[ProfileDriftReport],
+    cfg: ProfileScenarioConfig,
+) -> ImportedSimScenario {
+    let min_samples = if cfg.min_samples < 1 { 1 } else { cfg.min_samples }
+    let host_plat = normalize_platform("", host_os(), host_arch())
+    let expected_plat = if cfg.expected_platform != "" {
+        normalize_platform(cfg.expected_platform, "", "")
+    } else {
+        host_plat
+    }
+    let prof_norm_plat = normalize_platform(profile.metadata.platform, profile.metadata.os, profile.metadata.arch)
+
+    let mut drift_reasons = Vec[String].new()
+    let mut degradation_reasons = Vec[String].new()
+    let mut uncovered = Vec[ProdUncoveredPremise].new()
+    let mut assumptions = Vec[String].new()
+
+    let p_unc = profile.uncovered_premises_slice()
+    let mut i: i64 = 0
+    while i < p_unc.len() {
+        push_unique_uncovered(mut uncovered, p_unc[i].premise, p_unc[i].reason)
+        i += 1
+    }
+
+    // 1. Schema/version & forged evidence claim gates FIRST.
+    let mut compatible = true
+    let mut forged_claim = false
+    if profile.metadata.schema != OBS_PROFILE_SCHEMA ||
+        profile.metadata.schema_version != OBS_PROFILE_SCHEMA_VERSION {
+        compatible = false
+        push_unique_str(mut degradation_reasons, "SCHEMA_VERSION_MISMATCH")
+    }
+    if profile.forged_full_prod_claim {
+        forged_claim = true
+        push_unique_str(mut degradation_reasons, "FORGED_FULL_PRODUCTION_REPLAY_CLAIM")
+    }
+    if profile.forged_formal_proof_claim {
+        forged_claim = true
+        push_unique_str(mut degradation_reasons, "FORGED_FORMAL_PROOF_CLAIM")
+    }
+    if profile.baseline_gate_status == "FAIL" {
+        push_unique_str(mut degradation_reasons, "BASELINE_GATE_FAILED")
+    }
+
+    // 2. Platform & build identity checks.
+    if profile.metadata.build_id == "" {
+        push_unique_str(mut degradation_reasons, "MISSING_BUILD_ID")
+    }
+    if prof_norm_plat == "" {
+        push_unique_str(mut degradation_reasons, "MISSING_PLATFORM_METADATA")
+    } else if expected_plat != "" && prof_norm_plat != expected_plat {
+        push_unique_str(mut degradation_reasons, "PLATFORM_MISMATCH")
+        push_unique_str(mut drift_reasons, "PLATFORM_DRIFT")
+        if cfg.strict_platform_match {
+            compatible = false
+        }
+    }
+
+    // 3. Dropped events, coverage, sample sufficiency & histogram cross-checks.
+    let mut has_data_loss = false
+    let mut has_missing_samples = false
+    let mut has_insufficient_samples = false
+
+    if profile.sample_counts.dropped_events > 0 {
+        has_data_loss = true
+        push_unique_str(mut degradation_reasons, "DROPPED_EVENTS")
+        push_unique_str(mut degradation_reasons, "PARTIAL_COVERAGE_DROPPED_EVENTS")
+        push_unique_str(mut drift_reasons, "LOSSY_CAPTURE_COVERAGE")
+        push_unique_uncovered(mut uncovered, "lossless_capture", "DROPPED_EVENTS")
+    }
+    if profile.coverage_status != "complete" {
+        let tag = if profile.coverage_status == "" { "empty" } else { profile.coverage_status }
+        push_unique_str(mut degradation_reasons, "NON_COMPLETE_COVERAGE:" + tag)
+    }
+    if profile.sample_counts.total_events == 0 {
+        has_missing_samples = true
+        push_unique_str(mut degradation_reasons, "MISSING_SAMPLES")
+    } else if profile.sample_counts.total_events < min_samples {
+        has_insufficient_samples = true
+        push_unique_str(mut degradation_reasons, "INSUFFICIENT_SAMPLES")
+    }
+    if profile.sample_counts.latency_samples == 0 {
+        has_missing_samples = true
+        push_unique_str(mut degradation_reasons, "MISSING_LATENCY_SAMPLES")
+        push_unique_str(mut degradation_reasons, "MISSING_SAMPLES")
+    } else {
+        let lh_opt = profile.find_histogram("latency_us")
+        let lh_n = match lh_opt { Some(h) => h.sample_count, None => -1 }
+        if lh_n != profile.sample_counts.latency_samples {
+            has_missing_samples = true
+            push_unique_str(mut degradation_reasons, "HISTOGRAM_SAMPLE_COUNT_MISMATCH")
+        }
+    }
+    if profile.sample_counts.mem_samples == 0 {
+        has_missing_samples = true
+        push_unique_str(mut degradation_reasons, "MISSING_MEMORY_SAMPLES")
+        push_unique_str(mut degradation_reasons, "MISSING_SAMPLES")
+    } else {
+        let mh_opt = profile.find_histogram("alloc_bytes")
+        let mh_n = match mh_opt { Some(h) => h.sample_count, None => -1 }
+        if mh_n != profile.sample_counts.mem_samples {
+            has_missing_samples = true
+            push_unique_str(mut degradation_reasons, "HISTOGRAM_SAMPLE_COUNT_MISMATCH")
+        }
+    }
+    if profile.sample_counts.wait_samples > 0 {
+        let wh_opt = profile.find_histogram("wait_us")
+        let wh_n = match wh_opt { Some(h) => h.sample_count, None => -1 }
+        if wh_n != profile.sample_counts.wait_samples {
+            has_missing_samples = true
+            push_unique_str(mut degradation_reasons, "HISTOGRAM_SAMPLE_COUNT_MISMATCH")
+        }
+    }
+
+    // 4. Embedded drift & optional external ProfileDriftReport indicators.
+    let mut drift_detected = profile.embedded_drift_detected
+    let emb_dr = profile.embedded_drift_reasons_slice()
+    i = 0
+    while i < emb_dr.len() {
+        push_unique_str(mut drift_reasons, emb_dr[i])
+        drift_detected = true
+        i += 1
+    }
+    if let Some(drep) = drift_opt {
+        if drep.forged_full_prod_claim {
+            forged_claim = true
+            push_unique_str(mut degradation_reasons, "FORGED_FULL_PRODUCTION_REPLAY_CLAIM")
+        }
+        if drep.forged_formal_proof_claim {
+            forged_claim = true
+            push_unique_str(mut degradation_reasons, "FORGED_FORMAL_PROOF_CLAIM")
+        }
+        if !drep.compatible {
+            compatible = false
+            push_unique_str(mut degradation_reasons, "DIFF_INCOMPATIBLE")
+            let mm = drep.mismatch_reasons_slice()
+            i = 0
+            while i < mm.len() {
+                push_unique_str(mut degradation_reasons, mm[i])
+                i += 1
+            }
+        }
+        if !drep.delta_valid {
+            push_unique_str(mut degradation_reasons, "DIFF_DELTA_INVALID")
+        }
+        if drep.baseline_gate_status == "FAIL" {
+            push_unique_str(mut degradation_reasons, "BASELINE_GATE_FAILED")
+        }
+        if drep.verdict == "INCOMPATIBLE" {
+            compatible = false
+            push_unique_str(mut degradation_reasons, "DIFF_INCOMPATIBLE")
+        } else if drep.verdict == "DRIFT_DETECTED" {
+            drift_detected = true
+            push_unique_str(mut degradation_reasons, "DRIFT_DETECTED")
+        } else if drep.verdict == "REGRESSION" || drep.verdict == "FAIL" {
+            push_unique_str(mut degradation_reasons, "DIFF_REGRESSION")
+        } else if drep.verdict == "INSUFFICIENT_SAMPLES" {
+            has_insufficient_samples = true
+            push_unique_str(mut degradation_reasons, "INSUFFICIENT_SAMPLES")
+        }
+        let fs = drep.findings_slice()
+        i = 0
+        while i < fs.len() {
+            push_unique_str(mut degradation_reasons, fs[i])
+            if fs[i] == "BUCKET_SHIFT_REGRESSION" || fs[i] == "PEAK_REGRESSION" {
+                drift_detected = true
+                push_unique_str(mut drift_reasons, fs[i])
+            }
+            i += 1
+        }
+        let dr = drep.drift_reasons_slice()
+        i = 0
+        while i < dr.len() {
+            push_unique_str(mut drift_reasons, dr[i])
+            drift_detected = true
+            i += 1
+        }
+        if drep.drift_detected {
+            drift_detected = true
+        }
+        let dp = drep.dropped_premises_slice()
+        i = 0
+        while i < dp.len() {
+            push_unique_uncovered(mut uncovered, dp[i], "PREMISE_COVERAGE_DRIFT")
+            i += 1
+        }
+        let nu = drep.new_uncovered_slice()
+        i = 0
+        while i < nu.len() {
+            push_unique_uncovered(mut uncovered, nu[i], "UNCOVERED_PREMISE_DRIFT")
+            i += 1
+        }
+    }
+    if drift_reasons.len() > 0 {
+        drift_detected = true
+    }
+    if uncovered.len() > 0 {
+        push_unique_str(mut degradation_reasons, "UNCOVERED_PREMISES")
+    }
+
+    let degraded = !compatible || forged_claim || has_data_loss || has_missing_samples ||
+        has_insufficient_samples || drift_detected || degradation_reasons.len() > 0
+
+    let measured_status = if !compatible || forged_claim { "INCOMPATIBLE" }
+        else if has_missing_samples { "MISSING_SAMPLES" }
+        else if degraded { "DEGRADED" }
+        else { "MEASURED" }
+
+    let seed = if cfg.has_seed_override || cfg.seed_override != 0 {
+        cfg.seed_override
+    } else {
+        derive_deterministic_seed(profile)
+    }
+    let log = DecisionLog.new()
+    let mut inputs = Vec[ReplayInput].new()
+
+    if !compatible || forged_claim {
+        assumptions.push("Scenario synthesis suppressed due to incompatible profile schema, incompatible diff, or forged evidence claim.")
+        let env = ScenarioEnvelope {
+            status: "SUPPRESSED",
+            derived_seed: seed,
+            synthesized_steps: 0,
+            synthesized_inputs: 0,
+            estimated_latency_spike_us: 0,
+            estimated_memory_pressure_bytes: 0,
+            estimated_quota_traps: 0,
+            estimated_wait_us: 0,
+            estimated_burst_concurrency: 0,
+            tail_bucket_ratio_bps: 0,
+            overflow_bucket_ratio_bps: 0,
+            latency_sla_us: cfg.latency_sla_us,
+            mem_budget_bytes: cfg.mem_budget_bytes,
+            max_quota_traps: sat_add(cfg.max_arena_escapes, cfg.max_quota_crossings),
+            profile_drift_applied: drift_detected,
+        }
+        return ImportedSimScenario {
+            compatible: compatible && !forged_claim,
+            forged_evidence_claim: forged_claim,
+            degraded: true,
+            has_data_loss: has_data_loss,
+            has_missing_samples: has_missing_samples,
+            has_insufficient_samples: has_insufficient_samples,
+            profile_drift_detected: drift_detected,
+            measured_status: measured_status,
+            profile_schema: profile.metadata.schema,
+            profile_schema_version: profile.metadata.schema_version,
+            build_id: profile.metadata.build_id,
+            profile_platform: profile.metadata.platform,
+            host_platform: host_plat,
+            scenario_name: profile.metadata.scenario,
+            coverage_status: profile.coverage_status,
+            total_events: profile.sample_counts.total_events,
+            dropped_events: profile.sample_counts.dropped_events,
+            latency_samples: profile.sample_counts.latency_samples,
+            mem_samples: profile.sample_counts.mem_samples,
+            measured_peaks: profile.peaks,
+            envelope: env,
+            decision_log: move log,
+            inputs: move inputs,
+            drift_reasons: move drift_reasons,
+            degradation_reasons: move degradation_reasons,
+            uncovered_premises: move uncovered,
+            assumptions: move assumptions,
+        }
+    }
+
+    // 5. Compute estimated scenario envelope from measured peaks + 5-bucket histograms.
+    let mut tail_bps: i64 = 0
+    let mut overflow_bps: i64 = 0
+    let mut est_lat_us = profile.peaks.peak_latency_us
+    let mut low_bucket_us: i64 = 50
+    let mut mid_bucket_us: i64 = 500
+    if let Some(lh) = profile.find_histogram("latency_us") {
+        if lh.max_val > est_lat_us { est_lat_us = lh.max_val }
+        if lh.sample_count > 0 {
+            let tail_n = sat_add(sat_add(lh.bucket_counts[2], lh.bucket_counts[3]), lh.bucket_counts[4])
+            tail_bps = compute_bps(tail_n, lh.sample_count)
+            overflow_bps = compute_bps(lh.bucket_counts[4], lh.sample_count)
+            if lh.bucket_le[0] > 0 { low_bucket_us = lh.bucket_le[0] / 2 }
+            if lh.bucket_le[1] > 0 { mid_bucket_us = lh.bucket_le[1] / 2 }
+            if lh.bucket_counts[4] > 0 && est_lat_us <= lh.bucket_le[3] {
+                est_lat_us = sat_add(lh.bucket_le[3], 1)
+            }
+        }
+    }
+
+    // Track memory pressure in exact bytes (no KiB rounding discrepancy!).
+    let mut est_mem_b = profile.peaks.peak_retained_bytes
+    if profile.peaks.peak_alloc_bytes > est_mem_b {
+        est_mem_b = profile.peaks.peak_alloc_bytes
+    }
+    let est_quota = sat_add(profile.peaks.quota_crossings, profile.peaks.arena_escapes)
+    let est_wait_us = profile.peaks.peak_wait_us
+    let ev_conc = if profile.sample_counts.total_events / 25 > 16 { 16 } else { profile.sample_counts.total_events / 25 }
+    let q_conc = if est_quota > 16 { 16 } else { est_quota }
+    let mut est_conc: i64 = 1 + ev_conc + q_conc
+    if est_conc > 16 { est_conc = 16 }
+    if est_conc < 1 { est_conc = 1 }
+
+    assumptions.push("Scenario envelope is ESTIMATED from redacted production aggregates (peaks + 5-bucket histograms), not exact production event interleavings.")
+    if has_data_loss {
+        assumptions.push("DEGRADED ESTIMATE: production capture had dropped_events > 0; true production tail peaks may exceed observed peaks.")
+    }
+    if has_missing_samples || has_insufficient_samples {
+        assumptions.push("DEGRADED ESTIMATE: profile has missing or insufficient histogram samples; synthesized scenario may under-represent real workload.")
+    }
+    if drift_detected {
+        assumptions.push("DRIFTED ESTIMATE: profile exhibits baseline/distribution/premise drift; re-calibration against fresh baseline recommended.")
+    }
+
+    // 6. Synthesize deterministic DecisionLog + mirrored Vec[ReplayInput].
+    let mut seq: i64 = 0
+
+    let _ = log.push(CLOCK_ADVANCE, 0, builtin.lossy_to[u64](if low_bucket_us > 0 { low_bucket_us } else { 25 }))
+    inputs.push(ReplayInput { seq: seq, kind: "warmup_clock", subject: 0, value: low_bucket_us, detail: "bucket_0_warmup" })
+    seq += 1
+
+    let _ = log.push(NET_DROP, 2, 10)
+    inputs.push(ReplayInput { seq: seq, kind: "bg_drop", subject: 2, value: 10, detail: "background_noise" })
+    seq += 1
+
+    // CRITICAL INIT STEP: initializes scenario worker node 1 (spurious-shrink guard!)
+    let _ = log.push(NODE_REBOOT, 1, 1)
+    inputs.push(ReplayInput { seq: seq, kind: "init_worker", subject: 1, value: 1, detail: "scenario_node_init" })
+    seq += 1
+
+    let _ = log.push(NET_DELIVER, 2, builtin.lossy_to[u64](if mid_bucket_us > 0 { mid_bucket_us } else { 100 }))
+    inputs.push(ReplayInput { seq: seq, kind: "bg_traffic", subject: 2, value: mid_bucket_us, detail: "bucket_1_normal" })
+    seq += 1
+
+    // Resource pressure step: exact retained/alloc memory pressure in bytes on node 1.
+    if est_mem_b > 0 {
+        let _ = log.push(STEP_TASK, 1, builtin.lossy_to[u64](est_mem_b))
+        inputs.push(ReplayInput { seq: seq, kind: "mem_pressure_bytes", subject: 1, value: est_mem_b, detail: "peak_retained_or_alloc_bytes" })
+        seq += 1
+    }
+
+    if est_quota > 0 {
+        let _ = log.push(INJECT_QUOTA_TRAP, 1, builtin.lossy_to[u64](est_quota))
+        inputs.push(ReplayInput { seq: seq, kind: "quota_escape", subject: 1, value: est_quota, detail: "quota_crossings_plus_escapes" })
+        seq += 1
+    }
+
+    if est_wait_us > 0 {
+        let _ = log.push(INJECT_LOCK_CONTEND, 1, builtin.lossy_to[u64](est_wait_us))
+        inputs.push(ReplayInput { seq: seq, kind: "wait_contention_us", subject: 1, value: est_wait_us, detail: "peak_wait_us" })
+        seq += 1
+    }
+
+    let _ = log.push(NET_DROP, 3, 20)
+    inputs.push(ReplayInput { seq: seq, kind: "bg_drop", subject: 3, value: 20, detail: "interleaved_noise" })
+    seq += 1
+
+    if est_lat_us > 0 {
+        let _ = log.push(CLOCK_ADVANCE, 1, builtin.lossy_to[u64](est_lat_us))
+        inputs.push(ReplayInput { seq: seq, kind: "latency_spike_us", subject: 1, value: est_lat_us, detail: "peak_latency_us" })
+        seq += 1
+    }
+
+    let _ = log.push(NET_DELIVER, 1, builtin.lossy_to[u64](if est_lat_us > 0 { est_lat_us } else { 1 }))
+    inputs.push(ReplayInput { seq: seq, kind: "commit_check", subject: 1, value: if est_lat_us > 0 { est_lat_us } else { 1 }, detail: "evaluate_resource_and_latency_sla" })
+    seq += 1
+
+    let _ = log.push(CLOCK_ADVANCE, 0, 200)
+    inputs.push(ReplayInput { seq: seq, kind: "trailing_clock", subject: 0, value: 200, detail: "post_commit_noise" })
+    seq += 1
+
+    let _ = log.push(NET_DROP, 4, 30)
+    inputs.push(ReplayInput { seq: seq, kind: "trailing_drop", subject: 4, value: 30, detail: "post_commit_drop" })
+
+    let est_status = if degraded { "DEGRADED_ESTIMATE" } else { "ESTIMATED" }
+    let env = ScenarioEnvelope {
+        status: est_status,
+        derived_seed: seed,
+        synthesized_steps: log.len(),
+        synthesized_inputs: inputs.len(),
+        estimated_latency_spike_us: est_lat_us,
+        estimated_memory_pressure_bytes: est_mem_b,
+        estimated_quota_traps: est_quota,
+        estimated_wait_us: est_wait_us,
+        estimated_burst_concurrency: est_conc,
+        tail_bucket_ratio_bps: tail_bps,
+        overflow_bucket_ratio_bps: overflow_bps,
+        latency_sla_us: cfg.latency_sla_us,
+        mem_budget_bytes: cfg.mem_budget_bytes,
+        max_quota_traps: sat_add(cfg.max_arena_escapes, cfg.max_quota_crossings),
+        profile_drift_applied: drift_detected,
+    }
+
+    return ImportedSimScenario {
+        compatible: true,
+        forged_evidence_claim: false,
+        degraded: degraded,
+        has_data_loss: has_data_loss,
+        has_missing_samples: has_missing_samples,
+        has_insufficient_samples: has_insufficient_samples,
+        profile_drift_detected: drift_detected,
+        measured_status: measured_status,
+        profile_schema: profile.metadata.schema,
+        profile_schema_version: profile.metadata.schema_version,
+        build_id: profile.metadata.build_id,
+        profile_platform: profile.metadata.platform,
+        host_platform: host_plat,
+        scenario_name: profile.metadata.scenario,
+        coverage_status: profile.coverage_status,
+        total_events: profile.sample_counts.total_events,
+        dropped_events: profile.sample_counts.dropped_events,
+        latency_samples: profile.sample_counts.latency_samples,
+        mem_samples: profile.sample_counts.mem_samples,
+        measured_peaks: profile.peaks,
+        envelope: env,
+        decision_log: move log,
+        inputs: move inputs,
+        drift_reasons: move drift_reasons,
+        degradation_reasons: move degradation_reasons,
+        uncovered_premises: move uncovered,
+        assumptions: move assumptions,
+    }
+}
+
+// ============================================================================
+// Controlled Replay, Predicate-Preserving Shrinking, and Repeat Verification
+// ============================================================================
+
+@repr(.c)
+struct ProfileSimRuntimeCtx {
+    seed: u64,
+    latency_sla_us: i64,
+    mem_budget_bytes: i64,
+    max_quota_traps: i64,
+    last_world_hash: u64,
+    last_peak_lat_us: i64,
+    last_mem_bytes: i64,
+    last_quota_traps: i64,
+    last_triggered: u32,
+    _pad: u32,
+}
+
+/// Deterministic `ReplayFn` callback driven by a profile-synthesized `DecisionLog`.
+/// Compares memory pressure in exact bytes against `mem_budget_bytes`.
+pub fn profile_scenario_replay_cb(candidate_handle: i64, ctx: i64, outcome: i64) -> i32 {
+    let guard = PredicateGuardHandle.from_ctx(ctx)
+    guard.begin_replay()
+    let view = DecisionLogView.from_replay(candidate_handle)
+    let rctx_addr = guard.user_ctx()
+    if rctx_addr == 0 {
+        return guard.finish_replay(false)
+    }
+    let rctx = unsafe { ptr.from_addr[*mut ProfileSimRuntimeCtx](builtin.lossy_to[usize](rctx_addr)) }
+    let seed = unsafe { (*rctx).seed }
+    let sla_us = unsafe { (*rctx).latency_sla_us }
+    let mem_budget_b = unsafe { (*rctx).mem_budget_bytes }
+    let max_quota = unsafe { (*rctx).max_quota_traps }
+
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut initialized = false
+        let mut mem_bytes: i64 = 0
+        let mut quota_traps: i64 = 0
+        let mut wait_us: i64 = 0
+        let mut peak_lat_us: i64 = 0
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            let Some(step) = view.get(i) else { return guard.finish_replay(false) }
+            let _t = now_mono_ns()
+            let _r = next_u64()
+            if step.kind == NODE_REBOOT && step.subject == 1 {
+                initialized = true
+            } else if step.kind == STEP_TASK && step.subject == 1 {
+                mem_bytes = sat_add(mem_bytes, u64_to_nonneg_i64(step.value))
+            } else if step.kind == INJECT_QUOTA_TRAP && step.subject == 1 {
+                quota_traps = sat_add(quota_traps, u64_to_nonneg_i64(step.value))
+            } else if step.kind == INJECT_LOCK_CONTEND && step.subject == 1 {
+                wait_us = sat_add(wait_us, u64_to_nonneg_i64(step.value))
+            } else if step.kind == CLOCK_ADVANCE && step.subject == 1 {
+                let v = u64_to_nonneg_i64(step.value)
+                if v > peak_lat_us { peak_lat_us = v }
+            } else if step.kind == NET_DELIVER && step.subject == 1 {
+                let sp = guard.check_assert(
+                    initialized,
+                    outcome,
+                    INV_SCENARIO_UNINITIALIZED,
+                    SITE_SCENARIO_UNINITIALIZED,
+                    "scenario_node_initialized_before_commit",
+                    0,
+                    1,
+                )
+                let total_lat = sat_add(peak_lat_us, wait_us)
+                let within_sla = total_lat <= sla_us && mem_bytes <= mem_budget_b && quota_traps <= max_quota
+                let tgt = guard.check_contract(
+                    within_sla,
+                    outcome,
+                    INV_PROFILE_RESOURCE_SLA,
+                    SITE_PROFILE_RESOURCE_SLA,
+                    "profile_resource_pressure_or_latency_sla",
+                    builtin.lossy_to[u64](if total_lat > 0 { total_lat } else { mem_bytes }),
+                    builtin.lossy_to[u64](if sla_us > 0 { sla_us } else { 0 }),
+                )
+                unsafe {
+                    (*rctx).last_world_hash = sim.transcript_hash()
+                    (*rctx).last_peak_lat_us = total_lat
+                    (*rctx).last_mem_bytes = mem_bytes
+                    (*rctx).last_quota_traps = quota_traps
+                    (*rctx).last_triggered = if tgt.violated { 1 } else { 0 }
+                }
+                if sp.violated || tgt.violated {
+                    return guard.finish_replay(true)
+                }
+            }
+            i += 1
+        }
+        unsafe {
+            (*rctx).last_world_hash = sim.transcript_hash()
+            (*rctx).last_peak_lat_us = sat_add(peak_lat_us, wait_us)
+            (*rctx).last_mem_bytes = mem_bytes
+            (*rctx).last_quota_traps = quota_traps
+            (*rctx).last_triggered = 0
+        }
+    }
+    return guard.finish_replay(true)
+}
+
+/// Pure input-sequence evaluator compatible with `#960`'s `shrink_input_sequence`.
+/// Compares memory pressure in exact bytes against `mem_budget_bytes`.
+pub fn eval_profile_input_sequence(
+    inputs: []ReplayInput,
+    latency_sla_us: i64,
+    mem_budget_bytes: i64,
+    max_quota_traps: i64,
+) -> Option[PredicateIdentity] {
+    let mut initialized = false
+    let mut mem_bytes: i64 = 0
+    let mut quota_traps: i64 = 0
+    let mut wait_us: i64 = 0
+    let mut peak_lat_us: i64 = 0
+    let mut i: i64 = 0
+    while i < inputs.len() {
+        let inp = inputs[i]
+        if inp.kind == "init_worker" && inp.subject == 1 {
+            initialized = true
+        } else if inp.kind == "mem_pressure_bytes" && inp.subject == 1 {
+            mem_bytes = sat_add(mem_bytes, inp.value)
+        } else if inp.kind == "quota_escape" && inp.subject == 1 {
+            quota_traps = sat_add(quota_traps, inp.value)
+        } else if inp.kind == "wait_contention_us" && inp.subject == 1 {
+            wait_us = sat_add(wait_us, inp.value)
+        } else if inp.kind == "latency_spike_us" && inp.subject == 1 {
+            if inp.value > peak_lat_us { peak_lat_us = inp.value }
+        } else if inp.kind == "commit_check" && inp.subject == 1 {
+            if !initialized {
+                return Some(PredicateIdentity.assertion(
+                    INV_SCENARIO_UNINITIALIZED,
+                    SITE_SCENARIO_UNINITIALIZED,
+                    "scenario_node_initialized_before_commit",
+                ))
+            }
+            let total_lat = sat_add(peak_lat_us, wait_us)
+            if total_lat > latency_sla_us || mem_bytes > mem_budget_bytes || quota_traps > max_quota_traps {
+                return Some(PredicateIdentity.contract(
+                    INV_PROFILE_RESOURCE_SLA,
+                    SITE_PROFILE_RESOURCE_SLA,
+                    "profile_resource_pressure_or_latency_sla",
+                ))
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fn clone_str_vec(src: []String) -> Vec[String] {
+    let mut out = Vec[String].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    return out
+}
+
+fn clone_unc_vec(src: []ProdUncoveredPremise) -> Vec[ProdUncoveredPremise] {
+    let mut out = Vec[ProdUncoveredPremise].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    return out
+}
+
+fn execute_replay_once_checked(
+    view: DecisionLogView,
+    seed: u64,
+    sla_us: i64,
+    mem_budget_b: i64,
+    max_quota: i64,
+) -> (bool, u64, u64) {
+    let mut rctx = ProfileSimRuntimeCtx {
+        seed: seed,
+        latency_sla_us: sla_us,
+        mem_budget_bytes: mem_budget_b,
+        max_quota_traps: max_quota,
+        last_world_hash: 0,
+        last_peak_lat_us: 0,
+        last_mem_bytes: 0,
+        last_quota_traps: 0,
+        last_triggered: 0,
+        _pad: 0,
+    }
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut initialized = false
+        let mut mem_bytes: i64 = 0
+        let mut quota_traps: i64 = 0
+        let mut wait_us: i64 = 0
+        let mut peak_lat_us: i64 = 0
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            let Some(step) = view.get(i) else { break }
+            let _t = now_mono_ns()
+            let _r = next_u64()
+            if step.kind == NODE_REBOOT && step.subject == 1 {
+                initialized = true
+            } else if step.kind == STEP_TASK && step.subject == 1 {
+                mem_bytes = sat_add(mem_bytes, u64_to_nonneg_i64(step.value))
+            } else if step.kind == INJECT_QUOTA_TRAP && step.subject == 1 {
+                quota_traps = sat_add(quota_traps, u64_to_nonneg_i64(step.value))
+            } else if step.kind == INJECT_LOCK_CONTEND && step.subject == 1 {
+                wait_us = sat_add(wait_us, u64_to_nonneg_i64(step.value))
+            } else if step.kind == CLOCK_ADVANCE && step.subject == 1 {
+                let v = u64_to_nonneg_i64(step.value)
+                if v > peak_lat_us { peak_lat_us = v }
+            } else if step.kind == NET_DELIVER && step.subject == 1 {
+                let total_lat = sat_add(peak_lat_us, wait_us)
+                let violated = initialized && (total_lat > sla_us || mem_bytes > mem_budget_b || quota_traps > max_quota)
+                rctx.last_triggered = if violated { 1 } else { 0 }
+                rctx.last_world_hash = sim.transcript_hash()
+                if violated { break }
+            }
+            i += 1
+        }
+        if rctx.last_world_hash == 0 {
+            rctx.last_world_hash = sim.transcript_hash()
+        }
+    }
+    return (rctx.last_triggered == 1, rctx.last_world_hash, view.transcript_hash())
+}
+
+/// End-to-end cross-domain acceptance runner:
+/// 1. Synthesizes deterministic scenario from redacted production profile (+ optional drift).
+/// 2. Rejects incompatible schema versions or forged evidence claims honestly without forging simulated results.
+/// 3. Runs controlled `SimWorld` execution & `#960` predicate-preserving shrinking.
+/// 4. Verifies identical predicate reproduction on repeated controlled replay.
+/// 5. Audits capabilities & uncontrolled inputs, downgrading honestly when degraded or uncontrolled.
+pub fn run_profile_acceptance(
+    profile: RedactedProdProfile,
+    drift_opt: Option[ProfileDriftReport],
+    cfg: ProfileScenarioConfig,
+    opts: ProfileSimOptions,
+) -> ProfileAcceptanceReport {
+    let scenario = synthesize_sim_scenario(profile, drift_opt, cfg)
+    defer scenario.destroy()
+
+    let mut drift_reasons = clone_str_vec(scenario.drift_reasons_slice())
+    let mut deg_reasons = clone_str_vec(scenario.degradation_reasons_slice())
+    let mut uncovered = clone_unc_vec(scenario.uncovered_premises_slice())
+    let mut assumptions = clone_str_vec(scenario.assumptions_slice())
+    let mut warnings = Vec[String].new()
+
+    if !scenario.compatible || scenario.forged_evidence_claim {
+        let rej_verdict = if scenario.forged_evidence_claim {
+            "REJECTED_FORGED_EVIDENCE_CLAIM"
+        } else {
+            "REJECTED_INCOMPATIBLE_PROFILE"
+        }
+        let rej_err = if scenario.forged_evidence_claim {
+            "forged_evidence_claim"
+        } else {
+            "incompatible_profile"
+        }
+        warnings.push("Production profile rejected (" + rej_verdict + "); simulation was not run.")
+        let env = ReplayEnvelope.new(scenario.envelope.derived_seed)
+        return ProfileAcceptanceReport {
+            verdict: rej_verdict,
+            compatible: false,
+            degraded: true,
+            has_data_loss: scenario.has_data_loss,
+            has_missing_samples: scenario.has_missing_samples,
+            has_insufficient_samples: scenario.has_insufficient_samples,
+            profile_drift_detected: scenario.profile_drift_detected,
+            measured_status: scenario.measured_status,
+            simulated_status: "NOT_RUN",
+            proved_status: "NOT_PROVED",
+            formal_proof_claimed: false,
+            profile_schema: scenario.profile_schema,
+            profile_schema_version: scenario.profile_schema_version,
+            build_id: scenario.build_id,
+            profile_platform: scenario.profile_platform,
+            host_platform: scenario.host_platform,
+            scenario_name: scenario.scenario_name,
+            coverage_status: scenario.coverage_status,
+            total_events: scenario.total_events,
+            dropped_events: scenario.dropped_events,
+            latency_samples: scenario.latency_samples,
+            mem_samples: scenario.mem_samples,
+            measured_peaks: scenario.measured_peaks,
+            envelope: scenario.envelope,
+            predicate_triggered: false,
+            shrink_verified: false,
+            repeat_replay_verified: false,
+            repeat_world_hash: 0,
+            repeat_schedule_hash: 0,
+            shrink_error: rej_err,
+            replay_token: "",
+            replay_envelope: move env,
+            drift_reasons: move drift_reasons,
+            degradation_reasons: move deg_reasons,
+            uncovered_premises: move uncovered,
+            assumptions: move assumptions,
+            honesty_warnings: move warnings,
+        }
+    }
+
+    let seed = scenario.envelope.derived_seed
+    let sla_us = scenario.envelope.latency_sla_us
+    let mem_budget_b = scenario.envelope.mem_budget_bytes
+    let max_quota = scenario.envelope.max_quota_traps
+
+    // Build controlled ReplayEnvelope on the caller's allocator (no `mem: sim.fault_alloc`
+    // arena escape!) while binding `clock`, `rng`, and `obs` to `SimWorld`.
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    let mut replay_env = if opts.bypass_scoped_caps {
+        let mut env_unbound = ReplayEnvelope.new(seed)
+        let _ok = env_unbound.audit_active_capabilities("profile_import.run_profile_acceptance")
+        let _t = env_unbound.record_clock_tick("unbound_scenario_start")
+        let _r = env_unbound.record_rng_draw("unbound_scenario_draw")
+        move env_unbound
+    } else {
+        let mut env_ctrl = ReplayEnvelope.new(seed)
+        with (clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+            let mut inside = ReplayEnvelope.new(seed)
+            let _ok = inside.audit_active_capabilities("profile_import.run_profile_acceptance")
+            let _t0 = inside.record_clock_tick("scenario_start")
+            let _r0 = inside.record_rng_draw("scenario_seed_draw")
+            let ins = scenario.inputs_slice()
+            let mut ii: i64 = 0
+            while ii < ins.len() {
+                let _ = inside.record_input(ins[ii].kind, ins[ii].subject, ins[ii].value, ins[ii].detail)
+                ii += 1
+            }
+            if opts.inject_wall_clock {
+                inside.record_wall_clock_access(
+                    "std.time.unix_now_secs",
+                    "profile_import.scenario",
+                    "uncontrolled host wall-clock read inside profile scenario",
+                )
+            }
+            if opts.inject_unmanaged_ffi {
+                let sym = if opts.ffi_symbol != "" { opts.ffi_symbol } else { "libc::getpid" }
+                let site = if opts.ffi_site != "" { opts.ffi_site } else { "profile_import.scenario" }
+                inside.record_unmanaged_ffi(
+                    sym,
+                    site,
+                    "unmanaged external FFI call bypasses controlled SimWorld capabilities",
+                )
+            }
+            let _t1 = inside.record_clock_tick("scenario_end")
+            env_ctrl = move inside
+        }
+        move env_ctrl
+    }
+
+    let run_log = DecisionLog.new()
+    defer run_log.destroy()
+    let sview = scenario.decision_log_view()
+    let mut si: i64 = 0
+    while si < sview.len() {
+        if let Some(d) = sview.get(si) {
+            let _ = run_log.push(d.kind, d.subject, d.value)
+        }
+        si += 1
+    }
+
+    let mut rctx = ProfileSimRuntimeCtx {
+        seed: seed,
+        latency_sla_us: sla_us,
+        mem_budget_bytes: mem_budget_b,
+        max_quota_traps: max_quota,
+        last_world_hash: 0,
+        last_peak_lat_us: 0,
+        last_mem_bytes: 0,
+        last_quota_traps: 0,
+        last_triggered: 0,
+        _pad: 0,
+    }
+    let rctx_addr = builtin.lossy_to[i64](unsafe { builtin.addr(&rctx) })
+    let expected = PredicateIdentity.contract(
+        INV_PROFILE_RESOURCE_SLA,
+        SITE_PROFILE_RESOURCE_SLA,
+        "profile_resource_pressure_or_latency_sla",
+    )
+
+    let mut triggered = false
+    let mut shrink_verified = false
+    let mut repeat_verified = false
+    let mut repeat_world_hash: u64 = 0
+    let mut repeat_sched_hash: u64 = 0
+    let mut shrink_err = ""
+    let mut token = ""
+
+    let shrink_res = shrink_verified_schedule(
+        run_log,
+        seed,
+        expected,
+        rctx_addr,
+        profile_scenario_replay_cb,
+    )
+    match move shrink_res {
+        Ok(move verified) => {
+            triggered = true
+            shrink_verified = verified.pre_shrink_verified &&
+                verified.post_shrink_verified &&
+                verified.predicate_identity_preserved
+            token = verified.replay_token()
+
+            let (rep1_trig, rep1_wh, rep1_sh) = execute_replay_once_checked(
+                verified.log(),
+                seed,
+                sla_us,
+                mem_budget_b,
+                max_quota,
+            )
+            replay_env.attach_verified_shrink(verified)
+            replay_env.attach_sim_world_hash(rep1_wh)
+
+            if opts.verify_repeat_replay {
+                let (rep2_trig, rep2_wh, rep2_sh) = execute_replay_once_checked(
+                    verified.log(),
+                    seed,
+                    sla_us,
+                    mem_budget_b,
+                    max_quota,
+                )
+                repeat_world_hash = rep2_wh
+                repeat_sched_hash = rep2_sh
+                repeat_verified = rep1_trig && rep2_trig && rep1_wh == rep2_wh && rep1_sh == rep2_sh
+            }
+            verified.destroy()
+        }
+        Err(reason) => {
+            let rname = shrink_rejection_name(reason)
+            if rname == "baseline_passed" {
+                triggered = false
+                shrink_verified = false
+                replay_env.attach_decision_log(run_log.view())
+                let (_t1, wh1, sh1) = execute_replay_once_checked(run_log.view(), seed, sla_us, mem_budget_b, max_quota)
+                replay_env.attach_sim_world_hash(wh1)
+                if opts.verify_repeat_replay {
+                    let (_t2, wh2, sh2) = execute_replay_once_checked(run_log.view(), seed, sla_us, mem_budget_b, max_quota)
+                    repeat_world_hash = wh2
+                    repeat_sched_hash = sh2
+                    repeat_verified = wh1 == wh2 && sh1 == sh2
+                }
+            } else {
+                shrink_err = rname
+                replay_env.attach_decision_log(run_log.view())
+                warnings.push("Shrink verification rejected candidate: " + rname)
+            }
+        }
+    }
+
+    let has_uncontrolled = replay_env.has_uncontrolled_inputs() || !replay_env.is_controlled_sim_deterministic()
+    let shrink_or_repeat_failed = (triggered && (!shrink_verified || (opts.verify_repeat_replay && !repeat_verified))) ||
+        (!triggered && shrink_err == "" && opts.verify_repeat_replay && !repeat_verified)
+    if has_uncontrolled {
+        push_unique_str(mut deg_reasons, "UNCONTROLLED_EXTERNAL_INPUTS")
+        warnings.push(
+            "Uncontrolled external inputs or unbound capabilities detected (fidelity=" +
+            replay_fidelity_name(replay_env.fidelity()) +
+            "); deterministic reproduction is NOT guaranteed.",
+        )
+    }
+    if shrink_or_repeat_failed {
+        push_unique_str(mut deg_reasons, "UNVERIFIED_SHRINK_OR_REPEAT_REPLAY")
+        warnings.push("Shrink or repeated controlled replay verification failed.")
+    }
+    if scenario.profile_drift_detected {
+        warnings.push("Production profile drift detected; simulated counterexample reflects drifted measurements.")
+    }
+    if scenario.has_data_loss {
+        warnings.push("Production profile lost events (dropped_events=" + fmt_i64(scenario.dropped_events) + "); capture coverage is partial.")
+    }
+    if scenario.has_missing_samples || scenario.has_insufficient_samples {
+        warnings.push("Production profile has missing or insufficient samples; scenario fidelity is degraded.")
+    }
+    warnings.push("RFC 0012 honesty: simulation is NOT formal verification (proved.status=NOT_PROVED, full_production_replay_guaranteed=false).")
+
+    let sim_status = if has_uncontrolled {
+        "SIMULATED_UNCONTROLLED"
+    } else if triggered && shrink_verified && (!opts.verify_repeat_replay || repeat_verified) {
+        if scenario.degraded { "SIMULATED_DEGRADED" } else { "SIMULATED_REPRODUCED" }
+    } else if !triggered && shrink_err == "" && (!opts.verify_repeat_replay || repeat_verified) {
+        if scenario.degraded { "SIMULATED_DEGRADED" } else { "SIMULATED_NO_FAILURE" }
+    } else {
+        "SIMULATED_SHRINK_REJECTED"
+    }
+
+    let final_degraded = scenario.degraded || has_uncontrolled || shrink_err != "" || shrink_or_repeat_failed
+    let verdict = if has_uncontrolled {
+        "DOWNGRADED_UNCONTROLLED_INPUTS"
+    } else if shrink_err != "" || shrink_or_repeat_failed {
+        "SIMULATED_SHRINK_FAILED"
+    } else if scenario.degraded {
+        "DOWNGRADED_DEGRADED_PROFILE"
+    } else if triggered && shrink_verified && (!opts.verify_repeat_replay || repeat_verified) {
+        "SIMULATED_COUNTEREXAMPLE_VERIFIED"
+    } else {
+        "SIMULATED_WITHIN_ENVELOPE"
+    }
+
+    return ProfileAcceptanceReport {
+        verdict: verdict,
+        compatible: true,
+        degraded: final_degraded,
+        has_data_loss: scenario.has_data_loss,
+        has_missing_samples: scenario.has_missing_samples,
+        has_insufficient_samples: scenario.has_insufficient_samples,
+        profile_drift_detected: scenario.profile_drift_detected,
+        measured_status: scenario.measured_status,
+        simulated_status: sim_status,
+        proved_status: "NOT_PROVED",
+        formal_proof_claimed: false,
+        profile_schema: scenario.profile_schema,
+        profile_schema_version: scenario.profile_schema_version,
+        build_id: scenario.build_id,
+        profile_platform: scenario.profile_platform,
+        host_platform: scenario.host_platform,
+        scenario_name: scenario.scenario_name,
+        coverage_status: scenario.coverage_status,
+        total_events: scenario.total_events,
+        dropped_events: scenario.dropped_events,
+        latency_samples: scenario.latency_samples,
+        mem_samples: scenario.mem_samples,
+        measured_peaks: scenario.measured_peaks,
+        envelope: scenario.envelope,
+        predicate_triggered: triggered,
+        shrink_verified: shrink_verified,
+        repeat_replay_verified: repeat_verified,
+        repeat_world_hash: repeat_world_hash,
+        repeat_schedule_hash: repeat_sched_hash,
+        shrink_error: shrink_err,
+        replay_token: token,
+        replay_envelope: move replay_env,
+        drift_reasons: move drift_reasons,
+        degradation_reasons: move deg_reasons,
+        uncovered_premises: move uncovered,
+        assumptions: move assumptions,
+        honesty_warnings: move warnings,
+    }
+}

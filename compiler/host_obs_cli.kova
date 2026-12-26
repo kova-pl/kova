@@ -10,6 +10,18 @@ import build_cas
 import build_dag
 import kova_obs_cards
 import kova_obs_core
+import stage1.kova_obs_profile.{
+    ObsProfileKobsHeader, ObsProfileKobsRecord, ObsProfileScenario,
+    obs_profile_default_diff_options, obs_profile_destroy, obs_profile_diff,
+    obs_profile_from_capsule_json, obs_profile_from_kobs,
+    obs_profile_parse_json, obs_profile_parse_scenario,
+    obs_profile_render_json, obs_profile_render_text,
+    obs_profile_scenario_destroy,
+}
+import stage1.kova_obs_profile_sim.{
+    cli_profile_to_sim_default_options,
+    cli_profile_to_sim_run_json,
+}
 import kova_obs_symbol_store
 import kova_obs_symbolize
 import host_debug_format
@@ -72,6 +84,9 @@ fn hoc_usage() {
     println("  decode <file.kobs> [--format text|jsonl]")
     println("  decode and inspect accept --card=auto|incident|memory|diff|compile|ui [--format agent|json|text]")
     println("  verify <file.kobs> --symbols <file.kova_sym>")
+    println("  export-profile <file.kobs|file.kova-capsule> [--out <profile.json>] [--build-id <id>] [--platform <os-arch>] [--scenario <file.json>] [--format json|text]")
+    println("  profile-diff <baseline.json> <candidate.json> [--enable-baseline-gate | --baseline-gate=on|off] [--allow-cross-build] [--min-samples <n>] [--max-peak-growth-pct <n>] [--max-bucket-shift-pct <n>] [--max-drift-pct <n>] [--format text|json]")
+    println("  profile-to-sim <profile.json> [--diff <diff.json> | --baseline <base.json>] [--envelope <replay_envelope.json>] [--seed <u64>] [--latency-sla-us <n>] [--mem-budget-bytes <n>] [--min-samples <n>] [--host-platform <os-arch>] [--strict] [--format text|json|agent] [--json] [--out <file>]")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
     println("  incident [--capture <id>]")
     println("  diff --operation <op> [--p99-vs-p50] [--capture <id>]")
@@ -555,11 +570,289 @@ fn kova_obs_live(mut client: ObsClient, o: KovaObsOptions, routed: bool) -> Resu
     return kova_obs_output(kova_obs_live_card(mut reply, client.build_id, o)?)
 }
 
+fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
+    let argc = argv.len()
+    let mut index = 3
+    let mut input_path = ""
+    let mut out_path = ""
+    let mut build_id = ""
+    let mut platform_arg = ""
+    let mut scenario_path = ""
+    let mut format = "json"
+    let seen = DomainVec[String].new()
+    defer seen.drop()
+    while index < argc {
+        let arg = argv.index_get(index); index += 1
+        if arg == "--help" || arg == "-h" { hoc_usage(); return Ok(0) }
+        if arg == "--json" {
+            for prior in seen { if prior == "--format" { return Err("duplicate --format") } }
+            seen.push("--format")
+            format = "json"
+            continue
+        }
+        if !str_starts_with(arg, "--") {
+            if input_path != "" { return Err("export-profile accepts exactly one input recording or capsule") }
+            input_path = arg
+            continue
+        }
+        let equals = hoc_split(arg, 61)
+        let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
+        if key != "--out" && key != "--build-id" && key != "--platform" && key != "--scenario" && key != "--format" {
+            return Err("invalid export-profile option " + key)
+        }
+        for prior in seen { if prior == key { return Err("duplicate " + key) } }
+        let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
+            if index >= argc { return Err("missing value for " + key) }
+            let next = argv.index_get(index); index += 1; next
+        }
+        if value == "" || str_starts_with(value, "--") || hoc_split(value, 0) >= 0 { return Err("missing value for " + key) }
+        seen.push(key)
+        if key == "--out" { out_path = value }
+        else if key == "--build-id" { build_id = value }
+        else if key == "--platform" { platform_arg = value }
+        else if key == "--scenario" { scenario_path = value }
+        else if key == "--format" { format = value }
+    }
+    if input_path == "" { return Err("export-profile requires an input .kobs or .kova-capsule file") }
+    if format != "json" && format != "text" { return Err("expected --format json|text") }
+
+    let mut scenario: Option[ObsProfileScenario] = None
+    if scenario_path != "" {
+        let sc_text = driver_tool_read(scenario_path)?
+        let parsed_sc = obs_profile_parse_scenario(sc_text)?
+        scenario = Some(parsed_sc)
+    }
+    defer {
+        if let Some(sc) = scenario { obs_profile_scenario_destroy(sc) }
+    }
+
+    let owner = hfc_read_bytes(hps_real(input_path), 67108864) catch { return Err("cannot read profile input `" + input_path + "`") }
+    defer owner.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
+    let [..data] = buffer_slice[u8](address, owner.len())
+    let is_kobs = data.len() >= 4 && obs_read_le(data, 0, 4) == 0x53424f4b
+    let profile = if is_kobs {
+        let mut raw_events = Vec[KovaObsRecord].new()
+        defer raw_events.drop()
+        let header = kova_obs_decode(data, mut raw_events)?
+        let kobs_hdr = ObsProfileKobsHeader {
+            machine: header.identity.machine,
+            build_id_kind: header.identity.kind,
+            build_id: header.identity.id,
+            ticks_per_second: header.ticks_per_second,
+            run_id: header.run_id,
+            dropped_events: header.dropped_events,
+        }
+        let events = DomainVec[ObsProfileKobsRecord].new()
+        defer events.drop()
+        for i in 0..raw_events.len() {
+            let ev = raw_events.index_get(i)
+            events.push(ObsProfileKobsRecord {
+                ticks: ev.ticks, kind: ev.kind, loc_id: ev.loc_id, arg0: ev.arg0, arg1: ev.arg1,
+            })
+        }
+        obs_profile_from_kobs(kobs_hdr, events, build_id, platform_arg, host_os(), host_arch(), scenario)
+    } else {
+        let text = driver_tool_read(input_path)?
+        obs_profile_from_capsule_json(text, build_id, platform_arg, host_os(), host_arch(), scenario)?
+    }
+    defer obs_profile_destroy(profile)
+
+    let rendered_json = obs_profile_render_json(profile)
+    if out_path != "" {
+        driver_tool_write(out_path, rendered_json + "\n")?
+    }
+    if format == "text" {
+        println(obs_profile_render_text(profile))
+    } else {
+        println(rendered_json)
+    }
+    return Ok(0)
+}
+
+fn kova_obs_profile_diff_cmd(argv: DomainVec[String]) -> Result[i64, String] {
+    let argc = argv.len()
+    let mut index = 3
+    let mut base_path = ""
+    let mut cand_path = ""
+    let mut format = "text"
+    let mut opts = obs_profile_default_diff_options()
+    let seen = DomainVec[String].new()
+    defer seen.drop()
+    while index < argc {
+        let arg = argv.index_get(index); index += 1
+        if arg == "--help" || arg == "-h" { hoc_usage(); return Ok(0) }
+        if arg == "--json" {
+            for prior in seen { if prior == "--format" { return Err("duplicate --format") } }
+            seen.push("--format")
+            format = "json"
+            continue
+        }
+        if arg == "--enable-baseline-gate" {
+            for prior in seen { if prior == "--baseline-gate" { return Err("duplicate baseline gate option") } }
+            seen.push("--baseline-gate")
+            opts.baseline_gate_enabled = true
+            continue
+        }
+        if arg == "--allow-cross-build" {
+            for prior in seen { if prior == "--allow-cross-build" { return Err("duplicate --allow-cross-build") } }
+            seen.push("--allow-cross-build")
+            opts.allow_cross_build = true
+            continue
+        }
+        if !str_starts_with(arg, "--") {
+            if base_path == "" { base_path = arg; continue }
+            if cand_path == "" { cand_path = arg; continue }
+            return Err("profile-diff accepts exactly two profile files: <baseline.json> <candidate.json>")
+        }
+        let equals = hoc_split(arg, 61)
+        let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
+        if key != "--format" && key != "--baseline-gate" && key != "--min-samples" &&
+            key != "--max-peak-growth-pct" && key != "--max-bucket-shift-pct" && key != "--max-drift-pct" {
+            return Err("invalid profile-diff option " + key)
+        }
+        for prior in seen { if prior == key { return Err("duplicate " + key) } }
+        let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
+            if index >= argc { return Err("missing value for " + key) }
+            let next = argv.index_get(index); index += 1; next
+        }
+        if value == "" || str_starts_with(value, "--") || hoc_split(value, 0) >= 0 { return Err("missing value for " + key) }
+        seen.push(key)
+        if key == "--format" { format = value }
+        else if key == "--baseline-gate" {
+            if value == "on" || value == "true" || value == "enabled" { opts.baseline_gate_enabled = true }
+            else if value == "off" || value == "false" || value == "disabled" { opts.baseline_gate_enabled = false }
+            else { return Err("expected --baseline-gate on|off") }
+        } else if key == "--min-samples" {
+            let n = hoc_number(value, 1000000000)?
+            if n < 1 { return Err("--min-samples must be at least 1") }
+            opts.min_samples = builtin.lossy_to[i64](n)
+        } else if key == "--max-peak-growth-pct" {
+            opts.max_peak_growth_pct = builtin.lossy_to[i64](hoc_number(value, 10000)?)
+        } else if key == "--max-bucket-shift-pct" {
+            opts.max_bucket_shift_pct = builtin.lossy_to[i64](hoc_number(value, 100)?)
+        } else if key == "--max-drift-pct" {
+            opts.max_drift_pct = builtin.lossy_to[i64](hoc_number(value, 10000)?)
+        }
+    }
+    if base_path == "" || cand_path == "" {
+        return Err("profile-diff requires <baseline.json> <candidate.json>")
+    }
+    if format != "json" && format != "text" { return Err("expected --format text|json") }
+
+    let base_text = driver_tool_read(base_path)?
+    let cand_text = driver_tool_read(cand_path)?
+    let baseline = obs_profile_parse_json(base_text)?
+    defer obs_profile_destroy(baseline)
+    let candidate = obs_profile_parse_json(cand_text)?
+    defer obs_profile_destroy(candidate)
+
+    let result = obs_profile_diff(baseline, candidate, opts)
+    if format == "json" {
+        println(result.json)
+    } else {
+        let _written = stage1_stdout(result.text)
+    }
+    return Ok(result.exit_code)
+}
+
+fn kova_obs_profile_to_sim_cmd(argv: DomainVec[String]) -> Result[i64, String] {
+    let argc = argv.len()
+    let mut index = 3
+    let mut profile_path = ""
+    let mut diff_path = ""
+    let mut baseline_path = ""
+    let mut envelope_path = ""
+    let mut out_path = ""
+    let mut format = "text"
+    let mut opts = cli_profile_to_sim_default_options(unsafe { keel_rt_host_os() }, unsafe { keel_rt_host_arch() })
+    let seen = DomainVec[String].new()
+    defer seen.drop()
+    while index < argc {
+        let arg = argv.index_get(index); index += 1
+        if arg == "--help" || arg == "-h" { hoc_usage(); return Ok(0) }
+        if arg == "--json" {
+            for prior in seen { if prior == "--format" { return Err("duplicate --format") } }
+            seen.push("--format")
+            format = "json"
+            continue
+        }
+        if arg == "--strict" {
+            for prior in seen { if prior == "--strict" { return Err("duplicate --strict") } }
+            seen.push("--strict")
+            opts.strict = true
+            continue
+        }
+        if !str_starts_with(arg, "--") {
+            if profile_path == "" { profile_path = arg; continue }
+            return Err("profile-to-sim accepts exactly one <profile.json> positional argument")
+        }
+        let equals = hoc_split(arg, 61)
+        let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
+        if key != "--diff" && key != "--baseline" && key != "--envelope" && key != "--out" &&
+            key != "--format" && key != "--seed" && key != "--latency-sla-us" &&
+            key != "--mem-budget-bytes" && key != "--min-samples" && key != "--host-platform" {
+            return Err("invalid profile-to-sim option " + key)
+        }
+        for prior in seen { if prior == key { return Err("duplicate " + key) } }
+        let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
+            if index >= argc { return Err("missing value for " + key) }
+            let next = argv.index_get(index); index += 1; next
+        }
+        if value == "" || str_starts_with(value, "--") || hoc_split(value, 0) >= 0 {
+            return Err("missing value for " + key)
+        }
+        seen.push(key)
+        if key == "--diff" { diff_path = value }
+        else if key == "--baseline" { baseline_path = value }
+        else if key == "--envelope" { envelope_path = value }
+        else if key == "--out" { out_path = value }
+        else if key == "--format" { format = value }
+        else if key == "--host-platform" { opts.host_platform = value }
+        else if key == "--seed" {
+            opts.seed_override = hoc_number(value, 18446744073709551615)?
+            opts.has_seed_override = true
+        }
+        else if key == "--latency-sla-us" { opts.latency_sla_us = builtin.lossy_to[i64](hoc_number(value, 9223372036854775807)?) }
+        else if key == "--mem-budget-bytes" { opts.mem_budget_bytes = builtin.lossy_to[i64](hoc_number(value, 9223372036854775807)?) }
+        else if key == "--min-samples" {
+            let n = hoc_number(value, 1000000000)?
+            if n < 1 { return Err("--min-samples must be at least 1") }
+            opts.min_samples = builtin.lossy_to[i64](n)
+        }
+    }
+    if profile_path == "" { return Err("profile-to-sim requires <profile.json>") }
+    if diff_path != "" && baseline_path != "" { return Err("cannot specify both --diff and --baseline") }
+    if format != "text" && format != "json" && format != "agent" {
+        return Err("expected --format text|json|agent")
+    }
+
+    let profile_text = driver_tool_read(profile_path)?
+    let diff_text = if diff_path != "" { driver_tool_read(diff_path)? } else { "" }
+    let baseline_text = if baseline_path != "" { driver_tool_read(baseline_path)? } else { "" }
+    let envelope_text = if envelope_path != "" { driver_tool_read(envelope_path)? } else { "" }
+
+    let res = cli_profile_to_sim_run_json(profile_text, diff_text, baseline_text, envelope_text, opts)?
+    let rendered = if format == "json" { res.json } else if format == "agent" { res.agent } else { res.text }
+    if out_path != "" {
+        driver_tool_write(out_path, rendered)?
+    }
+    if format == "json" {
+        println(rendered)
+    } else {
+        let _w = stage1_stdout(rendered)
+    }
+    return Ok(res.exit_code)
+}
+
 fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let argc = argv.len()
     if argc < 3 { hoc_usage(); return Ok(2) }
     let mut command = argv.index_get(2); let mut index = 3
     if command == "--help" || command == "-h" { hoc_usage(); return Ok(0) }
+    if command == "export-profile" || command == "profile" { return kova_obs_export_profile_cmd(argv) }
+    if command == "profile-diff" { return kova_obs_profile_diff_cmd(argv) }
+    if command == "profile-to-sim" || command == "sim-import" { return kova_obs_profile_to_sim_cmd(argv) }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
     let card = command == "incident" || command == "diff" || command == "memory"
     let offline = command == "inspect" || command == "decode" || command == "verify"
