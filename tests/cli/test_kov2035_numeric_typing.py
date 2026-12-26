@@ -44,6 +44,13 @@ class NumericTyping(unittest.TestCase):
                 source = f'fn main() {{ let value = {literal} as {target} }}'
                 self.assertIn(f'integer literal out of range for {target}', self.check_source(source, False))
 
+    def test_atomic_fetch_add_u64(self):
+        source = ('fn decrement(ctrl: u64) { let previous = atomic_fetch_add_u64('
+                  'builtin.lossy_to[usize](ctrl + 24), 18446744073709551615) }\nfn main() {}')
+        self.check_source(source, True)
+        overflow = source.replace('18446744073709551615', '18446744073709551616')
+        self.assertIn('integer literal out of range for u64', self.check_source(overflow, False))
+
     def test_mixed(self):
         output = self.check_source('fn main() {\n let left: i8 = 1\n let right: i16 = 2\n let bad = left + right\n}', False)
         self.assertIn('[E0202] binary operator operand type mismatch: `i8` vs `i16`', output)
