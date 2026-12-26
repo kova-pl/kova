@@ -304,10 +304,14 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         bootstrap/seed_udp_stubs.c)
     target_include_directories(keel_seed_wait_stubs PRIVATE runtime/abi/include)
     set(_keel_seed_causal_inputs)
+    set(_keel_seed_obs_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR OR KEEL_BOOTSTRAP_FROM_SEED OR NOT KEEL_PREBUILT_STAGE1_COMPILER)
         add_library(keel_seed_causal_stubs OBJECT bootstrap/seed_causal_stubs.c)
         target_include_directories(keel_seed_causal_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_causal_inputs "$<TARGET_OBJECTS:keel_seed_causal_stubs>")
+        add_library(keel_seed_obs_stubs OBJECT bootstrap/seed_obs_stubs.c)
+        target_include_directories(keel_seed_obs_stubs PRIVATE runtime/abi/include)
+        set(_keel_seed_obs_inputs "$<TARGET_OBJECTS:keel_seed_obs_stubs>")
     endif()
     set(_keel_seed_cold_inputs)
     set(_keel_seed_mem_inputs)
@@ -360,6 +364,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         add_library(keel_bootstrap_wait_core STATIC
             $<TARGET_OBJECTS:keel_seed_wait_stubs>
             ${_keel_seed_causal_inputs}
+            ${_keel_seed_obs_inputs}
             ${_keel_seed_cold_inputs}
             ${_keel_seed_mem_inputs}
             ${_keel_seed_types_inputs}
@@ -380,7 +385,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_bc.c
         $<TARGET_OBJECTS:keel_seed_wait_stubs>
-        ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
+        ${_keel_seed_causal_inputs} ${_keel_seed_obs_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_types_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs}
         ${_keel_seed_io_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} kova_llvm_bridge kova_rt)
