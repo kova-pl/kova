@@ -1385,3 +1385,9 @@ add_test(NAME kova_kov1955_scope_arena
     COMMAND "${_keel_public_alias}" test tests/std_units/core/kov1955_scope_arena_test.kova)
 set_tests_properties(kova_kov1955_scope_arena PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
+add_test(NAME kov1912_order_refund
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/examples/order_refund/verify.py"
+        "${_keel_public_exe}")
+set_tests_properties(kov1912_order_refund PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)

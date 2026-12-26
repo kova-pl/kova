@@ -1,0 +1,57 @@
+// Test adapter appended to the model by verify.py.
+fn reason(error: Rejection) -> String {
+    return match error {
+        Rejection.NonPositive => "NonPositive",
+        Rejection.WrongOrder => "WrongOrder",
+        Rejection.WrongUser => "WrongUser",
+        Rejection.StaleVersion => "StaleVersion",
+        Rejection.Canceled => "RejectedCanceled",
+        Rejection.Unpaid => "Unpaid",
+        Rejection.DuplicatePay => "DuplicatePay",
+        Rejection.AlreadyShipped => "AlreadyShipped",
+        Rejection.CannotCancel => "CannotCancel",
+        Rejection.CurrencyMismatch => "CurrencyMismatch",
+        Rejection.AmountMismatch => "AmountMismatch",
+        Rejection.OverRefund => "OverRefund",
+        Rejection.FullyRefunded => "FullyRefunded",
+        Rejection.VersionLimit => "VersionLimit",
+    }
+}
+
+fn row(order: Order, result: String) -> Order {
+    let state = match order.status() {
+        Status.Unpaid => "Unpaid",
+        Status.Canceled => "Canceled",
+        Status.Paid => "Paid",
+        Status.Shipped => "Shipped",
+    }
+    let refunded = order.refunded()
+    let version = order.version()
+    println(f"{result},{state},{refunded},{version}")
+    return order
+}
+
+fn step(order: Order, id: i64, user: i64, version: i64,
+        action: String, units: i64, currency: Currency) -> Order {
+    let command = if action == "Ship" { Command.Ship }
+        else if action == "Cancel" { Command.Cancel }
+        else {
+            let value = money(units, currency) catch error { return row(order, reason(error)) }
+            if action == "Pay" { Command.Pay(value) } else { Command.Refund(value) }
+        }
+    let (next, event) = handle(order, OrderId { value: id }, UserId { value: user },
+                               version, command) catch error { return row(order, reason(error)) }
+    assert(event.id.value == id && event.version == version + 1 && event.version == next.version())
+    match event.kind {
+        EventKind.Paid(value) => {
+            assert(value.amount.units() == units && value.currency == currency)
+            return row(next, "Paid")
+        },
+        EventKind.Refunded(value) => {
+            assert(value.amount.units() == units && value.currency == currency)
+            return row(next, "Refunded")
+        },
+        EventKind.Shipped => { return row(next, "Shipped") },
+        EventKind.Canceled => { return row(next, "Canceled") },
+    }
+}
