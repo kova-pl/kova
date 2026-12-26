@@ -216,6 +216,11 @@ add_test(NAME kova_public_effect_compat
             "${_keel_public_exe}")
 set_tests_properties(kova_public_effect_compat PROPERTIES TIMEOUT 300)
 
+add_test(NAME kova_inferred_vs_public_effect_promises
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_inferred_vs_public_effect_promises.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_inferred_vs_public_effect_promises PROPERTIES TIMEOUT 300)
+
 add_test(NAME kova_effects_hof_trait_ffi_xpkg
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_effects_hof_trait_ffi_xpkg.py"
             "${_keel_public_exe}")
