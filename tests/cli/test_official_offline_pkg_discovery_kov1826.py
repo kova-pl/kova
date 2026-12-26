@@ -29,6 +29,15 @@ def _rmtree(path: Path) -> None:
     shutil.rmtree(path, onexc=_force_writable)
 
 
+def _lf_recipes(root: Path) -> None:
+    """Normalize recipe sources to canonical LF so fingerprints are host-independent."""
+    recipes = sorted((root / "std" / "recipes").glob("*.kova"))
+    recipes += sorted((root / "x").glob("*/recipes/*.kova"))
+    for path in recipes:
+        text = path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+
 def _kova_bin() -> Path:
     configured = os.environ.get("KOVA_BIN")
     if configured:
@@ -197,6 +206,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.kova = _kova_bin()
+        _lf_recipes(ROOT)
         cls.manifest = json.loads(
             (ROOT / "contracts/std_core_manifest.json").read_text(encoding="utf-8")
         )
