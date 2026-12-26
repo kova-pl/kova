@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -88,6 +89,148 @@ class Samples(Acceptance):
     def test_player_manager(self):
         exe = self.exercise("player_manager", ["retire", "permitted"], "mgr.live && handle")
         self.assertEqual(self.invoke(exe).stdout.strip(), "retired=1 reused=2 score=42")
+
+
+class Joint(Acceptance):
+    rules = SAMPLES / "goose_shuffle_rules.kova"
+
+    def formats(self, command, *args, code=0):
+        text = self.invoke(KOVA, command, *args, code=code)
+        report = self.invoke(KOVA, command, *args, "--format=json", code=code)
+        agent = self.invoke(KOVA, command, *args, "--format=agent", code=code)
+        self.assertLessEqual(len(agent.stdout.encode()), 1024)
+        records = [json.loads(line) for line in agent.stdout.splitlines()]
+        return text.stdout + text.stderr, json.loads(report.stdout), records
+
+    def verify(self, source, verdict, code, *options):
+        text, report, (page,) = self.formats("verify", *options, source, code=code)
+        self.assertIn("kova verify: " + verdict, text)
+        self.assertEqual(report["verdict"], verdict)
+        self.assertEqual(report["exit_code"], code)
+        for key in ("verdict", "status", "exit_code", "receipt_fresh"):
+            self.assertEqual(page[key], report[key])
+        for key in ("goals_total", "goals_proved", "skipped_targets"):
+            self.assertEqual(page[key], report["summary"][key])
+        self.assertEqual(Path(page["file"]), source)
+        self.assertEqual(report["scope"]["target_files"], [page["file"]])
+        return text, report, page
+
+    def test_stale_receipt(self):
+        source = self.work / self.rules.name
+        receipt = self.work / "receipt.json"
+        shutil.copyfile(self.rules, source)
+        self.invoke(KOVA, "verify", *SOLVER, "--emit-receipt", receipt, source)
+        options = [*SOLVER, "--check-receipt", receipt]
+        _, _, fresh = self.verify(source, "PROVED" if Z3 else "NOT_CHECKED", 0, *options)
+        self.assertTrue(fresh["receipt_fresh"])
+        source.write_text(source.read_text(encoding="utf-8").replace("src - 1", "src - 2"),
+                          encoding="utf-8")
+        text, report, page = self.verify(source, "STALE", 11, *options)
+        self.assertFalse(page["receipt_fresh"])
+        self.assertIn("source_digest", page["stale_reason"])
+        self.assertIn(page["stale_reason"], report["stale_reasons"])
+        self.assertIn(page["stale_reason"], text)
+
+    def test_solver_unavailable(self):
+        missing = self.work / ("missing-z3" + EXE_SUFFIX)
+        text, report, page = self.verify(self.rules, "INFRA_ERROR", 2, "--solver", missing)
+        self.assertIn("UNAVAILABLE", page["error"])
+        self.assertIn(missing.name, page["error"])
+        self.assertEqual(page["error"], report["error"])
+        self.assertIn(page["error"], text)
+        self.assertEqual(page["goals_proved"], 0)
+        if not Z3:
+            _, _, automatic = self.verify(self.rules, "INFRA_ERROR", 2)
+            self.assertIn("UNAVAILABLE", automatic["error"])
+
+    def test_incomplete_scope(self):
+        text, report, page = self.verify(self.rules, "NO_GOALS", 0, *SOLVER, "--filter", "absent")
+        self.assertIn("0 verification goal(s) matched", text)
+        self.assertEqual(report["scope"]["pattern_filter"], "absent")
+        self.assertEqual((page["goals_total"], page["goals_proved"]), (0, 0))
+        source = self.work / self.rules.name
+        shutil.copyfile(self.rules, source)
+        with source.open("a", encoding="utf-8") as file:
+            file.write("\n@ensures(r => r == n)\npub fn pending[T](_tag: T, n: i64) -> i64 { return n }\n")
+        text, report, page = self.verify(source, "PARTIAL" if Z3 else "NOT_CHECKED",
+                                         10 if Z3 else 0, *SOLVER)
+        self.assertGreater(page["goals_total"], 0)
+        self.assertEqual(page["goals_proved"], page["goals_total"] if Z3 else 0)
+        self.assertEqual(page["skipped_targets"], 1)
+        skipped, = report["skipped_targets"]
+        self.assertEqual(skipped["reason"], "uninstantiated_generic")
+        self.assertEqual(page["skipped"], "pending")
+        self.assertIn("[SKIPPED] pending", text)
+        self.assertIn(page["loc"], text)
+        self.assertEqual(page["loc"], "{file}:{line}:{col}".format(**skipped))
+
+    def test_incident_loss(self):
+        # Exercise the public decoder with the existing independent KOBS v2 writer.
+        if __package__:
+            from .test_kova_obs_compiler_dogfood import kova_recording, kova_symbols
+        else:
+            from test_kova_obs_compiler_dogfood import kova_recording, kova_symbols
+
+        ring = self.work / "incident.kobs"
+        symbols = ring.with_suffix(".kova_sym")
+        symbols.write_bytes(kova_symbols())
+        data = kova_recording([(0x4001, 0, 1, 1000, 0)])
+        for lost, coverage, confidence in [(0, "complete", "high"), (3, "partial", "low")]:
+            struct.pack_into("<Q", data, 112, lost)
+            ring.write_bytes(data)
+            text, report, (page,) = self.formats("obs", "inspect", ring, "--symbols", symbols,
+                                                 "--card=incident")
+            for key, value in dict(kind="incident", lost=lost, coverage=coverage,
+                                   confidence=confidence, loc="app.kova:10:7").items():
+                self.assertEqual(report[key], value)
+                self.assertEqual(page[key], value)
+            self.assertEqual(page["capture"], report["capture"])
+            self.assertIn(page["capture"], text)
+            self.assertIn(page["loc"], text)
+            self.assertIn(f"{coverage}  lost={lost}  confidence={confidence}", text)
+
+    def test_effect_repair(self):
+        path = self.break_purity(self.rules)
+        delta = {}
+        for stage, errors in [("before", 1), ("after", 0)]:
+            if stage == "after":
+                shutil.copyfile(self.rules, path)
+            text, report, records = self.formats("check", path, code=errors)
+            summary = records.pop()
+            diagnostics = report["targets"][0]["diagnostics"]
+            self.assertEqual(len(diagnostics), errors)
+            self.assertEqual(len(records), errors)
+            self.assertEqual(summary["total_errors"], errors)
+            self.assertEqual(summary["ok"], not errors)
+            if errors:
+                error, = diagnostics
+                card, = records
+                self.assertEqual(error["code"], "E0209")
+                self.assertEqual(card["code"], error["code"])
+                self.assertEqual(Path(error["file"]), path)
+                self.assertEqual(card["loc"], "{file}:{line}:{col}".format(**error))
+                self.assertIn("debit", card["msg"])
+                self.assertIn(path.stem + ": [E0209]", text)
+                self.assertIn("debit -> println", error["message"])
+                self.assertIn(error["message"], text)
+            else:
+                self.assertNotIn("E0209", text)
+            # Lint is independent of the checker's purity enforcement.
+            lint, result, (agent,) = self.formats("lint", path, "--no-baseline")
+            self.assertIn("1 target(s), 0 error(s), 0 warning(s)", lint)
+            self.assertTrue(result["clean"] and agent["clean"])
+            delta[stage] = dict(source=path.read_text(encoding="utf-8"), text=text,
+                                diagnostics=diagnostics, agent=records, errors=summary["total_errors"],
+                                lint_clean=result["clean"])
+        delta["removed"] = [d["code"] for d in delta["before"]["diagnostics"]
+                            if d not in delta["after"]["diagnostics"]]
+        self.assertEqual(delta["removed"], ["E0209"])
+        self.assertEqual(delta["before"]["source"].replace('    println("audit")\n', ""),
+                         delta["after"]["source"])
+        payload = json.dumps(delta, sort_keys=True)
+        print(payload)
+        if "KOVA_ACCEPTANCE_DELTA" in os.environ:
+            Path(os.environ["KOVA_ACCEPTANCE_DELTA"]).write_text(payload + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
