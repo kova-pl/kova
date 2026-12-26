@@ -36,6 +36,14 @@ class NumericTyping(unittest.TestCase):
                 self.check_source(f'fn f() -> {width} {{ return {expr} }}\nfn main() {{}}', True)
         self.assertIn('range', self.check_source('fn f() -> i8 { return -(129) }\nfn main() {}', False))
 
+    def test_literal_casts(self):
+        self.check_source('fn main() { let value = 0x9e3779b97f4a7c15 as u64 }', True)
+        self.check_source('fn main() { let value = (0x9e3779b97f4a7c15 + 1) as u64 }', True)
+        for literal, target in [('0x1_0000_0000_0000_0000', 'u64'), ('256', 'u8')]:
+            with self.subTest(literal=literal, target=target):
+                source = f'fn main() {{ let value = {literal} as {target} }}'
+                self.assertIn(f'integer literal out of range for {target}', self.check_source(source, False))
+
     def test_mixed(self):
         output = self.check_source('fn main() {\n let left: i8 = 1\n let right: i16 = 2\n let bad = left + right\n}', False)
         self.assertIn('[E0202] binary operator operand type mismatch: `i8` vs `i16`', output)
