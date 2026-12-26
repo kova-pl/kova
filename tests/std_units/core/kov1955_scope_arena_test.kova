@@ -1,0 +1,108 @@
+package tests.std_units.core
+
+import std.err.{isolate}
+import std.ffi.{out_i64}
+import std.mem.{ByteSize, RetainPolicy}
+import std.mem.scope_arena.{ArenaErr, ScopeArena}
+
+@unique
+struct Responsibility {
+    id: i64,
+    log: *mut i64,
+    fail: bool,
+}
+
+impl Drop for Responsibility {
+    fn drop(move self) -> void {
+        unsafe { *self.log = *self.log * 10 + self.id }
+        if self.fail { assert_msg(false, "cleanup failed") }
+    }
+}
+
+fn id_of(value: Responsibility) -> i64 { return value.id }
+
+fn compare(log: *mut i64) -> Result[void, ArenaErr] {
+    let mut arena = ScopeArena.with_policy("owners", ByteSize.b(64), ByteSize.b(1024), RetainPolicy.KeepAll)?
+    {
+        // The arena supplies payload storage only. Reset cannot drop the owner.
+        let local = Responsibility { id: 1, log: log, fail: false }
+        let payload = arena.alloc_pod[i64](local.id)?
+        assert_eq(arena.get[i64](payload)?, 1)
+        arena.reset()
+        assert_eq(unsafe { *log }, 0)
+        assert(match arena.get[i64](payload) { Err(ArenaErr.StaleHandle) => true, _ => false })
+        assert_eq(local.id, 1)
+    }
+    assert_eq(unsafe { *log }, 1)
+    let owned = Responsibility { id: 2, log: log, fail: false }
+    let old = arena.alloc[Responsibility](move owned)?
+    let _other = arena.alloc[Responsibility](Responsibility { id: 3, log: log, fail: false })?
+    let capacity = arena.retained_bytes()
+    let allocations = arena.upstream_alloc_count()
+    assert(capacity > 64)
+    assert_eq(unsafe { *log }, 1)
+    arena.reset()
+    assert_eq(unsafe { *log }, 132)
+    arena.reset()
+    assert_eq(unsafe { *log }, 132)
+    assert_eq(arena.bytes_used(), 0)
+    assert_eq(arena.retained_bytes(), capacity)
+    let fresh = arena.alloc[Responsibility](Responsibility { id: 4, log: log, fail: false })?
+    let _last = arena.alloc[Responsibility](Responsibility { id: 5, log: log, fail: false })?
+    assert_eq(arena.upstream_alloc_count(), allocations)
+    assert(match arena.read[Responsibility, i64](old, id_of) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    assert_eq(arena.read[Responsibility, i64](fresh, id_of)?, 4)
+    arena.drop()
+    assert_eq(unsafe { *log }, 13254)
+    return Ok(void)
+}
+
+@test
+fn provider_and_takeover() {
+    let mut log = out_i64()
+    assert(compare(log.as_mut_ptr()).is_ok())
+    assert_eq(log.get(), 13254)
+}
+
+@test
+fn registration_failure_consumes_input_once() {
+    let mut log = out_i64()
+    let mut arena = ScopeArena.named(8, "full") catch { assert(false); return }
+    let value = Responsibility { id: 6, log: log.as_mut_ptr(), fail: false }
+    assert(match arena.alloc[Responsibility](move value) { Err(ArenaErr.BudgetExceeded) => true, _ => false })
+    assert_eq(log.get(), 6)
+    assert_eq(arena.alloc_count(), 0)
+    arena.reset()
+    arena.drop()
+    assert_eq(log.get(), 6)
+}
+
+@test
+fn cleanup_on_error_and_trap() {
+    let mut log = out_i64()
+    let p = log.as_mut_ptr()
+    let mut arena = ScopeArena.named(512, "cleanup") catch { assert(false); return }
+    let _first = arena.alloc[Responsibility](Responsibility { id: 1, log: p, fail: false }) catch { assert(false); return }
+    let result = arena.step(|| -> Result[void, ArenaErr] { return Err(ArenaErr.InvalidLayout) })
+    assert(match result { Err(ArenaErr.InvalidLayout) => true, _ => false })
+    assert_eq(log.get(), 1)
+    let old = arena.alloc[Responsibility](Responsibility { id: 2, log: p, fail: true }) catch { assert(false); return }
+    // The synchronous isolate closure borrows this stack slot only during reset.
+    let address = unsafe { builtin.addr(builtin.stack_addr(arena)) }
+    let trapped = isolate(|| -> void {
+        unsafe {
+            let target = ptr.from_addr[*mut ScopeArena](address)
+            (*target).reset()
+        }
+    })
+    let Err(failure) = trapped else { assert(false); return }
+    assert(failure.message == "cleanup failed")
+    assert_eq(log.get(), 12)
+    assert_eq(arena.bytes_used(), 0)
+    assert_eq(arena.reset_count(), 2)
+    assert(match arena.read[Responsibility, i64](old, id_of) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    let _next = arena.alloc[Responsibility](Responsibility { id: 3, log: p, fail: false }) catch { assert(false); return }
+    arena.reset()
+    arena.drop()
+    assert_eq(log.get(), 123)
+}
