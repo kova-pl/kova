@@ -357,5 +357,146 @@ fn use_err() -> String {
             self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
 
 
+    def test_derive_sqlrow_flatten_optional_fields_sql_decode_and_from_row(self):
+        """Regression test for @derive(SqlRow) @sql(flatten: true) with Option[T] fields."""
+        with tempfile.TemporaryDirectory(prefix="m24-sqlrow-flatten-opt-") as tmp:
+            src = Path(tmp) / "sqlrow_flatten_opt.kova"
+            src.write_text(
+                '''\
+import std.collections.{Vec}
+
+pub enum ScanErr {
+    IndexOutOfBounds,
+    MissingColumn(String),
+    AmbiguousColumn(String),
+    NullValue,
+    TypeMismatch,
+    InvalidValue,
+}
+
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+pub trait SqlScanner {
+    fn scan_value(value: SqlValue) -> Result[Self, ScanErr]
+}
+
+impl SqlScanner for i64 {
+    pub fn scan_value(value: SqlValue) -> Result[i64, ScanErr] {
+        return match value { SqlValue.Int(n) => Ok(n), SqlValue.Null => Err(ScanErr.NullValue), _ => Err(ScanErr.TypeMismatch) }
+    }
+}
+
+impl SqlScanner for String {
+    pub fn scan_value(value: SqlValue) -> Result[String, ScanErr] {
+        return match value { SqlValue.Text(s) => Ok(s), SqlValue.Null => Err(ScanErr.NullValue), _ => Err(ScanErr.TypeMismatch) }
+    }
+}
+
+pub struct SqlRowField {
+    pub name: String,
+    pub nullable: bool,
+}
+
+pub trait SqlRow {
+    fn column_count(self) -> i64
+    @io
+    fn column_name(self, index: i64) -> Option[String]
+    @io
+    fn value_at(self, index: i64) -> Result[SqlValue, ScanErr]
+}
+
+pub trait SqlRowModel {
+    fn sql_fields(mut fields: Vec[SqlRowField]) -> void
+    @io
+    fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[Self, ScanErr]
+}
+
+struct DriverRow {
+    names: []String,
+    values: []SqlValue,
+}
+
+impl SqlRow for DriverRow {
+    pub fn column_count(self) -> i64 { return self.names.len() }
+    @io
+    pub fn column_name(self, index: i64) -> Option[String] {
+        if index < 0 || index >= self.names.len() { return None }
+        return Some(self.names[index])
+    }
+    @io
+    pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
+        if index < 0 || index >= self.values.len() { return Err(ScanErr.IndexOutOfBounds) }
+        return Ok(self.values[index])
+    }
+}
+
+pub struct AuditMeta {
+    pub note: Option[String],
+    pub updated_at: Option[i64],
+}
+
+@derive(SqlRow)
+pub struct Record {
+    pub id: i64,
+    @sql(flatten: true)
+    pub meta: AuditMeta,
+}
+
+@io
+fn main() {
+    let mut fields = Vec[SqlRowField].new()
+    defer fields.drop()
+    Record.sql_fields(mut fields)
+    assert_eq(fields.len(), 3)
+    assert_eq(fields.index_get(0).name, "id")
+    assert_eq(fields.index_get(0).nullable, false)
+    assert_eq(fields.index_get(1).name, "note")
+    assert_eq(fields.index_get(1).nullable, true)
+    assert_eq(fields.index_get(2).name, "updated_at")
+    assert_eq(fields.index_get(2).nullable, true)
+
+    let names = ["id", "note", "updated_at"]
+    let cols = [0, 1, 2]
+
+    // Case 1: .Null values decode to None on both from_row and sql_decode
+    let null_vals = [SqlValue.Int(10), SqlValue.Null, SqlValue.Null]
+    let null_row = DriverRow { names: names, values: null_vals }
+    let r_null_from = Record.from_row(null_row) catch { assert(false); return }
+    assert_eq(r_null_from.id, 10)
+    assert_eq(r_null_from.meta.note, None)
+    assert_eq(r_null_from.meta.updated_at, None)
+
+    let r_null_dec = Record.sql_decode(cols, |idx: i64| null_row.value_at(idx)) catch { assert(false); return }
+    assert_eq(r_null_dec.id, 10)
+    assert_eq(r_null_dec.meta.note, None)
+    assert_eq(r_null_dec.meta.updated_at, None)
+
+    // Case 2: non-null values decode to Some(...) on both from_row and sql_decode
+    let some_vals = [SqlValue.Int(20), SqlValue.Text("created"), SqlValue.Int(1700000000)]
+    let some_row = DriverRow { names: names, values: some_vals }
+    let r_some_from = Record.from_row(some_row) catch { assert(false); return }
+    assert_eq(r_some_from.id, 20)
+    assert_eq(r_some_from.meta.note, Some("created"))
+    assert_eq(r_some_from.meta.updated_at, Some(1700000000))
+
+    let r_some_dec = Record.sql_decode(cols, |idx: i64| some_row.value_at(idx)) catch { assert(false); return }
+    assert_eq(r_some_dec.id, 20)
+    assert_eq(r_some_dec.meta.note, Some("created"))
+    assert_eq(r_some_dec.meta.updated_at, Some(1700000000))
+
+    println("sqlrow-flatten-opt-ok")
+}
+''',
+                encoding="utf-8",
+            )
+            res = self.run_kova(["run", str(src)], tmp)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), "sqlrow-flatten-opt-ok")
+
+
 if __name__ == "__main__":
     unittest.main()

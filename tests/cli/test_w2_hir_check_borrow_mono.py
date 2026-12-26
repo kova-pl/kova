@@ -1203,5 +1203,681 @@ fn main() -> void {
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
+    def run_program(self, source: str, name: str = "case.kova"):
+        with tempfile.TemporaryDirectory(prefix="w19-hir-run-") as tmp:
+            src = Path(tmp) / name
+            src.write_text(source, encoding="utf-8")
+            out_bin = Path(tmp) / ("case_bin.exe" if os.name == "nt" else "case_bin")
+            env = dict(os.environ)
+            env["KOVA_NO_CACHE"] = "1"
+            build = subprocess.run(
+                [str(compiler_bin()), "build", str(src), "-o", str(out_bin)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            return subprocess.run(
+                [str(out_bin)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+
+    def run_program_sanitize_mem(self, source: str, name: str = "case.kova"):
+        with tempfile.TemporaryDirectory(prefix="w19-hir-san-") as tmp:
+            src = Path(tmp) / name
+            src.write_text(source, encoding="utf-8")
+            env = dict(os.environ)
+            env["KOVA_NO_CACHE"] = "1"
+            return subprocess.run(
+                [str(compiler_bin()), "run", "--sanitize=mem", str(src)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+
+    # ── w19 FINDING-2: closure borrowed @unique parameter enforcement ──
+
+    def test_w19_f2_closure_borrowed_unique_param_rejected_e0713(self):
+        cases = (
+            ("closure_consume_param", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let f = |x: DropCounter| -> i64 { return consume(x) }
+    let d = DropCounter { id: 1 }
+    return f(d)
+}
+fn main() -> i64 { return bad() }
+"""),
+            ("closure_return_param", """
+@unique
+struct DropCounter { id: i64 }
+fn bad() -> i64 {
+    let f = |x: DropCounter| -> DropCounter { return x }
+    let d = DropCounter { id: 2 }
+    let out = f(d)
+    return out.id
+}
+fn main() -> i64 { return bad() }
+"""),
+            ("closure_consume_param_field", """
+@unique
+struct DropCounter { id: i64 }
+@unique
+struct Wrapper { inner: DropCounter }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let f = |x: Wrapper| -> i64 { return consume(x.inner) }
+    let w = Wrapper { inner: DropCounter { id: 3 } }
+    return f(w)
+}
+fn main() -> i64 { return bad() }
+"""),
+        )
+        for name, src in cases:
+            with self.subTest(case=name):
+                res = self.run_check(src, f"{name}.kova")
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("E0713", res.stdout + res.stderr)
+
+    def test_w19_f2_closure_borrowing_unique_param_drops_once(self):
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn main() -> i64 {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    let mut got: i64 = 0
+    {
+        let f = |x: DropCounter| -> i64 { return x.id }
+        let d = DropCounter { id: 17, drops: dptr }
+        got = f(d)
+    }
+    assert_eq(got, 17)
+    assert_eq(unsafe { *dptr }, 1)
+    println("closure-borrow-ok")
+    return 0
+}
+""", "closure_borrow_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "closure-borrow-ok")
+
+    # ── w19 FINDING-3: && / || short-circuit ownership join & divergence isolation ──
+
+    def test_w19_f3_logical_rhs_diverge_does_not_skip_subsequent_checks(self):
+        res = self.run_check("""
+@unique
+struct U { id: i64 }
+fn consume(move u: U) -> i64 { return u.id }
+fn bad(cond: bool) -> bool {
+    let u = U { id: 1 }
+    let _ = cond && { return true; false }
+    let _ = consume(move u)
+    let _ = consume(move u)
+    return false
+}
+fn main() -> i64 { return 0 }
+""", "short_circuit_diverge_e0208.kova")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("E0208", res.stdout + res.stderr)
+
+    def test_w19_f3_logical_or_conditional_move_sets_maybe_moved(self):
+        res = self.run_check("""
+@unique
+struct U { id: i64 }
+fn consume(move u: U) -> i64 { return u.id }
+fn use_u(u: U) -> i64 { return u.id }
+fn bad(cond: bool) -> i64 {
+    let u = U { id: 1 }
+    let _ = cond || { let _ = consume(move u); true }
+    return use_u(u)
+}
+fn main() -> i64 { return 0 }
+""", "short_circuit_or_maybe_moved.kova")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("E0208", res.stdout + res.stderr)
+
+    def test_w19_f3_logical_rhs_diverge_move_does_not_poison_fallthrough(self):
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn consume(move c: DropCounter) -> i64 { return c.id }
+
+fn run_case(cond: bool, drops: *mut i64) -> bool {
+    let u = DropCounter { id: 5, drops: drops }
+    let _ = cond && {
+        let _ = consume(move u)
+        return true
+        false
+    }
+    let _ = consume(move u)
+    return false
+}
+
+fn main() -> i64 {
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    assert_eq(run_case(false, p1), false)
+    assert_eq(unsafe { *p1 }, 1)
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    assert_eq(run_case(true, p2), true)
+    assert_eq(unsafe { *p2 }, 1)
+    println("short-circuit-ok")
+    return 0
+}
+""", "short_circuit_fallthrough_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "short-circuit-ok")
+
+    # ── w19 FINDING-4: ? and catch precise @unique error payload ownership ──
+
+    def test_w19_f4_try_unique_err_consumes_and_drops_once(self):
+        res_bad = self.run_check("""
+@unique
+struct DropCounter { id: i64 }
+fn bad() -> Result[i64, DropCounter] {
+    let r: Result[i64, DropCounter] = Err(DropCounter { id: 1 })
+    if r? == 1 {}
+    let _ = r?
+    return Ok(0)
+}
+fn main() -> i64 { return 0 }
+""", "try_unique_err_reuse.kova")
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertIn("E0208", res_bad.stdout + res_bad.stderr)
+
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn propagate_err(drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[i64, DropCounter] = Err(DropCounter { id: 11, drops: drops })
+    if r? == 1 {
+        return Ok(1)
+    }
+    return Ok(0)
+}
+
+fn read_id(d: DropCounter) -> i64 {
+    return d.id
+}
+
+fn borrow_ok_copy_err(r: Result[DropCounter, i64]) -> Result[i64, i64] {
+    return Ok(read_id(r?))
+}
+
+fn borrow_ok_unique_err_ok_branch(drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[DropCounter, DropCounter] = Ok(DropCounter { id: 29, drops: drops })
+    let v = read_id(r?)
+    return Ok(v)
+}
+
+fn borrow_ok_unique_err_err_branch(drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[DropCounter, DropCounter] = Err(DropCounter { id: 37, drops: drops })
+    let v = read_id(r?)
+    return Ok(v)
+}
+
+fn borrow_orelse_unique(opt: Option[DropCounter], fallback: DropCounter) -> i64 {
+    return (opt orelse fallback).id
+}
+
+fn main() -> i64 {
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    {
+        let res = propagate_err(p1)
+        match res {
+            Ok(_) => assert(false),
+            Err(e) => assert_eq(e.id, 11),
+        }
+    }
+    assert_eq(unsafe { *p1 }, 1)
+
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    {
+        let ok_r: Result[DropCounter, i64] = Ok(DropCounter { id: 23, drops: p2 })
+        match borrow_ok_copy_err(ok_r) {
+            Ok(v) => assert_eq(v, 23),
+            Err(_) => assert(false),
+        }
+    }
+    assert_eq(unsafe { *p2 }, 1)
+
+    let mut d2b = out_i64()
+    let p2b = d2b.as_mut_ptr()
+    {
+        match borrow_ok_unique_err_ok_branch(p2b) {
+            Ok(v) => assert_eq(v, 29),
+            Err(_) => assert(false),
+        }
+    }
+    assert_eq(unsafe { *p2b }, 1)
+
+    let mut d2c = out_i64()
+    let p2c = d2c.as_mut_ptr()
+    {
+        match borrow_ok_unique_err_err_branch(p2c) {
+            Ok(_) => assert(false),
+            Err(e) => assert_eq(e.id, 37),
+        }
+    }
+    assert_eq(unsafe { *p2c }, 1)
+
+    let mut d3 = out_i64()
+    let p3 = d3.as_mut_ptr()
+    let mut d4 = out_i64()
+    let p4 = d4.as_mut_ptr()
+    {
+        let o: Option[DropCounter] = Some(DropCounter { id: 1, drops: p3 })
+        let fb = DropCounter { id: 2, drops: p4 }
+        assert_eq(borrow_orelse_unique(o, fb), 1)
+    }
+    assert_eq(unsafe { *p3 }, 1)
+    assert_eq(unsafe { *p4 }, 1)
+    println("try-unique-ok")
+    return 0
+}
+""", "try_unique_err_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "try-unique-ok")
+
+    def test_w19_f4_catch_borrowed_vs_owned_unique_err(self):
+        res_bad = self.run_check("""
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let r: Result[i64, DropCounter] = Err(DropCounter { id: 9 })
+    r catch |e| {
+        let _ = consume(e)
+        0
+    }
+    return 0
+}
+fn main() -> i64 { return bad() }
+""", "catch_borrowed_err_e0713.kova")
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertIn("E0713", res_bad.stdout + res_bad.stderr)
+
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn consume(move c: DropCounter) -> i64 { return c.id }
+
+fn read_or_err_id(r: Result[i64, DropCounter]) -> i64 {
+    let out = r catch |e| { e.id }
+    return out
+}
+
+fn make_err(id: i64, drops: *mut i64) -> Result[i64, DropCounter] {
+    return Err(DropCounter { id: id, drops: drops })
+}
+
+fn main() -> i64 {
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    let mut v1: i64 = 0
+    {
+        let r: Result[i64, DropCounter] = Err(DropCounter { id: 31, drops: p1 })
+        let out = r catch |e| { consume(move e) }
+        v1 = out
+    }
+    assert_eq(v1, 31)
+    assert_eq(unsafe { *p1 }, 1)
+
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    {
+        let r2: Result[i64, DropCounter] = Err(DropCounter { id: 41, drops: p2 })
+        move r2 catch |e| {
+            assert_eq(consume(move e), 41)
+            0
+        }
+    }
+    assert_eq(unsafe { *p2 }, 1)
+
+    let mut d3 = out_i64()
+    let p3 = d3.as_mut_ptr()
+    let mut v3: i64 = 0
+    {
+        let r3: Result[i64, DropCounter] = Err(DropCounter { id: 51, drops: p3 })
+        let out = r3 catch |e| { e.id }
+        v3 = out
+    }
+    assert_eq(v3, 51)
+    assert_eq(unsafe { *p3 }, 1)
+
+    let mut d4 = out_i64()
+    let p4 = d4.as_mut_ptr()
+    {
+        let r4: Result[i64, DropCounter] = Err(DropCounter { id: 61, drops: p4 })
+        move r4 catch |e| { e.id }
+    }
+    assert_eq(unsafe { *p4 }, 1)
+
+    let mut d5 = out_i64()
+    let p5 = d5.as_mut_ptr()
+    let mut v5: i64 = 0
+    {
+        let r5: Result[i64, DropCounter] = Err(DropCounter { id: 71, drops: p5 })
+        v5 = read_or_err_id(r5)
+    }
+    assert_eq(v5, 71)
+    assert_eq(unsafe { *p5 }, 1)
+
+    let mut d6 = out_i64()
+    let p6 = d6.as_mut_ptr()
+    let v6 = make_err(81, p6) catch |e| { e.id }
+    assert_eq(v6, 81)
+    assert_eq(unsafe { *p6 }, 1)
+
+    println("catch-unique-ok")
+    return 0
+}
+""", "catch_owned_err_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "catch-unique-ok")
+
+    def test_w19_f4_borrow_forwarding_catch_drop_and_e0713(self):
+        bad_cases = (
+            ("orelse_catch_borrowed_param_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(opt: Option[Result[i64, DropCounter]], fb: Result[i64, DropCounter]) -> i64 {
+    if ((opt orelse fb) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("orelse_catch_local_non_consuming_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 1 }))
+    let fb: Result[i64, DropCounter] = Ok(2)
+    if ((opt orelse fb) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return bad() }
+"""),
+            ("try_catch_borrowed_param_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(opt: Option[Result[i64, DropCounter]]) -> Option[i64] {
+    if (opt? catch |e| { consume(move e) }) == 1 { return Some(1) }
+    return Some(0)
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("try_catch_local_non_consuming_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> Option[i64] {
+    let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 1 }))
+    if (opt? catch |e| { consume(move e) }) == 1 { return Some(1) }
+    return Some(0)
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("match_catch_borrowed_param_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(cond: bool, r1: Result[i64, DropCounter], r2: Result[i64, DropCounter]) -> i64 {
+    if ((match cond { true => r1, false => r2 }) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("match_catch_local_non_consuming_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(cond: bool) -> i64 {
+    let r1: Result[i64, DropCounter] = Err(DropCounter { id: 1 })
+    let r2: Result[i64, DropCounter] = Err(DropCounter { id: 2 })
+    if ((match cond { true => r1, false => r2 }) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return bad(true) }
+"""),
+        )
+        for name, src in bad_cases:
+            with self.subTest(case=name):
+                res = self.run_check(src, f"{name}.kova")
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("E0713", res.stdout + res.stderr)
+
+        program = """
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn read_orelse_catch_param(opt: Option[Result[i64, DropCounter]], fb: Result[i64, DropCounter]) -> i64 {
+    if ((opt orelse fb) catch |e| { e.id }) == 7 {
+        return 7
+    }
+    return 0
+}
+
+fn read_try_catch_local(drops: *mut i64) -> Option[i64] {
+    let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 13, drops: drops }))
+    if (opt? catch |e| { e.id }) == 13 {
+        return Some(13)
+    }
+    return Some(0)
+}
+
+fn read_try_unique_err_catch_local(is_outer_err: bool, drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[Result[i64, DropCounter], DropCounter] = if is_outer_err {
+        Err(DropCounter { id: 19, drops: drops })
+    } else {
+        Ok(Err(DropCounter { id: 23, drops: drops }))
+    }
+    if (r? catch |e| { e.id }) == 23 {
+        return Ok(23)
+    }
+    return Ok(0)
+}
+
+fn main() -> i64 {
+    // 1) (opt orelse fb) catch |e| in non-consuming condition (opt = Some(Err(...)))
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    let mut hit1: i64 = 0
+    {
+        let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 1, drops: p1 }))
+        let fb: Result[i64, DropCounter] = Ok(2)
+        if ((opt orelse fb) catch |e| { e.id }) == 1 {
+            hit1 = 1
+        }
+    }
+    assert_eq(hit1, 1)
+    assert_eq(unsafe { *p1 }, 1)
+
+    // 2) (opt orelse fb) catch |e| in non-consuming condition (opt = None, fb = Err(...))
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    let mut hit2: i64 = 0
+    {
+        let opt: Option[Result[i64, DropCounter]] = None
+        let fb: Result[i64, DropCounter] = Err(DropCounter { id: 5, drops: p2 })
+        if ((opt orelse fb) catch |e| { e.id }) == 5 {
+            hit2 = 5
+        }
+    }
+    assert_eq(hit2, 5)
+    assert_eq(unsafe { *p2 }, 1)
+
+    // 3) Borrowed param (opt orelse fb) catch |e| read-only
+    let mut d3 = out_i64()
+    let p3 = d3.as_mut_ptr()
+    {
+        let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 7, drops: p3 }))
+        let fb: Result[i64, DropCounter] = Ok(0)
+        assert_eq(read_orelse_catch_param(opt, fb), 7)
+    }
+    assert_eq(unsafe { *p3 }, 1)
+
+    // 4) opt? catch |e| in non-consuming condition
+    let mut d4 = out_i64()
+    let p4 = d4.as_mut_ptr()
+    match read_try_catch_local(p4) {
+        Some(v) => assert_eq(v, 13),
+        None => assert(false),
+    }
+    assert_eq(unsafe { *p4 }, 1)
+
+    // 5) r? catch |e| with @unique outer Err on both Ok(Err) and Err branches
+    let mut d5a = out_i64()
+    let p5a = d5a.as_mut_ptr()
+    match read_try_unique_err_catch_local(false, p5a) {
+        Ok(v) => assert_eq(v, 23),
+        Err(_) => assert(false),
+    }
+    assert_eq(unsafe { *p5a }, 1)
+
+    let mut d5b = out_i64()
+    let p5b = d5b.as_mut_ptr()
+    {
+        match read_try_unique_err_catch_local(true, p5b) {
+            Ok(_) => assert(false),
+            Err(e) => assert_eq(e.id, 19),
+        }
+    }
+    assert_eq(unsafe { *p5b }, 1)
+
+    // 6) Consuming (opt orelse fb) catch |e| with @unique Ok and @unique Err drops every value once
+    let mut d6a = out_i64()
+    let p6a = d6a.as_mut_ptr()
+    let mut d6b = out_i64()
+    let p6b = d6b.as_mut_ptr()
+    let mut d6c = out_i64()
+    let p6c = d6c.as_mut_ptr()
+    {
+        let opt: Option[Result[DropCounter, DropCounter]] = Some(Err(DropCounter { id: 31, drops: p6a }))
+        let fb: Result[DropCounter, DropCounter] = Ok(DropCounter { id: 32, drops: p6b })
+        let out: DropCounter = (opt orelse fb) catch |e| { DropCounter { id: e.id + 100, drops: p6c } }
+        assert_eq(out.id, 131)
+    }
+    assert_eq(unsafe { *p6a }, 1)
+    assert_eq(unsafe { *p6b }, 1)
+    assert_eq(unsafe { *p6c }, 1)
+
+    // 7) (match cond { true => r1, false => r2 }) catch |e| in non-consuming condition
+    let mut d7a = out_i64()
+    let p7a = d7a.as_mut_ptr()
+    let mut d7b = out_i64()
+    let p7b = d7b.as_mut_ptr()
+    let mut hit7: i64 = 0
+    {
+        let cond = true
+        let r1: Result[i64, DropCounter] = Err(DropCounter { id: 41, drops: p7a })
+        let r2: Result[i64, DropCounter] = Err(DropCounter { id: 42, drops: p7b })
+        if ((match cond { true => r1, false => r2 }) catch |e| { e.id }) == 41 {
+            hit7 = 41
+        }
+    }
+    assert_eq(hit7, 41)
+    assert_eq(unsafe { *p7a }, 1)
+    assert_eq(unsafe { *p7b }, 1)
+
+    println("borrow-forward-catch-ok")
+    return 0
+}
+"""
+        run = self.run_program(program, "borrow_forward_catch_default.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "borrow-forward-catch-ok")
+
+        san = self.run_program_sanitize_mem(program, "borrow_forward_catch_sanitize_mem.kova")
+        self.assertEqual(san.returncode, 0, san.stdout + san.stderr)
+        self.assertEqual(san.stdout.strip(), "borrow-forward-catch-ok")
+
+
 if __name__ == "__main__":
     unittest.main()
