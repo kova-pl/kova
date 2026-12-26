@@ -488,6 +488,11 @@ foreach(_fixture IN ITEMS
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
 
+# Resolve rt.obs imports from the source tree in out-of-tree builds.
+set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
+    "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+
 add_test(NAME kova_rt_atomic_inline
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_inline_llvm_atomics_kov1432.py"
         InlineLLVMAtomics.test_native_all_widths_and_adapters)
