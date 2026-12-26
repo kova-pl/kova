@@ -36,4 +36,4 @@ fn main() -> i32 {
 ''')
         diagnostics = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, diagnostics)
-        self.assertIn("[E0208] use of moved field `value`", diagnostics)
+        self.assertIn("error[E0208]: use of moved field `value`", diagnostics)
