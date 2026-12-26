@@ -686,13 +686,21 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
                     bad_diags = json.loads(res_bad.stdout)["targets"][0]["diagnostics"]
                     self.assertTrue(any(d["code"] == "W0113" for d in bad_diags), (bad_attr, bad_diags))
 
+    def test_contract_helpers_are_importable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1826-contracts-") as td:
+            root = Path(td)
+            sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
+            src = root / "main.kova"
+            src.write_text("import std.contracts\nfn main() -> i64 { return 0 }\n", encoding="utf-8")
+            result = _run_kova("check", "--format=json", str(src), cwd=root, env=sdk_env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_internal_visibility_rejects_unauthorized_public_imports(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-priv-") as td:
             root = Path(td)
             sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
 
             forbidden_modules = (
-                "std.contracts",
                 "std.contracts.math",
                 "std.contracts.bytes",
                 "std.contracts.collections",
