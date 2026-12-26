@@ -1,6 +1,5 @@
 """Differential fixtures for RFC 0032. Run with KOVA_BIN pointing at the CLI."""
 
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -58,8 +57,9 @@ class Migration(unittest.TestCase):
         return {path.name: path.read_bytes() for path in self.root.glob("*.kova")}
 
     def output(self):
-        self.cli("check", "main.kova")
-        self.assertEqual(self.cli("run", "main.kova").stdout.strip(), "42")
+        for command, stdout in (("check", ""), ("run", "42\n")):
+            result = self.cli(command, "main.kova")
+            self.assertEqual((result.stdout, result.stderr), (stdout, ""))
 
     def test_legacy_and_qualified_goldens(self):
         for name, (legacy, expected) in CASES.items():
@@ -74,43 +74,40 @@ class Migration(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
                 self.output()
 
-    def test_qualified_rejections(self):
+    def test_gap_bare_call_accepted_with_opt_in(self):
+        self.entry.write_bytes(b"@qualified_imports\n" + CASES["sibling"][0].encode())
+        before = self.snapshot()
+        self.output()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_gap_qualified_rejections(self):
         for name, (source, diagnostic) in INVALID.items():
-            with self.subTest(case=name):
-                self.entry.write_bytes(RESOLVED.encode())
-                before = self.snapshot()
-                self.entry.write_bytes(b"@qualified_imports\n" + source.encode())
-                candidate = self.snapshot()
-                try:
-                    result = self.cli("check", "main.kova", status=1)
-                    self.assertIn(diagnostic, result.stderr + result.stdout)
-                finally:
-                    self.assertEqual(self.snapshot(), candidate)
-                    self.entry.write_bytes(before["main.kova"])
+            self.entry.write_bytes(source.encode())
+            before = self.snapshot()
+            for mode, prefix in (("legacy", ""), ("qualified", "@qualified_imports\n"), ("restored", "")):
+                with self.subTest(case=name, mode=mode, missing=diagnostic):
+                    self.entry.write_bytes(prefix.encode() + before["main.kova"])
+                    if name == "wildcard":
+                        for command in ("check", "run"):
+                            result = self.cli(command, "main.kova", status=1)
+                            self.assertEqual((result.stdout, result.stderr),
+                                             ("", "app: [E0101] expected a declaration\n"))
+                    else:
+                        self.output()
+            self.assertEqual(self.snapshot(), before)
+
+    def test_gap_tidy_fix_unavailable(self):
+        for name, (source, _) in {**CASES, **INVALID}.items():
+            self.entry.write_bytes(source.encode())
+            before = self.snapshot()
+            for step, flags in (("preview", ("--check",)), ("apply", ()),
+                                ("repeat", ()), ("recheck", ("--check",))):
+                with self.subTest(case=name, step=step):
+                    result = self.cli("tidy", "--fix", "main.kova", *flags, "--json", status=2)
+                    self.assertEqual((result.stdout, result.stderr),
+                                     ("", "kova: error: tidy --fix is unavailable in this compiler\n"))
                     self.assertEqual(self.snapshot(), before)
-                    self.output()
 
-    def tidy(self, preview, changed):
-        flags = ["--check"] if preview else []
-        result = self.cli("tidy", "--fix", "main.kova", *flags, "--json",
-                          status=int(preview and changed))
-        self.assertIs(json.loads(result.stdout)["changed"], changed)
 
-    def test_tidy_round_trip(self):
-        for name, (legacy, expected) in CASES.items():
-            with self.subTest(case=name):
-                self.entry.write_bytes(legacy.encode())
-                before = self.snapshot()
-                self.tidy(True, legacy != expected)
-                self.assertEqual(self.snapshot(), before)
-                self.tidy(False, legacy != expected)
-                applied = self.snapshot()
-                self.assertEqual(applied, {**before, "main.kova": expected.encode()})
-                self.tidy(False, False)
-                self.tidy(True, False)
-                self.assertEqual(self.snapshot(), applied)
-                self.entry.write_bytes(b"@qualified_imports\n" + self.entry.read_bytes())
-                self.output()
-                self.entry.write_bytes(before["main.kova"])
-                self.assertEqual(self.snapshot(), before)
-                self.output()
+if __name__ == "__main__":
+    unittest.main()
