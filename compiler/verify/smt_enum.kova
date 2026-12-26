@@ -1,0 +1,73 @@
+//! Tagged Payload Enum Helpers for Native `kova verify` (`TypedHir -> SMT-LIB2`).
+//!
+//! Resolves payload-carrying enum definitions, variant tags, generic payload
+//! type instantiation, and hierarchical `SymState` payload keys so inactive
+//! variants remain strictly isolated and nested patterns verify soundly.
+package stage1.verify.smt_enum
+
+import stage1.kova_hir_model.{HirVariantDef, TypedHir, hir_subst_type_list}
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TY_ENUM, TypeId, hir_i64, hir_u32}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{smt_unwrap_ref}
+import std.fmt.{fmt_i64}
+
+pub fn enum_payload_key(prefix: String, tag: u32, idx: i64) -> String {
+    return prefix + ".v." + fmt_i64(hir_i64(tag)) + "." + fmt_i64(idx)
+}
+
+pub fn hir_enum_has_payload(hir: TypedHir, raw_tid: TypeId) -> bool {
+    let tid = smt_unwrap_ref(hir, raw_tid)
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind != HIR_TY_ENUM || row.def_id == HIR_NONE || hir_i64(row.def_id) >= hir.types.len() {
+        return false
+    }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    let mut vi: i64 = 0
+    while vi < hir_i64(td.variant_len) {
+        let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+        if vd.payload_len > 0 { return true }
+        vi += 1
+    }
+    return false
+}
+
+pub fn hir_enum_find_variant(hir: TypedHir, raw_tid: TypeId, vname: String) -> Option[HirVariantDef] {
+    let tid = smt_unwrap_ref(hir, raw_tid)
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return None }
+    let row = hir.pool.type_row(tid)
+    if row.kind != HIR_TY_ENUM || row.def_id == HIR_NONE || hir_i64(row.def_id) >= hir.types.len() {
+        return None
+    }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    let mut vi: i64 = 0
+    while vi < hir_i64(td.variant_len) {
+        let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+        if hir.pool.sym_text(vd.name_sym) == vname {
+            return Some(vd)
+        }
+        vi += 1
+    }
+    return None
+}
+
+pub fn hir_enum_payload_type(hir: TypedHir, raw_enum_tid: TypeId, vd: HirVariantDef, idx: i64) -> TypeId {
+    if idx < 0 || idx >= hir_i64(vd.payload_len) { return HIR_NONE }
+    let pidx = hir_i64(vd.payload_start) + idx
+    if pidx < 0 || pidx >= hir.extra_u32.len() { return HIR_NONE }
+    let raw_pty = hir.extra_u32.index_get(pidx)
+    let enum_tid = smt_unwrap_ref(hir, raw_enum_tid)
+    if enum_tid == HIR_NONE || hir_i64(enum_tid) >= hir.pool.types.len() { return raw_pty }
+    let erow = hir.pool.type_row(enum_tid)
+    if erow.extra_len > 0 {
+        let targs = DomainVec[u32].with_capacity(hir_i64(erow.extra_len))
+        defer targs.destroy()
+        let mut ti: i64 = 0
+        while ti < hir_i64(erow.extra_len) {
+            targs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
+            ti += 1
+        }
+        return hir_subst_type_list(hir, raw_pty, targs)
+    }
+    return raw_pty
+}
