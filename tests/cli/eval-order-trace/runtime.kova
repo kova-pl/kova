@@ -1,0 +1,104 @@
+package main
+
+import std.time.{Deadline}
+import std.task.{TaskMgr, cancel_current, is_canceled}
+
+@unique
+struct Ticket { id: i64 }
+
+impl Drop for Ticket {
+    fn drop(move self) { println(f"drop {self.id}") }
+}
+
+fn mark(value: i64) -> i64 {
+    println(f"call {value}")
+    return value
+}
+
+fn combine(left: i64, right: i64) -> i64 { return left * 10 + right }
+
+fn fail() -> Result[i64, i64] {
+    println("fail")
+    return Err(7)
+}
+
+fn construct() -> Result[Ticket, i64] {
+    let partial = Ticket { id: 1 }
+    defer { println("cleanup") }
+    errdefer { println("rollback") }
+    let id = fail()?
+    return Ok(Ticket { id: id })
+}
+
+fn early(stop: bool) -> i64 {
+    let first = Ticket { id: 2 }
+    defer { println("cleanup") }
+    let second = Ticket { id: 3 }
+    if stop { return 42 }
+    return 0
+}
+
+fn explicit() -> Result[i64, i64] {
+    defer { println("cleanup") }
+    errdefer { println("rollback") }
+    let owned = Ticket { id: 4 }
+    return Err(8)
+}
+
+fn handled() -> Result[i64, i64] {
+    defer { println("cleanup") }
+    errdefer { println("rollback") }
+    let owned = Ticket { id: 5 }
+    let value = fail() catch { 9 }
+    return Ok(value)
+}
+
+fn replace() -> Result[i64, i64] {
+    let mut old = Ticket { id: 6 }
+    errdefer { println("replacement failed") }
+    old = construct()?
+    return Ok(old.id)
+}
+
+fn cancel_work() -> void {
+    defer { println("cleanup") }
+    errdefer { println("rollback") }
+    let owned = Ticket { id: 7 }
+    println("cancel requested")
+    cancel_current()
+    if is_canceled() { println("cancel confirmed") }
+}
+
+fn report(result: Result[i64, i64]) {
+    match result {
+        Ok(value) => { println(f"ok {value}") },
+        Err(code) => { println(f"err {code}") }
+    }
+}
+
+fn main() {
+    println("arguments")
+    let value = combine(mark(1), mark(2))
+    println(f"value {value}")
+    println("short circuit")
+    let flag = mark(0) != 0 && mark(99) != 0
+    println(f"value {flag}")
+    println("early return")
+    let answer = early(true)
+    println(f"value {answer}")
+    println("explicit Err")
+    report(explicit())
+    println("catch")
+    report(handled())
+    println("replacement")
+    report(replace())
+    println("cancel")
+    let mgr = TaskMgr.local(8)
+    defer mgr.destroy()
+    match mgr.spawn(|| { cancel_work() }) {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "spawn") }
+    }
+    let _ = mgr.join(Deadline.none())
+    println("joined")
+}
