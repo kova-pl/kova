@@ -187,7 +187,8 @@ class TestVerifyCoreCorpus(unittest.TestCase):
                 self.assertEqual(res.returncode, 10, f"{fn_name}: stdout={res.stdout}\nstderr={res.stderr}")
                 self.assertEqual(payload["status"], "unknown")
                 self.assertEqual(payload["summary"]["goals_failed"], 0)
-                self.assertGreaterEqual(payload["summary"]["goals_unknown"], 1)
+                self.assertEqual(payload["summary"]["goals_unknown"], 0)
+                self.assertEqual(payload["summary"]["goals_unsupported"], 1)
                 self.assertTrue(
                     any(r["kind"] == "unsupported" and r["status"] == "unknown" for r in payload["results"]),
                     f"Expected explicit unsupported/unknown goal for {fn_name}: {payload}",
@@ -431,12 +432,13 @@ class TestVerifyCoreCorpus(unittest.TestCase):
                     )
                     self.assertEqual(res.returncode, 10, f"stdout={res.stdout}\nstderr={res.stderr}")
                     payload = json.loads(res.stdout)
-                    # Timeout MUST map to `unknown`, NEVER `failed` / non-termination!
-                    self.assertEqual(payload["status"], "unknown")
+                    # A solver timeout gives no evidence of non-termination.
+                    self.assertEqual(payload["status"], "timeout")
                     self.assertEqual(payload["summary"]["goals_failed"], 0)
-                    self.assertGreaterEqual(payload["summary"]["goals_unknown"], 1)
+                    self.assertEqual(payload["summary"]["goals_unknown"], 0)
+                    self.assertGreaterEqual(payload["summary"]["goals_timeout"], 1)
                     for r in payload["results"]:
-                        self.assertEqual(r["status"], "unknown", f"Timeout must not claim failure: {r}")
+                        self.assertEqual(r["status"], "timeout", f"Timeout must not claim failure: {r}")
                         self.assertEqual(r["counterexample"], [], f"Timeout must not fabricate counterexample: {r}")
                         self.assertNotIn("non-terminat", r.get("error", "").lower())
 
