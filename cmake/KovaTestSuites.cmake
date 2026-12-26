@@ -2,6 +2,9 @@
 
 add_test(NAME kova_bmc_model_v1
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kov1922_bmc_model.py")
+add_test(NAME kova_kov1923_small_domain_enum
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kov1923_small_domain_enum.py")
+set_tests_properties(kova_kov1923_small_domain_enum PROPERTIES TIMEOUT 60)
 
 # Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
 # Check the diagnostic as well as the exit code so unrelated failures cannot pass.
@@ -1514,6 +1517,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_manager_lifecycle_witness
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
+        kova_kov1923_small_domain_enum
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
