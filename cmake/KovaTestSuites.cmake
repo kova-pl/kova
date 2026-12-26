@@ -1252,6 +1252,12 @@ set_tests_properties(kova_obs_profile_cli_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 300)
 
+add_test(NAME kova_numeric_boundaries_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/tooling/numeric-boundaries/test_numeric_boundaries.py)
+set_tests_properties(kova_numeric_boundaries_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 120)
+
 keel_source_path(_kova_obs_profile_unit_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/obs/kova_obs_profile_test")
 add_test(NAME kova_obs_profile_unit_tests
     COMMAND "${_keel_public_exe}" test "${_kova_obs_profile_unit_test}" --opt=0)
