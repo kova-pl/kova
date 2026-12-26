@@ -36,8 +36,8 @@ def snap(*decls):
 
 
 def write_pair(case_id, before, after):
-    (HERE / f"{case_id}.before.json").write_text(json.dumps(before, indent=2) + "\n", encoding="utf-8")
-    (HERE / f"{case_id}.after.json").write_text(json.dumps(after, indent=2) + "\n", encoding="utf-8")
+    (HERE / f"{case_id}.before.json").write_bytes((json.dumps(before, indent=2) + "\n").encode("utf-8"))
+    (HERE / f"{case_id}.after.json").write_bytes((json.dumps(after, indent=2) + "\n").encode("utf-8"))
 
 
 def fixture_pairs():
