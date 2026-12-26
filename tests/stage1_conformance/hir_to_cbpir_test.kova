@@ -27,6 +27,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR,
     CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
     CBPIR_IF_DYN_SYNC,
+    CBPIR_OP_BRANCH, CBPIR_IF_AUX_A,
     CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
     CBPIR_OP_ALIGNOF, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE,
@@ -997,4 +998,35 @@ fn test_m24_try_from_and_composite_drop_cbpir() {
     assert(rep.ok)
     assert_msg(count_opcode(blob, CBPIR_OP_CATCH) >= 1, "expected CBPIR_OP_CATCH for try+From")
     assert_msg(count_opcode(blob, CBPIR_OP_DEFER) >= 1, "expected CBPIR_OP_DEFER for composite Drop")
+    let directory = cbpir_read_section_dir(blob, 9) catch {
+        assert_msg(false, "missing instruction section")
+        return
+    }
+    let mut index: i64 = 0
+    let mut guards: i64 = 0
+    while index < builtin.bitcast[i64](directory.count) {
+        let row = cbpir_read_inst(blob, builtin.truncate[u32](builtin.bitcast[u64](index))) catch {
+            assert_msg(false, "missing instruction")
+            return
+        }
+        if row.opcode == CBPIR_OP_BRANCH && (row.flags & CBPIR_IF_AUX_A) != 0 {
+            let offset = builtin.bitcast[i64](directory.offset) + index * 32
+            let mut invalid = blob.slice(0, blob.len()) catch { return }
+            invalid.set(offset, 0) catch { return }
+            let dead_report = cbpir_verify_detailed(invalid)
+            defer dead_report.destroy()
+            assert_msg(!dead_report.ok, "storage.dead cannot own a cleanup block")
+            invalid.set(offset, 88) catch { return }
+            invalid.set(offset + 20, 2) catch { return }
+            invalid.set(offset + 21, 0) catch { return }
+            invalid.set(offset + 22, 0) catch { return }
+            invalid.set(offset + 23, 0) catch { return }
+            let free_report = cbpir_verify_detailed(invalid)
+            defer free_report.destroy()
+            assert_msg(!free_report.ok, "implicit free must be rejected")
+            guards = guards + 1
+        }
+        index = index + 1
+    }
+    assert_msg(guards >= 1, "expected guarded drop obligation")
 }
