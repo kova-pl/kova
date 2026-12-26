@@ -1,0 +1,748 @@
+//! KOV-1875 Negative Counterexample Corpus for Manager Lifecycle Witness.
+//!
+//! Every `neg_*` function below models a REAL safety violation across `PoolManager`
+//! (generational pooled slots) and `OwnedManager` (plain / unique handles) and MUST be
+//! DISPROVED by Z3 (`exit 10`, `status == "failed"`, concrete non-empty counterexample)
+//! — NEVER vacuously proved or `unknown`!
+//!
+//! Categories covered:
+//!   1. Double-free (direct + `BitwiseCopy` duplicate handle on `PoolManager`; direct on `OwnedManager`)
+//!   2. Stale generation / ABA (stale read after reuse, stale release after reuse, missing gen bump,
+//!      stale epoch read after `OwnedManager` reset + reuse)
+//!   3. Expired permission / revoked lease / writing through shared CoW without detachment
+//!      (use-after-transfer on both managers, access after arena destroy, premature reclaim while
+//!      a second lease is active, unique write on shared CoW handle, and buggy in-place CoW write
+//!      violating isolation of other holders)
+package v2_manager_lifecycle_disproved
+
+import std.contracts.axioms.{
+    ArenaToken, GhostMap, GhostSet, InArena, PointsToBytes, UniquePerm,
+    axiom_alloc_bytes_valid, axiom_arena_destroy, axiom_arena_valid,
+    axiom_free_bytes, axiom_ptr_read_valid, axiom_ptr_write_valid,
+    axiom_rc_is_unique, axiom_send_transfer_valid,
+}
+
+// ── Shared Witness Types & Verified Primitives (identical to positive spec) ──
+
+pub struct PoolHandle {
+    pub manager_id: u64,
+    pub slot: u64,
+    pub gen: u64,
+    @ghost pub active: bool,
+}
+
+@invariant(
+    self.cap > 0 &&
+    self.cap <= 4096 &&
+    self.live_count <= self.cap &&
+    self.slab_base != 0 &&
+    axiom_alloc_bytes_valid(self.slab_perm) &&
+    self.slab_perm.init &&
+    self.slab_perm.addr == self.slab_base &&
+    self.slab_perm.len == self.cap * 8
+)
+pub struct PoolManager {
+    pub manager_id: u64,
+    pub cap: u64,
+    pub live_count: u64,
+    pub slab_base: u64,
+    @ghost pub slot_alive: GhostSet[u64],
+    @ghost pub slot_gen: GhostMap[u64, u64],
+    @ghost pub slot_leases: GhostMap[u64, u64],
+    @ghost pub slot_val: GhostMap[u64, i64],
+    @ghost pub slab_perm: PointsToBytes,
+}
+
+pub struct OwnedHandle {
+    pub manager_id: u64,
+    pub handle_id: u64,
+    pub addr: u64,
+    pub len: u64,
+    pub epoch: u64,
+    @ghost pub perm: UniquePerm,
+    @ghost pub bytes: PointsToBytes,
+    @ghost pub in_arena: InArena,
+}
+
+@invariant(
+    self.max_objects > 0 &&
+    self.max_objects <= 4096 &&
+    self.live_count <= self.max_objects &&
+    self.epoch > 0 &&
+    self.epoch <= 1000000 &&
+    self.arena_tok.epoch == self.epoch
+)
+pub struct OwnedManager {
+    pub manager_id: u64,
+    pub max_objects: u64,
+    pub live_count: u64,
+    pub epoch: u64,
+    @ghost pub live_handles: GhostSet[u64],
+    @ghost pub handle_epoch: GhostMap[u64, u64],
+    @ghost pub handle_rc: GhostMap[u64, u64],
+    @ghost pub handle_val: GhostMap[u64, i64],
+    @ghost pub arena_tok: ArenaToken,
+}
+
+// ── Verified Primitive Helpers (called by negative scenarios below) ──────────
+
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    init_gen > 0 &&
+    init_gen < 1000000 &&
+    init_gen >= mgr.slot_gen.get(slot)
+)
+fn p_acquire(mgr: PoolManager, slot: u64, init_gen: u64, val: i64) -> (PoolManager, PoolHandle) {
+    let mut next = mgr
+    next.live_count = next.live_count + 1
+    ghost {
+        next.slot_alive = next.slot_alive.insert(slot)
+        next.slot_gen = next.slot_gen.insert(slot, init_gen)
+        next.slot_leases = next.slot_leases.insert(slot, 1)
+        next.slot_val = next.slot_val.insert(slot, val)
+    }
+    return (next, PoolHandle { manager_id: next.manager_id, slot: slot, gen: init_gen, active: true })
+}
+
+@requires(
+    h.active &&
+    h.manager_id == mgr.manager_id &&
+    h.slot < mgr.cap &&
+    mgr.slot_alive.contains(h.slot) &&
+    mgr.slot_gen.get(h.slot) == h.gen &&
+    mgr.slot_leases.get(h.slot) >= 1
+)
+fn p_read(mgr: PoolManager, h: PoolHandle) -> u64 {
+    return mgr.slab_base + h.slot * 8
+}
+
+@requires(
+    h.active &&
+    h.manager_id == mgr.manager_id &&
+    h.slot < mgr.cap &&
+    mgr.slot_alive.contains(h.slot) &&
+    mgr.slot_gen.get(h.slot) == h.gen &&
+    axiom_rc_is_unique(mgr.slot_leases.get(h.slot))
+)
+fn p_write_unique(mgr: PoolManager, h: PoolHandle, new_val: i64) -> PoolManager {
+    let mut next = mgr
+    ghost {
+        next.slot_val = next.slot_val.insert(h.slot, new_val)
+    }
+    return next
+}
+
+@requires(
+    h.active &&
+    h.manager_id == mgr.manager_id &&
+    h.slot < mgr.cap &&
+    mgr.live_count > 0 &&
+    mgr.slot_alive.contains(h.slot) &&
+    mgr.slot_gen.get(h.slot) == h.gen &&
+    h.gen < 1000000 &&
+    axiom_rc_is_unique(mgr.slot_leases.get(h.slot))
+)
+fn p_release(mgr: PoolManager, h: PoolHandle) -> (PoolManager, PoolHandle) {
+    let mut next = mgr
+    let bumped: u64 = h.gen + 1
+    next.live_count = next.live_count - 1
+    ghost {
+        next.slot_alive = next.slot_alive.remove(h.slot)
+        next.slot_leases = next.slot_leases.insert(h.slot, 0)
+        next.slot_gen = next.slot_gen.insert(h.slot, bumped)
+    }
+    return (next, PoolHandle { manager_id: h.manager_id, slot: h.slot, gen: h.gen, active: false })
+}
+
+@requires(
+    h.active &&
+    h.manager_id == mgr.manager_id &&
+    h.slot < mgr.cap &&
+    mgr.slot_alive.contains(h.slot) &&
+    mgr.slot_gen.get(h.slot) == h.gen &&
+    mgr.slot_leases.get(h.slot) >= 1 &&
+    mgr.slot_leases.get(h.slot) < 1000000
+)
+fn p_cow_clone(mgr: PoolManager, h: PoolHandle) -> (PoolManager, PoolHandle) {
+    let mut next = mgr
+    ghost {
+        let rc = next.slot_leases.get(h.slot)
+        next.slot_leases = next.slot_leases.insert(h.slot, rc + 1)
+    }
+    return (next, PoolHandle { manager_id: h.manager_id, slot: h.slot, gen: h.gen, active: true })
+}
+
+@requires(
+    src.manager_id != dst.manager_id &&
+    h.active &&
+    h.manager_id == src.manager_id &&
+    h.slot < src.cap &&
+    src.live_count > 0 &&
+    src.slot_alive.contains(h.slot) &&
+    src.slot_gen.get(h.slot) == h.gen &&
+    h.gen < 1000000 &&
+    axiom_rc_is_unique(src.slot_leases.get(h.slot)) &&
+    dst_slot < dst.cap &&
+    dst.live_count < dst.cap &&
+    !dst.slot_alive.contains(dst_slot) &&
+    dst.slot_leases.get(dst_slot) == 0 &&
+    dst_gen > 0 &&
+    dst_gen < 1000000 &&
+    dst_gen >= dst.slot_gen.get(dst_slot)
+)
+fn p_transfer(
+    src: PoolManager,
+    dst: PoolManager,
+    h: PoolHandle,
+    dst_slot: u64,
+    dst_gen: u64,
+) -> (PoolManager, PoolManager, PoolHandle, PoolHandle) {
+    let mut src_next = src
+    let mut dst_next = dst
+    src_next.live_count = src_next.live_count - 1
+    dst_next.live_count = dst_next.live_count + 1
+    ghost {
+        let payload = src_next.slot_val.get(h.slot)
+        src_next.slot_alive = src_next.slot_alive.remove(h.slot)
+        src_next.slot_leases = src_next.slot_leases.insert(h.slot, 0)
+        src_next.slot_gen = src_next.slot_gen.insert(h.slot, h.gen + 1)
+        dst_next.slot_alive = dst_next.slot_alive.insert(dst_slot)
+        dst_next.slot_gen = dst_next.slot_gen.insert(dst_slot, dst_gen)
+        dst_next.slot_leases = dst_next.slot_leases.insert(dst_slot, 1)
+        dst_next.slot_val = dst_next.slot_val.insert(dst_slot, payload)
+    }
+    return (
+        src_next,
+        dst_next,
+        PoolHandle { manager_id: h.manager_id, slot: h.slot, gen: h.gen, active: false },
+        PoolHandle { manager_id: dst_next.manager_id, slot: dst_slot, gen: dst_gen, active: true },
+    )
+}
+
+@requires(
+    mgr.arena_tok.alive &&
+    mgr.live_count < mgr.max_objects &&
+    !mgr.live_handles.contains(hid) &&
+    mgr.handle_rc.get(hid) == 0 &&
+    mgr.epoch >= mgr.handle_epoch.get(hid) &&
+    addr != 0 &&
+    len > 0 &&
+    (addr & 7) == 0 &&
+    addr <= 18446744073709551615 - len
+)
+fn o_acquire(mgr: OwnedManager, hid: u64, addr: u64, len: u64, val: i64) -> (OwnedManager, OwnedHandle) {
+    let mut next = mgr
+    next.live_count = next.live_count + 1
+    ghost {
+        next.live_handles = next.live_handles.insert(hid)
+        next.handle_epoch = next.handle_epoch.insert(hid, next.epoch)
+        next.handle_rc = next.handle_rc.insert(hid, 1)
+        next.handle_val = next.handle_val.insert(hid, val)
+    }
+    let h = OwnedHandle {
+        manager_id: next.manager_id,
+        handle_id: hid,
+        addr: addr,
+        len: len,
+        epoch: next.epoch,
+        perm: UniquePerm { owner_id: next.manager_id, alive: true },
+        bytes: PointsToBytes { addr: addr, len: len, align: 8, alive: true, init: true },
+        in_arena: InArena { epoch: next.epoch, offset: hid },
+    }
+    return (next, h)
+}
+
+@requires(
+    mgr.arena_tok.alive &&
+    h.perm.alive &&
+    h.perm.owner_id == mgr.manager_id &&
+    h.manager_id == mgr.manager_id &&
+    mgr.live_handles.contains(h.handle_id) &&
+    mgr.handle_epoch.get(h.handle_id) == h.epoch &&
+    mgr.handle_rc.get(h.handle_id) >= 1 &&
+    axiom_arena_valid(mgr.arena_tok, h.in_arena) &&
+    axiom_alloc_bytes_valid(h.bytes) &&
+    h.bytes.init &&
+    h.bytes.addr == h.addr &&
+    h.bytes.len == h.len
+)
+fn o_read(mgr: OwnedManager, h: OwnedHandle) -> u64 {
+    return h.addr
+}
+
+@requires(
+    mgr.arena_tok.alive &&
+    h.perm.alive &&
+    h.perm.owner_id == mgr.manager_id &&
+    h.manager_id == mgr.manager_id &&
+    mgr.live_handles.contains(h.handle_id) &&
+    mgr.handle_epoch.get(h.handle_id) == h.epoch &&
+    axiom_rc_is_unique(mgr.handle_rc.get(h.handle_id)) &&
+    axiom_arena_valid(mgr.arena_tok, h.in_arena)
+)
+fn o_write_unique(mgr: OwnedManager, h: OwnedHandle, new_val: i64) -> OwnedManager {
+    let mut next = mgr
+    ghost {
+        next.handle_val = next.handle_val.insert(h.handle_id, new_val)
+    }
+    return next
+}
+
+@requires(
+    mgr.arena_tok.alive &&
+    h.perm.alive &&
+    h.perm.owner_id == mgr.manager_id &&
+    h.manager_id == mgr.manager_id &&
+    mgr.live_count > 0 &&
+    mgr.live_handles.contains(h.handle_id) &&
+    mgr.handle_epoch.get(h.handle_id) == h.epoch &&
+    h.epoch < 1000000 &&
+    axiom_rc_is_unique(mgr.handle_rc.get(h.handle_id)) &&
+    axiom_arena_valid(mgr.arena_tok, h.in_arena)
+)
+fn o_release(mgr: OwnedManager, h: OwnedHandle) -> (OwnedManager, OwnedHandle) {
+    let mut next = mgr
+    next.live_count = next.live_count - 1
+    ghost {
+        next.live_handles = next.live_handles.remove(h.handle_id)
+        next.handle_rc = next.handle_rc.insert(h.handle_id, 0)
+        next.handle_epoch = next.handle_epoch.insert(h.handle_id, h.epoch + 1)
+    }
+    let dead = OwnedHandle {
+        manager_id: h.manager_id,
+        handle_id: h.handle_id,
+        addr: 0,
+        len: 0,
+        epoch: h.epoch,
+        perm: UniquePerm { owner_id: h.perm.owner_id, alive: false },
+        bytes: axiom_free_bytes(h.bytes),
+        in_arena: h.in_arena,
+    }
+    return (next, dead)
+}
+
+@requires(
+    mgr.arena_tok.alive &&
+    h.perm.alive &&
+    h.perm.owner_id == mgr.manager_id &&
+    h.manager_id == mgr.manager_id &&
+    mgr.live_handles.contains(h.handle_id) &&
+    mgr.handle_epoch.get(h.handle_id) == h.epoch &&
+    mgr.handle_rc.get(h.handle_id) >= 1 &&
+    mgr.handle_rc.get(h.handle_id) < 1000000 &&
+    axiom_arena_valid(mgr.arena_tok, h.in_arena)
+)
+fn o_cow_clone(mgr: OwnedManager, h: OwnedHandle) -> (OwnedManager, OwnedHandle) {
+    let mut next = mgr
+    ghost {
+        let rc = next.handle_rc.get(h.handle_id)
+        next.handle_rc = next.handle_rc.insert(h.handle_id, rc + 1)
+    }
+    let cloned = OwnedHandle {
+        manager_id: h.manager_id,
+        handle_id: h.handle_id,
+        addr: h.addr,
+        len: h.len,
+        epoch: h.epoch,
+        perm: UniquePerm { owner_id: h.perm.owner_id, alive: true },
+        bytes: h.bytes,
+        in_arena: h.in_arena,
+    }
+    return (next, cloned)
+}
+
+@requires(
+    src.manager_id != dst.manager_id &&
+    src.arena_tok.alive &&
+    dst.arena_tok.alive &&
+    h.perm.alive &&
+    h.perm.owner_id == src.manager_id &&
+    h.manager_id == src.manager_id &&
+    src.live_count > 0 &&
+    src.live_handles.contains(h.handle_id) &&
+    src.handle_epoch.get(h.handle_id) == h.epoch &&
+    h.epoch < 1000000 &&
+    axiom_rc_is_unique(src.handle_rc.get(h.handle_id)) &&
+    axiom_arena_valid(src.arena_tok, h.in_arena) &&
+    dst.live_count < dst.max_objects &&
+    !dst.live_handles.contains(dst_hid) &&
+    dst.handle_rc.get(dst_hid) == 0 &&
+    dst.epoch >= dst.handle_epoch.get(dst_hid)
+)
+fn o_transfer(
+    src: OwnedManager,
+    dst: OwnedManager,
+    h: OwnedHandle,
+    dst_hid: u64,
+) -> (OwnedManager, OwnedManager, OwnedHandle, OwnedHandle) {
+    let mut src_next = src
+    let mut dst_next = dst
+    src_next.live_count = src_next.live_count - 1
+    dst_next.live_count = dst_next.live_count + 1
+    ghost {
+        let payload = src_next.handle_val.get(h.handle_id)
+        src_next.live_handles = src_next.live_handles.remove(h.handle_id)
+        src_next.handle_rc = src_next.handle_rc.insert(h.handle_id, 0)
+        src_next.handle_epoch = src_next.handle_epoch.insert(h.handle_id, h.epoch + 1)
+        dst_next.live_handles = dst_next.live_handles.insert(dst_hid)
+        dst_next.handle_epoch = dst_next.handle_epoch.insert(dst_hid, dst_next.epoch)
+        dst_next.handle_rc = dst_next.handle_rc.insert(dst_hid, 1)
+        dst_next.handle_val = dst_next.handle_val.insert(dst_hid, payload)
+    }
+    let dead = OwnedHandle {
+        manager_id: h.manager_id,
+        handle_id: h.handle_id,
+        addr: 0,
+        len: 0,
+        epoch: h.epoch,
+        perm: UniquePerm { owner_id: h.perm.owner_id, alive: false },
+        bytes: axiom_free_bytes(h.bytes),
+        in_arena: h.in_arena,
+    }
+    let live = OwnedHandle {
+        manager_id: dst_next.manager_id,
+        handle_id: dst_hid,
+        addr: h.addr,
+        len: h.len,
+        epoch: dst_next.epoch,
+        perm: UniquePerm { owner_id: dst_next.manager_id, alive: true },
+        bytes: h.bytes,
+        in_arena: InArena { epoch: dst_next.epoch, offset: dst_hid },
+    }
+    return (src_next, dst_next, dead, live)
+}
+
+// ============================================================================
+// Category 1: Double-Free Rejections
+// ============================================================================
+
+/// NEG-01: Direct double-free on `PoolManager` (calling `p_release` twice on same handle).
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count >= 1 &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    mgr.slot_gen.get(slot) == 0
+)
+pub fn neg_pool_double_free_direct(mgr: PoolManager, slot: u64) -> PoolManager {
+    let (m1, h1) = p_acquire(mgr, slot, 1, 10)
+    let (m2, h_dead) = p_release(m1, h1)
+    // BUG: double-free using already-released handle!
+    let (m3, _dead2) = p_release(m2, h_dead)
+    return m3
+}
+
+/// NEG-02: Double-free via `BitwiseCopy` duplicate `PoolHandle` (handle copy still has `active == true`).
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count >= 1 &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    mgr.slot_gen.get(slot) == 0
+)
+pub fn neg_pool_double_free_copied_handle(mgr: PoolManager, slot: u64) -> PoolManager {
+    let (m1, h1) = p_acquire(mgr, slot, 1, 10)
+    let h_copy = h1
+    let (m2, _dead1) = p_release(m1, h1)
+    // BUG: releasing a second time with the saved BitwiseCopy handle `h_copy`!
+    let (m3, _dead2) = p_release(m2, h_copy)
+    return m3
+}
+
+/// NEG-03: Double-free on `OwnedManager` plain handle.
+@requires(
+    mgr.arena_tok.alive &&
+    mgr.epoch < 1000000 &&
+    mgr.live_count >= 1 &&
+    mgr.live_count < mgr.max_objects &&
+    !mgr.live_handles.contains(hid) &&
+    mgr.handle_rc.get(hid) == 0 &&
+    mgr.handle_epoch.get(hid) == 0
+)
+pub fn neg_owned_double_free(mgr: OwnedManager, hid: u64) -> OwnedManager {
+    let (m1, h1) = o_acquire(mgr, hid, 8192, 64, 10)
+    let (m2, h_dead) = o_release(m1, h1)
+    // BUG: releasing an already-freed OwnedHandle!
+    let (m3, _dead2) = o_release(m2, h_dead)
+    return m3
+}
+
+// ============================================================================
+// Category 2: Stale Generation / ABA Rejections
+// ============================================================================
+
+/// NEG-04: ABA stale read on `PoolManager` after slot release + reuse with bumped generation.
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    mgr.slot_gen.get(slot) == 0
+)
+pub fn neg_pool_aba_stale_read_after_reuse(mgr: PoolManager, slot: u64) -> u64 {
+    let (m1, h_old) = p_acquire(mgr, slot, 1, 10)
+    let (m2, _dead) = p_release(m1, h_old)
+    // Slot is reused with generation 2 > 1.
+    let (m3, _h_new) = p_acquire(m2, slot, 2, 20)
+    // BUG: reading slot with stale generation-1 token `h_old`!
+    return p_read(m3, h_old)
+}
+
+/// NEG-05: ABA stale release on `PoolManager` after slot reuse (attempting to free new tenant!).
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    mgr.slot_gen.get(slot) == 0
+)
+pub fn neg_pool_aba_stale_release_after_reuse(mgr: PoolManager, slot: u64) -> PoolManager {
+    let (m1, h_old) = p_acquire(mgr, slot, 1, 10)
+    let (m2, _dead) = p_release(m1, h_old)
+    let (m3, _h_new) = p_acquire(m2, slot, 2, 20)
+    // BUG: freeing reused slot using stale token `h_old`!
+    let (m4, _d) = p_release(m3, h_old)
+    return m4
+}
+
+/// NEG-06: Buggy slot reuse implementation that forgets to bump generation on release -> ABA!
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    g1 > 0 &&
+    g1 < 1000000 &&
+    g1 >= mgr.slot_gen.get(slot)
+)
+@ensures(res => res.1 > res.0)
+pub fn neg_pool_reuse_without_gen_bump(mgr: PoolManager, slot: u64, g1: u64) -> (u64, u64) {
+    let mut m = mgr
+    // Acquire with g1
+    m.live_count = m.live_count + 1
+    ghost {
+        m.slot_alive = m.slot_alive.insert(slot)
+        m.slot_gen = m.slot_gen.insert(slot, g1)
+        m.slot_leases = m.slot_leases.insert(slot, 1)
+    }
+    // BUG: release forgets to increment generation!
+    m.live_count = m.live_count - 1
+    ghost {
+        m.slot_alive = m.slot_alive.remove(slot)
+        m.slot_leases = m.slot_leases.insert(slot, 0)
+    }
+    // Reuse reissues the exact same generation `g1`!
+    let g2 = g1
+    m.live_count = m.live_count + 1
+    ghost {
+        m.slot_alive = m.slot_alive.insert(slot)
+        m.slot_gen = m.slot_gen.insert(slot, g2)
+        m.slot_leases = m.slot_leases.insert(slot, 1)
+    }
+    return (g1, g2)
+}
+
+/// NEG-07: ABA stale epoch read on `OwnedManager` after release, epoch reset, and handle ID reuse.
+@requires(
+    mgr.arena_tok.alive &&
+    mgr.live_count == 0 &&
+    mgr.max_objects >= 2 &&
+    mgr.epoch == 1 &&
+    !mgr.live_handles.contains(hid) &&
+    mgr.handle_rc.get(hid) == 0 &&
+    mgr.handle_epoch.get(hid) == 0
+)
+pub fn neg_owned_aba_stale_epoch_after_reset(mgr: OwnedManager, hid: u64) -> u64 {
+    let (m1, h_old) = o_acquire(mgr, hid, 8192, 64, 10)
+    let (m2, _dead) = o_release(m1, h_old)
+    let mut m3 = m2
+    m3.epoch = m3.epoch + 1
+    ghost {
+        m3.arena_tok = ArenaToken { epoch: m3.epoch, alive: true }
+    }
+    let (m4, _h_new) = o_acquire(m3, hid, 8192, 64, 20)
+    // BUG: reading with stale epoch-1 handle `h_old` after arena epoch bumped to 2!
+    return o_read(m4, h_old)
+}
+
+// ============================================================================
+// Category 3: Expired Permission, Revoked Lease & Un-detached CoW Write
+// ============================================================================
+
+/// NEG-08: Sender uses `PoolHandle` after transferring ownership to `dst`.
+@requires(
+    src.manager_id != dst.manager_id &&
+    slot0 < src.cap &&
+    src.live_count < src.cap &&
+    !src.slot_alive.contains(slot0) &&
+    src.slot_leases.get(slot0) == 0 &&
+    src.slot_gen.get(slot0) == 0 &&
+    slot1 < dst.cap &&
+    dst.live_count < dst.cap &&
+    !dst.slot_alive.contains(slot1) &&
+    dst.slot_leases.get(slot1) == 0 &&
+    dst.slot_gen.get(slot1) == 0
+)
+pub fn neg_pool_use_after_transfer(src: PoolManager, dst: PoolManager, slot0: u64, slot1: u64) -> u64 {
+    let (s1, h0) = p_acquire(src, slot0, 1, 55)
+    let (s2, _d1, sender_after, _recv) = p_transfer(s1, dst, h0, slot1, 1)
+    // BUG: sender reads via revoked handle after transfer!
+    return p_read(s2, sender_after)
+}
+
+/// NEG-09: Sender uses `OwnedHandle` after transferring ownership to `dst`.
+@requires(
+    src.manager_id != dst.manager_id &&
+    src.arena_tok.alive &&
+    dst.arena_tok.alive &&
+    src.epoch < 1000000 &&
+    src.live_count < src.max_objects &&
+    dst.live_count < dst.max_objects &&
+    !src.live_handles.contains(hid0) &&
+    src.handle_rc.get(hid0) == 0 &&
+    src.handle_epoch.get(hid0) == 0 &&
+    !dst.live_handles.contains(hid1) &&
+    dst.handle_rc.get(hid1) == 0 &&
+    dst.handle_epoch.get(hid1) == 0
+)
+pub fn neg_owned_use_after_transfer(src: OwnedManager, dst: OwnedManager, hid0: u64, hid1: u64) -> u64 {
+    let (s1, h0) = o_acquire(src, hid0, 8192, 64, 55)
+    let (s2, _d1, sender_after, _recv) = o_transfer(s1, dst, h0, hid1)
+    // BUG: sender accesses revoked `OwnedHandle` after handoff!
+    return o_read(s2, sender_after)
+}
+
+/// NEG-10: Reading through `OwnedHandle` after collective arena destruction (`axiom_arena_destroy`).
+@requires(
+    mgr.arena_tok.alive &&
+    mgr.epoch < 1000000 &&
+    mgr.live_count < mgr.max_objects &&
+    !mgr.live_handles.contains(hid) &&
+    mgr.handle_rc.get(hid) == 0 &&
+    mgr.handle_epoch.get(hid) == 0
+)
+pub fn neg_owned_use_after_arena_destroy(mgr: OwnedManager, hid: u64) -> u64 {
+    let (m1, h0) = o_acquire(mgr, hid, 8192, 64, 99)
+    let mut m_dead = m1
+    ghost {
+        m_dead.arena_tok = axiom_arena_destroy(m_dead.arena_tok)
+    }
+    // BUG: reading handle after arena token was destroyed!
+    return o_read(m_dead, h0)
+}
+
+/// NEG-11: Premature unique reclaim on `PoolManager` while a second CoW lease still holds the slot.
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    mgr.slot_gen.get(slot) == 0
+)
+pub fn neg_pool_reclaim_while_lease_active(mgr: PoolManager, slot: u64) -> PoolManager {
+    let (m1, h1) = p_acquire(mgr, slot, 1, 42)
+    let (m2, _h2) = p_cow_clone(m1, h1)
+    // BUG: `slot_leases[slot] == 2`, violating last-lease-before-reclaim!
+    let (m3, _dead) = p_release(m2, h1)
+    return m3
+}
+
+/// NEG-12: Premature unique reclaim on `OwnedManager` while a second CoW lease is active.
+@requires(
+    mgr.arena_tok.alive &&
+    mgr.epoch < 1000000 &&
+    mgr.live_count < mgr.max_objects &&
+    !mgr.live_handles.contains(hid) &&
+    mgr.handle_rc.get(hid) == 0 &&
+    mgr.handle_epoch.get(hid) == 0
+)
+pub fn neg_owned_reclaim_while_lease_active(mgr: OwnedManager, hid: u64) -> OwnedManager {
+    let (m1, h1) = o_acquire(mgr, hid, 8192, 64, 42)
+    let (m2, _h2) = o_cow_clone(m1, h1)
+    // BUG: `handle_rc[hid] == 2`, violating last-lease-before-reclaim!
+    let (m3, _dead) = o_release(m2, h1)
+    return m3
+}
+
+/// NEG-13: Writing through a shared (`rc == 2`) pooled CoW handle without detachment.
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    mgr.slot_gen.get(slot) == 0
+)
+pub fn neg_pool_cow_write_without_detach(mgr: PoolManager, slot: u64, new_val: i64) -> PoolManager {
+    let (m1, h1) = p_acquire(mgr, slot, 1, 100)
+    let (m2, h2) = p_cow_clone(m1, h1)
+    // BUG: calls unique in-place write while `h1` still shares the slot (`rc == 2`)!
+    return p_write_unique(m2, h2, new_val)
+}
+
+/// NEG-14: Buggy pooled CoW write mutates shared slot in-place, breaking isolation for other holder.
+@requires(
+    slot < mgr.cap &&
+    mgr.live_count < mgr.cap &&
+    !mgr.slot_alive.contains(slot) &&
+    mgr.slot_leases.get(slot) == 0 &&
+    mgr.slot_gen.get(slot) == 0
+)
+@ensures(res => res.slot_val.get(slot) == old_val)
+pub fn neg_pool_cow_inplace_breaks_isolation(
+    mgr: PoolManager,
+    slot: u64,
+    old_val: i64,
+    new_val: i64,
+) -> PoolManager {
+    let (m1, h1) = p_acquire(mgr, slot, 1, old_val)
+    let (mut m2, _h2) = p_cow_clone(m1, h1)
+    // BUG: mutates shared slot directly instead of detaching -> clobbers `h1`'s observed value!
+    ghost {
+        m2.slot_val = m2.slot_val.insert(slot, new_val)
+    }
+    return m2
+}
+
+/// NEG-15: Writing through a shared (`rc == 2`) plain `OwnedHandle` without detachment.
+@requires(
+    mgr.arena_tok.alive &&
+    mgr.live_count < mgr.max_objects &&
+    !mgr.live_handles.contains(hid) &&
+    mgr.handle_rc.get(hid) == 0 &&
+    mgr.handle_epoch.get(hid) == 0
+)
+pub fn neg_owned_cow_write_without_detach(mgr: OwnedManager, hid: u64, new_val: i64) -> OwnedManager {
+    let (m1, h1) = o_acquire(mgr, hid, 8192, 64, 100)
+    let (m2, h2) = o_cow_clone(m1, h1)
+    // BUG: calls unique in-place write while `rc == 2`!
+    return o_write_unique(m2, h2, new_val)
+}
+
+/// NEG-16: Buggy plain-handle CoW write mutates shared backing in-place, breaking reader isolation.
+@requires(
+    mgr.arena_tok.alive &&
+    mgr.live_count < mgr.max_objects &&
+    !mgr.live_handles.contains(hid) &&
+    mgr.handle_rc.get(hid) == 0 &&
+    mgr.handle_epoch.get(hid) == 0
+)
+@ensures(res => res.handle_val.get(hid) == old_val)
+pub fn neg_owned_cow_inplace_breaks_isolation(
+    mgr: OwnedManager,
+    hid: u64,
+    old_val: i64,
+    new_val: i64,
+) -> OwnedManager {
+    let (m1, h1) = o_acquire(mgr, hid, 8192, 64, old_val)
+    let (mut m2, _h2) = o_cow_clone(m1, h1)
+    // BUG: mutates shared handle directly without detaching!
+    ghost {
+        m2.handle_val = m2.handle_val.insert(hid, new_val)
+    }
+    return m2
+}
