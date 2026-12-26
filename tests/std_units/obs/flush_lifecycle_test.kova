@@ -235,16 +235,18 @@ fn test_hung_sink_timeout_and_early_worker_exit() {
     let hung_w = hub.add_sink(move hung_sink, 16, ObsOverflowPolicy.DropNewest)
     let early_w = hub.add_sink(early_sink.into_exporter(), 16, ObsOverflowPolicy.DropNewest)
 
-    let mgr = TaskMgr.isolated(3, 0)
+    let mgr = TaskMgr.isolated(2, 0)
     defer mgr.destroy()
+    let hung_mgr = TaskMgr.isolated(1, 0)
+    defer hung_mgr.destroy()
 
     let fw = fast_w.clone_handle()
     let hw = hung_w.clone_handle()
     let ew = early_w.clone_handle()
-    assert(mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok())
-    assert(mgr.spawn(move || { hw.run_worker_loop(2); hw.drop() }).is_ok())
+    let fast_started = mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok()
+    let hung_started = hung_mgr.spawn(move || { hw.run_worker_loop(2); hw.drop() }).is_ok()
     // Early-exiting worker drains at most 1 batch then exits immediately!
-    assert(mgr.spawn(move || {
+    let early_started = mgr.spawn(move || {
         let wait_end = now_u64().saturating_add(30_000_000)
         while now_u64() < wait_end {
             let n = ew.drain_once(2) catch { 0 }
@@ -252,7 +254,7 @@ fn test_hung_sink_timeout_and_early_worker_exit() {
         }
         ew.mark_worker_exited()
         ew.drop()
-    }).is_ok())
+    }).is_ok()
 
     let t = TaskId.from_parts(3, 1)
     let mut k: u64 = 1
@@ -263,12 +265,22 @@ fn test_hung_sink_timeout_and_early_worker_exit() {
 
     // Bounded flush with 30ms timeout MUST return quickly (~30ms, well below 250ms hung sink)!
     let rep = hub.flush_with_timeout(FlushReason.GracefulExit, 30_000_000)
+    let fast_count = fast_view.event_count()
+    let early_count = early_view.event_count()
+    let _ = hub.shutdown_with_timeout(30_000_000)
+    let deadline = Deadline.after(Duration.from_millis(600))
+    let joined = mgr.join(deadline)
+    let hung_joined = hung_mgr.join(deadline)
+    assert(hung_joined)
+    assert(fast_started)
+    assert(hung_started)
+    assert(early_started)
     assert(rep.timed_out)
     assert(rep.elapsed_ns < 180_000_000)
     assert(rep.exported_events >= 6) // Fast sink exported all 6 events
     assert(rep.unexported_events > 0) // Hung sink and/or early-exited sink have unexported events
-    assert_eq(fast_view.event_count(), 6)
-    assert(early_view.event_count() <= 2)
+    assert_eq(fast_count, 6)
+    assert(early_count <= 2)
 
     let is_best_effort = match rep.guarantee {
         FlushGuarantee.BestEffortTimedOut => true,
@@ -276,8 +288,7 @@ fn test_hung_sink_timeout_and_early_worker_exit() {
     }
     assert(is_best_effort)
 
-    let _ = hub.shutdown_with_timeout(30_000_000)
-    assert(mgr.join(Deadline.after(Duration.from_millis(600))))
+    assert(joined)
     fast_w.drop()
     hung_w.drop()
     early_w.drop()
@@ -329,17 +340,19 @@ fn test_slow_flush_failed_export_and_trap_unwind_regressions() {
     let mgr = TaskMgr.isolated(1, 0)
     defer mgr.destroy()
     let sw_run = sw.clone_handle()
-    assert(mgr.spawn(move || { sw_run.run_worker_loop(4); sw_run.drop() }).is_ok())
+    let slow_started = mgr.spawn(move || { sw_run.run_worker_loop(4); sw_run.drop() }).is_ok()
 
     let rep_slow = hub.flush_with_timeout(FlushReason.GracefulExit, 25_000_000)
+    let _ = hub.shutdown_with_timeout(200_000_000)
+    let joined = mgr.join(Deadline.after(Duration.from_millis(500)))
+    assert(slow_started)
     assert(rep_slow.timed_out)
     let slow_not_guaranteed = match rep_slow.guarantee {
         FlushGuarantee.BestEffortTimedOut => true,
         _ => false,
     }
     assert(slow_not_guaranteed)
-    let _ = hub.shutdown_with_timeout(200_000_000)
-    assert(mgr.join(Deadline.after(Duration.from_millis(500))))
+    assert(joined)
     sw.drop()
 
     // 2. Failing export_batch MUST NOT return Guaranteed and MUST account failed popped events in unexported_events!
