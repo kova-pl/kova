@@ -133,18 +133,24 @@ def clock(total_deadline=None, cancel_at=None, backoff=3):
     now = 0
     starts = []
     for stage, cost in [("connect", 6), ("backoff", backoff), ("read", 5)]:
-        starts.append((stage, now))
-        end = now + cost
         limit = total_deadline if total_deadline is not None else now + 10
-        if cancel_at is not None and cancel_at <= min(limit, end):
-            return "cancelled", cancel_at, starts
-        if end >= limit:
-            return "timeout", limit, starts
-        now = end
+        outcome = "timeout"
+        if cancel_at is not None and cancel_at <= limit:
+            limit, outcome = cancel_at, "cancelled"
+        if now >= limit:
+            return outcome, limit, starts
+        starts.append((stage, now))
+        now += cost
+        if now >= limit:
+            return outcome, limit, starts
     return "ok", now, starts
 
 
 class Deadlines(unittest.TestCase):
+    def test_expired_deadline_or_cancelled_parent_skips_connect(self):
+        self.assertEqual(clock(total_deadline=0), ("timeout", 0, []))
+        self.assertEqual(clock(cancel_at=0), ("cancelled", 0, []))
+
     def test_remaining_ticks_and_start_counters(self):
         first = [("connect", 0), ("backoff", 6)]
         all_stages = first + [("read", 9)]
