@@ -209,6 +209,17 @@ def git(*args):
     )
 
 
+def main_base():
+    """Resolve the comparison base, tolerating shallow merge_group checkouts."""
+    candidates = ["origin/main", os.environ.get("GITHUB_BASE_SHA", ""), "HEAD~1"]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        if git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}").returncode == 0:
+            return candidate
+    return None
+
+
 class IterAdapterTrace(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -263,10 +274,13 @@ class IterAdapterTrace(unittest.TestCase):
             self.assertIn(view, source)
 
     def test_localized_edit_policy(self):
-        changed = git("diff", "--name-only", "origin/main", "--", "std", "compiler/query_fingerprints.kova")
+        base = main_base()
+        if base is None:
+            self.skipTest("no origin/main, GITHUB_BASE_SHA or HEAD~1 commit available (shallow checkout)")
+        changed = git("diff", "--name-only", base, "--", "std", "compiler/query_fingerprints.kova")
         self.assertEqual(changed.returncode, 0, changed.stderr)
         fingerprints = (ROOT / "compiler" / "query_fingerprints.kova").read_bytes()
-        origin = git("show", "origin/main:compiler/query_fingerprints.kova")
+        origin = git("show", f"{base}:compiler/query_fingerprints.kova")
         self.assertEqual(origin.returncode, 0, origin.stderr)
         if not changed.stdout.strip():
             self.assertEqual(fingerprints, origin.stdout.encode("utf8"))
@@ -282,7 +296,10 @@ class IterAdapterTrace(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_no_cpp_loc_delta(self):
-        diff = git("diff", "--numstat", "origin/main", "--", ":(glob)**/*.cpp", ":(glob)**/*.cc",
+        base = main_base()
+        if base is None:
+            self.skipTest("no origin/main, GITHUB_BASE_SHA or HEAD~1 commit available (shallow checkout)")
+        diff = git("diff", "--numstat", base, "--", ":(glob)**/*.cpp", ":(glob)**/*.cc",
                    ":(glob)**/*.cxx", ":(glob)**/*.c", ":(glob)**/*.h", ":(glob)**/*.hh",
                    ":(glob)**/*.hpp")
         self.assertEqual(diff.returncode, 0, diff.stderr)
