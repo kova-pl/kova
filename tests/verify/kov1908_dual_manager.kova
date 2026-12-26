@@ -1,0 +1,135 @@
+// KOV-1908: deterministic protocol model; counts are logical events, not real frees.
+package kov1908_dual_manager
+
+struct ManagerA { accepting: bool, active: bool, holds_b: bool, payload_owner: i64, drops: i64 }
+struct ManagerB { accepting: bool, leases: i64, callback_active: bool, generation: i64, retired: bool, frees: i64, reuses: i64 }
+
+// A close requested by a callback never waits on its own access window.
+fn close_a(a: ManagerA) -> ManagerA {
+    let mut n = a
+    n.accepting = false
+    return n
+}
+fn close_b(b: ManagerB) -> ManagerB {
+    let mut n = b
+    n.accepting = false
+    return n
+}
+fn completion_may_access(b: ManagerB, token: i64) -> bool {
+    return b.reuses == 1 && !b.retired && token == b.generation
+}
+// The callback itself calls both close functions while its access is live.
+fn callback_close(a: ManagerA, b: ManagerB) -> (ManagerA, ManagerB) {
+    return (close_a(a), close_b(b))
+}
+fn naive_cycle(a: ManagerA, b: ManagerB) -> bool {
+    let a_waits_for_b = a.active && a.holds_b && b.frees == 0
+    let b_waits_for_a = b.frees == 0 && a.active
+    return a_waits_for_b && b_waits_for_a
+}
+fn naive_callback_self_wait(b: ManagerB) -> bool {
+    return !b.accepting && b.callback_active
+}
+fn reclaim(a: ManagerA, b: ManagerB) -> (ManagerA, ManagerB) {
+    let mut x = a
+    let mut y = b
+    if !x.accepting && !x.active && !x.holds_b && !y.accepting && y.leases == 0 && !y.callback_active && y.frees == 0 {
+        if x.payload_owner == 1 { x.drops = x.drops + 1 }
+        y.frees = y.frees + 1
+        if y.generation == 2 { y.retired = true } else { y.generation = y.generation + 1 }
+    }
+    return (x, y)
+}
+fn reuse(b: ManagerB) -> ManagerB {
+    let mut n = b
+    if n.frees == 1 && !n.retired && n.reuses == 0 { n.reuses = n.reuses + 1 }
+    return n
+}
+
+fn scenario(adopted: bool, exhausted: bool) -> i64 {
+    // payload_owner 0: caller owns the payload; 1: A adopted it.
+    let mut a = ManagerA { accepting: true, active: true, holds_b: true, payload_owner: 0, drops: 0 }
+    if adopted { a.payload_owner = 1 }
+    let mut b = ManagerB { accepting: true, leases: 1, callback_active: false, generation: 1, retired: false, frees: 0, reuses: 0 }
+    if exhausted { b.generation = 2 }
+    let old_generation = b.generation
+    // The naive chain: A exit waits B cleanup; B cleanup waits A exit.
+    // We observe the blocked predicates instead of actually hanging the test.
+    if !naive_cycle(a, b) || b.leases != 1 { return 1 }
+    // Delayed callback begins while A's access is still live.
+    b.callback_active = true
+    let (closed_a, closed_b) = callback_close(a, b)
+    a = closed_a
+    b = closed_b
+    if a.accepting || b.accepting || !a.active || !b.callback_active { return 2 }
+    if !naive_callback_self_wait(b) { return 11 }
+    let (a1, b1) = reclaim(a, b)
+    if a1.drops != 0 || b1.frees != 0 { return 3 }
+    // Callback's reentrant close returns; no waiting on itself and no early cleanup.
+    a = close_a(a1)
+    b = close_b(b1)
+    b.callback_active = false
+    let (a2, b2) = reclaim(a, b)
+    if a2.drops != 0 || b2.frees != 0 { return 4 }
+    // Missing edge: A releases B's lease before A exits; B can then drain.
+    a = a2
+    b = b2
+    a.holds_b = false
+    b.leases = b.leases - 1
+    a.active = false
+    let (a3, reclaimed_b) = reclaim(a, b)
+    let b3 = reuse(reclaimed_b)
+    let expected_drop: i64 = if adopted { 1 } else { 0 }
+    if a3.drops != expected_drop || b3.frees != 1 { return 5 }
+    if exhausted && (!b3.retired || b3.reuses != 0) { return 6 }
+    if !exhausted && (b3.retired || b3.reuses != 1 || b3.generation != 2) { return 7 }
+    if completion_may_access(b3, old_generation) { return 9 }
+    if !exhausted && !completion_may_access(b3, b3.generation) { return 10 }
+    // A duplicate/late completion and compensation cannot clean twice.
+    let (a4, b4) = reclaim(close_a(a3), close_b(b3))
+    if a4.drops != expected_drop || b4.frees != 1 || b4.reuses != b3.reuses { return 8 }
+    return 0
+}
+
+// Isolate each reclamation gate: an otherwise drainable object stays live.
+fn negative_gates() -> i64 {
+    let a = ManagerA { accepting: false, active: false, holds_b: false, payload_owner: 1, drops: 0 }
+    let b = ManagerB { accepting: false, leases: 0, callback_active: false, generation: 1, retired: false, frees: 0, reuses: 0 }
+    let mut active_a = a
+    active_a.active = true
+    let (_, blocked1) = reclaim(active_a, b)
+    if blocked1.frees != 0 { return 1 }
+    let mut borrowed_a = a
+    borrowed_a.holds_b = true
+    let (_, blocked2) = reclaim(borrowed_a, b)
+    if blocked2.frees != 0 { return 2 }
+    let mut leased_b = b
+    leased_b.leases = 1
+    let (_, blocked3) = reclaim(a, leased_b)
+    if blocked3.frees != 0 { return 3 }
+    let mut callback_b = b
+    callback_b.callback_active = true
+    let (_, blocked4) = reclaim(a, callback_b)
+    if blocked4.frees != 0 { return 4 }
+    let mut open_a = a
+    open_a.accepting = true
+    let (_, blocked5) = reclaim(open_a, b)
+    if blocked5.frees != 0 { return 5 }
+    let mut open_b = b
+    open_b.accepting = true
+    let (_, blocked6) = reclaim(a, open_b)
+    if blocked6.frees != 0 { return 6 }
+    let (done_a, done_b) = reclaim(a, b)
+    if done_a.drops != 1 || done_b.frees != 1 { return 7 }
+    return 0
+}
+
+pub fn main() -> i64 {
+    if scenario(false, false) != 0 { return 1 }
+    if scenario(true, false) != 0 { return 2 }
+    if scenario(false, true) != 0 { return 3 }
+    if scenario(true, true) != 0 { return 4 }
+    if negative_gates() != 0 { return 5 }
+    println("kov1908: storage/adopted x reusable/exhausted: PASS")
+    return 0
+}

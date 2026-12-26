@@ -1397,6 +1397,13 @@ set_tests_properties(kova_manager_lifecycle_witness PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_dual_manager_witness
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kova_dual_manager_witness.py)
+set_tests_properties(kova_dual_manager_witness PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 180)
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
@@ -1503,6 +1510,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_prod_profile_to_sim_kov1890
         kova_manager_lifecycle_witness
         kova_shared_evidence_interop_tests
+        kova_dual_manager_witness
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
