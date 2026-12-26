@@ -470,12 +470,12 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             report.solver_version = "none"
             if opts.solver_path != "" {
                 report.exit_code = VERIFY_EXIT_USAGE
-                report.error_message = "specified --solver `" + opts.solver_path + "` not found"
+                report.error_message = "UNAVAILABLE: specified --solver `" + opts.solver_path + "` not found"
                 return report
             }
             if !opts.emit_only && opts.emit_smt2_dir == "" && opts.check_receipt_path == "" {
                 report.exit_code = VERIFY_EXIT_USAGE
-                report.error_message = z3_missing_solver_hint()
+                report.error_message = "UNAVAILABLE: " + z3_missing_solver_hint()
                 return report
             }
         }
@@ -1054,8 +1054,41 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     return jb.finish() + "\n"
 }
 
-pub fn verify_format_agent(report: VerifyReport) -> String {
-    let verdict = verify_compute_verdict(report)
+// A skipped target or an earlier, lower-priority failure must not mask
+// the goal responsible for the aggregate verdict.
+fn verify_agent_goal_index(report: VerifyReport, verdict: i64) -> i64 {
+    if report.error_message != "" { return -1 }
+    if verdict != VERIFY_VERDICT_FAILED && verdict != VERIFY_VERDICT_TIMEOUT &&
+        verdict != VERIFY_VERDICT_UNKNOWN && verdict != VERIFY_VERDICT_INFRA_ERROR { return -1 }
+    for i in 0..report.results.len() {
+        let status = report.results.index_get(i).status
+        if (verdict == VERIFY_VERDICT_FAILED && status == VERIFY_STATUS_FAILED) ||
+            (verdict == VERIFY_VERDICT_TIMEOUT && status == VERIFY_STATUS_TIMEOUT) ||
+            (verdict == VERIFY_VERDICT_UNKNOWN && status == VERIFY_STATUS_UNKNOWN) ||
+            (verdict == VERIFY_VERDICT_INFRA_ERROR &&
+                (status == VERIFY_STATUS_SOLVER_ERROR || status == VERIFY_STATUS_MISSING_SOLVER)) {
+            return i
+        }
+    }
+    return -1
+}
+
+// Keep the filename end of paths and the diagnostic prefix of messages.
+// Slice only at UTF-8 boundaries, before JsonBuilder escapes each field.
+fn verify_agent_clip(value: String, limit: i64, tail: bool) -> String {
+    let n = byte_len(value)
+    if n <= limit { return value }
+    let mut cut = if tail { n - limit + 3 } else { limit - 3 }
+    while byte_at(value, cut) >= 128 && byte_at(value, cut) < 192 {
+        if tail { cut += 1 } else { cut -= 1 }
+        if cut == n { break }
+    }
+    if tail { return "..." + byte_slice(value, cut, n) }
+    return byte_slice(value, 0, cut) + "..."
+}
+
+fn verify_agent_page(report: VerifyReport, verdict: i64, limit: i64) -> String {
+    let goal_index = verify_agent_goal_index(report, verdict)
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
     let ev_class = verify_evidence_class(verdict)
@@ -1083,6 +1116,27 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
     jb.field_bool("receipt_fresh", report.receipt_fresh)
     jb.field_str("invalidation_digest", report.invalidation.invalidation_digest)
     jb.field_str("receipt_digest", rdigest)
+    jb.field_bool("solver_available", report.solver_available)
+    jb.field_bool("export_only", report.scope_export_only)
+    if limit < 1024 { jb.field_bool("truncated", true) }
+    if goal_index >= 0 {
+        let r = report.results.index_get(goal_index)
+        jb.field_str("function", verify_agent_clip(r.fn_name, limit, false))
+        jb.field_str("goal", verify_agent_clip(r.goal_name, limit, false))
+        let path = verify_agent_clip(r.file, limit, true)
+        let suffix = ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col)
+        jb.field_str("file", path)
+        jb.field_str("loc", path + suffix)
+    } else if report.skipped_targets.len() > 0 {
+        let sk = report.skipped_targets.index_get(0)
+        jb.field_str("skipped", verify_agent_clip(sk.fn_name, limit, false))
+        let path = verify_agent_clip(sk.file, limit, true)
+        let suffix = ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col)
+        jb.field_str("file", path)
+        jb.field_str("loc", path + suffix)
+    } else if report.target_files.len() > 0 {
+        jb.field_str("file", verify_agent_clip(report.target_files.index_get(0), limit, true))
+    }
 
     let mut err_detail = report.error_message
     if err_detail == "" && report.goals_infra_error > 0 {
@@ -1097,7 +1151,16 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
         }
     }
     if err_detail != "" {
-        jb.field_str("error", err_detail)
+        jb.field_str("error", verify_agent_clip(err_detail, limit, false))
+    } else if report.stale_reasons.len() > 0 {
+        jb.field_str("stale_reason", verify_agent_clip(report.stale_reasons.index_get(0), limit, false))
+        jb.field_i64("stale_reason_count", report.stale_reasons.len())
+    }
+
+    if goal_index >= 0 && report.skipped_targets.len() > 0 {
+        let sk = report.skipped_targets.index_get(0)
+        jb.field_str("skipped_loc",
+            verify_agent_clip(sk.file, limit, true) + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
     }
 
     jb.begin_field_object("summary")
@@ -1184,6 +1247,18 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
 
     jb.end_object()
     return jb.finish() + "\n"
+}
+
+// Keep Page 0 bounded even for long paths or diagnostic strings.
+pub fn verify_format_agent(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let mut limit: i64 = 1024
+    while limit > 8 {
+        let page = verify_agent_page(report, verdict, limit)
+        if byte_len(page) <= 1024 { return page }
+        limit = limit / 2
+    }
+    return verify_agent_page(report, verdict, limit)
 }
 
 pub fn verify_format_receipt_json(report: VerifyReport) -> String {
