@@ -1183,6 +1183,13 @@ set_tests_properties(kova_effects_core_5d_scc PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_fixed_int_semantics
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/fixed-int-semantics/test_fixed_int_semantics.py)
+set_tests_properties(kova_fixed_int_semantics PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 600)
+
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_test(NAME kova_direct_aarch64_macos_e2e
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
@@ -1198,6 +1205,20 @@ add_test(NAME kova_m24_combined_e2e_mem
 set_tests_properties(kova_m24_combined_e2e_mem PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
 
+add_test(NAME kova_kov2018_qualified_imports_migration
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/qualified-imports-migration)
+set_tests_properties(kova_kov2018_qualified_imports_migration PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
+add_test(NAME kova_nominal_identity_layout
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/nominal-identity-layout)
+set_tests_properties(kova_nominal_identity_layout PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1791_borrowed_match_drop
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
 set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
@@ -1212,9 +1233,23 @@ set_tests_properties(kova_kov1962_buf_memorywriter_views PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov1896_closure_capture_escape
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1896_closure_capture_escape.py)
+set_tests_properties(kova_kov1896_closure_capture_escape PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1792_borrowed_escapes
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1792_borrowed_escapes.py)
 set_tests_properties(kova_kov1792_borrowed_escapes PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
+add_test(NAME kova_iter_inference_baseline
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/iter-inference-baseline)
+set_tests_properties(kova_iter_inference_baseline PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
@@ -1283,6 +1318,19 @@ set_tests_properties(kova_obs_profile_cli_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 300)
 
+add_test(NAME kova_numeric_boundaries_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/tooling/numeric-boundaries/test_numeric_boundaries.py)
+set_tests_properties(kova_numeric_boundaries_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 120)
+
+add_test(NAME kova_annotation_permissions
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/annotation-permissions/test_annotation_permissions.py)
+set_tests_properties(kova_annotation_permissions PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
 keel_source_path(_kova_obs_profile_unit_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/obs/kova_obs_profile_test")
 add_test(NAME kova_obs_profile_unit_tests
     COMMAND "${_keel_public_exe}" test "${_kova_obs_profile_unit_test}" --opt=0)
@@ -1306,6 +1354,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_with_scoped_caps_and_sim
         kova_sim_replay_shrink_and_envelope
         kova_sim_bounded_conc_cancel
+        kova_fixed_int_semantics
         kova_sim_bounded_conc_cancel_unit
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
@@ -1444,3 +1493,28 @@ add_test(NAME kov1905_trust_manifest
 set_tests_properties(kov1905_trust_manifest PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}" TIMEOUT 240)
+
+add_test(NAME kova_kov1894_eval_order_trace
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/eval-order-trace/test_trace.py"
+        "${_keel_public_alias}")
+set_tests_properties(kova_kov1894_eval_order_trace PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
+add_test(NAME kova_kov1991_resource_facts_identity
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/resource-facts-identity/test_identity.py" "${_keel_public_alias}")
+set_tests_properties(kova_kov1991_resource_facts_identity PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
+add_test(NAME kova_kov1976_checked_constructors_immutable
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/checked-constructors-immutable)
+set_tests_properties(kova_kov1976_checked_constructors_immutable PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+
+add_test(NAME kova_bg_task_ownership
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/bg-task-ownership)
+set_tests_properties(kova_bg_task_ownership PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
