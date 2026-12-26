@@ -1424,6 +1424,13 @@ set_tests_properties(kova_kov1977_construction_bypass_matrix PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov1981_first_party_newtype_derive_pilot
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/first-party-newtype-derive-pilot)
+set_tests_properties(kova_kov1981_first_party_newtype_derive_pilot PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov1791_1792_borrow_drop_runtime
     COMMAND "${_keel_public_exe}" test --sanitize=mem
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov1791_1792_borrow_drop_runtime_test.kova")
@@ -1570,6 +1577,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
         kova_kov1990_bounded_comptime_budget
+        kova_kov1981_first_party_newtype_derive_pilot
         kova_kov1791_1792_borrow_drop_runtime
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
