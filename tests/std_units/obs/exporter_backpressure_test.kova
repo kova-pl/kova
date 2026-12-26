@@ -1,0 +1,368 @@
+//! KOV-1882 (53): Unified Exporter Backpressure & Fault Isolation.
+//!
+//! Verifies:
+//! - Fast, slow/blocking, and erroring sinks attached to the SAME event stream
+//! - Slow/blocking and failing sinks NEVER block business `emit()` or fast sink draining
+//! - Independent per-sink capacity, overflow policy (`DropNewest` vs `DropOldest`), and drop counts
+//! - Per-sink cancellation & clean shutdown releasing pending and in-flight batches (in_flight == 0)
+//! - Batch view lifetime/ownership safety (copied payloads remain valid after batch reuse/drop)
+//! - Peak queue depth and export/emit timing telemetry
+
+package tests.std_units.obs.exporter_backpressure_test
+
+import std.collections.{Vec}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{
+    BoundaryOp, CausalSliceView, ObsBatchView, ObsEventKind, ObsEventRecord, TaskId,
+}
+import std.obs.exporter.{
+    FlushReason, IsolatedObsHub, ObsExportErr, ObsExporter, ObsOverflowPolicy,
+    ObsPipeline,
+}
+import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline, Duration}
+
+@no_suspend
+fn now_u64() -> u64 {
+    let raw = monotonic_now_ns()
+    return if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
+}
+
+@no_suspend
+fn busy_wait_ns(duration_ns: u64) -> void {
+    let until = now_u64().saturating_add(duration_ns)
+    while now_u64() < until {}
+}
+
+// ============================================================================
+// Slow/Blocking Sink (simulates slow downstream transport without locking peers)
+// ============================================================================
+
+@unique
+struct SlowSinkState {
+    delay_ns: u64,
+    batches_seen: u64,
+    events_seen: u64,
+    copied_seqs: Vec[u64],
+    flushes: u64,
+}
+
+impl Drop for SlowSinkState {
+    fn drop(move self) -> void {
+        let SlowSinkState { copied_seqs: move seqs, .. } = move self
+        seqs.drop()
+    }
+}
+
+@unique
+struct SlowBlockingExporter {
+    state: SharedHandle[SlowSinkState],
+}
+
+impl SlowBlockingExporter {
+    fn new(delay_ns: u64) -> SlowBlockingExporter {
+        let st = SlowSinkState {
+            delay_ns: delay_ns,
+            batches_seen: 0,
+            events_seen: 0,
+            copied_seqs: Vec[u64].new(),
+            flushes: 0,
+        }
+        return SlowBlockingExporter { state: SharedHandle[SlowSinkState].new(move st) }
+    }
+
+    fn clone_handle(self) -> SlowBlockingExporter {
+        return SlowBlockingExporter { state: self.state.clone_handle() }
+    }
+
+    fn events_seen(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.events_seen }) catch { 0 }
+    }
+
+    fn copied_seq_count(self) -> i64 {
+        return self.state.with_lock(|mut s| -> i64 { return s.copied_seqs.len() }) catch { 0 }
+    }
+
+    fn copied_seq_at(self, idx: i64) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 {
+            if idx < 0 || idx >= s.copied_seqs.len() { return 0 }
+            return s.copied_seqs.index_get(idx)
+        }) catch { 0 }
+    }
+}
+
+impl ObsExporter for SlowBlockingExporter {
+    @no_suspend
+    fn name(self) -> String { return "test.slow_blocking_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let delay = self.state.with_lock(|mut s| -> u64 { return s.delay_ns }) catch { 0 }
+        if delay > 0 {
+            busy_wait_ns(delay)
+        }
+        // Copy seqs out of borrowed ObsBatchView to verify view lifetime/ownership safety.
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.batches_seen = s.batches_seen.wrapping_add(1)
+            let mut i: i64 = 0
+            while i < batch.records.len() {
+                s.copied_seqs.push(batch.records[i].seq)
+                s.events_seen = s.events_seen.wrapping_add(1)
+                i += 1
+            }
+        })
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.flushes = s.flushes.wrapping_add(1)
+        })
+        return Ok(void)
+    }
+}
+
+impl Drop for SlowBlockingExporter {
+    fn drop(move self) -> void {
+        let SlowBlockingExporter { state: move st } = move self
+        st.drop()
+    }
+}
+
+// ============================================================================
+// Always-Erroring Sink (fault isolation)
+// ============================================================================
+
+@unique
+struct ErrorSinkState {
+    attempts: u64,
+    flush_attempts: u64,
+}
+
+@unique
+struct ErroringExporter {
+    state: SharedHandle[ErrorSinkState],
+}
+
+impl ErroringExporter {
+    fn new() -> ErroringExporter {
+        return ErroringExporter {
+            state: SharedHandle[ErrorSinkState].new(ErrorSinkState { attempts: 0, flush_attempts: 0 }),
+        }
+    }
+
+    fn clone_handle(self) -> ErroringExporter {
+        return ErroringExporter { state: self.state.clone_handle() }
+    }
+
+    fn attempts(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.attempts }) catch { 0 }
+    }
+}
+
+impl ObsExporter for ErroringExporter {
+    @no_suspend
+    fn name(self) -> String { return "test.always_error_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.attempts = s.attempts.wrapping_add(1)
+        })
+        return Err(ObsExportErr.IoFailed)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.IoFailed)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.flush_attempts = s.flush_attempts.wrapping_add(1)
+        })
+        return Err(ObsExportErr.FlushFailed)
+    }
+}
+
+impl Drop for ErroringExporter {
+    fn drop(move self) -> void {
+        let ErroringExporter { state: move st } = move self
+        st.drop()
+    }
+}
+
+@test("KOV-1882: fast, slow/blocking, and erroring sinks stay isolated on the SAME concurrent stream")
+fn test_isolated_hub_fast_slow_erroring_sinks() {
+    let fast_sink = SimLedgerSink.new()
+    let fast_view = fast_sink.clone_handle()
+
+    let slow_sink = SlowBlockingExporter.new(25_000_000) // 25ms per batch
+    let slow_view = slow_sink.clone_handle()
+
+    let err_sink = ErroringExporter.new()
+    let err_view = err_sink.clone_handle()
+
+    let mut hub = IsolatedObsHub.new(32)
+    let fast_worker = hub.add_sink(fast_sink.into_exporter(), 32, ObsOverflowPolicy.DropNewest)
+    let slow_worker = hub.add_sink(move slow_sink, 4, ObsOverflowPolicy.DropOldest)
+    let err_worker = hub.add_sink(move err_sink, 6, ObsOverflowPolicy.DropNewest)
+
+    assert_eq(hub.sink_count(), 3)
+
+    // Spawn 3 independent sink workers on isolated worker threads.
+    let mgr = TaskMgr.isolated(3, 0)
+    defer mgr.destroy()
+
+    let fw = fast_worker.clone_handle()
+    let sw = slow_worker.clone_handle()
+    let ew = err_worker.clone_handle()
+    assert(mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok())
+    assert(mgr.spawn(move || { sw.run_worker_loop(2); sw.drop() }).is_ok())
+    assert(mgr.spawn(move || { ew.run_worker_loop(4); ew.drop() }).is_ok())
+
+    // Business producer emits 20 events rapidly while slow sink blocks 25ms/batch and error sink fails.
+    let t = TaskId.from_parts(42, 1)
+    let emit_t0 = now_u64()
+    let mut k: u64 = 1
+    while k <= 20 {
+        let ev = ObsEventRecord.boundary_event(882, t, BoundaryOp.Io, "biz.op", "req", k, 0, builtin.bitcast[i64](k), 0)
+        let out = hub.emit(ev)
+        assert(out.admitted)
+        assert_eq(out.seq, k)
+        k += 1
+    }
+    let emit_elapsed = now_u64().saturating_sub(emit_t0)
+    // Business emit must NEVER be stalled by the 25ms/batch slow sink (well under 20ms total).
+    assert(emit_elapsed < 20_000_000)
+    assert(hub.emit_total_ns() > 0)
+
+    // Wait briefly (up to 40ms) for fast sink to drain all 20 events while slow sink is still busy!
+    let wait_until = now_u64().saturating_add(40_000_000)
+    while fast_view.event_count() < 20 && now_u64() < wait_until {}
+    assert_eq(fast_view.event_count(), 20)
+
+    // Slow sink has capacity 4 (DropOldest) and takes 25ms/batch, so it dropped events independently
+    // while fast sink received 100% of events with 0 drops!
+    let fast_st_mid = hub.sink_stats(0) ?? fast_worker.stats()
+    assert_eq(fast_st_mid.dropped_events, 0)
+    assert_eq(fast_st_mid.error_count, 0)
+    assert(fast_st_mid.peak_pending_events >= 0)
+
+    // Cancel the slow sink mid-flight and verify clean shutdown releases all remaining batches.
+    let _ = hub.cancel_sink(1)
+    let shut = hub.shutdown_with_timeout(200_000_000)
+    assert_eq(shut.in_flight_after_shutdown, 0)
+    assert(mgr.join(Deadline.after(Duration.from_millis(500))))
+
+    let fast_st = hub.sink_stats(0) ?? fast_worker.stats()
+    let slow_st = hub.sink_stats(1) ?? slow_worker.stats()
+    let err_st = hub.sink_stats(2) ?? err_worker.stats()
+
+    assert_eq(fast_st.exported_events, 20)
+    assert_eq(fast_st.dropped_events, 0)
+    assert_eq(fast_st.error_count, 0)
+    assert_eq(fast_st.in_flight_batches, 0)
+
+    assert(slow_st.cancelled)
+    assert_eq(slow_st.pending_events, 0)
+    assert_eq(slow_st.in_flight_batches, 0)
+    assert(slow_st.dropped_events > 0)
+
+    assert(err_view.attempts() > 0)
+    assert(err_st.error_count > 0)
+    assert_eq(err_st.in_flight_batches, 0)
+
+    // Verify batch view ownership: copied seqs in slow_view survived batch buffer drop & shutdown.
+    if slow_view.copied_seq_count() > 0 {
+        assert(slow_view.copied_seq_at(0) >= 1)
+    }
+
+    fast_worker.drop()
+    slow_worker.drop()
+    err_worker.drop()
+}
+
+@test("KOV-1882: ObsPipeline tracks per-sink capacity, peak depth, timing, drops, cancellation, and clean shutdown")
+fn test_pipeline_independent_capacity_timing_and_cancellation() {
+    let fast_sink = SimLedgerSink.new()
+    let fast_view = fast_sink.clone_handle()
+
+    let capped_sink = SimLedgerSink.new()
+    let capped_view = capped_sink.clone_handle()
+
+    let slow_sink = SlowBlockingExporter.new(2_000_000) // 2ms
+    let slow_view = slow_sink.clone_handle()
+
+    let err_sink = ErroringExporter.new()
+
+    let mut pipe = ObsPipeline.new(16)
+        .add_with_policy(fast_sink.into_exporter(), 16, ObsOverflowPolicy.DropNewest)
+        .add_with_policy(capped_sink.into_exporter(), 3, ObsOverflowPolicy.DropOldest)
+        .add_with_policy(move slow_sink, 8, ObsOverflowPolicy.DropNewest)
+        .add_with_policy(move err_sink, 4, ObsOverflowPolicy.DropNewest)
+
+    let t = TaskId.from_parts(9, 1)
+    let mut k: u64 = 1
+    while k <= 8 {
+        let ev = ObsEventRecord.boundary_event(883, t, BoundaryOp.Io, "pipe.op", "item", k, 0, builtin.bitcast[i64](k), 1000 * k)
+        let _ = pipe.emit(ev)
+        k += 1
+    }
+
+    // Drain fast channel (index 0) independently BEFORE touching slow/erroring channels!
+    let fast_drained = pipe.drain_channel(0, 16, 10_000) catch { -1 }
+    assert_eq(fast_drained, 8)
+    assert_eq(fast_view.event_count(), 8)
+
+    // Verify independent peak queue depths & drops BEFORE draining channel 1 & 2.
+    let Some(st0) = pipe.exporter_stats(0) else { assert(false); return }
+    let Some(st1) = pipe.exporter_stats(1) else { assert(false); return }
+    let Some(st2) = pipe.exporter_stats(2) else { assert(false); return }
+    let Some(st3) = pipe.exporter_stats(3) else { assert(false); return }
+
+    assert_eq(st0.peak_pending_events, 8)
+    assert_eq(st0.dropped_events, 0)
+    assert_eq(st1.channel_capacity, 3)
+    assert_eq(st1.peak_pending_events, 3)
+    assert_eq(st1.dropped_events, 5) // 8 emitted into cap 3 -> 5 dropped
+    assert_eq(st2.channel_capacity, 8)
+    assert_eq(st2.peak_pending_events, 8)
+    assert_eq(st3.channel_capacity, 4)
+    assert_eq(st3.dropped_events, 4) // 8 emitted into cap 4 -> 4 dropped
+
+    // Drain slow channel (index 2) and verify timing is recorded (> 1ms).
+    let slow_drained = pipe.drain_channel(2, 4, 11_000) catch { -1 }
+    assert_eq(slow_drained, 4)
+    let Some(st2_after) = pipe.exporter_stats(2) else { assert(false); return }
+    assert(st2_after.max_export_ns >= 1_000_000)
+    assert(st2_after.total_export_ns >= st2_after.max_export_ns)
+    assert_eq(slow_view.copied_seq_count(), 4)
+    assert_eq(slow_view.copied_seq_at(0), 1)
+    assert_eq(slow_view.copied_seq_at(3), 4)
+
+    // Cancel erroring channel (index 3) and verify pending events are cleared cleanly.
+    assert(pipe.cancel_channel(3))
+    let Some(st3_c) = pipe.exporter_stats(3) else { assert(false); return }
+    assert(st3_c.cancelled)
+    assert_eq(st3_c.pending_events, 0)
+    assert(pipe.drain_channel(3, 4, 12_000).is_err())
+
+    // Clean shutdown drains remaining non-cancelled channels and leaves 0 in-flight batches.
+    let shut = pipe.shutdown(200_000_000)
+    assert_eq(shut.in_flight_after_shutdown, 0)
+    assert_eq(pipe.pending_events_total(), 0)
+    assert_eq(capped_view.event_count(), 3) // DropOldest kept seqs 6, 7, 8
+    assert_eq((capped_view.event_at(0) ?? ObsEventRecord.empty(ObsEventKind.Span, 0, 0, t, 0)).seq, 6)
+    assert_eq((capped_view.event_at(2) ?? ObsEventRecord.empty(ObsEventKind.Span, 0, 0, t, 0)).seq, 8)
+    assert(pipe.stats().emit_total_ns > 0)
+    assert_eq(pipe.flush_with_timeout(FlushReason.Explicit, 50_000_000).unexported_events, 0)
+}
