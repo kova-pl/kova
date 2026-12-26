@@ -126,6 +126,58 @@ pub fn lsp_range_json(text: String, offset: i64, length: i64) -> String {
         ",\"end\":" + lsp_position_json(lsp_position(text, start + count)) + "}"
 }
 
+pub struct LspLineIndex {
+    line_starts: DomainVec[i64],
+}
+
+pub fn lsp_line_index_build(text: String) -> LspLineIndex {
+    let starts = DomainVec[i64].with_capacity(64)
+    starts.push(0)
+    let size = byte_len(text)
+    for i in 0..size {
+        if byte_at(text, i) == 10 {
+            starts.push(i + 1)
+        }
+    }
+    return LspLineIndex { line_starts: starts }
+}
+
+pub fn lsp_line_index_destroy(index: LspLineIndex) -> void {
+    index.line_starts.destroy()
+}
+
+pub fn lsp_line_index_position(index: LspLineIndex, text: String, offset: i64) -> LspPosition {
+    let size = byte_len(text)
+    let limit = if offset < 0 { 0 } else if offset > size { size } else { offset }
+    let mut lo: i64 = 0
+    let mut hi: i64 = index.line_starts.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if index.line_starts.index_get(mid) <= limit {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    let begin = index.line_starts.index_get(lo)
+    return LspPosition { line: lo, character: lsp_utf16_units(text, begin, limit - begin) }
+}
+
+pub fn lsp_line_index_range_json(index: LspLineIndex, text: String, offset: i64, length: i64) -> String {
+    let size = byte_len(text)
+    let start = if offset < 0 { 0 } else if offset > size { size } else { offset }
+    let count = if length < 0 { 0 } else if length > size - start { size - start } else { length }
+    return "{\"start\":" + lsp_position_json(lsp_line_index_position(index, text, start)) +
+        ",\"end\":" + lsp_position_json(lsp_line_index_position(index, text, start + count)) + "}"
+}
+
+pub fn lsp_line_index_diagnostic_json(index: LspLineIndex, text: String, code: String, severity: i64,
+    message: String, offset: i64, length: i64) -> String {
+    return "{\"range\":" + lsp_line_index_range_json(index, text, offset, length) +
+        f",\"severity\":{severity},\"code\":" + lsp_quote(code) +
+        ",\"source\":\"kova\",\"message\":" + lsp_quote(message) + "}"
+}
+
 fn lsp_apply_range_change(text: String, range_raw: String, replacement: String) -> Option[String] {
     if byte_len(range_raw) == 0 || byte_at(range_raw, 0) != 123 { return None }
     let Some(start_line) = lsp_integer(range_raw, "start.line") else { return None }
@@ -270,6 +322,7 @@ pub struct LspServer {
     initialized: bool, shutdown: bool, exited: bool,
     workspace: String, revision: i64,
     pub documents: DomainVec[LspDocument],
+    doc_paths: DomainVec[String],
     // Open spellings live in documents. The parallel vectors below hold
     // recent closed aliases only, not a log of every past didOpen.
     paths: DomainVec[String], uris: DomainVec[String],
@@ -279,7 +332,8 @@ pub struct LspServer {
 }
 pub fn lsp_server_new() -> LspServer {
     return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", revision: 0,
-        documents: DomainVec[LspDocument].new(), paths: DomainVec[String].new(), uris: DomainVec[String].new(),
+        documents: DomainVec[LspDocument].new(), doc_paths: DomainVec[String].new(),
+        paths: DomainVec[String].new(), uris: DomainVec[String].new(),
         use_semantic_cache: false, query_arena: None, query_engine: None }
 }
 pub fn lsp_server_ensure_query_arena(mut server: LspServer) -> ArenaMgr {
@@ -320,9 +374,11 @@ pub fn lsp_server_destroy(server: LspServer) {
     if let Some(engine) = server.query_engine { engine.destroy() }
     if let Some(query_arena) = server.query_arena { query_arena.destroy() }
     let documents = server.documents
+    let doc_paths = server.doc_paths
     let paths = server.paths
     let uris = server.uris
     documents.drop()
+    doc_paths.drop()
     paths.drop()
     uris.drop()
 }
@@ -362,16 +418,42 @@ fn lsp_string(json: String, path: String) -> Option[String] {
 fn lsp_integer(json: String, path: String) -> Option[i64] {
     return json_get_i64(json, path) catch { return None }
 }
-pub fn lsp_document_index(server: LspServer, uri: String) -> i64 {
-    let path = lsp_path_for(uri)
-    if path == "" { return -1 }
-    for i in 0..server.documents.len() { if lsp_path_for(server.documents.index_get(i).uri) == path { return i } }
+fn lsp_server_doc_path(server: LspServer, index: i64) -> String {
+    if index >= 0 && index < server.doc_paths.len() {
+        return server.doc_paths.index_get(index)
+    }
+    return lsp_path_for(server.documents.index_get(index).uri)
+}
+
+fn lsp_document_index_by_uri(server: LspServer, uri: String) -> i64 {
+    if uri == "" { return -1 }
+    for i in 0..server.documents.len() {
+        if server.documents.index_get(i).uri == uri { return i }
+    }
     return -1
+}
+
+fn lsp_document_index_by_path(server: LspServer, path: String) -> i64 {
+    if path == "" { return -1 }
+    for i in 0..server.documents.len() {
+        if lsp_server_doc_path(server, i) == path { return i }
+    }
+    return -1
+}
+
+fn lsp_document_index_for(server: LspServer, uri: String, path: String) -> i64 {
+    let by_uri = lsp_document_index_by_uri(server, uri)
+    if by_uri >= 0 { return by_uri }
+    return lsp_document_index_by_path(server, path)
+}
+
+pub fn lsp_document_index(server: LspServer, uri: String) -> i64 {
+    return lsp_document_index_for(server, uri, lsp_path_for(uri))
 }
 pub fn lsp_uri_for(server: LspServer, path: String) -> String {
     let canonical = lsp_normalized(path)
-    for document in server.documents {
-        if lsp_path_for(document.uri) == canonical { return document.uri }
+    for i in 0..server.documents.len() {
+        if lsp_server_doc_path(server, i) == canonical { return server.documents.index_get(i).uri }
     }
     for i in 0..server.paths.len() { if server.paths.index_get(i) == canonical { return server.uris.index_get(i) } }
     return lsp_path_uri(path)
@@ -511,23 +593,35 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     if method != "textDocument/didOpen" && method != "textDocument/didChange" &&
         method != "textDocument/didSave" && method != "textDocument/didClose" { return "" }
     let Some(uri) = lsp_string(params, "textDocument.uri") else { return "" }
+    let uri_index = lsp_document_index_by_uri(server, uri)
     let path = lsp_source_path(uri) catch error {
-        if method != "textDocument/didOpen" { return "" }
-        let version = lsp_integer(params, "textDocument.version") ?? { 0 }
-        let document = LspDocument { uri: uri, version: version, text: "" }
-        return lsp_publish(document, "[" + lsp_diagnostic_json("", "E0000", 1, error, 0, 0) + "]")
+        if method == "textDocument/didClose" && uri_index >= 0 {
+            lsp_server_doc_path(server, uri_index)
+        } else {
+            if method != "textDocument/didOpen" { return "" }
+            let version = lsp_integer(params, "textDocument.version") ?? { 0 }
+            let document = LspDocument { uri: uri, version: version, text: "" }
+            return lsp_publish(document, "[" + lsp_diagnostic_json("", "E0000", 1, error, 0, 0) + "]")
+        }
     }
-    if path == "" { return "" }
-    let index = lsp_document_index(server, uri)
+    if path == "" && uri_index < 0 { return "" }
+    let index = if uri_index >= 0 { uri_index } else { lsp_document_index_by_path(server, path) }
     if method == "textDocument/didClose" {
         if index < 0 { return "" }
+        let prev_path = lsp_server_doc_path(server, index)
         let Some(removed) = server.documents.remove(index) else { return "" }
-        lsp_remember_closed_alias(server, path, removed.uri)
+        if index < server.doc_paths.len() { let _removed_path = server.doc_paths.remove(index) }
+        let close_path = if prev_path != "" { prev_path } else { path }
+        lsp_remember_closed_alias(server, close_path, removed.uri)
         if let Some(engine) = server.query_engine {
             if let Some(query_arena) = server.query_arena {
-                with (mem: query_arena) { engine.did_close(copy_string(path)) }
+                with (mem: query_arena) {
+                    if prev_path != "" { engine.did_close(copy_string(prev_path)) }
+                    if path != "" && path != prev_path { engine.did_close(copy_string(path)) }
+                }
             } else {
-                engine.did_close(path)
+                if prev_path != "" { engine.did_close(prev_path) }
+                if path != "" && path != prev_path { engine.did_close(path) }
             }
         }
         lsp_server_maybe_rotate_query_arena(mut server)
@@ -536,14 +630,30 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     }
     if method == "textDocument/didSave" {
         let saved_text = lsp_string(params, "text")
-        if let Some(text) = saved_text {
-            if index >= 0 {
+        let mut prev_path = path
+        if index >= 0 {
+            prev_path = lsp_server_doc_path(server, index)
+            if let Some(text) = saved_text {
                 let prev = server.documents.index_get(index)
                 server.documents.set(index, LspDocument { uri: prev.uri, version: prev.version, text: text })
             }
+            if path != "" && prev_path != path && index < server.doc_paths.len() {
+                let _updated_path = server.doc_paths.set(index, path)
+            }
         }
         if let Some(engine) = server.query_engine {
-            if let Some(query_arena) = server.query_arena {
+            if index >= 0 && path != "" && prev_path != path {
+                let doc = server.documents.index_get(index)
+                if let Some(query_arena) = server.query_arena {
+                    with (mem: query_arena) {
+                        if prev_path != "" { engine.did_close(copy_string(prev_path)) }
+                        engine.did_open(copy_string(path), copy_string(doc.uri), doc.version, copy_string(doc.text))
+                    }
+                } else {
+                    if prev_path != "" { engine.did_close(prev_path) }
+                    engine.did_open(path, doc.uri, doc.version, doc.text)
+                }
+            } else if let Some(query_arena) = server.query_arena {
                 with (mem: query_arena) {
                     let copied_text: Option[String] = match saved_text {
                         Some(t) => Some(copy_string(t)),
@@ -565,17 +675,28 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         let version = lsp_integer(params, "textDocument.version") ?? { 0 }
         let Some(text) = lsp_string(params, "textDocument.text") else { return "" }
         let document = LspDocument { uri: uri, version: version, text: text }
+        let mut prev_path = path
         if index >= 0 {
+            prev_path = lsp_server_doc_path(server, index)
             let _updated = server.documents.set(index, document)
+            if index < server.doc_paths.len() {
+                let _updated_path = server.doc_paths.set(index, path)
+            }
         } else {
+            while server.doc_paths.len() < server.documents.len() {
+                server.doc_paths.push(lsp_path_for(server.documents.index_get(server.doc_paths.len()).uri))
+            }
             server.documents.push(document)
+            server.doc_paths.push(path)
         }
         if let Some(engine) = server.query_engine {
             if let Some(query_arena) = server.query_arena {
                 with (mem: query_arena) {
+                    if prev_path != "" && prev_path != path { engine.did_close(copy_string(prev_path)) }
                     engine.did_open(copy_string(path), copy_string(uri), version, copy_string(text))
                 }
             } else {
+                if prev_path != "" && prev_path != path { engine.did_close(prev_path) }
                 engine.did_open(path, uri, version, text)
             }
         }
@@ -587,6 +708,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     } else {
         if index < 0 { return "" }
         let previous = server.documents.index_get(index)
+        let prev_path = lsp_server_doc_path(server, index)
         let version = lsp_integer(params, "textDocument.version") ?? {
             if previous.version == 9223372036854775807 { return "" }
             previous.version + 1
@@ -607,8 +729,21 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
             }
         }
         server.documents.set(index, LspDocument { uri: previous.uri, version: version, text: text })
+        if path != "" && prev_path != path && index < server.doc_paths.len() {
+            let _updated_path = server.doc_paths.set(index, path)
+        }
         if let Some(engine) = server.query_engine {
-            if let Some(query_arena) = server.query_arena {
+            if path != "" && prev_path != path {
+                if let Some(query_arena) = server.query_arena {
+                    with (mem: query_arena) {
+                        if prev_path != "" { engine.did_close(copy_string(prev_path)) }
+                        engine.did_open(copy_string(path), copy_string(previous.uri), version, copy_string(text))
+                    }
+                } else {
+                    if prev_path != "" { engine.did_close(prev_path) }
+                    engine.did_open(path, previous.uri, version, text)
+                }
+            } else if let Some(query_arena) = server.query_arena {
                 with (mem: query_arena) {
                     let _changed = engine.did_change(copy_string(path), version, copy_string(text))
                 }
@@ -620,7 +755,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     lsp_server_maybe_rotate_query_arena(mut server)
     server.revision += 1
     if !diagnose { return "" }
-    return lsp_diagnose(mut server, server.documents.index_get(lsp_document_index(server, uri)), method, params, query)
+    return lsp_diagnose(mut server, server.documents.index_get(lsp_document_index_for(server, uri, path)), method, params, query)
 }
 
 pub fn lsp_dispatch(mut server: LspServer, body: String,
@@ -628,11 +763,23 @@ pub fn lsp_dispatch(mut server: LspServer, body: String,
     return lsp_dispatch_one(mut server, body, query, true)
 }
 
-fn lsp_path_less(a: LspDocument, b: LspDocument) -> bool {
-    let left = lsp_path_for(a.uri); let right = lsp_path_for(b.uri)
+struct LspSortedDoc {
+    doc: LspDocument,
+    path: String,
+}
+
+fn lsp_sorted_doc_less(a: LspSortedDoc, b: LspSortedDoc) -> bool {
+    let left = a.path; let right = b.path
     let count = if byte_len(left) < byte_len(right) { byte_len(left) } else { byte_len(right) }
     for i in 0..count { if byte_at(left, i) != byte_at(right, i) { return byte_at(left, i) < byte_at(right, i) } }
     return byte_len(left) < byte_len(right)
+}
+
+fn lsp_vec_contains_path(paths: DomainVec[String], target: String) -> bool {
+    for i in 0..paths.len() {
+        if paths.index_get(i) == target { return true }
+    }
+    return false
 }
 
 // A source change can alter diagnostics in every open importer. The transport
@@ -647,16 +794,42 @@ pub fn lsp_dispatch_messages(mut server: LspServer, body: String,
     let Some(method) = lsp_string(body, "method") else { return messages }
     let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return messages }
     let changed_path = lsp_path_for(uri)
-    let documents = DomainVec[LspDocument].new(); defer documents.drop()
-    for document in server.documents { documents.push(document) }
-    documents.sort_by(lsp_path_less)
-    for document in documents {
-        let changed = method != "textDocument/didClose" && lsp_path_for(document.uri) == changed_path
+    let entries = DomainVec[LspSortedDoc].with_capacity(server.documents.len()); defer entries.drop()
+    for i in 0..server.documents.len() {
+        entries.push(LspSortedDoc {
+            doc: server.documents.index_get(i),
+            path: lsp_server_doc_path(server, i),
+        })
+    }
+    entries.sort_by(lsp_sorted_doc_less)
+    let mut has_filter = false
+    let affected = DomainVec[String].new(); defer affected.drop()
+    if server.use_semantic_cache &&
+        (method == "textDocument/didChange" || method == "textDocument/didSave") {
+        if let Some(engine) = server.query_engine {
+            if let Some(paths) = engine.affected_paths_for(changed_path) {
+                defer paths.drop()
+                has_filter = true
+                for i in 0..paths.len() { affected.push(copy_string(paths.index_get(i))) }
+            }
+        }
+    }
+    for entry in entries {
+        if has_filter && !lsp_vec_contains_path(affected, entry.path) { continue }
+        let document = entry.doc
+        let changed = method != "textDocument/didClose" && (document.uri == uri || entry.path == changed_path)
         let params = if changed { lsp_raw(body, "params") } else {
             "{\"textDocument\":{\"uri\":" + lsp_quote(document.uri) +
                 f",\"version\":{document.version},\"text\":" + lsp_quote(document.text) + "}}"
         }
         messages.push(lsp_diagnose(mut server, document, if changed { method } else { "textDocument/didChange" }, params, query))
+    }
+    if !has_filter && server.use_semantic_cache {
+        if let Some(engine) = server.query_engine {
+            if !engine.is_graph_dirty() {
+                engine.mark_diag_synced()
+            }
+        }
     }
     return messages
 }
@@ -729,6 +902,7 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     for i in 0..server.documents.len() {
         let document = server.documents.index_get(i)
         copy.documents.push(LspDocument { uri: copy_string(document.uri), version: document.version, text: copy_string(document.text) })
+        copy.doc_paths.push(copy_string(lsp_server_doc_path(server, i)))
     }
     for i in 0..server.paths.len() {
         copy.paths.push(copy_string(server.paths.index_get(i)))

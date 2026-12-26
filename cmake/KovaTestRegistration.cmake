@@ -397,6 +397,8 @@ foreach(_suite IN ITEMS
     progressive_lint_phase2_cfg
     lint_batch_arena_reclaim
     lsp_semantic_tokens_positions
+    fmt_layout_and_imports_regressions
+    lsp_batch_multiline_and_pruning
     pir_scc_e0912_and_sema_json
     llvm_ffi_abi_boundaries
     llvm_zero_ll_bootstrap)

@@ -441,12 +441,14 @@ fn lsp_sync_engine_documents(engine: LspQueryEngine, documents: DomainVec[LspDoc
 }
 
 fn lsp_serialize_diagnostics(diags: DomainVec[LspQueryDiag], source: String) -> String {
+    if diags.len() == 0 { return "[]" }
+    let line_idx = lsp_line_index_build(source); defer lsp_line_index_destroy(line_idx)
     let output = DomainVec[String].with_capacity(diags.len())
     defer output.destroy()
     let mut i: i64 = 0
     while i < diags.len() {
         let d = diags.index_get(i)
-        output.push(lsp_diagnostic_json(source, d.code, d.severity, d.message, d.offset, d.length))
+        output.push(lsp_line_index_diagnostic_json(line_idx, source, d.code, d.severity, d.message, d.offset, d.length))
         i += 1
     }
     return "[" + lsp_join_vec(output, ",") + "]"
@@ -492,7 +494,7 @@ fn lsp_symbol_kind(sym: LspQuerySymbol) -> i64 {
     return 13
 }
 
-fn lsp_outline_item(sym: LspQuerySymbol, text: String, children: String) -> String {
+fn lsp_outline_item_indexed(sym: LspQuerySymbol, line_idx: LspLineIndex, text: String, children: String) -> String {
     let first = if sym.span_start >= 0 && sym.span_start <= sym.offset { sym.span_start } else { sym.offset }
     let last = if sym.kind == "field" || sym.kind == "variant" {
         sym.offset + sym.length
@@ -502,30 +504,52 @@ fn lsp_outline_item(sym: LspQuerySymbol, text: String, children: String) -> Stri
         sym.offset + sym.length
     }
     return "{\"name\":" + lsp_quote(sym.name) + ",\"detail\":" + lsp_quote(sym.signature) +
-        ",\"kind\":" + fmt_i64(lsp_symbol_kind(sym)) + ",\"range\":" + lsp_range_json(text, first, last - first) +
-        ",\"selectionRange\":" + lsp_range_json(text, sym.offset, sym.length) + ",\"children\":" + children + "}"
+        ",\"kind\":" + fmt_i64(lsp_symbol_kind(sym)) + ",\"range\":" + lsp_line_index_range_json(line_idx, text, first, last - first) +
+        ",\"selectionRange\":" + lsp_line_index_range_json(line_idx, text, sym.offset, sym.length) + ",\"children\":" + children + "}"
 }
 
 fn lsp_outline_from_snapshot(snap: LspQuerySnapshot, path: String, source: String) -> String {
     let declarations = DomainVec[LspQuerySymbol].new(); defer declarations.drop()
-    for sym in snap.symbols {
-        if sym.file == path && sym.owner == "" && sym.kind != "local" && sym.kind != "param" {
-            declarations.push(sym)
+    let sym_count = snap.symbols.len()
+    let head_by_owner = DomainMap[String, i64].with_capacity(16); defer head_by_owner.drop()
+    let tail_by_owner = DomainMap[String, i64].with_capacity(16); defer tail_by_owner.drop()
+    let next_child = DomainVec[i64].with_capacity(sym_count); defer next_child.drop()
+    for i in 0..sym_count { next_child.push(-1) }
+    for i in 0..sym_count {
+        let sym = snap.symbols.index_get(i)
+        if sym.file != path { continue }
+        if sym.owner == "" {
+            if sym.kind != "local" && sym.kind != "param" {
+                declarations.push(sym)
+            }
+        } else {
+            if let Some(prev_tail) = tail_by_owner.get(sym.owner) {
+                let mut nc = next_child
+                nc.index_set(prev_tail, i)
+                let _old_t = tail_by_owner.insert(sym.owner, i)
+            } else {
+                let _old_h = head_by_owner.insert(sym.owner, i)
+                let _old_t = tail_by_owner.insert(sym.owner, i)
+            }
         }
     }
+    if declarations.len() == 0 { return "[]" }
     declarations.sort_by(|a: LspQuerySymbol, b: LspQuerySymbol| { return a.offset < b.offset })
+    let line_idx = lsp_line_index_build(source); defer lsp_line_index_destroy(line_idx)
     let output = DomainVec[String].with_capacity(declarations.len()); defer output.destroy()
     for sym in declarations {
         let members = DomainVec[String].with_capacity(8); defer members.destroy()
-        for child in snap.symbols {
-            if child.file != path || child.owner != sym.name { continue }
+        let mut ci = head_by_owner.get(sym.name) ?? { -1 }
+        while ci >= 0 {
+            let child = snap.symbols.index_get(ci)
             if (sym.kind == "struct" && child.kind == "field") ||
                 (sym.kind == "enum" && child.kind == "variant") ||
                 ((sym.kind == "impl" || sym.kind == "trait" || sym.kind == "struct") && child.kind == "fn") {
-                members.push(lsp_outline_item(child, source, "[]"))
+                members.push(lsp_outline_item_indexed(child, line_idx, source, "[]"))
             }
+            ci = next_child.index_get(ci)
         }
-        output.push(lsp_outline_item(sym, source, "[" + lsp_join_vec(members, ",") + "]"))
+        output.push(lsp_outline_item_indexed(sym, line_idx, source, "[" + lsp_join_vec(members, ",") + "]"))
     }
     return "[" + lsp_join_vec(output, ",") + "]"
 }
@@ -614,8 +638,8 @@ fn lsp_occurrences(query_arena: ArenaMgr, engine: LspQueryEngine, snap: LspQuery
     return hits
 }
 
-fn lsp_text_edit(source: String, start: i64, length: i64, replacement: String) -> String {
-    return "{\"range\":" + lsp_range_json(source, start, length) + ",\"newText\":" + lsp_quote(replacement) + "}"
+fn lsp_text_edit_indexed(line_idx: LspLineIndex, source: String, start: i64, length: i64, replacement: String) -> String {
+    return "{\"range\":" + lsp_line_index_range_json(line_idx, source, start, length) + ",\"newText\":" + lsp_quote(replacement) + "}"
 }
 
 fn lsp_rename_edits(hits: DomainVec[LspQueryRef], name: String, documents: DomainVec[LspDocument]) -> String {
@@ -629,10 +653,11 @@ fn lsp_rename_edits(hits: DomainVec[LspQueryRef], name: String, documents: Domai
     let changes = DomainVec[String].with_capacity(files.len()); defer changes.destroy()
     for file in files {
         let source = lsp_semantic_source(file, documents)
+        let line_idx = lsp_line_index_build(source); defer lsp_line_index_destroy(line_idx)
         let edits = DomainVec[String].with_capacity(8); defer edits.destroy()
         for hit in hits {
             if hit.file != file || byte_slice(source, hit.offset, hit.offset + hit.length) != hit.target_name { continue }
-            edits.push(lsp_text_edit(source, hit.offset, hit.length, name))
+            edits.push(lsp_text_edit_indexed(line_idx, source, hit.offset, hit.length, name))
         }
         if edits.len() > 0 {
             changes.push(lsp_quote(lsp_document_uri(file, documents)) + ":[" + lsp_join_vec(edits, ",") + "]")
@@ -716,11 +741,15 @@ fn lsp_workspace_symbols(query_arena: ArenaMgr, engine: LspQueryEngine,
             lsp_query_build_snapshot(engine, lsp_engine_path_key(engine, path))
         }
         defer snap.destroy()
+        let line_idx = lsp_line_index_build(document.text); defer lsp_line_index_destroy(line_idx)
+        let uri_quoted = lsp_quote(document.uri)
         for sym in snap.symbols {
             if sym.file != path || sym.owner != "" || sym.kind == "local" || sym.kind == "param" ||
                 sym.kind == "impl" || (needle != "" && !contains(to_lower(sym.name), needle)) { continue }
+            let loc = "{\"uri\":" + uri_quoted + ",\"range\":" +
+                lsp_line_index_range_json(line_idx, document.text, sym.offset, sym.length) + "}"
             items.push("{\"name\":" + lsp_quote(sym.name) + ",\"kind\":" +
-                fmt_i64(lsp_symbol_kind(sym)) + ",\"location\":" + lsp_location(path, sym.offset, sym.length, documents) + "}")
+                fmt_i64(lsp_symbol_kind(sym)) + ",\"location\":" + loc + "}")
         }
     }
     return "[" + lsp_join_vec(items, ",") + "]"
@@ -730,6 +759,7 @@ fn lsp_inlay_hints(snap: LspQuerySnapshot, path: String, source: String, params:
     let start = lsp_item_offset(source, params, "range.start")
     let end = lsp_item_offset(source, params, "range.end")
     if start < 0 || end < start { return "[]" }
+    let line_idx = lsp_line_index_build(source); defer lsp_line_index_destroy(line_idx)
     let output = DomainVec[String].with_capacity(8); defer output.destroy()
     for sym in snap.symbols {
         if sym.file != path || sym.kind != "local" || sym.ty == "" || sym.name == "_" ||
@@ -738,7 +768,7 @@ fn lsp_inlay_hints(snap: LspQuerySnapshot, path: String, source: String, params:
         let mut next = at
         while next < byte_len(source) && (byte_at(source, next) == 32 || byte_at(source, next) == 9) { next += 1 }
         if next >= byte_len(source) || byte_at(source, next) != 61 { continue }
-        output.push("{\"position\":" + lsp_position_json(lsp_position(source, at)) +
+        output.push("{\"position\":" + lsp_position_json(lsp_line_index_position(line_idx, source, at)) +
             ",\"label\":" + lsp_quote(": " + sym.ty) + ",\"kind\":1}")
     }
     return "[" + lsp_join_vec(output, ",") + "]"
@@ -810,14 +840,6 @@ fn lsp_token_heap_pop(heap: DomainVec[LspTokenInterval]) {
 
 fn lsp_token_symbol_key(path: String, offset: i64) -> String {
     return fmt_i64(byte_len(path)) + ":" + path + ":" + fmt_i64(offset)
-}
-
-fn lsp_first_line_length(source: String, offset: i64, width: i64) -> i64 {
-    for i in 0..width {
-        let ch = byte_at(source, offset + i)
-        if ch == 10 || ch == 13 { return i }
-    }
-    return width
 }
 
 fn lsp_semantic_tokens(snap: LspQuerySnapshot, path: String, source: String) -> String {
@@ -894,13 +916,42 @@ fn lsp_semantic_tokens(snap: LspQuerySnapshot, path: String, source: String) -> 
         let (end_line, end_character) = lsp_semantic_advance(source, offset, offset + width, start_line, start_character)
         let finish = LspPosition { line: end_line, character: end_character }
         cursor = offset + width; cursor_line = end_line; cursor_character = end_character
-        let size = if finish.line == pos.line { finish.character - pos.character }
-            else { lsp_utf16_units(source, offset, lsp_first_line_length(source, offset, width)) }
-        if size == 0 { continue }
-        let column = if pos.line == line { pos.character - character } else { pos.character }
-        output.push(fmt_i64(pos.line - line) + "," + fmt_i64(column) + "," + fmt_i64(size) +
-            "," + fmt_i64(token) + "," + fmt_i64(flags))
-        line = pos.line; character = pos.character
+        if finish.line == pos.line {
+            let size = finish.character - pos.character
+            if size == 0 { continue }
+            let column = if pos.line == line { pos.character - character } else { pos.character }
+            output.push(fmt_i64(pos.line - line) + "," + fmt_i64(column) + "," + fmt_i64(size) +
+                "," + fmt_i64(token) + "," + fmt_i64(flags))
+            line = pos.line; character = pos.character
+        } else {
+            let tok_end = offset + width
+            let mut seg_start = offset
+            let mut cur_line = pos.line
+            let mut cur_col = pos.character
+            while seg_start < tok_end {
+                let mut seg_end = seg_start
+                while seg_end < tok_end && byte_at(source, seg_end) != 10 { seg_end += 1 }
+                let mut content_end = seg_end
+                if content_end > seg_start && byte_at(source, content_end - 1) == 13 { content_end -= 1 }
+                let seg_bytes = content_end - seg_start
+                if seg_bytes > 0 {
+                    let size = lsp_utf16_units(source, seg_start, seg_bytes)
+                    if size > 0 {
+                        let column = if cur_line == line { cur_col - character } else { cur_col }
+                        output.push(fmt_i64(cur_line - line) + "," + fmt_i64(column) + "," + fmt_i64(size) +
+                            "," + fmt_i64(token) + "," + fmt_i64(flags))
+                        line = cur_line; character = cur_col
+                    }
+                }
+                if seg_end < tok_end {
+                    seg_start = seg_end + 1
+                    cur_line += 1
+                    cur_col = 0
+                } else {
+                    break
+                }
+            }
+        }
     }
     return "{\"data\":[" + lsp_join_vec(output, ",") + "]}"
 }
@@ -977,9 +1028,40 @@ fn lsp_semantic_dispatch_engine(query_arena: ArenaMgr, engine: LspQueryEngine, m
         let include = lsp_raw(params, "context.includeDeclaration") == "true"
         let hits = lsp_occurrences(query_arena, engine, snap, hit, documents, path, include); defer hits.destroy()
         let locations = DomainVec[String].with_capacity(hits.len()); defer locations.destroy()
+        let file_slot = DomainMap[String, i64].with_capacity(8); defer file_slot.drop()
+        let cached_exists = DomainVec[bool].with_capacity(8); defer cached_exists.drop()
+        let cached_uris = DomainVec[String].with_capacity(8); defer cached_uris.drop()
+        let cached_sources = DomainVec[String].with_capacity(8); defer cached_sources.drop()
+        let cached_indices = DomainVec[LspLineIndex].with_capacity(8)
+        defer {
+            for ci in 0..cached_indices.len() { lsp_line_index_destroy(cached_indices.index_get(ci)) }
+            cached_indices.destroy()
+        }
         for r in hits {
-            if lsp_source_exists(r.file, documents) {
-                locations.push(lsp_location(r.file, r.offset, r.length, documents))
+            let slot_idx = match file_slot.get(r.file) {
+                Some(existing) => existing,
+                None => {
+                    let idx = cached_exists.len()
+                    let ok = lsp_source_exists(r.file, documents)
+                    cached_exists.push(ok)
+                    if ok {
+                        let text = lsp_semantic_source(r.file, documents)
+                        cached_uris.push(lsp_quote(lsp_document_uri(r.file, documents)))
+                        cached_sources.push(text)
+                        cached_indices.push(lsp_line_index_build(text))
+                    } else {
+                        cached_uris.push("")
+                        cached_sources.push("")
+                        cached_indices.push(lsp_line_index_build(""))
+                    }
+                    let _prev = file_slot.insert(r.file, idx)
+                    idx
+                },
+            }
+            if cached_exists.index_get(slot_idx) {
+                locations.push("{\"uri\":" + cached_uris.index_get(slot_idx) + ",\"range\":" +
+                    lsp_line_index_range_json(cached_indices.index_get(slot_idx),
+                        cached_sources.index_get(slot_idx), r.offset, r.length) + "}")
             }
         }
         return Ok("[" + lsp_join_vec(locations, ",") + "]")
