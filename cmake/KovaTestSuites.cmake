@@ -1483,6 +1483,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1899_retry
         kova_kov1897_outcomes
         kova_kov1897_channel
+        kova_kov1966_channel
         kova_kov1699_string_snapshot_conformance
         kova_kov1699_string_snapshot_vs_borrowed_view
         kova_contract_ir_wdvc_kov1690
@@ -1523,11 +1524,19 @@ add_test(NAME kova_kov1955_scope_arena
 set_tests_properties(kova_kov1955_scope_arena PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
 
+add_test(NAME kova_kov1964_task_scope COMMAND "${_keel_public_alias}" test tests/conformance/kov1964_task_scope.kova)
+set_tests_properties(kova_kov1964_task_scope PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
 add_test(NAME kov1912_order_refund
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/examples/order_refund/verify.py"
         "${_keel_public_exe}")
 set_tests_properties(kov1912_order_refund PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 240)
+
+add_test(NAME kov1961_std_api_manifest
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_std_api_manifest.py")
+set_tests_properties(kov1961_std_api_manifest PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
 
 add_test(NAME kov1905_trust_manifest
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_trust_manifest.py")

@@ -1,0 +1,59 @@
+import std.sync.{Channel, SyncErr, TryRecv}
+import std.time.{Deadline}
+
+@unique
+struct Parcel {
+    drops: i64,
+}
+
+impl Drop for Parcel {
+    fn drop(move self) -> void {
+        unsafe {
+            let count = ptr_load[i64](self.drops, 0)
+            ptr_store[i64](self.drops, 0, count + 1)
+        }
+    }
+}
+
+@test("full reservation retains the parcel until delivery")
+fn retained() {
+    let mut drops: i64 = 0
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(drops))) }
+    let parcel = Parcel { drops: addr }
+    let channel = Channel[Parcel].new(1)
+    let Ok(move held) = channel.reserve() else { assert(false); return }
+    assert(match channel.reserve_deadline(Deadline.at_ns(1)) { Err(SyncErr.Timeout) => true, _ => false })
+    assert_eq(drops, 0)
+    held.abort()
+    let Ok(move permit) = channel.reserve() else { assert(false); return }
+    permit.send(move parcel)
+    assert_eq(drops, 0)
+    let TryRecv.Value(move received) = channel.try_recv_status() else { assert(false); return }
+    drop(move received)
+    channel.destroy()
+    assert_eq(drops, 1)
+}
+
+@test("dropping a permit releases credit even across close")
+fn release() {
+    let channel = Channel[i64].new(1)
+    let Ok(move first) = channel.reserve() else { assert(false); return }
+    drop(move first)
+    let Ok(move second) = channel.reserve() else { assert(false); return }
+    channel.close()
+    drop(move second)
+    assert(match channel.try_recv_status() { TryRecv.Closed => true, _ => false })
+    channel.destroy()
+}
+
+@test("nonblocking receive distinguishes empty, buffered zero and closed")
+fn receive() {
+    let channel = Channel[i64].new(1)
+    assert(match channel.try_recv_status() { TryRecv.Empty => true, _ => false })
+    let Ok(move permit) = channel.reserve() else { assert(false); return }
+    channel.close()
+    permit.send(0)
+    assert(match channel.try_recv_status() { TryRecv.Value(value) => value == 0, _ => false })
+    assert(match channel.try_recv_status() { TryRecv.Closed => true, _ => false })
+    channel.destroy()
+}

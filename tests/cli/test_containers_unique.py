@@ -10,7 +10,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPILER = os.environ.get("KOVA", ROOT / "build/kova")
+COMPILER = os.environ.get("KOVA_BIN") or os.environ.get("KOVA", ROOT / "build/kova")
 
 
 class ContainerTests(unittest.TestCase):
@@ -40,7 +40,7 @@ class ContainerTests(unittest.TestCase):
             )
             self.assertNotEqual(run.returncode, 0)
             for field in fields:
-                self.assertIn(f"private field `{field}`", run.stdout + run.stderr)
+                self.assertIn(f"field `{field}` of imported struct `Block` is private", run.stdout + run.stderr)
             self.assertIn("E0208", run.stdout + run.stderr)
 
     def test_entity_store_cannot_be_aliased(self):
@@ -61,7 +61,8 @@ fn main() {
                          KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std")),
             )
             self.assertNotEqual(run.returncode, 0)
-            self.assertIn("E0713", run.stdout + run.stderr)
+            self.assertIn("E0208", run.stdout + run.stderr)
+            self.assertIn("use of moved `@unique` value `store`", run.stdout + run.stderr)
 
     BLOCK_DROPS = ["drop 1", "drop 2", "drop 4", "drop 3", "drop 6",
                    "drop 5", "last slice", "drop 8", "drop 7"]

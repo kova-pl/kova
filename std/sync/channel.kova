@@ -11,6 +11,7 @@ import std.time.{Deadline}
 
 extern "C" fn keel_vthread_chan_close(channel: i64) -> void
 extern "C" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
+extern "C" fn keel_mpmc_chan_try_recv_status(channel: i64, slot: i64, status: i64) -> bool
 extern "C" fn keel_sync_chan_create_with_permits(capacity: i64) -> i64
 extern "C" fn keel_sync_chan_reserve(
     channel: i64,
@@ -31,6 +32,12 @@ extern "C" fn keel_sync_permit_abort(permit: i64) -> void
 extern "C" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
 extern "C" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
 extern "C" fn keel_sync_chan_destroy(channel: i64) -> void
+
+pub enum TryRecv[T] {
+    Empty,
+    Closed,
+    Value(T),
+}
 
 pub enum SyncErr {
     Closed,
@@ -118,6 +125,10 @@ impl[T] Channel[T] {
     @doc(hidden)
     pub fn create(capacity: i64) -> Channel[T] { return Channel[T].new(capacity) }
 
+    /// Reserve before moving a value: only call permit.send(move value) on Ok.
+    /// A failed reservation leaves the value with the caller. Use reserve_deadline
+    /// to bound the wait for space. Drop or abort an unused permit to release it.
+    /// Closing the channel still allows outstanding permits to deliver.
     pub fn reserve(self) -> Result[SendPermit[T], SyncErr] {
         return self.reserve_deadline(Deadline.none())
     }
@@ -142,6 +153,8 @@ impl[T] Channel[T] {
         return Ok(SendPermit[T] { handle: out })
     }
 
+    /// Legacy consuming send: even on failure the channel destroys the value.
+    /// Use reserve before moving if the caller needs to retain it on rejection.
     pub fn send(self, move value: T) -> Result[void, SyncErr] {
         let slot = channel_pack[T](move value)
         let status = unsafe { keel_sync_chan_send(self.handle, slot) }
@@ -161,6 +174,21 @@ impl[T] Channel[T] {
         return Err(wait_error(status))
     }
 
+    /// Nonblocking probe. An empty channel with an outstanding permit can
+    /// still receive a value after close, so it is not yet Closed.
+    pub fn try_recv_status(self) -> TryRecv[T] {
+        let mut out: i64 = 0
+        let mut status: i32 = 0
+        let slot = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(out))) }
+        let state = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(status))) }
+        if unsafe { keel_mpmc_chan_try_recv_status(self.handle, slot, state) } {
+            if status == 1 { return TryRecv.Value(channel_unpack[T](out)) }
+            return TryRecv.Closed
+        }
+        return TryRecv.Empty
+    }
+
+    /// Returns None for both empty and closed. Use try_recv_status to distinguish them.
     pub fn try_recv(self) -> Option[T] {
         let mut out: i64 = 0
         let slot = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(out))) }
