@@ -651,3 +651,10 @@ set_tests_properties(kova_kov1903_evidence PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 240)
+
+add_test(NAME kova_p1_65_samples
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_joint_acceptance.py" -v Samples)
+set_tests_properties(kova_p1_65_samples PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 300)

@@ -1382,6 +1382,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_contract_ir_wdvc_kov1690
         kova_prod_profile_to_sim_kov1890
         kova_manager_lifecycle_witness
+        kova_p1_65_samples
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
