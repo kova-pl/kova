@@ -1,5 +1,8 @@
 # verify_cmd: cmake -S . -B /tmp/kova-verify -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/kova-verify --target kova && ctest --test-dir /tmp/kova-verify -N -R '^kova_llvm_bridge_abi_tests$'
 
+add_test(NAME kova_bmc_model_v1
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kov1922_bmc_model.py")
+
 # Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
 # Check the diagnostic as well as the exit code so unrelated failures cannot pass.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" [=[
