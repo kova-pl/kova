@@ -478,7 +478,73 @@ fn lia_field_link(flow: LiaManagerFlow, name: String, value: LiaManagerValue, ne
     return flow.fields.len() - 1
 }
 
-fn lia_merge_value(flow: LiaManagerFlow, into: LiaManagerValue, from: LiaManagerValue) -> LiaManagerValue {
+const LIA_MAX_FIELD_DEPTH: i64 = 8
+
+fn lia_collapse_fields(flow: LiaManagerFlow, head: i64, acc: LiaManagerValue) -> LiaManagerValue {
+    let mut out = acc
+    let mut i = head
+    while i >= 0 {
+        let link = flow.fields.index_get(i)
+        let flat = lia_collapse_value(flow, link.value)
+        out = LiaManagerValue {
+            refs: lia_merge_origins(flow, out.refs, flat.refs),
+            managers: lia_merge_origins(flow, out.managers, flat.managers),
+            homes: lia_merge_origins(flow, out.homes, flat.homes),
+            fields: -1,
+        }
+        i = link.next
+    }
+    return out
+}
+
+fn lia_collapse_value(flow: LiaManagerFlow, value: LiaManagerValue) -> LiaManagerValue {
+    let base = LiaManagerValue {
+        refs: value.refs,
+        managers: value.managers,
+        homes: value.homes,
+        fields: -1,
+    }
+    if value.fields < 0 { return base }
+    return lia_collapse_fields(flow, value.fields, base)
+}
+
+fn lia_cap_fields(flow: LiaManagerFlow, head: i64, depth: i64) -> i64 {
+    if head < 0 { return head }
+    let link = flow.fields.index_get(head)
+    let capped_val = lia_cap_field_depth(flow, link.value, depth + 1)
+    let capped_next = lia_cap_fields(flow, link.next, depth)
+    if lia_same_manager_value(capped_val, link.value) && capped_next == link.next {
+        return head
+    }
+    return lia_field_link(flow, link.name, capped_val, capped_next)
+}
+
+fn lia_cap_field_depth(flow: LiaManagerFlow, value: LiaManagerValue, depth: i64) -> LiaManagerValue {
+    if value.fields < 0 { return value }
+    if depth >= LIA_MAX_FIELD_DEPTH {
+        let collapsed = lia_collapse_fields(flow, value.fields, LiaManagerValue {})
+        let head = flow.fields.index_get(value.fields)
+        if head.next < 0 && head.name == "*" && lia_same_manager_value(head.value, collapsed) {
+            return value
+        }
+        return LiaManagerValue {
+            refs: value.refs,
+            managers: value.managers,
+            homes: value.homes,
+            fields: lia_field_link(flow, "*", collapsed, -1),
+        }
+    }
+    let capped = lia_cap_fields(flow, value.fields, depth)
+    if capped == value.fields { return value }
+    return LiaManagerValue {
+        refs: value.refs,
+        managers: value.managers,
+        homes: value.homes,
+        fields: capped,
+    }
+}
+
+fn lia_merge_value_inner(flow: LiaManagerFlow, into: LiaManagerValue, from: LiaManagerValue) -> LiaManagerValue {
     let mut fields = into.fields
     if fields < 0 {
         fields = from.fields
@@ -488,7 +554,7 @@ fn lia_merge_value(flow: LiaManagerFlow, into: LiaManagerValue, from: LiaManager
             let link = flow.fields.index_get(i)
             // C++ creates a map entry even if merging an empty value.
             let prior = lia_field_find(flow, fields, link.name) ?? { LiaManagerValue {} }
-            fields = lia_field_set(flow, fields, link.name, lia_merge_value(flow, prior, link.value))
+            fields = lia_field_set(flow, fields, link.name, lia_merge_value_inner(flow, prior, link.value))
             i = link.next
         }
     }
@@ -497,6 +563,10 @@ fn lia_merge_value(flow: LiaManagerFlow, into: LiaManagerValue, from: LiaManager
         managers: lia_merge_origins(flow, into.managers, from.managers),
         homes: lia_merge_origins(flow, into.homes, from.homes), fields: fields,
     }
+}
+
+fn lia_merge_value(flow: LiaManagerFlow, into: LiaManagerValue, from: LiaManagerValue) -> LiaManagerValue {
+    return lia_cap_field_depth(flow, lia_merge_value_inner(flow, into, from), 0)
 }
 
 fn lia_append_origins(flow: LiaManagerFlow, head: i64, name: String) -> i64 {

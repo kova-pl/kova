@@ -1373,6 +1373,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_driver_inspect_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
+        kova_cgu_shard_direct_fallback
         kova_rt_abi_parity_checker
         kova_llvm_bridge_abi_tests
         kova_llvm_bridge_worker_cache
