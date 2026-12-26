@@ -1,6 +1,9 @@
 """Regression tests for LSP multiline semantic tokens, indexed batch queries, and dep-graph pruning."""
 
+import json
 import os
+import selectors
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -26,6 +29,70 @@ def _decode_semantic_tokens(data):
         col = dc if dl else col + dc
         tokens.append((line, col, size, kind, flags))
     return tokens
+
+
+
+def _read_lsp_frame(proc, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    fd = proc.stdout.fileno()
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    try:
+        header = b""
+        while b"\r\n\r\n" not in header:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out waiting for LSP header; partial={header!r}")
+            if not sel.select(rem):
+                raise TimeoutError(f"Timed out waiting for LSP header; partial={header!r}")
+            ch = os.read(fd, 1)
+            if not ch:
+                raise EOFError(f"Unexpected EOF reading LSP header; partial={header!r}")
+            header += ch
+        length = None
+        for line in header.decode("ascii").split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+        if length is None:
+            raise ValueError(f"Missing Content-Length header: {header!r}")
+        body = b""
+        while len(body) < length:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out waiting for LSP body ({len(body)}/{length})")
+            if not sel.select(rem):
+                raise TimeoutError(f"Timed out waiting for LSP body ({len(body)}/{length})")
+            chunk = os.read(fd, length - len(body))
+            if not chunk:
+                raise EOFError(f"Unexpected EOF reading LSP body ({len(body)}/{length})")
+            body += chunk
+        return json.loads(body.decode("utf-8"))
+    finally:
+        sel.close()
+
+
+def _send_lsp(proc, frame: bytes):
+    proc.stdin.write(frame)
+    proc.stdin.flush()
+
+
+def _cold_open_diagnostics(directory, docs):
+    """Run a fresh cold LSP session and return {uri: diagnostics} for all open docs."""
+    session = lsp_frame("initialize", request_id=1, params={}) + lsp_frame("initialized", params={})
+    for uri, version, text in docs:
+        session += lsp_frame("textDocument/didOpen", params={
+            "textDocument": {"uri": uri, "version": version, "languageId": "kova", "text": text}
+        })
+    session += lsp_frame("shutdown", request_id=2) + lsp_frame("exit")
+    result = subprocess.run([COMPILER, "lsp"], input=session, cwd=directory,
+                            capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stderr.decode("utf-8")[-8000:]
+    latest = {}
+    for msg in lsp_responses(result.stdout):
+        if msg.get("method") == "textDocument/publishDiagnostics":
+            params = msg["params"]
+            latest[params["uri"]] = params["diagnostics"]
+    return latest
 
 
 class LspBatchMultilineAndPruningTests(unittest.TestCase):
@@ -295,6 +362,196 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
                 last_main,
             )
 
+
+    def test_symlink_retarget_and_delete_didchange_didclose_cold_warm_equivalence(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("os.symlink not available")
+        v1_src = "package demo\nfn main() -> i64 { return 1 }\n"
+        v2_err_src = "package demo\nimport nonexistent_symlink_dep\nfn main() -> i64 { return 0 }\n"
+        for mode in ("retarget", "delete"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix=f"kova-lsp-symlink-{mode}-") as directory:
+                d = Path(directory)
+                target_a = d / "target_a.kova"
+                target_b = d / "target_b.kova"
+                link = d / "link.kova"
+                target_a.write_text(v1_src, encoding="utf-8")
+                target_b.write_text("package demo\nfn main() -> i64 { return 2 }\n", encoding="utf-8")
+                os.symlink(target_a, link)
+                link_uri = link.as_uri()
+
+                proc = subprocess.Popen(
+                    [COMPILER, "lsp"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=directory,
+                )
+                try:
+                    _send_lsp(proc, lsp_frame("initialize", request_id=1, params={}))
+                    init_reply = _read_lsp_frame(proc)
+                    self.assertEqual(init_reply.get("id"), 1)
+                    _send_lsp(proc, lsp_frame("initialized", params={}))
+                    _send_lsp(proc, lsp_frame("textDocument/didOpen", params={
+                        "textDocument": {"uri": link_uri, "version": 1, "languageId": "kova", "text": v1_src}
+                    }))
+                    open_pub = _read_lsp_frame(proc)
+                    self.assertEqual(open_pub.get("method"), "textDocument/publishDiagnostics")
+                    self.assertEqual(open_pub["params"]["uri"], link_uri)
+                    self.assertEqual(open_pub["params"]["version"], 1)
+                    self.assertEqual(open_pub["params"]["diagnostics"], [])
+
+                    # Mutate the symlink while the document remains open
+                    link.unlink()
+                    if mode == "retarget":
+                        os.symlink(target_b, link)
+
+                    _send_lsp(proc, lsp_frame("textDocument/didChange", params={
+                        "textDocument": {"uri": link_uri, "version": 2},
+                        "contentChanges": [{"text": v2_err_src}],
+                    }))
+                    change_pub = _read_lsp_frame(proc)
+                    self.assertEqual(change_pub.get("method"), "textDocument/publishDiagnostics")
+                    self.assertEqual(change_pub["params"]["uri"], link_uri)
+                    self.assertEqual(change_pub["params"]["version"], 2)
+                    warm_diags = change_pub["params"]["diagnostics"]
+                    self.assertTrue(
+                        any(diag.get("code") == "E0151" for diag in warm_diags),
+                        f"expected E0151 after symlink {mode} didChange, got: {warm_diags}",
+                    )
+
+                    # Cold vs Warm strict equivalence on identical post-mutation state
+                    cold_map = _cold_open_diagnostics(directory, [(link_uri, 2, v2_err_src)])
+                    self.assertEqual(warm_diags, cold_map[link_uri])
+
+                    # didClose must still match the open document and clear diagnostics to []
+                    _send_lsp(proc, lsp_frame("textDocument/didClose", params={
+                        "textDocument": {"uri": link_uri}
+                    }))
+                    close_pub = _read_lsp_frame(proc)
+                    self.assertEqual(close_pub.get("method"), "textDocument/publishDiagnostics")
+                    self.assertEqual(close_pub["params"]["uri"], link_uri)
+                    self.assertEqual(close_pub["params"]["diagnostics"], [])
+
+                    _send_lsp(proc, lsp_frame("shutdown", request_id=2))
+                    shut_reply = _read_lsp_frame(proc)
+                    self.assertEqual(shut_reply.get("id"), 2)
+                    _send_lsp(proc, lsp_frame("exit"))
+                    rc = proc.wait(timeout=30)
+                    stderr = proc.stderr.read().decode("utf-8", errors="replace")
+                    self.assertEqual(rc, 0, stderr[-8000:])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+
+    def test_unopened_file_semantic_query_preserves_diag_broadcast_and_clears_e0151_cold_warm_equivalence(self):
+        ind_v1 = "package ind\nfn a() -> i64 { return 1 }\n"
+        ind_v2 = "package ind\nfn a() -> i64 { return 2 }\n"
+        ind_v3 = "package ind\nfn a() -> i64 { return 3 }\n"
+        main_src = "package app\nimport helper\nfn main() -> i64 { return val() }\n"
+        helper_src = "package helper\npub fn val() -> i64 { return 42 }\n"
+
+        with tempfile.TemporaryDirectory(prefix="kova-lsp-unopened-query-diag-") as directory:
+            d = Path(directory)
+            f_ind = d / "ind.kova"
+            f_main = d / "main.kova"
+            f_helper = d / "helper.kova"
+            f_ind.write_text(ind_v1, encoding="utf-8")
+            f_main.write_text(main_src, encoding="utf-8")
+            ind_uri = f_ind.as_uri()
+            main_uri = f_main.as_uri()
+            helper_uri = f_helper.as_uri()
+
+            proc = subprocess.Popen(
+                [COMPILER, "lsp"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=directory,
+            )
+            try:
+                _send_lsp(proc, lsp_frame("initialize", request_id=1, params={}))
+                self.assertEqual(_read_lsp_frame(proc).get("id"), 1)
+                _send_lsp(proc, lsp_frame("initialized", params={}))
+
+                # Open ind.kova -> 1 publish
+                _send_lsp(proc, lsp_frame("textDocument/didOpen", params={
+                    "textDocument": {"uri": ind_uri, "version": 1, "languageId": "kova", "text": ind_v1}
+                }))
+                pub_ind = _read_lsp_frame(proc)["params"]
+                self.assertEqual(pub_ind["uri"], ind_uri)
+                self.assertEqual(pub_ind["diagnostics"], [])
+
+                # Open main.kova while helper.kova is absent -> 2 publishes, main has E0151
+                _send_lsp(proc, lsp_frame("textDocument/didOpen", params={
+                    "textDocument": {"uri": main_uri, "version": 1, "languageId": "kova", "text": main_src}
+                }))
+                open_pubs = [_read_lsp_frame(proc)["params"], _read_lsp_frame(proc)["params"]]
+                open_by_uri = {p["uri"]: p["diagnostics"] for p in open_pubs}
+                self.assertEqual(open_by_uri[ind_uri], [])
+                self.assertTrue(
+                    any(diag.get("code") == "E0151" for diag in open_by_uri[main_uri]),
+                    f"expected E0151 before helper.kova exists, got: {open_by_uri[main_uri]}",
+                )
+
+                # Create helper.kova on disk (unopened) and issue a semantic query on it.
+                # This rebuilds the package graph in QueryDb without broadcasting diagnostics.
+                f_helper.write_text(helper_src, encoding="utf-8")
+                _send_lsp(proc, lsp_frame("textDocument/hover", request_id=2, params={
+                    "textDocument": {"uri": helper_uri},
+                    "position": {"line": 1, "character": 8},
+                }))
+                hover_reply = _read_lsp_frame(proc)
+                self.assertEqual(hover_reply.get("id"), 2)
+                self.assertNotIn("error", hover_reply)
+
+                # Body-only edit on unrelated ind.kova MUST NOT prune main.kova because
+                # diagnostic broadcast state is still dirty after the unopened-file graph rebuild.
+                _send_lsp(proc, lsp_frame("textDocument/didChange", params={
+                    "textDocument": {"uri": ind_uri, "version": 2},
+                    "contentChanges": [{"text": ind_v2}],
+                }))
+                after_pubs = [_read_lsp_frame(proc)["params"], _read_lsp_frame(proc)["params"]]
+                after_by_uri = {p["uri"]: p["diagnostics"] for p in after_pubs}
+                self.assertEqual(sorted(after_by_uri.keys()), sorted([ind_uri, main_uri]))
+                self.assertEqual(after_by_uri[ind_uri], [])
+                self.assertEqual(after_by_uri[main_uri], [])
+
+                # Cold vs Warm strict equivalence for every open document
+                cold_map = _cold_open_diagnostics(directory, [
+                    (ind_uri, 2, ind_v2),
+                    (main_uri, 1, main_src),
+                ])
+                self.assertEqual(after_by_uri, cold_map)
+
+                # Subsequent body-only edit on ind.kova resumes pruning (only 1 publish before shutdown reply)
+                _send_lsp(proc, lsp_frame("textDocument/didChange", params={
+                    "textDocument": {"uri": ind_uri, "version": 3},
+                    "contentChanges": [{"text": ind_v3}],
+                }))
+                _send_lsp(proc, lsp_frame("shutdown", request_id=3))
+                pruned_pub = _read_lsp_frame(proc)
+                self.assertEqual(pruned_pub.get("method"), "textDocument/publishDiagnostics")
+                self.assertEqual(pruned_pub["params"]["uri"], ind_uri)
+                self.assertEqual(pruned_pub["params"]["version"], 3)
+                self.assertEqual(pruned_pub["params"]["diagnostics"], [])
+                shut_reply = _read_lsp_frame(proc)
+                self.assertEqual(shut_reply.get("id"), 3)
+
+                _send_lsp(proc, lsp_frame("exit"))
+                rc = proc.wait(timeout=30)
+                stderr = proc.stderr.read().decode("utf-8", errors="replace")
+                self.assertEqual(rc, 0, stderr[-8000:])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
 
 if __name__ == "__main__":
     unittest.main()

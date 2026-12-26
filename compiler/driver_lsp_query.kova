@@ -171,6 +171,7 @@ pub struct LspQueryEngine {
     file_streams: DomainVec[LspFileStreamSlot],
     file_metas: DomainVec[LspFileMetaSlot],
     graph_dirty: DomainVec[bool], // 1-element mutable flag box
+    diag_sync_dirty: DomainVec[bool], // 1-element mutable flag box: cleared only after full diagnostic broadcast
     last_metrics_box: DomainVec[LspQueryMetrics], // 1-element mutable box
     pkg_in_cycle: DomainVec[bool],
     pkg_cycle_msg: DomainVec[String],
@@ -180,6 +181,8 @@ impl LspQueryEngine {
     pub fn new() -> LspQueryEngine {
         let dirty = DomainVec[bool].with_capacity(1)
         dirty.push(true)
+        let diag_dirty = DomainVec[bool].with_capacity(1)
+        diag_dirty.push(true)
         let mbox = DomainVec[LspQueryMetrics].with_capacity(1)
         mbox.push(LspQueryMetrics.zero())
         return LspQueryEngine {
@@ -187,6 +190,7 @@ impl LspQueryEngine {
             file_streams: DomainVec[LspFileStreamSlot].with_capacity(16),
             file_metas: DomainVec[LspFileMetaSlot].with_capacity(16),
             graph_dirty: dirty,
+            diag_sync_dirty: diag_dirty,
             last_metrics_box: mbox,
             pkg_in_cycle: DomainVec[bool].with_capacity(16),
             pkg_cycle_msg: DomainVec[String].with_capacity(16),
@@ -211,6 +215,7 @@ impl LspQueryEngine {
         self.file_streams.destroy()
         self.file_metas.destroy()
         self.graph_dirty.destroy()
+        self.diag_sync_dirty.destroy()
         self.last_metrics_box.destroy()
         self.pkg_in_cycle.destroy()
         self.pkg_cycle_msg.destroy()
@@ -238,8 +243,17 @@ impl LspQueryEngine {
         return self.graph_dirty.index_get(0)
     }
 
+    pub fn is_diag_sync_dirty(self) -> bool {
+        return self.diag_sync_dirty.index_get(0)
+    }
+
+    pub fn mark_diag_synced(self) -> void {
+        let mut dsd = self.diag_sync_dirty
+        dsd.index_set(0, false)
+    }
+
     pub fn affected_paths_for(self, path: String) -> Option[DomainVec[String]] {
-        if self.is_graph_dirty() || str_eq(path, "") { return None }
+        if self.is_graph_dirty() || self.is_diag_sync_dirty() || str_eq(path, "") { return None }
         let Some(fid) = self.db.file_by_path.get(path) else { return None }
         let fidx = qdb_i64(fid)
         if fidx < 0 || fidx >= self.file_metas.len() { return None }
@@ -278,6 +292,10 @@ impl LspQueryEngine {
     fn set_graph_dirty(self, dirty: bool) -> void {
         let mut gd = self.graph_dirty
         gd.index_set(0, dirty)
+        if dirty {
+            let mut dsd = self.diag_sync_dirty
+            dsd.index_set(0, true)
+        }
     }
 
     fn is_pkg_in_cycle(self, pkg_id: u32) -> bool {
