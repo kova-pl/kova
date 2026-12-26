@@ -759,24 +759,13 @@ fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
     return select_block(a, span, stmts, dispatch)
 }
 
-// A parenthesized literal expression such as (4.0 / 3.0) can acquire
-// its precision from the other operand, just like a single float literal.
-fn hir_float_literals(hir: TypedHir, id: ExprId) -> bool {
-    let e = hir.exprs.index_get(hir_i64(id))
-    if e.kind == HIR_EXPR_FLOAT { return true }
-    return e.kind == HIR_EXPR_BINARY && hir.pool.is_float(e.type_id) &&
-        hir_float_literals(hir, e.data1) && hir_float_literals(hir, e.data2)
-}
-
-fn hir_set_literal_precision(hir: TypedHir, id: ExprId, ty: TypeId) {
-    let mut e = hir.exprs.index_get(hir_i64(id))
-    if e.kind == HIR_EXPR_BINARY {
-        hir_set_literal_precision(hir, e.data1, ty)
-        hir_set_literal_precision(hir, e.data2, ty)
+fn hir_numeric_literal_tree(arena: AstArena, id: u32) -> bool {
+    let node = arena.node(id)
+    if node.kind == AST_EXPR_UNARY && hir_i64(node.data0) == TOK_MINUS { return hir_numeric_literal_tree(arena, node.data1) }
+    if node.kind == AST_EXPR_BINARY {
+        return hir_numeric_literal_tree(arena, node.data1) && hir_numeric_literal_tree(arena, node.data2)
     }
-    e.type_id = ty
-    let mut exprs = hir.exprs
-    exprs.index_set(hir_i64(id), e)
+    return (node.kind == AST_EXPR_INT && node.data1 == 0) || node.kind == AST_EXPR_FLOAT
 }
 
 fn meta_arg(arena: AstArena, node: AstNode, index: u32) -> u32 {
@@ -1380,6 +1369,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     hir.diags.error("E0202", node.span, "integer literal out of range for its suffix")
                 }
             }
+        } else {
+            let parsed = hir_parse_int_literal_128(raw)
+            if !parsed.ok || !hir_integer_fits(hir_literal_magnitude(parsed), false, tid, ctx.target) {
+                hir.diags.error("E0202", node.span, "integer literal out of range for " + hir.pool.canonical_type_key(tid))
+            }
         }
         let eid = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, tid, node.span, sym, 0, 0, 0)
         return (eid, st)
@@ -1613,6 +1607,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 else if expected != HIR_NONE && hir.pool.is_int(expected) { expected } else { HIR_TID_I64 }
             let raw = arena.str_at(lit.data0)
             let parsed = hir_parse_int_literal_128(raw)
+            if tid != HIR_NONE && (!parsed.ok || !hir_integer_fits(hir_literal_magnitude(parsed), true, tid, ctx.target)) {
+                hir.diags.error("E0202", node.span, "integer literal out of range for " + hir.pool.canonical_type_key(tid))
+                return (hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, tid, node.span, hir.pool.intern_sym(raw), 0, 0, 0), st)
+            }
             if tid != HIR_NONE && parsed.ok && hir_literal_is_signed_min(hir_literal_magnitude(parsed), tid, ctx.target) {
                 let sym = hir.pool.intern_sym(raw)
                 let magnitude = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, tid, node.span, sym, 0, 0, 0)
@@ -1744,44 +1742,20 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let eid = hir.alloc_expr(HIR_EXPR_CATCH, HIR_EFLAG_NONE, res_ty, node.span, lhs, rhs, err_lid, 0)
             return (eid, st2)
         }
-        let lhs_ast_n = arena.node(node.data1)
-        let rhs_ast_n = arena.node(node.data2)
         let is_shift = op == TOK_SHL || op == TOK_SHR
-        let lhs_is_lit = (lhs_ast_n.kind == AST_EXPR_INT && lhs_ast_n.data1 == 0) || lhs_ast_n.kind == AST_EXPR_FLOAT
-        let rhs_is_lit = (rhs_ast_n.kind == AST_EXPR_INT && rhs_ast_n.data1 == 0) || rhs_ast_n.kind == AST_EXPR_FLOAT
-        let lhs_exp = if op == TOK_ANDAND || op == TOK_OROR { HIR_TID_BOOL }
-            else if lhs_is_lit && expected != HIR_NONE && (hir.pool.is_int(expected) || hir.pool.is_float(expected)) { expected }
+        let lhs_is_lit = hir_numeric_literal_tree(arena, node.data1)
+        let reverse = !is_shift && lhs_is_lit && !hir_numeric_literal_tree(arena, node.data2)
+        let first_exp = if op == TOK_ANDAND || op == TOK_OROR { HIR_TID_BOOL }
+            else if lhs_is_lit && !reverse && expected != HIR_NONE && (hir.pool.is_int(expected) || hir.pool.is_float(expected)) { expected }
             else { HIR_NONE }
-        let (lhs, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data1, lhs_exp)
-        let mut lty = hir.exprs.index_get(hir_i64(lhs)).type_id
-        let rhs_exp = if op == TOK_ANDAND || op == TOK_OROR { HIR_TID_BOOL }
-            else if is_shift || (lhs_is_lit && !rhs_is_lit) { HIR_NONE }
-            else { lty }
-        let (rhs, st2) = check_expr(arena, stream_opt, hir, ctx, st1, node.data2, rhs_exp)
-        let mut rty = hir.exprs.index_get(hir_i64(rhs)).type_id
-        if !is_shift && lhs_is_lit && !rhs_is_lit && ((lhs_ast_n.kind == AST_EXPR_INT && hir.pool.is_int(rty)) || (lhs_ast_n.kind == AST_EXPR_FLOAT && hir.pool.is_float(rty))) {
-            let mut lex = hir.exprs.index_get(hir_i64(lhs))
-            lex.type_id = rty
-            let mut es = hir.exprs
-            es.index_set(hir_i64(lhs), lex)
-            lty = rty
-        }
-        if !is_shift && rhs_is_lit && !lhs_is_lit && ((rhs_ast_n.kind == AST_EXPR_INT && hir.pool.is_int(lty)) || (rhs_ast_n.kind == AST_EXPR_FLOAT && hir.pool.is_float(lty))) {
-            let mut rex = hir.exprs.index_get(hir_i64(rhs))
-            rex.type_id = lty
-            let mut es = hir.exprs
-            es.index_set(hir_i64(rhs), rex)
-            rty = lty
-        }
-        if lty != rty && hir.pool.is_float(lty) && hir.pool.is_float(rty) {
-            if hir_float_literals(hir, lhs) {
-                hir_set_literal_precision(hir, lhs, rty)
-                lty = rty
-            } else if hir_float_literals(hir, rhs) {
-                hir_set_literal_precision(hir, rhs, lty)
-                rty = lty
-            }
-        }
+        let (first, st1) = check_expr(arena, stream_opt, hir, ctx, st, if reverse { node.data2 } else { node.data1 }, first_exp)
+        let first_type = hir.exprs.index_get(hir_i64(first)).type_id
+        let second_exp = if is_shift { HIR_NONE } else { first_type }
+        let (second, st2) = check_expr(arena, stream_opt, hir, ctx, st1, if reverse { node.data1 } else { node.data2 }, second_exp)
+        let lhs = if reverse { second } else { first }
+        let rhs = if reverse { first } else { second }
+        let lty = hir.exprs.index_get(hir_i64(lhs)).type_id
+        let rty = hir.exprs.index_get(hir_i64(rhs)).type_id
         let is_ord = op == 60 || op == 62 || op == TOK_LE || op == TOK_GE
         let is_cmp = op == TOK_EQEQ || op == TOK_NE || is_ord
         let is_log = op == TOK_ANDAND || op == TOK_OROR
@@ -1802,7 +1776,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     "` vs `" + hir.pool.canonical_type_key(rty) + "`")
             }
         } else if !hir.pool.types_compatible(lty, rty) {
-            hir.diags.error("E0202", node.span,
+            hir.diags.error("E0202", arena.node(node.data2).span,
                 "binary operator operand type mismatch: `" + hir.pool.canonical_type_key(lty) +
                 "` vs `" + hir.pool.canonical_type_key(rty) + "`")
         } else if is_ord && !hir.pool.is_error_or_unknown(lty) && !hir.pool.is_error_or_unknown(rty) {
