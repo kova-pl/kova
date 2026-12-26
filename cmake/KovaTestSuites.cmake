@@ -1182,6 +1182,13 @@ add_test(NAME kova_m24_combined_e2e_mem
 set_tests_properties(kova_m24_combined_e2e_mem PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
 
+add_test(NAME kova_kov2018_qualified_imports_migration
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/qualified-imports-migration)
+set_tests_properties(kova_kov2018_qualified_imports_migration PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1791_borrowed_match_drop
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
 set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
