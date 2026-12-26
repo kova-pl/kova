@@ -163,14 +163,47 @@ class Joint(Acceptance):
         self.assertEqual(page["solver_available"], bool(report["solver"]))
         self.assertEqual(page["export_only"], report["scope"]["export_only"])
 
-    def test_oversized_path(self):
+    def long_path_folder(self):
         # Exercise a long UTF-8 path without requiring Windows long-path support.
         folder = self.work
         if os.name != "nt":
             for _ in range(4):
                 folder /= "目录" * 25
             folder.mkdir(parents=True)
-        source = folder / "pending.kova"
+        return folder
+
+    @unittest.skipUnless(Z3, "counterexample requires Z3")
+    def test_failure_with_skipped_target(self):
+        for folder in dict.fromkeys((self.work, self.long_path_folder())):
+            with self.subTest(folder=folder):
+                pending = folder / "pending.kova"
+                broken = folder / "broken.kova"
+                pending.write_text(
+                    "package mixed\n@ensures(r => r == n)\n"
+                    "pub fn pending[T](_tag: T, n: i64) -> i64 { return n }\n",
+                    encoding="utf-8")
+                broken.write_text(
+                    "package mixed\n\n@ensures(r => r == x)\n"
+                    "pub fn wrong(x: i64) -> i64 { return 0 }\n", encoding="utf-8")
+                _, report, (page,) = self.formats("verify", *SOLVER, pending, broken, code=10)
+                self.assertEqual(page["verdict"], "FAILED")
+                failed = next(r for r in report["results"] if r["status"] == "failed")
+                skipped, = report["skipped_targets"]
+                self.assertEqual(page["skipped"], skipped["function"])
+                for key in ("function", "goal"):
+                    self.assertEqual(page[key], failed[key])
+                self.assertEqual(page["loc"], page["file"] + ":{line}:{col}".format(**failed))
+                if folder == self.work:
+                    self.assertEqual(page["loc"], "{file}:{line}:{col}".format(**failed))
+                    self.assertEqual(page["skipped_loc"], "{file}:{line}:{col}".format(**skipped))
+                else:
+                    self.assert_bounded_page(report, page)
+                    self.assertTrue(page["file"].endswith(broken.name))
+                    self.assertTrue(page["skipped_loc"].endswith(
+                        pending.name + ":{line}:{col}".format(**skipped)))
+
+    def test_oversized_path(self):
+        source = self.long_path_folder() / "pending.kova"
         name = "pending_" + ("x" * 900 if os.name == "nt" else "generic")
         source.write_text(self.rules.read_text(encoding="utf-8") +
                           f"\n@ensures(r => r == n)\npub fn {name}[T](_tag: T, n: i64) -> i64 {{ return n }}\n",
