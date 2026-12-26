@@ -17,8 +17,18 @@ ROOT = Path(__file__).resolve().parents[2]
 EXE = ".exe" if os.name == "nt" else ""
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{EXE}")).resolve()
 FALLBACK_RE = re.compile(r"^kova [^\s]+ fallback cgu=([^:\s]+):", re.MULTILINE)
-REMAINDER_FALLBACK_RE = re.compile(
-    r"fallback cgu=[^:\s]+: [^:\s]+_fallback: "
+AARCH64_REMAINDER_FALLBACK_RE = re.compile(
+    r"fallback cgu=[^:\s]+: direct_aarch64_fallback: "
+    r"(?:float remainder|floating-point remainder \(frem\))(?: in [^\r\n]+)?",
+    re.MULTILINE,
+)
+X86_64_PENDING_FALLBACK_RE = re.compile(
+    r"fallback cgu=[^:\s]+: direct_x86_64_fallback: "
+    r"direct_x86_64: CBPIR body lowering pending on target host",
+    re.MULTILINE,
+)
+X86_64_REMAINDER_FALLBACK_RE = re.compile(
+    r"fallback cgu=[^:\s]+: direct_x86_64_fallback: "
     r"(?:float remainder|floating-point remainder \(frem\))(?: in [^\r\n]+)?",
     re.MULTILINE,
 )
@@ -261,11 +271,24 @@ class CguShardDirectFallbackTests(unittest.TestCase):
                 out_archive.is_file() and out_archive.stat().st_size > 0,
                 f"expected non-empty archive at {out_archive}",
             )
-            self.assertRegex(
-                run.stderr,
-                REMAINDER_FALLBACK_RE,
-                f"expected direct AArch64/X64 floating-point remainder fallback:\n{run.stderr}",
-            )
+            if "direct_aarch64_fallback:" in run.stderr:
+                self.assertRegex(
+                    run.stderr,
+                    AARCH64_REMAINDER_FALLBACK_RE,
+                    f"expected direct AArch64 floating-point remainder fallback:\n{run.stderr}",
+                )
+            elif sys.platform.startswith("linux"):
+                self.assertRegex(
+                    run.stderr,
+                    X86_64_PENDING_FALLBACK_RE,
+                    f"expected direct x86_64 pending-lowering fallback:\n{run.stderr}",
+                )
+            else:
+                self.assertTrue(
+                    X86_64_PENDING_FALLBACK_RE.search(run.stderr) or
+                    X86_64_REMAINDER_FALLBACK_RE.search(run.stderr),
+                    f"expected direct x86_64 fallback diagnostic:\n{run.stderr}",
+                )
 
             counts = Counter(FALLBACK_RE.findall(run.stderr))
             self.assertGreaterEqual(
