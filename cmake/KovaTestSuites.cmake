@@ -1347,6 +1347,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_verify_z3_tests
         kova_verify_v2_tests
         kova_verify_honesty_tests
+        kova_kov1900_budget
         kova_kov1899_retry
         kova_kov1897_outcomes
         kova_kov1897_channel
