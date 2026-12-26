@@ -1,0 +1,55 @@
+package dwu.ownership
+
+import std.collections.{Vec}
+import std.sync.{LockSlot}
+import std.iter.generic
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@unique
+struct Tracked {
+    id: i64,
+    drops: LockSlot[i64],
+}
+
+impl Drop for Tracked {
+    fn drop(move self) -> void {
+        self.drops.set(self.drops.get() + 1)
+    }
+}
+
+@io
+fn trial(total: i64, limit: i64) -> void {
+    let drops = LockSlot[i64].new(0)
+    let mut values = Vec[Tracked].with_capacity(total)
+    for index in 0..total {
+        values.push(Tracked { id: index, drops: drops })
+    }
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut stream = from_vec[Tracked](move values)
+    let mut pulls = 0
+    let mut moves = 0
+    while pulls < limit {
+        pulls += 1
+        match stream.next() {
+            Some(move item) => {
+                assert(item.id == moves)
+                moves += 1
+                drop(move item)
+            },
+            None => { break },
+        }
+    }
+    if limit == 2 { drop(move stream) }
+    let alloc = unsafe { keel_rt_audit_alloc_total() } - before
+    let count = drops.get()
+    println(f"vec,{total},{limit},{pulls},0,{moves},{alloc},{count}")
+}
+
+@io
+pub fn main() -> i64 {
+    for total in [0, 1, 4096] {
+        for limit in [0, 1, 10, 4097, 2] { trial(total, limit) }
+    }
+    return 0
+}

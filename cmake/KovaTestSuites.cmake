@@ -62,11 +62,20 @@ with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
     output = result.stdout + result.stderr
     assert result.returncode == 1 and "out of range for usize" in output, output
 ]=])
+add_test(NAME kova_eq_cmp_hash_baseline COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_SOURCE_DIR}/tests/kov2054/baseline.py" "${_keel_public_exe}")
+set_tests_properties(kova_eq_cmp_hash_baseline PROPERTIES TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
+
 add_test(NAME kova_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
 # These intentional failures cannot publish a check snapshot.
 set_tests_properties(kova_bc04_numeric_rejections PROPERTIES TIMEOUT 120
     ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
+
+add_test(NAME kova_kov2065_construction_storage
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/cli/test_kov2065.py" "${_keel_public_exe}")
+set_tests_properties(kova_kov2065_construction_storage PROPERTIES
+    TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 
 # Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
 # codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
@@ -584,6 +593,7 @@ endif()
 
 set(_keel_parallel_migrated_l3_suites
     build_system doc_tool ephemeral_probe governance_cli lint_check llvm_perf
+    positional_call_labels
     obs_agent_stream obs_manifest_gov runtime wasm_size_timings wasm_split)
 if(KEEL_SPLIT_SLOW_CTESTS)
     list(REMOVE_ITEM _keel_parallel_migrated_l3_suites build_system lint_check)
@@ -1219,9 +1229,23 @@ set_tests_properties(kova_nominal_identity_layout PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2077_match_evolution
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2077_match_evolution.py)
+set_tests_properties(kova_kov2077_match_evolution PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1791_borrowed_match_drop
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
 set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov2097_collection_cost
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2097_collection_cost.py)
+set_tests_properties(kova_kov2097_collection_cost PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
@@ -1240,6 +1264,13 @@ set_tests_properties(kova_kov1896_closure_capture_escape PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2045_text_baseline
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2045_text_baseline.py)
+set_tests_properties(kova_kov2045_text_baseline PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov1792_borrowed_escapes
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1792_borrowed_escapes.py)
 set_tests_properties(kova_kov1792_borrowed_escapes PROPERTIES
@@ -1250,6 +1281,13 @@ set_tests_properties(kova_kov1792_borrowed_escapes PROPERTIES
 add_test(NAME kova_iter_inference_baseline
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/iter-inference-baseline)
 set_tests_properties(kova_iter_inference_baseline PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov1977_construction_bypass_matrix
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/construction-bypass-matrix)
+set_tests_properties(kova_kov1977_construction_bypass_matrix PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
@@ -1360,6 +1398,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1796_sync_hof_recursion
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
+        kova_kov2077_match_evolution
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov1791_1792_borrow_drop_runtime

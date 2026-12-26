@@ -1,0 +1,53 @@
+package dwu.counting
+
+import std.iter.generic
+import std.sync.{LockSlot}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+struct Counting {
+    index: i64,
+    total: i64,
+    pulls: LockSlot[i64],
+}
+
+impl Iterator for Counting {
+    type Item = i64
+    pub fn next(mut self) -> Option[i64] {
+        self.pulls.set(self.pulls.get() + 1)
+        if self.index >= self.total { return None }
+        self.index += 1
+        return Some(self.index)
+    }
+}
+
+@io
+fn trial(total: i64, limit: i64) -> void {
+    let pulls = LockSlot[i64].new(0)
+    let calls = LockSlot[i64].new(0)
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut stream = map[i64, i64, Counting](Counting { index: 0, total: total, pulls: pulls }, |value| {
+        calls.set(calls.get() + 1)
+        return value
+    })
+    let mut seen = 0
+    while seen < limit {
+        match stream.next() {
+            Some(value) => { seen += 1 },
+            None => { break },
+        }
+    }
+    if limit == 2 { drop(move stream) }
+    let alloc = unsafe { keel_rt_audit_alloc_total() } - before
+    let attempts = pulls.get()
+    let callbacks = calls.get()
+    println(f"map,{total},{limit},{attempts},{callbacks},0,{alloc},0")
+}
+
+@io
+pub fn main() -> i64 {
+    for total in [0, 1, 4096] {
+        for limit in [0, 1, 10, 4097, 2] { trial(total, limit) }
+    }
+    return 0
+}
