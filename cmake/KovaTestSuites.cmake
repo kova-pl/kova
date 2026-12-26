@@ -1195,6 +1195,11 @@ add_test(NAME kova_herd7_aarch64_env_lock
 set_tests_properties(kova_herd7_aarch64_env_lock PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
 
+add_test(NAME kova_herd7_atomic_litmus
+    COMMAND "${Python3_EXECUTABLE}" -B tests/herd7/atomic/test_herd7_atomic_litmus.py)
+set_tests_properties(kova_herd7_atomic_litmus PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+
 add_test(NAME kova_sim_bounded_conc_cancel
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_sim_bounded_conc_cancel.py)
 set_tests_properties(kova_sim_bounded_conc_cancel PROPERTIES
@@ -1437,6 +1442,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
         kova_host_test_runner_tests
+        kova_herd7_atomic_litmus
         kova_dev_tests
         kova_inspect_profile_tests
         kova_obs_profile_cli_tests
