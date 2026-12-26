@@ -315,23 +315,143 @@ impl BigUint {
             let remainder = quotient.div_small(builtin.to[u64](divisor.word(0)))
             return Ok((quotient.normalize(), BigUint.from_u64(builtin.to[u64](remainder))))
         }
-        let mut quotient = BigUint.try_with_len(self.count - divisor.count + 1)?
-        let mut remainder = BigUint.zero()
-        let mut i = self.bit_len()
-        while i > 0 {
-            i -= 1
-            if !remainder.try_mul_add_small(2, builtin.to[u64](self.bit(i))) {
-                quotient.release()
-                remainder.release()
-                return Err(BigIntErr.OutOfMemory)
-            }
-            if remainder.cmp(divisor) >= 0 {
-                remainder.subtract_into(divisor)
-                let slot = i / 32
-                let one: u32 = 1
-                quotient.put(slot, quotient.word(slot) | (one << builtin.truncate[u32](i % 32)))
-            }
+        // Knuth Algorithm D (base 2^32) for multi-limb division (divisor.count >= 2).
+        let n = divisor.count
+        let m = self.count - n
+        let top = builtin.to[u64](divisor.word(n - 1))
+        let mut shift: u64 = 0
+        let mut probe = top
+        while (probe & 0x8000_0000) == 0 {
+            probe = probe << 1
+            shift += 1
         }
+
+        let mut quotient = BigUint.try_with_len(m + 1)?
+        let mut u = BigUint.try_with_len(self.count + 1) catch err {
+            quotient.release()
+            return Err(err)
+        }
+        let mut v = BigUint.try_with_len(n) catch err {
+            quotient.release()
+            u.release()
+            return Err(err)
+        }
+
+        if shift == 0 {
+            let mut i = 0
+            while i < n {
+                v.put(i, divisor.word(i))
+                i += 1
+            }
+            i = 0
+            while i < self.count {
+                u.put(i, self.word(i))
+                i += 1
+            }
+            u.put(self.count, 0)
+        } else {
+            let rshift: u64 = 32 - shift
+            let mut i = n - 1
+            while i > 0 {
+                let hi = builtin.to[u64](divisor.word(i)) << shift
+                let lo = builtin.to[u64](divisor.word(i - 1)) >> rshift
+                v.put(i, builtin.truncate[u32](hi | lo))
+                i -= 1
+            }
+            v.put(0, builtin.truncate[u32](builtin.to[u64](divisor.word(0)) << shift))
+
+            u.put(self.count, builtin.truncate[u32](builtin.to[u64](self.word(self.count - 1)) >> rshift))
+            i = self.count - 1
+            while i > 0 {
+                let hi = builtin.to[u64](self.word(i)) << shift
+                let lo = builtin.to[u64](self.word(i - 1)) >> rshift
+                u.put(i, builtin.truncate[u32](hi | lo))
+                i -= 1
+            }
+            u.put(0, builtin.truncate[u32](builtin.to[u64](self.word(0)) << shift))
+        }
+
+        let vn1 = builtin.to[u64](v.word(n - 1))
+        let vn2 = builtin.to[u64](v.word(n - 2))
+        let mut j = m
+        while j >= 0 {
+            let ujn = builtin.to[u64](u.word(j + n))
+            let ujn1 = builtin.to[u64](u.word(j + n - 1))
+            let ujn2 = builtin.to[u64](u.word(j + n - 2))
+            let dividend = (ujn << 32) | ujn1
+            let mut qhat: u64 = if ujn >= vn1 { 0xFFFF_FFFF } else { dividend / vn1 }
+            let mut rhat: u64 = dividend - qhat * vn1
+            while rhat < 0x1_0000_0000 && qhat * vn2 > ((rhat << 32) | ujn2) {
+                qhat -= 1
+                rhat += vn1
+            }
+
+            let mut borrow: u64 = 0
+            let mut k = 0
+            while k < n {
+                let prod = qhat * builtin.to[u64](v.word(k)) + borrow
+                let p_lo = prod & 0xFFFF_FFFF
+                let p_hi = prod >> 32
+                let uk = builtin.to[u64](u.word(j + k))
+                if uk >= p_lo {
+                    u.put(j + k, builtin.truncate[u32](uk - p_lo))
+                    borrow = p_hi
+                } else {
+                    u.put(j + k, builtin.truncate[u32]((0x1_0000_0000 + uk) - p_lo))
+                    borrow = p_hi + 1
+                }
+                k += 1
+            }
+            let ujn_cur = builtin.to[u64](u.word(j + n))
+            let mut underflow = false
+            if ujn_cur >= borrow {
+                u.put(j + n, builtin.truncate[u32](ujn_cur - borrow))
+            } else {
+                u.put(j + n, builtin.truncate[u32]((0x1_0000_0000 + ujn_cur) - borrow))
+                underflow = true
+            }
+
+            // D6: add-back when multiply-subtract underflows
+            if underflow {
+                qhat -= 1
+                let mut carry: u64 = 0
+                let mut a = 0
+                while a < n {
+                    let sum = builtin.to[u64](u.word(j + a)) + builtin.to[u64](v.word(a)) + carry
+                    u.put(j + a, builtin.truncate[u32](sum & 0xFFFF_FFFF))
+                    carry = sum >> 32
+                    a += 1
+                }
+                u.put(j + n, builtin.truncate[u32]((builtin.to[u64](u.word(j + n)) + carry) & 0xFFFF_FFFF))
+            }
+            quotient.put(j, builtin.truncate[u32](qhat))
+            j -= 1
+        }
+        v.release()
+
+        let mut remainder = BigUint.try_with_len(n) catch err {
+            quotient.release()
+            u.release()
+            return Err(err)
+        }
+        if shift == 0 {
+            let mut i = 0
+            while i < n {
+                remainder.put(i, u.word(i))
+                i += 1
+            }
+        } else {
+            let rshift: u64 = 32 - shift
+            let mut i = 0
+            while i < n - 1 {
+                let lo = builtin.to[u64](u.word(i)) >> shift
+                let hi = builtin.to[u64](u.word(i + 1)) << rshift
+                remainder.put(i, builtin.truncate[u32](lo | hi))
+                i += 1
+            }
+            remainder.put(n - 1, builtin.truncate[u32](builtin.to[u64](u.word(n - 1)) >> shift))
+        }
+        u.release()
         return Ok((quotient.normalize(), remainder.normalize()))
     }
 

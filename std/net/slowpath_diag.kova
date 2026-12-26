@@ -46,18 +46,61 @@ extern "C" fn keel_net_read_tcp_slowpath_info(
     reuse_count: u64,
 ) -> TcpSlowpathInfo
 
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn os_eaddrnotavail() -> i32 { return 99 }
+
+@cfg(target_os: "macos")
+@no_alloc
+@no_suspend
+fn os_eaddrnotavail() -> i32 { return 49 }
+
+@cfg(target_os: "windows")
+@no_alloc
+@no_suspend
+fn os_eaddrnotavail() -> i32 { return 10049 }
+
+@cfg(target_os: "unknown")
+@no_alloc
+@no_suspend
+fn os_eaddrnotavail() -> i32 { return -1 }
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn os_econnreset() -> i32 { return 104 }
+
+@cfg(target_os: "macos")
+@no_alloc
+@no_suspend
+fn os_econnreset() -> i32 { return 54 }
+
+@cfg(target_os: "windows")
+@no_alloc
+@no_suspend
+fn os_econnreset() -> i32 { return 10054 }
+
+@cfg(target_os: "unknown")
+@no_alloc
+@no_suspend
+fn os_econnreset() -> i32 { return -1 }
+
 @no_alloc
 @no_suspend
 pub fn classify_tcp_slowpath_evidence(info: TcpSlowpathInfo) -> u32 {
-    // 1. Ephemeral source-port exhaustion (`EADDRNOTAVAIL` == 99 on Linux).
-    if info.trigger_kind == NET_DIAG_TRIGGER_EADDRNOTAVAIL || info.os_errno == 99 {
+    let eaddrnotavail = os_eaddrnotavail()
+    let econnreset = os_econnreset()
+    // 1. Ephemeral source-port exhaustion (`EADDRNOTAVAIL`).
+    if info.trigger_kind == NET_DIAG_TRIGGER_EADDRNOTAVAIL ||
+        (eaddrnotavail > 0 && info.os_errno == eaddrnotavail) {
         return NET_DIAG_CLASS_EPHEMERAL_PORT_EXHAUSTED
     }
     // 2. Reused Keep-Alive connection hitting immediate EOF / ECONNRESET with 0 retransmissions -> peer delayed FIN race (Istio 503 UC).
     if info.reuse_count > 0 &&
         (info.trigger_kind == NET_DIAG_TRIGGER_UNEXPECTED_EOF ||
          info.trigger_kind == NET_DIAG_TRIGGER_ECONNRESET ||
-         info.os_errno == 104) &&
+         (econnreset > 0 && info.os_errno == econnreset)) &&
         info.total_retrans == 0 {
         return NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE
     }

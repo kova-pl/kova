@@ -85,12 +85,11 @@ static void wipe_and_free(void* bytes, size_t count) {
 /* The buffer entry point shares its status ABI with native rt_os_crypto.h. */
 enum { KEEL_CRYPTO_INVALID = -1, KEEL_CRYPTO_SYSTEM = -2 };
 
-int32_t keel_crypto_random_buffer(int64_t out) {
+int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
+    if (len == 0) return 0;
     if (!out) return KEEL_CRYPTO_INVALID;
-    char* bytes = keel_bytes_data(out);
-    const size_t count = (size_t)keel_bytes_capacity(out);
-    for (size_t offset = 0; offset < count;) {
-        const size_t remaining = count - offset;
+    for (size_t offset = 0; offset < len;) {
+        const size_t remaining = len - offset;
         const size_t chunk = remaining > 4096 ? 4096 : remaining;
         void* scratch = keel_wasm_aligned_alloc(1, chunk);
         if (!scratch) goto failed;
@@ -104,19 +103,26 @@ int32_t keel_crypto_random_buffer(int64_t out) {
 
         void* result = (void*)(uintptr_t)random.address;
         const bool complete = result && random.length == chunk;
-        if (complete) memcpy(bytes + offset, result, chunk);
+        if (complete) memcpy(out + offset, result, chunk);
         if (result && result != scratch && random.length) wipe_and_free(result, random.length);
         wipe_and_free(scratch, chunk);
         if (!complete) goto failed;
         offset += chunk;
     }
-    keel_bytes_commit(out, (int64_t)count);
     return 0;
 
 failed:
-    wipe_bytes(bytes, count);
-    keel_bytes_commit(out, 0);
+    wipe_bytes(out, len);
     return KEEL_CRYPTO_SYSTEM;
+}
+
+int32_t keel_crypto_random_buffer(int64_t out) {
+    if (!out) return KEEL_CRYPTO_INVALID;
+    uint8_t* bytes = (uint8_t*)keel_bytes_data(out);
+    const size_t count = (size_t)keel_bytes_capacity(out);
+    const int32_t status = keel_crypto_random_bytes(bytes, count);
+    keel_bytes_commit(out, status == 0 ? (int64_t)count : 0);
+    return status;
 }
 
 WASI_IMPORT("wasi:cli/stdout@0.2.0", "get-stdout")

@@ -1,0 +1,137 @@
+//! Regression tests for `std.validate` borrowed matching on `Option[T]` owning types.
+
+import std.collections.{Vec}
+import std.validate.{validate, Validate, ValidationErrors, FieldError}
+
+@derive(Validate)
+pub struct OwningChild {
+    @validate(non_empty: true, min_len: 2, max_len: 16)
+    pub label: String,
+    @validate(min_len: 1, max_len: 3)
+    pub items: Vec[i64],
+}
+
+@derive(Validate)
+pub struct OptionalContainer {
+    @validate(min_len: 3, max_len: 10)
+    pub note: Option[String],
+    @validate(non_empty: true, min_len: 1, max_len: 2)
+    pub tags: Option[Vec[String]],
+    @validate(nested: true, min_len: 1)
+    pub children: Option[Vec[OwningChild]],
+    @validate(nested: true)
+    pub primary: Option[OwningChild],
+}
+
+fn assert_err_at(errs: ValidationErrors, idx: i64, path: String, code: String, message: String) -> void {
+    let e = errs.errors.index_get(idx)
+    assert_eq(e.path, path)
+    assert_eq(e.code, code)
+    assert_eq(e.message, message)
+}
+
+fn make_valid_child() -> OwningChild {
+    let mut items = Vec[i64].new()
+    items.push(10)
+    return OwningChild { label: "ok", items: move items }
+}
+
+fn make_invalid_child() -> OwningChild {
+    return OwningChild { label: "", items: Vec[i64].new() }
+}
+
+@test
+fn optional_all_none_passes() {
+    let c = OptionalContainer {
+        note: None,
+        tags: None,
+        children: None,
+        primary: None,
+    }
+    match c.validate() {
+        Ok(_) => {},
+        Err(move errs) => {
+            errs.errors.drop()
+            assert(false)
+        },
+    }
+}
+
+@test
+fn optional_all_some_valid_passes_and_drops_cleanly() {
+    let mut round: i64 = 0
+    while round < 4 {
+        let mut tags = Vec[String].new()
+        tags.push("alpha")
+        tags.push("beta")
+        let mut children = Vec[OwningChild].new()
+        children.push(make_valid_child())
+        let c = OptionalContainer {
+            note: Some("hello"),
+            tags: Some(move tags),
+            children: Some(move children),
+            primary: Some(make_valid_child()),
+        }
+        match c.validate() {
+            Ok(_) => {},
+            Err(move errs) => {
+                errs.errors.drop()
+                assert(false)
+            },
+        }
+        round += 1
+    }
+}
+
+@test
+fn optional_some_invalid_reports_exact_errors() {
+    let mut too_many_tags = Vec[String].new()
+    too_many_tags.push("a")
+    too_many_tags.push("b")
+    too_many_tags.push("c")
+
+    let mut children = Vec[OwningChild].new()
+    children.push(make_valid_child())
+    children.push(make_invalid_child())
+
+    let c = OptionalContainer {
+        note: Some("no"),
+        tags: Some(move too_many_tags),
+        children: Some(move children),
+        primary: Some(make_invalid_child()),
+    }
+
+    match c.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 8)
+            assert_err_at(errs, 0, "note", "min_len", "length must be at least 3")
+            assert_err_at(errs, 1, "tags", "max_len", "must contain at most 2 items")
+            assert_err_at(errs, 2, "children[1].label", "non_empty", "must not be empty")
+            assert_err_at(errs, 3, "children[1].label", "min_len", "length must be at least 2")
+            assert_err_at(errs, 4, "children[1].items", "min_len", "must contain at least 1 items")
+            assert_err_at(errs, 5, "primary.label", "non_empty", "must not be empty")
+            assert_err_at(errs, 6, "primary.label", "min_len", "length must be at least 2")
+            assert_err_at(errs, 7, "primary.items", "min_len", "must contain at least 1 items")
+        },
+    }
+}
+
+@test
+fn optional_empty_vec_triggers_non_empty_and_min_len() {
+    let c = OptionalContainer {
+        note: None,
+        tags: Some(Vec[String].new()),
+        children: Some(Vec[OwningChild].new()),
+        primary: None,
+    }
+    match c.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 3)
+            assert_err_at(errs, 0, "tags", "non_empty", "must not be empty")
+            assert_err_at(errs, 1, "tags", "min_len", "must contain at least 1 items")
+            assert_err_at(errs, 2, "children", "min_len", "must contain at least 1 items")
+        },
+    }
+}

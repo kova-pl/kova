@@ -1,4 +1,10 @@
 //! Ed25519 key derivation, signing, and strict verification (RFC 8032).
+//!
+//! Verification enforces RFC 8032 strict semantics consistently across the native
+//! OpenSSL 3 and pure-Kova backends: it rejects non-canonical y >= 2^255 - 19,
+//! negative zero encodings, S >= L, and all 8 pure small-order torsion points
+//! (orders 1, 2, 4, 8), and checks the uncofactored equation [S]B = R + [k]A.
+//! Mixed-order public keys are not rejected (SBS is not guaranteed).
 
 @experimental(reason: "Cryptographic interfaces are under review")
 package std.crypto.ed25519
@@ -475,8 +481,13 @@ fn point_is_identity(p: Ed25519Point) -> bool {
     return field_equal(p.x, FIELD_ZERO) && field_equal(p.y, p.z)
 }
 
-fn point_is_prime_order(p: Ed25519Point) -> bool {
-    return !point_is_identity(p) && point_is_identity(point_multiply(p, SCALAR_ORDER))
+// Reject all 8 pure small-order torsion points (orders 1, 2, 4, 8):
+// on Ed25519 (group order 8*L, gcd(8, L) = 1), [8]P == O iff P has order dividing 8.
+fn point_is_small_order(p: Ed25519Point) -> bool {
+    let p2 = point_add(p, p)
+    let p4 = point_add(p2, p2)
+    let p8 = point_add(p4, p4)
+    return point_is_identity(p8)
 }
 
 fn expand_seed(seed: []u8) -> [64]u8 {
@@ -640,6 +651,11 @@ fn verify_message(public_key: []u8, first: []u8, second: Option[[]u8], signature
         if status != -3 { return false }
     }
 
+    return verify_message_pure(public_key, first, second, signature)
+}
+
+fn verify_message_pure(public_key: []u8, first: []u8, second: Option[[]u8], signature: []u8) -> bool {
+    if public_key.len() != PUBLIC_KEY_BYTES || signature.len() != SIGNATURE_BYTES { return false }
     let key_address = builtin.lossy_to[i64](builtin.addr(public_key.as_ptr()))
     let sig_address = builtin.lossy_to[i64](builtin.addr(signature.as_ptr()))
     let mut key_bytes: [32]u8 = [0; 32]
@@ -655,14 +671,19 @@ fn verify_message(public_key: []u8, first: []u8, second: Option[[]u8], signature
     if borrow == 0 { return false }
     let a = point_decode(key_bytes) ?? { return false }
     let r = point_decode(r_bytes) ?? { return false }
-    if !point_is_prime_order(a) || !point_is_prime_order(r) { return false }
+    if point_is_small_order(a) || point_is_small_order(r) { return false }
 
-    // RFC 8032 §5.1.7 permits the uncofactored equation [S]B = R + [k]A.
+    // RFC 8032 §5.1.7 uncofactored equation [S]B = R + [k]A (aligned with native OpenSSL 3).
     let k = hash_challenge(r_bytes, key_bytes, first, second)
     let left = point_multiply(base_point(), s)
     let right = point_add(r, point_multiply(a, k))
     return field_equal(field_mul(left.x, right.z), field_mul(right.x, left.z)) &&
         field_equal(field_mul(left.y, right.z), field_mul(right.y, left.z))
+}
+
+@doc(hidden)
+pub fn verify_bytes_pure_for_test(public_key: []u8, message: []u8, signature: []u8) -> bool {
+    return verify_message_pure(public_key, message, None, signature)
 }
 
 // Verify a signature over message bytes using slice views (RFC 8032 strict).

@@ -1,0 +1,168 @@
+import std.collections.{Vec, SmallVec}
+
+@unique
+struct TrackedItem {
+    id: i64,
+    weight: i64,
+    counts_addr: usize,
+}
+
+impl Drop for TrackedItem {
+    fn drop(move self) -> void {
+        if self.counts_addr == 0 { return }
+        let slot = unsafe {
+            ptr.from_addr[*mut i64](self.counts_addr + builtin.lossy_to[usize](self.id * 8))
+        }
+        unsafe { *slot = *slot + 1 }
+    }
+}
+
+@test("Vec.into_filter preserves order and drops @unique elements exactly once")
+fn test_vec_into_filter_unique() -> void {
+    let mut counts: [6]i64 = [0; 6]
+    let addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+
+    {
+        let mut items = Vec[TrackedItem].new()
+        items.push(TrackedItem { id: 0, weight: 10, counts_addr: addr })
+        items.push(TrackedItem { id: 1, weight: 3, counts_addr: addr })
+        items.push(TrackedItem { id: 2, weight: 20, counts_addr: addr })
+        items.push(TrackedItem { id: 3, weight: 5, counts_addr: addr })
+        items.push(TrackedItem { id: 4, weight: 30, counts_addr: addr })
+
+        let kept = items.into_filter(|elem| { return elem[0].weight >= 10 })
+        // Rejected items (1, 3) dropped once during into_filter; kept items (0, 2, 4) still alive.
+        assert_eq(counts[0], 0)
+        assert_eq(counts[1], 1)
+        assert_eq(counts[2], 0)
+        assert_eq(counts[3], 1)
+        assert_eq(counts[4], 0)
+
+        assert_eq(kept.len(), 3)
+        let s = kept.as_slice()
+        assert_eq(s[0].id, 0)
+        assert_eq(s[0].weight, 10)
+        assert_eq(s[1].id, 2)
+        assert_eq(s[1].weight, 20)
+        assert_eq(s[2].id, 4)
+        assert_eq(s[2].weight, 30)
+    }
+
+    // After kept leaves scope, every element has dropped exactly once.
+    for i in 0..5 {
+        assert_eq(counts[i], 1)
+    }
+}
+
+@test("Vec.into_map consumes @unique elements in order with exact single drop")
+fn test_vec_into_map_unique() -> void {
+    let mut counts: [6]i64 = [0; 6]
+    let addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+
+    let mut items = Vec[TrackedItem].new()
+    items.push(TrackedItem { id: 0, weight: 7, counts_addr: addr })
+    items.push(TrackedItem { id: 1, weight: 11, counts_addr: addr })
+    items.push(TrackedItem { id: 2, weight: 13, counts_addr: addr })
+
+    let weights = items.into_map[i64](|elem| { return elem[0].weight * 2 })
+    assert_eq(weights.len(), 3)
+    assert_eq(weights[0], 14)
+    assert_eq(weights[1], 22)
+    assert_eq(weights[2], 26)
+
+    for i in 0..3 {
+        assert_eq(counts[i], 1)
+    }
+
+    // Mapping @unique elements into newly owned @unique values drops sources once and keeps outputs alive until scope exit.
+    {
+        let mut src = Vec[TrackedItem].new()
+        src.push(TrackedItem { id: 3, weight: 100, counts_addr: addr })
+        src.push(TrackedItem { id: 4, weight: 200, counts_addr: addr })
+
+        let mapped = src.into_map[TrackedItem](|elem| {
+            return TrackedItem { id: 5, weight: elem[0].weight + 1, counts_addr: addr }
+        })
+        assert_eq(counts[3], 1)
+        assert_eq(counts[4], 1)
+        assert_eq(counts[5], 0)
+        assert_eq(mapped.len(), 2)
+        let s = mapped.as_slice()
+        assert_eq(s[0].weight, 101)
+        assert_eq(s[1].weight, 201)
+    }
+    assert_eq(counts[5], 2)
+}
+
+@test("Vec[Vec[i64]] into_filter and into_map have no double-free")
+fn test_nested_vec_into_filter_and_map() -> void {
+    let empty = Vec[Vec[i64]].new()
+    let empty_filtered = empty.into_filter(|v| { return v[0].len() > 0 })
+    assert_eq(empty_filtered.len(), 0)
+    let empty_mapped = empty_filtered.into_map[i64](|v| { return v[0].len() })
+    assert_eq(empty_mapped.len(), 0)
+
+    let mut outer = Vec[Vec[i64]].new()
+    let mut a = Vec[i64].new()
+    a.push(1)
+    a.push(2)
+    let mut b = Vec[i64].new()
+    b.push(3)
+    let mut c = Vec[i64].new()
+    c.push(4)
+    c.push(5)
+    outer.push(move a)
+    outer.push(move b)
+    outer.push(move c)
+
+    let filtered = outer.into_filter(|v| { return v[0].len() == 2 })
+    assert_eq(filtered.len(), 2)
+    let rebuilt = filtered.into_map[Vec[i64]](|v| {
+        let mut copy = Vec[i64].new()
+        copy.push(v[0][0] * 10)
+        copy.push(v[0][1] * 10)
+        return copy
+    })
+    assert_eq(rebuilt.len(), 2)
+    let sums = rebuilt.into_map[i64](|v| { return v[0][0] + v[0][1] })
+    assert_eq(sums.len(), 2)
+    assert_eq(sums[0], 30)
+    assert_eq(sums[1], 90)
+}
+
+@test("BitwiseCopy Vec and SmallVec copy-out methods remain regression-free")
+fn test_bitwise_copy_vec_and_small_vec() -> void {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    v.push(4)
+
+    let cloned = v.clone()
+    assert_eq(cloned.len(), 4)
+    assert_eq(cloned.get_copy(2) ?? -1, 3)
+    assert_eq(cloned.get_or(9, 99), 99)
+
+    let evens = v.filter(|x| { return x % 2 == 0 })
+    assert_eq(evens.len(), 2)
+    assert_eq(evens[0], 2)
+    assert_eq(evens[1], 4)
+
+    let doubled = evens.map[i64](|x| { return x * 10 })
+    assert_eq(doubled.len(), 2)
+    assert_eq(doubled[0], 20)
+    assert_eq(doubled[1], 40)
+
+    let total = doubled.fold[i64](0, |acc, x| { return acc + x })
+    assert_eq(total, 60)
+
+    let mut sv = SmallVec[i64, 2].new()
+    sv.push(10)
+    sv.push(20)
+    sv.push(30)
+    let mut sv_copy = sv.clone()
+    assert_eq(sv_copy.len(), 3)
+    assert_eq(sv_copy.as_slice()[0], 10)
+    assert_eq(sv_copy.as_slice()[1], 20)
+    assert_eq(sv_copy.as_slice()[2], 30)
+}

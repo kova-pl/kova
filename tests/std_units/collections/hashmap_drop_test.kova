@@ -1,0 +1,387 @@
+import std.collections.{HashMap, HashSet, IndexMap, hash_get_bytes}
+
+// Track per-id drop counts through a raw counter slot so each @unique value
+// records every Drop invocation without allocating or using runtime symbols.
+@unique
+struct TrackedVal {
+    id: i64,
+    counts_addr: usize,
+}
+
+impl Drop for TrackedVal {
+    fn drop(move self) -> void {
+        if self.counts_addr == 0 { return }
+        let slot = unsafe {
+            ptr.from_addr[*mut i64](self.counts_addr + builtin.lossy_to[usize](self.id * 8))
+        }
+        unsafe { *slot = *slot + 1 }
+    }
+}
+
+@test("HashMap drops live entries on scope exit, clear, and reset")
+fn test_hashmap_drop_clear_reset() -> void {
+    let mut v_counts: [8]i64 = [0; 8]
+    let v_addr = unsafe { builtin.addr(builtin.stack_addr(v_counts)) }
+
+    // 1. Scope exit drop
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        let _ = m.insert(0, TrackedVal { id: 0, counts_addr: v_addr })
+        let _ = m.insert(1, TrackedVal { id: 1, counts_addr: v_addr })
+        let _ = m.insert(2, TrackedVal { id: 2, counts_addr: v_addr })
+        assert_eq(v_counts[0], 0)
+        assert_eq(v_counts[1], 0)
+        assert_eq(v_counts[2], 0)
+    }
+    assert_eq(v_counts[0], 1)
+    assert_eq(v_counts[1], 1)
+    assert_eq(v_counts[2], 1)
+
+    // 2. clear() drops all live entries once; subsequent drop does not double-drop
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        let _ = m.insert(3, TrackedVal { id: 3, counts_addr: v_addr })
+        let _ = m.insert(4, TrackedVal { id: 4, counts_addr: v_addr })
+        m.clear()
+        assert_eq(m.len(), 0)
+        assert_eq(v_counts[3], 1)
+        assert_eq(v_counts[4], 1)
+    }
+    assert_eq(v_counts[3], 1)
+    assert_eq(v_counts[4], 1)
+
+    // 3. reset() drops all live entries once; subsequent drop does not double-drop
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        let _ = m.insert(5, TrackedVal { id: 5, counts_addr: v_addr })
+        let _ = m.insert(6, TrackedVal { id: 6, counts_addr: v_addr })
+        m.reset()
+        assert_eq(m.len(), 0)
+        assert_eq(v_counts[5], 1)
+        assert_eq(v_counts[6], 1)
+    }
+    assert_eq(v_counts[5], 1)
+    assert_eq(v_counts[6], 1)
+}
+
+@test("HashMap remove holes are never double-dropped on clear or drop")
+fn test_hashmap_holes_no_double_drop() -> void {
+    let mut v_counts: [8]i64 = [0; 8]
+    let v_addr = unsafe { builtin.addr(builtin.stack_addr(v_counts)) }
+
+    // Insert 4 entries, remove 1 & 2 (creating holes), then clear()
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        let _ = m.insert(0, TrackedVal { id: 0, counts_addr: v_addr })
+        let _ = m.insert(1, TrackedVal { id: 1, counts_addr: v_addr })
+        let _ = m.insert(2, TrackedVal { id: 2, counts_addr: v_addr })
+        let _ = m.insert(3, TrackedVal { id: 3, counts_addr: v_addr })
+        {
+            let r1 = m.remove(1)
+            assert(r1.is_some())
+            let r2 = m.remove(2)
+            assert(r2.is_some())
+        }
+        // Removed entries dropped once when r1/r2 left scope; live entries untouched.
+        assert_eq(v_counts[0], 0)
+        assert_eq(v_counts[1], 1)
+        assert_eq(v_counts[2], 1)
+        assert_eq(v_counts[3], 0)
+
+        m.clear()
+        // Live entries 0 and 3 drop once; removed holes 1 and 2 must NOT double-drop.
+        assert_eq(v_counts[0], 1)
+        assert_eq(v_counts[1], 1)
+        assert_eq(v_counts[2], 1)
+        assert_eq(v_counts[3], 1)
+    }
+    assert_eq(v_counts[0], 1)
+    assert_eq(v_counts[1], 1)
+    assert_eq(v_counts[2], 1)
+    assert_eq(v_counts[3], 1)
+
+    // Insert 4..8, remove 5 (creating hole), then scope-exit drop()
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        let _ = m.insert(4, TrackedVal { id: 4, counts_addr: v_addr })
+        let _ = m.insert(5, TrackedVal { id: 5, counts_addr: v_addr })
+        let _ = m.insert(6, TrackedVal { id: 6, counts_addr: v_addr })
+        let _ = m.insert(7, TrackedVal { id: 7, counts_addr: v_addr })
+        {
+            let r5 = m.remove(5)
+            assert(r5.is_some())
+        }
+        assert_eq(v_counts[4], 0)
+        assert_eq(v_counts[5], 1)
+        assert_eq(v_counts[6], 0)
+        assert_eq(v_counts[7], 0)
+    }
+    assert_eq(v_counts[4], 1)
+    assert_eq(v_counts[5], 1)
+    assert_eq(v_counts[6], 1)
+    assert_eq(v_counts[7], 1)
+}
+
+@test("HashSet and IndexMap drop live entries on clear, holes, and scope exit")
+fn test_hashset_and_indexmap_drop() -> void {
+    {
+        let mut s = HashSet[String].new()
+        assert(s.insert("alpha"))
+        assert(s.insert("beta"))
+        assert(s.insert("gamma"))
+        assert(s.remove("beta"))
+        assert_eq(s.len(), 2)
+        s.clear()
+        assert_eq(s.len(), 0)
+        assert(s.insert("delta"))
+        assert(s.insert("epsilon"))
+        assert(s.remove("delta"))
+        assert_eq(s.len(), 1)
+    }
+
+    let mut iv_counts: [6]i64 = [0; 6]
+    let iv_addr = unsafe { builtin.addr(builtin.stack_addr(iv_counts)) }
+    {
+        let mut im = IndexMap[i64, TrackedVal].new()
+        let _ = im.insert(0, TrackedVal { id: 0, counts_addr: iv_addr })
+        let _ = im.insert(1, TrackedVal { id: 1, counts_addr: iv_addr })
+        im.clear()
+        assert_eq(iv_counts[0], 1)
+        assert_eq(iv_counts[1], 1)
+        let _ = im.insert(2, TrackedVal { id: 2, counts_addr: iv_addr })
+        let _ = im.insert(3, TrackedVal { id: 3, counts_addr: iv_addr })
+        {
+            let removed = im.shift_remove(2)
+            assert(removed.is_some())
+        }
+        assert_eq(iv_counts[2], 1)
+        assert_eq(iv_counts[3], 0)
+    }
+    assert_eq(iv_counts[2], 1)
+    assert_eq(iv_counts[3], 1)
+}
+
+@test("HashMap probe, rehash, update, keys, and IndexMap swap_remove preserve exact single drop")
+fn test_hashmap_probe_rehash_update_and_swap_remove() -> void {
+    let mut counts: [24]i64 = [0; 24]
+    let addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+
+    // 1. Insert 16 entries (forces collisions + rehash), call keys(), update key 3, then drop map.
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        for i in 0..16 {
+            let prev = m.insert(i, TrackedVal { id: i, counts_addr: addr })
+            assert(prev.is_none())
+        }
+        // None of the 16 live entries may have been dropped during probe/rehash.
+        for i in 0..16 {
+            assert_eq(counts[i], 0)
+        }
+
+        // keys() must not drop any value V.
+        let ks = m.keys()
+        assert_eq(ks.len(), 16)
+        for i in 0..16 {
+            assert_eq(counts[i], 0)
+        }
+
+        // Updating key 3 returns old id=3 (dropped when block ends) and stores id=16 (kept alive).
+        {
+            let replaced = m.insert(3, TrackedVal { id: 16, counts_addr: addr })
+            assert(replaced.is_some())
+        }
+        assert_eq(counts[3], 1)
+        assert_eq(counts[16], 0)
+        for i in 0..16 {
+            if i != 3 { assert_eq(counts[i], 0) }
+        }
+    }
+    for i in 0..17 {
+        assert_eq(counts[i], 1)
+    }
+
+    // 2. IndexMap swap_remove and pop_entry preserve exact single drop.
+    {
+        let mut im = IndexMap[i64, TrackedVal].new()
+        let _ = im.insert(10, TrackedVal { id: 17, counts_addr: addr })
+        let _ = im.insert(20, TrackedVal { id: 18, counts_addr: addr })
+        let _ = im.insert(30, TrackedVal { id: 19, counts_addr: addr })
+        {
+            let removed = im.swap_remove(10)
+            assert(removed.is_some())
+        }
+        assert_eq(counts[17], 1)
+        assert_eq(counts[18], 0)
+        assert_eq(counts[19], 0)
+        {
+            let popped = im.pop()
+            assert(popped.is_some())
+        }
+        assert_eq(counts[18], 1)
+        assert_eq(counts[19], 0)
+    }
+    assert_eq(counts[17], 1)
+    assert_eq(counts[18], 1)
+    assert_eq(counts[19], 1)
+}
+
+enum TrackedEnum {
+    Empty,
+    Holding(TrackedVal),
+}
+
+@test("HashMap drops composite @unique enum, tuple, and fixed-array values on drop and clear")
+fn test_hashmap_drop_composite_unique_values() -> void {
+    let mut counts: [12]i64 = [0; 12]
+    let addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+
+    // 1. Enum payload: clear() and scope-exit drop()
+    {
+        let mut m = HashMap[i64, TrackedEnum].new()
+        let _ = m.insert(0, TrackedEnum.Holding(TrackedVal { id: 0, counts_addr: addr }))
+        let _ = m.insert(1, TrackedEnum.Empty)
+        let _ = m.insert(2, TrackedEnum.Holding(TrackedVal { id: 1, counts_addr: addr }))
+        assert_eq(counts[0], 0)
+        assert_eq(counts[1], 0)
+        m.clear()
+        assert_eq(counts[0], 1)
+        assert_eq(counts[1], 1)
+        let _ = m.insert(3, TrackedEnum.Holding(TrackedVal { id: 2, counts_addr: addr }))
+        assert_eq(counts[2], 0)
+    }
+    assert_eq(counts[0], 1)
+    assert_eq(counts[1], 1)
+    assert_eq(counts[2], 1)
+
+    // 2. Tuple containing @unique value: clear() and scope-exit drop()
+    {
+        let mut m = HashMap[i64, (TrackedVal, i64)].new()
+        let _ = m.insert(0, (TrackedVal { id: 3, counts_addr: addr }, 100))
+        let _ = m.insert(1, (TrackedVal { id: 4, counts_addr: addr }, 200))
+        assert_eq(counts[3], 0)
+        assert_eq(counts[4], 0)
+        m.clear()
+        assert_eq(counts[3], 1)
+        assert_eq(counts[4], 1)
+        let _ = m.insert(2, (TrackedVal { id: 5, counts_addr: addr }, 300))
+        assert_eq(counts[5], 0)
+    }
+    assert_eq(counts[3], 1)
+    assert_eq(counts[4], 1)
+    assert_eq(counts[5], 1)
+
+    // 3. Fixed array of @unique values: clear() and scope-exit drop()
+    {
+        let mut m = HashMap[i64, [2]TrackedVal].new()
+        let _ = m.insert(0, [
+            TrackedVal { id: 6, counts_addr: addr },
+            TrackedVal { id: 7, counts_addr: addr },
+        ])
+        assert_eq(counts[6], 0)
+        assert_eq(counts[7], 0)
+        m.clear()
+        assert_eq(counts[6], 1)
+        assert_eq(counts[7], 1)
+        let _ = m.insert(1, [
+            TrackedVal { id: 8, counts_addr: addr },
+            TrackedVal { id: 9, counts_addr: addr },
+        ])
+        assert_eq(counts[8], 0)
+        assert_eq(counts[9], 0)
+    }
+    assert_eq(counts[6], 1)
+    assert_eq(counts[7], 1)
+    assert_eq(counts[8], 1)
+    assert_eq(counts[9], 1)
+}
+
+@test("hash_get_bytes miss probes never prematurely drop live @unique values")
+fn test_hash_get_bytes_miss_no_premature_drop() -> void {
+    let mut counts: [24]i64 = [0; 24]
+    let addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+
+    {
+        let mut m = HashMap[String, TrackedVal].new()
+        for i in 0..20 {
+            let prev = m.insert(f"key_{i}", TrackedVal { id: i, counts_addr: addr })
+            assert(prev.is_none())
+        }
+        for i in 0..20 {
+            assert_eq(counts[i], 0)
+        }
+        // Probe multiple missing keys across occupied buckets.
+        for j in 0..10 {
+            let miss = f"miss_{j}"
+            assert(hash_get_bytes[TrackedVal](mut m, miss.as_bytes()).is_none())
+        }
+        for i in 0..20 {
+            assert_eq(counts[i], 0)
+        }
+    }
+    for i in 0..20 {
+        assert_eq(counts[i], 1)
+    }
+}
+
+@test("HashMap compact (>=32 holes) and IndexMap sort_by (<=32 and >32) preserve exact single drop")
+fn test_hashmap_compact_and_sort_by_single_drop() -> void {
+    // 1. Trigger compact() via >= 32 holes on remove()
+    let mut c_counts: [48]i64 = [0; 48]
+    let c_addr = unsafe { builtin.addr(builtin.stack_addr(c_counts)) }
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        for i in 0..48 {
+            let _ = m.insert(i, TrackedVal { id: i, counts_addr: c_addr })
+        }
+        // Remove 34 entries (> remaining 14 and >= 32) to trigger automatic compact().
+        for i in 0..34 {
+            let removed = m.remove(i)
+            assert(removed.is_some())
+        }
+        for i in 0..34 {
+            assert_eq(c_counts[i], 1)
+        }
+        for i in 34..48 {
+            assert_eq(c_counts[i], 0)
+        }
+    }
+    for i in 0..48 {
+        assert_eq(c_counts[i], 1)
+    }
+
+    // 2. IndexMap sort_by <= 32 (insertion sort path)
+    let mut s1_counts: [16]i64 = [0; 16]
+    let s1_addr = unsafe { builtin.addr(builtin.stack_addr(s1_counts)) }
+    {
+        let mut im = IndexMap[i64, TrackedVal].new()
+        for i in 0..16 {
+            let _ = im.insert(15 - i, TrackedVal { id: i, counts_addr: s1_addr })
+        }
+        im.sort_by(|a, b| { return a.key < b.key })
+        for i in 0..16 {
+            assert_eq(s1_counts[i], 0)
+        }
+        assert_eq(im.len(), 16)
+    }
+    for i in 0..16 {
+        assert_eq(s1_counts[i], 1)
+    }
+
+    // 3. IndexMap sort_by > 32 (merge sort + apply_entry_permutation path)
+    let mut s2_counts: [40]i64 = [0; 40]
+    let s2_addr = unsafe { builtin.addr(builtin.stack_addr(s2_counts)) }
+    {
+        let mut im = IndexMap[i64, TrackedVal].new()
+        for i in 0..40 {
+            let _ = im.insert(39 - i, TrackedVal { id: i, counts_addr: s2_addr })
+        }
+        im.sort_by(|a, b| { return a.key < b.key })
+        for i in 0..40 {
+            assert_eq(s2_counts[i], 0)
+        }
+        assert_eq(im.len(), 40)
+    }
+    for i in 0..40 {
+        assert_eq(s2_counts[i], 1)
+    }
+}

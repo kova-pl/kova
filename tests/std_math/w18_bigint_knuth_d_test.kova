@@ -1,0 +1,172 @@
+//! Regression tests for Knuth Algorithm D multi-limb division in BigUint/BigInt.
+
+package tests.std_math.w18_bigint_knuth_d_test
+
+import std.math.{BigInt, BigUint}
+
+fn verify_uint_div_rem(a: BigUint, d: BigUint) -> void {
+    let Ok((q, r)) = a.div_rem(d) else {
+        assert(false)
+        return
+    }
+    defer q.release()
+    defer r.release()
+    assert(r.cmp(d) < 0)
+    let prod = q.mul(d)
+    defer prod.release()
+    let recon = prod.add(r)
+    defer recon.release()
+    assert(recon.cmp(a) == 0)
+}
+
+@test
+fn test_knuth_d6_add_back_trigger() -> void {
+    // Classic Knuth Algorithm D Step D6 add-back trigger for base B = 2^32:
+    //   v = 0x8000_0000 * 2^64 + 0xFFFF_FFFF (shift == 0, vn1 = 0x8000_0000, vn2 = 0)
+    //   u = 0x7FFF_FFFF * 2^96
+    // D3 estimates qhat = 0xFFFF_FFFE, rhat = 0, and qhat * vn2 == 0 passes D3,
+    // yet qhat * v = u + (2^32 - 2)(2^32 - 1) > u, forcing D4 underflow -> D6 add-back
+    // so the true quotient is 0xFFFF_FFFD.
+    let v_hi = BigUint.from_u64(0x8000_0000).shl(64)
+    defer v_hi.release()
+    let v_lo = BigUint.from_u64(0xFFFF_FFFF)
+    defer v_lo.release()
+    let v = v_hi.add(v_lo)
+    defer v.release()
+    let u = BigUint.from_u64(0x7FFF_FFFF).shl(96)
+    defer u.release()
+
+    let Ok((q, r)) = u.div_rem(v) else {
+        assert(false)
+        return
+    }
+    defer q.release()
+    defer r.release()
+    let expected_q = BigUint.from_u64(0xFFFF_FFFD)
+    defer expected_q.release()
+    assert(q.cmp(expected_q) == 0)
+    assert(r.cmp(v) < 0)
+    let prod = q.mul(v)
+    defer prod.release()
+    let recon = prod.add(r)
+    defer recon.release()
+    assert(recon.cmp(u) == 0)
+
+    // Same D6 structure scaled down by 13 bits so shift == 13 (non-zero normalization).
+    let v_scaled = v.shr(13)
+    defer v_scaled.release()
+    let u_scaled = u.shr(13)
+    defer u_scaled.release()
+    verify_uint_div_rem(u_scaled, v_scaled)
+}
+
+@test
+fn test_shift_zero_and_shift_31_and_all_ff_quotient() -> void {
+    // shift == 0: divisor MSB is 1 (top limb 0x8000_0000)
+    let d_s0 = BigUint.from_u64(0x8000_0000).shl(64).add(BigUint.from_u64(0x1234_5678_9ABC_DEF1))
+    defer d_s0.release()
+    let a_s0 = BigUint.from_u64(0xFFFF_FFFF_FFFF_FFFF).shl(128).add(BigUint.from_u64(0xCAFE_BABE))
+    defer a_s0.release()
+    verify_uint_div_rem(a_s0, d_s0)
+
+    // shift == 31: divisor top limb is 1 (0x0000_0001)
+    let d_s31 = BigUint.from_u64(1).shl(96).add(BigUint.from_u64(0xDEAD_BEEF_1122_3344))
+    defer d_s31.release()
+    let a_s31 = BigUint.from_u64(0x1234_5678).shl(160).add(BigUint.from_u64(0x9988_7766_5544_3322))
+    defer a_s31.release()
+    verify_uint_div_rem(a_s31, d_s31)
+
+    // Quotient all 0xFFFF_FFFF limbs: (2^96 - 1) * d + (d - 1)
+    let Ok(q_ff) = BigUint.from_u64(1).shl(96).sub(BigUint.one()) else { assert(false); return }
+    defer q_ff.release()
+    let Ok(d_sub1) = d_s0.sub(BigUint.one()) else { assert(false); return }
+    defer d_sub1.release()
+    let a_ff = q_ff.mul(d_s0).add(d_sub1)
+    defer a_ff.release()
+    let Ok((got_q, got_r)) = a_ff.div_rem(d_s0) else {
+        assert(false)
+        return
+    }
+    defer got_q.release()
+    defer got_r.release()
+    assert(got_q.cmp(q_ff) == 0)
+    assert(got_r.cmp(d_sub1) == 0)
+
+    // Dividend == divisor -> q == 1, r == 0
+    let Ok((eq_q, eq_r)) = d_s31.div_rem(d_s31) else {
+        assert(false)
+        return
+    }
+    defer eq_q.release()
+    defer eq_r.release()
+    assert(eq_q.cmp(BigUint.one()) == 0)
+    assert(eq_r.is_zero())
+
+    // 2-limb divisor and 64-limb divisor
+    let d2 = BigUint.from_u64(0xF000_0000_0000_0001)
+    defer d2.release()
+    let a2 = BigUint.from_u64(0xFFFF_FFFF_FFFF_FFFF).shl(128)
+    defer a2.release()
+    verify_uint_div_rem(a2, d2)
+
+    let d64 = BigUint.from_u64(0x9E37_79B9_7F4A_7C15).shl(1984).add(BigUint.from_u64(0x55AA_33CC_77EE_1123))
+    defer d64.release()
+    let a128 = BigUint.from_u64(0xD1B5_4A32_D192_ED03).shl(4032).add(BigUint.from_u64(0x1111_2222_3333_4444))
+    defer a128.release()
+    verify_uint_div_rem(a128, d64)
+}
+
+@test
+fn test_bigint_four_sign_quadrants_and_multiwidth_sweep() -> void {
+    // 4 sign quadrants for BigInt.div_rem (multi-limb)
+    let Ok(pos_a) = BigInt.from_hex("0x123456789ABCDEF0000000000000000000000309") else { assert(false); return }
+    defer pos_a.release()
+    let neg_a = pos_a.neg()
+    defer neg_a.release()
+    let Ok(pos_d) = BigInt.from_hex("0x12345678900000013") else { assert(false); return }
+    defer pos_d.release()
+    let neg_d = pos_d.neg()
+    defer neg_d.release()
+
+    let Ok((q_pp, r_pp)) = pos_a.div_rem(pos_d) else { assert(false); return }
+    defer q_pp.release()
+    defer r_pp.release()
+    assert(q_pp.mul(pos_d).add(r_pp).cmp(pos_a) == 0)
+    assert(r_pp.cmp(BigInt.from_i64(0)) >= 0)
+
+    let Ok((q_np, r_np)) = neg_a.div_rem(pos_d) else { assert(false); return }
+    defer q_np.release()
+    defer r_np.release()
+    assert(q_np.mul(pos_d).add(r_np).cmp(neg_a) == 0)
+    assert(q_np.cmp(q_pp.neg()) == 0)
+    assert(r_np.cmp(r_pp.neg()) == 0)
+
+    let Ok((q_pn, r_pn)) = pos_a.div_rem(neg_d) else { assert(false); return }
+    defer q_pn.release()
+    defer r_pn.release()
+    assert(q_pn.mul(neg_d).add(r_pn).cmp(pos_a) == 0)
+    assert(q_pn.cmp(q_pp.neg()) == 0)
+    assert(r_pn.cmp(r_pp) == 0)
+
+    let Ok((q_nn, r_nn)) = neg_a.div_rem(neg_d) else { assert(false); return }
+    defer q_nn.release()
+    defer r_nn.release()
+    assert(q_nn.mul(neg_d).add(r_nn).cmp(neg_a) == 0)
+    assert(q_nn.cmp(q_pp) == 0)
+    assert(r_nn.cmp(r_pp.neg()) == 0)
+
+    // Deterministic multi-width identity sweep (shifts 0..31 and varying limb counts)
+    let mut seed: u64 = 0x243F_6A88_85A3_08D3
+    let mut step = 0
+    while step < 48 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let d_bits = 64 + (step % 8) * 32 + (step % 32)
+        let a_bits = d_bits + 32 + (step % 12) * 32
+        let d_val = BigUint.from_u64(seed | 1).shl(d_bits - 64).add(BigUint.from_u64((seed >> 17) | 1))
+        let a_val = BigUint.from_u64((seed ^ 0xA5A5_5A5A_F0F0_0F0F) | 1).shl(a_bits - 64).add(BigUint.from_u64(seed))
+        verify_uint_div_rem(a_val, d_val)
+        d_val.release()
+        a_val.release()
+        step += 1
+    }
+}

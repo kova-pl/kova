@@ -12,6 +12,7 @@ import std.collections.{Vec}
 struct RxFragment {
     entry: i64,
     first: i64,
+    last: i64,
     repeatable: bool,
 }
 
@@ -65,7 +66,7 @@ impl RxCompiler {
     fn single(mut self, op: i64, operand: i64, repeatable: bool) -> RxFragment {
         let entry = self.emit(op, operand, 0)
         let edge = entry * 3 + 2
-        return RxFragment { entry: entry, first: edge, repeatable: repeatable }
+        return RxFragment { entry: entry, first: edge, last: edge, repeatable: repeatable }
     }
 
     fn patch(mut self, fragment: RxFragment, target: i64) -> void {
@@ -77,20 +78,6 @@ impl RxCompiler {
         }
     }
 
-    fn append_pending(mut self, first: i64, second: i64) -> void {
-        if first == 0 || second == 0 {
-            return
-        }
-        let mut edge = first
-        while true {
-            let next_edge = self.code[edge]
-            if next_edge == 0 {
-                break
-            }
-            edge = next_edge
-        }
-        self.code[edge] = second
-    }
 
     fn read_code(mut self) -> Result[i64, RegexErr] {
         if self.peek() != 92 {
@@ -267,7 +254,7 @@ impl RxCompiler {
             let copy = self.copy_atom(source_start, resume, depth)?
             self.patch(result, copy.entry)
             result = RxFragment {
-                entry: result.entry, first: copy.first, repeatable: true,
+                entry: result.entry, first: copy.first, last: copy.last, repeatable: true,
             }
             has_result = true
             made += 1
@@ -278,7 +265,7 @@ impl RxCompiler {
                 let fork = self.emit(op_split(), atom.entry, 0)
                 self.patch(atom, fork)
                 let exit = fork * 3 + 2
-                return Ok(RxFragment { entry: fork, first: exit, repeatable: true })
+                return Ok(RxFragment { entry: fork, first: exit, last: exit, repeatable: true })
             }
             let copy = self.copy_atom(source_start, resume, depth)?
             let fork = self.emit(op_split(), copy.entry, 0)
@@ -286,7 +273,7 @@ impl RxCompiler {
             let exit = fork * 3 + 2
             self.patch(result, fork)
             return Ok(RxFragment {
-                entry: result.entry, first: exit, repeatable: true,
+                entry: result.entry, first: exit, last: exit, repeatable: true,
             })
         }
 
@@ -299,14 +286,15 @@ impl RxCompiler {
             let fork = self.emit(op_split(), copy.entry, 0)
             let exit = fork * 3 + 2
             self.code[exit] = copy.first
+            let tail_last = if copy.first == 0 { exit } else { copy.last }
             if has_result {
                 self.patch(result, fork)
                 result = RxFragment {
-                    entry: result.entry, first: exit, repeatable: true,
+                    entry: result.entry, first: exit, last: tail_last, repeatable: true,
                 }
             } else {
                 result = RxFragment {
-                    entry: fork, first: exit, repeatable: true,
+                    entry: fork, first: exit, last: tail_last, repeatable: true,
                 }
                 has_result = true
             }
@@ -357,7 +345,7 @@ impl RxCompiler {
             let tail = self.repeated(depth)?
             self.patch(sequence, tail.entry)
             sequence = RxFragment {
-                entry: sequence.entry, first: tail.first, repeatable: true,
+                entry: sequence.entry, first: tail.first, last: tail.last, repeatable: true,
             }
         }
         return Ok(sequence)
@@ -369,14 +357,17 @@ impl RxCompiler {
             self.advance(1)
             let right = self.sequence(depth)?
             let fork = self.emit(op_split(), left.entry, right.entry)
-            let first = if left.first == 0 {
-                right.first
-            } else {
-                self.append_pending(left.first, right.first)
-                left.first
+            let mut first = left.first
+            let mut last = left.last
+            if left.first == 0 {
+                first = right.first
+                last = right.last
+            } else if right.first != 0 {
+                self.code[left.last] = right.first
+                last = right.last
             }
             left = RxFragment {
-                entry: fork, first: first, repeatable: true,
+                entry: fork, first: first, last: last, repeatable: true,
             }
         }
         return Ok(left)

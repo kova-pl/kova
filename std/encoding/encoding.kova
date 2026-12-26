@@ -5,6 +5,8 @@ package std.encoding
 import std.bytes.{Bytes, BytesErr}
 import std.internal.rt
 
+const ENCODING_SSO_CAP: i64 = 23
+
 pub enum EncodingErr {
     InvalidLength,
     InvalidCharacter,
@@ -19,16 +21,18 @@ enum ByteSource {
     Base64,
 }
 
-// The bootstrap String ABI is NUL-terminated. Keep small binary values
-// inline and refer to the original text for larger values. Encoded views
-// are validated before construction and can expose embedded NUL bytes.
+// Keep small binary values inline (<= 16 bytes) and store larger raw-byte
+// snapshots directly in length-prefixed String storage (NUL-safe via
+// `keel_buf_take_text_value`). Inline SSO strings (<= 23 bytes) keep
+// `address == 0` so reads go through zero-alloc `keel_str_byte_at` instead of
+// materializing a permanent C-string copy.
 pub struct ByteString {
     source: ByteSource,
     text: String,
     size: i64,
     packed: u128,
-    // Cached String payload address. `keel_str_byte_at` recomputes `strlen`
-    // per byte, which turns whole-buffer walks into O(N^2).
+    // Cached String payload address for heap-backed views (> 23 bytes).
+    // Zero for inline SSO strings (<= 23 bytes) and Packed values.
     address: i64,
 }
 
@@ -81,11 +85,19 @@ fn packed_byte(packed: u128, index: i64) -> u8 {
     return builtin.truncate[u8](word >> builtin.bitcast[u64]((index & 7) * 8))
 }
 
-fn encoding_byte(s: String, index: i64) -> i64 {
-    if index < 0 || index >= s.len() {
-        return -1
+fn encoding_base_opt(s: String, len: i64) -> i64 {
+    return if len > ENCODING_SSO_CAP { string_base(s) } else { 0 }
+}
+
+fn encoding_load_text(s: String, address: i64, index: i64) -> i64 {
+    if address != 0 {
+        return builtin.to[i64](unsafe { ptr_load[u8](address, index) })
     }
-    return byte_at_address(string_base(s), index)
+    return unsafe { keel_str_byte_at(s, index) }
+}
+
+fn encoding_byte(s: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(s, index) }
 }
 
 fn byte_at_address(address: i64, index: i64) -> i64 {
@@ -93,22 +105,51 @@ fn byte_at_address(address: i64, index: i64) -> i64 {
 }
 
 fn encoding_snapshot(buffer: i64) -> String {
-    return unsafe { keel_buf_as_str(buffer) } + ""
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
 }
 
-fn append_snapshot_hex(buffer: i64, bytes: []u8) {
-    for i in 0..bytes.len() {
-        let ch = builtin.to[i64](bytes[i])
-        unsafe {
-            keel_buf_push_byte(buffer, hex_digit(ch >> 4))
-            keel_buf_push_byte(buffer, hex_digit(ch & 15))
-        }
+fn encoding_push_chunk(buffer: i64, chunk: []u8, count: i64) -> void {
+    if count <= 0 {
+        return
+    }
+    unsafe {
+        keel_buf_push_span(
+            buffer,
+            builtin.lossy_to[i64](builtin.addr(chunk.as_ptr())),
+            builtin.lossy_to[usize](count),
+        )
     }
 }
 
-fn finish_snapshot_hex(buffer: i64, size: i64) -> ByteString {
+fn snapshot_raw_bytes(bytes: []u8) -> ByteString {
+    let size = bytes.len()
+    if size <= 16 {
+        let mut builder = ByteBuilder.create()
+        for i in 0..size { builder = builder.push(bytes[i]) }
+        return builder.finish()
+    }
+    let buffer = unsafe { keel_buf_text_reserve(0, size) }
+    assert_msg(buffer != 0, "encoding buffer allocation failed")
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe {
+        keel_buf_push_span(
+            buffer,
+            builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())),
+            builtin.lossy_to[usize](size),
+        )
+    }
     let text = encoding_snapshot(buffer)
-    return ByteString { source: ByteSource.Hex, text: text, size: size, packed: 0, address: string_base(text) }
+    let address = encoding_base_opt(text, size)
+    return ByteString { source: ByteSource.Text, text: text, size: size, packed: 0, address: address }
+}
+
+fn byte_string_raw_at(input: ByteString, index: i64) -> i64 {
+    return match input.source {
+        ByteSource.Packed => builtin.to[i64](packed_byte(input.packed, index)),
+        ByteSource.Text => encoding_load_text(input.text, input.address, index),
+        ByteSource.Hex => hex_pair_at_text(input.text, input.address, index * 2),
+        ByteSource.Base64 => base64_byte_at_text(input.text, input.address, index),
+    }
 }
 
 impl ByteString {
@@ -117,21 +158,28 @@ impl ByteString {
     }
 
     pub fn from_str(s: String) -> ByteString {
-        return ByteString { source: ByteSource.Text, text: s, size: s.len(), packed: 0, address: string_base(s) }
+        let size = s.len()
+        if size <= 16 {
+            let mut builder = ByteBuilder.create()
+            let mut i = 0
+            while i < size {
+                builder = builder.push(builtin.truncate[u8](unsafe { keel_str_byte_at(s, i) }))
+                i += 1
+            }
+            return builder.finish()
+        }
+        return ByteString {
+            source: ByteSource.Text,
+            text: s,
+            size: size,
+            packed: 0,
+            address: encoding_base_opt(s, size),
+        }
     }
 
     /// Snapshot the bytes and release the transferred buffer.
     pub fn from_owned_bytes(move bytes: Bytes) -> ByteString {
-        let data = bytes.as_slice()
-        if data.len() <= 16 {
-            let mut builder = ByteBuilder.create()
-            for i in 0..data.len() { builder = builder.push(data[i]) }
-            return builder.finish()
-        }
-        let buffer = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buffer) } }
-        append_snapshot_hex(buffer, data)
-        return finish_snapshot_hex(buffer, bytes.len())
+        return snapshot_raw_bytes(bytes.as_slice())
     }
 
     pub fn from_bytes(bytes: Bytes) -> ByteString {
@@ -140,16 +188,7 @@ impl ByteString {
 
     pub fn from_slice(bytes: []u8) -> ByteString {
         // A copyable ByteString must remain readable after the owner drops.
-        if bytes.len() <= 16 {
-            let mut builder = ByteBuilder.create()
-            for i in 0..bytes.len() { builder = builder.push(bytes[i]) }
-            return builder.finish()
-        }
-        // Use the existing NUL-safe representation for larger snapshots.
-        let buffer = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buffer) } }
-        append_snapshot_hex(buffer, bytes)
-        return finish_snapshot_hex(buffer, bytes.len())
+        return snapshot_raw_bytes(bytes)
     }
 
     pub fn len(self) -> i64 {
@@ -164,40 +203,65 @@ impl ByteString {
         if index < 0 || index >= self.size {
             return None
         }
-        let byte = match self.source {
-            ByteSource.Packed => packed_byte(self.packed, index),
-            ByteSource.Text => builtin.truncate[u8](byte_at_address(self.address, index)),
-            ByteSource.Hex => builtin.truncate[u8](hex_pair_at(self.address, index * 2)),
-            ByteSource.Base64 => builtin.truncate[u8](base64_byte_at(self.address, index)),
-        }
-        return Some(byte)
+        return Some(builtin.truncate[u8](byte_string_raw_at(self, index)))
     }
 
     pub fn to_bytes(self) -> Result[Bytes, BytesErr] {
         let mut output = Bytes.try_with_capacity(self.size)?
-        let mut index = 0
-        while index < self.size {
-            let byte = self.at(index) ?? 0
-            output.push_byte(byte) catch error {
-                output.drop()
-                return Err(error)
-            }
-            index += 1
+        if self.size == 0 {
+            return Ok(output)
+        }
+        output.set_len(self.size)
+        let mut dst = output.as_mut_slice()
+        match self.source {
+            ByteSource.Packed => {
+                let mut i = 0
+                while i < self.size {
+                    dst[i] = packed_byte(self.packed, i)
+                    i += 1
+                }
+            },
+            ByteSource.Text => {
+                if self.address != 0 {
+                    let mut i = 0
+                    while i < self.size {
+                        dst[i] = unsafe { ptr_load[u8](self.address, i) }
+                        i += 1
+                    }
+                } else {
+                    let mut i = 0
+                    while i < self.size {
+                        dst[i] = builtin.truncate[u8](unsafe { keel_str_byte_at(self.text, i) })
+                        i += 1
+                    }
+                }
+            },
+            ByteSource.Hex => {
+                let mut i = 0
+                while i < self.size {
+                    dst[i] = builtin.truncate[u8](hex_pair_at_text(self.text, self.address, i * 2))
+                    i += 1
+                }
+            },
+            ByteSource.Base64 => {
+                let mut i = 0
+                while i < self.size {
+                    dst[i] = builtin.truncate[u8](base64_byte_at_text(self.text, self.address, i))
+                    i += 1
+                }
+            },
         }
         return Ok(output)
     }
 
     // Convert NUL-free UTF-8 to String. Binary payloads remain in ByteString.
     pub fn as_text(self) -> Option[String] {
-        let buffer = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buffer) } }
-        let mut cursor = self.reader()
         let mut continuation = 0
         let mut low = 128
         let mut high = 191
-        while cursor.remaining() > 0 {
-            let ch = builtin.to[i64](cursor.byte() ?? 0)
-            cursor = cursor.advance()
+        let mut i = 0
+        while i < self.size {
+            let ch = byte_string_raw_at(self, i)
             if continuation > 0 {
                 if ch < low || ch > high {
                     return None
@@ -220,10 +284,35 @@ impl ByteString {
             } else if ch >= 128 {
                 return None
             }
-            unsafe { keel_buf_push_byte(buffer, ch) }
+            i += 1
         }
         if continuation != 0 {
             return None
+        }
+        if self.size == 0 {
+            return Some("")
+        }
+        match self.source {
+            ByteSource.Text => { return Some(self.text) },
+            _ => {},
+        }
+        let buffer = unsafe { keel_buf_text_reserve(0, self.size) }
+        assert_msg(buffer != 0, "encoding buffer allocation failed")
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut chunk: [256]u8 = [0; 256]
+        let mut pos = 0
+        i = 0
+        while i < self.size {
+            chunk[pos] = builtin.truncate[u8](byte_string_raw_at(self, i))
+            pos += 1
+            if pos == 256 {
+                encoding_push_chunk(buffer, chunk[0..256], 256)
+                pos = 0
+            }
+            i += 1
+        }
+        if pos > 0 {
+            encoding_push_chunk(buffer, chunk[0..pos], pos)
         }
         return Some(encoding_snapshot(buffer))
     }
@@ -244,13 +333,12 @@ fn endian_decode(input: ByteString, width: i64, little: bool) -> Result[u64, Enc
     if input.len() != width {
         return Err(EncodingErr.InvalidLength)
     }
-    let mut cursor = input.reader()
     let mut output: u64 = 0
     let mut i = 0
     while i < width {
         let slot = if little { i } else { width - i - 1 }
-        output |= builtin.to[u64](cursor.byte() ?? 0) << builtin.bitcast[u64](slot * 8)
-        cursor = cursor.advance()
+        output |= builtin.to[u64](builtin.truncate[u8](byte_string_raw_at(input, i))) <<
+            builtin.bitcast[u64](slot * 8)
         i += 1
     }
     return Ok(output)
@@ -303,18 +391,18 @@ pub fn varint_encode_u64(mut value: u64) -> ByteString {
 // Decode exactly one canonical unsigned LEB128 value. Reject an unfinished
 // value, trailing bytes, redundant high groups, and overflow.
 pub fn varint_decode_u64(input: ByteString) -> Result[u64, EncodingErr] {
-    let mut cursor = input.reader()
     let mut value: u64 = 0
     let mut group = 0
-    while cursor.remaining() > 0 {
-        let ch = builtin.to[u64](cursor.byte() ?? 0)
-        cursor = cursor.advance()
+    let mut index = 0
+    while index < input.size {
+        let ch = builtin.to[u64](builtin.truncate[u8](byte_string_raw_at(input, index)))
+        index += 1
         if group == 9 && ch > 1 {
             return Err(EncodingErr.Overflow)
         }
         value |= (ch & 127) << builtin.bitcast[u64](group * 7)
         if ch < 128 {
-            if cursor.remaining() != 0 || (group != 0 && ch == 0) {
+            if index != input.size || (group != 0 && ch == 0) {
                 return Err(EncodingErr.InvalidLength)
             }
             return Ok(value)
@@ -402,14 +490,14 @@ pub fn crc32_str(s: String) -> u64 {
     if len == 0 {
         return 0
     }
-    let base = string_base(s)
     if len >= 64 {
-        return crc32_str_slice8(base, len)
+        return crc32_str_slice8(string_base(s), len)
     }
+    let base = encoding_base_opt(s, len)
     let mut crc: u32 = 0xffffffff
     let mut i = 0
     while i < len {
-        let byte = builtin.to[u32](unsafe { ptr_load[u8](base, i) })
+        let byte = builtin.to[u32](encoding_load_text(s, base, i))
         crc = crc ^ byte
         let mut bit = 0
         while bit < 8 {
@@ -421,8 +509,8 @@ pub fn crc32_str(s: String) -> u64 {
     return builtin.to[u64](~crc)
 }
 
-fn hex_digit(value: i64) -> i64 {
-    return if value < 10 { 48 + value } else { 87 + value }
+fn hex_digit(value: i64) -> u8 {
+    return builtin.truncate[u8](if value < 10 { 48 + value } else { 87 + value })
 }
 
 fn hex_value(ch: i64) -> i64 {
@@ -438,23 +526,38 @@ pub fn hex_encode(s: String) -> String {
 }
 
 pub fn hex_encode_bytes(input: ByteString) -> String {
-    let buffer = unsafe { keel_buf_new() }
+    if input.size == 0 {
+        return ""
+    }
+    let buffer = unsafe { keel_buf_text_reserve(0, input.size * 2) }
+    assert_msg(buffer != 0, "encoding buffer allocation failed")
     defer { unsafe { keel_buf_free(buffer) } }
-    let mut cursor = input.reader()
-    while cursor.remaining() > 0 {
-        let ch = builtin.to[i64](cursor.byte() ?? 0)
-        unsafe {
-            keel_buf_push_byte(buffer, hex_digit(ch >> 4))
-            keel_buf_push_byte(buffer, hex_digit(ch & 15))
+    let mut chunk: [256]u8 = [0; 256]
+    let mut pos = 0
+    let mut i = 0
+    while i < input.size {
+        let ch = byte_string_raw_at(input, i)
+        chunk[pos] = hex_digit(ch >> 4)
+        chunk[pos + 1] = hex_digit(ch & 15)
+        pos += 2
+        if pos == 256 {
+            encoding_push_chunk(buffer, chunk[0..256], 256)
+            pos = 0
         }
-        cursor = cursor.advance()
+        i += 1
+    }
+    if pos > 0 {
+        encoding_push_chunk(buffer, chunk[0..pos], pos)
     }
     return encoding_snapshot(buffer)
 }
 
-fn hex_pair_at(address: i64, index: i64) -> i64 {
-    let high = hex_value(byte_at_address(address, index))
-    let low = hex_value(byte_at_address(address, index + 1))
+fn hex_pair_at_text(text: String, address: i64, index: i64) -> i64 {
+    let high = hex_value(encoding_load_text(text, address, index))
+    let low = hex_value(encoding_load_text(text, address, index + 1))
+    if high < 0 || low < 0 {
+        return -1
+    }
     return (high << 4) | low
 }
 
@@ -463,10 +566,23 @@ pub fn hex_decode(s: String) -> Result[ByteString, EncodingErr] {
     if len % 2 != 0 {
         return Err(EncodingErr.InvalidLength)
     }
-    let base = string_base(s)
+    let base = encoding_base_opt(s, len)
+    if base == 0 {
+        let mut builder = ByteBuilder.create()
+        let mut i = 0
+        while i < len {
+            let pair = hex_pair_at_text(s, 0, i)
+            if pair < 0 {
+                return Err(EncodingErr.InvalidCharacter)
+            }
+            builder = builder.push(builtin.truncate[u8](pair))
+            i += 2
+        }
+        return Ok(builder.finish())
+    }
     let mut i = 0
     while i < len {
-        if hex_pair_at(base, i) < 0 {
+        if hex_pair_at_text(s, base, i) < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
         i += 2
@@ -474,17 +590,17 @@ pub fn hex_decode(s: String) -> Result[ByteString, EncodingErr] {
     return Ok(ByteString { source: ByteSource.Hex, text: s, size: len / 2, packed: 0, address: base })
 }
 
-fn base64_digit(value: i64) -> i64 {
+fn base64_digit(value: i64) -> u8 {
     if value < 26 {
-        return 65 + value
+        return builtin.truncate[u8](65 + value)
     }
     if value < 52 {
-        return 97 + value - 26
+        return builtin.truncate[u8](97 + value - 26)
     }
     if value < 62 {
-        return 48 + value - 52
+        return builtin.truncate[u8](48 + value - 52)
     }
-    return if value == 62 { 43 } else { 47 }
+    return builtin.truncate[u8](if value == 62 { 43 } else { 47 })
 }
 
 fn base64_value(ch: i64) -> i64 {
@@ -505,33 +621,43 @@ pub fn base64_encode(s: String) -> String {
 }
 
 pub fn base64_encode_bytes(input: ByteString) -> String {
-    let buffer = unsafe { keel_buf_new() }
+    if input.size == 0 {
+        return ""
+    }
+    let buffer = unsafe { keel_buf_text_reserve(0, ((input.size + 2) / 3) * 4) }
+    assert_msg(buffer != 0, "encoding buffer allocation failed")
     defer { unsafe { keel_buf_free(buffer) } }
-    let mut cursor = input.reader()
-    while cursor.remaining() > 0 {
-        let len = cursor.remaining()
-        let a = builtin.to[i64](cursor.byte() ?? 0)
-        cursor = cursor.advance()
-        let b = builtin.to[i64](cursor.byte() ?? 0)
-        cursor = cursor.advance()
-        let c = builtin.to[i64](cursor.byte() ?? 0)
-        cursor = cursor.advance()
-        unsafe {
-            keel_buf_push_byte(buffer, base64_digit(a >> 2))
-            keel_buf_push_byte(buffer, base64_digit(((a & 3) << 4) | (b >> 4)))
-            keel_buf_push_byte(buffer, if len >= 2 { base64_digit(((b & 15) << 2) | (c >> 6)) } else { 61 })
-            keel_buf_push_byte(buffer, if len >= 3 { base64_digit(c & 63) } else { 61 })
+    let mut chunk: [256]u8 = [0; 256]
+    let mut pos = 0
+    let mut i = 0
+    while i < input.size {
+        let rem = input.size - i
+        let a = byte_string_raw_at(input, i)
+        let b = if rem >= 2 { byte_string_raw_at(input, i + 1) } else { 0 }
+        let c = if rem >= 3 { byte_string_raw_at(input, i + 2) } else { 0 }
+        chunk[pos] = base64_digit(a >> 2)
+        chunk[pos + 1] = base64_digit(((a & 3) << 4) | (b >> 4))
+        chunk[pos + 2] = if rem >= 2 { base64_digit(((b & 15) << 2) | (c >> 6)) } else { 61 }
+        chunk[pos + 3] = if rem >= 3 { base64_digit(c & 63) } else { 61 }
+        pos += 4
+        if pos == 256 {
+            encoding_push_chunk(buffer, chunk[0..256], 256)
+            pos = 0
         }
+        i += 3
+    }
+    if pos > 0 {
+        encoding_push_chunk(buffer, chunk[0..pos], pos)
     }
     return encoding_snapshot(buffer)
 }
 
-fn base64_byte_at(address: i64, index: i64) -> i64 {
+fn base64_byte_at_text(text: String, address: i64, index: i64) -> i64 {
     let slot = index % 3
     let offset = index / 3 * 4 + slot
-    let high = base64_value(byte_at_address(address, offset))
-    let low = base64_value(byte_at_address(address, offset + 1))
-    return (high << (2 + slot * 2)) | (low >> (4 - slot * 2))
+    let high = base64_value(encoding_load_text(text, address, offset))
+    let low = base64_value(encoding_load_text(text, address, offset + 1))
+    return ((high << (2 + slot * 2)) | (low >> (4 - slot * 2))) & 255
 }
 
 // RFC 4648 standard alphabet with required padding and zero pad bits.
@@ -540,9 +666,49 @@ pub fn base64_decode(s: String) -> Result[ByteString, EncodingErr] {
     if len % 4 != 0 {
         return Err(EncodingErr.InvalidLength)
     }
-    let base = string_base(s)
+    let base = encoding_base_opt(s, len)
     let mut size = len / 4 * 3
     let mut i = 0
+    if base == 0 {
+        let mut builder = ByteBuilder.create()
+        while i < len {
+            let a = base64_value(unsafe { keel_str_byte_at(s, i) })
+            let b = base64_value(unsafe { keel_str_byte_at(s, i + 1) })
+            let third = unsafe { keel_str_byte_at(s, i + 2) }
+            let fourth = unsafe { keel_str_byte_at(s, i + 3) }
+            if a < 0 || b < 0 {
+                return Err(EncodingErr.InvalidCharacter)
+            }
+            if third == 61 {
+                if fourth != 61 || i + 4 != len || (b & 15) != 0 {
+                    return Err(EncodingErr.InvalidPadding)
+                }
+                builder = builder.push(builtin.truncate[u8]((a << 2) | (b >> 4)))
+                break
+            }
+            let c = base64_value(third)
+            if c < 0 {
+                return Err(EncodingErr.InvalidCharacter)
+            }
+            if fourth == 61 {
+                if i + 4 != len || (c & 3) != 0 {
+                    return Err(EncodingErr.InvalidPadding)
+                }
+                builder = builder.push(builtin.truncate[u8]((a << 2) | (b >> 4)))
+                builder = builder.push(builtin.truncate[u8](((b & 15) << 4) | (c >> 2)))
+                break
+            }
+            let d = base64_value(fourth)
+            if d < 0 {
+                return Err(EncodingErr.InvalidCharacter)
+            }
+            builder = builder.push(builtin.truncate[u8]((a << 2) | (b >> 4)))
+            builder = builder.push(builtin.truncate[u8](((b & 15) << 4) | (c >> 2)))
+            builder = builder.push(builtin.truncate[u8](((c & 3) << 6) | d))
+            i += 4
+        }
+        return Ok(builder.finish())
+    }
     while i < len {
         let a = base64_value(byte_at_address(base, i))
         let b = base64_value(byte_at_address(base, i + 1))

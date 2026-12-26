@@ -186,16 +186,14 @@ def _property_aliases_for(aliases: object, name: str) -> tuple[str, ...]:
 def _hex_const(name: str, payload: bytes) -> list[str]:
     encoded = payload.hex()
     chunks = [encoded[index : index + HEX_CHUNK] for index in range(0, len(encoded), HEX_CHUNK)]
-    lines = [f"const {name}_PARTS: [{len(chunks)}]String = ["]
+    lines = [
+        f"const {name}_PARTS_COUNT: i64 = {len(chunks)}",
+        f"const {name}_HEX_LEN: i64 = {len(encoded)}",
+        f"const {name}_PARTS: [{len(chunks)}]String = [",
+    ]
     lines.extend(f'    "{part}",' for part in chunks or [""])
     lines.extend([
         "]",
-        "",
-        f"fn {name.lower()}() -> String {{",
-        "    let mut output = \"\"",
-        f"    for part in {name}_PARTS {{ output = output + part }}",
-        "    return output",
-        "}",
         "",
     ])
     return lines
@@ -370,10 +368,9 @@ def generate(result: object, digest: str) -> str:
             "",
             "fn data_byte(offset: i64) -> i64 {",
             "    let index = offset * 2",
-            "    if index < 0 { return 0 }",
+            "    if index < 0 || index + 1 >= DATA_HEX_LEN { return 0 }",
             f"    let part_index = index / {HEX_CHUNK}",
             f"    let chunk_index = index % {HEX_CHUNK}",
-            "    if part_index < 0 || part_index >= DATA_PARTS.len() { return 0 }",
             "    let base = string_base(DATA_PARTS[part_index])",
             "    let high = builtin.to[i64](unsafe { ptr_load[u8](base, chunk_index) })",
             "    let low = builtin.to[i64](unsafe { ptr_load[u8](base, chunk_index + 1) })",
@@ -390,7 +387,13 @@ def generate(result: object, digest: str) -> str:
             "}",
             "",
             "fn data_format_ok() -> bool {",
-            "    if data().len() != " + str(len(blob) * 2) + " { return false }",
+            "    let mut total = 0",
+            "    let mut i = 0",
+            "    while i < DATA_PARTS_COUNT {",
+            "        total += DATA_PARTS[i].len()",
+            "        i += 1",
+            "    }",
+            "    if total != DATA_HEX_LEN { return false }",
             "    return data_byte(0) == 75 && data_byte(1) == 79 && data_byte(2) == 86 &&",
             "    data_byte(3) == 65 && data_byte(4) == 82 && data_byte(5) == 85 &&",
             "    data_byte(6) == 49 && data_byte(7) == 54 &&",

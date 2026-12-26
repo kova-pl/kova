@@ -8,10 +8,6 @@ import query
 import std.internal.rt
 
 extern "C" fn keel_str_concat(a: String, b: String) -> String
-@no_suspend
-extern "C" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
-@no_suspend
-extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 
 pub enum UrlErr {
     EmptyInput,
@@ -42,16 +38,16 @@ struct UrlTail {
     fragment: Option[String],
 }
 
-fn url_parse_tail(raw: String, start: i64, end: i64) -> UrlTail {
+fn url_parse_tail(raw: String, base: i64, size: i64, start: i64, end: i64) -> UrlTail {
     let mut path_end = end
     let mut fragment: Option[String] = None
-    let hash = url_find_char(raw, 35, start, end)
+    let hash = url_find_char_known(raw, base, size, 35, start, end)
     if hash >= 0 {
         fragment = Some(url_slice(raw, hash + 1, end))
         path_end = hash
     }
     let mut query: Option[String] = None
-    let question = url_find_char(raw, 63, start, path_end)
+    let question = url_find_char_known(raw, base, size, 63, start, path_end)
     if question >= 0 {
         query = Some(url_slice(raw, question + 1, path_end))
         path_end = question
@@ -71,19 +67,17 @@ struct AuthorityParts {
     port: Option[i64],
 }
 
-fn url_parse_port(raw: String, start: i64, end: i64) -> Result[Option[i64], UrlErr] {
+fn url_parse_port(raw: String, base: i64, size: i64, start: i64, end: i64) -> Result[Option[i64], UrlErr] {
     if start < 0 {
         return Ok(None)
     }
     if start >= end {
         return Err(UrlErr.InvalidPort)
     }
-    let base = url_base(raw)
-    let size = url_size(raw)
     let mut value = 0
     let mut index = start
     while index < end {
-        let ch = url_load(base, size, index)
+        let ch = url_load_text(raw, base, size, index)
         if !url_is_digit(ch) {
             return Err(UrlErr.InvalidPort)
         }
@@ -104,13 +98,13 @@ fn url_is_sub_delim(ch: i64) -> bool {
         ch == 42 || ch == 43 || ch == 44 || ch == 59 || ch == 61
 }
 
-fn url_valid_userinfo_range(base: i64, size: i64, start: i64, end: i64) -> bool {
+fn url_valid_userinfo_range(text: String, base: i64, size: i64, start: i64, end: i64) -> bool {
     let mut index = start
     while index < end {
-        let ch = url_load(base, size, index)
+        let ch = url_load_text(text, base, size, index)
         if ch == 37 {
-            if index + 2 >= end || !url_is_hex(url_load(base, size, index + 1)) ||
-                !url_is_hex(url_load(base, size, index + 2)) {
+            if index + 2 >= end || !url_is_hex(url_load_text(text, base, size, index + 1)) ||
+                !url_is_hex(url_load_text(text, base, size, index + 2)) {
                 return false
             }
             index += 3
@@ -126,13 +120,13 @@ fn url_valid_userinfo_range(base: i64, size: i64, start: i64, end: i64) -> bool 
 // RFC 3986 reg-name: *( unreserved / pct-encoded / sub-delims ).
 // Raw non-ASCII bytes are rejected; internationalized hosts must use
 // Punycode (IDNA) or percent-encoding.
-fn url_valid_reg_name_range(base: i64, size: i64, start: i64, end: i64) -> bool {
+fn url_valid_reg_name_range(text: String, base: i64, size: i64, start: i64, end: i64) -> bool {
     let mut index = start
     while index < end {
-        let ch = url_load(base, size, index)
+        let ch = url_load_text(text, base, size, index)
         if ch == 37 {
-            if index + 2 >= end || !url_is_hex(url_load(base, size, index + 1)) ||
-                !url_is_hex(url_load(base, size, index + 2)) {
+            if index + 2 >= end || !url_is_hex(url_load_text(text, base, size, index + 1)) ||
+                !url_is_hex(url_load_text(text, base, size, index + 2)) {
                 return false
             }
             index += 3
@@ -150,7 +144,14 @@ fn url_scheme_requires_host(scheme: String) -> bool {
         scheme == "ftp"
 }
 
-fn url_parse_authority(raw: String, start: i64, end: i64, require_host: bool) -> Result[AuthorityParts, UrlErr] {
+fn url_parse_authority(
+    raw: String,
+    base: i64,
+    size: i64,
+    start: i64,
+    end: i64,
+    require_host: bool,
+) -> Result[AuthorityParts, UrlErr] {
     if start >= end {
         if require_host {
             return Err(UrlErr.InvalidHost)
@@ -163,17 +164,15 @@ fn url_parse_authority(raw: String, start: i64, end: i64, require_host: bool) ->
             port: None,
         })
     }
-    let base = url_base(raw)
-    let size = url_size(raw)
-    let at = url_find_last_char(raw, 64, start, end)
+    let at = url_find_last_char_known(raw, base, size, 64, start, end)
     let mut host_start = start
     let mut username = ""
     let mut password: Option[String] = None
     if at >= 0 {
-        if !url_valid_userinfo_range(base, size, start, at) {
+        if !url_valid_userinfo_range(raw, base, size, start, at) {
             return Err(UrlErr.InvalidHost)
         }
-        let colon = url_find_char(raw, 58, start, at)
+        let colon = url_find_char_known(raw, base, size, 58, start, at)
         if colon >= 0 {
             username = url_slice(raw, start, colon)
             password = Some(url_slice(raw, colon + 1, at))
@@ -186,8 +185,8 @@ fn url_parse_authority(raw: String, start: i64, end: i64, require_host: bool) ->
     let mut host = ""
     let mut host_literal = false
     let mut port_start = -1
-    if host_start < end && url_load(base, size, host_start) == 91 {
-        let close = url_find_char(raw, 93, host_start + 1, end)
+    if host_start < end && url_load_text(raw, base, size, host_start) == 91 {
+        let close = url_find_char_known(raw, base, size, 93, host_start + 1, end)
         if close < 0 {
             return Err(UrlErr.InvalidHost)
         }
@@ -197,15 +196,15 @@ fn url_parse_authority(raw: String, start: i64, end: i64, require_host: bool) ->
         }
         host_literal = true
         if close + 1 < end {
-            if url_load(base, size, close + 1) != 58 {
+            if url_load_text(raw, base, size, close + 1) != 58 {
                 return Err(UrlErr.InvalidHost)
             }
             port_start = close + 2
         }
     } else {
-        let colon = url_find_char(raw, 58, host_start, end)
+        let colon = url_find_char_known(raw, base, size, 58, host_start, end)
         let host_end = if colon >= 0 { colon } else { end }
-        if !url_valid_reg_name_range(base, size, host_start, host_end) {
+        if !url_valid_reg_name_range(raw, base, size, host_start, host_end) {
             return Err(UrlErr.InvalidHost)
         }
         host = url_slice(raw, host_start, host_end)
@@ -216,7 +215,7 @@ fn url_parse_authority(raw: String, start: i64, end: i64, require_host: bool) ->
     if host == "" && require_host {
         return Err(UrlErr.InvalidHost)
     }
-    let port = url_parse_port(raw, port_start, end)?
+    let port = url_parse_port(raw, base, size, port_start, end)?
     return Ok(AuthorityParts {
         username: username,
         password: password,
@@ -226,28 +225,58 @@ fn url_parse_authority(raw: String, start: i64, end: i64, require_host: bool) ->
     })
 }
 
+fn url_push_authority_into(buffer: i64, url: Url) -> void {
+    if url.username != "" || url.password != None {
+        url_push_str(buffer, url.username)
+        match url.password {
+            Some(password) => {
+                unsafe { keel_buf_push_byte(buffer, 58) }
+                url_push_str(buffer, password)
+            },
+            None => {},
+        }
+        unsafe { keel_buf_push_byte(buffer, 64) }
+    }
+    if url.host_literal || url_host_has_colon(url.host) {
+        unsafe { keel_buf_push_byte(buffer, 91) }
+        url_push_str(buffer, url.host)
+        unsafe { keel_buf_push_byte(buffer, 93) }
+    } else {
+        url_push_str(buffer, url.host)
+    }
+    match url.port {
+        Some(port) => {
+            unsafe {
+                keel_buf_push_byte(buffer, 58)
+                keel_buf_push_i64(buffer, port)
+            }
+        },
+        None => {},
+    }
+}
+
 impl Url {
     pub fn new(raw: String) -> Result[Url, UrlErr] {
         return Url.parse(raw)
     }
 
     pub fn parse(raw: String) -> Result[Url, UrlErr] {
-        if raw == "" {
+        let size = url_size(raw)
+        if size == 0 {
             return Err(UrlErr.EmptyInput)
         }
-        if url_has_forbidden_char(raw) {
+        let base = url_base_opt(raw, size)
+        if url_has_forbidden_char_known(raw, base, size) {
             return Err(UrlErr.ControlCharacter)
         }
-        if !url_valid_percent_encoding(raw) {
+        if !url_valid_percent_encoding_known(raw, base, size) {
             return Err(UrlErr.InvalidPercentEncoding)
         }
 
-        let size = url_size(raw)
-        let base = url_base(raw)
         let mut colon = -1
         let mut index = 0
         while index < size {
-            let ch = url_load(base, size, index)
+            let ch = url_load_text(raw, base, size, index)
             if ch == 58 {
                 colon = index
                 break
@@ -260,32 +289,39 @@ impl Url {
         if colon <= 0 {
             return Err(UrlErr.InvalidRelativeUrl)
         }
-        if !url_is_alpha(url_load(base, size, 0)) {
+        if !url_is_alpha(url_load_text(raw, base, size, 0)) {
             return Err(UrlErr.InvalidScheme)
         }
         let mut scheme_index = 1
         while scheme_index < colon {
-            if !url_is_scheme_char(url_load(base, size, scheme_index)) {
+            if !url_is_scheme_char(url_load_text(raw, base, size, scheme_index)) {
                 return Err(UrlErr.InvalidScheme)
             }
             scheme_index += 1
         }
-        let scheme = url_lowercase_scheme(raw, 0, colon)
+        let scheme = url_lowercase_scheme_known(raw, base, size, 0, colon)
         let rest = colon + 1
-        let has_authority = rest + 1 < size && url_load(base, size, rest) == 47 &&
-            url_load(base, size, rest + 1) == 47
+        let has_authority = rest + 1 < size && url_load_text(raw, base, size, rest) == 47 &&
+            url_load_text(raw, base, size, rest + 1) == 47
         if has_authority {
             let authority_start = rest + 2
             let mut authority_end = authority_start
             while authority_end < size {
-                let ch = url_load(base, size, authority_end)
+                let ch = url_load_text(raw, base, size, authority_end)
                 if ch == 47 || ch == 63 || ch == 35 {
                     break
                 }
                 authority_end += 1
             }
-            let authority = url_parse_authority(raw, authority_start, authority_end, url_scheme_requires_host(scheme))?
-            let tail = url_parse_tail(raw, authority_end, size)
+            let authority = url_parse_authority(
+                raw,
+                base,
+                size,
+                authority_start,
+                authority_end,
+                url_scheme_requires_host(scheme),
+            )?
+            let tail = url_parse_tail(raw, base, size, authority_end, size)
             return Ok(Url {
                 scheme: scheme,
                 username: authority.username,
@@ -304,7 +340,7 @@ impl Url {
             return Err(UrlErr.InvalidHost)
         }
 
-        let tail = url_parse_tail(raw, rest, size)
+        let tail = url_parse_tail(raw, base, size, rest, size)
         return Ok(Url {
             scheme: scheme,
             username: "",
@@ -343,33 +379,7 @@ impl Url {
     pub fn authority(self) -> String {
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
-        if self.username != "" || self.password != None {
-            unsafe { keel_buf_push_str(buffer, self.username) }
-            match self.password {
-                Some(password) => {
-                    unsafe { keel_buf_push_byte(buffer, 58) }
-                    unsafe { keel_buf_push_str(buffer, password) }
-                },
-                None => {},
-            }
-            unsafe { keel_buf_push_byte(buffer, 64) }
-        }
-        if self.host_literal || url_host_has_colon(self.host) {
-            unsafe { keel_buf_push_byte(buffer, 91) }
-            unsafe { keel_buf_push_str(buffer, self.host) }
-            unsafe { keel_buf_push_byte(buffer, 93) }
-        } else {
-            unsafe { keel_buf_push_str(buffer, self.host) }
-        }
-        match self.port {
-            Some(port) => {
-                unsafe {
-                    keel_buf_push_byte(buffer, 58)
-                    keel_buf_push_i64(buffer, port)
-                }
-            },
-            None => {},
-        }
+        url_push_authority_into(buffer, self)
         return url_snapshot(buffer)
     }
 
@@ -383,43 +393,34 @@ impl Url {
         if url_size(path) + 1 + url_size(self.raw_query) <= 23 {
             return unsafe { keel_str_concat(keel_str_concat(path, "?"), self.raw_query) }
         }
-        // Longer targets borrow operands through the C adapters' stack scratch
-        // storage and snapshot only the completed buffer.
+        // Longer targets copy operands into the buffer without SSO materialization.
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
-        unsafe {
-            keel_buf_push_text_slice(buffer, path, 0, url_size(path))
-            keel_buf_push_byte(buffer, 63)
-            keel_buf_push_text_slice(buffer, self.raw_query, 0, url_size(self.raw_query))
-        }
-        return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+        url_push_str(buffer, path)
+        unsafe { keel_buf_push_byte(buffer, 63) }
+        url_push_str(buffer, self.raw_query)
+        return url_snapshot(buffer)
     }
 
     pub fn to_string(self) -> String {
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
-        unsafe { keel_buf_push_str(buffer, self.scheme) }
+        url_push_str(buffer, self.scheme)
         if self.has_authority {
-            unsafe {
-                keel_buf_push_str(buffer, "://")
-                keel_buf_push_str(buffer, self.authority())
-            }
+            unsafe { keel_buf_push_str(buffer, "://") }
+            url_push_authority_into(buffer, self)
         } else {
             unsafe { keel_buf_push_byte(buffer, 58) }
         }
-        unsafe { keel_buf_push_str(buffer, self.path) }
+        url_push_str(buffer, self.path)
         if self.raw_query != "" || self.has_query {
-            unsafe {
-                keel_buf_push_byte(buffer, 63)
-                keel_buf_push_str(buffer, self.raw_query)
-            }
+            unsafe { keel_buf_push_byte(buffer, 63) }
+            url_push_str(buffer, self.raw_query)
         }
         match self.fragment {
             Some(fragment) => {
-                unsafe {
-                    keel_buf_push_byte(buffer, 35)
-                    keel_buf_push_str(buffer, fragment)
-                }
+                unsafe { keel_buf_push_byte(buffer, 35) }
+                url_push_str(buffer, fragment)
             },
             None => {},
         }
@@ -427,7 +428,8 @@ impl Url {
     }
 
     pub fn join(self, reference: String) -> Result[Url, UrlErr] {
-        if reference == "" {
+        let size = url_size(reference)
+        if size == 0 {
             return Ok(Url {
                 scheme: self.scheme, username: self.username, password: self.password,
                 host: self.host, port: self.port, path: self.path,
@@ -435,19 +437,18 @@ impl Url {
                 has_query: self.has_query, host_literal: self.host_literal,
             })
         }
-        if url_has_forbidden_char(reference) {
+        let base = url_base_opt(reference, size)
+        if url_has_forbidden_char_known(reference, base, size) {
             return Err(UrlErr.ControlCharacter)
         }
-        if !url_valid_percent_encoding(reference) {
+        if !url_valid_percent_encoding_known(reference, base, size) {
             return Err(UrlErr.InvalidPercentEncoding)
         }
 
-        let size = url_size(reference)
-        let base = url_base(reference)
         let mut colon = -1
         let mut index = 0
         while index < size {
-            let ch = url_load(base, size, index)
+            let ch = url_load_text(reference, base, size, index)
             if ch == 58 {
                 colon = index
                 break
@@ -457,11 +458,11 @@ impl Url {
             }
             index += 1
         }
-        if colon > 0 && url_is_alpha(url_load(base, size, 0)) {
+        if colon > 0 && url_is_alpha(url_load_text(reference, base, size, 0)) {
             let mut valid = true
             let mut cursor = 1
             while cursor < colon {
-                if !url_is_scheme_char(url_load(base, size, cursor)) {
+                if !url_is_scheme_char(url_load_text(reference, base, size, cursor)) {
                     valid = false
                 }
                 cursor += 1
@@ -473,7 +474,7 @@ impl Url {
             }
         }
 
-        if reference.len() >= 2 && url_starts_with_at(reference, 0, "//", size) {
+        if size >= 2 && url_starts_with_at(reference, 0, "//", size) {
             if !self.has_authority {
                 return Err(UrlErr.InvalidRelativeUrl)
             }
@@ -485,7 +486,7 @@ impl Url {
             return Err(UrlErr.InvalidRelativeUrl)
         }
 
-        let tail = url_parse_tail(reference, 0, size)
+        let tail = url_parse_tail(reference, base, size, 0, size)
         let mut output_path = self.path
         let mut output_query = self.raw_query
         let mut output_has_query = self.has_query
