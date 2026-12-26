@@ -408,6 +408,7 @@ foreach(_suite IN ITEMS
     llvm_ffi_abi_boundaries
     llvm_zero_ll_bootstrap
     kov1794_const_match
+    kov2035_numeric_typing
     kov1796_sync_hof_recursion
     obs_export_lifecycle_and_redaction)
     add_test(NAME kova_${_suite}
