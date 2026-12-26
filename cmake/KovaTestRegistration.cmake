@@ -642,3 +642,10 @@ set_tests_properties(kova_kov1900_budget PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "${_keel_native_test_runtime_env};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
+
+add_test(NAME kova_kov1903_evidence COMMAND "${Python3_EXECUTABLE}" -B
+    -m unittest -v tests/cli/test_kov1903_evidence.py)
+set_tests_properties(kova_kov1903_evidence PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 240)
