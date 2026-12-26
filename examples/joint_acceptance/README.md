@@ -15,7 +15,9 @@ python3 -B tests/cli/test_joint_acceptance.py -v Samples
 
 GooseShuffle draws four records from a fixed seed and emits the transfers as
 JSON from a memory span collector. The extra debit violates the precondition in
-`goose_shuffle_rules.kova`. PlayerManager reuses one inline slot. Passing the
+`goose_shuffle_rules.kova`. PlayerManager emits a JSON span for activation, retirement,
+reuse and final retirement of one inline slot. With `--fail` it leaves the
+second generation live and closes the span after reuse. Passing the
 retired handle fails the precondition of `read_score` before dereferencing it.
 
 Run `kova verify --json` on each `*_rules.kova` module. The checked functions

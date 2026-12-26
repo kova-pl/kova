@@ -88,7 +88,22 @@ class Samples(Acceptance):
 
     def test_player_manager(self):
         exe = self.exercise("player_manager", ["retire", "permitted"], "mgr.live && handle")
-        self.assertEqual(self.invoke(exe).stdout.strip(), "retired=1 reused=2 score=42")
+        trace = json.loads(self.invoke(exe).stdout)
+        span, = trace["spans"]
+        self.assertEqual(span["name"], "player.lifecycle")
+        self.assertTrue(span["trace_id"] and span["span_id"])
+        transitions = []
+        for event in trace["events"]:
+            for key in ("trace_id", "span_id"):
+                self.assertEqual(event[key], span[key])
+            fields = {f["key"]: int(f["value"]) for f in event["fields"]}
+            transitions.append((event["name"], fields))
+        self.assertEqual(transitions, [
+            ("player.activated", {"generation": 1, "score": 7}),
+            ("player.retired", {"generation": 1, "next": 2}),
+            ("player.reused", {"generation": 2, "score": 42}),
+            ("player.retired", {"generation": 2, "next": 3}),
+        ])
 
 
 class Joint(Acceptance):
