@@ -9,12 +9,24 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _rmtree(path: Path) -> None:
+    def _force_writable(func, name, _exc):
+        try:
+            Path(name).chmod(stat.S_IWRITE)
+            func(name)
+        except FileNotFoundError:
+            pass
+
+    shutil.rmtree(path, onexc=_force_writable)
 
 
 def _kova_bin() -> Path:
@@ -357,7 +369,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
             )
             env_clean = _clean_env()
             self.assertEqual(_run_kova("fetch", cwd=app, env=env_clean).returncode, 0)
-            shutil.rmtree(app / ".kova-cache")
+            _rmtree(app / ".kova-cache")
             # Keep `repo` present on disk to prove offline mode refuses to re-clone from source!
             miss_fetch = _run_kova("fetch", "--offline", cwd=app, env=env_clean)
             self.assertNotEqual(miss_fetch.returncode, 0)
@@ -414,7 +426,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
             env_local = _clean_env()
             fetched = _run_kova("fetch", cwd=app, env=env_local)
             self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
-            shutil.rmtree(repo_v1)
+            _rmtree(repo_v1)
 
             exe = app / ("locked_app.exe" if os.name == "nt" else "locked_app")
             built = _run_kova("build", "main.kova", "-o", str(exe), cwd=app, env=env_local)
@@ -481,8 +493,8 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
             )
             self.assertEqual(_run_kova("fetch", cwd=app_a, env=env_cas).returncode, 0)
             self.assertEqual(_run_kova("fetch", cwd=app_b, env=env_cas).returncode, 0)
-            shutil.rmtree(repo_cas_a)
-            shutil.rmtree(repo_v2)
+            _rmtree(repo_cas_a)
+            _rmtree(repo_v2)
 
             exe_a = app_a / ("app_a.exe" if os.name == "nt" else "app_a")
             exe_b = app_b / ("app_b.exe" if os.name == "nt" else "app_b")
@@ -580,8 +592,8 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
             )
             self.assertEqual(_run_kova("fetch", cwd=ws_a / "app", env=env_cas).returncode, 0)
             self.assertEqual(_run_kova("fetch", cwd=ws_b / "app", env=env_cas).returncode, 0)
-            shutil.rmtree(repo_v1)
-            shutil.rmtree(repo_v2)
+            _rmtree(repo_v1)
+            _rmtree(repo_v2)
 
             exe_a = ws_a / "app" / ("app_a.exe" if os.name == "nt" else "app_a")
             exe_b = ws_b / "app" / ("app_b.exe" if os.name == "nt" else "app_b")
