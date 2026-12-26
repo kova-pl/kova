@@ -1348,3 +1348,8 @@ endforeach()
 
 add_test(NAME kova_kov1953_object_storage
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_events.py")
+
+add_test(NAME kova_kov1954_file_completion
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/fs/kov1954_faults.py"
+            "${_keel_public_alias}")
+set_tests_properties(kova_kov1954_file_completion PROPERTIES TIMEOUT 240)
