@@ -1138,6 +1138,13 @@ set_tests_properties(kova_ui_nightly_regressions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_safety_obligations
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/safety-obligations)
+set_tests_properties(kova_safety_obligations PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 90)
+
 add_test(NAME kova_with_scoped_caps_and_sim
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_with_scoped_caps_and_sim.py)
 set_tests_properties(kova_with_scoped_caps_and_sim PROPERTIES
