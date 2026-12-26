@@ -15,7 +15,11 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "tools/baselines/object-copy-ownership"
 DEFAULT_KOVA = Path(r"C:\Users\jihua\.gemini\antigravity\scratch\kova\build\win-rel\kova.exe")
 BASELINE_COMMIT = "729c4aa8bc315dd7d6f0a166f6dbfbb56e74ac38"
-CRASH_STATUSES = {3221226356, 139, -11}
+# The pinned sanitizer aborts the nested-clone probe on several platforms. Accept
+# POSIX signal exits (128 + SIGTRAP/SIGABRT/SIGBUS/SIGSEGV), the matching negative
+# codes (Python reports -signal when the child itself is signalled), and Windows
+# STATUS_HEAP_CORRUPTION (0xC0000374).
+CRASH_STATUSES = {133, 134, 138, 139, -5, -6, -10, -11, 3221226356}
 TRAIN_E_PATHS = [
     Path(__file__).resolve(),
     *sorted(path for path in PACKAGE.rglob("*") if path.is_file()),
@@ -48,6 +52,33 @@ def _has_revision(revision: str) -> bool:
         ).returncode
         == 0
     )
+
+
+def _has_merge_base(base: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "merge-base", base, "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def _changed_files(base: str) -> list[str] | None:
+    # A shallow `merge_group` fetch can leave `origin/main` resolvable while no
+    # merge base exists with HEAD; `git diff base...HEAD` then exits 128.
+    try:
+        out = subprocess.check_output(
+            ["git", "diff", "--name-only", f"{base}...HEAD"],
+            cwd=ROOT,
+            text=True,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError:
+        return None
+    return out.splitlines()
 
 
 class ObjectCopyOwnership(unittest.TestCase):
@@ -190,9 +221,13 @@ class ObjectCopyOwnership(unittest.TestCase):
         base = "origin/main"
         if not _has_revision(base):
             self.skipTest("origin/main is unavailable in this shallow checkout")
-        diff = subprocess.check_output(
-            ["git", "diff", "--name-only", f"{base}...HEAD"], cwd=ROOT, text=True
-        ).splitlines()
+        if not _has_merge_base(base):
+            self.skipTest(
+                "origin/main shares no merge base with HEAD (shallow merge_group checkout)"
+            )
+        diff = _changed_files(base)
+        if diff is None:
+            self.skipTest("git diff against origin/main is unavailable in this checkout")
         self.assertFalse(
             [path for path in diff if path.startswith(("compiler/", "std/", "runtime/"))],
             diff,

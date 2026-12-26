@@ -18,6 +18,11 @@ DEFAULT_KOVA = Path(r"C:\Users\jihua\.gemini\antigravity\scratch\kova\build\win-
 SDK_BIN = Path(r"C:\Users\jihua\kova-ci-parity-1091cec1\keel-llvm-sdk\bin")
 BASELINE_COMMIT = "729c4aa8bc315dd7d6f0a166f6dbfbb56e74ac38"
 FIXTURES = HERE / "fixtures"
+# The pinned sanitizer aborts the nested-clone probe on several platforms. Accept
+# POSIX signal exits (128 + SIGTRAP/SIGABRT/SIGBUS/SIGSEGV), the matching negative
+# codes (Python reports -signal when the child itself is signalled), and Windows
+# STATUS_HEAP_CORRUPTION (0xC0000374).
+CRASH_STATUSES = {133, 134, 138, 139, -5, -6, -10, -11, 3221226356}
 
 
 def _env() -> dict[str, str]:
@@ -121,6 +126,14 @@ def _matches(observed, expected) -> bool:
 
 def _nonzero_run_rc(run_rc) -> bool:
     return run_rc is not None and run_rc != 0
+
+
+def _crash_stdout(stdout) -> bool:
+    return stdout in ("", "1 1\n")
+
+
+def _crash_run_rc(run_rc) -> bool:
+    return run_rc in CRASH_STATUSES
 
 
 def _contains_all(*fragments: str):
@@ -537,7 +550,7 @@ fn main() -> i64 {
                     "owner_after_failure": "two_clone_owners_unverified_by_crash",
                     "drop_sequence": "nested_source_and_clone_each_once_unverified",
                 },
-                _expected(0, {3221226356, 139, -11}, {"", "1 1\n"}),
+                _expected(0, _crash_run_rc, _crash_stdout),
                 {
                     "check_rc": _check(kova, directory, nested)[0],
                     "diagnostics": _check(kova, directory, nested)[1],
@@ -545,7 +558,7 @@ fn main() -> i64 {
                     "stdout": _run(kova, directory, nested)[1],
                 },
                 "nested Vec clone must establish nested ownership and exact drops",
-                "nested stdout printed 1 1 on Linux before the sanitizer crash; Windows crashed with status 3221226356",
+                "nested clone crashed under the pinned sanitizer before exact drops could be observed",
                 "nested drop sequence unverified; sanitizer crash blocks target guarantee",
             )
         )
