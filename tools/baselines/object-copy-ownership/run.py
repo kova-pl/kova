@@ -112,9 +112,19 @@ def _row(
 
 
 def _matches(observed, expected) -> bool:
+    if callable(expected):
+        return bool(expected(observed))
     if isinstance(expected, (set, tuple, list)):
         return observed in expected
     return observed == expected
+
+
+def _nonzero_run_rc(run_rc) -> bool:
+    return run_rc is not None and run_rc != 0
+
+
+def _contains_all(*fragments: str):
+    return lambda text: all(fragment in text for fragment in fragments)
 
 
 def _expected(check_rc: int, run_rc, stdout="", diagnostics=None) -> dict:
@@ -408,10 +418,11 @@ fn main() -> i64 {
                 },
                 _expected(
                     0,
-                    1,
-                    "[stderr]\nkova: error: lower CBPIR to LLVM IR (bridge status 4): Call parameter type does not match function signature!\n"
-                    "  %41 = extractvalue { ptr, i64 } %36, 1, !dbg !19\n"
-                    " ptr  %44 = call ptr %40(i64 %41, ptr %\"$ctx.1\", { ptr, i64 } %38, ptr %39) #7, !dbg !19\n\n",
+                    _nonzero_run_rc,
+                    _contains_all(
+                        "lower CBPIR to LLVM IR",
+                        "Call parameter type does not match function signature",
+                    ),
                     [],
                 ),
                 {
@@ -422,7 +433,8 @@ fn main() -> i64 {
                 },
                 "overlapping shared/exclusive borrows must be rejected before lowering",
                 "check accepts two arr[..] borrows; run fails in CBPIR->LLVM lowering, not in ownership diagnostics",
-                "missing earlier borrow-conflict diagnostic; lowering call signature mismatch",
+                "missing earlier borrow-conflict diagnostic; lowering call signature mismatch"
+                " (message matched without platform-specific LLVM debug ids)",
             )
         )
 

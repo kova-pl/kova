@@ -62,7 +62,9 @@ remain KOV-319 scope.
 - Compile-only `Vec[File].clone()` succeeds, but no `File` is opened or run;
   external I/O is intentionally outside this baseline.
 - A second slice borrow reaches lowering but fails before execution with
-  `Call parameter type does not match function signature`; that lowerer gap
-  is recorded rather than interpreted as an ownership success.
+  `lower CBPIR to LLVM IR` and `Call parameter type does not match function
+  signature`; that lowerer gap is recorded rather than interpreted as an
+  ownership success. The predicate checks those stable phrases instead of
+  platform-specific LLVM debug ids and instruction text.
 - Raw FFI fabrication, cross-process ownership, and concurrent alias
   lifetime races are not covered by this compile/run matrix.

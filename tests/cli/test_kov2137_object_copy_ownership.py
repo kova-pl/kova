@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -26,6 +27,15 @@ SCAN_PATHS = [
     *TRAIN_E_PATHS,
     ROOT / "tools/baselines/resource-facts-identity/source_graph.py",
 ]
+
+
+def _load_runner():
+    spec = importlib.util.spec_from_file_location(
+        "kov2137_object_copy_ownership_runner", PACKAGE / "run.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _has_revision(revision: str) -> bool:
@@ -121,6 +131,54 @@ class ObjectCopyOwnership(unittest.TestCase):
             rows["shell_32b_identical_capabilities"]["observed"]["stdout"],
             "size 32\ndrop2\n",
         )
+        view = rows["view_exclusive_mismatch"]["observed"]
+        self.assertEqual(view["check_rc"], 0)
+        self.assertNotEqual(view["run_rc"], 0)
+        self.assertIn("lower CBPIR to LLVM IR", view["stdout"])
+        self.assertIn(
+            "Call parameter type does not match function signature",
+            view["stdout"],
+        )
+
+    def test_view_lowering_failure_accepts_linux_payload(self):
+        runner = _load_runner()
+        linux_observed = {
+            "check_rc": 0,
+            "diagnostics": [],
+            "run_rc": 1,
+            "stdout": (
+                "[stderr]\nkova: error: lower CBPIR to LLVM IR (bridge status 4): "
+                "Call parameter type does not match function signature!\n"
+                "  %41 = extractvalue { ptr, i64 } %36, 1, !dbg !20\n"
+                " ptr  %44 = call ptr %40(i64 %41, ptr %\"$ctx.1\", "
+                "{ ptr, i64 } %38, ptr %39) #7, !dbg !20\n\n"
+            ),
+        }
+        row = runner._row(
+            "view_exclusive_mismatch",
+            "view",
+            "tools/baselines/object-copy-ownership/fixtures/view_exclusive_mismatch.kova",
+            {
+                "source_after_assignment": "shared_borrow_blocks_exclusive_borrow",
+                "clone_allowed": False,
+                "owner_after_failure": "original_owner",
+                "drop_sequence": "no_owner_drop_for_view",
+            },
+            runner._expected(
+                0,
+                runner._nonzero_run_rc,
+                runner._contains_all(
+                    "lower CBPIR to LLVM IR",
+                    "Call parameter type does not match function signature",
+                ),
+                [],
+            ),
+            linux_observed,
+            "overlapping shared/exclusive borrows must be rejected before lowering",
+            "check accepts two arr[..] borrows; run fails in CBPIR->LLVM lowering",
+            "missing earlier borrow-conflict diagnostic",
+        )
+        self.assertIs(row["passed"], True, row)
 
     def test_zero_conflict_markers_and_no_production_edits(self):
         for path in SCAN_PATHS:
