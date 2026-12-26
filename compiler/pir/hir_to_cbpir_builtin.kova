@@ -43,7 +43,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT,
     CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SPAWN_CLOSURE,
     CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE,
-    CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
     CBPIR_ORD_ACQUIRE, CBPIR_ORD_ACQ_REL, CBPIR_ORD_MONOTONIC,
@@ -1275,6 +1275,49 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(alen)?
         return Ok((pb.emit_val(CBPIR_OP_ARRAY_SUB, 0, ret_cb_ty, estart, 6, 0, span), pb))
+    }
+    if bname == "$prim.str_slice" && args_len >= 3 {
+        let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        let sv = r0.0
+        pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, sv) { return Ok((sv, pb)) }
+        let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+        let start_v = r1.0
+        pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, start_v) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, sv, start_v, ctx.str_tid, span)
+        }
+        let r2 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 2))?
+        let end_v = r2.0
+        pb = r2.1
+        if h2c_is_unreachable_inst(ctx, pb, end_v) {
+            let prefix = DomainVec[u32].with_capacity(2)
+            defer prefix.drop()
+            prefix.push(sv)
+            prefix.push(start_v)
+            return h2c_seq_before_unreachable(mut ctx, pb, prefix, end_v, ctx.str_tid, span)
+        }
+        let estart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = ctx.pool.push_extra(sv)?
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = ctx.pool.push_extra(start_v)?
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = ctx.pool.push_extra(end_v)?
+        return Ok((pb.emit_val(CBPIR_OP_STRING_SUB, 0, ctx.str_tid, estart, 6, 0, span), pb))
+    }
+    if bname == "$prim.opt_unwrap_trap" {
+        let fidx = if ctx.pool.files.len() == 1 { 0 } else { builtin.to[i64](span.file_id) }
+        let file = if fidx >= 0 && fidx < ctx.pool.files.len() {
+            ctx.pool.sym_str(ctx.pool.files.index_get(fidx).path_sym)
+        } else { "" }
+        let loc_prefix = if span.line > 0 {
+            let line_s = hir_fmt_u32(span.line)
+            let col_s = hir_fmt_u32(builtin.to[u32](span.col))
+            if file != "" { file + ":" + line_s + ":" + col_s + ": " } else { "line " + line_s + ":" + col_s + ": " }
+        } else if file != "" { file + ": " } else { "" }
+        let tr = h2c_emit_runtime_trap(mut ctx, pb, loc_prefix + "called Option.unwrap() on a None value", span)?
+        return Ok((tr.0, tr.1))
     }
     if (bname == "$prim.opt_is_some" || bname == "$prim.opt_is_none" ||
         bname == "$prim.res_is_ok" || bname == "$prim.res_is_err") && args_len >= 1 {
