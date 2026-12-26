@@ -1088,7 +1088,7 @@ fn verify_agent_clip(value: String, limit: i64, tail: bool) -> String {
     return byte_slice(value, 0, cut) + "..."
 }
 
-fn verify_agent_page(report: VerifyReport, verdict: i64, limit: i64) -> String {
+fn verify_agent_page(report: VerifyReport, verdict: i64, limit: i64, rich: bool) -> String {
     let goal_index = verify_agent_goal_index(report, verdict)
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
@@ -1120,6 +1120,15 @@ fn verify_agent_page(report: VerifyReport, verdict: i64, limit: i64) -> String {
     jb.field_bool("solver_available", report.solver_available)
     jb.field_bool("export_only", report.scope_export_only)
     if limit < 1024 { jb.field_bool("truncated", true) }
+    jb.field_i64("goals_total", report.goals_total)
+    jb.field_i64("goals_proved", report.goals_proved)
+    jb.field_i64("goals_failed", report.goals_failed)
+    jb.field_i64("goals_timeout", report.goals_timeout)
+    jb.field_i64("goals_unknown", report.goals_unknown)
+    jb.field_i64("goals_unsupported", report.goals_unsupported)
+    jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("goals_infra_error", report.goals_infra_error)
+    jb.field_i64("skipped_targets", report.skipped_targets.len())
     if goal_index >= 0 {
         let r = report.results.index_get(goal_index)
         jb.field_str("function", verify_agent_clip(r.fn_name, limit, false))
@@ -1128,9 +1137,15 @@ fn verify_agent_page(report: VerifyReport, verdict: i64, limit: i64) -> String {
         let suffix = ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col)
         jb.field_str("file", path)
         jb.field_str("loc", path + suffix)
+        if report.skipped_targets.len() > 0 {
+            let sk = report.skipped_targets.index_get(0)
+            jb.field_str("skipped_function", verify_agent_clip(sk.fn_name, limit, false))
+            jb.field_str("skipped_loc",
+                verify_agent_clip(sk.file, limit, true) + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
+        }
     } else if report.skipped_targets.len() > 0 {
         let sk = report.skipped_targets.index_get(0)
-        jb.field_str("skipped", verify_agent_clip(sk.fn_name, limit, false))
+        jb.field_str("skipped_function", verify_agent_clip(sk.fn_name, limit, false))
         let path = verify_agent_clip(sk.file, limit, true)
         let suffix = ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col)
         jb.field_str("file", path)
@@ -1158,93 +1173,89 @@ fn verify_agent_page(report: VerifyReport, verdict: i64, limit: i64) -> String {
         jb.field_i64("stale_reason_count", report.stale_reasons.len())
     }
 
-    if goal_index >= 0 && report.skipped_targets.len() > 0 {
-        let sk = report.skipped_targets.index_get(0)
-        jb.field_str("skipped_loc",
-            verify_agent_clip(sk.file, limit, true) + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
-    }
-
-    jb.begin_field_object("summary")
-    jb.field_i64("functions", report.functions_checked)
-    jb.field_i64("goals_total", report.goals_total)
-    jb.field_i64("goals_proved", report.goals_proved)
-    jb.field_i64("goals_failed", report.goals_failed)
-    jb.field_i64("goals_timeout", report.goals_timeout)
-    jb.field_i64("goals_unknown", report.goals_unknown)
-    jb.field_i64("goals_unsupported", report.goals_unsupported)
-    jb.field_i64("goals_emitted", report.goals_emitted)
-    jb.field_i64("goals_infra_error", report.goals_infra_error)
-    jb.field_i64("skipped_targets", report.skipped_targets.len())
-    jb.field_i64("trusted_premise_count", report.trusted_premises.len())
-    jb.field_i64("builtin_assume_count", report.builtin_assume_count)
-    jb.end_object()
-
-    jb.begin_field_array("skipped")
-    let mut si: i64 = 0
-    while si < report.skipped_targets.len() {
-        let sk = report.skipped_targets.index_get(si)
-        si += 1
-        jb.begin_object()
-        jb.field_str("function", sk.fn_name)
-        jb.field_str("file", sk.file)
-        jb.field_i64("line", sk.line)
-        jb.field_i64("col", sk.col)
-        jb.field_str("reason", sk.reason)
+    if rich {
+        jb.begin_field_object("summary")
+        jb.field_i64("functions", report.functions_checked)
+        jb.field_i64("goals_total", report.goals_total)
+        jb.field_i64("goals_proved", report.goals_proved)
+        jb.field_i64("goals_failed", report.goals_failed)
+        jb.field_i64("goals_timeout", report.goals_timeout)
+        jb.field_i64("goals_unknown", report.goals_unknown)
+        jb.field_i64("goals_unsupported", report.goals_unsupported)
+        jb.field_i64("goals_emitted", report.goals_emitted)
+        jb.field_i64("goals_infra_error", report.goals_infra_error)
+        jb.field_i64("skipped_targets", report.skipped_targets.len())
+        jb.field_i64("trusted_premise_count", report.trusted_premises.len())
+        jb.field_i64("builtin_assume_count", report.builtin_assume_count)
         jb.end_object()
-    }
-    jb.end_array()
 
-    jb.begin_field_array("counterexamples")
-    let mut ri: i64 = 0
-    while ri < report.results.len() {
-        let r = report.results.index_get(ri)
-        ri += 1
-        if r.status != VERIFY_STATUS_FAILED { continue }
-        jb.begin_object()
-        jb.field_str("function", r.fn_name)
-        jb.field_str("goal", r.goal_name)
-        jb.field_str("file", r.file)
-        jb.field_i64("line", r.line)
-        jb.field_i64("col", r.col)
-        jb.begin_field_array("bindings")
-        let mut ci: i64 = 0
-        while ci < r.counterexample.len() {
-            let b = r.counterexample.index_get(ci)
-            ci += 1
+        jb.begin_field_array("skipped")
+        let mut si: i64 = 0
+        while si < report.skipped_targets.len() {
+            let sk = report.skipped_targets.index_get(si)
+            si += 1
             jb.begin_object()
-            jb.field_str("name", b.name)
-            jb.field_str("type", b.kova_type)
-            jb.field_str("value", b.value)
+            jb.field_str("function", sk.fn_name)
+            jb.field_str("file", sk.file)
+            jb.field_i64("line", sk.line)
+            jb.field_i64("col", sk.col)
+            jb.field_str("reason", sk.reason)
             jb.end_object()
         }
         jb.end_array()
-        jb.end_object()
-    }
-    jb.end_array()
 
-    jb.begin_field_array("timeouts")
-    ri = 0
-    while ri < report.results.len() {
-        let r = report.results.index_get(ri)
-        ri += 1
-        if r.status != VERIFY_STATUS_TIMEOUT { continue }
-        jb.begin_object()
-        jb.field_str("function", r.fn_name)
-        jb.field_str("goal", r.goal_name)
-        jb.field_str("file", r.file)
-        jb.field_i64("line", r.line)
-        jb.field_i64("col", r.col)
-        jb.end_object()
-    }
-    jb.end_array()
+        jb.begin_field_array("counterexamples")
+        let mut ri: i64 = 0
+        while ri < report.results.len() {
+            let r = report.results.index_get(ri)
+            ri += 1
+            if r.status != VERIFY_STATUS_FAILED { continue }
+            jb.begin_object()
+            jb.field_str("function", r.fn_name)
+            jb.field_str("goal", r.goal_name)
+            jb.field_str("file", r.file)
+            jb.field_i64("line", r.line)
+            jb.field_i64("col", r.col)
+            jb.begin_field_array("bindings")
+            let mut ci: i64 = 0
+            while ci < r.counterexample.len() {
+                let b = r.counterexample.index_get(ci)
+                ci += 1
+                jb.begin_object()
+                jb.field_str("name", b.name)
+                jb.field_str("type", b.kova_type)
+                jb.field_str("value", b.value)
+                jb.end_object()
+            }
+            jb.end_array()
+            jb.end_object()
+        }
+        jb.end_array()
 
-    jb.begin_field_array("stale_reasons")
-    let mut sri: i64 = 0
-    while sri < report.stale_reasons.len() {
-        jb.elem_str(report.stale_reasons.index_get(sri))
-        sri += 1
+        jb.begin_field_array("timeouts")
+        ri = 0
+        while ri < report.results.len() {
+            let r = report.results.index_get(ri)
+            ri += 1
+            if r.status != VERIFY_STATUS_TIMEOUT { continue }
+            jb.begin_object()
+            jb.field_str("function", r.fn_name)
+            jb.field_str("goal", r.goal_name)
+            jb.field_str("file", r.file)
+            jb.field_i64("line", r.line)
+            jb.field_i64("col", r.col)
+            jb.end_object()
+        }
+        jb.end_array()
+
+        jb.begin_field_array("stale_reasons")
+        let mut sri: i64 = 0
+        while sri < report.stale_reasons.len() {
+            jb.elem_str(report.stale_reasons.index_get(sri))
+            sri += 1
+        }
+        jb.end_array()
     }
-    jb.end_array()
 
     jb.end_object()
     return jb.finish() + "\n"
@@ -1253,13 +1264,15 @@ fn verify_agent_page(report: VerifyReport, verdict: i64, limit: i64) -> String {
 // Keep Page 0 bounded even for long paths or diagnostic strings.
 pub fn verify_format_agent(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
+    let rich_page = verify_agent_page(report, verdict, 1024, true)
+    if byte_len(rich_page) <= 1024 { return rich_page }
     let mut limit: i64 = 1024
     while limit > 8 {
-        let page = verify_agent_page(report, verdict, limit)
+        let page = verify_agent_page(report, verdict, limit, false)
         if byte_len(page) <= 1024 { return page }
         limit = limit / 2
     }
-    return verify_agent_page(report, verdict, limit)
+    return verify_agent_page(report, verdict, limit, false)
 }
 
 pub fn verify_format_receipt_json(report: VerifyReport) -> String {

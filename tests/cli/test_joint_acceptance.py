@@ -190,7 +190,7 @@ class Joint(Acceptance):
                 self.assertEqual(page["verdict"], "FAILED")
                 failed = next(r for r in report["results"] if r["status"] == "failed")
                 skipped, = report["skipped_targets"]
-                self.assertEqual(page["skipped"], skipped["function"])
+                self.assertEqual(page["skipped_function"], skipped["function"])
                 for key in ("function", "goal"):
                     self.assertEqual(page[key], failed[key])
                 self.assertEqual(page["loc"], page["file"] + ":{line}:{col}".format(**failed))
@@ -215,7 +215,7 @@ class Joint(Acceptance):
         self.assertEqual(page["verdict"], "NOT_CHECKED")
         self.assertGreater(page["goals_emitted"], 0)
         self.assertEqual(page["skipped_targets"], 1)
-        self.assertTrue(page["skipped"].startswith("pending_"))
+        self.assertTrue(page["skipped_function"].startswith("pending_"))
         self.assertTrue(page["file"].endswith(source.name))
         self.assertEqual(page["loc"], page["file"] + ":{line}:{col}".format(**skipped))
 
@@ -227,7 +227,7 @@ class Joint(Acceptance):
         self.assertIn("UNAVAILABLE", page["error"])
         receipt = self.work / "receipt.json"
         self.invoke(KOVA, "verify", "--emit-only", "--emit-receipt", receipt, self.rules)
-        profile = '变更"\\' * 200
+        profile = ('change"\\' if os.name == "nt" else '变更"\\') * 200
         _, report, (page,) = self.formats("verify", "--emit-only", "--check-receipt", receipt,
                                          "--assertion-profile", profile, self.rules, code=11)
         self.assert_bounded_page(report, page)
@@ -279,7 +279,7 @@ class Joint(Acceptance):
         self.assertEqual(page["skipped_targets"], 1)
         skipped, = report["skipped_targets"]
         self.assertEqual(skipped["reason"], "uninstantiated_generic")
-        self.assertEqual(page["skipped"], "pending")
+        self.assertEqual(page["skipped_function"], "pending")
         self.assertIn("[SKIPPED] pending", text)
         self.assertIn(page["loc"], text)
         self.assertEqual(page["loc"], "{file}:{line}:{col}".format(**skipped))
