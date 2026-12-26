@@ -408,6 +408,7 @@ foreach(_suite IN ITEMS
     llvm_ffi_abi_boundaries
     llvm_zero_ll_bootstrap
     kov1794_const_match
+    kov2035_numeric_typing
     kov1796_sync_hof_recursion)
     add_test(NAME kova_${_suite}
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
