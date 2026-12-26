@@ -19,7 +19,17 @@ import kova_hir_check_expr.{check_expr}
 import kova_hir_derive.{hir_run_derive_pass}
 import kova_hir_model.{
     HirContract, HirFunc, HirStmt, TypedHir,
-    HIR_STMT_WHILE,
+    HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_SUBSLICE,
+    HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL,
+    HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD,
+    HIR_EXPR_GHOST, HIR_EXPR_IF, HIR_EXPR_INDEX, HIR_EXPR_INDIRECT_CALL,
+    HIR_EXPR_MATCH, HIR_EXPR_METHOD_CALL, HIR_EXPR_NEW, HIR_EXPR_ORELSE,
+    HIR_EXPR_STRUCT_LIT, HIR_EXPR_TRY, HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY,
+    HIR_EXPR_UNSAFE, HIR_EXPR_WITH,
+    HIR_PAT_BIND, HIR_PAT_OR, HIR_PAT_SLICE, HIR_PAT_STRUCT, HIR_PAT_TUPLE,
+    HIR_PAT_VARIANT,
+    HIR_STMT_ASSIGN, HIR_STMT_DEFER, HIR_STMT_ERRDEFER, HIR_STMT_EXPR,
+    HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE,
 }
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_pool.{
@@ -146,114 +156,375 @@ fn verify_parse_and_check_contract_expr(stream: SyntaxTokenStream, start: i64, e
     return (eid, st)
 }
 
-fn verify_find_fn_by_span_or_name(hir: TypedHir, fname: String, span: AstSpan) -> u32 {
-    let mut i: i64 = 0
-    while i < hir.funcs.len() {
-        let f = hir.funcs.index_get(i)
-        if !f.is_imported && f.span.file_id == span.file_id && f.span.line == span.line &&
-           hir.pool.sym_text(f.name_sym) == fname {
-            return f.def_id
-        }
-        i += 1
-    }
-    return hir.find_func_by_name(fname)
+fn verify_while_key(span: AstSpan) -> i64 {
+    return (builtin.to[i64](span.file_id) << 32) | hir_i64(span.tok_start)
 }
 
-fn verify_find_while_stmt_by_span(hir: TypedHir, span: AstSpan) -> u32 {
-    let mut i: i64 = 0
-    while i < hir.stmts.len() {
-        let s = hir.stmts.index_get(i)
-        if s.kind == HIR_STMT_WHILE && s.span.file_id == span.file_id && s.span.tok_start == span.tok_start {
-            return hir_u32(i)
-        }
-        i += 1
+fn verify_bind_local_id(hir: TypedHir, st: FnCheckState, lid: u32) -> void {
+    if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return }
+    let loc = hir.locals.index_get(hir_i64(lid))
+    let name = hir.pool.sym_text(loc.name_sym)
+    if name != "" && name != "_" {
+        st.bind_local(name, lid)
     }
-    return HIR_NONE
 }
 
-fn verify_extract_while_invariants_in_arena(arena: AstArena, stream: SyntaxTokenStream,
-                                            hir: TypedHir, ctx: HirResolveContext,
-                                            fid: u32, f: HirFunc, file_path: String,
-                                            contracts: DomainVec[HirContract],
-                                            errors: DomainVec[String]) -> void {
-    if f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return }
-    let body = hir.bodies.index_get(hir_i64(f.body_id))
-    let mut ni: i64 = 0
-    while ni < arena.nodes.len() {
-        let node = arena.node(hir_u32(ni))
-        ni += 1
-        if node.kind != AST_STMT_WHILE || node.data3 == AST_NONE { continue }
-        if node.span.tok_start < f.span.tok_start || node.span.tok_end > f.span.tok_end { continue }
-        let stmt_id = verify_find_while_stmt_by_span(hir, node.span)
-        if stmt_id == HIR_NONE { continue }
-        let ann_list = arena.node(node.data3)
-        let mut ai: i64 = 0
-        while ai < hir_i64(ann_list.data1) {
-            let ann = arena.node(arena.extra_at(ann_list.data0 + hir_u32(ai)))
-            ai += 1
-            if ann.kind != AST_ANNOTATION || ann.flags == 0 { continue }
-            let aname = arena.str_at(ann.data0)
-            if aname != "loop_invariant" && aname != "invariant" { continue }
-            let start = hir_i64(ann.data1)
-            let end = hir_i64(ann.data2)
-            if verify_is_legacy_string_contract(stream, start, end) {
-                errors.push(file_path + ":" + fmt_i64(builtin.to[i64](ann.span.line)) + ":" + fmt_i64(builtin.to[i64](ann.span.col)) +
-                    ": error: legacy string @" + aname + " is not supported; pass a typed Kova bool expression")
-                continue
-            }
-            let mut st = FnCheckState.new(fid, f.body_id, f, ctx.meta_for_fn(fid), body.local_start)
-            st.in_ghost = true
-            let mut li: i64 = 0
-            while li < hir_i64(body.local_len) {
-                let lid = body.local_start + hir_u32(li)
-                if hir_i64(lid) < hir.locals.len() {
-                    let loc = hir.locals.index_get(hir_i64(lid))
-                    st.bind_local(hir.pool.sym_text(loc.name_sym), lid)
-                }
-                li += 1
-            }
-            let (eid, done_st) = verify_parse_and_check_contract_expr(
-                stream, start, end, aname, ann.span, hir, ctx, st, errors, file_path,
-            )
-            done_st.destroy()
-            if eid != HIR_NONE {
-                contracts.push(HirContract {
-                    kind: HIR_CONTRACT_LOOP_INVARIANT,
-                    owner_id: stmt_id,
-                    expr_id: eid,
-                    result_local: HIR_NONE,
-                    span: ann.span,
-                    source_text: verify_tokens_source_text(stream, start, end),
-                    reason: "",
-                })
-            }
+fn verify_bind_hir_pat(hir: TypedHir, st: FnCheckState, pat_id: u32, depth: i64) -> void {
+    if depth > 64 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_BIND {
+        verify_bind_local_id(hir, st, p.local_id)
+        return
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let sub_len = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < sub_len {
+            verify_bind_hir_pat(hir, st, hir.extra_u32.index_get(hir_i64(p.data1) + i), depth + 1)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_TUPLE {
+        let len = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < len {
+            verify_bind_hir_pat(hir, st, hir.extra_u32.index_get(hir_i64(p.data0) + i), depth + 1)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_OR {
+        if hir_i64(p.data1) > 0 {
+            verify_bind_hir_pat(hir, st, hir.extra_u32.index_get(hir_i64(p.data0)), depth + 1)
+        }
+        return
+    }
+    if p.kind == HIR_PAT_SLICE {
+        verify_bind_local_id(hir, st, p.local_id)
+        let len = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < len {
+            verify_bind_hir_pat(hir, st, hir.extra_u32.index_get(hir_i64(p.data0) + i), depth + 1)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let pair_cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < pair_cnt {
+            verify_bind_hir_pat(hir, st, hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1), depth + 1)
+            i += 1
+        }
+        return
+    }
+}
+
+fn verify_check_while_annotations(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                  file_paths: DomainVec[String], hir: TypedHir,
+                                  ctx: HirResolveContext, mut st: FnCheckState,
+                                  stmt_id: u32, span: AstSpan, ast_node_id: u32,
+                                  contracts: DomainVec[HirContract],
+                                  errors: DomainVec[String]) -> FnCheckState {
+    let fi = builtin.to[i64](span.file_id)
+    if fi < 0 || fi >= asts.len() || fi >= streams.len() { return st }
+    let arena = asts.index_get(fi)
+    let stream = streams.index_get(fi)
+    let fpath = if fi < file_paths.len() { file_paths.index_get(fi) } else { "<input>" }
+    let node = arena.node(ast_node_id)
+    if node.data3 == AST_NONE { return st }
+    let ann_list = arena.node(node.data3)
+    let mut ai: i64 = 0
+    while ai < hir_i64(ann_list.data1) {
+        let ann = arena.node(arena.extra_at(ann_list.data0 + hir_u32(ai)))
+        ai += 1
+        if ann.kind != AST_ANNOTATION || ann.flags == 0 { continue }
+        let aname = arena.str_at(ann.data0)
+        if aname != "loop_invariant" && aname != "invariant" { continue }
+        let start = hir_i64(ann.data1)
+        let end = hir_i64(ann.data2)
+        if verify_is_legacy_string_contract(stream, start, end) {
+            errors.push(fpath + ":" + fmt_i64(builtin.to[i64](ann.span.line)) + ":" + fmt_i64(builtin.to[i64](ann.span.col)) +
+                ": error: legacy string @" + aname + " is not supported; pass a typed Kova bool expression")
+            continue
+        }
+        let saved_scopes = st.scopes.len()
+        let saved_depth = st.scope_depth
+        let (eid, next_st) = verify_parse_and_check_contract_expr(
+            stream, start, end, aname, ann.span, hir, ctx, st, errors, fpath,
+        )
+        st = next_st
+        while st.scopes.len() > saved_scopes {
+            let _pop = st.scopes.pop()
+        }
+        st.scope_depth = saved_depth
+        if eid != HIR_NONE {
+            contracts.push(HirContract {
+                kind: HIR_CONTRACT_LOOP_INVARIANT,
+                owner_id: stmt_id,
+                expr_id: eid,
+                result_local: HIR_NONE,
+                span: ann.span,
+                source_text: verify_tokens_source_text(stream, start, end),
+                reason: "",
+            })
         }
     }
+    return st
+}
+
+fn verify_walk_hir_expr(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                        file_paths: DomainVec[String], hir: TypedHir,
+                        ctx: HirResolveContext, mut st: FnCheckState,
+                        expr_id: u32, while_map: DomainMap[i64, u32],
+                        contracts: DomainVec[HirContract],
+                        errors: DomainVec[String], depth: i64) -> FnCheckState {
+    if depth > 128 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return st }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
+        return verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+    }
+    if e.kind == HIR_EXPR_WITH {
+        if e.data1 != 0 && e.data2 != HIR_NONE {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data2, while_map, contracts, errors, depth + 1)
+        }
+        return verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+        if e.data3 != HIR_NONE {
+            st.scope_depth += 1
+            verify_bind_hir_pat(hir, st, e.data3, 0)
+            st = verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+            st.pop_scope()
+        } else {
+            st = verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        }
+        if e.data2 != HIR_NONE {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data2, while_map, contracts, errors, depth + 1)
+        }
+        return st
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut i: i64 = 0
+        while i < a_len {
+            let pat_id = hir.extra_u32.index_get(a_start + i * 3)
+            let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
+            let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
+            st.scope_depth += 1
+            verify_bind_hir_pat(hir, st, pat_id, 0)
+            if guard_e != HIR_NONE {
+                st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, guard_e, while_map, contracts, errors, depth + 1)
+            }
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, body_e, while_map, contracts, errors, depth + 1)
+            st.pop_scope()
+            i += 1
+        }
+        return st
+    }
+    if e.kind == HIR_EXPR_CATCH {
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+        st.scope_depth += 1
+        verify_bind_local_id(hir, st, e.data2)
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        st.pop_scope()
+        return st
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_INDEX {
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data2, while_map, contracts, errors, depth + 1)
+        }
+        return st
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data2, while_map, contracts, errors, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+    }
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_NEW {
+        return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut i: i64 = 0
+        while i < a_len {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(a_start + i), while_map, contracts, errors, depth + 1)
+            i += 1
+        }
+        return st
+    }
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        if e.data0 != HIR_NONE {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
+        }
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut i: i64 = 0
+        while i < a_len {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(a_start + i), while_map, contracts, errors, depth + 1)
+            i += 1
+        }
+        return st
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
+        if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data2, while_map, contracts, errors, depth + 1)
+        }
+        let start = hir_i64(e.data0)
+        let len = hir_i64(e.data1)
+        let mut i: i64 = 0
+        while i < len && start + i < hir.extra_u32.len() {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(start + i), while_map, contracts, errors, depth + 1)
+            i += 1
+        }
+        return st
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        let len = hir_i64(e.data2)
+        if len == 1 {
+            return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        }
+        let start = hir_i64(e.data1)
+        let mut i: i64 = 0
+        while i < len && start + i < hir.extra_u32.len() {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(start + i), while_map, contracts, errors, depth + 1)
+            i += 1
+        }
+        return st
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT {
+        let start = hir_i64(e.data1)
+        let len = hir_i64(e.data2)
+        let mut i: i64 = 0
+        while i < len && start + i < hir.extra_u32.len() {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(start + i), while_map, contracts, errors, depth + 1)
+            i += 1
+        }
+        return st
+    }
+    return st
+}
+
+fn verify_walk_hir_block(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                         file_paths: DomainVec[String], hir: TypedHir,
+                         ctx: HirResolveContext, mut st: FnCheckState,
+                         block_id: u32, while_map: DomainMap[i64, u32],
+                         contracts: DomainVec[HirContract],
+                         errors: DomainVec[String], depth: i64) -> FnCheckState {
+    if depth > 128 || block_id == HIR_NONE || hir_i64(block_id) >= hir.blocks.len() { return st }
+    let blk = hir.blocks.index_get(hir_i64(block_id))
+    st.scope_depth += 1
+    let s_start = hir_i64(blk.stmt_start)
+    let s_len = hir_i64(blk.stmt_len)
+    let mut i: i64 = 0
+    while i < s_len {
+        let sid = hir.extra_u32.index_get(s_start + i)
+        i += 1
+        if sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { continue }
+        let s = hir.stmts.index_get(hir_i64(sid))
+        if s.kind == HIR_STMT_LET {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, s.data1, while_map, contracts, errors, depth + 1)
+            if s.data3 != HIR_NONE {
+                st = verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, s.data3, while_map, contracts, errors, depth + 1)
+            }
+            if s.data0 != HIR_NONE {
+                verify_bind_hir_pat(hir, st, s.data0, 0)
+            } else {
+                verify_bind_local_id(hir, st, s.data2)
+            }
+        } else if s.kind == HIR_STMT_WHILE {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, s.data0, while_map, contracts, errors, depth + 1)
+            if let Some(ast_nid) = while_map.get(verify_while_key(s.span)) {
+                st = verify_check_while_annotations(asts, streams, file_paths, hir, ctx, st, sid, s.span, ast_nid, contracts, errors)
+            }
+            if s.data2 != HIR_NONE {
+                st.scope_depth += 1
+                verify_bind_hir_pat(hir, st, s.data2, 0)
+                st = verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, s.data1, while_map, contracts, errors, depth + 1)
+                st.pop_scope()
+            } else {
+                st = verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, s.data1, while_map, contracts, errors, depth + 1)
+            }
+        } else if s.kind == HIR_STMT_FOR {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, s.data0, while_map, contracts, errors, depth + 1)
+            if s.data2 != HIR_NONE {
+                st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, s.data2, while_map, contracts, errors, depth + 1)
+            }
+            st.scope_depth += 1
+            verify_bind_local_id(hir, st, s.data3)
+            st = verify_walk_hir_block(asts, streams, file_paths, hir, ctx, st, s.data1, while_map, contracts, errors, depth + 1)
+            st.pop_scope()
+        } else if s.kind == HIR_STMT_ASSIGN {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, s.data1, while_map, contracts, errors, depth + 1)
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, s.data2, while_map, contracts, errors, depth + 1)
+        } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, s.data0, while_map, contracts, errors, depth + 1)
+        }
+    }
+    if blk.tail_expr != HIR_NONE {
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, blk.tail_expr, while_map, contracts, errors, depth + 1)
+    }
+    st.pop_scope()
+    return st
 }
 
 fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                   file_paths: DomainVec[String], hir: TypedHir,
                                   ctx: HirResolveContext, loop_contracts: DomainVec[HirContract],
                                   errors: DomainVec[String]) -> void {
+    let while_map = DomainMap[i64, u32].with_capacity(8)
+    defer while_map.drop()
+    let file_has_while = DomainVec[bool].with_capacity(asts.len())
+    defer file_has_while.drop()
     let mut fi: i64 = 0
     while fi < asts.len() && fi < streams.len() {
         let arena = asts.index_get(fi)
-        let stream = streams.index_get(fi)
-        let fpath = if fi < file_paths.len() { file_paths.index_get(fi) } else { "<input>" }
+        let mut found_in_file = false
         let mut ni: i64 = 0
         while ni < arena.nodes.len() {
             let node = arena.node(hir_u32(ni))
-            ni += 1
-            if node.kind == AST_FN_DECL {
-                let fname = arena.str_at(node.data0)
-                let fid = verify_find_fn_by_span_or_name(hir, fname, node.span)
-                if fid != HIR_NONE && hir_i64(fid) < hir.funcs.len() {
-                    let f = hir.funcs.index_get(hir_i64(fid))
-                    verify_extract_while_invariants_in_arena(arena, stream, hir, ctx, fid, f, fpath, loop_contracts, errors)
-                }
+            if node.kind == AST_STMT_WHILE && node.data3 != AST_NONE {
+                let _ = while_map.insert(verify_while_key(node.span), hir_u32(ni))
+                found_in_file = true
             }
+            ni += 1
         }
+        file_has_while.push(found_in_file)
         fi += 1
+    }
+    if while_map.len() == 0 { return }
+
+    let mut fn_i: i64 = 0
+    while fn_i < hir.funcs.len() {
+        let f = hir.funcs.index_get(fn_i)
+        fn_i += 1
+        if f.is_imported || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { continue }
+        let f_file = builtin.to[i64](f.span.file_id)
+        if f_file < 0 || f_file >= file_has_while.len() || !file_has_while.index_get(f_file) { continue }
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let mut st = FnCheckState.new(f.def_id, f.body_id, f, ctx.meta_for_fn(f.def_id), body.local_start)
+        st.in_ghost = true
+        let mut pi: i64 = 0
+        while pi < hir_i64(f.param_len) {
+            let pidx = hir_i64(f.param_start) + pi
+            if pidx < hir.params.len() {
+                verify_bind_local_id(hir, st, hir.params.index_get(pidx).local_id)
+            }
+            pi += 1
+        }
+        let done_st = verify_walk_hir_block(
+            asts, streams, file_paths, hir, ctx, st, body.root_block, while_map, loop_contracts, errors, 0,
+        )
+        done_st.destroy()
     }
 }
 
@@ -312,9 +583,13 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         }
         // Register upstream packages in QueryDb and run frontend-only DAG.
         let pkg_files = DomainMap[String, DomainVec[u32]].with_capacity(8)
-        let pkg_dep_names = DomainMap[String, DomainVec[String]].with_capacity(8)
+        let pkg_dep_files = DomainMap[String, DomainVec[String]].with_capacity(8)
+        let file_pkg_map = DomainMap[String, String].with_capacity(16)
+        let sib_scanned = DomainMap[String, bool].with_capacity(8)
         let pkg_names = DomainVec[String].new()
         defer pkg_names.destroy()
+        defer file_pkg_map.drop()
+        defer sib_scanned.drop()
         let mut qi: i64 = 0
         while qi < queue.len() {
             let up_path = queue.index_get(qi)
@@ -324,6 +599,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             let up_hdr = scan_package_imports_detailed(up_src)
             defer up_hdr.destroy()
             let up_pkg = if up_hdr.pkg_name != "" { up_hdr.pkg_name } else { up_path }
+            let _ = file_pkg_map.insert(up_path, up_pkg)
             let fid = db.register_file(up_path, up_src, 0, byte_len(up_src))
             if let Some(fvec) = pkg_files.get(up_pkg) {
                 fvec.push(fid)
@@ -331,11 +607,30 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 let fvec = DomainVec[u32].new()
                 fvec.push(fid)
                 let _ = pkg_files.insert(up_pkg, fvec)
-                let _ = pkg_dep_names.insert(up_pkg, DomainVec[String].new())
+                let _ = pkg_dep_files.insert(up_pkg, DomainVec[String].new())
                 pkg_names.push(up_pkg)
             }
-            // Queue transitive imports and record package dependency edges.
             let up_dir = scan_path_dirname(up_path)
+            // Pull same-package sibling files for multi-file upstream non-main packages.
+            if up_hdr.pkg_name != "" && up_hdr.pkg_name != "main" {
+                let skey = up_dir + "\n" + up_hdr.pkg_name
+                if !sib_scanned.contains(skey) {
+                    let _ = sib_scanned.insert(skey, true)
+                    let sibs = DomainVec[String].new()
+                    defer sibs.drop()
+                    scan_collect_pkg_siblings(up_path, up_hdr.pkg_name, include_tests, sibs)
+                    let mut sbi: i64 = 0
+                    while sbi < sibs.len() {
+                        let sp = scan_normalize_path(sibs.index_get(sbi))
+                        sbi += 1
+                        if !visited.contains(sp) {
+                            let _ = visited.insert(sp, true)
+                            queue.push(sp)
+                        }
+                    }
+                }
+            }
+            // Queue transitive imports and record resolved target files as package edges.
             let mut uii: i64 = 0
             while uii < up_hdr.imports.len() {
                 let uspec = up_hdr.imports.index_get(uii)
@@ -345,15 +640,13 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 let usame = scan_resolve_same_package_import(uspec.path, up_dir, up_pkg, include_tests, ures)
                 let uok = usame || scan_resolve_import_files_from(uspec.path, up_dir, roots, include_tests, ures)
                 if uok {
-                    if let Some(dvec) = pkg_dep_names.get(up_pkg) {
-                        if uspec.path != "" && uspec.path != up_pkg {
-                            dvec.push(uspec.path)
-                        }
-                    }
                     let mut uri: i64 = 0
                     while uri < ures.len() {
                         let urp = scan_normalize_path(ures.index_get(uri))
                         uri += 1
+                        if let Some(dvec) = pkg_dep_files.get(up_pkg) {
+                            dvec.push(urp)
+                        }
                         if !visited.contains(urp) {
                             let _ = visited.insert(urp, true)
                             queue.push(urp)
@@ -362,29 +655,54 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 }
             }
         }
-        // Register in reverse BFS order (leaves first) with resolved dependency PkgIds.
+        // Two-pass package registration (isomorphic to kova_query_build):
+        // Pass 1 registers all packages with empty deps to allocate PkgIds.
+        // Pass 2 resolves dep file paths -> declared pkg names -> PkgIds and updates edges.
         let pkg_ids = DomainMap[String, u32].with_capacity(8)
         defer pkg_ids.destroy()
-        let mut pi: i64 = pkg_names.len() - 1
-        while pi >= 0 {
+        let empty_deps = DomainVec[u32].new()
+        defer empty_deps.drop()
+        let mut pi: i64 = 0
+        while pi < pkg_names.len() {
             let pn = pkg_names.index_get(pi)
-            pi -= 1
+            pi += 1
             if let Some(fvec) = pkg_files.get(pn) {
+                let pid = db.register_package(pn, fvec, empty_deps)
+                let _ = pkg_ids.insert(pn, pid)
+            }
+        }
+        pi = 0
+        while pi < pkg_names.len() {
+            let pn = pkg_names.index_get(pi)
+            pi += 1
+            if let Some(fvec) = pkg_files.get(pn) {
+                let my_pid = pkg_ids.get(pn) ?? { 0 }
                 let deps = DomainVec[u32].new()
-                if let Some(dnames) = pkg_dep_names.get(pn) {
+                if let Some(dfiles) = pkg_dep_files.get(pn) {
                     let mut di: i64 = 0
-                    while di < dnames.len() {
-                        if let Some(dpid) = pkg_ids.get(dnames.index_get(di)) {
-                            deps.push(dpid)
-                        }
+                    while di < dfiles.len() {
+                        let urp = dfiles.index_get(di)
                         di += 1
+                        if let Some(target_pkg) = file_pkg_map.get(urp) {
+                            if let Some(dpid) = pkg_ids.get(target_pkg) {
+                                if dpid != my_pid {
+                                    let mut seen = false
+                                    let mut dj: i64 = 0
+                                    while dj < deps.len() {
+                                        if deps.index_get(dj) == dpid { seen = true; break }
+                                        dj += 1
+                                    }
+                                    if !seen { deps.push(dpid) }
+                                }
+                            }
+                        }
                     }
                 }
-                let pid = db.register_package(pn, fvec, deps)
-                let _ = pkg_ids.insert(pn, pid)
+                let _ = db.register_package(pn, fvec, deps)
                 deps.destroy()
             }
         }
+        db.rebuild_reverse_deps()
         if db.pkgs.len() > 0 {
             let mut exec_opts = DagExecOptions.parallel(1)
             exec_opts.emit_artifacts = false
@@ -409,10 +727,10 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             let pn = pkg_names.index_get(ci)
             ci += 1
             if let Some(fvec) = pkg_files.get(pn) { fvec.destroy() }
-            if let Some(dvec) = pkg_dep_names.get(pn) { dvec.destroy() }
+            if let Some(dvec) = pkg_dep_files.get(pn) { dvec.destroy() }
         }
         pkg_files.destroy()
-        pkg_dep_names.destroy()
+        pkg_dep_files.destroy()
     }
 
     // Parse and compile entry target file directly into real TypedHir + HirContract!

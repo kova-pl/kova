@@ -362,6 +362,54 @@ def check_ratchet(compiler, directory, environment):
     check(expected="downgraded green")  # merge-base with origin/main wins
 
 
+
+def check_cfg_and_special_predicate_contracts(compiler, directory, environment):
+    def git(*arguments):
+        return run(("git", *arguments), directory, environment, expected=0).stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Ratchet Test")
+    git("config", "user.email", "ratchet@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    src = directory / "cfg_contracts.kova"
+    base_src = (
+        "package cfg_contracts\n\n"
+        "@cfg(target_os: \"linux\")\n"
+        "@requires(x >= 0)\n"
+        "@ensures(r => (r | 1) > 0)\n"
+        "pub fn mask_op(x: i64) -> i64 { return x | 1 }\n\n"
+        "@cfg(target_os: \"macos\")\n"
+        "@requires(x >= 0)\n"
+        "@ensures(r => (r | 3) > 0)\n"
+        "pub fn mask_op(x: i64) -> i64 { return x | 3 }\n"
+    )
+    src.write_text(base_src, encoding="utf-8")
+    git("add", "cfg_contracts.kova")
+    git("commit", "-qm", "base cfg contracts")
+    base_sha = git("rev-parse", "HEAD")
+
+    # Unchanged with special characters (| and :) must pass with zero findings.
+    res_ok = run(
+        (compiler, "check", "--ci-governance", "--json", f"--governance-base={base_sha}"),
+        directory, environment, expected=0,
+    )
+    rep_ok = json.loads(res_ok.stdout)
+    assert rep_ok["ok"] is True and rep_ok["findings"] == [], rep_ok
+
+    # Weakening only the linux @cfg variant's @ensures must emit exact E1905 finding.
+    src.write_text(base_src.replace("@ensures(r => (r | 1) > 0)", "@ensures(r => (r | 1) >= 0)"), encoding="utf-8")
+    res_bad = run(
+        (compiler, "check", "--ci-governance", "--json", f"--governance-base={base_sha}"),
+        directory, environment, expected=1,
+    )
+    rep_bad = json.loads(res_bad.stdout)
+    assert rep_bad["ok"] is False, rep_bad
+    e1905_msgs = [f["message"] for f in rep_bad["findings"] if f["code"] == "E1905"]
+    assert e1905_msgs == [
+        'removed or changed @ensures on fn cfg_contracts::mask_op @cfg(3:5:linux,,,)'
+    ], rep_bad
+
+
 def main():
     compiler = Path(sys.argv[1]).resolve(strict=True)
     environment = os.environ.copy()
@@ -377,6 +425,9 @@ def main():
         governance.mkdir()
         check_todo(compiler, isolation, environment)
         check_ratchet(compiler, governance, environment)
+        cfg_gov = work / "cfg_governance"
+        cfg_gov.mkdir()
+        check_cfg_and_special_predicate_contracts(compiler, cfg_gov, environment)
 
 
 if __name__ == "__main__":
