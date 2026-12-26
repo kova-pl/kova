@@ -633,3 +633,6 @@ set_tests_properties(kova_kov1897_channel PROPERTIES
 
 add_test(NAME kova_kov1897_outcomes COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/outcomes/test_kov1897.py")
+
+add_test(NAME kova_kov1899_retry COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/outcomes/test_kov1899.py")
