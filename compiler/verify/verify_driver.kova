@@ -459,12 +459,12 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             report.solver_version = "none"
             if opts.solver_path != "" {
                 report.exit_code = VERIFY_EXIT_USAGE
-                report.error_message = "specified --solver `" + opts.solver_path + "` not found"
+                report.error_message = "UNAVAILABLE: specified --solver `" + opts.solver_path + "` not found"
                 return report
             }
             if !opts.emit_only && opts.emit_smt2_dir == "" && opts.check_receipt_path == "" {
                 report.exit_code = VERIFY_EXIT_USAGE
-                report.error_message = z3_missing_solver_hint()
+                report.error_message = "UNAVAILABLE: " + z3_missing_solver_hint()
                 return report
             }
         }
@@ -961,6 +961,39 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
         jb.end_object()
     }
     jb.end_array()
+}
+
+// Keep Page 0 bounded even for long paths or diagnostic strings.
+pub fn verify_format_agent(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.agent.v1")
+    jb.field_str("verdict", verify_verdict_name(verdict))
+    jb.field_str("status", verify_status_slug(verdict))
+    jb.field_i64("exit_code", report.exit_code)
+    jb.field_i64("goals_total", report.goals_total)
+    jb.field_i64("goals_proved", report.goals_proved)
+    jb.field_i64("skipped_targets", report.skipped_targets.len())
+    jb.field_bool("receipt_fresh", report.receipt_fresh)
+    if report.target_files.len() > 0 {
+        jb.field_str("file", report.target_files.index_get(0))
+    }
+    if report.error_message != "" {
+        jb.field_str("error", report.error_message)
+    } else if report.stale_reasons.len() > 0 {
+        jb.field_str("stale_reason", report.stale_reasons.index_get(0))
+    } else if report.skipped_targets.len() > 0 {
+        let sk = report.skipped_targets.index_get(0)
+        jb.field_str("loc", sk.file + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
+        jb.field_str("skipped", sk.fn_name)
+    }
+    jb.end_object()
+    let page = jb.finish() + "\n"
+    if byte_len(page) <= 1024 { return page }
+    return "{\"schema\":\"kova.verify.agent.v1\",\"verdict\":\"" + verify_verdict_name(verdict) +
+        "\",\"exit_code\":" + fmt_i64(report.exit_code) + ",\"truncated\":true}\n"
 }
 
 pub fn verify_format_json(report: VerifyReport) -> String {
