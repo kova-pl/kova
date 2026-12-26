@@ -25,6 +25,17 @@ class NumericTyping(unittest.TestCase):
             with self.subTest(declaration=declaration):
                 self.assertIn('range', self.check_source('fn main() { let ' + declaration + ' }', False))
 
+    def test_grouped_float_operands(self):
+        for expr in ('(4.0 / 3.0) + x', 'x + (4.0 / 3.0)'):
+            with self.subTest(expr=expr):
+                self.check_source(f'fn f(x: f32) -> f32 {{ let value = {expr}\n return value }}\nfn main() {{}}', True)
+
+    def test_grouped_signed_minimum(self):
+        for width, expr in (('i8', '-(128)'), ('i8', '-((128))'), ('i64', '-(9223372036854775808)')):
+            with self.subTest(expr=expr):
+                self.check_source(f'fn f() -> {width} {{ return {expr} }}\nfn main() {{}}', True)
+        self.assertIn('range', self.check_source('fn f() -> i8 { return -(129) }\nfn main() {}', False))
+
     def test_mixed(self):
         output = self.check_source('fn main() {\n let left: i8 = 1\n let right: i16 = 2\n let bad = left + right\n}', False)
         self.assertIn('[E0202] binary operator operand type mismatch: `i8` vs `i16`', output)
