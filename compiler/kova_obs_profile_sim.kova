@@ -1,0 +1,2017 @@
+//! Stage-1 CLI engine for `kova obs profile-to-sim` (KOV-1890 / RFC 0037 / RFC 0030 / RFC 0012).
+//!
+//! Ingests redacted production profiles (`kova.obs-profile.v1`, #947), optional
+//! drift reports (`kova.obs-profile-diff.v1`) or baseline profiles, and optional
+//! controlled simulation replay envelopes (`kova.sim.replay_envelope.v1`, #960).
+//! Renders CLI text, canonical JSON (`kova.sim.profile_acceptance.v1`), and
+//! structured Agent summaries with strict RFC 0012 four-tier evidence separation:
+//! `measured` / `estimated` / `simulated` / `proved` (`NOT_PROVED` always).
+
+package stage1.kova_obs_profile_sim
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{byte_at, byte_len, byte_slice}
+
+pub const OBS_PROF_SIM_SCHEMA: String = "kova.obs-profile.v1"
+pub const OBS_PROF_DIFF_SCHEMA: String = "kova.obs-profile-diff.v1"
+pub const SIM_ENVELOPE_SCHEMA: String = "kova.sim.replay_envelope.v1"
+pub const PROFILE_SIM_ACCEPTANCE_SCHEMA: String = "kova.sim.profile_acceptance.v1"
+pub const OBS_PROF_SIM_SCHEMA_VERSION: i64 = 1
+
+pub struct CliProdHistogram {
+    pub name: String,
+    pub unit: String,
+    pub sample_count: i64,
+    pub sum: i64,
+    pub min_val: i64,
+    pub max_val: i64,
+    pub bucket_le: [4]i64,
+    pub bucket_counts: [5]i64,
+}
+
+pub struct CliUncoveredPremise {
+    pub premise: String,
+    pub reason: String,
+}
+
+pub struct CliProdProfile {
+    pub schema: String,
+    pub schema_version: i64,
+    pub build_id: String,
+    pub build_id_kind: i64,
+    pub platform: String,
+    pub os: String,
+    pub arch: String,
+    pub source_kind: String,
+    pub event_schema: String,
+    pub run_id: String,
+    pub scenario: String,
+    pub coverage_status: String,
+    pub window_us: i64,
+    pub total_events: i64,
+    pub dropped_events: i64,
+    pub latency_samples: i64,
+    pub mem_samples: i64,
+    pub wait_samples: i64,
+    pub peak_alloc_bytes: i64,
+    pub peak_retained_bytes: i64,
+    pub arena_escapes: i64,
+    pub quota_crossings: i64,
+    pub pool_misses: i64,
+    pub peak_latency_us: i64,
+    pub peak_wait_us: i64,
+    pub max_boundary_watermark: i64,
+    pub baseline_gate_status: String,
+    pub forged_full_prod_claim: bool,
+    pub forged_formal_proof_claim: bool,
+    pub embedded_drift_detected: bool,
+    pub histograms: Vec[CliProdHistogram],
+    pub observed_premises: Vec[String],
+    pub uncovered_premises: Vec[CliUncoveredPremise],
+    pub embedded_drift_reasons: Vec[String],
+}
+
+pub struct CliDriftInfo {
+    pub present: bool,
+    pub compatible: bool,
+    pub delta_valid: bool,
+    pub verdict: String,
+    pub baseline_gate_status: String,
+    pub forged_full_prod_claim: bool,
+    pub forged_formal_proof_claim: bool,
+    pub drift_detected: bool,
+    pub findings: Vec[String],
+    pub mismatch_reasons: Vec[String],
+    pub drift_reasons: Vec[String],
+    pub dropped_premises: Vec[String],
+    pub new_uncovered_premises: Vec[String],
+}
+
+pub struct CliUncontrolledItem {
+    pub kind: String,
+    pub symbol: String,
+    pub source_site: String,
+    pub detail: String,
+    pub at_virtual_ns: i64,
+}
+
+pub struct CliReplayEnvelopeSummary {
+    pub present: bool,
+    pub seed: u64,
+    pub target_platform: String,
+    pub replay_fidelity: String,
+    pub forged_full_prod_claim: bool,
+    pub forged_formal_proof_claim: bool,
+    pub clock_managed: bool,
+    pub rng_managed: bool,
+    pub obs_managed: bool,
+    pub schedule_steps: i64,
+    pub schedule_transcript_hash: u64,
+    pub sim_world_hash: u64,
+    pub replay_token: String,
+    pub has_predicate: bool,
+    pub pred_kind: String,
+    pub pred_invariant_id: u64,
+    pub pred_fail_site: u64,
+    pub pred_label: String,
+    pub pred_fingerprint: u64,
+    pub pre_shrink_verified: bool,
+    pub post_shrink_verified: bool,
+    pub identity_preserved: bool,
+    pub original_steps: i64,
+    pub shrunk_steps: i64,
+    pub candidates_tested: i64,
+    pub rejected_different_predicate: i64,
+    pub rejected_passing_candidates: i64,
+    pub uncontrolled_inputs: Vec[CliUncontrolledItem],
+    pub replay_limitations: Vec[String],
+}
+
+pub struct CliProfileToSimOptions {
+    pub has_seed_override: bool,
+    pub seed_override: u64,
+    pub latency_sla_us: i64,
+    pub mem_budget_bytes: i64,
+    pub min_samples: i64,
+    pub host_platform: String,
+    pub strict: bool,
+}
+
+pub struct CliProfileToSimResult {
+    pub exit_code: i64,
+    pub verdict: String,
+    pub compatible: bool,
+    pub degraded: bool,
+    pub json: String,
+    pub text: String,
+    pub agent: String,
+}
+
+struct CliSynthStep {
+    kind: String,
+    subject: i64,
+    value: i64,
+    detail: String,
+}
+
+pub fn cli_profile_to_sim_default_options(host_os_name: String, host_arch_name: String) -> CliProfileToSimOptions {
+    return CliProfileToSimOptions {
+        has_seed_override: false,
+        seed_override: 0,
+        latency_sla_us: 10000,
+        mem_budget_bytes: 131072,
+        min_samples: 10,
+        host_platform: cps_norm_platform("", host_os_name, host_arch_name),
+        strict: false,
+    }
+}
+
+pub fn cli_prod_profile_drop(move p: CliProdProfile) {
+    let CliProdProfile {
+        schema: _, schema_version: _, build_id: _, build_id_kind: _, platform: _, os: _, arch: _,
+        source_kind: _, event_schema: _, run_id: _, scenario: _, coverage_status: _, window_us: _,
+        total_events: _, dropped_events: _, latency_samples: _, mem_samples: _, wait_samples: _,
+        peak_alloc_bytes: _, peak_retained_bytes: _, arena_escapes: _, quota_crossings: _,
+        pool_misses: _, peak_latency_us: _, peak_wait_us: _, max_boundary_watermark: _,
+        baseline_gate_status: _, forged_full_prod_claim: _, forged_formal_proof_claim: _,
+        embedded_drift_detected: _,
+        histograms: move h, observed_premises: move obs, uncovered_premises: move unc,
+        embedded_drift_reasons: move edr,
+    } = move p
+    h.drop()
+    obs.drop()
+    unc.drop()
+    edr.drop()
+}
+
+pub fn cli_drift_info_empty() -> CliDriftInfo {
+    return CliDriftInfo {
+        present: false,
+        compatible: true,
+        delta_valid: true,
+        verdict: "",
+        baseline_gate_status: "NOT_CHECKED",
+        forged_full_prod_claim: false,
+        forged_formal_proof_claim: false,
+        drift_detected: false,
+        findings: Vec[String].new(),
+        mismatch_reasons: Vec[String].new(),
+        drift_reasons: Vec[String].new(),
+        dropped_premises: Vec[String].new(),
+        new_uncovered_premises: Vec[String].new(),
+    }
+}
+
+pub fn cli_drift_info_drop(move d: CliDriftInfo) {
+    let CliDriftInfo {
+        present: _, compatible: _, delta_valid: _, verdict: _, baseline_gate_status: _,
+        forged_full_prod_claim: _, forged_formal_proof_claim: _, drift_detected: _,
+        findings: move f, mismatch_reasons: move m, drift_reasons: move dr,
+        dropped_premises: move dp, new_uncovered_premises: move nu,
+    } = move d
+    f.drop()
+    m.drop()
+    dr.drop()
+    dp.drop()
+    nu.drop()
+}
+
+pub fn cli_replay_envelope_empty() -> CliReplayEnvelopeSummary {
+    return CliReplayEnvelopeSummary {
+        present: false,
+        seed: 0,
+        target_platform: "",
+        replay_fidelity: "not_run",
+        forged_full_prod_claim: false,
+        forged_formal_proof_claim: false,
+        clock_managed: false,
+        rng_managed: false,
+        obs_managed: false,
+        schedule_steps: 0,
+        schedule_transcript_hash: 0,
+        sim_world_hash: 0,
+        replay_token: "",
+        has_predicate: false,
+        pred_kind: "",
+        pred_invariant_id: 0,
+        pred_fail_site: 0,
+        pred_label: "",
+        pred_fingerprint: 0,
+        pre_shrink_verified: false,
+        post_shrink_verified: false,
+        identity_preserved: false,
+        original_steps: 0,
+        shrunk_steps: 0,
+        candidates_tested: 0,
+        rejected_different_predicate: 0,
+        rejected_passing_candidates: 0,
+        uncontrolled_inputs: Vec[CliUncontrolledItem].new(),
+        replay_limitations: Vec[String].new(),
+    }
+}
+
+pub fn cli_replay_envelope_drop(move e: CliReplayEnvelopeSummary) {
+    let CliReplayEnvelopeSummary {
+        present: _, seed: _, target_platform: _, replay_fidelity: _,
+        forged_full_prod_claim: _, forged_formal_proof_claim: _,
+        clock_managed: _, rng_managed: _, obs_managed: _,
+        schedule_steps: _, schedule_transcript_hash: _, sim_world_hash: _, replay_token: _,
+        has_predicate: _, pred_kind: _, pred_invariant_id: _, pred_fail_site: _,
+        pred_label: _, pred_fingerprint: _, pre_shrink_verified: _, post_shrink_verified: _,
+        identity_preserved: _, original_steps: _, shrunk_steps: _, candidates_tested: _,
+        rejected_different_predicate: _, rejected_passing_candidates: _,
+        uncontrolled_inputs: move ui, replay_limitations: move rl,
+    } = move e
+    ui.drop()
+    rl.drop()
+}
+
+// ============================================================================
+// Pure helpers (Stage-0 safe, zero unsafe)
+// ============================================================================
+
+fn cps_push_unique(mut items: Vec[String], val: String) -> void {
+    if val == "" { return }
+    for i in 0..items.len() {
+        if items.index_get(i) == val { return }
+    }
+    items.push(val)
+}
+
+fn cps_check_unique_key(mut seen: Vec[String], key: String, ctx: String) -> Result[void, String] {
+    for i in 0..seen.len() {
+        if seen.index_get(i) == key {
+            return Err("duplicate JSON key in " + ctx + ": " + key)
+        }
+    }
+    seen.push(key)
+    return Ok(void)
+}
+
+fn cps_has_str(items: Vec[String], val: String) -> bool {
+    for i in 0..items.len() {
+        if items.index_get(i) == val { return true }
+    }
+    return false
+}
+
+fn cps_push_uncovered(mut items: Vec[CliUncoveredPremise], premise: String, reason: String) -> void {
+    if premise == "" { return }
+    for i in 0..items.len() {
+        let cur = items.index_get(i)
+        if cur.premise == premise && cur.reason == reason { return }
+    }
+    items.push(CliUncoveredPremise { premise: premise, reason: reason })
+}
+
+fn cps_has_uncovered(items: Vec[CliUncoveredPremise], premise: String) -> bool {
+    for i in 0..items.len() {
+        if items.index_get(i).premise == premise { return true }
+    }
+    return false
+}
+
+fn cps_sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > 9223372036854775807 - b { return 9223372036854775807 }
+    if b < 0 && a < -9223372036854775807 - b { return -9223372036854775807 }
+    return a + b
+}
+
+fn cps_sat_sub(a: i64, b: i64) -> i64 {
+    if b == -9223372036854775807 - 1 {
+        return if a >= 0 { 9223372036854775807 } else { a - b }
+    }
+    return cps_sat_add(a, -b)
+}
+
+fn cps_abs(v: i64) -> i64 {
+    if v == -9223372036854775807 - 1 { return 9223372036854775807 }
+    return if v < 0 { -v } else { v }
+}
+
+fn cps_bps(num: i64, den: i64) -> i64 {
+    if den == 0 { return 0 }
+    let neg = (num < 0 && den > 0) || (num > 0 && den < 0)
+    let an = cps_abs(num)
+    let ad = cps_abs(den)
+    let mag = if an <= 900000000000000 {
+        (an * 10000) / ad
+    } else {
+        let q = an / ad
+        let r = an % ad
+        let q_part = if q > 922337203685477 { 9223372036854775807 } else { q * 10000 }
+        let raw_r = if r <= 900000000000000 { (r * 10000) / ad } else {
+            let sd = ad / 10000
+            if sd > 0 { r / sd } else { 9999 }
+        }
+        let r_part = if raw_r > 9999 { 9999 } else { raw_r }
+        cps_sat_add(q_part, r_part)
+    }
+    return if neg { -mag } else { mag }
+}
+
+fn cps_peak_regressed(base_val: i64, cand_val: i64, max_growth_bps: i64, strict_zero: bool) -> bool {
+    let delta = cps_sat_sub(cand_val, base_val)
+    if delta <= 0 { return false }
+    if base_val == 0 { return strict_zero }
+    return cps_bps(delta, base_val) > max_growth_bps
+}
+
+fn cps_norm_arch(arch: String) -> String {
+    if arch == "arm64" { return "aarch64" }
+    if arch == "amd64" { return "x86_64" }
+    return arch
+}
+
+fn cps_norm_os(os_name: String) -> String {
+    if os_name == "darwin" { return "macos" }
+    return os_name
+}
+
+fn cps_norm_platform(platform: String, os_name: String, arch_name: String) -> String {
+    let mut o = os_name
+    let mut a = arch_name
+    if (o == "" || a == "") && platform != "" {
+        let n = byte_len(platform)
+        for i in 0..n {
+            if byte_at(platform, i) == 45 {
+                let po = byte_slice(platform, 0, i)
+                let pa = byte_slice(platform, i + 1, n)
+                if po != "" && pa != "" {
+                    if o == "" { o = po }
+                    if a == "" { a = pa }
+                }
+                break
+            }
+        }
+    }
+    if o == "" || a == "" { return platform }
+    return cps_norm_os(o) + "-" + cps_norm_arch(a)
+}
+
+fn cps_fnv1a_u64(initial: u64, word: u64) -> u64 {
+    let mut hash = initial
+    let mut shift: u64 = 0
+    while shift < 64 {
+        hash = (hash ^ ((word >> shift) & 255)).wrapping_mul(1099511628211)
+        shift += 8
+    }
+    return hash
+}
+
+fn cps_fnv1a_str(initial: u64, text: String) -> u64 {
+    let n = byte_len(text)
+    let mut hash = initial
+    for i in 0..n {
+        let b = byte_at(text, i)
+        hash = (hash ^ builtin.lossy_to[u64](b)).wrapping_mul(1099511628211)
+    }
+    return hash
+}
+
+fn cps_derive_seed(p: CliProdProfile) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    h = cps_fnv1a_str(h, p.schema)
+    h = cps_fnv1a_u64(h, builtin.bitcast[u64](p.schema_version))
+    h = cps_fnv1a_str(h, p.build_id)
+    h = cps_fnv1a_str(h, p.platform)
+    h = cps_fnv1a_str(h, p.scenario)
+    h = cps_fnv1a_u64(h, builtin.bitcast[u64](p.total_events))
+    h = cps_fnv1a_u64(h, builtin.bitcast[u64](p.dropped_events))
+    h = cps_fnv1a_u64(h, builtin.bitcast[u64](p.peak_latency_us))
+    h = cps_fnv1a_u64(h, builtin.bitcast[u64](p.peak_retained_bytes))
+    h = cps_fnv1a_u64(h, builtin.bitcast[u64](p.arena_escapes))
+    h = cps_fnv1a_u64(h, builtin.bitcast[u64](p.quota_crossings))
+    for i in 0..p.histograms.len() {
+        let hist = p.histograms.index_get(i)
+        h = cps_fnv1a_str(h, hist.name)
+        h = cps_fnv1a_u64(h, builtin.bitcast[u64](hist.sample_count))
+        for bi in 0..5 {
+            h = cps_fnv1a_u64(h, builtin.bitcast[u64](hist.bucket_counts[bi]))
+        }
+    }
+    if h == 0 { return 1890 }
+    return h
+}
+
+fn cps_read_arr4(cursor: JsonCursor, name: String) -> Result[[4]i64, String] {
+    cursor.expect_array_start() catch { return Err("invalid " + name + ": expected array") }
+    let mut arr: [4]i64 = [0; 4]
+    let mut idx: i64 = 0
+    while cursor.next_array_elem() catch { return Err("invalid " + name + " elem") } {
+        if idx >= 4 { return Err(name + " must have 4 elements") }
+        let v = cursor.read_i64() catch { return Err("invalid " + name + " int") }
+        if v < 0 { return Err(name + " elements must be non-negative") }
+        arr[idx] = v
+        idx += 1
+    }
+    if idx != 4 { return Err(name + " must have 4 elements") }
+    for bi in 1..4 {
+        if arr[bi] < arr[bi - 1] { return Err(name + " bounds must be non-decreasing") }
+    }
+    return Ok(arr)
+}
+
+fn cps_read_arr5(cursor: JsonCursor, name: String) -> Result[[5]i64, String] {
+    cursor.expect_array_start() catch { return Err("invalid " + name + ": expected array") }
+    let mut arr: [5]i64 = [0; 5]
+    let mut idx: i64 = 0
+    while cursor.next_array_elem() catch { return Err("invalid " + name + " elem") } {
+        if idx >= 5 { return Err(name + " must have 5 elements") }
+        let v = cursor.read_i64() catch { return Err("invalid " + name + " int") }
+        if v < 0 { return Err(name + " counts must be non-negative") }
+        arr[idx] = v
+        idx += 1
+    }
+    if idx != 5 { return Err(name + " must have 5 elements") }
+    return Ok(arr)
+}
+
+fn cps_find_hist(items: Vec[CliProdHistogram], name: String) -> Option[CliProdHistogram] {
+    for i in 0..items.len() {
+        let h = items.index_get(i)
+        if h.name == name { return Some(h) }
+    }
+    return None
+}
+
+fn cps_parse_histogram_obj(cursor: JsonCursor) -> Result[CliProdHistogram, String] {
+    cursor.expect_object_start() catch { return Err("invalid histogram obj") }
+    let mut seen = Vec[String].new()
+    defer seen.drop()
+    let mut h = CliProdHistogram {
+        name: "", unit: "", sample_count: 0, sum: 0, min_val: 0, max_val: 0,
+        bucket_le: [0; 4], bucket_counts: [0; 5],
+    }
+    let mut has_sc = false
+    let mut has_le = false
+    let mut has_bc = false
+    while true {
+        let hf = cursor.next_object_field() catch { return Err("invalid histogram field") }
+        let Some(hkey) = hf else { break }
+        cps_check_unique_key(mut seen, hkey, "histogram")?
+        if hkey == "name" {
+            h.name = cursor.read_string() catch { return Err("invalid histogram.name") }
+        } else if hkey == "unit" {
+            h.unit = cursor.read_string() catch { return Err("invalid histogram.unit") }
+        } else if hkey == "sample_count" {
+            h.sample_count = cursor.read_i64() catch { return Err("invalid histogram.sample_count") }
+            if h.sample_count < 0 { return Err("histogram.sample_count must be non-negative") }
+            has_sc = true
+        } else if hkey == "sum" {
+            h.sum = cursor.read_i64() catch { return Err("invalid histogram.sum") }
+        } else if hkey == "min" {
+            h.min_val = cursor.read_i64() catch { return Err("invalid histogram.min") }
+        } else if hkey == "max" {
+            h.max_val = cursor.read_i64() catch { return Err("invalid histogram.max") }
+        } else if hkey == "bucket_le" {
+            h.bucket_le = cps_read_arr4(cursor, "histogram.bucket_le")?
+            has_le = true
+        } else if hkey == "bucket_counts" {
+            h.bucket_counts = cps_read_arr5(cursor, "histogram.bucket_counts")?
+            has_bc = true
+        } else {
+            cursor.skip_value() catch { return Err("invalid histogram value") }
+        }
+    }
+    if h.name == "" || !has_sc || !has_le || !has_bc {
+        return Err("histogram requires name, sample_count, bucket_le, and bucket_counts")
+    }
+    let mut bc_sum: i64 = 0
+    for bi in 0..5 {
+        if h.bucket_counts[bi] > 9223372036854775807 - bc_sum {
+            return Err("histogram bucket_counts sum overflow")
+        }
+        bc_sum += h.bucket_counts[bi]
+    }
+    if bc_sum != h.sample_count {
+        return Err("histogram bucket_counts sum does not match sample_count")
+    }
+    return Ok(h)
+}
+
+fn cps_parse_uncovered_obj(cursor: JsonCursor) -> Result[CliUncoveredPremise, String] {
+    cursor.expect_object_start() catch { return Err("invalid uncovered obj") }
+    let mut seen = Vec[String].new()
+    defer seen.drop()
+    let mut pr = ""
+    let mut rs = ""
+    while true {
+        let uf = cursor.next_object_field() catch { return Err("invalid uncovered field") }
+        let Some(ukey) = uf else { break }
+        cps_check_unique_key(mut seen, ukey, "premises.uncovered")?
+        if ukey == "premise" {
+            pr = cursor.read_string() catch { return Err("invalid uncovered.premise") }
+        } else if ukey == "reason" {
+            rs = cursor.read_string() catch { return Err("invalid uncovered.reason") }
+        } else {
+            cursor.skip_value() catch { return Err("invalid uncovered value") }
+        }
+    }
+    return Ok(CliUncoveredPremise { premise: pr, reason: rs })
+}
+
+fn cps_parse_baseline_gate_obj(cursor: JsonCursor, ctx: String) -> Result[String, String] {
+    cursor.expect_object_start() catch { return Err("invalid " + ctx) }
+    let mut seen = Vec[String].new()
+    defer seen.drop()
+    let mut status = "NOT_CHECKED"
+    while true {
+        let bf = cursor.next_object_field() catch { return Err("invalid " + ctx + " field") }
+        let Some(bkey) = bf else { break }
+        cps_check_unique_key(mut seen, bkey, ctx)?
+        if bkey == "enabled" {
+            let _e = cursor.read_bool() catch { return Err("invalid " + ctx + ".enabled") }
+        } else if bkey == "status" {
+            status = cursor.read_string() catch { return Err("invalid " + ctx + ".status") }
+        } else if bkey == "reason" {
+            let _r = cursor.read_string() catch { return Err("invalid " + ctx + ".reason") }
+        } else {
+            cursor.skip_value() catch { return Err("invalid " + ctx + " value") }
+        }
+    }
+    return Ok(status)
+}
+
+fn cps_parse_uncontrolled_obj(cursor: JsonCursor) -> Result[CliUncontrolledItem, String] {
+    cursor.expect_object_start() catch { return Err("invalid uncontrolled_input obj") }
+    let mut seen = Vec[String].new()
+    defer seen.drop()
+    let mut item = CliUncontrolledItem { kind: "", symbol: "", source_site: "", detail: "", at_virtual_ns: -1 }
+    while true {
+        let uf = cursor.next_object_field() catch { return Err("invalid uncontrolled_input field") }
+        let Some(ukey) = uf else { break }
+        cps_check_unique_key(mut seen, ukey, "uncontrolled_inputs")?
+        if ukey == "kind" {
+            item.kind = cursor.read_string() catch { return Err("invalid uncontrolled.kind") }
+        } else if ukey == "symbol" {
+            item.symbol = cursor.read_string() catch { return Err("invalid uncontrolled.symbol") }
+        } else if ukey == "source_site" {
+            item.source_site = cursor.read_string() catch { return Err("invalid uncontrolled.source_site") }
+        } else if ukey == "detail" {
+            item.detail = cursor.read_string() catch { return Err("invalid uncontrolled.detail") }
+        } else if ukey == "at_virtual_ns" {
+            item.at_virtual_ns = cursor.read_i64() catch { return Err("invalid uncontrolled.at_virtual_ns") }
+        } else {
+            cursor.skip_value() catch { return Err("invalid uncontrolled value") }
+        }
+    }
+    return Ok(item)
+}
+
+// ============================================================================
+// JSON Parsers (kova.obs-profile.v1, kova.obs-profile-diff.v1, replay_envelope.v1)
+// ============================================================================
+
+pub fn cli_parse_prod_profile(text: String) -> Result[CliProdProfile, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid profile JSON: expected object") }
+
+    let mut schema = ""
+    let mut schema_version: i64 = 0
+    let mut build_id = ""
+    let mut build_id_kind: i64 = 0
+    let mut platform = ""
+    let mut os_name = ""
+    let mut arch_name = ""
+    let mut source_kind = ""
+    let mut event_schema = ""
+    let mut run_id = ""
+    let mut scenario = ""
+    let mut coverage_status = ""
+    let mut window_us: i64 = 0
+    let mut total_events: i64 = 0
+    let mut dropped_events: i64 = 0
+    let mut latency_samples: i64 = 0
+    let mut mem_samples: i64 = 0
+    let mut wait_samples: i64 = 0
+    let mut peak_alloc_bytes: i64 = 0
+    let mut peak_retained_bytes: i64 = 0
+    let mut arena_escapes: i64 = 0
+    let mut quota_crossings: i64 = 0
+    let mut pool_misses: i64 = 0
+    let mut peak_latency_us: i64 = 0
+    let mut peak_wait_us: i64 = 0
+    let mut max_boundary_watermark: i64 = 0
+    let mut gate_status = "NOT_CHECKED"
+    let mut forged_full_prod = false
+    let mut forged_formal_proof = false
+    let mut emb_drift = false
+
+    let mut has_schema = false
+    let mut has_schema_version = false
+    let mut has_metadata = false
+    let mut has_sample_counts = false
+    let mut has_coverage = false
+    let mut has_peaks = false
+    let mut has_histograms = false
+    let mut has_premises = false
+
+    let mut top_seen = Vec[String].new()
+    defer top_seen.drop()
+    let mut histograms = Vec[CliProdHistogram].new()
+    let mut observed = Vec[String].new()
+    let mut uncovered = Vec[CliUncoveredPremise].new()
+    let mut emb_drift_reasons = Vec[String].new()
+
+    while true {
+        let field = cursor.next_object_field() catch {
+            histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+            return Err("invalid profile JSON field")
+        }
+        let Some(key) = field else { break }
+        cps_check_unique_key(mut top_seen, key, "profile") catch err {
+            histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+            return Err(err)
+        }
+        if key == "schema" {
+            schema = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid profile.schema") }
+            has_schema = true
+        } else if key == "schema_version" {
+            schema_version = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid profile.schema_version") }
+            has_schema_version = true
+        } else if key == "full_production_replay_guaranteed" {
+            let v = cursor.read_bool() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid profile.full_production_replay_guaranteed") }
+            if v { forged_full_prod = true }
+        } else if key == "formal_proof_claimed" {
+            let v = cursor.read_bool() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid profile.formal_proof_claimed") }
+            if v { forged_formal_proof = true }
+        } else if key == "metadata" {
+            has_metadata = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid profile.metadata") }
+            let mut m_seen = Vec[String].new()
+            defer m_seen.drop()
+            while true {
+                let mf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata field") }
+                let Some(mkey) = mf else { break }
+                cps_check_unique_key(mut m_seen, mkey, "metadata") catch err { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err(err) }
+                if mkey == "build_id" {
+                    build_id = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.build_id") }
+                } else if mkey == "build_id_kind" {
+                    build_id_kind = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.build_id_kind") }
+                } else if mkey == "platform" {
+                    platform = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.platform") }
+                } else if mkey == "os" {
+                    os_name = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.os") }
+                } else if mkey == "arch" {
+                    arch_name = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.arch") }
+                } else if mkey == "source_kind" {
+                    source_kind = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.source_kind") }
+                } else if mkey == "event_schema" {
+                    event_schema = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.event_schema") }
+                } else if mkey == "run_id" {
+                    run_id = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.run_id") }
+                } else if mkey == "scenario" {
+                    scenario = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata.scenario") }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid metadata value") }
+                }
+            }
+        } else if key == "sample_counts" {
+            has_sample_counts = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid sample_counts") }
+            let mut s_seen = Vec[String].new()
+            defer s_seen.drop()
+            while true {
+                let sf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid sample_counts field") }
+                let Some(skey) = sf else { break }
+                cps_check_unique_key(mut s_seen, skey, "sample_counts") catch err { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err(err) }
+                if skey == "total_events" || skey == "dropped_events" || skey == "latency_samples" ||
+                    skey == "mem_samples" || skey == "wait_samples" || skey == "span_events" ||
+                    skey == "wait_wake_events" || skey == "mem_events" || skey == "boundary_events" {
+                    let v = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid sample_counts integer") }
+                    if v < 0 { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("sample_counts must be non-negative") }
+                    if skey == "total_events" { total_events = v }
+                    else if skey == "dropped_events" { dropped_events = v }
+                    else if skey == "latency_samples" { latency_samples = v }
+                    else if skey == "mem_samples" { mem_samples = v }
+                    else if skey == "wait_samples" { wait_samples = v }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid sample_counts value") }
+                }
+            }
+        } else if key == "coverage" {
+            has_coverage = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid coverage") }
+            let mut c_seen = Vec[String].new()
+            defer c_seen.drop()
+            while true {
+                let cf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid coverage field") }
+                let Some(ckey) = cf else { break }
+                cps_check_unique_key(mut c_seen, ckey, "coverage") catch err { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err(err) }
+                if ckey == "status" {
+                    coverage_status = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid coverage.status") }
+                } else if ckey == "window_us" {
+                    window_us = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid coverage.window_us") }
+                    if window_us < 0 { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("coverage.window_us must be non-negative") }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid coverage value") }
+                }
+            }
+        } else if key == "peaks" {
+            has_peaks = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid peaks") }
+            let mut p_seen = Vec[String].new()
+            defer p_seen.drop()
+            while true {
+                let pf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid peaks field") }
+                let Some(pkey) = pf else { break }
+                cps_check_unique_key(mut p_seen, pkey, "peaks") catch err { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err(err) }
+                if pkey == "peak_alloc_bytes" || pkey == "total_alloc_bytes" || pkey == "total_reclaim_bytes" ||
+                    pkey == "peak_retained_bytes" || pkey == "arena_escapes" || pkey == "quota_crossings" ||
+                    pkey == "pool_misses" || pkey == "peak_latency_us" || pkey == "peak_wait_us" ||
+                    pkey == "max_boundary_watermark" {
+                    let v = cursor.read_i64() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid peaks integer") }
+                    if v < 0 { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("peaks must be non-negative") }
+                    if pkey == "peak_alloc_bytes" { peak_alloc_bytes = v }
+                    else if pkey == "peak_retained_bytes" { peak_retained_bytes = v }
+                    else if pkey == "arena_escapes" { arena_escapes = v }
+                    else if pkey == "quota_crossings" { quota_crossings = v }
+                    else if pkey == "pool_misses" { pool_misses = v }
+                    else if pkey == "peak_latency_us" { peak_latency_us = v }
+                    else if pkey == "peak_wait_us" { peak_wait_us = v }
+                    else if pkey == "max_boundary_watermark" { max_boundary_watermark = v }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid peaks value") }
+                }
+            }
+        } else if key == "histograms" {
+            has_histograms = true
+            cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid histograms") }
+            while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid histograms elem") } {
+                let h = cps_parse_histogram_obj(cursor) catch err {
+                    histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+                    return Err(err)
+                }
+                for prior in 0..histograms.len() {
+                    if histograms.index_get(prior).name == h.name {
+                        histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+                        return Err("duplicate histogram name: " + h.name)
+                    }
+                }
+                histograms.push(h)
+            }
+        } else if key == "premises" {
+            has_premises = true
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises") }
+            let mut pr_seen = Vec[String].new()
+            defer pr_seen.drop()
+            while true {
+                let pf = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises field") }
+                let Some(pkey) = pf else { break }
+                cps_check_unique_key(mut pr_seen, pkey, "premises") catch err { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err(err) }
+                if pkey == "observed" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises.observed") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises.observed elem") } {
+                        let s = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises.observed str") }
+                        cps_push_unique(mut observed, s)
+                    }
+                } else if pkey == "uncovered" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises.uncovered") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises.uncovered elem") } {
+                        let u = cps_parse_uncovered_obj(cursor) catch err {
+                            histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+                            return Err(err)
+                        }
+                        cps_push_uncovered(mut uncovered, u.premise, u.reason)
+                    }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid premises value") }
+                }
+            }
+        } else if key == "baseline_gate" {
+            gate_status = cps_parse_baseline_gate_obj(cursor, "profile.baseline_gate") catch err {
+                histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+                return Err(err)
+            }
+        } else if key == "drift" {
+            cursor.expect_object_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid drift") }
+            let mut d_seen = Vec[String].new()
+            defer d_seen.drop()
+            while true {
+                let df = cursor.next_object_field() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid drift field") }
+                let Some(dkey) = df else { break }
+                cps_check_unique_key(mut d_seen, dkey, "drift") catch err { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err(err) }
+                if dkey == "detected" {
+                    emb_drift = cursor.read_bool() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid drift.detected") }
+                } else if dkey == "reasons" {
+                    cursor.expect_array_start() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid drift.reasons") }
+                    while cursor.next_array_elem() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid drift.reasons elem") } {
+                        let r = cursor.read_string() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid drift.reasons str") }
+                        cps_push_unique(mut emb_drift_reasons, r)
+                    }
+                } else {
+                    cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid drift value") }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop(); return Err("invalid profile JSON value") }
+        }
+    }
+    cursor.expect_eof() catch {
+        histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+        return Err("trailing content in profile JSON")
+    }
+    if !has_schema || !has_schema_version {
+        histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+        return Err("profile JSON missing required schema or schema_version")
+    }
+    if schema == OBS_PROF_SIM_SCHEMA && schema_version == OBS_PROF_SIM_SCHEMA_VERSION {
+        if !has_metadata || !has_sample_counts || !has_coverage || !has_peaks || !has_histograms || !has_premises {
+            histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+            return Err("profile JSON missing required sections (metadata, sample_counts, coverage, peaks, histograms, premises)")
+        }
+        if coverage_status != "complete" && coverage_status != "partial" && coverage_status != "empty" {
+            histograms.drop(); observed.drop(); uncovered.drop(); emb_drift_reasons.drop()
+            return Err("invalid coverage.status: expected complete|partial|empty")
+        }
+    }
+
+    return Ok(CliProdProfile {
+        schema: schema,
+        schema_version: schema_version,
+        build_id: build_id,
+        build_id_kind: build_id_kind,
+        platform: platform,
+        os: os_name,
+        arch: arch_name,
+        source_kind: source_kind,
+        event_schema: event_schema,
+        run_id: run_id,
+        scenario: scenario,
+        coverage_status: coverage_status,
+        window_us: window_us,
+        total_events: total_events,
+        dropped_events: dropped_events,
+        latency_samples: latency_samples,
+        mem_samples: mem_samples,
+        wait_samples: wait_samples,
+        peak_alloc_bytes: peak_alloc_bytes,
+        peak_retained_bytes: peak_retained_bytes,
+        arena_escapes: arena_escapes,
+        quota_crossings: quota_crossings,
+        pool_misses: pool_misses,
+        peak_latency_us: peak_latency_us,
+        peak_wait_us: peak_wait_us,
+        max_boundary_watermark: max_boundary_watermark,
+        baseline_gate_status: gate_status,
+        forged_full_prod_claim: forged_full_prod,
+        forged_formal_proof_claim: forged_formal_proof,
+        embedded_drift_detected: emb_drift,
+        histograms: move histograms,
+        observed_premises: move observed,
+        uncovered_premises: move uncovered,
+        embedded_drift_reasons: move emb_drift_reasons,
+    })
+}
+
+pub fn cli_parse_profile_diff(text: String) -> Result[CliDriftInfo, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid profile-diff JSON: expected object") }
+
+    let mut schema = ""
+    let mut schema_version: i64 = 0
+    let mut compatible = true
+    let mut delta_valid = true
+    let mut verdict = ""
+    let mut gate_status = "NOT_CHECKED"
+    let mut forged_full_prod = false
+    let mut forged_formal_proof = false
+    let mut drift_detected = false
+
+    let mut top_seen = Vec[String].new()
+    defer top_seen.drop()
+    let mut findings = Vec[String].new()
+    let mut mismatch = Vec[String].new()
+    let mut drift_reasons = Vec[String].new()
+    let mut dropped_premises = Vec[String].new()
+    let mut new_uncovered = Vec[String].new()
+
+    while true {
+        let field = cursor.next_object_field() catch {
+            findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+            return Err("invalid profile-diff field")
+        }
+        let Some(key) = field else { break }
+        cps_check_unique_key(mut top_seen, key, "profile-diff") catch err {
+            findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+            return Err(err)
+        }
+        if key == "schema" {
+            schema = cursor.read_string() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.schema") }
+        } else if key == "schema_version" {
+            schema_version = cursor.read_i64() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.schema_version") }
+        } else if key == "verdict" {
+            verdict = cursor.read_string() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.verdict") }
+        } else if key == "compatible" {
+            compatible = cursor.read_bool() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.compatible") }
+        } else if key == "delta_valid" {
+            delta_valid = cursor.read_bool() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.delta_valid") }
+        } else if key == "full_production_replay_guaranteed" {
+            let v = cursor.read_bool() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.full_production_replay_guaranteed") }
+            if v { forged_full_prod = true }
+        } else if key == "formal_proof_claimed" {
+            let v = cursor.read_bool() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.formal_proof_claimed") }
+            if v { forged_formal_proof = true }
+        } else if key == "baseline_gate" {
+            gate_status = cps_parse_baseline_gate_obj(cursor, "diff.baseline_gate") catch err {
+                findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+                return Err(err)
+            }
+        } else if key == "findings" {
+            cursor.expect_array_start() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.findings") }
+            while cursor.next_array_elem() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.findings elem") } {
+                let s = cursor.read_string() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.findings str") }
+                cps_push_unique(mut findings, s)
+            }
+        } else if key == "mismatch_reasons" {
+            cursor.expect_array_start() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.mismatch_reasons") }
+            while cursor.next_array_elem() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.mismatch_reasons elem") } {
+                let s = cursor.read_string() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.mismatch_reasons str") }
+                cps_push_unique(mut mismatch, s)
+            }
+        } else if key == "drift" {
+            cursor.expect_object_start() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift") }
+            let mut d_seen = Vec[String].new()
+            defer d_seen.drop()
+            while true {
+                let df = cursor.next_object_field() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift field") }
+                let Some(dkey) = df else { break }
+                cps_check_unique_key(mut d_seen, dkey, "diff.drift") catch err { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err(err) }
+                if dkey == "detected" {
+                    drift_detected = cursor.read_bool() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.detected") }
+                } else if dkey == "reasons" {
+                    cursor.expect_array_start() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.reasons") }
+                    while cursor.next_array_elem() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.reasons elem") } {
+                        let r = cursor.read_string() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.reasons str") }
+                        cps_push_unique(mut drift_reasons, r)
+                    }
+                } else if dkey == "dropped_premises" {
+                    cursor.expect_array_start() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.dropped_premises") }
+                    while cursor.next_array_elem() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.dropped_premises elem") } {
+                        let p = cursor.read_string() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.dropped_premises str") }
+                        cps_push_unique(mut dropped_premises, p)
+                    }
+                } else if dkey == "new_uncovered_premises" {
+                    cursor.expect_array_start() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.new_uncovered_premises") }
+                    while cursor.next_array_elem() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.new_uncovered_premises elem") } {
+                        let p = cursor.read_string() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift.new_uncovered_premises str") }
+                        cps_push_unique(mut new_uncovered, p)
+                    }
+                } else {
+                    cursor.skip_value() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid diff.drift value") }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop(); return Err("invalid profile-diff value") }
+        }
+    }
+    cursor.expect_eof() catch {
+        findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+        return Err("trailing content in profile-diff JSON")
+    }
+    if schema != OBS_PROF_DIFF_SCHEMA || schema_version != OBS_PROF_SIM_SCHEMA_VERSION {
+        findings.drop(); mismatch.drop(); drift_reasons.drop(); dropped_premises.drop(); new_uncovered.drop()
+        return Err("unsupported profile-diff schema: expected kova.obs-profile-diff.v1")
+    }
+
+    return Ok(CliDriftInfo {
+        present: true,
+        compatible: compatible,
+        delta_valid: delta_valid,
+        verdict: verdict,
+        baseline_gate_status: gate_status,
+        forged_full_prod_claim: forged_full_prod,
+        forged_formal_proof_claim: forged_formal_proof,
+        drift_detected: drift_detected,
+        findings: move findings,
+        mismatch_reasons: move mismatch,
+        drift_reasons: move drift_reasons,
+        dropped_premises: move dropped_premises,
+        new_uncovered_premises: move new_uncovered,
+    })
+}
+
+pub fn cli_compute_baseline_drift(baseline: CliProdProfile, candidate: CliProdProfile, min_samples_in: i64) -> CliDriftInfo {
+    let min_samples = if min_samples_in < 1 { 1 } else { min_samples_in }
+    let mut findings = Vec[String].new()
+    let mut mismatch = Vec[String].new()
+    let mut drift_reasons = Vec[String].new()
+    let mut dropped_premises = Vec[String].new()
+    let mut new_uncovered = Vec[String].new()
+
+    if baseline.schema != OBS_PROF_SIM_SCHEMA || candidate.schema != OBS_PROF_SIM_SCHEMA ||
+        baseline.schema_version != OBS_PROF_SIM_SCHEMA_VERSION ||
+        candidate.schema_version != OBS_PROF_SIM_SCHEMA_VERSION {
+        cps_push_unique(mut mismatch, "SCHEMA_VERSION_MISMATCH")
+        cps_push_unique(mut findings, "SCHEMA_VERSION_MISMATCH")
+    }
+    let bp = cps_norm_platform(baseline.platform, baseline.os, baseline.arch)
+    let cp = cps_norm_platform(candidate.platform, candidate.os, candidate.arch)
+    if bp == "" || cp == "" || bp != cp {
+        cps_push_unique(mut mismatch, "PLATFORM_MISMATCH")
+        cps_push_unique(mut findings, "PLATFORM_MISMATCH")
+    }
+    if baseline.build_id == "" || candidate.build_id == "" || baseline.build_id != candidate.build_id {
+        cps_push_unique(mut mismatch, "BUILD_MISMATCH")
+        cps_push_unique(mut findings, "BUILD_MISMATCH")
+    }
+
+    let compatible = mismatch.len() == 0
+    let mut delta_valid = compatible
+    let mut has_missing = false
+    let mut comparable_hists: i64 = 0
+
+    if compatible {
+        if baseline.dropped_events > 0 || candidate.dropped_events > 0 {
+            cps_push_unique(mut findings, "PARTIAL_COVERAGE_DROPPED_EVENTS")
+            cps_push_unique(mut drift_reasons, "LOSSY_CAPTURE_COVERAGE")
+        }
+        if baseline.total_events == 0 || candidate.total_events == 0 {
+            has_missing = true
+            cps_push_unique(mut findings, "MISSING_SAMPLES")
+        } else if baseline.total_events < min_samples || candidate.total_events < min_samples {
+            cps_push_unique(mut findings, "INSUFFICIENT_SAMPLES")
+        }
+
+        // All 7 #947 peak regression checks + boundary watermark drift.
+        if cps_peak_regressed(baseline.peak_alloc_bytes, candidate.peak_alloc_bytes, 1500, false) ||
+            cps_peak_regressed(baseline.peak_retained_bytes, candidate.peak_retained_bytes, 1500, false) ||
+            cps_peak_regressed(baseline.peak_latency_us, candidate.peak_latency_us, 1500, false) ||
+            cps_peak_regressed(baseline.peak_wait_us, candidate.peak_wait_us, 1500, false) ||
+            cps_peak_regressed(baseline.arena_escapes, candidate.arena_escapes, 1500, true) ||
+            cps_peak_regressed(baseline.quota_crossings, candidate.quota_crossings, 1500, true) ||
+            cps_peak_regressed(baseline.pool_misses, candidate.pool_misses, 1500, true) {
+            cps_push_unique(mut findings, "PEAK_REGRESSION")
+        }
+        if cps_peak_regressed(baseline.max_boundary_watermark, candidate.max_boundary_watermark, 2000, true) {
+            cps_push_unique(mut drift_reasons, "BOUNDARY_WATERMARK_DRIFT")
+        }
+
+        // Union of ALL histogram names across baseline & candidate.
+        let mut hist_names = Vec[String].new()
+        defer hist_names.drop()
+        for hi in 0..baseline.histograms.len() {
+            cps_push_unique(mut hist_names, baseline.histograms.index_get(hi).name)
+        }
+        for hi in 0..candidate.histograms.len() {
+            cps_push_unique(mut hist_names, candidate.histograms.index_get(hi).name)
+        }
+
+        let mut any_hist_with_samples = false
+        for ni in 0..hist_names.len() {
+            let hname = hist_names.index_get(ni)
+            let b_opt = cps_find_hist(baseline.histograms, hname)
+            let c_opt = cps_find_hist(candidate.histograms, hname)
+            let b_n = match b_opt { Some(h) => h.sample_count, None => 0 }
+            let c_n = match c_opt { Some(h) => h.sample_count, None => 0 }
+            if b_n == 0 && c_n == 0 { continue }
+            any_hist_with_samples = true
+            if b_n == 0 || c_n == 0 {
+                has_missing = true
+                cps_push_unique(mut findings, "MISSING_SAMPLES")
+                continue
+            }
+            let Some(bh) = b_opt else { continue }
+            let Some(ch) = c_opt else { continue }
+            let mut bounds_ok = true
+            for bi in 0..4 { if bh.bucket_le[bi] != ch.bucket_le[bi] { bounds_ok = false } }
+            if !bounds_ok {
+                delta_valid = false
+                cps_push_unique(mut findings, "HISTOGRAM_BUCKET_SCHEMA_MISMATCH")
+                continue
+            }
+            if b_n < min_samples || c_n < min_samples {
+                cps_push_unique(mut findings, "INSUFFICIENT_SAMPLES")
+            } else {
+                comparable_hists += 1
+            }
+
+            let mut b_share: [5]i64 = [0; 5]
+            let mut c_share: [5]i64 = [0; 5]
+            let mut l1_bps: i64 = 0
+            for bi in 0..5 {
+                b_share[bi] = cps_bps(bh.bucket_counts[bi], b_n)
+                c_share[bi] = cps_bps(ch.bucket_counts[bi], c_n)
+                l1_bps = cps_sat_add(l1_bps, cps_abs(c_share[bi] - b_share[bi]))
+            }
+            let tvd_bps = l1_bps / 2
+            let mut max_tail_shift: i64 = 0
+            for cut in 1..5 {
+                let mut bt: i64 = 0
+                let mut ct: i64 = 0
+                for k in cut..5 { bt += b_share[k]; ct += c_share[k] }
+                if ct - bt > max_tail_shift { max_tail_shift = ct - bt }
+            }
+            if max_tail_shift > 1000 || tvd_bps > 1000 {
+                cps_push_unique(mut findings, "BUCKET_SHIFT_REGRESSION")
+            }
+            if tvd_bps > 2000 {
+                cps_push_unique(mut drift_reasons, "DISTRIBUTION_DRIFT")
+            }
+            let b_mean = bh.sum / b_n
+            let c_mean = ch.sum / c_n
+            let m_drift = if b_mean != 0 { cps_bps(cps_sat_sub(c_mean, b_mean), cps_abs(b_mean)) }
+                else if c_mean > 0 { 10000 } else if c_mean < 0 { -10000 } else { 0 }
+            if cps_abs(m_drift) > 2000 {
+                cps_push_unique(mut drift_reasons, "MEAN_DRIFT")
+            }
+        }
+        if !any_hist_with_samples {
+            has_missing = true
+            delta_valid = false
+            cps_push_unique(mut findings, "MISSING_SAMPLES")
+        }
+        if has_missing && comparable_hists == 0 {
+            delta_valid = false
+        }
+
+        for i in 0..baseline.observed_premises.len() {
+            let p = baseline.observed_premises.index_get(i)
+            if !cps_has_str(candidate.observed_premises, p) {
+                cps_push_unique(mut dropped_premises, p)
+            }
+        }
+        for i in 0..candidate.uncovered_premises.len() {
+            let cu = candidate.uncovered_premises.index_get(i)
+            if !cps_has_uncovered(baseline.uncovered_premises, cu.premise) {
+                cps_push_unique(mut new_uncovered, cu.premise)
+            }
+        }
+        if dropped_premises.len() > 0 { cps_push_unique(mut drift_reasons, "PREMISE_COVERAGE_DRIFT") }
+        if new_uncovered.len() > 0 { cps_push_unique(mut drift_reasons, "UNCOVERED_PREMISE_DRIFT") }
+        if drift_reasons.len() > 0 { cps_push_unique(mut findings, "DRIFT_DETECTED") }
+    }
+
+    let verdict = if !compatible { "INCOMPATIBLE" }
+        else if drift_reasons.len() > 0 { "DRIFT_DETECTED" }
+        else if findings.len() > 0 { "REGRESSION" }
+        else { "CLEAN" }
+
+    return CliDriftInfo {
+        present: true,
+        compatible: compatible,
+        delta_valid: delta_valid,
+        verdict: verdict,
+        baseline_gate_status: if findings.len() > 0 { "FAIL" } else { "NOT_CHECKED" },
+        forged_full_prod_claim: baseline.forged_full_prod_claim || candidate.forged_full_prod_claim,
+        forged_formal_proof_claim: baseline.forged_formal_proof_claim || candidate.forged_formal_proof_claim,
+        drift_detected: drift_reasons.len() > 0,
+        findings: move findings,
+        mismatch_reasons: move mismatch,
+        drift_reasons: move drift_reasons,
+        dropped_premises: move dropped_premises,
+        new_uncovered_premises: move new_uncovered,
+    }
+}
+
+pub fn cli_parse_replay_envelope(text: String) -> Result[CliReplayEnvelopeSummary, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid replay envelope JSON: expected object") }
+
+    let mut env = cli_replay_envelope_empty()
+    let mut schema = ""
+    let mut has_seed = false
+    let mut has_target = false
+    let mut has_fidelity = false
+    let mut has_full_prod = false
+    let mut has_caps = false
+    let mut has_clk_cap = false
+    let mut has_rng_cap = false
+    let mut has_obs_cap = false
+    let mut has_sched = false
+    let mut has_sched_steps = false
+
+    let mut top_seen = Vec[String].new()
+    defer top_seen.drop()
+
+    while true {
+        let field = cursor.next_object_field() catch {
+            cli_replay_envelope_drop(move env)
+            return Err("invalid replay envelope field")
+        }
+        let Some(key) = field else { break }
+        cps_check_unique_key(mut top_seen, key, "replay_envelope") catch err {
+            cli_replay_envelope_drop(move env)
+            return Err(err)
+        }
+        if key == "schema" {
+            schema = cursor.read_string() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.schema") }
+        } else if key == "seed" {
+            env.seed = cursor.read_u64() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.seed") }
+            has_seed = true
+        } else if key == "platform" {
+            cursor.expect_object_start() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.platform") }
+            let mut pl_seen = Vec[String].new()
+            defer pl_seen.drop()
+            while true {
+                let pf = cursor.next_object_field() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.platform field") }
+                let Some(pkey) = pf else { break }
+                cps_check_unique_key(mut pl_seen, pkey, "envelope.platform") catch err { cli_replay_envelope_drop(move env); return Err(err) }
+                if pkey == "target" {
+                    env.target_platform = cursor.read_string() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.platform.target") }
+                    has_target = env.target_platform != ""
+                } else {
+                    cursor.skip_value() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.platform value") }
+                }
+            }
+        } else if key == "replay_fidelity" {
+            env.replay_fidelity = cursor.read_string() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.replay_fidelity") }
+            has_fidelity = true
+        } else if key == "full_production_replay_guaranteed" {
+            env.forged_full_prod_claim = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.full_production_replay_guaranteed") }
+            has_full_prod = true
+        } else if key == "formal_proof_claimed" {
+            let v = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.formal_proof_claimed") }
+            if v { env.forged_formal_proof_claim = true }
+        } else if key == "capabilities" {
+            has_caps = true
+            cursor.expect_object_start() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.capabilities") }
+            let mut cap_seen = Vec[String].new()
+            defer cap_seen.drop()
+            while true {
+                let cf = cursor.next_object_field() catch { cli_replay_envelope_drop(move env); return Err("invalid capabilities field") }
+                let Some(ckey) = cf else { break }
+                cps_check_unique_key(mut cap_seen, ckey, "envelope.capabilities") catch err { cli_replay_envelope_drop(move env); return Err(err) }
+                if ckey == "clock_managed" {
+                    env.clock_managed = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid capabilities.clock_managed") }
+                    has_clk_cap = true
+                } else if ckey == "rng_managed" {
+                    env.rng_managed = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid capabilities.rng_managed") }
+                    has_rng_cap = true
+                } else if ckey == "obs_managed" {
+                    env.obs_managed = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid capabilities.obs_managed") }
+                    has_obs_cap = true
+                } else {
+                    cursor.skip_value() catch { cli_replay_envelope_drop(move env); return Err("invalid capabilities value") }
+                }
+            }
+        } else if key == "schedule_trace" {
+            has_sched = true
+            cursor.expect_object_start() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.schedule_trace") }
+            let mut st_seen = Vec[String].new()
+            defer st_seen.drop()
+            while true {
+                let sf = cursor.next_object_field() catch { cli_replay_envelope_drop(move env); return Err("invalid schedule_trace field") }
+                let Some(skey) = sf else { break }
+                cps_check_unique_key(mut st_seen, skey, "envelope.schedule_trace") catch err { cli_replay_envelope_drop(move env); return Err(err) }
+                if skey == "steps" {
+                    env.schedule_steps = cursor.read_i64() catch { cli_replay_envelope_drop(move env); return Err("invalid schedule_trace.steps") }
+                    if env.schedule_steps < 0 { cli_replay_envelope_drop(move env); return Err("schedule_trace.steps must be non-negative") }
+                    has_sched_steps = true
+                } else if skey == "transcript_hash" {
+                    env.schedule_transcript_hash = cursor.read_u64() catch { cli_replay_envelope_drop(move env); return Err("invalid schedule_trace.transcript_hash") }
+                } else if skey == "sim_world_hash" {
+                    env.sim_world_hash = cursor.read_u64() catch { cli_replay_envelope_drop(move env); return Err("invalid schedule_trace.sim_world_hash") }
+                } else if skey == "replay_token" {
+                    env.replay_token = cursor.read_string() catch { cli_replay_envelope_drop(move env); return Err("invalid schedule_trace.replay_token") }
+                } else {
+                    cursor.skip_value() catch { cli_replay_envelope_drop(move env); return Err("invalid schedule_trace value") }
+                }
+            }
+        } else if key == "predicate" {
+            if cursor.is_null() {
+                cursor.read_null() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.predicate null") }
+            } else {
+                env.has_predicate = true
+                cursor.expect_object_start() catch { cli_replay_envelope_drop(move env); return Err("invalid envelope.predicate") }
+                let mut p_seen = Vec[String].new()
+                defer p_seen.drop()
+                while true {
+                    let pf = cursor.next_object_field() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate field") }
+                    let Some(pkey) = pf else { break }
+                    cps_check_unique_key(mut p_seen, pkey, "envelope.predicate") catch err { cli_replay_envelope_drop(move env); return Err(err) }
+                    if pkey == "kind" {
+                        env.pred_kind = cursor.read_string() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.kind") }
+                    } else if pkey == "invariant_id" {
+                        env.pred_invariant_id = cursor.read_u64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.invariant_id") }
+                    } else if pkey == "fail_site" {
+                        env.pred_fail_site = cursor.read_u64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.fail_site") }
+                    } else if pkey == "label" {
+                        env.pred_label = cursor.read_string() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.label") }
+                    } else if pkey == "fingerprint" {
+                        env.pred_fingerprint = cursor.read_u64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.fingerprint") }
+                    } else if pkey == "pre_shrink_verified" {
+                        env.pre_shrink_verified = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.pre_shrink_verified") }
+                    } else if pkey == "post_shrink_verified" {
+                        env.post_shrink_verified = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.post_shrink_verified") }
+                    } else if pkey == "identity_preserved" {
+                        env.identity_preserved = cursor.read_bool() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.identity_preserved") }
+                    } else if pkey == "original_steps" {
+                        env.original_steps = cursor.read_i64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.original_steps") }
+                        if env.original_steps < 0 { cli_replay_envelope_drop(move env); return Err("predicate.original_steps must be non-negative") }
+                    } else if pkey == "shrunk_steps" {
+                        env.shrunk_steps = cursor.read_i64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.shrunk_steps") }
+                        if env.shrunk_steps < 0 { cli_replay_envelope_drop(move env); return Err("predicate.shrunk_steps must be non-negative") }
+                    } else if pkey == "candidates_tested" {
+                        env.candidates_tested = cursor.read_i64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.candidates_tested") }
+                        if env.candidates_tested < 0 { cli_replay_envelope_drop(move env); return Err("predicate.candidates_tested must be non-negative") }
+                    } else if pkey == "rejected_different_predicate" {
+                        env.rejected_different_predicate = cursor.read_i64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.rejected_different_predicate") }
+                        if env.rejected_different_predicate < 0 { cli_replay_envelope_drop(move env); return Err("predicate.rejected_different_predicate must be non-negative") }
+                    } else if pkey == "rejected_passing_candidates" {
+                        env.rejected_passing_candidates = cursor.read_i64() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate.rejected_passing_candidates") }
+                        if env.rejected_passing_candidates < 0 { cli_replay_envelope_drop(move env); return Err("predicate.rejected_passing_candidates must be non-negative") }
+                    } else {
+                        cursor.skip_value() catch { cli_replay_envelope_drop(move env); return Err("invalid predicate value") }
+                    }
+                }
+            }
+        } else if key == "uncontrolled_inputs" {
+            cursor.expect_array_start() catch { cli_replay_envelope_drop(move env); return Err("invalid uncontrolled_inputs") }
+            while cursor.next_array_elem() catch { cli_replay_envelope_drop(move env); return Err("invalid uncontrolled_inputs elem") } {
+                let item = cps_parse_uncontrolled_obj(cursor) catch err {
+                    cli_replay_envelope_drop(move env)
+                    return Err(err)
+                }
+                env.uncontrolled_inputs.push(item)
+            }
+        } else if key == "replay_limitations" {
+            cursor.expect_array_start() catch { cli_replay_envelope_drop(move env); return Err("invalid replay_limitations") }
+            while cursor.next_array_elem() catch { cli_replay_envelope_drop(move env); return Err("invalid replay_limitations elem") } {
+                let s = cursor.read_string() catch { cli_replay_envelope_drop(move env); return Err("invalid replay_limitations str") }
+                env.replay_limitations.push(s)
+            }
+        } else {
+            cursor.skip_value() catch { cli_replay_envelope_drop(move env); return Err("invalid replay envelope value") }
+        }
+    }
+    cursor.expect_eof() catch {
+        cli_replay_envelope_drop(move env)
+        return Err("trailing content in replay envelope JSON")
+    }
+    if schema != SIM_ENVELOPE_SCHEMA {
+        cli_replay_envelope_drop(move env)
+        return Err("unsupported replay envelope schema: expected kova.sim.replay_envelope.v1")
+    }
+    if !has_seed || !has_target || !has_fidelity || !has_full_prod ||
+        !has_caps || !has_clk_cap || !has_rng_cap || !has_obs_cap || !has_sched || !has_sched_steps {
+        cli_replay_envelope_drop(move env)
+        return Err("replay envelope missing required fields (seed, platform.target, replay_fidelity, full_production_replay_guaranteed, capabilities, schedule_trace.steps)")
+    }
+    if env.replay_fidelity != "controlled_sim_only" &&
+        env.replay_fidelity != "partial_with_limitations" &&
+        env.replay_fidelity != "unreproducible_external" {
+        cli_replay_envelope_drop(move env)
+        return Err("invalid envelope.replay_fidelity: expected controlled_sim_only|partial_with_limitations|unreproducible_external")
+    }
+    env.present = true
+    return Ok(env)
+}
+
+// ============================================================================
+// Synthesis & RFC 0012 Report Rendering (JSON, CLI Text, Agent Summary)
+// ============================================================================
+
+pub fn cli_profile_to_sim_evaluate(
+    profile: CliProdProfile,
+    drift: CliDriftInfo,
+    envelope: CliReplayEnvelopeSummary,
+    opts: CliProfileToSimOptions,
+) -> CliProfileToSimResult {
+    let min_samples = if opts.min_samples < 1 { 1 } else { opts.min_samples }
+    let norm_host_plat = cps_norm_platform(opts.host_platform, "", "")
+    let prof_norm_plat = cps_norm_platform(profile.platform, profile.os, profile.arch)
+
+    let mut drift_reasons = Vec[String].new()
+    defer drift_reasons.drop()
+    let mut deg_reasons = Vec[String].new()
+    defer deg_reasons.drop()
+    let mut uncovered = Vec[CliUncoveredPremise].new()
+    defer uncovered.drop()
+    let mut assumptions = Vec[String].new()
+    defer assumptions.drop()
+    let mut warnings = Vec[String].new()
+    defer warnings.drop()
+    let mut steps = Vec[CliSynthStep].new()
+    defer steps.drop()
+
+    for i in 0..profile.uncovered_premises.len() {
+        let u = profile.uncovered_premises.index_get(i)
+        cps_push_uncovered(mut uncovered, u.premise, u.reason)
+    }
+
+    let mut compatible = true
+    let mut forged_claim = false
+    if profile.schema != OBS_PROF_SIM_SCHEMA || profile.schema_version != OBS_PROF_SIM_SCHEMA_VERSION {
+        compatible = false
+        cps_push_unique(mut deg_reasons, "SCHEMA_VERSION_MISMATCH")
+    }
+    if profile.forged_full_prod_claim {
+        forged_claim = true
+        cps_push_unique(mut deg_reasons, "FORGED_FULL_PRODUCTION_REPLAY_CLAIM")
+        warnings.push("Rejected profile claiming full_production_replay_guaranteed=true.")
+    }
+    if profile.forged_formal_proof_claim {
+        forged_claim = true
+        cps_push_unique(mut deg_reasons, "FORGED_FORMAL_PROOF_CLAIM")
+        warnings.push("Rejected profile claiming formal_proof_claimed=true.")
+    }
+    if profile.baseline_gate_status == "FAIL" {
+        cps_push_unique(mut deg_reasons, "BASELINE_GATE_FAILED")
+    }
+    if profile.build_id == "" {
+        cps_push_unique(mut deg_reasons, "MISSING_BUILD_ID")
+    }
+    if prof_norm_plat == "" {
+        cps_push_unique(mut deg_reasons, "MISSING_PLATFORM_METADATA")
+    } else if norm_host_plat != "" && prof_norm_plat != norm_host_plat {
+        cps_push_unique(mut deg_reasons, "PLATFORM_MISMATCH")
+        cps_push_unique(mut drift_reasons, "PLATFORM_DRIFT")
+    }
+
+    let has_data_loss = profile.dropped_events > 0
+    let mut has_missing_samples = false
+    let mut has_insufficient_samples = false
+
+    if has_data_loss {
+        cps_push_unique(mut deg_reasons, "DROPPED_EVENTS")
+        cps_push_unique(mut deg_reasons, "PARTIAL_COVERAGE_DROPPED_EVENTS")
+        cps_push_unique(mut drift_reasons, "LOSSY_CAPTURE_COVERAGE")
+        cps_push_uncovered(mut uncovered, "lossless_capture", "DROPPED_EVENTS")
+    }
+    if profile.coverage_status != "complete" {
+        let tag = if profile.coverage_status == "" { "empty" } else { profile.coverage_status }
+        cps_push_unique(mut deg_reasons, "NON_COMPLETE_COVERAGE:" + tag)
+    }
+    if profile.total_events == 0 {
+        has_missing_samples = true
+        cps_push_unique(mut deg_reasons, "MISSING_SAMPLES")
+    } else if profile.total_events < min_samples {
+        has_insufficient_samples = true
+        cps_push_unique(mut deg_reasons, "INSUFFICIENT_SAMPLES")
+    }
+    if profile.latency_samples == 0 {
+        has_missing_samples = true
+        cps_push_unique(mut deg_reasons, "MISSING_LATENCY_SAMPLES")
+        cps_push_unique(mut deg_reasons, "MISSING_SAMPLES")
+    } else {
+        let lh_opt = cps_find_hist(profile.histograms, "latency_us")
+        let lh_n = match lh_opt { Some(h) => h.sample_count, None => -1 }
+        if lh_n != profile.latency_samples {
+            has_missing_samples = true
+            cps_push_unique(mut deg_reasons, "HISTOGRAM_SAMPLE_COUNT_MISMATCH")
+        }
+    }
+    if profile.mem_samples == 0 {
+        has_missing_samples = true
+        cps_push_unique(mut deg_reasons, "MISSING_MEMORY_SAMPLES")
+        cps_push_unique(mut deg_reasons, "MISSING_SAMPLES")
+    } else {
+        let mh_opt = cps_find_hist(profile.histograms, "alloc_bytes")
+        let mh_n = match mh_opt { Some(h) => h.sample_count, None => -1 }
+        if mh_n != profile.mem_samples {
+            has_missing_samples = true
+            cps_push_unique(mut deg_reasons, "HISTOGRAM_SAMPLE_COUNT_MISMATCH")
+        }
+    }
+    if profile.wait_samples > 0 {
+        let wh_opt = cps_find_hist(profile.histograms, "wait_us")
+        let wh_n = match wh_opt { Some(h) => h.sample_count, None => -1 }
+        if wh_n != profile.wait_samples {
+            has_missing_samples = true
+            cps_push_unique(mut deg_reasons, "HISTOGRAM_SAMPLE_COUNT_MISMATCH")
+        }
+    }
+
+    let mut drift_detected = profile.embedded_drift_detected
+    for i in 0..profile.embedded_drift_reasons.len() {
+        cps_push_unique(mut drift_reasons, profile.embedded_drift_reasons.index_get(i))
+        drift_detected = true
+    }
+    if drift.present {
+        if drift.forged_full_prod_claim {
+            forged_claim = true
+            cps_push_unique(mut deg_reasons, "FORGED_FULL_PRODUCTION_REPLAY_CLAIM")
+            warnings.push("Rejected diff claiming full_production_replay_guaranteed=true.")
+        }
+        if drift.forged_formal_proof_claim {
+            forged_claim = true
+            cps_push_unique(mut deg_reasons, "FORGED_FORMAL_PROOF_CLAIM")
+            warnings.push("Rejected diff claiming formal_proof_claimed=true.")
+        }
+        if !drift.compatible {
+            compatible = false
+            cps_push_unique(mut deg_reasons, "DIFF_INCOMPATIBLE")
+            for i in 0..drift.mismatch_reasons.len() {
+                cps_push_unique(mut deg_reasons, drift.mismatch_reasons.index_get(i))
+            }
+        }
+        if !drift.delta_valid {
+            cps_push_unique(mut deg_reasons, "DIFF_DELTA_INVALID")
+        }
+        if drift.baseline_gate_status == "FAIL" {
+            cps_push_unique(mut deg_reasons, "BASELINE_GATE_FAILED")
+        }
+        if drift.verdict == "INCOMPATIBLE" {
+            compatible = false
+            cps_push_unique(mut deg_reasons, "DIFF_INCOMPATIBLE")
+        } else if drift.verdict == "DRIFT_DETECTED" {
+            drift_detected = true
+            cps_push_unique(mut deg_reasons, "DRIFT_DETECTED")
+        } else if drift.verdict == "REGRESSION" || drift.verdict == "FAIL" {
+            cps_push_unique(mut deg_reasons, "DIFF_REGRESSION")
+        } else if drift.verdict == "INSUFFICIENT_SAMPLES" {
+            has_insufficient_samples = true
+            cps_push_unique(mut deg_reasons, "INSUFFICIENT_SAMPLES")
+        }
+        for i in 0..drift.findings.len() {
+            let f = drift.findings.index_get(i)
+            cps_push_unique(mut deg_reasons, f)
+            if f == "BUCKET_SHIFT_REGRESSION" || f == "PEAK_REGRESSION" {
+                drift_detected = true
+                cps_push_unique(mut drift_reasons, f)
+            }
+        }
+        for i in 0..drift.drift_reasons.len() {
+            cps_push_unique(mut drift_reasons, drift.drift_reasons.index_get(i))
+            drift_detected = true
+        }
+        if drift.drift_detected { drift_detected = true }
+        for i in 0..drift.dropped_premises.len() {
+            cps_push_uncovered(mut uncovered, drift.dropped_premises.index_get(i), "PREMISE_COVERAGE_DRIFT")
+        }
+        for i in 0..drift.new_uncovered_premises.len() {
+            cps_push_uncovered(mut uncovered, drift.new_uncovered_premises.index_get(i), "UNCOVERED_PREMISE_DRIFT")
+        }
+    }
+    if drift_reasons.len() > 0 { drift_detected = true }
+    if uncovered.len() > 0 { cps_push_unique(mut deg_reasons, "UNCOVERED_PREMISES") }
+
+    let seed = if opts.has_seed_override { opts.seed_override } else { cps_derive_seed(profile) }
+    let mut est_lat_us = profile.peak_latency_us
+    let mut tail_bps: i64 = 0
+    let mut overflow_bps: i64 = 0
+    let mut low_us: i64 = 50
+    let mut mid_us: i64 = 500
+    let mut est_mem_b = profile.peak_retained_bytes
+    if profile.peak_alloc_bytes > est_mem_b { est_mem_b = profile.peak_alloc_bytes }
+    let est_quota = cps_sat_add(profile.quota_crossings, profile.arena_escapes)
+    let est_wait_us = profile.peak_wait_us
+
+    if compatible && !forged_claim {
+        if let Some(lh) = cps_find_hist(profile.histograms, "latency_us") {
+            if lh.max_val > est_lat_us { est_lat_us = lh.max_val }
+            if lh.sample_count > 0 {
+                let tail_n = cps_sat_add(cps_sat_add(lh.bucket_counts[2], lh.bucket_counts[3]), lh.bucket_counts[4])
+                tail_bps = cps_bps(tail_n, lh.sample_count)
+                overflow_bps = cps_bps(lh.bucket_counts[4], lh.sample_count)
+                if lh.bucket_le[0] > 0 { low_us = lh.bucket_le[0] / 2 }
+                if lh.bucket_le[1] > 0 { mid_us = lh.bucket_le[1] / 2 }
+                if lh.bucket_counts[4] > 0 && est_lat_us <= lh.bucket_le[3] {
+                    est_lat_us = cps_sat_add(lh.bucket_le[3], 1)
+                }
+            }
+        }
+        assumptions.push("Scenario envelope is ESTIMATED from redacted production aggregates (peaks + 5-bucket histograms), not exact production event interleavings.")
+        if has_data_loss { assumptions.push("DEGRADED ESTIMATE: production profile lost events (dropped_events > 0).") }
+        if has_missing_samples || has_insufficient_samples { assumptions.push("DEGRADED ESTIMATE: profile has missing or insufficient samples.") }
+        if drift_detected { assumptions.push("DRIFTED ESTIMATE: profile exhibits drift relative to baseline.") }
+
+        steps.push(CliSynthStep { kind: "CLOCK_ADVANCE", subject: 0, value: if low_us > 0 { low_us } else { 25 }, detail: "warmup_clock" })
+        steps.push(CliSynthStep { kind: "NET_DROP", subject: 2, value: 10, detail: "bg_drop" })
+        steps.push(CliSynthStep { kind: "NODE_REBOOT", subject: 1, value: 1, detail: "init_worker" })
+        steps.push(CliSynthStep { kind: "NET_DELIVER", subject: 2, value: if mid_us > 0 { mid_us } else { 100 }, detail: "bg_traffic" })
+        if est_mem_b > 0 {
+            steps.push(CliSynthStep { kind: "STEP_TASK", subject: 1, value: est_mem_b, detail: "mem_pressure_bytes" })
+        }
+        if est_quota > 0 {
+            steps.push(CliSynthStep { kind: "INJECT_QUOTA_TRAP", subject: 1, value: est_quota, detail: "quota_escape" })
+        }
+        if est_wait_us > 0 {
+            steps.push(CliSynthStep { kind: "INJECT_LOCK_CONTEND", subject: 1, value: est_wait_us, detail: "wait_contention_us" })
+        }
+        steps.push(CliSynthStep { kind: "NET_DROP", subject: 3, value: 20, detail: "interleaved_noise" })
+        if est_lat_us > 0 {
+            steps.push(CliSynthStep { kind: "CLOCK_ADVANCE", subject: 1, value: est_lat_us, detail: "latency_spike_us" })
+        }
+        steps.push(CliSynthStep { kind: "NET_DELIVER", subject: 1, value: if est_lat_us > 0 { est_lat_us } else { 1 }, detail: "commit_check" })
+        steps.push(CliSynthStep { kind: "CLOCK_ADVANCE", subject: 0, value: 200, detail: "trailing_clock" })
+        steps.push(CliSynthStep { kind: "NET_DROP", subject: 4, value: 30, detail: "trailing_drop" })
+    } else {
+        assumptions.push("Scenario synthesis suppressed due to incompatible profile schema, incompatible diff, or forged evidence claim.")
+    }
+
+    let mut has_uncontrolled = false
+    let mut shrink_failed = false
+    let shrink_ok = envelope.present && envelope.has_predicate &&
+        envelope.pre_shrink_verified && envelope.post_shrink_verified &&
+        envelope.identity_preserved && envelope.replay_token != "" &&
+        envelope.shrunk_steps > 0 && envelope.shrunk_steps <= envelope.original_steps
+
+    if envelope.present {
+        if envelope.forged_full_prod_claim {
+            forged_claim = true
+            cps_push_unique(mut deg_reasons, "FORGED_FULL_PRODUCTION_REPLAY_CLAIM")
+            warnings.push("Rejected envelope claiming full_production_replay_guaranteed=true; controlled simulation never guarantees full production replay.")
+        }
+        if envelope.forged_formal_proof_claim {
+            forged_claim = true
+            cps_push_unique(mut deg_reasons, "FORGED_FORMAL_PROOF_CLAIM")
+            warnings.push("Rejected envelope claiming formal_proof_claimed=true; simulation never constitutes a formal proof.")
+        }
+        if envelope.seed != seed {
+            cps_push_unique(mut deg_reasons, "ENVELOPE_SEED_MISMATCH")
+            warnings.push("Replay envelope seed differs from profile-derived scenario seed.")
+        }
+        let env_norm_plat = cps_norm_platform(envelope.target_platform, "", "")
+        if (norm_host_plat != "" && env_norm_plat != norm_host_plat) ||
+            (prof_norm_plat != "" && env_norm_plat != prof_norm_plat) {
+            cps_push_unique(mut deg_reasons, "ENVELOPE_PLATFORM_MISMATCH")
+            warnings.push("Replay envelope platform (" + envelope.target_platform + ") does not match host/profile platform.")
+        }
+        if envelope.uncontrolled_inputs.len() > 0 || envelope.replay_fidelity != "controlled_sim_only" ||
+            !envelope.clock_managed || !envelope.rng_managed || !envelope.obs_managed {
+            has_uncontrolled = true
+            cps_push_unique(mut deg_reasons, "UNCONTROLLED_EXTERNAL_INPUTS")
+            warnings.push("Uncontrolled external inputs or unbound capabilities recorded in ReplayEnvelope (fidelity=" + envelope.replay_fidelity + ").")
+        }
+        if envelope.has_predicate && !shrink_ok {
+            shrink_failed = true
+            cps_push_unique(mut deg_reasons, "UNVERIFIED_SHRINK_PREDICATE")
+            warnings.push("ReplayEnvelope predicate failed shrink verification (pre/post/identity/replay_token/step bounds check failed).")
+        }
+    }
+
+    let profile_degraded = !compatible || forged_claim || has_data_loss || has_missing_samples ||
+        has_insufficient_samples || drift_detected || shrink_failed || deg_reasons.len() > 0
+    let any_degraded = profile_degraded || has_uncontrolled
+
+    let measured_status = if !compatible || forged_claim { "INCOMPATIBLE" }
+        else if has_missing_samples { "MISSING_SAMPLES" }
+        else if profile_degraded { "DEGRADED" }
+        else { "MEASURED" }
+
+    let estimated_status = if !compatible || forged_claim { "SUPPRESSED" }
+        else if profile_degraded { "DEGRADED_ESTIMATE" }
+        else { "ESTIMATED" }
+
+    let simulated_status = if !compatible || forged_claim || !envelope.present {
+        "NOT_RUN"
+    } else if has_uncontrolled {
+        "SIMULATED_UNCONTROLLED"
+    } else if shrink_failed {
+        "SIMULATED_SHRINK_UNVERIFIED"
+    } else if shrink_ok {
+        if profile_degraded { "SIMULATED_DEGRADED" } else { "SIMULATED_REPRODUCED" }
+    } else {
+        if profile_degraded { "SIMULATED_DEGRADED" } else { "SIMULATED_NO_FAILURE" }
+    }
+
+    let verdict = if forged_claim {
+        "REJECTED_FORGED_EVIDENCE_CLAIM"
+    } else if !compatible {
+        "REJECTED_INCOMPATIBLE_PROFILE"
+    } else if has_uncontrolled {
+        "DOWNGRADED_UNCONTROLLED_INPUTS"
+    } else if shrink_failed {
+        "SIMULATED_SHRINK_FAILED"
+    } else if profile_degraded {
+        "DOWNGRADED_DEGRADED_PROFILE"
+    } else if !envelope.present {
+        "SCENARIO_SYNTHESIZED_NOT_RUN"
+    } else if shrink_ok {
+        "SIMULATED_COUNTEREXAMPLE_VERIFIED"
+    } else {
+        "SIMULATED_WITHIN_ENVELOPE"
+    }
+
+    warnings.push("RFC 0012 honesty: simulation is NOT formal verification (proved.status=NOT_PROVED, full_production_replay_guaranteed=false).")
+
+    let exit_code: i64 = if !compatible || forged_claim || shrink_failed {
+        1
+    } else if opts.strict && any_degraded {
+        1
+    } else {
+        0
+    }
+
+    let synth_active = compatible && !forged_claim
+    let shown_lat = if synth_active { est_lat_us } else { 0 }
+    let shown_mem = if synth_active { est_mem_b } else { 0 }
+    let shown_quota = if synth_active { est_quota } else { 0 }
+    let shown_wait = if synth_active { est_wait_us } else { 0 }
+    let fidelity_str = if envelope.present { envelope.replay_fidelity } else { "not_run" }
+
+    // 1. Canonical JSON
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", PROFILE_SIM_ACCEPTANCE_SCHEMA)
+    jb.field_i64("schema_version", 1)
+    jb.field_str("verdict", verdict)
+    jb.field_bool("compatible", compatible && !forged_claim)
+    jb.field_bool("degraded", any_degraded)
+    jb.field_bool("full_production_replay_guaranteed", false)
+    jb.field_bool("formal_proof_claimed", false)
+
+    jb.begin_field_object("evidence_tiers")
+
+    jb.begin_field_object("measured")
+    jb.field_str("tier", "measured")
+    jb.field_str("source", "production_profile")
+    jb.field_str("status", measured_status)
+    jb.field_str("profile_schema", profile.schema)
+    jb.field_i64("profile_schema_version", profile.schema_version)
+    jb.field_str("build_id", profile.build_id)
+    jb.field_str("platform", profile.platform)
+    jb.field_str("scenario", profile.scenario)
+    jb.field_str("coverage_status", profile.coverage_status)
+    jb.field_i64("total_events", profile.total_events)
+    jb.field_i64("dropped_events", profile.dropped_events)
+    jb.field_i64("latency_samples", profile.latency_samples)
+    jb.field_i64("mem_samples", profile.mem_samples)
+    jb.begin_field_object("peaks")
+    jb.field_i64("peak_alloc_bytes", profile.peak_alloc_bytes)
+    jb.field_i64("peak_retained_bytes", profile.peak_retained_bytes)
+    jb.field_i64("arena_escapes", profile.arena_escapes)
+    jb.field_i64("quota_crossings", profile.quota_crossings)
+    jb.field_i64("pool_misses", profile.pool_misses)
+    jb.field_i64("peak_latency_us", profile.peak_latency_us)
+    jb.field_i64("peak_wait_us", profile.peak_wait_us)
+    jb.field_i64("max_boundary_watermark", profile.max_boundary_watermark)
+    jb.end_object()
+    jb.end_object()
+
+    jb.begin_field_object("estimated")
+    jb.field_str("tier", "estimated")
+    jb.field_str("source", "scenario_envelope")
+    jb.field_str("status", estimated_status)
+    jb.field_u64("derived_seed", seed)
+    jb.field_i64("synthesized_steps", steps.len())
+    jb.field_i64("estimated_latency_spike_us", shown_lat)
+    jb.field_i64("estimated_memory_pressure_bytes", shown_mem)
+    jb.field_i64("estimated_quota_traps", shown_quota)
+    jb.field_i64("estimated_wait_us", shown_wait)
+    jb.field_i64("tail_bucket_ratio_bps", tail_bps)
+    jb.field_i64("overflow_bucket_ratio_bps", overflow_bps)
+    jb.field_i64("latency_sla_us", opts.latency_sla_us)
+    jb.field_i64("mem_budget_bytes", opts.mem_budget_bytes)
+    jb.field_bool("profile_drift_applied", drift_detected)
+    jb.begin_field_array("schedule_steps")
+    for i in 0..steps.len() {
+        let st = steps.index_get(i)
+        jb.begin_object()
+        jb.field_str("kind", st.kind)
+        jb.field_i64("subject", st.subject)
+        jb.field_i64("value", st.value)
+        jb.field_str("detail", st.detail)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.begin_field_array("assumptions")
+    for i in 0..assumptions.len() { jb.elem_str(assumptions.index_get(i)) }
+    jb.end_array()
+    jb.end_object()
+
+    jb.begin_field_object("simulated")
+    jb.field_str("tier", "simulated")
+    jb.field_str("source", "controlled_sim_replay")
+    jb.field_str("status", simulated_status)
+    jb.field_str("host_platform", norm_host_plat)
+    jb.field_str("replay_fidelity", fidelity_str)
+    jb.field_bool("full_production_replay_guaranteed", false)
+    jb.field_bool("envelope_attached", envelope.present)
+    jb.field_bool("shrink_verified", shrink_ok)
+    jb.field_str("replay_token", envelope.replay_token)
+    jb.field_u64("sim_world_hash", envelope.sim_world_hash)
+    jb.field_u64("schedule_transcript_hash", envelope.schedule_transcript_hash)
+    if envelope.present && envelope.has_predicate {
+        jb.begin_field_object("predicate")
+        jb.field_str("kind", envelope.pred_kind)
+        jb.field_u64("invariant_id", envelope.pred_invariant_id)
+        jb.field_u64("fail_site", envelope.pred_fail_site)
+        jb.field_str("label", envelope.pred_label)
+        jb.field_u64("fingerprint", envelope.pred_fingerprint)
+        jb.field_bool("pre_shrink_verified", envelope.pre_shrink_verified)
+        jb.field_bool("post_shrink_verified", envelope.post_shrink_verified)
+        jb.field_bool("identity_preserved", envelope.identity_preserved)
+        jb.field_i64("original_steps", envelope.original_steps)
+        jb.field_i64("shrunk_steps", envelope.shrunk_steps)
+        jb.field_i64("candidates_tested", envelope.candidates_tested)
+        jb.field_i64("rejected_different_predicate", envelope.rejected_different_predicate)
+        jb.field_i64("rejected_passing_candidates", envelope.rejected_passing_candidates)
+        jb.end_object()
+    } else {
+        jb.field_null("predicate")
+    }
+    jb.end_object()
+
+    jb.begin_field_object("proved")
+    jb.field_str("tier", "proved")
+    jb.field_str("source", "formal_verification")
+    jb.field_str("status", "NOT_PROVED")
+    jb.field_bool("formal_proof_claimed", false)
+    jb.field_str("reason", "SIMULATION_IS_NOT_FORMAL_PROOF")
+    jb.field_str("note", "Controlled simulation and counterexample shrinking provide bounded simulated evidence only; formal proofs require kova verify.")
+    jb.end_object()
+
+    jb.end_object() // end evidence_tiers
+
+    jb.begin_field_object("profile_drift")
+    jb.field_bool("detected", drift_detected)
+    jb.begin_field_array("reasons")
+    for i in 0..drift_reasons.len() { jb.elem_str(drift_reasons.index_get(i)) }
+    jb.end_array()
+    jb.end_object()
+
+    jb.begin_field_object("data_loss")
+    jb.field_bool("has_data_loss", has_data_loss)
+    jb.field_i64("dropped_events", profile.dropped_events)
+    jb.field_bool("missing_samples", has_missing_samples)
+    jb.field_bool("insufficient_samples", has_insufficient_samples)
+    jb.field_str("coverage_status", profile.coverage_status)
+    jb.begin_field_array("uncovered_premises")
+    for i in 0..uncovered.len() {
+        let u = uncovered.index_get(i)
+        jb.begin_object()
+        jb.field_str("premise", u.premise)
+        jb.field_str("reason", u.reason)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+
+    jb.begin_field_array("degradation_reasons")
+    for i in 0..deg_reasons.len() { jb.elem_str(deg_reasons.index_get(i)) }
+    jb.end_array()
+
+    jb.begin_field_array("uncontrolled_inputs")
+    for i in 0..envelope.uncontrolled_inputs.len() {
+        let u = envelope.uncontrolled_inputs.index_get(i)
+        jb.begin_object()
+        jb.field_str("kind", u.kind)
+        jb.field_str("symbol", u.symbol)
+        jb.field_str("source_site", u.source_site)
+        jb.field_str("detail", u.detail)
+        jb.field_i64("at_virtual_ns", u.at_virtual_ns)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("honesty_warnings")
+    for i in 0..warnings.len() { jb.elem_str(warnings.index_get(i)) }
+    jb.end_array()
+
+    jb.end_object()
+    let json_out = jb.finish()
+
+    // 2. Human-readable CLI text
+    let mut txt = f"profile-to-sim verdict={verdict} compatible={compatible && !forged_claim} degraded={any_degraded} full_production_replay_guaranteed=false formal_proof_claimed=false\n"
+    txt = txt + f"  [MEASURED production_profile] status={measured_status} schema={profile.schema} v{profile.schema_version} build_id={profile.build_id} platform={profile.platform} coverage={profile.coverage_status} events={profile.total_events} dropped={profile.dropped_events} peak_latency_us={profile.peak_latency_us} peak_retained_b={profile.peak_retained_bytes}\n"
+    txt = txt + f"  [ESTIMATED scenario_envelope] status={estimated_status} seed={seed} steps={steps.len()} est_latency_spike_us={shown_lat} est_mem_b={shown_mem} tail_bps={tail_bps}\n"
+    txt = txt + f"  [SIMULATED controlled_replay] status={simulated_status} fidelity={fidelity_str} shrink_verified={shrink_ok}"
+    if envelope.present && envelope.has_predicate {
+        txt = txt + f" steps={envelope.original_steps}->{envelope.shrunk_steps} rejected_spurious={envelope.rejected_different_predicate}"
+    }
+    if envelope.replay_token != "" {
+        txt = txt + " token=" + envelope.replay_token
+    }
+    txt = txt + "\n"
+    txt = txt + "  [PROVED formal_verification] status=NOT_PROVED formal_proof_claimed=false reason=SIMULATION_IS_NOT_FORMAL_PROOF\n"
+    if drift_detected {
+        txt = txt + "  profile_drift: DETECTED"
+        for i in 0..drift_reasons.len() { txt = txt + " " + drift_reasons.index_get(i) }
+        txt = txt + "\n"
+    }
+    if has_data_loss || has_missing_samples || has_insufficient_samples {
+        txt = txt + f"  data_loss: dropped_events={profile.dropped_events} missing_samples={has_missing_samples} insufficient_samples={has_insufficient_samples}\n"
+    }
+    if envelope.uncontrolled_inputs.len() > 0 {
+        txt = txt + f"  uncontrolled_inputs: count={envelope.uncontrolled_inputs.len()}\n"
+        for i in 0..envelope.uncontrolled_inputs.len() {
+            let u = envelope.uncontrolled_inputs.index_get(i)
+            txt = txt + f"    - [{u.kind}] {u.symbol} @ {u.source_site}: {u.detail}\n"
+        }
+    }
+    for i in 0..warnings.len() {
+        txt = txt + "  warning: " + warnings.index_get(i) + "\n"
+    }
+
+    // 3. Structured Agent summary
+    let mut ag = f"AGENT_SUMMARY schema={PROFILE_SIM_ACCEPTANCE_SCHEMA} verdict={verdict} fidelity={fidelity_str} full_prod_replay=false formal_proof=NOT_PROVED\n"
+    ag = ag + f"MEASURED(production_profile): status={measured_status} build={profile.build_id} platform={profile.platform} events={profile.total_events} dropped={profile.dropped_events} lat_samples={profile.latency_samples} mem_samples={profile.mem_samples} peak_lat_us={profile.peak_latency_us} peak_ret_b={profile.peak_retained_bytes} escapes={profile.arena_escapes} quota={profile.quota_crossings}\n"
+    ag = ag + f"ESTIMATED(scenario_envelope): status={estimated_status} seed={seed} steps={steps.len()} spike_us={shown_lat} mem_b={shown_mem} sla_us={opts.latency_sla_us} mem_budget_b={opts.mem_budget_bytes}\n"
+    ag = ag + f"SIMULATED(controlled_replay): status={simulated_status} host={norm_host_plat} shrink_verified={shrink_ok}"
+    if envelope.present && envelope.has_predicate {
+        ag = ag + f" pred={envelope.pred_label}({envelope.pred_invariant_id}:{envelope.pred_fail_site}) shrunk={envelope.original_steps}->{envelope.shrunk_steps} spurious_rejected={envelope.rejected_different_predicate}"
+    }
+    if envelope.present {
+        ag = ag + f" world_hash={envelope.sim_world_hash}"
+    }
+    if envelope.replay_token != "" {
+        ag = ag + " replay=" + envelope.replay_token
+    }
+    ag = ag + "\n"
+    ag = ag + "PROVED(formal_verification): status=NOT_PROVED formal_proof_claimed=false reason=SIMULATION_IS_NOT_FORMAL_PROOF\n"
+    ag = ag + f"HONESTY_SIGNALS: profile_drift={drift_detected} dropped_events={profile.dropped_events} missing_samples={has_missing_samples} insufficient_samples={has_insufficient_samples} uncovered_premises={uncovered.len()} uncontrolled_inputs={envelope.uncontrolled_inputs.len()}\n"
+    if drift_detected {
+        ag = ag + "  DRIFT:"
+        for i in 0..drift_reasons.len() { ag = ag + " " + drift_reasons.index_get(i) }
+        ag = ag + "\n"
+    }
+    if deg_reasons.len() > 0 {
+        ag = ag + "  DEGRADATIONS:"
+        for i in 0..deg_reasons.len() { ag = ag + " " + deg_reasons.index_get(i) }
+        ag = ag + "\n"
+    }
+    if uncovered.len() > 0 {
+        ag = ag + "  UNCOVERED_PREMISES:"
+        for i in 0..uncovered.len() {
+            let u = uncovered.index_get(i)
+            ag = ag + f" {u.premise}({u.reason})"
+        }
+        ag = ag + "\n"
+    }
+    if envelope.uncontrolled_inputs.len() > 0 {
+        ag = ag + "  UNCONTROLLED_EXTERNAL_INPUTS:"
+        for i in 0..envelope.uncontrolled_inputs.len() {
+            let u = envelope.uncontrolled_inputs.index_get(i)
+            ag = ag + f" {u.kind}:{u.symbol}@{u.source_site}"
+        }
+        ag = ag + "\n"
+    }
+
+    return CliProfileToSimResult {
+        exit_code: exit_code,
+        verdict: verdict,
+        compatible: compatible && !forged_claim,
+        degraded: any_degraded,
+        json: json_out,
+        text: txt,
+        agent: ag,
+    }
+}
+
+/// Top-level JSON-in -> RFC 0012 report-out entry point for `kova obs profile-to-sim`.
+pub fn cli_profile_to_sim_run_json(
+    profile_json: String,
+    diff_json: String,
+    baseline_json: String,
+    envelope_json: String,
+    opts: CliProfileToSimOptions,
+) -> Result[CliProfileToSimResult, String] {
+    let profile = cli_parse_prod_profile(profile_json)?
+    defer cli_prod_profile_drop(move profile)
+
+    let drift = if diff_json != "" {
+        cli_parse_profile_diff(diff_json)?
+    } else if baseline_json != "" {
+        let base_prof = cli_parse_prod_profile(baseline_json)?
+        defer cli_prod_profile_drop(move base_prof)
+        cli_compute_baseline_drift(base_prof, profile, opts.min_samples)
+    } else {
+        cli_drift_info_empty()
+    }
+    defer cli_drift_info_drop(move drift)
+
+    let envelope = if envelope_json != "" {
+        cli_parse_replay_envelope(envelope_json)?
+    } else {
+        cli_replay_envelope_empty()
+    }
+    defer cli_replay_envelope_drop(move envelope)
+
+    return Ok(cli_profile_to_sim_evaluate(profile, drift, envelope, opts))
+}

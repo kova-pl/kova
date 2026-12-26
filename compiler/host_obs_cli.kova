@@ -18,6 +18,10 @@ import stage1.kova_obs_profile.{
     obs_profile_render_json, obs_profile_render_text,
     obs_profile_scenario_destroy,
 }
+import stage1.kova_obs_profile_sim.{
+    cli_profile_to_sim_default_options,
+    cli_profile_to_sim_run_json,
+}
 import kova_obs_symbol_store
 import kova_obs_symbolize
 import host_debug_format
@@ -82,6 +86,7 @@ fn hoc_usage() {
     println("  verify <file.kobs> --symbols <file.kova_sym>")
     println("  export-profile <file.kobs|file.kova-capsule> [--out <profile.json>] [--build-id <id>] [--platform <os-arch>] [--scenario <file.json>] [--format json|text]")
     println("  profile-diff <baseline.json> <candidate.json> [--enable-baseline-gate | --baseline-gate=on|off] [--allow-cross-build] [--min-samples <n>] [--max-peak-growth-pct <n>] [--max-bucket-shift-pct <n>] [--max-drift-pct <n>] [--format text|json]")
+    println("  profile-to-sim <profile.json> [--diff <diff.json> | --baseline <base.json>] [--envelope <replay_envelope.json>] [--seed <u64>] [--latency-sla-us <n>] [--mem-budget-bytes <n>] [--min-samples <n>] [--host-platform <os-arch>] [--strict] [--format text|json|agent] [--json] [--out <file>]")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
     println("  incident [--capture <id>]")
     println("  diff --operation <op> [--p99-vs-p50] [--capture <id>]")
@@ -751,6 +756,95 @@ fn kova_obs_profile_diff_cmd(argv: DomainVec[String]) -> Result[i64, String] {
     return Ok(result.exit_code)
 }
 
+fn kova_obs_profile_to_sim_cmd(argv: DomainVec[String]) -> Result[i64, String] {
+    let argc = argv.len()
+    let mut index = 3
+    let mut profile_path = ""
+    let mut diff_path = ""
+    let mut baseline_path = ""
+    let mut envelope_path = ""
+    let mut out_path = ""
+    let mut format = "text"
+    let mut opts = cli_profile_to_sim_default_options(unsafe { keel_rt_host_os() }, unsafe { keel_rt_host_arch() })
+    let seen = DomainVec[String].new()
+    defer seen.drop()
+    while index < argc {
+        let arg = argv.index_get(index); index += 1
+        if arg == "--help" || arg == "-h" { hoc_usage(); return Ok(0) }
+        if arg == "--json" {
+            for prior in seen { if prior == "--format" { return Err("duplicate --format") } }
+            seen.push("--format")
+            format = "json"
+            continue
+        }
+        if arg == "--strict" {
+            for prior in seen { if prior == "--strict" { return Err("duplicate --strict") } }
+            seen.push("--strict")
+            opts.strict = true
+            continue
+        }
+        if !str_starts_with(arg, "--") {
+            if profile_path == "" { profile_path = arg; continue }
+            return Err("profile-to-sim accepts exactly one <profile.json> positional argument")
+        }
+        let equals = hoc_split(arg, 61)
+        let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
+        if key != "--diff" && key != "--baseline" && key != "--envelope" && key != "--out" &&
+            key != "--format" && key != "--seed" && key != "--latency-sla-us" &&
+            key != "--mem-budget-bytes" && key != "--min-samples" && key != "--host-platform" {
+            return Err("invalid profile-to-sim option " + key)
+        }
+        for prior in seen { if prior == key { return Err("duplicate " + key) } }
+        let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
+            if index >= argc { return Err("missing value for " + key) }
+            let next = argv.index_get(index); index += 1; next
+        }
+        if value == "" || str_starts_with(value, "--") || hoc_split(value, 0) >= 0 {
+            return Err("missing value for " + key)
+        }
+        seen.push(key)
+        if key == "--diff" { diff_path = value }
+        else if key == "--baseline" { baseline_path = value }
+        else if key == "--envelope" { envelope_path = value }
+        else if key == "--out" { out_path = value }
+        else if key == "--format" { format = value }
+        else if key == "--host-platform" { opts.host_platform = value }
+        else if key == "--seed" {
+            opts.seed_override = hoc_number(value, 18446744073709551615)?
+            opts.has_seed_override = true
+        }
+        else if key == "--latency-sla-us" { opts.latency_sla_us = builtin.lossy_to[i64](hoc_number(value, 9223372036854775807)?) }
+        else if key == "--mem-budget-bytes" { opts.mem_budget_bytes = builtin.lossy_to[i64](hoc_number(value, 9223372036854775807)?) }
+        else if key == "--min-samples" {
+            let n = hoc_number(value, 1000000000)?
+            if n < 1 { return Err("--min-samples must be at least 1") }
+            opts.min_samples = builtin.lossy_to[i64](n)
+        }
+    }
+    if profile_path == "" { return Err("profile-to-sim requires <profile.json>") }
+    if diff_path != "" && baseline_path != "" { return Err("cannot specify both --diff and --baseline") }
+    if format != "text" && format != "json" && format != "agent" {
+        return Err("expected --format text|json|agent")
+    }
+
+    let profile_text = driver_tool_read(profile_path)?
+    let diff_text = if diff_path != "" { driver_tool_read(diff_path)? } else { "" }
+    let baseline_text = if baseline_path != "" { driver_tool_read(baseline_path)? } else { "" }
+    let envelope_text = if envelope_path != "" { driver_tool_read(envelope_path)? } else { "" }
+
+    let res = cli_profile_to_sim_run_json(profile_text, diff_text, baseline_text, envelope_text, opts)?
+    let rendered = if format == "json" { res.json } else if format == "agent" { res.agent } else { res.text }
+    if out_path != "" {
+        driver_tool_write(out_path, rendered)?
+    }
+    if format == "json" {
+        println(rendered)
+    } else {
+        let _w = stage1_stdout(rendered)
+    }
+    return Ok(res.exit_code)
+}
+
 fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let argc = argv.len()
     if argc < 3 { hoc_usage(); return Ok(2) }
@@ -758,6 +852,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     if command == "--help" || command == "-h" { hoc_usage(); return Ok(0) }
     if command == "export-profile" || command == "profile" { return kova_obs_export_profile_cmd(argv) }
     if command == "profile-diff" { return kova_obs_profile_diff_cmd(argv) }
+    if command == "profile-to-sim" || command == "sim-import" { return kova_obs_profile_to_sim_cmd(argv) }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
     let card = command == "incident" || command == "diff" || command == "memory"
     let offline = command == "inspect" || command == "decode" || command == "verify"
