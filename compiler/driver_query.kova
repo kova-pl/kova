@@ -4,7 +4,8 @@ import runtime_abi
 import session_config.{compile_session_config_from_env}
 import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_query_reindex.{driver_query_argv_is_reindex, driver_query_reindex_cli}
-import driver_query_v3.{QUERY_V3_SCHEMA_ID, driver_query_v3_from_file, driver_query_v3_from_index_miss, driver_query_v3_from_index_record}
+import driver_query_v3.{QUERY_V3_SCHEMA_ID, driver_query_v3_from_file, driver_query_v3_from_index_miss, driver_query_v3_from_index_record, driver_query_v3_encode_items_envelope}
+import driver_query_workspace.{WsIndexHandle, ws_ensure_workspace_index, ws_index_read_v3_item, driver_inspect_api_surface_cli}
 import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import stage1.storage.vec.{DomainVec}
@@ -13,7 +14,13 @@ import std.json.{JsonBuilder, JsonCursor}
 import stage1.storage.text.{domain_split}
 import std.text.{contains, byte_address, parse_i64, replace_all, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--workspace[=<dir>]] [--root <dir>] [--refresh-workspace] [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id|p:slug>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
+
+pub fn driver_query_inspect_api_surface(args: DomainVec[String], compiler_exe: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut argv = Vec[String].with_capacity(args.len())
+    for a in args { argv.push(a) }
+    return driver_inspect_api_surface_cli(argv.as_slice(), compiler_exe, out, err)
+}
 
 struct QueryIndex {
     data: String,
@@ -190,6 +197,9 @@ struct QueryOptions {
     semantic: bool,
     file_path: String,
     evidence_path: String,
+    workspace: bool,
+    workspace_root: String,
+    refresh_workspace: bool,
     batch: bool,
     timings: bool,
     layer: String,
@@ -521,7 +531,8 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
         recipes = query_load(index.version + "-" + index.fingerprint, "index/std_query_recipes.index", QUERY_RECIPES) ?? { return None }
         if recipe {
             layer = "l2"
-            let match_span = query_find(recipes, "p:" + key)
+            let recipe_slug = if starts_with(key, "p:") { str_slice(key, 2, str_len(key)) } else { key }
+            let match_span = query_find(recipes, "p:" + recipe_slug)
             if match_span != "" { offsets = "@" + match_span }
         } else {
             offsets = query_intent(index, recipes, key, options.code) ?? { return None }
@@ -743,8 +754,225 @@ fn query_semantic_index_answer(index: QueryIndex, input: QueryInput, options: Qu
     ))
 }
 
+fn query_ws_as_index(ws: WsIndexHandle) -> QueryIndex {
+    return QueryIndex {
+        data: ws.data, size: ws.size, version: ws.version, fingerprint: ws.fingerprint,
+        first_key: ws.first_key, directory_end: ws.directory_end, payload: ws.payload,
+    }
+}
+
+fn query_prefix_spans(offsets: String, prefix: String) -> String {
+    if offsets == "" { return "" }
+    let spans = domain_split(offsets, ",")
+    defer spans.drop()
+    let mut out = ""
+    for span in spans {
+        if span == "" { continue }
+        if out != "" { out = out + "," }
+        out = out + prefix + span
+    }
+    return out
+}
+
+fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: QueryIndex, input: QueryInput, options: QueryOptions) -> Option[String] {
+    if input.selector == "p:" || input.selector == "w:" {
+        if !has_std { return None }
+        return query_answer(std_index, input, options)
+    }
+    let key = to_lower(replace_all(input.text, "::", "."))
+    let ws_index = query_ws_as_index(ws_handle)
+    let (ws_layer, ws_raw_offsets) = query_results(ws_index, key, input.selector, options.layer)
+    let (std_layer, std_raw_offsets) = if has_std {
+        query_results(std_index, key, input.selector, options.layer)
+    } else {
+        ("l1", "")
+    }
+    let mut layer = ws_layer
+    let mut offsets = ""
+    if ws_raw_offsets != "" {
+        offsets = query_prefix_spans(ws_raw_offsets, "^")
+        if std_raw_offsets != "" && (std_layer == ws_layer || options.layer == "all") {
+            offsets = offsets + "," + std_raw_offsets
+        }
+    } else if std_raw_offsets != "" {
+        layer = std_layer
+        offsets = std_raw_offsets
+    }
+
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    let mut output = ""
+    builder.begin_object()
+    if !options.batch {
+        builder.field_i64("schema_version", options.schema)
+        builder.field_str("version", ws_index.version)
+        builder.field_str("fingerprint", ws_index.fingerprint)
+    }
+    builder.field_str("query", input.text)
+    builder.field_str("layer", layer)
+    builder.begin_field_array("results")
+    let budget = if layer == "l0" { 2048 } else if options.full || options.layer == "all" || input.selector == "d:" {
+        32768
+    } else { 16384 }
+    let mut used = if options.json { 155 + 6 * str_len(input.text) } else { 0 }
+    if offsets != "" {
+        let spans = domain_split(offsets, ",")
+        defer spans.drop()
+        let seen = DomainVec[String].new()
+        defer seen.drop()
+        let unlimited = input.selector == "d:" || options.full || options.layer == "all"
+        let cap = if options.limit > 0 { options.limit } else if unlimited { spans.len() } else { 16 }
+        for span in spans {
+            if seen.len() >= cap { break }
+            if query_seen(seen, span) { continue }
+            let is_ws = starts_with(span, "^")
+            let source = if is_ws { ws_index } else { std_index }
+            let location = if is_ws { str_slice(span, 1, str_len(span)) } else { span }
+            let expand = options.full || options.limit > 0
+            let mut result = query_record(source, location, options, expand) ?? { return None }
+            if expand && seen.is_empty() {
+                let (raw, text) = result
+                let size = if options.json { str_len(raw) } else { str_len(text) }
+                if used + size + 1 > budget {
+                    result = query_record(source, location, options, false) ?? { return None }
+                }
+            }
+            let (row, rendered) = result
+            seen.push(span)
+            used += if options.json { str_len(row) + 1 } else { str_len(rendered) + 1 }
+            if used > budget {
+                if seen.len() == 1 { return None }
+                break
+            }
+            if options.json {
+                builder.elem_raw(row)
+            } else {
+                if output != "" { output = output + "\n" }
+                output = output + rendered
+            }
+        }
+    }
+    builder.end_array()
+    builder.begin_field_array("suggestions")
+    if offsets == "" {
+        let hints = DomainVec[String].new()
+        defer hints.drop()
+        query_suggestions(ws_index, key, hints)
+        if has_std && hints.len() < 5 {
+            let std_hints = DomainVec[String].new()
+            defer std_hints.drop()
+            query_suggestions(std_index, key, std_hints)
+            for sh in std_hints {
+                if hints.len() >= 5 { break }
+                if !query_seen(hints, sh) { hints.push(sh) }
+            }
+        }
+        output = "No results for '" + input.text + "'\n"
+        for hint in hints {
+            builder.elem_str(hint)
+            output = output + "  " + hint + "\n"
+        }
+    }
+    builder.end_array()
+    builder.end_object()
+    let answer = if options.json { builder.finish() } else { output }
+    return Some(answer)
+}
+
+fn query_extract_v3_results_items(envelope_json: String, mut out: Vec[String], mut seen_keys: DomainVec[String], cap: i64) -> void {
+    let c = JsonCursor.create(envelope_json)
+    c.expect_object_start() catch { return }
+    while true {
+        let next = c.next_object_field() catch { return }
+        let Some(k) = next else { return }
+        if k == "results" {
+            c.expect_array_start() catch { return }
+            while c.next_array_elem() catch { return } {
+                if out.len() >= cap { return }
+                let raw = c.read_raw_value() catch { return }
+                let sym = query_row_field_str(raw, "symbol")
+                let kind = query_row_field_str(raw, "kind")
+                let dedup = kind + ":" + sym
+                if sym == "" || query_seen(seen_keys, dedup) { continue }
+                seen_keys.push(dedup)
+                out.push(raw)
+            }
+            return
+        }
+        c.skip_value() catch { return }
+    }
+}
+
+fn query_semantic_workspace_answer(ws_handle: WsIndexHandle, has_std: bool, std_index: QueryIndex, input: QueryInput, options: QueryOptions, compiler_exe: String) -> Option[String] {
+    let key = to_lower(replace_all(input.text, "::", "."))
+    let ws_index = query_ws_as_index(ws_handle)
+    let cap = if options.limit > 0 { options.limit } else { 16 }
+    let (ws_layer, ws_offsets) = query_results(ws_index, key, input.selector, options.layer)
+    let mut item_jsons = Vec[String].with_capacity(4)
+    let seen_keys = DomainVec[String].new()
+    defer seen_keys.drop()
+    if ws_offsets != "" {
+        let spans = domain_split(ws_offsets, ",")
+        defer spans.drop()
+        for span in spans {
+            if item_jsons.len() >= cap { break }
+            if let Some(rec) = query_record_raw_contract(ws_index, span) {
+                let (row_json, _c0, _c1, _c2) = rec
+                let sym = query_row_field_str(row_json, "symbol")
+                let kind = query_row_field_str(row_json, "kind")
+                let dedup = kind + ":" + sym
+                if sym == "" || kind == "module" || query_seen(seen_keys, dedup) { continue }
+                if let Some(v3_raw) = ws_index_read_v3_item(ws_handle, sym, kind) {
+                    seen_keys.push(dedup)
+                    item_jsons.push(v3_raw)
+                }
+            }
+        }
+    }
+    // Also merge stdlib matches on name collision when budget/limit allows (or serve stdlib directly when workspace had 0 hits).
+    if has_std && item_jsons.len() < cap {
+        let (std_layer, std_offsets) = query_results(std_index, key, input.selector, options.layer)
+        if std_offsets != "" && (item_jsons.len() == 0 || std_layer == ws_layer || options.layer == "all") {
+            if item_jsons.len() == 0 {
+                return query_semantic_index_answer(std_index, input, options, compiler_exe)
+            }
+            if let Some(std_env) = query_semantic_index_answer(std_index, input, options, compiler_exe) {
+                query_extract_v3_results_items(std_env, mut item_jsons, mut seen_keys, cap)
+            }
+        }
+    }
+    if item_jsons.len() > 0 {
+        let empty_sugg = Vec[String].with_capacity(0)
+        return Some(driver_query_v3_encode_items_envelope(
+            input.text, item_jsons.as_slice(), empty_sugg.as_slice(), !options.batch, "workspace_index",
+        ))
+    }
+    let hints = DomainVec[String].new()
+    defer hints.drop()
+    query_suggestions(ws_index, key, hints)
+    if has_std && hints.len() < 5 {
+        let std_hints = DomainVec[String].new()
+        defer std_hints.drop()
+        query_suggestions(std_index, key, std_hints)
+        for sh in std_hints {
+            if hints.len() >= 5 { break }
+            if !query_seen(hints, sh) { hints.push(sh) }
+        }
+    }
+    let mut sugg_vec = Vec[String].with_capacity(hints.len())
+    for hint in hints { sugg_vec.push(hint) }
+    let empty_items = Vec[String].with_capacity(0)
+    return Some(driver_query_v3_encode_items_envelope(
+        input.text, empty_items.as_slice(), sugg_vec.as_slice(), !options.batch, "workspace_index",
+    ))
+}
+
 fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Option[QueryOptions] {
-    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, semantic: false, file_path: "", evidence_path: "", batch: false, timings: false, layer: "", full: false, limit: 0 }
+    let mut options = QueryOptions {
+        json: false, agent: false, code: false, schema: 2, semantic: false,
+        file_path: "", evidence_path: "", workspace: false, workspace_root: "",
+        refresh_workspace: false, batch: false, timings: false, layer: "", full: false, limit: 0,
+    }
     let mut schema_explicit = false
     let mut compact_v3_explicit = false
     let mut at = 2
@@ -757,6 +985,26 @@ fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Opti
             options.code = true
         } else if arg == "--format=agent" && !options.agent {
             options.agent = true
+        } else if arg == "--workspace" && !options.workspace {
+            options.workspace = true
+        } else if starts_with(arg, "--workspace=") && !options.workspace {
+            let wr = trim(str_slice(arg, 12, str_len(arg)))
+            if wr == "" { return None }
+            options.workspace = true
+            options.workspace_root = wr
+        } else if arg == "--root" && options.workspace_root == "" {
+            if at == argv.len() { return None }
+            let wr = trim(argv.index_get(at))
+            at += 1
+            if wr == "" || starts_with(wr, "-") { return None }
+            options.workspace_root = wr
+        } else if starts_with(arg, "--root=") && options.workspace_root == "" {
+            let wr = trim(str_slice(arg, 7, str_len(arg)))
+            if wr == "" { return None }
+            options.workspace_root = wr
+        } else if arg == "--refresh-workspace" && !options.refresh_workspace {
+            options.refresh_workspace = true
+            options.workspace = true
         } else if arg == "--schema=3" && !schema_explicit {
             options.schema = 3
             schema_explicit = true
@@ -811,6 +1059,8 @@ fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Opti
         }
     }
     if inputs.is_empty() || (options.agent && options.json) { return None }
+    if options.workspace_root != "" && !options.workspace { return None }
+    if options.workspace && options.file_path != "" { return None }
     if options.semantic && compact_v3_explicit && options.file_path == "" { return None }
     if options.file_path != "" && (options.agent || options.code) { return None }
     if (schema_explicit || (options.semantic && options.file_path == "")) && !options.json { return None }
@@ -873,6 +1123,62 @@ pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String
         }
         return driver_write(text, out, 0)
     }
+    if options.workspace {
+        let ws_root_hint = if options.workspace_root != "" { options.workspace_root } else { "." }
+        let ws_handle = ws_ensure_workspace_index(ws_root_hint, version, compiler_exe, options.refresh_workspace) catch err_msg {
+            return query_error("kova query: " + err_msg + "\n", 1, json, options.schema, out, err)
+        }
+        let std_opt = query_load(version, "index/std_query.index", QUERY_SYMBOLS)
+        let has_std = std_opt.is_some()
+        let std_index = std_opt ?? { query_ws_as_index(ws_handle) }
+        let mut ws_builder = JsonBuilder.create()
+        defer ws_builder.close()
+        if json && options.batch {
+            ws_builder.begin_object()
+            if options.semantic { ws_builder.field_str("schema", QUERY_V3_SCHEMA_ID) }
+            ws_builder.field_i64("schema_version", options.schema)
+            if !options.semantic {
+                ws_builder.field_str("version", ws_handle.version)
+                ws_builder.field_str("fingerprint", ws_handle.fingerprint)
+            }
+            ws_builder.begin_field_array("queries")
+        }
+        let mut ws_text = ""
+        for input in inputs {
+            if str_len(input.text) > 256 {
+                return query_error("kova query: query exceeds byte limit\n", 2, json, options.schema, out, err)
+            }
+            let answer = if options.semantic && input.selector != "p:" && input.selector != "w:" {
+                query_semantic_workspace_answer(ws_handle, has_std, std_index, input, options, compiler_exe) ?? {
+                    return query_error("kova query: invalid workspace or offline index record\n", 1, json, options.schema, out, err)
+                }
+            } else {
+                query_answer_workspace(ws_handle, has_std, std_index, input, options) ?? {
+                    return query_error("kova query: invalid workspace or offline index record\n", 1, json, options.schema, out, err)
+                }
+            }
+            if json && options.batch {
+                ws_builder.elem_raw(answer)
+            } else {
+                if ws_text != "" { ws_text = ws_text + "\n" }
+                ws_text = ws_text + answer
+            }
+        }
+        if json && options.batch {
+            ws_builder.end_array()
+            ws_builder.end_object()
+            ws_text = ws_builder.finish()
+        }
+        if json { ws_text = ws_text + "\n" }
+        if options.timings {
+            let elapsed = unsafe { keel_monotonic_now_ns() } - start
+            if !err("workspace-index=" + ws_handle.state +
+                " reused-pkgs=" + i64_text(ws_handle.reused_pkgs) +
+                " rebuilt-pkgs=" + i64_text(ws_handle.rebuilt_pkgs) +
+                " lookup-ns=" + i64_text(elapsed) + "\n") { return 2 }
+        }
+        return driver_write(ws_text, out, 0)
+    }
     let index = query_load(version, "index/std_query.index", QUERY_SYMBOLS) ?? {
         return query_error("kova query: offline index missing or incompatible with kova " + version + "\n", 1, json, options.schema, out, err)
     }
@@ -894,7 +1200,7 @@ pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String
         if str_len(input.text) > 256 {
             return query_error("kova query: query exceeds byte limit\n", 2, json, options.schema, out, err)
         }
-        let answer = if options.semantic {
+        let answer = if options.semantic && input.selector != "p:" && input.selector != "w:" {
             query_semantic_index_answer(index, input, options, compiler_exe) ?? {
                 return query_error("kova query: invalid offline index record or unavailable symbol\n", 1, json, options.schema, out, err)
             }
