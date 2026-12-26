@@ -10,7 +10,7 @@ package kova_stage1
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
 import direct_backend.{
-    direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
+    direct_emit_cgu_bytes_with_cache, direct_host_default_triple, direct_resolve_mode,
     direct_resolve_target, direct_supported_target,
 }
 import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_expand_helpers, hotpatch_linked, hotpatch_snapshot}
@@ -19,7 +19,7 @@ import opt.hotpatch_uds_protocol.{HpUpdate}
 import stage1.direct_common.direct_types.{DirectMode, DirectTarget, DirectLowerOptions}
 import stage1.direct_common.direct_obj.{ObjUnit}
 import stage1.direct_aarch64.arm64_hotpatch.{DispatchSymbol, collect_dispatch, emit_dispatch}
-import stage1.direct_aarch64.arm64_lower.{arm64_object_bytes, emit_patch_impl_only}
+import stage1.direct_aarch64.arm64_lower.{DebugLineCache, arm64_object_bytes_with_cache, emit_patch_impl_only}
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import build_cas
 import build_fetch
@@ -457,7 +457,7 @@ fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: D
 
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
-                                out_obj_path: String) -> Result[void, String] {
+                                out_obj_path: String, debug_cache: Option[DebugLineCache]) -> Result[void, String] {
     let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
@@ -479,12 +479,13 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
             let t_dir0 = unsafe { keel_monotonic_now_ns() }
             let emitted = if cfg.hot_reload {
                 if dt != DirectTarget.MacOsArm64 { return Err("--hot-reload requires macOS arm64") }
-                arm64_object_bytes(lil_bytes_addr(blob), blob.len(), DirectLowerOptions {
+                arm64_object_bytes_with_cache(lil_bytes_addr(blob), blob.len(), DirectLowerOptions {
                     target: dt, source_name: "cgu.kova", emit_entry: is_entry && defines_vtables,
                     export_only: false, shard_fns: shard_fns,
-                }, true)
-            } else { direct_emit_cgu_bytes(
+                }, true, debug_cache)
+            } else { direct_emit_cgu_bytes_with_cache(
                 lil_bytes_addr(blob), blob.len(), eff_triple, is_entry && defines_vtables, false, shard_fns,
+                debug_cache,
             ) }
             match emitted {
                 Ok(obj) => {
@@ -557,7 +558,8 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
 
 fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
-                                out_obj_path: String, unit_key: String) -> Result[void, String] {
+                                out_obj_path: String, unit_key: String,
+                                debug_cache: Option[DebugLineCache]) -> Result[void, String] {
     let cgu_start = unsafe { kova_obs_mono_ns() }
     defer { kova_obs_slow_unit(unit_key, unsafe { kova_obs_mono_ns() } - cgu_start) }
     // Reclaim per-shard backend scratch (direct_aarch64 IR, bridge buffers, strings)
@@ -566,7 +568,7 @@ fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob
     let mut ok = true
     let mut err_raw = ""
     with (mem: shard_arena) {
-        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path) {
+        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache) {
             Ok(_) => { ok = true },
             Err(e) => { ok = false; err_raw = e },
         }
@@ -641,6 +643,8 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     let mut cas_misses: i64 = 0
     let use_cas = qbuild_cgu_cache_enabled(cfg)
 
+    let debug_cache = DebugLineCache.create()
+    defer debug_cache.drop()
     let mut si: i64 = 0
     let owner_digest = qbuild_body_neutral_owner_digest(cbpir_bytes)
     while si < shards.len() {
@@ -674,7 +678,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
                     if str_eq(scratch, "") { handles.destroy(); return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
-                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key)
+                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key, Some(debug_cache))
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                         handles.destroy()
@@ -717,7 +721,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
             cas_misses += 1
             let fallback_name = "pkg-" + blake3_hex(pkg_name + "\n" + i64_text(qdb_i64(sh.shard_id))) + ".o"
             let fallback_path = host_path_join(cfg.fallback_obj_dir, fallback_name)
-            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key)
+            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key, Some(debug_cache))
             if let Err(emsg) = emitted { handles.destroy(); return Err(emsg) }
             stored_path = fallback_path
         }
@@ -2390,7 +2394,8 @@ fn qbuild_fallback_slot_name(slot: i64) -> String {
     return "cgu-" + pad + raw + ".o"
 }
 
-fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask) -> Result[String, String] {
+fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
+                                debug_cache: Option[DebugLineCache]) -> Result[String, String] {
     let shard_fns: Option[DomainVec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
     if task.use_cas {
         let rel = qbuild_cas_rel_obj(task.key, task.mono)
@@ -2404,7 +2409,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
             let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
             if str_eq(scratch, "") { return Err("cannot create temp dir for object") }
             let tmp_obj = host_path_join(scratch, "cgu.o")
-            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj)
+            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj, debug_cache)
             if let Err(emsg) = emitted {
                 unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                 return Err(emsg)
@@ -2439,7 +2444,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
         }
     }
     let fallback_path = host_path_join(cfg.fallback_obj_dir, qbuild_fallback_slot_name(task.out_slot))
-    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path)?
+    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path, debug_cache)?
     return Ok(fallback_path)
 }
 
@@ -2450,6 +2455,8 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
     let cancel = work_cancel()
     let slot_stride = builtin.size_of[KovaObsShardResult]()
     let mut row = unsafe { ptr_load[QbuildShardWorkerRow](row_addr, 0) }
+    let debug_cache = DebugLineCache.create()
+    defer debug_cache.drop()
     while true {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
@@ -2461,7 +2468,7 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
         }
         let started = unsafe { kova_obs_mono_ns() }
         let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
-            match qbuild_emit_and_publish_task(row.cfg, task) {
+            match qbuild_emit_and_publish_task(row.cfg, task, Some(debug_cache)) {
                 Ok(path) => Ok(Some(DomainBytes.owned_from_str(path))),
                 Err(msg) => Err(msg),
             }
@@ -2497,6 +2504,8 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
     if count == 0 { return Ok(void) }
     let workers = qbuild_worker_count(count, cfg.session)
     if workers <= 1 {
+        let debug_cache = DebugLineCache.create()
+        defer debug_cache.drop()
         let mut ti: i64 = 0
         while ti < count {
             let task = tasks.index_get(ti)
@@ -2505,7 +2514,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let mut res_raw = ""
             let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_arena) {
-                match qbuild_emit_and_publish_task(cfg, task) {
+                match qbuild_emit_and_publish_task(cfg, task, Some(debug_cache)) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }
@@ -2568,6 +2577,8 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
     }
 
     if !dispatched {
+        let debug_cache = DebugLineCache.create()
+        defer debug_cache.drop()
         let mut ti: i64 = 0
         while ti < count {
             let task = tasks.index_get(ti)
@@ -2576,7 +2587,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let mut res_raw = ""
             let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_arena) {
-                match qbuild_emit_and_publish_task(cfg, task) {
+                match qbuild_emit_and_publish_task(cfg, task, Some(debug_cache)) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }

@@ -3,7 +3,7 @@
 package stage1.direct_aarch64.arm64_lower_body
 
 import std.text.{split_once}
-import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg, enum_tag_size, variant_stride}
+import stage1.direct_common.direct_cbpir.{CbpirCursor, StructPhysicalField, TaggedArg, enum_tag_size, variant_stride}
 import stage1.direct_common.direct_obj.{ObjUnit, ObjDebugLine, ObjDebugLocal}
 import stage1.direct_common.direct_types.{DirectError, align_up, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_abi.{fn_uses_large_agg_abi}
@@ -248,8 +248,7 @@ pub fn lower_inst(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
             Operand.Void => {},
             _ => {
                 if fctx.is_raw_ssa { res = fctx.spill_if_reg(res) }
-                let mut ops = fctx.ssa_ops
-                ops.index_set(a64_u32_i64(inst_local), Some(res))
+                fctx.set_ssa_op(a64_u32_i64(inst_local), res)
             },
         }
     }
@@ -539,6 +538,10 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         if st.kind != CBPIR_TY_STRUCT {
             return Err(DirectError.Fallback("non-struct AGGREGATE"))
         }
+        let flen = a64_u32_i64(st.extra_len)
+        let fields = DomainVec[StructPhysicalField].with_capacity(flen)
+        defer fields.drop()
+        let _ = cur.struct_fields(ins.type_id, fields)?
         let is_tagged = (ins.flags & CBPIR_IF_AUX_A) != 0
         if is_tagged || op == CBPIR_OP_STRUCT_SPREAD {
             let targs = DomainVec[TaggedArg].new()
@@ -551,16 +554,15 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                 i += 1
             }
             while i + 1 < targs.len() {
-                let raw_key = cur.sym_str(targs.index_get(i).payload)?
-                let key = trim_trailing_eq(raw_key)
+                let key_sym = targs.index_get(i).payload
                 let fv = eval_val(cur, unit, fctx, targs.index_get(i + 1).payload)?
-                let fstart = a64_u32_i64(st.extra_start)
-                let flen = a64_u32_i64(st.extra_len)
-                for fi in 0..flen {
-                    let frow = cur.field_row(fstart + fi)?
-                    if (cur.sym_str(frow.name_sym)?) == key {
-                        let fo = cur.struct_field_by_index_or_name(ins.type_id, a64_i64_u32(fi), CBPIR_NONE)?
-                        let fty = cur.type_layout(fo.type_id)?
+                for pi in 0..fields.len() {
+                    let fo = fields.index_get(pi)
+                    if cur.sym_eq_key_opt_eq(fo.name_sym, key_sym)? {
+                        if fo.is_trap_message {
+                            fctx.ra.release_op(fv.op)
+                            return Err(DirectError.Fallback("native trap C string field access"))
+                        }
                         store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))?
                         break
                     }
@@ -569,12 +571,26 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                 i += 2
             }
         } else {
+            let mut by_decl = DomainVec[i64].with_capacity(fields.len())
+            defer by_decl.drop()
+            for _ in 0..fields.len() { by_decl.push(-1) }
+            for pi in 0..fields.len() {
+                let di = fields.index_get(pi).decl_idx
+                if di >= 0 && di < by_decl.len() { by_decl.index_set(di, pi) }
+            }
             let cnt = a64_u32_i64(ins.op1)
             for fi in 0..cnt {
                 let vid = cur.extra_at(a64_u32_i64(ins.op0) + fi)?
                 let fv = eval_val(cur, unit, fctx, vid)?
-                let fo = cur.struct_field_by_index_or_name(ins.type_id, a64_i64_u32(fi), CBPIR_NONE)?
-                let fty = cur.type_layout(fo.type_id)?
+                if fi < 0 || fi >= by_decl.len() || by_decl.index_get(fi) < 0 {
+                    fctx.ra.release_op(fv.op)
+                    return Err(DirectError.InvalidCbpir("struct field not found"))
+                }
+                let fo = fields.index_get(by_decl.index_get(fi))
+                if fo.is_trap_message {
+                    fctx.ra.release_op(fv.op)
+                    return Err(DirectError.Fallback("native trap C string field access"))
+                }
                 store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))?
                 fctx.ra.release_op(fv.op)
             }
@@ -1442,8 +1458,14 @@ fn initialize_niche_defaults(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerC
         return Ok(void)
     }
     if t.kind != CBPIR_TY_STRUCT { return Ok(void) }
-    for i in 0..a64_u32_i64(t.extra_len) {
-        let field = cur.struct_field_by_index_or_name(tid, a64_i64_u32(i), CBPIR_NONE)?
+    let fields = DomainVec[StructPhysicalField].with_capacity(a64_u32_i64(t.extra_len))
+    defer fields.drop()
+    let _ = cur.struct_fields(tid, fields)?
+    for i in 0..fields.len() {
+        let field = fields.index_get(i)
+        if field.is_trap_message {
+            return Err(DirectError.Fallback("native trap C string field access"))
+        }
         if cur.niche_opt(field.type_id) {
             let none = wrap_value(cur, unit, fctx, field.type_id, CBPIR_WRAP_NONE, empty_val())?
             store_value(cur, unit, fctx, none, field.type_id,
@@ -1969,8 +1991,14 @@ fn compare_fields(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, tid: u3
     } else if t.kind == CBPIR_TY_OPT && cur.niche_opt(tid) {
         compare_fields(cur, unit, fctx, t.first, a, b, unequal)?
     } else if t.kind == CBPIR_TY_STRUCT {
-        for i in 0..a64_u32_i64(t.extra_len) {
-            let f = cur.struct_field_by_index_or_name(tid, a64_i64_u32(i), CBPIR_NONE)?
+        let fields = DomainVec[StructPhysicalField].with_capacity(a64_u32_i64(t.extra_len))
+        defer fields.drop()
+        let _ = cur.struct_fields(tid, fields)?
+        for i in 0..fields.len() {
+            let f = fields.index_get(i)
+            if f.is_trap_message {
+                return Err(DirectError.Fallback("native trap C string field access"))
+            }
             compare_fields(cur, unit, fctx, f.type_id, a + f.offset, b + f.offset, unequal)?
         }
     } else if t.kind == CBPIR_TY_DYN || cur.nullable_opt(tid) {

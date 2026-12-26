@@ -56,8 +56,10 @@ pub struct FnLowerCtx {
     pub cleanups: DomainVec[CleanupEntry], pub shield_cleanup: bool, pub cleanup_cancelled: Option[i32],
     pub ret_slot: Option[i32], pub locals: DomainVec[LocalSlot], pub loops: DomainVec[LoopLabels],
     pub param_slots: DomainVec[i32], pub param_types: DomainVec[u32],
-    pub ssa_ops: DomainVec[Option[EvalVal]], pub result_to_inst: DomainVec[u32],
+    pub ssa_ops: DomainVec[Option[EvalVal]], pub live_reg_ssa: DomainVec[i64],
+    pub result_to_inst: DomainVec[u32],
     pub cfg_labels: DomainVec[u32], pub phi_edges: DomainVec[PhiIncoming],
+    pub phi_pred_offsets: DomainVec[i64], pub phi_edge_order: DomainVec[i64],
     pub fn_state: DomainVec[i64], pub fn_sym_ids: DomainVec[u32],
     pub vtable_sym_ids: DomainVec[u32],
 }
@@ -65,8 +67,21 @@ pub struct FnLowerCtx {
 impl FnLowerCtx {
     pub fn destroy(self) {
         self.code.destroy(); self.ra.destroy(); self.locals.drop(); self.loops.drop(); self.cleanups.drop()
-        self.param_slots.drop(); self.param_types.drop(); self.ssa_ops.drop()
-        self.result_to_inst.drop(); self.cfg_labels.drop(); self.phi_edges.drop(); self.fn_state.drop()
+        self.param_slots.drop(); self.param_types.drop(); self.ssa_ops.drop(); self.live_reg_ssa.drop()
+        self.result_to_inst.drop(); self.cfg_labels.drop(); self.phi_edges.drop()
+        self.phi_pred_offsets.drop(); self.phi_edge_order.drop(); self.fn_state.drop()
+    }
+    pub fn set_ssa_op(self, idx: i64, ev: EvalVal) {
+        let mut ops = self.ssa_ops
+        ops.index_set(idx, Some(ev))
+        let is_live_reg = match ev.op {
+            Operand.Reg(r, _, _) => is_pool_gp(r),
+            Operand.FReg(fr, _) => is_pool_fp(fr),
+            _ => false,
+        }
+        if is_live_reg {
+            self.live_reg_ssa.push(idx)
+        }
     }
     pub fn is_terminated(self) -> bool { return self.fn_state.index_get(0) != 0 }
     pub fn set_terminated(self, v: bool) { let mut s = self.fn_state; s.index_set(0, if v { 1 } else { 0 }) }
@@ -94,7 +109,16 @@ impl FnLowerCtx {
         return None
     }
     pub fn spill_ssa_temps(mut self) {
-        for i in 0..self.ssa_ops.len() {
+        if self.live_reg_ssa.len() == 0 {
+            if self.ra.has_live_temps() {
+                self.ra.reset_temps()
+            } else {
+                self.ra.invalidate_cache()
+            }
+            return
+        }
+        for k in 0..self.live_reg_ssa.len() {
+            let i = self.live_reg_ssa.index_get(k)
             if let Some(ev) = self.ssa_ops.index_get(i) {
                 match ev.op {
                     Operand.Reg(r, w, is_signed) => {
@@ -119,6 +143,7 @@ impl FnLowerCtx {
                 }
             }
         }
+        self.live_reg_ssa.clear()
         self.ra.reset_temps()
     }
 }
@@ -221,8 +246,11 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
     return Ok(void)
 }
 
-fn check_arithmetic(fctx: FnLowerCtx, ins: CbpirInst) -> bool {
-    return !fctx.is_raw_ssa && (ins.flags & (CBPIR_IF_NUW | CBPIR_IF_NSW | CBPIR_FLAG_NO_OVERFLOW)) == 0
+// Defensive sign-gated overflow exemption: unsigned ops check NUW, signed ops check NSW,
+// and CBPIR_FLAG_NO_OVERFLOW always exempts.
+fn check_arithmetic(fctx: FnLowerCtx, ins: CbpirInst, is_uns: bool) -> bool {
+    let sign_flag = if is_uns { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
+    return !fctx.is_raw_ssa && (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
 }
 
 fn extend_constant(value: i64, bits: i64, uns: bool) -> i64 {
@@ -380,7 +408,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let width_u32 = a64_i64_u32(lhs_l.size)
 
     let checked = (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL) &&
-        check_arithmetic(fctx, ins)
+        check_arithmetic(fctx, ins, is_uns)
 
     // Check at the declared width before returning an immediate.
     if let Operand.Imm(lv, _, _) = lhs.op {
@@ -533,8 +561,8 @@ pub fn emit_unary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         let res_op = fctx.ra.finish_fp_result(fctx.code, dst, is64)
         return Ok(EvalVal { op: res_op, type_id: res_tid })
     }
-    let checked = op == CBPIR_OP_NEG && check_arithmetic(fctx, ins)
     let is_uns = ((ins.flags & CBPIR_IF_UNSIGNED) != 0) || !vl.is_signed
+    let checked = op == CBPIR_OP_NEG && check_arithmetic(fctx, ins, is_uns)
     if vl.is_scalar && !vl.is_float && vl.size == 16 {
         fctx.ra.materialize_i128(fctx.code, val.op, X0, X1)
         fctx.ra.release_op(val.op)
@@ -1557,7 +1585,7 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     fctx.ra.materialize_i128(fctx.code, rhs.op, X2, X3)
     fctx.ra.release_op(lhs.op)
     fctx.ra.release_op(rhs.op)
-    let checked = check_arithmetic(fctx, ins)
+    let checked = check_arithmetic(fctx, ins, is_uns)
     if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
         let sub = op == CBPIR_OP_SUB
         if sub {
