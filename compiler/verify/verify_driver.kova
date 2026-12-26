@@ -963,6 +963,25 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
     jb.end_array()
 }
 
+// A skipped target or an earlier, lower-priority failure must not mask
+// the goal responsible for the aggregate verdict.
+fn verify_agent_goal_index(report: VerifyReport, verdict: i64) -> i64 {
+    if report.error_message != "" { return -1 }
+    if verdict != VERIFY_VERDICT_FAILED && verdict != VERIFY_VERDICT_TIMEOUT &&
+        verdict != VERIFY_VERDICT_UNKNOWN && verdict != VERIFY_VERDICT_INFRA_ERROR { return -1 }
+    for i in 0..report.results.len() {
+        let status = report.results.index_get(i).status
+        if (verdict == VERIFY_VERDICT_FAILED && status == VERIFY_STATUS_FAILED) ||
+            (verdict == VERIFY_VERDICT_TIMEOUT && status == VERIFY_STATUS_TIMEOUT) ||
+            (verdict == VERIFY_VERDICT_UNKNOWN && status == VERIFY_STATUS_UNKNOWN) ||
+            (verdict == VERIFY_VERDICT_INFRA_ERROR &&
+                (status == VERIFY_STATUS_SOLVER_ERROR || status == VERIFY_STATUS_MISSING_SOLVER)) {
+            return i
+        }
+    }
+    return -1
+}
+
 // Keep Page 0 bounded even for long paths or diagnostic strings.
 pub fn verify_format_agent(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
@@ -977,17 +996,25 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
     jb.field_i64("goals_proved", report.goals_proved)
     jb.field_i64("skipped_targets", report.skipped_targets.len())
     jb.field_bool("receipt_fresh", report.receipt_fresh)
-    if report.target_files.len() > 0 {
+    let goal_index = verify_agent_goal_index(report, verdict)
+    if goal_index >= 0 {
+        let r = report.results.index_get(goal_index)
+        jb.field_str("file", r.file)
+        jb.field_str("loc", r.file + ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col))
+        jb.field_str("function", r.fn_name)
+        jb.field_str("goal", r.goal_name)
+    } else if report.skipped_targets.len() > 0 {
+        let sk = report.skipped_targets.index_get(0)
+        jb.field_str("file", sk.file)
+        jb.field_str("loc", sk.file + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
+        jb.field_str("skipped", sk.fn_name)
+    } else if report.target_files.len() > 0 {
         jb.field_str("file", report.target_files.index_get(0))
     }
     if report.error_message != "" {
         jb.field_str("error", report.error_message)
     } else if report.stale_reasons.len() > 0 {
         jb.field_str("stale_reason", report.stale_reasons.index_get(0))
-    } else if report.skipped_targets.len() > 0 {
-        let sk = report.skipped_targets.index_get(0)
-        jb.field_str("loc", sk.file + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
-        jb.field_str("skipped", sk.fn_name)
     }
     jb.end_object()
     let page = jb.finish() + "\n"

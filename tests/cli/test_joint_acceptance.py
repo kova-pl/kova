@@ -115,6 +115,29 @@ class Joint(Acceptance):
         self.assertEqual(report["scope"]["target_files"], [page["file"]])
         return text, report, page
 
+    @unittest.skipUnless(Z3, "counterexample requires Z3")
+    def test_second_file_failure(self):
+        first = self.work / "a_correct.kova"
+        second = self.work / "b_broken.kova"
+        shutil.copyfile(self.rules, first)
+        second.write_text(
+            "package broken\n"
+            "@ensures(r => r == x)\npub fn wrong(x: i64) -> i64 { return 0 }\n"
+            "@ensures(r => r == x)\npub fn later(x: i64) -> i64 { return 1 }\n",
+            encoding="utf-8")
+        text, report, (page,) = self.formats("verify", *SOLVER, first, second, code=10)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertEqual(page["verdict"], report["verdict"])
+        self.assertEqual(Path(report["results"][0]["file"]), first)
+        self.assertEqual(report["results"][0]["status"], "proved")
+        failed = next(r for r in report["results"] if r["status"] == "failed")
+        self.assertEqual(Path(failed["file"]), second)
+        for key in ("file", "function", "goal"):
+            self.assertEqual(page[key], failed[key])
+        self.assertEqual(page["loc"], "{file}:{line}:{col}".format(**failed))
+        self.assertIn(page["loc"], text)
+        self.assertIn("[FAILED] {function}::{goal}".format(**failed), text)
+
     def test_stale_receipt(self):
         source = self.work / self.rules.name
         receipt = self.work / "receipt.json"
