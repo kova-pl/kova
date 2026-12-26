@@ -1,0 +1,114 @@
+package order_refund
+
+pub struct OrderId { pub value: i64 }
+pub struct UserId { pub value: i64 }
+pub struct PositiveAmount { value: i64 }
+pub enum Currency { USD, EUR }
+pub struct Money { pub amount: PositiveAmount, pub currency: Currency }
+pub enum Status { Unpaid, Paid, Shipped, Canceled }
+pub struct Order {
+    id: OrderId,
+    user: UserId,
+    total: Money,
+    status: Status,
+    refunded: i64,
+    version: i64,
+}
+
+pub enum Command { Pay(Money), Ship, Cancel, Refund(Money) }
+pub enum EventKind { Paid(Money), Shipped, Canceled, Refunded(Money) }
+pub struct Event {
+    pub id: OrderId,
+    pub version: i64,
+    pub kind: EventKind,
+}
+pub enum Rejection {
+    NonPositive, WrongOrder, WrongUser, StaleVersion, Canceled,
+    Unpaid, DuplicatePay, AlreadyShipped, CannotCancel,
+    CurrencyMismatch, AmountMismatch, OverRefund, FullyRefunded, VersionLimit,
+}
+
+@pure
+pub fn money(units: i64, currency: Currency) -> Result[Money, Rejection] {
+    if units <= 0 { return Err(Rejection.NonPositive) }
+    return Ok(Money { amount: PositiveAmount { value: units }, currency: currency })
+}
+
+@pure
+pub fn open_order(id: OrderId, user: UserId, total: Money) -> Order {
+    return Order { id: id, user: user, total: total, status: Status.Unpaid, refunded: 0, version: 0 }
+}
+
+@pure
+fn check_currency(total: Money, payment: Money) -> Result[void, Rejection] {
+    if total.currency != payment.currency { return Err(Rejection.CurrencyMismatch) }
+    return Ok(void)
+}
+
+@pure
+fn decide(order: Order, command: Command) -> Result[EventKind, Rejection] {
+    if order.status == Status.Canceled { return Err(Rejection.Canceled) }
+    match command {
+        Command.Pay(payment) => {
+            if order.status != Status.Unpaid { return Err(Rejection.DuplicatePay) }
+            check_currency(order.total, payment)?
+            if payment.amount.value != order.total.amount.value { return Err(Rejection.AmountMismatch) }
+            return Ok(EventKind.Paid(payment))
+        },
+        Command.Cancel => {
+            if order.status != Status.Unpaid { return Err(Rejection.CannotCancel) }
+            return Ok(EventKind.Canceled)
+        },
+        Command.Ship => {
+            if order.status == Status.Unpaid { return Err(Rejection.Unpaid) }
+            if order.status == Status.Shipped { return Err(Rejection.AlreadyShipped) }
+            if order.refunded == order.total.amount.value { return Err(Rejection.FullyRefunded) }
+            return Ok(EventKind.Shipped)
+        },
+        Command.Refund(amount) => {
+            if order.status == Status.Unpaid { return Err(Rejection.Unpaid) }
+            check_currency(order.total, amount)?
+            // Compare against the remainder before adding, even at i64::MAX.
+            if amount.amount.value > order.total.amount.value - order.refunded {
+                return Err(Rejection.OverRefund)
+            }
+            return Ok(EventKind.Refunded(amount))
+        },
+    }
+}
+
+// Only this boundary advances an existing order. A rejection produces no event.
+@pure
+pub fn handle(order: Order, id: OrderId, user: UserId, expected: i64,
+              command: Command) -> Result[(Order, Event), Rejection] {
+    if id.value != order.id.value { return Err(Rejection.WrongOrder) }
+    if user.value != order.user.value { return Err(Rejection.WrongUser) }
+    if expected != order.version { return Err(Rejection.StaleVersion) }
+    if expected == 9223372036854775807 { return Err(Rejection.VersionLimit) }
+    let kind = decide(order, command)?
+    let mut next = order
+    match kind {
+        EventKind.Paid(_) => { next.status = Status.Paid },
+        EventKind.Shipped => { next.status = Status.Shipped },
+        EventKind.Canceled => { next.status = Status.Canceled },
+        EventKind.Refunded(amount) => { next.refunded += amount.amount.value },
+    }
+    next.version += 1
+    return Ok((next, Event { id: id, version: next.version, kind: kind }))
+}
+
+impl PositiveAmount {
+    @pure
+    pub fn units(self) -> i64 { return self.value }
+}
+
+impl Order {
+    @pure
+    pub fn version(self) -> i64 { return self.version }
+
+    @pure
+    pub fn status(self) -> Status { return self.status }
+
+    @pure
+    pub fn refunded(self) -> i64 { return self.refunded }
+}
