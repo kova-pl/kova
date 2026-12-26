@@ -37,11 +37,12 @@ locals drop at lexical scope exit; move assignments transfer the drop
 obligation, so the destination drops once.
 
 `Vec.clone` is callable for `Vec[i64]`, `Vec[File]`, and nested `Vec`; it does
-not enforce a `T: Copy`-style bound. The nested run exits before producing
-stdout under `--sanitize=mem` with status `0xC0000374` (`3221226356`). That is
-the recorded baseline observation, so the nested drop sequence remains
-unverified here. An ordinary unsanitized nested probe exited `0` during local
-probing; that is not used as proof of the sanitizer behavior.
+not enforce a `T: Copy`-style bound. The nested run prints `1 1` and then
+crashes under `--sanitize=mem`: Windows reports `0xC0000374` (`3221226356`),
+while Linux exits `139` (`SIGSEGV`). Those are recorded baseline observations,
+so the nested drop sequence remains unverified here. An ordinary unsanitized
+nested probe exited `0` during local probing; that is not used as proof of the
+sanitizer behavior.
 
 The <=16-byte and >16-byte structs have identical ownership behavior in this
 baseline. They have the same single `Handle` field; explicit 16-byte and
