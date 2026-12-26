@@ -104,6 +104,8 @@ fn build_multi_fn_fallback_cbpir() -> Result[stage1.storage.bytes.DomainBytes, S
 }
 
 fn main() -> i64 {
+    let argc = unsafe { keel_argc() }
+    if argc > 1 { return 1 }
     let out_path = env_get("KOVA_TEST_ARCHIVE_OUT") ?? ""
     if out_path == "" {
         eprintln("missing KOVA_TEST_ARCHIVE_OUT")
@@ -167,7 +169,7 @@ class CguShardDirectFallbackTests(unittest.TestCase):
         )
         self.assertIsNotNone(emit_match, "pub fn lil_emit_pir_object must remain intact")
         emit_body = emit_match.group(0)
-        self.assertIn("lil_try_direct(", emit_body)
+        self.assertEqual(emit_body.count("lil_try_direct("), 1)
         self.assertIn("lil_emit_pir_object_llvm(", emit_body)
 
         shard_match = re.search(
@@ -230,6 +232,7 @@ class CguShardDirectFallbackTests(unittest.TestCase):
                 KOVA_DIRECT_TRACE="1",
                 KOVA_CGU_MODE="consistent-hash",
                 KOVA_CGU_COUNT="2",
+                KOVA_LLVM_BRIDGE_WORKER_EXE=str(COMPILER),
                 KOVA_TEST_ARCHIVE_OUT=str(out_archive),
             )
             run = subprocess.run(
