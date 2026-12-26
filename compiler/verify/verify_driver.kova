@@ -982,9 +982,21 @@ fn verify_agent_goal_index(report: VerifyReport, verdict: i64) -> i64 {
     return -1
 }
 
-// Keep Page 0 bounded even for long paths or diagnostic strings.
-pub fn verify_format_agent(report: VerifyReport) -> String {
-    let verdict = verify_compute_verdict(report)
+// Keep the filename end of paths and the diagnostic prefix of messages.
+// Slice only at UTF-8 boundaries, before JsonBuilder escapes each field.
+fn verify_agent_clip(value: String, limit: i64, tail: bool) -> String {
+    let n = byte_len(value)
+    if n <= limit { return value }
+    let mut cut = if tail { n - limit + 3 } else { limit - 3 }
+    while byte_at(value, cut) >= 128 && byte_at(value, cut) < 192 {
+        if tail { cut += 1 } else { cut -= 1 }
+        if cut == n { break }
+    }
+    if tail { return "..." + byte_slice(value, cut, n) }
+    return byte_slice(value, 0, cut) + "..."
+}
+
+fn verify_agent_page(report: VerifyReport, verdict: i64, goal_index: i64, limit: i64) -> String {
     let mut jb = JsonBuilder.create()
     defer jb.close()
     jb.begin_object()
@@ -996,31 +1008,58 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
     jb.field_i64("goals_proved", report.goals_proved)
     jb.field_i64("skipped_targets", report.skipped_targets.len())
     jb.field_bool("receipt_fresh", report.receipt_fresh)
-    let goal_index = verify_agent_goal_index(report, verdict)
+    jb.field_bool("solver_available", report.solver_available)
+    jb.field_bool("export_only", report.scope_export_only)
+    jb.field_i64("goals_failed", report.goals_failed)
+    jb.field_i64("goals_timeout", report.goals_timeout)
+    jb.field_i64("goals_unknown", report.goals_unknown)
+    jb.field_i64("goals_unsupported", report.goals_unsupported)
+    jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("goals_infra_error", report.goals_infra_error)
+    if limit < 1024 { jb.field_bool("truncated", true) }
+    let mut file = ""
+    let mut suffix = ""
     if goal_index >= 0 {
         let r = report.results.index_get(goal_index)
-        jb.field_str("file", r.file)
-        jb.field_str("loc", r.file + ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col))
-        jb.field_str("function", r.fn_name)
-        jb.field_str("goal", r.goal_name)
+        file = r.file
+        suffix = ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col)
+        jb.field_str("function", verify_agent_clip(r.fn_name, limit, false))
+        jb.field_str("goal", verify_agent_clip(r.goal_name, limit, false))
     } else if report.skipped_targets.len() > 0 {
         let sk = report.skipped_targets.index_get(0)
-        jb.field_str("file", sk.file)
-        jb.field_str("loc", sk.file + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
-        jb.field_str("skipped", sk.fn_name)
+        file = sk.file
+        suffix = ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col)
+        jb.field_str("skipped", verify_agent_clip(sk.fn_name, limit, false))
     } else if report.target_files.len() > 0 {
-        jb.field_str("file", report.target_files.index_get(0))
+        file = report.target_files.index_get(0)
+    }
+    if file != "" {
+        let path = verify_agent_clip(file, limit, true)
+        jb.field_str("file", path)
+        if suffix != "" { jb.field_str("loc", path + suffix) }
     }
     if report.error_message != "" {
-        jb.field_str("error", report.error_message)
+        jb.field_str("error", verify_agent_clip(report.error_message, limit, false))
     } else if report.stale_reasons.len() > 0 {
-        jb.field_str("stale_reason", report.stale_reasons.index_get(0))
+        jb.field_str("stale_reason", verify_agent_clip(report.stale_reasons.index_get(0), limit, false))
+        jb.field_i64("stale_reason_count", report.stale_reasons.len())
     }
     jb.end_object()
-    let page = jb.finish() + "\n"
-    if byte_len(page) <= 1024 { return page }
-    return "{\"schema\":\"kova.verify.agent.v1\",\"verdict\":\"" + verify_verdict_name(verdict) +
-        "\",\"exit_code\":" + fmt_i64(report.exit_code) + ",\"truncated\":true}\n"
+    return jb.finish() + "\n"
+}
+
+pub fn verify_format_agent(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let goal_index = verify_agent_goal_index(report, verdict)
+    // Measure the escaped wire representation including the newline. Only
+    // oversized fields shrink. At 16 bytes even six-byte escapes fit.
+    let mut limit: i64 = 1024
+    while limit > 16 {
+        let page = verify_agent_page(report, verdict, goal_index, limit)
+        if byte_len(page) <= 1024 { return page }
+        limit = limit / 2
+    }
+    return verify_agent_page(report, verdict, goal_index, 16)
 }
 
 pub fn verify_format_json(report: VerifyReport) -> String {
