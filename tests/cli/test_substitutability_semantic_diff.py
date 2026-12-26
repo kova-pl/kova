@@ -19,7 +19,10 @@ TOOL_DIR = ROOT / "tools" / "baselines" / "substitutability-semantic-diff"
 TOOL = TOOL_DIR / "classify.py"
 MATRIX = HERE / "fixtures" / "matrix.json"
 EXE = "kova.exe" if os.name == "nt" else "kova"
-DEFAULT_BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build" / EXE)).absolute()
+
+
+def default_bin() -> Path:
+    return Path(os.environ.get("KOVA_BIN", ROOT / "build" / EXE)).absolute()
 
 
 def consume_compiler_arg() -> None:
@@ -99,8 +102,9 @@ class SubstitutabilityTests(unittest.TestCase):
         )
 
     def kova_bin(self) -> Path:
+        default = default_bin()
         candidates = [
-            DEFAULT_BIN,
+            default,
             ROOT / "build" / "local-dev" / "stage1-bin" / EXE,
             ROOT / "build" / "self-hosted-bin" / EXE,
             ROOT / "build" / "local-dev" / EXE,
@@ -109,7 +113,7 @@ class SubstitutabilityTests(unittest.TestCase):
         for candidate in candidates:
             if candidate is not None and candidate.is_file():
                 return candidate
-        self.fail(f"KOVA_BIN does not exist and no compiler binary was found: {DEFAULT_BIN}")
+        self.fail(f"KOVA_BIN does not exist and no compiler binary was found: {default}")
 
     def surface_bin(self) -> Path:
         candidates = []
@@ -118,7 +122,7 @@ class SubstitutabilityTests(unittest.TestCase):
             if value:
                 candidates.append(Path(value).expanduser().absolute())
         candidates.extend([
-            DEFAULT_BIN,
+            default_bin(),
             ROOT / "build" / "local-dev" / "stage1-bin" / EXE,
             ROOT / "build" / "self-hosted-bin" / EXE,
             ROOT / "build" / "local-dev" / EXE,
