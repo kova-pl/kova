@@ -14,6 +14,8 @@ import sys
 import tempfile
 import unittest
 
+from tests.cli import test_kova_verify_honesty as honesty
+
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
@@ -274,6 +276,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             rec = json.loads(receipt_path.read_text(encoding="utf-8"))
 
             for payload in (doc, rec):
+                self.assertEqual(payload['receipt_digest'], honesty.compute_receipt_digest(payload))
                 tcb = payload["tcb"]
                 self.assertEqual(tcb["kernel_version"], "rfc0023-16-axiom-v1")
                 self.assertEqual(tcb["rfc_axiom_count"], 16)
