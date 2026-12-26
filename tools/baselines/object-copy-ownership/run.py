@@ -62,8 +62,6 @@ def _check(kova: Path, directory: Path, source: Path) -> tuple[int, list[dict]]:
 
 def _run(kova: Path, directory: Path, source: Path) -> tuple[int, str]:
     result = _invoke(kova, directory, "run", "--sanitize=mem", str(source))
-    if result.returncode not in (0, 1, 3221226356):
-        raise RuntimeError((result.returncode, result.stdout, result.stderr))
     stdout = result.stdout.replace("\r\n", "\n")
     if result.stderr:
         stdout += "[stderr]\n" + result.stderr.replace("\r\n", "\n")
@@ -90,9 +88,9 @@ def _row(
 ) -> dict:
     if passed is None:
         passed = (
-            observed["check_rc"] == expected["check_rc"]
-            and observed["run_rc"] == expected["run_rc"]
-            and observed["stdout"] == expected["stdout"]
+            _matches(observed["check_rc"], expected["check_rc"])
+            and _matches(observed["run_rc"], expected["run_rc"])
+            and _matches(observed["stdout"], expected["stdout"])
             and [
                 (item["code"], item["message"]) for item in observed["diagnostics"]
             ]
@@ -113,7 +111,13 @@ def _row(
     }
 
 
-def _expected(check_rc: int, run_rc: int, stdout: str = "", diagnostics=None) -> dict:
+def _matches(observed, expected) -> bool:
+    if isinstance(expected, (set, tuple, list)):
+        return observed in expected
+    return observed == expected
+
+
+def _expected(check_rc: int, run_rc, stdout="", diagnostics=None) -> dict:
     return {
         "check_rc": check_rc,
         "run_rc": run_rc,
@@ -521,7 +525,7 @@ fn main() -> i64 {
                     "owner_after_failure": "two_clone_owners_unverified_by_crash",
                     "drop_sequence": "nested_source_and_clone_each_once_unverified",
                 },
-                _expected(0, 3221226356, ""),
+                _expected(0, {3221226356, 139, -11}, {"", "1 1\n"}),
                 {
                     "check_rc": _check(kova, directory, nested)[0],
                     "diagnostics": _check(kova, directory, nested)[1],
@@ -529,7 +533,7 @@ fn main() -> i64 {
                     "stdout": _run(kova, directory, nested)[1],
                 },
                 "nested Vec clone must establish nested ownership and exact drops",
-                "nested stdout printed 1 1 but the sanitizer run crashed with status 3221226356",
+                "nested stdout printed 1 1 on Linux before the sanitizer crash; Windows crashed with status 3221226356",
                 "nested drop sequence unverified; sanitizer crash blocks target guarantee",
             )
         )
