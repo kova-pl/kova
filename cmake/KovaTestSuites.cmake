@@ -1177,6 +1177,12 @@ add_test(NAME kova_sync_visibility
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/sync-visibility)
 set_tests_properties(kova_sync_visibility PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+add_test(NAME kova_pooled_sync_edges
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/pooled-sync)
+set_tests_properties(kova_pooled_sync_edges PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_NO_CACHE=1"
+    TIMEOUT 300)
 
 add_test(NAME kova_sim_bounded_conc_cancel
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_sim_bounded_conc_cancel.py)
