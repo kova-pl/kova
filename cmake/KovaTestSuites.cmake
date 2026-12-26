@@ -1167,6 +1167,13 @@ set_tests_properties(kova_effects_core_5d_scc PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_fixed_int_semantics
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/fixed-int-semantics/test_fixed_int_semantics.py)
+set_tests_properties(kova_fixed_int_semantics PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 600)
+
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_test(NAME kova_direct_aarch64_macos_e2e
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
@@ -1331,6 +1338,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_with_scoped_caps_and_sim
         kova_sim_replay_shrink_and_envelope
         kova_sim_bounded_conc_cancel
+        kova_fixed_int_semantics
         kova_sim_bounded_conc_cancel_unit
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
