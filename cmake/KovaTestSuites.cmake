@@ -1152,6 +1152,11 @@ set_tests_properties(kova_sim_replay_shrink_and_envelope PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 300)
 
+add_test(NAME kova_sync_visibility
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/sync-visibility)
+set_tests_properties(kova_sync_visibility PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+
 add_test(NAME kova_sim_bounded_conc_cancel
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_sim_bounded_conc_cancel.py)
 set_tests_properties(kova_sim_bounded_conc_cancel PROPERTIES
