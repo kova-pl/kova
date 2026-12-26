@@ -1,0 +1,69 @@
+package closure_env_drop
+
+pub trait Job {
+    @io
+    fn run(self) -> i64
+}
+
+@unique
+struct Ticket {
+    id: i64
+}
+
+impl Drop for Ticket {
+    @io
+    fn drop(move self) { println(f"drop ticket {self.id}") }
+}
+
+struct Env {
+    cb: fn() -> i64
+}
+
+impl Job for Env {
+    @io
+    fn run(self) -> i64 { return self.cb() }
+}
+
+// Inline-eligible closure environment: the closure captures one Ticket.
+// The Ticket destructor lives inside the closure environment, so any dyn
+// payload cleanup must reach it.
+@io
+fn make_inline(id: i64) -> dyn Job {
+    let t = Ticket { id: id }
+    let f = move || -> i64 { println("body-inline"); return t.id }
+    return Env { cb: move f }
+}
+
+// Boxed-eligible closure environment: the same Ticket capture plus a 32-word
+// array. If the environment spills to the heap the extra bytes ride along.
+@io
+fn make_boxed(id: i64) -> dyn Job {
+    let t = Ticket { id: id }
+    let mut big = [0 as i64; 32]
+    big[0] = 0
+    let f = move || -> i64 { println("body-boxed"); return t.id + big[0] }
+    return Env { cb: move f }
+}
+
+// Replacement witness: overwrite an existing dyn owner.
+@io
+fn replace(id: i64) -> i64 {
+    let mut slot = make_inline(id)
+    println("old live")
+    slot = make_boxed(id + 1)
+    println("replaced")
+    return slot.run()
+}
+
+fn main() -> i64 {
+    let inline = make_inline(41)
+    let r1 = inline.run()
+    println("after inline")
+    let boxed = make_boxed(42)
+    let r2 = boxed.run()
+    println("after boxed")
+    let r3 = replace(40)
+    println("after replace")
+    println("drained")
+    return r1 + r2 + r3 - 124
+}

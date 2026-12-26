@@ -1152,6 +1152,11 @@ set_tests_properties(kova_ui_nightly_regressions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_manager_resource_flow
+  COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_manager_resource_flow.py "${_keel_public_exe}"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_manager_resource_flow PROPERTIES TIMEOUT 180)
+
 add_test(NAME kova_safety_obligations
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/safety-obligations)
 set_tests_properties(kova_safety_obligations PROPERTIES
@@ -1176,6 +1181,17 @@ set_tests_properties(kova_sim_replay_shrink_and_envelope PROPERTIES
 add_test(NAME kova_sync_visibility
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/cli/sync-visibility)
 set_tests_properties(kova_sync_visibility PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+
+add_test(NAME kova_kov1939_herd7_oncelock
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/herd7/once_lock/test_oncelock_litmus.py)
+set_tests_properties(kova_kov1939_herd7_oncelock PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 30)
+add_test(NAME kova_herd7_locks
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/herd7/locks -p 'test_*.py')
+set_tests_properties(kova_herd7_locks PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
 
 add_test(NAME kova_sim_bounded_conc_cancel
@@ -1270,6 +1286,12 @@ set_tests_properties(kova_kov2045_text_baseline PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
+add_test(NAME kova_kov1901_dyn_frame_liveness
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1901_dyn_frame_liveness.py)
+set_tests_properties(kova_kov1901_dyn_frame_liveness PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 360)
 
 add_test(NAME kova_kov1792_borrowed_escapes
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1792_borrowed_escapes.py)
@@ -1429,6 +1451,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_effect_report_cli
         kova_effect_diff_escape_hatches
         kova_public_effect_compat
+        kova_inferred_vs_public_effect_promises
         kova_effects_hof_trait_ffi_xpkg
         kova_effects_core_5d_scc
         kova_std_http_wire_demo
