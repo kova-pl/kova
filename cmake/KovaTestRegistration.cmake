@@ -392,6 +392,7 @@ set_tests_properties(kova_direct_x86_64_pir_diff kova_direct_x86_64_smoke PROPER
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR}")
 
 foreach(_suite IN ITEMS
+    cgu_shard_direct_fallback
     std_stage_b
     comptime_pir_vm_kov1488
     hir_facts_7d_bmeta_kov1442
@@ -408,8 +409,8 @@ foreach(_suite IN ITEMS
     llvm_ffi_abi_boundaries
     llvm_zero_ll_bootstrap
     kov1794_const_match
-    kov1796_sync_hof_recursion
-    cgu_shard_direct_fallback)
+    kov2035_numeric_typing
+    kov1796_sync_hof_recursion)
     add_test(NAME kova_${_suite}
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
     set_tests_properties(kova_${_suite} PROPERTIES
@@ -671,4 +672,11 @@ add_test(NAME kova_shared_evidence_interop_tests
 set_tests_properties(kova_shared_evidence_interop_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov1978_nested_invariant_coverage COMMAND "${Python3_EXECUTABLE}" -B
+    -m unittest -v tests/cli/test_kov1978_nested_invariant_coverage.py)
+set_tests_properties(kova_kov1978_nested_invariant_coverage PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
