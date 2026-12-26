@@ -23,6 +23,7 @@ import obs_agent_stream
 import obs_client
 import obs_protocol.{OBS_WIRE_HEADER_SIZE, decode_obs_stub_header}
 import obs_mtls
+import obs_probe_verify.{ObsProbeVerifyOptions, obs_probe_verify_cli}
 import std.bytes.{Bytes}
 import std.mem.buffer.{buffer_slice}
 import std.collections.{Vec}
@@ -72,6 +73,7 @@ fn hoc_usage() {
     println("  decode <file.kobs> [--format text|jsonl]")
     println("  decode and inspect accept --card=auto|incident|memory|diff|compile|ui [--format agent|json|text]")
     println("  verify <file.kobs> --symbols <file.kova_sym>")
+    println("  check-probes <file|dir>... [--format text|agent|json] [--json] [--max-stack-bytes <n>] [--max-steps <n>]  (experimental opt-in)")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
     println("  incident [--capture <id>]")
     println("  diff --operation <op> [--p99-vs-p50] [--capture <id>]")
@@ -560,6 +562,58 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     if argc < 3 { hoc_usage(); return Ok(2) }
     let mut command = argv.index_get(2); let mut index = 3
     if command == "--help" || command == "-h" { hoc_usage(); return Ok(0) }
+    if command == "check-probes" {
+        let targets = DomainVec[String].new()
+        defer targets.drop()
+        let mut fmt = "text"
+        let mut saw_fmt = false
+        let mut max_stack: i64 = -1
+        let mut max_steps: i64 = -1
+        while index < argc {
+            let arg = argv.index_get(index); index += 1
+            if arg == "--help" || arg == "-h" { hoc_usage(); return Ok(0) }
+            if arg == "--json" {
+                if saw_fmt { return Err("duplicate --format") }
+                saw_fmt = true; fmt = "json"; continue
+            }
+            if str_starts_with(arg, "--") {
+                let equals = hoc_split(arg, 61)
+                let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
+                if key != "--format" && key != "--max-stack-bytes" && key != "--max-steps" {
+                    return Err("invalid check-probes option " + key)
+                }
+                let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
+                    if index >= argc { return Err("missing value for " + key) }
+                    let v = argv.index_get(index); index += 1; v
+                }
+                if value == "" || str_starts_with(value, "--") { return Err("missing value for " + key) }
+                if key == "--format" {
+                    if saw_fmt { return Err("duplicate --format") }
+                    if value != "text" && value != "json" && value != "agent" {
+                        return Err("expected --format text|agent|json")
+                    }
+                    saw_fmt = true; fmt = value
+                } else if key == "--max-stack-bytes" {
+                    let n = hoc_number(value, 1048576)?
+                    if n == 0 { return Err("--max-stack-bytes must be > 0") }
+                    max_stack = builtin.lossy_to[i64](n)
+                } else if key == "--max-steps" {
+                    let n = hoc_number(value, 1000000)?
+                    if n == 0 { return Err("--max-steps must be > 0") }
+                    max_steps = builtin.lossy_to[i64](n)
+                }
+                continue
+            }
+            targets.push(arg)
+        }
+        if targets.is_empty() { return Err("check-probes requires at least one .kova file or directory") }
+        let opts = ObsProbeVerifyOptions {
+            format: fmt,
+            max_stack_bytes_override: max_stack,
+            max_steps_override: max_steps,
+        }
+        return obs_probe_verify_cli(argv.index_get(0), targets, opts)
+    }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
     let card = command == "incident" || command == "diff" || command == "memory"
     let offline = command == "inspect" || command == "decode" || command == "verify"
@@ -808,6 +862,13 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
 // argv includes the executable at index 0 and the subcommand at index 1.
 pub fn host_obs_cli(argv: DomainVec[String]) -> Option[i64] {
     if argv.len() < 2 || argv.index_get(1) != "obs" { return None }
+    if argv.len() >= 3 && argv.index_get(2) == "check-probes" {
+        let status = hoc_execute(argv) catch message {
+            cli_error(message)
+            2
+        }
+        return Some(status)
+    }
     let arena = ArenaMgr.create(ByteSize.b(67108864))
     defer arena.destroy()
     let mut status: i64 = 2

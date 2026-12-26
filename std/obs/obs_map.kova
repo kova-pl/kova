@@ -1,0 +1,1401 @@
+//! Language-native eBPF user probe contract and lock-free per-worker `ObsMap`
+//! data-plane primitives (RFC-0031 Phase 2).
+//!
+//! All hot-path probe recording methods (`ObsCounterMap.inc`, `ObsHistMap.record`,
+//! `ObsRingMap.push`, `ObsProbeCtx.emit_record`, `ObsProbeSlot.should_sample`)
+//! are statically verified `@no_alloc @no_suspend @no_io @no_panic`, O(1), and
+//! cache-line isolated per worker shard to eliminate locks and false sharing.
+//! Off-hot-path `snapshot`, `drain`, `freeze`, and `obs_evaluate_feedback` drive
+//! the 5-step Meta-Loop (`Trigger -> Capture -> Filter/Map -> Export -> Feedback`).
+
+@experimental(reason: "Observation map and eBPF probe interfaces may change")
+package std.obs.obs_map
+
+import rt.atomic.{
+    MemoryOrder,
+    atomic_fence_acq_rel,
+    atomic_load_u32, atomic_store_u32, atomic_exchange_u32, atomic_fetch_add_u32,
+    atomic_load_u64, atomic_store_u64, atomic_exchange_u64, atomic_fetch_add_u64,
+    kova_atomic_fetch_add_u64_relaxed, atomic_fetch_min_u64, atomic_fetch_max_u64,
+    atomic_cmpxchg_u64_raw,
+    atomic_load_i64, atomic_store_i64, atomic_exchange_i64, atomic_fetch_add_i64_ordered,
+}
+import std.collections.{Vec}
+import std.mem.{__alloc_state, __free_state}
+
+// ── Constants & Layout Geometry ───────────────────────────────────────────────
+
+pub const OBS_MAP_DEFAULT_SHARDS: u32 = 16
+pub const OBS_MAP_MAX_SHARDS: u32 = 256
+pub const OBS_COUNTER_DEFAULT_BUCKETS: u32 = 64
+pub const OBS_HIST_BUCKETS: i64 = 64
+pub const OBS_RING_DEFAULT_CAPACITY: u32 = 64
+pub const OBS_PROBE_CTX_INLINE_CAP: i64 = 8
+pub const OBS_PROBE_DEFAULT_MAX_STACK_BYTES: u32 = 1024
+pub const OBS_PROBE_DEFAULT_MAX_STEPS: u32 = 256
+pub const OBS_REDACTED_TAG: u64 = 0x5245444143544544
+
+const OBS_CACHE_LINE_BYTES: i64 = 128
+const OBS_U64_MAX: u64 = 18446744073709551615
+
+// Counter slot layout: [state: u64, key: u64, value: i64] = 24 bytes
+const COUNTER_SLOT_BYTES: i64 = 24
+const COUNTER_HDR_BYTES: i64 = 128
+const COUNTER_STATE_EMPTY: u64 = 0
+const COUNTER_STATE_INIT: u64 = 1
+const COUNTER_STATE_READY: u64 = 2
+
+// Histogram shard layout: [count, sum, min, max, buckets[64]] = 68 * 8 = 544 -> 640 bytes (5 * 128)
+const HIST_SHARD_STRIDE: i64 = 640
+const HIST_OFF_COUNT: i64 = 0
+const HIST_OFF_SUM: i64 = 8
+const HIST_OFF_MIN: i64 = 16
+const HIST_OFF_MAX: i64 = 24
+const HIST_OFF_BUCKETS: i64 = 32
+
+// Ring global header = 128 bytes ([frozen: u64, total_dropped: u64, ...])
+// Ring shard header  = 128 bytes ([write_seq: u64, read_seq: u64, dropped: u64, ...])
+// Ring slot          = 64 bytes  ([commit_seq: u64, probe_worker: u64, kind_flags: u64, tag_hash: u64, arg0: i64, arg1: i64, ...])
+const RING_GLOBAL_HDR_BYTES: i64 = 128
+const RING_SHARD_HDR_BYTES: i64 = 128
+const RING_SLOT_BYTES: i64 = 64
+
+// Probe slot state block = 128 bytes (single cache line)
+const SLOT_BYTES: i64 = 128
+const SLOT_OFF_MODE: i64 = 0
+const SLOT_OFF_RATE: i64 = 8
+const SLOT_OFF_BUDGET_NS: i64 = 16
+const SLOT_OFF_ACTION: i64 = 24
+const SLOT_OFF_INVOCATIONS: i64 = 32
+const SLOT_OFF_SAMPLED: i64 = 40
+const SLOT_OFF_DROPPED: i64 = 48
+const SLOT_OFF_FROZEN: i64 = 56
+const SLOT_OFF_ENABLED_EPOCH: i64 = 64
+
+const SAMPLE_MODE_OFF: u64 = 0
+const SAMPLE_MODE_ALWAYS: u64 = 1
+const SAMPLE_MODE_SAMPLE: u64 = 2
+const SAMPLE_MODE_BUDGET: u64 = 3
+
+// ── Pure-Kova Sidecar Annotation Schemas (Experimental / Incubation) ──────────
+
+/// Pure-Kova sidecar annotation schema marking a user-authored eBPF probe
+/// (RFC-0031 Incubation / Experimental). Checked statically only when
+/// explicitly invoked via `kova obs check-probes` (opt-in static analysis;
+/// not activated on default `kova build`/`kova check` paths, and skipping
+/// `kova obs check-probes` provides no runtime isolation by itself — attach
+/// compiler-enforced `@no_alloc`/`@no_suspend`/`@no_io`/`@no_panic`/`@budget`
+/// contracts when compile-time enforcement is required).
+@annotation(targets: [.fn])
+pub struct obs_probe {
+    pub on: String = "",
+    pub sample_rate: u32 = 1,
+    pub max_stack_bytes: u32 = 1024,
+    pub max_steps: u32 = 256,
+}
+
+/// Pure-Kova sidecar annotation schema marking sensitive fields or types that
+/// must never leak unredacted into `ObsProbeCtx` or `ObsMap`.
+@annotation(targets: [.field, .struct])
+pub struct secret {}
+
+/// Opaque wrapper for secret text; cannot be observed unredacted by probes.
+pub struct SecretString {
+    raw: String,
+}
+
+impl SecretString {
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn new(raw: String) -> SecretString {
+        return SecretString { raw: raw }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn redacted(self) -> u64 {
+        return OBS_REDACTED_TAG
+    }
+}
+
+/// Explicit zero-alloc redaction barrier for `@obs_probe` bodies.
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+pub fn obs_redact[T](_value: T) -> u64 {
+    return OBS_REDACTED_TAG
+}
+
+// ── Internal Allocation & Math Helpers ────────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+fn next_pow2_u32(v: u32, min_v: u32, max_v: u32) -> u32 {
+    let clamped = if v < min_v { min_v } else if v > max_v { max_v } else { v }
+    let mut p: u32 = 1
+    let mut step: i64 = 0
+    while step < 31 && p < clamped {
+        p = p << 1
+        step += 1
+    }
+    return if p > max_v { max_v } else { p }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+fn align_up_128(n: i64) -> i64 {
+    return ((n + OBS_CACHE_LINE_BYTES - 1) / OBS_CACHE_LINE_BYTES) * OBS_CACHE_LINE_BYTES
+}
+
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+fn mix_u64(k: u64) -> u64 {
+    let mut x = k ^ (k >> 33)
+    x = x.wrapping_mul(0xff51afd7ed558ccd)
+    x = x ^ (x >> 33)
+    x = x.wrapping_mul(0xc4ceb9fe1a85ec53)
+    return x ^ (x >> 33)
+}
+
+@no_suspend
+@no_io
+fn alloc_zeroed_aligned_128(total_bytes: i64) -> usize {
+    let raw = __alloc_state(total_bytes + OBS_CACHE_LINE_BYTES + 8)
+    if raw == 0 { return 0 }
+    let raw_u = builtin.lossy_to[usize](raw)
+    let align_u = builtin.lossy_to[usize](OBS_CACHE_LINE_BYTES)
+    let aligned = (raw_u + 8 + (align_u - 1)) & ~(align_u - 1)
+    atomic_store_u64(aligned - 8, builtin.lossy_to[u64](raw_u), .Relaxed)
+    let words = total_bytes / 8
+    let mut i: i64 = 0
+    while i < words {
+        atomic_store_u64(aligned + builtin.lossy_to[usize](i * 8), 0, .Relaxed)
+        i += 1
+    }
+    return aligned
+}
+
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+fn free_aligned_128(base: usize) -> void {
+    if base != 0 {
+        let orig = atomic_load_u64(base - 8, .Relaxed)
+        __free_state(builtin.lossy_to[i64](orig))
+    }
+}
+
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+fn u64_addr(base: usize, offset: i64) -> usize {
+    return base + builtin.lossy_to[usize](offset)
+}
+
+/// Exact O(1) log2 bucket index in `0..63` (`0` for `0`, `1 + floor(log2(v))` clamped to `63`).
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+pub fn obs_log2_bucket(value: u64) -> u32 {
+    if value == 0 { return 0 }
+    let mut v = value
+    let mut b: u32 = 1
+    if v >= 4294967296 { v = v >> 32; b += 32 }
+    if v >= 65536 { v = v >> 16; b += 16 }
+    if v >= 256 { v = v >> 8; b += 8 }
+    if v >= 16 { v = v >> 4; b += 4 }
+    if v >= 4 { v = v >> 2; b += 2 }
+    if v >= 2 { b += 1 }
+    return if b >= 64 { 63 } else { b }
+}
+
+/// Upper bound represented by log2 bucket `idx` in `0..63`.
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+pub fn obs_log2_bucket_upper(idx: u32) -> u64 {
+    if idx == 0 { return 0 }
+    if idx >= 63 { return OBS_U64_MAX }
+    let shift = builtin.to[u64](idx)
+    let one: u64 = 1
+    return (one << shift) - 1
+}
+
+// ── 3-Axis Control Plane & Probe Context ──────────────────────────────────────
+
+/// Runtime sampling & gating axis (hot-configurable without rebuild).
+pub enum ObsSampleMode {
+    Off,
+    Always,
+    Sample(u32),
+    BudgetCapped(u64),
+}
+
+/// Action axis emitted by a probe or configured on a slot.
+pub enum ObsProbeAction {
+    Record,
+    HindsightFreeze,
+    SignalPressure,
+    Trap,
+}
+
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+fn action_to_u8(action: ObsProbeAction) -> u8 {
+    return match action {
+        ObsProbeAction.Record => 0,
+        ObsProbeAction.HindsightFreeze => 1,
+        ObsProbeAction.SignalPressure => 2,
+        ObsProbeAction.Trap => 3,
+    }
+}
+
+/// Fixed-size inline record captured inside `ObsProbeCtx`.
+pub struct ObsProbeRecord {
+    pub probe_id: u32,
+    pub worker_id: u32,
+    pub tag_hash: u64,
+    pub arg0: i64,
+    pub arg1: i64,
+    pub action: u8,
+}
+
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+fn empty_probe_record() -> ObsProbeRecord {
+    return ObsProbeRecord {
+        probe_id: 0,
+        worker_id: 0,
+        tag_hash: 0,
+        arg0: 0,
+        arg1: 0,
+        action: 0,
+    }
+}
+
+/// Stack-resident hot-path execution context passed into verified `@obs_probe` functions.
+/// Zero heap allocations, fixed inline record buffer, read-only business view boundary.
+pub struct ObsProbeCtx {
+    probe_id: u32,
+    worker_id: u32,
+    count: u32,
+    dropped_local: u32,
+    hindsight_frozen: bool,
+    pressure_level: u32,
+    records: [8]ObsProbeRecord,
+}
+
+impl ObsProbeCtx {
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn new(probe_id: u32, worker_id: u32) -> ObsProbeCtx {
+        let z = empty_probe_record()
+        return ObsProbeCtx {
+            probe_id: probe_id,
+            worker_id: worker_id,
+            count: 0,
+            dropped_local: 0,
+            hindsight_frozen: false,
+            pressure_level: 0,
+            records: [z, z, z, z, z, z, z, z],
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn probe_id(self) -> u32 { return self.probe_id }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn worker_id(self) -> u32 { return self.worker_id }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn emitted_count(self) -> u32 { return self.count }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn dropped_count(self) -> u32 { return self.dropped_local }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn is_hindsight_frozen(self) -> bool { return self.hindsight_frozen }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn pressure_level(self) -> u32 { return self.pressure_level }
+
+    /// Append a fixed-size record into the inline scratch buffer (O(1), zero-alloc).
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn emit_record(mut self, tag_hash: u64, arg0: i64, arg1: i64) -> bool {
+        let idx = builtin.to[i64](self.count)
+        if idx >= OBS_PROBE_CTX_INLINE_CAP {
+            self.dropped_local += 1
+            return false
+        }
+        self.records[idx] = ObsProbeRecord {
+            probe_id: self.probe_id,
+            worker_id: self.worker_id,
+            tag_hash: tag_hash,
+            arg0: arg0,
+            arg1: arg1,
+            action: action_to_u8(ObsProbeAction.Record),
+        }
+        self.count += 1
+        return true
+    }
+
+    /// Request a Hindsight causal window freeze without crashing the host task.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn trigger_hindsight_freeze(mut self) -> void {
+        self.hindsight_frozen = true
+    }
+
+    /// Signal runtime backpressure level to self-regulating state machines.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn signal_pressure(mut self, level: u32) -> void {
+        if level > self.pressure_level {
+            self.pressure_level = level
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn record_at(self, idx: u32) -> Option[ObsProbeRecord] {
+        if idx >= self.count { return None }
+        return Some(self.records[builtin.to[i64](idx)])
+    }
+}
+
+/// Pre-compiled static gated probe slot (RFC-0031 Q1: zero JIT, 100% AOT verified).
+/// Supports lock-free O(1) runtime sampling, kill-switch toggling, and budget gating.
+@unique
+pub struct ObsProbeSlot {
+    base: usize,
+    probe_id: u32,
+}
+
+impl ObsProbeSlot {
+    @no_suspend
+    @no_io
+    pub fn new(probe_id: u32, mode: ObsSampleMode, action: ObsProbeAction) -> ObsProbeSlot {
+        let base = alloc_zeroed_aligned_128(SLOT_BYTES)
+        let mut slot = ObsProbeSlot { base: base, probe_id: probe_id }
+        slot.set_mode(mode)
+        slot.set_action(action)
+        return move slot
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn probe_id(self) -> u32 { return self.probe_id }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn set_mode(self, mode: ObsSampleMode) -> void {
+        if self.base == 0 { return }
+        match mode {
+            ObsSampleMode.Off => {
+                atomic_store_u64(u64_addr(self.base, SLOT_OFF_MODE), SAMPLE_MODE_OFF, .Release)
+            },
+            ObsSampleMode.Always => {
+                atomic_store_u64(u64_addr(self.base, SLOT_OFF_MODE), SAMPLE_MODE_ALWAYS, .Release)
+            },
+            ObsSampleMode.Sample(rate) => {
+                let eff: u64 = if rate == 0 { 1 } else { builtin.to[u64](rate) }
+                atomic_store_u64(u64_addr(self.base, SLOT_OFF_RATE), eff, .Relaxed)
+                atomic_store_u64(u64_addr(self.base, SLOT_OFF_MODE), SAMPLE_MODE_SAMPLE, .Release)
+            },
+            ObsSampleMode.BudgetCapped(ns_budget) => {
+                atomic_store_u64(u64_addr(self.base, SLOT_OFF_BUDGET_NS), ns_budget, .Relaxed)
+                atomic_store_u64(u64_addr(self.base, SLOT_OFF_MODE), SAMPLE_MODE_BUDGET, .Release)
+            },
+        }
+        let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, SLOT_OFF_ENABLED_EPOCH), 1)
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn set_action(self, action: ObsProbeAction) -> void {
+        if self.base == 0 { return }
+        atomic_store_u64(u64_addr(self.base, SLOT_OFF_ACTION), builtin.to[u64](action_to_u8(action)), .Release)
+    }
+
+    /// Emergency zero-overhead kill-switch.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn kill_switch(self) -> void {
+        self.set_mode(ObsSampleMode.Off)
+    }
+
+    /// Hot-path O(1) gating predicate for the Trigger step of the Meta-Loop.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn should_sample(self, estimated_cost_ns: u64) -> bool {
+        if self.base == 0 { return false }
+        let mode = atomic_load_u64(u64_addr(self.base, SLOT_OFF_MODE), .Acquire)
+        if mode == SAMPLE_MODE_OFF { return false }
+        let n = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, SLOT_OFF_INVOCATIONS), 1)
+        if mode == SAMPLE_MODE_ALWAYS {
+            let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, SLOT_OFF_SAMPLED), 1)
+            return true
+        }
+        if mode == SAMPLE_MODE_SAMPLE {
+            let rate = atomic_load_u64(u64_addr(self.base, SLOT_OFF_RATE), .Relaxed)
+            let div = if rate == 0 { 1 } else { rate }
+            if (n % div) == 0 {
+                let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, SLOT_OFF_SAMPLED), 1)
+                return true
+            }
+            return false
+        }
+        // BudgetCapped: gate against configured ns budget per probe invocation.
+        let budget = atomic_load_u64(u64_addr(self.base, SLOT_OFF_BUDGET_NS), .Relaxed)
+        if estimated_cost_ns <= budget {
+            let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, SLOT_OFF_SAMPLED), 1)
+            return true
+        }
+        let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, SLOT_OFF_DROPPED), 1)
+        return false
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn record_freeze(self) -> void {
+        if self.base == 0 { return }
+        let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, SLOT_OFF_FROZEN), 1)
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn invocations(self) -> u64 {
+        if self.base == 0 { return 0 }
+        return atomic_load_u64(u64_addr(self.base, SLOT_OFF_INVOCATIONS), .Acquire)
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn sampled_hits(self) -> u64 {
+        if self.base == 0 { return 0 }
+        return atomic_load_u64(u64_addr(self.base, SLOT_OFF_SAMPLED), .Acquire)
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn dropped_budget(self) -> u64 {
+        if self.base == 0 { return 0 }
+        return atomic_load_u64(u64_addr(self.base, SLOT_OFF_DROPPED), .Acquire)
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn frozen_triggers(self) -> u64 {
+        if self.base == 0 { return 0 }
+        return atomic_load_u64(u64_addr(self.base, SLOT_OFF_FROZEN), .Acquire)
+    }
+}
+
+impl Drop for ObsProbeSlot {
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    fn drop(move self) -> void {
+        free_aligned_128(self.base)
+    }
+}
+
+// ── Per-Worker Lock-Free ObsCounterMap (eBPF PERCPU_HASH Analogue) ────────────
+
+/// Aggregated entry returned by `ObsCounterMap.snapshot` / `drain`.
+pub struct ObsCounterEntry {
+    pub key: u64,
+    pub value: i64,
+}
+
+/// Off-hot-path merged snapshot of all per-worker shards in an `ObsCounterMap`.
+pub struct ObsCounterSnapshot {
+    entries: Vec[ObsCounterEntry],
+    dropped_total: u64,
+}
+
+impl ObsCounterSnapshot {
+    pub fn len(self) -> i64 { return self.entries.len() }
+
+    pub fn dropped(self) -> u64 { return self.dropped_total }
+
+    pub fn entry_at(self, idx: i64) -> Option[ObsCounterEntry] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx])
+    }
+
+    pub fn get(self, key: u64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries[i]
+            if e.key == key { return e.value }
+            i += 1
+        }
+        return 0
+    }
+
+    pub fn total(self) -> i64 {
+        let mut acc: i64 = 0
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            acc = acc.wrapping_add(self.entries[i].value)
+            i += 1
+        }
+        return acc
+    }
+}
+
+/// Lock-free per-worker open-addressing counter map.
+/// Each worker shard is strictly 128-byte aligned to avoid cross-core cache-line bouncing.
+@unique
+pub struct ObsCounterMap {
+    base: usize,
+    shard_count: u32,
+    shard_mask: u32,
+    bucket_count: u32,
+    bucket_mask: u32,
+    shard_stride: i64,
+}
+
+impl ObsCounterMap {
+    /// Allocate a fixed-capacity per-worker counter map on the cold path.
+    @no_suspend
+    @no_io
+    pub fn new(shards: u32, buckets_per_shard: u32) -> ObsCounterMap {
+        let sc = next_pow2_u32(shards, 1, OBS_MAP_MAX_SHARDS)
+        let bc = next_pow2_u32(buckets_per_shard, 8, 4096)
+        let stride = align_up_128(builtin.to[i64](bc) * COUNTER_SLOT_BYTES)
+        let total = COUNTER_HDR_BYTES + builtin.to[i64](sc) * stride
+        let base = alloc_zeroed_aligned_128(total)
+        return ObsCounterMap {
+            base: base,
+            shard_count: sc,
+            shard_mask: sc - 1,
+            bucket_count: bc,
+            bucket_mask: bc - 1,
+            shard_stride: stride,
+        }
+    }
+
+    @no_suspend
+    @no_io
+    pub fn default() -> ObsCounterMap {
+        return ObsCounterMap.new(OBS_MAP_DEFAULT_SHARDS, OBS_COUNTER_DEFAULT_BUCKETS)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn shard_count(self) -> u32 { return self.shard_count }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn buckets_per_shard(self) -> u32 { return self.bucket_count }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn dropped(self) -> u64 {
+        if self.base == 0 { return 0 }
+        return atomic_load_u64(self.base, .Acquire)
+    }
+
+    /// Hot-path O(1) lock-free per-worker increment (`@no_alloc @no_suspend @no_io @no_panic`).
+    /// Returns `false` and increments `dropped()` if the worker's shard is full.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn inc(self, worker_id: u32, key: u64, delta: i64) -> bool {
+        if self.base == 0 { return false }
+        let shard = builtin.to[i64](worker_id & self.shard_mask)
+        let shard_base = u64_addr(self.base, COUNTER_HDR_BYTES + shard * self.shard_stride)
+        let h = mix_u64(key)
+        let mask = builtin.to[u64](self.bucket_mask)
+        let start = h & mask
+        let cap = builtin.to[i64](self.bucket_count)
+        let mut probe: i64 = 0
+        while probe < cap {
+            let slot_idx = builtin.lossy_to[i64]((start + builtin.lossy_to[u64](probe)) & mask)
+            let slot_addr = u64_addr(shard_base, slot_idx * COUNTER_SLOT_BYTES)
+            let mut state = atomic_load_u64(slot_addr, .Acquire)
+            if state == COUNTER_STATE_INIT {
+                let mut spins: i64 = 0
+                while spins < 64 && state == COUNTER_STATE_INIT {
+                    state = atomic_load_u64(slot_addr, .Acquire)
+                    spins += 1
+                }
+            }
+            if state == COUNTER_STATE_READY {
+                let stored = atomic_load_u64(u64_addr(slot_addr, 8), .Relaxed)
+                if stored == key {
+                    let _ = atomic_fetch_add_i64_ordered(u64_addr(slot_addr, 16), delta, .Relaxed)
+                    return true
+                }
+            } else if state == COUNTER_STATE_EMPTY {
+                if atomic_cmpxchg_u64_raw(slot_addr, COUNTER_STATE_EMPTY, COUNTER_STATE_INIT, 0) {
+                    atomic_store_u64(u64_addr(slot_addr, 8), key, .Relaxed)
+                    atomic_store_u64(slot_addr, COUNTER_STATE_READY, .Release)
+                    let _ = atomic_fetch_add_i64_ordered(u64_addr(slot_addr, 16), delta, .AcqRel)
+                    return true
+                }
+                // Lost race to initialize this slot; wait boundedly for INIT -> READY before deciding.
+                let mut after = atomic_load_u64(slot_addr, .Acquire)
+                let mut lspins: i64 = 0
+                while lspins < 64 && after == COUNTER_STATE_INIT {
+                    after = atomic_load_u64(slot_addr, .Acquire)
+                    lspins += 1
+                }
+                if after == COUNTER_STATE_READY {
+                    let stored = atomic_load_u64(u64_addr(slot_addr, 8), .Relaxed)
+                    if stored == key {
+                        let _ = atomic_fetch_add_i64_ordered(u64_addr(slot_addr, 16), delta, .Relaxed)
+                        return true
+                    }
+                }
+            }
+            probe += 1
+        }
+        let _ = kova_atomic_fetch_add_u64_relaxed(self.base, 1)
+        return false
+    }
+
+    /// Cold-path shard merge without resetting counters.
+    pub fn snapshot(self) -> ObsCounterSnapshot {
+        return self.collect_shards(false)
+    }
+
+    /// Cold-path lossless shard drain (atomically zeroes each shard counter as it merges).
+    pub fn drain(self) -> ObsCounterSnapshot {
+        return self.collect_shards(true)
+    }
+
+    fn collect_shards(self, reset: bool) -> ObsCounterSnapshot {
+        let mut out = Vec[ObsCounterEntry].new()
+        if self.base == 0 {
+            return ObsCounterSnapshot { entries: move out, dropped_total: 0 }
+        }
+        let drops = if reset {
+            atomic_exchange_u64(self.base, 0)
+        } else {
+            atomic_load_u64(self.base, .Acquire)
+        }
+        let sc = builtin.to[i64](self.shard_count)
+        let bc = builtin.to[i64](self.bucket_count)
+        let mut s: i64 = 0
+        while s < sc {
+            let shard_base = u64_addr(self.base, COUNTER_HDR_BYTES + s * self.shard_stride)
+            let mut b: i64 = 0
+            while b < bc {
+                let slot_addr = u64_addr(shard_base, b * COUNTER_SLOT_BYTES)
+                if atomic_load_u64(slot_addr, .Acquire) == COUNTER_STATE_READY {
+                    let k = atomic_load_u64(u64_addr(slot_addr, 8), .Relaxed)
+                    let v = if reset {
+                        atomic_exchange_i64(u64_addr(slot_addr, 16), 0)
+                    } else {
+                        atomic_load_i64(u64_addr(slot_addr, 16), .Acquire)
+                    }
+                    if v != 0 || !reset {
+                        let mut found = false
+                        let mut idx: i64 = 0
+                        while idx < out.len() {
+                            let existing = out[idx]
+                            if existing.key == k {
+                                out.set(idx, ObsCounterEntry { key: k, value: existing.value.wrapping_add(v) })
+                                found = true
+                                break
+                            }
+                            idx += 1
+                        }
+                        if !found {
+                            out.push(ObsCounterEntry { key: k, value: v })
+                        }
+                    }
+                }
+                b += 1
+            }
+            s += 1
+        }
+        return ObsCounterSnapshot { entries: move out, dropped_total: drops }
+    }
+}
+
+impl Drop for ObsCounterMap {
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    fn drop(move self) -> void {
+        free_aligned_128(self.base)
+    }
+}
+
+// ── Per-Worker Lock-Free ObsHistMap (Log2 Histogram — eBPF PERCPU_ARRAY) ──────
+
+/// Merged histogram snapshot across all workers.
+pub struct ObsHistSnapshot {
+    total_count: u64,
+    total_sum: u64,
+    min_val: u64,
+    max_val: u64,
+    buckets: [64]u64,
+}
+
+impl ObsHistSnapshot {
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn count(self) -> u64 { return self.total_count }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn sum(self) -> u64 { return self.total_sum }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn min(self) -> u64 {
+        return if self.total_count == 0 || self.min_val == OBS_U64_MAX { 0 } else { self.min_val }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn max(self) -> u64 { return self.max_val }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn bucket(self, idx: u32) -> u64 {
+        if idx >= 64 { return 0 }
+        return self.buckets[builtin.to[i64](idx)]
+    }
+
+    /// Estimate quantile upper bound for `permille` in `0..1000` (e.g. 500=p50, 990=p99).
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn quantile_upper(self, permille: u32) -> u64 {
+        if self.total_count == 0 { return 0 }
+        let p = if permille > 1000 { 1000 } else { permille }
+        let p_u64 = builtin.to[u64](p)
+        let q = self.total_count / 1000
+        let r = self.total_count % 1000
+        let target = q.wrapping_mul(p_u64).wrapping_add((r * p_u64 + 999) / 1000)
+        let need = if target == 0 { 1 } else { target }
+        let mut seen: u64 = 0
+        let mut i: i64 = 0
+        while i < OBS_HIST_BUCKETS {
+            seen += self.buckets[i]
+            if seen >= need {
+                return obs_log2_bucket_upper(builtin.lossy_to[u32](i))
+            }
+            i += 1
+        }
+        return self.max_val
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn p50(self) -> u64 { return self.quantile_upper(500) }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn p95(self) -> u64 { return self.quantile_upper(950) }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn p99(self) -> u64 { return self.quantile_upper(990) }
+}
+
+/// Wait-free per-worker log2 histogram map (64 buckets per strictly 128-byte aligned shard).
+@unique
+pub struct ObsHistMap {
+    base: usize,
+    shard_count: u32,
+    shard_mask: u32,
+}
+
+impl ObsHistMap {
+    @no_suspend
+    @no_io
+    pub fn new(shards: u32) -> ObsHistMap {
+        let sc = next_pow2_u32(shards, 1, OBS_MAP_MAX_SHARDS)
+        let total = builtin.to[i64](sc) * HIST_SHARD_STRIDE
+        let base = alloc_zeroed_aligned_128(total)
+        if base != 0 {
+            let mut s: i64 = 0
+            while s < builtin.to[i64](sc) {
+                let sb = u64_addr(base, s * HIST_SHARD_STRIDE)
+                atomic_store_u64(u64_addr(sb, HIST_OFF_MIN), OBS_U64_MAX, .Relaxed)
+                s += 1
+            }
+        }
+        return ObsHistMap {
+            base: base,
+            shard_count: sc,
+            shard_mask: sc - 1,
+        }
+    }
+
+    @no_suspend
+    @no_io
+    pub fn default() -> ObsHistMap {
+        return ObsHistMap.new(OBS_MAP_DEFAULT_SHARDS)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn shard_count(self) -> u32 { return self.shard_count }
+
+    /// Hot-path O(1) wait-free log2 observation (`@no_alloc @no_suspend @no_io @no_panic`).
+    /// Publishes buckets/sum/min/max BEFORE releasing `count` so concurrent readers
+    /// observing `count > 0` never see an uninitialized `min == OBS_U64_MAX`.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn record(self, worker_id: u32, value: u64) -> void {
+        if self.base == 0 { return }
+        let shard = builtin.to[i64](worker_id & self.shard_mask)
+        let sb = u64_addr(self.base, shard * HIST_SHARD_STRIDE)
+        let b = builtin.to[i64](obs_log2_bucket(value))
+        let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(sb, HIST_OFF_BUCKETS + b * 8), 1)
+        let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(sb, HIST_OFF_SUM), value)
+        let _ = atomic_fetch_min_u64(u64_addr(sb, HIST_OFF_MIN), value)
+        let _ = atomic_fetch_max_u64(u64_addr(sb, HIST_OFF_MAX), value)
+        let _ = atomic_fetch_add_u64(u64_addr(sb, HIST_OFF_COUNT), 1)
+    }
+
+    /// Cold-path shard merge without resetting buckets.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn snapshot(self) -> ObsHistSnapshot {
+        return self.collect_shards(false)
+    }
+
+    /// Cold-path lossless shard drain (atomically exchanges each shard counter to 0).
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn drain(self) -> ObsHistSnapshot {
+        return self.collect_shards(true)
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    fn collect_shards(self, reset: bool) -> ObsHistSnapshot {
+        let mut snap = ObsHistSnapshot {
+            total_count: 0,
+            total_sum: 0,
+            min_val: OBS_U64_MAX,
+            max_val: 0,
+            buckets: [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        }
+        if self.base == 0 { return snap }
+        let sc = builtin.to[i64](self.shard_count)
+        let mut s: i64 = 0
+        while s < sc {
+            let sb = u64_addr(self.base, s * HIST_SHARD_STRIDE)
+            let c = if reset {
+                atomic_exchange_u64(u64_addr(sb, HIST_OFF_COUNT), 0)
+            } else {
+                atomic_load_u64(u64_addr(sb, HIST_OFF_COUNT), .Acquire)
+            }
+            let sm = if reset {
+                atomic_exchange_u64(u64_addr(sb, HIST_OFF_SUM), 0)
+            } else {
+                atomic_load_u64(u64_addr(sb, HIST_OFF_SUM), .Acquire)
+            }
+            let mn = if reset {
+                atomic_exchange_u64(u64_addr(sb, HIST_OFF_MIN), OBS_U64_MAX)
+            } else {
+                atomic_load_u64(u64_addr(sb, HIST_OFF_MIN), .Acquire)
+            }
+            let mx = if reset {
+                atomic_exchange_u64(u64_addr(sb, HIST_OFF_MAX), 0)
+            } else {
+                atomic_load_u64(u64_addr(sb, HIST_OFF_MAX), .Acquire)
+            }
+            snap.total_count = snap.total_count.wrapping_add(c)
+            snap.total_sum = snap.total_sum.wrapping_add(sm)
+            if c > 0 && mn != OBS_U64_MAX && mn < snap.min_val { snap.min_val = mn }
+            if mx > snap.max_val { snap.max_val = mx }
+            let mut b: i64 = 0
+            while b < OBS_HIST_BUCKETS {
+                let addr = u64_addr(sb, HIST_OFF_BUCKETS + b * 8)
+                let bc = if reset {
+                    atomic_exchange_u64(addr, 0)
+                } else {
+                    atomic_load_u64(addr, .Acquire)
+                }
+                snap.buckets[b] += bc
+                b += 1
+            }
+            s += 1
+        }
+        return snap
+    }
+}
+
+impl Drop for ObsHistMap {
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    fn drop(move self) -> void {
+        free_aligned_128(self.base)
+    }
+}
+
+// ── Per-Worker Lock-Free ObsRingMap (Fixed Ring + Hindsight Freeze) ───────────
+
+/// Fixed-size causal record stored inside `ObsRingMap`.
+pub struct ObsRingEntry {
+    pub seq: u64,
+    pub probe_id: u32,
+    pub worker_id: u32,
+    pub kind: u32,
+    pub tag_hash: u64,
+    pub arg0: i64,
+    pub arg1: i64,
+}
+
+/// Off-hot-path merged snapshot or frozen Hindsight slice from `ObsRingMap`.
+pub struct ObsRingSnapshot {
+    entries: Vec[ObsRingEntry],
+    dropped_total: u64,
+    frozen: bool,
+}
+
+impl ObsRingSnapshot {
+    pub fn len(self) -> i64 { return self.entries.len() }
+
+    pub fn dropped(self) -> u64 { return self.dropped_total }
+
+    pub fn is_frozen(self) -> bool { return self.frozen }
+
+    pub fn entry_at(self, idx: i64) -> Option[ObsRingEntry] {
+        if idx < 0 || idx >= self.entries.len() { return None }
+        return Some(self.entries[idx])
+    }
+}
+
+/// Lock-free per-worker fixed-capacity ring buffer with drop-oldest overflow
+/// accounting and instant Hindsight anomaly freeze (RFC-0031 Q2).
+/// Single-writer-per-shard invariant: callers pass each worker thread's distinct
+/// `worker_id` in `0..shard_count`; shards are strictly 128-byte aligned.
+@unique
+pub struct ObsRingMap {
+    base: usize,
+    shard_count: u32,
+    shard_mask: u32,
+    capacity: u32,
+    cap_mask: u32,
+    shard_stride: i64,
+}
+
+impl ObsRingMap {
+    @no_suspend
+    @no_io
+    pub fn new(shards: u32, capacity_per_shard: u32) -> ObsRingMap {
+        let sc = next_pow2_u32(shards, 1, OBS_MAP_MAX_SHARDS)
+        let cap = next_pow2_u32(capacity_per_shard, 4, 4096)
+        let stride = align_up_128(RING_SHARD_HDR_BYTES + builtin.to[i64](cap) * RING_SLOT_BYTES)
+        let total = RING_GLOBAL_HDR_BYTES + builtin.to[i64](sc) * stride
+        let base = alloc_zeroed_aligned_128(total)
+        return ObsRingMap {
+            base: base,
+            shard_count: sc,
+            shard_mask: sc - 1,
+            capacity: cap,
+            cap_mask: cap - 1,
+            shard_stride: stride,
+        }
+    }
+
+    @no_suspend
+    @no_io
+    pub fn default() -> ObsRingMap {
+        return ObsRingMap.new(OBS_MAP_DEFAULT_SHARDS, OBS_RING_DEFAULT_CAPACITY)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn shard_count(self) -> u32 { return self.shard_count }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn capacity_per_shard(self) -> u32 { return self.capacity }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn is_frozen(self) -> bool {
+        if self.base == 0 { return false }
+        return atomic_load_u64(self.base, .Acquire) != 0
+    }
+
+    /// Freeze all shards immediately so the anomaly tail window is preserved.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn trigger_freeze(self) -> void {
+        if self.base == 0 { return }
+        atomic_store_u64(self.base, 1, .Release)
+    }
+
+    /// Resume recording after exporting a frozen Hindsight slice.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn unfreeze(self) -> void {
+        if self.base == 0 { return }
+        atomic_store_u64(self.base, 0, .Release)
+    }
+
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn dropped(self) -> u64 {
+        if self.base == 0 { return 0 }
+        let mut total = atomic_load_u64(u64_addr(self.base, 8), .Acquire)
+        let sc = builtin.to[i64](self.shard_count)
+        let mut s: i64 = 0
+        while s < sc {
+            let sb = u64_addr(self.base, RING_GLOBAL_HDR_BYTES + s * self.shard_stride)
+            total += atomic_load_u64(u64_addr(sb, 16), .Acquire)
+            s += 1
+        }
+        return total
+    }
+
+    /// Hot-path O(1) lock-free per-worker ring append (`@no_alloc @no_suspend @no_io @no_panic`).
+    /// Returns the monotonic sequence number (>0), or `0` if currently Hindsight-frozen.
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    pub fn push(self, worker_id: u32, probe_id: u32, kind: u32,
+                tag_hash: u64, arg0: i64, arg1: i64) -> u64 {
+        if self.base == 0 { return 0 }
+        if atomic_load_u64(self.base, .Acquire) != 0 {
+            let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(self.base, 8), 1)
+            return 0
+        }
+        let shard = builtin.to[i64](worker_id & self.shard_mask)
+        let sb = u64_addr(self.base, RING_GLOBAL_HDR_BYTES + shard * self.shard_stride)
+        let seq = atomic_fetch_add_u64(sb, 1) + 1
+        let read_seq = atomic_load_u64(u64_addr(sb, 8), .Acquire)
+        let cap_u64 = builtin.to[u64](self.capacity)
+        if seq > cap_u64 && (seq - cap_u64) > read_seq {
+            let _ = kova_atomic_fetch_add_u64_relaxed(u64_addr(sb, 16), 1)
+        }
+        let slot_idx = builtin.lossy_to[i64]((seq - 1) & builtin.to[u64](self.cap_mask))
+        let slot_addr = u64_addr(sb, RING_SHARD_HDR_BYTES + slot_idx * RING_SLOT_BYTES)
+        // Seqlock write protocol (ARM64-safe):
+        // 1. Clear commit_seq = 0, then AcqRel fence so payload stores cannot reorder before it.
+        // 2. Write payload fields.
+        // 3. Store commit_seq = seq with Release so payload stores are visible before commit.
+        atomic_store_u64(slot_addr, 0, .Relaxed)
+        atomic_fence_acq_rel()
+        let pw = (builtin.to[u64](probe_id) << 32) | builtin.to[u64](worker_id)
+        atomic_store_u64(u64_addr(slot_addr, 8), pw, .Relaxed)
+        atomic_store_u64(u64_addr(slot_addr, 16), builtin.to[u64](kind), .Relaxed)
+        atomic_store_u64(u64_addr(slot_addr, 24), tag_hash, .Relaxed)
+        atomic_store_i64(u64_addr(slot_addr, 32), arg0, .Relaxed)
+        atomic_store_i64(u64_addr(slot_addr, 40), arg1, .Relaxed)
+        atomic_store_u64(slot_addr, seq, .Release)
+        return seq
+    }
+
+    /// Cold-path non-destructive snapshot of retained ring entries across all workers.
+    pub fn snapshot(self) -> ObsRingSnapshot {
+        return self.collect_shards(false)
+    }
+
+    /// Cold-path drain advancing each shard's `read_seq` watermark.
+    pub fn drain(self) -> ObsRingSnapshot {
+        return self.collect_shards(true)
+    }
+
+    /// Atomically freeze the ring and capture the Hindsight Causal Slice window.
+    pub fn freeze_snapshot(self) -> ObsRingSnapshot {
+        self.trigger_freeze()
+        return self.collect_shards(false)
+    }
+
+    fn collect_shards(self, advance_read: bool) -> ObsRingSnapshot {
+        let mut out = Vec[ObsRingEntry].new()
+        if self.base == 0 {
+            return ObsRingSnapshot { entries: move out, dropped_total: 0, frozen: false }
+        }
+        let is_frz = atomic_load_u64(self.base, .Acquire) != 0
+        let mut total_drops = atomic_load_u64(u64_addr(self.base, 8), .Acquire)
+        let sc = builtin.to[i64](self.shard_count)
+        let cap_u64 = builtin.to[u64](self.capacity)
+        let mask = builtin.to[u64](self.cap_mask)
+        let mut s: i64 = 0
+        while s < sc {
+            let sb = u64_addr(self.base, RING_GLOBAL_HDR_BYTES + s * self.shard_stride)
+            let write_seq = atomic_load_u64(sb, .Acquire)
+            let read_seq = atomic_load_u64(u64_addr(sb, 8), .Acquire)
+            total_drops += atomic_load_u64(u64_addr(sb, 16), .Acquire)
+            let oldest = if write_seq > cap_u64 { write_seq - cap_u64 } else { 0 }
+            let start_seq = if read_seq > oldest { read_seq } else { oldest }
+            let mut contiguous_committed = start_seq
+            let mut hit_gap = false
+            let mut cur = start_seq + 1
+            while cur <= write_seq {
+                let slot_idx = builtin.lossy_to[i64]((cur - 1) & mask)
+                let slot_addr = u64_addr(sb, RING_SHARD_HDR_BYTES + slot_idx * RING_SLOT_BYTES)
+                let seq_before = atomic_load_u64(slot_addr, .Acquire)
+                let mut committed = false
+                if seq_before == cur {
+                    let pw = atomic_load_u64(u64_addr(slot_addr, 8), .Relaxed)
+                    let kd = atomic_load_u64(u64_addr(slot_addr, 16), .Relaxed)
+                    let th = atomic_load_u64(u64_addr(slot_addr, 24), .Relaxed)
+                    let a0 = atomic_load_i64(u64_addr(slot_addr, 32), .Relaxed)
+                    let a1 = atomic_load_i64(u64_addr(slot_addr, 40), .Relaxed)
+                    // Seqlock read barrier (ARM64-safe): prevent payload loads reordering after seq_after.
+                    atomic_fence_acq_rel()
+                    let seq_after = atomic_load_u64(slot_addr, .Acquire)
+                    if seq_after == cur {
+                        committed = true
+                        out.push(ObsRingEntry {
+                            seq: cur,
+                            probe_id: builtin.lossy_to[u32](pw >> 32),
+                            worker_id: builtin.lossy_to[u32](pw & 4294967295),
+                            kind: builtin.lossy_to[u32](kd),
+                            tag_hash: th,
+                            arg0: a0,
+                            arg1: a1,
+                        })
+                    }
+                }
+                if committed && !hit_gap {
+                    contiguous_committed = cur
+                } else {
+                    hit_gap = true
+                }
+                cur += 1
+            }
+            // Advance read_seq monotonically only up to the last contiguous committed seq
+            // so in-flight writes are never silently skipped and concurrent drains never regress.
+            if advance_read && contiguous_committed > read_seq {
+                let _ = atomic_fetch_max_u64(u64_addr(sb, 8), contiguous_committed)
+            }
+            s += 1
+        }
+        return ObsRingSnapshot {
+            entries: move out,
+            dropped_total: total_drops,
+            frozen: is_frz,
+        }
+    }
+}
+
+impl Drop for ObsRingMap {
+    @no_alloc
+    @no_suspend
+    @no_io
+    @no_panic
+    fn drop(move self) -> void {
+        free_aligned_128(self.base)
+    }
+}
+
+// ── 5-Step Meta-Loop Feedback Policy ──────────────────────────────────────────
+
+/// Closed-loop feedback thresholds translating exported `ObsMap` snapshots back
+/// into 3-axis control-plane adjustments (`Trigger -> Capture -> Filter/Map -> Export -> Feedback`).
+pub struct ObsFeedbackPolicy {
+    pub p99_elevate_ns: u64,
+    pub p99_freeze_ns: u64,
+    pub elevated_sample_rate: u32,
+    pub normal_sample_rate: u32,
+    pub drop_throttle_threshold: u64,
+}
+
+pub struct ObsFeedbackDecision {
+    pub next_mode: ObsSampleMode,
+    pub trigger_freeze: bool,
+    pub pressure_level: u32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+pub fn obs_evaluate_feedback(hist: ObsHistSnapshot, dropped_events: u64,
+                             policy: ObsFeedbackPolicy) -> ObsFeedbackDecision {
+    if policy.drop_throttle_threshold > 0 && dropped_events >= policy.drop_throttle_threshold {
+        let rate = if policy.normal_sample_rate < 4 { 4 }
+            else if policy.normal_sample_rate >= 2147483648 { 4294967295 }
+            else { policy.normal_sample_rate * 2 }
+        return ObsFeedbackDecision {
+            next_mode: ObsSampleMode.Sample(rate),
+            trigger_freeze: false,
+            pressure_level: 2,
+        }
+    }
+    let p99 = hist.p99()
+    if policy.p99_freeze_ns > 0 && p99 >= policy.p99_freeze_ns {
+        return ObsFeedbackDecision {
+            next_mode: ObsSampleMode.Always,
+            trigger_freeze: true,
+            pressure_level: 3,
+        }
+    }
+    if policy.p99_elevate_ns > 0 && p99 >= policy.p99_elevate_ns {
+        let rate = if policy.elevated_sample_rate == 0 { 1 } else { policy.elevated_sample_rate }
+        return ObsFeedbackDecision {
+            next_mode: ObsSampleMode.Sample(rate),
+            trigger_freeze: false,
+            pressure_level: 1,
+        }
+    }
+    let rate = if policy.normal_sample_rate == 0 { 1 } else { policy.normal_sample_rate }
+    return ObsFeedbackDecision {
+        next_mode: ObsSampleMode.Sample(rate),
+        trigger_freeze: false,
+        pressure_level: 0,
+    }
+}
