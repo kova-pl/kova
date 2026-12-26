@@ -1444,6 +1444,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1899_retry
         kova_kov1897_outcomes
         kova_kov1897_channel
+        kova_kov1966_channel
         kova_kov1699_string_snapshot_conformance
         kova_kov1699_string_snapshot_vs_borrowed_view
         kova_contract_ir_wdvc_kov1690
