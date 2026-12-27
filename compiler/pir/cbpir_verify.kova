@@ -17,7 +17,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_NOP, CBPIR_OP_BOX_OP, CBPIR_BOX_FREE,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
-    CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
+    CBPIR_OP_AGGREGATE, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
     CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_EXPR_STMT, CBPIR_OP_FN_ADDR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
     CBPIR_OP_SELECT_WAIT, CBPIR_OP_SIZEOF, CBPIR_OP_ALIGNOF,
@@ -26,10 +26,11 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
     CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_I32, CBPIR_TY_OPT, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE,
-    CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
-    CBPIR_XTAG_BINDING, CBPIR_XTAG_VALUE,
+    CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT, CBPIR_TY_VOID,
+    CBPIR_TYF_TRANSPARENT,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
     cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
-    cbpir_read_func, cbpir_read_global, cbpir_read_inst, cbpir_read_pod,
+    cbpir_read_field, cbpir_read_func, cbpir_read_global, cbpir_read_inst, cbpir_read_pod,
     cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type, cbpir_validate_blob,
     CbpirType,
 }
@@ -86,6 +87,99 @@ fn ver_box_free_val_id(blob: DomainBytes, op0: u32, op1: u32, ext_count: i64) ->
     let tag = cbpir_read_extra_u32(blob, ver_u32(es)) catch { return CBPIR_NONE }
     if tag != CBPIR_XTAG_VALUE { return CBPIR_NONE }
     return cbpir_read_extra_u32(blob, ver_u32(es + 1)) catch { CBPIR_NONE }
+}
+
+fn ver_sym_keys_equal(blob: DomainBytes, lhs: u32, rhs: u32) -> bool {
+    if lhs == rhs { return true }
+    let ls = cbpir_read_sym_str(blob, lhs) catch { return false }
+    let rs = cbpir_read_sym_str(blob, rhs) catch { return false }
+    return ls == rs
+}
+
+fn ver_aggregate_semantic_hole(blob: DomainBytes, ins: CbpirInst, ext_count: i64) -> bool {
+    let t = cbpir_read_type(blob, ins.type_id) catch { return true }
+    if t.kind != CBPIR_TY_STRUCT || (t.flags & CBPIR_TYF_TRANSPARENT) != 0 { return false }
+    let fstart = ver_i64(t.extra_start)
+    let fld_dir = cbpir_read_section_dir(blob, 3) catch { return true }
+    let fld_end = ver_u64_to_i64(fld_dir.count)
+    let flen = ver_i64(t.extra_len)
+    if fstart < 0 || fstart + flen > fld_end { return true }
+    if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+        if ins.op1 < 1 || ver_i64(ins.op0) + ver_i64(ins.op1) > ext_count { return true }
+        let seen = DomainSet[u32].create()
+        defer seen.drop()
+        let mut nonvoid_fields: i64 = 0
+        let mut nf: i64 = 0
+        while nf < flen {
+            let ft = cbpir_read_field(blob, ver_u32(fstart + nf)) catch { return true }
+            if ft.type_id != CBPIR_TY_VOID { nonvoid_fields += 1 }
+            nf += 1
+        }
+        let mut value_count: i64 = 0
+        let mut field_seen: i64 = 0
+        let mut pending_key: u32 = CBPIR_NONE
+        let mut at = ver_i64(ins.op0)
+        while at < ver_i64(ins.op0) + ver_i64(ins.op1) {
+            let tag = cbpir_read_extra_u32(blob, ver_u32(at)) catch { return true }
+            let stride = if tag == CBPIR_XTAG_BINDING { 3 } else if tag == CBPIR_XTAG_SYM { 2 } else { 2 }
+            if at + stride > ver_i64(ins.op0) + ver_i64(ins.op1) { return true }
+            if tag == CBPIR_XTAG_SYM {
+                if pending_key != CBPIR_NONE { return true }
+                pending_key = cbpir_read_extra_u32(blob, ver_u32(at + 1)) catch { return true }
+                at += 2
+                continue
+            }
+            if tag == CBPIR_XTAG_VALUE && pending_key != CBPIR_NONE {
+                let key = pending_key
+                pending_key = CBPIR_NONE
+                let vid = cbpir_read_extra_u32(blob, ver_u32(at + 1)) catch { return true }
+                let mut sf: i64 = 0
+                let mut matched = false
+                while sf < flen {
+                    let ft = cbpir_read_field(blob, ver_u32(fstart + sf)) catch { return true }
+                    if ver_sym_keys_equal(blob, ft.name_sym, key) {
+                        if ft.type_id != CBPIR_TY_VOID && vid == CBPIR_NONE { return true }
+                        if !seen.insert(ft.name_sym) { return true }
+                        matched = true
+                        break
+                    }
+                    sf += 1
+                }
+                if !matched { return true }
+                value_count += 1
+                field_seen += 1
+                if field_seen != value_count { return true }
+                at += 2
+                continue
+            }
+            if tag == CBPIR_XTAG_BINDING {
+                at += 3
+                continue
+            }
+            if tag == CBPIR_XTAG_VALUE {
+                let vid = cbpir_read_extra_u32(blob, ver_u32(at + 1)) catch { return true }
+                if value_count >= flen { return true }
+                let ft = cbpir_read_field(blob, ver_u32(fstart + value_count)) catch { return true }
+                if ft.type_id != CBPIR_TY_VOID && vid == CBPIR_NONE { return true }
+                if !seen.insert(ft.name_sym) { return true }
+                value_count += 1
+                at += 2
+                field_seen += 1
+                continue
+            }
+            return true
+        }
+        return value_count != nonvoid_fields
+    }
+    if ver_i64(ins.op1) != flen || ver_i64(ins.op0) + flen > ext_count { return true }
+    let mut fi: i64 = 0
+    while fi < flen {
+        let ft = cbpir_read_field(blob, ver_u32(fstart + fi)) catch { return true }
+        let vid = cbpir_read_extra_u32(blob, ver_u32(ver_i64(ins.op0) + fi)) catch { return true }
+        if ft.type_id != CBPIR_TY_VOID && vid == CBPIR_NONE { return true }
+        fi += 1
+    }
+    return false
 }
 
 pub fn cbpir_storage_name(opcode: u16, flags: u16, op2: u32) -> String {
@@ -768,6 +862,10 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
             if ins.opcode == CBPIR_OP_CONST {
                 if ver_i64(ins.op0) >= cst_count {
                     rep = ver_add_err(rep, "cbpir_verify: CONST op0 out of ConstTab bounds")
+                }
+            } else if ins.opcode == CBPIR_OP_AGGREGATE {
+                if ver_aggregate_semantic_hole(blob, ins, ext_count) {
+                    rep = ver_add_err(rep, "cbpir_verify: AGGREGATE leaves a semantic field unfilled")
                 }
             } else if ins.opcode == CBPIR_OP_EXPR_STMT {
                 rep = ver_verify_expr_stmt(blob, rep, ins.op0, ins.op1, ext_count, mut pod_val_idx)

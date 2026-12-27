@@ -813,9 +813,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa_val(fctx, inst_local, as_stmt, v, out);
     };
     auto record_omitted_field = [&](uint32_t type_id) {
-        auto* value = types_.is_void(type_id) ? nullptr : make_default_value(builder_, types_, type_id, err);
-        record_ssa({value, type_id, 0});
-        return err.empty();
+        err = "cbpir: AGGREGATE field has no semantic value (type_id=" + std::to_string(type_id) + ")";
+        return false;
     };
     switch (ins.opcode) {
     case CBPIR_OP_AGGREGATE: {
@@ -851,13 +850,11 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (large_agg) {
                 PirPlace slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
                 if (!slot.ptr) return false;
-                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
-                emit_store_val(fctx, initial, slot.ptr, slot.align);
                 auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
                 for (uint32_t i = 0; i < ins.op1; ++i) {
                     PirVal fv{};
                     if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
-                    if (!fv.v) continue;
+                    if (!fv.v) { err = "cbpir: AGGREGATE operand has no semantic value"; return false; }
                     auto* ep = builder_.CreateInBoundsGEP(
                         agg_ty, slot.ptr, {llvm::ConstantInt::get(i32_ty, 0), llvm::ConstantInt::get(i32_ty, i)});
                     const uint64_t falign = std::max<uint64_t>(
@@ -868,11 +865,12 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 return true;
             }
             // Generic non-struct aggregate
-            llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
+            llvm::Value* acc = nullptr;
             for (uint32_t i = 0; i < ins.op1; ++i) {
                 PirVal fv{};
                 if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
-                if (fv.v) acc = builder_.CreateInsertValue(acc, fv.v, {i});
+                if (!fv.v) { err = "cbpir: AGGREGATE operand has no semantic value"; return false; }
+                acc = builder_.CreateInsertValue(acc, fv.v, {i});
             }
             record_ssa({acc, ins.type_id, 0});
             return true;
@@ -887,17 +885,18 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                                 ins.op1 != sinfo->fields.size());
         PirPlace slot{};
         llvm::Value* acc = nullptr;
-        std::vector<uint8_t> written;
+        const std::string_view type_name = aggregate_type ? view_.sym_str(aggregate_type->name_sym) : std::string_view{};
+        const bool repr_holes = type_name.starts_with("$closure_env_") || type_name.ends_with("$Frame");
+        std::vector<uint8_t> written(sinfo->fields.size(), 0u);
         if (large_agg) {
             slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
             if (!slot.ptr) return false;
-            written.resize(sinfo->fields.size(), 0u);
         } else {
-            acc = make_default_value(builder_, types_, ins.type_id, err);
-            if (!acc) return fail_null(err, "make_default_value", ins.type_id);
+            acc = repr_holes ? llvm::Constant::getNullValue(agg_ty) : llvm::PoisonValue::get(agg_ty);
         }
         auto store_field = [&](size_t fi, llvm::Value* val) {
             const auto& f = sinfo->fields[fi];
+            written[fi] = 1u;
             if (large_agg) {
                 auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
                 llvm::SmallVector<llvm::Value*, 3> idx{llvm::ConstantInt::get(i32_ty, 0)};
@@ -906,7 +905,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 auto* fptr = builder_.CreateInBoundsGEP(agg_ty, slot.ptr, idx);
                 const auto align = field_access_align(mod_.getDataLayout(), fptr, val->getType());
                 emit_store_val(fctx, val, fptr, align.value());
-                written[fi] = 1u;
             } else {
                 llvm::SmallVector<unsigned, 2> path;
                 if (f.custom_layout) path.push_back(0u);
@@ -919,8 +917,18 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (f.omitted_zst || types_.is_void(f.type_id)) return true;
             PirVal coerced{};
             if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
-            if (coerced.v) store_field(fi, coerced.v);
+            if (!coerced.v) {
+                err = "cbpir: AGGREGATE field has no semantic value (type_id=" + std::to_string(f.type_id) +
+                      ", field=" + std::string(f.name) + ")";
+                return false;
+            }
+            store_field(fi, coerced.v);
             return true;
+        };
+        auto field_index = [&](std::string_view key) -> size_t {
+            for (size_t fi = 0; fi < sinfo->fields.size(); ++fi)
+                if (sinfo->fields[fi].name == key) return fi;
+            return sinfo->fields.size();
         };
         if (is_tagged) {
             std::vector<TaggedArg> targs;
@@ -930,30 +938,52 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 if (!key.empty() && key.back() == '=') key.remove_suffix(1);
                 PirVal fv{};
                 if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
-                for (size_t fi = 0; fi < sinfo->fields.size(); ++fi) {
-                    if (sinfo->fields[fi].name == key) {
-                        if (!set_field(fi, fv)) return false;
-                        break;
-                    }
-                }
+                const size_t fi = field_index(key);
+                if (fi == sinfo->fields.size()) { err = "cbpir: AGGREGATE field name not found"; return false; }
+                if (!set_field(fi, fv)) return false;
             }
         } else {
             for (uint32_t i = 0; i < ins.op1 && i < sinfo->fields.size(); ++i) {
                 const uint32_t vid = view_.extra_u32[ins.op0 + i];
+                if (vid == CBPIR_NONE && !sinfo->fields[i].omitted_zst && !types_.is_void(sinfo->fields[i].type_id))
+                    if (!repr_holes) {
+                        const auto* ft = types_.raw_type(sinfo->fields[i].type_id);
+                        std::string fkind = ft ? std::to_string(ft->kind) : "null";
+                        std::string packet;
+                        for (uint32_t pi = 0; pi < ins.op1; ++pi) {
+                            if (pi) packet += ",";
+                            packet += std::to_string(view_.extra_u32[ins.op0 + pi]);
+                        }
+                        err = "cbpir: AGGREGATE field has no semantic value (type=" +
+                              std::string(view_.sym_str(aggregate_type->name_sym)) + ", index=" +
+                              std::to_string(i) + ", count=" + std::to_string(ins.op1) + ", fields=" +
+                              std::to_string(sinfo->fields.size()) + ", type_id=" +
+                              std::to_string(sinfo->fields[i].type_id) + ", field=" +
+                              std::string(sinfo->fields[i].name) + ", fkind=" + fkind +
+                              ", omitted_zst=" + std::to_string(sinfo->fields[i].omitted_zst) +
+                              ", flags=0x" + std::to_string(ins.flags) + ", op0=" + std::to_string(ins.op0) +
+                              ", packet=" + packet + ")";
+                        return false;
+                    }
                 if (vid == CBPIR_NONE) continue;
                 PirVal fv{};
                 if (!eval_val(fctx, vid, fv, err)) return false;
                 if (!set_field(i, fv)) return false;
             }
+            if (ins.op1 != sinfo->fields.size()) {
+                err = "cbpir: AGGREGATE field count mismatch";
+                return false;
+            }
         }
         if (large_agg) {
-            // Default only omitted fields so fully written aggregates need no initial memset.
             for (size_t fi = 0; fi < written.size(); ++fi) {
                 const auto type_id = sinfo->fields[fi].type_id;
-                if (written[fi] || sinfo->fields[fi].omitted_zst || types_.is_void(type_id)) continue;
-                auto* def = make_default_value(builder_, types_, type_id, err);
-                if (!def) return fail_null(err, "make_default_value", type_id);
-                store_field(fi, def);
+                if (!written[fi] && !sinfo->fields[fi].omitted_zst && !types_.is_void(type_id)) {
+                    if (!repr_holes) return record_omitted_field(type_id);
+                    auto* def = make_default_value(builder_, types_, type_id, err);
+                    if (!def) return fail_null(err, "make_default_value", type_id);
+                    store_field(fi, def);
+                }
             }
             acc = builder_.CreateAlignedLoad(agg_ty, slot.ptr, llvm::Align(slot.align));
         }
@@ -967,6 +997,11 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         const auto* sinfo = types_.get_struct_fields(ins.type_id, err);
         if (!sinfo) return false;
         llvm::Type* sty = types_.get_type(ins.type_id, err);
+        auto spread_field_index = [&](std::string_view key) -> size_t {
+            for (size_t fi = 0; fi < sinfo->fields.size(); ++fi)
+                if (sinfo->fields[fi].name == key) return fi;
+            return sinfo->fields.size();
+        };
         if (is_large_agg_type(sty)) {
             PirPlace slot = alloc_local(fctx, ins.type_id, err, "spread.tmp");
             if (!slot.ptr) return false;
@@ -976,60 +1011,56 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 if (!eval_val(fctx, targs[i].payload, base, err)) return false;
                 emit_store_val(fctx, base.v, slot.ptr, slot.align);
                 ++i;
-            } else {
-                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
-                emit_store_val(fctx, initial, slot.ptr, slot.align);
-            }
+            } else { err = "cbpir: STRUCT_SPREAD requires an explicit base"; return false; }
             auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
             while (i + 1u < targs.size()) {
                 std::string_view key = view_.sym_str(targs[i].payload);
                 if (!key.empty() && key.back() == '=') key.remove_suffix(1);
                 PirVal fv{};
                 if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
-                for (const auto& f : sinfo->fields) {
-                    if (f.name == key) {
-                        if (f.omitted_zst) break;
+                const size_t fi = spread_field_index(key);
+                if (fi == sinfo->fields.size()) { err = "cbpir: STRUCT_SPREAD field name not found"; return false; }
+                const auto& f = sinfo->fields[fi];
+                if (!f.omitted_zst) {
                         PirVal coerced{};
                         if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
-                        if (!coerced.v) break;
+                        if (!coerced.v) { err = "cbpir: STRUCT_SPREAD field has no semantic value"; return false; }
                         llvm::SmallVector<llvm::Value*, 3> idx{llvm::ConstantInt::get(i32_ty, 0)};
                         if (f.custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
                         idx.push_back(llvm::ConstantInt::get(i32_ty, f.phys_index));
                         auto* fptr = builder_.CreateInBoundsGEP(sty, slot.ptr, idx);
                         const auto align = field_access_align(mod_.getDataLayout(), fptr, coerced.v->getType());
                         emit_store_val(fctx, coerced.v, fptr, align.value());
-                        break;
-                    }
                 }
                 i += 2u;
             }
             record_ssa({builder_.CreateAlignedLoad(sty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
             return true;
         }
-        llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
+        llvm::Value* acc = nullptr;
         size_t i = 1u;
         if ((ins.flags & CBPIR_IF_AUX_A) == 0u && i < targs.size() && targs[i].tag == CBPIR_XTAG_VALUE) {
             PirVal base{};
             if (!eval_val(fctx, targs[i].payload, base, err)) return false;
             acc = base.v;
             ++i;
-        }
+        } else { err = "cbpir: STRUCT_SPREAD requires an explicit base"; return false; }
         while (i + 1u < targs.size()) {
             std::string_view key = view_.sym_str(targs[i].payload);
             if (!key.empty() && key.back() == '=') key.remove_suffix(1);
             PirVal fv{};
             if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
-            for (const auto& f : sinfo->fields) {
-                if (f.name == key) {
-                    if (f.omitted_zst) break;
+            const size_t fi = spread_field_index(key);
+            if (fi == sinfo->fields.size()) { err = "cbpir: STRUCT_SPREAD field name not found"; return false; }
+            const auto& f = sinfo->fields[fi];
+            if (!f.omitted_zst) {
                     PirVal coerced{};
                     if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                     llvm::SmallVector<unsigned, 2> path;
                     if (f.custom_layout) path.push_back(0u);
                     path.push_back(f.phys_index);
-                    if (coerced.v) acc = builder_.CreateInsertValue(acc, coerced.v, path);
-                    break;
-                }
+                    if (!coerced.v) { err = "cbpir: STRUCT_SPREAD field has no semantic value"; return false; }
+                    acc = builder_.CreateInsertValue(acc, coerced.v, path);
             }
             i += 2u;
         }
