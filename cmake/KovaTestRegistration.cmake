@@ -416,6 +416,7 @@ foreach(_suite IN ITEMS
     llvm_zero_ll_bootstrap
     kov1794_const_match
     kov2035_numeric_typing
+    kov2039_strict_numeric
     kov1796_sync_hof_recursion
     obs_export_lifecycle_and_redaction)
     add_test(NAME kova_${_suite}
@@ -425,6 +426,7 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
+set_property(TEST kova_kov2039_strict_numeric APPEND PROPERTY ENVIRONMENT "KOV2039_LIVE=1")
 # Each RSS fixture has its own compiler invocation budget. Run the two most
 # expensive fixtures separately so their cumulative time cannot exhaust the
 # suite's CTest deadline.
