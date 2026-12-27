@@ -518,6 +518,332 @@ class TestKovaVerifyZ3(unittest.TestCase):
                     cpayload = json.loads(cres.stdout)
                     self.assertEqual(cpayload["status"], "failed", f"{cname}: {cpayload}")
 
+    def test_loop_invariant_lexical_scoping_shadowing_and_sibling_blocks(self) -> None:
+        if not self.z3:
+            self.skipTest("z3 not installed in environment")
+        cases = [
+            (
+                "sibling_blocks_same_name_same_type",
+                "package main\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn two_loops_same_name(n: i64) -> i64 {\n"
+                "    let mut s: i64 = 0\n"
+                "    {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "        while i < n { s = s + 1; i = i + 1 }\n"
+                "    }\n"
+                "    {\n"
+                "        let mut i: i64 = 100\n"
+                "        while i < 100 { i = i + 1 }\n"
+                "    }\n"
+                "    return s\n"
+                "}\n",
+            ),
+            (
+                "subsequent_block_and_body_same_name_diff_type",
+                "package main\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn loop_shadow_diff_type(n: i64) -> i64 {\n"
+                "    let mut s: i64 = 0\n"
+                "    {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "        while i < n {\n"
+                "            s = s + 1\n"
+                "            i = i + 1\n"
+                "            {\n"
+                "                let i: bool = true\n"
+                "                if !i { s = s + 0 }\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    {\n"
+                "        let i: bool = true\n"
+                "        if !i { s = 0 }\n"
+                "    }\n"
+                "    return s\n"
+                "}\n",
+            ),
+            (
+                "inner_block_shadows_outer_variable",
+                "package main\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn inner_shadows_outer(n: i64) -> i64 {\n"
+                "    let mut i: i64 = 100\n"
+                "    let mut s: i64 = 0\n"
+                "    {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "        while i < n { s = s + 1; i = i + 1 }\n"
+                "    }\n"
+                "    if i < 0 { return 0 }\n"
+                "    return s\n"
+                "}\n",
+            ),
+            (
+                "struct_lit_and_array_repeat_alongside_loop_invariant",
+                "package main\n"
+                "pub struct Single { pub a: i64 }\n"
+                "pub struct Pair { pub a: i64, pub b: i64 }\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn struct_and_repeat(n: i64) -> i64 {\n"
+                "    let s1 = Single { a: n }\n"
+                "    let p = Pair {\n"
+                "        a: s1.a,\n"
+                "        b: {\n"
+                "            let mut i: i64 = 0\n"
+                "            let mut acc: i64 = 0\n"
+                "            @loop_invariant(i >= 0 && i <= n && acc == i)\n"
+                "            while i < n { acc = acc + 1; i = i + 1 }\n"
+                "            acc\n"
+                "        },\n"
+                "    }\n"
+                "    let rep8 = [\n"
+                "        {\n"
+                "            let mut j: i64 = 0\n"
+                "            let mut c: i64 = 0\n"
+                "            @loop_invariant(j >= 0 && j <= n && c == j)\n"
+                "            while j < n { c = c + 1; j = j + 1 }\n"
+                "            c\n"
+                "        }; 8\n"
+                "    ]\n"
+                "    let rep2 = [0; 2]\n"
+                "    if rep8[0] == p.b && rep2[0] == 0 { return p.b }\n"
+                "    return 0\n"
+                "}\n",
+            ),
+            (
+                "closure_param_enum_ctor_and_subslice_alongside_loop_invariant",
+                "package main\n"
+                "pub enum Val {\n"
+                "    Empty,\n"
+                "    One(i64),\n"
+                "    Two(i64, i64),\n"
+                "}\n"
+                "fn helper_constructs(n: i64) -> i64 {\n"
+                "    let flip = |n: bool| -> bool { return !n }\n"
+                "    let bump = |n: i64| -> i64 { return n + 100 }\n"
+                "    let _unused_b = flip\n"
+                "    let _unused_i = bump\n"
+                "    let _e0 = Val.Empty\n"
+                "    let _e1 = Val.One({\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    })\n"
+                "    let _e2 = Val.Two(1, {\n"
+                "        let mut j: i64 = 0\n"
+                "        @loop_invariant(j >= 0 && j <= n)\n"
+                "        while j < n { j = j + 1 }\n"
+                "        j\n"
+                "    })\n"
+                "    let arr = [10, 20, 30, 40]\n"
+                "    let _sub = arr[0..{\n"
+                "        let mut k: i64 = 0\n"
+                "        @loop_invariant(k >= 0 && k <= n)\n"
+                "        while k < n { k = k + 1 }\n"
+                "        k\n"
+                "    }]\n"
+                "    return n\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn verified_loop_with_siblings(n: i64) -> i64 {\n"
+                "    let mut i: i64 = 0\n"
+                "    let mut s: i64 = 0\n"
+                "    @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "    while i < n { s = s + 1; i = i + 1 }\n"
+                "    return s\n"
+                "}\n",
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix="kova-verify-scope-") as tmp:
+            for name, src in cases:
+                with self.subTest(case=name):
+                    p = Path(tmp) / f"{name}.kova"
+                    p.write_text(src, encoding="utf-8")
+                    res = self.run_kova(["verify", "--json", "--solver", self.z3, str(p)])
+                    self.assertEqual(res.returncode, 0, f"{name}: stdout={res.stdout}\nstderr={res.stderr}")
+                    payload = json.loads(res.stdout)
+                    self.assertEqual(payload["status"], "proved", f"{name}: {payload}")
+
+    def test_loop_invariant_walker_descends_into_expr_forms_and_isolates_closure_params(self) -> None:
+        if not self.z3:
+            self.skipTest("z3 not installed in environment")
+        neg_cases = [
+            (
+                "struct_lit_field_walked",
+                "package main\n"
+                "pub struct Pair { pub a: i64, pub b: i64 }\n"
+                "fn f(n: i64) -> Pair {\n"
+                "    return Pair {\n"
+                "        a: 1,\n"
+                "        b: {\n"
+                "            let mut i: i64 = 0\n"
+                "            @loop_invariant(123)\n"
+                "            while i < n { i = i + 1 }\n"
+                "            i\n"
+                "        },\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "array_repeat_value_walked",
+                "package main\n"
+                "fn f(n: i64) -> i64 {\n"
+                "    let rep = [\n"
+                "        {\n"
+                "            let mut i: i64 = 0\n"
+                "            @loop_invariant(123)\n"
+                "            while i < n { i = i + 1 }\n"
+                "            i\n"
+                "        }; 8\n"
+                "    ]\n"
+                "    return rep[0]\n"
+                "}\n",
+            ),
+            (
+                "enum_ctor_single_payload_walked",
+                "package main\n"
+                "pub enum Val { One(i64), Two(i64, i64) }\n"
+                "fn f(n: i64) -> Val {\n"
+                "    return Val.One({\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(123)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    })\n"
+                "}\n",
+            ),
+            (
+                "enum_ctor_multi_payload_walked",
+                "package main\n"
+                "pub enum Val { One(i64), Two(i64, i64) }\n"
+                "fn f(n: i64) -> Val {\n"
+                "    return Val.Two(1, {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(123)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    })\n"
+                "}\n",
+            ),
+            (
+                "subslice_end_expr_walked",
+                "package main\n"
+                "fn f(n: i64) -> i64 {\n"
+                "    let arr = [10, 20, 30, 40]\n"
+                "    let sub = arr[0..{\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(123)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    }]\n"
+                "    return sub.len()\n"
+                "}\n",
+            ),
+            (
+                "closure_bool_param_does_not_shadow_fn_i64_param",
+                "package main\n"
+                "fn f(n: i64) -> i64 {\n"
+                "    let flip = |n: bool| -> bool { return !n }\n"
+                "    let _u = flip\n"
+                "    let mut i: i64 = 0\n"
+                "    @loop_invariant(n)\n"
+                "    while i < n { i = i + 1 }\n"
+                "    return i\n"
+                "}\n",
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix="kova-verify-walk-neg-") as tmp:
+            for name, src in neg_cases:
+                with self.subTest(case=name):
+                    p = Path(tmp) / f"{name}.kova"
+                    p.write_text(src, encoding="utf-8")
+                    res = self.run_kova(["verify", "--json", "--solver", self.z3, str(p)])
+                    self.assertEqual(res.returncode, 2, f"{name}: stdout={res.stdout}\nstderr={res.stderr}")
+                    combined = res.stdout + res.stderr
+                    self.assertIn(
+                        "@loop_invariant contract expression must have type `bool`",
+                        combined,
+                        f"{name}: {combined}",
+                    )
+
+    def test_verify_upstream_diamond_reverse_import_and_mismatched_pkg_name(self) -> None:
+        if not self.z3:
+            self.skipTest("z3 not installed in environment")
+        with tempfile.TemporaryDirectory(prefix="kova-verify-deps-") as tmp:
+            root = Path(tmp)
+            # Case 1: Diamond / reverse BFS order: main imports b then a; a imports b.
+            d1 = root / "diamond"
+            d1.mkdir()
+            (d1 / "b.kova").write_text(
+                "package b\n"
+                "pub struct Boxed { pub v: i64 }\n",
+                encoding="utf-8",
+            )
+            (d1 / "a.kova").write_text(
+                "package a\n"
+                "import b.{Boxed}\n"
+                "pub struct Wrap { pub inner: Boxed }\n",
+                encoding="utf-8",
+            )
+            m1 = d1 / "main.kova"
+            m1.write_text(
+                "package main\n"
+                "import b.{Boxed}\n"
+                "import a.{Wrap}\n"
+                "@requires(x >= 0 && x < 1000)\n"
+                "@ensures(r => r == x + 1)\n"
+                "fn check_diamond(x: i64) -> i64 {\n"
+                "    let w = Wrap { inner: Boxed { v: x } }\n"
+                "    return w.inner.v + 1\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r1 = self.run_kova(["verify", "--json", "--solver", self.z3, str(m1)])
+            self.assertEqual(r1.returncode, 0, f"diamond: stdout={r1.stdout}\nstderr={r1.stderr}")
+            p1 = json.loads(r1.stdout)
+            self.assertEqual(p1["status"], "proved", p1)
+
+            # Case 2: Import path differs from declared package name (sub/util.kova -> package my_util).
+            d2 = root / "mismatch"
+            (d2 / "sub").mkdir(parents=True)
+            (d2 / "sub" / "util.kova").write_text(
+                "package my_util\n"
+                "pub struct Tag { pub id: i64 }\n",
+                encoding="utf-8",
+            )
+            (d2 / "mid.kova").write_text(
+                "package mid\n"
+                "import sub.util.{Tag}\n"
+                "pub struct Holder { pub t: Tag }\n",
+                encoding="utf-8",
+            )
+            m2 = d2 / "main.kova"
+            m2.write_text(
+                "package main\n"
+                "import sub.util.{Tag}\n"
+                "import mid.{Holder}\n"
+                "@requires(x >= 0 && x < 1000)\n"
+                "@ensures(r => r == x + 2)\n"
+                "fn check_mismatch(x: i64) -> i64 {\n"
+                "    let h = Holder { t: Tag { id: x } }\n"
+                "    return h.t.id + 2\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r2 = self.run_kova(["verify", "--json", "--solver", self.z3, str(m2)])
+            self.assertEqual(r2.returncode, 0, f"mismatch: stdout={r2.stdout}\nstderr={r2.stderr}")
+            p2 = json.loads(r2.stdout)
+            self.assertEqual(p2["status"], "proved", p2)
+
 
 if __name__ == "__main__":
     unittest.main()

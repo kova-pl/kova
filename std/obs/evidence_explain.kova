@@ -1,0 +1,1189 @@
+//! RFC-0046 / RFC-0031 / KOV-1888: OBS `why` & `diff` Evidence Explanation Engine.
+//!
+//! Builds directly on `#949`'s `std.obs.causal_graph` event identity (`BuildIdentity`,
+//! `CausalKey`, `RecordedCausalEvent`, `correlate_causal_recording`) and post-commit
+//! wait-chain records without depending on eBPF probes.
+//!
+//! Hard Honesty & Traceability Invariants:
+//! 1. Complete causal chain -> `ExplanationClass.ConfirmedCausal` (`"confirmed_causal"`,
+//!    high confidence) with exact verified links.
+//! 2. Missing wakeup / broken edge / dropped range -> distinguishes `Candidate`
+//!    (corroborated partial holder/blocker) vs `Unknown` (`UNKNOWN`); NEVER fabricates
+//!    a `ConfirmedCausal` edge.
+//! 3. Clock / timestamp drift (negative causal delta or inconsistent clock domain) ->
+//!    `ClockDriftDegraded` with explicit drift flags & downgraded confidence (`"low"`),
+//!    NEVER claiming `ConfirmedCausal`.
+//! 4. Incompatible build or schema/registry versions -> `diff_obs_evidence` REFUSES and
+//!    forbids producing deterministic numeric deltas (`compatible = false`,
+//!    `numeric_delta_emitted = false`, `"delta": null`).
+//! 5. Every explanation item carries a traceable `EvidenceRef` jumping back to the exact
+//!    event ID / span ID / wait-chain record / bundle slice.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.evidence_explain
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.obs.causal_graph.{
+    BuildIdentity, CausalCorrelationReport, CausalEdgeKind, CausalGapReason,
+    CausalKey, DomainId, ObsEventKind, ObsEventRecord, RecordedCausalEvent,
+    SourceLocEntry, SourceResolutionStatus, TaskId, WaitWakeOp,
+    causal_gap_reason_name, correlate_causal_recording, event_kind_name,
+    event_op_name, source_resolution_name, wait_wake_op_code,
+}
+
+/// Canonical evidence schema version aligned with KOBS v2 recordings.
+pub const OBS_EVIDENCE_SCHEMA_V2: u32 = 2
+pub const OBS_EVIDENCE_REGISTRY_V2: u32 = 2
+
+/// Classification of an evidence-backed explanation or comparison.
+@repr(.u8)
+pub enum ExplanationClass {
+    ConfirmedCausal,
+    Candidate,
+    ClockDriftDegraded,
+    Unknown,
+    Incompatible,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn explanation_class_name(cls: ExplanationClass) -> String {
+    return match cls {
+        ExplanationClass.ConfirmedCausal => "confirmed_causal",
+        ExplanationClass.Candidate => "candidate",
+        ExplanationClass.ClockDriftDegraded => "clock_drift_degraded",
+        ExplanationClass.Unknown => "unknown",
+        ExplanationClass.Incompatible => "incompatible",
+    }
+}
+
+/// Confidence level assigned to an explanation or diff.
+@repr(.u8)
+pub enum ConfidenceLevel {
+    High,
+    Medium,
+    Low,
+    None,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn confidence_level_name(conf: ConfidenceLevel) -> String {
+    return match conf {
+        ConfidenceLevel.High => "high",
+        ConfidenceLevel.Medium => "medium",
+        ConfidenceLevel.Low => "low",
+        ConfidenceLevel.None => "none",
+    }
+}
+
+/// Source record kind for a traceable evidence reference.
+@repr(.u8)
+pub enum EvidenceRefKind {
+    EventRecord,
+    SpanRecord,
+    WaitChainRecord,
+    BundleSlice,
+    GapRecord,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn evidence_ref_kind_name(kind: EvidenceRefKind) -> String {
+    return match kind {
+        EvidenceRefKind.EventRecord => "event_record",
+        EvidenceRefKind.SpanRecord => "span_record",
+        EvidenceRefKind.WaitChainRecord => "wait_chain_record",
+        EvidenceRefKind.BundleSlice => "bundle_slice",
+        EvidenceRefKind.GapRecord => "gap_record",
+    }
+}
+
+/// Traceable jump-back reference linking every explanation item to raw evidence.
+pub struct EvidenceRef {
+    pub ref_kind: EvidenceRefKind,
+    pub bundle_id: String,
+    pub build_id: String,
+    pub event_id: u64,
+    pub span_id: u64,
+    pub task_id: TaskId,
+    pub resource_id: u64,
+    pub resource_gen: u64,
+    pub worker_id: u32,
+    pub site_id: u32,
+    pub source_loc: String,
+    pub symbol: String,
+}
+
+impl EvidenceRef {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_traceable(self) -> bool {
+        return self.bundle_id != "" && (self.event_id != 0 || self.span_id != 0 || self.resource_id != 0 || self.ref_kind == EvidenceRefKind.BundleSlice)
+    }
+}
+
+/// One traceable causal/candidate/gap/drift item in a `why` or `diff` report.
+pub struct ExplanationItem {
+    pub item_id: String,
+    pub classification: ExplanationClass,
+    pub confidence: ConfidenceLevel,
+    pub role: String,
+    pub summary: String,
+    pub evidence_ref: EvidenceRef,
+    pub peer_event_id: u64,
+    pub drift_ns: i64,
+}
+
+/// Input bundle describing a wait/stall scenario recording for `kova obs why`.
+pub struct WhyScenarioInput {
+    pub bundle_id: String,
+    pub schema_version: u32,
+    pub registry_version: u32,
+    pub build: BuildIdentity,
+    pub target_task: TaskId,
+    pub dropped_events: u64,
+    pub clock_domain_consistent: bool,
+    pub max_allowed_drift_ns: i64,
+}
+
+/// Structured evidence explanation report produced by `explain_obs_why`.
+@unique
+pub struct ObsWhyReport {
+    pub bundle_id: String,
+    pub build_id: String,
+    pub schema_version: u32,
+    pub target_task: TaskId,
+    pub classification: ExplanationClass,
+    pub confidence: ConfidenceLevel,
+    pub coverage: String,
+    pub root_blocker_task: TaskId,
+    pub wait_duration_ns: i64,
+    pub wait_duration_valid: bool,
+    pub missing_wakeup: bool,
+    pub broken_edges: u64,
+    pub dropped_events: u64,
+    pub clock_drift_detected: bool,
+    pub clock_drift_ns: i64,
+    pub reused_resource_rejections: u64,
+    pub wall_clock_fabricated_edges: u64,
+    pub items: Vec[ExplanationItem],
+}
+
+impl ObsWhyReport {
+    pub fn all_items_traceable(self) -> bool {
+        let slice = self.items.as_slice()
+        if slice.len() == 0 {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if !slice[i].evidence_ref.is_traceable() {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    pub fn has_role(self, role: String) -> bool {
+        let slice = self.items.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].role == role {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+impl Drop for ObsWhyReport {
+    fn drop(move self) -> void {
+        let ObsWhyReport { items: move items, .. } = move self
+        items.drop()
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_wait_begin_event(ev: RecordedCausalEvent) -> bool {
+    return match ev.record.kind {
+        ObsEventKind.WaitWake => {
+            ev.record.op == wait_wake_op_code(WaitWakeOp.WaitBegin) ||
+                ev.record.op == wait_wake_op_code(WaitWakeOp.LockContended) ||
+                ev.record.op == wait_wake_op_code(WaitWakeOp.ChannelBlock) ||
+                ev.record.op == wait_wake_op_code(WaitWakeOp.IoWait)
+        },
+        _ => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_wake_event(ev: RecordedCausalEvent) -> bool {
+    return match ev.record.kind {
+        ObsEventKind.WaitWake => ev.record.op == wait_wake_op_code(WaitWakeOp.Wake),
+        _ => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_lock_acquire_event(ev: RecordedCausalEvent) -> bool {
+    return match ev.record.kind {
+        ObsEventKind.WaitWake => ev.record.op == wait_wake_op_code(WaitWakeOp.LockAcquire),
+        _ => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_lock_release_event(ev: RecordedCausalEvent) -> bool {
+    return match ev.record.kind {
+        ObsEventKind.WaitWake => ev.record.op == wait_wake_op_code(WaitWakeOp.LockRelease),
+        _ => false,
+    }
+}
+
+fn find_event_index(events: []RecordedCausalEvent, event_id: u64) -> i64 {
+    let mut i: i64 = 0
+    while i < events.len() {
+        if events[i].event_id == event_id {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn make_event_ref(
+    bundle_id: String,
+    ev: RecordedCausalEvent,
+    ref_kind: EvidenceRefKind,
+    report: CausalCorrelationReport,
+) -> EvidenceRef {
+    let mut loc = ""
+    let mut sym = ""
+    if let Some(node) = report.find_node(ev.event_id) {
+        if source_resolution_name(node.resolution) == "resolved" {
+            loc = f"{node.file}:{node.line}"
+            sym = node.symbol
+        }
+    }
+    return EvidenceRef {
+        ref_kind: ref_kind,
+        bundle_id: bundle_id,
+        build_id: ev.build_id,
+        event_id: ev.event_id,
+        span_id: ev.record.span_id,
+        task_id: ev.record.task_id,
+        resource_id: ev.resource_id,
+        resource_gen: ev.resource_gen,
+        worker_id: ev.worker_id,
+        site_id: ev.record.site_id,
+        source_loc: loc,
+        symbol: sym,
+    }
+}
+
+fn signed_tick_delta(from_ns: u64, to_ns: u64) -> i64 {
+    if to_ns >= from_ns {
+        return builtin.lossy_to[i64](to_ns - from_ns)
+    }
+    return -builtin.lossy_to[i64](from_ns - to_ns)
+}
+
+/// Explain why `input.target_task` waited or stalled from recorded causal events.
+///
+/// Covers:
+/// - Complete causal chain -> `ConfirmedCausal` (`high` confidence)
+/// - Missing wakeup / broken edge -> `Candidate` (when holder/blocker corroborated) vs `Unknown`
+/// - Clock / timestamp drift -> `ClockDriftDegraded` (`low` confidence)
+/// Every emitted item carries a traceable `EvidenceRef`.
+pub fn explain_obs_why(
+    input: WhyScenarioInput,
+    events: []RecordedCausalEvent,
+    symbols: []SourceLocEntry,
+) -> ObsWhyReport {
+    let mut corr = correlate_causal_recording(events, symbols)
+    let mut items = Vec[ExplanationItem].new()
+    let mut clock_drift = !input.clock_domain_consistent
+    let mut worst_drift_ns: i64 = 0
+    let mut missing_wakeup = false
+    let mut broken_edges: u64 = 0
+    let mut wait_duration_ns: i64 = 0
+    let mut wait_duration_valid = false
+    let mut root_blocker = TaskId.root()
+
+    // 1. Check sequential same-worker timestamp monotonicity (even when events arrive out-of-order in the slice).
+    let mut ei: i64 = 0
+    while ei < events.len() {
+        let ev = events[ei]
+        let mut ej: i64 = 0
+        while ej < events.len() {
+            if ej != ei {
+                let later = events[ej]
+                if later.worker_id == ev.worker_id && later.arrival_order > ev.arrival_order &&
+                    later.record.mono_ns < ev.record.mono_ns {
+                    let drift = signed_tick_delta(ev.record.mono_ns, later.record.mono_ns)
+                    clock_drift = true
+                    if drift < worst_drift_ns {
+                        worst_drift_ns = drift
+                    }
+                }
+            }
+            ej += 1
+        }
+        ei += 1
+    }
+
+    // 2. Check all verified causal edges for backward timestamps (clock drift).
+    let edge_count = corr.edges.len()
+    let mut ed_i: i64 = 0
+    while ed_i < edge_count {
+        let edge = corr.edges.index_get(ed_i)
+        let from_idx = find_event_index(events, edge.from_event_id)
+        let to_idx = find_event_index(events, edge.to_event_id)
+        if from_idx >= 0 && to_idx >= 0 {
+            let delta = signed_tick_delta(events[from_idx].record.mono_ns, events[to_idx].record.mono_ns)
+            if delta < -input.max_allowed_drift_ns {
+                clock_drift = true
+                if delta < worst_drift_ns {
+                    worst_drift_ns = delta
+                }
+                let eref = make_event_ref(
+                    input.bundle_id,
+                    events[to_idx],
+                    EvidenceRefKind.WaitChainRecord,
+                    corr,
+                )
+                items.push(ExplanationItem {
+                    item_id: f"drift-{edge.from_event_id}-{edge.to_event_id}",
+                    classification: ExplanationClass.ClockDriftDegraded,
+                    confidence: ConfidenceLevel.Low,
+                    role: "clock_drift",
+                    summary: f"causal timestamp regressed by {delta}ns between event {edge.from_event_id} and {edge.to_event_id}",
+                    evidence_ref: eref,
+                    peer_event_id: edge.from_event_id,
+                    drift_ns: delta,
+                })
+            }
+        }
+        ed_i += 1
+    }
+
+    if !input.clock_domain_consistent && items.len() == 0 {
+        items.push(ExplanationItem {
+            item_id: "drift-clock-domain",
+            classification: ExplanationClass.ClockDriftDegraded,
+            confidence: ConfidenceLevel.Low,
+            role: "clock_drift",
+            summary: "cross-worker clock domain inconsistency flagged on capture bundle",
+            evidence_ref: EvidenceRef {
+                ref_kind: EvidenceRefKind.BundleSlice,
+                bundle_id: input.bundle_id,
+                build_id: input.build.build_id,
+                event_id: 0,
+                span_id: 0,
+                task_id: input.target_task,
+                resource_id: 0,
+                resource_gen: 0,
+                worker_id: 0,
+                site_id: 0,
+                source_loc: "",
+                symbol: "",
+            },
+            peer_event_id: 0,
+            drift_ns: 0,
+        })
+    }
+
+    // 3. Locate primary wait-begin event for target_task under input.build.build_id.
+    //    Priority: latest UNRESOLVED (active stuck) wait > latest drifted wait > latest completed wait,
+    //    so an earlier completed wait (gen=1) never hides a subsequent stuck wait (gen=2).
+    let mut best_unresolved_idx: i64 = -1
+    let mut best_unresolved_order: u64 = 0
+    let mut best_drifted_idx: i64 = -1
+    let mut best_drifted_order: u64 = 0
+    let mut best_any_idx: i64 = -1
+    let mut best_any_order: u64 = 0
+    let mut i: i64 = 0
+    while i < events.len() {
+        let ev = events[i]
+        if ev.build_id == input.build.build_id &&
+            ev.record.task_id.raw == input.target_task.raw &&
+            is_wait_begin_event(ev) {
+            let mut matched_wake_idx: i64 = -1
+            let mut wi: i64 = 0
+            while wi < corr.edges.len() {
+                let e = corr.edges.index_get(wi)
+                let is_w2w = match e.edge_kind {
+                    CausalEdgeKind.WaitToWake => true,
+                    _ => false,
+                }
+                if is_w2w && e.from_event_id == ev.event_id {
+                    matched_wake_idx = find_event_index(events, e.to_event_id)
+                    break
+                }
+                wi += 1
+            }
+            if matched_wake_idx < 0 {
+                if best_unresolved_idx < 0 || ev.arrival_order >= best_unresolved_order {
+                    best_unresolved_idx = i
+                    best_unresolved_order = ev.arrival_order
+                }
+            } else {
+                let d = signed_tick_delta(ev.record.mono_ns, events[matched_wake_idx].record.mono_ns)
+                if d < -input.max_allowed_drift_ns {
+                    if best_drifted_idx < 0 || ev.arrival_order >= best_drifted_order {
+                        best_drifted_idx = i
+                        best_drifted_order = ev.arrival_order
+                    }
+                }
+            }
+            if best_any_idx < 0 || ev.arrival_order >= best_any_order {
+                best_any_idx = i
+                best_any_order = ev.arrival_order
+            }
+        }
+        i += 1
+    }
+    let wait_idx: i64 = if best_unresolved_idx >= 0 {
+        best_unresolved_idx
+    } else if best_drifted_idx >= 0 {
+        best_drifted_idx
+    } else {
+        best_any_idx
+    }
+
+    // 4. Record any correlation gaps relevant to target_task.
+    let gap_count = corr.gaps.len()
+    let mut gi: i64 = 0
+    while gi < gap_count {
+        let g = corr.gaps.index_get(gi)
+        if g.task_id.raw == input.target_task.raw || g.build_id != input.build.build_id {
+            broken_edges += 1
+            let gidx = find_event_index(events, g.child_event_id)
+            let eref = if gidx >= 0 {
+                make_event_ref(
+                    input.bundle_id,
+                    events[gidx],
+                    EvidenceRefKind.GapRecord,
+                    corr,
+                )
+            } else {
+                EvidenceRef {
+                    ref_kind: EvidenceRefKind.GapRecord,
+                    bundle_id: input.bundle_id,
+                    build_id: g.build_id,
+                    event_id: g.child_event_id,
+                    span_id: 0,
+                    task_id: g.task_id,
+                    resource_id: g.expected_parent_id,
+                    resource_gen: g.resource_gen,
+                    worker_id: 0,
+                    site_id: 0,
+                    source_loc: "",
+                    symbol: "",
+                }
+            }
+            items.push(ExplanationItem {
+                item_id: f"gap-{g.child_event_id}",
+                classification: ExplanationClass.Unknown,
+                confidence: ConfidenceLevel.Low,
+                role: causal_gap_reason_name(g.reason),
+                summary: f"broken causal edge ({causal_gap_reason_name(g.reason)}) for event {g.child_event_id} expecting {g.expected_parent_id}",
+                evidence_ref: eref,
+                peer_event_id: g.expected_parent_id,
+                drift_ns: 0,
+            })
+        }
+        gi += 1
+    }
+
+    let mut overall_class = ExplanationClass.Unknown
+    let mut overall_conf = ConfidenceLevel.Low
+    let mut coverage = if input.dropped_events == 0 { "complete" } else { "partial" }
+
+    if wait_idx >= 0 {
+        let wait_ev = events[wait_idx]
+        // Find verified WaitToWake edge from wait_ev.event_id (strict identity correlation from #949!).
+        let mut wake_idx: i64 = -1
+        let mut wi: i64 = 0
+        while wi < corr.edges.len() {
+            let e = corr.edges.index_get(wi)
+            let is_w2w = match e.edge_kind {
+                CausalEdgeKind.WaitToWake => true,
+                _ => false,
+            }
+            if is_w2w && e.from_event_id == wait_ev.event_id {
+                wake_idx = find_event_index(events, e.to_event_id)
+                break
+            }
+            wi += 1
+        }
+
+        // Look for active corroborated lock/resource holder matching strict (build_id, domain_id, resource_id, resource_gen).
+        // Ignore future acquires (after wait_ev) and holders that already released before wait_ev.
+        let mut holder_idx: i64 = -1
+        let mut best_acq_order: u64 = 0
+        let mut hi: i64 = 0
+        while hi < events.len() {
+            let cand = events[hi]
+            if cand.build_id == wait_ev.build_id &&
+                cand.record.domain_id.raw == wait_ev.record.domain_id.raw &&
+                cand.resource_id == wait_ev.resource_id &&
+                cand.resource_gen == wait_ev.resource_gen &&
+                wait_ev.resource_id != 0 &&
+                is_lock_acquire_event(cand) &&
+                cand.record.task_id.raw != wait_ev.record.task_id.raw &&
+                cand.arrival_order <= wait_ev.arrival_order {
+                // Verify this holder did not already release the lock before wait_ev.
+                let mut released_prior = false
+                let mut rj: i64 = 0
+                while rj < events.len() {
+                    let rel = events[rj]
+                    if rel.build_id == cand.build_id &&
+                        rel.record.domain_id.raw == cand.record.domain_id.raw &&
+                        rel.resource_id == cand.resource_id &&
+                        rel.resource_gen == cand.resource_gen &&
+                        rel.record.task_id.raw == cand.record.task_id.raw &&
+                        is_lock_release_event(rel) &&
+                        rel.arrival_order > cand.arrival_order &&
+                        rel.arrival_order < wait_ev.arrival_order {
+                        released_prior = true
+                        break
+                    }
+                    rj += 1
+                }
+                if !released_prior && (holder_idx < 0 || cand.arrival_order >= best_acq_order) {
+                    holder_idx = hi
+                    best_acq_order = cand.arrival_order
+                }
+            }
+            hi += 1
+        }
+
+        // Look for lock release by holder on same (build_id, domain_id, resource_id, resource_gen) after acquire.
+        let mut release_idx: i64 = -1
+        if holder_idx >= 0 {
+            let holder_ev = events[holder_idx]
+            let mut ri: i64 = 0
+            while ri < events.len() {
+                let cand = events[ri]
+                if cand.build_id == holder_ev.build_id &&
+                    cand.record.domain_id.raw == holder_ev.record.domain_id.raw &&
+                    cand.resource_id == holder_ev.resource_id &&
+                    cand.resource_gen == holder_ev.resource_gen &&
+                    cand.record.task_id.raw == holder_ev.record.task_id.raw &&
+                    is_lock_release_event(cand) &&
+                    cand.arrival_order > holder_ev.arrival_order {
+                    release_idx = ri
+                    break
+                }
+                ri += 1
+            }
+        }
+
+        if wake_idx >= 0 {
+            let wake_ev = events[wake_idx]
+            let delta = signed_tick_delta(wait_ev.record.mono_ns, wake_ev.record.mono_ns)
+            if delta < -input.max_allowed_drift_ns {
+                clock_drift = true
+                if delta < worst_drift_ns {
+                    worst_drift_ns = delta
+                }
+            } else if !clock_drift {
+                wait_duration_ns = delta
+                wait_duration_valid = true
+            }
+
+            // Also verify wait_ev -> wake_ev reported duration vs timestamp skew when non-zero.
+            if wake_ev.record.arg1 > 0 && delta >= 0 {
+                let reported = builtin.lossy_to[i64](wake_ev.record.arg1)
+                let skew = if reported > delta { reported - delta } else { delta - reported }
+                if skew > input.max_allowed_drift_ns {
+                    clock_drift = true
+                    if -skew < worst_drift_ns {
+                        worst_drift_ns = -skew
+                    }
+                    let dref = make_event_ref(
+                        input.bundle_id,
+                        wake_ev,
+                        EvidenceRefKind.WaitChainRecord,
+                        corr,
+                    )
+                    items.push(ExplanationItem {
+                        item_id: f"drift-skew-{wait_ev.event_id}-{wake_ev.event_id}",
+                        classification: ExplanationClass.ClockDriftDegraded,
+                        confidence: ConfidenceLevel.Low,
+                        role: "clock_drift",
+                        summary: f"reported wait duration ({reported}ns) disagrees with timestamp delta ({delta}ns) by {skew}ns",
+                        evidence_ref: dref,
+                        peer_event_id: wait_ev.event_id,
+                        drift_ns: -skew,
+                    })
+                }
+            }
+
+            if wake_ev.record.peer_task_id.is_valid() {
+                root_blocker = wake_ev.record.peer_task_id
+            } else if holder_idx >= 0 {
+                root_blocker = events[holder_idx].record.task_id
+            } else if wait_ev.record.peer_task_id.is_valid() {
+                root_blocker = wait_ev.record.peer_task_id
+            }
+
+            let chain_complete = input.dropped_events == 0 && broken_edges == 0 && root_blocker.is_valid()
+            if clock_drift {
+                overall_class = ExplanationClass.ClockDriftDegraded
+                overall_conf = ConfidenceLevel.Low
+                wait_duration_valid = false
+            } else if chain_complete {
+                overall_class = ExplanationClass.ConfirmedCausal
+                overall_conf = ConfidenceLevel.High
+            } else {
+                overall_class = ExplanationClass.Candidate
+                overall_conf = ConfidenceLevel.Low
+                coverage = "partial"
+            }
+
+            let wref = make_event_ref(input.bundle_id, wait_ev, EvidenceRefKind.WaitChainRecord, corr)
+            items.push(ExplanationItem {
+                item_id: f"wait-{wait_ev.event_id}",
+                classification: overall_class,
+                confidence: overall_conf,
+                role: "wait_begin",
+                summary: f"task {wait_ev.record.task_id.id()} waited on resource {wait_ev.resource_id} (gen={wait_ev.resource_gen})",
+                evidence_ref: wref,
+                peer_event_id: wake_ev.event_id,
+                drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+            })
+
+            if holder_idx >= 0 {
+                let holder_ev = events[holder_idx]
+                let href = make_event_ref(input.bundle_id, holder_ev, EvidenceRefKind.WaitChainRecord, corr)
+                items.push(ExplanationItem {
+                    item_id: f"holder-{holder_ev.event_id}",
+                    classification: overall_class,
+                    confidence: overall_conf,
+                    role: "lock_holder",
+                    summary: f"task {holder_ev.record.task_id.id()} held resource {holder_ev.resource_id}",
+                    evidence_ref: href,
+                    peer_event_id: if release_idx >= 0 { events[release_idx].event_id } else { wake_ev.event_id },
+                    drift_ns: 0,
+                })
+            }
+
+            let kref = make_event_ref(input.bundle_id, wake_ev, EvidenceRefKind.WaitChainRecord, corr)
+            items.push(ExplanationItem {
+                item_id: f"wake-{wake_ev.event_id}",
+                classification: overall_class,
+                confidence: overall_conf,
+                role: "wake_edge",
+                summary: f"task {root_blocker.id()} woke waiter task {wake_ev.record.task_id.id()} on resource {wake_ev.resource_id} (gen={wake_ev.resource_gen})",
+                evidence_ref: kref,
+                peer_event_id: wait_ev.event_id,
+                drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+            })
+        } else {
+            // Wakeup edge is MISSING (or only mismatched resource_gen / dropped)!
+            // NEVER fabricate a ConfirmedCausal edge!
+            missing_wakeup = true
+            broken_edges += 1
+            coverage = "partial"
+
+            let has_candidate_holder = holder_idx >= 0 || wait_ev.record.peer_task_id.is_valid()
+            if has_candidate_holder {
+                root_blocker = if holder_idx >= 0 {
+                    events[holder_idx].record.task_id
+                } else {
+                    wait_ev.record.peer_task_id
+                }
+                overall_class = if clock_drift {
+                    ExplanationClass.ClockDriftDegraded
+                } else {
+                    ExplanationClass.Candidate
+                }
+                overall_conf = if input.dropped_events == 0 && !clock_drift {
+                    ConfidenceLevel.Medium
+                } else {
+                    ConfidenceLevel.Low
+                }
+            } else {
+                overall_class = ExplanationClass.Unknown
+                overall_conf = ConfidenceLevel.Low
+            }
+
+            let wref = make_event_ref(input.bundle_id, wait_ev, EvidenceRefKind.WaitChainRecord, corr)
+            items.push(ExplanationItem {
+                item_id: f"wait-unclosed-{wait_ev.event_id}",
+                classification: overall_class,
+                confidence: overall_conf,
+                role: if has_candidate_holder { "candidate_blocker" } else { "unclosed_wait" },
+                summary: if has_candidate_holder {
+                    f"candidate blocker task {root_blocker.id()} observed for resource {wait_ev.resource_id}, but matching wake edge (gen={wait_ev.resource_gen}) is missing"
+                } else {
+                    f"UNKNOWN root blocker: task {wait_ev.record.task_id.id()} parked on resource {wait_ev.resource_id} (gen={wait_ev.resource_gen}) with missing wake and no corroborated holder"
+                },
+                evidence_ref: wref,
+                peer_event_id: 0,
+                drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+            })
+
+            if holder_idx >= 0 {
+                let holder_ev = events[holder_idx]
+                let href = make_event_ref(input.bundle_id, holder_ev, EvidenceRefKind.WaitChainRecord, corr)
+                items.push(ExplanationItem {
+                    item_id: f"candidate-holder-{holder_ev.event_id}",
+                    classification: ExplanationClass.Candidate,
+                    confidence: overall_conf,
+                    role: "lock_holder_candidate",
+                    summary: f"task {holder_ev.record.task_id.id()} acquired resource {holder_ev.resource_id} prior to missing wake",
+                    evidence_ref: href,
+                    peer_event_id: wait_ev.event_id,
+                    drift_ns: 0,
+                })
+            }
+
+            let gref = make_event_ref(input.bundle_id, wait_ev, EvidenceRefKind.GapRecord, corr)
+            items.push(ExplanationItem {
+                item_id: f"missing-wake-{wait_ev.event_id}",
+                classification: ExplanationClass.Unknown,
+                confidence: ConfidenceLevel.Low,
+                role: "missing_wakeup",
+                summary: f"matching wake edge missing for wait event {wait_ev.event_id} (resource={wait_ev.resource_id}, gen={wait_ev.resource_gen}, dropped={input.dropped_events})",
+                evidence_ref: gref,
+                peer_event_id: 0,
+                drift_ns: 0,
+            })
+        }
+    } else {
+        // No wait-begin observed for target_task -> strictly UNKNOWN.
+        missing_wakeup = true
+        coverage = "partial"
+        overall_class = ExplanationClass.Unknown
+        overall_conf = ConfidenceLevel.Low
+        if items.len() == 0 {
+            items.push(ExplanationItem {
+                item_id: f"unknown-task-{input.target_task.id()}",
+                classification: ExplanationClass.Unknown,
+                confidence: ConfidenceLevel.Low,
+                role: "missing_wait_begin",
+                summary: f"UNKNOWN wait cause: no matching wait_begin event retained for task {input.target_task.id()} (dropped={input.dropped_events})",
+                evidence_ref: EvidenceRef {
+                    ref_kind: EvidenceRefKind.BundleSlice,
+                    bundle_id: input.bundle_id,
+                    build_id: input.build.build_id,
+                    event_id: 0,
+                    span_id: 0,
+                    task_id: input.target_task,
+                    resource_id: 0,
+                    resource_gen: 0,
+                    worker_id: 0,
+                    site_id: 0,
+                    source_loc: "",
+                    symbol: "",
+                },
+                peer_event_id: 0,
+                drift_ns: 0,
+            })
+        }
+    }
+
+    let reused_rejections = corr.reused_resource_rejections
+    let wall_fabricated = corr.wall_clock_fabricated_edges
+    drop(move corr)
+
+    return ObsWhyReport {
+        bundle_id: input.bundle_id,
+        build_id: input.build.build_id,
+        schema_version: input.schema_version,
+        target_task: input.target_task,
+        classification: overall_class,
+        confidence: overall_conf,
+        coverage: coverage,
+        root_blocker_task: root_blocker,
+        wait_duration_ns: wait_duration_ns,
+        wait_duration_valid: wait_duration_valid,
+        missing_wakeup: missing_wakeup,
+        broken_edges: broken_edges,
+        dropped_events: input.dropped_events,
+        clock_drift_detected: clock_drift,
+        clock_drift_ns: worst_drift_ns,
+        reused_resource_rejections: reused_rejections,
+        wall_clock_fabricated_edges: wall_fabricated,
+        items: move items,
+    }
+}
+
+// ============================================================================
+// Version-Guarded `kova obs diff` over Evidence Bundles
+// ============================================================================
+
+/// Summary bundle for one side (`base` or `head`) of an evidence-backed `diff`.
+pub struct ObsDiffBundle {
+    pub bundle_id: String,
+    pub schema_version: u32,
+    pub registry_version: u32,
+    pub build: BuildIdentity,
+    pub dropped_events: u64,
+    pub clock_drift_detected: bool,
+    pub missing_wakeup: bool,
+    pub wait_count: i64,
+    pub lock_contentions: i64,
+    pub total_wait_ns: i64,
+    pub alloc_bytes: i64,
+    pub primary_ref: EvidenceRef,
+}
+
+/// Compatibility refusal reason when `base` and `head` cannot be numerically diffed.
+@repr(.u8)
+pub enum DiffIncompatibilityReason {
+    Compatible,
+    SchemaVersionMismatch,
+    RegistryVersionMismatch,
+    BuildVersionMismatch,
+    MissingBuildIdentity,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn diff_incompatibility_name(reason: DiffIncompatibilityReason) -> String {
+    return match reason {
+        DiffIncompatibilityReason.Compatible => "compatible",
+        DiffIncompatibilityReason.SchemaVersionMismatch => "incompatible_schema_version",
+        DiffIncompatibilityReason.RegistryVersionMismatch => "incompatible_registry_version",
+        DiffIncompatibilityReason.BuildVersionMismatch => "incompatible_build_version",
+        DiffIncompatibilityReason.MissingBuildIdentity => "missing_build_identity",
+    }
+}
+
+/// Structured evidence diff report produced by `diff_obs_evidence`.
+@unique
+pub struct ObsEvidenceDiffReport {
+    pub compatible: bool,
+    pub refused: bool,
+    pub incompatibility: DiffIncompatibilityReason,
+    pub classification: ExplanationClass,
+    pub confidence: ConfidenceLevel,
+    pub coverage: String,
+    pub clock_drift_detected: bool,
+    pub numeric_delta_emitted: bool,
+    pub timing_delta_emitted: bool,
+    pub wait_count_delta: i64,
+    pub lock_contention_delta: i64,
+    pub total_wait_ns_delta: i64,
+    pub alloc_bytes_delta: i64,
+    pub base_bundle_id: String,
+    pub head_bundle_id: String,
+    pub base_build_id: String,
+    pub head_build_id: String,
+    pub base_schema_version: u32,
+    pub head_schema_version: u32,
+    pub items: Vec[ExplanationItem],
+}
+
+impl ObsEvidenceDiffReport {
+    pub fn all_items_traceable(self) -> bool {
+        let slice = self.items.as_slice()
+        if slice.len() == 0 {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if !slice[i].evidence_ref.is_traceable() {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+}
+
+impl Drop for ObsEvidenceDiffReport {
+    fn drop(move self) -> void {
+        let ObsEvidenceDiffReport { items: move items, .. } = move self
+        items.drop()
+    }
+}
+
+/// Compare two evidence bundles with strict build & schema/registry compatibility gating.
+///
+/// Hard Invariant:
+/// - If schema versions, registry versions, or build identities are incompatible (or missing),
+///   this function REFUSES to emit deterministic numeric deltas (`compatible = false`,
+///   `refused = true`, `numeric_delta_emitted = false`, deltas left zeroed and omitted as `null`
+///   in rendered JSON/Agent output).
+pub fn diff_obs_evidence(base: ObsDiffBundle, head: ObsDiffBundle) -> ObsEvidenceDiffReport {
+    let mut items = Vec[ExplanationItem].new()
+
+    // 1. Strict schema / registry / build compatibility gate.
+    let mut incompat = DiffIncompatibilityReason.Compatible
+    if base.schema_version != head.schema_version ||
+        base.schema_version != OBS_EVIDENCE_SCHEMA_V2 {
+        incompat = DiffIncompatibilityReason.SchemaVersionMismatch
+    } else if base.registry_version != head.registry_version ||
+        base.registry_version != OBS_EVIDENCE_REGISTRY_V2 {
+        incompat = DiffIncompatibilityReason.RegistryVersionMismatch
+    } else if base.build.build_id == "" || head.build.build_id == "" {
+        incompat = DiffIncompatibilityReason.MissingBuildIdentity
+    } else if !base.build.matches(head.build) {
+        incompat = DiffIncompatibilityReason.BuildVersionMismatch
+    }
+
+    if incompat != DiffIncompatibilityReason.Compatible {
+        let reason_s = diff_incompatibility_name(incompat)
+        items.push(ExplanationItem {
+            item_id: "diff-refused-base",
+            classification: ExplanationClass.Incompatible,
+            confidence: ConfidenceLevel.None,
+            role: reason_s,
+            summary: f"diff refused ({reason_s}): base bundle {base.bundle_id} has build={base.build.build_id} schema={base.schema_version} registry={base.registry_version}",
+            evidence_ref: base.primary_ref,
+            peer_event_id: head.primary_ref.event_id,
+            drift_ns: 0,
+        })
+        items.push(ExplanationItem {
+            item_id: "diff-refused-head",
+            classification: ExplanationClass.Incompatible,
+            confidence: ConfidenceLevel.None,
+            role: reason_s,
+            summary: f"diff refused ({reason_s}): head bundle {head.bundle_id} has build={head.build.build_id} schema={head.schema_version} registry={head.registry_version}",
+            evidence_ref: head.primary_ref,
+            peer_event_id: base.primary_ref.event_id,
+            drift_ns: 0,
+        })
+        return ObsEvidenceDiffReport {
+            compatible: false,
+            refused: true,
+            incompatibility: incompat,
+            classification: ExplanationClass.Incompatible,
+            confidence: ConfidenceLevel.None,
+            coverage: "incompatible",
+            clock_drift_detected: base.clock_drift_detected || head.clock_drift_detected,
+            numeric_delta_emitted: false,
+            timing_delta_emitted: false,
+            wait_count_delta: 0,
+            lock_contention_delta: 0,
+            total_wait_ns_delta: 0,
+            alloc_bytes_delta: 0,
+            base_bundle_id: base.bundle_id,
+            head_bundle_id: head.bundle_id,
+            base_build_id: base.build.build_id,
+            head_build_id: head.build.build_id,
+            base_schema_version: base.schema_version,
+            head_schema_version: head.schema_version,
+            items: move items,
+        }
+    }
+
+    // 2. Compatible bundles: compute honest deltas with drift & completeness checks.
+    let drift = base.clock_drift_detected || head.clock_drift_detected
+    let incomplete = base.dropped_events > 0 || head.dropped_events > 0 || base.missing_wakeup || head.missing_wakeup
+    let d_wait_count = head.wait_count - base.wait_count
+    let d_lock_cont = head.lock_contentions - base.lock_contentions
+    let d_wait_ns = if drift { 0 } else { head.total_wait_ns - base.total_wait_ns }
+    let d_alloc = head.alloc_bytes - base.alloc_bytes
+
+    let cls = if drift {
+        ExplanationClass.ClockDriftDegraded
+    } else if incomplete {
+        ExplanationClass.Candidate
+    } else {
+        ExplanationClass.ConfirmedCausal
+    }
+    let conf = if drift {
+        ConfidenceLevel.Low
+    } else if incomplete {
+        ConfidenceLevel.Low
+    } else {
+        ConfidenceLevel.High
+    }
+    let cov = if incomplete { "partial" } else { "complete" }
+
+    items.push(ExplanationItem {
+        item_id: "diff-base-evidence",
+        classification: cls,
+        confidence: conf,
+        role: "base_evidence",
+        summary: f"base {base.bundle_id}: waits={base.wait_count}, contentions={base.lock_contentions}, wait_ns={base.total_wait_ns}",
+        evidence_ref: base.primary_ref,
+        peer_event_id: head.primary_ref.event_id,
+        drift_ns: 0,
+    })
+    items.push(ExplanationItem {
+        item_id: "diff-head-evidence",
+        classification: cls,
+        confidence: conf,
+        role: "head_evidence",
+        summary: f"head {head.bundle_id}: waits={head.wait_count}, contentions={head.lock_contentions}, wait_ns={head.total_wait_ns}",
+        evidence_ref: head.primary_ref,
+        peer_event_id: base.primary_ref.event_id,
+        drift_ns: 0,
+    })
+    if drift {
+        items.push(ExplanationItem {
+            item_id: "diff-clock-drift",
+            classification: ExplanationClass.ClockDriftDegraded,
+            confidence: ConfidenceLevel.Low,
+            role: "clock_drift",
+            summary: "clock drift detected in capture; timing delta withheld and confidence downgraded",
+            evidence_ref: if head.clock_drift_detected { head.primary_ref } else { base.primary_ref },
+            peer_event_id: 0,
+            drift_ns: 0,
+        })
+    }
+
+    return ObsEvidenceDiffReport {
+        compatible: true,
+        refused: false,
+        incompatibility: DiffIncompatibilityReason.Compatible,
+        classification: cls,
+        confidence: conf,
+        coverage: cov,
+        clock_drift_detected: drift,
+        numeric_delta_emitted: true,
+        timing_delta_emitted: !drift,
+        wait_count_delta: d_wait_count,
+        lock_contention_delta: d_lock_cont,
+        total_wait_ns_delta: d_wait_ns,
+        alloc_bytes_delta: d_alloc,
+        base_bundle_id: base.bundle_id,
+        head_bundle_id: head.bundle_id,
+        base_build_id: base.build.build_id,
+        head_build_id: head.build.build_id,
+        base_schema_version: base.schema_version,
+        head_schema_version: head.schema_version,
+        items: move items,
+    }
+}
+
+// ============================================================================
+// Deterministic JSON & Agent Renderers
+// ============================================================================
+
+fn write_evidence_ref_json(mut b: JsonBuilder, eref: EvidenceRef) -> void {
+    b.begin_field_object("evidence_ref")
+    b.field_str("kind", evidence_ref_kind_name(eref.ref_kind))
+    b.field_str("bundle_id", eref.bundle_id)
+    b.field_str("build_id", eref.build_id)
+    b.field_i64("event_id", builtin.lossy_to[i64](eref.event_id))
+    b.field_i64("span_id", builtin.lossy_to[i64](eref.span_id))
+    b.field_i64("task_id", builtin.to[i64](eref.task_id.id()))
+    b.field_i64("task_gen", builtin.to[i64](eref.task_id.generation()))
+    b.field_i64("resource_id", builtin.lossy_to[i64](eref.resource_id))
+    b.field_i64("resource_gen", builtin.lossy_to[i64](eref.resource_gen))
+    b.field_i64("worker_id", builtin.to[i64](eref.worker_id))
+    b.field_i64("site_id", builtin.to[i64](eref.site_id))
+    b.field_str("source_loc", eref.source_loc)
+    b.field_str("symbol", eref.symbol)
+    b.end_object()
+}
+
+pub fn render_why_json(report: ObsWhyReport) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("schema", "kova.obs-why.v2")
+    b.field_str("command", "kova obs why")
+    b.field_str("bundle_id", report.bundle_id)
+    b.field_str("build_id", report.build_id)
+    b.field_i64("schema_version", builtin.to[i64](report.schema_version))
+    b.field_i64("target_task_id", builtin.to[i64](report.target_task.id()))
+    b.field_str("classification", explanation_class_name(report.classification))
+    b.field_str("confidence", confidence_level_name(report.confidence))
+    b.field_str("coverage", report.coverage)
+    b.field_i64("root_blocker_task_id", builtin.to[i64](report.root_blocker_task.id()))
+    b.field_bool("wait_duration_valid", report.wait_duration_valid)
+    b.field_i64("wait_duration_ns", report.wait_duration_ns)
+    b.field_bool("missing_wakeup", report.missing_wakeup)
+    b.field_i64("broken_edges", builtin.lossy_to[i64](report.broken_edges))
+    b.field_i64("dropped_events", builtin.lossy_to[i64](report.dropped_events))
+    b.field_bool("clock_drift_detected", report.clock_drift_detected)
+    b.field_i64("clock_drift_ns", report.clock_drift_ns)
+    b.field_i64("wall_clock_fabricated_edges", builtin.lossy_to[i64](report.wall_clock_fabricated_edges))
+    b.begin_field_array("explanations")
+    let mut i: i64 = 0
+    while i < report.items.len() {
+        let item = report.items.index_get(i)
+        b.begin_object()
+        b.field_str("id", item.item_id)
+        b.field_str("classification", explanation_class_name(item.classification))
+        b.field_str("confidence", confidence_level_name(item.confidence))
+        b.field_str("role", item.role)
+        b.field_str("summary", item.summary)
+        b.field_i64("peer_event_id", builtin.lossy_to[i64](item.peer_event_id))
+        b.field_i64("drift_ns", item.drift_ns)
+        write_evidence_ref_json(mut b, item.evidence_ref)
+        b.end_object()
+        i += 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+pub fn render_diff_json(report: ObsEvidenceDiffReport) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("schema", "kova.obs-diff.v2")
+    b.field_str("command", "kova obs diff")
+    b.field_bool("compatible", report.compatible)
+    b.field_bool("refused", report.refused)
+    b.field_bool("numeric_delta_emitted", report.numeric_delta_emitted)
+    b.field_str("reason", diff_incompatibility_name(report.incompatibility))
+    b.field_str("classification", explanation_class_name(report.classification))
+    b.field_str("confidence", confidence_level_name(report.confidence))
+    b.field_str("coverage", report.coverage)
+    b.field_bool("clock_drift_detected", report.clock_drift_detected)
+    b.field_str("base_bundle_id", report.base_bundle_id)
+    b.field_str("head_bundle_id", report.head_bundle_id)
+    b.field_str("base_build_id", report.base_build_id)
+    b.field_str("head_build_id", report.head_build_id)
+    b.field_i64("base_schema_version", builtin.to[i64](report.base_schema_version))
+    b.field_i64("head_schema_version", builtin.to[i64](report.head_schema_version))
+    if report.numeric_delta_emitted {
+        b.begin_field_object("delta")
+        b.field_i64("wait_count", report.wait_count_delta)
+        b.field_i64("lock_contentions", report.lock_contention_delta)
+        b.field_i64("alloc_bytes", report.alloc_bytes_delta)
+        if report.timing_delta_emitted {
+            b.field_i64("total_wait_ns", report.total_wait_ns_delta)
+        } else {
+            b.field_null("total_wait_ns")
+        }
+        b.end_object()
+    } else {
+        b.field_null("delta")
+    }
+    b.begin_field_array("explanations")
+    let mut i: i64 = 0
+    while i < report.items.len() {
+        let item = report.items.index_get(i)
+        b.begin_object()
+        b.field_str("id", item.item_id)
+        b.field_str("classification", explanation_class_name(item.classification))
+        b.field_str("confidence", confidence_level_name(item.confidence))
+        b.field_str("role", item.role)
+        b.field_str("summary", item.summary)
+        b.field_i64("peer_event_id", builtin.lossy_to[i64](item.peer_event_id))
+        write_evidence_ref_json(mut b, item.evidence_ref)
+        b.end_object()
+        i += 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}

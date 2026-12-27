@@ -1,0 +1,75 @@
+package tests.conformance.kov1964_task_scope
+
+import std.time.{Deadline}
+import std.task.{TaskMgr, TaskScope, SpawnErr, TaskErr, monotonic_now_ns}
+
+fn later() -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + 5000000000)
+}
+
+@test("legacy poll closes even an empty scope")
+fn test_legacy_poll() {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let children = TaskScope.new(manager, later())
+    defer children.destroy()
+    assert(children.poll())
+    assert(children.spawn(move || {}).is_err())
+    assert(children.join().is_ok())
+}
+
+@test("explicit close rejects more children without driving local work")
+fn test_close_and_poll() {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let children = TaskScope.new(manager, later())
+    defer children.destroy()
+    assert(children.spawn(move || {}).is_ok())
+    assert(!children.close_and_poll())
+    assert(children.spawn(move || {}).is_err())
+    assert_eq(manager.completed(), 0)
+    assert(manager.join(later()))
+    assert(children.join().is_ok())
+    assert(children.close_and_poll())
+    assert_eq(manager.completed(), 1)
+}
+
+@test("both polls count outstanding permits and join rejects them")
+fn test_pending_permit() {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let children = TaskScope.new(manager, later())
+    defer children.destroy()
+    let permit = children.try_spawn_permit[i64]() catch { assert(false); return }
+    assert(!children.close_and_poll())
+    assert(!children.poll())
+    assert(children.join() == Err(SpawnErr.UnresolvedPermit))
+    permit.drop()
+    assert(children.close_and_poll())
+    assert(children.join().is_ok())
+}
+
+@test("drained does not mean success")
+fn test_canceled_scope() {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let children = TaskScope.new(manager, later())
+    defer children.destroy()
+    children.cancel()
+    assert(children.close_and_poll())
+    assert(children.join() == Err(SpawnErr.Canceled))
+}
+
+@test("expired manager wait does not complete or cancel a scope child")
+fn test_waiter_timeout() {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let children = TaskScope.new(manager, later())
+    defer children.destroy()
+    assert(children.spawn(move || {}).is_ok())
+    assert(manager.join_until(Deadline.at_ns(monotonic_now_ns())) == Err(TaskErr.Timeout))
+    assert_eq(manager.active(), 1)
+    assert(manager.join(later()))
+    assert(children.join().is_ok())
+    assert_eq(manager.completed(), 1)
+}

@@ -185,6 +185,11 @@ int32_t kova_vthread_poll_idle(int64_t manager) {
     abort();
 }
 
+int64_t kova_vthread_poll_cleanup(int64_t manager, int64_t deadline_ns, int32_t first_poll) {
+    (void)manager; (void)deadline_ns; (void)first_poll;
+    abort();
+}
+
 int32_t kova_tcp_step_connect_begin(int64_t port, int64_t* out_fd) {
     (void)port; (void)out_fd;
     abort();
