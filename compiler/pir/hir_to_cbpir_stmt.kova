@@ -1497,7 +1497,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
     return Ok(pb)
 }
 
-fn h2c_has_drop_glue_stmt(ctx: H2cCtx, hir_ty: u32, depth: i64) -> bool {
+pub fn h2c_has_drop_glue_stmt(ctx: H2cCtx, hir_ty: u32, depth: i64) -> bool {
     if hir_ty == HIR_NONE || depth > 16 { return false }
     if h2c_find_drop_fn(ctx, hir_ty) != CBPIR_NONE { return true }
     let row = ctx.hir.pool.type_row(hir_ty)
@@ -1562,7 +1562,7 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
        h2c_find_drop_fn(ctx, hir_ty) == CBPIR_NONE &&
        ctx.hir.pool.type_row(hir_ty).kind == HIR_TY_STRUCT {
         let rsf = h2c_register_struct_field_drops(
-            mut ctx, pb, lid, lsym, hir_ty, cb_ty, span, stmt_insts, block_cleanups,
+            mut ctx, pb, lid, lsym, hir_ty, cb_ty, span, stmt_insts, block_cleanups, HIR_NONE,
         )?
         return Ok(rsf.1)
     }
@@ -1618,7 +1618,8 @@ fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
 
 fn h2c_register_struct_field_drops(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                                    hir_ty: u32, cb_ty: u32, span: AstSpan,
-                                   stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[(bool, PodBuilder), String] {
+                                   stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32],
+                                   builder_start: u32) -> Result[(bool, PodBuilder), String] {
     let trow = ctx.hir.pool.type_row(hir_ty)
     if trow.kind != HIR_TY_STRUCT || trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
         return Ok((false, pb))
@@ -1651,7 +1652,8 @@ fn h2c_register_struct_field_drops(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32
             pb = h2c_emit_drop_insts(mut ctx, pb, fval, ftid, fdrops, span, 1)?
             if fdrops.len() > 0 {
                 let fdf_sym = ctx.pool.intern_sym("$df_" + hir_fmt_i64(hir_i64(lid)) + "_f" + hir_fmt_i64(fi))?
-                let t_cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+                let initialized = builder_start == HIR_NONE || ctx.hir.extra_u32.index_get(hir_i64(builder_start) + fi) != HIR_NONE
+                let t_cid = ctx.pool.intern_const_scalar(if initialized { 1 } else { 0 }, CBPIR_CONST_BOOL, ctx.bool_tid)?
                 let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, span)
                 stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, fdf_sym, t_val, ctx.bool_tid, span))
                 let _ = pb.drop_field_flag_syms.insert(h2c_field_df_key(lid, fi), fdf_sym)
@@ -2427,6 +2429,15 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         pb = sr.1
         let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, lsym, init_id, bind_ty, st.span)
         stmt_insts.push(sid)
+        // A builder owns only its initialized fields until finish moves them out.
+        if st.data1 != HIR_NONE {
+            let init = ctx.hir.exprs.index_get(hir_i64(st.data1))
+            if init.kind == HIR_EXPR_STRUCT_LIT && init.data3 == 1 {
+                let fields = h2c_register_struct_field_drops(mut ctx, pb, st.data2, lsym, st.type_id,
+                    bind_ty, st.span, stmt_insts, block_cleanups, init.data1)?
+                return Ok(fields.1)
+            }
+        }
         pb = h2c_register_local_drop(mut ctx, pb, st.data2, lsym, st.type_id, bind_ty, st.span, stmt_insts, block_cleanups)?
         return Ok(pb)
     }
@@ -3203,7 +3214,7 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                     if srow.kind == HIR_TY_STRUCT {
                         let rsf = h2c_register_struct_field_drops(
                             mut ctx, pb, pm0.local_id, self_sym, pm0.type_id, self_cb_ty,
-                            blk.span, stmt_insts, block_cleanups,
+                            blk.span, stmt_insts, block_cleanups, HIR_NONE,
                         )?
                         pb = rsf.1
                     } else {
