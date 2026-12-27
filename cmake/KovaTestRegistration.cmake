@@ -633,7 +633,7 @@ set_tests_properties(kova_kov1999_cross_pkg_projection_summary PROPERTIES
     TIMEOUT 240)
 
 add_test(NAME kova_kov1910_semantic_diff_caller_impact
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+    COMMAND "${Python3_EXECUTABLE}" -B
         tests/cli/semantic-diff-caller-impact/test_semantic_diff_caller_impact.py)
 set_tests_properties(kova_kov1910_semantic_diff_caller_impact PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -641,7 +641,7 @@ set_tests_properties(kova_kov1910_semantic_diff_caller_impact PROPERTIES
     TIMEOUT 240)
 
 add_test(NAME kova_kov2030_obs_business_trace_isolation
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+    COMMAND "${Python3_EXECUTABLE}" -B
         tests/cli/obs-business-trace-isolation/test_obs_business_trace_isolation.py)
 set_tests_properties(kova_kov2030_obs_business_trace_isolation PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -649,7 +649,7 @@ set_tests_properties(kova_kov2030_obs_business_trace_isolation PROPERTIES
     TIMEOUT 240)
 
 add_test(NAME kova_kov2038_numeric_trap_obs_degradation
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+    COMMAND "${Python3_EXECUTABLE}" -B
         tests/cli/numeric-trap-obs-degradation/test_numeric_trap_obs_degradation.py)
 set_tests_properties(kova_kov2038_numeric_trap_obs_degradation PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -657,7 +657,7 @@ set_tests_properties(kova_kov2038_numeric_trap_obs_degradation PROPERTIES
     TIMEOUT 240)
 
 add_test(NAME kova_kov1907_concurrent_retry_shrink
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+    COMMAND "${Python3_EXECUTABLE}" -B
         tests/cli/concurrent-retry-shrink/test_concurrent_retry_shrink.py)
 set_tests_properties(kova_kov1907_concurrent_retry_shrink PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
