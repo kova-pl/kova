@@ -1,0 +1,246 @@
+//! Compatibility lowering for static legacy entry hooks.
+package kova_stage1
+
+import kinds
+import runtime_abi
+import kova_syntax_arena
+import kova_syntax_expr.{parse_expr}
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve.{hir_is_legacy_aspect_factory}
+import kova_hir_resolve_exports
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+
+fn aspect_find_factory(arena: AstArena, name: String) -> Option[AstNode] {
+    let root = arena.node(arena.root)
+    let mut found: Option[AstNode] = None
+    for i in 0..hir_i64(root.data2) {
+        let decl = arena.node(arena.extra_at(root.data1 + hir_u32(i)))
+        if decl.kind != AST_FN_DECL || arena.str_at(decl.data0) != name { continue }
+        if found.is_some() || !hir_is_legacy_aspect_factory(arena, decl) { return None }
+        found = Some(decl)
+    }
+    return found
+}
+
+fn aspect_factory_body(arena: AstArena, factory: AstNode) -> Option[AstNode] {
+    let ann_id = arena.extra_at(factory.data1)
+    if ann_id == AST_NONE || arena.extra_at(factory.data1 + 1) != AST_NONE { return None }
+    let anns = arena.node(ann_id)
+    if anns.data1 != 1 || arena.str_at(arena.node(arena.extra_at(anns.data0)).data0) != "pure" { return None }
+    let body_id = arena.extra_at(factory.data1 + 5)
+    if body_id == AST_NONE { return None }
+    let body = arena.node(body_id)
+    if body.kind != AST_BLOCK || body.data1 != 1 { return None }
+    let stmt = arena.node(arena.extra_at(body.data0))
+    if stmt.kind != AST_STMT_RETURN || stmt.data0 == AST_NONE { return None }
+    let call = arena.node(stmt.data0)
+    if call.kind != AST_EXPR_CALL || call.data2 == 0 { return None }
+    let callee = arena.node(call.data0)
+    if callee.kind != AST_EXPR_IDENT || arena.str_at(callee.data0) != "static_closure" { return None }
+    return Some(call)
+}
+
+// Substitute only constant factory parameters. The existing bounded constant
+// evaluator then handles overflow and arithmetic. No call or host read can run.
+fn aspect_capture_expr(arena: AstArena, id: u32, values: DomainMap[String, u32], depth: i64) -> u32 {
+    if depth >= HIR_CONST_EVAL_MAX_DEPTH { return AST_NONE }
+    let n = arena.node(id)
+    if n.kind == AST_EXPR_INT { return id }
+    if n.kind == AST_EXPR_IDENT { return values.get(arena.str_at(n.data0)) ?? AST_NONE }
+    if n.kind == AST_EXPR_UNARY || n.kind == AST_EXPR_BINARY {
+        let left = aspect_capture_expr(arena, n.data1, values, depth + 1)
+        if left == AST_NONE { return AST_NONE }
+        let right = if n.kind == AST_EXPR_BINARY { aspect_capture_expr(arena, n.data2, values, depth + 1) } else { n.data2 }
+        if right == AST_NONE { return AST_NONE }
+        return arena.alloc_node(n.kind, n.flags, n.span, n.data0, left, right, n.data3)
+    }
+    return AST_NONE
+}
+
+fn aspect_int(arena: AstArena, ctx: HirResolveContext, id: u32) -> Result[i64, String] {
+    if id == AST_NONE { return Err("capture must be a bounded integer expression over declared factory inputs") }
+    let value = hir_eval_const_int_expected(arena, ctx, id, HIR_TID_I64)
+    if value.status == HIR_CONST_EVAL_OK && !value.is_unsigned_hi { return Ok(value.value) }
+    if value.message != "" { return Err(value.message) }
+    return Err("capture must be a bounded integer expression over declared factory inputs")
+}
+
+fn aspect_int_node(arena: AstArena, span: AstSpan, value: i64) -> u32 {
+    let text = i64_text(value)
+    let raw = if value < 0 { str_slice(text, 1, str_len(text)) } else { text }
+    let lit = arena.alloc_node(AST_EXPR_INT, AST_FLAG_NONE, span, arena.intern_str(raw), 0, 0, 0)
+    if value >= 0 { return lit }
+    return arena.alloc_node(AST_EXPR_UNARY, AST_FLAG_NONE, span, hir_u32(TOK_MINUS), lit, arena.intern_str("-"), 0)
+}
+
+struct AspectCall {
+    stmt: u32,
+    spelling: String,
+    can_preview: bool,
+}
+
+fn aspect_entry_call(arena: AstArena, ann: AstNode, f: HirFunc,
+                     hir: TypedHir, ctx: HirResolveContext) -> Result[AspectCall, String] {
+    if ann.flags == 0 || ann.data2 - ann.data1 > hir_u32(HIR_CONST_EVAL_MAX_STEPS / 2) {
+        return Err("expected a bounded @pure ComptimeClosure factory call")
+    }
+    // The frontend can release lexer tokens before derive. The annotation
+    // retains its own argument text, as it does for other frontend consumers.
+    let tokens = lex_syntax_source(arena.str_at(ann.data3), "<aspect>", arena.file_id)
+    defer tokens.destroy()
+    let parser = SyntaxParser.from_stream(tokens, 0, arena.file_id)
+    let input = parser.arena
+    defer parser.destroy_state()
+    defer input.destroy()
+    let call = input.node(parse_expr(parser, 1, false, false))
+    if input.error_count() != 0 || call.kind != AST_EXPR_CALL || !parser.at_eof() { return Err("expected a static factory call") }
+    let callee = input.node(call.data0)
+    if callee.kind != AST_EXPR_IDENT { return Err("factory must be declared in this file") }
+    let name = input.str_at(callee.data0)
+    let Some(factory) = aspect_find_factory(arena, name) else { return Err("factory must be declared in this file") }
+    let Some(closure) = aspect_factory_body(arena, factory) else { return Err("factory must return a single static_closure from an @pure comptime body") }
+    let p_start = arena.extra_at(factory.data1 + 2)
+    let p_count = arena.extra_at(factory.data1 + 3)
+    if call.data2 != p_count { return Err("factory argument count mismatch") }
+    let bindings = DomainMap[String, u32].with_capacity(hir_i64(p_count))
+    let empty = DomainMap[String, u32].with_capacity(0)
+    defer bindings.destroy()
+    defer empty.destroy()
+    for i in 0..hir_i64(p_count) {
+        let p = arena.node(arena.extra_at(p_start + hir_u32(i)))
+        if p.data1 == AST_NONE || p.flags != AST_FLAG_NONE { return Err("factory parameters must be immutable i64 values") }
+        let ty = arena.node(p.data1)
+        if ty.kind != AST_TYPE_NAMED || arena.str_at(ty.data0) != "i64" { return Err("factory parameters must be immutable i64 values") }
+        let value = aspect_int(input, ctx, aspect_capture_expr(input, input.extra_at(call.data1 + hir_u32(i)), empty, 0))?
+        let _ = bindings.insert(arena.str_at(p.data0), aspect_int_node(arena, ann.span, value))
+    }
+    let hook_name = arena.node(arena.extra_at(closure.data1))
+    if hook_name.kind != AST_EXPR_IDENT { return Err("hook must name an ordinary function") }
+    let hook = arena.str_at(hook_name.data0)
+    if ctx.resolve_import_alias(arena.file_id, hook) != hook || ctx.global_by_name.contains(hook) {
+        return Err("hook name is ambiguous at the decorated function")
+    }
+    let Some(hid) = ctx.func_by_name.get(hook) else { return Err("hook is not a resolved function") }
+    let h = hir.funcs.index_get(hir_i64(hid))
+    let captures = closure.data2 - 1
+    if h.ret_type != HIR_TID_VOID || h.is_comptime || h.is_generic || h.is_imported || h.is_extern ||
+       h.param_len < captures || (h.param_len != captures && h.param_len - captures != f.param_len) {
+        return Err("hook must return void and accept its captures followed by zero or all target parameters")
+    }
+    let args = DomainVec[u32].with_capacity(hir_i64(h.param_len))
+    defer args.destroy()
+    let preview = buf_new()
+    buf_push_str(preview, hook + "(")
+    let mut can_preview = true
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        if hir.pool.sym_text(p.name_sym) == hook { return Err("target parameter shadows the hook") }
+    }
+    for i in 0..hir_i64(h.param_len) {
+        if i > 0 { buf_push_str(preview, ", ") }
+        let p = hir.params.index_get(hir_i64(h.param_start) + i)
+        if i < hir_i64(captures) {
+            if p.is_move || p.is_mut || p.type_id != HIR_TID_I64 { return Err("capture parameters must be immutable i64 values") }
+            let expr = aspect_capture_expr(arena, arena.extra_at(closure.data1 + hir_u32(i + 1)), bindings, 0)
+            let value = aspect_int(arena, ctx, expr)?
+            args.push(aspect_int_node(arena, ann.span, value))
+            buf_push_str(preview, i64_text(value))
+        } else {
+            let q = hir.params.index_get(hir_i64(f.param_start) + i - hir_i64(captures))
+            let pname = hir.pool.sym_text(q.name_sym)
+            if p.type_id != q.type_id || (p.is_mut && !q.is_mut) || pname == "_" {
+                return Err("hook parameter type, mutability, or name does not match the decorated function")
+            }
+            let mut arg = arena.alloc_node(AST_EXPR_IDENT, AST_FLAG_NONE, ann.span, arena.intern_str(pname), 0, 0, 0)
+            if p.is_mut {
+                arg = arena.alloc_node(AST_EXPR_ARG, AST_FLAG_MUT, ann.span, AST_NONE, arg, 0, 0)
+                buf_push_str(preview, "mut ")
+            } else if p.is_move {
+                arg = arena.alloc_node(AST_EXPR_UNARY, AST_FLAG_NONE, ann.span, hir_u32(TOK_KW_MOVE), arg, arena.intern_str("move"), 0)
+            }
+            if p.is_move || q.is_move || hir.pool.is_unique(q.type_id) { can_preview = false }
+            args.push(arg)
+            buf_push_str(preview, pname)
+        }
+    }
+    buf_push_str(preview, ")")
+    let fn_ref = arena.alloc_node(AST_EXPR_IDENT, AST_FLAG_NONE, ann.span, arena.intern_str(hook), 0, 0, 0)
+    let invoke = arena.alloc_node(AST_EXPR_CALL, AST_FLAG_NONE, ann.span, fn_ref, arena.push_extra_vec(args), h.param_len, 0)
+    let stmt = arena.alloc_node(AST_STMT_EXPR, AST_FLAG_NONE, ann.span, invoke, AST_NONE, 0, 0)
+    return Ok(AspectCall { stmt: stmt, spelling: buf_as_str(preview), can_preview: can_preview })
+}
+
+pub fn hir_lower_legacy_aspects(asts: DomainVec[AstArena], hir: TypedHir, ctx: HirResolveContext) {
+    let mode = unsafe { keel_env_get("KOVA_ASPECT_MODE") }
+    let mut pending = ctx.pending_bodies
+    for pi in 0..pending.len() {
+        let mut pb = pending.index_get(pi)
+        let arena = asts.index_get(pb.file_idx)
+        let decl = arena.node(pb.ast_fn_node)
+        if decl.kind != AST_FN_DECL { continue }
+        let ann_id = arena.extra_at(decl.data1)
+        if ann_id == AST_NONE { continue }
+        let list = arena.node(ann_id)
+        let mut hooks: u32 = 0
+        let mut contracted = false
+        for i in 0..hir_i64(list.data1) {
+            let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+            let name = arena.str_at(ann.data0)
+            if name == "aspect" { hooks += 1 }
+            if name == "requires" || name == "ensures" { contracted = true }
+        }
+        if hooks == 0 { continue }
+        let f = hir.funcs.index_get(hir_i64(pb.fn_def_id))
+        let body_index = decl.data1 + 5
+        let body = arena.node(arena.extra_at(body_index))
+        let statements = DomainVec[u32].with_capacity(hir_i64(body.data1 + hooks))
+        let preview = DomainVec[String].with_capacity(hir_i64(hooks))
+        defer statements.destroy()
+        defer preview.destroy()
+        let mut can_preview = !contracted
+        for i in 0..hir_i64(list.data1) {
+            let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+            if arena.str_at(ann.data0) != "aspect" { continue }
+            if mode == "strict" || (mode != "" && mode != "compat" && mode != "preview") {
+                hir.diags.error("E0812", ann.span, "unmigrated behavioral @aspect; replace it with explicit ordinary calls (KOVA_ASPECT_MODE=preview)")
+                continue
+            }
+            if f.is_generic || f.is_comptime || f.is_extern || f.owner_type_id != HIR_NONE || body.kind != AST_BLOCK {
+                hir.diags.error("E0812", ann.span, "behavioral @aspect requires manual migration on this function")
+                continue
+            }
+            let call = aspect_entry_call(arena, ann, f, hir, ctx) catch why {
+                hir.diags.error("E0812", ann.span, "behavioral @aspect requires manual migration: " + why)
+                continue
+            }
+            statements.push(call.stmt)
+            preview.push(call.spelling)
+            can_preview = can_preview && call.can_preview
+        }
+        if statements.len() != hir_i64(hooks) { continue }
+        if mode == "preview" {
+            if can_preview {
+                let calls = buf_new()
+                for s in preview { buf_push_str(calls, "\n    " + s) }
+                hir.diags.warn("W0812", decl.span, "remove the @aspect annotations and insert these calls at body entry, in order:" + buf_as_str(calls))
+            } else {
+                hir.diags.warn("W0812", decl.span, "behavioral @aspect requires manual migration to preserve moves and contracts")
+            }
+        }
+        for i in 0..hir_i64(body.data1) { statements.push(arena.extra_at(body.data0 + hir_u32(i))) }
+        let block = arena.alloc_node(AST_BLOCK, body.flags, body.span, arena.push_extra_vec(statements), hir_u32(statements.len()), body.data2, body.data3)
+        // Keep the cached source AST intact. Only this HIR body's pending
+        // declaration refers to the lowered block.
+        let header = DomainVec[u32].with_capacity(7)
+        defer header.destroy()
+        for i in 0..7 {
+            let index = decl.data1 + hir_u32(i)
+            header.push(if index == body_index { block } else { arena.extra_at(index) })
+        }
+        pb.ast_fn_node = arena.alloc_node(decl.kind, decl.flags, decl.span, decl.data0,
+            arena.push_extra_vec(header), decl.data2, decl.data3)
+        pending.index_set(pi, pb)
+    }
+}
