@@ -32,6 +32,7 @@ REQUIRED_FACADES = {
     "direct_aarch64/arm64_lower",
     "driver_doc",
     "driver_fmt_lint",
+    "driver_inspect",
     "driver_lsp",
     "driver_query",
     "host_debug_decode",
