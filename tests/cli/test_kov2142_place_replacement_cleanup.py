@@ -46,6 +46,16 @@ ARRAY = "let mut a = [Tracked { id: 1 }]\n"
 PARENT = "let mut parent = Parent { value: Tracked { id: 1 } }\n"
 NARROW = "let mut a = [1, 2]\nlet mut s = a.as_slice()\ns = s[1..]\n"
 HOLDERS = """
+struct Counter { n: i64 }
+struct Counters { value: Counter }
+fn advance(mut c: Counter) -> Counter { c.n += 1; return c }
+impl Counter {
+    fn bump(mut self) -> Counter { self.n += 1; return self }
+}
+struct Buffer { items: [1]i64 }
+impl Buffer {
+    fn as_mut_slice(mut self) -> []mut i64 { return self.items.as_mut_slice() }
+}
 struct Holder { data: [1]i64, view: []i64 }
 struct Holders { a: Holder, b: Holder }
 """
@@ -242,6 +252,9 @@ class Replacement(unittest.TestCase):
     def test_valid_replacements(self):
         cases = [
             "let mut a = [1]\na.as_mut_slice()[0] = 42",
+            "let mut c = Counter { n: 0 }\nc = advance(c)",
+            "let mut cs = Counters { value: Counter { n: 0 } }\ncs.value = cs.value.bump()",
+            "let mut b = Buffer { items: [0] }\nb.as_mut_slice()[0] = 42",
             NARROW + 'println(f"{s[0]}")',
             'let mut a = [1, 2]\nlet mut s = a.as_mut_slice()\ns = s[1..]\ns[0] = 42',
             TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.b.data.as_slice() }",
@@ -261,6 +274,7 @@ class Replacement(unittest.TestCase):
             ('let mut a = Holder { data: [1], view: [] }\na = Holder { data: [2], view: a.data.as_slice() }', "E0712"),
             (NARROW + 'a = [3, 4]\nprintln(f"{s[0]}")', "E0712"),
             (TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.a.data.as_slice() }", "E0712"),
+            ("let mut c = Counter { n: 0 }\nc = advance(mut c)", "E0944"),
             (X + "x = transform(move x)", "E0944"),
             (PAIR + "p.first = transform(move p.first)", "E0944"),
             (PAIR + "p.first = from_pair(move p)", "E0944"),

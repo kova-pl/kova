@@ -43,8 +43,13 @@ struct LoopContext {
     break_own: DomainVec[u8],
 }
 
+struct AssignmentReservation {
+    lhs: ExprId,
+    rhs: ExprId,
+}
+
 struct BorrowState {
-    assignments: DomainVec[ExprId],
+    assignments: DomainVec[AssignmentReservation],
     target: HirTargetLayout,
     body_id: BodyId,
     local_start: u32,
@@ -165,7 +170,7 @@ impl BorrowState {
         // Entry CFG block 0
         events.push(HirLifetimeEvent {})
         return BorrowState {
-            assignments: DomainVec[ExprId].with_capacity(4),
+            assignments: DomainVec[AssignmentReservation].with_capacity(4),
             target: target,
             body_id: body.body_id,
             local_start: body.local_start,
@@ -4363,10 +4368,12 @@ fn assignment_view_receiver(hir: TypedHir, lhs: ExprId, receiver: ExprId) -> boo
         if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
             id = e.data0
         } else if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) &&
-                  (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE &&
                   e.data1 != HIR_NONE && e.data2 > 0 {
-            let name = hir.pool.sym_text(e.data3)
-            if !str_eq(name, "$prim.arr_as_mut_slice") && !str_eq(name, "$prim.slice_subslice_mut") {
+            let name = hir_resolved_callee_name(hir, e)
+            if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+                if !str_eq(name, "$prim.arr_as_mut_slice") && !str_eq(name, "$prim.slice_subslice_mut") { return false }
+            } else if e.data2 != 1 || !call_receiver_is_mut_self(hir, e) ||
+                      hir.pool.type_row(e.type_id).kind != HIR_TY_SLICE_MUT || !hir_name_is_slice_borrow(name) {
                 return false
             }
             id = hir.extra_u32.index_get(hir_i64(e.data1))
@@ -4374,6 +4381,31 @@ fn assignment_view_receiver(hir: TypedHir, lhs: ExprId, receiver: ExprId) -> boo
         } else {
             return false
         }
+    }
+    return false
+}
+
+// Only the direct update call may take the old Copy value implicitly.
+// Explicit mut arguments, index computations and nested calls stay reserved.
+fn assignment_copy_update(hir: TypedHir, bs: BorrowState, dst: AssignmentReservation, id: ExprId) -> bool {
+    if dst.rhs == HIR_NONE { return false }
+    let call = hir.exprs.index_get(hir_i64(dst.rhs))
+    if (call.kind != HIR_EXPR_CALL && call.kind != HIR_EXPR_METHOD_CALL) ||
+       (call.flags & HIR_EFLAG_BUILTIN) != 0 || call.data1 == HIR_NONE { return false }
+    let arg = hir.exprs.index_get(hir_i64(id))
+    if arg.type_id != call.type_id || (arg.flags & HIR_EFLAG_MOVE) != 0 { return false }
+    let mut src = arg
+    let mut dest = hir.exprs.index_get(hir_i64(dst.lhs))
+    while src.kind == HIR_EXPR_FIELD && dest.kind == HIR_EXPR_FIELD && src.data1 == dest.data1 {
+        src = hir.exprs.index_get(hir_i64(src.data0))
+        dest = hir.exprs.index_get(hir_i64(dest.data0))
+    }
+    if src.kind != HIR_EXPR_LOCAL || dest.kind != HIR_EXPR_LOCAL || src.data0 != dest.data0 { return false }
+    for i in 0..hir_i64(call.data2) {
+        if hir.extra_u32.index_get(hir_i64(call.data1) + i) != id { continue }
+        let implicit = (arg.flags & HIR_EFLAG_IMPLICIT_MUT_PLACE) != 0 ||
+            (i == 0 && (arg.flags & HIR_EFLAG_MUT_ARG) == 0 && call_receiver_is_mut_self(hir, call))
+        return implicit && hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), arg.type_id)
     }
     return false
 }
@@ -4396,7 +4428,8 @@ fn check_assignment_access(hir: TypedHir, bs: BorrowState, id: ExprId, moving: b
     }
     let access = LoanedPlace { root_id: root, step_start: 0, step_len: n }
     for i in 0..bs.assignments.len() {
-        let lhs = bs.assignments.index_get(i)
+        let reservation = bs.assignments.index_get(i)
+        let lhs = reservation.lhs
         if !moving && assignment_view_receiver(hir, lhs, id) { continue }
         let start = steps.len()
         let dest = extract_place_path(hir, lhs, steps)
@@ -4418,6 +4451,7 @@ fn check_assignment_access(hir: TypedHir, bs: BorrowState, id: ExprId, moving: b
             }
             if indirect && dest == HIR_NONE { conflict = true }
         }
+        if conflict && !moving && assignment_copy_update(hir, bs, reservation, id) { continue }
         if conflict {
             hir.diags.error("E0944", e.span, "cannot move or mutate the destination during replacement; help: evaluate the operation in a separate statement, then assign its result")
             return
@@ -4434,7 +4468,7 @@ fn check_assignment_callback(hir: TypedHir, bs: BorrowState, id: ExprId) -> void
     collect_closure_ids_for_expr_b(hir, bs, id, ids, 0)
     for i in 0..ids.len() {
         for j in 0..bs.assignments.len() {
-            let lid = extract_assign_root_local(hir, bs.assignments.index_get(j))
+            let lid = extract_assign_root_local(hir, bs.assignments.index_get(j).lhs)
             if lid == HIR_NONE { continue }
             let (captured, writes, takes) = closure_captures_local(hir, bs, ids.index_get(i), lid)
             if captured && (writes || takes) {
@@ -5475,7 +5509,7 @@ fn check_assignment_inputs(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     let lhs_e = st.data1
     let rhs_e = st.data2
     let lhs = hir.exprs.index_get(hir_i64(lhs_e))
-    bs.assignments.push(lhs_e)
+    bs.assignments.push(AssignmentReservation { lhs: lhs_e, rhs: rhs_e })
     let plain = hir_i64(st.data0) == TOK_EQ
     let mut read_place = !plain || lhs.kind != HIR_EXPR_LOCAL
     if plain && lhs.kind == HIR_EXPR_FIELD {
