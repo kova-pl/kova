@@ -386,12 +386,24 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
     let ids = DomainVec[u32].with_capacity(2)
     defer ids.destroy()
     collect_closure_ids_for_expr_b(hir, bs, expr, ids, 0)
-    for i in 0..ids.len() {
-        let cid = ids.index_get(i)
+    // A holder of a closure that itself captures a callable keeps that
+    // callable's loans alive, even when the outer environment is owned.
+    let mut cursor: i64 = 0
+    while cursor < ids.len() {
+        let cid = ids.index_get(cursor)
+        cursor += 1
         if hir_i64(cid) >= hir.closures.len() { continue }
         let ci = hir.closures.index_get(hir_i64(cid))
         for j in 0..hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + j)
+            if hir.pool.is_callable(cap.type_id) && hir_i64(cap.local_id) < hir.locals.len() {
+                push_unique_u32_b(ids, hir.locals.index_get(hir_i64(cap.local_id)).closure_id)
+                for link in 0..bs.local_closure_lids.len() {
+                    if bs.local_closure_lids.index_get(link) == cap.local_id {
+                        push_unique_u32_b(ids, bs.local_closure_cids.index_get(link))
+                    }
+                }
+            }
             if cap.by_move { continue }
             for k in 0..hir_i64(cap.place_len) {
                 let place = hir.capture_places.index_get(hir_i64(cap.place_start) + k)
@@ -4640,10 +4652,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let mut builtin_mut_recv = false
         if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
             let bn = hir.pool.sym_text(e.data3)
-            builtin_mut_recv = str_eq(bn, "$prim.slice_set") || str_eq(bn, "$prim.slice_swap") ||
-                str_eq(bn, "$prim.slice_fill") || str_eq(bn, "$prim.slice_copy_from_slice") ||
-                str_eq(bn, "$prim.slice_subslice_mut") || str_eq(bn, "$prim.slice_split_at_mut") ||
-                str_eq(bn, "$prim.slice_as_mut_ptr") || str_eq(bn, "$prim.arr_as_mut_slice")
+            builtin_mut_recv = builtin_mutates_receiver(bn)
         }
         let mut i: i64 = 0
         while i < a_len {

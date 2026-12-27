@@ -1400,6 +1400,24 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
     return HIR_NONE
 }
 
+pub fn closure_owns_linear_capture(hir: TypedHir, cid: u32) -> bool {
+    if cid == HIR_NONE || hir_i64(cid) >= hir.closures.len() { return false }
+    let ci = hir.closures.index_get(hir_i64(cid))
+    for i in 0..hir_i64(ci.capture_len) {
+        let c = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        if c.by_move && (c.is_unique || c.copy_capability == HIR_COPY_UNKNOWN) { return true }
+    }
+    return false
+}
+
+pub fn builtin_mutates_receiver(name: String) -> bool {
+    return str_eq(name, "$prim.slice_set") || str_eq(name, "$prim.slice_swap") ||
+        str_eq(name, "$prim.slice_fill") || str_eq(name, "$prim.slice_copy_from_slice") ||
+        str_eq(name, "$prim.slice_subslice_mut") || str_eq(name, "$prim.slice_split_at_mut") ||
+        str_eq(name, "$prim.slice_as_mut_ptr") || str_eq(name, "$prim.arr_as_mut_slice") ||
+        str_eq(name, "$prim.maybe_uninit_write") || str_eq(name, "$prim.maybe_uninit_as_mut_ptr")
+}
+
 pub fn owned_mut_slot(st: FnCheckState, lid: LocalId) -> bool {
     if st.closure_frames.len() == 0 { return false }
     let frame = st.closure_frames.index_get(st.closure_frames.len() - 1)
@@ -1455,6 +1473,15 @@ fn capture_access(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId, write:
         let cap = frame.captures.index_get(i)
         if cap.local_id != lid { continue }
         let e = hir.exprs.index_get(hir_i64(eid))
+        if write && frame.is_mut_kw && !frame.is_move &&
+           (e.kind == HIR_EXPR_FIELD_OP || (e.flags & HIR_EFLAG_MUT_ARG) != 0) &&
+           !hir.locals.index_get(hir_i64(lid)).is_mut {
+            let root = hir.pool.type_row(cap.type_id)
+            if root.kind != HIR_TY_PTR_MUT && root.kind != HIR_TY_SLICE_MUT &&
+               !(root.kind == HIR_TY_REF && (root.tag_bits == HIR_REF_MUT || root.tag_bits == HIR_REF_SCOPED_MUT)) {
+                hir.diags.error("E0203", e.span, "cannot mutably borrow immutable capture `" + hir.pool.sym_text(cap.name_sym) + "`")
+            }
+        }
         let linear = if start == hir.capture_steps.len() {
             cap.is_unique || cap.copy_capability == HIR_COPY_UNKNOWN
         } else {
@@ -1802,7 +1829,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
             let ae_id = hir.extra_u32.index_get(a_start + i)
             if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
                 let ae = hir.exprs.index_get(hir_i64(ae_id))
-                let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
+                let is_mut = (ae.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_DEFERRED_MUT_ARG)) != 0
                 let mut is_mut_self = false
                 let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
                 let mut param_is_move = false
@@ -1810,6 +1837,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                 if is_builtin {
                     if e.data3 != HIR_NONE && i == 0 {
                         let bname = hir.pool.sym_text(e.data3)
+                        if builtin_mutates_receiver(bname) { is_mut_self = true }
                         if str_eq(bname, "drop") || str_eq(bname, "$spawn") || str_eq(bname, "builtin.forget") {
                             param_is_move = true
                         }
@@ -1898,7 +1926,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
             let ae_id = hir.extra_u32.index_get(a_start + i)
             if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
                 let ae = hir.exprs.index_get(hir_i64(ae_id))
-                let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
+                let is_mut = (ae.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_DEFERRED_MUT_ARG)) != 0
                 if is_mut {
                     let _ = capture_access(hir, frame, ae_id, true, false)
                 }
