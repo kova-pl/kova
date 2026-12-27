@@ -1267,6 +1267,19 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
                              mark_temp: bool, follow_wrapper_calls: bool, depth: i64) -> void {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    // Reusing a slice descriptor carries forward its backing loans. The
+    // descriptor itself is not storage borrowed by the replacement.
+    if out.destination != HIR_NONE && e.type_id == hir.exprs.index_get(hir_i64(out.destination)).type_id &&
+       (e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_FIELD) &&
+       !hir.pool.is_unique(e.type_id) && hir_type_is_slice_carrier(hir, e.type_id) &&
+       (hir_exprs_structurally_equal(hir, expr_id, out.destination, 0) ||
+        assignment_slice_snapshot(hir, bs, out.destination, e)) {
+        let owner = peel_place_root_local(hir, expr_id)
+        if owner != HIR_NONE {
+            collect_local_direct_owners(hir, bs, owner, out.owners)
+            return
+        }
+    }
     // Compare each source before reducing it to a root. A disjoint source
     // cannot cancel a second, overlapping borrow in the same aggregate.
     if out.destination != HIR_NONE && (e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX) &&
@@ -4425,6 +4438,19 @@ fn assignment_transfer(hir: TypedHir, dst: AssignmentReservation, id: ExprId) ->
     return src.kind == HIR_EXPR_LOCAL && dest.kind == HIR_EXPR_LOCAL && src.data0 == dest.data0
 }
 
+// A local copied from a slice element has its own descriptor. Its backing
+// loans can overlap the table without a write to the reserved slot itself.
+fn assignment_slice_snapshot(hir: TypedHir, bs: BorrowState, lhs: ExprId, arg: HirExpr) -> bool {
+    let dest = hir.exprs.index_get(hir_i64(lhs))
+    if dest.kind != HIR_EXPR_INDEX || (dest.flags & HIR_EFLAG_SUBSLICE) != 0 ||
+       arg.kind != HIR_EXPR_LOCAL || arg.type_id != dest.type_id || hir.pool.is_unique(arg.type_id) ||
+       !hir_type_is_slice_carrier(hir, arg.type_id) { return false }
+    let base = hir.exprs.index_get(hir_i64(dest.data0))
+    if hir.pool.type_row(base.type_id).kind != HIR_TY_SLICE_MUT { return false }
+    let slot = bs.slot(arg.data0)
+    return slot >= 0 && hir_exprs_structurally_equal(hir, bs.local_init_expr.index_get(slot), lhs, 0)
+}
+
 // Only the direct update call may take the old value implicitly.
 // Explicit mut arguments, index computations and nested calls stay reserved.
 fn assignment_implicit_update(hir: TypedHir, bs: BorrowState, dst: AssignmentReservation, id: ExprId) -> bool {
@@ -4452,6 +4478,10 @@ fn assignment_update_result(hir: TypedHir, bs: BorrowState, dst: AssignmentReser
        (call.flags & HIR_EFLAG_BUILTIN) != 0 || call.data1 == HIR_NONE { return false }
     let arg = hir.exprs.index_get(hir_i64(id))
     if arg.type_id != rhs.type_id || (arg.flags & HIR_EFLAG_MOVE) != 0 { return false }
+    if assignment_slice_snapshot(hir, bs, dst.lhs, arg) {
+        return (arg.flags & HIR_EFLAG_MUT_ARG) == 0 && call.data2 > 0 &&
+            hir.extra_u32.index_get(hir_i64(call.data1)) == id && call_receiver_is_mut_self(hir, call)
+    }
     let mut src = arg
     let mut dest = hir.exprs.index_get(hir_i64(dst.lhs))
     if src.kind == HIR_EXPR_UNARY && dest.kind == HIR_EXPR_UNARY &&
@@ -4468,6 +4498,11 @@ fn assignment_update_result(hir: TypedHir, bs: BorrowState, dst: AssignmentReser
         if hir.extra_u32.index_get(hir_i64(call.data1) + i) != id { continue }
         let implicit = (arg.flags & HIR_EFLAG_IMPLICIT_MUT_PLACE) != 0 ||
             (i == 0 && (arg.flags & HIR_EFLAG_MUT_ARG) == 0 && call_receiver_is_mut_self(hir, call))
+        // A by-value slice carrier can update its backing elements while
+        // the local descriptor stays in place until the call succeeds.
+        if (arg.flags & HIR_EFLAG_MUT_ARG) == 0 && arg.kind == HIR_EXPR_LOCAL &&
+           !hir.pool.is_unique(arg.type_id) && hir_type_is_slice_carrier(hir, arg.type_id) &&
+           call_arg_is_mut_slice(hir, call, i, arg) { return true }
         // A unique owner needs an actual move to disarm its drop flag.
         return implicit && ((!hir.pool.is_unique(arg.type_id) && assignment_transfer(hir, dst, id)) ||
             hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), arg.type_id))
