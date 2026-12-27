@@ -72,7 +72,7 @@ fn tracked(id: i64, counters: usize) -> Tracked {
 }
 
 fn guard(id: i64, counters: usize) -> Guard {
-    return Guard { id: id, drop_addr: slot_addr(counters, 1) }
+    return Guard { id: id, drop_addr: slot_addr(counters, id) }
 }
 
 fn duplicate[T: Clone](value: T) -> T {
@@ -82,7 +82,10 @@ fn duplicate[T: Clone](value: T) -> T {
 @test("Vec[i64] clone is independent and empty clones grow separately")
 fn test_copy_clone_independent_and_empty() -> void {
     let mut source = Vec[i64].new()
-    source.push(11)
+    let mut value = 11
+    source.push(value)
+    value = 90
+    assert(source.index_get(0) == 11 && value == 90)
     source.push(22)
     source.push(33)
     let mut copy = source.clone()
@@ -95,11 +98,13 @@ fn test_copy_clone_independent_and_empty() -> void {
     assert(copy.len() == 4 && source.len() == 4)
     assert(copy.index_get(3) == 44 && source.index_get(3) == 55)
 
-    let empty = Vec[i64].new()
+    let mut empty = Vec[i64].new()
     let mut empty_copy = empty.clone()
     assert(empty.is_empty() && empty_copy.is_empty())
     empty_copy.push(7)
     assert(empty.is_empty() && empty_copy.len() == 1)
+    empty.push(8)
+    assert(empty_copy.index_get(0) == 7)
 }
 
 @test("Vec[Vec[i64]] clone owns independent inner vectors")
@@ -130,12 +135,17 @@ fn test_nested_clone_survives_drop() -> void {
     inner.push(41)
     outer.push(move inner)
     let copy = outer.clone()
-    let second = outer.clone()
+    let mut second = duplicate(outer)
+    let first = outer.clone()
+    first.drop()
+    assert(outer.as_slice()[0].len() == 1)
 
     outer.drop()
     assert(copy.as_slice()[0].as_slice()[0] == 41)
     copy.drop()
     assert(second.as_slice()[0].as_slice()[0] == 41)
+    if let Some(mut slot) = second.get_mut(0) { slot[0].push(42) }
+    assert(second.as_slice()[0].len() == 2)
     second.drop()
 }
 
@@ -267,13 +277,18 @@ fn test_bounded_vec_access() -> void {
     let Err(move rejected) = overflow else { assert_msg(false, "overflow must be rejected"); return }
     let recovered = move rejected.value
     assert(recovered.id == 4)
+    assert(owners.as_slice()[0].id == 3)
     owners.drop()
 }
 
-@test("Unique guard movement and ownership transfer remain clone-free")
-fn test_unique_guard_movement() -> void {
-    let mut values = Vec[Guard].new()
-    for id in 0..257 { values.push(guard(id, 0)) }
+fn by_id(a: Guard, b: Guard) -> bool { return a.id < b.id }
+fn observe_guard(item: Guard) { assert(item.id >= 0) }
+
+fn exercise_guards(base: usize) {
+    let mut values = Vec[Guard].with_capacity(1)
+    for id in 0..257 { values.push(guard(id, base)) }
+    values.reserve(512)
+    for i in 0..257 { assert(values.as_slice()[i].id == i) }
     assert(values.len() == 257)
     values.reverse()
     assert(values.as_slice()[0].id == 256)
@@ -283,6 +298,14 @@ fn test_unique_guard_movement() -> void {
     assert(values.swap(-1, 0) == false)
     assert(values.swap(0, 257) == false)
 
+    values.sort_by(by_id)
+    assert(values.for_each_range(0, 257, observe_guard).is_ok())
+    for i in 0..257 {
+        assert(values.as_slice()[i].id == i)
+        assert(load(base, i) == 0)
+    }
+    let Ok(move old) = values.replace(1, guard(257, base)) else { assert(false); return }
+    assert(old.id == 1)
     let removed = values.remove(4)
     let Some(move removed_item) = removed else { assert_msg(false, "remove missing"); return }
     let swapped = values.swap_remove(4)
@@ -291,7 +314,20 @@ fn test_unique_guard_movement() -> void {
     let Some(move taken_item) = taken else { assert_msg(false, "take missing"); return }
     let popped = values.pop()
     let Some(move popped_item) = popped else { assert_msg(false, "pop missing"); return }
+    assert(removed_item.id == 4 && swapped_item.id == 5)
+    assert(taken_item.id == 0 && popped_item.id == 255)
     values.drop()
+}
+
+@test("Every Guard is transferred and dropped exactly once")
+fn test_unique_guard_movement() {
+    let memory = __alloc_state(258 * 8)
+    assert(memory != 0)
+    defer __free_state(memory)
+    let base = builtin.lossy_to[usize](memory)
+    for i in 0..258 { atomic_store_i64(slot_addr(base, i), 0, .SeqCst) }
+    exercise_guards(base)
+    for i in 0..258 { assert(load(base, i) == 1) }
 }
 
 @test("A rejected push_reserved returns the original owner")
@@ -315,4 +351,74 @@ fn test_copy_record() {
     source.push(PlainRecord { value: 4 })
     let copy = source.clone()
     assert(copy.as_slice()[0].value == 4)
+}
+
+@derive(Clone)
+struct Batch { items: Vec[Tracked] }
+
+@test("Relocation skips Clone and direct and derived clones each call it once")
+fn test_clone_counts() {
+    let memory = __alloc_state(112)
+    assert(memory != 0)
+    defer __free_state(memory)
+    let base = builtin.lossy_to[usize](memory)
+    for i in 0..14 { atomic_store_i64(slot_addr(base, i), 0, .SeqCst) }
+    exercise_clone_counts(base)
+    assert(load(base, 1) == 5 && load(base, 7) == 5)
+}
+
+fn exercise_clone_counts(base: usize) {
+    let mut items = Vec[Tracked].with_capacity(1)
+    for i in 0..5 { items.push(tracked(i, base)) }
+    items.reserve(512)
+    items.reverse()
+    assert(items.swap(0, 2))
+    let Some(move item) = items.remove(1) else { assert(false); return }
+    items.push(move item)
+    let compact = items.shrink_to_fit()
+    assert(load(base, 0) == 0)
+    let direct = compact.clone()
+    assert(load(base, 0) == 5)
+    direct.drop()
+    assert(load(base, 7) == 5)
+    atomic_store_i64(slot_addr(base, 7), 0, .SeqCst)
+    let batch = Batch { items: move compact }
+    let copy = batch.clone()
+    assert(load(base, 0) == 10)
+    for i in 0..5 {
+        assert(batch.items.as_slice()[i].generation == 0)
+        assert(copy.items.as_slice()[i].generation == 1)
+    }
+}
+
+@test("Empty unique vectors can reserve, clear and shrink")
+fn test_empty_owners() {
+    let mut values = Vec[Guard].new()
+    values.reserve(4)
+    values.clear()
+    let compact = values.shrink_to_fit()
+    assert(compact.is_empty() && compact.capacity() == 0)
+    let mut bounded = BoundedVec[Guard].new(0)
+    bounded.clear()
+    assert(bounded.is_empty() && bounded.as_slice().len() == 0)
+}
+
+fn same(a: i64, b: i64) -> bool { return a == b }
+fn even(a: i64) -> bool { return a % 2 == 0 }
+fn twice(a: i64) -> i64 { return 2 * a }
+fn add(a: i64, b: i64) -> i64 { return a + b }
+
+@test("Scalar bulk operations preserve independent values")
+fn test_bulk_copy() {
+    let mut values = Vec[i64].filled(3, 1)
+    values.resize(5, 2)
+    let more = Vec[i64].filled(2, 4)
+    values.extend(more)
+    values.dedup_by(same)
+    assert(values.len() == 3 && (values.get_copy(1) ?? -1) == 2)
+    assert(values.get_or(4, 99) == 99)
+    let filtered = values.filter(even)
+    let mapped = filtered.map[i64](twice)
+    assert(mapped.fold[i64](0, add) == 12)
+    assert(more.len() == 2 && more.index_get(0) == 4)
 }
