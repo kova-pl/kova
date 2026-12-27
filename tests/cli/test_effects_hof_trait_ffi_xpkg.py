@@ -822,8 +822,8 @@ fn run_sync(x: i64, cb: sync fn(i64) -> i64) -> i64 { return cb(x) }
             (
                 "sharing_sync_rejects_mut_capture",
                 "E0729",
-                "@callback_sync(cb)\nfn run(cb: fn() -> i64) -> i64 { return cb() }\nfn bad() -> i64 { let mut n: i64 = 0; return run(|| { n = n + 1; return n }) }\n",
-                "fn run(cb: sync fn() -> i64) -> i64 { return cb() }\nfn bad() -> i64 { let mut n: i64 = 0; return run(|| { n = n + 1; return n }) }\n",
+                "@callback_sync(cb)\nfn run(cb: fn() -> i64) -> i64 { return cb() }\nfn bad() -> i64 { let mut n: i64 = 0; return run(mut || { n = n + 1; return n }) }\n",
+                "fn run(cb: sync fn() -> i64) -> i64 { return cb() }\nfn bad() -> i64 { let mut n: i64 = 0; return run(mut || { n = n + 1; return n }) }\n",
             ),
         ]
         for label, err_code, old_code, new_code in pairs:
