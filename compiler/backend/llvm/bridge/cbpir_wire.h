@@ -166,7 +166,6 @@ inline constexpr uint32_t CBPIR_FN_MV_ARM64_DOTPROD  = 1u << 28;
 inline constexpr uint32_t CBPIR_FN_MV_ARM64_CRC32    = 1u << 29;
 inline constexpr uint32_t CBPIR_FN_MV_ARM64_SVE      = 1u << 30;
 inline constexpr uint32_t CBPIR_FN_MV_TARGET_MASK    = 127u << 24;
-inline constexpr uint32_t CBPIR_FN_FAST_MATH       = 1u << 22;
 inline constexpr uint32_t CBPIR_FN_OPTSIZE         = 1u << 23;
 
 // ---------------------------------------------------------------------------

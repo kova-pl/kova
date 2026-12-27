@@ -434,60 +434,14 @@ fn main() -> i64 {
                 self.assertNotIn(f"{llvm_op} nsw", fn_ir, f"unexpected nsw on {op_name}:\n{fn_ir}")
                 self.assertNotIn(f"{llvm_op} nuw", fn_ir, f"unexpected nuw on {op_name}:\n{fn_ir}")
 
-    def test_fast_math_reassoc_contract_scoped_strictly_to_annotated_fn(self):
-        source = r'''
-fn strict_before(a: f64, b: f64, c: f64) -> f64 {
-    return a * b + c
-}
-
-@fast_math
-fn fast_kernel(a: f64, b: f64, c: f64) -> f64 {
-    return a * b + c
-}
-
-fn strict_after(a: f64, b: f64, c: f64) -> f64 {
-    return a * b + c
-}
-
-fn main() -> i64 {
-    let x = strict_before(2.0, 3.0, 4.0)
-    let y = fast_kernel(2.0, 3.0, 4.0)
-    let z = strict_after(2.0, 3.0, 4.0)
-    assert(x == 10.0 && y == 10.0 && z == 10.0)
-    return 0
-}
-'''
-        with tempfile.TemporaryDirectory(prefix="kova-p4-fastmath-") as directory:
-            work = Path(directory)
-            entry = work / "main.kova"
-            entry.write_text(source, encoding="utf-8")
-            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
-
-            fast_ir = extract_llvm_fn(ir, "fast_kernel")
-            self.assertIn("fmul reassoc contract", fast_ir)
-            self.assertIn("fadd reassoc contract", fast_ir)
-
-            before_ir = extract_llvm_fn(ir, "strict_before")
-            self.assertIn("fmul double", before_ir)
-            self.assertIn("fadd double", before_ir)
-            self.assertNotIn("reassoc", before_ir)
-            self.assertNotIn("contract", before_ir)
-
-            after_ir = extract_llvm_fn(ir, "strict_after")
-            self.assertIn("fmul double", after_ir)
-            self.assertIn("fadd double", after_ir)
-            self.assertNotIn("reassoc", after_ir)
-            self.assertNotIn("contract", after_ir)
-
-    def test_fast_math_impl_methods_and_fsub_fdiv_f32(self):
+    def test_strict_fp_neighbors_and_methods(self):
         source = r'''
 struct VecMath {
     bias: f32,
 }
 
 impl VecMath {
-    @fast_math
-    fn fast_mix_f32(self, a: f32, b: f32, c: f32) -> f32 {
+        fn fast_mix_f32(self, a: f32, b: f32, c: f32) -> f32 {
         return (a * b - c) / (self.bias + 1.0)
     }
 
@@ -496,7 +450,6 @@ impl VecMath {
     }
 }
 
-@fast_math
 fn fast_sub_div_f64(a: f64, b: f64, c: f64) -> f64 {
     return (a - b) / c
 }
@@ -524,10 +477,10 @@ fn main() -> i64 {
             ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
 
             fast_f32_ir = extract_llvm_fn(ir, "fast_mix_f32")
-            self.assertIn("fmul reassoc contract float", fast_f32_ir)
-            self.assertIn("fsub reassoc contract float", fast_f32_ir)
-            self.assertIn("fadd reassoc contract float", fast_f32_ir)
-            self.assertIn("fdiv reassoc contract float", fast_f32_ir)
+            self.assertIn("fmul float", fast_f32_ir)
+            self.assertIn("fsub float", fast_f32_ir)
+            self.assertIn("fadd float", fast_f32_ir)
+            self.assertIn("fdiv float", fast_f32_ir)
 
             strict_f32_ir = extract_llvm_fn(ir, "strict_mix_f32")
             self.assertIn("fmul float", strict_f32_ir)
@@ -538,14 +491,34 @@ fn main() -> i64 {
             self.assertNotIn("contract", strict_f32_ir)
 
             fast_f64_ir = extract_llvm_fn(ir, "fast_sub_div_f64")
-            self.assertIn("fsub reassoc contract double", fast_f64_ir)
-            self.assertIn("fdiv reassoc contract double", fast_f64_ir)
+            self.assertIn("fsub double", fast_f64_ir)
+            self.assertIn("fdiv double", fast_f64_ir)
 
             strict_f64_ir = extract_llvm_fn(ir, "strict_sub_div_f64")
             self.assertIn("fsub double", strict_f64_ir)
             self.assertIn("fdiv double", strict_f64_ir)
             self.assertNotIn("reassoc", strict_f64_ir)
             self.assertNotIn("contract", strict_f64_ir)
+
+    def test_removed_fast_math_diagnostic(self):
+        cases = (
+            "@fast_math\nfn f() -> i64 { return 0 }",
+            "@fast_math(1)\nfn f() -> i64 { return 0 }",
+            "@inline(never)\n@fast_math\nfn f[T](x: T) -> T { return x }",
+            "struct S { x: i64 }\nimpl S { @fast_math fn f(self) -> i64 { return self.x } }",
+            "trait T { @fast_math fn f(self) -> i64 }",
+        )
+        for source in cases:
+            with self.subTest(source=source), tempfile.TemporaryDirectory(prefix="kov2040-retired-") as directory:
+                entry = Path(directory) / "main.kova"
+                entry.write_text(source + "\nfn main() -> i64 { return 0 }\n", encoding="utf-8")
+                result = self.run_kova(directory, "check", entry, status=None)
+                combined = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("E0920", combined)
+                self.assertIn("@fast_math", combined)
+                self.assertIn("std.math.fast.dot", combined)
+                self.assertNotIn("W0801", combined)
 
     def test_fast_math_rejected_on_non_function_items(self):
         cases = {
@@ -568,7 +541,9 @@ fn main() -> i64 {
                     result = self.run_kova(work, "check", entry, status=None)
                     self.assertNotEqual(result.returncode, 0, f"@fast_math on {name} should be rejected")
                     combined = result.stdout + result.stderr
-                    self.assertIn("E0201", combined, f"expected E0201 for @fast_math on {name}:\n{combined}")
+                    self.assertIn("E0920", combined, f"expected E0920 for @fast_math on {name}:\n{combined}")
+                    self.assertIn("std.math.fast.dot", combined)
+                    self.assertNotIn("W0801", combined)
 
     def test_conformance_suites(self):
         for rel in (
