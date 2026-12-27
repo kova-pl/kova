@@ -283,11 +283,26 @@ static void test_pump_contract(void) {
         for (int i = 0; i < atomic_load(&t->count); ++i)
             require(t->events[i].thread == owner, "foreign thread executed local frame");
     }
-    probe_task_t timer = {0}; timer.manager = local; timer.sleep_ns = INT64_C(1000000);
-    require(keel_vthread_spawn_stackless_frame(local, probe_init, &timer, NULL) == KEEL_SPAWN_OK, "timer task");
-    require(keel_vthread_pump(local, 1) == 1, "timer first dispatch");
+    probe_task_t timer = {0};
+    int timer_suspended = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        memset(&timer, 0, sizeof(timer));
+        timer.manager = local; timer.sleep_ns = INT64_C(20000000);
+        require(keel_vthread_spawn_stackless_frame(local, probe_init, &timer, NULL) == KEEL_SPAWN_OK, "timer task");
+        require(keel_vthread_pump(local, 1) == 1, "timer first dispatch");
+        if (atomic_load(&timer.resumed) == 1 && atomic_load(&timer.cleaned) == 0) {
+            timer_suspended = 1;
+            break;
+        }
+        require(atomic_load(&timer.resumed) >= 2, "inline timer dispatch incomplete");
+        require(keel_vthread_join(local, 0) == 1, "inline timer drain");
+        require(atomic_load(&timer.cleaned) == 1 && atomic_load(&timer.destroyed) == 1,
+                "inline timer teardown");
+        require(keel_vthread_active(local) == 0, "inline timer leaked");
+    }
+    require(timer_suspended, "timer never suspended across bounded attempts");
     gate_t pause; gate_init(&pause); keel_os_mutex_lock(&pause.mutex);
-    uint64_t until = keel_monotonic_now_ns() + UINT64_C(20000000);
+    uint64_t until = keel_monotonic_now_ns() + (uint64_t)timer.sleep_ns + UINT64_C(20000000);
     while (keel_monotonic_now_ns() < until) (void)keel_os_cond_wait(&pause.cond, &pause.mutex, until);
     keel_os_mutex_unlock(&pause.mutex); gate_destroy(&pause);
     require(keel_vthread_pump(local, 1) == 1, "timer delivery");
