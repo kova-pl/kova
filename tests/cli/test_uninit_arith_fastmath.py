@@ -13,15 +13,36 @@ ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 
 
-def extract_llvm_fn(ir: str, name_fragment: str) -> str:
-    pattern = re.compile(
-        rf"^define\b[^\n]*@[^\s(]*{re.escape(name_fragment)}[^\s(]*\([^\n]*\n.*?\n\}}",
-        re.MULTILINE | re.DOTALL,
+LLVM_DEFINITION = re.compile(
+    r"^define\b[^\n]*@[^\s(]*(?P<name>[^\s(]+)\([^\n]*\n.*?\n\}",
+    re.MULTILINE | re.DOTALL,
+)
+PROHIBITED_FP_FLAGS = re.compile(r"\b(?:fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b")
+FUSED_FP = re.compile(r"llvm\.(?:fmuladd|fma)\.")
+
+
+def format_ir_definitions(ir: str) -> str:
+    return "\n".join(
+        f"{match.group(0).split('(', 1)[0].rsplit('@', 1)[-1]}: " + " | ".join(
+            line.strip() for line in match.group(0).splitlines()
+            if any(op in line for op in (" fmul", " fadd", " call "))
+        )
+        for match in LLVM_DEFINITION.finditer(ir)
     )
-    match = pattern.search(ir)
-    if match is None:
+
+
+def llvm_definitions(ir: str, name_fragment: str) -> list[str]:
+    return [
+        match.group(0) for match in LLVM_DEFINITION.finditer(ir)
+        if name_fragment in match.group(0).split("(", 1)[0].rsplit("@", 1)[-1]
+    ]
+
+
+def extract_llvm_fn(ir: str, name_fragment: str) -> str:
+    definitions = llvm_definitions(ir, name_fragment)
+    if not definitions:
         raise AssertionError(f"LLVM function matching {name_fragment!r} not found in IR")
-    return match.group(0)
+    return definitions[0]
 
 
 class UninitArithFastMathTests(unittest.TestCase):
@@ -586,16 +607,42 @@ fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
         with tempfile.TemporaryDirectory(prefix="kov2040-inline-") as directory:
             entry = Path(directory) / "main.kova"
             entry.write_text(source, encoding="utf-8")
-            flags = re.compile(r"\b(?:fadd|fsub|fmul|fdiv|call)\s+(?:(?:fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b)")
             for opt in ("--opt=0", "--opt=2", "--release"):
                 with self.subTest(opt=opt):
-                    ir = self.run_kova(directory, "check", opt, "--emit-llvm", entry).stdout
-                    caller = extract_llvm_fn(ir, "caller")
-                    self.assertRegex(caller, r"\b(?:fadd|fmul)\b")
-                    self.assertNotRegex(caller, flags)
-                    self.assertNotRegex(caller, r"llvm\.(?:fma|fmuladd)\.")
+                    ir_dir = Path(directory) / ("ir" + opt.removeprefix("--"))
+                    result = subprocess.run(
+                        [str(KOVA), "check", opt, "--emit-llvm", str(entry)],
+                        cwd=directory, capture_output=True, text=True, timeout=300,
+                        env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                                 KOVA_EMIT_LLVM_DIR=str(ir_dir)),
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    package_ir = "\n".join(
+                        path.read_text(encoding="utf-8") for path in sorted(ir_dir.glob("*.ll")))
+                    ir = result.stdout + "\n" + package_ir
+                    dot_definitions = llvm_definitions(ir, "std_math_fast__dot")
+                    if opt == "--opt=0":
+                        self.assertEqual(len(dot_definitions), 1, ir)
+                        self.assertIn("fmul", dot_definitions[0])
+                        self.assertIn("fadd", dot_definitions[0])
+                        self.assertNotRegex(dot_definitions[0], PROHIBITED_FP_FLAGS)
+                        self.assertNotRegex(dot_definitions[0], FUSED_FP)
+                    elif dot_definitions:
+                        self.assertTrue(all("fmul" in definition and "fadd" in definition
+                                            for definition in dot_definitions), dot_definitions)
+                        for definition in dot_definitions:
+                            self.assertNotRegex(definition, PROHIBITED_FP_FLAGS)
+                            self.assertNotRegex(definition, FUSED_FP)
+                    try:
+                        caller_ir = extract_llvm_fn(ir, "caller")
+                    except AssertionError as error:
+                        self.fail(f"{error}\n{format_ir_definitions(ir)}")
+                    self.assertRegex(caller_ir, r"fmul")
+                    self.assertRegex(caller_ir, r"fadd")
+                    self.assertNotRegex(caller_ir, PROHIBITED_FP_FLAGS)
+                    self.assertNotRegex(caller_ir, FUSED_FP)
                     if opt != "--opt=0":
-                        self.assertNotRegex(caller, r"call[^\n]*dot_wrapper")
+                        self.assertNotRegex(caller_ir, r"call[^\n]*dot_wrapper")
 
     def test_fast_dot_length_mismatch(self):
         for left, right in ((0, 1), (1, 0), (1, 2), (2, 1)):
