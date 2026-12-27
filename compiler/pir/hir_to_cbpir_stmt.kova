@@ -1,4 +1,3 @@
-// verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/conformance/io_bufreader_overflow_test.kova && uv run --with pytest pytest -q tests/cli/test_kov1791_borrowed_match_drop.py && python3 -B scripts/check_cpp_loc_guard.py
 //! Zero-KIR Direct Emitter: statement, block, closure, and auto-drop lowering.
 //! Split from `hir_to_cbpir_expr.kova` to keep compiler modules under 1,500 LOC.
 package stage1.pir.hir_to_cbpir_stmt
@@ -2228,8 +2227,29 @@ fn h2c_drop_tuple_discards(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32,
     return Ok(pb)
 }
 
-// Indexing and dereferencing end the static field path. The initialized
-// element has its own drop glue, independent of the handle used to reach it.
+// A raw address can designate fresh storage or a slot whose previous
+// contents were extracted by an unsafe read. Only a pointer borrowed from
+// an initialized slice carries an element replacement obligation.
+fn h2c_slice_pointer(ctx: H2cCtx, pb: PodBuilder, id: u32) -> bool {
+    if id == HIR_NONE { return false }
+    let ptr_expr = ctx.hir.exprs.index_get(hir_i64(id))
+    if ptr_expr.kind == HIR_EXPR_LOCAL {
+        for i in 0..pb.slice_ptr_locals.len() {
+            if pb.slice_ptr_locals.index_get(i) == ptr_expr.data0 { return true }
+        }
+    }
+    return (ptr_expr.kind == HIR_EXPR_CALL || ptr_expr.kind == HIR_EXPR_METHOD_CALL) &&
+        (ptr_expr.flags & HIR_EFLAG_BUILTIN) != 0 && ctx.hir.pool.sym_text(ptr_expr.data3) == "$prim.slice_as_mut_ptr"
+}
+
+fn h2c_raw_store(ctx: H2cCtx, pb: PodBuilder, lhs: HirExpr) -> bool {
+    if lhs.kind != HIR_EXPR_UNARY || hir_i64(lhs.data0) != H2C_TOK_STAR { return false }
+    let base = ctx.hir.exprs.index_get(hir_i64(lhs.data1))
+    return ctx.hir.pool.type_row(base.type_id).kind == HIR_TY_PTR_MUT && !h2c_slice_pointer(ctx, pb, lhs.data1)
+}
+
+// Initialized elements have their own drop glue, independent of the
+// handle used to reach them.
 fn h2c_settle_assignment(mut ctx: H2cCtx, mut pb: PodBuilder, lhs: u32, old: u32,
                          out: DomainVec[u32], rearm: DomainVec[u32], span: AstSpan) -> Result[PodBuilder, String] {
     let row = ctx.hir.exprs.index_get(hir_i64(lhs))
@@ -2609,6 +2629,10 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         pb = sr.1
         let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, lsym, init_id, bind_ty, st.span)
         stmt_insts.push(sid)
+        if ctx.hir.pool.type_row(st.type_id).kind == HIR_TY_PTR_MUT &&
+           !ctx.hir.locals.index_get(hir_i64(st.data2)).is_mut && h2c_slice_pointer(ctx, pb, st.data1) {
+            pb.slice_ptr_locals.push(st.data2)
+        }
         pb = h2c_register_local_drop(mut ctx, pb, st.data2, lsym, st.type_id, bind_ty, st.span, stmt_insts, block_cleanups)?
         return Ok(pb)
     }
@@ -2660,7 +2684,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             return Ok(pb)
         }
         let settle = op == H2C_TOK_EQ && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
-            h2c_has_drop_glue_stmt(ctx, lhs_row.type_id, 0))
+            h2c_has_drop_glue_stmt(ctx, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
         if place_tag == CBPIR_XTAG_VALUE || settle {
             let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$assign_rhs_")?
             pb = tmp.1

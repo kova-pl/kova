@@ -94,6 +94,12 @@ fn make_pair() -> Pair {
     println("rhs pair")
     return Pair { first: Tracked { id: 2 }, second: Tracked { id: 3 } }
 }
+fn swap_slot(mut slot: Inner, move next: Tracked) -> Tracked {
+    let address = unsafe { builtin.stack_addr(slot.value) }
+    let previous = unsafe { *address }
+    unsafe { *address = move next }
+    return move previous
+}
 fn slice_replace(view: []mut Outer) {
     view[index()].inner.value = replacement(2)
 }
@@ -126,6 +132,18 @@ CASES = {
         slice_replace(a.as_mut_slice())
         println(f"new {a[0].inner.value.id}")
     """, "index|rhs 2|drop 1|new 2|drop 9|drop 2"),
+    "raw_swap": ("""
+        let mut slot = Inner { value: Tracked { id: 1 } }
+        let previous = swap_slot(mut slot, replacement(2))
+        println(f"old {previous.id} new {slot.value.id}")
+    """, "rhs 2|old 1 new 2|drop 1|drop 2"),
+    "raw_init": ("""
+        let mut slot = builtin.uninit[MaybeUninit[Tracked]]()
+        let address = slot.as_mut_ptr()
+        unsafe { *address = Tracked { id: 7 } }
+        let owner = unsafe { slot.assume_init() }
+        println(f"live {owner.id}")
+    """, "live 7|drop 7"),
     "pointer": (ARRAY + """
         unsafe {
             let p = a.as_mut_slice().as_mut_ptr();
