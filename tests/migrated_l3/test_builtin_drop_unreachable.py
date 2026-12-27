@@ -130,7 +130,7 @@ fn main() {
 
     let mut raw = Ticket { n: 10 }
     unsafe {
-        let ptr: *mut Ticket = &raw
+        let ptr: *mut Ticket = (&raw) as *mut Ticket
         builtin.drop_in_place[Ticket](ptr)
     }
     builtin.forget(raw)
