@@ -28,7 +28,7 @@ import stage1.kova_hir_model.{
     hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
-    HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_MAYBE_UNINIT,
     HIR_TY_OPT, HIR_TY_PARAM, HIR_TY_PTR, HIR_TY_PTR_MUT,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
@@ -430,17 +430,23 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     let mut k: i64 = 0
     while k < hir_i64(ci.capture_len) {
         let cap = ctx.hir.captures.index_get(hir_i64(ci.capture_start) + k)
-        let sr = h2c_local_sym(mut ctx, pb, cap.local_id)?
-        let csym = sr.0
-        pb = sr.1
         let c_cb_ty = h2c_map_ty(ctx, cap.type_id)
         let mut cv: u32 = CBPIR_NONE
-        if cap.by_move {
-            let rmv = h2c_emit_move_var(mut ctx, pb, cap.local_id, csym, c_cb_ty, e.span)?
-            cv = rmv.0
-            pb = rmv.1
+        if let Some(addr) = pb.capture_addr.get(hir_i64(cap.local_id)) {
+            // A nested borrow forwards storage, a nested snapshot reads it.
+            cv = if cap.by_move { pb.emit_val(CBPIR_OP_DEREF, 0, c_cb_ty, addr, 0, 0, e.span) } else { addr }
         } else {
-            cv = pb.emit_val(CBPIR_OP_VAR, 0, c_cb_ty, csym, 0, 0, e.span)
+            let sr = h2c_local_sym(mut ctx, pb, cap.local_id)?
+            pb = sr.1
+            if !cap.by_move {
+                cv = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, h2c_map_ty(ctx, cap.env_type_id), sr.0, 0, 0, e.span)
+            } else if cap.copy_capability == HIR_COPY_PROVEN_COPY && !cap.is_unique {
+                cv = pb.emit_val(CBPIR_OP_VAR, 0, c_cb_ty, sr.0, 0, 0, e.span)
+            } else {
+                let rmv = h2c_emit_move_var(mut ctx, pb, cap.local_id, sr.0, c_cb_ty, e.span)?
+                cv = rmv.0
+                pb = rmv.1
+            }
         }
         cap_vals.push(cv)
         k += 1
@@ -2526,7 +2532,10 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         pb = r_rhs.1
         let mut place_tag: u32 = CBPIR_XTAG_VALUE
         let mut place_val: u32 = CBPIR_NONE
-        if lhs_row.kind == HIR_EXPR_LOCAL {
+        let captured = if lhs_row.kind == HIR_EXPR_LOCAL { pb.capture_addr.get(hir_i64(lhs_row.data0)) ?? CBPIR_NONE } else { CBPIR_NONE }
+        if captured != CBPIR_NONE {
+            place_val = pb.emit_val(CBPIR_OP_DEREF, 0, h2c_map_ty(ctx, lhs_row.type_id), captured, 0, 0, st.span)
+        } else if lhs_row.kind == HIR_EXPR_LOCAL {
             let sr = h2c_local_sym(mut ctx, pb, lhs_row.data0)?
             place_tag = CBPIR_XTAG_SYM
             place_val = sr.0
