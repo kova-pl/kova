@@ -1,0 +1,1115 @@
+//! KOV-1911 (RFC 0058): Redacted Incident Bundle -> Offline ReplayCapsule Converter & Verifier.
+//!
+//! Design & safety contracts:
+//! - Reuses `stage1.diagnostics.incident_bundle` (`KOV-1313`) reader & integrity validation
+//!   together with `std.obs.redaction` (`KOV-1886`) + `BundleRedactionPolicy` redaction rules.
+//! - Marks EVERY exported field's provenance explicitly as one of the closed 4-value taxonomy:
+//!   `captured` (采集), `derived` (推导), `synthesized` (合成), or `unknown` (未知).
+//! - Fail-closed when key inputs are missing, redacted away, dropped, truncated, unreadable,
+//!   or affected by dependency/CodeEpoch version drift: emits `diagnostic_material_only` and
+//!   NEVER fabricates fake replay success.
+//! - Enforces ZERO raw sensitive values in exported ReplayCapsules, disables external writes
+//!   by default (`external_writes_disabled: true`), and preserves full source + version provenance.
+//! - ZERO `std.fs` imports: pure offline memory/JSON converter & verifier.
+
+package stage1.diagnostics.replay_capsule
+
+import stage1.diagnostics.incident_bundle.{
+    BundleOpenStatus,
+    BundleReadability,
+    BundleReaderLimits,
+    BundleRedactionPolicy,
+    ClaimBasis,
+    ComponentKind,
+    OfflineBundleReader,
+    ReplayReadiness,
+    ReplayabilityVerdict,
+    SchemaCompatibility,
+    bundle_contains_substring,
+    bundle_readability_name,
+    open_incident_bundle,
+    redact_json_string,
+    replay_readiness_name,
+    replayability_verdict_name,
+    scan_json_for_unredacted_secrets,
+    schema_compatibility_name,
+}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder, JsonCursor}
+import std.obs.redaction.{
+    OBS_REDACTED_MARKER,
+    RedactionPolicy,
+    is_sensitive_key,
+    scrub_text_patterns,
+    truncate_utf8_with_marker,
+}
+import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
+
+pub const REPLAY_CAPSULE_SCHEMA_V1: String = "kov.replay-capsule.v1"
+pub const REPLAY_CAPSULE_CONVERTER_VERSION: String = "0.5.1-rfc0058.v1"
+
+/// Closed 4-state field provenance required by RFC 0058 & KOV-1911.
+pub enum FieldProvenance {
+    Captured,
+    Derived,
+    Synthesized,
+    Unknown,
+}
+
+pub fn field_provenance_name(p: FieldProvenance) -> String {
+    return match p {
+        FieldProvenance.Captured => "captured",
+        FieldProvenance.Derived => "derived",
+        FieldProvenance.Synthesized => "synthesized",
+        FieldProvenance.Unknown => "unknown",
+    }
+}
+
+pub fn parse_field_provenance(s: String) -> Option[FieldProvenance] {
+    if s == "captured" { return Some(FieldProvenance.Captured) }
+    if s == "derived" { return Some(FieldProvenance.Derived) }
+    if s == "synthesized" { return Some(FieldProvenance.Synthesized) }
+    if s == "unknown" { return Some(FieldProvenance.Unknown) }
+    return None
+}
+
+/// Fail-closed ReplayCapsule export status.
+pub enum ReplayCapsuleStatus {
+    ReplayInputReady,
+    DiagnosticMaterialOnly,
+    RejectedUnsafe,
+}
+
+pub fn replay_capsule_status_name(st: ReplayCapsuleStatus) -> String {
+    return match st {
+        ReplayCapsuleStatus.ReplayInputReady => "replay_input_ready",
+        ReplayCapsuleStatus.DiagnosticMaterialOnly => "diagnostic_material_only",
+        ReplayCapsuleStatus.RejectedUnsafe => "rejected_unsafe",
+    }
+}
+
+pub fn parse_replay_capsule_status(s: String) -> Option[ReplayCapsuleStatus] {
+    if s == "replay_input_ready" { return Some(ReplayCapsuleStatus.ReplayInputReady) }
+    if s == "diagnostic_material_only" { return Some(ReplayCapsuleStatus.DiagnosticMaterialOnly) }
+    if s == "rejected_unsafe" { return Some(ReplayCapsuleStatus.RejectedUnsafe) }
+    return None
+}
+
+/// Individual field inside a ReplayCapsule with mandatory provenance tagging.
+pub struct ReplayCapsuleField {
+    pub name: String,
+    pub value: String,
+    pub provenance: FieldProvenance,
+    pub source_ref: String,
+    pub redaction_applied: bool,
+    pub required_for_replay: bool,
+    pub note: String,
+}
+
+/// External I/O isolation settings: external writes MUST remain disabled by default.
+pub struct ExternalWriteGuard {
+    pub external_writes_disabled: bool,
+    pub network_writes_disabled: bool,
+    pub fs_writes_disabled: bool,
+    pub double_sink_mode: String,
+}
+
+impl ExternalWriteGuard {
+    pub fn safe_offline_default() -> ExternalWriteGuard {
+        return ExternalWriteGuard {
+            external_writes_disabled: true,
+            network_writes_disabled: true,
+            fs_writes_disabled: true,
+            double_sink_mode: "offline_double_no_external_write",
+        }
+    }
+}
+
+/// Source and version provenance preserved across incident -> ReplayCapsule conversion.
+pub struct ReplaySourceProvenance {
+    pub incident_id: String,
+    pub bundle_schema: String,
+    pub bundle_schema_compat: String,
+    pub bundle_readability: String,
+    pub build_id: String,
+    pub expected_build_id: String,
+    pub code_epochs: DomainVec[String],
+    pub expected_code_epoch: String,
+    pub dependency_version_drift: bool,
+    pub trigger_source: String,
+    pub trigger_fingerprint: u64,
+    pub clock_domain: String,
+    pub converter_version: String,
+    pub source_bundle_sha256: String,
+    pub component_digests: DomainVec[String],
+}
+
+impl ReplaySourceProvenance {
+    pub fn destroy(self) -> void {
+        let ReplaySourceProvenance { code_epochs, component_digests, .. } = move self
+        code_epochs.drop()
+        component_digests.drop()
+    }
+}
+
+/// Conversion options supplying expected replay target versions, required keys, and synthesized stubs.
+pub struct ReplayConversionOptions {
+    pub expected_build_id: String,
+    pub expected_code_epoch: String,
+    pub events_component_id: String,
+    pub snapshot_component_id: String,
+    pub diagnosis_component_id: String,
+    pub required_event_keys: DomainVec[String],
+    pub synthesized_schedule_seed: String,
+    pub synthesized_clock_start_ns: String,
+    pub expected_error_predicate: String,
+    pub expected_causal_edge: String,
+    pub external_writes_disabled: bool,
+    pub max_field_bytes: i64,
+}
+
+impl ReplayConversionOptions {
+    pub fn safe_defaults(expected_build_id: String, expected_code_epoch: String) -> ReplayConversionOptions {
+        let req_keys = DomainVec[String].create()
+        return ReplayConversionOptions {
+            expected_build_id: expected_build_id,
+            expected_code_epoch: expected_code_epoch,
+            events_component_id: "ev-0",
+            snapshot_component_id: "snap-0",
+            diagnosis_component_id: "diag-0",
+            required_event_keys: req_keys,
+            synthesized_schedule_seed: "sim-seed-deterministic-0",
+            synthesized_clock_start_ns: "0",
+            expected_error_predicate: "",
+            expected_causal_edge: "",
+            external_writes_disabled: true,
+            max_field_bytes: 512,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.required_event_keys.drop()
+    }
+}
+
+/// Exported offline ReplayCapsule artifact.
+pub struct ReplayCapsule {
+    pub schema: String,
+    pub status: ReplayCapsuleStatus,
+    pub replay_executable: bool,
+    pub status_reason: String,
+    pub source: ReplaySourceProvenance,
+    pub write_guard: ExternalWriteGuard,
+    pub redaction_policy_name: String,
+    pub redaction_scrubbed_count: i64,
+    pub zero_raw_sensitive_verified: bool,
+    pub failure_predicate: String,
+    pub causal_root_cause: String,
+    pub fields: DomainVec[ReplayCapsuleField],
+    pub missing_key_inputs: DomainVec[String],
+    pub diagnostic_notes: DomainVec[String],
+}
+
+impl ReplayCapsule {
+    pub fn destroy(self) -> void {
+        let ReplayCapsule {
+            source, fields, missing_key_inputs, diagnostic_notes, ..
+        } = move self
+        source.destroy()
+        fields.drop()
+        missing_key_inputs.drop()
+        diagnostic_notes.drop()
+    }
+}
+
+pub struct ReplayCapsuleVerifyResult {
+    pub valid: bool,
+    pub status: ReplayCapsuleStatus,
+    pub raw_secret_leaks: i64,
+    pub external_writes_disabled: bool,
+    pub all_fields_have_valid_provenance: bool,
+    pub provenance_complete: bool,
+    pub violations: DomainVec[String],
+}
+
+impl ReplayCapsuleVerifyResult {
+    pub fn destroy(self) -> void {
+        self.violations.drop()
+    }
+}
+
+fn rc_scrub_value(raw: String, bundle_policy: BundleRedactionPolicy, obs_policy: RedactionPolicy, max_bytes: i64) -> (String, bool) {
+    let mut current = raw
+    let mut changed = false
+    let jr = redact_json_string(current, bundle_policy)
+    if jr.redacted_count > 0 {
+        current = jr.redacted_json
+        changed = true
+    }
+    let (scrubbed, text_changed) = scrub_text_patterns(current, obs_policy)
+    if text_changed {
+        current = scrubbed
+        changed = true
+    }
+    let cap = if max_bytes > 0 { max_bytes } else { obs_policy.max_string_bytes }
+    let (bounded, truncated) = truncate_utf8_with_marker(current, cap)
+    if truncated {
+        current = bounded
+        changed = true
+    }
+    return (current, changed)
+}
+
+fn rc_value_has_raw_secret(raw: String, bundle_policy: BundleRedactionPolicy, obs_policy: RedactionPolicy) -> bool {
+    if scan_json_for_unredacted_secrets(raw, bundle_policy) > 0 {
+        return true
+    }
+    let (_scrubbed, changed) = scrub_text_patterns(raw, obs_policy)
+    return changed
+}
+
+// Extract a top-level string/scalar field value from a JSON object (returns None if absent).
+fn rc_json_extract_field(raw_json: String, target_key: String) -> Option[String] {
+    let cur = JsonCursor.create(raw_json)
+    cur.expect_object_start() catch { return None }
+    while true {
+        let key_opt = cur.next_object_field() catch { return None }
+        let key = key_opt ?? { break }
+        if key == target_key {
+            let raw_val = cur.read_raw_value() catch { return None }
+            if byte_len(raw_val) >= 2 && byte_at(raw_val, 0) == 34 {
+                let s = JsonCursor.create(raw_val).read_string() catch { return Some(raw_val) }
+                return Some(s)
+            }
+            return Some(raw_val)
+        }
+        cur.skip_value() catch { return None }
+    }
+    return None
+}
+
+fn rc_is_redacted_placeholder(val: String) -> bool {
+    return val == OBS_REDACTED_MARKER ||
+        starts_with(val, "[REDACTED") ||
+        starts_with(val, "[REJECTED:") ||
+        bundle_contains_substring(val, OBS_REDACTED_MARKER)
+}
+
+fn rc_reader_has_epoch(reader: OfflineBundleReader, expected_epoch: String) -> bool {
+    if expected_epoch == "" { return true }
+    let n = reader.code_epoch_count()
+    let mut i = 0
+    while i < n {
+        if reader.code_epoch_at(i) == expected_epoch { return true }
+        i += 1
+    }
+    return false
+}
+
+fn rc_push_unique(list: DomainVec[String], item: String) -> void {
+    let mut i = 0
+    while i < list.len() {
+        if list.index_get(i) == item { return }
+        i += 1
+    }
+    list.push(item)
+}
+
+/// Convert a raw serialized Incident Bundle (framed or plain JSON) into a sanitized,
+/// provenance-annotated offline `ReplayCapsule`. Fail-closed on ANY missing key input,
+/// redaction-removed key input, lost wakeup/dropped events, unreadable bundle, or version drift.
+pub fn convert_incident_bundle_to_replay_capsule(
+    raw_bundle: String,
+    limits: BundleReaderLimits,
+    bundle_policy: BundleRedactionPolicy,
+    obs_policy: RedactionPolicy,
+    opts: ReplayConversionOptions,
+) -> ReplayCapsule {
+    let source_sha = sha256_hex(raw_bundle)
+    let reader = open_incident_bundle(raw_bundle, limits)
+    defer reader.destroy()
+
+    let fields = DomainVec[ReplayCapsuleField].create()
+    let missing_keys = DomainVec[String].create()
+    let diag_notes = DomainVec[String].create()
+    let epochs = DomainVec[String].create()
+    let comp_digests = DomainVec[String].create()
+
+    let ep_n = reader.code_epoch_count()
+    let mut epi = 0
+    while epi < ep_n {
+        epochs.push(reader.code_epoch_at(epi))
+        epi += 1
+    }
+
+    let rep = reader.validation_report()
+    defer rep.destroy()
+    let assess = reader.replayability_assessment()
+    defer assess.destroy()
+
+    let mut evr_i = 0
+    while evr_i < assess.evidence_refs.len() {
+        comp_digests.push(assess.evidence_refs.index_get(evr_i))
+        evr_i += 1
+    }
+
+    let readability = reader.readability()
+    let build_id = reader.build_id_str()
+    let incident_id = reader.incident_id_str()
+
+    let mut version_drift = false
+    if opts.expected_build_id != "" && build_id != "" && build_id != opts.expected_build_id {
+        version_drift = true
+        rc_push_unique(missing_keys, "dependency_build_version_drift:" + build_id + "!=" + opts.expected_build_id)
+        diag_notes.push("build_id drift detected; offline replay cannot claim identical binary semantics")
+    }
+    if opts.expected_code_epoch != "" && !rc_reader_has_epoch(reader, opts.expected_code_epoch) {
+        version_drift = true
+        rc_push_unique(missing_keys, "code_epoch_version_drift:missing_" + opts.expected_code_epoch)
+        diag_notes.push("code_epoch drift detected; symbol/code revision mismatches target replay epoch")
+    }
+
+    // Enforce external writes disabled by default (RFC 0058).
+    let write_guard = ExternalWriteGuard {
+        external_writes_disabled: opts.external_writes_disabled,
+        network_writes_disabled: opts.external_writes_disabled,
+        fs_writes_disabled: opts.external_writes_disabled,
+        double_sink_mode: if opts.external_writes_disabled {
+            "offline_double_no_external_write"
+        } else {
+            "UNSAFE_EXTERNAL_WRITES_REQUESTED"
+        },
+    }
+
+    let mut total_scrubbed: i64 = 0
+
+    // 1. Unreadable / corrupt / unsupported-schema bundle -> strict fail-closed DiagnosticMaterialOnly.
+    if readability == BundleReadability.Unreadable {
+        let rej = reader.reject_reason_code()
+        rc_push_unique(missing_keys, "unreadable_bundle:" + rej)
+        diag_notes.push("incident bundle failed structural/checksum/schema verification: " + rej)
+        fields.push(ReplayCapsuleField {
+            name: "events_payload",
+            value: "",
+            provenance: FieldProvenance.Unknown,
+            source_ref: "bundle:unreadable",
+            redaction_applied: false,
+            required_for_replay: true,
+            note: "bundle rejected before payload extraction (" + rej + ")",
+        })
+        fields.push(ReplayCapsuleField {
+            name: "schedule_seed",
+            value: opts.synthesized_schedule_seed,
+            provenance: FieldProvenance.Synthesized,
+            source_ref: "converter:deterministic_default",
+            redaction_applied: false,
+            required_for_replay: false,
+            note: "synthesized offline scheduler seed (cannot compensate for unreadable bundle)",
+        })
+        return ReplayCapsule {
+            schema: REPLAY_CAPSULE_SCHEMA_V1,
+            status: ReplayCapsuleStatus.DiagnosticMaterialOnly,
+            replay_executable: false,
+            status_reason: "unreadable_source_bundle:" + rej,
+            source: ReplaySourceProvenance {
+                incident_id: incident_id,
+                bundle_schema: reader.schema_version(),
+                bundle_schema_compat: schema_compatibility_name(reader.schema_compatibility()),
+                bundle_readability: bundle_readability_name(readability),
+                build_id: build_id,
+                expected_build_id: opts.expected_build_id,
+                code_epochs: epochs,
+                expected_code_epoch: opts.expected_code_epoch,
+                dependency_version_drift: version_drift,
+                trigger_source: reader.trigger_source_str(),
+                trigger_fingerprint: reader.trigger_fingerprint_u64(),
+                clock_domain: "unknown",
+                converter_version: REPLAY_CAPSULE_CONVERTER_VERSION,
+                source_bundle_sha256: source_sha,
+                component_digests: comp_digests,
+            },
+            write_guard: write_guard,
+            redaction_policy_name: bundle_policy.policy_name + "+std.obs.redaction",
+            redaction_scrubbed_count: 0,
+            zero_raw_sensitive_verified: true,
+            failure_predicate: opts.expected_error_predicate,
+            causal_root_cause: "unknown",
+            fields: fields,
+            missing_key_inputs: missing_keys,
+            diagnostic_notes: diag_notes,
+        }
+    }
+
+    // 2. Record captured identity/trigger provenance fields.
+    fields.push(ReplayCapsuleField {
+        name: "incident_id",
+        value: incident_id,
+        provenance: FieldProvenance.Captured,
+        source_ref: "manifest.incident_id",
+        redaction_applied: false,
+        required_for_replay: true,
+        note: "captured from verified incident bundle manifest",
+    })
+    fields.push(ReplayCapsuleField {
+        name: "build_id",
+        value: build_id,
+        provenance: FieldProvenance.Captured,
+        source_ref: "manifest.build_id",
+        redaction_applied: false,
+        required_for_replay: true,
+        note: "captured build identity from verified manifest",
+    })
+    fields.push(ReplayCapsuleField {
+        name: "trigger_source",
+        value: reader.trigger_source_str(),
+        provenance: FieldProvenance.Captured,
+        source_ref: "manifest.trigger_source",
+        redaction_applied: false,
+        required_for_replay: false,
+        note: "captured trigger classification",
+    })
+
+    // 3. Extract and double-redact observed events & snapshot components (never raw secrets!).
+    let ev_raw_opt = reader.read_trusted_component_payload(opts.events_component_id)
+    let mut ev_clean = ""
+    let mut ev_present = false
+    let mut ev_redacted_any = false
+    match ev_raw_opt {
+        Some(ev_raw) => {
+            ev_present = true
+            let (scrubbed, did_scrub) = rc_scrub_value(ev_raw, bundle_policy, obs_policy, opts.max_field_bytes)
+            ev_clean = scrubbed
+            ev_redacted_any = did_scrub
+            if did_scrub { total_scrubbed += 1 }
+            fields.push(ReplayCapsuleField {
+                name: "events_payload",
+                value: ev_clean,
+                provenance: FieldProvenance.Captured,
+                source_ref: "component:" + opts.events_component_id,
+                redaction_applied: did_scrub,
+                required_for_replay: true,
+                note: if did_scrub { "captured observed events after mandatory redaction" } else { "captured observed events" },
+            })
+        },
+        None => {
+            rc_push_unique(missing_keys, "missing_events_component:" + opts.events_component_id)
+            fields.push(ReplayCapsuleField {
+                name: "events_payload",
+                value: "",
+                provenance: FieldProvenance.Unknown,
+                source_ref: "component:" + opts.events_component_id,
+                redaction_applied: false,
+                required_for_replay: true,
+                note: "observed events payload missing or untrusted in source bundle",
+            })
+        },
+    }
+
+    let snap_raw_opt = reader.read_trusted_component_payload(opts.snapshot_component_id)
+    let mut snap_clean = ""
+    match snap_raw_opt {
+        Some(snap_raw) => {
+            let (scrubbed, did_scrub) = rc_scrub_value(snap_raw, bundle_policy, obs_policy, opts.max_field_bytes)
+            snap_clean = scrubbed
+            if did_scrub { total_scrubbed += 1 }
+            fields.push(ReplayCapsuleField {
+                name: "snapshot_payload",
+                value: snap_clean,
+                provenance: FieldProvenance.Captured,
+                source_ref: "component:" + opts.snapshot_component_id,
+                redaction_applied: did_scrub,
+                required_for_replay: false,
+                note: if did_scrub { "captured runtime snapshot after mandatory redaction" } else { "captured runtime snapshot" },
+            })
+        },
+        None => {
+            fields.push(ReplayCapsuleField {
+                name: "snapshot_payload",
+                value: "",
+                provenance: FieldProvenance.Unknown,
+                source_ref: "component:" + opts.snapshot_component_id,
+                redaction_applied: false,
+                required_for_replay: false,
+                note: "snapshot component unavailable in source bundle",
+            })
+        },
+    }
+
+    // 4. Inspect required replay keys inside events_payload:
+    //    If a key input is missing OR was destroyed by redaction (`[REDACTED]`), mark `unknown` & fail closed!
+    let mut ki = 0
+    while ki < opts.required_event_keys.len() {
+        let req_key = opts.required_event_keys.index_get(ki)
+        ki += 1
+        if !ev_present {
+            rc_push_unique(missing_keys, "missing_key_input:" + req_key)
+            fields.push(ReplayCapsuleField {
+                name: "input." + req_key,
+                value: "",
+                provenance: FieldProvenance.Unknown,
+                source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                redaction_applied: false,
+                required_for_replay: true,
+                note: "required key input unavailable because events_payload is missing",
+            })
+            continue
+        }
+        let val_opt = rc_json_extract_field(ev_clean, req_key)
+        match val_opt {
+            Some(val) => {
+                if is_sensitive_key(req_key) || rc_is_redacted_placeholder(val) {
+                    rc_push_unique(missing_keys, "redaction_lost_key_input:" + req_key)
+                    diag_notes.push("key replay input `" + req_key + "` was redacted; cannot fabricate exact replay value")
+                    fields.push(ReplayCapsuleField {
+                        name: "input." + req_key,
+                        value: OBS_REDACTED_MARKER,
+                        provenance: FieldProvenance.Unknown,
+                        source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                        redaction_applied: true,
+                        required_for_replay: true,
+                        note: "sensitive key value redacted; exact input is unknown so replay must fail closed",
+                    })
+                } else {
+                    fields.push(ReplayCapsuleField {
+                        name: "input." + req_key,
+                        value: val,
+                        provenance: FieldProvenance.Captured,
+                        source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                        redaction_applied: false,
+                        required_for_replay: true,
+                        note: "captured non-sensitive key input verified present",
+                    })
+                }
+            },
+            None => {
+                rc_push_unique(missing_keys, "missing_key_input:" + req_key)
+                diag_notes.push("required key input `" + req_key + "` absent from observed events")
+                fields.push(ReplayCapsuleField {
+                    name: "input." + req_key,
+                    value: "",
+                    provenance: FieldProvenance.Unknown,
+                    source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                    redaction_applied: false,
+                    required_for_replay: true,
+                    note: "required key input missing in observed events",
+                })
+            },
+        }
+    }
+
+    // 5. Derive failure predicate & causal root cause from diagnosis/events (explicitly `derived`, NEVER upgraded to `captured`!).
+    let mut derived_error = opts.expected_error_predicate
+    let mut derived_cause = opts.expected_causal_edge
+    if ev_present {
+        if let Some(err_val) = rc_json_extract_field(ev_clean, "error") {
+            if derived_error == "" { derived_error = err_val }
+        }
+        if let Some(cause_val) = rc_json_extract_field(ev_clean, "causal_edge") {
+            if derived_cause == "" { derived_cause = cause_val }
+        }
+    }
+    let diag_raw_opt = reader.read_trusted_component_payload(opts.diagnosis_component_id)
+    match diag_raw_opt {
+        Some(diag_raw) => {
+            let (diag_clean, did_scrub) = rc_scrub_value(diag_raw, bundle_policy, obs_policy, opts.max_field_bytes)
+            if did_scrub { total_scrubbed += 1 }
+            if derived_cause == "" {
+                if let Some(hyp) = rc_json_extract_field(diag_clean, "hypothesis") {
+                    derived_cause = hyp
+                }
+            }
+            fields.push(ReplayCapsuleField {
+                name: "diagnosis_hypothesis",
+                value: diag_clean,
+                provenance: FieldProvenance.Derived,
+                source_ref: "component:" + opts.diagnosis_component_id,
+                redaction_applied: did_scrub,
+                required_for_replay: false,
+                note: "derived diagnosis hypothesis (strictly separated from captured observed facts)",
+            })
+        },
+        None => {},
+    }
+
+    if derived_error != "" {
+        fields.push(ReplayCapsuleField {
+            name: "failure_predicate",
+            value: derived_error,
+            provenance: FieldProvenance.Derived,
+            source_ref: "derived:events+diagnosis",
+            redaction_applied: false,
+            required_for_replay: true,
+            note: "derived observable failure predicate",
+        })
+    } else {
+        fields.push(ReplayCapsuleField {
+            name: "failure_predicate",
+            value: "",
+            provenance: FieldProvenance.Unknown,
+            source_ref: "derived:events+diagnosis",
+            redaction_applied: false,
+            required_for_replay: false,
+            note: "no failure predicate extracted from bundle",
+        })
+    }
+
+    if derived_cause != "" {
+        fields.push(ReplayCapsuleField {
+            name: "causal_root_cause",
+            value: derived_cause,
+            provenance: FieldProvenance.Derived,
+            source_ref: "derived:causal_edge",
+            redaction_applied: false,
+            required_for_replay: true,
+            note: "derived necessary causal edge distinguishing same-symptom different-cause incidents",
+        })
+    } else {
+        fields.push(ReplayCapsuleField {
+            name: "causal_root_cause",
+            value: "",
+            provenance: FieldProvenance.Unknown,
+            source_ref: "derived:causal_edge",
+            redaction_applied: false,
+            required_for_replay: false,
+            note: "necessary causal edge unknown",
+        })
+    }
+
+    // 6. Synthesized offline deterministic harness inputs (explicitly marked `synthesized`).
+    fields.push(ReplayCapsuleField {
+        name: "controlled_clock_start_ns",
+        value: opts.synthesized_clock_start_ns,
+        provenance: FieldProvenance.Synthesized,
+        source_ref: "offline_harness:virtual_clock",
+        redaction_applied: false,
+        required_for_replay: false,
+        note: "synthesized virtual clock anchor for deterministic offline execution",
+    })
+    fields.push(ReplayCapsuleField {
+        name: "schedule_seed",
+        value: opts.synthesized_schedule_seed,
+        provenance: FieldProvenance.Synthesized,
+        source_ref: "offline_harness:sim_scheduler",
+        redaction_applied: false,
+        required_for_replay: false,
+        note: "synthesized deterministic schedule seed",
+    })
+    fields.push(ReplayCapsuleField {
+        name: "external_io_double",
+        value: write_guard.double_sink_mode,
+        provenance: FieldProvenance.Synthesized,
+        source_ref: "offline_harness:write_guard",
+        redaction_applied: false,
+        required_for_replay: true,
+        note: "synthesized offline test double isolating external writes",
+    })
+
+    // 7. Propagate source bundle gaps / dropped events / lost wakeup / replayability restrictions!
+    let mut mi = 0
+    while mi < assess.missing_inputs.len() {
+        let gap = assess.missing_inputs.index_get(mi)
+        // If redaction only touched a non-required auxiliary field and did not destroy any required key,
+        // `assess.missing_inputs` will still flag `redaction_removed_exact_inputs` when manifest had redacted_fields > 0!
+        // Under RFC 0058 + KOV-1313, if the manifest already recorded redaction loss of exact inputs OR dropped events
+        // OR truncated window OR missing observed events, fail closed!
+        rc_push_unique(missing_keys, gap)
+        mi += 1
+    }
+    if reader.dropped_events_count() > 0 {
+        rc_push_unique(missing_keys, "dropped_events_or_lost_wakeup")
+        diag_notes.push("source bundle dropped events; wakeup/causal history may be incomplete")
+    }
+    if ev_redacted_any && opts.required_event_keys.len() == 0 {
+        // Redaction modified raw events without explicit safe key-subset contract -> conservative fail-closed.
+        rc_push_unique(missing_keys, "redaction_modified_unscoped_events_payload")
+        diag_notes.push("redaction scrubbed fields in events_payload without explicit non-sensitive key projection")
+    }
+
+    // 8. Final fail-closed status determination + zero-secret verification.
+    let mut zero_leaks = true
+    let mut fi = 0
+    while fi < fields.len() {
+        let f = fields.index_get(fi)
+        if f.value != "" && !rc_is_redacted_placeholder(f.value) &&
+           rc_value_has_raw_secret(f.value, bundle_policy, obs_policy) {
+            zero_leaks = false
+        }
+        fi += 1
+    }
+
+    let mut status = ReplayCapsuleStatus.ReplayInputReady
+    let mut replay_exec = true
+    let mut status_reason = "verified_offline_replay_input_ready"
+
+    if !write_guard.external_writes_disabled {
+        status = ReplayCapsuleStatus.RejectedUnsafe
+        replay_exec = false
+        status_reason = "external_writes_must_be_disabled_by_default"
+    } else if !zero_leaks {
+        status = ReplayCapsuleStatus.RejectedUnsafe
+        replay_exec = false
+        status_reason = "raw_sensitive_value_detected_after_redaction"
+    } else if missing_keys.len() > 0 || version_drift ||
+              reader.replayability_verdict() == ReplayabilityVerdict.NotReplayable ||
+              !ev_present {
+        status = ReplayCapsuleStatus.DiagnosticMaterialOnly
+        replay_exec = false
+        status_reason = "missing_key_inputs_or_provenance_gap:fail_closed_diagnostic_only"
+        diag_notes.push("fail-closed: exported diagnostic material only; fake replay success forbidden")
+    }
+
+    return ReplayCapsule {
+        schema: REPLAY_CAPSULE_SCHEMA_V1,
+        status: status,
+        replay_executable: replay_exec,
+        status_reason: status_reason,
+        source: ReplaySourceProvenance {
+            incident_id: incident_id,
+            bundle_schema: reader.schema_version(),
+            bundle_schema_compat: schema_compatibility_name(reader.schema_compatibility()),
+            bundle_readability: bundle_readability_name(readability),
+            build_id: build_id,
+            expected_build_id: opts.expected_build_id,
+            code_epochs: epochs,
+            expected_code_epoch: opts.expected_code_epoch,
+            dependency_version_drift: version_drift,
+            trigger_source: reader.trigger_source_str(),
+            trigger_fingerprint: reader.trigger_fingerprint_u64(),
+            clock_domain: "monotonic_ns",
+            converter_version: REPLAY_CAPSULE_CONVERTER_VERSION,
+            source_bundle_sha256: source_sha,
+            component_digests: comp_digests,
+        },
+        write_guard: write_guard,
+        redaction_policy_name: bundle_policy.policy_name + "+std.obs.redaction",
+        redaction_scrubbed_count: total_scrubbed,
+        zero_raw_sensitive_verified: zero_leaks,
+        failure_predicate: derived_error,
+        causal_root_cause: derived_cause,
+        fields: fields,
+        missing_key_inputs: missing_keys,
+        diagnostic_notes: diag_notes,
+    }
+}
+
+pub fn encode_replay_capsule_json(c: ReplayCapsule) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", c.schema)
+    b.field_str("status", replay_capsule_status_name(c.status))
+    b.field_bool("replay_executable", c.replay_executable)
+    b.field_str("status_reason", c.status_reason)
+
+    b.begin_field_object("source_provenance")
+    b.field_str("incident_id", c.source.incident_id)
+    b.field_str("bundle_schema", c.source.bundle_schema)
+    b.field_str("bundle_schema_compat", c.source.bundle_schema_compat)
+    b.field_str("bundle_readability", c.source.bundle_readability)
+    b.field_str("build_id", c.source.build_id)
+    b.field_str("expected_build_id", c.source.expected_build_id)
+    b.begin_field_array("code_epochs")
+    let mut ei = 0
+    while ei < c.source.code_epochs.len() {
+        b.elem_str(c.source.code_epochs.index_get(ei))
+        ei += 1
+    }
+    b.end_array()
+    b.field_str("expected_code_epoch", c.source.expected_code_epoch)
+    b.field_bool("dependency_version_drift", c.source.dependency_version_drift)
+    b.field_str("trigger_source", c.source.trigger_source)
+    b.field_i64("trigger_fingerprint", builtin.lossy_to[i64](c.source.trigger_fingerprint))
+    b.field_str("clock_domain", c.source.clock_domain)
+    b.field_str("converter_version", c.source.converter_version)
+    b.field_str("source_bundle_sha256", c.source.source_bundle_sha256)
+    b.begin_field_array("component_digests")
+    let mut di = 0
+    while di < c.source.component_digests.len() {
+        b.elem_str(c.source.component_digests.index_get(di))
+        di += 1
+    }
+    b.end_array()
+    b.end_object()
+
+    b.begin_field_object("external_write_guard")
+    b.field_bool("external_writes_disabled", c.write_guard.external_writes_disabled)
+    b.field_bool("network_writes_disabled", c.write_guard.network_writes_disabled)
+    b.field_bool("fs_writes_disabled", c.write_guard.fs_writes_disabled)
+    b.field_str("double_sink_mode", c.write_guard.double_sink_mode)
+    b.end_object()
+
+    b.begin_field_object("redaction")
+    b.field_str("policy", c.redaction_policy_name)
+    b.field_i64("scrubbed_count", c.redaction_scrubbed_count)
+    b.field_bool("zero_raw_sensitive_verified", c.zero_raw_sensitive_verified)
+    b.end_object()
+
+    b.field_str("failure_predicate", c.failure_predicate)
+    b.field_str("causal_root_cause", c.causal_root_cause)
+
+    b.begin_field_array("fields")
+    let mut fi = 0
+    while fi < c.fields.len() {
+        let f = c.fields.index_get(fi)
+        b.begin_object()
+        b.field_str("name", f.name)
+        b.field_str("value", f.value)
+        b.field_str("provenance", field_provenance_name(f.provenance))
+        b.field_str("source_ref", f.source_ref)
+        b.field_bool("redaction_applied", f.redaction_applied)
+        b.field_bool("required_for_replay", f.required_for_replay)
+        b.field_str("note", f.note)
+        b.end_object()
+        fi += 1
+    }
+    b.end_array()
+
+    b.begin_field_array("missing_key_inputs")
+    let mut mi = 0
+    while mi < c.missing_key_inputs.len() {
+        b.elem_str(c.missing_key_inputs.index_get(mi))
+        mi += 1
+    }
+    b.end_array()
+
+    b.begin_field_array("diagnostic_notes")
+    let mut ni = 0
+    while ni < c.diagnostic_notes.len() {
+        b.elem_str(c.diagnostic_notes.index_get(ni))
+        ni += 1
+    }
+    b.end_array()
+
+    b.end_object()
+    return b.finish()
+}
+
+/// Independent verifier auditing an exported `ReplayCapsule` (in-memory struct or serialized JSON)
+/// for zero raw sensitive leakage, disabled external writes, mandatory 4-state field provenance,
+/// source+version provenance completeness, and fail-closed honesty.
+pub fn verify_replay_capsule(
+    capsule: ReplayCapsule,
+    bundle_policy: BundleRedactionPolicy,
+    obs_policy: RedactionPolicy,
+) -> ReplayCapsuleVerifyResult {
+    let encoded = encode_replay_capsule_json(capsule)
+    return verify_replay_capsule_json(encoded, bundle_policy, obs_policy)
+}
+
+pub fn verify_replay_capsule_json(
+    raw_json: String,
+    bundle_policy: BundleRedactionPolicy,
+    obs_policy: RedactionPolicy,
+) -> ReplayCapsuleVerifyResult {
+    let violations = DomainVec[String].create()
+    let mut leaks: i64 = scan_json_for_unredacted_secrets(raw_json, bundle_policy)
+    let (_scrubbed, text_had_secret) = scrub_text_patterns(raw_json, obs_policy)
+    if text_had_secret { leaks += 1 }
+    if leaks > 0 {
+        violations.push("raw_sensitive_value_leaked_in_replay_capsule")
+    }
+
+    let cur = JsonCursor.create(raw_json)
+    let start_ok = cur.expect_object_start()
+    match start_ok {
+        Err(_) => {
+            violations.push("invalid_replay_capsule_json")
+            return ReplayCapsuleVerifyResult {
+                valid: false,
+                status: ReplayCapsuleStatus.RejectedUnsafe,
+                raw_secret_leaks: leaks,
+                external_writes_disabled: false,
+                all_fields_have_valid_provenance: false,
+                provenance_complete: false,
+                violations: violations,
+            }
+        },
+        Ok(_) => {},
+    }
+
+    let mut schema = ""
+    let mut status_str = ""
+    let mut replay_exec = false
+    let mut writes_disabled = false
+    let mut net_disabled = false
+    let mut fs_disabled = false
+    let mut has_converter_ver = false
+    let mut has_source_sha = false
+    let mut has_bundle_schema = false
+    let mut has_build_id = false
+    let mut missing_count: i64 = 0
+    let mut unknown_required_count: i64 = 0
+    let mut field_count: i64 = 0
+    let mut all_prov_valid = true
+    let mut version_drift = false
+
+    while true {
+        let key_opt = cur.next_object_field() catch {
+            violations.push("truncated_replay_capsule_json")
+            all_prov_valid = false
+            break
+        }
+        let key = key_opt ?? { break }
+        if key == "schema" {
+            schema = cur.read_string() catch { "" }
+        } else if key == "status" {
+            status_str = cur.read_string() catch { "" }
+        } else if key == "replay_executable" {
+            replay_exec = cur.read_bool() catch { false }
+        } else if key == "source_provenance" {
+            let raw_sp = cur.read_raw_value() catch { "{}" }
+            let sc = JsonCursor.create(raw_sp)
+            match sc.expect_object_start() {
+                Ok(_) => {
+                    while true {
+                        let sk_opt = sc.next_object_field() catch { break }
+                        let sk = sk_opt ?? { break }
+                        if sk == "converter_version" {
+                            let v = sc.read_string() catch { "" }
+                            if byte_len(v) > 0 { has_converter_ver = true }
+                        } else if sk == "source_bundle_sha256" {
+                            let v = sc.read_string() catch { "" }
+                            if byte_len(v) == 64 { has_source_sha = true }
+                        } else if sk == "bundle_schema" {
+                            let v = sc.read_string() catch { "" }
+                            if byte_len(v) > 0 { has_bundle_schema = true }
+                        } else if sk == "build_id" {
+                            let v = sc.read_string() catch { "" }
+                            if byte_len(v) > 0 { has_build_id = true }
+                        } else if sk == "dependency_version_drift" {
+                            version_drift = sc.read_bool() catch { false }
+                        } else {
+                            let _ = sc.skip_value()
+                        }
+                    }
+                },
+                Err(_) => {},
+            }
+        } else if key == "external_write_guard" {
+            let raw_wg = cur.read_raw_value() catch { "{}" }
+            let wc = JsonCursor.create(raw_wg)
+            match wc.expect_object_start() {
+                Ok(_) => {
+                    while true {
+                        let wk_opt = wc.next_object_field() catch { break }
+                        let wk = wk_opt ?? { break }
+                        if wk == "external_writes_disabled" {
+                            writes_disabled = wc.read_bool() catch { false }
+                        } else if wk == "network_writes_disabled" {
+                            net_disabled = wc.read_bool() catch { false }
+                        } else if wk == "fs_writes_disabled" {
+                            fs_disabled = wc.read_bool() catch { false }
+                        } else {
+                            let _ = wc.skip_value()
+                        }
+                    }
+                },
+                Err(_) => {},
+            }
+        } else if key == "fields" {
+            let raw_fields = cur.read_raw_value() catch { "[]" }
+            let fc = JsonCursor.create(raw_fields)
+            match fc.expect_array_start() {
+                Ok(_) => {
+                    while fc.next_array_elem() catch { false } {
+                        field_count += 1
+                        let raw_item = fc.read_raw_value() catch { "{}" }
+                        let ic = JsonCursor.create(raw_item)
+                        let mut prov_str = ""
+                        let mut req_flag = false
+                        let mut fname = ""
+                        match ic.expect_object_start() {
+                            Ok(_) => {
+                                while true {
+                                    let ik_opt = ic.next_object_field() catch { break }
+                                    let ik = ik_opt ?? { break }
+                                    if ik == "provenance" {
+                                        prov_str = ic.read_string() catch { "" }
+                                    } else if ik == "required_for_replay" {
+                                        req_flag = ic.read_bool() catch { false }
+                                    } else if ik == "name" {
+                                        fname = ic.read_string() catch { "" }
+                                    } else {
+                                        let _ = ic.skip_value()
+                                    }
+                                }
+                            },
+                            Err(_) => {},
+                        }
+                        match parse_field_provenance(prov_str) {
+                            Some(p) => {
+                                if p == FieldProvenance.Unknown && req_flag {
+                                    unknown_required_count += 1
+                                }
+                            },
+                            None => {
+                                all_prov_valid = false
+                                violations.push("invalid_or_missing_field_provenance:" + fname)
+                            },
+                        }
+                    }
+                },
+                Err(_) => {
+                    all_prov_valid = false
+                    violations.push("fields_not_array")
+                },
+            }
+        } else if key == "missing_key_inputs" {
+            let raw_m = cur.read_raw_value() catch { "[]" }
+            let mc = JsonCursor.create(raw_m)
+            match mc.expect_array_start() {
+                Ok(_) => {
+                    while mc.next_array_elem() catch { false } {
+                        let _ = mc.skip_value()
+                        missing_count += 1
+                    }
+                },
+                Err(_) => {},
+            }
+        } else {
+            let _ = cur.skip_value()
+        }
+    }
+
+    if schema != REPLAY_CAPSULE_SCHEMA_V1 {
+        violations.push("unexpected_replay_capsule_schema:" + schema)
+    }
+    if field_count == 0 {
+        all_prov_valid = false
+        violations.push("empty_fields_list")
+    }
+    if !writes_disabled || !net_disabled || !fs_disabled {
+        violations.push("external_writes_not_disabled")
+    }
+    let prov_complete = has_converter_ver && has_source_sha &&
+        (status_str != "replay_input_ready" || (has_bundle_schema && has_build_id))
+    if !prov_complete {
+        violations.push("incomplete_source_or_version_provenance")
+    }
+
+    let parsed_status = parse_replay_capsule_status(status_str) ?? {
+        violations.push("invalid_capsule_status:" + status_str)
+        ReplayCapsuleStatus.RejectedUnsafe
+    }
+    if parsed_status == ReplayCapsuleStatus.ReplayInputReady {
+        if !replay_exec {
+            violations.push("replay_input_ready_must_set_replay_executable_true")
+        }
+        if missing_count > 0 || unknown_required_count > 0 || version_drift {
+            violations.push("fake_replay_success_with_missing_or_unknown_key_inputs")
+        }
+    } else if replay_exec {
+        violations.push("non_ready_capsule_must_not_claim_replay_executable")
+    }
+
+    return ReplayCapsuleVerifyResult {
+        valid: violations.len() == 0,
+        status: if violations.len() == 0 { parsed_status } else { ReplayCapsuleStatus.RejectedUnsafe },
+        raw_secret_leaks: leaks,
+        external_writes_disabled: writes_disabled && net_disabled && fs_disabled,
+        all_fields_have_valid_provenance: all_prov_valid,
+        provenance_complete: prov_complete,
+        violations: violations,
+    }
+}

@@ -1,0 +1,147 @@
+//! KOV-2023 (RFC 0035 / R27) unit & conformance tests for `call_protocol_classifier`.
+package stage1_conformance_call_protocol_classifier
+
+import stage1.diagnostics.call_protocol_classifier.{
+    CALL_PROTOCOL_EFFECT_MASK_DIMENSIONS,
+    CallProtocolInput,
+    IsolationHintKind,
+    WaitReasonKind,
+    classify_call_protocol,
+    classify_unknown_ffi_blocker,
+    encode_call_protocol_json,
+    isolation_hint_name,
+    wait_reason_name,
+}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
+
+fn make_base_input(symbol: String) -> CallProtocolInput {
+    return CallProtocolInput {
+        symbol: symbol,
+        is_pure_declared: false,
+        is_no_suspend_declared: false,
+        is_no_alloc_declared: false,
+        may_suspend: false,
+        may_alloc: false,
+        may_io: false,
+        impure: false,
+        has_extern_c: false,
+        extern_callees: DomainVec[String].create(),
+        trusted_pure_ffi: false,
+        has_while: false,
+        is_drop_impl: false,
+        sync_drop_edges: DomainVec[String].create(),
+        has_cpu_heavy_sync_drop: false,
+        total_call_sites: 1,
+        max_repeated_same_callee: 1,
+        repeated_callee_symbol: "",
+        call_chain: "",
+    }
+}
+
+@test("KOV-2023(a): blocking OS FFI vs unknown FFI never auto-admitted")
+fn test_blocking_and_unknown_ffi() {
+    let mut blocking_in = make_base_input("pkg.blocking_read_wrapper")
+    blocking_in.is_no_suspend_declared = true
+    blocking_in.may_io = true
+    blocking_in.extern_callees.push("fsync")
+    let a = classify_call_protocol(blocking_in)
+    assert(wait_reason_name(a.wait_reason) == "blocking_os_ffi")
+    assert(isolation_hint_name(a.isolation_hint) == "offload_to_blocking_pool")
+    assert(a.l3_entry_abi == "direct")
+    assert(!a.unknown_ffi_auto_admitted)
+    assert(!a.no_suspend_promises_short_or_nonblocking)
+    assert(a.effect_mask_dimensions == CALL_PROTOCOL_EFFECT_MASK_DIMENSIONS)
+    assert(a.effect_mask_dimensions == 5)
+    assert(!a.call_count_in_effect_mask)
+    assert(contains(a.call_chain, "fsync"))
+    let ja = encode_call_protocol_json(a)
+    assert(contains(ja, "\"wait_reason\":\"blocking_os_ffi\""))
+    assert(contains(ja, "\"unknown_ffi_auto_admitted\":false"))
+    a.destroy()
+    blocking_in.extern_callees.drop()
+    blocking_in.sync_drop_edges.drop()
+
+    let mut unk_in = make_base_input("pkg.call_unmodeled_ffi")
+    unk_in.is_no_suspend_declared = true
+    unk_in.has_extern_c = true
+    unk_in.extern_callees.push("vendor_mystery_c_fn")
+    let b = classify_call_protocol(unk_in)
+    assert(wait_reason_name(b.wait_reason) == "unknown_unmodeled_ffi")
+    assert(isolation_hint_name(b.isolation_hint) == "require_explicit_ffi_summary_or_offload")
+    assert(!b.unknown_ffi_auto_admitted)
+    assert(contains(b.call_chain, "vendor_mystery_c_fn"))
+    b.destroy()
+    unk_in.extern_callees.drop()
+    unk_in.sync_drop_edges.drop()
+
+    let (w1, h1) = classify_unknown_ffi_blocker("c_blocking_poll")
+    assert(w1 == "blocking_os_ffi")
+    assert(h1 == "offload_to_blocking_pool")
+    let (w2, h2) = classify_unknown_ffi_blocker("vendor_opaque_symbol")
+    assert(w2 == "unknown_unmodeled_ffi")
+    assert(h2 == "require_explicit_ffi_summary_or_offload")
+}
+
+@test("KOV-2023(b): cooperative suspending wait is distinct from OS blocking")
+fn test_cooperative_suspend_wait() {
+    let mut susp_in = make_base_input("pkg.coop_waiter")
+    susp_in.may_suspend = true
+    susp_in.call_chain = "pkg.coop_waiter -> std.sched.yield"
+    let a = classify_call_protocol(susp_in)
+    assert(wait_reason_name(a.wait_reason) == "cooperative_suspend")
+    assert(isolation_hint_name(a.isolation_hint) == "cooperative_yield_avoid_lock_across_suspend")
+    assert(a.l3_entry_abi == "resumable_l1_anchored")
+    assert(a.effect_mask_dimensions == 5)
+    a.destroy()
+    susp_in.extern_callees.drop()
+    susp_in.sync_drop_edges.drop()
+}
+
+@test("KOV-2023(c): CPU-heavy sync Drop passes @no_suspend but gets carrier isolation hint")
+fn test_sync_cpu_heavy_drop() {
+    let mut drop_in = make_base_input("pkg.use_heavy_guard")
+    drop_in.is_no_suspend_declared = true
+    drop_in.may_suspend = false
+    drop_in.has_cpu_heavy_sync_drop = true
+    drop_in.sync_drop_edges.push("pkg.HeavyDrop.drop")
+    let a = classify_call_protocol(drop_in)
+    assert(wait_reason_name(a.wait_reason) == "sync_cpu_heavy_drop")
+    assert(isolation_hint_name(a.isolation_hint) == "isolate_heavy_sync_drop_off_carrier")
+    assert(a.l3_entry_abi == "direct")
+    assert(!a.no_suspend_promises_short_or_nonblocking)
+    assert(a.sync_drop_edges.len() == 1)
+    assert(a.sync_drop_edges.index_get(0) == "pkg.HeavyDrop.drop")
+    a.destroy()
+    drop_in.extern_callees.drop()
+    drop_in.sync_drop_edges.drop()
+}
+
+@test("KOV-2023(d): pure allocation orthogonality and repeated same-effect calls outside EffectMask")
+fn test_pure_alloc_and_repeated_calls() {
+    let mut pure_alloc = make_base_input("pkg.pure_builder")
+    pure_alloc.is_pure_declared = true
+    pure_alloc.is_no_alloc_declared = false
+    pure_alloc.may_alloc = true
+    let a = classify_call_protocol(pure_alloc)
+    assert(a.pure_allows_allocation)
+    assert(a.effect_mask_dimensions == 5)
+    assert(!a.call_count_in_effect_mask)
+    a.destroy()
+    pure_alloc.extern_callees.drop()
+    pure_alloc.sync_drop_edges.drop()
+
+    let mut rep = make_base_input("pkg.emit_twice")
+    rep.may_io = true
+    rep.total_call_sites = 2
+    rep.max_repeated_same_callee = 2
+    rep.repeated_callee_symbol = "pkg.io_commit"
+    let b = classify_call_protocol(rep)
+    assert(wait_reason_name(b.wait_reason) == "none")
+    assert(isolation_hint_name(b.isolation_hint) == "enforce_call_count_in_protocol_layer")
+    assert(!b.call_count_in_effect_mask)
+    assert(b.max_repeated_same_callee == 2)
+    b.destroy()
+    rep.extern_callees.drop()
+    rep.sync_drop_edges.drop()
+}

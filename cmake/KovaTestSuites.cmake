@@ -1444,6 +1444,28 @@ set_tests_properties(kova_driver_inspect_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
     TIMEOUT 600)
 
+add_test(NAME kova_kov1588_implementation_task
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov1588_implementation_task.py)
+set_tests_properties(kova_kov1588_implementation_task PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov2023_blocking_vs_suspend_protocol
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2023_blocking_vs_suspend_protocol.py)
+set_tests_properties(kova_kov2023_blocking_vs_suspend_protocol PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
+keel_source_path(_kova_call_protocol_classifier_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/call_protocol_classifier_test")
+add_test(NAME kova_call_protocol_classifier_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_call_protocol_classifier_test}" --opt=0)
+set_tests_properties(kova_call_protocol_classifier_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
+    TIMEOUT 600)
+
 add_test(NAME kova_obs_profile_cli_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_obs_profile.py)
 set_tests_properties(kova_obs_profile_cli_tests PROPERTIES
@@ -1519,6 +1541,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1968_query_api_contracts_tests
         kova_workspace_api_index_recipes_tests
         kova_driver_inspect_tests
+        kova_kov1588_implementation_task
+        kova_call_protocol_classifier_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
         kova_cgu_shard_direct_fallback
@@ -1534,6 +1558,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_inferred_vs_public_effect_promises
         kova_effects_hof_trait_ffi_xpkg
         kova_effects_core_5d_scc
+        kova_kov2023_blocking_vs_suspend_protocol
         kova_std_http_wire_demo
         kova_lsp_semantic_tokens_positions
         kova_fmt_layout_and_imports_regressions
@@ -1551,6 +1576,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_p1_66_joint_acceptance
         kova_incident_bundle
         kova_incident_bundle_persist
+        kova_replay_capsule
         kova_incident_consumer_adapter
         kova_cgu_partition
         kova_link_action_input

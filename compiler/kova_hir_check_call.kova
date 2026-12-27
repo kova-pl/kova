@@ -386,8 +386,12 @@ fn hir_check_simd_shuffle(hir: TypedHir, mask: HirExpr) -> void {
 
 fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                       ctx: HirResolveContext, mut st: FnCheckState, node: AstNode,
-                      bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64) -> Option[(ExprId, FnCheckState)] {
-    let is_io_or_ctrl = str_eq(bname, "println") || str_eq(bname, "print") || str_eq(bname, "print_str") ||
+                      bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64,
+                      expected: TypeId) -> Option[(ExprId, FnCheckState)] {
+    let is_typed_hole = str_eq(bname, "todo") || str_eq(bname, "unimplemented") ||
+        str_eq(bname, "std.todo") || str_eq(bname, "builtin.todo") ||
+        str_eq(bname, "builtin.unimplemented")
+    let is_io_or_ctrl = is_typed_hole || str_eq(bname, "println") || str_eq(bname, "print") || str_eq(bname, "print_str") ||
         str_eq(bname, "print_i64") || str_eq(bname, "print_bool") || str_eq(bname, "print_f64") ||
         str_eq(bname, "eprintln") || str_eq(bname, "trap") || str_eq(bname, "assert") ||
         str_eq(bname, "assert_msg") || str_eq(bname, "assert_eq") || str_eq(bname, "drop")
@@ -556,6 +560,25 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
 
     let mut ret_ty: TypeId = HIR_TID_VOID
     let mut flags: u16 = HIR_EFLAG_BUILTIN
+    if is_typed_hole {
+        if a_len > 1 {
+            hir.diags.error("E0202", node.span, bname + " expects at most one String message argument")
+        } else if a_len == 1 {
+            let mty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if !hir.pool.is_error_or_unknown(mty) && mty != HIR_TID_STRING {
+                hir.diags.error("E0202", node.span, bname + " message argument must be `String`")
+            }
+        }
+        ret_ty = if expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
+            expected
+        } else {
+            HIR_TID_UNKNOWN
+        }
+        let as_h = hir.push_extra_vec(args_out)
+        let bsym_h = hir.pool.intern_sym(bname)
+        let eid_h = hir.alloc_expr(HIR_EXPR_CALL, flags, ret_ty, node.span, HIR_NONE, as_h, hir_u32(args_out.len()), bsym_h)
+        return Some((eid_h, cur_st))
+    }
     if is_typed_alloc && (targs.len() != 1 || a_len != 1) {
         hir.diags.error("E0202", node.span, "typed allocation requires one element type and one count")
     }
@@ -944,7 +967,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             let ns = arena.str_at(fn_recv.data0)
             if str_eq(ns, "builtin") || str_eq(ns, "ptr") {
                 let q = ns + "." + arena.str_at(fn_field.data1)
-                if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, q, callee_ast_id, a_start, a_len) {
+                if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, q, callee_ast_id, a_start, a_len, expected) {
                     return res
                 }
             }
@@ -952,9 +975,13 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     }
     if callee_ast.kind == AST_EXPR_FIELD && arena.node(callee_ast.data0).kind == AST_EXPR_IDENT {
         let ns = arena.str_at(arena.node(callee_ast.data0).data0)
-        if str_eq(ns, "builtin") || str_eq(ns, "ptr") {
-            let q = ns + "." + arena.str_at(callee_ast.data1)
-            if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, q, AST_NONE, a_start, a_len) {
+        let mem_name = arena.str_at(callee_ast.data1)
+        if str_eq(ns, "builtin") || str_eq(ns, "ptr") ||
+           (str_eq(ns, "std") && str_eq(mem_name, "todo") &&
+            str_eq(ctx.resolve_import_alias(arena.file_id, "std"), "std") &&
+            !st.lookup_local("std").is_some()) {
+            let q = ns + "." + mem_name
+            if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, q, AST_NONE, a_start, a_len, expected) {
                 return res
             }
         }
@@ -1681,7 +1708,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
 
     // Compiler intrinsics with type args (`builtin.size_of[T]`, `builtin.align_of[T]`, `ptr_load[T]`, `ptr_store[T]`)
     if str_eq(direct_name, "ptr_load") || str_eq(direct_name, "ptr_store") {
-        if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len) {
+        if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len, expected) {
             return res
         }
     }
@@ -1848,8 +1875,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         if let Some(fid) = opt_fid {
             return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, direct_name, fid, explicit_targs_ast, a_start, a_len, expected)
         }
-        // Fallback runtime/builtin calls (`println`, `print`, `eprintln`, `trap`, `assert`, `assert_eq`, `assert_msg`)
-        if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len) {
+        // Fallback runtime/builtin calls (`println`, `print`, `eprintln`, `trap`, `assert`, `assert_eq`, `assert_msg`, `todo`, `unimplemented`)
+        if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len, expected) {
             return res
         }
         // Compiler-known `freeze(move island)` -> `FrozenIsland[Root]` (only for `MutIsland`)
