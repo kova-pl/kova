@@ -403,15 +403,137 @@ class RealAllocatorEvidence(unittest.TestCase):
         if "leak" in cls.result.stderr.lower() or "error" in cls.result.stderr.lower():
             raise AssertionError(cls.result.stderr)
 
-    def test_fixture_has_required_scenarios(self):
-        scenarios = {row.split("|")[1] for row in self.rows}
-        self.assertEqual(scenarios, {"parent", "arena", "page", "weak", "transfer", "obs"})
-        self.assertGreaterEqual(len(self.rows), 30)
+    def test_real_observations_reconcile(self):
+        names = ("live", "retired", "reusable", "unused", "metadata", "alignment",
+                 "reserved", "pinned", "reclaimable", "blocked", "returned_delta",
+                 "returned_total", "page_size", "capacity", "scan_count", "scan_work",
+                 "reclaim_count", "reclaim_bytes", "scan_budget", "reclaim_budget",
+                 "bytes_budget")
+        points = {
+            "parent": ("admitted", "failed-child", "lease", "logical-exit", "last-lease", "returned"),
+            "arena": ("allocated", "reset", "reused", "keep-all"),
+            "page": ("new", "allocated", "logical-exit", "one-reader", "unpinned-dirty", "flushed", "eviction", "frame-reuse", "slab-return", "guard-survives", "guard-return"),
+            "weak": ("strong", "weak-only", "final-audit"),
+            "transfer": ("active-a", "idle", "failed-child", "active-b", "idle-b", "drain", "cross-root-before", "cross-root-after", "cross-root-drain"),
+            "obs": ("digest-retained", "digest-known-dead"),
+        }
+        rows = {key: [] for key in points}
+        self.assertEqual(len(self.rows), sum(map(len, points.values())))
+        self.assertEqual(len(set(self.rows)), len(self.rows))
+        for raw in self.rows:
+            parts = raw.split("|")
+            self.assertEqual(len(parts), 29, raw)
+            _, scenario, seq, point, boundary, backing, owner, evidence, *values = parts
+            self.assertIn(scenario, rows)
+            sequence = int(seq)
+            self.assertEqual(sequence, len(rows[scenario]) + 1)
+            self.assertEqual(point, points[scenario][sequence - 1])
+            values = dict(zip(names, map(int, values)))
+            rows[scenario].append((sequence, point, boundary, backing, owner, evidence, values))
+
+        snapshots = {}
+        for scenario in ("parent", "arena", "page", "weak", "transfer"):
+            snapshots[scenario] = []
+            for sequence, point, boundary, backing, owner, evidence, v in rows[scenario]:
+                partial = point == "keep-all"
+                # Parent and root views refer to one physical chunk. The fixture
+                # separately asserts their attribution at every handoff.
+                if scenario == "transfer" and sequence <= 6:
+                    boundary = "inclusive-root"
+                generation = (2 if scenario == "page" and point in
+                              ("frame-reuse", "slab-return") else 1)
+                states = [v[k] for k in ("live", "retired", "reusable", "unused")]
+                snap = Snapshot(
+                    scenario, sequence, point, boundary,
+                    BackingKey(scenario, backing, 1), ("domain", owner, 1, "region"),
+                    object_generation=generation,
+                    live_bytes=None if partial else states[0],
+                    retired_bytes=None if partial else states[1],
+                    reusable_bytes=None if partial else states[2],
+                    unused_bytes=None if partial else states[3],
+                    payload_capacity=None if partial else sum(states),
+                    metadata_bytes=None if partial else v["metadata"],
+                    alignment_delta_bytes=None if partial else v["alignment"],
+                    reserved_bytes=v["reserved"],
+                    retired_still_pinned_bytes=None if partial else v["pinned"],
+                    reclaimable_bytes=None if partial else v["reclaimable"],
+                    retired_blocked_other_bytes=None if partial else v["blocked"],
+                    returned_bytes_total=v["returned_total"], evidence=evidence)
+                self.assertEqual(validate_snapshot(snap), "unknown" if partial else "balanced", point)
+                assert_unique_ownership([snap])
+                snapshots[scenario].append(snap)
+
+        for scenario, groups in {
+            "parent": ((0, 6),), "arena": ((0, 3),),
+            "page": ((0, 9), (9, 11)), "weak": ((0, 3),),
+            "transfer": ((0, 6), (6, 9)),
+        }.items():
+            for start, end in groups:
+                for before, after in zip(snapshots[scenario][start:end], snapshots[scenario][start + 1:end]):
+                    delta = after.returned_bytes_total - before.returned_bytes_total
+                    self.assertEqual(rows[scenario][after.sequence - 1][-1]["returned_delta"], delta)
+                    validate_transition(before, after, returned_bytes_delta=delta,
+                                        upstream_return=bool(delta),
+                                        transfer_commit=before.owner_key != after.owner_key,
+                                        failed_transfer=after.snapshot_point == "failed-child")
+
+        self.assertEqual([(x.live_bytes, x.retired_bytes, x.reusable_bytes, x.reserved_bytes)
+                          for x in snapshots["parent"]],
+                         [(64, 0, 0, 64)] * 3 + [(0, 64, 0, 64),
+                         (0, 0, 64, 64), (0, 0, 0, 0)])
+        arena = snapshots["arena"]
+        self.assertEqual((arena[0].live_bytes, arena[0].reserved_bytes), (9, 65552))
+        self.assertEqual(arena[1].reusable_bytes,
+                         arena[0].live_bytes + arena[0].alignment_delta_bytes)
+        self.assertEqual(arena[1].unused_bytes, arena[0].unused_bytes)
+        self.assertEqual(arena[2].reserved_bytes, arena[0].reserved_bytes)
+        self.assertGreater(arena[3].reserved_bytes, 64)
+        expected_page = [(0, 0, 0, 195), (65, 0, 0, 130), (0, 65, 0, 130),
+                         (0, 65, 0, 130), (0, 65, 0, 130), (0, 65, 0, 130),
+                         (0, 0, 65, 130), (65, 0, 0, 130), (0, 0, 0, 0)]
+        self.assertEqual([(x.live_bytes, x.retired_bytes, x.reusable_bytes, x.unused_bytes)
+                          for x in snapshots["page"][:9]], expected_page)
+        self.assertEqual([x.reserved_bytes for x in snapshots["page"]],
+                         [4671] * 8 + [0, 4671, 0])
+        self.assertEqual(snapshots["page"][4].retired_blocked_other_bytes, 65)
+        self.assertEqual(snapshots["page"][5].reclaimable_bytes, 65)
+        eviction = rows["page"][6][-1]
+        self.assertEqual((eviction["scan_count"], eviction["scan_work"]), (-1, -1))
+        work = WorkDelta(None, None, eviction["reclaim_count"], eviction["reclaim_bytes"],
+                         eviction["returned_delta"], eviction["scan_budget"],
+                         eviction["reclaim_budget"], eviction["bytes_budget"], "unknown")
+        self.assertEqual(validate_work(work, eviction["page_size"]), "balanced")
+        self.assertEqual((work.reclaim_count, work.reclaim_bytes), (1, 65))
+        self.assertEqual([x.reserved_bytes for x in snapshots["transfer"]],
+                         [65552] * 5 + [0, 65552, 65552, 0])
+        self.assertEqual(snapshots["weak"][1].retired_still_pinned_bytes,
+                         snapshots["weak"][0].live_bytes)
+
+        digest, identity = (row[-1] for row in rows["obs"])
+        scope = dict(owner_id=identity["live"], owner_gen=identity["retired"],
+                     region_id=identity["reusable"], accounting_boundary="owner-region",
+                     snapshot_point="digest")
+        observed = dict(region_id=digest["metadata"], requested_bytes=digest["live"],
+                        committed_bytes=digest["retired"], retained_bytes_current=digest["reserved"],
+                        known_dead_lower_bound_bytes=identity["reserved"],
+                        retained_byte_seconds=digest["reusable"],
+                        quiescent_reclaimable=digest["unused"])
+        projected = project_obs(observed, scope)
+        self.assertIsNone(projected["reserved_bytes"])
+        self.assertIsNone(projected["live_bytes"])
+        self.assertEqual(projected["known_dead_lower_bound_bytes"], 512)
+        observed.update(owner_id=scope["owner_id"], owner_gen=scope["owner_gen"],
+                        exact_live_known=identity["unused"])
+        projected = project_obs(observed, scope)
+        self.assertEqual(projected["reserved_bytes"], 2048)
+        self.assertEqual(projected["reconciliation"], "unknown")
+        self.assertIsNone(projected["reclaimable_bytes"])
+        self.assertEqual(projected["requested_bytes"], 4096)
+        self.assertEqual(projected["committed_bytes"], 2048)
+        self.assertEqual(projected["retained_byte_seconds"], 0)
+        self.assertFalse(projected["quiescent_reclaimable"])
+        self.assertEqual(projected["known_dead_lower_bound_bytes"], 512)
 
 
 if __name__ == "__main__":
-    unittest.main()
-
-
-if __name__ == '__main__':
     unittest.main()
