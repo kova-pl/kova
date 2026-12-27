@@ -276,7 +276,7 @@ fn neg_unreach(flag: bool) -> i64 {
 
 fn cast_unreach(flag: bool) -> u64 {
     if flag { return 2 }
-    return builtin.to[u64](builtin.unreachable[i64]())
+    return builtin.lossy_to[u64](builtin.unreachable[i64]())
 }
 
 fn call_unreach(flag: bool) -> i64 {
