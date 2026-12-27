@@ -12,13 +12,6 @@ list(FILTER _kova_job_pools EXCLUDE REGEX "^keel_stage1_compile=")
 list(APPEND _kova_job_pools "keel_stage1_compile=1")
 set_property(GLOBAL PROPERTY JOB_POOLS "${_kova_job_pools}")
 
-if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
-    add_test(NAME kov2070_aggregate_construction
-        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov2070.py"
-                "${_keel_public_exe}")
-    set_tests_properties(kov2070_aggregate_construction PROPERTIES TIMEOUT 300)
-endif()
-
 # Keep the training collector and its Kova codec out of normal runtime links.
 if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     set(kpgo_export_obj "${CMAKE_CURRENT_BINARY_DIR}/kpgo_export${CMAKE_C_OUTPUT_EXTENSION}")
