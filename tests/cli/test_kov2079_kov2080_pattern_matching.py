@@ -799,6 +799,52 @@ class Kov2080ExhaustivenessAndUnreachabilityTests(unittest.TestCase):
             assert_err("large_slice_conservative", "E0846", "non-exhaustive match")
             assert_warn("large_slice_conservative", 0)
 
+    def test_select_desugared_match_not_falsely_flagged_nonexhaustive(self):
+        """Regression: compiler-desugared `select` / `select biased` integer dispatch
+        must not trigger false E0846 non-exhaustive match diagnostics, while inner
+        user `match` expressions inside select arms are still checked.
+        """
+        with TemporaryDirectory(prefix="kova-kov2080-select-") as tmp:
+            work = Path(tmp)
+            cases = {
+                "select_ok": """package sel_ok
+import std.sync.{Channel, SyncErr}
+fn wait_one(ch: Channel[i64]) -> bool {
+    return select biased {
+        received = recv(ch) => {
+            match received {
+                Err(SyncErr.Canceled) => true,
+                _ => false,
+            }
+        },
+        canceled => true,
+        tick_ns(1000000) => false,
+    }
+}
+""",
+                "select_inner_match_missing": """package sel_bad
+import std.sync.{Channel}
+enum S { A, B }
+fn wait_bad(ch: Channel[i64], s: S) -> bool {
+    return select {
+        _ = recv(ch) => match s { S.A => true },
+        canceled => false,
+    }
+}
+""",
+            }
+            res = _check_batch_json(cases, work)
+            self.assertEqual(
+                [d for d in res["select_ok"] if d["severity"] == "error"],
+                [],
+                f"select_ok must have zero errors, got: {res['select_ok']}",
+            )
+            self.assertTrue(
+                any(d["severity"] == "error" and d["code"] == "E0846" and "S.B" in d["message"]
+                    for d in res["select_inner_match_missing"]),
+                f"inner match inside select must still enforce E0846, got: {res['select_inner_match_missing']}",
+            )
+
     def test_budget_exhausted_match_with_and_without_catchall(self):
         """R1 P2 regression: a 1,000-arm i64 match exceeding max_matrix_rows/budget MUST
         pass when an unconditional `_` catch-all is present, and MUST still fail
