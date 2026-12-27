@@ -58,7 +58,8 @@ typedef keel_str_t keel_german_bytes_t;
 
 bool keel_utf8_validate(const uint8_t* data, size_t len);
 keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok);
-/* Borrow a validated UTF-8 byte span without assuming a trailing NUL terminator. */
+/* Borrow a validated UTF-8 byte span without assuming a trailing NUL terminator.
+ * Uses the borrowed non-static view tag (owner_island == NULL) so evacuation copies it out. */
 keel_str_t keel_str_from_view(const uint8_t* data, size_t len, bool* ok);
 /* lit must name valid UTF-8 with static lifetime. */
 keel_str_t keel_str_from_static(const char* lit, size_t len);

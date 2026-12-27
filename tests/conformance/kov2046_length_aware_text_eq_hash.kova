@@ -24,12 +24,16 @@ const CSTR_OK: i32 = 0
 const CSTR_EMBEDDED_NUL: i32 = 1
 const CSTR_OOM: i32 = 2
 
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(addr: usize)
 extern "C" fn strlen(addr: usize) -> usize
 extern "C" fn memcmp(a: usize, b: usize, n: usize) -> i32
 
 extern "C" fn keel_str_from_utf8(data: *const u8, len: usize, ok: *mut bool) -> GermanStr
 extern "C" fn keel_str_from_view(data: *const u8, len: usize, ok: *mut bool) -> GermanStr
 extern "C" fn keel_str_from_static(lit: *const u8, len: usize) -> GermanStr
+extern "C" fn keel_str_evacuate(s: GermanStr, dst_island: usize) -> GermanStr
+extern "C" fn keel_str_value_evacuate(out: *mut GermanStr, s: *const GermanStr)
 extern "C" fn keel_str_is_sso(s: GermanStr) -> bool
 extern "C" fn keel_str_is_static(s: GermanStr) -> bool
 extern "C" fn keel_str_is_island(s: GermanStr) -> bool
@@ -333,7 +337,7 @@ fn test_cross_representation_eq_and_hash() {
         assert(unsafe { keel_str_is_island(short_island_g) })
 
         let short_unterm_g = unsafe { keel_str_from_view(short_data, 3, builtin.stack_addr(ok)) }
-        assert(ok && unsafe { keel_str_is_static(short_unterm_g) })
+        assert(ok && !unsafe { keel_str_is_static(short_unterm_g) } && unsafe { keel_str_is_island(short_unterm_g) })
         assert(!unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(short_unterm_g)))) })
 
         let short_sliced = byte_slice("xxa\0byy", 2, 5)
@@ -366,7 +370,7 @@ fn test_cross_representation_eq_and_hash() {
         assert(unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_island_g)))) })
 
         let long_unterm_g = unsafe { keel_str_from_view(long_data, 35, builtin.stack_addr(ok)) }
-        assert(ok && unsafe { keel_str_is_static(long_unterm_g) })
+        assert(ok && !unsafe { keel_str_is_static(long_unterm_g) } && unsafe { keel_str_is_island(long_unterm_g) })
         assert(!unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_unterm_g)))) })
 
         // Interior slice of a larger island string (> 23B -> unterminated island view!).
@@ -609,4 +613,94 @@ fn test_o1_non_scanning_len_zero_byte_reads() {
     let s = german_to_string(crafted)
     assert_eq(s.len(), 1000000000)
     assert_eq(byte_len(s), 1000000000)
+}
+
+@test("keel_str_from_view preserves borrowed non-static lifetime and evacuates out of temporary storage")
+fn test_from_view_borrowed_lifetime_and_evacuate() {
+    let expected_short = "a\0b"
+    let expected_long = "prefix\0middle\0suffix_0123456789\0end"
+    assert_eq(expected_long.len(), 35)
+
+    // 1. Short non-NUL-terminated temporary stack buffer (followed by 0xff).
+    let mut short_buf: [5]u8 = [97, 0, 98, 0xff, 0xff]
+    let short_addr = unsafe { builtin.addr(builtin.stack_addr(short_buf)) }
+    let mut ok = false
+    let short_view = unsafe { keel_str_from_view(ptr.from_addr[*const u8](short_addr), 3, builtin.stack_addr(ok)) }
+    assert(ok)
+    assert(!unsafe { keel_str_is_static(short_view) })
+    assert(unsafe { keel_str_is_island(short_view) })
+    assert_eq(short_view.words[1], 0 as u64)
+    assert(!unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(short_view)))) })
+
+    let short_evac = unsafe { keel_str_evacuate(short_view, 0) }
+    // Clobber the original temporary backing storage after evacuation.
+    short_buf[0] = 88
+    short_buf[1] = 88
+    short_buf[2] = 88
+    assert(unsafe { keel_str_is_sso(short_evac) })
+    assert_eq(unsafe { keel_str_len(short_evac) }, 3)
+    assert_eq(german_to_string(short_evac), expected_short)
+
+    // 2. Long (> 23B) non-NUL-terminated heap-allocated buffer freed after evacuation.
+    let heap_buf = unsafe { malloc(37) }
+    assert(heap_buf != 0)
+    let heap_raw = builtin.lossy_to[i64](heap_buf)
+    let long_bytes = expected_long.as_bytes()
+    let mut i: i64 = 0
+    while i < 35 {
+        unsafe { ptr_store[u8](heap_raw, i, long_bytes[i]) }
+        i += 1
+    }
+    unsafe {
+        ptr_store[u8](heap_raw, 35, 0xff)
+        ptr_store[u8](heap_raw, 36, 0xff)
+    }
+
+    let long_view = unsafe { keel_str_from_view(ptr.from_addr[*const u8](heap_buf), 35, builtin.stack_addr(ok)) }
+    assert(ok)
+    assert(!unsafe { keel_str_is_static(long_view) })
+    assert(unsafe { keel_str_is_island(long_view) })
+    assert_eq(long_view.words[1], 0 as u64)
+    assert(!unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_view)))) })
+
+    // Evacuate both into the process arena (keel_str_evacuate) and into a scoped destination arena (keel_str_value_evacuate).
+    let long_evac_root = unsafe { keel_str_evacuate(long_view, 0) }
+    let dst_arena = ArenaMgr.create(ByteSize.b(65536))
+    defer dst_arena.destroy()
+    let mut long_evac_scoped = GermanStr { words: [0; 3] }
+    with (mem: dst_arena) {
+        unsafe {
+            keel_str_value_evacuate(
+                builtin.stack_addr(long_evac_scoped),
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_view))),
+            )
+        }
+        // Mutate and free the original temporary buffer while keeping both evacuated strings alive.
+        i = 0
+        while i < 37 {
+            unsafe { ptr_store[u8](heap_raw, i, 88) }
+            i += 1
+        }
+        unsafe { free(heap_buf) }
+
+        assert(!unsafe { keel_str_is_static(long_evac_root) } && unsafe { keel_str_is_island(long_evac_root) })
+        assert(unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_evac_root)))) })
+        assert(unsafe { keel_str_data(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_evac_root)))) } != heap_buf)
+        assert_eq(unsafe { keel_str_len(long_evac_root) }, 35)
+        assert_eq(german_to_string(long_evac_root), expected_long)
+        assert_eq(
+            unsafe { keel_str_hash(long_evac_root, 0x123456789abcdef0) },
+            unsafe { keel_str_hash(string_to_german(expected_long), 0x123456789abcdef0) },
+        )
+
+        assert(!unsafe { keel_str_is_static(long_evac_scoped) } && unsafe { keel_str_is_island(long_evac_scoped) })
+        assert(unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_evac_scoped)))) })
+        assert(unsafe { keel_str_data(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_evac_scoped)))) } != heap_buf)
+        assert_eq(unsafe { keel_str_len(long_evac_scoped) }, 35)
+        assert_eq(german_to_string(long_evac_scoped), expected_long)
+        assert_eq(
+            unsafe { keel_str_hash(long_evac_scoped, 0x123456789abcdef0) },
+            unsafe { keel_str_hash(string_to_german(expected_long), 0x123456789abcdef0) },
+        )
+    }
 }
