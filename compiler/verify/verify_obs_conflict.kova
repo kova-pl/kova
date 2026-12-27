@@ -35,6 +35,7 @@ import stage1.verify.verify_receipt.{
     receipt_sort_dedup,
     verify_compute_master_invalidation,
     verify_compute_receipt_digest,
+    verify_parse_receipt_json,
 }
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
@@ -430,6 +431,7 @@ pub struct RecoveryReceiptInput {
     pub receipt_fresh: bool,
     pub stale_reasons: DomainVec[String],
     pub receipt_digest: String,
+    pub raw_receipt_json: String,
     pub invalidation_digest: String,
     pub scope_digest: String,
     pub config_digest: String,
@@ -478,6 +480,7 @@ impl RecoveryReceiptInput {
             receipt_fresh: true,
             stale_reasons: DomainVec[String].with_capacity(2),
             receipt_digest: "",
+            raw_receipt_json: "",
             invalidation_digest: "",
             scope_digest: "",
             config_digest: "",
@@ -1322,7 +1325,13 @@ fn verify_receipt_digest_integrity(r: RecoveryReceiptInput) -> bool {
         r.scope_digest, r.config_digest, r.source_digest, r.dependency_digest, r.certificate_digest,
     )
     if r.invalidation_digest == "" || r.invalidation_digest != expected_master { return false }
-    let expected_rd = verify_compute_receipt_digest(
+    if r.receipt_digest == "" { return false }
+    // Prefer #970's v2 `receipt_digest` ("receipt_integrity:v2"), which binds
+    // `tcb_evidence_digest`, recomputed from the recovered receipt's verbatim bytes when the
+    // input is the raw receipt itself. Wrapped `kova.verify.recovery.v1` inputs are not a
+    // receipt document, so they fall back to the pre-#970 v1 projection below.
+    if receipt_v2_digest_matches(r) { return true }
+    let expected_rd_v1 = verify_compute_receipt_digest_legacy_v1(
         r.verdict, r.status, r.exit_code,
         r.functions_checked, r.goals_total, r.goals_proved,
         r.goals_failed, r.goals_timeout, r.goals_unknown,
@@ -1330,8 +1339,60 @@ fn verify_receipt_digest_integrity(r: RecoveryReceiptInput) -> bool {
         r.skipped_count, r.trusted_premise_count, r.builtin_assume_count,
         r.invalidation_digest,
     )
-    if r.receipt_digest == "" || r.receipt_digest != expected_rd { return false }
-    return true
+    return r.receipt_digest == expected_rd_v1
+}
+
+fn receipt_v2_digest_matches(r: RecoveryReceiptInput) -> bool {
+    if r.raw_receipt_json == "" { return false }
+    let parsed = verify_parse_receipt_json(r.raw_receipt_json) catch { return false }
+    defer parsed.destroy()
+    if parsed.invalidation_digest != r.invalidation_digest { return false }
+    let expected = verify_compute_receipt_digest(
+        parsed.verdict, parsed.status, parsed.exit_code,
+        parsed.functions_checked, parsed.goals_total, parsed.goals_proved,
+        parsed.goals_failed, parsed.goals_timeout, parsed.goals_unknown,
+        parsed.goals_unsupported, parsed.goals_emitted, parsed.goals_infra_error,
+        parsed.skipped_count, parsed.trusted_premise_count, parsed.builtin_assume_count,
+        parsed.invalidation_digest, parsed.tcb_evidence_digest,
+    )
+    return r.receipt_digest == expected
+}
+
+fn verify_compute_receipt_digest_legacy_v1(
+    verdict: String,
+    status: String,
+    exit_code: i64,
+    functions_checked: i64,
+    goals_total: i64,
+    goals_proved: i64,
+    goals_failed: i64,
+    goals_timeout: i64,
+    goals_unknown: i64,
+    goals_unsupported: i64,
+    goals_emitted: i64,
+    goals_infra_error: i64,
+    skipped_count: i64,
+    trusted_premise_count: i64,
+    builtin_assume_count: i64,
+    invalidation_digest: String,
+) -> String {
+    let payload = "receipt_integrity:v1\nverdict=" + verdict +
+        "\nstatus=" + status +
+        "\nexit_code=" + fmt_i64(exit_code) +
+        "\nfunctions=" + fmt_i64(functions_checked) +
+        "\ngoals_total=" + fmt_i64(goals_total) +
+        "\ngoals_proved=" + fmt_i64(goals_proved) +
+        "\ngoals_failed=" + fmt_i64(goals_failed) +
+        "\ngoals_timeout=" + fmt_i64(goals_timeout) +
+        "\ngoals_unknown=" + fmt_i64(goals_unknown) +
+        "\ngoals_unsupported=" + fmt_i64(goals_unsupported) +
+        "\ngoals_emitted=" + fmt_i64(goals_emitted) +
+        "\ngoals_infra_error=" + fmt_i64(goals_infra_error) +
+        "\nskipped_targets=" + fmt_i64(skipped_count) +
+        "\ntrusted_premise_count=" + fmt_i64(trusted_premise_count) +
+        "\nbuiltin_assume_count=" + fmt_i64(builtin_assume_count) +
+        "\ninvalidation_digest=" + invalidation_digest
+    return sha256_hex(payload)
 }
 
 pub fn conflict_seed_from_verify_artifacts(
@@ -1801,12 +1862,14 @@ fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceipt
 
 fn parse_single_recovery_object(
     cursor: JsonCursor,
+    raw: String,
     default_idx: i64,
     build_id_override: String,
     spec_version_override: String,
 ) -> Result[RecoveryReceiptInput, String] {
     cursor.expect_object_start() catch err { return Err("recovery object: " + conflict_json_err_str(err)) }
     let mut rec = RecoveryReceiptInput.empty()
+    rec.raw_receipt_json = raw
     let seen = DomainMap[String, bool].with_capacity(32)
     defer seen.drop()
     let mut has_summary = false
@@ -2001,7 +2064,7 @@ pub fn conflict_parse_recovery_json(
                 out.destroy()
                 return Err("recoveries elem: " + conflict_json_err_str(err))
             }) {
-                let item = parse_single_recovery_object(cursor, idx, build_id_override, spec_version_override) catch err {
+                let item = parse_single_recovery_object(cursor, raw, idx, build_id_override, spec_version_override) catch err {
                     let mut ci: i64 = 0
                     while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
                     out.destroy()
@@ -2033,7 +2096,7 @@ pub fn conflict_parse_recovery_json(
     }
     if !has_batch {
         let sc = JsonCursor.create(raw)
-        let single = parse_single_recovery_object(sc, 1, build_id_override, spec_version_override) catch err {
+        let single = parse_single_recovery_object(sc, raw, 1, build_id_override, spec_version_override) catch err {
             out.destroy()
             return Err(err)
         }
