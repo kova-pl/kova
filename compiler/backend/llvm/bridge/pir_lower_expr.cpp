@@ -1381,11 +1381,8 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
 
     // Handle extern "C" calls via C ABI (including text FFI & math intrinsics)
     if (uses_c_abi(cf)) {
-        if (cname == "keel_str_byte_len" || cname == "keel_str_address" ||
-            cname == "keel_str_eq_cstr" || cname == "keel_str_byte_at" ||
-            cname == "keel_str_slice_cstr" || cname == "keel_str_slice_bytes") {
-            return emit_text_ffi(fctx, cname, ins, out, err);
-        }
+        if (emit_text_ffi(fctx, cname, cf, ins, out, err)) return true;
+        if (!err.empty()) return false;
         if (starts_with(cname, "keel_math_")) {
             if (emit_math_intrinsic(fctx, cname, cf, ins, out, err)) {
                 return true;

@@ -12,7 +12,7 @@ import stage1.kova_hir_model.{
     HirTypeDef, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
     HIR_CONTRACT_TRUSTED_PREMISE,
-    HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_MUT_ARG,
+    HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_MUT_ARG,
     HIR_EFLAG_SUBSLICE,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR,
@@ -20,6 +20,7 @@ import stage1.kova_hir_model.{
     HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_MATCH, HIR_EXPR_METHOD_CALL,
     HIR_EXPR_ORELSE, HIR_EXPR_STR, HIR_EXPR_STRUCT_LIT, HIR_EXPR_TUPLE_LIT,
     HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_VOID, HIR_EXPR_WITH,
+    HIR_FIELD_FLAG_GHOST,
     HIR_PAT_BIND, HIR_PAT_LIT, HIR_PAT_OR, HIR_PAT_STRUCT, HIR_PAT_TUPLE,
     HIR_PAT_VARIANT, HIR_PAT_WILDCARD,
     HIR_SFLAG_GHOST,
@@ -91,8 +92,47 @@ const V_TOK_SHR_EQ: i64 = 265
 
 // ── Verification Condition Output Model ───────────────────────────────────────
 
+pub const VERIFY_AXIOM_KERNEL_VERSION: String = "rfc0023-16-axiom-v1"
+
+pub struct UsedAxiomRecord {
+    pub axiom_id: String,
+    pub symbol: String,
+    pub family: String,
+    pub source_loc: String,
+    pub kernel_version: String,
+}
+
+pub struct BuiltinAssumeRecord {
+    pub fn_name: String,
+    pub origin_fn: String,
+    pub call_chain: String,
+    pub propagated: bool,
+    pub span: AstSpan,
+}
+
+pub struct DebugGuardRecord {
+    pub fn_name: String,
+    pub kind: String,
+    pub expr: String,
+    pub span: AstSpan,
+    pub enforced_in_debug: bool,
+    pub enforced_in_release: bool,
+}
+
+pub struct FnParamSpec {
+    pub name: String,
+    pub kova_type: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+}
+
 pub struct TrustedPremiseRecord {
     pub fn_name: String,
+    pub origin_fn: String,
+    pub call_chain: String,
+    pub propagated: bool,
+    pub has_debug_guard: bool,
     pub expr: String,
     pub reason: String,
     pub span: AstSpan,
@@ -110,27 +150,35 @@ pub struct VerifyVcGoal {
     pub smt2: String,
     pub value_smt2: String,
     pub params: DomainVec[SmtParamInfo],
+    pub used_axioms: DomainVec[UsedAxiomRecord],
 }
 
 impl VerifyVcGoal {
     pub fn destroy(self) -> void {
         self.params.destroy()
+        self.used_axioms.destroy()
     }
 }
 
 pub struct FnVerifyBundle {
     pub fn_name: String,
+    pub ret_type_name: String,
     pub proof_mode: String,
     pub unsupported_reason: String,
     pub fn_hir_fingerprint: String,
     pub uses_builtin_assume: bool,
     pub span: AstSpan,
+    pub inputs: DomainVec[FnParamSpec],
     pub goals: DomainVec[VerifyVcGoal],
     pub trusted_premises: DomainVec[TrustedPremiseRecord],
+    pub builtin_assumes: DomainVec[BuiltinAssumeRecord],
+    pub used_axioms: DomainVec[UsedAxiomRecord],
+    pub debug_guards: DomainVec[DebugGuardRecord],
 }
 
 impl FnVerifyBundle {
     pub fn destroy(self) -> void {
+        self.inputs.destroy()
         let mut i: i64 = 0
         while i < self.goals.len() {
             self.goals.index_get(i).destroy()
@@ -138,6 +186,9 @@ impl FnVerifyBundle {
         }
         self.goals.destroy()
         self.trusted_premises.destroy()
+        self.builtin_assumes.destroy()
+        self.used_axioms.destroy()
+        self.debug_guards.destroy()
     }
 }
 
@@ -189,6 +240,7 @@ struct PendingVc {
     span: AstSpan,
     goal_expr: String,
     assert_count: i64,
+    used_axioms: DomainVec[UsedAxiomRecord],
 }
 
 struct SymState {
@@ -297,7 +349,14 @@ struct VerifyCtx {
     script: SmtScript,
     vcs: DomainVec[PendingVc],
     trusted_premises: DomainVec[TrustedPremiseRecord],
+    builtin_assumes: DomainVec[BuiltinAssumeRecord],
+    used_axioms: DomainVec[UsedAxiomRecord],
+    all_used_axioms: DomainVec[UsedAxiomRecord],
+    debug_guards: DomainVec[DebugGuardRecord],
     cur_fn_name: String,
+    cur_file_path: String,
+    cur_param_line: i64,
+    cur_param_col: i64,
     uses_builtin_assume: bool,
     ssa_counter: i64,
     unroll_bound: i64,
@@ -319,6 +378,96 @@ struct VerifyCtx {
     self_override_local: u32,
     self_override_val: SymVal,
     has_self_override: bool,
+}
+
+fn push_unique_axiom(dst: DomainVec[UsedAxiomRecord], rec: UsedAxiomRecord) -> void {
+    let mut i: i64 = 0
+    while i < dst.len() {
+        let cur = dst.index_get(i)
+        if cur.axiom_id == rec.axiom_id && cur.symbol == rec.symbol { return }
+        i += 1
+    }
+    dst.push(rec)
+}
+
+fn clone_used_axioms(src: DomainVec[UsedAxiomRecord]) -> DomainVec[UsedAxiomRecord] {
+    let dst = DomainVec[UsedAxiomRecord].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        dst.push(src.index_get(i))
+        i += 1
+    }
+    return dst
+}
+
+fn destroy_pending_vcs(vcs: DomainVec[PendingVc]) -> void {
+    let mut i: i64 = 0
+    while i < vcs.len() {
+        vcs.index_get(i).used_axioms.destroy()
+        i += 1
+    }
+    vcs.destroy()
+}
+
+fn verify_expr_mentions_ghost(hir: TypedHir, eid: u32, depth: i64) -> bool {
+    if depth > 32 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_GHOST { return true }
+    if hir_type_is_std_axioms(hir, e.type_id) { return true }
+    if e.kind == HIR_EXPR_LOCAL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
+        let loc = hir.locals.index_get(hir_i64(e.data0))
+        if hir_type_is_std_axioms(hir, loc.type_id) { return true }
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        if verify_expr_mentions_ghost(hir, e.data0, depth + 1) { return true }
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            let base = hir.exprs.index_get(hir_i64(e.data0))
+            let btid = smt_unwrap_ref(hir, base.type_id)
+            if btid != HIR_NONE && hir_i64(btid) < hir.pool.types.len() {
+                let row = hir.pool.type_row(btid)
+                if row.kind == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+                    let td = hir.types.index_get(hir_i64(row.def_id))
+                    let fname = hir.pool.sym_text(e.data1)
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                        if hir.pool.sym_text(fd.name_sym) == fname {
+                            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 || hir_type_is_std_axioms(hir, fd.type_id) { return true }
+                            break
+                        }
+                        fi += 1
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        return verify_expr_mentions_ghost(hir, e.data1, depth + 1) || verify_expr_mentions_ghost(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        return verify_expr_mentions_ghost(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST {
+        return verify_expr_mentions_ghost(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
+        return verify_expr_mentions_ghost(hir, e.data0, depth + 1) || verify_expr_mentions_ghost(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            let f = hir.funcs.index_get(hir_i64(e.data0))
+            if (f.effect_flags & HIR_EFF_GHOST) != 0 || hir_fn_is_std_axioms(hir, f) { return true }
+        }
+        let astart = hir_i64(e.data1)
+        let alen = hir_i64(e.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            if verify_expr_mentions_ghost(hir, hir.extra_u32.index_get(astart + ai), depth + 1) { return true }
+            ai += 1
+        }
+    }
+    return false
 }
 
 impl VerifyCtx {
@@ -348,6 +497,42 @@ impl VerifyCtx {
         return (name, self)
     }
 
+    fn record_used_axiom(self, axiom_id: String, symbol: String, family: String, source_loc: String) -> void {
+        let rec = UsedAxiomRecord {
+            axiom_id: axiom_id,
+            symbol: symbol,
+            family: family,
+            source_loc: source_loc,
+            kernel_version: VERIFY_AXIOM_KERNEL_VERSION,
+        }
+        push_unique_axiom(self.used_axioms, rec)
+        push_unique_axiom(self.all_used_axioms, rec)
+    }
+
+    fn current_origin_fn(self) -> String {
+        if self.call_stack.len() == 0 { return self.cur_fn_name }
+        let top = self.call_stack.index_get(self.call_stack.len() - 1)
+        if hir_i64(top) < self.hir.funcs.len() {
+            return self.hir.pool.sym_text(self.hir.funcs.index_get(hir_i64(top)).name_sym)
+        }
+        return self.cur_fn_name
+    }
+
+    fn format_call_chain(self) -> String {
+        let mut out = ""
+        let mut i: i64 = 0
+        while i < self.call_stack.len() {
+            let fid = self.call_stack.index_get(i)
+            let name = if hir_i64(fid) < self.hir.funcs.len() {
+                self.hir.pool.sym_text(self.hir.funcs.index_get(hir_i64(fid)).name_sym)
+            } else { "?" }
+            if i > 0 { out = out + " -> " }
+            out = out + name
+            i += 1
+        }
+        return out
+    }
+
     fn add_vc(self, name: String, kind: String, detail: String, span: AstSpan, goal_expr: String) -> void {
         if goal_expr == "true" { return }
         let mut final_goal = goal_expr
@@ -374,6 +559,7 @@ impl VerifyCtx {
             span: span,
             goal_expr: final_goal,
             assert_count: self.script.asserts.len(),
+            used_axioms: clone_used_axioms(self.used_axioms),
         })
     }
 
@@ -479,6 +665,10 @@ fn declare_symbolic_value(mut ctx: VerifyCtx, st: SymState, base_name: String,
                 bits: ty.bits,
                 signed: ty.signed,
                 is_bool: ty.is_bool,
+                kind: if depth == 0 { "param" } else { "field" },
+                file: ctx.cur_file_path,
+                line: ctx.cur_param_line,
+                col: ctx.cur_param_col,
             })
         }
         if ty.is_enum {
@@ -571,6 +761,10 @@ fn declare_symbolic_value(mut ctx: VerifyCtx, st: SymState, base_name: String,
                     bits: 64,
                     signed: true,
                     is_bool: false,
+                    kind: "field",
+                    file: ctx.cur_file_path,
+                    line: ctx.cur_param_line,
+                    col: ctx.cur_param_col,
                 })
             }
         }
@@ -632,6 +826,10 @@ fn declare_symbolic_value(mut ctx: VerifyCtx, st: SymState, base_name: String,
                 bits: 1,
                 signed: false,
                 is_bool: true,
+                kind: "field",
+                file: ctx.cur_file_path,
+                line: ctx.cur_param_line,
+                col: ctx.cur_param_col,
             })
         }
         let ok_ty = trow.first
@@ -853,9 +1051,11 @@ fn assign_sym_val_guarded(mut ctx: VerifyCtx, mut st: SymState, key: String,
 
 fn eval_structural_eq(mut ctx: VerifyCtx, st: SymState, lv: SymVal, rv: SymVal) -> (String, VerifyCtx) {
     if lv.ty.is_ghost_set && rv.ty.is_ghost_set {
+        ctx.record_used_axiom("A2", "std.contracts.axioms::GhostSet.extensionality", "smt_array_theory", "std/contracts/axioms.kova:15")
         return ("(= " + lv.expr + " " + rv.expr + ")", ctx)
     }
     if lv.ty.is_ghost_map && rv.ty.is_ghost_map {
+        ctx.record_used_axiom("A2", "std.contracts.axioms::GhostMap.extensionality", "smt_array_theory", "std/contracts/axioms.kova:54")
         let Some(ldom) = st.get(lv.prefix + ".dom") else {
             return ("false", ctx.fail_unsupported("missing GhostMap domain in equality comparison"))
         }
@@ -1260,6 +1460,14 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
         ctx = nc
         if ctx.unsupported == "" {
             ctx.uses_builtin_assume = true
+            let origin = ctx.current_origin_fn()
+            ctx.builtin_assumes.push(BuiltinAssumeRecord {
+                fn_name: ctx.cur_fn_name,
+                origin_fn: origin,
+                call_chain: ctx.format_call_chain(),
+                propagated: ctx.call_stack.len() > 1,
+                span: e.span,
+            })
             ctx.script.add_assert(smt_implies(active, av.expr))
         }
         return (sym_void(), ctx)
@@ -1267,11 +1475,50 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
     if (bname == "builtin.likely" || bname == "builtin.unlikely") && alen == 1 {
         return eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
     }
-    if bname == "assert" && alen >= 1 {
+    if (bname == "assert" || bname == "builtin.assert" || bname == "assert_msg" || bname == "builtin.assert_msg") && alen >= 1 {
         let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
         ctx = nc
         if ctx.unsupported == "" {
+            if !ctx.in_ghost_eval && !ctx.in_contract_eval {
+                ctx.debug_guards.push(DebugGuardRecord {
+                    fn_name: ctx.cur_fn_name,
+                    kind: "runtime_assert_guard",
+                    expr: bname + "(...)",
+                    span: e.span,
+                    enforced_in_debug: true,
+                    enforced_in_release: true,
+                })
+            }
             ctx.add_vc("assert", "safety", "runtime assert must hold", e.span, smt_implies(active, av.expr))
+        }
+        return (sym_void(), ctx)
+    }
+    if (bname == "assert_eq" || bname == "builtin.assert_eq") && alen >= 2 {
+        let (lv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = n1
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let (rv, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
+        ctx = n2
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let (eq_expr, n3) = if lv.ty.is_struct || lv.ty.is_tuple || lv.ty.is_option || lv.ty.is_result ||
+                               lv.ty.is_ghost_set || lv.ty.is_ghost_map || lv.ty.is_array {
+            eval_structural_eq(ctx, st, lv, rv)
+        } else {
+            ("(= " + lv.expr + " " + rv.expr + ")", ctx)
+        }
+        ctx = n3
+        if ctx.unsupported == "" {
+            if !ctx.in_ghost_eval && !ctx.in_contract_eval {
+                ctx.debug_guards.push(DebugGuardRecord {
+                    fn_name: ctx.cur_fn_name,
+                    kind: "runtime_assert_guard",
+                    expr: bname + "(...)",
+                    span: e.span,
+                    enforced_in_debug: true,
+                    enforced_in_release: true,
+                })
+            }
+            ctx.add_vc("assert_eq", "safety", "runtime assert_eq must hold", e.span, smt_implies(active, eq_expr))
         }
         return (sym_void(), ctx)
     }
@@ -1502,6 +1749,8 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             if !ret_ty.is_ghost_set || !ret_ty.supported {
                 return (true, sym_void(), ctx.fail_unsupported("unsupported GhostSet element type"))
             }
+            ctx.record_used_axiom("A1", "std.contracts.axioms::GhostSet." + mname, "smt_array_theory",
+                if mname == "empty" { "std/contracts/axioms.kova:21" } else { "std/contracts/axioms.kova:24" })
             ctx.script.uses_arrays = true
             ctx.script.uses_ext_arrays = true
             let set_sort = smt_typed_array_sort(ret_ty.key_bits, ret_ty.key_is_bool, 1, true)
@@ -1524,32 +1773,40 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             let set_sort = smt_typed_array_sort(sv.ty.key_bits, sv.ty.key_is_bool, 1, true)
             let empty_arr = smt_const_array(set_sort, "false")
             if mname == "contains" {
+                ctx.record_used_axiom("A1", "std.contracts.axioms::GhostSet.contains", "smt_array_theory", "std/contracts/axioms.kova:27")
                 let kexpr = smt_cast_bv(av.expr, av.ty.bits, av.ty.signed, av.ty.is_bool, sv.ty.key_bits, sv.ty.key_is_bool)
                 return (true, sym_bool("(select " + sv.expr + " " + kexpr + ")"), ctx)
             }
             if mname == "insert" || mname == "remove" {
+                ctx.record_used_axiom("A1", "std.contracts.axioms::GhostSet." + mname, "smt_array_theory",
+                    if mname == "insert" { "std/contracts/axioms.kova:30" } else { "std/contracts/axioms.kova:33" })
                 let kexpr = smt_cast_bv(av.expr, av.ty.bits, av.ty.signed, av.ty.is_bool, sv.ty.key_bits, sv.ty.key_is_bool)
                 let flag = if mname == "insert" { "true" } else { "false" }
                 let (s, nc) = ctx.bind_ssa("gset_upd", set_sort, "(store " + sv.expr + " " + kexpr + " " + flag + ")")
                 return (true, SymVal { expr: s, len_expr: "", prefix: "", ty: sv.ty, hir_tid: sv.hir_tid }, nc)
             }
             if mname == "union" {
+                ctx.record_used_axiom("A2", "std.contracts.axioms::GhostSet.union", "smt_array_theory", "std/contracts/axioms.kova:36")
                 let (s, nc) = ctx.bind_ssa("gset_union", set_sort, smt_array_map_or(sv.expr, av.expr))
                 return (true, SymVal { expr: s, len_expr: "", prefix: "", ty: sv.ty, hir_tid: sv.hir_tid }, nc)
             }
             if mname == "intersect" {
+                ctx.record_used_axiom("A2", "std.contracts.axioms::GhostSet.intersect", "smt_array_theory", "std/contracts/axioms.kova:39")
                 let (s, nc) = ctx.bind_ssa("gset_inter", set_sort, smt_array_map_and(sv.expr, av.expr))
                 return (true, SymVal { expr: s, len_expr: "", prefix: "", ty: sv.ty, hir_tid: sv.hir_tid }, nc)
             }
             if mname == "diff" {
+                ctx.record_used_axiom("A2", "std.contracts.axioms::GhostSet.diff", "smt_array_theory", "std/contracts/axioms.kova:42")
                 let (s, nc) = ctx.bind_ssa("gset_diff", set_sort, smt_array_map_and(sv.expr, smt_array_map_not(av.expr)))
                 return (true, SymVal { expr: s, len_expr: "", prefix: "", ty: sv.ty, hir_tid: sv.hir_tid }, nc)
             }
             if mname == "is_subset" {
+                ctx.record_used_axiom("A2", "std.contracts.axioms::GhostSet.is_subset", "smt_array_theory", "std/contracts/axioms.kova:45")
                 let diff_e = smt_array_map_and(sv.expr, smt_array_map_not(av.expr))
                 return (true, sym_bool("(= " + diff_e + " " + empty_arr + ")"), ctx)
             }
             if mname == "is_disjoint" {
+                ctx.record_used_axiom("A2", "std.contracts.axioms::GhostSet.is_disjoint", "smt_array_theory", "std/contracts/axioms.kova:48")
                 let inter_e = smt_array_map_and(sv.expr, av.expr)
                 return (true, sym_bool("(= " + inter_e + " " + empty_arr + ")"), ctx)
             }
@@ -1563,6 +1820,8 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             if !ret_ty.is_ghost_map || !ret_ty.supported {
                 return (true, sym_void(), ctx.fail_unsupported("unsupported GhostMap key/value types"))
             }
+            ctx.record_used_axiom("A1", "std.contracts.axioms::GhostMap." + mname, "smt_array_theory",
+                if mname == "empty" { "std/contracts/axioms.kova:60" } else { "std/contracts/axioms.kova:63" })
             let (dv, nd) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = nd
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -1598,15 +1857,18 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             ctx.script.uses_arrays = true
             ctx.script.uses_ext_arrays = true
             if mname == "contains_key" {
+                ctx.record_used_axiom("A1", "std.contracts.axioms::GhostMap.contains_key", "smt_array_theory", "std/contracts/axioms.kova:66")
                 return (true, sym_bool("(select " + dom_v.expr + " " + kexpr + ")"), ctx)
             }
             if mname == "get" {
+                ctx.record_used_axiom("A1", "std.contracts.axioms::GhostMap.get", "smt_array_theory", "std/contracts/axioms.kova:69")
                 let sel = "(select " + val_v.expr + " " + kexpr + ")"
                 if mv.ty.elem_is_bool { return (true, sym_bool(sel), ctx) }
                 let vty = smt_type_bv(mv.ty.elem_bits, mv.ty.elem_signed, ret_ty.type_name)
                 return (true, sym_scalar(sel, vty, e.type_id), ctx)
             }
             if mname == "get_or" && alen == 3 {
+                ctx.record_used_axiom("A1", "std.contracts.axioms::GhostMap.get_or", "smt_array_theory", "std/contracts/axioms.kova:72")
                 let (fb, n3) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 2))
                 ctx = n3
                 if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -1617,6 +1879,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
                 return (true, sym_scalar(res, vty, e.type_id), ctx)
             }
             if mname == "insert" && alen == 3 {
+                ctx.record_used_axiom("A1", "std.contracts.axioms::GhostMap.insert", "smt_array_theory", "std/contracts/axioms.kova:75")
                 let (vv, n3) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 2))
                 ctx = n3
                 if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -1627,6 +1890,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
                 return (true, out_m, nm)
             }
             if mname == "remove" && alen == 2 {
+                ctx.record_used_axiom("A1", "std.contracts.axioms::GhostMap.remove", "smt_array_theory", "std/contracts/axioms.kova:78")
                 let ndom = "(store " + dom_v.expr + " " + kexpr + " false)"
                 let nval = "(store " + val_v.expr + " " + kexpr + " " + def_v.expr + ")"
                 let (out_m, nm) = make_ghost_map_val(ctx, st, mv.ty, mv.hir_tid, ndom, nval, def_v.expr)
@@ -1642,6 +1906,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
         let u64_0 = "(_ bv0 64)"
         let u64_1 = "(_ bv1 64)"
         if mname == "axiom_decreases_step" && alen == 2 {
+            ctx.record_used_axiom("A3", "std.contracts.axioms::axiom_decreases_step", "smt_array_theory", "std/contracts/axioms.kova:83")
             let (b, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (a, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1651,6 +1916,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(ok), ctx)
         }
         if mname == "axiom_alloc_bytes_valid" && alen == 1 {
+            ctx.record_used_axiom("A4", "std.contracts.axioms::axiom_alloc_bytes_valid", "raw_memory_permissions", "std/contracts/axioms.kova:100")
             let (pv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -1665,6 +1931,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(c1, smt_and(c2, c3))), ctx)
         }
         if mname == "axiom_free_bytes" && alen == 1 {
+            ctx.record_used_axiom("A4", "std.contracts.axioms::axiom_free_bytes", "raw_memory_permissions", "std/contracts/axioms.kova:107")
             let (pv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -1676,6 +1943,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ret_ty, hir_tid: e.type_id }, ctx)
         }
         if mname == "axiom_split_bytes_valid" && alen == 4 {
+            ctx.record_used_axiom("A5", "std.contracts.axioms::axiom_split_bytes_valid", "raw_memory_permissions", "std/contracts/axioms.kova:113")
             let (w, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (l, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1700,6 +1968,8 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(c1, smt_and(c2, c3))), ctx)
         }
         if (mname == "axiom_ptr_read_valid" || mname == "axiom_ptr_write_valid") && alen == 3 {
+            ctx.record_used_axiom("A6", "std.contracts.axioms::" + mname, "raw_memory_permissions",
+                if mname == "axiom_ptr_read_valid" { "std/contracts/axioms.kova:122" } else { "std/contracts/axioms.kova:128" })
             let (pv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (addr, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1719,6 +1989,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(hdr, bounds)), ctx)
         }
         if mname == "axiom_bytes_to_t_valid" && alen == 4 {
+            ctx.record_used_axiom("A7", "std.contracts.axioms::axiom_bytes_to_t_valid", "raw_memory_permissions", "std/contracts/axioms.kova:135")
             let (pv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (tsz, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1738,6 +2009,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(c1, c2)), ctx)
         }
         if mname == "axiom_disjoint_unique" && alen == 2 {
+            ctx.record_used_axiom("A8", "std.contracts.axioms::axiom_disjoint_unique", "raw_memory_permissions", "std/contracts/axioms.kova:142")
             let (a, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (b, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1756,6 +2028,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_implies(smt_and(aa.expr, ba.expr), smt_or(a_before_b, b_before_a))), ctx)
         }
         if mname == "axiom_freeze" && alen == 1 {
+            ctx.record_used_axiom("A9", "std.contracts.axioms::axiom_freeze", "phase_domain_lifetimes", "std/contracts/axioms.kova:171")
             let (pv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -1771,6 +2044,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ret_ty, hir_tid: e.type_id }, ctx)
         }
         if mname == "axiom_arena_valid" && alen == 2 {
+            ctx.record_used_axiom("A10", "std.contracts.axioms::axiom_arena_valid", "phase_domain_lifetimes", "std/contracts/axioms.kova:177")
             let (tok, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (slot, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1782,6 +2056,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(ta.expr, "(= " + te.expr + " " + se.expr + ")")), ctx)
         }
         if mname == "axiom_arena_destroy" && alen == 1 {
+            ctx.record_used_axiom("A10", "std.contracts.axioms::axiom_arena_destroy", "phase_domain_lifetimes", "std/contracts/axioms.kova:182")
             let (tok, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -1792,12 +2067,14 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ret_ty, hir_tid: e.type_id }, ctx)
         }
         if mname == "axiom_rc_is_unique" && alen == 1 {
+            ctx.record_used_axiom("A11", "std.contracts.axioms::axiom_rc_is_unique", "phase_domain_lifetimes", "std/contracts/axioms.kova:188")
             let (rc, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
             return (true, sym_bool("(= " + rc.expr + " " + u64_1 + ")"), ctx)
         }
         if mname == "axiom_send_transfer_valid" && alen == 4 {
+            ctx.record_used_axiom("A12", "std.contracts.axioms::axiom_send_transfer_valid", "async_sync_concurrency", "std/contracts/axioms.kova:209")
             let (sb, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (sa, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1817,6 +2094,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(ok), ctx)
         }
         if mname == "axiom_mutex_lock_valid" && alen == 2 {
+            ctx.record_used_axiom("A13", "std.contracts.axioms::axiom_mutex_lock_valid", "async_sync_concurrency", "std/contracts/axioms.kova:218")
             let (mg, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (lvl, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1829,6 +2107,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(ok), ctx)
         }
         if mname == "axiom_mutex_unlock_valid" && alen == 2 {
+            ctx.record_used_axiom("A13", "std.contracts.axioms::axiom_mutex_unlock_valid", "async_sync_concurrency", "std/contracts/axioms.kova:223")
             let (mg, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (rest, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1838,6 +2117,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(locked.expr, rest.expr)), ctx)
         }
         if mname == "axiom_atomic_step_valid" && alen == 2 {
+            ctx.record_used_axiom("A14", "std.contracts.axioms::axiom_atomic_step_valid", "async_sync_concurrency", "std/contracts/axioms.kova:229")
             let (b, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (a, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1846,6 +2126,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(b.expr, a.expr)), ctx)
         }
         if mname == "axiom_suspend_barrier_valid" && alen == 2 {
+            ctx.record_used_axiom("A15", "std.contracts.axioms::axiom_suspend_barrier_valid", "async_sync_concurrency", "std/contracts/axioms.kova:235")
             let (r, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (held, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -1854,6 +2135,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, sym_bool(smt_and(r.expr, "(= " + held.expr + " " + u64_0 + ")")), ctx)
         }
         if mname == "axiom_trusted_boundary_audited" && alen == 1 {
+            ctx.record_used_axiom("A16", "std.contracts.axioms::axiom_trusted_boundary_audited", "trusted_boundary", "std/contracts/axioms.kova:244")
             let (p, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
@@ -2212,12 +2494,28 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
             ctx.script.add_assert(smt_implies(req_st.path_cond, cv.expr))
             let base_reason = "inlined callee `" + cname + "` @trusted_premise"
             let full_reason = if c.reason != "" { base_reason + ": " + c.reason } else { base_reason }
+            let has_dbg = !verify_expr_mentions_ghost(ctx.hir, c.expr_id, 0)
+            let chain = ctx.format_call_chain() + " -> " + cname
             ctx.trusted_premises.push(TrustedPremiseRecord {
                 fn_name: ctx.cur_fn_name,
+                origin_fn: cname,
+                call_chain: chain,
+                propagated: true,
+                has_debug_guard: has_dbg,
                 expr: c.source_text,
                 reason: full_reason,
                 span: c.span,
             })
+            if has_dbg {
+                ctx.debug_guards.push(DebugGuardRecord {
+                    fn_name: cname,
+                    kind: "trusted_premise_debug_guard",
+                    expr: c.source_text,
+                    span: c.span,
+                    enforced_in_debug: true,
+                    enforced_in_release: false,
+                })
+            }
         }
     }
 
@@ -3211,12 +3509,31 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
         ctx.in_contract_eval = saved_in
         if ctx.unsupported != "" { return (st, ctx) }
         ctx.script.add_assert(smt_implies(st.active(), pv.expr))
+        let origin = ctx.current_origin_fn()
+        let is_prop = ctx.call_stack.len() > 1
+        let has_dbg = !verify_expr_mentions_ghost(ctx.hir, s.data0, 0)
+        let expr_txt = ctx.hir.pool.sym_text(s.data2)
+        let raw_reason = ctx.hir.pool.sym_text(s.data1)
         ctx.trusted_premises.push(TrustedPremiseRecord {
             fn_name: ctx.cur_fn_name,
-            expr: ctx.hir.pool.sym_text(s.data2),
-            reason: ctx.hir.pool.sym_text(s.data1),
+            origin_fn: origin,
+            call_chain: ctx.format_call_chain(),
+            propagated: is_prop,
+            has_debug_guard: has_dbg,
+            expr: expr_txt,
+            reason: raw_reason,
             span: s.span,
         })
+        if has_dbg {
+            ctx.debug_guards.push(DebugGuardRecord {
+                fn_name: origin,
+                kind: "trusted_premise_debug_guard",
+                expr: expr_txt,
+                span: s.span,
+                enforced_in_debug: true,
+                enforced_in_release: false,
+            })
+        }
         return (st, ctx)
     }
 
@@ -4254,40 +4571,98 @@ fn pre_eval_ensures_olds(mut ctx: VerifyCtx, mut st: SymState, eid: u32, depth: 
 
 fn destroy_verify_ctx_resources(ctx: VerifyCtx) -> void {
     ctx.script.destroy()
-    ctx.vcs.destroy()
+    destroy_pending_vcs(ctx.vcs)
+    ctx.used_axioms.destroy()
     ctx.call_stack.destroy()
     ctx.quant_binders.destroy()
     ctx.entry_state.destroy()
     ctx.old_vals.destroy()
 }
 
+fn bundle_unsupported_from_ctx(ctx: VerifyCtx, st: SymState, fn_name: String, ret_type_name: String,
+                               fn_fp: String, span: AstSpan, inputs: DomainVec[FnParamSpec],
+                               goals: DomainVec[VerifyVcGoal]) -> FnVerifyBundle {
+    let reason = ctx.unsupported
+    let pmode = ctx.proof_mode
+    let used_assume = ctx.uses_builtin_assume
+    let tps = ctx.trusted_premises
+    let bas = ctx.builtin_assumes
+    let uax = ctx.all_used_axioms
+    let dgs = ctx.debug_guards
+    st.destroy()
+    destroy_verify_ctx_resources(ctx)
+    return FnVerifyBundle {
+        fn_name: fn_name,
+        ret_type_name: ret_type_name,
+        proof_mode: pmode,
+        unsupported_reason: reason,
+        fn_hir_fingerprint: fn_fp,
+        uses_builtin_assume: used_assume,
+        span: span,
+        inputs: inputs,
+        goals: goals,
+        trusted_premises: tps,
+        builtin_assumes: bas,
+        used_axioms: uax,
+        debug_guards: dgs,
+    }
+}
+
+fn truncate_used_axioms(xs: DomainVec[UsedAxiomRecord], keep: i64) -> void {
+    while xs.len() > keep {
+        let _ = xs.pop()
+    }
+}
+
 pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32,
                         file_path: String, unroll_bound: i64) -> FnVerifyBundle {
+    return hir_build_fn_vcs_with_rlimit(hir, contracts, fn_id, file_path, unroll_bound, 0)
+}
+
+pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32,
+                                    file_path: String, unroll_bound: i64, rlimit: i64) -> FnVerifyBundle {
     let f = hir.funcs.index_get(hir_i64(fn_id))
     let fn_name = hir.pool.sym_text(f.name_sym)
     let fn_fp = hir_fn_fingerprint(hir, contracts, fn_id)
+    let ret_ty_preview = smt_type_from_hir(hir, f.ret_type)
+    let ret_type_name = ret_ty_preview.type_name
     let goals = DomainVec[VerifyVcGoal].with_capacity(8)
+    let inputs = DomainVec[FnParamSpec].with_capacity(hir_i64(f.param_len))
 
     if f.is_extern || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() {
         return FnVerifyBundle {
             fn_name: fn_name,
+            ret_type_name: ret_type_name,
             proof_mode: "exact",
             unsupported_reason: "function `" + fn_name + "` has no body to verify",
             fn_hir_fingerprint: fn_fp,
             uses_builtin_assume: false,
             span: f.span,
+            inputs: inputs,
             goals: goals,
             trusted_premises: DomainVec[TrustedPremiseRecord].new(),
+            builtin_assumes: DomainVec[BuiltinAssumeRecord].new(),
+            used_axioms: DomainVec[UsedAxiomRecord].new(),
+            debug_guards: DomainVec[DebugGuardRecord].new(),
         }
     }
 
+    let mut script = SmtScript.new()
+    if rlimit > 0 { script.rlimit = rlimit }
     let mut ctx = VerifyCtx {
         hir: hir,
         contracts: contracts,
-        script: SmtScript.new(),
+        script: script,
         vcs: DomainVec[PendingVc].with_capacity(8),
         trusted_premises: DomainVec[TrustedPremiseRecord].with_capacity(4),
+        builtin_assumes: DomainVec[BuiltinAssumeRecord].with_capacity(2),
+        used_axioms: DomainVec[UsedAxiomRecord].with_capacity(8),
+        all_used_axioms: DomainVec[UsedAxiomRecord].with_capacity(8),
+        debug_guards: DomainVec[DebugGuardRecord].with_capacity(4),
         cur_fn_name: fn_name,
+        cur_file_path: file_path,
+        cur_param_line: builtin.to[i64](f.span.line),
+        cur_param_col: builtin.to[i64](f.span.col),
         uses_builtin_assume: false,
         ssa_counter: 0,
         unroll_bound: if unroll_bound > 0 { unroll_bound } else { 8 },
@@ -4319,24 +4694,32 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
     while pi < hir_i64(f.param_len) {
         let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
         let pname = hir.pool.sym_text(pm.name_sym)
+        let pspan = if pm.local_id != HIR_NONE && hir_i64(pm.local_id) < hir.locals.len() {
+            let ls = hir.locals.index_get(hir_i64(pm.local_id)).span
+            if ls.line > 0 { ls } else { f.span }
+        } else { f.span }
+        let pline = builtin.to[i64](pspan.line)
+        let pcol = builtin.to[i64](pspan.col)
+        let pty_info = smt_type_from_hir(hir, pm.type_id)
+        inputs.push(FnParamSpec {
+            name: pname,
+            kova_type: pty_info.type_name,
+            file: file_path,
+            line: pline,
+            col: pcol,
+        })
+        ctx.cur_param_line = pline
+        ctx.cur_param_col = pcol
         let (_pv, nc) = declare_symbolic_value(ctx, st, "p_" + pname, local_key(pm.local_id), pm.type_id, true, pname, 0)
         ctx = nc
         if ctx.unsupported != "" {
-            let reason = ctx.unsupported
-            let tps = ctx.trusted_premises
-            st.destroy()
-            destroy_verify_ctx_resources(ctx)
-            return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+            return bundle_unsupported_from_ctx(ctx, st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
         }
         // Assume struct `@invariant` for parameters (including nested structs/tuples/Option/Result).
         if let Some(pval) = st.get(local_key(pm.local_id)) {
             ctx = assume_nested_struct_invariants(ctx, mut st, pm.type_id, pval, "true", 0)
             if ctx.unsupported != "" {
-                let reason = ctx.unsupported
-                let tps = ctx.trusted_premises
-                st.destroy()
-                destroy_verify_ctx_resources(ctx)
-                return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+                return bundle_unsupported_from_ctx(ctx, st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
             }
         }
         pi += 1
@@ -4363,23 +4746,43 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
                 ctx = nc
                 ctx.in_contract_eval = false
                 if ctx.unsupported != "" {
-                    let reason = ctx.unsupported
-                    let tps = ctx.trusted_premises
                     clauses.destroy()
-                    st.destroy()
-                    destroy_verify_ctx_resources(ctx)
-                    return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+                    return bundle_unsupported_from_ctx(ctx, st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
                 }
                 ctx.script.add_assert(rv.expr)
                 ki += 1
             }
             clauses.destroy()
+            let has_dbg = !verify_expr_mentions_ghost(hir, c.expr_id, 0)
             if c.kind == HIR_CONTRACT_TRUSTED_PREMISE {
                 ctx.trusted_premises.push(TrustedPremiseRecord {
                     fn_name: fn_name,
+                    origin_fn: fn_name,
+                    call_chain: fn_name,
+                    propagated: false,
+                    has_debug_guard: has_dbg,
                     expr: c.source_text,
                     reason: c.reason,
                     span: c.span,
+                })
+                if has_dbg {
+                    ctx.debug_guards.push(DebugGuardRecord {
+                        fn_name: fn_name,
+                        kind: "trusted_premise_debug_guard",
+                        expr: c.source_text,
+                        span: c.span,
+                        enforced_in_debug: true,
+                        enforced_in_release: false,
+                    })
+                }
+            } else if has_dbg {
+                ctx.debug_guards.push(DebugGuardRecord {
+                    fn_name: fn_name,
+                    kind: "requires_debug_guard",
+                    expr: c.source_text,
+                    span: c.span,
+                    enforced_in_debug: true,
+                    enforced_in_release: false,
                 })
             }
         }
@@ -4394,11 +4797,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
         if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == fn_id {
             ctx = pre_eval_ensures_olds(ctx, mut st, c.expr_id, 0)
             if ctx.unsupported != "" {
-                let reason = ctx.unsupported
-                let tps = ctx.trusted_premises
-                st.destroy()
-                destroy_verify_ctx_resources(ctx)
-                return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+                return bundle_unsupported_from_ctx(ctx, st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
             }
         }
     }
@@ -4408,11 +4807,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
     let (tail_val, mut end_st, nb) = eval_block(ctx, st, body.root_block)
     ctx = nb
     if ctx.unsupported != "" {
-        let reason = ctx.unsupported
-        let tps = ctx.trusted_premises
-        end_st.destroy()
-        destroy_verify_ctx_resources(ctx)
-        return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+        return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
     }
 
     // Determine final return value (`ret_val` from explicit returns merged with tail_expr).
@@ -4440,6 +4835,10 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
                 bits: ret_ty.bits,
                 signed: ret_ty.signed,
                 is_bool: ret_ty.is_bool,
+                kind: "result",
+                file: file_path,
+                line: builtin.to[i64](f.span.line),
+                col: builtin.to[i64](f.span.col),
             })
         } else if final_ret.prefix != "" && final_ret.prefix != "RET" {
             copy_aggregate_fields(end_st, "RET", final_ret.prefix)
@@ -4453,6 +4852,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
     end_st.returned = "false"
     end_st.broken = "false"
     end_st.continued = "false"
+    let body_axiom_count = ctx.used_axioms.len()
 
     // 4. Emit `@ensures` postcondition VCs (preserving typed `HirExpr` across conjunction splitting,
     // path-guarding each conjunct's WD-VCs by prior conjuncts, and enabling `old(...)` entry snapshots).
@@ -4463,6 +4863,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
         ci += 1
         if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == fn_id {
             ensures_idx += 1
+            truncate_used_axioms(ctx.used_axioms, body_axiom_count)
             let clauses = DomainVec[TypedContractClause].with_capacity(2)
             split_typed_conjuncts(ctx.hir, c.expr_id, c.source_text, clauses, 0)
             let mut clause_st = end_st.clone_state()
@@ -4480,13 +4881,9 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
                 ctx.has_entry_state = false
                 ctx.in_contract_eval = false
                 if ctx.unsupported != "" {
-                    let reason = ctx.unsupported
-                    let tps = ctx.trusted_premises
                     clause_st.destroy()
                     clauses.destroy()
-                    end_st.destroy()
-                    destroy_verify_ctx_resources(ctx)
-                    return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+                    return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
                 }
                 let gname = if clauses.len() > 1 {
                     "ensures_" + fmt_i64(ensures_idx) + "_" + fmt_i64(ki + 1)
@@ -4505,17 +4902,25 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
             }
             clause_st.destroy()
             clauses.destroy()
+            if !verify_expr_mentions_ghost(hir, c.expr_id, 0) {
+                ctx.debug_guards.push(DebugGuardRecord {
+                    fn_name: fn_name,
+                    kind: "ensures_debug_guard",
+                    expr: c.source_text,
+                    span: c.span,
+                    enforced_in_debug: true,
+                    enforced_in_release: false,
+                })
+            }
+            truncate_used_axioms(ctx.used_axioms, body_axiom_count)
         }
     }
 
     // 5. Emit return-type struct `@invariant` VCs (including nested structs/tuples/Option/Result).
+    truncate_used_axioms(ctx.used_axioms, body_axiom_count)
     ctx = emit_nested_struct_invariant_vcs(ctx, mut end_st, f.ret_type, final_ret, "struct_invariant", "", "true", 0)
     if ctx.unsupported != "" {
-        let reason = ctx.unsupported
-        let tps = ctx.trusted_premises
-        end_st.destroy()
-        destroy_verify_ctx_resources(ctx)
-        return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+        return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
     }
 
     // 5b. Emit struct `@invariant` preservation VCs for every `mut` parameter (including nested).
@@ -4525,6 +4930,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
         pi += 1
         if !pm.is_mut { continue }
         if let Some(pval) = end_st.get(local_key(pm.local_id)) {
+            truncate_used_axioms(ctx.used_axioms, body_axiom_count)
             let pname = hir.pool.sym_text(pm.name_sym)
             ctx = emit_nested_struct_invariant_vcs(
                 ctx, mut end_st, pm.type_id, pval,
@@ -4532,11 +4938,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
                 "true", 0,
             )
             if ctx.unsupported != "" {
-                let reason = ctx.unsupported
-                let tps = ctx.trusted_premises
-                end_st.destroy()
-                destroy_verify_ctx_resources(ctx)
-                return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
+                return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
             }
         }
     }
@@ -4565,6 +4967,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
             smt2: smt2,
             value_smt2: val_smt2,
             params: clone_params(ctx.script.params),
+            used_axioms: clone_used_axioms(vc.used_axioms),
         })
         vi += 1
     }
@@ -4572,16 +4975,24 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
     let final_mode = ctx.proof_mode
     let used_assume = ctx.uses_builtin_assume
     let tps_out = ctx.trusted_premises
+    let bas_out = ctx.builtin_assumes
+    let uax_out = ctx.all_used_axioms
+    let dgs_out = ctx.debug_guards
     end_st.destroy()
     destroy_verify_ctx_resources(ctx)
     return FnVerifyBundle {
         fn_name: fn_name,
+        ret_type_name: ret_type_name,
         proof_mode: final_mode,
         unsupported_reason: "",
         fn_hir_fingerprint: fn_fp,
         uses_builtin_assume: used_assume,
         span: f.span,
+        inputs: inputs,
         goals: goals,
         trusted_premises: tps_out,
+        builtin_assumes: bas_out,
+        used_axioms: uax_out,
+        debug_guards: dgs_out,
     }
 }

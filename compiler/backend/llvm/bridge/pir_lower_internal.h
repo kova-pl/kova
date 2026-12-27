@@ -352,9 +352,9 @@ private:
     bool is_exclusive_fn(const cbpir::CbpirFuncDecl& f) const noexcept;
     bool expands_mut_slice_params(uint32_t fn_id) const noexcept;
     bool emit_string_address(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err);
-    bool emit_string_view(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err);
+    bool emit_string_view(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err, llvm::Value* place_ptr = nullptr);
     bool emit_from_cstr(FnCtx& fctx, llvm::Value* cstr_ptr, uint32_t str_tid, PirVal& out, std::string& err);
-    bool emit_text_ffi(FnCtx& fctx, std::string_view name, const cbpir::CbpirInst& ins, PirVal& out, std::string& err);
+    bool emit_text_ffi(FnCtx& fctx, std::string_view name, const cbpir::CbpirFuncDecl& cf, const cbpir::CbpirInst& ins, PirVal& out, std::string& err);
     bool emit_math_intrinsic(FnCtx& fctx, std::string_view name, const cbpir::CbpirFuncDecl& cf,
                              const cbpir::CbpirInst& ins, PirVal& out, std::string& err);
     bool emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const cbpir::CbpirInst& ins,

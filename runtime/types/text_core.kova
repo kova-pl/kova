@@ -8,6 +8,14 @@ pub const STR_TAG_ISLAND: u8 = 0x80
 pub const STR_TAG_MASK: u8 = 0xc0
 pub const STR_INLINE_CAP: usize = 23
 pub const STR_VIEW_UNTERMINATED: u8 = 0x01
+pub const STR_SLICE_OK: i32 = 0
+pub const STR_SLICE_OUT_OF_RANGE: i32 = 1
+pub const STR_SLICE_INVALID_BOUNDARY: i32 = 2
+pub const CSTR_OK: i32 = 0
+pub const CSTR_EMBEDDED_NUL: i32 = 1
+pub const CSTR_OOM: i32 = 2
+const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325
+const FNV1A64_PRIME: u64 = 0x00000100000001b3
 const STRBUF_INITIAL_CAP: usize = 64
 const U32_LIMIT: u64 = 0xffffffff
 const I64_MAX_BUDGET: i64 = 9223372036854775807
@@ -258,6 +266,17 @@ fn str_from_utf8(data: *const u8, len: usize, ok: *mut bool) -> GermanStr {
     return copy_text(builtin.addr(data), len, scoped_arena(), ok, false)
 }
 
+@export("keel_str_from_view")
+fn str_from_view(data: *const u8, len: usize, ok: *mut bool) -> GermanStr {
+    if builtin.to[u64](len) > U32_LIMIT || !utf8_validate(data, len) {
+        if builtin.addr(ok) != 0 { unsafe { *ok = false } }
+        return empty_str()
+    }
+    if builtin.addr(ok) != 0 { unsafe { *ok = true } }
+    if len == 0 { return empty_str() }
+    return text_view(builtin.addr(data), builtin.lossy_to[u32](len), 0, STR_TAG_ISLAND | STR_VIEW_UNTERMINATED)
+}
+
 @export("keel_str_from_static")
 fn str_from_static(lit: *const u8, len: usize) -> GermanStr {
     let addr = builtin.addr(lit)
@@ -299,6 +318,11 @@ fn str_is_static(s: GermanStr) -> bool { return (str_meta(s) & STR_TAG_MASK) == 
 @export("keel_str_is_island")
 fn str_is_island(s: GermanStr) -> bool { return (str_meta(s) & STR_TAG_MASK) == STR_TAG_ISLAND }
 
+@export("keel_str_value_is_terminated")
+fn str_value_is_terminated(s: *const GermanStr) -> bool {
+    return !text_is_inline_ptr(s) && text_view_is_terminated_ptr(s)
+}
+
 @export("keel_str_len")
 fn str_len(s: GermanStr) -> usize {
     let meta = str_meta(s)
@@ -311,24 +335,49 @@ fn str_data(s: *const GermanStr) -> *const u8 {
     return unsafe { ptr.from_addr[*const u8](text_data_addr_ptr(s)) }
 }
 
+fn slice_checked_usize(out: *mut GermanStr, s: *const GermanStr, start: usize, end: usize) -> i32 {
+    let len = text_length_ptr(s)
+    if start > end || end > len {
+        unsafe { *out = empty_str() }
+        return STR_SLICE_OUT_OF_RANGE
+    }
+    let data = text_data_addr_ptr(s)
+    if !is_utf8_boundary(data, len, start) || !is_utf8_boundary(data, len, end) {
+        unsafe { *out = empty_str() }
+        return STR_SLICE_INVALID_BOUNDARY
+    }
+    let sub_len = end - start
+    if sub_len <= STR_INLINE_CAP {
+        unsafe { *out = inline_text(data + start, sub_len) }
+        return STR_SLICE_OK
+    }
+    let mut view = unsafe { *s }
+    let mut meta = str_meta(view)
+    if end < len { meta = meta | STR_VIEW_UNTERMINATED }
+    view.words[0] = builtin.to[u64](data + start)
+    view.words[2] = builtin.to[u64](builtin.lossy_to[u32](sub_len)) | (builtin.to[u64](meta) << 56)
+    unsafe { *out = view }
+    return STR_SLICE_OK
+}
+
+@export("keel_str_value_slice_checked")
+fn str_value_slice_checked(out: *mut GermanStr, s: *const GermanStr, start: i64, end: i64) -> i32 {
+    let len = text_length_ptr(s)
+    if start < 0 || end < start || builtin.lossy_to[u64](end) > builtin.to[u64](len) {
+        unsafe { *out = empty_str() }
+        return STR_SLICE_OUT_OF_RANGE
+    }
+    return slice_checked_usize(out, s, builtin.lossy_to[usize](start), builtin.lossy_to[usize](end))
+}
+
 @export("keel_str_slice")
 fn str_slice(s: GermanStr, start: usize, end: usize, ok: *mut bool) -> GermanStr {
-    let mut local = s
+    let local = s
+    let mut out = empty_str()
     let s_ptr = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(local))) }
-    let len = text_length_ptr(s_ptr)
-    let data = text_data_addr_ptr(s_ptr)
-    if start > end || end > len || !is_utf8_boundary(data, len, start) || !is_utf8_boundary(data, len, end) {
-        if builtin.addr(ok) != 0 { unsafe { *ok = false } }
-        return empty_str()
-    }
-    if builtin.addr(ok) != 0 { unsafe { *ok = true } }
-    let sub_len = end - start
-    if sub_len <= STR_INLINE_CAP { return inline_text(data + start, sub_len) }
-    let mut meta = str_meta(local)
-    if end < len { meta = meta | STR_VIEW_UNTERMINATED }
-    local.words[0] = builtin.to[u64](data + start)
-    local.words[2] = builtin.to[u64](builtin.lossy_to[u32](sub_len)) | (builtin.to[u64](meta) << 56)
-    return local
+    let status = slice_checked_usize(unsafe { builtin.stack_addr(out) }, s_ptr, start, end)
+    if builtin.addr(ok) != 0 { unsafe { *ok = status == STR_SLICE_OK } }
+    return out
 }
 
 @export("keel_str_value_eq")
@@ -350,6 +399,64 @@ fn str_eq(a: GermanStr, b: GermanStr) -> bool {
     let pa = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(la))) }
     let pb = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(lb))) }
     return str_value_eq(pa, pb)
+}
+
+@export("keel_str_value_cmp")
+fn str_value_cmp(a: *const GermanStr, b: *const GermanStr) -> i32 {
+    if builtin.addr(a) == builtin.addr(b) { return 0 }
+    let la = text_length_ptr(a)
+    let lb = text_length_ptr(b)
+    let min_len = if la < lb { la } else { lb }
+    if min_len != 0 {
+        let pa = text_data_addr_ptr(a)
+        let pb = text_data_addr_ptr(b)
+        if pa != pb {
+            let diff = unsafe { memcmp(pa, pb, min_len) }
+            if diff < 0 { return -1 }
+            if diff > 0 { return 1 }
+        }
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+@export("keel_str_cmp")
+fn str_cmp(a: GermanStr, b: GermanStr) -> i32 {
+    let la = a
+    let lb = b
+    let pa = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(la))) }
+    let pb = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(lb))) }
+    return str_value_cmp(pa, pb)
+}
+
+@export("keel_str_value_hash")
+fn str_value_hash(s: *const GermanStr, seed: u64) -> u64 {
+    let mut hash: u64 = FNV1A64_OFFSET ^ seed
+    let len = text_length_ptr(s)
+    if len == 0 { return hash }
+    let base = builtin.lossy_to[i64](text_data_addr_ptr(s))
+    let mut i: usize = 0
+    while i < len {
+        let byte = unsafe { ptr_load[u8](base, builtin.lossy_to[i64](i)) }
+        hash = (hash ^ builtin.to[u64](byte)).wrapping_mul(FNV1A64_PRIME)
+        i += 1
+    }
+    return hash
+}
+
+@export("keel_str_hash")
+fn str_hash(s: GermanStr, seed: u64) -> u64 {
+    let local = s
+    let ptr_s = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(local))) }
+    return str_value_hash(ptr_s, seed)
+}
+
+@export("keel_str_value_has_nul")
+fn str_value_has_nul(s: *const GermanStr) -> bool {
+    let len = text_length_ptr(s)
+    if len == 0 { return false }
+    return unsafe { memchr(text_data_addr_ptr(s), 0, len) } != 0
 }
 
 @export("keel_copy_bytes")
@@ -469,17 +576,61 @@ fn str_value_borrow_cstr(out: *mut GermanStr, s: *const u8) {
     unsafe { *out = text_view(addr, builtin.lossy_to[u32](len), 0, STR_TAG_ISLAND) }
 }
 
-fn materialize_cstr(data: usize, len: usize, trap_code: u32) -> *const u8 {
+fn try_materialize_cstr(data: usize, len: usize) -> *const u8 {
     if len == 0 { return empty_cstr() }
     let mut arena = scoped_arena()
     let copy = allocate_text(len, unsafe { builtin.stack_addr(arena) })
-    if copy == 0 {
-        unsafe { kova_text_trap(trap_code) }
-        return empty_cstr()
-    }
+    if copy == 0 { return unsafe { ptr.from_addr[*const u8](0) } }
     let _ = unsafe { memcpy(copy, data, len) }
     unsafe { ptr_store[u8](builtin.lossy_to[i64](copy), builtin.lossy_to[i64](len), 0) }
     return unsafe { ptr.from_addr[*const u8](copy) }
+}
+
+fn materialize_cstr(data: usize, len: usize, trap_code: u32) -> *const u8 {
+    if len == 0 { return empty_cstr() }
+    let out = try_materialize_cstr(data, len)
+    if builtin.addr(out) == 0 {
+        unsafe { kova_text_trap(trap_code) }
+        return empty_cstr()
+    }
+    return out
+}
+
+@export("keel_str_value_try_cstr")
+fn str_value_try_cstr(s: *const GermanStr, scratch: *mut u8, status_out: *mut i32) -> *const u8 {
+    let len = text_length_ptr(s)
+    if len == 0 {
+        if builtin.addr(status_out) != 0 { unsafe { *status_out = CSTR_OK } }
+        return empty_cstr()
+    }
+    let data = text_data_addr_ptr(s)
+    if unsafe { memchr(data, 0, len) } != 0 {
+        if builtin.addr(status_out) != 0 { unsafe { *status_out = CSTR_EMBEDDED_NUL } }
+        return unsafe { ptr.from_addr[*const u8](0) }
+    }
+    if text_is_inline_ptr(s) {
+        let dst = builtin.addr(scratch)
+        if dst != 0 {
+            let _ = unsafe { memcpy(dst, data, len) }
+            unsafe { ptr_store[u8](builtin.lossy_to[i64](dst), builtin.lossy_to[i64](len), 0) }
+            if builtin.addr(status_out) != 0 { unsafe { *status_out = CSTR_OK } }
+            return unsafe { ptr.from_addr[*const u8](dst) }
+        }
+        let mat = try_materialize_cstr(data, len)
+        if builtin.addr(status_out) != 0 {
+            unsafe { *status_out = if builtin.addr(mat) != 0 { CSTR_OK } else { CSTR_OOM } }
+        }
+        return mat
+    }
+    if text_view_is_terminated_ptr(s) {
+        if builtin.addr(status_out) != 0 { unsafe { *status_out = CSTR_OK } }
+        return unsafe { ptr.from_addr[*const u8](data) }
+    }
+    let mat = try_materialize_cstr(data, len)
+    if builtin.addr(status_out) != 0 {
+        unsafe { *status_out = if builtin.addr(mat) != 0 { CSTR_OK } else { CSTR_OOM } }
+    }
+    return mat
 }
 
 @export("keel_str_value_cstr")
@@ -710,6 +861,46 @@ pub fn buf_push_span(h: i64, s: *const u8, n: usize) {
     if h != 0 && n != 0 {
         let _ = buf_append(strbuf_at(h), builtin.addr(s), n)
     }
+}
+
+@export("keel_buf_push_text_value")
+fn buf_push_text_value(h: i64, s: *const GermanStr) -> i64 {
+    if h == 0 || builtin.addr(s) == 0 { return 0 }
+    let len = text_length_ptr(s)
+    if len == 0 { return 0 }
+    return buf_append(strbuf_at(h), text_data_addr_ptr(s), len)
+}
+
+@export("keel_buf_view_text")
+fn buf_view_text(out: *mut GermanStr, h: i64) {
+    if h == 0 {
+        unsafe { *out = empty_str() }
+        return
+    }
+    let b = unsafe { *strbuf_at(h) }
+    if b.data == 0 || b.len == 0 {
+        unsafe { *out = empty_str() }
+        return
+    }
+    if builtin.to[u64](b.len) > U32_LIMIT {
+        unsafe { kova_text_trap(6) }
+        return
+    }
+    unsafe { *out = text_view(b.data, builtin.lossy_to[u32](b.len), 0, STR_TAG_ISLAND) }
+}
+
+@export("keel_buf_snapshot_text")
+fn buf_snapshot_text(out: *mut GermanStr, h: i64) -> bool {
+    if h == 0 {
+        unsafe { *out = empty_str() }
+        return true
+    }
+    let b = unsafe { *strbuf_at(h) }
+    if b.data == 0 || b.len == 0 {
+        unsafe { *out = empty_str() }
+        return true
+    }
+    return str_value_try_copy(out, unsafe { ptr.from_addr[*const u8](b.data) }, b.len, 0)
 }
 
 @export("keel_buf_byte_len")

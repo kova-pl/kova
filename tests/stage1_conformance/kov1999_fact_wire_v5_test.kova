@@ -1,0 +1,581 @@
+//! KOV-1999 ([P0 · 165]): Cross-package parameter & return projection summaries
+//! extending v4 `fact_wire` to v5, conservative v4/target-mismatch/missing-field
+//! handling, capture/env origins & call perms, visible call preconditions &
+//! handoff, by-value Copy vs external projection carrier, and KOV-1136 boundaries.
+package kov1999_fact_wire_v5_test
+
+import stage1.storage.vec.{DomainVec}
+import stage1.build_dag.{build_bmeta_decode, build_bmeta_encode, build_bmeta_parse_json}
+import stage1.build_dag_json.{build_quote}
+import stage1.hir_facts.fact_contract.{
+    AccessKeepaliveFact, AccessModalityKind, FACT_CALL_PERM_FN_MUT, FACT_CALL_PERM_FN_ONCE_MOVE,
+    FACT_CALL_PERM_FN_SHARED, FACT_CALL_PERM_UNKNOWN,
+    FACT_EXIT_DROP_CANCEL, FACT_EXIT_DROP_ERROR, FACT_EXIT_DROP_NORMAL,
+    FACT_INV_ON_CURSOR_ADVANCE, FACT_INV_ON_OWNER_DROP, FACT_INV_ON_OWNER_MOVE,
+    FACT_INV_ON_OWNER_WRITE,
+    FACT_PARAM_ROLE_BORROW_EXCLUSIVE, FACT_PARAM_ROLE_BORROW_SHARED,
+    FACT_PARAM_ROLE_COPY_VALUE, FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER,
+    FACT_PARAM_ROLE_MOVE_HANDOFF, FACT_PARAM_ROLE_UNKNOWN,
+    FACT_PRECOND_DISJOINT_MUT, FACT_PRECOND_FORBIDDEN_RAW_PRIMITIVE_GRANT,
+    FACT_PRECOND_LIVE_INPUT, FACT_PRECOND_NO_SUSPEND_CALLER,
+    FACT_PRECOND_PINNED_BACKING, FACT_PRECOND_QUIESCENT_INPUT,
+    FACT_RELEASE_OWNER_CALLEE, FACT_RELEASE_OWNER_CALLER, FACT_RELEASE_OWNER_MANAGER,
+    FACT_RET_ORIGIN_INDEPENDENT_OWNED, FACT_RET_ORIGIN_PARAM_BORROW,
+    FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD, FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN,
+    FACT_RET_ORIGIN_UNKNOWN,
+    FACT_UNK_CAPTURE_ENV, FACT_UNK_EXIT_DROP, FACT_UNK_INDIRECT_OR_DYN,
+    FACT_UNK_INVALIDATION, FACT_UNK_OLD_FORMAT_V4, FACT_UNK_PRECONDITION,
+    FACT_UNK_PROJECTION, FACT_UNK_RECURSIVE_OR_GENERIC, FACT_UNK_TARGET_MISMATCH,
+    FACT_VALUE_CLONE, FACT_VALUE_COPY,
+    FnEffectCostFact, HirCaptureEnvFact, HirFunctionFacts, HirItemProjectionSummary,
+    HirValueFacts, KeepaliveKind, LayoutWitnessFact, PrefixCleanupQuiescenceFact,
+    StableItemIdentity, StorageStrategyKind, TypeCapabilityFlagsV2,
+    fact_projection_allows_copy, fact_projection_allows_independent_owned,
+    fact_projection_preserves_defining_origin,
+}
+import stage1.hir_facts.fact_wire.{
+    FACT_WIRE_MAX_INT, FACT_WIRE_MAX_MASK_PARAMS, FACT_WIRE_PARAM_MASK_MAX,
+    FACT_WIRE_VERSION, FACT_WIRE_VERSION_V4,
+    bmeta_check_cross_pkg_call, bmeta_close_facts, bmeta_decode_fact_section,
+    bmeta_encode_v5_function_facts, bmeta_encode_v5_projection_summary,
+    bmeta_encode_v5_section, bmeta_encode_v5_value_facts,
+    bmeta_fact_decl_key, bmeta_fact_digest, bmeta_fact_digest_v5,
+    bmeta_fact_public_path, bmeta_fact_wire_version,
+    bmeta_query_capture_count, bmeta_query_capture_env,
+    bmeta_query_param_role, bmeta_query_projection_summary,
+    bmeta_query_value_facts,
+}
+
+fn decl_sig(record: String, kind: String) -> String {
+    let key = bmeta_fact_decl_key(record, kind) catch { assert(false); "" }
+    // Key format: kind + "\n" + name + "\n" + 64-char hex digest.
+    let mut nl = 0
+    let mut start = 0
+    for i in 0..key.len() {
+        if key[i] == 10 {
+            nl += 1
+            if nl == 2 { start = i + 1; break }
+        }
+    }
+    let out = DomainVec[u8].new()
+    defer out.drop()
+    return key[start..key.len()]
+}
+
+fn wrap_summary(pkg: String, fns_json: String, facts_section: String) -> String {
+    return "{\"package\":" + build_quote(pkg) +
+        ",\"bmeta_layers\":{\"abi\":\"l3_abi_v3\"}" +
+        ",\"fns\":" + fns_json +
+        ",\"methods\":[],\"structs\":[],\"enums\":[]" +
+        ",\"semantic_facts\":" + facts_section + "}"
+}
+
+fn wrap_bmeta_doc(summary: String) -> String {
+    return "{\"version\":3,\"summary\":" + summary + "}"
+}
+
+fn copy_value_fact() -> HirValueFacts {
+    return HirValueFacts {
+        capabilities: TypeCapabilityFlagsV2 {
+            known: FACT_VALUE_COPY | FACT_VALUE_CLONE,
+            flags: FACT_VALUE_COPY | FACT_VALUE_CLONE,
+        },
+        storage: StorageStrategyKind.StackOrValue,
+        modality: AccessKeepaliveFact {
+            access: AccessModalityKind.OwnedUnique,
+            keepalive: KeepaliveKind.UniqueOwner,
+        },
+        layout: LayoutWitnessFact {
+            size: Some(8), alignment: Some(8), repr_c: Some(true),
+            in_bounds: true, aligned: true, bit_valid: true, frozen_backing: false,
+        },
+    }
+}
+
+fn borrowed_view_fact() -> HirValueFacts {
+    return HirValueFacts {
+        capabilities: TypeCapabilityFlagsV2 { known: 0, flags: 0 },
+        storage: StorageStrategyKind.IndependentBlock,
+        modality: AccessKeepaliveFact {
+            access: AccessModalityKind.FrozenImmutable,
+            keepalive: KeepaliveKind.SharedFrozenBlock,
+        },
+        layout: LayoutWitnessFact {
+            size: Some(16), alignment: Some(8), repr_c: Some(false),
+            in_bounds: true, aligned: true, bit_valid: true, frozen_backing: true,
+        },
+        lifecycle: PrefixCleanupQuiescenceFact { frozen: Some(true) },
+    }
+}
+
+// 1. Producer -> Consumer v5 round-trip (JSON + KBM3 binary envelope) covering
+// parameter borrow projection, capture env + call perm, preconditions, handoff,
+// exit/drop responsibilities, and re-export/alias/generic defining identity.
+fn test_v5_producer_consumer_and_wrapper_defining_identity() {
+    let target = "x86_64-pc-windows-msvc 8 little"
+    // Producer A exposes `view_header(buf)` and `take_and_build(raw)`.
+    // Re-export / generic wrapper package B exposes `wrap_view(buf)` preserving defining identity pkg_a::Buffer.view_header!
+    let fn_rec = "{\"name\":\"wrap_view\",\"params\":[\"Buf\"],\"ret\":\"HeaderView\"}"
+    let sig = decl_sig(fn_rec, "fn")
+
+    let roles = DomainVec[i64].new()
+    let caps = DomainVec[HirCaptureEnvFact].new()
+    defer roles.drop()
+    defer caps.drop()
+    roles.push(FACT_PARAM_ROLE_BORROW_SHARED)
+    caps.push(HirCaptureEnvFact {
+        field_name: "header.slice",
+        field_known: true,
+        source_param: Some(0),
+        origin_kind: FACT_RET_ORIGIN_PARAM_BORROW,
+        call_perm: FACT_CALL_PERM_FN_SHARED,
+        invalidation_mask: Some(FACT_INV_ON_OWNER_WRITE | FACT_INV_ON_OWNER_DROP),
+        release_owner: FACT_RELEASE_OWNER_CALLER,
+    })
+
+    let proj = HirItemProjectionSummary {
+        defining_package: "pkg_a",
+        defining_symbol: "Buffer.view_header",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_BORROW,
+        return_source_param: Some(0),
+        return_public_path: "header.bytes",
+        return_invalidation_mask: Some(FACT_INV_ON_OWNER_WRITE | FACT_INV_ON_OWNER_MOVE | FACT_INV_ON_OWNER_DROP),
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_NO_SUSPEND_CALLER),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL | FACT_EXIT_DROP_ERROR | FACT_EXIT_DROP_CANCEL),
+        unknown_flags: 0,
+    }
+
+    let row = "[\"fn\",\"wrap_view\"," + build_quote(sig) + ",[" +
+        bmeta_encode_v5_value_facts(borrowed_view_fact()) + "," +
+        bmeta_encode_v5_value_facts(borrowed_view_fact()) + "]," +
+        bmeta_encode_v5_function_facts(HirFunctionFacts {
+            effects: FnEffectCostFact { allocation_upper_bound: Some(0), may_suspend: Some(false), trap_free: true },
+        }) + "," +
+        bmeta_encode_v5_projection_summary(proj, roles, caps) + "]"
+    let section = bmeta_encode_v5_section("pkg_b", target, "[" + row + "]")
+    let summary = wrap_summary("pkg_b", "[" + fn_rec + "]", section)
+
+    // Full KBM3 binary encode -> decode round-trip!
+    let parsed = build_bmeta_parse_json(wrap_bmeta_doc(summary)) catch err { assert_msg(false, err); return }
+    let encoded = build_bmeta_encode(parsed) catch err { assert_msg(false, err); return }
+    defer encoded.drop()
+    let restored = build_bmeta_decode(encoded) catch err { assert_msg(false, err); return }
+    assert(restored.payload != "")
+
+    let decoded_opt = bmeta_decode_fact_section(summary, "pkg_b", true) catch err { assert_msg(false, err); return }
+    let Some(move facts) = decoded_opt else { assert(false); return }
+    assert_eq(bmeta_fact_wire_version(facts), FACT_WIRE_VERSION)
+
+    let id = StableItemIdentity {
+        package_path: "pkg_b", item_kind: "fn", canonical_name: "wrap_view",
+        signature_digest_hex: sig, ir_schema_version: 5,
+    }
+    let Some(p) = bmeta_query_projection_summary(facts, id, target) else { assert(false); bmeta_close_facts(move facts); return }
+    assert(fact_projection_preserves_defining_origin(p, "pkg_a", "Buffer.view_header"))
+    assert(!fact_projection_allows_independent_owned(p))
+    assert_eq(p.return_origin_kind, FACT_RET_ORIGIN_PARAM_BORROW)
+    assert_eq(p.return_source_param, Some(0))
+    assert_eq(p.return_public_path, "header.bytes")
+    assert_eq(p.return_invalidation_mask, Some(FACT_INV_ON_OWNER_WRITE | FACT_INV_ON_OWNER_MOVE | FACT_INV_ON_OWNER_DROP))
+    assert_eq(bmeta_query_param_role(facts, id, 0), Some(FACT_PARAM_ROLE_BORROW_SHARED))
+    assert_eq(bmeta_query_capture_count(facts, id), Some(1))
+    let Some(cap0) = bmeta_query_capture_env(facts, id, 0) else { assert(false); bmeta_close_facts(move facts); return }
+    assert_eq(cap0.field_name, "header.slice")
+    assert_eq(cap0.call_perm, FACT_CALL_PERM_FN_SHARED)
+    assert_eq(cap0.release_owner, FACT_RELEASE_OWNER_CALLER)
+
+    // Consumer call-site precondition checks:
+    let ok_call = bmeta_check_cross_pkg_call(facts, id, target, 1, 1, false, false, true)
+    assert(ok_call.allowed)
+    assert(!ok_call.is_unknown)
+    assert(ok_call.target_matched)
+    assert(!ok_call.return_independent_owned)
+    assert(!ok_call.return_copyable)
+    assert_eq(ok_call.defining_package, "pkg_a")
+    assert_eq(ok_call.defining_symbol, "Buffer.view_header")
+
+    // Violate caller_no_suspend precondition -> REJECTED!
+    let bad_suspend = bmeta_check_cross_pkg_call(facts, id, target, 1, 1, false, false, false)
+    assert(!bad_suspend.allowed)
+    // Violate live input precondition -> REJECTED!
+    let bad_live = bmeta_check_cross_pkg_call(facts, id, target, 0, 1, false, false, true)
+    assert(!bad_live.allowed)
+
+    // Target mismatch: layout witnesses cleared & FACT_UNK_TARGET_MISMATCH set conservatively!
+    let Some(mismatch_p) = bmeta_query_projection_summary(facts, id, "wasm32-unknown-unknown 4 little") else { assert(false); bmeta_close_facts(move facts); return }
+    assert((mismatch_p.unknown_flags & FACT_UNK_TARGET_MISMATCH) != 0)
+    let Some(mismatch_v) = bmeta_query_value_facts(facts, id, None, "wasm32-unknown-unknown 4 little") else { assert(false); bmeta_close_facts(move facts); return }
+    assert(mismatch_v.layout.size.is_none())
+    assert(!mismatch_v.layout.in_bounds)
+    assert(!fact_projection_allows_copy(mismatch_v))
+
+    bmeta_close_facts(move facts)
+}
+
+// 2. R26: Distinguish by-value Copy param's local storage (FORBIDDEN to borrow)
+// vs pre-existing external projection carried inside by-value param (ALLOWED with
+// preserved path & invalidation mask).
+fn test_by_value_snapshot_vs_external_projection_carrier() {
+    let target = "x86_64-pc-windows-msvc 8 little"
+    let fn_rec = "{\"name\":\"forward_cursor\",\"params\":[\"CursorVal\",\"i64\"],\"ret\":\"RowView\"}"
+    let sig = decl_sig(fn_rec, "fn")
+    let vals = "[" + bmeta_encode_v5_value_facts(borrowed_view_fact()) + "," +
+        bmeta_encode_v5_value_facts(copy_value_fact()) + "," +
+        bmeta_encode_v5_value_facts(copy_value_fact()) + "]"
+    let ffacts = bmeta_encode_v5_function_facts(HirFunctionFacts {})
+
+    // Positive: param 0 is EXTERNAL_PROJECTION_CARRIER, forwarding its external origin
+    // with public path "rows.current" and invalidation mask (CURSOR_ADVANCE | OWNER_DROP).
+    let ok_roles = DomainVec[i64].new()
+    let empty_caps = DomainVec[HirCaptureEnvFact].new()
+    defer ok_roles.drop()
+    defer empty_caps.drop()
+    ok_roles.push(FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER)
+    ok_roles.push(FACT_PARAM_ROLE_COPY_VALUE)
+    let ok_proj = HirItemProjectionSummary {
+        defining_package: "pkg_db",
+        defining_symbol: "Cursor.current_row",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD,
+        return_source_param: Some(0),
+        return_public_path: "rows.current",
+        return_invalidation_mask: Some(FACT_INV_ON_CURSOR_ADVANCE | FACT_INV_ON_OWNER_DROP),
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: 0,
+    }
+    let ok_row = "[\"fn\",\"forward_cursor\"," + build_quote(sig) + "," + vals + "," + ffacts + "," +
+        bmeta_encode_v5_projection_summary(ok_proj, ok_roles, empty_caps) + "]"
+    let ok_summary = wrap_summary("pkg_db", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_db", target, "[" + ok_row + "]"))
+    let Some(move ok_facts) = (bmeta_decode_fact_section(ok_summary, "pkg_db", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let id = StableItemIdentity {
+        package_path: "pkg_db", item_kind: "fn", canonical_name: "forward_cursor",
+        signature_digest_hex: sig, ir_schema_version: 5,
+    }
+    let call = bmeta_check_cross_pkg_call(ok_facts, id, target, 3, 3, false, false, true)
+    assert(call.allowed)
+    assert_eq(call.return_origin_kind, FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD)
+    assert_eq(call.return_source_param, Some(0))
+    assert_eq(call.return_public_path, "rows.current")
+    assert_eq(call.return_invalidation_mask, Some(FACT_INV_ON_CURSOR_ADVANCE | FACT_INV_ON_OWNER_DROP))
+    bmeta_close_facts(move ok_facts)
+
+    // Negative A: attempting to promise returning a borrow of Copy param 1's own local snapshot storage -> REJECTED!
+    let bad_borrow_copy = HirItemProjectionSummary {
+        defining_package: "pkg_db", defining_symbol: "Cursor.bad_local",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_BORROW,
+        return_source_param: Some(1),
+        return_public_path: "",
+        return_invalidation_mask: Some(FACT_INV_ON_OWNER_DROP),
+        captures_known: true, precondition_mask: Some(0), handoff_mask: Some(0), exit_drop_mask: Some(0),
+    }
+    let bad_row_a = "[\"fn\",\"forward_cursor\"," + build_quote(sig) + "," + vals + "," + ffacts + "," +
+        bmeta_encode_v5_projection_summary(bad_borrow_copy, ok_roles, empty_caps) + "]"
+    let bad_sum_a = wrap_summary("pkg_db", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_db", target, "[" + bad_row_a + "]"))
+    assert(bmeta_decode_fact_section(bad_sum_a, "pkg_db", true).is_err())
+
+    // Negative B: explicit FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN -> REJECTED!
+    let bad_local = HirItemProjectionSummary {
+        defining_package: "pkg_db", defining_symbol: "Cursor.bad_local",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN,
+        return_source_param: Some(1), return_public_path: "", return_invalidation_mask: Some(1),
+        captures_known: true, precondition_mask: Some(0), handoff_mask: Some(0), exit_drop_mask: Some(0),
+    }
+    let bad_row_b = "[\"fn\",\"forward_cursor\"," + build_quote(sig) + "," + vals + "," + ffacts + "," +
+        bmeta_encode_v5_projection_summary(bad_local, ok_roles, empty_caps) + "]"
+    let bad_sum_b = wrap_summary("pkg_db", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_db", target, "[" + bad_row_b + "]"))
+    assert(bmeta_decode_fact_section(bad_sum_b, "pkg_db", true).is_err())
+
+    // Negative C: external projection forward WITHOUT invalidation mask (0) -> REJECTED!
+    let bad_no_inv = HirItemProjectionSummary {
+        defining_package: "pkg_db", defining_symbol: "Cursor.no_inv",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD,
+        return_source_param: Some(0), return_public_path: "rows.current",
+        return_invalidation_mask: Some(0),
+        captures_known: true, precondition_mask: Some(0), handoff_mask: Some(0), exit_drop_mask: Some(0),
+    }
+    let bad_row_c = "[\"fn\",\"forward_cursor\"," + build_quote(sig) + "," + vals + "," + ffacts + "," +
+        bmeta_encode_v5_projection_summary(bad_no_inv, ok_roles, empty_caps) + "]"
+    let bad_sum_c = wrap_summary("pkg_db", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_db", target, "[" + bad_row_c + "]"))
+    assert(bmeta_decode_fact_section(bad_sum_c, "pkg_db", true).is_err())
+}
+
+// 3. Old v4 format + missing/null fields + KOV-1136 indirect/dyn/recursive/generic
+// conservative Unknown handling (NEVER infer independent ownership or copyability!).
+fn test_old_v4_missing_fields_and_kov1136_unknown_boundaries() {
+    let target = "x86_64-pc-windows-msvc 8 little"
+    let fn_rec = "{\"name\":\"legacy_fn\",\"params\":[\"Buf\"],\"ret\":\"Out\"}"
+    let sig = decl_sig(fn_rec, "fn")
+
+    // Legacy v4 5-tuple row: decodes cleanly, degrades conservatively to Unknown!
+    let v4_val = "[0,0,0,0,0,null,null,null,null,0,null,null]"
+    let v4_ff = "[null,null,null,null,null,null,null,null,null]"
+    let v4_rows = "[[\"fn\",\"legacy_fn\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "]]"
+    let v4_digest = bmeta_fact_digest("pkg_old", target, v4_rows)
+    let v4_section = "[" + "4," + build_quote(target) + "," + build_quote(v4_digest) + "," + v4_rows + "]"
+    let v4_summary = wrap_summary("pkg_old", "[" + fn_rec + "]", v4_section)
+
+    let Some(move v4_facts) = (bmeta_decode_fact_section(v4_summary, "pkg_old", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    assert_eq(bmeta_fact_wire_version(v4_facts), FACT_WIRE_VERSION_V4)
+    let v4_id = StableItemIdentity {
+        package_path: "pkg_old", item_kind: "fn", canonical_name: "legacy_fn",
+        signature_digest_hex: sig, ir_schema_version: 4,
+    }
+    let Some(v4_proj) = bmeta_query_projection_summary(v4_facts, v4_id, target) else { assert(false); bmeta_close_facts(move v4_facts); return }
+    assert((v4_proj.unknown_flags & FACT_UNK_OLD_FORMAT_V4) != 0)
+    assert((v4_proj.unknown_flags & FACT_UNK_PROJECTION) != 0)
+    assert((v4_proj.unknown_flags & FACT_UNK_PRECONDITION) != 0)
+    assert_eq(v4_proj.return_origin_kind, FACT_RET_ORIGIN_UNKNOWN)
+    assert(!fact_projection_allows_independent_owned(v4_proj))
+    assert_eq(bmeta_query_param_role(v4_facts, v4_id, 0), Some(FACT_PARAM_ROLE_UNKNOWN))
+    assert(bmeta_query_capture_count(v4_facts, v4_id).is_none())
+    let v4_call = bmeta_check_cross_pkg_call(v4_facts, v4_id, target, 1, 1, true, true, true)
+    assert(!v4_call.allowed)
+    assert(v4_call.is_unknown)
+    assert(!v4_call.return_independent_owned)
+    assert(!v4_call.return_copyable)
+    bmeta_close_facts(move v4_facts)
+
+    // v5 with missing/null fields + KOV-1136 indirect/dyn & recursive/generic flags -> conservative Unknown!
+    let null_proj = "[\"pkg_dyn\",\"Runner.call\",null,null,null,null,null,null,null,null,null," +
+        "384]" // FACT_UNK_INDIRECT_OR_DYN (128) | FACT_UNK_RECURSIVE_OR_GENERIC (256)
+    let unk_rows = "[[\"fn\",\"legacy_fn\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "," + null_proj + "]]"
+    let unk_summary = wrap_summary("pkg_dyn", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_dyn", target, unk_rows))
+    let Some(move unk_facts) = (bmeta_decode_fact_section(unk_summary, "pkg_dyn", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let unk_id = StableItemIdentity {
+        package_path: "pkg_dyn", item_kind: "fn", canonical_name: "legacy_fn",
+        signature_digest_hex: sig, ir_schema_version: 5,
+    }
+    let Some(up) = bmeta_query_projection_summary(unk_facts, unk_id, target) else { assert(false); bmeta_close_facts(move unk_facts); return }
+    assert((up.unknown_flags & FACT_UNK_INDIRECT_OR_DYN) != 0)
+    assert((up.unknown_flags & FACT_UNK_RECURSIVE_OR_GENERIC) != 0)
+    assert((up.unknown_flags & FACT_UNK_PROJECTION) != 0)
+    assert((up.unknown_flags & FACT_UNK_CAPTURE_ENV) != 0)
+    assert((up.unknown_flags & FACT_UNK_EXIT_DROP) != 0)
+    assert(!fact_projection_allows_independent_owned(up))
+    let unk_call = bmeta_check_cross_pkg_call(unk_facts, unk_id, target, 1, 1, true, true, true)
+    assert(!unk_call.allowed)
+    assert(unk_call.is_unknown)
+    assert(!unk_call.return_independent_owned)
+    bmeta_close_facts(move unk_facts)
+
+    // Reject v5 claiming FACT_RET_ORIGIN_INDEPENDENT_OWNED while FACT_UNK_INDIRECT_OR_DYN is set!
+    let cheat_proj = "[\"pkg_dyn\",\"Runner.call\",[2],1,null,null,null,[],0,0,0,128]"
+    let cheat_rows = "[[\"fn\",\"legacy_fn\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "," + cheat_proj + "]]"
+    let cheat_summary = wrap_summary("pkg_dyn", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_dyn", target, cheat_rows))
+    assert(bmeta_decode_fact_section(cheat_summary, "pkg_dyn", true).is_err())
+}
+
+// 4. Reject forbidden leaks: private layout paths, transient expr/CFG slots,
+// unknown capture claiming independent ownership, raw primitive grants, bad handoff,
+// wrong version, and v4/v5 cross-version digest mismatch!
+fn test_reject_private_leaks_transient_slots_and_forbidden_grants() {
+    let target = "x86_64-pc-windows-msvc 8 little"
+    let fn_rec = "{\"name\":\"op\",\"params\":[\"Buf\"],\"ret\":\"Out\"}"
+    let sig = decl_sig(fn_rec, "fn")
+    let v4_val = "[0,0,0,0,0,null,null,null,null,0,null,null]"
+    let v4_ff = "[null,null,null,null,null,null,null,null,null]"
+
+    // Public path validator checks:
+    assert(bmeta_fact_public_path(""))
+    assert(bmeta_fact_public_path("header.bytes"))
+    assert(!bmeta_fact_public_path("_private_field"))
+    assert(!bmeta_fact_public_path("header._inner"))
+    assert(!bmeta_fact_public_path("expr_17"))
+    assert(!bmeta_fact_public_path("cfg_slot_2"))
+    assert(!bmeta_fact_public_path("tmp_0"))
+    assert(!bmeta_fact_public_path("slot_3"))
+    assert(!bmeta_fact_public_path("header@0x7fff"))
+
+    // 4a. Private layout path leak in v5 projection -> REJECTED!
+    let priv_proj = "[\"pkg_a\",\"op\",[2],2,0,\"_secret_buf\",1,[],1,0,1,0]"
+    let priv_rows = "[[\"fn\",\"op\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "," + priv_proj + "]]"
+    assert(bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_a", target, priv_rows)), "pkg_a", true).is_err())
+
+    // 4b. Transient CFG/expr slot in projection path -> REJECTED!
+    let slot_proj = "[\"pkg_a\",\"op\",[2],2,0,\"cfg_slot_9\",1,[],1,0,1,0]"
+    let slot_rows = "[[\"fn\",\"op\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "," + slot_proj + "]]"
+    assert(bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_a", target, slot_rows)), "pkg_a", true).is_err())
+
+    // 4c. Unknown capture env field claiming FACT_RET_ORIGIN_INDEPENDENT_OWNED -> REJECTED!
+    let cap_cheat = "[\"pkg_a\",\"op\",[2],0,null,null,null,[[null,null,1,1,null,1]],1,0,1,0]"
+    let cap_rows = "[[\"fn\",\"op\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "," + cap_cheat + "]]"
+    assert(bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_a", target, cap_rows)), "pkg_a", true).is_err())
+
+    // 4d. Exporting provider raw primitive/uninit grant (bit 32) in precondition_mask -> REJECTED!
+    let raw_grant = "[\"pkg_a\",\"op\",[4],1,null,null,null,[]," +
+        "32,1,1,0]" // FACT_PRECOND_FORBIDDEN_RAW_PRIMITIVE_GRANT = 32
+    let raw_rows = "[[\"fn\",\"op\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "," + raw_grant + "]]"
+    assert(bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_a", target, raw_rows)), "pkg_a", true).is_err())
+    let _ = FACT_PRECOND_FORBIDDEN_RAW_PRIMITIVE_GRANT
+
+    // 4e. Handoff bit set on a BORROWED parameter (not MOVE_HANDOFF) -> REJECTED!
+    let bad_handoff = "[\"pkg_a\",\"op\",[2],1,null,null,null,[],1,1,1,0]"
+    let bh_rows = "[[\"fn\",\"op\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "," + bad_handoff + "]]"
+    assert(bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_a", target, bh_rows)), "pkg_a", true).is_err())
+
+    // 4f. Valid handoff on MOVE_HANDOFF param (4) + independent owned return + FnMut/FnOnce captures -> ACCEPTED!
+    let good_roles = DomainVec[i64].new()
+    let good_caps = DomainVec[HirCaptureEnvFact].new()
+    defer good_roles.drop()
+    defer good_caps.drop()
+    good_roles.push(FACT_PARAM_ROLE_MOVE_HANDOFF)
+    good_caps.push(HirCaptureEnvFact {
+        field_name: "state", field_known: true, source_param: Some(0),
+        origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+        call_perm: FACT_CALL_PERM_FN_ONCE_MOVE,
+        invalidation_mask: None,
+        release_owner: FACT_RELEASE_OWNER_MANAGER,
+    })
+    let good_proj = HirItemProjectionSummary {
+        defining_package: "pkg_a", defining_symbol: "Manager.take_slot",
+        return_origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+        return_source_param: None, return_public_path: "", return_invalidation_mask: None,
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_QUIESCENT_INPUT | FACT_PRECOND_DISJOINT_MUT | FACT_PRECOND_PINNED_BACKING),
+        handoff_mask: Some(1),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL | FACT_EXIT_DROP_ERROR | FACT_EXIT_DROP_CANCEL),
+        unknown_flags: 0,
+    }
+    let good_rows = "[[\"fn\",\"op\"," + build_quote(sig) + ",[" +
+        bmeta_encode_v5_value_facts(copy_value_fact()) + "," + v4_val + "]," + v4_ff + "," +
+        bmeta_encode_v5_projection_summary(good_proj, good_roles, good_caps) + "]]"
+    let Some(move gf) = (bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", bmeta_encode_v5_section("pkg_a", target, good_rows)), "pkg_a", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let gid = StableItemIdentity {
+        package_path: "pkg_a", item_kind: "fn", canonical_name: "op",
+        signature_digest_hex: sig, ir_schema_version: 5,
+    }
+    let gcall = bmeta_check_cross_pkg_call(gf, gid, target, 1, 1, true, true, true)
+    assert(gcall.allowed)
+    assert(!gcall.is_unknown)
+    assert(gcall.return_independent_owned)
+    assert(gcall.return_copyable)
+    assert_eq(gcall.handoff_mask, Some(1))
+    // Missing quiescence precondition -> REJECTED!
+    let bad_q = bmeta_check_cross_pkg_call(gf, gid, target, 1, 0, true, true, true)
+    assert(!bad_q.allowed)
+    bmeta_close_facts(move gf)
+
+    // 4g. v5 6-tuple row disguised under v4 version header -> REJECTED (version bump enforced)!
+    let v4_disguise_digest = bmeta_fact_digest("pkg_a", target, good_rows)
+    let v4_disguise = "[4," + build_quote(target) + "," + build_quote(v4_disguise_digest) + "," + good_rows + "]"
+    assert(bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", v4_disguise), "pkg_a", true).is_err())
+
+    // 4h. v4 5-tuple row disguised under v5 version header -> REJECTED!
+    let v4_rows = "[[\"fn\",\"op\"," + build_quote(sig) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "]]"
+    let v5_disguise_digest = bmeta_fact_digest_v5("pkg_a", target, v4_rows)
+    let v5_disguise = "[5," + build_quote(target) + "," + build_quote(v5_disguise_digest) + "," + v4_rows + "]"
+    assert(bmeta_decode_fact_section(wrap_summary("pkg_a", "[" + fn_rec + "]", v5_disguise), "pkg_a", true).is_err())
+
+    let _ = FACT_CALL_PERM_FN_MUT
+    let _ = FACT_CALL_PERM_UNKNOWN
+    let _ = FACT_PARAM_ROLE_BORROW_EXCLUSIVE
+    let _ = FACT_RELEASE_OWNER_CALLEE
+}
+
+// 5. R1 review regressions:
+//   - P2 #4: Exact 62-bit parameter mask for param_count == 62, and conservative Unknown for param_count > 62.
+//   - P2 #5: Reject bit 62 (4611686018427387904) in handoff_mask during v5 decoding even when param_count == 0.
+fn repeat_json_elem(elem: String, count: i64) -> String {
+    let mut out = "["
+    for i in 0..count {
+        if i > 0 { out = out + "," }
+        out = out + elem
+    }
+    return out + "]"
+}
+
+fn test_r1_review_param_mask_and_handoff_bounds() {
+    let target = "x86_64-pc-windows-msvc 8 little"
+    let v4_val = "[0,0,0,0,0,null,null,null,null,0,null,null]"
+    let v4_ff = "[null,null,null,null,null,null,null,null,null]"
+
+    // P2 #5: handoff_mask = 1 << 62 (4611686018427387904) MUST be rejected by v5 decoder even with 0 params!
+    let fn0 = "{\"name\":\"zero\",\"params\":[],\"ret\":\"i64\"}"
+    let sig0 = decl_sig(fn0, "fn")
+    let bit62_proj = "[\"pkg_m\",\"zero\",[],1,null,null,null,[],0,4611686018427387904,0,0]"
+    let bit62_rows = "[[\"fn\",\"zero\"," + build_quote(sig0) + ",[" + v4_val + "]," + v4_ff + "," + bit62_proj + "]]"
+    assert(bmeta_decode_fact_section(
+        wrap_summary("pkg_m", "[" + fn0 + "]", bmeta_encode_v5_section("pkg_m", target, bit62_rows)),
+        "pkg_m", true,
+    ).is_err())
+
+    // P2 #4a: param_count == 62 accepts exact 62-bit mask FACT_WIRE_PARAM_MASK_MAX (bits 0..61),
+    // rejects missing bit 0, and validates bit 61 handoff on MOVE_HANDOFF param 61!
+    let fn62 = "{\"name\":\"wide62\",\"params\":" + repeat_json_elem("\"i64\"", 62) + ",\"ret\":\"i64\"}"
+    let sig62 = decl_sig(fn62, "fn")
+    let roles62 = DomainVec[i64].new()
+    let caps62 = DomainVec[HirCaptureEnvFact].new()
+    defer roles62.drop()
+    defer caps62.drop()
+    for i in 0..62 {
+        roles62.push(if i == 61 { FACT_PARAM_ROLE_MOVE_HANDOFF } else { FACT_PARAM_ROLE_COPY_VALUE })
+    }
+    let proj62 = HirItemProjectionSummary {
+        defining_package: "pkg_m", defining_symbol: "wide62",
+        return_origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_QUIESCENT_INPUT),
+        handoff_mask: Some(1 << 61),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: 0,
+    }
+    let row62 = "[\"fn\",\"wide62\"," + build_quote(sig62) + "," + repeat_json_elem(v4_val, 63) + "," +
+        v4_ff + "," + bmeta_encode_v5_projection_summary(proj62, roles62, caps62) + "]"
+    let sum62 = wrap_summary("pkg_m", "[" + fn62 + "]", bmeta_encode_v5_section("pkg_m", target, "[" + row62 + "]"))
+    let Some(move f62) = (bmeta_decode_fact_section(sum62, "pkg_m", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let id62 = StableItemIdentity {
+        package_path: "pkg_m", item_kind: "fn", canonical_name: "wide62",
+        signature_digest_hex: sig62, ir_schema_version: 5,
+    }
+    assert_eq(FACT_WIRE_MAX_MASK_PARAMS, 62)
+    let ok62 = bmeta_check_cross_pkg_call(f62, id62, target, FACT_WIRE_PARAM_MASK_MAX, FACT_WIRE_PARAM_MASK_MAX, false, false, true)
+    assert(ok62.allowed)
+    assert(!ok62.is_unknown)
+    let miss62 = bmeta_check_cross_pkg_call(f62, id62, target, FACT_WIRE_PARAM_MASK_MAX - 1, FACT_WIRE_PARAM_MASK_MAX, false, false, true)
+    assert(!miss62.allowed)
+    assert(!miss62.is_unknown)
+    bmeta_close_facts(move f62)
+
+    // P2 #4b: param_count == 64 with LIVE_INPUT precondition MUST conservatively fail closed as Unknown!
+    let fn64 = "{\"name\":\"wide64\",\"params\":" + repeat_json_elem("\"i64\"", 64) + ",\"ret\":\"i64\"}"
+    let sig64 = decl_sig(fn64, "fn")
+    let roles64 = DomainVec[i64].new()
+    defer roles64.drop()
+    for _ in 0..64 { roles64.push(FACT_PARAM_ROLE_COPY_VALUE) }
+    let proj64 = HirItemProjectionSummary {
+        defining_package: "pkg_m", defining_symbol: "wide64",
+        return_origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: 0,
+    }
+    let row64 = "[\"fn\",\"wide64\"," + build_quote(sig64) + "," + repeat_json_elem(v4_val, 65) + "," +
+        v4_ff + "," + bmeta_encode_v5_projection_summary(proj64, roles64, caps62) + "]"
+    let sum64 = wrap_summary("pkg_m", "[" + fn64 + "]", bmeta_encode_v5_section("pkg_m", target, "[" + row64 + "]"))
+    let Some(move f64) = (bmeta_decode_fact_section(sum64, "pkg_m", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let id64 = StableItemIdentity {
+        package_path: "pkg_m", item_kind: "fn", canonical_name: "wide64",
+        signature_digest_hex: sig64, ir_schema_version: 5,
+    }
+    let unk64 = bmeta_check_cross_pkg_call(f64, id64, target, FACT_WIRE_MAX_INT, FACT_WIRE_MAX_INT, true, true, true)
+    assert(!unk64.allowed)
+    assert(unk64.is_unknown)
+    assert((unk64.unknown_flags & FACT_UNK_PRECONDITION) != 0)
+    bmeta_close_facts(move f64)
+}
+
+fn main() -> i64 {
+    test_v5_producer_consumer_and_wrapper_defining_identity()
+    test_by_value_snapshot_vs_external_projection_carrier()
+    test_old_v4_missing_fields_and_kov1136_unknown_boundaries()
+    test_reject_private_leaks_transient_slots_and_forbidden_grants()
+    test_r1_review_param_mask_and_handoff_bounds()
+    println("kov1999_fact_wire_v5_test PASS")
+    return 0
+}
