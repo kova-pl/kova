@@ -63,6 +63,25 @@ fn main() {
 }
 """
 
+ENUM_FAILURE = """package app
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) { print_i64(-self.id) } }
+enum Message { Data(Item, i64), Empty }
+fn item() -> Item { print_i64(1) return Item { id: 1 } }
+fn fail() -> Result[i64, i64] { print_i64(2) return Err(7) }
+fn construct() -> Result[Message, i64] {
+    let m = Message.Data(item(), fail()?)
+    return Ok(move m)
+}
+fn main() {
+    match construct() {
+        Ok(_) => { print_i64(888) },
+        Err(n) => { print_i64(n) },
+    }
+}
+"""
+
 UPDATE_FAILURE = """package app
 @unique
 struct Item { id: i64 }
@@ -113,6 +132,7 @@ class AggregateConstruction(unittest.TestCase):
             ("const_and_runtime", VALUES, [0, 42, 42, 17, 0]),
             ("update", UPDATE, [1, 2, 11, 22]),
             ("rollback", FAILURE, [1, 2, 3, -2, -1, 7]),
+            ("enum_rollback", ENUM_FAILURE, [1, 2, -1, 7]),
             ("update_rollback", UPDATE_FAILURE, [10, 3, -2, -1, 7]),
         ]:
             for mode in ("-O0", "--release"):
