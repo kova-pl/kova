@@ -140,6 +140,8 @@ class NumericTrapObsDegradation(unittest.TestCase):
         for case_id, spec in TRAPS.items():
             for mode, flags in MODES.items():
                 cls.runs[(case_id, mode)] = cls.run_case(spec["fixture"], flags, mode, case_id)
+        for mode, flags in MODES.items():
+            cls.runs[("prior-write", mode)] = cls.run_case("trap_after_prior_write.kova", flags, mode, "prior-write")
         for case_id, spec in NORMAL.items():
             for mode, flags in MODES.items():
                 cls.runs[(case_id, mode)] = cls.run_case(spec["fixture"], flags, mode, case_id)
@@ -152,20 +154,37 @@ class NumericTrapObsDegradation(unittest.TestCase):
             prior_dir.mkdir()
             prior = prior_dir / "prior.txt"
             env = compiler_env()
-            if mode == "export-failure":
-                # Unwritable crash sink path forces the export path to fail.
-                env["KEEL_CRASH_OUT"] = str(prior_dir / "missing_dir" / "crash.bin")
+            packet = work / "crash.bin" if mode != "export-failure" else work / "missing" / "crash.bin"
+            env["KEEL_CRASH_OUT"] = str(packet)
+            source = FIXTURES / fixture
+            if mode == "ring-full":
+                content = source.read_text(encoding="utf-8")
+                imports = """import std.obs.causal_graph.{ObsEventRecord, TaskId}
+import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy, RingPublishStatus}
+"""
+                content = content.replace("fn main() -> i64 {", imports + """
+fn main() -> i64 {
+    let mut ring = ObsEventRing.new(2, RingOverflowPolicy.KeepOldest)
+    let mut i: u64 = 0
+    while i < 3 {
+        let event = ObsEventRecord.span_enter(1, TaskId.from_parts(7, 1), 0, 0, i, 0, "numeric", 1_000 + i)
+        let receipt = ring.publish(event)
+        if i == 2 {
+            match receipt.status {
+                RingPublishStatus.DroppedRingFull => { println("ring_rejected=1") },
+                _ => { println("ring_rejected=0") },
+            }
+        }
+        i += 1
+    }
+""", 1)
+                source = work / fixture
+                source.write_text(content, encoding="utf-8")
             res = subprocess.run(
-                [str(cls.kova), "run", str(FIXTURES / fixture), *flags],
-                cwd=str(work),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
+                [str(cls.kova), "run", str(source), *flags, "--", str(prior_dir)],
+                cwd=str(work), env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=120,
             )
-            packet = prior_dir / "missing_dir" / "crash.bin"
             combined = (res.stdout or "") + "\n" + (res.stderr or "")
             trap = parse_trap(combined)
             return {
@@ -176,7 +195,7 @@ class NumericTrapObsDegradation(unittest.TestCase):
                 "stdout": res.stdout,
                 "stderr": res.stderr,
                 "crash_packet": packet.is_file() and packet.stat().st_size > 0,
-                "prior_written": prior.is_file(),
+                "prior_written": prior.read_text(encoding="utf-8") if prior.is_file() else None,
             }
 
     def test_trap_cases_agree_across_modes(self) -> None:
@@ -215,44 +234,26 @@ class NumericTrapObsDegradation(unittest.TestCase):
                 self.assertEqual(failing["exit"], baseline["exit"])
                 self.assertEqual(failing["trap"], baseline["trap"])
 
-    def test_prior_writes_and_degraded_telemetry_are_reported(self) -> None:
-        statuses = [
-            "COLLECTED" if self.runs[(case_id, mode)]["crash_packet"] else "UNKNOWN"
-            for case_id in TRAPS
-            for mode in MODES
-        ]
-        # A subprocess that traps has no guaranteed flush; any missing packet
-        # MUST be reported as UNKNOWN rather than assumed to have flushed.
-        self.assertIn("UNKNOWN", statuses)
-        for case_id in TRAPS:
+    def test_crash_packets_have_expected_collection_outcome(self) -> None:
+        for case_id in (*TRAPS, "prior-write"):
             for mode in MODES:
-                row = self.runs[(case_id, mode)]
-                self.assertIsNotNone(row["trap"])
+                with self.subTest(case=case_id, mode=mode):
+                    row = self.runs[(case_id, mode)]
+                    self.assertEqual(row["crash_packet"], mode != "export-failure", row)
 
     def test_prior_write_survives_trap(self) -> None:
-        # The prior write is a runtime property of the trapping process, not an
-        # OBS option: verify it once on the OBS-off path so the test does not
-        # depend on OBS-profile-specific code that can pull extra std objects
-        # into an unrelated link step.
-        fixture = FIXTURES / "trap_after_prior_write.kova"
-        with tempfile.TemporaryDirectory(prefix="kov2038-prior-") as td:
-            work = Path(td)
-            env = compiler_env()
-            run = subprocess.run(
-                [str(self.kova), "run", str(fixture), "--obs=off", "--", str(work)],
-                cwd=str(work),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            self.assertEqual(run.returncode, 101, run.stdout + run.stderr)
-            self.assertEqual(parse_trap(run.stdout + run.stderr), "arithmetic overflow")
-            prior = work / "prior.txt"
-            self.assertTrue(prior.is_file(), "prior write vanished after trap")
-            self.assertEqual(prior.read_text(encoding="utf-8"), "prior_committed=1\n")
-            # A trapping process never reaches a graceful flush.
-            self.assertNotIn("guaranteed flush", (run.stdout + run.stderr).lower())
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                row = self.runs[("prior-write", mode)]
+                self.assertEqual(row["exit"], 101, row)
+                self.assertEqual(row["trap"], "arithmetic overflow", row)
+                self.assertEqual(row["prior_written"], "prior_committed=1\n", row)
+
+    def test_ring_saturation_precedes_each_trap(self) -> None:
+        for case_id in (*TRAPS, "prior-write"):
+            with self.subTest(case=case_id):
+                row = self.runs[(case_id, "ring-full")]
+                self.assertIn("ring_rejected=1", row["stdout"], row)
 
     def test_obs_off_skips_emission_path(self) -> None:
         # `--obs=off` produces no OBS events; the trap message is from the
