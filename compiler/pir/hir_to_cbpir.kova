@@ -37,7 +37,8 @@ import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
 import stage1.pir.hir_to_cbpir_stmt.{h2c_expr_mentions_ghost, h2c_lower_block, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
-import stage1.pir.cleanup_verify.{cleanup_check_hir}
+import stage1.pir.cleanup_obligations.{CoPlaceHead}
+import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
 import stage1.pir.pir_range_bce.{pir_range_bce_pool}
 import stage1.pir.multiversion.{pir_multiversion_pool}
 import stage1.storage.bytes.{DomainBytes}
@@ -631,7 +632,7 @@ fn h2c_emit_files(mut ctx: H2cCtx, file_paths: DomainVec[String]) -> Result[void
     return Ok(void)
 }
 
-fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
+fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
     // Pre-scan HIR expressions to record every closure's body expression.
     let mut ei: i64 = 0
     while ei < ctx.hir.exprs.len() {
@@ -678,6 +679,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
             return Err(err)
         }
         pb = rb.1
+        if verify_cleanup { cleanup_record_guards(guards, cb_fn_id, pb) }
         let commit_res = h2c_commit_pod(mut ctx, pb, f.span)
         pb.destroy()
         commit_res?
@@ -964,7 +966,9 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
     ctx.uses_suspend_closures = h2c_compute_uses_suspend_closures(ctx)
     h2c_emit_globals_and_vtables(mut ctx)?
     h2c_emit_files(mut ctx, file_paths)?
-    h2c_emit_function_pods(mut ctx)?
+    let guards = DomainMap[i64, CoPlaceHead].new()
+    defer guards.drop()
+    h2c_emit_function_pods(mut ctx, verify_cleanup, guards)?
     cbpir_preopt_pool(ctx.pool)?
     pir_range_bce_pool(ctx.pool)?
     cbpir_opt_bce_pool(ctx.pool)?
@@ -973,7 +977,7 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
     if verify_cleanup {
         let structured = ctx.pool.serialize(ctx.mod_flags, pkg_name_sym, entry_fn_id, false)?
         defer structured.drop()
-        cleanup_check_hir(hir, structured)?
+        cleanup_check_lowered(hir, structured, guards)?
     }
 
     // M23: run backend-agnostic coroutine splitter directly on the pool so

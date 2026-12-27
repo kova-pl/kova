@@ -23,7 +23,7 @@ package stage1.pir.cleanup_verify
 import stage1.pir.cleanup_obligations.{
     CLEANUP_ERR_DOUBLE_DROP, CLEANUP_ERR_LEAKED, CLEANUP_EXIT_ERROR, CLEANUP_EXIT_NORMAL,
     CLEANUP_OK, CleanupProblem, CleanupReport, EDGE_DROP_OBLIGATION, PLACE_AGG, PLACE_FIELD,
-    cleanup_code_name, cleanup_report_new, cleanup_verify, cleanup_reachable_blocks,
+    CoPlaceHead, PLACE_WHOLE, co_parse_place_sym, cleanup_code_name, cleanup_report_new, cleanup_verify, cleanup_reachable_blocks,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_NONE, CBPIR_OP_AGGREGATE, CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_FIELD,
@@ -32,7 +32,7 @@ import stage1.pir.cbpir_format.{
     cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_func,
     cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str,
 }
-import stage1.pir.hir_to_cbpir_agg.{h2c_canonical_fn_name}
+import stage1.pir.hir_to_cbpir_agg.{PodBuilder, h2c_canonical_fn_name}
 import stage1.pir.hir_to_cbpir_expr.{h2c_expr_may_branch_exit}
 import stage1.pir.hir_to_cbpir_stmt.{h2c_has_drop_glue, h2c_is_drop_method_func, h2c_subst_type_for_owner}
 import stage1.kova_hir_model.{
@@ -49,6 +49,7 @@ import stage1.kova_hir_model.{
 import kova_syntax_arena.{AstSpan}
 import stage1.kova_hir_pool.{hir_fmt_i64}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.text.{starts_with}
 
@@ -404,6 +405,40 @@ fn cv_partial_installed(blob: DomainBytes, pod: CbpirPod, defer_block: i64, guar
     return false
 }
 
+// Guard symbols can be dense temporaries reused across functions. Preserve
+// the builder's HIR keys separately so ghost erasure never changes CBPIR.
+fn cv_guard_key(fn_id: u32, sym: u32) -> i64 {
+    return (hir_i64(fn_id) << 32) | hir_i64(sym)
+}
+
+fn cv_guard_place(blob: DomainBytes, guards: DomainMap[i64, CoPlaceHead], pi: i64, value: i64) -> Option[CoPlaceHead] {
+    let pod = cbpir_read_pod(blob, cv_u32(pi)) catch { return None }
+    let guard = cv_inst(blob, pod, cv_u32(value)) catch { return None }
+    if guard.opcode != CBPIR_OP_VAR { return None }
+    return guards.get(cv_guard_key(pod.fn_id, guard.op0))
+}
+
+pub fn cleanup_record_guards(guards: DomainMap[i64, CoPlaceHead], fn_id: u32, pb: PodBuilder) -> void {
+    let locals = pb.drop_flag_syms.keys()
+    defer locals.drop()
+    for i in 0..locals.len() {
+        let lid = locals.index_get(i)
+        // Field-count entries use (lid + 1) << 32, not a LocalId.
+        if lid < 0 || lid >= hir_i64(HIR_NONE) { continue }
+        if let Some(sym) = pb.drop_flag_syms.get(lid) {
+            let _ = guards.insert(cv_guard_key(fn_id, sym), CoPlaceHead { owner: lid, kind: PLACE_WHOLE, path: "" })
+        }
+    }
+    let fields = pb.drop_field_flag_syms.keys()
+    defer fields.drop()
+    for i in 0..fields.len() {
+        let key = fields.index_get(i)
+        if let Some(sym) = pb.drop_field_flag_syms.get(key) {
+            let _ = guards.insert(cv_guard_key(fn_id, sym), co_parse_place_sym(key))
+        }
+    }
+}
+
 fn cv_verify_body(hir: TypedHir, blob: DomainBytes, bi: i64, pi: i64, pod: CbpirPod, mut r: CleanupVerifyReport) -> void {
     for ei in 0..r.expectations.len() {
         let e = r.expectations.index_get(ei)
@@ -447,10 +482,27 @@ fn cv_verify_body(hir: TypedHir, blob: DomainBytes, bi: i64, pi: i64, pod: Cbpir
 // original body. The splitter separately checks each generated frame against
 // that body's cleanup plan.
 pub fn cleanup_verify_hir(hir: TypedHir, blob: DomainBytes) -> CleanupVerifyReport {
+    return cv_verify_hir(hir, blob, None)
+}
+
+fn cv_verify_hir(hir: TypedHir, blob: DomainBytes, guard_map: Option[DomainMap[i64, CoPlaceHead]]) -> CleanupVerifyReport {
     let mut r = cleanup_verify_report_new()
     r.pir.destroy()
     r.pir = cleanup_verify(blob)
     for i in 0..r.pir.problems.len() { cv_add(mut r, r.pir.problems.index_get(i)) }
+    if let Some(guards) = guard_map {
+        for i in 0..r.pir.sites.len() {
+            let mut site = r.pir.sites.index_get(i)
+            if site.edge != EDGE_DROP_OBLIGATION || site.place_kind == PLACE_AGG { continue }
+            site.owner_local = -1
+            if let Some(place) = cv_guard_place(blob, guards, site.pod, site.value) {
+                site.owner_local = place.owner
+                site.place_kind = place.kind
+                site.path = place.path
+            }
+            r.pir.sites.index_set(i, site)
+        }
+    }
     r.expectations.drop()
     r.expectations = cleanup_expectations(hir)
     r.coverage.bodies = hir.bodies.len()
@@ -478,7 +530,14 @@ pub fn cleanup_verify_hir(hir: TypedHir, blob: DomainBytes) -> CleanupVerifyRepo
 }
 
 pub fn cleanup_check_hir(hir: TypedHir, blob: DomainBytes) -> Result[void, String] {
-    let report = cleanup_verify_hir(hir, blob)
+    return cv_check_report(cleanup_verify_hir(hir, blob))
+}
+
+pub fn cleanup_check_lowered(hir: TypedHir, blob: DomainBytes, guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
+    return cv_check_report(cv_verify_hir(hir, blob, Some(guards)))
+}
+
+fn cv_check_report(report: CleanupVerifyReport) -> Result[void, String] {
     defer report.destroy()
     if report.ok { return Ok(void) }
     let first = report.problems.index_get(0)
