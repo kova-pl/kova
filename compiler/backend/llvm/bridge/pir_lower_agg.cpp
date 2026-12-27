@@ -1680,12 +1680,22 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             }
         } else {
             PirVal sv{};
-            if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
+            llvm::Value* place_ptr = nullptr;
+            uint32_t base_id = targs[0].payload;
+            uint32_t res_id = (base_id < fctx.result_to_inst.size() && fctx.result_to_inst[base_id] != CBPIR_NONE)
+                                  ? fctx.result_to_inst[base_id] : base_id;
+            PirPlace pl{};
+            if (res_id < fctx.pod->insts_len && types_.is_text(view_.insts[fctx.pod->insts_start + res_id].type_id) &&
+                eval_place(fctx, base_id, pl, err)) {
+                if (is_block_terminated()) { out = {}; return true; }
+                if (types_.is_text(pl.type_id)) {
+                    place_ptr = pl.ptr;
+                    sv = {builder_.CreateAlignedLoad(types_.text_type(), pl.ptr, llvm::Align(pl.align)), pl.type_id, 0};
+                }
+            } else { err.clear(); }
+            if (!sv.v && !eval_val(fctx, base_id, sv, err)) return false;
             if (types_.is_text(sv.type_id)) {
-                PirPlace tmp = alloc_local(fctx, sv.type_id, err, "str.sub");
-                builder_.CreateAlignedStore(sv.v, tmp.ptr, llvm::Align(tmp.align));
-                auto* fn = get_runtime_fn("keel_str_value_address", types_.ptr_type(), {types_.ptr_type()});
-                base_ptr = builder_.CreateCall(fn, {tmp.ptr});
+                if (!emit_string_view(fctx, sv, base_ptr, err, place_ptr)) return false;
                 PirVal l{};
                 if (!emit_slice_len(fctx, sv, l, err)) return false;
                 total_len = l.v;
