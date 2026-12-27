@@ -1,0 +1,612 @@
+//! KOV-2046 conformance tests: length-aware text runtime, equality, ordering,
+//! hashing, cross-representation invariants (R16 -> KOV-2058), FFI C-string
+//! boundary isolation, slice error diagnostics (RFC 0048), and O(1) non-scanning len.
+
+package conformance.kov2046_length_aware_text_eq_hash
+
+import std.cmp.{Ord, Ordering}
+import std.collections.{HashKey, HashMap, HashSet, Map, hash_get_bytes}
+import std.collections.btree.{BTreeMap}
+import std.hash.{BuildHasher, DefaultHasher, Hasher, XxHash3Builder, fnv1a_64}
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{byte_at, byte_len, byte_slice}
+
+@repr(.c)
+struct GermanStr {
+    words: [3]u64,
+}
+
+const STR_TAG_STATIC: u8 = 0x40
+const STR_SLICE_OK: i32 = 0
+const STR_SLICE_OUT_OF_RANGE: i32 = 1
+const STR_SLICE_INVALID_BOUNDARY: i32 = 2
+const CSTR_OK: i32 = 0
+const CSTR_EMBEDDED_NUL: i32 = 1
+const CSTR_OOM: i32 = 2
+
+extern "C" fn strlen(addr: usize) -> usize
+extern "C" fn memcmp(a: usize, b: usize, n: usize) -> i32
+
+extern "C" fn keel_str_from_utf8(data: *const u8, len: usize, ok: *mut bool) -> GermanStr
+extern "C" fn keel_str_from_view(data: *const u8, len: usize, ok: *mut bool) -> GermanStr
+extern "C" fn keel_str_from_static(lit: *const u8, len: usize) -> GermanStr
+extern "C" fn keel_str_is_sso(s: GermanStr) -> bool
+extern "C" fn keel_str_is_static(s: GermanStr) -> bool
+extern "C" fn keel_str_is_island(s: GermanStr) -> bool
+extern "C" fn keel_str_value_is_terminated(s: *const GermanStr) -> bool
+extern "C" fn keel_str_len(s: GermanStr) -> usize
+extern "C" fn keel_str_value_byte_len(s: *const GermanStr) -> i64
+extern "C" fn keel_str_data(s: *const GermanStr) -> usize
+extern "C" fn keel_str_slice(s: GermanStr, start: usize, end: usize, ok: *mut bool) -> GermanStr
+extern "C" fn keel_str_value_slice_checked(out: *mut GermanStr, s: *const GermanStr, start: i64, end: i64) -> i32
+extern "C" fn keel_str_eq(a: GermanStr, b: GermanStr) -> bool
+extern "C" fn keel_str_value_eq(a: *const GermanStr, b: *const GermanStr) -> bool
+extern "C" fn keel_str_cmp(a: GermanStr, b: GermanStr) -> i32
+extern "C" fn keel_str_value_cmp(a: *const GermanStr, b: *const GermanStr) -> i32
+extern "C" fn keel_str_hash(s: GermanStr, seed: u64) -> u64
+extern "C" fn keel_str_value_hash(s: *const GermanStr, seed: u64) -> u64
+extern "C" fn keel_str_value_has_nul(s: *const GermanStr) -> bool
+extern "C" fn keel_str_value_copy(out: *mut GermanStr, data: *const u8, len: usize, require_backing: u32)
+extern "C" fn keel_str_value_try_cstr(s: *const GermanStr, scratch: *mut u8, status_out: *mut i32) -> *const u8
+
+extern "C" fn keel_str_concat(a: String, b: String) -> String
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_free(h: i64)
+extern "C" fn keel_buf_reset(h: i64)
+extern "C" fn keel_buf_byte_len(h: i64) -> usize
+extern "C" fn keel_buf_capacity(h: i64) -> i64
+extern "C" fn keel_buf_push_byte(h: i64, ch: i64)
+extern "C" fn keel_buf_push_str(h: i64, s: String)
+extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
+extern "C" fn keel_buf_push_text_slice(h: i64, s: String, start: i64, end: i64)
+extern "C" fn keel_buf_as_str(h: i64) -> String
+extern "C" fn keel_buf_take_str(h: i64) -> String
+extern "C" fn keel_buf_push_text_value(h: i64, s: *const GermanStr) -> i64
+extern "C" fn keel_buf_view_text(out: *mut GermanStr, h: i64)
+extern "C" fn keel_buf_snapshot_text(out: *mut GermanStr, h: i64) -> bool
+
+extern "C" fn keel_rt_audit_oom_arm(fail_after: i64)
+extern "C" fn keel_rt_audit_oom_disarm()
+
+fn string_to_german(s: String) -> GermanStr {
+    let local = s
+    return unsafe { *ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(local))) }
+}
+
+fn german_to_string(g: GermanStr) -> String {
+    let local = g
+    return unsafe { *ptr.from_addr[*const String](builtin.addr(builtin.stack_addr(local))) }
+}
+
+fn xxh3_digest(s: String, seed: u64) -> u64 {
+    let builder = XxHash3Builder.with_seed(seed)
+    let mut hasher = builder.build_hasher()
+    hasher.write(s.as_bytes())
+    return hasher.finish()
+}
+
+@no_alloc
+fn no_alloc_as_bytes_and_hash(s: String) -> i64 {
+    let bytes = s.as_bytes()
+    assert_eq(bytes.len(), s.len())
+    return s.hash()
+}
+
+fn assert_hashmap_value(map: HashMap[String, i64], key: String, expected: i64) {
+    let Some(vals) = map.get(key) else { assert(false); return }
+    assert_eq(vals[0], expected)
+}
+
+fn assert_custom_map_value(map: Map[String, i64, XxHash3Builder], key: String, expected: i64) {
+    let Some(vals) = map.get(key) else { assert(false); return }
+    assert_eq(vals[0], expected)
+}
+
+fn assert_btreemap_value(map: BTreeMap[String, i64], key: String, expected: i64) {
+    let Some(vals) = map.get(key) else { assert(false); return }
+    assert_eq(vals[0], expected)
+}
+
+fn verify_cross_rep_equivalence(reps: []String, expected_len: i64) {
+    let n = reps.len()
+    assert(n >= 4)
+    let seed1: u64 = 0x123456789abcdef0
+    let seed2: u64 = 0xfedcba9876543210
+
+    let ref_s = reps[0]
+    let ref_hash_key = no_alloc_as_bytes_and_hash(ref_s)
+    let ref_fnv = fnv1a_64(ref_s.as_bytes())
+    let ref_xxh0 = xxh3_digest(ref_s, 0)
+    let ref_xxh1 = xxh3_digest(ref_s, seed1)
+    let ref_xxh2 = xxh3_digest(ref_s, seed2)
+    let ref_g = string_to_german(ref_s)
+    let ref_rt0 = unsafe { keel_str_hash(ref_g, 0) }
+    let ref_rt1 = unsafe { keel_str_hash(ref_g, seed1) }
+    let ref_rt2 = unsafe { keel_str_hash(ref_g, seed2) }
+
+    assert_eq(ref_rt0, ref_fnv)
+    assert_eq(ref_rt0, builtin.bitcast[u64](ref_hash_key))
+
+    // Pairwise equality, ordering, hash, and zero-alloc verification across all representations.
+    let mut i: i64 = 0
+    while i < n {
+        let a = reps[i]
+        let ga = string_to_german(a)
+        assert_eq(a.len(), expected_len)
+        assert_eq(byte_len(a), expected_len)
+        assert_eq(unsafe { keel_str_len(ga) }, builtin.lossy_to[usize](expected_len))
+
+        // Arm OOM fault injector to prove as_bytes/hash/eq/len do NOT allocate.
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let hk = no_alloc_as_bytes_and_hash(a)
+        let fnv = fnv1a_64(a.as_bytes())
+        let rt0 = unsafe { keel_str_value_hash(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))), 0) }
+        let rt1 = unsafe { keel_str_value_hash(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))), seed1) }
+        let rt2 = unsafe { keel_str_value_hash(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))), seed2) }
+        let eq_ref = a == ref_s
+        unsafe { keel_rt_audit_oom_disarm() }
+
+        assert(eq_ref)
+        assert_eq(hk, ref_hash_key)
+        assert_eq(fnv, ref_fnv)
+        assert_eq(rt0, ref_rt0)
+        assert_eq(rt1, ref_rt1)
+        assert_eq(rt2, ref_rt2)
+        assert_eq(xxh3_digest(a, 0), ref_xxh0)
+        assert_eq(xxh3_digest(a, seed1), ref_xxh1)
+        assert_eq(xxh3_digest(a, seed2), ref_xxh2)
+
+        let mut j: i64 = 0
+        while j < n {
+            let b = reps[j]
+            let gb = string_to_german(b)
+            assert(a == b)
+            assert(!(a != b))
+            assert(unsafe { keel_str_eq(ga, gb) })
+            assert(unsafe {
+                keel_str_value_eq(
+                    ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))),
+                    ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(gb))),
+                )
+            })
+            assert_eq(unsafe { keel_str_cmp(ga, gb) }, 0)
+            assert_eq(unsafe {
+                keel_str_value_cmp(
+                    ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))),
+                    ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(gb))),
+                )
+            }, 0)
+            assert(a.cmp(b) == Ordering.Equal)
+            j += 1
+        }
+        i += 1
+    }
+
+    // Insert under rep 0 and query/update under every representation in HashMap, Map, and BTreeMap.
+    let mut hmap = HashMap[String, i64].new()
+    defer hmap.drop()
+    let mut smap = Map[String, i64, XxHash3Builder].with_hasher(XxHash3Builder.with_seed(seed1))
+    let mut bmap = BTreeMap[String, i64].new()
+    defer bmap.drop()
+
+    let _ = hmap.insert(reps[0], 100)
+    let _ = smap.insert(reps[0], 200)
+    let _ = bmap.insert(reps[0], 300)
+
+    i = 0
+    while i < n {
+        let rep = reps[i]
+        assert(hmap.contains(rep))
+        assert_hashmap_value(hmap, rep, 100 + i)
+        let prev_h = hmap.insert(rep, 100 + i + 1)
+        assert(prev_h == Some(100 + i))
+        assert_eq(hmap.len(), 1)
+
+        assert(smap.contains(rep))
+        assert_custom_map_value(smap, rep, 200 + i)
+        let prev_s = smap.insert(rep, 200 + i + 1)
+        assert(prev_s == Some(200 + i))
+        assert_eq(smap.len(), 1)
+
+        assert(bmap.contains(rep))
+        assert_btreemap_value(bmap, rep, 300 + i)
+        let prev_b = bmap.insert(rep, 300 + i + 1)
+        assert(prev_b == Some(300 + i))
+        assert_eq(bmap.len(), 1)
+
+        let by_bytes = hash_get_bytes(mut hmap, rep.as_bytes())
+        assert(by_bytes == Some(100 + i + 1))
+        i += 1
+    }
+}
+
+@test("Embedded NUL length, inequality, ordering, and distinct HashMap/Map/BTreeMap/HashSet keys")
+fn test_embedded_nul_keys_and_collections() {
+    let s_a = "a"
+    let s_ab = "a\0b"
+    let s_ac = "a\0c"
+    let s_a0 = "a\0"
+    let s_0 = "\0"
+    let s_0a = "\0a"
+    let s_000 = "\0\0\0"
+    let s_empty = ""
+
+    assert_eq(s_ab.len(), 3)
+    assert_eq(byte_len(s_ab), 3)
+    assert_eq(byte_at(s_ab, 0), 97)
+    assert_eq(byte_at(s_ab, 1), 0)
+    assert_eq(byte_at(s_ab, 2), 98)
+    assert_eq(byte_at(s_ab, 3), -1)
+
+    assert(s_ab != s_a)
+    assert(s_ab != s_ac)
+    assert(s_ab != s_a0)
+    assert(s_a0 != s_a)
+    assert(s_0 != s_empty)
+    assert(s_0a != s_empty)
+    assert(s_000 != s_0)
+
+    // Length-aware lexicographical ordering across embedded NUL bytes.
+    assert(s_empty.cmp(s_0) == Ordering.Less)
+    assert(s_0.cmp(s_000) == Ordering.Less)
+    assert(s_0.cmp(s_0a) == Ordering.Less)
+    assert(s_0a.cmp(s_a) == Ordering.Less)
+    assert(s_a.cmp(s_a0) == Ordering.Less)
+    assert(s_a0.cmp(s_ab) == Ordering.Less)
+    assert(s_ab.cmp(s_ac) == Ordering.Less)
+
+    assert_eq(unsafe { keel_str_cmp(string_to_german(s_a), string_to_german(s_ab)) }, -1)
+    assert_eq(unsafe { keel_str_cmp(string_to_german(s_ab), string_to_german(s_a)) }, 1)
+    assert_eq(unsafe { keel_str_cmp(string_to_german(s_ab), string_to_german(s_ac)) }, -1)
+    assert_eq(unsafe { keel_str_cmp(string_to_german(s_ac), string_to_german(s_ab)) }, 1)
+
+    // Long (> 23B) heap/island strings differing only after embedded NUL.
+    let long1 = "long_prefix_0123456789\0alpha_tail"
+    let long2 = "long_prefix_0123456789\0beta_tail"
+    let long_prefix = "long_prefix_0123456789"
+    assert_eq(long1.len(), 33)
+    assert_eq(long2.len(), 32)
+    assert(long1 != long2)
+    assert(long1 != long_prefix)
+    assert(long1.cmp(long2) == Ordering.Less)
+
+    let mut hmap = HashMap[String, i64].new()
+    defer hmap.drop()
+    let mut map1 = Map[String, i64, XxHash3Builder].with_hasher(XxHash3Builder.with_seed(0x9e3779b97f4a7c15))
+    let mut map2 = Map[String, i64, XxHash3Builder].with_hasher(XxHash3Builder.with_seed(0x517cc1b727220a95))
+    let mut bmap = BTreeMap[String, i64].new()
+    defer bmap.drop()
+    let mut hset = HashSet[String].new()
+    defer hset.drop()
+
+    let keys: [11]String = [
+        s_a, s_ab, s_ac, s_a0, s_0, s_0a, s_000, s_empty, long1, long2, long_prefix,
+    ]
+    let mut i: i64 = 0
+    while i < 11 {
+        let val = (i + 1) * 10
+        assert(hmap.insert(keys[i], val) == None)
+        assert(map1.insert(keys[i], val) == None)
+        assert(map2.insert(keys[i], val) == None)
+        assert(bmap.insert(keys[i], val) == None)
+        assert(hset.insert(keys[i]))
+        i += 1
+    }
+
+    assert_eq(hmap.len(), 11)
+    assert_eq(map1.len(), 11)
+    assert_eq(map2.len(), 11)
+    assert_eq(bmap.len(), 11)
+    assert_eq(hset.len(), 11)
+
+    i = 0
+    while i < 11 {
+        let val = (i + 1) * 10
+        assert_hashmap_value(hmap, keys[i], val)
+        assert_custom_map_value(map1, keys[i], val)
+        assert_custom_map_value(map2, keys[i], val)
+        assert_btreemap_value(bmap, keys[i], val)
+        assert(hset.contains(keys[i]))
+        assert(hash_get_bytes(mut hmap, keys[i].as_bytes()) == Some(val))
+        i += 1
+    }
+}
+
+@test("Cross-representation equality and hash consistency for short (SSO) and long (heap/view) text")
+fn test_cross_representation_eq_and_hash() {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
+
+    with (mem: arena) {
+        // 1. Short string with embedded NUL (3 bytes: "a\0b") across 5 representations.
+        // Padded buffer has non-NUL 0xff sentinel immediately after the 3 bytes!
+        let short_padded: [7]u8 = [0xff, 97, 0, 98, 0xff, 0xff, 0xff]
+        let short_lit = "a\0b"
+        let mut ok = false
+        let short_data = unsafe { ptr.from_addr[*const u8](builtin.addr(builtin.stack_addr(short_padded)) + 1) }
+
+        let short_sso_g = unsafe { keel_str_from_utf8(short_data, 3, builtin.stack_addr(ok)) }
+        assert(ok && unsafe { keel_str_is_sso(short_sso_g) })
+
+        let mut short_island_g = GermanStr { words: [0; 3] }
+        unsafe { keel_str_value_copy(builtin.stack_addr(short_island_g), short_data, 3, 1) }
+        assert(unsafe { keel_str_is_island(short_island_g) })
+
+        let short_unterm_g = unsafe { keel_str_from_view(short_data, 3, builtin.stack_addr(ok)) }
+        assert(ok && unsafe { keel_str_is_static(short_unterm_g) })
+        assert(!unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(short_unterm_g)))) })
+
+        let short_sliced = byte_slice("xxa\0byy", 2, 5)
+        let short_concat = "a" + "\0" + "b"
+
+        let short_reps: [6]String = [
+            short_lit,
+            german_to_string(short_sso_g),
+            german_to_string(short_island_g),
+            german_to_string(short_unterm_g),
+            short_sliced,
+            short_concat,
+        ]
+        verify_cross_rep_equivalence(short_reps[0..6], 3)
+
+        // 2. Long string (> 23 bytes, 35 bytes) with embedded NULs across 5 representations.
+        let long_lit = "prefix\0middle\0suffix_0123456789\0end"
+        assert_eq(long_lit.len(), 35)
+        let mut long_padded: [41]u8 = [0xff; 41]
+        let lit_bytes = long_lit.as_bytes()
+        let mut idx: i64 = 0
+        while idx < 35 {
+            long_padded[idx + 3] = lit_bytes[idx]
+            idx += 1
+        }
+        let long_data = unsafe { ptr.from_addr[*const u8](builtin.addr(builtin.stack_addr(long_padded)) + 3) }
+
+        let long_island_g = unsafe { keel_str_from_utf8(long_data, 35, builtin.stack_addr(ok)) }
+        assert(ok && unsafe { keel_str_is_island(long_island_g) })
+        assert(unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_island_g)))) })
+
+        let long_unterm_g = unsafe { keel_str_from_view(long_data, 35, builtin.stack_addr(ok)) }
+        assert(ok && unsafe { keel_str_is_static(long_unterm_g) })
+        assert(!unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_unterm_g)))) })
+
+        // Interior slice of a larger island string (> 23B -> unterminated island view!).
+        let carrier = "###" + long_lit + "###"
+        let long_slice_g = unsafe { keel_str_slice(string_to_german(carrier), 3, 38, builtin.stack_addr(ok)) }
+        assert(ok && unsafe { keel_str_is_island(long_slice_g) })
+        assert(!unsafe { keel_str_value_is_terminated(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(long_slice_g)))) })
+
+        let long_concat = "prefix\0middle" + "\0suffix_0123456789\0end"
+
+        let long_reps: [5]String = [
+            long_lit,
+            german_to_string(long_island_g),
+            german_to_string(long_unterm_g),
+            german_to_string(long_slice_g),
+            long_concat,
+        ]
+        verify_cross_rep_equivalence(long_reps[0..5], 35)
+    }
+}
+
+@test("Slice bounds, UTF-8 boundaries, view validation, and C-string FFI boundary isolation")
+fn test_slice_bounds_views_and_cstr_boundary() {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
+
+    with (mem: arena) {
+        // 1. keel_str_value_slice_checked distinguishes OutOfRange vs InvalidBoundary.
+        let zh = string_to_german("你好") // 6 UTF-8 bytes: [e4 bd a0] [e5 a5 bd]
+        let zh_ptr = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(zh))) }
+        let mut out = GermanStr { words: [0; 3] }
+        let out_ptr = unsafe { builtin.stack_addr(out) }
+
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, -1, 3) }, STR_SLICE_OUT_OF_RANGE)
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 4, 3) }, STR_SLICE_OUT_OF_RANGE)
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 0, 7) }, STR_SLICE_OUT_OF_RANGE)
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 7, 7) }, STR_SLICE_OUT_OF_RANGE)
+        assert_eq(unsafe { keel_str_len(out) }, 0)
+
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 0, 1) }, STR_SLICE_INVALID_BOUNDARY)
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 1, 1) }, STR_SLICE_INVALID_BOUNDARY)
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 1, 3) }, STR_SLICE_INVALID_BOUNDARY)
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 2, 6) }, STR_SLICE_INVALID_BOUNDARY)
+
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 0, 3) }, STR_SLICE_OK)
+        assert_eq(german_to_string(out), "你")
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 3, 6) }, STR_SLICE_OK)
+        assert_eq(german_to_string(out), "好")
+        assert_eq(unsafe { keel_str_value_slice_checked(out_ptr, zh_ptr, 6, 6) }, STR_SLICE_OK)
+        assert_eq(german_to_string(out), "")
+
+        // Embedded NUL is a valid 1-byte UTF-8 boundary, and self-aliasing out == in is safe.
+        let mut ab = string_to_german("a\0b")
+        let ab_mut = unsafe { builtin.stack_addr(ab) }
+        let ab_const = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(ab_mut)) }
+        assert_eq(unsafe { keel_str_value_slice_checked(ab_mut, ab_const, 1, 2) }, STR_SLICE_OK)
+        assert_eq(german_to_string(ab), "\0")
+
+        // 2. keel_str_from_view rejects invalid UTF-8 and accepts empty/NUL-bearing valid UTF-8.
+        let mut ok = true
+        let bad_utf8: [3]u8 = [0xe0, 0x80, 0xaf]
+        let _ = unsafe { keel_str_from_view(ptr.from_addr[*const u8](builtin.addr(builtin.stack_addr(bad_utf8))), 3, builtin.stack_addr(ok)) }
+        assert(!ok)
+        let _ = unsafe { keel_str_from_view(ptr.from_addr[*const u8](0), 1, builtin.stack_addr(ok)) }
+        assert(!ok)
+        let empty_v = unsafe { keel_str_from_view(ptr.from_addr[*const u8](0), 0, builtin.stack_addr(ok)) }
+        assert(ok && unsafe { keel_str_len(empty_v) } == 0)
+
+        // 3. keel_str_value_has_nul does NOT scan past view length!
+        let nul_after: [6]u8 = [104, 101, 108, 108, 111, 0] // "hello" followed by NUL at index 5
+        let hello_view = unsafe { keel_str_from_view(ptr.from_addr[*const u8](builtin.addr(builtin.stack_addr(nul_after))), 5, builtin.stack_addr(ok)) }
+        assert(ok)
+        assert(!unsafe { keel_str_value_has_nul(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(hello_view)))) })
+        let hello_nul_view = unsafe { keel_str_from_view(ptr.from_addr[*const u8](builtin.addr(builtin.stack_addr(nul_after))), 6, builtin.stack_addr(ok)) }
+        assert(ok)
+        assert(unsafe { keel_str_value_has_nul(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(hello_nul_view)))) })
+
+        // 4. keel_str_value_try_cstr rejects embedded NUL and materializes unterminated views.
+        let mut scratch: [24]u8 = [0; 24]
+        let scratch_ptr = unsafe { ptr.from_addr[*mut u8](builtin.addr(builtin.stack_addr(scratch))) }
+        let mut status: i32 = -1
+
+        let nul_sso = string_to_german("a\0b")
+        let p_nul = unsafe {
+            keel_str_value_try_cstr(
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(nul_sso))),
+                scratch_ptr,
+                builtin.stack_addr(status),
+            )
+        }
+        assert_eq(status, CSTR_EMBEDDED_NUL)
+        assert_eq(unsafe { builtin.addr(p_nul) }, 0)
+
+        let nul_long = string_to_german("012345678901234567890123\0tail")
+        let p_nul_long = unsafe {
+            keel_str_value_try_cstr(
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(nul_long))),
+                scratch_ptr,
+                builtin.stack_addr(status),
+            )
+        }
+        assert_eq(status, CSTR_EMBEDDED_NUL)
+        assert_eq(unsafe { builtin.addr(p_nul_long) }, 0)
+
+        // Clean non-NUL-terminated view (followed by 0xff!) MUST be materialized, never returned raw.
+        let raw_unterm: [30]u8 = [
+            97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
+            107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+            117, 118, 119, 120, 121, 122, 48, 49, 0xff, 0xff,
+        ]
+        let raw_addr = unsafe { builtin.addr(builtin.stack_addr(raw_unterm)) }
+        let unterm_clean = unsafe { keel_str_from_view(ptr.from_addr[*const u8](raw_addr), 28, builtin.stack_addr(ok)) }
+        assert(ok)
+        let p_mat = unsafe {
+            keel_str_value_try_cstr(
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(unterm_clean))),
+                scratch_ptr,
+                builtin.stack_addr(status),
+            )
+        }
+        let mat_addr = unsafe { builtin.addr(p_mat) }
+        assert_eq(status, CSTR_OK)
+        assert(mat_addr != 0 && mat_addr != raw_addr)
+        assert_eq(unsafe { strlen(mat_addr) }, 28)
+        assert_eq(unsafe { memcmp(mat_addr, raw_addr, 28) }, 0)
+
+        // Clean SSO uses scratch without heap allocation.
+        let clean_sso = unsafe { keel_str_from_utf8(ptr.from_addr[*const u8](raw_addr), 5, builtin.stack_addr(ok)) }
+        assert(ok && unsafe { keel_str_is_sso(clean_sso) })
+        let p_sso = unsafe {
+            keel_str_value_try_cstr(
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(clean_sso))),
+                scratch_ptr,
+                builtin.stack_addr(status),
+            )
+        }
+        assert_eq(status, CSTR_OK)
+        assert_eq(unsafe { builtin.addr(p_sso) }, unsafe { builtin.addr(scratch_ptr) })
+        assert_eq(unsafe { strlen(builtin.addr(p_sso)) }, 5)
+
+        // Clean terminated static literal returns zero-copy pointer.
+        let clean_lit = string_to_german("hello_world_static_literal_text")
+        let p_lit = unsafe {
+            keel_str_value_try_cstr(
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(clean_lit))),
+                scratch_ptr,
+                builtin.stack_addr(status),
+            )
+        }
+        assert_eq(status, CSTR_OK)
+        assert_eq(
+            unsafe { builtin.addr(p_lit) },
+            unsafe { keel_str_data(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(clean_lit)))) },
+        )
+
+        // Materialization failure inside tiny arena reports CSTR_OOM without trapping.
+        let tiny = ArenaMgr.create(ByteSize.b(16))
+        defer tiny.destroy()
+        with (mem: tiny) {
+            let p_oom = unsafe {
+                keel_str_value_try_cstr(
+                    ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(unterm_clean))),
+                    scratch_ptr,
+                    builtin.stack_addr(status),
+                )
+            }
+            assert_eq(status, CSTR_OOM)
+            assert_eq(unsafe { builtin.addr(p_oom) }, 0)
+        }
+    }
+}
+
+@test("Length-aware text/buffer FFI preserves embedded NULs and OOM semantics")
+fn test_length_aware_concat_and_buf_ffi() {
+    // extern "C" keel_str_concat on Strings preserves embedded NULs.
+    let joined = unsafe { keel_str_concat("a\0b", "c\0d") }
+    assert_eq(joined.len(), 6)
+    assert_eq(joined, "a\0bc\0d")
+
+    let h = unsafe { keel_buf_new() }
+    assert(h != 0)
+    defer { unsafe { keel_buf_free(h) } }
+
+    unsafe {
+        keel_buf_push_str(h, "a\0b")
+        assert_eq(keel_buf_push_str_r(h, "c\0d"), 0)
+        keel_buf_push_text_slice(h, "xx\0e\0fyy", 2, 6)
+        assert_eq(keel_buf_byte_len(h), 10)
+
+        let viewed = keel_buf_as_str(h)
+        assert_eq(viewed.len(), 10)
+        assert_eq(viewed, "a\0bc\0d\0e\0f")
+
+        let taken = keel_buf_take_str(h)
+        assert_eq(taken.len(), 10)
+        assert_eq(taken, "a\0bc\0d\0e\0f")
+
+        // New explicit GermanStr buffer ABI helpers.
+        keel_buf_reset(h)
+        let g = string_to_german("p\0q\0r")
+        assert_eq(keel_buf_push_text_value(h, ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(g)))), 0)
+        let mut gv = GermanStr { words: [0; 3] }
+        keel_buf_view_text(builtin.stack_addr(gv), h)
+        assert_eq(german_to_string(gv), "p\0q\0r")
+        let mut gs = GermanStr { words: [0; 3] }
+        assert(keel_buf_snapshot_text(builtin.stack_addr(gs), h))
+        assert_eq(german_to_string(gs), "p\0q\0r")
+
+        // Injected OOM on keel_buf_push_str_r returns -1 without mutating buffer length.
+        keel_buf_reset(h)
+        while keel_buf_byte_len(h) < builtin.lossy_to[usize](keel_buf_capacity(h)) {
+            keel_buf_push_byte(h, 97)
+        }
+        let full_len = keel_buf_byte_len(h)
+        keel_rt_audit_oom_arm(0)
+        let rc = keel_buf_push_str_r(h, "x\0y")
+        keel_rt_audit_oom_disarm()
+        assert_eq(rc, -1)
+        assert_eq(keel_buf_byte_len(h), full_len)
+        assert_eq(keel_buf_push_str_r(h, ""), 0)
+        assert_eq(keel_buf_push_str_r(0, "a\0b"), 0)
+    }
+}
+
+@test("O(1) non-scanning len proof: zero byte reads even on non-dereferenceable sentinel pointer")
+fn test_o1_non_scanning_len_zero_byte_reads() {
+    // Construct a static-tagged GermanStr pointing to unmapped page 0x1000 with len = 1_000_000_000.
+    // Any scan (strlen or even a single byte read) immediately faults with SIGSEGV / Access Violation.
+    let crafted = GermanStr {
+        words: [
+            0x1000 as u64,
+            0 as u64,
+            (1000000000 as u64) | (builtin.to[u64](STR_TAG_STATIC) << 56),
+        ],
+    }
+    let crafted_ptr = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(crafted))) }
+    assert_eq(unsafe { keel_str_len(crafted) }, 1000000000)
+    assert_eq(unsafe { keel_str_value_byte_len(crafted_ptr) }, 1000000000)
+
+    let s = german_to_string(crafted)
+    assert_eq(s.len(), 1000000000)
+    assert_eq(byte_len(s), 1000000000)
+}

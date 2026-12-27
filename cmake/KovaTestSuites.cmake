@@ -1329,6 +1329,17 @@ set_tests_properties(kova_kov2045_text_baseline PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
+add_test(NAME kova_kov2046_length_aware_text
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2046_length_aware_text.py)
+set_tests_properties(kova_kov2046_length_aware_text PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+add_test(NAME kova_kov2046_length_aware_text_conformance
+    COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov2046_length_aware_text_eq_hash.kova")
+set_tests_properties(kova_kov2046_length_aware_text_conformance PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 180)
 add_test(NAME kova_kov1901_dyn_frame_liveness
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1901_dyn_frame_liveness.py)
 set_tests_properties(kova_kov1901_dyn_frame_liveness PROPERTIES
@@ -1598,6 +1609,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1966_channel
         kova_kov1699_string_snapshot_conformance
         kova_kov1699_string_snapshot_vs_borrowed_view
+        kova_kov2046_length_aware_text
+        kova_kov2046_length_aware_text_conformance
         kova_contract_ir_wdvc_kov1690
         kova_prod_profile_to_sim_kov1890
         kova_manager_lifecycle_witness
