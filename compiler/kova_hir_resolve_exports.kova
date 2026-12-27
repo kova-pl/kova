@@ -2973,3 +2973,338 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     }
 }
 
+// ── Unified Copy Capability & Drop-Evidence Query API (KOV-2138) ─────────────
+
+pub fn hir_type_param_has_builtin_bound(hir: TypedHir, fn_id: DefId, param_idx: u32, bound_name: String) -> bool {
+    if fn_id == HIR_NONE { return false }
+    let mut bi: i64 = 0
+    while bi < hir.type_param_bounds.len() {
+        let b = hir.type_param_bounds.index_get(bi)
+        if b.owner_fn_id == fn_id && b.param_idx == param_idx {
+            let tname = hir.pool.sym_text(b.trait_sym)
+            if str_eq(tname, bound_name) || str_eq(hir_last_dot_segment(tname), bound_name) {
+                return true
+            }
+        }
+        bi += 1
+    }
+    if hir_i64(fn_id) < hir.funcs.len() {
+        let f = hir.funcs.index_get(hir_i64(fn_id))
+        if f.impl_id != HIR_NONE {
+            let mut ibi: i64 = 0
+            while ibi < hir.impl_type_param_bounds.len() {
+                let ib = hir.impl_type_param_bounds.index_get(ibi)
+                if ib.owner_fn_id == f.impl_id && ib.param_idx == param_idx {
+                    let tname = hir.pool.sym_text(ib.trait_sym)
+                    if str_eq(tname, bound_name) || str_eq(hir_last_dot_segment(tname), bound_name) {
+                        return true
+                    }
+                }
+                ibi += 1
+            }
+        }
+    }
+    return false
+}
+
+pub fn hir_type_has_explicit_drop(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return false }
+    let row = hir.pool.type_row(tid)
+    let def_id = if row.def_id != HIR_NONE {
+        row.def_id
+    } else if row.first != HIR_NONE {
+        hir.pool.type_row(row.first).def_id
+    } else { HIR_NONE }
+    let owner_tid = if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+        hir.types.index_get(hir_i64(def_id)).type_id
+    } else { tid }
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        if im.trait_sym != HIR_NONE {
+            let tname = hir.pool.sym_text(im.trait_sym)
+            if str_eq(tname, "Drop") || str_eq(hir_last_dot_segment(tname), "Drop") {
+                if im.target_type_id == owner_tid || im.target_type_id == tid {
+                    return true
+                }
+                let im_row = hir.pool.type_row(im.target_type_id)
+                if def_id != HIR_NONE && im_row.def_id == def_id {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hir_type_needs_drop_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> bool {
+    if tid == HIR_NONE || depth > 64 { return true }
+    if hir.pool.is_const_generic_param(tid) { return false }
+    let mut vi: i64 = 0
+    while vi < visited.len() {
+        if visited.index_get(vi) == tid { return false }
+        vi += 1
+    }
+    visited.push(tid)
+    defer { let _ = visited.pop() }
+    let row = hir.pool.type_row(tid)
+    let kind = row.kind
+    if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return true }
+    if kind == HIR_TY_PARAM {
+        return !hir_type_param_has_builtin_bound(hir, fn_id, row.first, "NoDrop")
+    }
+    if kind == HIR_TY_INFER || kind == HIR_TY_UNKNOWN || kind == HIR_TY_ERROR || kind == HIR_TY_INVALID {
+        return true
+    }
+    if kind == HIR_TY_DYN { return true }
+    if kind == HIR_TY_MAYBE_UNINIT { return false }
+    if kind == HIR_TY_OPT || kind == HIR_TY_ARRAY {
+        return hir_type_needs_drop_depth(hir, fn_id, row.first, depth + 1, visited)
+    }
+    if kind == HIR_TY_RES {
+        return hir_type_needs_drop_depth(hir, fn_id, row.first, depth + 1, visited) ||
+            hir_type_needs_drop_depth(hir, fn_id, row.second, depth + 1, visited)
+    }
+    if kind == HIR_TY_TUPLE || kind == HIR_TY_ERRUNION {
+        let mut ei: i64 = 0
+        while ei < hir_i64(row.extra_len) {
+            if hir_type_needs_drop_depth(hir, fn_id, hir.pool.extra_at(row.extra_start + hir_u32(ei)), depth + 1, visited) {
+                return true
+            }
+            ei += 1
+        }
+        return false
+    }
+    if kind == HIR_TY_STRUCT || kind == HIR_TY_ENUM {
+        let def_id = if row.def_id != HIR_NONE {
+            row.def_id
+        } else if row.first != HIR_NONE {
+            hir.pool.type_row(row.first).def_id
+        } else { HIR_NONE }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 || hir_type_has_explicit_drop(hir, td.type_id) {
+                return true
+            }
+            let targs = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(row.extra_len) {
+                targs.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    let fidx = hir_i64(td.field_start) + fi
+                    if fidx >= hir.fields.len() { break }
+                    let fd = hir.fields.index_get(fidx)
+                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                        let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                        if hir_type_needs_drop_depth(hir, fn_id, fty, depth + 1, visited) { return true }
+                    }
+                    fi += 1
+                }
+                return false
+            }
+            if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
+                let mut vk: i64 = 0
+                while vk < hir_i64(td.variant_len) {
+                    let vidx = hir_i64(td.variant_start) + vk
+                    if vidx >= hir.variants.len() { break }
+                    let vd = hir.variants.index_get(vidx)
+                    let mut pk: i64 = 0
+                    while pk < hir_i64(vd.payload_len) {
+                        let pidx = hir_i64(vd.payload_start) + pk
+                        if pidx >= hir.extra_u32.len() { break }
+                        let raw_pty = hir.extra_u32.index_get(pidx)
+                        let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                        if hir_type_needs_drop_depth(hir, fn_id, pty, depth + 1, visited) { return true }
+                        pk += 1
+                    }
+                    vk += 1
+                }
+                return false
+            }
+            if row.extra_len > 0 && (td.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+                let mut ti: i64 = 0
+                while ti < targs.len() {
+                    if hir_type_needs_drop_depth(hir, fn_id, targs.index_get(ti), depth + 1, visited) { return true }
+                    ti += 1
+                }
+            }
+        }
+        return false
+    }
+    return false
+}
+
+pub fn hir_type_needs_drop_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bool {
+    let visited = DomainVec[u32].with_capacity(16)
+    defer visited.destroy()
+    return hir_type_needs_drop_depth(hir, fn_id, tid, 0, visited)
+}
+
+fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> u32 {
+    if tid == HIR_NONE || depth > 64 { return HIR_COPY_UNKNOWN }
+    if hir.pool.is_const_generic_param(tid) { return HIR_COPY_PROVEN_COPY }
+    let mut vi: i64 = 0
+    while vi < visited.len() {
+        if visited.index_get(vi) == tid { return HIR_COPY_UNKNOWN }
+        vi += 1
+    }
+    visited.push(tid)
+    defer { let _ = visited.pop() }
+    let row = hir.pool.type_row(tid)
+    let kind = row.kind
+    if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return HIR_COPY_PROVEN_NON_COPY }
+    if kind == HIR_TY_STRING || kind == HIR_TY_BYTES || kind == HIR_TY_MEM ||
+       kind == HIR_TY_INTERNAL_ERROR || kind == HIR_TY_SLICE_MUT || kind == HIR_TY_DYN {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if kind == HIR_TY_REF && (row.tag_bits == HIR_REF_MUT || row.tag_bits == HIR_REF_SCOPED_MUT) {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if kind == HIR_TY_FNPTR && (row.tag_bits & (HIR_FN_KIND_ONCE_FN | HIR_FN_KIND_MUT_FN)) != 0 {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if kind == HIR_TY_CLOSURE && (row.sema_flags & HIR_TSEMA_COPY) == 0 {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if kind == HIR_TY_PARAM {
+        if hir_type_param_has_builtin_bound(hir, fn_id, row.first, "Copy") {
+            return HIR_COPY_PROVEN_COPY
+        }
+        return HIR_COPY_UNKNOWN
+    }
+    if kind == HIR_TY_INFER || kind == HIR_TY_UNKNOWN || kind == HIR_TY_ERROR || kind == HIR_TY_INVALID {
+        return HIR_COPY_UNKNOWN
+    }
+    // Array length (including 0) and Option runtime variant never relax Copy capability.
+    if kind == HIR_TY_OPT || kind == HIR_TY_ARRAY || kind == HIR_TY_MAYBE_UNINIT {
+        return hir_copy_capability_depth(hir, fn_id, row.first, depth + 1, visited)
+    }
+    if kind == HIR_TY_RES {
+        let left = hir_copy_capability_depth(hir, fn_id, row.first, depth + 1, visited)
+        let right = hir_copy_capability_depth(hir, fn_id, row.second, depth + 1, visited)
+        if left == HIR_COPY_PROVEN_NON_COPY || right == HIR_COPY_PROVEN_NON_COPY { return HIR_COPY_PROVEN_NON_COPY }
+        if left == HIR_COPY_UNKNOWN || right == HIR_COPY_UNKNOWN { return HIR_COPY_UNKNOWN }
+        return HIR_COPY_PROVEN_COPY
+    }
+    if kind == HIR_TY_TUPLE || kind == HIR_TY_ERRUNION {
+        let mut evidence = HIR_COPY_PROVEN_COPY
+        let mut ei: i64 = 0
+        while ei < hir_i64(row.extra_len) {
+            let part = hir_copy_capability_depth(hir, fn_id, hir.pool.extra_at(row.extra_start + hir_u32(ei)), depth + 1, visited)
+            if part == HIR_COPY_PROVEN_NON_COPY { return part }
+            if part == HIR_COPY_UNKNOWN { evidence = part }
+            ei += 1
+        }
+        return evidence
+    }
+    if kind == HIR_TY_STRUCT || kind == HIR_TY_ENUM {
+        let def_id = if row.def_id != HIR_NONE {
+            row.def_id
+        } else if row.first != HIR_NONE {
+            hir.pool.type_row(row.first).def_id
+        } else { HIR_NONE }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            // Explicit tightening (@unique), whole-type Drop, or imported/propagated non-Copy base.
+            if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 || (td.sema_flags & HIR_TSEMA_COPY) == 0 ||
+               hir_type_has_explicit_drop(hir, td.type_id) {
+                return HIR_COPY_PROVEN_NON_COPY
+            }
+            let targs = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(row.extra_len) {
+                targs.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
+                let mut evidence = HIR_COPY_PROVEN_COPY
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    let fidx = hir_i64(td.field_start) + fi
+                    if fidx >= hir.fields.len() { break }
+                    let fd = hir.fields.index_get(fidx)
+                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                        let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                        let part = hir_copy_capability_depth(hir, fn_id, fty, depth + 1, visited)
+                        if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                        if part == HIR_COPY_UNKNOWN { evidence = part }
+                    }
+                    fi += 1
+                }
+                return evidence
+            }
+            if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
+                // Check ALL possible enum payloads; never relax based on constructed variant.
+                let mut evidence = HIR_COPY_PROVEN_COPY
+                let mut vk: i64 = 0
+                while vk < hir_i64(td.variant_len) {
+                    let vidx = hir_i64(td.variant_start) + vk
+                    if vidx >= hir.variants.len() { break }
+                    let vd = hir.variants.index_get(vidx)
+                    let mut pk: i64 = 0
+                    while pk < hir_i64(vd.payload_len) {
+                        let pidx = hir_i64(vd.payload_start) + pk
+                        if pidx >= hir.extra_u32.len() { break }
+                        let raw_pty = hir.extra_u32.index_get(pidx)
+                        let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                        let part = hir_copy_capability_depth(hir, fn_id, pty, depth + 1, visited)
+                        if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                        if part == HIR_COPY_UNKNOWN { evidence = part }
+                        pk += 1
+                    }
+                    vk += 1
+                }
+                return evidence
+            }
+            // Opaque / imported generic nominal without hydrated fields.
+            if row.extra_len > 0 && (td.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+                let mut evidence = HIR_COPY_PROVEN_COPY
+                let mut ti: i64 = 0
+                while ti < targs.len() {
+                    let part = hir_copy_capability_depth(hir, fn_id, targs.index_get(ti), depth + 1, visited)
+                    if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                    if part == HIR_COPY_UNKNOWN { evidence = part }
+                    ti += 1
+                }
+                return evidence
+            }
+            return HIR_COPY_PROVEN_COPY
+        }
+        if (row.sema_flags & HIR_TSEMA_COPY) == 0 { return HIR_COPY_PROVEN_NON_COPY }
+        return HIR_COPY_PROVEN_COPY
+    }
+    return HIR_COPY_PROVEN_COPY
+}
+
+// Authoritative Copy-capability query for type checking and downstream passes
+// (KOV-2091, KOV-2148, KOV-2108, KOV-2081, KOV-2144). Never depends on ABI size,
+// target bit-width, optimization level, cost config, BitwiseCopy, NoDrop, Send/Sync, or Clone.
+pub fn hir_copy_capability_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> u32 {
+    let visited = DomainVec[u32].with_capacity(16)
+    defer visited.destroy()
+    return hir_copy_capability_depth(hir, fn_id, tid, 0, visited)
+}
+
+pub fn hir_copy_capability(hir: TypedHir, tid: TypeId) -> u32 {
+    return hir_copy_capability_in_fn(hir, HIR_NONE, tid)
+}
+
+pub fn hir_is_proven_copy_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bool {
+    return hir_copy_capability_in_fn(hir, fn_id, tid) == HIR_COPY_PROVEN_COPY
+}
+
+pub fn hir_is_proven_non_copy_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bool {
+    return hir_copy_capability_in_fn(hir, fn_id, tid) == HIR_COPY_PROVEN_NON_COPY
+}
+
+pub fn hir_is_copy_unknown_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bool {
+    return hir_copy_capability_in_fn(hir, fn_id, tid) == HIR_COPY_UNKNOWN
+}
+
