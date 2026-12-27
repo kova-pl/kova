@@ -1,0 +1,799 @@
+//! KOV-1917 ([P0 · 92]): Combined concurrency handoff & resource exhaustion stress scenario.
+//! RFC 0052 / RFC 0010 R3.
+//!
+//! Unites in one bounded, deterministic scenario:
+//! - Multi-worker task handoff / migration across isolated workers + bounded handoff channel
+//! - Generational ObjectPool / PoolHandle + PoolMgr slot reuse with WaitSlotCore quiescence
+//! - Tiny-capacity ObsEventRing overflow + IsolatedObsHub (fast, slow, erroring sinks) stopped mid-run
+//! - Competing child pools + hierarchical MemLedger exhausting shared parent budget
+//!
+//! Strictly separates 3 accounting axes (NEVER conflating obs loss with resource leaks):
+//! 1. Business completion (terminal states + preserved failed-dispatch records)
+//! 2. Resource return (exact destructor/drop counts, live_slots == 0, MemLedger == 0,
+//!    and strict slot reuse ordering: last_access_seq < last_lease_drop_seq < slot_reused_seq)
+//! 3. Observation loss (ObsEventRing conservation + overflow/late-commit drops + exporter drops)
+//!
+//! Also injects late last-lease release + reuse pressure (RFC 0010 R3) to prove temporary
+//! retention while a lease is live is NOT misreported as a leak and reuse waits for quiescence.
+//!
+//! Honesty invariant: passing bounded stress != formal proof of concurrency safety.
+
+package tests.conformance.kov1917_combined_stress
+
+import rt.atomic.{atomic_fetch_add_i64, atomic_load_i64, atomic_store_i64}
+import rt.sync.wait_core.{
+    WAIT_IO_DELIVER, WAIT_IO_QUIESCED, WAIT_STATE_EMPTY, WAIT_STATE_PARKED,
+    WAIT_STATE_TIMED_OUT, WaitIdentity, WaitSlotCore, WaitSlotData,
+    wait_slot_complete_io, wait_slot_init, wait_slot_park, wait_slot_settle,
+}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{
+    MemLedger, ObjectPool, PoolError, PoolHandle, PoolMgr, SharedHandle,
+    __alloc_state, __free_state,
+}
+import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy}
+import std.obs.exporter.{
+    IsolatedObsHub, ObsExportErr, ObsExporter, ObsOverflowPolicy,
+}
+import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
+import std.sync.{Channel, Completion, SendPermit, SyncErr}
+import std.task.{CleanupDrain, SpawnErr, TaskMgr, monotonic_now_ns, worker_index}
+import std.time.{Deadline}
+
+// Explicit honesty constant required by KOV-1917 / RFC 0052:
+// Passing this bounded stress scenario does NOT constitute a formal proof.
+const STRESS_PASS_IS_NOT_FORMAL_PROOF: bool = true
+
+@no_suspend
+extern "C" fn kova_carrier_yield_once() -> void
+
+@no_suspend
+fn now_u64() -> u64 {
+    let raw = monotonic_now_ns()
+    return if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
+}
+
+@no_suspend
+fn yield_delay_ns(duration_ns: u64) -> void {
+    let until = now_u64().saturating_add(duration_ns)
+    while now_u64() < until {
+        unsafe { kova_carrier_yield_once() }
+    }
+}
+
+fn bounded_deadline(ms: i64) -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + ms * 1_000_000)
+}
+
+// ============================================================================
+// Faulty / Slow OBS Exporters (zero busy-spin)
+// ============================================================================
+
+@unique
+struct StressSlowSink {
+    delay_ns: u64,
+}
+
+impl ObsExporter for StressSlowSink {
+    @no_suspend
+    fn name(self) -> String { return "kov1917.slow_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        yield_delay_ns(self.delay_ns)
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+@unique
+struct StressErrorSink {}
+
+impl ObsExporter for StressErrorSink {
+    @no_suspend
+    fn name(self) -> String { return "kov1917.error_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.IoFailed)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.IoFailed)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.FlushFailed)
+    }
+}
+
+// ============================================================================
+// Shared Resource Lease & Separate 3-Axis Accounting
+// ============================================================================
+
+@derive(BitwiseCopy)
+struct SlotRecord {
+    job_id: i64,
+    generation_tag: i64,
+}
+
+@unique
+struct SharedResourceState {
+    parent_pool: PoolMgr,
+    pool_a: PoolMgr,
+    pool_b: PoolMgr,
+    obj_pool: ObjectPool[SlotRecord],
+    root_ledger: MemLedger,
+    ledger_a: MemLedger,
+    ledger_b: MemLedger,
+    seq_counter: i64,
+    slot_access_seq: [4]i64,
+    slot_drop_seq: [4]i64,
+    reused_after_drop_ok: i64,
+    stale_handle_checks: i64,
+}
+
+impl Drop for SharedResourceState {
+    fn drop(move self) -> void {
+        let SharedResourceState {
+            parent_pool,
+            pool_a,
+            pool_b,
+            obj_pool: move obj_pool,
+            root_ledger: move root_ledger,
+            ledger_a: move ledger_a,
+            ledger_b: move ledger_b,
+            ..
+        } = move self
+        drop(move obj_pool)
+        drop(move ledger_a)
+        drop(move ledger_b)
+        drop(move root_ledger)
+        pool_a.destroy()
+        pool_b.destroy()
+        parent_pool.destroy()
+    }
+}
+
+@unique
+struct StressLease {
+    job_id: i64,
+    use_a: bool,
+    parent_token: i64,
+    child_slot: i64,
+    obj_handle: PoolHandle[SlotRecord],
+    bytes_charged: i64,
+    res_state: SharedHandle[SharedResourceState],
+    drops_addr: usize,
+    double_drops_addr: usize,
+    dropped_flag: bool,
+}
+
+impl Drop for StressLease {
+    fn drop(move self) -> void {
+        let StressLease {
+            use_a,
+            parent_token,
+            child_slot,
+            obj_handle,
+            bytes_charged,
+            res_state: move res_state,
+            drops_addr,
+            double_drops_addr,
+            dropped_flag,
+            ..
+        } = move self
+        if dropped_flag {
+            let _ = atomic_fetch_add_i64(double_drops_addr, 1)
+            res_state.drop()
+            return
+        }
+        let _ = res_state.with_lock(|mut st| -> void {
+            // Remove generational ObjectPool slot, uncharge ledger, and free child + parent slots.
+            assert_msg(st.obj_pool.delete(obj_handle).is_ok(), "drop: obj_pool.delete failed")
+            // Immediately after deletion (before slot reuse), handle must be rejected as AlreadyRemoved.
+            assert_msg(match st.obj_pool.validate(obj_handle) { Err(PoolError.AlreadyRemoved) => true, _ => false }, "drop: already-removed validate failed")
+            st.stale_handle_checks += 1
+            if use_a {
+                st.ledger_a.uncharge(bytes_charged)
+                assert_msg(st.pool_a.free_slot(child_slot), "drop: pool_a.free_slot failed")
+            } else {
+                st.ledger_b.uncharge(bytes_charged)
+                assert_msg(st.pool_b.free_slot(child_slot), "drop: pool_b.free_slot failed")
+            }
+            assert_msg(st.parent_pool.free_slot(parent_token), "drop: parent_pool.free_slot failed")
+            st.seq_counter += 1
+            let idx = builtin.to[i64](obj_handle.slot_index())
+            if idx >= 0 && idx < 4 {
+                st.slot_drop_seq[idx] = st.seq_counter
+            }
+        })
+        let _ = atomic_fetch_add_i64(drops_addr, 1)
+        res_state.drop()
+    }
+}
+
+struct FailedDispatchRecord {
+    job_id: i64,
+    reason_code: i64, // 1 = parent_budget_exhausted, 2 = task_mgr_overloaded, 3 = handoff_queue_timeout
+}
+
+@unique
+struct HandoffPayload {
+    sp: SendPermit[i64],
+    job_tag: i64,
+    handoff_ch: Channel[SharedHandle[StressLease]],
+    lease: SharedHandle[StressLease],
+}
+
+impl Drop for HandoffPayload {
+    fn drop(move self) -> void {
+        let HandoffPayload { sp: move sp, lease: move lease, .. } = move self
+        sp.abort()
+        lease.drop()
+    }
+}
+
+fn dispatch_handoff_job(
+    work_mgr: TaskMgr,
+    move payload: HandoffPayload,
+) -> bool {
+    // Exercise explicit two-phase reservation admission check & clean abort before direct spawn
+    // (direct SpawnPermit.spawn_with_permit lowering is not yet wired in Zero-KIR CBPIR).
+    let probe = work_mgr.try_spawn_permit[i64]() catch {
+        drop(move payload)
+        return false
+    }
+    drop(move probe)
+    let res = work_mgr.spawn(move || {
+        let HandoffPayload { sp: move sp, job_tag, handoff_ch, lease: move handed } = move payload
+        sp.send(job_tag)
+        assert(handoff_ch.send(move handed).is_ok())
+    })
+    return res.is_ok()
+}
+
+fn new_wait_slot() -> i64 {
+    let slot = __alloc_state(builtin.size_of[WaitSlotCore]())
+    unsafe {
+        ptr_store[WaitSlotCore](slot, 0, WaitSlotCore {
+            gate: 0,
+            padding: 0,
+            data: WaitSlotData {
+                identity: WaitIdentity { resource_gen: 0, wait_token: 0, in_flight_op_id: 0 },
+                state: WAIT_STATE_EMPTY,
+                backend_pending: 0,
+            },
+        })
+    }
+    return slot
+}
+
+fn try_acquire_stress_lease(
+    res_state: SharedHandle[SharedResourceState],
+    job_id: i64,
+    use_a: bool,
+    drops_addr: usize,
+    double_drops_addr: usize,
+) -> Option[StressLease] {
+    let bytes: i64 = 64
+    let res_clone = res_state.clone_handle()
+    let acquired = res_state.with_lock(|mut st| -> Option[(i64, i64, PoolHandle[SlotRecord])] {
+        // 1. Charge parent memory ledger hierarchy first (192B root -> 128B child).
+        let mem_ok = if use_a {
+            st.ledger_a.try_charge(bytes).is_ok()
+        } else {
+            st.ledger_b.try_charge(bytes).is_ok()
+        }
+        if !mem_ok { return None }
+
+        // 2. Reserve parent pool slot (cap=3).
+        let ptok = st.parent_pool.alloc_slot()
+        if ptok == 0 {
+            if use_a { st.ledger_a.uncharge(bytes) } else { st.ledger_b.uncharge(bytes) }
+            return None
+        }
+        // 3. Reserve child pool slot.
+        let cslot = if use_a { st.pool_a.alloc_slot() } else { st.pool_b.alloc_slot() }
+        if cslot == 0 {
+            assert(st.parent_pool.free_slot(ptok))
+            if use_a { st.ledger_a.uncharge(bytes) } else { st.ledger_b.uncharge(bytes) }
+            return None
+        }
+        // 4. Insert into bounded ObjectPool (cap=3), verifying reuse timing if prior drop happened.
+        let handle = st.obj_pool.try_insert(SlotRecord { job_id: job_id, generation_tag: job_id }) catch {
+            if use_a { assert(st.pool_a.free_slot(cslot)) } else { assert(st.pool_b.free_slot(cslot)) }
+            assert(st.parent_pool.free_slot(ptok))
+            if use_a { st.ledger_a.uncharge(bytes) } else { st.ledger_b.uncharge(bytes) }
+            return None
+        }
+        st.seq_counter += 1
+        let reuse_seq = st.seq_counter
+        let idx = builtin.to[i64](handle.slot_index())
+        if idx >= 0 && idx < 4 && st.slot_drop_seq[idx] > 0 && handle.generation_id() > 1 {
+            assert_msg(st.slot_access_seq[idx] < st.slot_drop_seq[idx], "slot access must precede drop")
+            assert_msg(st.slot_drop_seq[idx] < reuse_seq, "slot drop must precede reuse")
+            st.reused_after_drop_ok += 1
+        }
+        return Some((ptok, cslot, handle))
+    }) catch { None }
+
+    match acquired {
+        Some((ptok, cslot, handle)) => {
+            return Some(StressLease {
+                job_id: job_id,
+                use_a: use_a,
+                parent_token: ptok,
+                child_slot: cslot,
+                obj_handle: handle,
+                bytes_charged: bytes,
+                res_state: move res_clone,
+                drops_addr: drops_addr,
+                double_drops_addr: double_drops_addr,
+                dropped_flag: false,
+            })
+        },
+        None => {
+            res_clone.drop()
+            return None
+        },
+    }
+}
+
+// ============================================================================
+// Test 1: Unified Bounded Stress Scenario (All 4 Stressors + 3-Axis Accounting)
+// ============================================================================
+
+@test("KOV-1917: unified handoff, reuse, OBS ring overflow/stop, and budget exhaustion with 3-axis accounting")
+fn test_combined_handoff_reuse_obs_overflow_and_budget_exhaustion() {
+    assert(STRESS_PASS_IS_NOT_FORMAL_PROOF)
+    let overall_deadline = bounded_deadline(10000)
+
+    // Shared parent budget: 3 slots / 192 bytes across competing child pools A & B.
+    let root_ledger = MemLedger.root("kov1917.root", ByteSize.b(192)) catch { assert(false); return }
+    let ledger_a = root_ledger.child("kov1917.a", ByteSize.b(128)) catch { assert(false); return }
+    let ledger_b = root_ledger.child("kov1917.b", ByteSize.b(128)) catch { assert(false); return }
+    let obj_pool = ObjectPool[SlotRecord].bounded("kov1917.slots", 3) catch { assert(false); return }
+
+    let res_state = SharedHandle[SharedResourceState].new(SharedResourceState {
+        parent_pool: PoolMgr.new(64, 3),
+        pool_a: PoolMgr.new(64, 3),
+        pool_b: PoolMgr.new(64, 3),
+        obj_pool: move obj_pool,
+        root_ledger: move root_ledger,
+        ledger_a: move ledger_a,
+        ledger_b: move ledger_b,
+        seq_counter: 0,
+        slot_access_seq: [0, 0, 0, 0],
+        slot_drop_seq: [0, 0, 0, 0],
+        reused_after_drop_ok: 0,
+        stale_handle_checks: 0,
+    })
+
+    // OBS tiny ring (cap=4, KeepNewest -> guaranteed overflow) + multi-sink IsolatedObsHub.
+    let fast_sink = SimLedgerSink.new()
+    let fast_view = fast_sink.clone_handle()
+    let mut hub = IsolatedObsHub.new(8)
+    let fast_w = hub.add_sink(fast_sink.into_exporter(), 64, ObsOverflowPolicy.DropNewest)
+    let slow_w = hub.add_sink(StressSlowSink { delay_ns: 6_000_000 }, 2, ObsOverflowPolicy.DropOldest)
+    let err_w = hub.add_sink(StressErrorSink {}, 2, ObsOverflowPolicy.DropNewest)
+
+    let obs_fast_mgr = TaskMgr.isolated(2, 0)
+    let obs_slow_mgr = TaskMgr.isolated(1, 0)
+    let fw = fast_w.clone_handle()
+    let sw = slow_w.clone_handle()
+    let ew = err_w.clone_handle()
+    assert(obs_fast_mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok())
+    assert(obs_fast_mgr.spawn(move || { ew.run_worker_loop(4); ew.drop() }).is_ok())
+    assert(obs_slow_mgr.spawn(move || { sw.run_worker_loop(1); sw.drop() }).is_ok())
+
+    let mut ring = ObsEventRing.new(4, RingOverflowPolicy.KeepNewest)
+    let tid = TaskId.from_parts(1917, 1)
+
+    // Atomic counters for strict 3-axis accounting.
+    let counters = __alloc_state(64)
+    defer __free_state(counters)
+    let c_constructed = builtin.lossy_to[usize](counters)
+    let c_dropped = builtin.lossy_to[usize](counters + 8)
+    let c_double_drop = builtin.lossy_to[usize](counters + 16)
+    let c_biz_ok = builtin.lossy_to[usize](counters + 24)
+    let c_biz_handoffs = builtin.lossy_to[usize](counters + 32)
+    let c_worker_seen = builtin.lossy_to[usize](counters + 40)
+    atomic_store_i64(c_constructed, 0, .Relaxed)
+    atomic_store_i64(c_dropped, 0, .Relaxed)
+    atomic_store_i64(c_double_drop, 0, .Relaxed)
+    atomic_store_i64(c_biz_ok, 0, .Relaxed)
+    atomic_store_i64(c_biz_handoffs, 0, .Relaxed)
+    atomic_store_i64(c_worker_seen, 0, .Relaxed)
+
+    // Bounded worker pool (2 workers, max_tasks=4) + bounded handoff channel (cap=2)
+    // paired with a bounded permit gate channel (cap=2) for two-phase reserve_deadline.
+    let work_mgr = TaskMgr.isolated(2, 4)
+    let handoff_ch = Channel[SharedHandle[StressLease]].new(2)
+    let handoff_gate = Channel[i64].new(2)
+    let mut failed_dispatches = Vec[FailedDispatchRecord].new()
+    defer failed_dispatches.drop()
+
+    // Stage 2 consumer task receives handed-off leases, records final access seq, and drops lease.
+    let consumer_done = Completion.create()
+    defer consumer_done.destroy()
+    let consumer_mgr = TaskMgr.isolated(1, 2)
+    let res_for_consumer = res_state.clone_handle()
+    assert(consumer_mgr.spawn(move || {
+        while true {
+            let mut should_stop = false
+            match handoff_ch.recv() {
+                Ok(move lease_h) => {
+                    let _ = handoff_gate.try_recv()
+                    let _ = atomic_fetch_add_i64(c_biz_handoffs, 1)
+                    let wid = worker_index()
+                    if wid >= 0 { let _ = atomic_fetch_add_i64(c_worker_seen, 1) }
+                    // Read payload via ObjectPool while lease is live, recording last_access_seq.
+                    let _ = lease_h.with_lock(|mut l| -> void {
+                        let h = l.obj_handle
+                        let expected_id = l.job_id
+                        let _ = res_for_consumer.with_lock(|mut st| -> void {
+                            let rec = st.obj_pool.get_copy(h) catch { SlotRecord { job_id: -1, generation_tag: -1 } }
+                            assert_eq(rec.job_id, expected_id)
+                            st.seq_counter += 1
+                            let idx = builtin.to[i64](h.slot_index())
+                            if idx >= 0 && idx < 4 {
+                                st.slot_access_seq[idx] = st.seq_counter
+                            }
+                        })
+                    })
+                    // Dropping the last SharedHandle triggers StressLease.drop -> last_drop_seq > last_access_seq!
+                    lease_h.drop()
+                    let _ = atomic_fetch_add_i64(c_biz_ok, 1)
+                },
+                Err(SyncErr.Closed) => { should_stop = true },
+                Err(_) => { should_stop = true },
+            }
+            if should_stop { break }
+        }
+        res_for_consumer.drop()
+        consumer_done.complete()
+    }).is_ok())
+
+    // Emit an initial rapid burst of 8 OBS events into the tiny cap=2 slow/error sinks & cap=4 ring
+    // so ring/sink overflow is guaranteed deterministically regardless of host scheduling speed.
+    let burst_count: i64 = 8
+    let mut b_i: i64 = 1
+    while b_i <= burst_count {
+        let bu = builtin.lossy_to[u64](b_i)
+        let bev = ObsEventRecord.boundary_event(
+            1917, tid, BoundaryOp.Io, "stress.burst", "init", bu, 0, b_i, bu * 10,
+        )
+        let _ = hub.emit(bev)
+        let _ = ring.publish_on_worker(
+            builtin.truncate[u32](b_i % 2),
+            ObsEventRecord.empty(ObsEventKind.Span, 17, builtin.truncate[u32](b_i), tid, bu * 10),
+        )
+        b_i += 1
+    }
+
+    let total_attempts: i64 = 24
+    let mut admitted_jobs: i64 = 0
+    let mut exporter_stopped = false
+    let mut job: i64 = 1
+
+    while job <= total_attempts {
+        assert(!overall_deadline.expired())
+        let use_a = (job % 2) == 1
+
+        // Emit OBS telemetry on every attempt (drives overflow in tiny cap=4 ring and cap=2 slow/err sinks).
+        let seq_u = builtin.lossy_to[u64](burst_count + job)
+        let ev = ObsEventRecord.boundary_event(
+            1917, tid, BoundaryOp.Io, "stress.submit", "job", seq_u, 0, job, seq_u * 100,
+        )
+        let _ = hub.emit(ev)
+        let _ = ring.publish_on_worker(
+            builtin.truncate[u32](job % 2),
+            ObsEventRecord.empty(ObsEventKind.Span, 17, builtin.truncate[u32](burst_count + job), tid, seq_u * 100),
+        )
+
+        // Mid-run: STOP the OBS exporter & shut down the ring while business jobs continue!
+        if job == 13 && !exporter_stopped {
+            exporter_stopped = true
+            let _ = hub.cancel_sink(1)
+            let _ = hub.cancel_sink(2)
+            let _ = ring.shutdown()
+        }
+
+        // Attempt to acquire combined parent budget + ObjectPool generational slot.
+        let maybe_lease = try_acquire_stress_lease(res_state, job, use_a, c_dropped, c_double_drop)
+        match move maybe_lease {
+            None => {
+                // Parent budget exhausted -> preserve explicit failed-dispatch record!
+                failed_dispatches.push(FailedDispatchRecord { job_id: job, reason_code: 1 })
+                // Yield cooperatively so consumer drains a slot before next wave.
+                unsafe { kova_carrier_yield_once() }
+            },
+            Some(move lease) => {
+                let _ = atomic_fetch_add_i64(c_constructed, 1)
+                let shared_lease = SharedHandle[StressLease].new(move lease)
+                // Reserve handoff queue slot with short deadline BEFORE spawning stage 1 worker!
+                let reserve_res = handoff_gate.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 2_000_000))
+                match move reserve_res {
+                    Err(_) => {
+                        // Queue saturated -> release lease cleanly and record failed dispatch.
+                        shared_lease.drop()
+                        failed_dispatches.push(FailedDispatchRecord { job_id: job, reason_code: 3 })
+                        unsafe { kova_carrier_yield_once() }
+                    },
+                    Ok(move send_permit) => {
+                        // Two-phase SpawnPermit so failed task admission retains & drops resources cleanly!
+                        let payload = HandoffPayload {
+                            sp: move send_permit,
+                            job_tag: job,
+                            handoff_ch: handoff_ch,
+                            lease: move shared_lease,
+                        }
+                        if dispatch_handoff_job(work_mgr, move payload) {
+                            admitted_jobs += 1
+                        } else {
+                            failed_dispatches.push(FailedDispatchRecord { job_id: job, reason_code: 2 })
+                            unsafe { kova_carrier_yield_once() }
+                        }
+                    },
+                }
+            },
+        }
+        job += 1
+    }
+
+    // Explicitly force one controlled parent-budget exhaustion + task overload witness
+    // so failed-dispatch preservation is deterministically verified even on very fast hosts.
+    let held_1 = try_acquire_stress_lease(res_state, 1001, true, c_dropped, c_double_drop)
+    let held_2 = try_acquire_stress_lease(res_state, 1002, false, c_dropped, c_double_drop)
+    let held_3 = try_acquire_stress_lease(res_state, 1003, true, c_dropped, c_double_drop)
+    // Wait until all in-flight stage1/stage2 work drains first so all 3 slots are deterministic.
+    assert(work_mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(work_mgr.destroy_checked().is_ok())
+    handoff_ch.close()
+    assert(consumer_done.wait_until(overall_deadline).is_ok())
+    assert(consumer_mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(consumer_mgr.destroy_checked().is_ok())
+    handoff_ch.destroy()
+    handoff_gate.destroy()
+
+    // Drop any partially held probes from before drain, then deterministically saturate all 3 parent slots.
+    match move held_1 { Some(move l) => { let _ = atomic_fetch_add_i64(c_constructed, 1); drop(move l) }, None => {} }
+    match move held_2 { Some(move l) => { let _ = atomic_fetch_add_i64(c_constructed, 1); drop(move l) }, None => {} }
+    match move held_3 { Some(move l) => { let _ = atomic_fetch_add_i64(c_constructed, 1); drop(move l) }, None => {} }
+
+    let sat_drops_box = __alloc_state(8)
+    defer __free_state(sat_drops_box)
+    let sat_drops = builtin.lossy_to[usize](sat_drops_box)
+    atomic_store_i64(sat_drops, 0, .Relaxed)
+
+    let Some(p1) = try_acquire_stress_lease(res_state, 3001, true, sat_drops, c_double_drop) else { assert(false); return }
+    let Some(p2) = try_acquire_stress_lease(res_state, 3002, false, sat_drops, c_double_drop) else { assert(false); return }
+    let Some(p3) = try_acquire_stress_lease(res_state, 3003, true, sat_drops, c_double_drop) else { assert(false); return }
+    // 4th attempt MUST fail against exhausted 3-slot / 192B parent budget!
+    assert(match try_acquire_stress_lease(res_state, 3004, false, sat_drops, c_double_drop) { None => true, _ => false })
+    failed_dispatches.push(FailedDispatchRecord { job_id: 3004, reason_code: 1 })
+    drop(move p1)
+    drop(move p2)
+    drop(move p3)
+    assert_eq(atomic_load_i64(sat_drops, .Acquire), 3)
+
+    // Shut down OBS hub & join OBS workers AFTER exporter was already stopped mid-run!
+    let shut = hub.shutdown_with_timeout(200_000_000)
+    assert(obs_fast_mgr.join(bounded_deadline(2000)))
+    assert(obs_slow_mgr.join(bounded_deadline(2000)))
+    obs_fast_mgr.destroy()
+    obs_slow_mgr.destroy()
+
+    let fast_st = hub.sink_stats(0) ?? fast_w.stats()
+    let slow_st = hub.sink_stats(1) ?? slow_w.stats()
+    let err_st = hub.sink_stats(2) ?? err_w.stats()
+    let ring_acct = ring.accounting()
+
+    // --- AXIS 1: Business completion & failed-dispatch accounting ---
+    let biz_ok = atomic_load_i64(c_biz_ok, .Acquire)
+    let biz_handoffs = atomic_load_i64(c_biz_handoffs, .Acquire)
+    assert_msg(biz_ok == admitted_jobs, "axis1: biz_ok != admitted_jobs")
+    assert_msg(biz_handoffs == admitted_jobs, "axis1: biz_handoffs != admitted_jobs")
+    assert_msg(admitted_jobs > 0, "axis1: admitted_jobs == 0")
+    assert_msg(failed_dispatches.len() >= 1, "axis1: no failed_dispatches")
+    // Every main-loop attempt is accounted either in admitted_jobs or failed_dispatches (+1 explicit saturation record).
+    assert_msg(admitted_jobs + (failed_dispatches.len() - 1) == total_attempts, "axis1: total attempts mismatch")
+
+    // --- AXIS 2: Resource return, drop counts & reuse timing ---
+    let constructed = atomic_load_i64(c_constructed, .Acquire)
+    let dropped = atomic_load_i64(c_dropped, .Acquire)
+    assert_msg(dropped == constructed, "axis2: dropped != constructed")
+    assert_msg(atomic_load_i64(c_double_drop, .Acquire) == 0, "axis2: double_drop != 0")
+
+    let resource_clean = res_state.with_lock(|mut st| -> bool {
+        return st.parent_pool.live_slots() == 0
+            && st.pool_a.live_slots() == 0
+            && st.pool_b.live_slots() == 0
+            && st.obj_pool.len() == 0
+            && st.root_ledger.used_bytes() == 0
+            && st.ledger_a.used_bytes() == 0
+            && st.ledger_b.used_bytes() == 0
+            && st.stale_handle_checks >= constructed + 3
+            && st.reused_after_drop_ok >= 1
+    }) catch { false }
+    assert_msg(resource_clean, "axis2: resource_clean false")
+
+    // --- AXIS 3: Observation loss (strictly decoupled from resource leaks!) ---
+    assert_msg(ring.is_closed(), "axis3: ring not closed")
+    assert_msg(ring_acct.is_conserved(), "axis3: ring not conserved")
+    assert_msg(ring_acct.dropped_overflow > 0, "axis3: ring dropped_overflow == 0")
+    assert_msg(ring_acct.late_commits_rejected > 0, "axis3: ring late_commits_rejected == 0")
+    assert_msg(shut.in_flight_after_shutdown == 0, "axis3: in_flight_after_shutdown != 0")
+    assert_msg(slow_st.cancelled, "axis3: slow_st not cancelled")
+    assert_msg(slow_st.dropped_events > 0, "axis3: slow_st dropped_events == 0")
+    assert_msg(err_st.cancelled, "axis3: err_st not cancelled")
+    assert_msg(fast_st.dropped_events == 0, "axis3: fast_st dropped_events != 0")
+    assert_msg(fast_view.event_count() == burst_count + total_attempts, "axis3: fast_view count mismatch")
+    assert_msg(!overall_deadline.expired(), "axis3: overall_deadline expired")
+
+    fast_w.drop()
+    slow_w.drop()
+    err_w.drop()
+    drop(move ring)
+    res_state.drop()
+}
+
+// ============================================================================
+// Test 2: Late Last-Lease Release + Reuse Pressure (RFC 0010 R3)
+// ============================================================================
+
+@test("KOV-1917: late last-lease retention is not a leak and blocks slot reuse until quiescence")
+fn test_late_last_lease_retention_vs_leak_and_reuse_pressure() {
+    assert(STRESS_PASS_IS_NOT_FORMAL_PROOF)
+    let overall_deadline = bounded_deadline(8000)
+
+    // Tight capacity-1 parent budget + ObjectPool(cap=1) + MemLedger(64B) + WaitSlotCore.
+    let root_ledger = MemLedger.root("kov1917.late.root", ByteSize.b(64)) catch { assert(false); return }
+    let ledger_a = root_ledger.child("kov1917.late.a", ByteSize.b(64)) catch { assert(false); return }
+    let ledger_b = root_ledger.child("kov1917.late.b", ByteSize.b(64)) catch { assert(false); return }
+    let obj_pool = ObjectPool[SlotRecord].bounded("kov1917.late.slots", 1) catch { assert(false); return }
+
+    let res_state = SharedHandle[SharedResourceState].new(SharedResourceState {
+        parent_pool: PoolMgr.new(64, 1),
+        pool_a: PoolMgr.new(64, 1),
+        pool_b: PoolMgr.new(64, 1),
+        obj_pool: move obj_pool,
+        root_ledger: move root_ledger,
+        ledger_a: move ledger_a,
+        ledger_b: move ledger_b,
+        seq_counter: 0,
+        slot_access_seq: [0, 0, 0, 0],
+        slot_drop_seq: [0, 0, 0, 0],
+        reused_after_drop_ok: 0,
+        stale_handle_checks: 0,
+    })
+
+    let counters = __alloc_state(32)
+    defer __free_state(counters)
+    let c_drops = builtin.lossy_to[usize](counters)
+    let c_double = builtin.lossy_to[usize](counters + 8)
+    let c_biz_done = builtin.lossy_to[usize](counters + 16)
+    let c_late_quiesced = builtin.lossy_to[usize](counters + 24)
+    atomic_store_i64(c_drops, 0, .Relaxed)
+    atomic_store_i64(c_double, 0, .Relaxed)
+    atomic_store_i64(c_biz_done, 0, .Relaxed)
+    atomic_store_i64(c_late_quiesced, 0, .Relaxed)
+
+    let wait_slot = new_wait_slot()
+    defer __free_state(wait_slot)
+    let gen1_wait = WaitIdentity { resource_gen: 1, wait_token: 701, in_flight_op_id: 8001 }
+    let gen2_wait = WaitIdentity { resource_gen: 2, wait_token: 702, in_flight_op_id: 8002 }
+    assert(wait_slot_init(wait_slot, gen1_wait))
+    assert_eq(wait_slot_park(wait_slot, gen1_wait), WAIT_STATE_PARKED)
+
+    let Some(lease1) = try_acquire_stress_lease(res_state, 10, true, c_drops, c_double) else { assert(false); return }
+    let old_handle = lease1.obj_handle
+    let old_gen = old_handle.generation_id()
+    let owner = SharedHandle[StressLease].new(move lease1)
+    let late_lease = owner.clone_handle()
+
+    let lease_holder_mgr = TaskMgr.isolated(1, 2)
+    let holder_entered = Completion.create()
+    let release_late_lease = Completion.create()
+    defer { holder_entered.destroy(); release_late_lease.destroy() }
+
+    let res_for_holder = res_state.clone_handle()
+    assert(lease_holder_mgr.spawn(move || {
+        holder_entered.complete()
+        assert(release_late_lease.wait_until(overall_deadline).is_ok())
+        // Final access by last lease holder BEFORE drop & quiescence!
+        let _ = late_lease.with_lock(|mut l| -> void {
+            let h = l.obj_handle
+            let _ = res_for_holder.with_lock(|mut st| -> void {
+                let rec = st.obj_pool.get_copy(h) catch { SlotRecord { job_id: -1, generation_tag: -1 } }
+                assert_eq(rec.job_id, 10)
+                st.seq_counter += 1
+                let idx = builtin.to[i64](h.slot_index())
+                if idx >= 0 && idx < 4 {
+                    st.slot_access_seq[idx] = st.seq_counter
+                }
+            })
+        })
+        let act = wait_slot_complete_io(wait_slot, gen1_wait)
+        atomic_store_i64(c_late_quiesced, builtin.to[i64](act), .Release)
+        late_lease.drop()
+        res_for_holder.drop()
+    }).is_ok())
+    assert(holder_entered.wait_until(overall_deadline).is_ok())
+
+    // Primary business task reaches terminal state and drops its owner handle.
+    atomic_store_i64(c_biz_done, 1, .Release)
+    owner.drop()
+    assert_eq(wait_slot_settle(wait_slot, gen1_wait, WAIT_STATE_TIMED_OUT), 1)
+
+    // Inject reuse pressure while the late last-lease is STILL live:
+    // Business terminal state == 1, destructor count == 0, temporary retention == 1, leaks == 0!
+    assert_eq(atomic_load_i64(c_biz_done, .Acquire), 1)
+    assert_eq(atomic_load_i64(c_drops, .Acquire), 0)
+    let mut reuse_blocked: i64 = 0
+    for attempt in 0..6 {
+        let reuse_try = try_acquire_stress_lease(res_state, 20 + attempt, false, c_drops, c_double)
+        assert(match reuse_try { None => true, _ => false })
+        assert(!wait_slot_init(wait_slot, gen2_wait))
+        reuse_blocked += 1
+    }
+    assert_eq(reuse_blocked, 6)
+
+    // Confirm temporary retention accounting (NOT a leak while live lease holds the slot).
+    let retained_ok = res_state.with_lock(|mut st| -> bool {
+        return st.parent_pool.live_slots() == 1
+            && st.root_ledger.used_bytes() == 64
+            && st.obj_pool.len() == 1
+            && st.obj_pool.validate(old_handle).is_ok()
+    }) catch { false }
+    assert(retained_ok)
+
+    // Release the late last-lease and wait for full quiescence.
+    release_late_lease.complete()
+    assert(lease_holder_mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(lease_holder_mgr.destroy_checked().is_ok())
+    assert_eq(atomic_load_i64(c_late_quiesced, .Acquire), builtin.to[i64](WAIT_IO_QUIESCED))
+    assert_eq(atomic_load_i64(c_drops, .Acquire), 1)
+
+    // Now slot reuse MUST succeed with a bumped generation, strictly after last_access_seq < last_drop_seq!
+    assert(wait_slot_init(wait_slot, gen2_wait))
+    assert_eq(wait_slot_complete_io(wait_slot, gen2_wait), WAIT_IO_DELIVER)
+    let Some(lease2) = try_acquire_stress_lease(res_state, 30, false, c_drops, c_double) else { assert(false); return }
+    let new_handle = lease2.obj_handle
+    assert_eq(new_handle.slot_index(), old_handle.slot_index())
+    assert(new_handle.generation_id() > old_gen)
+
+    // Old handle MUST be rejected as StaleHandle (ABA protection).
+    let aba_rejected = res_state.with_lock(|mut st| -> bool {
+        let stale = match st.obj_pool.validate(old_handle) { Err(PoolError.StaleHandle) => true, _ => false }
+        let fresh = st.obj_pool.validate(new_handle).is_ok()
+        return stale && fresh && st.reused_after_drop_ok >= 1
+    }) catch { false }
+    assert(aba_rejected)
+
+    drop(move lease2)
+    assert_eq(atomic_load_i64(c_drops, .Acquire), 2)
+    assert_eq(atomic_load_i64(c_double, .Acquire), 0)
+
+    let all_zero = res_state.with_lock(|mut st| -> bool {
+        return st.parent_pool.live_slots() == 0
+            && st.root_ledger.used_bytes() == 0
+            && st.obj_pool.len() == 0
+    }) catch { false }
+    assert(all_zero)
+    res_state.drop()
+}

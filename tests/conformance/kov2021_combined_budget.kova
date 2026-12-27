@@ -1,0 +1,655 @@
+//! KOV-2021 ([P1 · 185]): Library-level combined task, memory, deadline, and queue budget pilot.
+//! RFC 0052 / RFC 0011 R7.
+//!
+//! Combines real stdlib/runtime primitives WITHOUT adding keywords or mutating `std/`:
+//! - `TaskScope` + `TaskMgr` + `SpawnPermit` (structured lifetime & two-phase task admission)
+//! - `LimitMgr` (bounded concurrency cap)
+//! - `Deadline` (monotonic deadline clamping — child never extends/resets parent)
+//! - `MemLedger` + `LedgerQuota` (hierarchical memory budget + single-accounted transfer)
+//! - `Channel` (`SendPermit`) + `ByteBoundedChannel` (`ByteReservation`) (bounded queues)
+//! - `CleanupReserveLedger` (control-path reserved capacity under total exhaustion)
+//!
+//! Verifies:
+//! 1. Independent exhaustion of task count, memory, deadline, and queue capacity + clean
+//!    rollback of every partial multi-resource reservation across all failure orderings.
+//! 2. Single-accounting of shared storage (SharedHandle + MemLedger.transfer_to).
+//! 3. Child deadlines never reset or extend parent deadlines (both runtime spawned child
+//!    inheritance AND library pilot clamping).
+//! 4. Control path (cancel / close_and_poll / join / channel close / cleanup reserve / uncharge)
+//!    still makes forward progress under simultaneous exhaustion of all 4 dimensions.
+//! 5. Existing `TaskScope.poll()` closing behavior preserved (KOV-1964 baseline).
+//! 6. Non-quiescent resources (active task, unresolved SpawnPermit, retained SharedHandle lease,
+//!    active LedgerQuota) never reset accounting to zero.
+
+package tests.conformance.kov2021_combined_budget
+
+import rt.atomic.{atomic_fetch_add_i64, atomic_load_i64, atomic_store_i64}
+import rt.sync.wait_core.{
+    ADMISSION_NORMAL, ADMIT_CLEANUP_RESERVE, ADMIT_OK, ADMIT_OVERLOADED,
+    AdmissionLane, CLEANUP_CANCEL, CLEANUP_IO_DRAIN, CLEANUP_RELEASE,
+    CleanupReserveLedger, cleanup_reserve_admit, cleanup_reserve_release,
+}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{LedgerErr, LedgerQuota, MemLedger, SharedHandle, __alloc_state, __free_state}
+import std.sync.{Channel, Completion, SendPermit, SyncErr}
+import std.sync.byte_channel.{ByteBoundedChannel, ByteChanErr, ByteReservation}
+import std.task.{
+    CleanupDrain, LimitMgr, SpawnErr, SpawnPermit, TaskManager, TaskMgr,
+    TaskScope, deadline, monotonic_now_ns, scope,
+}
+import std.time.{Deadline, Duration}
+
+@no_suspend
+extern "C" fn kova_carrier_yield_once() -> void
+
+fn bounded_deadline(ms: i64) -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + ms * 1_000_000)
+}
+
+// ============================================================================
+// Library-Level Pilot: CombinedBudget & Multi-Resource Atomic Reservation
+// ============================================================================
+
+enum BudgetExhausted {
+    TaskCount,
+    Memory,
+    DeadlineExpired,
+    QueueItemsFull,
+    QueueBytesFull,
+}
+
+// Child deadlines can only tighten (never reset to Deadline.none() or extend past parent).
+@no_suspend
+fn clamp_child_deadline(parent: Deadline, requested: Deadline) -> Deadline {
+    let p = parent.as_ns()
+    let r = requested.as_ns()
+    if p == 0 { return requested }
+    if r == 0 || r > p { return parent }
+    return requested
+}
+
+// Explicit rollback ticket owning a MemLedger byte charge until committed or dropped.
+@unique
+struct MemChargeGuard {
+    ledger: MemLedger,
+    bytes: i64,
+    armed: bool,
+}
+
+impl MemChargeGuard {
+    fn try_charge(ledger: MemLedger, bytes: i64) -> Result[MemChargeGuard, LedgerErr] {
+        let _ = ledger.try_charge(bytes)?
+        return Ok(MemChargeGuard { ledger: ledger.retain(), bytes: bytes, armed: true })
+    }
+
+    fn disarm(mut self) -> i64 {
+        self.armed = false
+        return self.bytes
+    }
+}
+
+impl Drop for MemChargeGuard {
+    fn drop(move self) -> void {
+        let MemChargeGuard { ledger: move ledger, bytes, armed } = move self
+        if armed && bytes > 0 {
+            ledger.uncharge(bytes)
+        }
+        drop(move ledger)
+    }
+}
+
+// Full multi-resource reservation across:
+//   (1) Deadline, (2) TaskScope SpawnPermit, (3) MemLedger charge,
+//   (4) Channel SendPermit, (5) ByteBoundedChannel ByteReservation.
+// Dropping an uncommitted CombinedTicket rolls back EVERY acquired dimension cleanly!
+@unique
+struct CombinedTicket {
+    task_permit: SpawnPermit[i64],
+    mem_guard: MemChargeGuard,
+    queue_permit: SendPermit[i64],
+    byte_res: ByteReservation,
+}
+
+impl Drop for CombinedTicket {
+    fn drop(move self) -> void {
+        let CombinedTicket {
+            task_permit: move tp,
+            mem_guard: move mg,
+            queue_permit: move qp,
+            byte_res: move br,
+        } = move self
+        drop(move br)
+        qp.abort()
+        drop(move mg)
+        drop(move tp)
+    }
+}
+
+// Order A: Deadline -> Task -> Memory -> QueueItems -> QueueBytes
+fn reserve_order_task_mem_queue(
+    task_scope: TaskScope,
+    mem: MemLedger,
+    limit: Deadline,
+    item_q: Channel[i64],
+    byte_q: ByteBoundedChannel[i64],
+    mem_bytes: i64,
+    q_bytes: i64,
+) -> Result[CombinedTicket, BudgetExhausted] {
+    if limit.expired() { return Err(BudgetExhausted.DeadlineExpired) }
+
+    let task_permit = task_scope.try_spawn_permit[i64]() catch {
+        return Err(BudgetExhausted.TaskCount)
+    }
+    let mem_guard = MemChargeGuard.try_charge(mem, mem_bytes) catch {
+        drop(move task_permit)
+        return Err(BudgetExhausted.Memory)
+    }
+    let queue_permit = item_q.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 1_000_000)) catch err {
+        drop(move mem_guard)
+        drop(move task_permit)
+        return match err {
+            SyncErr.Timeout => Err(BudgetExhausted.QueueItemsFull),
+            _ => Err(BudgetExhausted.QueueItemsFull),
+        }
+    }
+    let byte_res = byte_q.try_reserve_bytes(ByteSize.b(builtin.lossy_to[u64](q_bytes))) catch {
+        queue_permit.abort()
+        drop(move mem_guard)
+        drop(move task_permit)
+        return Err(BudgetExhausted.QueueBytesFull)
+    }
+    return Ok(CombinedTicket {
+        task_permit: move task_permit,
+        mem_guard: move mem_guard,
+        queue_permit: move queue_permit,
+        byte_res: move byte_res,
+    })
+}
+
+// Order B: Memory -> QueueBytes -> QueueItems -> Task -> Deadline (tests reverse rollback!)
+fn reserve_order_mem_queue_task_deadline(
+    task_scope: TaskScope,
+    mem: MemLedger,
+    limit: Deadline,
+    item_q: Channel[i64],
+    byte_q: ByteBoundedChannel[i64],
+    mem_bytes: i64,
+    q_bytes: i64,
+) -> Result[CombinedTicket, BudgetExhausted] {
+    let mem_guard = MemChargeGuard.try_charge(mem, mem_bytes) catch {
+        return Err(BudgetExhausted.Memory)
+    }
+    let byte_res = byte_q.try_reserve_bytes(ByteSize.b(builtin.lossy_to[u64](q_bytes))) catch {
+        drop(move mem_guard)
+        return Err(BudgetExhausted.QueueBytesFull)
+    }
+    let queue_permit = item_q.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 1_000_000)) catch {
+        drop(move byte_res)
+        drop(move mem_guard)
+        return Err(BudgetExhausted.QueueItemsFull)
+    }
+    let task_permit = task_scope.try_spawn_permit[i64]() catch {
+        queue_permit.abort()
+        drop(move byte_res)
+        drop(move mem_guard)
+        return Err(BudgetExhausted.TaskCount)
+    }
+    if limit.expired() {
+        drop(move task_permit)
+        queue_permit.abort()
+        drop(move byte_res)
+        drop(move mem_guard)
+        return Err(BudgetExhausted.DeadlineExpired)
+    }
+    return Ok(CombinedTicket {
+        task_permit: move task_permit,
+        mem_guard: move mem_guard,
+        queue_permit: move queue_permit,
+        byte_res: move byte_res,
+    })
+}
+
+// ============================================================================
+// Test 1: Independent Dimension Exhaustion + Atomic Partial Rollback
+// ============================================================================
+
+@test("KOV-2021: exhaust task, memory, deadline, and queue budgets independently with clean rollback")
+fn test_independent_dimension_exhaustion_and_atomic_rollback() {
+    let valid_deadline = bounded_deadline(5000)
+
+    // --- 1a. Exhaust LimitMgr concurrency cap directly ---
+    let lim_inner = TaskMgr.local(2)
+    let lim = LimitMgr.new(lim_inner, 1)
+    assert(lim.spawn(move || {}).is_ok())
+    assert_eq(lim.active_count(), 1)
+    assert(match lim.spawn(move || {}) { Err(SpawnErr.Overloaded) => true, _ => false })
+    assert_eq(lim.rejected_count(), 1)
+    assert(lim.join_all(valid_deadline))
+    assert_eq(lim.active_count(), 0)
+    assert_eq(lim.admitted_count(), 1)
+    lim.destroy()
+
+    // --- 1b. Multi-dimensional rollback across TaskScope, MemLedger, Deadline, Channel, ByteBoundedChannel ---
+    let mgr = TaskMgr.local(1)
+    let task_scope = TaskScope.new(mgr, valid_deadline)
+    let root_mem = MemLedger.root("kov2021.root", ByteSize.b(128)) catch { assert(false); return }
+    let child_mem = root_mem.child("kov2021.child", ByteSize.b(128)) catch { assert(false); return }
+    let item_q = Channel[i64].new(1)
+    let byte_q = ByteBoundedChannel[i64].create(64)
+    defer { item_q.destroy(); byte_q.destroy() }
+
+    // Failure Dimension 1: Memory exhausted AFTER TaskPermit acquired -> TaskPermit rolls back!
+    assert(root_mem.try_charge(128).is_ok())
+    let r_mem = reserve_order_task_mem_queue(task_scope, child_mem, valid_deadline, item_q, byte_q, 64, 32)
+    assert(match r_mem { Err(BudgetExhausted.Memory) => true, _ => false })
+    assert_eq(mgr.active(), 0)
+    assert_eq(child_mem.used_bytes(), 0)
+    assert_eq(byte_q.snapshot().reserved_bytes, 0)
+    root_mem.uncharge(128)
+    assert_eq(root_mem.used_bytes(), 0)
+
+    // Failure Dimension 2: QueueItems full AFTER TaskPermit + MemLedger acquired -> both roll back!
+    let Ok(move hold_item) = item_q.reserve() else { assert(false); return }
+    let r_qitem = reserve_order_task_mem_queue(task_scope, child_mem, valid_deadline, item_q, byte_q, 64, 32)
+    assert(match r_qitem { Err(BudgetExhausted.QueueItemsFull) => true, _ => false })
+    assert_eq(mgr.active(), 0)
+    assert_eq(root_mem.used_bytes(), 0)
+    assert_eq(child_mem.used_bytes(), 0)
+    assert_eq(byte_q.snapshot().reserved_bytes, 0)
+    hold_item.abort()
+
+    // Failure Dimension 3: QueueBytes full AFTER TaskPermit + MemLedger + QueueItems acquired -> all 3 roll back!
+    let hold_bytes = byte_q.try_reserve_bytes(ByteSize.b(64)) catch { assert(false); return }
+    let r_qbyte = reserve_order_task_mem_queue(task_scope, child_mem, valid_deadline, item_q, byte_q, 64, 32)
+    assert(match r_qbyte { Err(BudgetExhausted.QueueBytesFull) => true, _ => false })
+    assert_eq(mgr.active(), 0)
+    assert_eq(root_mem.used_bytes(), 0)
+    assert_eq(child_mem.used_bytes(), 0)
+    assert_eq(byte_q.snapshot().live_reservations, 1) // only hold_bytes remains
+    // Verify item_q permit was rolled back (we can reserve immediately).
+    let Ok(move probe_item) = item_q.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 1_000_000)) else { assert(false); return }
+    probe_item.abort()
+    drop(move hold_bytes)
+    assert_eq(byte_q.snapshot().reserved_bytes, 0)
+
+    // Failure Dimension 4: TaskCount full in reverse order (Mem + ByteQ + ItemQ already acquired) -> all 3 roll back!
+    assert(mgr.spawn(move || {}).is_ok()) // fills the single TaskMgr slot
+    assert_eq(mgr.active(), 1)
+    let r_task = reserve_order_mem_queue_task_deadline(task_scope, child_mem, valid_deadline, item_q, byte_q, 64, 32)
+    assert(match r_task { Err(BudgetExhausted.TaskCount) => true, _ => false })
+    assert_eq(root_mem.used_bytes(), 0)
+    assert_eq(child_mem.used_bytes(), 0)
+    assert_eq(byte_q.snapshot().reserved_bytes, 0)
+    assert_eq(byte_q.snapshot().live_reservations, 0)
+    // Drain the filler task so TaskMgr slot is free again.
+    assert(mgr.join(valid_deadline))
+    assert_eq(mgr.active(), 0)
+
+    // Failure Dimension 5: Deadline expired in reverse order (Mem + ByteQ + ItemQ + Task all acquired!) -> all 4 roll back!
+    let expired = Deadline.at_ns(monotonic_now_ns() - 1_000_000)
+    let r_dead = reserve_order_mem_queue_task_deadline(task_scope, child_mem, expired, item_q, byte_q, 64, 32)
+    assert(match r_dead { Err(BudgetExhausted.DeadlineExpired) => true, _ => false })
+    assert_eq(mgr.active(), 0)
+    assert_eq(root_mem.used_bytes(), 0)
+    assert_eq(child_mem.used_bytes(), 0)
+    assert_eq(byte_q.snapshot().reserved_bytes, 0)
+    assert_eq(byte_q.snapshot().live_reservations, 0)
+
+    // Positive control: with all 4 dimensions healthy, reservation succeeds and commits cleanly!
+    let ticket = reserve_order_task_mem_queue(task_scope, child_mem, valid_deadline, item_q, byte_q, 64, 32) catch {
+        assert(false)
+        return
+    }
+    assert_eq(root_mem.used_bytes(), 64)
+    assert_eq(byte_q.snapshot().reserved_bytes, 32)
+    assert_eq(mgr.active(), 1)
+    // Dropping uncommitted ticket rolls back all 4 dimensions cleanly!
+    drop(move ticket)
+    assert_eq(root_mem.used_bytes(), 0)
+    assert_eq(child_mem.used_bytes(), 0)
+    assert_eq(byte_q.snapshot().reserved_bytes, 0)
+    assert_eq(mgr.active(), 0)
+
+    assert(task_scope.join().is_ok())
+    task_scope.destroy()
+    mgr.destroy()
+    drop(move child_mem)
+    drop(move root_mem)
+}
+
+// ============================================================================
+// Test 2: Shared Storage Is Single-Accounted (No Double Charging)
+// ============================================================================
+
+@unique
+struct LedgerBackedBlock {
+    ledger_a: MemLedger,
+    ledger_b: MemLedger,
+    active_owner: i64, // 0 = ledger_a, 1 = ledger_b
+    bytes: i64,
+    drops_addr: usize,
+}
+
+impl Drop for LedgerBackedBlock {
+    fn drop(move self) -> void {
+        let LedgerBackedBlock {
+            ledger_a: move la,
+            ledger_b: move lb,
+            active_owner,
+            bytes,
+            drops_addr,
+        } = move self
+        if active_owner == 0 {
+            la.uncharge(bytes)
+        } else {
+            lb.uncharge(bytes)
+        }
+        let _ = atomic_fetch_add_i64(drops_addr, 1)
+        drop(move la)
+        drop(move lb)
+    }
+}
+
+@test("KOV-2021: shared storage is single-accounted across clones and sibling ledger transfers")
+fn test_shared_storage_single_accounting_and_transfer() {
+    let root = MemLedger.root("kov2021.shared.root", ByteSize.b(128)) catch { assert(false); return }
+    let child_a = root.child("kov2021.shared.a", ByteSize.b(128)) catch { assert(false); return }
+    let child_b = root.child("kov2021.shared.b", ByteSize.b(128)) catch { assert(false); return }
+
+    let drops_box = __alloc_state(8)
+    defer __free_state(drops_box)
+    let drops_addr = builtin.lossy_to[usize](drops_box)
+    atomic_store_i64(drops_addr, 0, .Relaxed)
+
+    // Charge 64 bytes once under child_a (cascades to root once).
+    assert(child_a.try_charge(64).is_ok())
+    assert_eq(child_a.used_bytes(), 64)
+    assert_eq(child_b.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 64)
+    assert_eq(root.peak_bytes(), 64)
+
+    let shared_owner = SharedHandle[LedgerBackedBlock].new(LedgerBackedBlock {
+        ledger_a: child_a.retain(),
+        ledger_b: child_b.retain(),
+        active_owner: 0,
+        bytes: 64,
+        drops_addr: drops_addr,
+    })
+    // Sharing the same storage via a second handle MUST NOT double-charge root or child_a!
+    let shared_peer = shared_owner.clone_handle()
+    assert_eq(root.used_bytes(), 64)
+    assert_eq(root.peak_bytes(), 64)
+    assert_eq(child_a.used_bytes(), 64)
+
+    // Transfer charge ownership from child_a to sibling child_b:
+    // Shared ancestor (root LCA) MUST remain single-accounted at 64 (peak stays 64, never 128)!
+    assert(child_a.transfer_to(child_b, 64))
+    let _ = shared_owner.with_lock(|mut blk| -> void {
+        blk.active_owner = 1
+    })
+    assert_eq(child_a.used_bytes(), 0)
+    assert_eq(child_b.used_bytes(), 64)
+    assert_eq(root.used_bytes(), 64)
+    assert_eq(root.peak_bytes(), 64)
+
+    // Dropping the first handle keeps storage & accounting alive.
+    shared_owner.drop()
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 0)
+    assert_eq(child_b.used_bytes(), 64)
+    assert_eq(root.used_bytes(), 64)
+
+    // Dropping the last handle uncharges child_b and root back to 0.
+    shared_peer.drop()
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 1)
+    assert_eq(child_a.used_bytes(), 0)
+    assert_eq(child_b.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 0)
+    assert_eq(root.peak_bytes(), 64)
+
+    drop(move child_b)
+    drop(move child_a)
+    drop(move root)
+}
+
+// ============================================================================
+// Test 3: Child Deadlines Never Reset or Extend Parent Deadlines
+// ============================================================================
+
+@test("KOV-2021: child deadlines never reset or extend parent deadlines")
+fn test_child_deadline_never_resets_or_extends_parent() {
+    // 1. Library pilot clamping rules (explicit monotonic clamp across None, longer, shorter).
+    let base = monotonic_now_ns()
+    let parent_d = Deadline.at_ns(base + 500_000_000)
+    let longer_d = Deadline.at_ns(base + 10_000_000_000)
+    let shorter_d = Deadline.at_ns(base + 100_000_000)
+
+    assert_eq(clamp_child_deadline(parent_d, Deadline.none()).as_ns(), parent_d.as_ns())
+    assert_eq(clamp_child_deadline(parent_d, longer_d).as_ns(), parent_d.as_ns())
+    assert_eq(clamp_child_deadline(parent_d, shorter_d).as_ns(), shorter_d.as_ns())
+    assert_eq(clamp_child_deadline(Deadline.none(), longer_d).as_ns(), longer_d.as_ns())
+
+    // 2. Real runtime child-task TaskScope deadline inheritance:
+    //    Child spawned inside parent_short scope requests child_long (10s) AND Deadline.none();
+    //    BOTH MUST clamp to parent_short (~80ms) and NEVER wait 10s!
+    let mgr = TaskMgr.isolated(2, 8)
+    defer mgr.destroy()
+    let block_ch = Channel[i64].new(1)
+    defer block_ch.destroy()
+
+    let parent_short = Deadline.after(Duration.from_ms(80))
+    let child_long = Deadline.after(Duration.from_secs(10))
+    let child_obs_box = __alloc_state(16)
+    defer __free_state(child_obs_box)
+    let c_inherited_ns = builtin.lossy_to[usize](child_obs_box)
+    let c_inner_timed_out = builtin.lossy_to[usize](child_obs_box + 8)
+    atomic_store_i64(c_inherited_ns, 0, .Relaxed)
+    atomic_store_i64(c_inner_timed_out, 0, .Relaxed)
+
+    let t0 = monotonic_now_ns()
+    let outer_res = scope[void](mgr, parent_short, |outer_scope| {
+        assert(outer_scope.spawn(move || {
+            let inherited = deadline() ?? Deadline.none()
+            atomic_store_i64(c_inherited_ns, inherited.as_ns(), .Release)
+            // Attempt to extend with child_long (10s): must still time out at parent_short!
+            let inner = scope[void](mgr, child_long, |inner_scope| {
+                let _ = inner_scope.spawn(move || {
+                    let _ = block_ch.recv()
+                })
+            })
+            if match inner { Err(SpawnErr.TimedOut) => true, _ => false } {
+                atomic_store_i64(c_inner_timed_out, 1, .Release)
+            }
+            // Attempt to reset with Deadline.none() after expiry: must reject immediately!
+            let inner_none = scope[void](mgr, Deadline.none(), |_s| {})
+            assert(inner_none.is_err())
+        }).is_ok())
+    })
+    let elapsed_ms = (monotonic_now_ns() - t0) / 1_000_000
+    assert(match outer_res { Err(SpawnErr.TimedOut) => true, _ => false })
+    assert_eq(atomic_load_i64(c_inherited_ns, .Acquire), parent_short.as_ns())
+    assert_eq(atomic_load_i64(c_inner_timed_out, .Acquire), 1)
+    // Must complete far below the 10,000ms child_long request!
+    assert(elapsed_ms < 3000)
+}
+
+// ============================================================================
+// Test 4: Control Path Progress Under Simultaneous 4-Dimension Exhaustion
+// ============================================================================
+
+@test("KOV-2021: control path makes progress when task, memory, deadline, and queue are all exhausted")
+fn test_control_path_progress_under_total_exhaustion() {
+    let cleanup_deadline = bounded_deadline(5000)
+
+    let mgr = TaskMgr.isolated(2, 2)
+    let task_scope = TaskScope.new(mgr, cleanup_deadline)
+    let root_mem = MemLedger.root("kov2021.ctrl.root", ByteSize.b(64)) catch { assert(false); return }
+    let item_q = Channel[i64].new(1)
+    let byte_q = ByteBoundedChannel[i64].create(32)
+
+    let reserve_ledger = __alloc_state(builtin.size_of[CleanupReserveLedger]())
+    defer __free_state(reserve_ledger)
+    let lane1 = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe {
+        ptr_store[CleanupReserveLedger](reserve_ledger, 0, CleanupReserveLedger {
+            lanes: [lane1, lane1, lane1, lane1],
+        })
+    }
+
+    // Exhaust ALL 4 dimensions simultaneously:
+    // 1. Task count (2/2 occupied, blocked on item_q.recv / wake)
+    let wake_q = Channel[i64].new(1)
+    let started = __alloc_state(8)
+    defer __free_state(started)
+    let started_addr = builtin.lossy_to[usize](started)
+    atomic_store_i64(started_addr, 0, .Relaxed)
+    assert(task_scope.spawn(move || {
+        let _ = atomic_fetch_add_i64(started_addr, 1)
+        let _ = wake_q.recv()
+    }).is_ok())
+    assert(task_scope.spawn(move || {
+        let _ = atomic_fetch_add_i64(started_addr, 1)
+        let _ = wake_q.recv()
+    }).is_ok())
+    while atomic_load_i64(started_addr, .Acquire) < 2 {
+        assert(!cleanup_deadline.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+    assert(match task_scope.spawn(move || {}) { Err(SpawnErr.Overloaded) => true, _ => false })
+    assert_eq(cleanup_reserve_admit(reserve_ledger, ADMISSION_NORMAL), ADMIT_OK)
+    assert_eq(cleanup_reserve_admit(reserve_ledger, ADMISSION_NORMAL), ADMIT_OVERLOADED)
+
+    // 2. Memory (64/64 hard limit reached)
+    assert(root_mem.try_charge(64).is_ok())
+    assert(match root_mem.try_charge(1) { Err(LedgerErr.HardLimitExceeded) => true, _ => false })
+
+    // 3. Queue items (1/1 full) & Queue bytes (32/32 full)
+    assert(item_q.send(1).is_ok())
+    assert(match item_q.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 1_000_000)) {
+        Err(SyncErr.Timeout) => true,
+        _ => false,
+    })
+    let held_br = byte_q.try_reserve_bytes(ByteSize.b(32)) catch { assert(false); return }
+    assert(match byte_q.try_reserve_bytes(ByteSize.b(1)) { Err(ByteChanErr.OverByteQuota(_)) => true, _ => false })
+
+    // 4. Expired deadline
+    let expired = Deadline.at_ns(monotonic_now_ns() - 1_000_000)
+    assert(expired.expired())
+
+    // NOW execute the FULL control path under total exhaustion:
+    // cancel -> close_and_poll -> join -> channel close -> release memory & queue -> drain_until!
+    assert_eq(cleanup_reserve_admit(reserve_ledger, CLEANUP_CANCEL), ADMIT_CLEANUP_RESERVE)
+    task_scope.cancel()
+    assert(!task_scope.close_and_poll() || task_scope.close_and_poll()) // non-blocking close_and_poll never stalls
+    assert(cleanup_reserve_release(reserve_ledger, CLEANUP_CANCEL))
+
+    assert_eq(cleanup_reserve_admit(reserve_ledger, CLEANUP_IO_DRAIN), ADMIT_CLEANUP_RESERVE)
+    assert(match task_scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
+    assert(task_scope.close_and_poll())
+    task_scope.destroy()
+    assert(cleanup_reserve_release(reserve_ledger, CLEANUP_IO_DRAIN))
+
+    assert_eq(cleanup_reserve_admit(reserve_ledger, CLEANUP_RELEASE), ADMIT_CLEANUP_RESERVE)
+    drop(move held_br)
+    root_mem.uncharge(64)
+    wake_q.destroy()
+    item_q.destroy()
+    byte_q.destroy()
+    assert(cleanup_reserve_release(reserve_ledger, CLEANUP_RELEASE))
+    assert(cleanup_reserve_release(reserve_ledger, ADMISSION_NORMAL))
+
+    assert_eq(root_mem.used_bytes(), 0)
+    assert(mgr.drain_until(cleanup_deadline) == Ok(CleanupDrain.Drained))
+    assert(mgr.destroy_checked().is_ok())
+    drop(move root_mem)
+}
+
+// ============================================================================
+// Test 5: Legacy poll Preserved + Non-Quiescent Resources Never Reset to Zero
+// ============================================================================
+
+@test("KOV-2021: legacy TaskScope.poll preserved and non-quiescent resources never zero accounting")
+fn test_legacy_poll_preserved_and_non_quiescent_never_zeros() {
+    let valid_deadline = bounded_deadline(5000)
+
+    // 1. Preserve legacy TaskScope.poll() behavior (permanently closes admission even when empty,
+    //    and reports false while a SpawnPermit or active child is unresolved).
+    let mgr_poll = TaskMgr.local(4)
+    let s_empty = TaskScope.new(mgr_poll, valid_deadline)
+    assert(s_empty.poll())
+    assert(match s_empty.spawn(move || {}) { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert(s_empty.join().is_ok())
+    s_empty.destroy()
+
+    let s_permit = TaskScope.new(mgr_poll, valid_deadline)
+    let unresolved = s_permit.try_spawn_permit[i64]() catch { assert(false); return }
+    assert(!s_permit.poll())
+    assert(!s_permit.close_and_poll())
+    assert(match s_permit.join() { Err(SpawnErr.UnresolvedPermit) => true, _ => false })
+    // Unresolved permit keeps manager active > 0 (never zeros prematurely!).
+    assert_eq(mgr_poll.active(), 1)
+    drop(move unresolved)
+    assert(s_permit.close_and_poll())
+    assert(s_permit.join().is_ok())
+    s_permit.destroy()
+    assert_eq(mgr_poll.active(), 0)
+    mgr_poll.destroy()
+
+    // 2. Non-quiescent memory & quota leases NEVER reset accounting to zero until final release.
+    let root = MemLedger.root("kov2021.quiesce.root", ByteSize.b(256)) catch { assert(false); return }
+    let child = root.child("kov2021.quiesce.child", ByteSize.b(256)) catch { assert(false); return }
+    let mut quota = child.quota_with_quantum(ByteSize.b(64)) catch { assert(false); return }
+    assert(quota.try_acquire(64).is_ok())
+    let transferred = quota.transfer_out(64) catch { assert(false); return }
+    assert_eq(transferred, 64)
+    // Dropping/flushing the quota after transfer_out MUST NOT zero root/child while recipient holds the charge!
+    assert_eq(quota.release_all(), 0)
+    drop(move quota)
+    assert_eq(child.used_bytes(), 64)
+    assert_eq(root.used_bytes(), 64)
+
+    // Wrap the transferred charge in a SharedHandle retained across a live worker task.
+    let drops_box = __alloc_state(8)
+    defer __free_state(drops_box)
+    let drops_addr = builtin.lossy_to[usize](drops_box)
+    atomic_store_i64(drops_addr, 0, .Relaxed)
+
+    let blk = SharedHandle[LedgerBackedBlock].new(LedgerBackedBlock {
+        ledger_a: child.retain(),
+        ledger_b: child.retain(),
+        active_owner: 0,
+        bytes: 64,
+        drops_addr: drops_addr,
+    })
+    let worker_blk = blk.clone_handle()
+    let lim = LimitMgr.new(TaskMgr.isolated(1, 2), 1)
+    let entered = Completion.create()
+    let release_worker = Completion.create()
+    defer { entered.destroy(); release_worker.destroy() }
+
+    assert(lim.spawn(move || {
+        entered.complete()
+        assert(release_worker.wait_until(valid_deadline).is_ok())
+        worker_blk.drop()
+    }).is_ok())
+    assert(entered.wait_until(valid_deadline).is_ok())
+
+    // Drop caller handle while worker is still non-quiescent:
+    // Both LimitMgr active_count and MemLedger used_bytes MUST stay non-zero!
+    blk.drop()
+    assert_eq(lim.active_count(), 1)
+    assert_eq(child.used_bytes(), 64)
+    assert_eq(root.used_bytes(), 64)
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 0)
+
+    // Allow worker to finish and quiesce -> NOW accounting reaches 0 cleanly!
+    release_worker.complete()
+    assert(lim.join_all(valid_deadline))
+    assert_eq(lim.active_count(), 0)
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 1)
+    assert_eq(child.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 0)
+
+    lim.destroy()
+    drop(move child)
+    drop(move root)
+}

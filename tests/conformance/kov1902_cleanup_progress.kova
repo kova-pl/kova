@@ -1,0 +1,1014 @@
+//! KOV-1902 ([P0 · 76]): Cleanup progress under full wait queues and diagnostic failure.
+//! RFC 0052 / RFC 0010 R3 / RFC 0011.
+//!
+//! Covers:
+//! 1. Full wait queues + competing PoolMgr parent budget (KOV-1900) + failing/slow OBS
+//!    exporters (KOV-1882) + overflowing tiny ObsEventRing (KOV-1881) + CleanupReserveLedger
+//!    control-path reserved capacity: admission, rejection, stall, recovery, bounded shutdown.
+//! 2. Explicit 4-class stall classification (for KOV-2022 / 186):
+//!    (a) NoCooperationPoint, (b) BlockedExternalFfi, (c) QueueOrResourceWait,
+//!    (d) InsufficientCleanupCapacity — NEVER treating timeout as safe termination.
+//! 3. Catching a single Canceled result does NOT clear task cancellation at the next checkpoint.
+//! 4. Waiter timeout + late completion + keepalive before slot reuse across BOTH paths:
+//!    parent-scope-dependent vs transferred/handed-off completion owner (`Pending` never
+//!    prematurely releases loans or slots).
+//! 5. Simultaneous primary operation failure + cleanup failure preserving primary cause +
+//!    observable secondary cause / truncation marker without allocating error trees on the
+//!    normal path.
+
+package tests.conformance.kov1902_cleanup_progress
+
+import rt.atomic.{atomic_fetch_add_i64, atomic_load_i64, atomic_store_i64}
+import rt.sched.core.{
+    SCHED_RUNNABLE, TASK_MODE_STACKFUL, UnifiedSchedCore, UnifiedTaskDesc,
+    unified_sched_init, unified_sched_poll_next, unified_sched_submit,
+}
+import rt.sync.wait_core.{
+    ADMISSION_NORMAL, ADMIT_CLEANUP_RESERVE, ADMIT_OK, ADMIT_OVERLOADED,
+    AdmissionLane, CLEANUP_CANCEL, CLEANUP_IO_DRAIN, CLEANUP_RELEASE,
+    CleanupReserveLedger, WAIT_IO_DELIVER, WAIT_IO_QUIESCED, WAIT_STATE_EMPTY,
+    WAIT_STATE_PARKED, WAIT_STATE_TIMED_OUT, WaitIdentity, WaitSlotCore,
+    WaitSlotData, cleanup_reserve_admit, cleanup_reserve_release,
+    wait_slot_complete_io, wait_slot_init, wait_slot_park, wait_slot_settle,
+    wait_slot_state,
+}
+import std.err.{AnyError}
+import std.io.{Reactor}
+import std.mem.{PoolMgr, SharedHandle, __alloc_state, __free_state}
+import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy}
+import std.obs.exporter.{
+    BoundedFlushReport, FlushReason, IsolatedObsHub, ObsExportErr, ObsExporter,
+    ObsOverflowPolicy, ObsPipeline, flush_preserving_result,
+    forced_termination_flush_report,
+}
+import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
+import std.sync.{Channel, Completion, SyncErr, TryRecv}
+import std.task.{
+    CleanupDrain, DrainErr, SpawnErr, TaskMgr, TaskScope, cancel_current,
+    is_canceled, monotonic_now_ns, scope, with_cancel_shield,
+}
+import std.time.{Deadline, Duration}
+
+@no_suspend
+extern "C" fn kova_carrier_yield_once() -> void
+
+@no_suspend
+fn now_u64() -> u64 {
+    let raw = monotonic_now_ns()
+    return if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
+}
+
+@no_suspend
+fn yield_delay_ns(duration_ns: u64) -> void {
+    let until = now_u64().saturating_add(duration_ns)
+    while now_u64() < until {
+        unsafe { kova_carrier_yield_once() }
+    }
+}
+
+fn bounded_deadline(ms: i64) -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + ms * 1_000_000)
+}
+
+// ============================================================================
+// Faulty / Slow OBS Sinks (reusing KOV-1882 ObsExporter contract cleanly)
+// ============================================================================
+
+@unique
+struct SlowSinkCounters {
+    delay_ns: u64,
+    batches_seen: u64,
+    events_seen: u64,
+}
+
+@unique
+struct SlowYieldExporter {
+    state: SharedHandle[SlowSinkCounters],
+}
+
+impl SlowYieldExporter {
+    fn new(delay_ns: u64) -> SlowYieldExporter {
+        return SlowYieldExporter {
+            state: SharedHandle[SlowSinkCounters].new(SlowSinkCounters {
+                delay_ns: delay_ns,
+                batches_seen: 0,
+                events_seen: 0,
+            }),
+        }
+    }
+
+    fn clone_handle(self) -> SlowYieldExporter {
+        return SlowYieldExporter { state: self.state.clone_handle() }
+    }
+}
+
+impl ObsExporter for SlowYieldExporter {
+    @no_suspend
+    fn name(self) -> String { return "kov1902.slow_yield_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let delay = self.state.with_lock(|mut s| -> u64 { return s.delay_ns }) catch { 0 }
+        if delay > 0 {
+            yield_delay_ns(delay)
+        }
+        let n = builtin.lossy_to[u64](batch.records.len())
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.batches_seen = s.batches_seen.wrapping_add(1)
+            s.events_seen = s.events_seen.wrapping_add(n)
+        })
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+impl Drop for SlowYieldExporter {
+    fn drop(move self) -> void {
+        let SlowYieldExporter { state: move st } = move self
+        st.drop()
+    }
+}
+
+@unique
+struct ErrorSinkCounters {
+    attempts: u64,
+    flush_attempts: u64,
+}
+
+@unique
+struct AlwaysErrorExporter {
+    state: SharedHandle[ErrorSinkCounters],
+}
+
+impl AlwaysErrorExporter {
+    fn new() -> AlwaysErrorExporter {
+        return AlwaysErrorExporter {
+            state: SharedHandle[ErrorSinkCounters].new(ErrorSinkCounters {
+                attempts: 0,
+                flush_attempts: 0,
+            }),
+        }
+    }
+
+    fn clone_handle(self) -> AlwaysErrorExporter {
+        return AlwaysErrorExporter { state: self.state.clone_handle() }
+    }
+
+    fn attempts(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.attempts }) catch { 0 }
+    }
+}
+
+impl ObsExporter for AlwaysErrorExporter {
+    @no_suspend
+    fn name(self) -> String { return "kov1902.always_error_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.attempts = s.attempts.wrapping_add(1)
+        })
+        return Err(ObsExportErr.IoFailed)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.IoFailed)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.flush_attempts = s.flush_attempts.wrapping_add(1)
+        })
+        return Err(ObsExportErr.FlushFailed)
+    }
+}
+
+impl Drop for AlwaysErrorExporter {
+    fn drop(move self) -> void {
+        let AlwaysErrorExporter { state: move st } = move self
+        st.drop()
+    }
+}
+
+// ============================================================================
+// Budget + Tracked Slot Helpers (reusing KOV-1900 PoolMgr pattern)
+// ============================================================================
+
+@unique
+struct TrackedParcel {
+    id: i64,
+    drops_addr: usize,
+}
+
+impl Drop for TrackedParcel {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_i64(self.drops_addr, 1)
+    }
+}
+
+@unique
+struct SlotPin {
+    pool: PoolMgr,
+    slot: i64,
+    drops_addr: usize,
+}
+
+impl Drop for SlotPin {
+    fn drop(move self) -> void {
+        assert(self.pool.free_slot(self.slot))
+        let _ = atomic_fetch_add_i64(self.drops_addr, 1)
+    }
+}
+
+struct BudgetPair {
+    token: i64,
+    slot: i64,
+}
+
+fn acquire_budget_slot(parent: PoolMgr, child: PoolMgr) -> Option[BudgetPair] {
+    let token = parent.alloc_slot()
+    if token == 0 { return None }
+    let slot = child.alloc_slot()
+    if slot == 0 {
+        assert(parent.free_slot(token))
+        return None
+    }
+    return Some(BudgetPair { token: token, slot: slot })
+}
+
+fn release_budget_slot(parent: PoolMgr, child: PoolMgr, pair: BudgetPair) -> void {
+    assert(child.free_slot(pair.slot))
+    assert(parent.free_slot(pair.token))
+}
+
+fn new_wait_slot() -> i64 {
+    let slot = __alloc_state(builtin.size_of[WaitSlotCore]())
+    unsafe {
+        ptr_store[WaitSlotCore](slot, 0, WaitSlotCore {
+            gate: 0,
+            padding: 0,
+            data: WaitSlotData {
+                identity: WaitIdentity { resource_gen: 0, wait_token: 0, in_flight_op_id: 0 },
+                state: WAIT_STATE_EMPTY,
+                backend_pending: 0,
+            },
+        })
+    }
+    return slot
+}
+
+fn make_ring_rec(id: u32, ts: u64) -> ObsEventRecord {
+    return ObsEventRecord.empty(ObsEventKind.Span, 92, id, TaskId.from_parts(id, 1), ts)
+}
+
+// ============================================================================
+// Test 1: Full Wait Queues + Faulty OBS Exporters + Control-Path Reserve
+// ============================================================================
+
+@test("KOV-1902: full queues and faulty OBS sinks never block cleanup reserve or bounded shutdown")
+fn test_full_queue_faulty_obs_and_cleanup_reserve_progress() {
+    let test_deadline = bounded_deadline(8000)
+
+    // Parent/child pool budget matching KOV-1900.
+    let parent_budget = PoolMgr.new(64, 2)
+    let pool_a = PoolMgr.new(64, 2)
+    let pool_b = PoolMgr.new(64, 2)
+    defer parent_budget.destroy()
+    defer pool_a.destroy()
+    defer pool_b.destroy()
+
+    // Control-path reserved capacity ledger (separate lanes from ADMISSION_NORMAL).
+    let reserve_ledger = __alloc_state(builtin.size_of[CleanupReserveLedger]())
+    defer __free_state(reserve_ledger)
+    let normal_lane = AdmissionLane { limit: 2, inflight: 0 }
+    let cancel_lane = AdmissionLane { limit: 1, inflight: 0 }
+    let drain_lane = AdmissionLane { limit: 1, inflight: 0 }
+    let release_lane = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe {
+        ptr_store[CleanupReserveLedger](reserve_ledger, 0, CleanupReserveLedger {
+            lanes: [normal_lane, cancel_lane, drain_lane, release_lane],
+        })
+    }
+
+    // Reused KOV-1882 IsolatedObsHub with fast, slow/yielding, and always-erroring sinks,
+    // plus tiny overflowing KOV-1881 ObsEventRing (cap=4).
+    let fast_sink = SimLedgerSink.new()
+    let fast_view = fast_sink.clone_handle()
+    let slow_sink = SlowYieldExporter.new(8_000_000) // 8ms yielding delay
+    let err_sink = AlwaysErrorExporter.new()
+    let err_view = err_sink.clone_handle()
+
+    let mut hub = IsolatedObsHub.new(8)
+    let fast_w = hub.add_sink(fast_sink.into_exporter(), 32, ObsOverflowPolicy.DropNewest)
+    let slow_w = hub.add_sink(move slow_sink, 2, ObsOverflowPolicy.DropOldest)
+    let err_w = hub.add_sink(move err_sink, 3, ObsOverflowPolicy.DropNewest)
+
+    // Isolate slow sink on its own manager so its delay never impacts peer carriers.
+    let fast_obs_mgr = TaskMgr.isolated(2, 0)
+    let slow_obs_mgr = TaskMgr.isolated(1, 0)
+    let fw = fast_w.clone_handle()
+    let sw = slow_w.clone_handle()
+    let ew = err_w.clone_handle()
+    assert(fast_obs_mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok())
+    assert(fast_obs_mgr.spawn(move || { ew.run_worker_loop(4); ew.drop() }).is_ok())
+    assert(slow_obs_mgr.spawn(move || { sw.run_worker_loop(1); sw.drop() }).is_ok())
+
+    let mut ring = ObsEventRing.new(4, RingOverflowPolicy.KeepNewest)
+    let tid = TaskId.from_parts(1902, 1)
+
+    // Fill bounded wait queue (cap=2) and competing pool budget (cap=2) + normal reserve lane (cap=2).
+    let drops_box = __alloc_state(8)
+    defer __free_state(drops_box)
+    let drops_addr = builtin.lossy_to[usize](drops_box)
+    atomic_store_i64(drops_addr, 0, .Relaxed)
+
+    let queue = Channel[TrackedParcel].new(2)
+    defer queue.destroy()
+
+    let Some(b1) = acquire_budget_slot(parent_budget, pool_a) else { assert(false); return }
+    assert_eq(cleanup_reserve_admit(reserve_ledger, ADMISSION_NORMAL), ADMIT_OK)
+    let Ok(move qp1) = queue.reserve_deadline(bounded_deadline(500)) else { assert(false); return }
+    qp1.send(TrackedParcel { id: 1, drops_addr: drops_addr })
+
+    let Some(b2) = acquire_budget_slot(parent_budget, pool_b) else { assert(false); return }
+    assert_eq(cleanup_reserve_admit(reserve_ledger, ADMISSION_NORMAL), ADMIT_OK)
+    let Ok(move qp2) = queue.reserve_deadline(bounded_deadline(500)) else { assert(false); return }
+    qp2.send(TrackedParcel { id: 2, drops_addr: drops_addr })
+
+    // Verify REJECTION across all saturated dimensions while emitting burst OBS events.
+    assert(match acquire_budget_slot(parent_budget, pool_a) { None => true, _ => false })
+    assert_eq(cleanup_reserve_admit(reserve_ledger, ADMISSION_NORMAL), ADMIT_OVERLOADED)
+
+    let rejected_parcel = TrackedParcel { id: 3, drops_addr: drops_addr }
+    let full_res = queue.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 2_000_000))
+    assert(match full_res { Err(SyncErr.Timeout) => true, _ => false })
+    // Unadmitted parcel remains owned by caller (not dropped yet).
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 0)
+    assert_eq(rejected_parcel.id, 3)
+
+    // Overflow tiny diagnostic ring + flood hub with slow/failing sinks.
+    let mut seq: u64 = 1
+    while seq <= 16 {
+        let ev = ObsEventRecord.boundary_event(
+            1902, tid, BoundaryOp.Io, "queue.full", "reject", seq, 0, builtin.bitcast[i64](seq), seq * 100,
+        )
+        let _ = hub.emit(ev)
+        let _ = ring.publish_on_worker(builtin.truncate[u32](seq % 2), make_ring_rec(builtin.truncate[u32](seq), seq * 100))
+        seq += 1
+    }
+
+    // Fill worker manager (max_tasks=2) and observe SpawnErr.Overloaded + cancellation recovery.
+    let work_mgr = TaskMgr.isolated(2, 2)
+    let gate = Completion.create()
+    defer gate.destroy()
+    let started_box = __alloc_state(8)
+    defer __free_state(started_box)
+    let started_addr = builtin.lossy_to[usize](started_box)
+    atomic_store_i64(started_addr, 0, .Relaxed)
+
+    let work_scope = TaskScope.new(work_mgr, test_deadline)
+    assert(work_scope.spawn(move || {
+        let _ = atomic_fetch_add_i64(started_addr, 1)
+        let _ = gate.wait()
+    }).is_ok())
+    assert(work_scope.spawn(move || {
+        let _ = atomic_fetch_add_i64(started_addr, 1)
+        let _ = gate.wait()
+    }).is_ok())
+    // 3rd spawn MUST be rejected with Overloaded while 2 tasks occupy max_tasks=2.
+    assert(match work_scope.spawn(move || {}) { Err(SpawnErr.Overloaded) => true, _ => false })
+
+    // Wait cooperatively (yielding) for both workers to enter their wait.
+    while atomic_load_i64(started_addr, .Acquire) < 2 {
+        assert(!test_deadline.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+
+    // Even with ADMISSION_NORMAL exhausted AND slow/failing OBS sinks AND full ring,
+    // control-path reserved lanes (CANCEL, IO_DRAIN, RELEASE) MUST admit & execute cleanup!
+    assert_eq(cleanup_reserve_admit(reserve_ledger, CLEANUP_CANCEL), ADMIT_CLEANUP_RESERVE)
+    work_scope.cancel()
+    assert(cleanup_reserve_release(reserve_ledger, CLEANUP_CANCEL))
+
+    assert_eq(cleanup_reserve_admit(reserve_ledger, CLEANUP_IO_DRAIN), ADMIT_CLEANUP_RESERVE)
+    let join_res = work_scope.join()
+    assert(match join_res { Err(SpawnErr.Canceled) => true, _ => false })
+    assert(cleanup_reserve_release(reserve_ledger, CLEANUP_IO_DRAIN))
+    work_scope.destroy()
+
+    // Release queued items & parent/child budget slots via CLEANUP_RELEASE reserve lane.
+    assert_eq(cleanup_reserve_admit(reserve_ledger, CLEANUP_RELEASE), ADMIT_CLEANUP_RESERVE)
+    let Some(move r1) = queue.try_recv() else { assert(false); return }
+    let Some(move r2) = queue.try_recv() else { assert(false); return }
+    drop(move r1)
+    drop(move r2)
+    drop(move rejected_parcel)
+    release_budget_slot(parent_budget, pool_a, b1)
+    release_budget_slot(parent_budget, pool_b, b2)
+    assert(cleanup_reserve_release(reserve_ledger, CLEANUP_RELEASE))
+
+    // Normal admission recovers after releasing normal slots.
+    assert(cleanup_reserve_release(reserve_ledger, ADMISSION_NORMAL))
+    assert(cleanup_reserve_release(reserve_ledger, ADMISSION_NORMAL))
+    assert_eq(cleanup_reserve_admit(reserve_ledger, ADMISSION_NORMAL), ADMIT_OK)
+    assert(cleanup_reserve_release(reserve_ledger, ADMISSION_NORMAL))
+
+    // Recovery check: new task & budget slot succeed after drain.
+    let Some(recovered) = acquire_budget_slot(parent_budget, pool_a) else { assert(false); return }
+    release_budget_slot(parent_budget, pool_a, recovered)
+    assert(work_mgr.spawn(move || {}).is_ok())
+    assert(work_mgr.drain_until(test_deadline) == Ok(CleanupDrain.Drained))
+    assert(work_mgr.destroy_checked().is_ok())
+
+    // Cancel slow OBS sink, shut down ring & hub with explicit bounded deadlines, join OBS workers BEFORE assertions.
+    let _ = hub.cancel_sink(1)
+    let ring_acct = ring.shutdown()
+    let shut = hub.shutdown_with_timeout(200_000_000)
+    assert(fast_obs_mgr.join(bounded_deadline(2000)))
+    assert(slow_obs_mgr.join(bounded_deadline(2000)))
+    fast_obs_mgr.destroy()
+    slow_obs_mgr.destroy()
+
+    let fast_st = hub.sink_stats(0) ?? fast_w.stats()
+    let slow_st = hub.sink_stats(1) ?? slow_w.stats()
+    let err_st = hub.sink_stats(2) ?? err_w.stats()
+
+    assert(!test_deadline.expired())
+    assert_eq(parent_budget.live_slots(), 0)
+    assert_eq(pool_a.live_slots(), 0)
+    assert_eq(pool_b.live_slots(), 0)
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 3)
+    assert(ring_acct.is_conserved())
+    assert_eq(ring_acct.produced, 16)
+    assert_eq(ring_acct.dropped_overflow, 12)
+    assert_eq(shut.in_flight_after_shutdown, 0)
+    assert_eq(fast_st.dropped_events, 0)
+    assert_eq(fast_st.exported_events, 16)
+    assert_eq(fast_view.event_count(), 16)
+    assert(slow_st.cancelled)
+    assert(slow_st.dropped_events > 0)
+    assert(err_view.attempts() > 0)
+    assert(err_st.error_count > 0)
+
+    fast_w.drop()
+    slow_w.drop()
+    err_w.drop()
+    drop(move ring)
+}
+
+// ============================================================================
+// Test 2: 4-Class Stall Distinction (No Timeout == Safe Termination!)
+// ============================================================================
+
+enum StallClass {
+    NoCooperationPoint,
+    BlockedExternalFfi,
+    QueueOrResourceWait,
+    InsufficientCleanupCapacity,
+}
+
+struct StallObservation {
+    class_id: i64,
+    timeout_means_safe_stop: bool,
+    still_active_on_timeout: bool,
+    recovered_after_unblock: bool,
+}
+
+fn stall_class_id(kind: StallClass) -> i64 {
+    return match kind {
+        StallClass.NoCooperationPoint => 1,
+        StallClass.BlockedExternalFfi => 2,
+        StallClass.QueueOrResourceWait => 3,
+        StallClass.InsufficientCleanupCapacity => 4,
+    }
+}
+
+@no_suspend
+fn non_cooperative_loop(entered_addr: usize, release_addr: usize) -> i64 {
+    // Deliberately has NO yield/suspension/cancellation checkpoint (modeled CPU spin).
+    // Bounded by the harness's external atomic release_addr so the test never hangs.
+    atomic_store_i64(entered_addr, 1, .Release)
+    let mut spins: i64 = 0
+    while atomic_load_i64(release_addr, .Acquire) == 0 {
+        spins = spins.wrapping_add(1)
+    }
+    return spins
+}
+
+@no_suspend
+fn simulated_blocking_external_ffi(entered_addr: usize, release_addr: usize) -> i64 {
+    // Runs on TaskMgr.offload_cpu's dedicated OS thread pool (blocking external FFI model).
+    atomic_store_i64(entered_addr, 1, .Release)
+    while atomic_load_i64(release_addr, .Acquire) == 0 {
+        unsafe { kova_carrier_yield_once() }
+    }
+    return 77
+}
+
+fn sched_task(id: u64, is_cleanup: u8) -> UnifiedTaskDesc {
+    return UnifiedTaskDesc {
+        task_id_gen: id,
+        entry_or_frame_ptr: 0,
+        mode: TASK_MODE_STACKFUL,
+        is_cleanup: is_cleanup,
+        pad0: 0,
+        site_id: 0,
+        state: SCHED_RUNNABLE,
+        pad1: 0,
+    }
+}
+
+@test("KOV-1902: distinguish no-coop, blocked-FFI, queue-wait, and insufficient cleanup capacity")
+fn test_four_stall_classes_and_timeout_is_not_termination() {
+    let overall_deadline = bounded_deadline(8000)
+
+    // --- Class (a): No yield/cooperation point ---
+    let a_entered_box = __alloc_state(8)
+    let a_release_box = __alloc_state(8)
+    defer { __free_state(a_entered_box); __free_state(a_release_box) }
+    let a_entered = builtin.lossy_to[usize](a_entered_box)
+    let a_release = builtin.lossy_to[usize](a_release_box)
+    atomic_store_i64(a_entered, 0, .Relaxed)
+    atomic_store_i64(a_release, 0, .Relaxed)
+
+    let mgr_a = TaskMgr.isolated(1, 2)
+    let scope_a = TaskScope.new(mgr_a, overall_deadline)
+    assert(scope_a.spawn(move || {
+        let _ = non_cooperative_loop(a_entered, a_release)
+    }).is_ok())
+    while atomic_load_i64(a_entered, .Acquire) == 0 {
+        assert(!overall_deadline.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+    // Request cancellation AND poll drain_until with a short deadline:
+    // MUST return Pending (NOT Drained!) and active() MUST stay 1!
+    scope_a.cancel()
+    let drain_a_short = mgr_a.drain_until(bounded_deadline(5))
+    assert(drain_a_short == Ok(CleanupDrain.Pending))
+    let active_a_on_timeout = mgr_a.active()
+    assert_eq(active_a_on_timeout, 1)
+    let obs_a = StallObservation {
+        class_id: stall_class_id(StallClass.NoCooperationPoint),
+        timeout_means_safe_stop: false,
+        still_active_on_timeout: active_a_on_timeout > 0,
+        recovered_after_unblock: false,
+    }
+    // Unblock external test gate so the uncooperative loop terminates cleanly.
+    atomic_store_i64(a_release, 1, .Release)
+    assert(mgr_a.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    let _ = scope_a.join()
+    scope_a.destroy()
+    assert_eq(mgr_a.active(), 0)
+    assert(mgr_a.destroy_checked().is_ok())
+    assert(obs_a.still_active_on_timeout)
+    assert(!obs_a.timeout_means_safe_stop)
+
+    // --- Class (b): Blocked external / FFI call on TaskMgr.offload_cpu ---
+    let b_entered_box = __alloc_state(8)
+    let b_release_box = __alloc_state(8)
+    let b_result_box = __alloc_state(8)
+    defer { __free_state(b_entered_box); __free_state(b_release_box); __free_state(b_result_box) }
+    let b_entered = builtin.lossy_to[usize](b_entered_box)
+    let b_release = builtin.lossy_to[usize](b_release_box)
+    let b_result = builtin.lossy_to[usize](b_result_box)
+    atomic_store_i64(b_entered, 0, .Relaxed)
+    atomic_store_i64(b_release, 0, .Relaxed)
+    atomic_store_i64(b_result, 0, .Relaxed)
+
+    // Driver task on a separate manager invokes offload_cpu on mgr_b so the main thread
+    // can observe mgr_b.drain_until returning Pending while M_OFFLOADS > 0!
+    let mgr_b = TaskMgr.isolated(1, 2)
+    let driver_b = TaskMgr.isolated(1, 2)
+    assert(driver_b.spawn(move || {
+        let out = mgr_b.offload_cpu[i64](|| -> i64 {
+            return simulated_blocking_external_ffi(b_entered, b_release)
+        })
+        match out {
+            Ok(v) => atomic_store_i64(b_result, v, .Release),
+            Err(_) => atomic_store_i64(b_result, -1, .Release),
+        }
+    }).is_ok())
+    while atomic_load_i64(b_entered, .Acquire) == 0 {
+        assert(!overall_deadline.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+    let drain_b_short = mgr_b.drain_until(bounded_deadline(5))
+    assert(drain_b_short == Ok(CleanupDrain.Pending))
+    // New offload_cpu / spawn on closing mgr_b MUST be rejected as ShuttingDown.
+    assert(match mgr_b.spawn(move || {}) { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    let obs_b = StallObservation {
+        class_id: stall_class_id(StallClass.BlockedExternalFfi),
+        timeout_means_safe_stop: false,
+        still_active_on_timeout: atomic_load_i64(b_result, .Acquire) == 0,
+        recovered_after_unblock: false,
+    }
+    atomic_store_i64(b_release, 1, .Release)
+    assert(mgr_b.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(driver_b.join(overall_deadline))
+    assert_eq(atomic_load_i64(b_result, .Acquire), 77)
+    assert(mgr_b.destroy_checked().is_ok())
+    driver_b.destroy()
+    assert(obs_b.still_active_on_timeout)
+    assert(!obs_b.timeout_means_safe_stop)
+
+    // --- Class (c): Cooperative resource / queue wait ---
+    let mgr_c = TaskMgr.isolated(1, 2)
+    let q_c = Channel[i64].new(1)
+    defer q_c.destroy()
+    let c_parked = Completion.create()
+    defer c_parked.destroy()
+    let c_status_box = __alloc_state(8)
+    defer __free_state(c_status_box)
+    let c_status = builtin.lossy_to[usize](c_status_box)
+    atomic_store_i64(c_status, 0, .Relaxed)
+
+    let scope_c = TaskScope.new(mgr_c, overall_deadline)
+    assert(scope_c.spawn(move || {
+        c_parked.complete()
+        match q_c.recv() {
+            Err(SyncErr.Canceled) => atomic_store_i64(c_status, 1, .Release),
+            _ => atomic_store_i64(c_status, 2, .Release),
+        }
+    }).is_ok())
+    assert(c_parked.wait_until(overall_deadline).is_ok())
+    // Unlike (a) and (b), cooperative queue wait responds to cancel promptly!
+    scope_c.cancel()
+    assert(match scope_c.join() { Err(SpawnErr.Canceled) => true, _ => false })
+    scope_c.destroy()
+    assert_eq(atomic_load_i64(c_status, .Acquire), 1)
+    assert(mgr_c.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(mgr_c.destroy_checked().is_ok())
+
+    // --- Class (d): Insufficient cleanup capacity (reserve lane itself exhausted) ---
+    let core = __alloc_state(builtin.size_of[UnifiedSchedCore]())
+    let q_mem = __alloc_state(2 * builtin.size_of[UnifiedTaskDesc]())
+    let out_desc = __alloc_state(builtin.size_of[UnifiedTaskDesc]())
+    let led = __alloc_state(builtin.size_of[CleanupReserveLedger]())
+    defer { __free_state(core); __free_state(q_mem); __free_state(out_desc); __free_state(led) }
+    let lane1 = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe {
+        ptr_store[CleanupReserveLedger](led, 0, CleanupReserveLedger {
+            lanes: [lane1, lane1, lane1, lane1],
+        })
+    }
+    unified_sched_init(core, q_mem, 1, led)
+
+    // Exhaust normal admission -> cleanup still admits once -> 2nd cleanup hits InsufficientCleanupCapacity!
+    assert_eq(unified_sched_submit(core, sched_task(1, 0)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, sched_task(2, 0)), ADMIT_OVERLOADED)
+    assert_eq(unified_sched_submit(core, sched_task(3, 1)), ADMIT_OK)
+    // Cleanup lane is now at capacity: explicitly rejected as ADMIT_OVERLOADED (NOT silently dropped/done!).
+    assert_eq(unified_sched_submit(core, sched_task(4, 1)), ADMIT_OVERLOADED)
+    // Drain normal + first cleanup -> second cleanup now recovers cleanly!
+    assert_eq(unified_sched_poll_next(core, out_desc), 1)
+    assert_eq(unified_sched_poll_next(core, out_desc), 1)
+    assert_eq(unified_sched_submit(core, sched_task(4, 1)), ADMIT_OK)
+    assert_eq(unified_sched_poll_next(core, out_desc), 1)
+    assert_eq(unified_sched_poll_next(core, out_desc), 0)
+
+    // Verify all 4 stall classes are strictly distinct.
+    assert(obs_a.class_id != obs_b.class_id)
+    assert(obs_b.class_id != stall_class_id(StallClass.QueueOrResourceWait))
+    assert(stall_class_id(StallClass.QueueOrResourceWait) != stall_class_id(StallClass.InsufficientCleanupCapacity))
+}
+
+// ============================================================================
+// Test 3: catch handling a single Canceled does NOT clear task cancellation
+// ============================================================================
+
+@test("KOV-1902: catching one Canceled does not clear task cancellation at the next checkpoint")
+fn test_catch_single_canceled_preserves_task_cancellation() {
+    let test_deadline = bounded_deadline(5000)
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    let other_mgr = TaskMgr.isolated(1, 2)
+    let other_started = Completion.create()
+    let other_release = Completion.create()
+    defer { other_started.destroy(); other_release.destroy() }
+    assert(other_mgr.spawn(move || {
+        other_started.complete()
+        assert(other_release.wait_until(test_deadline).is_ok())
+    }).is_ok())
+    assert(other_started.wait_until(test_deadline).is_ok())
+
+    let ch1 = Channel[i64].new(1)
+    let ch2 = Channel[i64].new(1)
+    let full_ch = Channel[i64].new(1)
+    let report = Channel[i64].new(4)
+    defer { ch1.destroy(); ch2.destroy(); full_ch.destroy(); report.destroy() }
+    assert(full_ch.send(99).is_ok())
+
+    let outer = scope[void](mgr, test_deadline, |children| {
+        assert(children.spawn(move || {
+            cancel_current()
+            // Checkpoint 1: catch handles single SyncErr.Canceled locally.
+            let v1 = ch1.recv() catch err {
+                assert(match err { SyncErr.Canceled => true, _ => false })
+                -1
+            }
+            assert_eq(v1, -1)
+            // Task cancellation MUST STILL be set!
+            let still_after_catch1 = if is_canceled() { 1 } else { 0 }
+
+            // Checkpoint 2: second channel recv MUST still fail with Canceled.
+            let cp2_canceled = match ch2.recv() {
+                Err(SyncErr.Canceled) => 1,
+                _ => 0,
+            }
+            // Checkpoint 3: bounded queue reserve MUST still fail with Canceled.
+            let cp3_canceled = match full_ch.reserve_deadline(bounded_deadline(500)) {
+                Err(SyncErr.Canceled) => 1,
+                _ => 0,
+            }
+            // Checkpoint 4: drain_until on another manager MUST observe caller cancellation!
+            let cp4_canceled = match other_mgr.drain_until(bounded_deadline(500)) {
+                Err(DrainErr.Canceled) => 1,
+                _ => 0,
+            }
+
+            // Bounded cancel shield executes cleanup send, then exiting shield keeps cancellation active!
+            let shield_ok = with_cancel_shield[i64](Duration.from_ms(500), || -> i64 {
+                return if report.send(1000 * still_after_catch1 + 100 * cp2_canceled + 10 * cp3_canceled + cp4_canceled).is_ok() { 1 } else { 0 }
+            })
+            assert_eq(shield_ok, 1)
+            assert(is_canceled())
+            let after_shield_canceled = match ch2.recv() {
+                Err(SyncErr.Canceled) => 1,
+                _ => 0,
+            }
+            assert_eq(after_shield_canceled, 1)
+        }).is_ok())
+    })
+    assert(outer.is_ok())
+    assert_eq(report.try_recv() ?? -1, 1111)
+    // other_mgr was NOT claimed drained by the canceled caller; it still holds its 1 active task!
+    assert_eq(other_mgr.active(), 1)
+    other_release.complete()
+    assert(other_mgr.drain_until(test_deadline) == Ok(CleanupDrain.Drained))
+    assert(other_mgr.destroy_checked().is_ok())
+}
+
+// ============================================================================
+// Test 4: Waiter Timeout + Late Completion + Keepalive (Two RFC 0010 R3 Paths)
+// ============================================================================
+
+@test("KOV-1902: waiter timeout keeps Pending alive before slot reuse across parent-scope and transferred paths")
+fn test_waiter_timeout_late_completion_and_keepalive_two_paths() {
+    let overall_deadline = bounded_deadline(8000)
+
+    // --- Path 1: Parent-scope-dependent child (borrows parent stack state via scope()) ---
+    let scope_mgr = TaskMgr.isolated(2, 4)
+    defer scope_mgr.destroy()
+    let p1_ready = Completion.create()
+    let p1_done_box = __alloc_state(8)
+    let p1_sum_box = __alloc_state(8)
+    defer { p1_ready.destroy(); __free_state(p1_done_box); __free_state(p1_sum_box) }
+    let p1_done = builtin.lossy_to[usize](p1_done_box)
+    let p1_sum = builtin.lossy_to[usize](p1_sum_box)
+    atomic_store_i64(p1_done, 0, .Relaxed)
+    atomic_store_i64(p1_sum, 0, .Relaxed)
+
+    let parent_values: [2]i64 = [21, 21]
+    let short_scope_ns = monotonic_now_ns() + 40_000_000
+    let p1_outcome = scope[i64](scope_mgr, Deadline.at_ns(short_scope_ns), |children| {
+        assert(children.spawn(move || {
+            with_cancel_shield[void](Duration.from_ms(2000), || {
+                p1_ready.complete()
+                let reactor = Reactor.create()
+                defer reactor.destroy()
+                let remain = short_scope_ns - monotonic_now_ns() + 25_000_000
+                if remain > 0 {
+                    assert(reactor.sleep(Duration.from_ns(remain)).is_ok())
+                }
+                // Past scope deadline, parent-scoped storage MUST STILL be alive until we exit!
+                assert(monotonic_now_ns() >= short_scope_ns)
+                atomic_store_i64(p1_sum, parent_values[0] + parent_values[1], .Release)
+                atomic_store_i64(p1_done, 1, .Release)
+            })
+        }).is_ok())
+        assert(p1_ready.wait_until(overall_deadline).is_ok())
+        return 7
+    })
+    assert(match p1_outcome { Err(SpawnErr.TimedOut) => true, _ => false })
+    // scope() MUST NOT return before the parent-scope-dependent child completed its late access!
+    assert_eq(atomic_load_i64(p1_done, .Acquire), 1)
+    assert_eq(atomic_load_i64(p1_sum, .Acquire), 42)
+
+    // --- Path 2: Transferred / handed-off completion owner (WaitSlotCore + SharedHandle[SlotPin]) ---
+    let slot_pool = PoolMgr.new(64, 1)
+    defer slot_pool.destroy()
+    let pin_drops_box = __alloc_state(8)
+    defer __free_state(pin_drops_box)
+    let pin_drops = builtin.lossy_to[usize](pin_drops_box)
+    atomic_store_i64(pin_drops, 0, .Relaxed)
+
+    let raw_slot = slot_pool.alloc_slot()
+    assert(raw_slot != 0)
+    assert_eq(slot_pool.live_slots(), 1)
+    let owner_pin = SharedHandle[SlotPin].new(SlotPin {
+        pool: slot_pool,
+        slot: raw_slot,
+        drops_addr: pin_drops,
+    })
+
+    let wait_slot = new_wait_slot()
+    defer __free_state(wait_slot)
+    let ep1 = WaitIdentity { resource_gen: 1, wait_token: 101, in_flight_op_id: 9001 }
+    let ep2 = WaitIdentity { resource_gen: 2, wait_token: 102, in_flight_op_id: 9002 }
+    assert(wait_slot_init(wait_slot, ep1))
+    assert_eq(wait_slot_park(wait_slot, ep1), WAIT_STATE_PARKED)
+
+    let owner_mgr = TaskMgr.isolated(1, 2)
+    let started = Completion.create()
+    let finish_gate = Completion.create()
+    defer { started.destroy(); finish_gate.destroy() }
+    let late_io_action_box = __alloc_state(8)
+    defer __free_state(late_io_action_box)
+    let late_io_action = builtin.lossy_to[usize](late_io_action_box)
+    atomic_store_i64(late_io_action, 0, .Relaxed)
+
+    // Hand off the owned SlotPin to an independent completion owner task (no parent-scope loan).
+    assert(owner_mgr.spawn(move || {
+        started.complete()
+        assert(finish_gate.wait_until(overall_deadline).is_ok())
+        // Late backend completion arrives AFTER waiter timed out: must return WAIT_IO_QUIESCED!
+        let act = wait_slot_complete_io(wait_slot, ep1)
+        atomic_store_i64(late_io_action, builtin.to[i64](act), .Release)
+        // Only now does completion owner release the transferred SlotPin.
+        owner_pin.drop()
+    }).is_ok())
+    assert(started.wait_until(overall_deadline).is_ok())
+
+    // Waiter times out (`Pending`) and settles WaitSlotCore to TIMED_OUT.
+    assert(owner_mgr.drain_until(bounded_deadline(5)) == Ok(CleanupDrain.Pending))
+    assert_eq(wait_slot_settle(wait_slot, ep1, WAIT_STATE_TIMED_OUT), 1)
+    assert_eq(wait_slot_state(wait_slot, ep1), WAIT_STATE_TIMED_OUT)
+
+    // CRITICAL INVARIANT: Pending / Timeout MUST NOT release or permit slot reuse!
+    assert_eq(owner_mgr.active(), 1)
+    assert_eq(atomic_load_i64(pin_drops, .Acquire), 0)
+    assert_eq(slot_pool.live_slots(), 1)
+    assert_eq(slot_pool.alloc_slot(), 0) // Pool slot still occupied by live completion owner!
+    assert(!wait_slot_init(wait_slot, ep2)) // WaitSlotCore rejects reuse while backend_pending != 0!
+
+    // Now allow late completion to run to quiescence.
+    finish_gate.complete()
+    assert(owner_mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(owner_mgr.destroy_checked().is_ok())
+    assert_eq(atomic_load_i64(late_io_action, .Acquire), builtin.to[i64](WAIT_IO_QUIESCED))
+    assert_eq(atomic_load_i64(pin_drops, .Acquire), 1)
+    assert_eq(slot_pool.live_slots(), 0)
+
+    // Only AFTER full quiescence + drop can the wait slot and pool slot be reused!
+    assert(wait_slot_init(wait_slot, ep2))
+    assert_eq(wait_slot_complete_io(wait_slot, ep2), WAIT_IO_DELIVER)
+    let reused_slot = slot_pool.alloc_slot()
+    assert(reused_slot != 0)
+    assert(slot_pool.free_slot(reused_slot))
+    assert_eq(slot_pool.live_slots(), 0)
+}
+
+// ============================================================================
+// Test 5: Simultaneous Primary + Cleanup Failure (No Error Tree on Normal Path)
+// ============================================================================
+
+enum FastOpErr {
+    PrimaryWriteFailed,
+}
+
+fn fast_op(fail: bool) -> Result[i64, FastOpErr] {
+    if fail { return Err(FastOpErr.PrimaryWriteFailed) }
+    return Ok(42)
+}
+
+// Cold-path dual-failure aggregation: NEVER invoked on normal or single-failure paths.
+// Preserves primary cause + up to `max_secondary` cleanup causes + explicit truncation marker.
+fn combine_primary_and_cleanup_cold(
+    primary_code: String,
+    primary_msg: String,
+    cleanup_codes: []String,
+    max_secondary: i64,
+) -> AnyError {
+    let primary = AnyError.coded(primary_code, primary_msg)
+    if cleanup_codes.len() == 0 {
+        return move primary
+    }
+    let keep = if cleanup_codes.len() <= max_secondary { cleanup_codes.len() } else { max_secondary }
+    let truncated = cleanup_codes.len() - keep
+    if truncated > 0 {
+        let sec = AnyError.coded(cleanup_codes[0], "first cleanup failure")
+        let marker = AnyError.coded("CLEANUP_TRUNCATED", f"truncated_secondary_causes={truncated}")
+        return AnyError.aggregate(
+            "OP_AND_CLEANUP_FAILED",
+            "primary operation and cleanup failed",
+            [move primary, move sec, move marker],
+        )
+    }
+    let sec = AnyError.coded(cleanup_codes[0], "cleanup failure")
+    return AnyError.aggregate(
+        "OP_AND_CLEANUP_FAILED",
+        "primary operation and cleanup failed",
+        [move primary, move sec],
+    )
+}
+
+@test("KOV-1902: primary + cleanup dual failure preserves both or truncation without normal-path error trees")
+fn test_primary_and_cleanup_dual_failure_without_normal_error_tree() {
+    let base_live = AnyError.live_count()
+
+    // 1. Normal path & single-failure fast path construct ZERO AnyError trees!
+    let mut i: i64 = 0
+    while i < 64 {
+        assert_eq(fast_op(false) catch { -1 }, 42)
+        i += 1
+    }
+    let mut j: i64 = 0
+    while j < 16 {
+        assert(match fast_op(true) { Err(FastOpErr.PrimaryWriteFailed) => true, _ => false })
+        j += 1
+    }
+    assert_eq(AnyError.live_count(), base_live)
+
+    // 2. Simultaneous primary failure + multiple cleanup failures on TaskMgr:
+    //    Primary failure preserved, first cleanup failure (101) wins, overflow failure (102)
+    //    returns Err(102) so truncation is explicitly observable!
+    let mgr = TaskMgr.local(1)
+    let primary_seen_box = __alloc_state(8)
+    let cleanup_trunc_box = __alloc_state(8)
+    defer { __free_state(primary_seen_box); __free_state(cleanup_trunc_box) }
+    let primary_seen = builtin.lossy_to[usize](primary_seen_box)
+    let cleanup_trunc = builtin.lossy_to[usize](cleanup_trunc_box)
+    atomic_store_i64(primary_seen, 0, .Relaxed)
+    atomic_store_i64(cleanup_trunc, 0, .Relaxed)
+
+    assert(mgr.spawn(move || {
+        defer {
+            assert(mgr.report_cleanup_failure(101).is_ok())
+            // Second concurrent/chained cleanup failure is explicitly rejected (bounded slot = 1).
+            match mgr.report_cleanup_failure(102) {
+                Err(102) => { let _ = atomic_fetch_add_i64(cleanup_trunc, 1) },
+                _ => assert(false),
+            }
+        }
+        match fast_op(true) {
+            Err(FastOpErr.PrimaryWriteFailed) => atomic_store_i64(primary_seen, 1, .Release),
+            Ok(_) => assert(false),
+        }
+    }).is_ok())
+
+    assert(mgr.drain_until(bounded_deadline(5000)) == Err(DrainErr.Failed(101)))
+    assert(mgr.destroy_checked() == Err(DrainErr.Failed(101)))
+    assert_eq(atomic_load_i64(primary_seen, .Acquire), 1)
+    assert_eq(atomic_load_i64(cleanup_trunc, .Acquire), 1)
+    // Still zero AnyError allocations!
+    assert_eq(AnyError.live_count(), base_live)
+
+    // 3. Cold-path structured aggregate with explicit truncation marker when >1 cleanup failures occur.
+    let dual = combine_primary_and_cleanup_cold(
+        "PRIMARY_WRITE_FAIL",
+        "primary write returned EIO",
+        ["CLEANUP_CLOSE_FAIL", "CLEANUP_FLUSH_FAIL", "CLEANUP_UNLINK_FAIL"],
+        1,
+    )
+    assert(dual.has_code("PRIMARY_WRITE_FAIL"))
+    assert(dual.has_code("CLEANUP_CLOSE_FAIL"))
+    assert(dual.has_code("CLEANUP_TRUNCATED"))
+    assert_eq(dual.cause_count(), 3)
+    drop(move dual)
+    assert_eq(AnyError.live_count(), base_live)
+
+    // 4. Simultaneous primary error + failing OBS exporter flush (KOV-1882/1883 interop):
+    //    Primary error MUST NOT be swallowed, and flush failure remains observable!
+    let err_sink = AlwaysErrorExporter.new()
+    let pipe = SharedHandle[ObsPipeline].new(ObsPipeline.new(8).add(move err_sink))
+    let tid = TaskId.from_parts(1902, 5)
+    let _ = pipe.with_lock(|mut p| -> void {
+        let _ = p.emit(ObsEventRecord.boundary_event(1902, tid, BoundaryOp.Io, "dual", "e1", 1, 0, 1, 100))
+    })
+    let primary_res: Result[i64, String] = Err("primary_op_failed_1902")
+    let (preserved, flush_rep) = flush_preserving_result[i64, String](move primary_res, || -> BoundedFlushReport {
+        return pipe.with_lock(|mut p| -> BoundedFlushReport {
+            return p.flush_with_timeout(FlushReason.GracefulExit, 50_000_000)
+        }) catch { forced_termination_flush_report(1) }
+    })
+    match preserved {
+        Err(msg) => assert_eq(msg, "primary_op_failed_1902"),
+        Ok(_) => assert(false),
+    }
+    assert(flush_rep.hooks_failed >= 1)
+    assert(flush_rep.unexported_events >= 1)
+    pipe.drop()
+    assert_eq(AnyError.live_count(), base_live)
+}
