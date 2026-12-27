@@ -1569,7 +1569,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
     return Ok(pb)
 }
 
-fn h2c_has_drop_glue_stmt(ctx: H2cCtx, hir_ty: u32, depth: i64) -> bool {
+pub fn h2c_has_drop_glue_stmt(ctx: H2cCtx, hir_ty: u32, depth: i64) -> bool {
     if hir_ty == HIR_NONE || depth > 16 { return false }
     if h2c_find_drop_fn(ctx, hir_ty) != CBPIR_NONE { return true }
     let row = ctx.hir.pool.type_row(hir_ty)
@@ -1656,10 +1656,10 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     )
 }
 
-fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
-                                drop_insts: DomainVec[u32], span: AstSpan,
-                                stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
-    if drop_insts.len() == 0 { return Ok(pb) }
+// An owned environment slot starts initialized on each invocation. It needs
+// assignment cleanup, but only ordinary locals schedule a scope-exit defer.
+pub fn h2c_init_drop_flag(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, span: AstSpan,
+                          stmt_insts: DomainVec[u32]) -> Result[(u32, PodBuilder), String] {
     let sr_df = h2c_fresh_tmp_sym(mut ctx, pb, "$df_")?
     let df_sym = sr_df.0
     pb = sr_df.1
@@ -1669,6 +1669,16 @@ fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
     stmt_insts.push(df_let)
     pb.drop_flag_syms.insert(hir_i64(lid), df_sym)
 
+    return Ok((df_sym, pb))
+}
+
+fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
+                                drop_insts: DomainVec[u32], span: AstSpan,
+                                stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
+    if drop_insts.len() == 0 { return Ok(pb) }
+    let flag = h2c_init_drop_flag(mut ctx, pb, lid, span, stmt_insts)?
+    let df_sym = flag.0
+    pb = flag.1
     pb.has_defer = true
     let br = h2c_emit_guarded_drop_branch(mut ctx, pb, df_sym, drop_insts, span)?
     let br_stmt = br.0
@@ -2664,7 +2674,9 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                     if !is_self_assign {
                         let old_drops = DomainVec[u32].with_capacity(4)
                         defer old_drops.drop()
-                        let old_val = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, place_val, 0, 0, st.span)
+                        let old_val = if captured != CBPIR_NONE { place_val } else {
+                            pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, place_val, 0, 0, st.span)
+                        }
                         pb = h2c_emit_drop_insts(mut ctx, pb, old_val, lhs_row.type_id, old_drops, st.span, 0)?
                         if old_drops.len() > 0 {
                             let br = h2c_emit_guarded_drop_branch(mut ctx, pb, existing_df, old_drops, st.span)?

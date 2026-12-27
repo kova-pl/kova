@@ -374,3 +374,15 @@ for i in 0..2 {{
 f()"""
                 self.assert_reject(program(body), "E0944", edge)
                 self.assert_accept(program(body.replace("|| n", "move || n")))
+
+    def test_owned_slot_replacement_drops_after_rhs(self):
+        self.assert_run(program(f"""{RESOURCE}
+let mut replace = move mut || {{
+    t = next_ticket(t.id)
+}}
+replace()
+replace()""", TICKET + """
+fn next_ticket(n: i64) -> Ticket {
+    println(f"next {n}")
+    return Ticket { id: n + 1 }
+}"""), ["next 71", "drop 71", "next 72", "drop 72"])
