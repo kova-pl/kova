@@ -1,0 +1,51 @@
+package kova2029.r22_common
+
+pub struct Ledger { pub committed: i64, pub rolled_back: i64, pub attempts: i64 }
+
+pub fn load_tenant(attempt: i64) -> Result[i64, i64] {
+    if attempt < 1 { return Err(11) }
+    return Ok(7)
+}
+
+pub fn retry_plan[T](attempts: i64, f: fn(i64) -> Result[T, i64]) -> Result[T, i64] {
+    let mut attempt = 0
+    let mut last = 0
+    while attempt < attempts {
+        match f(attempt) {
+            Ok(value) => return Ok(value),
+            Err(error) => { last = error },
+        }
+        attempt += 1
+    }
+    return Err(last)
+}
+
+pub fn admit(method: String, path: String, role: String, remaining: i64) -> i64 {
+    if path != "/orders" { return 404 }
+    if method != "POST" { return 405 }
+    if role != "member" { return 403 }
+    if remaining < 1 { return 429 }
+    return 200
+}
+
+pub fn commit_order(ledger: Ledger, tenant: i64) -> Ledger {
+    return Ledger { committed: ledger.committed + 1, rolled_back: ledger.rolled_back, attempts: ledger.attempts + 1 }
+}
+
+pub fn rollback_order(ledger: Ledger, tenant: i64) -> Ledger {
+    return Ledger { committed: ledger.committed, rolled_back: ledger.rolled_back + 1, attempts: ledger.attempts + 1 }
+}
+
+pub fn exercise(role: String, tenant: i64) -> String {
+    let empty = Ledger { committed: 0, rolled_back: 0, attempts: 0 }
+    assert_eq(admit("POST", "/missing", role, 2), 404)
+    assert_eq(admit("GET", "/orders", role, 2), 405)
+    assert_eq(admit("POST", "/orders", "guest", 2), 403)
+    assert_eq(admit("POST", "/orders", "member", 0), 429)
+    assert_eq(admit("POST", "/orders", "member", 2), 200)
+    let retried = retry_plan[i64](2, load_tenant) catch { return "retry-failed" }
+    assert_eq(retried, 7)
+    let committed = commit_order(empty, tenant)
+    let rejected = rollback_order(empty, tenant)
+    return f"404/405/403/429/200 committed={committed.committed}/{committed.attempts} rejected={rejected.committed}/{rejected.rolled_back}/{rejected.attempts}"
+}
