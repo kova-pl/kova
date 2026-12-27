@@ -1487,11 +1487,21 @@ fn capture_access(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId, write:
                 hir.diags.error("E0203", e.span, "cannot mutably borrow immutable capture `" + hir.pool.sym_text(cap.name_sym) + "`")
             }
         }
-        let linear = if start == hir.capture_steps.len() {
-            cap.is_unique || cap.copy_capability == HIR_COPY_UNKNOWN
-        } else {
-            hir.pool.is_unique(e.type_id) || hir_is_once_fn_type(hir, e.type_id) ||
-                hir_copy_capability_in_fn(hir, frame.owner, e.type_id) == HIR_COPY_UNKNOWN
+        let mut uses = if write { HIR_CAPTURE_USE_WRITE } else { HIR_CAPTURE_USE_READ }
+        if consume && !write {
+            let root = start == hir.capture_steps.len()
+            let capability = if root { cap.copy_capability } else { hir_copy_capability_in_fn(hir, frame.owner, e.type_id) }
+            let linear = if root { cap.is_unique } else { hir.pool.is_unique(e.type_id) || hir_is_once_fn_type(hir, e.type_id) }
+            // As in borrow_check_expr, reading a non-linear field or indexed
+            // element implicitly does not move its enclosing capture.
+            let borrowed_move = !frame.is_move && ((e.flags & HIR_EFLAG_MOVE) != 0 ||
+                (root && capability == HIR_COPY_PROVEN_NON_COPY))
+            if linear || borrowed_move {
+                uses = HIR_CAPTURE_USE_CONSUME
+            } else if capability == HIR_COPY_UNKNOWN {
+                // Owned environments must remain conservative about repeat calls.
+                uses = if frame.is_move { HIR_CAPTURE_USE_CONSUME } else { HIR_CAPTURE_USE_DEFERRED_CONSUME }
+            }
         }
         let mut uncertain = e.kind == HIR_EXPR_FIELD_OP && find_proj_id_for_expr(hir, e.data0) == HIR_NONE
         for j in start..hir.capture_steps.len() {
@@ -1502,12 +1512,17 @@ fn capture_access(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId, write:
         collect_capture_use(hir, frame, HirCapturePlace {
             local_id: lid, type_id: e.type_id, step_start: hir_u32(start),
             step_len: hir_u32(hir.capture_steps.len() - start),
-            uses: if write { HIR_CAPTURE_USE_WRITE } else if consume && linear { HIR_CAPTURE_USE_CONSUME } else { HIR_CAPTURE_USE_READ },
+            uses: uses,
             mode: HIR_CAPTURE_READ, imprecise: uncertain, span: e.span,
         })
         return true
     }
     return false
+}
+
+pub fn reject_borrowed_consumption(hir: TypedHir, name: SymId, span: AstSpan) {
+    hir.diags.error("E0960", span, "cannot consume borrowed capture `" + hir.pool.sym_text(name) +
+        "`; use `move ||` to transfer ownership explicitly")
 }
 
 fn finalize_capture_authorization(hir: TypedHir, mut frame: ClosureCaptureFrame) -> ClosureCaptureFrame {
@@ -1525,8 +1540,7 @@ fn finalize_capture_authorization(hir: TypedHir, mut frame: ClosureCaptureFrame)
                     "` without explicit `mut ||` or `move mut ||`")
             }
             if consumes && !frame.is_move {
-                hir.diags.error("E0960", p.span, "cannot consume borrowed capture `" + hir.pool.sym_text(c.name_sym) +
-                    "`; use `move ||` to transfer ownership explicitly")
+                reject_borrowed_consumption(hir, c.name_sym, p.span)
             }
             c.by_mut = c.by_mut || (writes && frame.is_mut_kw)
             c.is_consumed = c.is_consumed || (consumes && frame.is_move)
@@ -1890,7 +1904,8 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                         param_is_mut_borrow = false
                     }
                 }
-                let consumes_arg = !param_is_mut_borrow && (is_explicit_move || param_is_move)
+                // Passing an immutable String value implicitly leaves the source usable.
+                let consumes_arg = !param_is_mut_borrow && (is_explicit_move || (param_is_move && ae.type_id != HIR_TID_STRING))
                 if !consumes_arg && (is_mut || is_mut_self) {
                     let auto_deref_raw_ptr = !is_mut && is_mut_self && ae.type_id != HIR_NONE &&
                         (hir.pool.type_row(ae.type_id).kind == HIR_TY_PTR || hir.pool.type_row(ae.type_id).kind == HIR_TY_PTR_MUT)

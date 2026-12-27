@@ -433,3 +433,29 @@ fn snapshot(batch: Batch) -> fn() -> i64 {
         self.assert_reject(program("", header.replace("batch.dropped",
             "batch.dropped + batch.records[0]")), "E0712", "return move")
         self.assert_reject(program("", header.replace("move ||", "||")), "E0713", "return ||")
+
+    def test_generic_borrowed_consumption(self):
+        header = """struct Record[K, V] { key: K, value: V }
+fn take[T](move item: T) {}
+fn store[K, V](record: Record[K, V]) {
+    let f = || take(record)
+    f()
+}"""
+        self.assert_accept(program("store(Record[i64, i64] { key: 1, value: 2 })", header))
+        self.assert_reject(program("", header.replace("take(record)", "take(move record)")),
+                           "E0960", "let f")
+        self.assert_reject(program('store(Record[i64, String] { key: 1, value: "x" })', header),
+                           "E0960", "let f")
+
+    def test_concrete_non_copy_borrowed_consumption(self):
+        header = """struct Record { text: String }
+fn take(move item: Record) {}"""
+        self.assert_reject(program('let r = Record { text: "line" }\nlet f = || take(r)', header),
+                           "E0960", "let f")
+
+    def test_implicit_string_argument_and_explicit_move(self):
+        header = "fn take(move text: String) {}"
+        body = 'let text = "line"\nlet f = || take(text)'
+        self.assert_accept(program(body, header))
+        self.assert_reject(program(body.replace("take(text)", "take(move text)"), header),
+                           "E0960", "let f")
