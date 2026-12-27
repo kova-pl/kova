@@ -202,6 +202,22 @@ impl[T] Vec[T] {
         unsafe { ptr_store[T](self.data, index, move value) }
     }
 
+    /// Moves the whole backing owner into a head-aware iterator handoff.
+    /// The iterator advances `head`; slots in `[head, tail)` remain the only
+    /// unyielded obligations. This is hidden from user packages and does not
+    /// expose the backing address or individual slots.
+    @doc(hidden)
+    @internal
+    pub fn __into_iter_owner(move self) -> VecIterOwner[T] {
+        let Vec { data: data, count: count, tagged: tagged } = move self
+        return VecIterOwner[T] {
+            data: data,
+            head: 0,
+            tail: count,
+            tagged: tagged,
+        }
+    }
+
     @inline(always)
     @no_suspend
     pub fn push(mut self, move value: T) -> void {
@@ -801,6 +817,52 @@ impl[T] Drop for Vec[T] {
     fn drop(move self) -> void {
         self.drop_prefix()
         buffer_destroy(self.data, self.tagged, contiguous_align[T]())
+    }
+}
+
+/// The checked, internal ownership handoff from `Vec` to a consuming iterator.
+/// `head` is the first unyielded element and `tail` is one past the last live
+/// element. The owner keeps the original allocation domain and capacity bits.
+@internal
+@unique
+pub struct VecIterOwner[T] {
+    data: i64,
+    head: i64,
+    tail: i64,
+    tagged: i64,
+}
+
+impl[T] VecIterOwner[T] {
+    @no_alloc
+    @no_suspend
+    @inline(always)
+    pub fn remaining(self) -> i64 { return self.tail - self.head }
+
+    @no_alloc
+    @no_suspend
+    pub fn take_next(mut self) -> Option[T] {
+        if self.head >= self.tail { return None }
+        let value = unsafe { ptr_load[T](self.data, self.head) }
+        self.head += 1
+        return Some(value)
+    }
+
+    /// Drop all elements that were not yielded, in reverse storage order,
+    /// then release the original backing allocation and manager exactly once.
+    @no_suspend
+    pub fn drop_unyielded(move self) -> void {
+        let VecIterOwner {
+            data: data,
+            head: head,
+            tail: tail,
+            tagged: tagged,
+        } = move self
+        let mut cursor = tail
+        while cursor > head {
+            cursor -= 1
+            builtin.drop_in_place[T](unsafe { ptr_load[T](data, cursor) })
+        }
+        buffer_destroy(data, tagged, contiguous_align[T]())
     }
 }
 

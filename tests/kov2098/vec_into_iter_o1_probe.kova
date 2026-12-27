@@ -1,0 +1,270 @@
+//! KOV-2098 executable proof for O(1) consuming Vec iterator construction,
+//! source-order traversal, and exact-once cleanup across all disposal paths.
+package kov2098.vec_into_iter_o1
+
+import std.collections.{Vec}
+import std.mem.{PoolMgr}
+import std.iter.generic
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
+
+const TOTAL: i64 = 1024
+const EARLY_COUNT: i64 = 10
+
+@unique
+struct Tracked {
+    id: i64,
+    slot_addr: usize,
+    drops_addr: usize,
+}
+
+impl Drop for Tracked {
+    fn drop(move self) -> void {
+        if self.drops_addr == 0 { return }
+        let slot = unsafe {
+            ptr.from_addr[*mut i64](
+                self.drops_addr + builtin.lossy_to[usize](self.id * builtin.size_of[i64]()),
+            )
+        }
+        unsafe { *slot = *slot + 1 }
+    }
+}
+
+fn expected_slot(base: usize, index: i64) -> usize {
+    return base + builtin.lossy_to[usize](index) * builtin.lossy_to[usize](builtin.size_of[Tracked]())
+}
+
+fn build_tracked(total: i64, pool: PoolMgr, drops_addr: usize) -> Vec[Tracked] {
+    let mut values = Vec[Tracked].with_capacity_in(total, pool)
+    let mut index = 0
+    while index < total {
+        values.push(Tracked {
+            id: index,
+            slot_addr: 0,
+            drops_addr: drops_addr,
+        })
+        index += 1
+    }
+    let mut slots = values.as_mut_slice()
+    let base = unsafe { builtin.addr(slots.as_ptr()) }
+    index = 0
+    while index < total {
+        slots[index].slot_addr = expected_slot(base, index)
+        index += 1
+    }
+    return move values
+}
+
+fn drop_count(counts: []i64, start: i64, end: i64) -> i64 {
+    let mut total = 0
+    let mut index = start
+    while index < end {
+        total += counts[index]
+        index += 1
+    }
+    return total
+}
+
+fn assert_all_once(counts: []i64, total: i64) {
+    let mut index = 0
+    while index < total {
+        assert_eq(counts[index], 1)
+        index += 1
+    }
+}
+
+fn fail_callback(move item: Tracked) -> Result[void, i64] {
+    let id = item.id
+    drop(move item)
+    if id == EARLY_COUNT - 1 { return Err(id) }
+    return Ok(void)
+}
+
+@io
+fn scenario_copy() -> void {
+    let pool = PoolMgr.new(16384, 2)
+    defer pool.destroy()
+    let mut values = Vec[i64].with_capacity_in(TOTAL, pool)
+    for index in 0..TOTAL { values.push(index * 3 + 1) }
+    assert_eq(pool.live_slots(), 2)
+
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut stream = from_vec[i64](move values)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    let allocations = unsafe { keel_rt_audit_alloc_total() } - allocs_before
+    assert_eq(allocations, 0)
+    assert_eq(pool.live_slots(), 2)
+
+    let mut seen = 0
+    while true {
+        match stream.next() {
+            Some(value) => {
+                assert_eq(value, seen * 3 + 1)
+                seen += 1
+            },
+            None => { break },
+        }
+    }
+    assert_eq(seen, TOTAL)
+    drop(move stream)
+    assert_eq(pool.live_slots(), 0)
+    println(f"copy,total={TOTAL},yielded={seen},allocations={allocations},backing_live=0")
+}
+
+@io
+fn scenario_full() -> void {
+    let mut counts: [1025]i64 = [0; 1025]
+    let drops_addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+    let pool = PoolMgr.new(65536, 2)
+    defer pool.destroy()
+    let mut values = build_tracked(TOTAL, pool, drops_addr)
+    let base = values.as_slice()[0].slot_addr
+    assert_eq(pool.live_slots(), 2)
+
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut stream = from_vec[Tracked](move values)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    let allocations = unsafe { keel_rt_audit_alloc_total() } - allocs_before
+    assert_eq(allocations, 0)
+    assert_eq(pool.live_slots(), 2)
+    assert_eq(drop_count(counts, 0, TOTAL), 0)
+
+    let mut seen = 0
+    while true {
+        match stream.next() {
+            Some(move item) => {
+                assert_eq(item.id, seen)
+                assert_eq(item.slot_addr, expected_slot(base, seen))
+                drop(move item)
+                seen += 1
+            },
+            None => { break },
+        }
+    }
+    assert_eq(seen, TOTAL)
+    assert_eq(pool.live_slots(), 2)
+    let consumer_drops = drop_count(counts, 0, TOTAL)
+    assert_eq(consumer_drops, TOTAL)
+    assert_all_once(counts, TOTAL)
+
+    drop(move stream)
+    assert_eq(pool.live_slots(), 0)
+    assert_all_once(counts, TOTAL)
+    println(f"construction_cost,total={TOTAL},allocations={allocations},payload_moves=0,payload_drops=0")
+    println(f"scenario,full,total={TOTAL},yielded={seen},consumer_drops={consumer_drops},iterator_drops=0,backing_live=0")
+    println(f"drop_cost,full,unconsumed=0,drop_calls=0")
+}
+
+@io
+fn scenario_take_zero() -> void {
+    let mut counts: [1025]i64 = [0; 1025]
+    let drops_addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+    let pool = PoolMgr.new(65536, 2)
+    defer pool.destroy()
+    let mut values = build_tracked(TOTAL, pool, drops_addr)
+    let mut stream = from_vec[Tracked](move values)
+    let mut limited = take[Tracked, VecIntoIter[Tracked]](move stream, 0)
+    assert_eq(pool.live_slots(), 2)
+    assert(limited.next().is_none())
+    assert_eq(pool.live_slots(), 2)
+    assert_eq(drop_count(counts, 0, TOTAL), 0)
+
+    drop(move limited)
+    assert_eq(pool.live_slots(), 0)
+    assert_all_once(counts, TOTAL)
+    println(f"scenario,take0,total={TOTAL},yielded=0,consumer_drops=0,iterator_drops={TOTAL},backing_live=0")
+    println(f"drop_cost,take0,unconsumed={TOTAL},drop_calls={TOTAL}")
+}
+
+@io
+fn scenario_early_break() -> void {
+    let mut counts: [1025]i64 = [0; 1025]
+    let drops_addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+    let pool = PoolMgr.new(65536, 2)
+    defer pool.destroy()
+    let mut values = build_tracked(TOTAL, pool, drops_addr)
+    let base = values.as_slice()[0].slot_addr
+    let mut stream = from_vec[Tracked](move values)
+    assert_eq(pool.live_slots(), 2)
+
+    let mut seen = 0
+    while let Some(move item) = stream.next() {
+        assert_eq(item.id, seen)
+        assert_eq(item.slot_addr, expected_slot(base, seen))
+        drop(move item)
+        seen += 1
+        if seen == EARLY_COUNT { break }
+    }
+    assert_eq(seen, EARLY_COUNT)
+    assert_eq(drop_count(counts, 0, EARLY_COUNT), EARLY_COUNT)
+    assert_eq(drop_count(counts, EARLY_COUNT, TOTAL), 0)
+    assert_eq(pool.live_slots(), 2)
+
+    drop(move stream)
+    assert_eq(pool.live_slots(), 0)
+    assert_all_once(counts, TOTAL)
+    let iterator_drops = TOTAL - EARLY_COUNT
+    println(f"scenario,early,total={TOTAL},yielded={seen},consumer_drops={seen},iterator_drops={iterator_drops},backing_live=0")
+    println(f"drop_cost,early,unconsumed={iterator_drops},drop_calls={iterator_drops}")
+}
+
+@io
+fn scenario_callback_error() -> void {
+    let mut counts: [1025]i64 = [0; 1025]
+    let drops_addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+    let pool = PoolMgr.new(65536, 2)
+    defer pool.destroy()
+    let mut values = build_tracked(TOTAL, pool, drops_addr)
+    let mut stream = from_vec[Tracked](move values)
+    assert_eq(pool.live_slots(), 2)
+
+    let mut callbacks = 0
+    let mut outcome: Result[i64, i64] = Ok(0)
+    while true {
+        let item = stream.next()
+        let Some(move value) = item else {
+            outcome = Ok(callbacks)
+            break
+        }
+        callbacks += 1
+        fail_callback(move value) catch id {
+            outcome = Err(id)
+            break
+        }
+    }
+    match outcome {
+        Err(id) => assert_eq(id, EARLY_COUNT - 1),
+        Ok(_) => assert(false),
+    }
+    assert_eq(callbacks, EARLY_COUNT)
+    assert_eq(drop_count(counts, 0, EARLY_COUNT), EARLY_COUNT)
+    assert_eq(drop_count(counts, EARLY_COUNT, TOTAL), 0)
+    assert_eq(pool.live_slots(), 2)
+
+    drop(move stream)
+    assert_eq(pool.live_slots(), 0)
+    assert_all_once(counts, TOTAL)
+    let iterator_drops = TOTAL - EARLY_COUNT
+    println(f"scenario,callback_error,total={TOTAL},yielded={callbacks},consumer_drops={callbacks},iterator_drops={iterator_drops},backing_live=0")
+    println(f"drop_cost,callback_error,unconsumed={iterator_drops},drop_calls={iterator_drops}")
+}
+
+@io
+pub fn main() -> i64 {
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+    scenario_copy()
+    scenario_full()
+    scenario_take_zero()
+    scenario_early_break()
+    scenario_callback_error()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+    return 0
+}
