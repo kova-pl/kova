@@ -412,6 +412,227 @@ class Kov1588ImplementationTaskTests(unittest.TestCase):
             any(m["kind"] == "semantic_analysis_incomplete" for m in broken_data["implementation_task"]["missing_context"])
         )
 
+    def test_r1_multiline_sig_same_line_attrs_same_line_decls_and_unrecognized_api_status(self) -> None:
+        # Findings #4, #10, #21:
+        # 1. Multiline signature return type edit on later line changes `expected_contract_hash`.
+        multi_base = """\
+package r1_cas
+pub fn multi_sig(
+    a: i64,
+    b: i64,
+) -> i64 {
+    return a + b
+}
+fn main() {}
+"""
+        multi_ret_changed = multi_base.replace(") -> i64 {", ") -> i32 {").replace("return a + b", "return 1")
+        p1 = self.write("multi1.kova", multi_base)
+        p2 = self.write("multi2.kova", multi_ret_changed)
+        t1 = self.inspect_json(p1, "--symbol", "multi_sig")["implementation_task"]["target"]
+        t2 = self.inspect_json(p2, "--symbol", "multi_sig")["implementation_task"]["target"]
+        self.assertNotEqual(t1["expected_contract_hash"], t2["expected_contract_hash"])
+
+        # 2. Same-line attribute (`@no_suspend pub fn f()`) changes `expected_contract_hash`.
+        sl_plain = self.write("sl1.kova", "package sl\npub fn fast_op(x: i64) -> i64 { return x }\nfn main() {}\n")
+        sl_attr = self.write("sl2.kova", "package sl\n@no_suspend pub fn fast_op(x: i64) -> i64 { return x }\nfn main() {}\n")
+        s1 = self.inspect_json(sl_plain, "--symbol", "fast_op")["implementation_task"]["target"]
+        s2 = self.inspect_json(sl_attr, "--symbol", "fast_op")["implementation_task"]["target"]
+        self.assertNotEqual(s1["expected_contract_hash"], s2["expected_contract_hash"])
+        self.assertIn("@no_suspend", s2["contract_hash_inputs"]["attributes"])
+
+        # 3. Finding #10: Two declarations on one line — editing `right_one` MUST NOT change `left_one` body hash.
+        two_v1 = self.write(
+            "two1.kova",
+            "package two\npub fn left_one() -> i64 { return 1 } pub fn right_one() -> i64 { return 2 }\nfn main() {}\n",
+        )
+        two_v2 = self.write(
+            "two2.kova",
+            "package two\npub fn left_one() -> i64 { return 1 } pub fn right_one() -> i64 { return 999 }\nfn main() {}\n",
+        )
+        l1 = self.inspect_json(two_v1, "--symbol", "left_one")["implementation_task"]["target"]
+        l2 = self.inspect_json(two_v2, "--symbol", "left_one")["implementation_task"]["target"]
+        r1 = self.inspect_json(two_v1, "--symbol", "right_one")["implementation_task"]["target"]
+        r2 = self.inspect_json(two_v2, "--symbol", "right_one")["implementation_task"]["target"]
+        self.assertEqual(l1["expected_body_hash"], l2["expected_body_hash"])
+        self.assertNotEqual(r1["expected_body_hash"], r2["expected_body_hash"])
+
+        # 4. Finding #21: Unrecognized API contract status (`experimental`) MUST NOT enter `recommended_symbol_ids`.
+        bad_fix = self.write(
+            "api_unrec.json",
+            json.dumps({
+                "schema": "kova.api-contract-ref.v1",
+                "api_summary_version": "0.5.1-api.v1",
+                "expected_baseline_version": "0.5.1-api.v1",
+                "entries": [
+                    {
+                        "symbol_id": "std.sync.Experimental.op",
+                        "contract_version": "0.1.0",
+                        "status": "experimental",
+                        "recommended": True,
+                        "replacement_symbol_id": "",
+                    }
+                ],
+            }),
+        )
+        unrec = self.inspect_json(p1, "--symbol", "multi_sig", "--api-contracts", str(bad_fix))["implementation_task"]
+        self.assertEqual(unrec["api_contracts"]["recommended_symbol_ids"], [])
+        self.assertEqual(unrec["api_contracts"]["freshness"], "unknown")
+        self.assertTrue(any(m["kind"] == "api_contract_entry_unknown" for m in unrec["missing_context"]))
+
+    def test_r1_multifile_holes_scope_enforcement_qualified_methods_and_acceptance_exec(self) -> None:
+        # Finding #5: Multi-file package where only `b.kova` has a hole — `kova holes a.kova --json` must emit 0 holes!
+        pkg_dir = self.dir / "multipkg"
+        pkg_dir.mkdir()
+        a_file = self.write("multipkg/a.kova", "package multipkg\npub fn clean_fn(x: i64) -> i64 { return x + 1 }\nfn main() {}\n")
+        b_file = self.write("multipkg/b.kova", 'package multipkg\npub fn hole_fn(x: i64) -> i64 { return todo("in b") }\n')
+        holes_a = json.loads(self.run_kova("holes", str(a_file), "--json").stdout)
+        holes_b = json.loads(self.run_kova("holes", str(b_file), "--json").stdout)
+        self.assertEqual(holes_a["holes"], [])
+        self.assertEqual(len(holes_b["holes"]), 1)
+        self.assertTrue(holes_b["holes"][0]["file"].replace("\\", "/").endswith("/b.kova"))
+
+        # Finding #6: `--protect` and `--allow-write` strictly govern BOTH `allowed_write` AND `suggested_lease`!
+        src_demo = self.write("scoped_demo.kova", BASE_TASK_SRC)
+        prot = self.inspect_json(
+            src_demo, "--symbol", "compute_allowed",
+            "--protect", f"{src_demo.name}#impl_task_demo.compute_allowed:body",
+        )["implementation_task"]
+        self.assertEqual(prot["scope"]["allowed_write"], [])
+        self.assertEqual(prot["suggested_lease"]["scope"], "read_only")
+        self.assertEqual(prot["suggested_lease"]["write_set"], [])
+
+        other_allow = self.inspect_json(
+            src_demo, "--symbol", "compute_allowed",
+            "--allow-write", "unrelated_other.kova",
+        )["implementation_task"]
+        self.assertEqual(other_allow["suggested_lease"]["scope"], "read_only")
+        self.assertEqual(other_allow["suggested_lease"]["write_set"], [])
+
+        # Finding #8: Generated acceptance commands MUST be executable with `kova` and pass!
+        auto_task = self.inspect_json(src_demo, "--symbol", "compute_allowed")["implementation_task"]
+        test_cmds = [c for c in auto_task["acceptance_commands"] if c.startswith("kova test ")]
+        self.assertTrue(test_cmds, auto_task["acceptance_commands"])
+        self.assertIn(" -- --filter=check_quota_smoke", test_cmds[0])
+        parts = test_cmds[0].split(" ")[1:]
+        exec_res = self.run_kova(*parts, check_status=0)
+        self.assertIn("[PASS] check_quota_smoke", exec_res.stdout + exec_res.stderr)
+
+        # Findings #7 & #9: `Left.work` vs `Right.work` qualified covering tests and distinct hole lease body hashes!
+        lr_src = self.write(
+            "left_right.kova",
+            """\
+package lr_pkg
+pub struct Left { pub v: i64 }
+pub struct Right { pub v: i64 }
+impl Left {
+    pub fn work(self) -> i64 {
+        let a = self.v + 10
+        return todo("left work")
+    }
+}
+impl Right {
+    pub fn work(self) -> i64 {
+        let b = self.v * 200
+        return todo("right work")
+    }
+}
+@test
+fn test_only_right() {
+    let r = Right { v: 1 }
+    let _ = r.work()
+}
+fn main() {}
+""",
+        )
+        holes_lr = json.loads(self.run_kova("holes", str(lr_src), "--json").stdout)["holes"]
+        by_q = {h["qualified_symbol"]: h for h in holes_lr}
+        self.assertIn("lr_pkg.Left.work", by_q)
+        self.assertIn("lr_pkg.Right.work", by_q)
+        self.assertNotIn("test_only_right", by_q["lr_pkg.Left.work"]["covering_tests"])
+        self.assertIn("test_only_right", by_q["lr_pkg.Right.work"]["covering_tests"])
+        self.assertNotEqual(
+            by_q["lr_pkg.Left.work"]["suggested_lease"]["expected_body_hash"],
+            by_q["lr_pkg.Right.work"]["suggested_lease"]["expected_body_hash"],
+        )
+
+    def test_r1_lexical_hole_bindings_user_todo_string_literal_and_dynamic_todo_lowering(self) -> None:
+        # Findings #11, #12, #13:
+        # - #11: `let self_bind = todo(...)` excludes `self_bind`, and closed inner block locals are NOT visible!
+        # - #12: User-defined `fn todo()` is NOT a typed hole.
+        # - #13: String literal `"todo(\"not a hole\")"` with clean HIR is NOT a typed hole.
+        lex_src = self.write(
+            "lexical_holes.kova",
+            """\
+package lex_pkg
+
+pub fn lexical_scope_hole(p: i64) -> i64 {
+    if p > 0 {
+        let closed_inner: i64 = 99
+        let _ = closed_inner
+    }
+    let visible_outer: i64 = p + 1
+    let self_bind: i64 = todo("init hole")
+    return visible_outer + self_bind
+}
+
+fn main() {}
+""",
+        )
+        holes_lex = json.loads(self.run_kova("holes", str(lex_src), "--json").stdout)["holes"]
+        self.assertEqual(len(holes_lex), 1)
+        binds = holes_lex[0]["local_bindings"]
+        self.assertTrue(any("p: i64" in b for b in binds), binds)
+        self.assertTrue(any("visible_outer: i64" in b for b in binds), binds)
+        self.assertFalse(any("self_bind" in b for b in binds), binds)
+        self.assertFalse(any("closed_inner" in b for b in binds), binds)
+
+        no_hole_src = self.write(
+            "not_holes.kova",
+            """\
+package not_holes_pkg
+
+fn todo() -> i64 {
+    return 7
+}
+
+pub fn calls_user_todo() -> i64 {
+    return todo()
+}
+
+pub fn returns_todo_string() -> String {
+    return "todo(\\"just a string\\")"
+}
+
+fn main() {}
+""",
+        )
+        holes_none = json.loads(self.run_kova("holes", str(no_hole_src), "--json").stdout)["holes"]
+        self.assertEqual(holes_none, [])
+
+        # Finding #14: Non-literal `todo(make_msg())` evaluates its side-effecting String expression before trapping!
+        dyn_todo = self.write(
+            "dyn_todo.kova",
+            """\
+package dyn_todo_pkg
+
+fn make_msg() -> String {
+    println("SIDE_EFFECT_RAN")
+    return "DYNAMIC_TODO_DETAIL"
+}
+
+fn main() -> i64 {
+    return todo(make_msg())
+}
+""",
+        )
+        exe = self.dir / ("dyn_todo.exe" if os.name == "nt" else "dyn_todo")
+        self.run_kova("build", str(dyn_todo), "-o", str(exe), check_status=0)
+        run_res = subprocess.run([str(exe)], cwd=self.dir, capture_output=True, text=True, timeout=30, check=False)
+        self.assertNotEqual(run_res.returncode, 0, "todo() must trap with non-zero exit code")
+        combined = run_res.stdout + run_res.stderr
+        self.assertIn("SIDE_EFFECT_RAN", combined)
+        self.assertIn("DYNAMIC_TODO_DETAIL", combined)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-") and Path(sys.argv[1]).is_file():

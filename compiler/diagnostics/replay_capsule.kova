@@ -175,9 +175,9 @@ impl ReplayConversionOptions {
         return ReplayConversionOptions {
             expected_build_id: expected_build_id,
             expected_code_epoch: expected_code_epoch,
-            events_component_id: "ev-0",
-            snapshot_component_id: "snap-0",
-            diagnosis_component_id: "diag-0",
+            events_component_id: "",
+            snapshot_component_id: "",
+            diagnosis_component_id: "",
             required_event_keys: req_keys,
             synthesized_schedule_seed: "sim-seed-deterministic-0",
             synthesized_clock_start_ns: "0",
@@ -239,29 +239,70 @@ impl ReplayCapsuleVerifyResult {
     }
 }
 
-fn rc_scrub_value(raw: String, bundle_policy: BundleRedactionPolicy, obs_policy: RedactionPolicy, max_bytes: i64) -> (String, bool) {
+fn rc_wrap_truncated_preview(clean_full: String, cap: i64) -> String {
+    let orig_len = byte_len(clean_full)
+    let preview_cap = if cap > 48 { cap - 48 } else if cap > 16 { cap - 8 } else { 8 }
+    let (bounded, _tr) = truncate_utf8_with_marker(clean_full, preview_cap)
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_bool("truncated", true)
+    jb.field_i64("original_bytes", orig_len)
+    jb.field_str("preview", bounded)
+    jb.end_object()
+    return jb.finish()
+}
+
+// Returns `(sanitized_value, secret_redacted, payload_truncated)` — strictly separating
+// secret redaction from clean oversized payload truncation (KOV-1911).
+fn rc_scrub_value(raw: String, bundle_policy: BundleRedactionPolicy, obs_policy: RedactionPolicy, max_bytes: i64) -> (String, bool, bool) {
     let mut current = raw
-    let mut changed = false
+    let mut redacted_secret = false
     let jr = redact_json_string(current, bundle_policy)
     if jr.redacted_count > 0 {
         current = jr.redacted_json
-        changed = true
+        redacted_secret = true
     }
     let (scrubbed, text_changed) = scrub_text_patterns(current, obs_policy)
     if text_changed {
         current = scrubbed
-        changed = true
+        redacted_secret = true
     }
     let cap = if max_bytes > 0 { max_bytes } else { obs_policy.max_string_bytes }
-    let (bounded, truncated) = truncate_utf8_with_marker(current, cap)
-    if truncated {
-        current = bounded
-        changed = true
+    if byte_len(current) > cap {
+        // Wrap truncated payload in valid JSON so downstream secret scanners audit it
+        // cleanly without treating valid-but-truncated JSON as a malformed secret container.
+        let strict_b = BundleRedactionPolicy.strict_default()
+        let strict_o = RedactionPolicy.default()
+        if rc_value_has_raw_secret(current, strict_b, strict_o) {
+            return (current, redacted_secret, true)
+        }
+        return (rc_wrap_truncated_preview(current, cap), redacted_secret, true)
     }
-    return (current, changed)
+    return (current, redacted_secret, false)
+}
+
+// Always sanitize arbitrary copied strings (options, metadata, rejected/unreadable fallbacks)
+// using both caller policies and strict fallback policies so NO raw secret is ever serialized.
+fn rc_sanitize_exported_str(
+    raw: String,
+    bundle_policy: BundleRedactionPolicy,
+    obs_policy: RedactionPolicy,
+    max_bytes: i64,
+) -> (String, bool, bool) {
+    if raw == "" { return ("", false, false) }
+    let (s1, red1, trunc1) = rc_scrub_value(raw, bundle_policy, obs_policy, max_bytes)
+    let strict_b = BundleRedactionPolicy.strict_default()
+    let strict_o = RedactionPolicy.default()
+    let still_secret = rc_value_has_raw_secret(s1, strict_b, strict_o)
+    if still_secret {
+        return (OBS_REDACTED_MARKER, true, true)
+    }
+    return (s1, red1, trunc1 && false)
 }
 
 fn rc_value_has_raw_secret(raw: String, bundle_policy: BundleRedactionPolicy, obs_policy: RedactionPolicy) -> bool {
+    if raw == "" || raw == OBS_REDACTED_MARKER { return false }
     if scan_json_for_unredacted_secrets(raw, bundle_policy) > 0 {
         return true
     }
@@ -355,18 +396,58 @@ pub fn convert_incident_bundle_to_replay_capsule(
     }
 
     let readability = reader.readability()
-    let build_id = reader.build_id_str()
-    let incident_id = reader.incident_id_str()
+    let raw_build_id = reader.build_id_str()
+    let raw_incident_id = reader.incident_id_str()
+    let raw_trigger_src = reader.trigger_source_str()
+    let raw_clock_domain = reader.clock_domain_str()
+
+    // Sanitize all copied manifest & caller-option strings up front so raw secrets can NEVER
+    // be serialized on any path (readable, unreadable, or rejected).
+    let mut total_scrubbed: i64 = 0
+    let mut withheld_unsafe_leak = false
+
+    let (incident_id, inc_red, inc_withheld) = rc_sanitize_exported_str(raw_incident_id, bundle_policy, obs_policy, opts.max_field_bytes)
+    if inc_red { total_scrubbed += 1 }
+    if inc_withheld { withheld_unsafe_leak = true }
+    let (build_id, bid_red, bid_withheld) = rc_sanitize_exported_str(raw_build_id, bundle_policy, obs_policy, opts.max_field_bytes)
+    if bid_red { total_scrubbed += 1 }
+    if bid_withheld { withheld_unsafe_leak = true }
+    let (trigger_src, trig_red, trig_withheld) = rc_sanitize_exported_str(raw_trigger_src, bundle_policy, obs_policy, opts.max_field_bytes)
+    if trig_red { total_scrubbed += 1 }
+    if trig_withheld { withheld_unsafe_leak = true }
+    let (clock_domain_clean, clk_red, clk_withheld) = rc_sanitize_exported_str(raw_clock_domain, bundle_policy, obs_policy, opts.max_field_bytes)
+    if clk_red { total_scrubbed += 1 }
+    if clk_withheld { withheld_unsafe_leak = true }
+    let clock_domain = if byte_len(clock_domain_clean) > 0 { clock_domain_clean } else { "unknown" }
+
+    let (opt_exp_build, eb_red, eb_withheld) = rc_sanitize_exported_str(opts.expected_build_id, bundle_policy, obs_policy, opts.max_field_bytes)
+    if eb_red { total_scrubbed += 1 }
+    if eb_withheld { withheld_unsafe_leak = true }
+    let (opt_exp_epoch, ee_red, ee_withheld) = rc_sanitize_exported_str(opts.expected_code_epoch, bundle_policy, obs_policy, opts.max_field_bytes)
+    if ee_red { total_scrubbed += 1 }
+    if ee_withheld { withheld_unsafe_leak = true }
+    let (opt_seed, seed_red, seed_withheld) = rc_sanitize_exported_str(opts.synthesized_schedule_seed, bundle_policy, obs_policy, opts.max_field_bytes)
+    if seed_red { total_scrubbed += 1 }
+    if seed_withheld { withheld_unsafe_leak = true }
+    let (opt_clock_start, cs_red, cs_withheld) = rc_sanitize_exported_str(opts.synthesized_clock_start_ns, bundle_policy, obs_policy, opts.max_field_bytes)
+    if cs_red { total_scrubbed += 1 }
+    if cs_withheld { withheld_unsafe_leak = true }
+    let (opt_exp_err, er_red, er_withheld) = rc_sanitize_exported_str(opts.expected_error_predicate, bundle_policy, obs_policy, opts.max_field_bytes)
+    if er_red { total_scrubbed += 1 }
+    if er_withheld { withheld_unsafe_leak = true }
+    let (opt_exp_cause, ec_red, ec_withheld) = rc_sanitize_exported_str(opts.expected_causal_edge, bundle_policy, obs_policy, opts.max_field_bytes)
+    if ec_red { total_scrubbed += 1 }
+    if ec_withheld { withheld_unsafe_leak = true }
 
     let mut version_drift = false
-    if opts.expected_build_id != "" && build_id != "" && build_id != opts.expected_build_id {
+    if opt_exp_build != "" && build_id != "" && build_id != opt_exp_build {
         version_drift = true
-        rc_push_unique(missing_keys, "dependency_build_version_drift:" + build_id + "!=" + opts.expected_build_id)
+        rc_push_unique(missing_keys, "dependency_build_version_drift:" + build_id + "!=" + opt_exp_build)
         diag_notes.push("build_id drift detected; offline replay cannot claim identical binary semantics")
     }
-    if opts.expected_code_epoch != "" && !rc_reader_has_epoch(reader, opts.expected_code_epoch) {
+    if opt_exp_epoch != "" && !rc_reader_has_epoch(reader, opt_exp_epoch) {
         version_drift = true
-        rc_push_unique(missing_keys, "code_epoch_version_drift:missing_" + opts.expected_code_epoch)
+        rc_push_unique(missing_keys, "code_epoch_version_drift:missing_" + opt_exp_epoch)
         diag_notes.push("code_epoch drift detected; symbol/code revision mismatches target replay epoch")
     }
 
@@ -382,9 +463,8 @@ pub fn convert_incident_bundle_to_replay_capsule(
         },
     }
 
-    let mut total_scrubbed: i64 = 0
-
-    // 1. Unreadable / corrupt / unsupported-schema bundle -> strict fail-closed DiagnosticMaterialOnly.
+    // 1. Unreadable / corrupt / unsupported-schema bundle -> strict fail-closed DiagnosticMaterialOnly
+    //    (or RejectedUnsafe if caller policy failed to scrub sensitive option inputs).
     if readability == BundleReadability.Unreadable {
         let rej = reader.reject_reason_code()
         rc_push_unique(missing_keys, "unreadable_bundle:" + rej)
@@ -400,29 +480,41 @@ pub fn convert_incident_bundle_to_replay_capsule(
         })
         fields.push(ReplayCapsuleField {
             name: "schedule_seed",
-            value: opts.synthesized_schedule_seed,
+            value: opt_seed,
             provenance: FieldProvenance.Synthesized,
             source_ref: "converter:deterministic_default",
-            redaction_applied: false,
+            redaction_applied: seed_red,
             required_for_replay: false,
             note: "synthesized offline scheduler seed (cannot compensate for unreadable bundle)",
         })
+        let unr_status = if !write_guard.external_writes_disabled || withheld_unsafe_leak {
+            ReplayCapsuleStatus.RejectedUnsafe
+        } else {
+            ReplayCapsuleStatus.DiagnosticMaterialOnly
+        }
+        let unr_reason = if !write_guard.external_writes_disabled {
+            "external_writes_must_be_disabled_by_default"
+        } else if withheld_unsafe_leak {
+            "raw_sensitive_value_withheld_on_unreadable_bundle"
+        } else {
+            "unreadable_source_bundle:" + rej
+        }
         return ReplayCapsule {
             schema: REPLAY_CAPSULE_SCHEMA_V1,
-            status: ReplayCapsuleStatus.DiagnosticMaterialOnly,
+            status: unr_status,
             replay_executable: false,
-            status_reason: "unreadable_source_bundle:" + rej,
+            status_reason: unr_reason,
             source: ReplaySourceProvenance {
                 incident_id: incident_id,
                 bundle_schema: reader.schema_version(),
                 bundle_schema_compat: schema_compatibility_name(reader.schema_compatibility()),
                 bundle_readability: bundle_readability_name(readability),
                 build_id: build_id,
-                expected_build_id: opts.expected_build_id,
+                expected_build_id: opt_exp_build,
                 code_epochs: epochs,
-                expected_code_epoch: opts.expected_code_epoch,
+                expected_code_epoch: opt_exp_epoch,
                 dependency_version_drift: version_drift,
-                trigger_source: reader.trigger_source_str(),
+                trigger_source: trigger_src,
                 trigger_fingerprint: reader.trigger_fingerprint_u64(),
                 clock_domain: "unknown",
                 converter_version: REPLAY_CAPSULE_CONVERTER_VERSION,
@@ -431,9 +523,9 @@ pub fn convert_incident_bundle_to_replay_capsule(
             },
             write_guard: write_guard,
             redaction_policy_name: bundle_policy.policy_name + "+std.obs.redaction",
-            redaction_scrubbed_count: 0,
-            zero_raw_sensitive_verified: true,
-            failure_predicate: opts.expected_error_predicate,
+            redaction_scrubbed_count: total_scrubbed,
+            zero_raw_sensitive_verified: !withheld_unsafe_leak,
+            failure_predicate: opt_exp_err,
             causal_root_cause: "unknown",
             fields: fields,
             missing_key_inputs: missing_keys,
@@ -447,7 +539,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
         value: incident_id,
         provenance: FieldProvenance.Captured,
         source_ref: "manifest.incident_id",
-        redaction_applied: false,
+        redaction_applied: inc_red,
         required_for_replay: true,
         note: "captured from verified incident bundle manifest",
     })
@@ -456,49 +548,79 @@ pub fn convert_incident_bundle_to_replay_capsule(
         value: build_id,
         provenance: FieldProvenance.Captured,
         source_ref: "manifest.build_id",
-        redaction_applied: false,
+        redaction_applied: bid_red,
         required_for_replay: true,
         note: "captured build identity from verified manifest",
     })
     fields.push(ReplayCapsuleField {
         name: "trigger_source",
-        value: reader.trigger_source_str(),
+        value: trigger_src,
         provenance: FieldProvenance.Captured,
         source_ref: "manifest.trigger_source",
-        redaction_applied: false,
+        redaction_applied: trig_red,
         required_for_replay: false,
         note: "captured trigger classification",
     })
 
-    // 3. Extract and double-redact observed events & snapshot components (never raw secrets!).
-    let ev_raw_opt = reader.read_trusted_component_payload(opts.events_component_id)
+    // 3. Discover observed events / snapshot / diagnosis components by ComponentKind
+    //    (supporting real bundles like `events_0` as well as `ev-0`), using explicit option IDs as override.
+    let ev_comp_id = if opts.events_component_id != "" {
+        opts.events_component_id
+    } else {
+        reader.first_trusted_component_id_by_kind(ComponentKind.EventsChunk) ?? { "ev-0" }
+    }
+    let snap_comp_id = if opts.snapshot_component_id != "" {
+        opts.snapshot_component_id
+    } else {
+        reader.first_trusted_component_id_by_kind(ComponentKind.Snapshot) ?? { "snap-0" }
+    }
+    let diag_comp_id = if opts.diagnosis_component_id != "" {
+        opts.diagnosis_component_id
+    } else {
+        reader.first_trusted_component_id_by_kind(ComponentKind.Diagnosis) ?? { "diag-0" }
+    }
+
+    // Extract and double-redact observed events & snapshot components (never raw secrets!).
+    let ev_raw_opt = reader.read_trusted_component_payload(ev_comp_id)
     let mut ev_clean = ""
     let mut ev_present = false
     let mut ev_redacted_any = false
+    let mut ev_truncated_any = false
     match ev_raw_opt {
         Some(ev_raw) => {
             ev_present = true
-            let (scrubbed, did_scrub) = rc_scrub_value(ev_raw, bundle_policy, obs_policy, opts.max_field_bytes)
+            let (scrubbed, did_redact, did_trunc) = rc_scrub_value(ev_raw, bundle_policy, obs_policy, opts.max_field_bytes)
             ev_clean = scrubbed
-            ev_redacted_any = did_scrub
-            if did_scrub { total_scrubbed += 1 }
+            ev_redacted_any = did_redact
+            ev_truncated_any = did_trunc
+            if did_redact { total_scrubbed += 1 }
+            if did_trunc {
+                rc_push_unique(missing_keys, "truncated_payload:events_payload")
+                diag_notes.push("events_payload exceeded max_field_bytes and was truncated; complete replay input unavailable")
+            }
             fields.push(ReplayCapsuleField {
                 name: "events_payload",
                 value: ev_clean,
                 provenance: FieldProvenance.Captured,
-                source_ref: "component:" + opts.events_component_id,
-                redaction_applied: did_scrub,
+                source_ref: "component:" + ev_comp_id,
+                redaction_applied: did_redact,
                 required_for_replay: true,
-                note: if did_scrub { "captured observed events after mandatory redaction" } else { "captured observed events" },
+                note: if did_redact {
+                    "captured observed events after mandatory redaction"
+                } else if did_trunc {
+                    "captured observed events truncated to max_field_bytes"
+                } else {
+                    "captured observed events"
+                },
             })
         },
         None => {
-            rc_push_unique(missing_keys, "missing_events_component:" + opts.events_component_id)
+            rc_push_unique(missing_keys, "missing_events_component:" + ev_comp_id)
             fields.push(ReplayCapsuleField {
                 name: "events_payload",
                 value: "",
                 provenance: FieldProvenance.Unknown,
-                source_ref: "component:" + opts.events_component_id,
+                source_ref: "component:" + ev_comp_id,
                 redaction_applied: false,
                 required_for_replay: true,
                 note: "observed events payload missing or untrusted in source bundle",
@@ -506,21 +628,27 @@ pub fn convert_incident_bundle_to_replay_capsule(
         },
     }
 
-    let snap_raw_opt = reader.read_trusted_component_payload(opts.snapshot_component_id)
+    let snap_raw_opt = reader.read_trusted_component_payload(snap_comp_id)
     let mut snap_clean = ""
     match snap_raw_opt {
         Some(snap_raw) => {
-            let (scrubbed, did_scrub) = rc_scrub_value(snap_raw, bundle_policy, obs_policy, opts.max_field_bytes)
+            let (scrubbed, did_redact, did_trunc) = rc_scrub_value(snap_raw, bundle_policy, obs_policy, opts.max_field_bytes)
             snap_clean = scrubbed
-            if did_scrub { total_scrubbed += 1 }
+            if did_redact { total_scrubbed += 1 }
             fields.push(ReplayCapsuleField {
                 name: "snapshot_payload",
                 value: snap_clean,
                 provenance: FieldProvenance.Captured,
-                source_ref: "component:" + opts.snapshot_component_id,
-                redaction_applied: did_scrub,
+                source_ref: "component:" + snap_comp_id,
+                redaction_applied: did_redact,
                 required_for_replay: false,
-                note: if did_scrub { "captured runtime snapshot after mandatory redaction" } else { "captured runtime snapshot" },
+                note: if did_redact {
+                    "captured runtime snapshot after mandatory redaction"
+                } else if did_trunc {
+                    "captured runtime snapshot truncated to max_field_bytes"
+                } else {
+                    "captured runtime snapshot"
+                },
             })
         },
         None => {
@@ -528,7 +656,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
                 name: "snapshot_payload",
                 value: "",
                 provenance: FieldProvenance.Unknown,
-                source_ref: "component:" + opts.snapshot_component_id,
+                source_ref: "component:" + snap_comp_id,
                 redaction_applied: false,
                 required_for_replay: false,
                 note: "snapshot component unavailable in source bundle",
@@ -548,7 +676,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
                 name: "input." + req_key,
                 value: "",
                 provenance: FieldProvenance.Unknown,
-                source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                source_ref: "component:" + ev_comp_id + "#" + req_key,
                 redaction_applied: false,
                 required_for_replay: true,
                 note: "required key input unavailable because events_payload is missing",
@@ -565,7 +693,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
                         name: "input." + req_key,
                         value: OBS_REDACTED_MARKER,
                         provenance: FieldProvenance.Unknown,
-                        source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                        source_ref: "component:" + ev_comp_id + "#" + req_key,
                         redaction_applied: true,
                         required_for_replay: true,
                         note: "sensitive key value redacted; exact input is unknown so replay must fail closed",
@@ -575,7 +703,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
                         name: "input." + req_key,
                         value: val,
                         provenance: FieldProvenance.Captured,
-                        source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                        source_ref: "component:" + ev_comp_id + "#" + req_key,
                         redaction_applied: false,
                         required_for_replay: true,
                         note: "captured non-sensitive key input verified present",
@@ -589,7 +717,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
                     name: "input." + req_key,
                     value: "",
                     provenance: FieldProvenance.Unknown,
-                    source_ref: "component:" + opts.events_component_id + "#" + req_key,
+                    source_ref: "component:" + ev_comp_id + "#" + req_key,
                     redaction_applied: false,
                     required_for_replay: true,
                     note: "required key input missing in observed events",
@@ -599,32 +727,45 @@ pub fn convert_incident_bundle_to_replay_capsule(
     }
 
     // 5. Derive failure predicate & causal root cause from diagnosis/events (explicitly `derived`, NEVER upgraded to `captured`!).
-    let mut derived_error = opts.expected_error_predicate
-    let mut derived_cause = opts.expected_causal_edge
+    let mut derived_error = opt_exp_err
+    let mut derived_cause = opt_exp_cause
     if ev_present {
         if let Some(err_val) = rc_json_extract_field(ev_clean, "error") {
-            if derived_error == "" { derived_error = err_val }
+            if derived_error == "" {
+                let (ce, ered, ewh) = rc_sanitize_exported_str(err_val, bundle_policy, obs_policy, opts.max_field_bytes)
+                if ered { total_scrubbed += 1 }
+                if ewh { withheld_unsafe_leak = true }
+                derived_error = ce
+            }
         }
         if let Some(cause_val) = rc_json_extract_field(ev_clean, "causal_edge") {
-            if derived_cause == "" { derived_cause = cause_val }
+            if derived_cause == "" {
+                let (cc, cred, cwh) = rc_sanitize_exported_str(cause_val, bundle_policy, obs_policy, opts.max_field_bytes)
+                if cred { total_scrubbed += 1 }
+                if cwh { withheld_unsafe_leak = true }
+                derived_cause = cc
+            }
         }
     }
-    let diag_raw_opt = reader.read_trusted_component_payload(opts.diagnosis_component_id)
+    let diag_raw_opt = reader.read_trusted_component_payload(diag_comp_id)
     match diag_raw_opt {
         Some(diag_raw) => {
-            let (diag_clean, did_scrub) = rc_scrub_value(diag_raw, bundle_policy, obs_policy, opts.max_field_bytes)
-            if did_scrub { total_scrubbed += 1 }
+            let (diag_clean, did_redact, _did_trunc) = rc_scrub_value(diag_raw, bundle_policy, obs_policy, opts.max_field_bytes)
+            if did_redact { total_scrubbed += 1 }
             if derived_cause == "" {
                 if let Some(hyp) = rc_json_extract_field(diag_clean, "hypothesis") {
-                    derived_cause = hyp
+                    let (ch, hred, hwh) = rc_sanitize_exported_str(hyp, bundle_policy, obs_policy, opts.max_field_bytes)
+                    if hred { total_scrubbed += 1 }
+                    if hwh { withheld_unsafe_leak = true }
+                    derived_cause = ch
                 }
             }
             fields.push(ReplayCapsuleField {
                 name: "diagnosis_hypothesis",
                 value: diag_clean,
                 provenance: FieldProvenance.Derived,
-                source_ref: "component:" + opts.diagnosis_component_id,
-                redaction_applied: did_scrub,
+                source_ref: "component:" + diag_comp_id,
+                redaction_applied: did_redact,
                 required_for_replay: false,
                 note: "derived diagnosis hypothesis (strictly separated from captured observed facts)",
             })
@@ -638,7 +779,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
             value: derived_error,
             provenance: FieldProvenance.Derived,
             source_ref: "derived:events+diagnosis",
-            redaction_applied: false,
+            redaction_applied: er_red,
             required_for_replay: true,
             note: "derived observable failure predicate",
         })
@@ -660,7 +801,7 @@ pub fn convert_incident_bundle_to_replay_capsule(
             value: derived_cause,
             provenance: FieldProvenance.Derived,
             source_ref: "derived:causal_edge",
-            redaction_applied: false,
+            redaction_applied: ec_red,
             required_for_replay: true,
             note: "derived necessary causal edge distinguishing same-symptom different-cause incidents",
         })
@@ -679,19 +820,19 @@ pub fn convert_incident_bundle_to_replay_capsule(
     // 6. Synthesized offline deterministic harness inputs (explicitly marked `synthesized`).
     fields.push(ReplayCapsuleField {
         name: "controlled_clock_start_ns",
-        value: opts.synthesized_clock_start_ns,
+        value: opt_clock_start,
         provenance: FieldProvenance.Synthesized,
         source_ref: "offline_harness:virtual_clock",
-        redaction_applied: false,
+        redaction_applied: cs_red,
         required_for_replay: false,
         note: "synthesized virtual clock anchor for deterministic offline execution",
     })
     fields.push(ReplayCapsuleField {
         name: "schedule_seed",
-        value: opts.synthesized_schedule_seed,
+        value: opt_seed,
         provenance: FieldProvenance.Synthesized,
         source_ref: "offline_harness:sim_scheduler",
-        redaction_applied: false,
+        redaction_applied: seed_red,
         required_for_replay: false,
         note: "synthesized deterministic schedule seed",
     })
@@ -709,10 +850,6 @@ pub fn convert_incident_bundle_to_replay_capsule(
     let mut mi = 0
     while mi < assess.missing_inputs.len() {
         let gap = assess.missing_inputs.index_get(mi)
-        // If redaction only touched a non-required auxiliary field and did not destroy any required key,
-        // `assess.missing_inputs` will still flag `redaction_removed_exact_inputs` when manifest had redacted_fields > 0!
-        // Under RFC 0058 + KOV-1313, if the manifest already recorded redaction loss of exact inputs OR dropped events
-        // OR truncated window OR missing observed events, fail closed!
         rc_push_unique(missing_keys, gap)
         mi += 1
     }
@@ -720,20 +857,30 @@ pub fn convert_incident_bundle_to_replay_capsule(
         rc_push_unique(missing_keys, "dropped_events_or_lost_wakeup")
         diag_notes.push("source bundle dropped events; wakeup/causal history may be incomplete")
     }
-    if ev_redacted_any && opts.required_event_keys.len() == 0 {
-        // Redaction modified raw events without explicit safe key-subset contract -> conservative fail-closed.
-        rc_push_unique(missing_keys, "redaction_modified_unscoped_events_payload")
-        diag_notes.push("redaction scrubbed fields in events_payload without explicit non-sensitive key projection")
+    if ev_redacted_any {
+        // Redaction altered observed events_payload itself -> fail-closed DiagnosticMaterialOnly!
+        rc_push_unique(missing_keys, "redaction_modified_events_payload")
+        diag_notes.push("redaction scrubbed fields in events_payload; exact observed event bytes altered")
+    }
+    if ev_truncated_any {
+        rc_push_unique(missing_keys, "truncated_payload:events_payload")
     }
 
-    // 8. Final fail-closed status determination + zero-secret verification.
-    let mut zero_leaks = true
+    // 8. Final zero-secret verification & fail-closed withholding (NEVER serialize raw secrets!).
+    let strict_b = BundleRedactionPolicy.strict_default()
+    let strict_o = RedactionPolicy.default()
+    let mut zero_leaks = !withheld_unsafe_leak
     let mut fi = 0
     while fi < fields.len() {
-        let f = fields.index_get(fi)
+        let mut f = fields.index_get(fi)
         if f.value != "" && !rc_is_redacted_placeholder(f.value) &&
-           rc_value_has_raw_secret(f.value, bundle_policy, obs_policy) {
+           (rc_value_has_raw_secret(f.value, bundle_policy, obs_policy) ||
+            rc_value_has_raw_secret(f.value, strict_b, strict_o)) {
             zero_leaks = false
+            f.value = OBS_REDACTED_MARKER
+            f.redaction_applied = true
+            f.note = f.note + " [WITHHELD_RAW_SECRET]"
+            let _ = fields.set(fi, f)
         }
         fi += 1
     }
@@ -749,10 +896,10 @@ pub fn convert_incident_bundle_to_replay_capsule(
     } else if !zero_leaks {
         status = ReplayCapsuleStatus.RejectedUnsafe
         replay_exec = false
-        status_reason = "raw_sensitive_value_detected_after_redaction"
+        status_reason = "raw_sensitive_value_detected_and_withheld"
     } else if missing_keys.len() > 0 || version_drift ||
-              reader.replayability_verdict() == ReplayabilityVerdict.NotReplayable ||
-              !ev_present {
+              reader.replayability_verdict() != ReplayabilityVerdict.Replayable ||
+              !ev_present || ev_redacted_any || ev_truncated_any {
         status = ReplayCapsuleStatus.DiagnosticMaterialOnly
         replay_exec = false
         status_reason = "missing_key_inputs_or_provenance_gap:fail_closed_diagnostic_only"
@@ -770,13 +917,13 @@ pub fn convert_incident_bundle_to_replay_capsule(
             bundle_schema_compat: schema_compatibility_name(reader.schema_compatibility()),
             bundle_readability: bundle_readability_name(readability),
             build_id: build_id,
-            expected_build_id: opts.expected_build_id,
+            expected_build_id: opt_exp_build,
             code_epochs: epochs,
-            expected_code_epoch: opts.expected_code_epoch,
+            expected_code_epoch: opt_exp_epoch,
             dependency_version_drift: version_drift,
-            trigger_source: reader.trigger_source_str(),
+            trigger_source: trigger_src,
             trigger_fingerprint: reader.trigger_fingerprint_u64(),
-            clock_domain: "monotonic_ns",
+            clock_domain: clock_domain,
             converter_version: REPLAY_CAPSULE_CONVERTER_VERSION,
             source_bundle_sha256: source_sha,
             component_digests: comp_digests,
@@ -940,6 +1087,8 @@ pub fn verify_replay_capsule_json(
     let mut has_build_id = false
     let mut missing_count: i64 = 0
     let mut unknown_required_count: i64 = 0
+    let mut redacted_or_empty_required_count: i64 = 0
+    let mut has_valid_events_payload = false
     let mut field_count: i64 = 0
     let mut all_prov_valid = true
     let mut version_drift = false
@@ -1018,7 +1167,9 @@ pub fn verify_replay_capsule_json(
                         let ic = JsonCursor.create(raw_item)
                         let mut prov_str = ""
                         let mut req_flag = false
+                        let mut red_flag = false
                         let mut fname = ""
+                        let mut fval = ""
                         match ic.expect_object_start() {
                             Ok(_) => {
                                 while true {
@@ -1028,8 +1179,12 @@ pub fn verify_replay_capsule_json(
                                         prov_str = ic.read_string() catch { "" }
                                     } else if ik == "required_for_replay" {
                                         req_flag = ic.read_bool() catch { false }
+                                    } else if ik == "redaction_applied" {
+                                        red_flag = ic.read_bool() catch { false }
                                     } else if ik == "name" {
                                         fname = ic.read_string() catch { "" }
+                                    } else if ik == "value" {
+                                        fval = ic.read_string() catch { "" }
                                     } else {
                                         let _ = ic.skip_value()
                                     }
@@ -1039,8 +1194,20 @@ pub fn verify_replay_capsule_json(
                         }
                         match parse_field_provenance(prov_str) {
                             Some(p) => {
-                                if p == FieldProvenance.Unknown && req_flag {
-                                    unknown_required_count += 1
+                                if req_flag {
+                                    if p == FieldProvenance.Unknown {
+                                        unknown_required_count += 1
+                                    }
+                                    if red_flag || byte_len(fval) == 0 || rc_is_redacted_placeholder(fval) {
+                                        redacted_or_empty_required_count += 1
+                                    }
+                                }
+                                if fname == "events_payload" &&
+                                   p == FieldProvenance.Captured &&
+                                   !red_flag &&
+                                   byte_len(fval) > 0 &&
+                                   !rc_is_redacted_placeholder(fval) {
+                                    has_valid_events_payload = true
                                 }
                             },
                             None => {
@@ -1098,6 +1265,9 @@ pub fn verify_replay_capsule_json(
         }
         if missing_count > 0 || unknown_required_count > 0 || version_drift {
             violations.push("fake_replay_success_with_missing_or_unknown_key_inputs")
+        }
+        if !has_valid_events_payload || redacted_or_empty_required_count > 0 {
+            violations.push("required_replay_field_missing_empty_or_redacted")
         }
     } else if replay_exec {
         violations.push("non_ready_capsule_must_not_claim_replay_executable")

@@ -40,10 +40,12 @@ extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
 extern "C" fn keel_fs_os_destroy(fs: i64) -> void
 
-fn make_bundle(
+fn make_bundle_ex(
     incident_id: String,
     build_id: String,
     epoch: String,
+    ev_comp_id: String,
+    clock_domain: String,
     ev_text: String,
     snap_text: String,
     diag_text: String,
@@ -51,6 +53,7 @@ fn make_bundle(
     redacted_fields: i64,
     req_start: i64,
     act_start: i64,
+    replay_material_sufficient: bool,
 ) -> String {
     let req_feats = DomainVec[String].create()
     req_feats.push("packed_blobs_v1")
@@ -69,7 +72,7 @@ fn make_bundle(
 
     let comps = DomainVec[BundleComponentSpec].create()
     let mut ev_spec = make_inline_component(
-        "ev-0",
+        ev_comp_id,
         ComponentKind.EventsChunk,
         "events/chunks.0.json",
         build_id,
@@ -91,7 +94,7 @@ fn make_bundle(
         1,
         ClaimBasis.Observed,
     )
-    snap_spec.fact_refs.push("ev-0")
+    snap_spec.fact_refs.push(ev_comp_id)
     comps.push(snap_spec)
 
     let mut diag_spec = make_inline_component(
@@ -108,7 +111,7 @@ fn make_bundle(
     comps.push(diag_spec)
 
     let blobs = DomainVec[PackedPayloadBlob].create()
-    blobs.push(PackedPayloadBlob { component_id: "ev-0", content: ev_text })
+    blobs.push(PackedPayloadBlob { component_id: ev_comp_id, content: ev_text })
     blobs.push(PackedPayloadBlob { component_id: "snap-0", content: snap_text })
     blobs.push(PackedPayloadBlob { component_id: "diag-0", content: diag_text })
 
@@ -122,7 +125,7 @@ fn make_bundle(
         trigger_source: "long_wait",
         trigger_fingerprint: 911001,
         rule_version: 1,
-        clock_domain: "monotonic_ns",
+        clock_domain: clock_domain,
         req_window_start_ns: req_start,
         req_window_end_ns: 2000,
         actual_window_start_ns: act_start,
@@ -144,12 +147,41 @@ fn make_bundle(
         redacted_fields: redacted_fields,
         projection_policy: "typed_safe_v1",
         replay_readiness: ReplayReadiness.ReplayCandidate,
-        replay_material_sufficient: dropped_events == 0 && redacted_fields == 0 && act_start == req_start,
+        replay_material_sufficient: replay_material_sufficient,
         components: comps,
     }
     let container = IncidentBundleContainer { manifest: manifest, blobs: blobs }
     let encoded = encode_incident_bundle(container)
     return encoded
+}
+
+fn make_bundle(
+    incident_id: String,
+    build_id: String,
+    epoch: String,
+    ev_text: String,
+    snap_text: String,
+    diag_text: String,
+    dropped_events: i64,
+    redacted_fields: i64,
+    req_start: i64,
+    act_start: i64,
+) -> String {
+    return make_bundle_ex(
+        incident_id,
+        build_id,
+        epoch,
+        "ev-0",
+        "monotonic_ns",
+        ev_text,
+        snap_text,
+        diag_text,
+        dropped_events,
+        redacted_fields,
+        req_start,
+        act_start,
+        dropped_events == 0 && redacted_fields == 0 && act_start == req_start,
+    )
 }
 
 fn has_provenance(c: ReplayCapsule, target: FieldProvenance) -> bool {
@@ -170,21 +202,25 @@ fn has_violation(vs: DomainVec[String], needle: String) -> bool {
     return false
 }
 
-@test("KOV-1911: complete bundle with auxiliary secrets scrubs cleanly and stays replay_input_ready")
+@test("KOV-1911: complete bundle with auxiliary secrets in snapshot/diagnosis scrubs cleanly and stays replay_input_ready")
 fn test_redacted_auxiliary_secrets_replay_ready() {
     let raw_secret_bearer = "Bearer sk_live_1234567890abcdef123456"
     let raw_secret_gh = "ghp_0123456789abcdef0123456789abcdef0123"
     let raw_email = "alice.oncall@example.com"
     let ev_text = "{\"request_id\":\"req-401\",\"op\":\"dispatch\",\"error\":\"deadline_exceeded\"," +
-        "\"causal_edge\":\"blocking_os_ffi_starvation\",\"authorization\":\"" + raw_secret_bearer +
-        "\",\"api_key\":\"" + raw_secret_gh + "\",\"user_email\":\"" + raw_email + "\"}"
-    let snap_text = "{\"task_id\":7,\"state\":\"waiting\",\"password\":\"super_secret_pw_99\"}"
-    let diag_text = "{\"hypothesis\":\"blocking_os_ffi_starvation\",\"confidence\":\"high\"}"
+        "\"causal_edge\":\"blocking_os_ffi_starvation\"}"
+    let snap_text = "{\"task_id\":7,\"state\":\"waiting\",\"password\":\"super_secret_pw_99\"," +
+        "\"authorization\":\"" + raw_secret_bearer + "\"}"
+    let diag_text = "{\"hypothesis\":\"blocking_os_ffi_starvation\",\"api_key\":\"" + raw_secret_gh +
+        "\",\"user_email\":\"" + raw_email + "\"}"
 
-    let raw_bundle = make_bundle(
+    // Also verifies Finding #18 (`events_0` auto-discovery by ComponentKind) and Finding #20 (`clock_domain` preservation).
+    let raw_bundle = make_bundle_ex(
         "inc-58-ready",
         "build-rev-58",
         "epoch-v58",
+        "events_0",
+        "boottime_ns",
         ev_text,
         snap_text,
         diag_text,
@@ -192,6 +228,7 @@ fn test_redacted_auxiliary_secrets_replay_ready() {
         0,
         1000,
         1000,
+        true,
     )
 
     let limits = BundleReaderLimits.defaults()
@@ -205,13 +242,14 @@ fn test_redacted_auxiliary_secrets_replay_ready() {
     let json_out = encode_replay_capsule_json(capsule)
 
     assert_msg(capsule.schema == REPLAY_CAPSULE_SCHEMA_V1, "schema must be kov.replay-capsule.v1")
-    assert_msg(capsule.status == ReplayCapsuleStatus.ReplayInputReady, "complete bundle with non-sensitive required keys must be replay_input_ready")
+    assert_msg(capsule.status == ReplayCapsuleStatus.ReplayInputReady, "complete bundle with clean events and redacted auxiliary attachments must be replay_input_ready")
     assert_msg(capsule.replay_executable, "replay_executable must be true when ready")
     assert_msg(capsule.write_guard.external_writes_disabled, "external writes disabled by default")
     assert_msg(capsule.write_guard.network_writes_disabled, "network writes disabled by default")
     assert_msg(capsule.write_guard.fs_writes_disabled, "fs writes disabled by default")
     assert_msg(capsule.zero_raw_sensitive_verified, "zero raw sensitive verified")
-    assert_msg(capsule.redaction_scrubbed_count >= 2, "must scrub both events and snapshot secrets")
+    assert_msg(capsule.redaction_scrubbed_count >= 2, "must scrub both snapshot and diagnosis secrets")
+    assert_msg(capsule.source.clock_domain == "boottime_ns", "source manifest clock_domain must be preserved (not hardcoded)")
 
     // Zero raw sensitive values anywhere in exported JSON.
     assert_msg(!bundle_contains_substring(json_out, "sk_live_1234567890"), "must not leak Bearer/sk_live token")
@@ -422,5 +460,70 @@ fn test_offline_adversarial_capsule_fixtures() {
             let _ = cur.skip_value()
         }
     }
-    assert_msg(checked == 5, "expected 5 offline adversarial ReplayCapsule fixture cases")
+    assert_msg(checked == 8, "expected 8 offline adversarial ReplayCapsule fixture cases")
+}
+
+@test("KOV-1911 R1 regressions: never leak secrets on unreadable/rejected paths, Unknown verdict fails closed, truncation != secret leak")
+fn test_r1_security_and_honesty_regressions() {
+    let limits = BundleReaderLimits.defaults()
+    let bpol = BundleRedactionPolicy.strict_default()
+    let opol = RedactionPolicy.default()
+
+    // Finding #1: Secret placed in copied option (`synthesized_schedule_seed`, `expected_error_predicate`)
+    // MUST be scrubbed/withheld on BOTH unreadable and readable paths — NEVER serialized!
+    let mut o_unr = ReplayConversionOptions.safe_defaults("b1", "ep1")
+    o_unr.synthesized_schedule_seed = "Bearer sk_live_unreadable_secret_999988887777"
+    o_unr.expected_error_predicate = "ghp_0123456789abcdef0123456789abcdef0123"
+    let c_unr = convert_incident_bundle_to_replay_capsule("{corrupt", limits, bpol, opol, o_unr)
+    let j_unr = encode_replay_capsule_json(c_unr)
+    assert_msg(!c_unr.replay_executable, "unreadable bundle must never be replay_executable")
+    assert_msg(!bundle_contains_substring(j_unr, "sk_live_unreadable_secret"), "must NEVER serialize raw secret from option on unreadable bundle")
+    assert_msg(!bundle_contains_substring(j_unr, "ghp_0123456789"), "must NEVER serialize raw secret from expected_error_predicate")
+    let v_unr = verify_replay_capsule_json(j_unr, bpol, opol)
+    assert_msg(v_unr.raw_secret_leaks == 0, "verifier confirms 0 secret leaks on unreadable path")
+    v_unr.destroy()
+    c_unr.destroy()
+    o_unr.destroy()
+
+    // Finding #1 (disabled caller policy -> RejectedUnsafe still withholds raw secrets before serialization!)
+    let ev_sec = "{\"request_id\":\"r1\",\"authorization\":\"Bearer sk_live_disabled_pol_112233445566\"}"
+    let b_sec = make_bundle("inc-dis", "b1", "ep1", ev_sec, "{}", "{}", 0, 0, 1000, 1000)
+    let bpol_dis = BundleRedactionPolicy.disabled()
+    let mut opol_dis = RedactionPolicy.default()
+    opol_dis.enabled = false
+    let mut o_dis = ReplayConversionOptions.safe_defaults("b1", "ep1")
+    o_dis.synthesized_schedule_seed = "Bearer sk_live_seed_disabled_778899001122"
+    let c_dis = convert_incident_bundle_to_replay_capsule(b_sec, limits, bpol_dis, opol_dis, o_dis)
+    let j_dis = encode_replay_capsule_json(c_dis)
+    assert_msg(c_dis.status == ReplayCapsuleStatus.RejectedUnsafe, "disabled policy with raw secret must reject as RejectedUnsafe")
+    assert_msg(!c_dis.replay_executable, "RejectedUnsafe must not be replay_executable")
+    assert_msg(!bundle_contains_substring(j_dis, "sk_live_disabled_pol"), "RejectedUnsafe must NEVER serialize raw payload secret")
+    assert_msg(!bundle_contains_substring(j_dis, "sk_live_seed_disabled"), "RejectedUnsafe must NEVER serialize raw seed secret")
+    c_dis.destroy()
+    o_dis.destroy()
+
+    // Finding #2: `ReplayabilityVerdict.Unknown` (`replay_material_sufficient: false`, no dropped events)
+    // MUST fail closed to `DiagnosticMaterialOnly` (`replay_executable: false`).
+    let ev_clean = "{\"request_id\":\"r2\",\"op\":\"read\",\"error\":\"timeout\",\"causal_edge\":\"io_stall\"}"
+    let b_unk = make_bundle_ex("inc-unk-verdict", "b1", "ep1", "events_0", "monotonic_ns", ev_clean, "{}", "{}", 0, 0, 1000, 1000, false)
+    let mut o_unk = ReplayConversionOptions.safe_defaults("b1", "ep1")
+    o_unk.required_event_keys.push("request_id")
+    let c_unk = convert_incident_bundle_to_replay_capsule(b_unk, limits, bpol, opol, o_unk)
+    assert_msg(c_unk.status == ReplayCapsuleStatus.DiagnosticMaterialOnly, "Unknown replayability verdict must fail closed to DiagnosticMaterialOnly")
+    assert_msg(!c_unk.replay_executable, "Unknown replayability verdict must NOT set replay_executable = true")
+    c_unk.destroy()
+    o_unk.destroy()
+
+    // Finding #19: Clean oversized JSON payload truncated by `max_field_bytes` MUST yield
+    // `DiagnosticMaterialOnly` with `zero_raw_sensitive_verified: true`, NOT `RejectedUnsafe`!
+    let ev_big = "{\"request_id\":\"r3\",\"op\":\"batch\",\"padding\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    let b_big = make_bundle_ex("inc-big", "b1", "ep1", "events_0", "monotonic_ns", ev_big, "{}", "{}", 0, 0, 1000, 1000, true)
+    let mut o_big = ReplayConversionOptions.safe_defaults("b1", "ep1")
+    o_big.max_field_bytes = 64
+    let c_big = convert_incident_bundle_to_replay_capsule(b_big, limits, bpol, opol, o_big)
+    assert_msg(c_big.status == ReplayCapsuleStatus.DiagnosticMaterialOnly, "clean oversized payload truncation must fail closed to DiagnosticMaterialOnly, not RejectedUnsafe")
+    assert_msg(!c_big.replay_executable, "truncated events_payload must not claim replay_executable")
+    assert_msg(c_big.zero_raw_sensitive_verified, "clean truncation must NOT be flagged as secret leak")
+    c_big.destroy()
+    o_big.destroy()
 }

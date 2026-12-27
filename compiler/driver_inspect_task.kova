@@ -118,6 +118,282 @@ fn task_split_lines(source: String) -> DomainVec[String] {
     return lines
 }
 
+fn task_normalize_path(p: String) -> String {
+    let n = str_len(p)
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(p, i)
+        buf_push_byte(b, if ch == 92 { 47 } else { ch })
+        i += 1
+    }
+    let mut out = copy_string(buf_as_str(b))
+    while starts_with(out, "./") {
+        out = str_slice(out, 2, str_len(out))
+    }
+    return out
+}
+
+fn task_path_basename(p: String) -> String {
+    let norm = task_normalize_path(p)
+    let n = str_len(norm)
+    let mut split: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(norm, i) == 47 { split = i + 1 }
+        i += 1
+    }
+    return str_slice(norm, split, n)
+}
+
+fn task_same_file_path(a: String, b: String) -> bool {
+    let na = task_normalize_path(a)
+    let nb = task_normalize_path(b)
+    if na == "" || nb == "" { return false }
+    if na == nb { return true }
+    if task_path_basename(na) != task_path_basename(nb) { return false }
+    if ends_with(na, "/" + nb) || ends_with(nb, "/" + na) { return true }
+    return false
+}
+
+fn task_is_ident_char(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn task_sym_matches(a: String, b: String) -> bool {
+    if a == "" || b == "" { return false }
+    if a == b { return true }
+    let a_qual = contains(a, ".")
+    let b_qual = contains(b, ".")
+    if a_qual && b_qual {
+        return ends_with(a, "." + b) || ends_with(b, "." + a)
+    }
+    // Only allow short-name matching when one side is unqualified AND the qualified side
+    // is a top-level package function (at most one dot), never matching `Left.work` with `Right.work`.
+    if a_qual && !b_qual {
+        return ends_with(a, "." + b)
+    }
+    if !a_qual && b_qual {
+        return ends_with(b, "." + a)
+    }
+    return false
+}
+
+fn task_collapse_ws(s: String) -> String {
+    let n = str_len(s)
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    let mut in_ws = true
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(s, i)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            if !in_ws {
+                buf_push_byte(b, 32)
+                in_ws = true
+            }
+        } else {
+            buf_push_byte(b, ch)
+            in_ws = false
+        }
+        i += 1
+    }
+    return trim(copy_string(buf_as_str(b)))
+}
+
+// Find the exact byte offset of declaration `<kw> <decl_name>` inside `text` (outside strings/comments),
+// then walk backwards across `pub`, `extern "..."`, and same-line `@attr(...)` tokens stopping at `}` or `;`.
+fn task_find_decl_start_in_line(line: String, decl_kind: String, decl_name: String) -> i64 {
+    let kw = if decl_kind == "struct" { "struct" }
+        else if decl_kind == "enum" { "enum" }
+        else if decl_kind == "trait" { "trait" }
+        else { "fn" }
+    let n = str_len(line)
+    let kw_len = str_len(kw)
+    let nm_len = str_len(decl_name)
+    let mut i: i64 = 0
+    let mut in_str = false
+    let mut esc = false
+    let mut kw_pos: i64 = -1
+    while i < n {
+        let ch = str_at(line, i)
+        if in_str {
+            if esc { esc = false }
+            else if ch == 92 { esc = true }
+            else if ch == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if ch == 34 { in_str = true; i += 1; continue }
+        if ch == 47 && i + 1 < n && str_at(line, i + 1) == 47 { break }
+        if i + kw_len <= n && str_slice(line, i, i + kw_len) == kw {
+            let prev_ok = i == 0 || !task_is_ident_char(str_at(line, i - 1))
+            let next_ok = i + kw_len < n && !task_is_ident_char(str_at(line, i + kw_len))
+            if prev_ok && next_ok {
+                let mut j = i + kw_len
+                while j < n && (str_at(line, j) == 32 || str_at(line, j) == 9) { j += 1 }
+                if nm_len > 0 && j + nm_len <= n && str_slice(line, j, j + nm_len) == decl_name {
+                    let after_nm = j + nm_len
+                    if after_nm == n || !task_is_ident_char(str_at(line, after_nm)) {
+                        kw_pos = i
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if kw_pos < 0 { return 0 }
+    // Walk backwards to include `pub`, `extern "C"`, and same-line `@...` attributes,
+    // stopping strictly after any earlier declaration's `}` or `;`.
+    let mut start = kw_pos
+    let mut k = kw_pos - 1
+    let mut in_s_back = false
+    let mut p_depth: i64 = 0
+    while k >= 0 {
+        let c = str_at(line, k)
+        if in_s_back {
+            if c == 34 { in_s_back = false }
+            start = k
+            k -= 1
+            continue
+        }
+        if c == 34 { in_s_back = true; start = k; k -= 1; continue }
+        if c == 41 || c == 93 { p_depth += 1; start = k; k -= 1; continue }
+        if c == 40 || c == 91 { if p_depth > 0 { p_depth -= 1 }; start = k; k -= 1; continue }
+        if p_depth == 0 && (c == 125 || c == 59) { break }
+        start = k
+        k -= 1
+    }
+    while start < kw_pos && (str_at(line, start) == 32 || str_at(line, start) == 9) {
+        start += 1
+    }
+    return start
+}
+
+// Parse leading `@attr` / `@attr(...)` tokens from a single declaration slice and return the
+// remaining normalized header signature plus the exact balanced `{ ... }` body of ONLY this declaration.
+fn task_extract_decl_header_and_body(
+    lines: DomainVec[String],
+    start_line: i64,
+    end_line: i64,
+    decl_kind: String,
+    decl_name: String,
+    same_line_attrs_out: DomainVec[String],
+) -> (String, String) {
+    if lines.len() == 0 || start_line < 1 || start_line > lines.len() { return ("", "") }
+    let first_line = lines.index_get(start_line - 1)
+    let start_col = task_find_decl_start_in_line(first_line, decl_kind, decl_name)
+    let hi = if end_line < start_line { start_line } else if end_line > lines.len() { lines.len() } else { end_line }
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, str_slice(first_line, start_col, str_len(first_line)))
+    let mut ln = start_line + 1
+    while ln <= hi {
+        buf_push_byte(b, 10)
+        buf_push_str(b, lines.index_get(ln - 1))
+        ln += 1
+    }
+    let slice = copy_string(buf_as_str(b))
+    let n = str_len(slice)
+
+    // 1. Peel leading same-line `@attr` / `@attr(...)` tokens before `pub`/`fn`/`struct`/etc.
+    let mut pos: i64 = 0
+    while pos < n {
+        while pos < n && (str_at(slice, pos) == 32 || str_at(slice, pos) == 9 || str_at(slice, pos) == 10 || str_at(slice, pos) == 13) {
+            pos += 1
+        }
+        if pos >= n || str_at(slice, pos) != 64 { break }
+        let a_start = pos
+        pos += 1
+        while pos < n && (task_is_ident_char(str_at(slice, pos)) || str_at(slice, pos) == 46) { pos += 1 }
+        if pos < n && str_at(slice, pos) == 40 {
+            let mut pd: i64 = 1
+            let mut ins = false
+            let mut esc = false
+            pos += 1
+            while pos < n && pd > 0 {
+                let c = str_at(slice, pos)
+                if ins {
+                    if esc { esc = false }
+                    else if c == 92 { esc = true }
+                    else if c == 34 { ins = false }
+                } else {
+                    if c == 34 { ins = true }
+                    else if c == 40 { pd += 1 }
+                    else if c == 41 { pd -= 1 }
+                }
+                pos += 1
+            }
+        }
+        let attr_txt = task_collapse_ws(str_slice(slice, a_start, pos))
+        if attr_txt != "" { task_push_unique(same_line_attrs_out, attr_txt) }
+    }
+
+    // 2. Scan forward from `pos` to the opening `{` (header signature) and matching closing `}` (exact body).
+    let mut i = pos
+    let mut in_str = false
+    let mut in_chr = false
+    let mut in_lcom = false
+    let mut in_bcom = false
+    let mut esc = false
+    let mut open_brace: i64 = -1
+    let mut close_brace: i64 = -1
+    let mut depth: i64 = 0
+    while i < n {
+        let ch = str_at(slice, i)
+        if in_lcom {
+            if ch == 10 { in_lcom = false }
+            i += 1
+            continue
+        }
+        if in_bcom {
+            if ch == 42 && i + 1 < n && str_at(slice, i + 1) == 47 { in_bcom = false; i += 2; continue }
+            i += 1
+            continue
+        }
+        if in_str {
+            if esc { esc = false }
+            else if ch == 92 { esc = true }
+            else if ch == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if in_chr {
+            if esc { esc = false }
+            else if ch == 92 { esc = true }
+            else if ch == 39 { in_chr = false }
+            i += 1
+            continue
+        }
+        if ch == 47 && i + 1 < n && str_at(slice, i + 1) == 47 { in_lcom = true; i += 2; continue }
+        if ch == 47 && i + 1 < n && str_at(slice, i + 1) == 42 { in_bcom = true; i += 2; continue }
+        if ch == 34 { in_str = true; i += 1; continue }
+        if ch == 39 { in_chr = true; i += 1; continue }
+        if ch == 123 {
+            if open_brace < 0 { open_brace = i }
+            depth += 1
+        } else if ch == 125 {
+            if depth > 0 {
+                depth -= 1
+                if depth == 0 && open_brace >= 0 {
+                    close_brace = i + 1
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    if open_brace < 0 {
+        return (task_collapse_ws(str_slice(slice, pos, n)), "")
+    }
+    let header_sig = task_collapse_ws(str_slice(slice, pos, open_brace))
+    let body_end = if close_brace > open_brace { close_brace } else { n }
+    let exact_body = str_slice(slice, open_brace, body_end)
+    return (header_sig, exact_body)
+}
+
 fn task_extract_line_range(lines: DomainVec[String], start_line: i64, end_line: i64) -> String {
     if lines.len() == 0 { return "" }
     let lo = if start_line < 1 { 1 } else { start_line }
@@ -132,26 +408,94 @@ fn task_extract_line_range(lines: DomainVec[String], start_line: i64, end_line: 
     return out
 }
 
-// Extract ONLY the body `{ ... }` substring of a declaration range so edits to signature/comments
-// do not mix with `expected_body_hash`, while any body edit deterministically changes it.
-fn task_extract_body_source(decl_source: String) -> String {
-    let n = str_len(decl_source)
+fn task_merge_hir_effect_attrs(hir_row: String, attrs_out: DomainVec[String]) -> void {
+    if hir_row == "" { return }
+    let effs = driver_lint_array(hir_row, "effects")
+    defer effs.drop()
     let mut i: i64 = 0
-    let mut in_str = false
-    let mut esc = false
-    while i < n {
-        let ch = str_at(decl_source, i)
-        if in_str {
-            if esc { esc = false }
-            else if ch == 92 { esc = true }
-            else if ch == 34 { in_str = false }
-        } else {
-            if ch == 34 { in_str = true }
-            else if ch == 123 { return str_slice(decl_source, i, n) }
-        }
+    while i < effs.len() {
+        let ev = hps_json_string(effs.index_get(i)) ?? { "" }
+        if ev != "" { task_push_unique(attrs_out, "@" + ev) }
         i += 1
     }
-    return decl_source
+}
+
+fn task_split_scope_parts(spec: String) -> (String, String, String) {
+    let norm = task_normalize_path(spec)
+    if let Some(hpos) = find_byte_offset(norm, "#", 0) {
+        let fpart = str_slice(norm, 0, hpos)
+        let rest = str_slice(norm, hpos + 1, str_len(norm))
+        if let Some(cpos) = find_byte_offset(rest, ":", 0) {
+            return (fpart, str_slice(rest, 0, cpos), str_slice(rest, cpos + 1, str_len(rest)))
+        }
+        return (fpart, rest, "")
+    }
+    if let Some(cpos2) = find_byte_offset(norm, ":", 0) {
+        // Distinguish Windows drive letter `C:/...` from `:body`/`:contract` suffix.
+        if cpos2 > 1 {
+            return ("", str_slice(norm, 0, cpos2), str_slice(norm, cpos2 + 1, str_len(norm)))
+        }
+    }
+    return (norm, "", "")
+}
+
+// Check whether `candidate` (e.g. `demo.kova#pkg.foo:body`) is covered by `rule`
+// (supporting exact match, `prefix/**` globs, file-wide rules, symbol-wide rules, and `:body`/`:contract` suffixes).
+fn task_scope_matches_rule(candidate: String, rule: String) -> bool {
+    let nc = task_normalize_path(candidate)
+    let nr = task_normalize_path(rule)
+    if nc == "" || nr == "" { return false }
+    if nc == nr { return true }
+    if ends_with(nr, "/**") {
+        let pref = str_slice(nr, 0, str_len(nr) - 3)
+        let (cf, _cs, _ck) = task_split_scope_parts(nc)
+        return cf == pref || starts_with(cf, pref + "/")
+    }
+    let (cf, cs, ck) = task_split_scope_parts(nc)
+    let (rf, rs, rk) = task_split_scope_parts(nr)
+    // File-level rule (no `#` symbol qualifier in rule): matches if candidate's file matches OR
+    // if rule is actually a bare qualified symbol (contains `.` and does not end in `.kova`).
+    if rs == "" {
+        if ends_with(rf, ".kova") || contains(rf, "/") {
+            return task_same_file_path(cf, rf)
+        }
+        if cs != "" && task_sym_matches(cs, rf) {
+            return rk == "" || ck == rk
+        }
+        return task_same_file_path(cf, rf)
+    }
+    if rf != "" && cf != "" && !task_same_file_path(cf, rf) { return false }
+    if cs != "" && !task_sym_matches(cs, rs) { return false }
+    if cs == "" { return false }
+    if rk != "" && ck != rk { return false }
+    return true
+}
+
+fn task_is_protected(candidate: String, protected_scopes: DomainVec[String]) -> bool {
+    let mut i: i64 = 0
+    while i < protected_scopes.len() {
+        if task_scope_matches_rule(candidate, protected_scopes.index_get(i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn task_symbol_is_writable(
+    file: String,
+    qual_sym: String,
+    read_only: bool,
+    effective_write: DomainVec[String],
+    protected_scopes: DomainVec[String],
+) -> bool {
+    if read_only || qual_sym == "" || effective_write.len() == 0 { return false }
+    let body_ref = file + "#" + qual_sym + ":body"
+    if task_is_protected(body_ref, protected_scopes) { return false }
+    let mut i: i64 = 0
+    while i < effective_write.len() {
+        if task_scope_matches_rule(body_ref, effective_write.index_get(i)) { return true }
+        i += 1
+    }
+    return false
 }
 
 fn task_is_structured_doc_contract_line(text: String) -> bool {
@@ -293,7 +637,8 @@ fn task_collect_covering_tests(
     target_qual: String,
     out: DomainVec[String],
 ) -> void {
-    // 1. Exact HIR reverse-BFS over `call_graph` from all `@test` / `test_*` functions.
+    // 1. Exact HIR reverse-BFS over `call_graph` matching resolved qualified callee identity
+    //    (so `Left.work` is never conflated with `Right.work`).
     let call_graph = driver_lint_array(snapshot, "call_graph")
     defer call_graph.drop()
     if call_graph.len() > 0 && (target_short != "" || target_qual != "") {
@@ -304,8 +649,7 @@ fn task_collect_covering_tests(
         if target_qual != "" {
             task_push_unique(reachable, target_qual)
             queue.push(target_qual)
-        }
-        if target_short != "" {
+        } else if target_short != "" {
             task_push_unique(reachable, target_short)
             queue.push(target_short)
         }
@@ -313,14 +657,13 @@ fn task_collect_covering_tests(
         while qh < queue.len() {
             let cur = queue.index_get(qh)
             qh += 1
-            let cur_short = task_short_name(cur)
             let mut ei: i64 = 0
             while ei < call_graph.len() {
                 let edge = call_graph.index_get(ei)
                 ei += 1
                 let clr = driver_lint_text(edge, "caller")
                 let cle = driver_lint_text(edge, "callee")
-                if cle == cur || task_short_name(cle) == cur_short {
+                if task_sym_matches(cle, cur) {
                     if clr != "" {
                         let prev_n = reachable.len()
                         task_push_unique(reachable, clr)
@@ -335,7 +678,7 @@ fn task_collect_covering_tests(
             let mut ri: i64 = 0
             while ri < reachable.len() {
                 let r = reachable.index_get(ri)
-                if r == d.qualified_name || task_short_name(r) == d.name {
+                if task_sym_matches(r, d.qualified_name) {
                     task_push_unique(out, d.name)
                     break
                 }
@@ -344,7 +687,7 @@ fn task_collect_covering_tests(
         }
     }
 
-    // 2. Also merge explicit `snapshot.rts_tests` entries if present.
+    // 2. Also merge explicit `snapshot.rts_tests` entries matching resolved qualified identity.
     let rts_tests = driver_lint_array(snapshot, "rts_tests")
     defer rts_tests.drop()
     let mut ri: i64 = 0
@@ -357,7 +700,8 @@ fn task_collect_covering_tests(
         let mut ci: i64 = 0
         while ci < covers.len() {
             let cv = hps_json_string(covers.index_get(ci)) ?? { "" }
-            if cv == target_qual || task_short_name(cv) == target_short {
+            if (target_qual != "" && task_sym_matches(cv, target_qual)) ||
+               (target_qual == "" && task_sym_matches(cv, target_short)) {
                 matched = true
                 break
             }
@@ -369,8 +713,9 @@ fn task_collect_covering_tests(
         }
     }
 
-    // 3. Fallback source-level reverse scan when HIR is unavailable (broken/incomplete files).
-    if out.len() == 0 && target_short != "" {
+    // 3. Fallback source-level reverse scan ONLY when HIR body facts are unavailable (broken files).
+    let body_facts_avail = lsp_raw(snapshot, "body_facts_available") == "true"
+    if !body_facts_avail && out.len() == 0 && target_short != "" {
         let needle = target_short + "("
         for d in dt_report.decls.as_slice() {
             if d.kind != "fn" { continue }
@@ -405,23 +750,64 @@ fn task_extract_todo_arg(line_text: String, call_pos: i64) -> String {
     return str_slice(line_text, q1 + 1, q2)
 }
 
+// Token-aware fallback scanner (used ONLY when HIR analysis failed) that ignores string/char
+// literals and comments, and requires an identifier boundary before `todo(` / `unimplemented(`.
+fn task_find_todo_call_outside_strings(line_text: String) -> i64 {
+    let n = str_len(line_text)
+    let mut i: i64 = 0
+    let mut in_str = false
+    let mut in_chr = false
+    let mut esc = false
+    while i < n {
+        let ch = str_at(line_text, i)
+        if in_str {
+            if esc { esc = false }
+            else if ch == 92 { esc = true }
+            else if ch == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if in_chr {
+            if esc { esc = false }
+            else if ch == 92 { esc = true }
+            else if ch == 39 { in_chr = false }
+            i += 1
+            continue
+        }
+        if ch == 47 && i + 1 < n && str_at(line_text, i + 1) == 47 { break }
+        if ch == 34 { in_str = true; i += 1; continue }
+        if ch == 39 { in_chr = true; i += 1; continue }
+        let prev_ok = i == 0 || !task_is_ident_char(str_at(line_text, i - 1))
+        if prev_ok {
+            if i + 5 <= n && str_slice(line_text, i, i + 5) == "todo(" { return i }
+            if i + 14 <= n && str_slice(line_text, i, i + 14) == "unimplemented(" { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
 fn task_collect_holes(
     req: InspectTaskRequest,
     snapshot: String,
+    body_facts_avail: bool,
     dt_report: DocTagReport,
     source_lines: DomainVec[String],
     out: DomainVec[TaskHoleItem],
 ) -> void {
-    // 1. Consume exact `HIR::TypedHole` entries emitted by `driver_inspect_hir`.
+    // 1. Consume exact `HIR::TypedHole` entries emitted by `driver_inspect_hir`,
+    //    strictly filtered to the target file `req.path`!
     let hir_holes = driver_lint_array(snapshot, "typed_holes")
     defer hir_holes.drop()
     let mut hi: i64 = 0
     while hi < hir_holes.len() {
         let row = hir_holes.index_get(hi)
         hi += 1
+        let hfile = driver_lint_text(row, "file")
+        if hfile != "" && !task_same_file_path(hfile, req.path) { continue }
         let sym = driver_lint_text(row, "symbol")
         let qsym = driver_lint_text(row, "qualified_symbol")
-        if req.filter != "" && sym != req.filter && qsym != req.filter { continue }
+        if req.filter != "" && sym != req.filter && qsym != req.filter && !ends_with(qsym, "." + req.filter) { continue }
         let line = driver_lint_number(row, "line")
         let col = driver_lint_number(row, "col")
         let hid = str_slice(blake3_hex("hole|" + qsym + "|" + i64_text(line) + "|" + i64_text(col)), 0, 16)
@@ -430,7 +816,7 @@ fn task_collect_holes(
             kind: driver_lint_text(row, "kind"),
             symbol: sym,
             qualified_symbol: qsym,
-            file: req.path,
+            file: if hfile != "" { hfile } else { req.path },
             line: line,
             col: col,
             message: driver_lint_text(row, "message"),
@@ -441,54 +827,36 @@ fn task_collect_holes(
         })
     }
 
-    // 2. Source fallback for incomplete / non-typechecking files with `todo(...)` / `unimplemented(...)`.
-    if out.len() == 0 {
-        for d in dt_report.decls.as_slice() {
-            if d.kind != "fn" { continue }
-            if req.filter != "" && d.name != req.filter && d.qualified_name != req.filter { continue }
-            let mut ln = d.line
-            while ln <= d.end_line && ln <= source_lines.len() {
-                let text = source_lines.index_get(ln - 1)
-                let t = trim(text)
-                if !starts_with(t, "//") {
-                    let pos_todo = find_byte_offset(text, "todo(", 0)
-                    let pos_unimpl = find_byte_offset(text, "unimplemented(", 0)
-                    if let Some(p) = pos_todo {
-                        let hid = str_slice(blake3_hex("hole|" + d.qualified_name + "|" + i64_text(ln) + "|" + i64_text(p + 1)), 0, 16)
-                        out.push(TaskHoleItem {
-                            hole_id: hid,
-                            kind: "incomplete_hole",
-                            symbol: d.name,
-                            qualified_symbol: d.qualified_name,
-                            file: req.path,
-                            line: ln,
-                            col: p + 1,
-                            message: task_extract_todo_arg(text, p),
-                            expected_type: "UNKNOWN",
-                            local_bindings_nl: "",
-                            expected_body_hash: "",
-                            expected_contract_hash: "",
-                        })
-                    } else if let Some(p2) = pos_unimpl {
-                        let hid = str_slice(blake3_hex("hole|" + d.qualified_name + "|" + i64_text(ln) + "|" + i64_text(p2 + 1)), 0, 16)
-                        out.push(TaskHoleItem {
-                            hole_id: hid,
-                            kind: "incomplete_hole",
-                            symbol: d.name,
-                            qualified_symbol: d.qualified_name,
-                            file: req.path,
-                            line: ln,
-                            col: p2 + 1,
-                            message: task_extract_todo_arg(text, p2),
-                            expected_type: "UNKNOWN",
-                            local_bindings_nl: "",
-                            expected_body_hash: "",
-                            expected_contract_hash: "",
-                        })
-                    }
-                }
-                ln += 1
+    // 2. When HIR analysis succeeded (`body_facts_avail == true`), HIR holes are authoritative:
+    //    NEVER run a raw text fallback that could false-positive on `"todo()"` strings or user `fn todo()`!
+    if body_facts_avail || out.len() > 0 { return }
+
+    // Token-aware fallback ONLY for incomplete / non-typechecking files.
+    for d in dt_report.decls.as_slice() {
+        if d.kind != "fn" { continue }
+        if req.filter != "" && d.name != req.filter && d.qualified_name != req.filter && !ends_with(d.qualified_name, "." + req.filter) { continue }
+        let mut ln = d.line
+        while ln <= d.end_line && ln <= source_lines.len() {
+            let text = source_lines.index_get(ln - 1)
+            let p = task_find_todo_call_outside_strings(text)
+            if p >= 0 {
+                let hid = str_slice(blake3_hex("hole|" + d.qualified_name + "|" + i64_text(ln) + "|" + i64_text(p + 1)), 0, 16)
+                out.push(TaskHoleItem {
+                    hole_id: hid,
+                    kind: "incomplete_hole",
+                    symbol: d.name,
+                    qualified_symbol: d.qualified_name,
+                    file: req.path,
+                    line: ln,
+                    col: p + 1,
+                    message: task_extract_todo_arg(text, p),
+                    expected_type: "UNKNOWN",
+                    local_bindings_nl: "",
+                    expected_body_hash: "",
+                    expected_contract_hash: "",
+                })
             }
+            ln += 1
         }
     }
 }
@@ -497,19 +865,66 @@ fn task_find_hir_symbol_row(hir_symbols: DomainVec[String], name: String, qualif
     let mut i: i64 = 0
     while i < hir_symbols.len() {
         let row = hir_symbols.index_get(i)
-        if driver_lint_text(row, "qualified_name") == qualified { return row }
+        let qn = driver_lint_text(row, "qualified_name")
+        if qn != "" && qn == qualified { return row }
         i += 1
     }
+    // Suffix match (e.g. `Left.work` vs `pkg.Left.work`) before any short-name fallback.
+    i = 0
+    while i < hir_symbols.len() {
+        let row = hir_symbols.index_get(i)
+        let qn = driver_lint_text(row, "qualified_name")
+        if qn != "" && qualified != "" && (ends_with(qn, "." + qualified) || ends_with(qualified, "." + qn)) {
+            return row
+        }
+        i += 1
+    }
+    // Short-name fallback ONLY when unambiguous (exactly 1 matching declaration).
+    let mut matched = ""
+    let mut count: i64 = 0
     i = 0
     while i < hir_symbols.len() {
         let row = hir_symbols.index_get(i)
         let k = driver_lint_text(row, "kind")
         if k != "field" && k != "param" && k != "local" && driver_lint_text(row, "name") == name {
-            return row
+            matched = row
+            count += 1
         }
         i += 1
     }
-    return ""
+    return if count == 1 { matched } else { "" }
+}
+
+fn task_find_decl_index(decls: []DocTagDecl, name: String, qualified: String) -> i64 {
+    let mut i: i64 = 0
+    while i < decls.len() {
+        let d = decls[i]
+        if d.kind != "field" && d.kind != "variant" && d.qualified_name == qualified {
+            return i
+        }
+        i += 1
+    }
+    i = 0
+    while i < decls.len() {
+        let d = decls[i]
+        if d.kind != "field" && d.kind != "variant" && qualified != "" &&
+           (ends_with(d.qualified_name, "." + qualified) || ends_with(qualified, "." + d.qualified_name)) {
+            return i
+        }
+        i += 1
+    }
+    let mut matched: i64 = -1
+    let mut count: i64 = 0
+    i = 0
+    while i < decls.len() {
+        let d = decls[i]
+        if d.kind != "field" && d.kind != "variant" && d.name == name {
+            matched = i
+            count += 1
+        }
+        i += 1
+    }
+    return if count == 1 { matched } else { -1 }
 }
 
 fn task_emit_nl_array(mut j: JsonBuilder, field: String, nl_text: String) -> void {
@@ -683,7 +1098,8 @@ fn task_emit_api_contracts_section(
         let sid = driver_lint_text(ent, "symbol_id")
         let st = driver_lint_text(ent, "status")
         let rec = lsp_raw(ent, "recommended") == "true"
-        if rec && sid != "" && st != "stale" && st != "unknown" {
+        // Require explicit `status == "fresh"` before recommending a symbol_id.
+        if rec && sid != "" && st == "fresh" {
             task_push_unique(rec_ids, sid)
         }
         if st == "stale" {
@@ -693,11 +1109,11 @@ fn task_emit_api_contracts_section(
                 reason: "referenced API symbol `" + sid + "` is marked stale in offline fixture",
                 followup: "replace `" + sid + "` with recommended symbol_id",
             })
-        } else if st == "unknown" || st == "" {
+        } else if st != "fresh" {
             if freshness == "fresh" { freshness = "unknown" }
             missing_out.push(TaskMissingItem {
                 kind: "api_contract_entry_unknown",
-                reason: "referenced API symbol `" + sid + "` has unknown contract status",
+                reason: "referenced API symbol `" + sid + "` has unknown or unrecognized contract status `" + st + "`",
                 followup: "inspect or index `" + sid + "` via `kova query " + sid + " --json`",
             })
         }
@@ -781,18 +1197,41 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
     let mut target_is_pub = false
 
     if req.filter != "" {
-        for d in dt_report.decls.as_slice() {
-            if d.kind == "field" || d.kind == "variant" { continue }
-            if d.name == req.filter || d.qualified_name == req.filter {
-                target_found = true
-                target_name = d.name
-                target_qual = d.qualified_name
-                target_kind = d.kind
-                target_sig = d.signature
-                target_line = d.line
-                target_end_line = d.end_line
-                target_is_pub = d.is_pub
-                break
+        let didx = task_find_decl_index(dt_report.decls.as_slice(), task_short_name(req.filter), target_qual)
+        if didx >= 0 {
+            let d = dt_report.decls.as_slice()[didx]
+            target_found = true
+            target_name = d.name
+            target_qual = d.qualified_name
+            target_kind = d.kind
+            target_sig = d.signature
+            target_line = d.line
+            target_end_line = d.end_line
+            target_is_pub = d.is_pub
+        } else {
+            // Also check HIR symbols in `req.path` (handles two declarations on a single line or same-line `@attr fn ...`).
+            let mut hi_s: i64 = 0
+            while hi_s < hir_symbols.len() {
+                let row = hir_symbols.index_get(hi_s)
+                hi_s += 1
+                let rk = driver_lint_text(row, "kind")
+                if rk == "field" || rk == "param" || rk == "local" { continue }
+                let rf = driver_lint_text(row, "file")
+                if rf != "" && !task_same_file_path(rf, req.path) { continue }
+                let rn = driver_lint_text(row, "name")
+                let rq = driver_lint_text(row, "qualified_name")
+                if rq == req.filter || rq == target_qual || ends_with(rq, "." + req.filter) || rn == req.filter {
+                    target_found = true
+                    target_name = rn
+                    target_qual = rq
+                    target_kind = rk
+                    target_sig = driver_lint_text(row, "signature")
+                    target_line = driver_lint_number(row, "line")
+                    let el = driver_lint_number(row, "end_line")
+                    target_end_line = if el >= target_line { el } else { source_lines.len() }
+                    target_is_pub = lsp_raw(row, "is_pub") == "true"
+                    break
+                }
             }
         }
         if !target_found {
@@ -820,26 +1259,32 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
     }
 
     let hir_row = if target_found { task_find_hir_symbol_row(hir_symbols, target_name, target_qual) } else { "" }
-    if hir_row != "" {
-        let hsig = driver_lint_text(hir_row, "signature")
-        if hsig != "" && target_sig == "" { target_sig = hsig }
-    }
-
-    let decl_excerpt_full = if target_found {
-        task_extract_line_range(source_lines, target_line, target_end_line)
-    } else {
-        req.source
-    }
-    let body_src = task_extract_body_source(decl_excerpt_full)
-    let body_hash = task_compute_body_hash(target_qual, body_src)
-
     let attrs = DomainVec[String].new()
     let doc_contracts = DomainVec[String].new()
     defer attrs.drop()
     defer doc_contracts.drop()
+
+    let mut decl_excerpt_full = req.source
+    let mut body_src = req.source
     if target_found {
+        decl_excerpt_full = task_extract_line_range(source_lines, target_line, target_end_line)
+        let (parsed_header, exact_body) = task_extract_decl_header_and_body(
+            source_lines, target_line, target_end_line, target_kind, target_name, attrs,
+        )
+        body_src = if exact_body != "" { exact_body } else { decl_excerpt_full }
+        let hsig = if hir_row != "" { driver_lint_text(hir_row, "signature") } else { "" }
+        // Prefer complete parsed multiline header (or HIR signature) so multiline return types
+        // and parameter edits ALWAYS invalidate `expected_contract_hash`.
+        if parsed_header != "" {
+            target_sig = parsed_header
+        } else if hsig != "" {
+            target_sig = hsig
+        }
         task_collect_attached_contracts(req.source, source_lines, target_line, attrs, doc_contracts)
+        task_merge_hir_effect_attrs(hir_row, attrs)
+        task_sort_strings(attrs)
     }
+    let body_hash = task_compute_body_hash(target_qual, body_src)
 
     let ret_borrow_mask = if hir_row != "" { driver_lint_number(hir_row, "return_borrow_mask") } else { 0 }
     let borrow_prov = if hir_row != "" {
@@ -850,12 +1295,18 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
     }
     let param_modes_raw = if hir_row != "" { lsp_raw(hir_row, "param_modes") } else { "[]" }
     let borrowed_params_raw = if hir_row != "" { lsp_raw(hir_row, "borrowed_params") } else { "[]" }
+    let hsig_extra = if hir_row != "" { driver_lint_text(hir_row, "signature") } else { "" }
+    let contract_sig = if hsig_extra != "" && hsig_extra != target_sig {
+        target_sig + "\nhir_sig=" + hsig_extra
+    } else {
+        target_sig
+    }
     let contract_hash = task_compute_contract_hash(
-        target_qual, target_kind, target_is_pub, target_sig,
+        target_qual, target_kind, target_is_pub, contract_sig,
         attrs, doc_contracts, ret_borrow_mask, borrow_prov, param_modes_raw,
     )
 
-    // 1-hop dependencies & callers.
+    // 1-hop dependencies & callers (matched by resolved qualified identity).
     let dep_names = DomainVec[String].new()
     let caller_names = DomainVec[String].new()
     defer dep_names.drop()
@@ -866,10 +1317,10 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
         cgi += 1
         let clr = driver_lint_text(edge, "caller")
         let cle = driver_lint_text(edge, "callee")
-        if clr == target_qual || task_short_name(clr) == target_name {
+        if task_sym_matches(clr, target_qual) {
             task_push_unique(dep_names, cle)
         }
-        if cle == target_qual || task_short_name(cle) == target_name {
+        if task_sym_matches(cle, target_qual) {
             task_push_unique(caller_names, clr)
         }
     }
@@ -886,7 +1337,7 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
     // Holes + RTS covering_tests.
     let holes = DomainVec[TaskHoleItem].new()
     defer holes.drop()
-    task_collect_holes(req, snapshot, dt_report, source_lines, holes)
+    task_collect_holes(req, snapshot, body_facts_avail, dt_report, source_lines, holes)
 
     let covering_tests = DomainVec[String].new()
     defer covering_tests.drop()
@@ -894,21 +1345,23 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
         task_collect_covering_tests(snapshot, source_lines, dt_report, target_name, target_qual, covering_tests)
     }
 
-    // Scope: allowed_read vs allowed_write vs protected (RFC 0057).
+    // Scope: allowed_read vs effective allowed_write (`allowed_write \ protected`) vs protected (RFC 0057).
     let allowed_read = DomainVec[String].new()
+    let raw_allowed_write = DomainVec[String].new()
     let allowed_write = DomainVec[String].new()
     let protected_scopes = DomainVec[String].new()
     defer allowed_read.drop()
+    defer raw_allowed_write.drop()
     defer allowed_write.drop()
     defer protected_scopes.drop()
     task_push_unique(allowed_read, req.path)
     if !req.read_only {
         if req.allow_write_csv != "" {
-            task_append_csv_items(req.allow_write_csv, allowed_write)
-        } else if target_found {
-            task_push_unique(allowed_write, req.path + "#" + target_qual + ":body")
+            task_append_csv_items(req.allow_write_csv, raw_allowed_write)
+        } else if req.filter != "" && target_found {
+            task_push_unique(raw_allowed_write, req.path + "#" + target_qual + ":body")
         } else {
-            task_push_unique(allowed_write, req.path)
+            task_push_unique(raw_allowed_write, req.path)
         }
     }
     if req.protect_csv != "" {
@@ -920,8 +1373,18 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
         task_push_unique(protected_scopes, "mod.kova")
         task_push_unique(protected_scopes, "std/**")
     }
+    let mut awi: i64 = 0
+    while awi < raw_allowed_write.len() {
+        let w = raw_allowed_write.index_get(awi)
+        awi += 1
+        if !task_is_protected(w, protected_scopes) {
+            task_push_unique(allowed_write, w)
+        }
+    }
 
-    // Acceptance commands.
+    let target_writable = task_symbol_is_writable(req.path, target_qual, req.read_only, allowed_write, protected_scopes)
+
+    // Acceptance commands (using valid `kova test <path> -- --filter=<name>` pass-through syntax).
     let accept_cmds = DomainVec[String].new()
     defer accept_cmds.drop()
     if req.acceptance_csv != "" {
@@ -931,7 +1394,7 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
         if covering_tests.len() > 0 {
             let mut cti: i64 = 0
             while cti < covering_tests.len() {
-                task_push_unique(accept_cmds, "kova test " + req.path + " --filter=" + covering_tests.index_get(cti))
+                task_push_unique(accept_cmds, "kova test " + req.path + " -- --filter=" + covering_tests.index_get(cti))
                 cti += 1
             }
         }
@@ -1075,27 +1538,38 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
         let mut h_bhash = body_hash
         let mut h_chash = contract_hash
         if h.qualified_symbol != target_qual {
-            for hd in dt_report.decls.as_slice() {
-                if hd.qualified_name == h.qualified_symbol || hd.name == h.symbol {
-                    let h_src = task_extract_line_range(source_lines, hd.line, hd.end_line)
-                    h_bhash = task_compute_body_hash(hd.qualified_name, task_extract_body_source(h_src))
-                    let h_attrs = DomainVec[String].new()
-                    let h_docs = DomainVec[String].new()
-                    task_collect_attached_contracts(req.source, source_lines, hd.line, h_attrs, h_docs)
-                    let hrow = task_find_hir_symbol_row(hir_symbols, hd.name, hd.qualified_name)
-                    let h_rbm = if hrow != "" { driver_lint_number(hrow, "return_borrow_mask") } else { 0 }
-                    let h_bprov = if hrow != "" { driver_lint_text(hrow, "borrow_provenance") } else { "unknown" }
-                    let h_pm = if hrow != "" { lsp_raw(hrow, "param_modes") } else { "[]" }
-                    h_chash = task_compute_contract_hash(
-                        hd.qualified_name, hd.kind, hd.is_pub, hd.signature,
-                        h_attrs, h_docs, h_rbm, h_bprov, h_pm,
-                    )
-                    h_attrs.drop()
-                    h_docs.drop()
-                    break
-                }
+            let h_didx = task_find_decl_index(dt_report.decls.as_slice(), h.symbol, h.qualified_symbol)
+            if h_didx >= 0 {
+                let hd = dt_report.decls.as_slice()[h_didx]
+                let h_attrs = DomainVec[String].new()
+                let h_docs = DomainVec[String].new()
+                let (h_hdr, h_body) = task_extract_decl_header_and_body(
+                    source_lines, hd.line, hd.end_line, hd.kind, hd.name, h_attrs,
+                )
+                let h_body_src = if h_body != "" { h_body } else { task_extract_line_range(source_lines, hd.line, hd.end_line) }
+                h_bhash = task_compute_body_hash(hd.qualified_name, h_body_src)
+                task_collect_attached_contracts(req.source, source_lines, hd.line, h_attrs, h_docs)
+                let hrow = task_find_hir_symbol_row(hir_symbols, hd.name, hd.qualified_name)
+                task_merge_hir_effect_attrs(hrow, h_attrs)
+                task_sort_strings(h_attrs)
+                let h_rbm = if hrow != "" { driver_lint_number(hrow, "return_borrow_mask") } else { 0 }
+                let h_bprov = if hrow != "" { driver_lint_text(hrow, "borrow_provenance") } else { "unknown" }
+                let h_pm = if hrow != "" { lsp_raw(hrow, "param_modes") } else { "[]" }
+                let h_sig_use = if h_hdr != "" { h_hdr } else { hd.signature }
+                let h_hir_sig = if hrow != "" { driver_lint_text(hrow, "signature") } else { "" }
+                let h_csig = if h_hir_sig != "" && h_hir_sig != h_sig_use { h_sig_use + "\nhir_sig=" + h_hir_sig } else { h_sig_use }
+                h_chash = task_compute_contract_hash(
+                    hd.qualified_name, hd.kind, hd.is_pub, h_csig,
+                    h_attrs, h_docs, h_rbm, h_bprov, h_pm,
+                )
+                h_attrs.drop()
+                h_docs.drop()
+            } else {
+                h_bhash = task_compute_body_hash(h.qualified_symbol, "")
+                h_chash = blake3_hex("kova.impl-task.contract.v1\nsymbol=" + h.qualified_symbol)
             }
         }
+        let h_writable = task_symbol_is_writable(h.file, h.qualified_symbol, req.read_only, allowed_write, protected_scopes)
         j.begin_object()
         j.field_str("hole_id", h.hole_id)
         j.field_str("kind", h.kind)
@@ -1108,7 +1582,7 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
         j.field_str("expected_type", if h.expected_type != "" { h.expected_type } else { "UNKNOWN" })
         task_emit_nl_array(mut j, "local_bindings", h.local_bindings_nl)
         task_emit_str_vec(mut j, "covering_tests", h_tests)
-        j.field_raw("suggested_lease", task_build_suggested_lease_json(pkg, h.file, h.qualified_symbol, req.read_only, h_bhash, h_chash))
+        j.field_raw("suggested_lease", task_build_suggested_lease_json(pkg, h.file, h.qualified_symbol, !h_writable, h_bhash, h_chash))
         j.end_object()
         h_tests.drop()
     }
@@ -1145,7 +1619,7 @@ pub fn driver_inspect_build_task_json(req: InspectTaskRequest, snapshot: String)
     j.end_array()
 
     task_emit_str_vec(mut j, "covering_tests", covering_tests)
-    j.field_raw("suggested_lease", task_build_suggested_lease_json(pkg, req.path, target_qual, req.read_only, body_hash, contract_hash))
+    j.field_raw("suggested_lease", task_build_suggested_lease_json(pkg, req.path, target_qual, !target_writable, body_hash, contract_hash))
 
     j.end_object()
     return j.finish()

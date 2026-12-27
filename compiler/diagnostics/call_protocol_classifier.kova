@@ -161,6 +161,11 @@ pub struct CallProtocolAssessment {
     pub isolation_hint: IsolationHintKind,
     pub isolation_detail: String,
     pub l3_entry_abi: String,
+    pub has_blocking_os_ffi: bool,
+    pub has_unknown_ffi: bool,
+    pub has_cooperative_suspend: bool,
+    pub has_sync_cpu_heavy_drop: bool,
+    pub secondary_wait_reasons: DomainVec[String],
     pub unknown_ffi_auto_admitted: bool,
     pub no_suspend_promises_short_or_nonblocking: bool,
     pub effect_mask_dimensions: i64,
@@ -176,21 +181,24 @@ pub struct CallProtocolAssessment {
 impl CallProtocolAssessment {
     pub fn destroy(self) -> void {
         self.sync_drop_edges.drop()
+        self.secondary_wait_reasons.drop()
     }
 }
 
 pub fn classify_call_protocol(input: CallProtocolInput) -> CallProtocolAssessment {
     let mut has_blocking_ffi = false
     let mut has_unknown_ffi = false
-    let mut first_ffi = ""
+    let mut first_blocking_ffi = ""
+    let mut first_unknown_ffi = ""
     let mut i: i64 = 0
     while i < input.extern_callees.len() {
         let callee = input.extern_callees.index_get(i)
-        if first_ffi == "" { first_ffi = callee }
         if cp_is_known_blocking_os_ffi(callee) {
             has_blocking_ffi = true
+            if first_blocking_ffi == "" { first_blocking_ffi = callee }
         } else if !cp_is_known_nonblocking_pure_ffi(callee) && !input.trusted_pure_ffi {
             has_unknown_ffi = true
+            if first_unknown_ffi == "" { first_unknown_ffi = callee }
         }
         i += 1
     }
@@ -198,31 +206,41 @@ pub fn classify_call_protocol(input: CallProtocolInput) -> CallProtocolAssessmen
         has_unknown_ffi = true
     }
 
-    let is_sync_cpu_drop = !input.may_suspend &&
-        ((input.is_drop_impl && input.has_while) || input.has_cpu_heavy_sync_drop)
+    let is_sync_cpu_drop = (input.is_drop_impl && !input.may_suspend && input.has_while) ||
+        input.has_cpu_heavy_sync_drop
 
     let mut wait_reason = WaitReasonKind.None
     let mut hint = IsolationHintKind.None
     let mut chain = input.call_chain
+    let secondary = DomainVec[String].create()
 
-    if has_blocking_ffi && !input.may_suspend {
+    // Blocking OS/FFI and unmodeled extern FFI hazards MUST be preserved even when the
+    // function also cooperatively suspends (`resumable_l1_anchored` ABI): blocking the carrier
+    // thread inside a resumable coroutine is a distinct, higher-severity isolation hazard.
+    if has_blocking_ffi {
         wait_reason = WaitReasonKind.BlockingOsFfi
         hint = IsolationHintKind.OffloadToBlockingPool
-        if chain == "" && first_ffi != "" {
-            chain = input.symbol + " -> extern " + first_ffi
+        if chain == "" && first_blocking_ffi != "" {
+            chain = input.symbol + " -> extern " + first_blocking_ffi
         }
-    } else if has_unknown_ffi && !input.may_suspend {
+        if has_unknown_ffi { secondary.push(wait_reason_name(WaitReasonKind.UnknownUnmodeledFfi)) }
+        if input.may_suspend { secondary.push(wait_reason_name(WaitReasonKind.CooperativeSuspend)) }
+        if is_sync_cpu_drop { secondary.push(wait_reason_name(WaitReasonKind.SyncCpuHeavyDrop)) }
+    } else if has_unknown_ffi {
         wait_reason = WaitReasonKind.UnknownUnmodeledFfi
         hint = IsolationHintKind.RequireExplicitFfiSummaryOrOffload
-        if chain == "" && first_ffi != "" {
-            chain = input.symbol + " -> unknown extern " + first_ffi
+        if chain == "" && first_unknown_ffi != "" {
+            chain = input.symbol + " -> unknown extern " + first_unknown_ffi
         }
+        if input.may_suspend { secondary.push(wait_reason_name(WaitReasonKind.CooperativeSuspend)) }
+        if is_sync_cpu_drop { secondary.push(wait_reason_name(WaitReasonKind.SyncCpuHeavyDrop)) }
     } else if input.may_suspend {
         wait_reason = WaitReasonKind.CooperativeSuspend
         hint = IsolationHintKind.CooperativeYieldAvoidLockAcrossSuspend
         if chain == "" {
             chain = input.symbol + " -> cooperative_suspend"
         }
+        if is_sync_cpu_drop { secondary.push(wait_reason_name(WaitReasonKind.SyncCpuHeavyDrop)) }
     } else if is_sync_cpu_drop {
         wait_reason = WaitReasonKind.SyncCpuHeavyDrop
         hint = IsolationHintKind.IsolateHeavySyncDropOffCarrier
@@ -254,6 +272,11 @@ pub fn classify_call_protocol(input: CallProtocolInput) -> CallProtocolAssessmen
         isolation_hint: hint,
         isolation_detail: isolation_hint_detail(hint),
         l3_entry_abi: if input.may_suspend { "resumable_l1_anchored" } else { "direct" },
+        has_blocking_os_ffi: has_blocking_ffi,
+        has_unknown_ffi: has_unknown_ffi,
+        has_cooperative_suspend: input.may_suspend,
+        has_sync_cpu_heavy_drop: is_sync_cpu_drop,
+        secondary_wait_reasons: secondary,
         unknown_ffi_auto_admitted: false,
         no_suspend_promises_short_or_nonblocking: false,
         effect_mask_dimensions: CALL_PROTOCOL_EFFECT_MASK_DIMENSIONS,
@@ -288,6 +311,17 @@ pub fn encode_call_protocol_json(a: CallProtocolAssessment) -> String {
     j.field_str("isolation_hint", isolation_hint_name(a.isolation_hint))
     j.field_str("isolation_detail", a.isolation_detail)
     j.field_str("l3_entry_abi", a.l3_entry_abi)
+    j.field_bool("has_blocking_os_ffi", a.has_blocking_os_ffi)
+    j.field_bool("has_unknown_ffi", a.has_unknown_ffi)
+    j.field_bool("has_cooperative_suspend", a.has_cooperative_suspend)
+    j.field_bool("has_sync_cpu_heavy_drop", a.has_sync_cpu_heavy_drop)
+    j.begin_field_array("secondary_wait_reasons")
+    let mut si: i64 = 0
+    while si < a.secondary_wait_reasons.len() {
+        j.elem_str(a.secondary_wait_reasons.index_get(si))
+        si += 1
+    }
+    j.end_array()
     j.field_bool("unknown_ffi_auto_admitted", a.unknown_ffi_auto_admitted)
     j.field_bool("no_suspend_promises_short_or_nonblocking", a.no_suspend_promises_short_or_nonblocking)
     j.field_i64("effect_mask_dimensions", a.effect_mask_dimensions)

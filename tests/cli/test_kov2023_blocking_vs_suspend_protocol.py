@@ -446,6 +446,101 @@ fn main() {}
         dj = json.loads(diff.stdout)
         self.assertTrue(dj["compatible"], dj)
 
+    def test_r1_mixed_blocking_suspend_transitive_ffi_and_non_drop_trait_method(self) -> None:
+        # Findings #15, #16, #17:
+        # - #15: Function calling BOTH `yield()` and blocking `c_blocking_poll` preserves blocking
+        #        wait_reason + offload isolation hint alongside `resumable_l1_anchored` ABI!
+        # - #16: Wrapper `outer_blocking_caller` -> `inner_blocking_wrapper` -> `c_blocking_poll`
+        #        propagates `blocking_os_ffi` and witness call chain transitively (and same for unknown FFI).
+        # - #17: Inherent `impl Plain { pub fn drop(self) -> i64 { while ... } }` with NO `impl Drop for Plain`
+        #        is NOT misclassified as a `sync_cpu_heavy_drop` or implicit `sync_drop_edges`.
+        src = self.write(
+            "r1_protocol_regressions.kova",
+            """\
+package r1_proto
+import std.sched.{yield}
+
+extern "C" fn c_blocking_poll(fd: i32, timeout_ms: i32) -> i32
+extern "C" fn vendor_unmodeled_c(x: i64) -> i64
+
+fn inner_blocking_wrapper(fd: i32) -> i32 {
+    return unsafe { c_blocking_poll(fd, 10) }
+}
+
+pub fn outer_blocking_caller(fd: i32) -> i32 {
+    return inner_blocking_wrapper(fd)
+}
+
+fn inner_unknown_wrapper(x: i64) -> i64 {
+    return unsafe { vendor_unmodeled_c(x) }
+}
+
+pub fn outer_unknown_caller(x: i64) -> i64 {
+    return inner_unknown_wrapper(x)
+}
+
+pub fn yield_then_block(fd: i32) -> i32 {
+    yield()
+    return inner_blocking_wrapper(fd)
+}
+
+pub struct Plain {
+    pub count: i64,
+}
+
+impl Plain {
+    pub fn drop(self) -> i64 {
+        let mut i: i64 = 0
+        let mut acc: i64 = 0
+        while i < self.count {
+            acc = acc + i
+            i += 1
+        }
+        return acc
+    }
+}
+
+@no_suspend
+pub fn use_plain_without_drop_trait(n: i64) -> i64 {
+    let p = Plain { count: n }
+    return p.count
+}
+
+fn main() {}
+""",
+        )
+        analysis = self.emit_analysis(src)
+
+        # #15: mixed cooperative suspend + blocking OS FFI.
+        mixed = self.fn_entry(analysis, "yield_then_block")
+        self.assertEqual(mixed["effects"]["l3_entry_abi"], "resumable_l1_anchored")
+        self.assertTrue(mixed["call_protocol"]["has_blocking_os_ffi"])
+        self.assertTrue(mixed["call_protocol"]["has_cooperative_suspend"])
+        self.assertEqual(mixed["call_protocol"]["wait_reason"], "blocking_os_ffi")
+        self.assertEqual(mixed["call_protocol"]["isolation_hint"], "offload_to_blocking_pool")
+        self.assertIn("cooperative_suspend", mixed["call_protocol"]["secondary_wait_reasons"])
+
+        # #16: transitive propagation through wrapper functions + witness call chains.
+        outer_blk = self.fn_entry(analysis, "outer_blocking_caller")
+        self.assertEqual(outer_blk["call_protocol"]["wait_reason"], "blocking_os_ffi")
+        self.assertEqual(outer_blk["call_protocol"]["isolation_hint"], "offload_to_blocking_pool")
+        self.assertIn("inner_blocking_wrapper", outer_blk["call_protocol"]["call_chain"])
+        self.assertIn("c_blocking_poll", outer_blk["call_protocol"]["call_chain"])
+
+        outer_unk = self.fn_entry(analysis, "outer_unknown_caller")
+        self.assertEqual(outer_unk["call_protocol"]["wait_reason"], "unknown_unmodeled_ffi")
+        self.assertEqual(outer_unk["call_protocol"]["isolation_hint"], "require_explicit_ffi_summary_or_offload")
+        self.assertIn("inner_unknown_wrapper", outer_unk["call_protocol"]["call_chain"])
+        self.assertIn("vendor_unmodeled_c", outer_unk["call_protocol"]["call_chain"])
+
+        # #17: ordinary inherent `Plain.drop` without `impl Drop for Plain` is NOT a Drop trait impl.
+        plain_drop = self.fn_entry(analysis, "Plain.drop")
+        self.assertNotEqual(plain_drop["call_protocol"]["wait_reason"], "sync_cpu_heavy_drop")
+        self.assertFalse(plain_drop["call_protocol"]["has_sync_cpu_heavy_drop"])
+        use_plain = self.fn_entry(analysis, "use_plain_without_drop_trait")
+        self.assertEqual(use_plain["call_protocol"]["sync_drop_edges"], [])
+        self.assertNotEqual(use_plain["call_protocol"]["wait_reason"], "sync_cpu_heavy_drop")
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-") and Path(sys.argv[1]).is_file():
