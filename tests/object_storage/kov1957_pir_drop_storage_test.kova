@@ -1,0 +1,893 @@
+package kov1957_pir_drop_storage_tests
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
+    CBPIR_FN_HAS_DEFER, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_IF_AUX_A, CBPIR_IF_LIKELY,
+    CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO,
+    CBPIR_NONE,
+    CBPIR_OP_BOX_OP, CBPIR_OP_BRANCH, CBPIR_OP_DEFER, CBPIR_OP_NOP,
+    CBPIR_OP_RETURN, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR,
+    CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_STRUCT, CBPIR_TY_VOID,
+    CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool,
+    CbpirPod, CbpirType,
+    cbpir_read_field, cbpir_read_func, cbpir_read_inst,
+    cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type,
+    cbpir_validate_blob,
+}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
+import stage1.pir.cbpir_verify.{
+    CbpirVerifyReport, cbpir_dump_storage, cbpir_storage_name,
+    cbpir_verify, cbpir_verify_detailed,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
+
+extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_sync_mutex_create() -> i64
+extern "C" fn keel_comutex_try_lock(mutex: i64) -> bool
+extern "C" fn keel_sync_mutex_unlock(mutex: i64) -> void
+extern "C" fn keel_sync_mutex_destroy(mutex: i64) -> void
+
+fn u32_of(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn i64_of(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn compile_source_to_cbpir(src: String, file: String, file_id: u16, compute_blake3: bool) -> DomainBytes {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, file, file_id, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    if hir.error_count() > 0 {
+        let first = hir.diags.items.index_get(0)
+        unsafe { keel_eprintln("HIR ERR [" + file + "] " + first.code + ": " + first.msg) }
+        assert_msg(false, file + ": unexpected HIR error: " + first.msg)
+    }
+    let blob = hir_emit_cbpir(hir, compute_blake3) catch err {
+        unsafe { keel_eprintln("EMIT ERR [" + file + "]: " + err) }
+        assert_msg(false, file + ": hir_emit_cbpir failed: " + err)
+        return DomainBytes.new()
+    }
+    return blob
+}
+
+fn report_has_error(rep: CbpirVerifyReport, needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < rep.errors.len() {
+        if contains(rep.errors.index_get(i), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn extract_fn_dump_section(dump: String, fn_header: String) -> String {
+    let total = byte_len(dump)
+    let mut pos: i64 = 0
+    let mut in_fn = false
+    let mut out = ""
+    while pos < total {
+        let next_nl = find_byte_offset(dump, "\n", pos) ?? total
+        let line = byte_slice(dump, pos, next_nl)
+        if starts_with(line, "fn ") {
+            if line == fn_header {
+                in_fn = true
+                out = out + line + "\n"
+            } else if in_fn {
+                break
+            }
+        } else if in_fn {
+            out = out + line + "\n"
+        }
+        pos = next_nl + 1
+    }
+    return out
+}
+
+fn build_box_free_blob(dup_same_val: bool, dup_diff_val: bool, implicit_flag: bool, malformed_extra: bool) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let s_pkg = pool.intern_sym("demo.box_free")?
+    let s_fn = pool.intern_sym("explicit_box_free")?
+    let s_a = pool.intern_sym("a")?
+    let s_b = pool.intern_sym("b")?
+
+    let p_start = u32_of(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_i64, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_i64, align: 8, flags: 0 })
+
+    let alloc0_es = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(0)?
+    let alloc1_es = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(1)?
+    let free0_es = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(2)?
+    // Second distinct extra_u32 slice targeting the SAME value %2 to ensure duplicate
+    // box.free detection compares resolved target values rather than extra_u32 offsets.
+    let free0_dup_es = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(2)?
+    let free1_es = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(3)?
+
+    let f_flags: u16 = if implicit_flag { CBPIR_IF_AUX_A } else { 0 }
+    let f0_op1: u32 = if malformed_extra { 0 } else { 2 }
+
+    // 0: VAR a, 1: VAR b, 2: BOX_ALLOC(a), 3: BOX_ALLOC(b), 4: BOX_FREE(%2)
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_i64,
+        op0: s_a, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64,
+        op0: s_b, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_BOX_OP, flags: 0, result_id: 2, type_id: t_i64,
+        op0: alloc0_es, op1: 2, op2: CBPIR_BOX_ALLOC, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_BOX_OP, flags: 0, result_id: 3, type_id: t_i64,
+        op0: alloc1_es, op1: 2, op2: CBPIR_BOX_ALLOC, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_BOX_OP, flags: f_flags, result_id: CBPIR_NONE, type_id: t_void,
+        op0: free0_es, op1: f0_op1, op2: CBPIR_BOX_FREE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    let mut blk_insts_len: i64 = 1
+    let mut second_free_idx: u32 = CBPIR_NONE
+    if dup_same_val {
+        second_free_idx = u32_of(pool.insts.len())
+        pool.insts.push(CbpirInst {
+            opcode: CBPIR_OP_BOX_OP, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+            op0: free0_dup_es, op1: 2, op2: CBPIR_BOX_FREE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+        })
+        blk_insts_len += 1
+    } else if dup_diff_val {
+        second_free_idx = u32_of(pool.insts.len())
+        pool.insts.push(CbpirInst {
+            opcode: CBPIR_OP_BOX_OP, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+            op0: free1_es, op1: 2, op2: CBPIR_BOX_FREE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+        })
+        blk_insts_len += 1
+    }
+    let ret_idx = u32_of(pool.insts.len())
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    blk_insts_len += 1
+
+    let b0_start = pool.push_extra(4)?
+    if second_free_idx != CBPIR_NONE {
+        let _ = pool.push_extra(second_free_idx)?
+    }
+    let _ = pool.push_extra(ret_idx)?
+
+    pool.blocks.push(CbpirBlock {
+        insts_start: b0_start, insts_len: u32_of(blk_insts_len), tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1,
+        insts_start: 0, insts_len: u32_of(pool.insts.len()),
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE,
+        ret_type: t_i64, params_start: p_start, params_len: 2,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_IS_PUB, pod_index: 0, effect_mask: 0,
+    })
+    return pool.serialize(0, s_pkg, CBPIR_NONE, false)
+}
+
+fn build_storage_dead_blob(dup_same_val: bool, dup_diff_val: bool, extra_flags: u16, bad_op0: bool, bad_op1: bool) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let s_pkg = pool.intern_sym("demo.storage_dead")?
+    let s_fn = pool.intern_sym("temp_storage_dead")?
+    let s_a = pool.intern_sym("a")?
+    let s_b = pool.intern_sym("b")?
+
+    let p_start = u32_of(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_i64, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_i64, align: 8, flags: 0 })
+
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_i64,
+        op0: s_a, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64,
+        op0: s_b, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    let d0_op0: u32 = if bad_op0 { CBPIR_NONE } else { 0 }
+    let d0_op1: u32 = if bad_op1 { 0 } else { CBPIR_NONE }
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_NOP, flags: CBPIR_IF_AUX_A | extra_flags, result_id: CBPIR_NONE, type_id: t_void,
+        op0: d0_op0, op1: d0_op1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    let mut blk_insts_len: i64 = 1
+    let mut second_idx: u32 = CBPIR_NONE
+    if dup_same_val {
+        second_idx = u32_of(pool.insts.len())
+        pool.insts.push(CbpirInst {
+            opcode: CBPIR_OP_NOP, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: t_void,
+            op0: 0, op1: CBPIR_NONE, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+        })
+        blk_insts_len += 1
+    } else if dup_diff_val {
+        second_idx = u32_of(pool.insts.len())
+        pool.insts.push(CbpirInst {
+            opcode: CBPIR_OP_NOP, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: t_void,
+            op0: 1, op1: CBPIR_NONE, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+        })
+        blk_insts_len += 1
+    }
+    let ret_idx = u32_of(pool.insts.len())
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    blk_insts_len += 1
+
+    let b0_start = pool.push_extra(2)?
+    if second_idx != CBPIR_NONE {
+        let _ = pool.push_extra(second_idx)?
+    }
+    let _ = pool.push_extra(ret_idx)?
+
+    pool.blocks.push(CbpirBlock {
+        insts_start: b0_start, insts_len: u32_of(blk_insts_len), tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1,
+        insts_start: 0, insts_len: u32_of(pool.insts.len()),
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE,
+        ret_type: t_i64, params_start: p_start, params_len: 2,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_IS_PUB, pod_index: 0, effect_mask: 0,
+    })
+    return pool.serialize(0, s_pkg, CBPIR_NONE, false)
+}
+
+fn build_drop_obligation_blob(bad_cond: bool, missing_then: bool, target_entry: bool, has_else: bool, extra_flags: u16) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_bool = pool.intern_type("bool", prim_ty(CBPIR_TY_BOOL))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let s_pkg = pool.intern_sym("demo.drop_obligation")?
+    let s_fn = pool.intern_sym("check_obligation")?
+    let s_flag = pool.intern_sym("$df_0")?
+
+    let p_start = u32_of(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_flag, type_id: t_bool, align: 1, flags: 0 })
+
+    // 0: VAR $df_0
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_bool,
+        op0: s_flag, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    // 1: drop.obligation
+    let cond_op0: u32 = if bad_cond { CBPIR_NONE } else { 0 }
+    let then_op1: u32 = if missing_then { CBPIR_NONE } else if target_entry { 0 } else { 1 }
+    let else_op2: u32 = if has_else { 1 } else { CBPIR_NONE }
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_BRANCH, flags: CBPIR_IF_AUX_A | extra_flags, result_id: CBPIR_NONE, type_id: t_void,
+        op0: cond_op0, op1: then_op1, op2: else_op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    // 2: plain NOP in cleanup block
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_NOP, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    // 3: RETURN
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: CBPIR_NONE, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+
+    let b0_start = pool.push_extra(1)?
+    let _ = pool.push_extra(3)?
+    let b1_start = pool.push_extra(2)?
+    pool.blocks.push(CbpirBlock {
+        insts_start: b0_start, insts_len: 2, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: b1_start, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2,
+        insts_start: 0, insts_len: 4,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE,
+        ret_type: t_void, params_start: p_start, params_len: 1,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_IS_PUB, pod_index: 0, effect_mask: 0,
+    })
+    let _ = t_i64
+    return pool.serialize(0, s_pkg, CBPIR_NONE, false)
+}
+
+@test("1. PIR dump explicitly distinguishes drop.obligation, storage.dead, and explicit box.free")
+fn test_pir_dump_distinguishes_storage_kinds() {
+    assert_eq(cbpir_storage_name(CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, CBPIR_NONE), "drop.obligation")
+    assert_eq(cbpir_storage_name(CBPIR_OP_NOP, CBPIR_IF_AUX_A, CBPIR_NONE), "storage.dead")
+    assert_eq(cbpir_storage_name(CBPIR_OP_BOX_OP, 0, CBPIR_BOX_FREE), "box.free")
+    assert_eq(cbpir_storage_name(CBPIR_OP_NOP, 0, 0), "")
+    assert_eq(cbpir_storage_name(CBPIR_OP_BRANCH, 0, CBPIR_NONE), "")
+
+    let src = "package demo.kov1957_dump\n" +
+        "@unique\n" +
+        "struct LockGuard { id: i64 }\n" +
+        "impl Drop for LockGuard { fn drop(move self) {} }\n" +
+        "@unique\n" +
+        "struct TempRes { id: i64 }\n" +
+        "impl Drop for TempRes { fn drop(move self) {} }\n" +
+        "pub fn hold_guard() -> i64 {\n" +
+        "    let g = LockGuard { id: 7 }\n" +
+        "    let v = g.id\n" +
+        "    return v + 1\n" +
+        "}\n" +
+        "pub fn drop_temp() -> i64 {\n" +
+        "    let _ = TempRes { id: 1 }\n" +
+        "    TempRes { id: 2 }\n" +
+        "    return 0\n" +
+        "}\n"
+
+    let blob = compile_source_to_cbpir(src, "kov1957_dump.kova", 1, true)
+    defer blob.drop()
+
+    let _hdr = cbpir_validate_blob(blob) catch err {
+        assert_msg(false, "validate failed: " + err)
+        return
+    }
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+
+    let dump = cbpir_dump_storage(blob)
+    let guard_sec = extract_fn_dump_section(dump, "fn hold_guard:")
+    let temp_sec = extract_fn_dump_section(dump, "fn drop_temp:")
+    assert_msg(contains(guard_sec, "drop.obligation %"), "hold_guard must emit drop.obligation")
+    assert_msg(contains(guard_sec, "-> bb"), "drop.obligation dump must show target cleanup block")
+    assert_msg(!contains(guard_sec, "storage.dead"), "lock guard must NOT emit temporary storage.dead")
+    assert_msg(!contains(guard_sec, "box.free"), "lock guard must NOT emit implicit box.free")
+
+    assert_msg(contains(temp_sec, "storage.dead %"), "drop_temp must emit storage.dead for temporaries")
+    assert_msg(!contains(temp_sec, "box.free"), "temporary cleanup must NOT emit box.free")
+
+    let box_blob = build_box_free_blob(false, false, false, false) catch err {
+        assert_msg(false, "build_box_free_blob failed: " + err)
+        return
+    }
+    defer box_blob.drop()
+    let box_rep = cbpir_verify(box_blob) catch err {
+        assert_msg(false, "explicit box.free verify failed: " + err)
+        return
+    }
+    defer box_rep.destroy()
+    assert(box_rep.ok)
+    let box_dump = cbpir_dump_storage(box_blob)
+    assert_msg(contains(box_dump, "box.free %2"), "box_dump must explicitly show box.free %2")
+    assert_msg(!contains(box_dump, "storage.dead"), "box_dump must not conflate box.free with storage.dead")
+    assert_msg(!contains(box_dump, "drop.obligation"), "box_dump must not conflate box.free with drop.obligation")
+}
+
+@test("2. Verifier rejects malformed storage.dead, malformed drop.obligation, and implicit box.free")
+fn test_verifier_rejects_malformed_and_implicit_free() {
+    // 2a. Mutate a real compiler-emitted drop.obligation into storage.dead (owning cleanup block)
+    // and into an implicit box.free.
+    let src = "package demo.kov1957_neg\n" +
+        "@unique\n" +
+        "struct Leaf { id: i64 }\n" +
+        "impl Drop for Leaf { fn drop(move self) {} }\n" +
+        "pub fn run_leaf() -> i64 {\n" +
+        "    let l = Leaf { id: 1 }\n" +
+        "    return l.id\n" +
+        "}\n"
+    let blob = compile_source_to_cbpir(src, "kov1957_neg.kova", 2, false)
+    defer blob.drop()
+    let ok_rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "baseline verify failed: " + err)
+        return
+    }
+    defer ok_rep.destroy()
+    assert(ok_rep.ok)
+
+    let inst_dir = cbpir_read_section_dir(blob, 9) catch {
+        assert_msg(false, "missing instruction section")
+        return
+    }
+    let mut guards: i64 = 0
+    let mut idx: i64 = 0
+    while idx < builtin.bitcast[i64](inst_dir.count) {
+        let row = cbpir_read_inst(blob, u32_of(idx)) catch { assert(false) return }
+        if row.opcode == CBPIR_OP_BRANCH && (row.flags & CBPIR_IF_AUX_A) != 0 {
+            let offset = builtin.bitcast[i64](inst_dir.offset) + idx * 32
+            let mut mut_blob = blob.slice(0, blob.len()) catch { assert(false) return }
+            defer mut_blob.drop()
+            // Opcode 19 (BRANCH) -> 0 (NOP) with non-NONE op1 => malformed storage.dead
+            mut_blob.set(offset, 0) catch { assert(false) return }
+            let dead_rep = cbpir_verify_detailed(mut_blob)
+            defer dead_rep.destroy()
+            assert_msg(!dead_rep.ok, "storage.dead owning cleanup block must fail verification")
+            assert_msg(report_has_error(dead_rep, "malformed storage.dead"), "expected malformed storage.dead diagnostic")
+
+            // Opcode -> 88 (BOX_OP), op2 -> 2 (CBPIR_BOX_FREE) while flags retains AUX_A => implicit box.free
+            mut_blob.set(offset, 88) catch { assert(false) return }
+            mut_blob.set(offset + 20, 2) catch { assert(false) return }
+            mut_blob.set(offset + 21, 0) catch { assert(false) return }
+            mut_blob.set(offset + 22, 0) catch { assert(false) return }
+            mut_blob.set(offset + 23, 0) catch { assert(false) return }
+            let free_rep = cbpir_verify_detailed(mut_blob)
+            defer free_rep.destroy()
+            assert_msg(!free_rep.ok, "implicit box.free must fail verification")
+            assert_msg(report_has_error(free_rep, "explicit free cannot be implicit cleanup"), "expected implicit free diagnostic")
+            guards += 1
+        }
+        idx += 1
+    }
+    assert_msg(guards >= 1, "expected at least one guarded drop.obligation")
+
+    // 2b. Synthetic malformed storage.dead variants
+    let sd_bad_op0 = build_storage_dead_blob(false, false, 0, true, false) catch { assert(false) return }
+    defer sd_bad_op0.drop()
+    let r_sd0 = cbpir_verify_detailed(sd_bad_op0)
+    defer r_sd0.destroy()
+    assert_msg(!r_sd0.ok && report_has_error(r_sd0, "malformed storage.dead"), "storage.dead with NONE op0 must fail")
+
+    let sd_bad_op1 = build_storage_dead_blob(false, false, 0, false, true) catch { assert(false) return }
+    defer sd_bad_op1.drop()
+    let r_sd1 = cbpir_verify_detailed(sd_bad_op1)
+    defer r_sd1.destroy()
+    assert_msg(!r_sd1.ok && report_has_error(r_sd1, "malformed storage.dead"), "storage.dead with non-NONE op1 must fail")
+
+    let sd_extra_flag = build_storage_dead_blob(false, false, CBPIR_IF_LIKELY, false, false) catch { assert(false) return }
+    defer sd_extra_flag.drop()
+    let r_sdf = cbpir_verify_detailed(sd_extra_flag)
+    defer r_sdf.destroy()
+    assert_msg(!r_sdf.ok && report_has_error(r_sdf, "malformed storage.dead"), "storage.dead with extra flags must fail")
+
+    // 2c. Synthetic drop.obligation positive + negative variants
+    let do_ok = build_drop_obligation_blob(false, false, false, false, 0) catch { assert(false) return }
+    defer do_ok.drop()
+    let r_do_ok = cbpir_verify_detailed(do_ok)
+    defer r_do_ok.destroy()
+    assert_msg(r_do_ok.ok, "valid synthetic drop.obligation must pass")
+
+    let do_bad_cond = build_drop_obligation_blob(true, false, false, false, 0) catch { assert(false) return }
+    defer do_bad_cond.drop()
+    let r_do_c = cbpir_verify_detailed(do_bad_cond)
+    defer r_do_c.destroy()
+    assert_msg(!r_do_c.ok && report_has_error(r_do_c, "malformed drop.obligation"), "drop.obligation without cond must fail")
+
+    let do_no_then = build_drop_obligation_blob(false, true, false, false, 0) catch { assert(false) return }
+    defer do_no_then.drop()
+    let r_do_t = cbpir_verify_detailed(do_no_then)
+    defer r_do_t.destroy()
+    assert_msg(!r_do_t.ok && report_has_error(r_do_t, "malformed drop.obligation"), "drop.obligation without cleanup block must fail")
+
+    let do_entry = build_drop_obligation_blob(false, false, true, false, 0) catch { assert(false) return }
+    defer do_entry.drop()
+    let r_do_e = cbpir_verify_detailed(do_entry)
+    defer r_do_e.destroy()
+    assert_msg(!r_do_e.ok && report_has_error(r_do_e, "malformed drop.obligation"), "drop.obligation targeting entry_block must fail")
+
+    let do_else = build_drop_obligation_blob(false, false, false, true, 0) catch { assert(false) return }
+    defer do_else.drop()
+    let r_do_else = cbpir_verify_detailed(do_else)
+    defer r_do_else.destroy()
+    assert_msg(!r_do_else.ok && report_has_error(r_do_else, "malformed drop.obligation"), "drop.obligation with else block must fail")
+
+    // 2d. Synthetic implicit box.free & malformed box.free
+    let bf_imp = build_box_free_blob(false, false, true, false) catch { assert(false) return }
+    defer bf_imp.drop()
+    let r_bf_imp = cbpir_verify_detailed(bf_imp)
+    defer r_bf_imp.destroy()
+    assert_msg(!r_bf_imp.ok && report_has_error(r_bf_imp, "explicit free cannot be implicit cleanup"), "implicit box.free must fail")
+
+    let bf_bad = build_box_free_blob(false, false, false, true) catch { assert(false) return }
+    defer bf_bad.drop()
+    let r_bf_bad = cbpir_verify_detailed(bf_bad)
+    defer r_bf_bad.destroy()
+    assert_msg(!r_bf_bad.ok && report_has_error(r_bf_bad, "malformed box.free"), "malformed box.free must fail")
+}
+
+@test("3. Verifier rejects duplicate storage.dead and duplicate explicit box.free on same value in same block")
+fn test_verifier_rejects_duplicate_storage_dead_and_double_free() {
+    let sd_dup = build_storage_dead_blob(true, false, 0, false, false) catch { assert(false) return }
+    defer sd_dup.drop()
+    let r_sd_dup = cbpir_verify_detailed(sd_dup)
+    defer r_sd_dup.destroy()
+    assert_msg(!r_sd_dup.ok, "duplicate storage.dead on same value must fail")
+    assert_msg(report_has_error(r_sd_dup, "duplicate storage.dead"), "expected duplicate storage.dead diagnostic")
+
+    let sd_diff = build_storage_dead_blob(false, true, 0, false, false) catch { assert(false) return }
+    defer sd_diff.drop()
+    let r_sd_diff = cbpir_verify_detailed(sd_diff)
+    defer r_sd_diff.destroy()
+    assert_msg(r_sd_diff.ok, "distinct storage.dead on different values must pass")
+
+    let bf_dup = build_box_free_blob(true, false, false, false) catch { assert(false) return }
+    defer bf_dup.drop()
+    let r_bf_dup = cbpir_verify_detailed(bf_dup)
+    defer r_bf_dup.destroy()
+    assert_msg(!r_bf_dup.ok, "duplicate explicit box.free on same value must fail")
+    assert_msg(report_has_error(r_bf_dup, "duplicate box.free"), "expected duplicate box.free diagnostic")
+
+    let bf_diff = build_box_free_blob(false, true, false, false) catch { assert(false) return }
+    defer bf_diff.drop()
+    let r_bf_diff = cbpir_verify_detailed(bf_diff)
+    defer r_bf_diff.destroy()
+    assert_msg(r_bf_diff.ok, "distinct explicit box.free on different values must pass")
+}
+
+// ---------------------------------------------------------------------------
+// Runtime fixtures exercising actual lowered Drop / storage-invalidation order
+// ---------------------------------------------------------------------------
+
+@unique
+struct MutexGuard {
+    handle: i64,
+    id: i64,
+    log: DomainVec[i64],
+}
+
+impl Drop for MutexGuard {
+    fn drop(move self) {
+        unsafe { keel_sync_mutex_unlock(self.handle) }
+        self.log.push(-self.id)
+    }
+}
+
+@unique
+struct Tracked {
+    id: i64,
+    log: DomainVec[i64],
+}
+
+impl Drop for Tracked {
+    fn drop(move self) {
+        self.log.push(-self.id)
+    }
+}
+
+struct Pair {
+    first: Tracked,
+    second: Tracked,
+}
+
+fn consume_tracked(move t: Tracked) {
+    let _ = t
+}
+
+fn make_tracked_ok(id: i64, log: DomainVec[i64]) -> Result[Tracked, i64] {
+    log.push(id)
+    return Ok(Tracked { id: id, log: log })
+}
+
+fn make_tracked_err(code: i64, log: DomainVec[i64]) -> Result[Tracked, i64] {
+    log.push(code)
+    return Err(code)
+}
+
+fn run_lock_guard_vs_temp_scope(mutex: i64, log: DomainVec[i64]) {
+    let guard = MutexGuard { handle: mutex, id: 10, log: log }
+    // Last read of `guard` happens here; guard MUST remain locked until scope exit.
+    let tag = guard.id
+    let unlocked_early = unsafe { keel_comutex_try_lock(mutex) }
+    assert_msg(!unlocked_early, "lock guard must NOT unlock early after its last read")
+    log.push(100 + tag)
+
+    // Ordinary temporaries drop immediately at statement end (with storage.dead).
+    let _ = Tracked { id: 20, log: log }
+    Tracked { id: 21, log: log }
+    log.push(200)
+}
+
+fn run_overwrite_scope(log: DomainVec[i64]) {
+    let mut x = Tracked { id: 1, log: log }
+    log.push(101)
+    x = Tracked { id: 2, log: log }
+    log.push(102)
+    let _v = x.id
+}
+
+fn run_overwrite_after_move_scope(log: DomainVec[i64]) {
+    let mut y = Tracked { id: 3, log: log }
+    consume_tracked(move y)
+    log.push(300)
+    y = Tracked { id: 4, log: log }
+    log.push(301)
+    let _v = y.id
+}
+
+fn run_partial_init_failure(log: DomainVec[i64]) -> Result[Pair, i64] {
+    let p = Pair {
+        first: make_tracked_ok(10, log)?,
+        second: make_tracked_err(20, log)?,
+    }
+    return Ok(p)
+}
+
+fn run_partial_move_scope(log: DomainVec[i64]) {
+    let p = Pair {
+        first: Tracked { id: 30, log: log },
+        second: Tracked { id: 31, log: log },
+    }
+    consume_tracked(move p.first)
+    log.push(300)
+}
+
+fn run_early_return_scope(stop: bool, log: DomainVec[i64]) -> i64 {
+    let a = Tracked { id: 40, log: log }
+    let b = Tracked { id: 41, log: log }
+    let c = Tracked { id: 42, log: log }
+    consume_tracked(move b)
+    if stop {
+        log.push(400)
+        return a.id + c.id
+    }
+    return 0
+}
+
+@test("4. Runtime: lock guard stays live past last read until scope exit vs temporary immediate drop")
+fn test_runtime_lock_guard_vs_temporary() {
+    let log = DomainVec[i64].with_capacity(8)
+    defer log.drop()
+    let mutex = unsafe { keel_sync_mutex_create() }
+    assert_msg(unsafe { keel_comutex_try_lock(mutex) }, "initial lock must succeed")
+
+    run_lock_guard_vs_temp_scope(mutex, log)
+
+    // After scope exit, the guard's destructor must have unlocked the mutex.
+    let reacquired = unsafe { keel_comutex_try_lock(mutex) }
+    assert_msg(reacquired, "lock guard must unlock on scope exit")
+    if reacquired { unsafe { keel_sync_mutex_unlock(mutex) } }
+    unsafe { keel_sync_mutex_destroy(mutex) }
+
+    assert_eq(log.len(), 5)
+    assert_eq(log.index_get(0), 110)
+    assert_eq(log.index_get(1), -20)
+    assert_eq(log.index_get(2), -21)
+    assert_eq(log.index_get(3), 200)
+    assert_eq(log.index_get(4), -10)
+}
+
+@test("5. Runtime + PIR: replacement/overwrite runs old destructor once and re-arms drop flag")
+fn test_runtime_and_pir_overwrite() {
+    let log = DomainVec[i64].with_capacity(8)
+    defer log.drop()
+    run_overwrite_scope(log)
+    assert_eq(log.len(), 4)
+    assert_eq(log.index_get(0), 101)
+    assert_eq(log.index_get(1), -1)
+    assert_eq(log.index_get(2), 102)
+    assert_eq(log.index_get(3), -2)
+
+    let log2 = DomainVec[i64].with_capacity(8)
+    defer log2.drop()
+    run_overwrite_after_move_scope(log2)
+    assert_eq(log2.len(), 4)
+    assert_eq(log2.index_get(0), -3)
+    assert_eq(log2.index_get(1), 300)
+    assert_eq(log2.index_get(2), 301)
+    assert_eq(log2.index_get(3), -4)
+
+    let src = "package demo.kov1957_overwrite\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "impl Drop for Res { fn drop(move self) {} }\n" +
+        "pub fn replace_res() -> i64 {\n" +
+        "    let mut x = Res { id: 1 }\n" +
+        "    x = Res { id: 2 }\n" +
+        "    return x.id\n" +
+        "}\n"
+    let blob = compile_source_to_cbpir(src, "kov1957_overwrite.kova", 5, true)
+    defer blob.drop()
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "overwrite verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    let dump = cbpir_dump_storage(blob)
+    assert_msg(contains(dump, "drop.obligation %"), "overwrite must emit guarded drop.obligation")
+}
+
+@test("6. Runtime + PIR: partial init failure, partial move, and early return LIFO drop")
+fn test_runtime_and_pir_partial_init_move_early_return() {
+    // 6a. Partial initialization failure drops already-constructed field once.
+    let log_init = DomainVec[i64].with_capacity(8)
+    defer log_init.drop()
+    match run_partial_init_failure(log_init) {
+        Ok(_p) => { assert_msg(false, "expected partial init failure") },
+        Err(code) => { assert_eq(code, 20) },
+    }
+    assert_eq(log_init.len(), 3)
+    assert_eq(log_init.index_get(0), 10)
+    assert_eq(log_init.index_get(1), 20)
+    assert_eq(log_init.index_get(2), -10)
+
+    // 6b. Partial move disarms moved field while keeping unmoved sibling obligation.
+    let log_move = DomainVec[i64].with_capacity(8)
+    defer log_move.drop()
+    run_partial_move_scope(log_move)
+    assert_eq(log_move.len(), 3)
+    assert_eq(log_move.index_get(0), -30)
+    assert_eq(log_move.index_get(1), 300)
+    assert_eq(log_move.index_get(2), -31)
+
+    // 6c. Early return drops remaining live locals in LIFO reverse order, skipping moved local.
+    let log_ret = DomainVec[i64].with_capacity(8)
+    defer log_ret.drop()
+    let sum = run_early_return_scope(true, log_ret)
+    assert_eq(sum, 82)
+    assert_eq(log_ret.len(), 4)
+    assert_eq(log_ret.index_get(0), -41)
+    assert_eq(log_ret.index_get(1), 400)
+    assert_eq(log_ret.index_get(2), -42)
+    assert_eq(log_ret.index_get(3), -40)
+
+    // 6d. Lower partial-move + early-return to CBPIR and verify drop obligations.
+    let src = "package demo.kov1957_partial\n" +
+        "@unique\n" +
+        "struct Item { id: i64 }\n" +
+        "impl Drop for Item { fn drop(move self) {} }\n" +
+        "struct BoxPair { a: Item, b: Item }\n" +
+        "fn take_item(move x: Item) { let _ = x }\n" +
+        "pub fn partial_and_early(stop: bool) -> i64 {\n" +
+        "    let p = BoxPair { a: Item { id: 1 }, b: Item { id: 2 } }\n" +
+        "    take_item(move p.a)\n" +
+        "    if stop { return p.b.id }\n" +
+        "    return 0\n" +
+        "}\n"
+    let blob = compile_source_to_cbpir(src, "kov1957_partial.kova", 6, true)
+    defer blob.drop()
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "partial/early verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    let dump = cbpir_dump_storage(blob)
+    let fn_sec = extract_fn_dump_section(dump, "fn partial_and_early:")
+    assert_msg(contains(fn_sec, "drop.obligation %"), "partial_and_early must emit guarded field drop obligations")
+}
+
+@test("7. PIR cancellation/cleanup edge & suspend-frame mapping handoff for KOV-2002/KOV-2070")
+fn test_pir_coro_cancellation_and_suspend_frame_handoff() {
+    let src = "package demo.kov1957_coro\n" +
+        "@unique\n" +
+        "struct Guard { id: i64 }\n" +
+        "impl Drop for Guard { fn drop(move self) {} }\n" +
+        "@unique\n" +
+        "struct Temp { id: i64 }\n" +
+        "impl Drop for Temp { fn drop(move self) {} }\n" +
+        "pub fn suspend_with_guard() -> i64 {\n" +
+        "    let guard = Guard { id: 9 }\n" +
+        "    let _ = Temp { id: 1 }\n" +
+        "    yield()\n" +
+        "    return guard.id\n" +
+        "}\n"
+
+    // hir_emit_cbpir runs HIR -> CBPIR -> preopt -> range/BCE -> pir_coro_split_pool.
+    let post_blob = compile_source_to_cbpir(src, "kov1957_coro.kova", 7, true)
+    defer post_blob.drop()
+
+    let post_hdr = cbpir_validate_blob(post_blob) catch err {
+        assert_msg(false, "post-split validate failed: " + err)
+        return
+    }
+    assert_msg((post_hdr.module_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0, "post-split blob must set CBPIR_MOD_CORO_SPLIT_DONE")
+    assert_msg((post_hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0, "post-split blob must clear CBPIR_MOD_HAS_CORO")
+
+    let post_rep = cbpir_verify(post_blob) catch err {
+        assert_msg(false, "post-split verify failed: " + err)
+        return
+    }
+    defer post_rep.destroy()
+    assert(post_rep.ok)
+
+    let post_fn_dir = cbpir_read_section_dir(post_blob, 6) catch { assert(false) return }
+    let mut saw_sl_init = false
+    let mut saw_sl_destroy = false
+    let mut saw_sl_resume = false
+    let mut fi: i64 = 0
+    while fi < builtin.bitcast[i64](post_fn_dir.count) {
+        let fd = cbpir_read_func(post_blob, u32_of(fi)) catch { assert(false) return }
+        let fname = cbpir_read_sym_str(post_blob, fd.name_sym) catch { "" }
+        if contains(fname, "suspend_with_guard") && ends_with(fname, "$sl_init") {
+            saw_sl_init = true
+        }
+        if contains(fname, "suspend_with_guard") && ends_with(fname, "$sl_destroy") {
+            saw_sl_destroy = true
+        }
+        if contains(fname, "suspend_with_guard") && ends_with(fname, "$sl_resume") {
+            saw_sl_resume = true
+        }
+        fi += 1
+    }
+    assert_msg(saw_sl_init, "post-split blob must emit $sl_init for suspend_with_guard")
+    assert_msg(saw_sl_resume, "post-split blob must emit $sl_resume for suspend_with_guard")
+    assert_msg(saw_sl_destroy, "post-split blob must emit $sl_destroy cancellation cleanup edge")
+
+    // Inspect coroutine frame struct (`*$Frame`) fields for `cleanup_mask`, promoted bool
+    // drop-flag slot (`$loc_*` of `bool`), and promoted `Guard` struct slot.
+    let ty_dir = cbpir_read_section_dir(post_blob, 2) catch { assert(false) return }
+    let mut saw_frame_struct = false
+    let mut saw_cleanup_mask = false
+    let mut saw_df_bool_slot = false
+    let mut saw_guard_slot = false
+    let mut ti: i64 = 0
+    while ti < builtin.bitcast[i64](ty_dir.count) {
+        let ty = cbpir_read_type(post_blob, u32_of(ti)) catch { assert(false) return }
+        if ty.kind == CBPIR_TY_STRUCT && ty.name_sym != CBPIR_NONE {
+            let tname = cbpir_read_sym_str(post_blob, ty.name_sym) catch { "" }
+            if contains(tname, "suspend_with_guard") && ends_with(tname, "$Frame") {
+                saw_frame_struct = true
+                let mut fidx: i64 = 0
+                while fidx < i64_of(ty.extra_len) {
+                    let fld = cbpir_read_field(post_blob, u32_of(i64_of(ty.extra_start) + fidx)) catch { assert(false) return }
+                    let fld_name = cbpir_read_sym_str(post_blob, fld.name_sym) catch { "" }
+                    if fld_name == "cleanup_mask" { saw_cleanup_mask = true }
+                    if starts_with(fld_name, "$loc_") {
+                        let fty = cbpir_read_type(post_blob, fld.type_id) catch { assert(false) return }
+                        if fty.kind == CBPIR_TY_BOOL {
+                            saw_df_bool_slot = true
+                        } else if fty.kind == CBPIR_TY_STRUCT && fty.name_sym != CBPIR_NONE {
+                            let ftname = cbpir_read_sym_str(post_blob, fty.name_sym) catch { "" }
+                            if ftname == "Guard" || ends_with(ftname, ".Guard") {
+                                saw_guard_slot = true
+                            }
+                        }
+                    }
+                    fidx += 1
+                }
+            }
+        }
+        ti += 1
+    }
+    assert_msg(saw_frame_struct, "post-split blob must emit suspend_with_guard$Frame struct")
+    assert_msg(saw_cleanup_mask, "coroutine frame must preserve cleanup_mask for cancellation")
+    assert_msg(saw_df_bool_slot, "coroutine frame must preserve promoted bool drop-flag slot for KOV-2002/KOV-2070")
+    assert_msg(saw_guard_slot, "coroutine frame must preserve promoted Guard local live across suspend")
+}
