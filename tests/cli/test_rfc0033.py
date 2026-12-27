@@ -361,6 +361,17 @@ impl Positive {
 '''
         self.assertIn("checked decoder adapter", self.compile(source, "check", status=1))
 
+    def test_custom_marker_recipe_registers_an_impl(self):
+        self.compile('''
+import std.derive.{comptime_derive}
+@comptime_derive
+trait Marker {}
+@derive(Marker)
+struct Subject { value: i64 }
+fn require_marker[T: Marker](value: T) -> void {}
+fn main() -> void { require_marker[Subject](Subject { value: 1 }) }
+''', "check")
+
     def test_derive_read_set_and_invalidation(self):
         source = '''
 import std.derive.{comptime_derive}
