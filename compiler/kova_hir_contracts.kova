@@ -1059,6 +1059,108 @@ fn rewrite_bare_field_locals_to_self(hir: TypedHir, expr_start: i64, self_lid: L
     }
 }
 
+fn invariant_public_field(hir: TypedHir, def_id: DefId, name: String) -> bool {
+    if let Some(field) = hir_find_field_on_def(hir, def_id, name) { return field.is_pub }
+    return false
+}
+
+fn invariant_same_source(a: AstSpan, b: AstSpan) -> bool {
+    return a.file_id == b.file_id && a.tok_start == b.tok_start && a.tok_end == b.tok_end
+}
+
+fn invariant_public_reference(hir: TypedHir, arena: AstArena, e: HirExpr) -> bool {
+    if !hir_type_is_public(hir, e.type_id, 0) { return false }
+    if e.kind == HIR_EXPR_FIELD {
+        let receiver = hir.exprs.index_get(hir_i64(e.data0))
+        let owner = hir_base_type_def_id(hir, receiver.type_id)
+        if owner != HIR_NONE {
+            return invariant_public_field(hir, owner, hir.pool.sym_text(e.data1))
+        }
+        return true // Tuple projections have no field declaration.
+    }
+    if e.kind == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
+        return hir.globals.index_get(hir_i64(e.data0)).is_pub
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT {
+        // HIR includes omitted defaults. Only the fields written in the
+        // source literal are declaration references made by the invariant.
+        for node in arena.nodes {
+            if node.kind != AST_EXPR_STRUCT_LIT || !invariant_same_source(node.span, e.span) { continue }
+            for i in 0..hir_i64(node.data2) {
+                let field = arena.node(arena.extra_at(node.data1 + hir_u32(i)))
+                if field.flags == AST_FLAG_NONE && !invariant_public_field(hir, e.data0, arena.str_at(field.data0)) {
+                    return false
+                }
+            }
+        }
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_FN_REF {
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 { return true }
+        if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            let method = hir.trait_methods.index_get(hir_i64(e.data3))
+            return hir.traits.index_get(hir_i64(method.trait_id)).is_pub
+        }
+        if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return false }
+        let f = hir.funcs.index_get(hir_i64(e.data0))
+        return f.is_pub && (f.owner_type_id == HIR_NONE || hir_type_is_public(hir, f.owner_type_id, 0))
+    }
+    return true
+}
+
+fn invariant_public_patterns(hir: TypedHir, pat_start: i64) -> bool {
+    for i in pat_start..hir.pats.len() {
+        let pat = hir.pats.index_get(i)
+        if pat.kind != HIR_PAT_STRUCT { continue }
+        for j in 0..builtin.to[i64](pat.flags) {
+            let name = hir.extra_u32.index_get(hir_i64(pat.data0) + 2 * j)
+            if !invariant_public_field(hir, pat.data1, hir.pool.sym_text(name)) { return false }
+        }
+    }
+    return true
+}
+
+// Some source references disappear during lowering, such as an alias in a
+// cast or a constant with a prebuilt literal initializer.
+fn invariant_public_names(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
+                          arena: AstArena, expr_start: i64) -> bool {
+    for node in arena.nodes {
+        if node.kind != AST_TYPE_NAMED && node.kind != AST_EXPR_IDENT { continue }
+        let name = arena.str_at(node.data0)
+        if node.kind == AST_EXPR_IDENT {
+            if st.lookup_local(name).is_some() { continue }
+            if let Some(gid) = ctx.lookup_global(arena.file_id, name) {
+                if hir.globals.index_get(hir_i64(gid)).is_pub { continue }
+                let mut shadowed = false
+                for i in expr_start..hir.exprs.len() {
+                    let e = hir.exprs.index_get(i)
+                    if e.kind == HIR_EXPR_LOCAL && invariant_same_source(e.span, node.span) {
+                        shadowed = true
+                        break
+                    }
+                }
+                if !shadowed { return false }
+                continue
+            }
+        } else if st.tparams.contains(name) {
+            continue
+        }
+        let qualified = ctx.resolve_import_alias(arena.file_id, name)
+        if let Some(id) = ctx.type_by_name.get(qualified) {
+            if !hir.types.index_get(hir_i64(id)).is_pub { return false }
+        }
+        if ctx.alias_by_name.contains(qualified) {
+            for td in hir.types {
+                if td.kind != 255 || td.is_pub { continue }
+                let short = hir.pool.sym_text(td.name_sym)
+                if qualified == short || qualified == hir.pool.sym_text(td.pkg_sym) + "." + short {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
 pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                hir: TypedHir, ctx: HirResolveContext) -> void {
     let mut fi: i64 = 0
@@ -1233,7 +1335,7 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
                 let (cond, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_TID_BOOL)
                 st = next
                 parser.destroy_state()
-                parser.arena.destroy()
+                defer parser.arena.destroy()
 
                 if hir.error_count() != before_errs { continue }
                 let cond_expr = hir.exprs.index_get(hir_i64(cond))
@@ -1245,6 +1347,15 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
 
                 rewrite_bare_field_locals_to_self(hir, expr_start, self_lid, td.type_id, field_local_to_sym)
 
+                let mut public_source = td.is_pub
+                if public_source {
+                    for i in expr_start..hir.exprs.len() {
+                        if !invariant_public_reference(hir, parser.arena, hir.exprs.index_get(i)) {
+                            public_source = false
+                            break
+                        }
+                    }
+                }
                 hir.contracts.push(HirContract {
                     kind: HIR_CONTRACT_INVARIANT,
                     owner_id: def_id,
@@ -1253,6 +1364,8 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
                     span: ann.span,
                     source_text: contract_source_text(stream, start, end),
                     reason: "",
+                    public_source: public_source && invariant_public_patterns(hir, pat_start) &&
+                        invariant_public_names(hir, ctx, st, parser.arena, expr_start),
                 })
             }
 

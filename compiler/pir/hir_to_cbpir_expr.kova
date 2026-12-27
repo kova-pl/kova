@@ -80,14 +80,14 @@ import stage1.pir.hir_to_cbpir_builtin.{
 }
 import stage1.pir.hir_to_cbpir_stmt.{
     h2c_clear_move_flags, h2c_emit_drop_insts, h2c_emit_ensures_and_return, h2c_emit_guarded_drop_branch, h2c_emit_match_arm, h2c_emit_move_var,
-    h2c_emit_set_bool_sym, h2c_field_idx_in_def, h2c_find_drop_fn, h2c_drop_field_key,
+    h2c_emit_set_bool_sym, h2c_field_idx_in_def, h2c_find_drop_fn, h2c_drop_field_key, h2c_has_drop_glue,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_closure_impl, h2c_lower_expr_as_block,
     h2c_mut_arg_ptr_type, h2c_lower_expr_with_expected, h2c_lower_pat_arm_block, h2c_register_local_drop,
 }
 
 import stage1.pir.hir_to_cbpir_match.{h2c_emit_int128_const, h2c_lower_int_literal, h2c_lower_complex_if_let, h2c_lower_complex_match, h2c_pat_is_complex}
 
-fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
+pub fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
     if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
     if depth > 24 { return true }
     let e = hir.exprs.index_get(hir_i64(eid))
@@ -288,80 +288,6 @@ fn h2c_immediate_payload(hir: TypedHir, e: HirExpr) -> u32 {
     return id
 }
 
-fn h2c_has_drop_glue(ctx: H2cCtx, hir_ty: u32, depth: i64) -> bool {
-    if hir_ty == HIR_NONE || depth > 16 { return false }
-    if h2c_find_drop_fn(ctx, hir_ty) != CBPIR_NONE { return true }
-    let trow = ctx.hir.pool.type_row(hir_ty)
-    if trow.kind == HIR_TY_OPT {
-        let inner = if trow.extra_len > 0 && trow.first != hir_ty {
-            ctx.hir.pool.extra_at(trow.extra_start)
-        } else { trow.first }
-        return h2c_has_drop_glue(ctx, inner, depth + 1)
-    }
-    if trow.kind == HIR_TY_RES {
-        let ok_ty = if trow.extra_len > 0 && trow.first != hir_ty {
-            ctx.hir.pool.extra_at(trow.extra_start)
-        } else { trow.first }
-        let err_ty = if trow.extra_len > 1 && trow.first != hir_ty {
-            ctx.hir.pool.extra_at(trow.extra_start + 1)
-        } else { trow.second }
-        return h2c_has_drop_glue(ctx, ok_ty, depth + 1) || h2c_has_drop_glue(ctx, err_ty, depth + 1)
-    }
-    if trow.kind == HIR_TY_ARRAY {
-        return hir_i64(trow.second) > 0 && h2c_has_drop_glue(ctx, trow.first, depth + 1)
-    }
-    if trow.kind == HIR_TY_TUPLE {
-        let mut ti: i64 = 0
-        while ti < hir_i64(trow.extra_len) {
-            if h2c_has_drop_glue(ctx, ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(ti)), depth + 1) {
-                return true
-            }
-            ti += 1
-        }
-        return false
-    }
-    if trow.kind == HIR_TY_ENUM && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
-        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
-        let targs = DomainVec[u32].with_capacity(hir_i64(trow.extra_len))
-        defer targs.drop()
-        let mut ai: i64 = 0
-        while ai < hir_i64(trow.extra_len) {
-            targs.push(ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(ai)))
-            ai += 1
-        }
-        let mut vi: i64 = 0
-        while vi < hir_i64(td.variant_len) {
-            let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
-            let mut pi: i64 = 0
-            while pi < hir_i64(vd.payload_len) {
-                let raw_pty = ctx.hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
-                let pty = if targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_pty, targs) } else { raw_pty }
-                if h2c_has_drop_glue(ctx, pty, depth + 1) { return true }
-                pi += 1
-            }
-            vi += 1
-        }
-        return false
-    }
-    if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
-        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
-        let targs = DomainVec[u32].with_capacity(hir_i64(trow.extra_len))
-        defer targs.drop()
-        let mut ai: i64 = 0
-        while ai < hir_i64(trow.extra_len) {
-            targs.push(ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(ai)))
-            ai += 1
-        }
-        let mut fi: i64 = 0
-        while fi < hir_i64(td.field_len) {
-            let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
-            let fty = if targs.len() > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
-            if h2c_has_drop_glue(ctx, fty, depth + 1) { return true }
-            fi += 1
-        }
-    }
-    return false
-}
 
 fn h2c_field_drop_key(ctx: H2cCtx, expr_id: u32) -> String {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() { return "" }
@@ -1873,7 +1799,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     pb = r0.1
                     if h2c_is_unreachable_inst(ctx, pb, arg0_val) {
                         out_id = arg0_val
-                    } else if drop_cb_ty == ctx.void_tid || !h2c_has_drop_glue(ctx, drop_hir_ty, 0) {
+                    } else if drop_cb_ty == ctx.void_tid || !h2c_has_drop_glue(ctx.hir, drop_hir_ty, 0) {
                         let estart = h2c_u32(ctx.pool.extra_u32.len())
                         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
                         let _ = ctx.pool.push_extra(arg0_val)?
