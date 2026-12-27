@@ -1471,6 +1471,11 @@ fn capture_root_use(hir: TypedHir, frame: ClosureCaptureFrame, lid: LocalId, use
 }
 
 fn capture_access(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId, write: bool, consume: bool) -> bool {
+    return capture_access_with_mode(hir, frame, eid, write, consume, false)
+}
+
+fn capture_access_with_mode(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId,
+                            write: bool, consume: bool, move_param: bool) -> bool {
     let start = hir.capture_steps.len()
     let lid = extract_place_path(hir, eid, hir.capture_steps)
     if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return false }
@@ -1492,15 +1497,17 @@ fn capture_access(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId, write:
             let root = start == hir.capture_steps.len()
             let capability = if root { cap.copy_capability } else { hir_copy_capability_in_fn(hir, frame.owner, e.type_id) }
             let linear = if root { cap.is_unique } else { hir.pool.is_unique(e.type_id) || hir_is_once_fn_type(hir, e.type_id) }
-            // As in borrow_check_expr, reading a non-linear field or indexed
-            // element implicitly does not move its enclosing capture.
+            // Initializers, assignments and enum payloads also set consume.
+            // Non-linear locals require a move parameter or an explicit move.
             let borrowed_move = !frame.is_move && ((e.flags & HIR_EFLAG_MOVE) != 0 ||
-                (root && capability == HIR_COPY_PROVEN_NON_COPY))
+                (move_param && root && capability == HIR_COPY_PROVEN_NON_COPY))
             if linear || borrowed_move {
                 uses = HIR_CAPTURE_USE_CONSUME
             } else if capability == HIR_COPY_UNKNOWN {
                 // Owned environments must remain conservative about repeat calls.
-                uses = if frame.is_move { HIR_CAPTURE_USE_CONSUME } else { HIR_CAPTURE_USE_DEFERRED_CONSUME }
+                uses = if frame.is_move { HIR_CAPTURE_USE_CONSUME }
+                    else if move_param && root { HIR_CAPTURE_USE_DEFERRED_CONSUME }
+                    else { HIR_CAPTURE_USE_DEFERRED_LINEAR }
             }
         }
         let mut uncertain = e.kind == HIR_EXPR_FIELD_OP && find_proj_id_for_expr(hir, e.data0) == HIR_NONE
@@ -1913,7 +1920,11 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                         let _ = capture_access(hir, frame, ae_id, true, false)
                     }
                 }
-                frame = analyze_closure_body_expr(hir, frame, ae_id, consumes_arg)
+                if consumes_arg && param_is_move && ae.kind == HIR_EXPR_LOCAL {
+                    let _ = capture_access_with_mode(hir, frame, ae_id, false, true, true)
+                } else {
+                    frame = analyze_closure_body_expr(hir, frame, ae_id, consumes_arg)
+                }
             }
             i += 1
         }
