@@ -23,8 +23,7 @@ import stage1.pir.cbpir_verify.{cbpir_verify}
 import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
 import stage1.pir.hir_to_cbpir_builtin.{h2c_runtime_trap_sym}
 import stage1.storage.bytes.{DomainBytes}
-import std.err.{isolate}
-import std.text.{starts_with}
+import std.text.{contains, starts_with}
 
 fn u32_i64(v: u32) -> i64 {
     return builtin.to[i64](v)
@@ -257,6 +256,23 @@ fn assert_complex_match_traps_before_mres_load(
     return Ok(void)
 }
 
+fn assert_hir_nonexhaustive(src: String, file: String, expected_witness: String) {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, file, 0, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_msg(hir.error_count() > 0, file + ": expected static E0846 non-exhaustive error")
+    let mut found = false
+    for i in 0..hir.diags.items.len() {
+        let d = hir.diags.items.index_get(i)
+        if d.code == "E0846" && contains(d.msg, "non-exhaustive match") && contains(d.msg, expected_witness) {
+            found = true
+            break
+        }
+    }
+    assert_msg(found, file + ": expected E0846 with witness `" + expected_witness + "`")
+}
+
 @test("guarded complex value match traps via CBPIR_OP_UNREACHABLE before $mres load")
 fn test_guarded_match_unmatched_unreachable_before_load() -> Result[void, String] {
     let src = "package demo\n" +
@@ -264,13 +280,14 @@ fn test_guarded_match_unmatched_unreachable_before_load() -> Result[void, String
         "    return match x {\n" +
         "        v if v > 10 => v + 1,\n" +
         "        v if v > 0 => v + 2,\n" +
+        "        _ => -1,\n" +
         "    }\n" +
         "}\n"
     let blob = compile_to_verified_cbpir(src, "guarded_match.kova")
     defer blob.destroy()
 
     let pod = find_pod_for_fn(blob, "pick")?
-    assert_complex_match_traps_before_mres_load(blob, pod, 2, "guarded pick")?
+    assert_complex_match_traps_before_mres_load(blob, pod, 3, "guarded pick")?
 
     // Verify guard blocks have op2 == CBPIR_NONE so guard-false continues to subsequent arms.
     let mut guard_branches: i64 = 0
@@ -329,13 +346,14 @@ fn test_string_match_preserves_store_and_result_type() -> Result[void, String] {
         "    return match tag {\n" +
         "        \"a\" => 10,\n" +
         "        \"b\" => 20,\n" +
+        "        _ => 0,\n" +
         "    }\n" +
         "}\n"
     let blob = compile_to_verified_cbpir(src, "str_match.kova")
     defer blob.destroy()
 
     let pod = find_pod_for_fn(blob, "classify")?
-    assert_complex_match_traps_before_mres_load(blob, pod, 2, "string classify")?
+    assert_complex_match_traps_before_mres_load(blob, pod, 3, "string classify")?
     return Ok(void)
 }
 
@@ -345,6 +363,7 @@ fn test_void_complex_match_no_mres_load_or_trap() -> Result[void, String] {
         "fn maybe_touch(x: i64) {\n" +
         "    match x {\n" +
         "        v if v > 0 => void,\n" +
+        "        _ => void,\n" +
         "    }\n" +
         "}\n"
     let blob = compile_to_verified_cbpir(src, "void_match.kova")
@@ -369,21 +388,24 @@ fn test_struct_and_nested_variant_complex_matches_trap_before_load() -> Result[v
         "fn match_point(p: Point) -> i64 {\n" +
         "    return match p {\n" +
         "        Point { x: 1, y } => y,\n" +
+        "        _ => 0,\n" +
         "    }\n" +
         "}\n" +
         "fn match_opt(opt: Option[i64]) -> i64 {\n" +
         "    return match opt {\n" +
         "        Some(1) => 10,\n" +
+        "        Some(_) => 20,\n" +
+        "        None => 30,\n" +
         "    }\n" +
         "}\n"
     let blob = compile_to_verified_cbpir(src, "struct_variant_match.kova")
     defer blob.destroy()
 
     let pod_point = find_pod_for_fn(blob, "match_point")?
-    assert_complex_match_traps_before_mres_load(blob, pod_point, 1, "struct match_point")?
+    assert_complex_match_traps_before_mres_load(blob, pod_point, 2, "struct match_point")?
 
     let pod_opt = find_pod_for_fn(blob, "match_opt")?
-    assert_complex_match_traps_before_mres_load(blob, pod_opt, 1, "nested variant match_opt")?
+    assert_complex_match_traps_before_mres_load(blob, pod_opt, 3, "nested variant match_opt")?
     return Ok(void)
 }
 
@@ -393,6 +415,7 @@ fn rt_pick(x: i64) -> i64 {
     return match x {
         v if v > 10 => v + 1,
         v if v > 0 => v + 2,
+        _ => -1,
     }
 }
 
@@ -400,18 +423,22 @@ fn rt_classify(tag: String) -> i64 {
     return match tag {
         "a" => 10,
         "b" => 20,
+        _ => -2,
     }
 }
 
 fn rt_match_point(p: RtPoint) -> i64 {
     return match p {
         RtPoint { x: 1, y } => y,
+        _ => -3,
     }
 }
 
 fn rt_match_opt(opt: Option[i64]) -> i64 {
     return match opt {
         Some(1) => 10,
+        Some(_) => -4,
+        None => -5,
     }
 }
 
@@ -419,33 +446,42 @@ fn rt_match_opt(opt: Option[i64]) -> i64 {
 fn test_runtime_complex_match_guard_continuation_and_hits() {
     assert_eq(rt_pick(15), 16)
     assert_eq(rt_pick(5), 7)
+    assert_eq(rt_pick(-5), -1)
     assert_eq(rt_classify("a"), 10)
     assert_eq(rt_classify("b"), 20)
+    assert_eq(rt_classify("z"), -2)
     assert_eq(rt_match_point(RtPoint { x: 1, y: 42 }), 42)
+    assert_eq(rt_match_point(RtPoint { x: 2, y: 42 }), -3)
     assert_eq(rt_match_opt(Some(1)), 10)
+    assert_eq(rt_match_opt(Some(2)), -4)
+    assert_eq(rt_match_opt(None), -5)
 }
 
-@test("runtime complex match deterministically traps when all arms fail to match")
-fn test_runtime_complex_match_unmatched_traps() {
-    let pick_ok = isolate(|| -> i64 { return rt_pick(5) })
-    assert_eq(match pick_ok { Ok(v) => v, Err(_) => -1 }, 7)
-    let pick_trap = isolate(|| -> i64 { return rt_pick(-5) })
-    assert_eq(match pick_trap { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
-
-    let classify_ok = isolate(|| -> i64 { return rt_classify("a") })
-    assert_eq(match classify_ok { Ok(v) => v, Err(_) => -1 }, 10)
-    let classify_trap = isolate(|| -> i64 { return rt_classify("z") })
-    assert_eq(match classify_trap { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
-
-    let point_ok = isolate(|| -> i64 { return rt_match_point(RtPoint { x: 1, y: 9 }) })
-    assert_eq(match point_ok { Ok(v) => v, Err(_) => -1 }, 9)
-    let point_trap = isolate(|| -> i64 { return rt_match_point(RtPoint { x: 2, y: 9 }) })
-    assert_eq(match point_trap { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
-
-    let opt_ok = isolate(|| -> i64 { return rt_match_opt(Some(1)) })
-    assert_eq(match opt_ok { Ok(v) => v, Err(_) => -1 }, 10)
-    let opt_trap_some = isolate(|| -> i64 { return rt_match_opt(Some(2)) })
-    assert_eq(match opt_trap_some { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
-    let opt_trap_none = isolate(|| -> i64 { return rt_match_opt(None) })
-    assert_eq(match opt_trap_none { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
+@test("non-exhaustive complex matches are rejected statically with E0846 instead of runtime trap fallback")
+fn test_nonexhaustive_complex_matches_rejected_statically() {
+    assert_hir_nonexhaustive(
+        "package demo\nfn pick(x: i64) -> i64 {\n    return match x {\n        v if v > 10 => v + 1,\n        v if v > 0 => v + 2,\n    }\n}\n",
+        "nonex_guard.kova",
+        "_",
+    )
+    assert_hir_nonexhaustive(
+        "package demo\nfn classify(tag: String) -> i64 {\n    return match tag {\n        \"a\" => 10,\n        \"b\" => 20,\n    }\n}\n",
+        "nonex_str.kova",
+        "\"\"",
+    )
+    assert_hir_nonexhaustive(
+        "package demo\nstruct Point { x: i64, y: i64 }\nfn mp(p: Point) -> i64 {\n    return match p {\n        Point { x: 1, y } => y,\n    }\n}\n",
+        "nonex_struct.kova",
+        "Point",
+    )
+    assert_hir_nonexhaustive(
+        "package demo\nfn mo(opt: Option[i64]) -> i64 {\n    return match opt {\n        Some(1) => 10,\n    }\n}\n",
+        "nonex_opt.kova",
+        "None",
+    )
+    assert_hir_nonexhaustive(
+        "package demo\nfn mv(x: i64) {\n    match x {\n        v if v > 0 => void,\n    }\n}\n",
+        "nonex_void.kova",
+        "_",
+    )
 }
