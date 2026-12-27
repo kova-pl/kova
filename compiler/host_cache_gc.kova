@@ -298,6 +298,7 @@ fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntr
 }
 
 struct HostCacheGcAction { file: HostCacheEntry, refs: DomainVec[String], forced: bool }
+struct HostCacheGcEarly { slot: i64, expired: bool }
 
 fn host_cache_gc_enqueue(mut queue: PriorityQueue[i64], actions: DomainVec[HostCacheGcAction], slot: i64) {
     let action = actions.index_get(slot)
@@ -331,10 +332,12 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
     let mut counts = DomainMap[String, i64].new()
     let mut slots = DomainMap[String, i64].new()
     let mut actions = DomainVec[HostCacheGcAction].new()
+    let mut early_entries = DomainVec[HostCacheGcEarly].new()
     let mut queue = PriorityQueue[i64].new()
     defer {
         for action in actions { action.refs.drop() }
         actions.drop()
+        early_entries.drop()
         slots.drop()
         counts.drop()
         files.drop()
@@ -364,17 +367,25 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
             None => false,
         }
         if host_cache_gc_manifest(entry.path) {
-            let mut refs = DomainVec[String].new()
-            let valid = host_cache_gc_references(fs, root, entry, files, refs)
-            let _ = slots.insert(entry.path, actions.len())
-            if valid {
-                for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
-                actions.push(HostCacheGcAction { file: entry, refs: refs,
-                    forced: expired })
-            } else {
-                refs.drop()
+            if starts_with(entry.path, "early/") {
+                let slot = actions.len()
+                let _ = slots.insert(entry.path, slot)
                 actions.push(HostCacheGcAction { file: entry, refs: DomainVec[String].new(),
                     forced: true })
+                early_entries.push(HostCacheGcEarly { slot: slot, expired: expired })
+            } else {
+                let mut refs = DomainVec[String].new()
+                let valid = host_cache_gc_references(fs, root, entry, files, refs)
+                let _ = slots.insert(entry.path, actions.len())
+                if valid {
+                    for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
+                    actions.push(HostCacheGcAction { file: entry, refs: refs,
+                        forced: expired })
+                } else {
+                    refs.drop()
+                    actions.push(HostCacheGcAction { file: entry, refs: DomainVec[String].new(),
+                        forced: true })
+                }
             }
         } else if host_cache_gc_m22_entry(entry.path) || host_cache_gc_frontend_standalone(entry.path) {
             // Unmanifested m22-* and standalone frontend-v1 artifacts have no action manifests;
@@ -383,6 +394,25 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
             let _ = slots.insert(entry.path, actions.len())
             actions.push(HostCacheGcAction { file: entry, refs: refs,
                 forced: expired })
+        }
+    }
+    for early in early_entries {
+        let placeholder = actions.index_get(early.slot)
+        let mut refs = DomainVec[String].new()
+        let mut valid = host_cache_gc_references(fs, root, placeholder.file, files, refs)
+        if valid {
+            for ac_path in refs {
+                let Some(ac_slot) = slots.get(ac_path) else { valid = false; break }
+                if actions.index_get(ac_slot).forced { valid = false; break }
+            }
+        }
+        if valid {
+            for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
+            placeholder.refs.drop()
+            actions.index_set(early.slot, HostCacheGcAction { file: placeholder.file, refs: refs,
+                forced: early.expired })
+        } else {
+            refs.drop()
         }
     }
     for entry in entries {
