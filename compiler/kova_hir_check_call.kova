@@ -1480,7 +1480,20 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let method_fid = hir.find_method_with_arity(owner_tid, mname, a_len + 1)
+        let mut method_fid = hir.find_method_with_arity(owner_tid, mname, a_len + 1)
+        // Generated member calls use the defining trait, even when the
+        // receiver has a same-named inherent method. Option and Result
+        // also need head matching because their owner includes type args.
+        if hir_is_synthetic_span(node.span) || rrow.kind == HIR_TY_OPT || rrow.kind == HIR_TY_RES {
+            let trait_key = if mname == "eq" { "std.cmp.PartialEq" }
+                else if mname == "cmp" { "std.cmp.Ord" }
+                else if mname == "partial_cmp" { "std.cmp.PartialOrd" }
+                else if mname == "hash_into" { "std.hash.Hash" } else { "" }
+            if trait_key != "" {
+                let id = ctx.trait_by_name.get(trait_key) ?? HIR_NONE
+                if id != HIR_NONE { method_fid = hir.find_trait_impl_method(id, rty, mname) }
+            }
+        }
         if method_fid == HIR_NONE && def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(def_id))
             let mut fi_idx: i64 = 0
@@ -1523,6 +1536,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 m_targs.push(hir.pool.extra_at(base_rrow.extra_start + hir_u32(rti)))
                 rti += 1
             }
+        }
+        if method_fid != HIR_NONE && (base_rrow.kind == HIR_TY_OPT || base_rrow.kind == HIR_TY_RES) {
+            let mf = hir.funcs.index_get(hir_i64(method_fid))
+            let n = hir_i64(hir.impl_type_param_lens.get(hir_i64(mf.impl_id)) ?? 0)
+            for j in 0..n { m_targs.push(HIR_NONE) }
+            if n > 0 { hir_unify_generic_param(hir, mf.owner_type_id, rty, m_targs) }
         }
         if meth_targs_ast != AST_NONE {
             let mt_start = m_targs.len()
