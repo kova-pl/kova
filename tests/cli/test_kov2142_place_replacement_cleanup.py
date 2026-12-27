@@ -22,7 +22,18 @@ fn replacement(id: i64) -> Tracked {
     println(f"rhs {id}")
     return Tracked { id: id }
 }
-fn transform(move x: Tracked) -> Tracked { return move x }
+fn transform(move x: Tracked) -> Tracked {
+    println(f"transform {x.id}")
+    return move x
+}
+impl Tracked {
+    fn step(move self) -> Tracked { return transform(move self) }
+}
+fn twice(move x: Tracked, move y: Tracked) -> Tracked { consume(move y); return move x }
+fn reject(move x: Tracked) -> Result[Tracked, i64] {
+    println(f"reject {x.id}")
+    return Err(1)
+}
 fn inspect(x: Tracked) -> Tracked { return replacement(x.id + 1) }
 fn consume(move x: Tracked) { println(f"consume {x.id}") }
 fn from_pair(move p: Pair) -> Tracked { return replacement(p.first.id) }
@@ -128,6 +139,12 @@ CASES = {
         println(f"new {w.value.id}")
     """, "rhs 2|drop 1|new 2|drop 2"),
     "borrow": (X + "x = inspect(x)", "rhs 2|drop 1|drop 2"),
+    "local_transform": (X + 'x = transform(move x)\nprintln(f"new {x.id}")',
+                        "transform 1|new 1|drop 1"),
+    "field_transform": (PAIR + 'p.first = transform(move p.first)\nprintln(f"new {p.first.id}")',
+                        "transform 1|new 1|drop 9|drop 1"),
+    "builder": (X + 'x = x.step().step()\nprintln(f"new {x.id}")',
+                "transform 1|transform 1|new 1|drop 1"),
     "transfer": (PAIR + "p.first = move p.second", "drop 1|drop 9"),
     "reinit": (X + "consume(move x)\nx = replacement(2)", "consume 1|drop 1|rhs 2|drop 2"),
     "field_reinit": (PAIR + "consume(move p.first)\np.first = replacement(2)",
@@ -160,22 +177,33 @@ fn fail_index() -> Result[i64, i64] {
     println("index fail")
     return Err(1)
 }
+fn reject_local() -> Result[i64, i64] {
+    let mut x = Tracked { id: 1 }
+    x = reject(move x)?
+    return Ok(0)
+}
+fn reject_field() -> Result[i64, i64] {
+    let mut p = Pair { first: Tracked { id: 1 }, second: Tracked { id: 9 } }
+    p.first = reject(move p.first)?
+    return Ok(0)
+}
+fn still(id: i64) { println(f"still {id}") }
 fn propagate() -> Result[i64, i64] {
     let mut x = Tracked { id: 1 }
-    errdefer println(f"still {x.id}")
+    errdefer still(x.id)
     x = fail_value()?
     return Ok(0)
 }
 fn index_error() -> Result[i64, i64] {
     let mut a = [Tracked { id: 1 }]
-    errdefer println(f"still {a[0].id}")
+    errdefer still(a[0].id)
     a[fail_index()?] = replacement(2)
     return Ok(0)
 }
 fn independent() -> Result[i64, i64] {
     let mut x = Tracked { id: 1 }
     let other = Tracked { id: 9 }
-    errdefer println(f"still {x.id}")
+    errdefer still(x.id)
     x = {
         consume(move other)
         fail_value()?
@@ -184,7 +212,7 @@ fn independent() -> Result[i64, i64] {
 }
 fn partial() -> Result[i64, i64] {
     let mut p = Pair { first: Tracked { id: 1 }, second: Tracked { id: 9 } }
-    errdefer println(f"still {p.first.id}")
+    errdefer still(p.first.id)
     p = Pair { first: replacement(2), second: fail_value()? }
     return Ok(0)
 }
@@ -201,6 +229,10 @@ CASES.update({
         a[index()] += 1
         println(f"updated {a[0]}")
     """, "index|rhs|stored 42|index|updated 43"),
+    "reject_local": ('let _ = reject_local() catch { println("caught"); 0 }',
+                     "reject 1|drop 1|caught"),
+    "reject_field": ('let _ = reject_field() catch { println("caught"); 0 }',
+                     "reject 1|drop 1|drop 9|caught"),
     "propagate": ('let _ = propagate() catch { println("caught"); 0 }',
                   "fail|still 1|drop 1|caught"),
     "early": (ARRAY + """
@@ -257,6 +289,11 @@ class Replacement(unittest.TestCase):
             "let mut a = [1]\na.as_mut_slice()[0] = 42",
             "let mut c = Counter { n: 0 }\nc = advance(c)",
             "let mut cs = Counters { value: Counter { n: 0 } }\ncs.value = cs.value.bump()",
+            """let mut a = [Counter { n: 0 }]
+            unsafe {
+                let slot = a.as_mut_slice().as_mut_ptr()
+                *slot = advance(*slot)
+            }""",
             "let mut b = Buffer { items: [0] }\nb.as_mut_slice()[0] = 42",
             NARROW + 'println(f"{s[0]}")',
             'let mut a = [1, 2]\nlet mut s = a.as_mut_slice()\ns = s[1..]\ns[0] = 42',
@@ -285,8 +322,8 @@ class Replacement(unittest.TestCase):
             (NARROW + 'a = [3, 4]\nprintln(f"{s[0]}")', "E0712"),
             (TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.a.data.as_slice() }", "E0712"),
             ("let mut c = Counter { n: 0 }\nc = advance(mut c)", "E0944"),
-            (X + "x = transform(move x)", "E0944"),
-            (PAIR + "p.first = transform(move p.first)", "E0944"),
+            (X + "x = twice(move x, move x)", "E0208"),
+            (PAIR + "p.first = twice(move p.first, move p.first)", "E0208"),
             (PAIR + "p.first = from_pair(move p)", "E0944"),
             (PAIR + "p.first = mutate(mut p)", "E0944"),
             (X + "let mut cb = || { x = replacement(2); return replacement(3) }\nx = cb()", "E0944"),
@@ -318,17 +355,19 @@ class Replacement(unittest.TestCase):
         source, expected = runtime_suite()
         exe = self.tmp / "trace"
         self.source.write_text("fn main() -> i64 { return 0 }")
-        direct = self.invoke(KOVA, "build", self.source, "--backend=direct-strict",
-                             "-o", exe, success=False)
         modes = [("--backend=llvm", "--verify-llvm"), ()]
-        if direct.returncode == 0:
-            self.invoke(exe)
-            modes.append(("--backend=direct-strict",))
-        else:
-            self.assertRegex(direct.stderr + direct.stdout, r"(?i)unsupported|unavailable|not supported|requires|only available|pending")
+        direct_mode = ("--backend=direct-strict",)
+        direct_opts = []
+        for opt in ("--opt=0", "--opt=2"):
+            direct = self.invoke(KOVA, "build", self.source, *direct_mode, opt, "-o", exe, success=False)
+            if direct.returncode == 0:
+                self.invoke(exe)
+                direct_opts.append(opt)
+            else:
+                self.assertRegex(direct.stderr + direct.stdout, r"(?i)unsupported|unavailable|not supported|requires|only available|pending")
         self.source.write_text(source)
-        for mode in modes:
-            for opt in ("--opt=0", "--opt=2"):
+        for mode in [*modes, direct_mode]:
+            for opt in (direct_opts if mode == direct_mode else ("--opt=0", "--opt=2")):
                 with self.subTest(mode=mode, opt=opt):
                     self.invoke(KOVA, "build", self.source, *mode, opt, "-o", exe)
                     result = self.invoke(exe)

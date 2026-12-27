@@ -4412,17 +4412,38 @@ fn assignment_view_receiver(hir: TypedHir, lhs: ExprId, receiver: ExprId) -> boo
     return false
 }
 
-// Only the direct update call may take the old Copy value implicitly.
-// Explicit mut arguments, index computations and nested calls stay reserved.
-fn assignment_copy_update(hir: TypedHir, bs: BorrowState, dst: AssignmentReservation, id: ExprId) -> bool {
+// A transfer leaves a stable local slot or tracked direct field to reinitialize.
+// Normal ownership checking still records the move and diagnoses a second use.
+fn assignment_transfer(hir: TypedHir, dst: AssignmentReservation, id: ExprId) -> bool {
     if dst.rhs == HIR_NONE { return false }
-    let call = hir.exprs.index_get(hir_i64(dst.rhs))
+    let mut src = hir.exprs.index_get(hir_i64(id))
+    let mut dest = hir.exprs.index_get(hir_i64(dst.lhs))
+    if src.kind == HIR_EXPR_FIELD && dest.kind == HIR_EXPR_FIELD && src.data1 == dest.data1 {
+        src = hir.exprs.index_get(hir_i64(src.data0))
+        dest = hir.exprs.index_get(hir_i64(dest.data0))
+    }
+    return src.kind == HIR_EXPR_LOCAL && dest.kind == HIR_EXPR_LOCAL && src.data0 == dest.data0
+}
+
+// Only the direct update call may take the old value implicitly.
+// Explicit mut arguments, index computations and nested calls stay reserved.
+fn assignment_implicit_update(hir: TypedHir, bs: BorrowState, dst: AssignmentReservation, id: ExprId) -> bool {
+    if dst.rhs == HIR_NONE { return false }
+    let rhs = hir.exprs.index_get(hir_i64(dst.rhs))
+    let call = if rhs.kind == HIR_EXPR_TRY || rhs.kind == HIR_EXPR_CATCH {
+        hir.exprs.index_get(hir_i64(rhs.data0))
+    } else { rhs }
     if (call.kind != HIR_EXPR_CALL && call.kind != HIR_EXPR_METHOD_CALL) ||
        (call.flags & HIR_EFLAG_BUILTIN) != 0 || call.data1 == HIR_NONE { return false }
     let arg = hir.exprs.index_get(hir_i64(id))
-    if arg.type_id != call.type_id || (arg.flags & HIR_EFLAG_MOVE) != 0 { return false }
+    if arg.type_id != rhs.type_id || (arg.flags & HIR_EFLAG_MOVE) != 0 { return false }
     let mut src = arg
     let mut dest = hir.exprs.index_get(hir_i64(dst.lhs))
+    if src.kind == HIR_EXPR_UNARY && dest.kind == HIR_EXPR_UNARY &&
+       hir_i64(src.data0) == TOK_STAR && hir_i64(dest.data0) == TOK_STAR {
+        src = hir.exprs.index_get(hir_i64(src.data1))
+        dest = hir.exprs.index_get(hir_i64(dest.data1))
+    }
     while src.kind == HIR_EXPR_FIELD && dest.kind == HIR_EXPR_FIELD && src.data1 == dest.data1 {
         src = hir.exprs.index_get(hir_i64(src.data0))
         dest = hir.exprs.index_get(hir_i64(dest.data0))
@@ -4432,7 +4453,9 @@ fn assignment_copy_update(hir: TypedHir, bs: BorrowState, dst: AssignmentReserva
         if hir.extra_u32.index_get(hir_i64(call.data1) + i) != id { continue }
         let implicit = (arg.flags & HIR_EFLAG_IMPLICIT_MUT_PLACE) != 0 ||
             (i == 0 && (arg.flags & HIR_EFLAG_MUT_ARG) == 0 && call_receiver_is_mut_self(hir, call))
-        return implicit && hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), arg.type_id)
+        // A unique owner needs an actual move to disarm its drop flag.
+        return implicit && ((!hir.pool.is_unique(arg.type_id) && assignment_transfer(hir, dst, id)) ||
+            hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), arg.type_id))
     }
     return false
 }
@@ -4478,7 +4501,8 @@ fn check_assignment_access(hir: TypedHir, bs: BorrowState, id: ExprId, moving: b
             }
             if indirect && dest == HIR_NONE { conflict = true }
         }
-        if conflict && !moving && assignment_copy_update(hir, bs, reservation, id) { continue }
+        if conflict && moving && assignment_transfer(hir, reservation, id) { continue }
+        if conflict && !moving && assignment_implicit_update(hir, bs, reservation, id) { continue }
         if conflict {
             hir.diags.error("E0944", e.span, "cannot move or mutate the destination during replacement; help: evaluate the operation in a separate statement, then assign its result")
             return
@@ -5536,8 +5560,8 @@ fn check_assignment_inputs(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     let lhs_e = st.data1
     let rhs_e = st.data2
     let lhs = hir.exprs.index_get(hir_i64(lhs_e))
-    bs.assignments.push(AssignmentReservation { lhs: lhs_e, rhs: rhs_e })
     let plain = hir_i64(st.data0) == TOK_EQ
+    bs.assignments.push(AssignmentReservation { lhs: lhs_e, rhs: if plain { rhs_e } else { HIR_NONE } })
     let mut read_place = !plain || lhs.kind != HIR_EXPR_LOCAL
     if plain && lhs.kind == HIR_EXPR_FIELD {
         let base = hir.exprs.index_get(hir_i64(lhs.data0))
