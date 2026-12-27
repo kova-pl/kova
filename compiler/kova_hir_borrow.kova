@@ -4340,6 +4340,30 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     return borrow_check_expr_mode(hir, bs, expr_id, consume_value, HIR_EFLAG_MOVE)
 }
 
+// Follow only the destination base, never its indices or other call arguments.
+// Expression identity limits the exemption to this reservation's own reborrow.
+fn assignment_view_receiver(hir: TypedHir, lhs: ExprId, receiver: ExprId) -> bool {
+    let mut id = lhs
+    while id != HIR_NONE {
+        let e = hir.exprs.index_get(hir_i64(id))
+        if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+            id = e.data0
+        } else if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) &&
+                  (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE &&
+                  e.data1 != HIR_NONE && e.data2 > 0 {
+            let name = hir.pool.sym_text(e.data3)
+            if !str_eq(name, "$prim.arr_as_mut_slice") && !str_eq(name, "$prim.slice_subslice_mut") {
+                return false
+            }
+            id = hir.extra_u32.index_get(hir_i64(e.data1))
+            if id == receiver { return true }
+        } else {
+            return false
+        }
+    }
+    return false
+}
+
 // Use the normal traversal so nested blocks, branches and index expressions
 // see exactly the reservations active at their point of evaluation.
 fn check_assignment_access(hir: TypedHir, bs: BorrowState, id: ExprId, moving: bool) -> void {
@@ -4359,6 +4383,7 @@ fn check_assignment_access(hir: TypedHir, bs: BorrowState, id: ExprId, moving: b
     let access = LoanedPlace { root_id: root, step_start: 0, step_len: n }
     for i in 0..bs.assignments.len() {
         let lhs = bs.assignments.index_get(i)
+        if !moving && assignment_view_receiver(hir, lhs, id) { continue }
         let start = steps.len()
         let dest = extract_place_path(hir, lhs, steps)
         let reserved = LoanedPlace { root_id: dest, step_start: start, step_len: steps.len() - start }

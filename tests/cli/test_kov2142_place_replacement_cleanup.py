@@ -240,6 +240,7 @@ class Replacement(unittest.TestCase):
 
     def test_valid_replacements(self):
         cases = [
+            "let mut a = [1]\na.as_mut_slice()[0] = 42",
             TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.b.data.as_slice() }",
         ]
         for body in cases:
@@ -262,6 +263,8 @@ class Replacement(unittest.TestCase):
             (PAIR + "p.first = mutate(mut p)", "E0944"),
             (X + "let mut cb = || { x = replacement(2); return replacement(3) }\nx = cb()", "E0944"),
             (X + "x = { x = replacement(2); replacement(3) }", "E0944"),
+            ("let mut a = [1]\na.as_mut_slice()[change(mut a)] = 2", "E0944"),
+            ("let mut a = [1]\na.as_mut_slice()[0] = change(mut a)", "E0944"),
             ("let mut a = [1]\na[change(mut a)] = 2", "E0944"),
             ("let mut a = [Tracked { id: 1 }]\nlet y = move a[0]", "E0713"),
             ("let mut a = [Tracked { id: 1 }]\na[0] = move a[0]", "E0713"),
