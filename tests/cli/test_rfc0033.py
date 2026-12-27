@@ -267,7 +267,16 @@ impl Positive {
 }
 fn main() { let _ = derive_default[Result[Positive, String]]() }
 '''
-        self.assertIn("checked constructor", self.compile(source, "check", status=1))
+        self.assertIn("Result has no default", self.compile(source, "check", status=1))
+
+    def test_result_has_no_generic_default(self):
+        source = '''
+import std.derive.{derive_default}
+fn main() { let _ = derive_default[Result[i64, String]]() }
+'''
+        result = self.compile(source, "check", status=1)
+        self.assertIn("E0827", result)
+        self.assertIn("Result has no default", result)
 
     def test_checked_constructor_only_guards_its_impl_head(self):
         domain = """
