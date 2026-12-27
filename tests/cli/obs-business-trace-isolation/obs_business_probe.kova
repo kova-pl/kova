@@ -1,0 +1,291 @@
+//! KOV-2030: one business workload, four observation modes.
+//!
+//! The settlement ledger is computed by mode-independent code. Only the OBS
+//! sink configuration differs:
+//!   off              no pipeline / no control plane / no spans
+//!   sampled          control plane admits one event in three
+//!   ring-full        2-slot ring with KeepOldest (publish rejected when full)
+//!   export-failure   pipeline whose exporter always fails
+//!
+//! The business outcomes (`committed`, `rolled_back`, `attempts`, `retries`,
+//! permit accounting, cancellations, dropped partial orders) must be identical.
+//! Telemetry counters are allowed to differ and are reported explicitly;
+//! nothing reads sampled OBS events to settle or release permits.
+//!
+//! Test-only fixture; no compiler, std, runtime, or C++ edits.
+
+package obs_business_probe
+
+import std.fmt.{fmt_i64}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{CausalSliceView, ObsBatchView, ObsEventRecord, TaskId}
+import std.obs.control_plane.{
+    CompileGate, ObsControlPlane, SamplingPolicy, TriggerAction,
+}
+import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy, RingPublishStatus, ring_state_name}
+import std.obs.exporter.{ObsExportErr, ObsExporter, ObsPipeline}
+
+struct Settlement {
+    pub committed: i64,
+    pub rolled_back: i64,
+    pub attempts: i64,
+    pub retries: i64,
+    pub permits_held: i64,
+    pub permits_released: i64,
+    pub cancelled: i64,
+    pub partial_orders: i64,
+}
+
+fn business_workload(orders: i64) -> Settlement {
+    let mut committed = 0
+    let mut rolled_back = 0
+    let mut attempts = 0
+    let mut retries = 0
+    let mut permits_held = 0
+    let mut permits_released = 0
+    let mut cancelled = 0
+    let mut partial_orders = 0
+    let mut i: i64 = 0
+    while i < orders {
+        attempts += 1
+        permits_held += 1
+        if i == 0 {
+            rolled_back += 1
+            permits_released += 1
+            attempts += 1
+            retries += 1
+            permits_held += 1
+        }
+        committed += 1
+        permits_released += 1
+        if i % 3 == 0 {
+            cancelled += 1
+            permits_held += 1
+            permits_released += 1
+        }
+        if i == 1 || i == 4 {
+            partial_orders += 1
+        }
+        i += 1
+    }
+    return Settlement {
+        committed: committed,
+        rolled_back: rolled_back,
+        attempts: attempts,
+        retries: retries,
+        permits_held: permits_held,
+        permits_released: permits_released,
+        cancelled: cancelled,
+        partial_orders: partial_orders,
+    }
+}
+
+struct Telemetry {
+    pub emitted: i64,
+    pub dropped: i64,
+    pub exported: i64,
+    pub batches: i64,
+    pub errors: i64,
+    pub suppressed: i64,
+    pub ring_state: String,
+}
+
+@unique
+struct FailingSinkState {
+    fails_remaining: u64,
+    batches: u64,
+}
+
+@unique
+struct FailingSink {
+    state: SharedHandle[FailingSinkState],
+}
+
+impl FailingSink {
+    fn new(fails_remaining: u64) -> FailingSink {
+        return FailingSink {
+            state: SharedHandle[FailingSinkState].new(FailingSinkState {
+                fails_remaining: fails_remaining,
+                batches: 0,
+            }),
+        }
+    }
+
+    fn into_exporter(move self) -> dyn ObsExporter {
+        return move self
+    }
+}
+
+impl ObsExporter for FailingSink {
+    @no_suspend
+    fn name(self) -> String { return "test.failing_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let count = batch.records.len()
+        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+            if s.fails_remaining > 0 {
+                s.fails_remaining = s.fails_remaining.wrapping_sub(1)
+                let _ = count
+                return Err(ObsExportErr.IoFailed)
+            }
+            s.batches = s.batches.wrapping_add(1)
+            return Ok(void)
+        })
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+fn span_event(seq: u64, site: u32) -> ObsEventRecord {
+    let mut rec = ObsEventRecord.span_enter(
+        site,
+        TaskId.from_parts(7, 1),
+        0,
+        0,
+        seq,
+        0,
+        "settle_order",
+        1_000_000 + seq * 1000,
+    )
+    rec.seq = seq
+    return rec
+}
+
+fn telemetry_off() -> Telemetry {
+    return Telemetry {
+        emitted: 0,
+        dropped: 0,
+        exported: 0,
+        batches: 0,
+        errors: 0,
+        suppressed: 0,
+        ring_state: "disabled",
+    }
+}
+
+fn telemetry_sampled(orders: i64) -> Telemetry {
+    let mut control = ObsControlPlane.new()
+    control.set_default_rule(CompileGate.On, SamplingPolicy.Sample(3), TriggerAction.Record)
+    let mut pipeline = ObsPipeline.new(8)
+    pipeline.add_exporter(move FailingSink.new(0).into_exporter())
+    let mut emitted = 0
+    let mut suppressed = 0
+    let mut i: i64 = 0
+    while i < orders {
+        let seq = builtin.lossy_to[u64](i + 1)
+        let outcome = pipeline.emit_controlled(control, span_event(seq, 1), 1_000 + seq, 0)
+        if outcome.admitted { emitted += 1 } else { suppressed += 1 }
+        i += 1
+    }
+    let _ = pipeline.flush_all(9_999_999)
+    let stats = pipeline.stats()
+    let snap = control.config_snapshot(1)
+    if snap.global_killed { suppressed += 1 }
+    return Telemetry {
+        emitted: emitted,
+        dropped: builtin.lossy_to[i64](stats.obs_dropped_events),
+        exported: builtin.lossy_to[i64](stats.exported_events),
+        batches: builtin.lossy_to[i64](stats.exported_batches),
+        errors: builtin.lossy_to[i64](stats.exporter_errors),
+        suppressed: suppressed,
+        ring_state: "open",
+    }
+}
+
+fn telemetry_ring_full(orders: i64) -> Telemetry {
+    let mut ring = ObsEventRing.new(2, RingOverflowPolicy.KeepOldest)
+    let mut emitted = 0
+    let mut i: i64 = 0
+    while i < orders {
+        let seq = builtin.lossy_to[u64](i + 1)
+        let receipt = ring.publish(span_event(seq, 2))
+        match receipt.status {
+            RingPublishStatus.Admitted => { emitted += 1 },
+            _ => {},
+        }
+        i += 1
+    }
+    let accounting = ring.accounting()
+    return Telemetry {
+        emitted: emitted,
+        dropped: builtin.lossy_to[i64](accounting.dropped_total),
+        exported: builtin.lossy_to[i64](accounting.consumed),
+        batches: 0,
+        errors: 0,
+        suppressed: 0,
+        ring_state: ring_state_name(ring.state()),
+    }
+}
+
+fn telemetry_export_failure(orders: i64) -> Telemetry {
+    let mut pipeline = ObsPipeline.new(16)
+    pipeline.add_exporter(move FailingSink.new(1_000_000).into_exporter())
+    let mut emitted = 0
+    let mut i: i64 = 0
+    while i < orders {
+        let seq = builtin.lossy_to[u64](i + 1)
+        let outcome = pipeline.emit(span_event(seq, 3))
+        if outcome.admitted { emitted += 1 }
+        i += 1
+    }
+    let flush = pipeline.flush_all(9_999_999)
+    let stats = pipeline.stats()
+    // Every drained batch failed; nothing was exported and prior business
+    // state is untouched. The channel never blocks the caller.
+    let state = if stats.exported_events == 0 && emitted > 0 { "export_failed" } else { "open" }
+    let flush_failed = flush.is_err()
+    let _ = flush_failed
+    return Telemetry {
+        emitted: emitted,
+        dropped: builtin.lossy_to[i64](stats.obs_dropped_events),
+        exported: builtin.lossy_to[i64](stats.exported_events),
+        batches: builtin.lossy_to[i64](stats.exported_batches),
+        errors: builtin.lossy_to[i64](stats.exporter_errors),
+        suppressed: 0,
+        ring_state: state,
+    }
+}
+
+fn emit_row(mode: String, orders: i64, s: Settlement, t: Telemetry) -> void {
+    let mut body = ""
+    body = body + "\"mode\":\"" + mode + "\","
+    body = body + "\"orders\":" + fmt_i64(orders) + ","
+    body = body + "\"committed\":" + fmt_i64(s.committed) + ","
+    body = body + "\"rolled_back\":" + fmt_i64(s.rolled_back) + ","
+    body = body + "\"attempts\":" + fmt_i64(s.attempts) + ","
+    body = body + "\"retries\":" + fmt_i64(s.retries) + ","
+    body = body + "\"permits_held\":" + fmt_i64(s.permits_held) + ","
+    body = body + "\"permits_released\":" + fmt_i64(s.permits_released) + ","
+    body = body + "\"cancelled\":" + fmt_i64(s.cancelled) + ","
+    body = body + "\"partial_orders\":" + fmt_i64(s.partial_orders) + ","
+    body = body + "\"obs_emitted\":" + fmt_i64(t.emitted) + ","
+    body = body + "\"obs_dropped\":" + fmt_i64(t.dropped) + ","
+    body = body + "\"obs_exported\":" + fmt_i64(t.exported) + ","
+    body = body + "\"obs_batches\":" + fmt_i64(t.batches) + ","
+    body = body + "\"obs_errors\":" + fmt_i64(t.errors) + ","
+    body = body + "\"obs_suppressed\":" + fmt_i64(t.suppressed) + ","
+    body = body + "\"obs_ring_state\":\"" + t.ring_state + "\""
+    println("{" + body + "}")
+}
+
+fn main() -> i64 {
+    let orders: i64 = 6
+    emit_row("off", orders, business_workload(orders), telemetry_off())
+    emit_row("sampled", orders, business_workload(orders), telemetry_sampled(orders))
+    emit_row("ring-full", orders, business_workload(orders), telemetry_ring_full(orders))
+    emit_row("export-failure", orders, business_workload(orders), telemetry_export_failure(orders))
+    return 0
+}
