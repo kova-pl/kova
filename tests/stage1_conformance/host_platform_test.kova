@@ -1,0 +1,66 @@
+package stage1_conformance_host_platform
+
+import stage1.host_platform.{
+    HpsEnvironment, hps_absolute_for, hps_env_pair_valid, hps_start, hps_tool_in_with_suffix,
+}
+import stage1.storage.vec.{DomainVec}
+import std.process.{Cmd}
+import std.text.{ends_with}
+
+fn run_sh(script: String) -> bool {
+    let mut proc = Cmd.new("sh") catch { return false }
+    proc = proc.arg("-c") catch { return false }
+    proc = proc.arg(script) catch { return false }
+    let out = proc.output() catch { return false }
+    return out.exit_code == 0
+}
+
+@test("hps_absolute_for normalizes Windows drive-relative roots without duplicating cwd")
+fn hps_absolute_for_windows_drive_relative() {
+    assert_eq(hps_absolute_for("\\foo\\bar", "C:/work/proj", true), "C:/foo/bar")
+    assert_eq(hps_absolute_for("/foo", "D:/sub", true), "D:/foo")
+    assert_eq(hps_absolute_for("\\\\server\\share\\file", "C:/work", true), "//server/share/file")
+    assert_eq(hps_absolute_for("rel/path", "C:/work", true), "C:/work/rel/path")
+    assert_eq(hps_absolute_for("/foo", "/tmp/work", false), "/foo")
+    assert_eq(hps_absolute_for("rel/path", "/tmp/work", false), "/tmp/work/rel/path")
+}
+
+@test("hps_start rejects empty equals and NUL environment variable names")
+fn hps_start_rejects_invalid_env_names() {
+    assert(!hps_env_pair_valid("", "value"))
+    assert(!hps_env_pair_valid("A=B", "value"))
+    assert(!hps_env_pair_valid("A\0B", "value"))
+    assert(!hps_env_pair_valid("VALID", "val\0ue"))
+    assert(hps_env_pair_valid("KOVA_BIN", "/usr/bin/kova"))
+
+    let args = DomainVec[String].new()
+    defer args.drop()
+
+    let mut env_empty = DomainVec[HpsEnvironment].new()
+    defer env_empty.drop()
+    env_empty.push(HpsEnvironment { name: "", value: "1" })
+    assert_eq(hps_start("/bin/true", ".", args, env_empty, false, true), -1)
+
+    let mut env_eq = DomainVec[HpsEnvironment].new()
+    defer env_eq.drop()
+    env_eq.push(HpsEnvironment { name: "BAD=KEY", value: "1" })
+    assert_eq(hps_start("/bin/true", ".", args, env_eq, false, true), -1)
+
+    let mut env_nul = DomainVec[HpsEnvironment].new()
+    defer env_nul.drop()
+    env_nul.push(HpsEnvironment { name: "BAD\0KEY", value: "1" })
+    assert_eq(hps_start("/bin/true", ".", args, env_nul, false, true), -1)
+}
+
+@test("hps_tool_in_with_suffix resolves bare compiler name with .exe and preserves explicit .exe")
+fn hps_tool_in_with_suffix_windows_exe_resolution() {
+    let base = "/tmp/kova-w22-tool-suffix-test"
+    assert(run_sh("rm -rf " + base + " && mkdir -p " + base + " && printf '#!/bin/sh\\nexit 0\\n' > " + base + "/kova.exe && chmod +x " + base + "/kova.exe"))
+    defer { let _ = run_sh("rm -rf " + base) }
+
+    let resolved_bare = hps_tool_in_with_suffix(base, "kova", ".exe")
+    assert(ends_with(resolved_bare, "/kova.exe"))
+
+    let resolved_explicit = hps_tool_in_with_suffix(base, "kova.exe", ".exe")
+    assert(ends_with(resolved_explicit, "/kova.exe"))
+}
