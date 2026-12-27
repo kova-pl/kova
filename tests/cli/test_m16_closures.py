@@ -159,7 +159,7 @@ fn main() {
     let raw = unsafe { malloc(builtin.size_of[Host]()) }
     defer unsafe { free(raw) }
     let p = unsafe { ptr.from_addr[*mut Host](builtin.lossy_to[usize](raw)) }
-    let mut f: mut fn(*mut Host) = |q: *mut Host| {
+    let mut f: mut fn(*mut Host) = move mut |q: *mut Host| {
         count += 1
         unsafe {
             let d = (*q).depth
