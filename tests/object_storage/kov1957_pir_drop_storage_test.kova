@@ -1,7 +1,5 @@
 package kov1957_pir_drop_storage_tests
 
-import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
-import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
     CBPIR_FN_HAS_DEFER, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
@@ -18,16 +16,17 @@ import stage1.pir.cbpir_format.{
     cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type,
     cbpir_validate_blob,
 }
-import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
 import stage1.pir.cbpir_verify.{
     CbpirVerifyReport, cbpir_dump_storage, cbpir_storage_name,
     cbpir_verify, cbpir_verify_detailed,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.encoding.{hex_decode}
 import std.text.{byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
 
-extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn keel_read_file(path: String) -> String
 extern "C" fn keel_sync_mutex_create() -> i64
 extern "C" fn keel_comutex_try_lock(mutex: i64) -> bool
 extern "C" fn keel_sync_mutex_unlock(mutex: i64) -> void
@@ -49,22 +48,29 @@ fn prim_ty(kind: u8) -> CbpirType {
     }
 }
 
-fn compile_source_to_cbpir(src: String, file: String, file_id: u16, compute_blake3: bool) -> DomainBytes {
-    let empty_exp = PkgExports.empty()
-    defer empty_exp.destroy()
-    let hir = lower_source_to_hir(src, file, file_id, empty_exp, HirTargetLayout.host_default())
-    defer hir.destroy()
-    if hir.error_count() > 0 {
-        let first = hir.diags.items.index_get(0)
-        unsafe { keel_eprintln("HIR ERR [" + file + "] " + first.code + ": " + first.msg) }
-        assert_msg(false, file + ": unexpected HIR error: " + first.msg)
-    }
-    let blob = hir_emit_cbpir(hir, compute_blake3) catch err {
-        unsafe { keel_eprintln("EMIT ERR [" + file + "]: " + err) }
-        assert_msg(false, file + ": hir_emit_cbpir failed: " + err)
+fn load_cbpir_fixture(name: String) -> DomainBytes {
+    let dir = unsafe { keel_env_get("KOV1957_BLOB_DIR") }
+    assert_msg(byte_len(dir) > 0, "KOV1957_BLOB_DIR must be set (run via tests/object_storage/test_pir_storage.py)")
+    let path = dir + "/" + name + ".hex"
+    let hex = unsafe { keel_read_file(path) }
+    assert_msg(byte_len(hex) > 0, "failed to read CBPIR hex fixture: " + path)
+    let decoded = hex_decode(hex) catch {
+        assert_msg(false, "hex_decode failed for fixture: " + path)
         return DomainBytes.new()
     }
-    return blob
+    let mut out = DomainBytes.try_with_capacity(decoded.len()) catch {
+        assert_msg(false, "oom allocating DomainBytes for fixture: " + path)
+        return DomainBytes.new()
+    }
+    let mut i: i64 = 0
+    while i < decoded.len() {
+        out.push_byte(decoded.at(i) ?? 0) catch {
+            assert_msg(false, "oom writing DomainBytes for fixture: " + path)
+            return out
+        }
+        i += 1
+    }
+    return out
 }
 
 fn report_has_error(rep: CbpirVerifyReport, needle: String) -> bool {
@@ -351,25 +357,7 @@ fn test_pir_dump_distinguishes_storage_kinds() {
     assert_eq(cbpir_storage_name(CBPIR_OP_NOP, 0, 0), "")
     assert_eq(cbpir_storage_name(CBPIR_OP_BRANCH, 0, CBPIR_NONE), "")
 
-    let src = "package demo.kov1957_dump\n" +
-        "@unique\n" +
-        "struct LockGuard { id: i64 }\n" +
-        "impl Drop for LockGuard { fn drop(move self) {} }\n" +
-        "@unique\n" +
-        "struct TempRes { id: i64 }\n" +
-        "impl Drop for TempRes { fn drop(move self) {} }\n" +
-        "pub fn hold_guard() -> i64 {\n" +
-        "    let g = LockGuard { id: 7 }\n" +
-        "    let v = g.id\n" +
-        "    return v + 1\n" +
-        "}\n" +
-        "pub fn drop_temp() -> i64 {\n" +
-        "    let _ = TempRes { id: 1 }\n" +
-        "    TempRes { id: 2 }\n" +
-        "    return 0\n" +
-        "}\n"
-
-    let blob = compile_source_to_cbpir(src, "kov1957_dump.kova", 1, true)
+    let blob = load_cbpir_fixture("dump")
     defer blob.drop()
 
     let _hdr = cbpir_validate_blob(blob) catch err {
@@ -415,15 +403,7 @@ fn test_pir_dump_distinguishes_storage_kinds() {
 fn test_verifier_rejects_malformed_and_implicit_free() {
     // 2a. Mutate a real compiler-emitted drop.obligation into storage.dead (owning cleanup block)
     // and into an implicit box.free.
-    let src = "package demo.kov1957_neg\n" +
-        "@unique\n" +
-        "struct Leaf { id: i64 }\n" +
-        "impl Drop for Leaf { fn drop(move self) {} }\n" +
-        "pub fn run_leaf() -> i64 {\n" +
-        "    let l = Leaf { id: 1 }\n" +
-        "    return l.id\n" +
-        "}\n"
-    let blob = compile_source_to_cbpir(src, "kov1957_neg.kova", 2, false)
+    let blob = load_cbpir_fixture("neg")
     defer blob.drop()
     let ok_rep = cbpir_verify(blob) catch err {
         assert_msg(false, "baseline verify failed: " + err)
@@ -730,16 +710,7 @@ fn test_runtime_and_pir_overwrite() {
     assert_eq(log2.index_get(2), 301)
     assert_eq(log2.index_get(3), -4)
 
-    let src = "package demo.kov1957_overwrite\n" +
-        "@unique\n" +
-        "struct Res { id: i64 }\n" +
-        "impl Drop for Res { fn drop(move self) {} }\n" +
-        "pub fn replace_res() -> i64 {\n" +
-        "    let mut x = Res { id: 1 }\n" +
-        "    x = Res { id: 2 }\n" +
-        "    return x.id\n" +
-        "}\n"
-    let blob = compile_source_to_cbpir(src, "kov1957_overwrite.kova", 5, true)
+    let blob = load_cbpir_fixture("overwrite")
     defer blob.drop()
     let rep = cbpir_verify(blob) catch err {
         assert_msg(false, "overwrite verify failed: " + err)
@@ -799,19 +770,7 @@ fn test_runtime_and_pir_partial_init_move_early_return() {
     assert_eq(log_ret.index_get(3), -40)
 
     // 6d. Lower partial-move + early-return to CBPIR and verify drop obligations.
-    let src = "package demo.kov1957_partial\n" +
-        "@unique\n" +
-        "struct Item { id: i64 }\n" +
-        "impl Drop for Item { fn drop(move self) {} }\n" +
-        "struct BoxPair { a: Item, b: Item }\n" +
-        "fn take_item(move x: Item) { let _ = x }\n" +
-        "pub fn partial_and_early(stop: bool) -> i64 {\n" +
-        "    let p = BoxPair { a: Item { id: 1 }, b: Item { id: 2 } }\n" +
-        "    take_item(move p.a)\n" +
-        "    if stop { return p.b.id }\n" +
-        "    return 0\n" +
-        "}\n"
-    let blob = compile_source_to_cbpir(src, "kov1957_partial.kova", 6, true)
+    let blob = load_cbpir_fixture("partial")
     defer blob.drop()
     let rep = cbpir_verify(blob) catch err {
         assert_msg(false, "partial/early verify failed: " + err)
@@ -826,22 +785,8 @@ fn test_runtime_and_pir_partial_init_move_early_return() {
 
 @test("7. PIR cancellation/cleanup edge & suspend-frame mapping handoff for KOV-2002/KOV-2070")
 fn test_pir_coro_cancellation_and_suspend_frame_handoff() {
-    let src = "package demo.kov1957_coro\n" +
-        "@unique\n" +
-        "struct Guard { id: i64 }\n" +
-        "impl Drop for Guard { fn drop(move self) {} }\n" +
-        "@unique\n" +
-        "struct Temp { id: i64 }\n" +
-        "impl Drop for Temp { fn drop(move self) {} }\n" +
-        "pub fn suspend_with_guard() -> i64 {\n" +
-        "    let guard = Guard { id: 9 }\n" +
-        "    let _ = Temp { id: 1 }\n" +
-        "    yield()\n" +
-        "    return guard.id\n" +
-        "}\n"
-
-    // hir_emit_cbpir runs HIR -> CBPIR -> preopt -> range/BCE -> pir_coro_split_pool.
-    let post_blob = compile_source_to_cbpir(src, "kov1957_coro.kova", 7, true)
+    // Loaded from `kova check --emit-cbpir`, which runs HIR -> CBPIR -> preopt -> range/BCE -> pir_coro_split_pool.
+    let post_blob = load_cbpir_fixture("coro")
     defer post_blob.drop()
 
     let post_hdr = cbpir_validate_blob(post_blob) catch err {
