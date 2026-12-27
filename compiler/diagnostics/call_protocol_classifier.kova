@@ -1,0 +1,343 @@
+//! KOV-2023 (RFC 0035 / R27): Execution Wait-Reason Classification & Isolation Hints
+//! separating Blocking OS/FFI, Cooperative Language Suspension, CPU-Heavy Synchronous Drop,
+//! Pure-but-Allocating Functions, and Repeated Same-Effect Calls.
+//!
+//! Architectural invariants:
+//! - Strictly preserves the existing 5-dimensional EffectMask (`NO_IO`, `NO_GLOBAL_MUT`,
+//!   `NO_ALLOC`, `NO_SUSPEND`, `NO_PANIC`) with ZERO 6th core effect bit.
+//! - NEVER encodes call-count, idempotency, or commit-count predicates into `EffectMask`.
+//! - Unknown / unmodeled `extern "C"` FFI NEVER auto-passes (`unknown_ffi_auto_admitted == false`).
+//! - `@no_suspend` ONLY rules out cooperative language suspension; it NEVER promises
+//!   short CPU execution or non-blocking OS/FFI behavior.
+
+package stage1.diagnostics.call_protocol_classifier
+
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
+
+// Keep existing 5-dimensional EffectMask invariant explicitly auditable.
+pub const CALL_PROTOCOL_EFFECT_MASK_DIMENSIONS: i64 = 5
+
+pub enum WaitReasonKind {
+    None,
+    CooperativeSuspend,
+    BlockingOsFfi,
+    UnknownUnmodeledFfi,
+    SyncCpuHeavyDrop,
+}
+
+pub fn wait_reason_name(kind: WaitReasonKind) -> String {
+    return match kind {
+        WaitReasonKind.None => "none",
+        WaitReasonKind.CooperativeSuspend => "cooperative_suspend",
+        WaitReasonKind.BlockingOsFfi => "blocking_os_ffi",
+        WaitReasonKind.UnknownUnmodeledFfi => "unknown_unmodeled_ffi",
+        WaitReasonKind.SyncCpuHeavyDrop => "sync_cpu_heavy_drop",
+    }
+}
+
+pub enum IsolationHintKind {
+    None,
+    OffloadToBlockingPool,
+    RequireExplicitFfiSummaryOrOffload,
+    IsolateHeavySyncDropOffCarrier,
+    CooperativeYieldAvoidLockAcrossSuspend,
+    EnforceCallCountInProtocolLayer,
+}
+
+pub fn isolation_hint_name(kind: IsolationHintKind) -> String {
+    return match kind {
+        IsolationHintKind.None => "none",
+        IsolationHintKind.OffloadToBlockingPool => "offload_to_blocking_pool",
+        IsolationHintKind.RequireExplicitFfiSummaryOrOffload => "require_explicit_ffi_summary_or_offload",
+        IsolationHintKind.IsolateHeavySyncDropOffCarrier => "isolate_heavy_sync_drop_off_carrier",
+        IsolationHintKind.CooperativeYieldAvoidLockAcrossSuspend => "cooperative_yield_avoid_lock_across_suspend",
+        IsolationHintKind.EnforceCallCountInProtocolLayer => "enforce_call_count_in_protocol_layer",
+    }
+}
+
+pub fn isolation_hint_detail(kind: IsolationHintKind) -> String {
+    return match kind {
+        IsolationHintKind.None => "no blocking or suspension wait detected",
+        IsolationHintKind.OffloadToBlockingPool =>
+            "blocking OS/FFI call stalls the carrier OS thread without cooperatively yielding; offload via blocking pool (e.g. keel_ffi_offload_blocking); @no_suspend does NOT imply non-blocking",
+        IsolationHintKind.RequireExplicitFfiSummaryOrOffload =>
+            "unmodeled extern FFI is never auto-admitted; declare explicit effect summary or isolate on blocking worker pool",
+        IsolationHintKind.IsolateHeavySyncDropOffCarrier =>
+            "synchronous CPU-heavy Drop passes @no_suspend but can monopolize the carrier thread; @no_suspend does NOT guarantee short latency; move heavy teardown to explicit close() or off-carrier cleanup",
+        IsolationHintKind.CooperativeYieldAvoidLockAcrossSuspend =>
+            "true cooperative non-blocking suspension (resumable_l1_anchored ABI); carrier thread yields cleanly; do not hold non-yielding OS/mutex locks across suspend points",
+        IsolationHintKind.EnforceCallCountInProtocolLayer =>
+            "repeated same-effect calls share identical 5D EffectMask bits; enforce call-count, idempotency, and commit multiplicity at the library/protocol trace layer rather than EffectMask",
+    }
+}
+
+fn cp_short_symbol(qualified: String) -> String {
+    let n = byte_len(qualified)
+    let mut split: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(qualified, i)
+        if ch == 46 || ch == 58 { split = i + 1 }
+        i += 1
+    }
+    return byte_slice(qualified, split, n)
+}
+
+pub fn cp_is_known_blocking_os_ffi(symbol: String) -> bool {
+    let name = cp_short_symbol(symbol)
+    if name == "read" || name == "write" || name == "pread" || name == "pwrite" ||
+       name == "open" || name == "openat" || name == "close" || name == "fsync" ||
+       name == "fdatasync" || name == "sync" || name == "stat" || name == "fstat" ||
+       name == "lstat" || name == "unlink" || name == "rename" || name == "mkdir" ||
+       name == "rmdir" || name == "poll" || name == "ppoll" || name == "select" ||
+       name == "pselect" || name == "epoll_wait" || name == "kevent" ||
+       name == "usleep" || name == "nanosleep" || name == "sleep" ||
+       name == "getaddrinfo" || name == "connect" || name == "accept" ||
+       name == "recv" || name == "send" || name == "recvfrom" || name == "sendto" ||
+       name == "fopen" || name == "fread" || name == "fwrite" || name == "fclose" ||
+       name == "waitpid" || name == "flock" || name == "system" || name == "popen" ||
+       name == "Sleep" || name == "ReadFile" || name == "WriteFile" {
+        return true
+    }
+    if contains(name, "blocking") || contains(name, "block_os") ||
+       contains(name, "_os_sleep") || contains(name, "_fs_os_") ||
+       contains(name, "_blocking_poll") || contains(name, "_blocking_read") ||
+       contains(name, "_blocking_write") {
+        return true
+    }
+    return false
+}
+
+pub fn cp_is_known_nonblocking_pure_ffi(symbol: String) -> bool {
+    let name = cp_short_symbol(symbol)
+    if starts_with(name, "llvm.") || starts_with(name, "__kova_atomic_") {
+        return true
+    }
+    return name == "strlen" || name == "strcmp" || name == "strncmp" ||
+        name == "memcmp" || name == "memchr" || name == "strchr" ||
+        name == "memcpy" || name == "memmove" || name == "memset" ||
+        name == "sin" || name == "cos" || name == "tan" || name == "sqrt" ||
+        name == "fabs" || name == "floor" || name == "ceil" || name == "pow" ||
+        name == "sinf" || name == "cosf" || name == "sqrtf" || name == "fabsf"
+}
+
+pub fn cp_is_cooperative_suspend_symbol(symbol: String) -> bool {
+    let name = cp_short_symbol(symbol)
+    return name == "yield" || name == "sleep" || name == "sleep_ms" ||
+        name == "tick_ns" || name == "recv" || name == "send" ||
+        contains(name, "_coro_yield") || contains(name, "_io_reactor_sleep_ns") ||
+        contains(name, "_sync_chan_send") || contains(name, "_sync_chan_recv") ||
+        contains(name, "_vthread_join") || contains(name, "ffi_offload_blocking") ||
+        contains(name, "offload_run") || contains(name, "with_lock")
+}
+
+pub struct CallProtocolInput {
+    pub symbol: String,
+    pub is_pure_declared: bool,
+    pub is_no_suspend_declared: bool,
+    pub is_no_alloc_declared: bool,
+    pub may_suspend: bool,
+    pub may_alloc: bool,
+    pub may_io: bool,
+    pub impure: bool,
+    pub has_extern_c: bool,
+    pub extern_callees: DomainVec[String],
+    pub trusted_pure_ffi: bool,
+    pub has_while: bool,
+    pub is_drop_impl: bool,
+    pub sync_drop_edges: DomainVec[String],
+    pub has_cpu_heavy_sync_drop: bool,
+    pub total_call_sites: i64,
+    pub max_repeated_same_callee: i64,
+    pub repeated_callee_symbol: String,
+    pub call_chain: String,
+}
+
+pub struct CallProtocolAssessment {
+    pub symbol: String,
+    pub wait_reason: WaitReasonKind,
+    pub isolation_hint: IsolationHintKind,
+    pub isolation_detail: String,
+    pub l3_entry_abi: String,
+    pub has_blocking_os_ffi: bool,
+    pub has_unknown_ffi: bool,
+    pub has_cooperative_suspend: bool,
+    pub has_sync_cpu_heavy_drop: bool,
+    pub secondary_wait_reasons: DomainVec[String],
+    pub unknown_ffi_auto_admitted: bool,
+    pub no_suspend_promises_short_or_nonblocking: bool,
+    pub effect_mask_dimensions: i64,
+    pub call_count_in_effect_mask: bool,
+    pub pure_allows_allocation: bool,
+    pub call_chain: String,
+    pub total_call_sites: i64,
+    pub max_repeated_same_callee: i64,
+    pub repeated_callee_symbol: String,
+    pub sync_drop_edges: DomainVec[String],
+}
+
+impl CallProtocolAssessment {
+    pub fn destroy(self) -> void {
+        self.sync_drop_edges.drop()
+        self.secondary_wait_reasons.drop()
+    }
+}
+
+pub fn classify_call_protocol(input: CallProtocolInput) -> CallProtocolAssessment {
+    let mut has_blocking_ffi = false
+    let mut has_unknown_ffi = false
+    let mut first_blocking_ffi = ""
+    let mut first_unknown_ffi = ""
+    let mut i: i64 = 0
+    while i < input.extern_callees.len() {
+        let callee = input.extern_callees.index_get(i)
+        if cp_is_known_blocking_os_ffi(callee) {
+            has_blocking_ffi = true
+            if first_blocking_ffi == "" { first_blocking_ffi = callee }
+        } else if !cp_is_known_nonblocking_pure_ffi(callee) && !input.trusted_pure_ffi {
+            has_unknown_ffi = true
+            if first_unknown_ffi == "" { first_unknown_ffi = callee }
+        }
+        i += 1
+    }
+    if input.has_extern_c && input.extern_callees.len() == 0 && !input.trusted_pure_ffi {
+        has_unknown_ffi = true
+    }
+
+    let is_sync_cpu_drop = (input.is_drop_impl && !input.may_suspend && input.has_while) ||
+        input.has_cpu_heavy_sync_drop
+
+    let mut wait_reason = WaitReasonKind.None
+    let mut hint = IsolationHintKind.None
+    let mut chain = input.call_chain
+    let secondary = DomainVec[String].create()
+
+    // Blocking OS/FFI and unmodeled extern FFI hazards MUST be preserved even when the
+    // function also cooperatively suspends (`resumable_l1_anchored` ABI): blocking the carrier
+    // thread inside a resumable coroutine is a distinct, higher-severity isolation hazard.
+    if has_blocking_ffi {
+        wait_reason = WaitReasonKind.BlockingOsFfi
+        hint = IsolationHintKind.OffloadToBlockingPool
+        if chain == "" && first_blocking_ffi != "" {
+            chain = input.symbol + " -> extern " + first_blocking_ffi
+        }
+        if has_unknown_ffi { secondary.push(wait_reason_name(WaitReasonKind.UnknownUnmodeledFfi)) }
+        if input.may_suspend { secondary.push(wait_reason_name(WaitReasonKind.CooperativeSuspend)) }
+        if is_sync_cpu_drop { secondary.push(wait_reason_name(WaitReasonKind.SyncCpuHeavyDrop)) }
+    } else if has_unknown_ffi {
+        wait_reason = WaitReasonKind.UnknownUnmodeledFfi
+        hint = IsolationHintKind.RequireExplicitFfiSummaryOrOffload
+        if chain == "" && first_unknown_ffi != "" {
+            chain = input.symbol + " -> unknown extern " + first_unknown_ffi
+        }
+        if input.may_suspend { secondary.push(wait_reason_name(WaitReasonKind.CooperativeSuspend)) }
+        if is_sync_cpu_drop { secondary.push(wait_reason_name(WaitReasonKind.SyncCpuHeavyDrop)) }
+    } else if input.may_suspend {
+        wait_reason = WaitReasonKind.CooperativeSuspend
+        hint = IsolationHintKind.CooperativeYieldAvoidLockAcrossSuspend
+        if chain == "" {
+            chain = input.symbol + " -> cooperative_suspend"
+        }
+        if is_sync_cpu_drop { secondary.push(wait_reason_name(WaitReasonKind.SyncCpuHeavyDrop)) }
+    } else if is_sync_cpu_drop {
+        wait_reason = WaitReasonKind.SyncCpuHeavyDrop
+        hint = IsolationHintKind.IsolateHeavySyncDropOffCarrier
+        if chain == "" {
+            if input.sync_drop_edges.len() > 0 {
+                chain = input.symbol + " -> " + input.sync_drop_edges.index_get(0)
+            } else {
+                chain = input.symbol + " (sync Drop loop)"
+            }
+        }
+    } else if input.max_repeated_same_callee >= 2 && (input.may_io || input.impure || input.may_alloc) {
+        wait_reason = WaitReasonKind.None
+        hint = IsolationHintKind.EnforceCallCountInProtocolLayer
+        if chain == "" && input.repeated_callee_symbol != "" {
+            chain = input.symbol + " -> " + input.repeated_callee_symbol + " (repeated)"
+        }
+    }
+
+    let drop_copy = DomainVec[String].with_capacity(input.sync_drop_edges.len())
+    let mut di: i64 = 0
+    while di < input.sync_drop_edges.len() {
+        drop_copy.push(input.sync_drop_edges.index_get(di))
+        di += 1
+    }
+
+    return CallProtocolAssessment {
+        symbol: input.symbol,
+        wait_reason: wait_reason,
+        isolation_hint: hint,
+        isolation_detail: isolation_hint_detail(hint),
+        l3_entry_abi: if input.may_suspend { "resumable_l1_anchored" } else { "direct" },
+        has_blocking_os_ffi: has_blocking_ffi,
+        has_unknown_ffi: has_unknown_ffi,
+        has_cooperative_suspend: input.may_suspend,
+        has_sync_cpu_heavy_drop: is_sync_cpu_drop,
+        secondary_wait_reasons: secondary,
+        unknown_ffi_auto_admitted: false,
+        no_suspend_promises_short_or_nonblocking: false,
+        effect_mask_dimensions: CALL_PROTOCOL_EFFECT_MASK_DIMENSIONS,
+        call_count_in_effect_mask: false,
+        pure_allows_allocation: input.is_pure_declared && !input.is_no_alloc_declared && input.may_alloc,
+        call_chain: chain,
+        total_call_sites: input.total_call_sites,
+        max_repeated_same_callee: input.max_repeated_same_callee,
+        repeated_callee_symbol: input.repeated_callee_symbol,
+        sync_drop_edges: drop_copy,
+    }
+}
+
+pub fn classify_unknown_ffi_blocker(callee_symbol: String) -> (String, String) {
+    if cp_is_known_blocking_os_ffi(callee_symbol) {
+        return (
+            wait_reason_name(WaitReasonKind.BlockingOsFfi),
+            isolation_hint_name(IsolationHintKind.OffloadToBlockingPool),
+        )
+    }
+    return (
+        wait_reason_name(WaitReasonKind.UnknownUnmodeledFfi),
+        isolation_hint_name(IsolationHintKind.RequireExplicitFfiSummaryOrOffload),
+    )
+}
+
+pub fn encode_call_protocol_json(a: CallProtocolAssessment) -> String {
+    let mut j = JsonBuilder.create()
+    defer j.close()
+    j.begin_object()
+    j.field_str("wait_reason", wait_reason_name(a.wait_reason))
+    j.field_str("isolation_hint", isolation_hint_name(a.isolation_hint))
+    j.field_str("isolation_detail", a.isolation_detail)
+    j.field_str("l3_entry_abi", a.l3_entry_abi)
+    j.field_bool("has_blocking_os_ffi", a.has_blocking_os_ffi)
+    j.field_bool("has_unknown_ffi", a.has_unknown_ffi)
+    j.field_bool("has_cooperative_suspend", a.has_cooperative_suspend)
+    j.field_bool("has_sync_cpu_heavy_drop", a.has_sync_cpu_heavy_drop)
+    j.begin_field_array("secondary_wait_reasons")
+    let mut si: i64 = 0
+    while si < a.secondary_wait_reasons.len() {
+        j.elem_str(a.secondary_wait_reasons.index_get(si))
+        si += 1
+    }
+    j.end_array()
+    j.field_bool("unknown_ffi_auto_admitted", a.unknown_ffi_auto_admitted)
+    j.field_bool("no_suspend_promises_short_or_nonblocking", a.no_suspend_promises_short_or_nonblocking)
+    j.field_i64("effect_mask_dimensions", a.effect_mask_dimensions)
+    j.field_bool("call_count_in_effect_mask", a.call_count_in_effect_mask)
+    j.field_bool("pure_allows_allocation", a.pure_allows_allocation)
+    j.field_str("call_chain", a.call_chain)
+    j.field_i64("call_site_count", a.total_call_sites)
+    j.field_i64("max_repeated_same_callee", a.max_repeated_same_callee)
+    j.field_str("repeated_callee_symbol", a.repeated_callee_symbol)
+    j.begin_field_array("sync_drop_edges")
+    let mut i: i64 = 0
+    while i < a.sync_drop_edges.len() {
+        j.elem_str(a.sync_drop_edges.index_get(i))
+        i += 1
+    }
+    j.end_array()
+    j.end_object()
+    return j.finish()
+}

@@ -1890,6 +1890,9 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                             span: e.span,
                         })
                     }
+                } else if e.kind == HIR_EXPR_METHOD_CALL && alen == 1 && str_eq(mname, "clone") &&
+                          hir_copy_capability(hir, target_ty) == HIR_COPY_PROVEN_COPY {
+                    return cloned_args.index_get(0)
                 } else {
                     let tkind = hir.pool.type_row(target_ty).kind
                     if tkind != HIR_TY_PARAM && tkind != HIR_TY_DYN && !hir.pool.is_error_or_unknown(target_ty) {
@@ -1900,6 +1903,70 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                             "type `" + hir.pool.canonical_type_key(target_ty) +
                             "` does not implement trait method `" + tr_name + "." + mname + "`")
                     }
+                }
+            }
+        } else if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE && alen == 1 &&
+                  str_eq(hir.pool.sym_text(e.data3), "$builtin.clone") {
+            let recv_e = cloned_args.index_get(0)
+            let target_ty = hir.exprs.index_get(hir_i64(recv_e)).type_id
+            if target_ty != HIR_NONE && !hir.pool.is_error_or_unknown(target_ty) {
+                let mut concrete_fid = hir.find_builtin_trait_impl_method("Clone", target_ty, "clone")
+                if concrete_fid == HIR_NONE {
+                    let trow = hir.pool.type_row(target_ty)
+                    if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < hir.types.len() {
+                        let ctd = hir.types.index_get(hir_i64(trow.def_id))
+                        let cname = hir.pool.sym_text(ctd.name_sym)
+                        let cpkg = hir.pool.sym_text(ctd.pkg_sym)
+                        if (cname == "Vec" && (cpkg == "std.collections" || cpkg == "std.collections.vec")) ||
+                           (cname == "Bytes" && cpkg == "std.bytes") ||
+                           (cname == "Arc" && (cpkg == "std.sync" || cpkg == "std.sync.arc")) {
+                            concrete_fid = hir.find_method_on_type(ctd.type_id, "clone")
+                        }
+                    }
+                }
+                if concrete_fid != HIR_NONE {
+                    d0 = concrete_fid
+                    d3 = 0
+                    nflags = nflags & ~HIR_EFLAG_BUILTIN
+                    let cf = hir.funcs.index_get(hir_i64(concrete_fid))
+                    if cf.is_generic && cf.type_param_len > 0 {
+                        let args = DomainVec[u32].with_capacity(hir_i64(cf.type_param_len))
+                        defer args.destroy()
+                        for ti in 0..hir_i64(cf.type_param_len) {
+                            args.push(HIR_NONE)
+                        }
+                        if cf.impl_id != HIR_NONE {
+                            if let Some(head_tid) = hir.impl_head_types.get(hir_i64(cf.impl_id)) {
+                                hir_unify_generic_param(hir, head_tid, target_ty, args)
+                            }
+                        }
+                        if cf.param_len > 0 {
+                            let formal = hir.params.index_get(hir_i64(cf.param_start))
+                            hir_unify_generic_param(hir, formal.type_id, target_ty, args)
+                        }
+                        if mono_targs_are_concrete(hir, args) {
+                            impl_targs = hir.push_extra_vec(args)
+                            impl_arity = cf.type_param_len
+                            nty = hir_subst_type_list(hir, cf.ret_type, args)
+                            nty_overridden = true
+                        }
+                    } else if !hir.pool.is_error_or_unknown(cf.ret_type) {
+                        nty = mono_subst_type(hir, mctx, cf.ret_type)
+                        nty_overridden = true
+                    }
+                    if !(cf.is_generic && !cf.is_extern && cf.type_param_len > 0 && impl_targs == HIR_NONE) {
+                        hir.call_edges.push(HirCallEdge {
+                            caller_fn_id: mctx.spec_fn_id,
+                            callee_fn_id: concrete_fid,
+                            span: e.span,
+                        })
+                    }
+                } else if hir_copy_capability(hir, target_ty) == HIR_COPY_PROVEN_COPY || target_ty == HIR_TID_STRING {
+                    return recv_e
+                } else if hir.pool.type_row(target_ty).kind != HIR_TY_PARAM {
+                    hir.diags.error("E0210", e.span,
+                        "type `" + hir.pool.canonical_type_key(target_ty) +
+                        "` does not implement `Clone`")
                 }
             }
         } else if d0 != HIR_NONE && (e.flags & HIR_EFLAG_BUILTIN) == 0 && !mctx.site_by_expr.contains(hir_i64(expr_id)) {

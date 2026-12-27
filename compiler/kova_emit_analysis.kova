@@ -20,6 +20,10 @@ import stage1.abi_flags.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT,
 }
+import stage1.diagnostics.call_protocol_classifier.{
+    CallProtocolInput, classify_call_protocol, cp_is_known_blocking_os_ffi,
+    cp_is_known_nonblocking_pure_ffi, encode_call_protocol_json,
+}
 import stage1.pir.hir_to_cbpir_agg.{h2c_parse_char_code, h2c_parse_f32_bits, h2c_parse_f64_bits, h2c_parse_int_128}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
@@ -4426,6 +4430,252 @@ fn ea_write_spans_json(ctx: EaCtx, out: i64, s_start: i64, s_len: i64) -> void {
     buf_push_byte(out, 93)
 }
 
+fn ea_is_real_drop_trait_impl(ctx: EaCtx, cand: EaFn) -> bool {
+    if !cand.is_method || cand.name != "drop" { return false }
+    let pid = qdb_i64(cand.hir_pkg_id)
+    if pid < 0 || pid >= ctx.db.pkg_hirs.len() { return false }
+    let he = ctx.db.pkg_hirs.index_get(pid)
+    if !he.has_hir || hir_i64(cand.hir_fn_id) >= he.hir.funcs.len() { return false }
+    let hf = he.hir.funcs.index_get(hir_i64(cand.hir_fn_id))
+    if !hf.is_method || hf.impl_id == HIR_NONE || hir_i64(hf.impl_id) >= he.hir.impls.len() {
+        return false
+    }
+    let im = he.hir.impls.index_get(hir_i64(hf.impl_id))
+    if im.trait_sym == HIR_NONE { return false }
+    let tnm = he.hir.pool.sym_text(im.trait_sym)
+    return tnm == "Drop" || ends_with(tnm, ".Drop")
+}
+
+fn ea_fn_matches_owner_type(ctx: EaCtx, cand: EaFn, target_pkg: String, target_name: String) -> bool {
+    if !cand.has_owner_type || cand.owner_type != target_name { return false }
+    if target_pkg == "" || cand.pkg_name == target_pkg { return true }
+    let pid = qdb_i64(cand.hir_pkg_id)
+    if pid < 0 || pid >= ctx.db.pkg_hirs.len() { return false }
+    let he = ctx.db.pkg_hirs.index_get(pid)
+    if !he.has_hir || hir_i64(cand.hir_fn_id) >= he.hir.funcs.len() { return false }
+    let hf = he.hir.funcs.index_get(hir_i64(cand.hir_fn_id))
+    if hf.owner_type_id == HIR_NONE { return false }
+    let orow = he.hir.pool.type_row(hf.owner_type_id)
+    let opkg = he.hir.pool.sym_text(orow.pkg_sym)
+    return opkg == "" || opkg == target_pkg
+}
+
+fn ea_find_fn_index(ctx: EaCtx, f: EaFn) -> i64 {
+    let mut i: i64 = 0
+    while i < ctx.funcs.len() {
+        let cf = ctx.funcs.index_get(i)
+        if cf.hir_pkg_id == f.hir_pkg_id && cf.hir_fn_id == f.hir_fn_id {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn ea_str_vec_has(v: DomainVec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ea_build_call_protocol_json(ctx: EaCtx, f: EaFn) -> String {
+    let ef = f.effect_flags
+    let eff_may_io = (ef & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0
+    let eff_impure = (ef & (HIR_EFF_IMPURE | HIR_EFF_MAY_IO | HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) != 0
+    let eff_may_alloc = (ef & HIR_EFF_MAY_ALLOC) != 0
+    let extern_callees = DomainVec[String].new()
+    let sync_drop_edges = DomainVec[String].new()
+    let seen_callees = DomainVec[String].new()
+    let seen_counts = DomainVec[i64].new()
+    defer extern_callees.drop()
+    defer sync_drop_edges.drop()
+    defer seen_callees.drop()
+    defer seen_counts.drop()
+
+    let mut max_rep: i64 = 0
+    let mut rep_callee = ""
+    let mut has_cpu_drop = false
+
+    // 1. Direct call sites: preserve exact per-function call counts and repeated-call counts.
+    let mut ci: i64 = 0
+    while ci < f.calls_len {
+        let c = ctx.calls.index_get(f.calls_start + ci)
+        ci += 1
+        if !c.has_callee { continue }
+        let cname = c.callee
+        if c.target_fn_idx >= 0 && c.target_fn_idx < ctx.funcs.len() {
+            let tf = ctx.funcs.index_get(c.target_fn_idx)
+            if ea_is_real_drop_trait_impl(ctx, tf) && !tf.may_suspend {
+                if !ea_str_vec_has(sync_drop_edges, tf.qualified_name) {
+                    sync_drop_edges.push(tf.qualified_name)
+                }
+                if tf.has_while { has_cpu_drop = true }
+            }
+        }
+        let mut found_i: i64 = -1
+        let mut si: i64 = 0
+        while si < seen_callees.len() {
+            if seen_callees.index_get(si) == cname { found_i = si; break }
+            si += 1
+        }
+        if found_i >= 0 {
+            let next_c = seen_counts.index_get(found_i) + 1
+            let _ = seen_counts.set(found_i, next_c)
+            if next_c > max_rep {
+                max_rep = next_c
+                rep_callee = cname
+            }
+        } else {
+            seen_callees.push(cname)
+            seen_counts.push(1)
+            if 1 > max_rep {
+                max_rep = 1
+                rep_callee = cname
+            }
+        }
+    }
+
+    // 2. Transitive BFS over resolved call graph to propagate blocking/unknown FFI and
+    //    exact witness call chains through wrapper functions (`nested -> wrapper -> extern fsync`).
+    let trusted_csv = ctx.db.state.index_get(0).config.target.trusted_pure_ffi_csv
+    let bfs_idx = DomainVec[i64].new()
+    let bfs_chain = DomainVec[String].new()
+    let visited = DomainMap[i64, bool].with_capacity(16)
+    defer bfs_idx.drop()
+    defer bfs_chain.drop()
+    defer visited.destroy()
+
+    let self_idx = ea_find_fn_index(ctx, f)
+    if self_idx >= 0 {
+        let _ = visited.insert(self_idx, true)
+        bfs_idx.push(self_idx)
+        bfs_chain.push(f.qualified_name)
+    }
+
+    let mut blocking_chain = ""
+    let mut unknown_chain = ""
+    let mut qh: i64 = 0
+    while qh < bfs_idx.len() && qh < 128 {
+        let cur_idx = bfs_idx.index_get(qh)
+        let cur_chain = bfs_chain.index_get(qh)
+        qh += 1
+        let cur_fn = ctx.funcs.index_get(cur_idx)
+        let mut j: i64 = 0
+        while j < cur_fn.calls_len {
+            let cc = ctx.calls.index_get(cur_fn.calls_start + j)
+            j += 1
+            if !cc.has_callee || cc.target_fn_idx < 0 || cc.target_fn_idx >= ctx.funcs.len() { continue }
+            let tf = ctx.funcs.index_get(cc.target_fn_idx)
+            if tf.is_extern {
+                if !ea_str_vec_has(extern_callees, tf.name) {
+                    extern_callees.push(tf.name)
+                }
+                let is_trusted = trusted_csv != "" && contains(trusted_csv, "|" + tf.name + "|")
+                if cp_is_known_blocking_os_ffi(tf.name) {
+                    if blocking_chain == "" {
+                        blocking_chain = cur_chain + " -> extern " + tf.name
+                    }
+                } else if !cp_is_known_nonblocking_pure_ffi(tf.name) && !is_trusted {
+                    if unknown_chain == "" {
+                        unknown_chain = cur_chain + " -> unknown extern " + tf.name
+                    }
+                }
+            } else {
+                if !visited.contains(cc.target_fn_idx) {
+                    let _ = visited.insert(cc.target_fn_idx, true)
+                    bfs_idx.push(cc.target_fn_idx)
+                    bfs_chain.push(cur_chain + " -> " + tf.qualified_name)
+                }
+            }
+        }
+    }
+
+    // 3. Resolve implicit scope-exit Drop edges strictly via real `impl Drop for T` trait impls
+    //    (never misclassifying an ordinary inherent `fn drop(self)` method!).
+    let pid = qdb_i64(f.hir_pkg_id)
+    if pid >= 0 && pid < ctx.db.pkg_hirs.len() {
+        let he = ctx.db.pkg_hirs.index_get(pid)
+        if he.has_hir && hir_i64(f.hir_fn_id) < he.hir.funcs.len() {
+            let hf = he.hir.funcs.index_get(hir_i64(f.hir_fn_id))
+            if hf.body_id != HIR_NONE && hir_i64(hf.body_id) < he.hir.bodies.len() {
+                let bd = he.hir.bodies.index_get(hir_i64(hf.body_id))
+                let mut li: i64 = 0
+                while li < hir_i64(bd.local_len) {
+                    let lidx = hir_i64(bd.local_start) + li
+                    li += 1
+                    if lidx >= he.hir.locals.len() { break }
+                    let loc = he.hir.locals.index_get(lidx)
+                    if loc.type_id == HIR_NONE { continue }
+                    let r = he.hir.pool.type_row(loc.type_id)
+                    if r.kind != HIR_TY_STRUCT && r.kind != HIR_TY_ENUM { continue }
+                    let tname = he.hir.pool.sym_text(r.name_sym)
+                    let tpkg = he.hir.pool.sym_text(r.pkg_sym)
+                    if tname == "" { continue }
+                    let mut dfi: i64 = 0
+                    while dfi < ctx.funcs.len() {
+                        let cand = ctx.funcs.index_get(dfi)
+                        dfi += 1
+                        if ea_is_real_drop_trait_impl(ctx, cand) &&
+                           ea_fn_matches_owner_type(ctx, cand, tpkg, tname) &&
+                           !cand.may_suspend {
+                            if !ea_str_vec_has(sync_drop_edges, cand.qualified_name) {
+                                sync_drop_edges.push(cand.qualified_name)
+                            }
+                            if cand.has_while { has_cpu_drop = true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_trusted = extern_callees.len() > 0 && trusted_csv != ""
+    let mut ei: i64 = 0
+    while ei < extern_callees.len() {
+        if !contains(trusted_csv, "|" + extern_callees.index_get(ei) + "|") {
+            all_trusted = false
+            break
+        }
+        ei += 1
+    }
+
+    let witness_chain = if blocking_chain != "" {
+        blocking_chain
+    } else if unknown_chain != "" {
+        unknown_chain
+    } else {
+        ""
+    }
+
+    let inp = CallProtocolInput {
+        symbol: f.qualified_name,
+        is_pure_declared: (ef & HIR_EFF_PURE) != 0,
+        is_no_suspend_declared: (ef & HIR_EFF_NO_SUSPEND) != 0,
+        is_no_alloc_declared: (ef & HIR_EFF_NO_ALLOC) != 0,
+        may_suspend: f.may_suspend,
+        may_alloc: eff_may_alloc,
+        may_io: eff_may_io,
+        impure: eff_impure,
+        has_extern_c: f.has_extern_c,
+        extern_callees: extern_callees,
+        trusted_pure_ffi: all_trusted,
+        has_while: f.has_while,
+        is_drop_impl: ea_is_real_drop_trait_impl(ctx, f),
+        sync_drop_edges: sync_drop_edges,
+        has_cpu_heavy_sync_drop: has_cpu_drop,
+        total_call_sites: f.calls_len,
+        max_repeated_same_callee: max_rep,
+        repeated_callee_symbol: if max_rep >= 2 { rep_callee } else { "" },
+        call_chain: witness_chain,
+    }
+    let assess = classify_call_protocol(inp)
+    defer assess.destroy()
+    return encode_call_protocol_json(assess)
+}
+
 fn ea_write_fn_entry_json(ctx: EaCtx, out: i64, f: EaFn) -> void {
     buf_push_str(out, "{\"name\":" + ea_json_escape(f.name) +
         ",\"qualified_name\":" + ea_json_escape(f.qualified_name) +
@@ -4521,6 +4771,7 @@ fn ea_write_fn_entry_json(ctx: EaCtx, out: i64, f: EaFn) -> void {
         }
         buf_push_byte(out, 93)
     }
+    buf_push_str(out, ",\"call_protocol\":" + ea_build_call_protocol_json(ctx, f))
     buf_push_byte(out, 125)
 }
 
