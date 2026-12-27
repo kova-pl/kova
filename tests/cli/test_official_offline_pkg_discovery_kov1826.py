@@ -330,6 +330,8 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
             (fake_repo / "build").mkdir(parents=True)
             fake_bin = fake_repo / "build" / self.kova.name
             shutil.copy2(self.kova, fake_bin)
+            for dll in self.kova.parent.glob("*.dll"):
+                shutil.copy2(dll, fake_bin.parent / dll.name)
             shutil.copytree(ROOT / "std", fake_repo / "std")
             shutil.copytree(ROOT / "x", fake_repo / "x")
             app_fb = root / "app_fallback_check"
@@ -864,6 +866,8 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
             bin_dir.mkdir()
             copied = bin_dir / self.kova.name
             shutil.copy2(self.kova, copied)
+            for dll in self.kova.parent.glob("*.dll"):
+                shutil.copy2(dll, bin_dir / dll.name)
             env_no_idx = _clean_env({"KOVA_INSTALLED_ROOT": str(isolated), "KOVA_STD_DIR": str(isolated / "std")})
             missing = _run_kova("query", "Vec", "--json", cwd=isolated, env=env_no_idx, binary=copied)
             self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
