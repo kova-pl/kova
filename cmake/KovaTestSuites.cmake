@@ -1638,6 +1638,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1903_evidence
         kova_kov1978_nested_invariant_coverage
         kova_kov1900_budget
+        kova_kov1902_cleanup_progress
+        kova_kov1917_combined_stress
+        kova_kov2021_combined_budget
+        kova_rfc0052_progress_and_budgets_cli
         kova_kov1899_retry
         kova_kov1897_outcomes
         kova_kov1897_channel
