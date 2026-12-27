@@ -1211,7 +1211,7 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                 "    let o_tag = builtin.offset_of[Wrap[i64]](tag)\n"
                 "    let s_myopt = builtin.size_of[MyOpt[i64]]()\n"
                 "    let fc = meta.field_count[Counted]()\n"
-                "    let w = Wrap[i64] { inner: (7, true), tag: 42 }\n"
+                "    let w = Wrap[i64] { g_pad: 0, inner: (7, true), tag: 42 }\n"
                 "    let o: Option[(i64, i64)] = Some((10, 20))\n"
                 "    let _m = MyOpt[i64].SomeV((1, true, 2))\n"
                 "    println(f\"abi={s_tup},{s_opt},{a_tup},{s_wrap},{o_tag},{s_myopt},{fc},{read_tag(w)},{opt_check(o)}\")\n"
@@ -1251,9 +1251,9 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                 "    @ghost pub g: i64,\n"
                 "    pub v: u64,\n"
                 "}\n"
-                "pub fn make_shared(x: i64, y: i64) -> Shared { return Shared { x: x, y: y } }\n"
+                "pub fn make_shared(x: i64, y: i64) -> Shared { return Shared { g_head: 0, x: x, y: y } }\n"
                 "pub fn lib_shared_sz() -> i64 { return builtin.size_of[Shared]() }\n"
-                "pub fn make_twrap(v: u64) -> TWrap { return TWrap { v: v } }\n",
+                "pub fn make_twrap(v: u64) -> TWrap { return TWrap { g: 0, v: v } }\n",
                 encoding="utf-8",
             )
             (xpkg / "src" / "main.kova").write_text(
@@ -1333,7 +1333,7 @@ class TestVerifyGhostErasureKov1871(unittest.TestCase):
                 "    @ghost let g0: i64 = ghost_before(base)\n"
                 "    ghost { let _gp = field(Rec.g); let _ = g0 }\n"
                 "    let add = |v: i64| -> i64 { return v + base }\n"
-                "    let r1 = Rec { x: 1, y: 20 }\n"
+                "    let r1 = Rec { g: 0, x: 1, y: 20 }\n"
                 "    let r2 = Rec { x: 10, ..r1 }\n"
                 "    let p = field(Rec.y)\n"
                 "    let mut acc: i64 = add(p.get(r2) + r2.x)\n"
