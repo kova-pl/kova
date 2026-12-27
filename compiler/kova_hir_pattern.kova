@@ -2237,12 +2237,27 @@ fn pat_check_nested_or_alts(hir: TypedHir, pa: PatArena, base_mat: PatMatrix,
     }
 }
 
+fn pat_npat_is_uncond_wild(pa: PatArena, nid: i64, depth: i64) -> bool {
+    if depth > 32 || nid < 0 || nid >= pa.nodes.len() { return false }
+    let n = pa.nodes.index_get(nid)
+    if n.kind == NPAT_WILD { return true }
+    if n.kind == NPAT_OR {
+        let mut i: i64 = 0
+        while i < n.sub_len {
+            if pat_npat_is_uncond_wild(pa, pa.subs.index_get(n.sub_start + i), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
 fn pat_matrix_has_catchall(pa: PatArena, mat: PatMatrix) -> bool {
     let rcnt = mat.row_count()
     let mut r: i64 = 0
     while r < rcnt {
-        let n = pa.nodes.index_get(mat.cell(r, 0))
-        if n.kind == NPAT_WILD { return true }
+        if pat_npat_is_uncond_wild(pa, mat.cell(r, 0), 0) { return true }
         r += 1
     }
     return false
@@ -2281,6 +2296,7 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
     let row_types = DomainVec[u32].with_capacity(1)
     row_types.push(sty)
 
+    let mut has_uncond_catchall = false
     let mut i: i64 = 0
     while i < a_len {
         let pat_id = hir.extra_u32.index_get(a_start + i * 3)
@@ -2311,6 +2327,10 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
             // Guards do NOT contribute to guaranteed coverage!
             if guard_e == HIR_NONE {
                 mat.push_single(np)
+                if !has_uncond_catchall &&
+                   (pat_npat_is_uncond_wild(pa, np, 0) || pat_is_trivially_irrefutable(hir, pat_id, sty, cfg, 0)) {
+                    has_uncond_catchall = true
+                }
             }
         } else {
             // Budget exhausted: conservatively do NOT warn unreachable, and do NOT
@@ -2318,53 +2338,61 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
             useful_destroy(res)
             if guard_e == HIR_NONE {
                 mat.push_single(np)
+                if !has_uncond_catchall &&
+                   (pat_npat_is_uncond_wild(pa, np, 0) || pat_is_trivially_irrefutable(hir, pat_id, sty, cfg, 0)) {
+                    has_uncond_catchall = true
+                }
             }
         }
         i += 1
     }
 
     // Exhaustiveness check: is `_` still useful against unconditional arms in `mat`?
+    // If `mat` already contains an unconditional catch-all / trivially irrefutable arm,
+    // the match is guaranteed exhaustive even when per-arm usefulness hit the budget.
     let check_mat = mat.clone()
     let witnesses = DomainVec[String].with_capacity(4)
     let mut more_missing = false
     let mut budget_hit = false
-    let mut wc: i64 = 0
-    while wc < 4 {
-        let q = DomainVec[i64].with_capacity(1)
-        q.push(pa.alloc_wild(sty))
-        let res = pat_useful(hir, pa, check_mat, row_types, q, 0)
-        q.destroy()
-        if res.status == USEFUL_NO {
+    if !has_uncond_catchall && !pat_matrix_has_catchall(pa, mat) {
+        let mut wc: i64 = 0
+        while wc < 4 {
+            let q = DomainVec[i64].with_capacity(1)
+            q.push(pa.alloc_wild(sty))
+            let res = pat_useful(hir, pa, check_mat, row_types, q, 0)
+            q.destroy()
+            if res.status == USEFUL_NO {
+                useful_destroy(res)
+                break
+            }
+            if res.status == USEFUL_BUDGET {
+                budget_hit = true
+                useful_destroy(res)
+                break
+            }
+            let w_str = if res.witnesses.len() > 0 { res.witnesses.index_get(0) } else { "_" }
+            let w_np = if res.witness_pats.len() > 0 { res.witness_pats.index_get(0) } else { pa.alloc_wild(sty) }
             useful_destroy(res)
-            break
+            if wc == 3 {
+                more_missing = true
+                break
+            }
+            // Avoid duplicate witness strings (e.g. opaque `_`)
+            let mut dup = false
+            let mut wi: i64 = 0
+            while wi < witnesses.len() {
+                if str_eq(witnesses.index_get(wi), w_str) { dup = true; break }
+                wi += 1
+            }
+            if dup { break }
+            witnesses.push(w_str)
+            if pa.nodes.index_get(w_np).kind == NPAT_WILD {
+                // Wildcard witness already summarizes all remaining inputs.
+                break
+            }
+            check_mat.push_single(w_np)
+            wc += 1
         }
-        if res.status == USEFUL_BUDGET {
-            budget_hit = true
-            useful_destroy(res)
-            break
-        }
-        let w_str = if res.witnesses.len() > 0 { res.witnesses.index_get(0) } else { "_" }
-        let w_np = if res.witness_pats.len() > 0 { res.witness_pats.index_get(0) } else { pa.alloc_wild(sty) }
-        useful_destroy(res)
-        if wc == 3 {
-            more_missing = true
-            break
-        }
-        // Avoid duplicate witness strings (e.g. opaque `_`)
-        let mut dup = false
-        let mut wi: i64 = 0
-        while wi < witnesses.len() {
-            if str_eq(witnesses.index_get(wi), w_str) { dup = true; break }
-            wi += 1
-        }
-        if dup { break }
-        witnesses.push(w_str)
-        if pa.nodes.index_get(w_np).kind == NPAT_WILD {
-            // Wildcard witness already summarizes all remaining inputs.
-            break
-        }
-        check_mat.push_single(w_np)
-        wc += 1
     }
 
     if budget_hit && witnesses.len() == 0 {

@@ -445,6 +445,11 @@ fn inspect_fixed(arr: [3]bool) -> i64 {
                 "let_else_irrefutable_tuple": "package t\nfn f(p: (i64, i64)) -> i64 { let (a, b) = p else { return 0 }\n return a + b }\n",
                 "let_else_irrefutable_slice_rest": "package t\nfn f(s: []i64) -> i64 { let [..rest] = s else { return 0 }\n let _ = rest\n return 1 }\n",
                 "let_else_non_diverging": "package t\nfn f(o: Option[i64]) -> i64 { let Some(x) = o else { let y = 1\n let _ = y }\n return x }\n",
+                "let_else_user_todo_opt": "package t\nfn todo() {}\nfn f(o: Option[i64]) -> i64 { let Some(x) = o else { todo() }\n return x }\n",
+                "let_else_user_todo_bool": "package t\nfn todo() {}\nfn f(v: bool) -> i64 { let true = v else { todo() }\n return 1 }\n",
+                "let_else_user_panic": "package t\nfn panic(msg: String) {}\nfn f(o: Option[i64]) -> i64 { let Some(x) = o else { panic(\"no\") }\n return x }\n",
+                "let_else_user_unreachable": "package t\nfn unreachable() {}\nfn f(o: Option[i64]) -> i64 { let Some(x) = o else { unreachable() }\n return x }\n",
+                "let_else_user_assert": "package t\nfn assert(b: bool) {}\nfn f(o: Option[i64]) -> i64 { let Some(x) = o else { assert(false) }\n return x }\n",
                 "let_else_scope_leak": "package t\nfn f(o: Option[i64]) -> i64 { let Some(x) = o else { return x }\n return x }\n",
                 # Struct pattern errors
                 "struct_missing_field": "package t\nstruct P { x: i64, y: i64 }\nfn f(p: P) -> i64 { let P { x } = p\n return x }\n",
@@ -499,6 +504,11 @@ fn inspect_fixed(arr: [3]bool) -> i64 {
                 "let_else_irrefutable_tuple": "E0847",
                 "let_else_irrefutable_slice_rest": "E0847",
                 "let_else_non_diverging": "E0844",
+                "let_else_user_todo_opt": "E0844",
+                "let_else_user_todo_bool": "E0844",
+                "let_else_user_panic": "E0844",
+                "let_else_user_unreachable": "E0844",
+                "let_else_user_assert": "E0844",
                 "let_else_scope_leak": "E0200",
                 "struct_missing_field": "E0841",
                 "struct_unknown_field": "E0841",
@@ -543,6 +553,41 @@ fn inspect_fixed(arr: [3]bool) -> i64 {
                         any(d["severity"] == "error" and d["code"] == code for d in diags),
                         f"{name}: expected error {code}, got: {diags}",
                     )
+
+    def test_let_else_builtin_diverging_calls_accepted(self):
+        with TemporaryDirectory(prefix="kova-kov2079-diverge-ok-") as tmp:
+            work = Path(tmp)
+            cases = {
+                "builtin_diverging": """package div_ok
+fn f1(o: Option[i64]) -> i64 {
+    let Some(x) = o else { builtin.panic("missing") }
+    return x
+}
+fn f2(o: Option[i64]) -> i64 {
+    let Some(x) = o else { builtin.unreachable() }
+    return x
+}
+fn f3(o: Option[i64]) -> i64 {
+    let Some(x) = o else { assert(false) }
+    return x
+}
+fn f4(o: Option[i64]) -> i64 {
+    let Some(x) = o else { builtin.assert(false) }
+    return x
+}
+fn f5(o: Option[i64]) -> i64 {
+    let Some(x) = o else { trap("missing") }
+    return x
+}
+fn f6(o: Option[i64]) -> i64 {
+    let Some(x) = o else { return 0 }
+    return x
+}
+""",
+            }
+            res = _check_batch_json(cases, work)
+            errors = [d for d in res["builtin_diverging"] if d["severity"] == "error"]
+            self.assertEqual(errors, [], f"unexpected errors: {errors}")
 
     def test_cross_package_private_field_destructuring(self):
         scenarios = [
@@ -753,6 +798,61 @@ class Kov2080ExhaustivenessAndUnreachabilityTests(unittest.TestCase):
             # Budget/large-slice conservatism: must emit E0846 and NEVER false W0105
             assert_err("large_slice_conservative", "E0846", "non-exhaustive match")
             assert_warn("large_slice_conservative", 0)
+
+    def test_budget_exhausted_match_with_and_without_catchall(self):
+        """R1 P2 regression: a 1,000-arm i64 match exceeding max_matrix_rows/budget MUST
+        pass when an unconditional `_` catch-all is present, and MUST still fail
+        conservatively with E0846 when `_` is absent or only guarded.
+        """
+        arms_1000 = "\n".join(f"        {i} => 1," for i in range(1000))
+        with TemporaryDirectory(prefix="kova-kov2080-1000-") as tmp:
+            work = Path(tmp)
+            cases = {
+                "many_with_wild": (
+                    "package m_wild\n"
+                    "fn f(x: i64) -> i64 {\n"
+                    "    return match x {\n"
+                    f"{arms_1000}\n"
+                    "        _ => 2,\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                "many_without_wild": (
+                    "package m_nowild\n"
+                    "fn f(x: i64) -> i64 {\n"
+                    "    return match x {\n"
+                    f"{arms_1000}\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                "many_with_guarded_wild": (
+                    "package m_gwild\n"
+                    "fn f(x: i64, c: bool) -> i64 {\n"
+                    "    return match x {\n"
+                    f"{arms_1000}\n"
+                    "        _ if c => 2,\n"
+                    "    }\n"
+                    "}\n"
+                ),
+            }
+            res = _check_batch_json(cases, work)
+            errs_wild = [d for d in res["many_with_wild"] if d["severity"] == "error"]
+            warns_wild = [d for d in res["many_with_wild"] if d["code"] == "W0105"]
+            self.assertEqual(errs_wild, [], f"1000-arm match with `_` must pass, got: {errs_wild}")
+            self.assertEqual(warns_wild, [], f"1000-arm match with `_` must not emit false W0105, got: {warns_wild}")
+
+            for neg_name in ("many_without_wild", "many_with_guarded_wild"):
+                with self.subTest(case=neg_name):
+                    diags = res[neg_name]
+                    self.assertTrue(
+                        any(d["severity"] == "error" and d["code"] == "E0846" for d in diags),
+                        f"{neg_name}: expected conservative E0846, got: {diags}",
+                    )
+                    self.assertEqual(
+                        [d for d in diags if d["code"] == "W0105"],
+                        [],
+                        f"{neg_name}: must not emit false W0105, got: {diags}",
+                    )
 
     def test_independent_small_domain_enumeration_oracle(self):
         """Cross-check compiler exhaustiveness, concrete witnesses, unreachable arms, and
