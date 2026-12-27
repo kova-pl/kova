@@ -9,7 +9,7 @@
 //! 8. Zero allocation leaks across lower + destroy cycles under `TestDomain` & `--sanitize=mem`
 package kova_hir_tests
 
-import stage1.kova_syntax_arena.{AstArena}
+import stage1.kova_syntax_arena.{AstArena, AstSpan}
 import stage1.kova_syntax_decl.{parse_source}
 import stage1.kova_hir_pool.{
     HirInternPool, HirTargetLayout, PkgExports,
@@ -18,7 +18,7 @@ import stage1.kova_hir_pool.{
     hir_i64,
 }
 import stage1.kova_hir_model.{
-    TypedHir,
+    TypedHir, HIR_SYNTHETIC_FILE_ID,
     HIR_CAP_MOVE, HIR_CAP_BORROW_MUT,
     HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE, HIR_INVOKE_ONCE,
     HIR_EXPR_CALL, HIR_EXPR_INDIRECT_CALL, HIR_EXPR_METHOD_CALL,
@@ -41,6 +41,24 @@ import std.text.{contains}
 
 extern "C" fn keel_eprintln(s: String)
 extern "C" fn keel_read_file(path: String) -> String
+
+@test("synthetic origins choose smallest containing span")
+fn test_synthetic_origin_specificity() {
+    let exports = PkgExports.empty()
+    defer exports.destroy()
+    let hir = lower_source_to_hir("package demo\n", "origin.kova", 1, exports, HirTargetLayout.host_default())
+    defer hir.destroy()
+    let target = AstSpan { tok_start: 0, tok_end: 1, file_id: 1, col: 1, line: 1 }
+    let field = AstSpan { tok_start: 2, tok_end: 3, file_id: 1, col: 3, line: 2 }
+    let outer = AstSpan { tok_start: 10, tok_end: 40, file_id: HIR_SYNTHETIC_FILE_ID, col: 0, line: 0 }
+    let inner = AstSpan { tok_start: 20, tok_end: 25, file_id: HIR_SYNTHETIC_FILE_ID, col: 0, line: 0 }
+    hir.record_synthetic_span_origin(outer, target)
+    hir.record_synthetic_span_origin(inner, field)
+    let Some(found) = hir.resolve_synthetic_origin(inner) else { assert(false); return }
+    assert_eq(found.line, 2)
+    let Some(fallback) = hir.resolve_synthetic_origin(outer) else { assert(false); return }
+    assert_eq(fallback.line, 1)
+}
 
 fn assert_no_hir_errors(hir: TypedHir, label: String) {
     if hir.error_count() > 0 {
