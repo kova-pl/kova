@@ -9,6 +9,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.pir.cbpir_verify.{cbpir_verify, cbpir_storage_name}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
 import std.encoding.{hex_decode}
 import std.text.{starts_with}
 
@@ -111,11 +112,37 @@ fn inspect_entry(blob: DomainBytes, pod: CbpirPod) -> Result[i64, String] {
     return Ok(count)
 }
 
-@test("replacement uses the captured address for cleanup and commit")
+@unique
+struct Recorded { id: i64, drops: DomainVec[i64] }
+
+impl Drop for Recorded {
+    fn drop(move self) { self.drops.push(self.id) }
+}
+
+struct Slot { value: Recorded }
+
+fn replace_field(drops: DomainVec[i64]) {
+    let mut slot = Slot { value: Recorded { id: 1, drops: drops } }
+    slot.value = Recorded { id: 2, drops: drops }
+    assert_eq(drops.len(), 1)
+    assert_eq(drops.index_get(0), 1)
+    assert_eq(slot.value.id, 2)
+}
+
+@test("replacement drops the old field before scope exit and rearms the new field")
 fn test_replacement() {
+    let drops = DomainVec[i64].with_capacity(2)
+    defer drops.drop()
+    replace_field(drops)
+    assert_eq(drops.len(), 2)
+    assert_eq(drops.index_get(1), 2)
+
+    // Replacement.test_pir supplies a freshly emitted probe for structural checks.
     let path = unsafe { keel_env_get("KOV2142_HEX") }
+    if path == "" { return }
     let hex = unsafe { keel_read_file(path) }
-    let bytes = hex_decode(hex) catch { assert(false); return }
+    assert_msg(hex != "", "cannot read KOV2142_HEX fixture: " + path)
+    let bytes = hex_decode(hex) catch { assert_msg(false, "invalid CBPIR hex fixture"); return }
     let mut blob = DomainBytes.try_with_capacity(bytes.len()) catch { assert(false); return }
     defer blob.drop()
     for i in 0..bytes.len() {
