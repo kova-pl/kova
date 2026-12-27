@@ -353,3 +353,10 @@ fn retain(cb: fn() -> i64) -> Holder { return Holder { cb: cb } }"""
         body = f"{X}\nlet save: fn(fn() -> i64) -> Holder = retain\nlet h = save(|| x)"
         self.assert_reject(program(body, header), "E0713", "save(||", "transfer")
         self.assert_accept(program(body.replace("|| x", "move || x"), header))
+
+    def test_retained_aggregate_transfer(self):
+        header = """struct Holder { cb: fn() -> i64 }
+fn forward(h: Holder) -> Holder { return h }"""
+        body = f"{X}\nlet h = Holder {{ cb: || x }}\nlet result = forward(h)"
+        self.assert_reject(program(body, header), "E0713", "let result", "transfer")
+        self.assert_accept(program(body.replace("|| x", "move || x"), header))
