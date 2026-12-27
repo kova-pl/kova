@@ -386,6 +386,7 @@ fn main() -> i64 { return Subject { field: 1 }.number() }
         self.assertEqual(exported["owner_visibility"], "public")
         self.assertEqual(exported["requested_recipes"], "Recipe")
         self.assertTrue(exported["file"].endswith("main.kova"))
+        self.assertGreater(exported["column"], 0)
         self.assertIn("field and variant types, defaults and metadata", exported["read_set"])
         with tempfile.TemporaryDirectory(prefix="kova-rfc0033-invalidate-") as tmp:
             path = Path(tmp) / "main.kova"
