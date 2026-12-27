@@ -19,7 +19,7 @@ pub enum CompileGate {
     On,
 }
 
-/// Axis 2: Hot-configurable runtime sampling and CPU-budget gating policy.
+/// Axis 2: Hot-configurable runtime sampling, rate-limit, and CPU-budget gating policy.
 pub enum SamplingPolicy {
     /// Instant emergency kill-switch (zero events emitted).
     Off,
@@ -29,6 +29,8 @@ pub enum SamplingPolicy {
     Always,
     /// Hard CPU-budget cap: (max_ns_per_window, window_ns) so OBS never hurts p99.
     BudgetCapped(u64, u64),
+    /// Hard event-count rate limit: (max_events_per_window, window_ns).
+    RateLimited(u64, u64),
 }
 
 /// Axis 3: Action taken when a hook/probe/premise triggers.
@@ -88,13 +90,18 @@ pub struct ObsControlRule {
     pub compile_gate: CompileGate,
     pub sampling: SamplingPolicy,
     pub action: TriggerAction,
+    pub effective_epoch: u64,
     pub hit_count: u64,
     pub admitted_count: u64,
     pub suppressed_count: u64,
     pub budget_suppressed_count: u64,
+    pub rate_limited_count: u64,
+    pub drop_denominator: u64,
     pub window_initialized: bool,
     pub window_start_ns: u64,
     pub window_spent_ns: u64,
+    pub window_events: u64,
+    pub window_switches: u64,
 }
 
 impl ObsControlRule {
@@ -112,13 +119,18 @@ impl ObsControlRule {
             compile_gate: compile_gate,
             sampling: sampling,
             action: action,
+            effective_epoch: 1,
             hit_count: 0,
             admitted_count: 0,
             suppressed_count: 0,
             budget_suppressed_count: 0,
+            rate_limited_count: 0,
+            drop_denominator: 0,
             window_initialized: false,
             window_start_ns: 0,
             window_spent_ns: 0,
+            window_events: 0,
+            window_switches: 0,
         }
     }
 }
@@ -131,12 +143,84 @@ pub struct ControlDecision {
     pub suppressed_by_kill_switch: bool,
     pub suppressed_by_sampling: bool,
     pub suppressed_by_budget: bool,
+    pub suppressed_by_rate_limit: bool,
+    pub trap_requested: bool,
+    pub effective_epoch: u64,
+    pub sampling_rate_ppm: u32,
+    pub sample_denominator: u64,
+    pub drop_denominator: u64,
+}
+
+/// Snapshot of the effective control-plane configuration & drop denominator for a site.
+pub struct ControlConfigSnapshot {
+    pub site_id: u32,
+    pub effective_epoch: u64,
+    pub global_killed: bool,
+    pub compile_gate: CompileGate,
+    pub sampling: SamplingPolicy,
+    pub action: TriggerAction,
+    pub sampling_rate_ppm: u32,
+    pub sample_denominator: u64,
+    pub drop_denominator: u64,
+    pub admitted_count: u64,
+    pub suppressed_count: u64,
+    pub budget_suppressed_count: u64,
+    pub rate_limited_count: u64,
+    pub window_switches: u64,
 }
 
 @pure
 @no_alloc
 @no_suspend
-fn decision_emit(action: TriggerAction) -> ControlDecision {
+fn compute_sampling_rate(
+    global_killed: bool,
+    compile_gate: CompileGate,
+    sampling: SamplingPolicy,
+) -> (u32, u64) {
+    if global_killed {
+        return (0, 0)
+    }
+    match compile_gate {
+        CompileGate.Off => { return (0, 0) },
+        CompileGate.On => {},
+    }
+    return match sampling {
+        SamplingPolicy.Off => (0, 0),
+        SamplingPolicy.Always => (1_000_000, 1),
+        SamplingPolicy.Sample(stride) => {
+            if stride == 0 {
+                (0, 0)
+            } else if stride == 1 {
+                (1_000_000, 1)
+            } else if stride > 1_000_000 {
+                (0, stride)
+            } else {
+                (builtin.truncate[u32](1_000_000 / stride), stride)
+            }
+        },
+        SamplingPolicy.BudgetCapped(max_ns, _window_ns) => {
+            if max_ns == 0 { (0, 0) } else { (1_000_000, 1) }
+        },
+        SamplingPolicy.RateLimited(max_events, _window_ns) => {
+            if max_events == 0 { (0, 0) } else { (1_000_000, 1) }
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn decision_emit(
+    action: TriggerAction,
+    effective_epoch: u64,
+    rate_ppm: u32,
+    sample_denom: u64,
+    drop_denom: u64,
+) -> ControlDecision {
+    let trap = match action {
+        TriggerAction.Trap => true,
+        _ => false,
+    }
     return ControlDecision {
         should_emit: true,
         action: action,
@@ -144,6 +228,12 @@ fn decision_emit(action: TriggerAction) -> ControlDecision {
         suppressed_by_kill_switch: false,
         suppressed_by_sampling: false,
         suppressed_by_budget: false,
+        suppressed_by_rate_limit: false,
+        trap_requested: trap,
+        effective_epoch: effective_epoch,
+        sampling_rate_ppm: rate_ppm,
+        sample_denominator: sample_denom,
+        drop_denominator: drop_denom,
     }
 }
 
@@ -156,6 +246,11 @@ fn decision_suppressed(
     by_kill: bool,
     by_sampling: bool,
     by_budget: bool,
+    by_rate_limit: bool,
+    effective_epoch: u64,
+    rate_ppm: u32,
+    sample_denom: u64,
+    drop_denom: u64,
 ) -> ControlDecision {
     return ControlDecision {
         should_emit: false,
@@ -164,6 +259,12 @@ fn decision_suppressed(
         suppressed_by_kill_switch: by_kill,
         suppressed_by_sampling: by_sampling,
         suppressed_by_budget: by_budget,
+        suppressed_by_rate_limit: by_rate_limit,
+        trap_requested: false,
+        effective_epoch: effective_epoch,
+        sampling_rate_ppm: rate_ppm,
+        sample_denominator: sample_denom,
+        drop_denominator: drop_denom,
     }
 }
 
@@ -172,20 +273,29 @@ fn decision_suppressed(
 fn evaluate_rule_slot(
     mut rule: ObsControlRule,
     global_killed: bool,
+    global_kill_epoch: u64,
     now_ns: u64,
     estimated_cost_ns: u64,
 ) -> (ObsControlRule, ControlDecision) {
+    let eff_epoch = if global_kill_epoch > rule.effective_epoch {
+        global_kill_epoch
+    } else {
+        rule.effective_epoch
+    }
+    let (rate_ppm, sample_denom) = compute_sampling_rate(global_killed, rule.compile_gate, rule.sampling)
     rule.hit_count = rule.hit_count.wrapping_add(1)
+    rule.drop_denominator = rule.drop_denominator.wrapping_add(1)
+    let drop_denom = rule.drop_denominator
 
     if global_killed {
         rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
-        return (rule, decision_suppressed(rule.action, false, true, false, false))
+        return (rule, decision_suppressed(rule.action, false, true, false, false, false, eff_epoch, rate_ppm, sample_denom, drop_denom))
     }
 
     match rule.compile_gate {
         CompileGate.Off => {
             rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
-            return (rule, decision_suppressed(rule.action, true, false, false, false))
+            return (rule, decision_suppressed(rule.action, true, false, false, false, false, eff_epoch, rate_ppm, sample_denom, drop_denom))
         },
         CompileGate.On => {},
     }
@@ -193,47 +303,78 @@ fn evaluate_rule_slot(
     match rule.sampling {
         SamplingPolicy.Off => {
             rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
-            return (rule, decision_suppressed(rule.action, false, true, false, false))
+            return (rule, decision_suppressed(rule.action, false, true, false, false, false, eff_epoch, rate_ppm, sample_denom, drop_denom))
         },
         SamplingPolicy.Always => {
             rule.admitted_count = rule.admitted_count.wrapping_add(1)
-            return (rule, decision_emit(rule.action))
+            return (rule, decision_emit(rule.action, eff_epoch, rate_ppm, sample_denom, drop_denom))
         },
         SamplingPolicy.Sample(stride) => {
             if stride == 0 {
                 rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
-                return (rule, decision_suppressed(rule.action, false, true, false, false))
+                return (rule, decision_suppressed(rule.action, false, true, false, false, false, eff_epoch, rate_ppm, sample_denom, drop_denom))
             }
             if stride == 1 || (rule.hit_count.wrapping_sub(1) % stride) == 0 {
                 rule.admitted_count = rule.admitted_count.wrapping_add(1)
-                return (rule, decision_emit(rule.action))
+                return (rule, decision_emit(rule.action, eff_epoch, rate_ppm, sample_denom, drop_denom))
             }
             rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
-            return (rule, decision_suppressed(rule.action, false, false, true, false))
+            return (rule, decision_suppressed(rule.action, false, false, true, false, false, eff_epoch, rate_ppm, sample_denom, drop_denom))
         },
         SamplingPolicy.BudgetCapped(max_ns_per_window, window_ns) => {
             if max_ns_per_window == 0 {
                 rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
                 rule.budget_suppressed_count = rule.budget_suppressed_count.wrapping_add(1)
-                return (rule, decision_suppressed(rule.action, false, false, false, true))
+                return (rule, decision_suppressed(rule.action, false, false, false, true, false, eff_epoch, rate_ppm, sample_denom, drop_denom))
             }
             if !rule.window_initialized {
                 rule.window_initialized = true
                 rule.window_start_ns = now_ns
                 rule.window_spent_ns = 0
+                rule.window_events = 0
             } else if window_ns > 0 && now_ns >= rule.window_start_ns && (now_ns - rule.window_start_ns) >= window_ns {
                 rule.window_start_ns = now_ns
                 rule.window_spent_ns = 0
+                rule.window_events = 0
+                rule.window_switches = rule.window_switches.wrapping_add(1)
             }
             let next_spent = rule.window_spent_ns.wrapping_add(estimated_cost_ns)
             if next_spent < rule.window_spent_ns || next_spent > max_ns_per_window {
                 rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
                 rule.budget_suppressed_count = rule.budget_suppressed_count.wrapping_add(1)
-                return (rule, decision_suppressed(rule.action, false, false, false, true))
+                return (rule, decision_suppressed(rule.action, false, false, false, true, false, eff_epoch, rate_ppm, sample_denom, drop_denom))
             }
             rule.window_spent_ns = next_spent
+            rule.window_events = rule.window_events.wrapping_add(1)
             rule.admitted_count = rule.admitted_count.wrapping_add(1)
-            return (rule, decision_emit(rule.action))
+            return (rule, decision_emit(rule.action, eff_epoch, rate_ppm, sample_denom, drop_denom))
+        },
+        SamplingPolicy.RateLimited(max_events_per_window, window_ns) => {
+            if max_events_per_window == 0 {
+                rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+                rule.rate_limited_count = rule.rate_limited_count.wrapping_add(1)
+                return (rule, decision_suppressed(rule.action, false, false, false, false, true, eff_epoch, rate_ppm, sample_denom, drop_denom))
+            }
+            if !rule.window_initialized {
+                rule.window_initialized = true
+                rule.window_start_ns = now_ns
+                rule.window_spent_ns = 0
+                rule.window_events = 0
+            } else if window_ns > 0 && now_ns >= rule.window_start_ns && (now_ns - rule.window_start_ns) >= window_ns {
+                rule.window_start_ns = now_ns
+                rule.window_spent_ns = 0
+                rule.window_events = 0
+                rule.window_switches = rule.window_switches.wrapping_add(1)
+            }
+            let next_events = rule.window_events.wrapping_add(1)
+            if next_events < rule.window_events || next_events > max_events_per_window {
+                rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+                rule.rate_limited_count = rule.rate_limited_count.wrapping_add(1)
+                return (rule, decision_suppressed(rule.action, false, false, false, false, true, eff_epoch, rate_ppm, sample_denom, drop_denom))
+            }
+            rule.window_events = next_events
+            rule.admitted_count = rule.admitted_count.wrapping_add(1)
+            return (rule, decision_emit(rule.action, eff_epoch, rate_ppm, sample_denom, drop_denom))
         },
     }
 }
@@ -242,6 +383,8 @@ fn evaluate_rule_slot(
 @unique
 pub struct ObsControlPlane {
     global_killed: bool,
+    global_kill_epoch: u64,
+    config_epoch: u64,
     default_rule: ObsControlRule,
     rules: Vec[ObsControlRule],
     pressure: RuntimePressureVector,
@@ -263,10 +406,25 @@ impl ObsControlPlane {
     ) -> ObsControlPlane {
         return ObsControlPlane {
             global_killed: false,
+            global_kill_epoch: 0,
+            config_epoch: 1,
             default_rule: ObsControlRule.new(0, compile_gate, sampling, action),
             rules: Vec[ObsControlRule].new(),
             pressure: RuntimePressureVector.zero(),
         }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn config_epoch(self) -> u64 {
+        return self.config_epoch
+    }
+
+    fn bump_epoch(mut self) -> u64 {
+        let next = self.config_epoch.wrapping_add(1)
+        self.config_epoch = if next == 0 { 1 } else { next }
+        return self.config_epoch
     }
 
     fn find_rule_index(self, site_id: u32) -> i64 {
@@ -281,6 +439,27 @@ impl ObsControlPlane {
         return -1
     }
 
+    /// Hot-reconfigure the default rule and advance the effective control epoch.
+    @no_alloc
+    @no_suspend
+    pub fn set_default_rule(
+        mut self,
+        compile_gate: CompileGate,
+        sampling: SamplingPolicy,
+        action: TriggerAction,
+    ) -> u64 {
+        let epoch = self.bump_epoch()
+        self.default_rule.compile_gate = compile_gate
+        self.default_rule.sampling = sampling
+        self.default_rule.action = action
+        self.default_rule.effective_epoch = epoch
+        self.default_rule.window_initialized = false
+        self.default_rule.window_start_ns = 0
+        self.default_rule.window_spent_ns = 0
+        self.default_rule.window_events = 0
+        return epoch
+    }
+
     /// Install or replace all 3 axes for a specific `site_id` (event / premise / probe ID).
     pub fn set_rule(
         mut self,
@@ -289,73 +468,91 @@ impl ObsControlPlane {
         sampling: SamplingPolicy,
         action: TriggerAction,
     ) -> void {
+        let epoch = self.bump_epoch()
         let idx = self.find_rule_index(site_id)
         if idx >= 0 {
             let mut cur = self.rules.index_get(idx)
             cur.compile_gate = compile_gate
             cur.sampling = sampling
             cur.action = action
+            cur.effective_epoch = epoch
             cur.window_initialized = false
             cur.window_start_ns = 0
             cur.window_spent_ns = 0
+            cur.window_events = 0
             let _ = self.rules.set(idx, cur)
             return
         }
-        self.rules.push(ObsControlRule.new(site_id, compile_gate, sampling, action))
+        let mut rule = ObsControlRule.new(site_id, compile_gate, sampling, action)
+        rule.effective_epoch = epoch
+        self.rules.push(rule)
     }
 
     /// Update Axis 1 (compile gate) for `site_id`.
     pub fn set_compile_gate(mut self, site_id: u32, gate: CompileGate) -> void {
+        let epoch = self.bump_epoch()
         let idx = self.find_rule_index(site_id)
         if idx >= 0 {
             let mut cur = self.rules.index_get(idx)
             cur.compile_gate = gate
+            cur.effective_epoch = epoch
             let _ = self.rules.set(idx, cur)
             return
         }
-        self.rules.push(ObsControlRule.new(
+        let mut rule = ObsControlRule.new(
             site_id,
             gate,
             self.default_rule.sampling,
             self.default_rule.action,
-        ))
+        )
+        rule.effective_epoch = epoch
+        self.rules.push(rule)
     }
 
     /// Hot-reconfigure Axis 2 (runtime sampling/budget policy) for `site_id` without rebuild.
     pub fn set_sampling(mut self, site_id: u32, sampling: SamplingPolicy) -> void {
+        let epoch = self.bump_epoch()
         let idx = self.find_rule_index(site_id)
         if idx >= 0 {
             let mut cur = self.rules.index_get(idx)
             cur.sampling = sampling
+            cur.effective_epoch = epoch
             cur.window_initialized = false
             cur.window_start_ns = 0
             cur.window_spent_ns = 0
+            cur.window_events = 0
             let _ = self.rules.set(idx, cur)
             return
         }
-        self.rules.push(ObsControlRule.new(
+        let mut rule = ObsControlRule.new(
             site_id,
             self.default_rule.compile_gate,
             sampling,
             self.default_rule.action,
-        ))
+        )
+        rule.effective_epoch = epoch
+        self.rules.push(rule)
     }
 
     /// Hot-reconfigure Axis 3 (trigger action) for `site_id`.
     pub fn set_action(mut self, site_id: u32, action: TriggerAction) -> void {
+        let epoch = self.bump_epoch()
         let idx = self.find_rule_index(site_id)
         if idx >= 0 {
             let mut cur = self.rules.index_get(idx)
             cur.action = action
+            cur.effective_epoch = epoch
             let _ = self.rules.set(idx, cur)
             return
         }
-        self.rules.push(ObsControlRule.new(
+        let mut rule = ObsControlRule.new(
             site_id,
             self.default_rule.compile_gate,
             self.default_rule.sampling,
             action,
-        ))
+        )
+        rule.effective_epoch = epoch
+        self.rules.push(rule)
     }
 
     /// Instant per-site runtime kill-switch (`SamplingPolicy.Off`).
@@ -367,7 +564,9 @@ impl ObsControlPlane {
     @no_alloc
     @no_suspend
     pub fn set_global_kill_switch(mut self, killed: bool) -> void {
+        let ep = self.bump_epoch()
         self.global_killed = killed
+        self.global_kill_epoch = ep
     }
 
     @pure
@@ -383,20 +582,91 @@ impl ObsControlPlane {
     pub fn evaluate(mut self, site_id: u32, now_ns: u64, estimated_cost_ns: u64) -> ControlDecision {
         let idx = self.find_rule_index(site_id)
         let killed = self.global_killed
+        let kill_epoch = self.global_kill_epoch
         if idx >= 0 {
             let cur = self.rules.index_get(idx)
-            let (updated, decision) = evaluate_rule_slot(cur, killed, now_ns, estimated_cost_ns)
+            let (updated, decision) = evaluate_rule_slot(cur, killed, kill_epoch, now_ns, estimated_cost_ns)
             let _ = self.rules.set(idx, updated)
             return decision
         }
         let (updated_default, decision) = evaluate_rule_slot(
             self.default_rule,
             killed,
+            kill_epoch,
             now_ns,
             estimated_cost_ns,
         )
         self.default_rule = updated_default
         return decision
+    }
+
+    /// Execute a business closure alongside control-plane evaluation.
+    /// Disabled mode preserves business semantics identically and never mutates pressure/trap state.
+    pub fn observe_business[R](
+        mut self,
+        site_id: u32,
+        now_ns: u64,
+        estimated_cost_ns: u64,
+        work: fn() -> R,
+    ) -> (R, ControlDecision) {
+        let value = work()
+        let decision = self.evaluate(site_id, now_ns, estimated_cost_ns)
+        return (value, decision)
+    }
+
+    /// Inspect effective generation/epoch, sampling rate, and drop denominator for `site_id`.
+    @no_alloc
+    @no_suspend
+    pub fn config_snapshot(self, site_id: u32) -> ControlConfigSnapshot {
+        let idx = self.find_rule_index(site_id)
+        let rule = if idx >= 0 { self.rules.index_get(idx) } else { self.default_rule }
+        let killed = self.global_killed
+        let eff_epoch = if self.global_kill_epoch > rule.effective_epoch {
+            self.global_kill_epoch
+        } else {
+            rule.effective_epoch
+        }
+        let (rate_ppm, sample_denom) = compute_sampling_rate(killed, rule.compile_gate, rule.sampling)
+        return ControlConfigSnapshot {
+            site_id: site_id,
+            effective_epoch: eff_epoch,
+            global_killed: killed,
+            compile_gate: rule.compile_gate,
+            sampling: rule.sampling,
+            action: rule.action,
+            sampling_rate_ppm: rate_ppm,
+            sample_denominator: sample_denom,
+            drop_denominator: rule.drop_denominator,
+            admitted_count: rule.admitted_count,
+            suppressed_count: rule.suppressed_count,
+            budget_suppressed_count: rule.budget_suppressed_count,
+            rate_limited_count: rule.rate_limited_count,
+            window_switches: rule.window_switches,
+        }
+    }
+
+    /// Seed counter state for boundary / wraparound testing without changing control axes.
+    @no_alloc
+    @no_suspend
+    pub fn seed_rule_counters(
+        mut self,
+        site_id: u32,
+        hit_count: u64,
+        admitted_count: u64,
+        suppressed_count: u64,
+        drop_denominator: u64,
+    ) -> bool {
+        let idx = self.find_rule_index(site_id)
+        if idx < 0 {
+            return false
+        }
+        let mut cur = self.rules.index_get(idx)
+        cur.hit_count = hit_count
+        cur.admitted_count = admitted_count
+        cur.suppressed_count = suppressed_count
+        cur.drop_denominator = drop_denominator
+        let _ = self.rules.set(idx, cur)
+        return true
     }
 
     /// Update the self-regulating `RuntimePressureVector` in response to `TriggerAction.SignalPressure`.

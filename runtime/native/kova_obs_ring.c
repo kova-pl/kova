@@ -497,7 +497,7 @@ size_t kova_obs_ring_mapped_bytes(void) {
 static kova_obs_mapping_t *kova_obs_find(uint32_t id) {
     uint32_t count = atomic_load(&kova_obs_state) & ~KOVA_OBS_FROZEN;
     for (uint32_t i = 0; i < count; ++i)
-        if (kova_obs_workers[i].hdr->worker_id == id)
+        if (kova_obs_workers[i].hdr && kova_obs_workers[i].hdr->worker_id == id)
             return &kova_obs_workers[i];
     return NULL;
 }
@@ -848,6 +848,10 @@ bool kova_obs_ring_dump_to_file(const char *path) {
     for (uint32_t i = 0; i < workers; ++i) {
         kova_obs_mapping_t *m = &kova_obs_workers[i];
         while (atomic_exchange(&m->writing, true)) {
+        }
+        if (!m->hdr) {
+            atomic_store(&m->writing, false);
+            continue;
         }
         const kova_obs_record_t *slots = (const void *)(m->hdr + 1);
         uint64_t end = kova_obs_published(m->hdr);
