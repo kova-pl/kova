@@ -229,7 +229,7 @@ class ConcurrentRetryShrink(unittest.TestCase):
                 if once["status"] != "SHRUNK":
                     continue
                 twice = ORACLE.shrink_counterexample(once["events"])
-                self.assertLessEqual(twice["shrunk_len"], once["shrunk_len"])
+                self.assertEqual(twice["events"], once["events"])
                 self.assertEqual(twice["predicate"], once["predicate"])
 
 

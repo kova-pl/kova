@@ -417,35 +417,36 @@ def shrink_counterexample(events: list[dict[str, Any]]) -> dict[str, Any]:
     tests = 0
     rejections = 0
     different = 0
-    for event in list(events):
-        if event["id"] in protected:
-            continue
-        candidate = [e for e in kept if e["id"] != event["id"]]
-        tests += 1
-        if not candidate:
-            rejections += 1
-            continue
-        candidate_trace = Trace(candidate)
-        # Dropping an ancestor of a still-present event would break the
-        # causal graph. Such candidates are rejected as "causal root" drops.
-        pred, kept_witness = evaluate_with_witness(candidate)
-        if pred is None:
-            rejections += 1
-            continue
-        if pred != baseline:
-            different += 1
-            rejections += 1
-            continue
-        kept = candidate
-        if kept_witness:
-            witness = set(kept_witness)
-            trace = Trace(kept)
-            protected = causal_closure(trace, kept_witness)
-            # Causal validity requires keeping the ancestor closure of every
-            # present event, including those that are the dropped root.
-            present = {e["id"] for e in kept}
-            for event_id in present:
-                protected |= _ancestors(trace, event_id)
+    changed = True
+    while changed:
+        changed = False
+        protected = causal_closure(Trace(kept), _violating_event_ids(Trace(kept)))
+        for event in list(kept):
+            if event["id"] in protected:
+                continue
+            candidate = [e for e in kept if e["id"] != event["id"]]
+            tests += 1
+            if not candidate:
+                rejections += 1
+                continue
+            candidate_trace = Trace(candidate)
+            pred, kept_witness = evaluate_with_witness(candidate)
+            if pred is None:
+                rejections += 1
+                continue
+            if pred != baseline:
+                different += 1
+                rejections += 1
+                continue
+            kept = candidate
+            changed = True
+            if kept_witness:
+                witness = set(kept_witness)
+                trace = Trace(kept)
+                protected = causal_closure(trace, kept_witness)
+                present = {e["id"] for e in kept}
+                for event_id in present:
+                    protected |= _ancestors(trace, event_id)
     final = Trace(kept)
     return {
         "status": "SHRUNK",
