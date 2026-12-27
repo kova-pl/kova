@@ -38,6 +38,107 @@ def main(body):
     return HEADER + "\nfn main() -> i64 {\n" + body + "\nreturn 0\n}\n"
 
 
+OUTER = """let mut outer = Outer {
+    inner: Inner { value: Tracked { id: 1 } }, sibling: Tracked { id: 9 }
+}
+"""
+ARRAY = "let mut a = [Tracked { id: 1 }]\n"
+PARENT = "let mut parent = Parent { value: Tracked { id: 1 } }\n"
+HELPERS = """
+struct Tree { pair: Pair, sibling: Tracked }
+@unique
+struct Parent { value: Tracked }
+impl Drop for Parent {
+    fn drop(move self) {
+        println(f"parent drop {self.value.id}")
+        self.value.drop()
+    }
+}
+fn make_parent() -> Parent {
+    println("rhs parent 2")
+    return Parent { value: Tracked { id: 2 } }
+}
+fn make_pair() -> Pair {
+    println("rhs pair")
+    return Pair { first: Tracked { id: 2 }, second: Tracked { id: 3 } }
+}
+fn slice_replace(view: []mut Outer) {
+    view[index()].inner.value = replacement(2)
+}
+"""
+
+# Each case gets a fresh function scope. Its exit marker follows final drops.
+CASES = {
+    "nested": (OUTER + """
+        outer.inner.value = replacement(2)
+        println(f"new {outer.inner.value.id}")
+    """, "rhs 2|drop 1|new 2|drop 9|drop 2"),
+    "repeat": (OUTER + """
+        outer.inner.value = replacement(2)
+        outer.inner.value = replacement(3)
+        println(f"new {outer.inner.value.id}")
+    """, "rhs 2|drop 1|rhs 3|drop 2|new 3|drop 9|drop 3"),
+    "subtree": ("""
+        let mut t = Tree {
+            pair: Pair { first: Tracked { id: 1 }, second: Tracked { id: 4 } },
+            sibling: Tracked { id: 9 }
+        }
+        t.pair = make_pair()
+    """, "rhs pair|drop 4|drop 1|drop 9|drop 3|drop 2"),
+    "element": (ARRAY + """
+        a[index()] = replacement(2)
+        println(f"new {a[0].id}")
+    """, "index|rhs 2|drop 1|new 2|drop 2"),
+    "slice": (OUTER + """
+        let mut a = [move outer]
+        slice_replace(a.as_mut_slice())
+        println(f"new {a[0].inner.value.id}")
+    """, "index|rhs 2|drop 1|new 2|drop 9|drop 2"),
+    "pointer": (ARRAY + """
+        unsafe {
+            let p = a.as_mut_slice().as_mut_ptr()
+            *p = replacement(2)
+        }
+        println(f"new {a[0].id}")
+    """, "rhs 2|drop 1|new 2|drop 2"),
+    "copy_read": ("""
+        let mut w = Inner { value: Tracked { id: 1 } }
+        w.value = replacement(w.value.id + 1)
+        println(f"new {w.value.id}")
+    """, "rhs 2|drop 1|new 2|drop 2"),
+    "borrow": (X + "x = inspect(x)", "rhs 2|drop 1|drop 2"),
+    "transfer": (PAIR + "p.first = move p.second", "drop 1|drop 9"),
+    "reinit": (X + "consume(move x)\nx = replacement(2)", "consume 1|drop 1|rhs 2|drop 2"),
+    "field_reinit": (PAIR + "consume(move p.first)\np.first = replacement(2)",
+                     "consume 1|drop 1|rhs 2|drop 9|drop 2"),
+    "view": ("""
+        let mut a = [1]
+        let v = a.as_slice()
+        println(f"old {v[0]}")
+        a = [2]
+        let fresh = a.as_slice()
+        println(f"new {fresh[0]}")
+    """, "old 1|new 2"),
+    "whole": (PARENT + """
+        parent = make_parent()
+        println(f"new parent {parent.value.id}")
+    """, "rhs parent 2|parent drop 1|drop 1|new parent 2|parent drop 2|drop 2"),
+    "child": (PARENT + """
+        parent.value = replacement(2)
+        println(f"new {parent.value.id}")
+    """, "rhs 2|drop 1|new 2|parent drop 2|drop 2"),
+}
+
+
+def runtime_suite():
+    functions, calls, expected = [], [], []
+    for name, (body, trace) in CASES.items():
+        functions.append(f"fn case_{name}() {{\n{body}\n}}")
+        calls.append(f'println("begin {name}")\ncase_{name}()\nprintln("end {name}")')
+        expected.extend([f"begin {name}", *trace.split("|"), f"end {name}"])
+    return HELPERS + "\n".join(functions) + main("\n".join(calls)), expected
+
+
 class Replacement(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -84,6 +185,12 @@ class Replacement(unittest.TestCase):
                         self.assertEqual(codes, {code}, output)
                     if code == "E0944":
                         self.assertIn("separate statement", output)
+
+    def test_runtime(self):
+        source, expected = runtime_suite()
+        self.source.write_text(source)
+        result = self.invoke(KOVA, "run", self.source, "--backend=llvm", "--verify-llvm", "--opt=0")
+        self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_scalar_index(self):
         self.source.write_text(main("""
