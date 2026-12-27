@@ -112,6 +112,10 @@ class FirstPartyNewtypeDerivePilot(unittest.TestCase):
             "fn main() -> i64 { return Positive.try_new(1) catch { return 1 }.value }\n"
         )
         with tempfile.TemporaryDirectory(prefix="kov1981-gap-") as directory:
+            (Path(directory) / "mod.kova").write_text(
+                'Mod { name: "derive_gap_probe", version: "0.1.0", allow_experimental: ["std.meta"] }\n',
+                encoding="utf-8",
+            )
             source = Path(directory) / "gap.kova"
             source.write_text(gap, encoding="utf-8")
             result = run("check", "--format=json", str(source), status=1)
