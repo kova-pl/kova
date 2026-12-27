@@ -1333,6 +1333,13 @@ set_tests_properties(kova_kov2097_collection_cost PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2098_vec_into_iter_o1
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2098_vec_into_iter_o1.py)
+set_tests_properties(kova_kov2098_vec_into_iter_o1 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
 add_test(NAME kova_kov2099_iter_adapter_trace
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2099_iter_adapter_trace.py)
 set_tests_properties(kova_kov2099_iter_adapter_trace PROPERTIES
@@ -1601,6 +1608,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_bounded_conc_cancel
         kova_fixed_int_semantics
         kova_fixed_width_numeric_trap_matrix
+        kova_kov2098_vec_into_iter_o1
+        kova_kov2098_vec_into_iter_o1_sanitize
         kova_kov2099_iter_adapter_trace
         kova_kov1959_dma_inflight_cancel
         kova_kov1959_dma_transfer_adapter

@@ -600,6 +600,13 @@ add_test(NAME kova_cross_manager_transfer_cancel COMMAND "${_keel_public_exe}" t
 set_tests_properties(kova_cross_manager_transfer_cancel PROPERTIES TIMEOUT 180
     ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
 
+add_test(NAME kova_kov2098_vec_into_iter_o1_sanitize
+    COMMAND "${_keel_public_exe}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2098/vec_into_iter_o1_probe.kova" --sanitize=mem)
+set_tests_properties(kova_kov2098_vec_into_iter_o1_sanitize PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300
+    ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}")
+
 add_test(NAME kova_fact_wire_find_item
     COMMAND "${_keel_public_exe}" run --opt=0
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/fact_wire_find_item_test.kova")
