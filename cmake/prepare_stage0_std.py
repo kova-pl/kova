@@ -341,10 +341,45 @@ def main():
     parser.add_argument("mem_source", choices=("mem.kova",))
     parser.add_argument("--portable-seed", action="store_true",
                         help="apply compatibility transformations for the portable seed")
+    parser.add_argument("--seed-key-adapters", action="store_true",
+                        help="stage the SDK used only to build Stage-1 with the pinned seed")
     args = parser.parse_args()
     mem = Path("mem") / args.mem_source
     if args.destination.exists():
         shutil.rmtree(args.destination)
+    if args.seed_key_adapters:
+        std = args.destination / "std"
+        shutil.copytree(args.source / "std", std)
+        keys = std / "collections/key.kova"
+        source = keys.read_text(encoding="utf-8")
+        # The pinned seed cannot validate bounded marker impls against their
+        # supertraits. The compiler itself uses neither of these adapters.
+        # Stage-1 checks the real implementations in the installed std.
+        for name in ("StableKey", "PairKey"):
+            source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n",
+                                    "", source)
+            if count != 1:
+                raise ValueError(f"expected one conditional Eq implementation for {name}")
+        keys.write_text(source, encoding="utf-8", newline="\n")
+        # The seed also predates the scoped callable spelling used by sort.
+        maps = std / "collections/map.kova"
+        source = maps.read_text(encoding="utf-8").replace(
+            "@no_suspend scoped fn(i64, i64, i64)", "@no_suspend fn(i64, i64, i64)")
+        maps.write_text(source, encoding="utf-8", newline="\n")
+        for name in ("compiler", "runtime"):
+            shutil.copytree(args.source / name, args.destination / name)
+        # The seed dispatches the inherited eq method only with an explicit
+        # PartialEq bound. This adds the already implied bound while staging.
+        for name in ("std/collections/map.kova", "std/collections/index_map.kova",
+                     "compiler/storage/map.kova"):
+            path = args.destination / name
+            source = path.read_text(encoding="utf-8")
+            source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
+            source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
+            path.write_text(source, encoding="utf-8", newline="\n")
+        link_source((args.destination / "compiler").resolve(), args.destination / "stage1")
+        link_source((args.destination / "runtime").resolve(), args.destination / "rt")
+        return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
         source = args.source / entry

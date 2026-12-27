@@ -808,6 +808,19 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
         set(_keel_stage1_bootstrap_command "${_keel_staged_bootstrap}")
         list(APPEND _keel_stage1_bootstrap_dep "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output})
     endif()
+elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
+    set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-seed-key-adapters")
+    set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
+    set(_keel_bootstrap_entry "${_keel_bootstrap_inputs}/${_keel_stage1_entry}")
+    set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
+    set(_keel_bootstrap_std_dep "${_keel_bootstrap_std_dir}/collections/key.kova")
+    add_custom_command(
+        OUTPUT "${_keel_bootstrap_std_dep}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}" mem.kova --seed-key-adapters
+        DEPENDS ${_keel_std_sources} ${_keel_bootstrap_source_deps} ${_kova_rt_sources} cmake/prepare_stage0_std.py
+        VERBATIM
+        COMMENT "Preparing hash key adapters for the pinned Stage-0 seed")
 endif()
 set(_keel_bootstrap_std_env
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"

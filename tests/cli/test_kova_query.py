@@ -358,14 +358,15 @@ class KovaQueryTests(unittest.TestCase):
         field, = self.query_json("HttpResponse.status")["results"]
         self.assertEqual((field["kind"], field["owner"], field["signature"]),
                          ("field", "HttpResponse", "status: i64"))
-        trait, = self.query_json("HashKey")["results"]
+        traits = self.query_json("Hash")["results"]
+        trait, = (row for row in traits if row["symbol"] == "std.hash.Hash")
         self.assertEqual(trait["kind"], "trait")
-        self.assertTrue(any(m.endswith("hash(self) -> i64") for m in trait["card"]["members"]))
-        for owner in ("HashKey", "Decimal", "String", "i64"):
+        self.assertTrue(any("hash_into" in m for m in trait["card"]["members"]))
+        for owner in ("Hash", "Decimal", "String", "i64"):
             with self.subTest(owner=owner):
-                method, = self.query_json(owner + ".hash")["results"]
-                self.assertEqual((method["owner"], method["kind"], method["trait"]), (owner, "method", "HashKey"))
-                self.assertTrue(method["signature"].endswith("hash(self) -> i64"))
+                methods = self.query_json(owner + ".hash_into")["results"]
+                self.assertTrue(any((row["owner"], row["kind"], row["trait"]) ==
+                                    (owner, "method", "Hash") for row in methods), methods)
         self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {"Reader"})
 
     def test_expansion_respects_layer_budgets(self):
@@ -656,7 +657,7 @@ class KovaQueryTests(unittest.TestCase):
     def test_impl_and_redirects(self):
         first, = self.query_json("--impl", "Fs", "--limit=1")["results"]
         self.assertEqual((first["owner"], first["stability"]), ("MemFs", "stable"))
-        self.assertEqual(self.query_json("--impl", "HashKey.String")["results"][0]["trait"], "HashKey")
+        self.assertEqual(self.query_json("--impl", "Hash.String")["results"][0]["trait"], "Hash")
         for old, new in (("std.config", "x.config"), ("std.extract", "std.bytes.bitpack")):
             self.assertEqual(self.query_json(old)["suggestions"], [new])
         self.assertIn("std.json.JsonCursor", [r["symbol"] for r in self.query_json("json")["results"]])
