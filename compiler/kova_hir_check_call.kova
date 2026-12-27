@@ -321,6 +321,11 @@ fn builtin_bitcast_scalar_bits(ctx: HirResolveContext, kind: u8) -> i64 {
 
 fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpan, src_ty: TypeId, dst_ty: TypeId) {
     if hir.pool.is_error_or_unknown(src_ty) || hir.pool.is_error_or_unknown(dst_ty) { return }
+    if hir_type_contains_scoped_fn(hir, src_ty, 0) && !hir_type_contains_scoped_fn(hir, dst_ty, 0) {
+        hir.diags.error("E0933", span,
+            "cannot bitcast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(dst_ty) + "`")
+        return
+    }
     let srow = hir.pool.type_row(src_ty)
     let drow = hir.pool.type_row(dst_ty)
     if srow.kind == HIR_TY_PARAM || drow.kind == HIR_TY_PARAM ||
@@ -595,9 +600,15 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         ret_ty = targ0
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "ptr_store") || str_eq(bname, "builtin.drop_in_place") || str_eq(bname, "builtin.forget") {
+        if str_eq(bname, "ptr_store") && args_out.len() >= 3 {
+            hir_check_scoped_fn_escape(hir, args_out.index_get(2), node.span, "stored via `ptr_store`")
+        }
         ret_ty = HIR_TID_VOID
         if has_targ { flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG }
     } else if str_eq(bname, "builtin.addr") {
+        if args_out.len() >= 1 {
+            hir_check_scoped_fn_escape(hir, args_out.index_get(0), node.span, "converted to raw address via `builtin.addr`")
+        }
         ret_ty = HIR_TID_USIZE
     } else if str_eq(bname, "builtin.is_null") {
         ret_ty = HIR_TID_BOOL
@@ -629,6 +640,16 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         } else {
             let src_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
             check_builtin_bitcast(hir, ctx, node.span, src_ty, targ0)
+        }
+        ret_ty = targ0
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "builtin.ptr_cast") {
+        if args_out.len() >= 1 {
+            let a0_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if hir_type_contains_scoped_fn(hir, a0_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
+                hir.diags.error("E0933", node.span,
+                    "cannot cast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(targ0) + "` via `builtin.ptr_cast`")
+            }
         }
         ret_ty = targ0
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
