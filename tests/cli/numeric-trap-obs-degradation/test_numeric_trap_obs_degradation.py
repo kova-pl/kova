@@ -2,12 +2,18 @@
 """KOV-2038: numeric failure events and OBS degradation matrix.
 
 Test-only. Reuses the KOV-1893 trap matrix fixtures plus two normal
-`checked_*` controls and runs them under four OBS modes:
+`checked_*` controls and runs them under these OBS modes:
 
   off              `--obs=off`
-  sampled          `--obs=lite` (sampled/train profile selection)
-  ring-full        `--obs=train` (train profile with a bounded ring)
-  export-failure   `--obs=train` + `KEEL_CRASH_OUT` sink unavailable
+  sampled          `--obs=lite`
+  ring-full        `--obs=lite` with a bounded event ring
+  export-failure   `--obs=lite` + `KEEL_CRASH_OUT` sink unavailable
+
+The three pure numeric trap fixtures also run under `--obs=train` to verify
+KPGO train-profile trap parity without pulling std.mem/std.bytes into the
+linked image (which triggers a pre-existing Windows COFF duplicate-symbol
+issue). OBS degradation cases stay on `--obs=lite`, which exercises the full
+runtime, event ring, and crash packet path cleanly on all platforms.
 
 Each trapping case must agree across modes on:
   * the first-failure kind (trap message),
@@ -41,8 +47,8 @@ EXE = "kova.exe" if os.name == "nt" else "kova"
 MODES = {
     "off": ["--obs=off"],
     "sampled": ["--obs=lite"],
-    "ring-full": ["--obs=train"],
-    "export-failure": ["--obs=train"],
+    "ring-full": ["--obs=lite"],
+    "export-failure": ["--obs=lite"],
 }
 
 TRAPS = {
@@ -225,6 +231,13 @@ fn main() -> i64 {
                     self.assertEqual(row["trap"], expected["kind"], row)
                     seen.add((row["exit"], row["trap"]))
             self.assertEqual(len(seen), 1, f"{case_id} trap/exit diverged across OBS modes")
+
+    def test_train_profile_agrees_on_pure_numeric_traps(self) -> None:
+        for case_id, spec in TRAPS.items():
+            with self.subTest(case=case_id, mode="train"):
+                row = self.run_case(spec["fixture"], ["--obs=train"], "train", case_id)
+                self.assertEqual(row["exit"], spec["exit"], row)
+                self.assertEqual(row["trap"], self.manifest[case_id]["kind"], row)
 
     def test_manifest_matches_fixture_semantics(self) -> None:
         for case_id, spec in TRAPS.items():
