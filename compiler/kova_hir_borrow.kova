@@ -130,17 +130,30 @@ impl BorrowState {
         let starts = DomainVec[i64].with_capacity(count + 1)
         let names = DomainVec[SymId].new()
         let owners = DomainVec[i64].new()
+        let is_trusted_std = borrow_is_trusted_std_fn(hir, body.fn_id)
         for li in 0..count {
             starts.push(names.len())
             let local = hir.locals.index_get(hir_i64(body.local_start) + li)
-            if !local.is_unique { continue }
+            let is_unknown_copy = !is_trusted_std && !local.is_unique &&
+                hir_copy_capability_in_fn(hir, body.fn_id, local.type_id) == HIR_COPY_UNKNOWN
+            if !local.is_unique && !is_unknown_copy { continue }
             let did = hir_base_type_def_id(hir, local.type_id)
-            if did == HIR_NONE { continue }
-            let td = hir.types.index_get(hir_i64(did))
-            for fi in 0..hir_i64(td.field_len) {
-                names.push(hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym)
-                owners.push(li)
-                states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
+            if did != HIR_NONE {
+                let td = hir.types.index_get(hir_i64(did))
+                for fi in 0..hir_i64(td.field_len) {
+                    names.push(hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym)
+                    owners.push(li)
+                    states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
+                }
+            } else if is_unknown_copy {
+                let lrow = hir.pool.type_row(local.type_id)
+                if lrow.kind == HIR_TY_TUPLE {
+                    for ti in 0..hir_i64(lrow.extra_len) {
+                        names.push(hir.pool.intern_sym(hir_fmt_u32(hir_u32(ti))))
+                        owners.push(li)
+                        states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
+                    }
+                }
             }
         }
         starts.push(names.len())
@@ -3105,6 +3118,43 @@ fn scan_sibling_arg_block(hir: TypedHir, bs: BorrowState, call_span: AstSpan, bl
     }
 }
 
+fn borrow_body_fn_id(hir: TypedHir, bs: BorrowState) -> DefId {
+    if bs.body_id != HIR_NONE && hir_i64(bs.body_id) < hir.bodies.len() {
+        return hir.bodies.index_get(hir_i64(bs.body_id)).fn_id
+    }
+    return HIR_NONE
+}
+
+fn borrow_is_trusted_std_fn(hir: TypedHir, fid: DefId) -> bool {
+    if hir_is_trusted_std_pkg(hir.module.pkg_name) { return true }
+    if fid != HIR_NONE && hir_i64(fid) < hir.funcs.len() {
+        if let Some(prov) = hir.generic_providers.get(hir_i64(fid)) {
+            if hir_is_trusted_std_pkg(prov) { return true }
+        }
+        let f = hir.funcs.index_get(hir_i64(fid))
+        if f.link_sym != HIR_NONE {
+            let ls = hir.pool.sym_text(f.link_sym)
+            if f.is_imported && (starts_with(ls, "kova_fn_std_") || starts_with(ls, "kova_fn_std__") || starts_with(ls, "std.")) {
+                return true
+            }
+            if contains(ls, "__std_") && contains(ls, "$") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn borrow_is_unknown_copy(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
+    let fid = borrow_body_fn_id(hir, bs)
+    if borrow_is_trusted_std_fn(hir, fid) { return false }
+    return hir_copy_capability_in_fn(hir, fid, tid) == HIR_COPY_UNKNOWN
+}
+
+fn borrow_is_move_or_unknown_copy(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
+    return hir.pool.is_unique(tid) || borrow_is_unknown_copy(hir, bs, tid)
+}
+
 fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, expr_id: ExprId, consume_value: bool,
                          skip_self_flags: bool, skip_arg_idx: i64,
                          shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
@@ -3115,7 +3165,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
     if !skip_self_flags {
         if (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
             check_place_conflict_with_shared(hir, bs, call_span, expr_id, false, skip_arg_idx, shared, shared_args, steps)
-        } else if (e.flags & HIR_EFLAG_MOVE) != 0 || (consume_value && hir.pool.is_unique(e.type_id)) {
+        } else if (e.flags & HIR_EFLAG_MOVE) != 0 || (consume_value && borrow_is_move_or_unknown_copy(hir, bs, e.type_id)) {
             check_place_conflict_with_shared(hir, bs, call_span, expr_id, true, skip_arg_idx, shared, shared_args, steps)
         } else if consume_value && type_contains_mut_slice(hir, e.type_id, 0) {
             check_place_conflict_with_shared(hir, bs, call_span, expr_id, false, skip_arg_idx, shared, shared_args, steps)
@@ -3141,7 +3191,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
                 let is_explicit_mut = (nae.flags & HIR_EFLAG_MUT_ARG) != 0 || (k == 0 && nested_mut_self)
                 let consumes_arg = call_arg_should_consume(hir, e, k, nae_id)
                 let is_move_arg = consumes_arg && ((nae.flags & HIR_EFLAG_MOVE) != 0 ||
-                    hir.pool.is_unique(nae.type_id) || is_once_fn_expr(hir, nae_id))
+                    borrow_is_move_or_unknown_copy(hir, bs, nae.type_id) || is_once_fn_expr(hir, nae_id))
                 let is_mut_loan = (is_explicit_mut && !consumes_arg) || (!consumes_arg && call_arg_is_mut_slice(hir, e, k, nae))
                 if is_mut_loan {
                     check_place_conflict_with_shared(hir, bs, call_span, nae_id, false, skip_arg_idx, shared, shared_args, steps)
@@ -3607,7 +3657,7 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
             let is_explicit_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0 || (i == 0 && mut_self)
             let consumes_arg = call_arg_should_consume(hir, e, i, ae_id)
             let is_move_arg = consumes_arg && ((ae.flags & HIR_EFLAG_MOVE) != 0 ||
-                hir.pool.is_unique(ae.type_id) || is_once_fn_expr(hir, ae_id))
+                borrow_is_move_or_unknown_copy(hir, bs, ae.type_id) || is_once_fn_expr(hir, ae_id))
             let is_mut_loan = (is_explicit_mut && !consumes_arg) || (!consumes_arg && call_arg_is_mut_slice(hir, e, i, ae))
             if is_mut_loan {
                 let step_start = steps.len()
@@ -3994,10 +4044,14 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
             "` out of borrowed scrutinee")
     }
 
-    if (loc.is_unique || is_once) && (cur == OWN_MOVED || cur == OWN_MAYBE_MOVED) {
+    let is_unknown_copy = !loc.is_unique && borrow_is_unknown_copy(hir, bs, loc.type_id)
+    if (loc.is_unique || is_unknown_copy || is_once) && (cur == OWN_MOVED || cur == OWN_MAYBE_MOVED) {
         if is_once {
             hir.diags.error("E0941", span,
                 "use of already-consumed `once fn` closure `" + hir.pool.sym_text(loc.name_sym) + "`")
+        } else if is_unknown_copy {
+            hir.diags.error("E0208", span,
+                "use of moved generic value `" + hir.pool.sym_text(loc.name_sym) + "` (add a `Copy` bound or call `.clone()` explicitly)")
         } else {
             hir.diags.error("E0208", span,
                 "use of moved `@unique` value `" + hir.pool.sym_text(loc.name_sym) + "`")
@@ -4021,7 +4075,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         })
     }
 
-    if is_consuming_use && (loc.is_unique || is_once) {
+    if is_consuming_use && (loc.is_unique || is_unknown_copy || is_once) {
         bs.set_own(lid, OWN_MOVED)
     }
     return bs
@@ -4376,8 +4430,10 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_FIELD {
-        // Field projection `s.f` borrows `s` unless consuming a `@unique` field (e.g. `routed.response.body.drop()`).
-        let is_unique_field_move = consume_value && hir.pool.is_unique(e.type_id)
+        // Field projection `s.f` borrows `s` unless consuming a `@unique` or unknown-Copy generic field.
+        let field_is_unique = hir.pool.is_unique(e.type_id)
+        let field_is_unknown = !field_is_unique && borrow_is_unknown_copy(hir, bs, e.type_id)
+        let is_field_move = consume_value && (field_is_unique || field_is_unknown)
         let base = hir.exprs.index_get(hir_i64(e.data0))
         if base.kind == HIR_EXPR_LOCAL {
             let slot = bs.slot(base.data0)
@@ -4388,37 +4444,41 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     if bs.own_states.index_get(index) >= OWN_MOVED {
                         hir.diags.error("E0208", e.span, "use of moved field `" + hir.pool.sym_text(e.data1) + "`")
                     }
-                    if is_unique_field_move {
-                        if bs.borrowed_param_kind.index_get(slot) != BORROW_PARAM_NONE {
-                            let bname = hir.pool.sym_text(hir.locals.index_get(hir_i64(base.data0)).name_sym)
-                            hir.diags.error("E0713", e.span,
-                                "cannot move non-Copy field `" + hir.pool.sym_text(e.data1) +
-                                "` out of borrowed parameter `" + bname + "`")
-                        }
-                        if bs.is_borrowed_pat(base.data0) {
-                            hir.diags.error("E0713", e.span,
-                                "cannot move unique field `" + hir.pool.sym_text(e.data1) +
-                                "` out of borrowed match binding")
-                            return bs
+                    if is_field_move {
+                        if field_is_unique {
+                            if bs.borrowed_param_kind.index_get(slot) != BORROW_PARAM_NONE {
+                                let bname = hir.pool.sym_text(hir.locals.index_get(hir_i64(base.data0)).name_sym)
+                                hir.diags.error("E0713", e.span,
+                                    "cannot move non-Copy field `" + hir.pool.sym_text(e.data1) +
+                                    "` out of borrowed parameter `" + bname + "`")
+                            }
+                            if bs.is_borrowed_pat(base.data0) {
+                                hir.diags.error("E0713", e.span,
+                                    "cannot move unique field `" + hir.pool.sym_text(e.data1) +
+                                    "` out of borrowed match binding")
+                                return bs
+                            }
                         }
                         let mut states = bs.own_states
                         states.index_set(index, OWN_MOVED)
-                        // Record the moved field index (1-based) so PIR clears only this field's drop flag.
-                        let mut moved = base
-                        moved.flags = moved.flags | move_flag
-                        moved.data1 = hir_u32(i - bs.field_starts.index_get(slot) + 1)
-                        let mut exprs = hir.exprs
-                        exprs.index_set(hir_i64(e.data0), moved)
+                        if field_is_unique {
+                            // Record the moved field index (1-based) so PIR clears only this field's drop flag.
+                            let mut moved = base
+                            moved.flags = moved.flags | move_flag
+                            moved.data1 = hir_u32(i - bs.field_starts.index_get(slot) + 1)
+                            let mut exprs = hir.exprs
+                            exprs.index_set(hir_i64(e.data0), moved)
+                        }
                     }
                     let _ = bs.emit_cfg_event(HirLifetimeEvent {
-                        binding: hir_i64(base.data0), defines: false, reads: !is_unique_field_move,
-                        invalidates: is_unique_field_move,
+                        binding: hir_i64(base.data0), defines: false, reads: !is_field_move,
+                        invalidates: is_field_move,
                     })
                     return bs
                 }
             }
         }
-        return borrow_check_expr_mode(hir, bs, e.data0, is_unique_field_move, move_flag)
+        return borrow_check_expr_mode(hir, bs, e.data0, is_field_move, move_flag)
     }
 
     if e.kind == HIR_EXPR_INDEX {
@@ -4459,7 +4519,12 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     (ek == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
                 is_unit_ctor = !is_builtin_payload
             }
-            if hir.pool.is_unique(elem_e.type_id) && !is_unit_ctor {
+            let elem_is_mut_ref = hir.pool.type_row(elem_e.type_id).kind == HIR_TY_REF &&
+                (hir.pool.type_row(elem_e.type_id).tag_bits == HIR_REF_MUT ||
+                 hir.pool.type_row(elem_e.type_id).tag_bits == HIR_REF_SCOPED_MUT)
+            let elem_non_repeatable = borrow_is_move_or_unknown_copy(hir, bs, elem_e.type_id) ||
+                type_contains_mut_slice(hir, elem_e.type_id, 0) || elem_is_mut_ref
+            if elem_non_repeatable && !is_unit_ctor {
                 if rep_count > 1 {
                     hir.diags.error("E0713", e.span,
                         "cannot repeat non-Copy value in array literal; construct each element explicitly")
@@ -5667,6 +5732,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         } else if loc.is_unique {
                             hir.diags.error("E0208", st.span,
                                 "cannot move `@unique` value `" + hir.pool.sym_text(loc.name_sym) + "` inside a loop (would move on next iteration)")
+                        } else if borrow_is_unknown_copy(hir, bs, loc.type_id) {
+                            hir.diags.error("E0208", st.span,
+                                "cannot move generic value `" + hir.pool.sym_text(loc.name_sym) + "` without a `Copy` bound inside a loop (would move on next iteration)")
                         }
                     }
                     si += 1
