@@ -48,9 +48,21 @@ def load_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def canonical_text_digest(path: Path) -> str:
+    """SHA-256 over canonical UTF-8 text with LF newlines.
+
+    Checked-out fixtures carry CRLF under core.autocrlf=true (GitHub Windows
+    runners) while generators write LF. Hashing the canonical text form keeps
+    the reproducibility gate meaningful without depending on checkout EOL.
+    """
+    with path.open("r", encoding="utf-8", newline=None) as handle:
+        text = handle.read()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def write_utf8(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def compiler_env() -> dict[str, str]:
@@ -179,7 +191,7 @@ class SubstitutabilityTests(unittest.TestCase):
     def test_generated_artifacts_are_reproducible(self) -> None:
         generator = HERE / "fixtures" / "gen_fixtures.py"
         before_digests = {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            p.name: canonical_text_digest(p)
             for p in (HERE / "fixtures").glob("*.json")
             if p.name != "snapshot-base.json"
         }
@@ -193,7 +205,7 @@ class SubstitutabilityTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         after_digests = {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            p.name: canonical_text_digest(p)
             for p in (HERE / "fixtures").glob("*.json")
             if p.name != "snapshot-base.json"
         }
