@@ -734,6 +734,7 @@ set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_keel_bootstrap_entry "${_keel_stage1_entry}")
 set(_keel_bootstrap_std_dep)
 set(_kova_bootstrap_compiler_version)
+set(_keel_bootstrap_needs_key_adapters OFF)
 if(KOVA_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
    AND EXISTS "${KOVA_BOOTSTRAP}")
     execute_process(COMMAND "${KOVA_BOOTSTRAP}" --version
@@ -741,6 +742,19 @@ if(KOVA_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KOVA_BOOTSTRAP MATCHE
         ERROR_QUIET)
     string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" _kova_bootstrap_compiler_version
         "${_kova_bootstrap_version_output}")
+    if(_kova_bootstrap_compiler_version VERSION_GREATER_EQUAL "0.5.0")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${KOVA_BOOTSTRAP}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bootstrap_key_probe.kova")
+        include(cmake/KovaBootstrapKeyProbe.cmake)
+        kova_bootstrap_probe_keys("${KOVA_BOOTSTRAP}" "${CMAKE_CURRENT_SOURCE_DIR}"
+            _keel_bootstrap_supports_keys)
+        if(NOT _keel_bootstrap_supports_keys)
+            set(_keel_bootstrap_needs_key_adapters ON)
+        endif()
+    endif()
+elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
+    # The pinned seed is materialized later by the build and needs the adapters.
+    set(_keel_bootstrap_needs_key_adapters ON)
 endif()
 if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
    AND NOT (KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_GREATER_EQUAL "0.5.0")
@@ -808,8 +822,8 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
         set(_keel_stage1_bootstrap_command "${_keel_staged_bootstrap}")
         list(APPEND _keel_stage1_bootstrap_dep "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output})
     endif()
-elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
-    set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-seed-key-adapters")
+elseif(_keel_bootstrap_needs_key_adapters)
+    set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-key-adapters")
     set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
     set(_keel_bootstrap_entry "${_keel_bootstrap_inputs}/${_keel_stage1_entry}")
     set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
@@ -820,7 +834,7 @@ elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0
             "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}" mem.kova --seed-key-adapters
         DEPENDS ${_keel_std_sources} ${_keel_bootstrap_source_deps} ${_kova_rt_sources} cmake/prepare_stage0_std.py
         VERBATIM
-        COMMENT "Preparing hash key adapters for the pinned Stage-0 seed")
+        COMMENT "Preparing hash key adapters for the selected bootstrap compiler")
 endif()
 set(_keel_bootstrap_std_env
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"

@@ -342,7 +342,7 @@ def main():
     parser.add_argument("--portable-seed", action="store_true",
                         help="apply compatibility transformations for the portable seed")
     parser.add_argument("--seed-key-adapters", action="store_true",
-                        help="stage the SDK used only to build Stage-1 with the pinned seed")
+                        help="stage the Stage-1 build SDK for a bootstrap compiler needing key adapters")
     args = parser.parse_args()
     mem = Path("mem") / args.mem_source
     if args.destination.exists():

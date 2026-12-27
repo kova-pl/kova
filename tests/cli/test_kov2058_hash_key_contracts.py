@@ -4,18 +4,22 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from .test_diag_agent_format import Compiler
+if __package__:
+    from .test_diag_agent_format import Compiler
+else:
+    from test_diag_agent_format import Compiler
 
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARY = Path(os.environ["KOVA_BIN"]).resolve()
 
 
 class HashCollectionContracts(unittest.TestCase):
     def setUp(self):
         work = self.enterContext(TemporaryDirectory(prefix="kova-kov2058-"))
-        self.compiler = Compiler(BINARY, Path(work))
+        binary = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        self.compiler = Compiler(binary, Path(work))
 
     def test_conformance_programs(self):
         for name in ("borrowed_keys", "col_10_keys"):
@@ -73,7 +77,8 @@ fn main() {
                             for d in diagnostics), diagnostics)
 
     def test_eq_hash_does_not_grant_copy(self):
-        for access in ("map.get_index(0)", "map.keys()", "map.iter_get(0)"):
+        for access in ("let _ = map.get_index(0)", "let _ = map.keys()",
+                       "let _ = map.iter_get(0)", "for entry in map { println(entry.value) }"):
             with self.subTest(access=access):
                 source = self.compiler.source("owner_copy.kova", """\
 import std.cmp.{Eq, PartialEq}
@@ -91,12 +96,16 @@ impl Hash for Owner {
 fn main() {
     let mut map = HashMap[Owner, i64].new()
     let _ = map.insert(Owner { id: 1 }, 2)
-    let _ = """ + access + """
+    """ + access + """
 }
 """)
                 diagnostics = self.compiler.diagnostics(source)
                 self.assertTrue(any(d["line"] == 16 and "Copy" in d["message"]
                                     and "Owner" in d["message"] for d in diagnostics), diagnostics)
+
+    def test_decimal_lookup_links_and_runs(self):
+        self.enterContext(patch.dict(os.environ, {"KOVA_NO_CACHE": "1"}))
+        self.compiler.run("run", ROOT / "tests/collections/kov2058_decimal_lookup.kova")
 
 
 if __name__ == "__main__":

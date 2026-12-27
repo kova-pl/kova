@@ -178,6 +178,105 @@ fn mutable_values() {
     for id in 0..5 { assert_eq(map.index_get(id), (id + 1) * 2) }
 }
 
+@test("implicit iteration can copy entries with Copy keys and values")
+fn copy_iteration() {
+    let mut map = HashMap[i64, i64].new()
+    let _ = map.insert(2, 3)
+    let _ = map.insert(4, 5)
+    let mut sum = 0
+    for entry in map { sum += entry.key * entry.value }
+    assert_eq(sum, 26)
+}
+
+@test("HashSet.insert drops only the duplicate owner")
+fn hash_set_duplicate() {
+    let mut counts: [2]i64 = [0; 2]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(counts))) }
+    let mut set = HashSet[Owner].new()
+    assert(set.insert(Owner { id: 8, tag: 0, counts: address }))
+    assert(!set.insert(Owner { id: 8, tag: 1, counts: address }))
+    assert_eq(counts[0], 0)
+    assert_eq(counts[1], 1)
+    set.clear()
+    assert_eq(counts[0], 1)
+    assert_eq(counts[1], 1)
+}
+
+@test("HashSet boolean removals drop the stored owners")
+fn hash_set_remove() {
+    let mut counts: [3]i64 = [0; 3]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(counts))) }
+    let mut set = HashSet[Owner].new()
+    assert(set.insert(Owner { id: 8, tag: 0, counts: address }))
+    assert(set.insert(Owner { id: 9, tag: 1, counts: address }))
+    let first = Owner { id: 8, tag: -1, counts: 0 }
+    let last = Owner { id: 9, tag: 2, counts: address }
+    assert(set.remove(first))
+    assert_eq(counts[0], 1)
+    assert(!set.remove(first))
+    assert_eq(counts[1], 0)
+    assert(set.swap_remove(last))
+    assert_eq(counts[1], 1)
+    assert(!set.swap_remove(last))
+    assert_eq(counts[2], 0)
+    set.clear()
+    assert_eq(counts[0], 1)
+    assert_eq(counts[1], 1)
+}
+
+fn check_map_cleanup(key: Owner, value: Owner) {
+    assert_eq(value.id, key.id + 10)
+    assert_eq(unsafe { ptr_load[i64](key.counts, key.tag) }, 0)
+    assert_eq(unsafe { ptr_load[i64](value.counts, value.tag) }, 0)
+    unsafe { ptr_store[i64](key.counts, key.tag, 10) }
+    unsafe { ptr_store[i64](value.counts, value.tag, 10) }
+}
+
+@test("HashMap cleanup borrows then drops each live key and value")
+fn hash_map_cleanup() {
+    let mut counts: [6]i64 = [0; 6]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(counts))) }
+    let mut map = HashMap[Owner, Owner].new()
+    let _ = map.insert(Owner { id: 1, tag: 0, counts: address }, Owner { id: 11, tag: 1, counts: address })
+    let _ = map.insert(Owner { id: 2, tag: 2, counts: address }, Owner { id: 12, tag: 3, counts: address })
+    {
+        let query = Owner { id: 1, tag: -1, counts: 0 }
+        let Some(move removed) = map.remove_entry(query) else { assert(false); return }
+        assert_eq(removed.key.id, 1)
+    }
+    let capacity = map.capacity()
+    map.clear_with(check_map_cleanup)
+    assert(map.is_empty())
+    assert_eq(map.capacity(), capacity)
+    assert_eq(counts[0], 1)
+    assert_eq(counts[1], 1)
+    assert_eq(counts[2], 11)
+    assert_eq(counts[3], 11)
+    let _ = map.insert(Owner { id: 3, tag: 4, counts: address }, Owner { id: 13, tag: 5, counts: address })
+    map.destroy_with(check_map_cleanup)
+    assert_eq(counts[4], 11)
+    assert_eq(counts[5], 11)
+}
+
+fn check_set_cleanup(key: Owner) {
+    assert_eq(unsafe { ptr_load[i64](key.counts, key.tag) }, 0)
+    unsafe { ptr_store[i64](key.counts, key.tag, 10) }
+}
+
+@test("HashSet cleanup borrows then drops each live element")
+fn hash_set_cleanup() {
+    let mut counts: [2]i64 = [0; 2]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(counts))) }
+    let mut set = HashSet[Owner].new()
+    assert(set.insert(Owner { id: 1, tag: 0, counts: address }))
+    set.clear_with(check_set_cleanup)
+    assert(set.is_empty())
+    assert_eq(counts[0], 11)
+    assert(set.insert(Owner { id: 2, tag: 1, counts: address }))
+    set.destroy_with(check_set_cleanup)
+    assert_eq(counts[1], 11)
+}
+
 
 impl StableHashKey for Owner {
     @pure
