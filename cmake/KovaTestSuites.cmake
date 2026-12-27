@@ -1572,6 +1572,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_pal_io_fswatch_tests
         kova_rt_http_tls_tests
         kova_rt_select_cancel
+        kova_kov2000_lifetime_flow_witness
+        kova_kov1996_drop_quiescence
+        kova_kov1999_cross_pkg_projection_summary
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
