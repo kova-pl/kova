@@ -1,0 +1,46 @@
+package stage1_conformance_host_project_build_manifest
+
+import stage1.host_project_build_manifest.{hpb_is_link, hpb_remove_scratch}
+import std.process.{Cmd}
+
+fn run_sh(script: String) -> bool {
+    let mut proc = Cmd.new("sh") catch { return false }
+    proc = proc.arg("-c") catch { return false }
+    proc = proc.arg(script) catch { return false }
+    let out = proc.output() catch { return false }
+    return out.exit_code == 0
+}
+
+@test("hpb_is_link checks only leaf symlink and hpb_remove_scratch cleans under symlinked ancestor")
+fn hpb_is_link_and_remove_scratch_under_symlink_ancestor() {
+    assert(!hpb_is_link(""))
+    assert(!hpb_is_link("/"))
+    assert(!hpb_is_link("C:"))
+    assert(!hpb_is_link("C:/"))
+
+    let base = "/tmp/kova-w22-symlink-test"
+    assert(run_sh("rm -rf " + base + " && mkdir -p " + base + "/real_root/sub_dir"))
+    defer { let _ = run_sh("rm -rf " + base) }
+
+    assert(run_sh("printf 'hello' > " + base + "/real_root/sub_dir/file.txt"))
+    assert(run_sh("printf 'special' > '" + base + "/real_root/sub_dir/a:b*c'"))
+    assert(run_sh("ln -s " + base + "/real_root " + base + "/sym_root"))
+    assert(run_sh("ln -s " + base + "/real_root/sub_dir " + base + "/real_root/leaf_dir_link"))
+    assert(run_sh("ln -s " + base + "/real_root/sub_dir/file.txt " + base + "/real_root/leaf_file_link"))
+
+    // Regular entries reached via symlinked ancestor must NOT be flagged as symlinks.
+    assert(!hpb_is_link(base + "/sym_root/sub_dir"))
+    assert(!hpb_is_link(base + "/sym_root/sub_dir/"))
+    assert(!hpb_is_link(base + "/sym_root/sub_dir/file.txt"))
+
+    // Actual leaf symlinks (with or without trailing slash) MUST be flagged as symlinks.
+    assert(hpb_is_link(base + "/sym_root"))
+    assert(hpb_is_link(base + "/sym_root/"))
+    assert(hpb_is_link(base + "/real_root/leaf_dir_link"))
+    assert(hpb_is_link(base + "/real_root/leaf_dir_link/"))
+    assert(hpb_is_link(base + "/real_root/leaf_file_link"))
+
+    // Scratch cleanup through symlinked ancestor removes nested dirs and special filenames completely.
+    hpb_remove_scratch(base + "/sym_root/sub_dir")
+    assert(!run_sh("test -e " + base + "/real_root/sub_dir"))
+}
