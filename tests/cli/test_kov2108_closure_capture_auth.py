@@ -346,3 +346,10 @@ install()
 saved()"""
         self.assert_reject(program(body), "E0713", "saved = || n", "store")
         self.assert_accept(program(body.replace("|| n", "move || n")))
+
+    def test_indirect_callback_transfer(self):
+        header = """struct Holder { cb: fn() -> i64 }
+fn retain(cb: fn() -> i64) -> Holder { return Holder { cb: cb } }"""
+        body = f"{X}\nlet save: fn(fn() -> i64) -> Holder = retain\nlet h = save(|| x)"
+        self.assert_reject(program(body, header), "E0713", "save(||", "transfer")
+        self.assert_accept(program(body.replace("|| x", "move || x"), header))

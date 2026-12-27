@@ -2900,6 +2900,28 @@ fn call_arg_param_type(hir: TypedHir, call_e: HirExpr, arg_idx: i64) -> TypeId {
     return HIR_NONE
 }
 
+fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i64,
+                           arg: ExprId, name: String) {
+    if arg == HIR_NONE || !hir.pool.is_callable(hir.exprs.index_get(hir_i64(arg)).type_id) { return }
+    let param = call_arg_param_type(hir, call, idx)
+    if param != HIR_NONE && hir_type_contains_scoped_fn(hir, param, 0) { return }
+    let mut retains = hir_type_contains_callable(hir, false, call.type_id, 0)
+    if call.kind == HIR_EXPR_INDIRECT_CALL {
+        if hir_i64(call.data0) < hir.exprs.len() {
+            let ty = hir.exprs.index_get(hir_i64(call.data0)).type_id
+            if hir.pool.is_callable(ty) && (hir.pool.type_row(ty).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 {
+                retains = true
+            }
+        }
+    } else if (call.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+              hir_i64(call.data0) < hir.funcs.len() && hir.funcs.index_get(hir_i64(call.data0)).is_extern {
+        retains = true
+    }
+    if retains || str_eq(name, "$spawn") || str_eq(name, "spawn") || contains(name, ".spawn") {
+        check_closure_escape(hir, bs, arg, call.span, "transfer")
+    }
+}
+
 fn call_arg_is_mut_slice(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae: HirExpr) -> bool {
     if ae.type_id == HIR_NONE || hir.pool.is_error_or_unknown(ae.type_id) { return false }
     if !type_contains_mut_slice(hir, ae.type_id, 0) { return false }
@@ -4677,16 +4699,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
             bs = borrow_check_expr(hir, bs, ae_id, consume)
-            if ae_id != HIR_NONE && hir.pool.is_callable(hir.exprs.index_get(hir_i64(ae_id)).type_id) {
-                let param = call_arg_param_type(hir, e, i)
-                let scoped = param != HIR_NONE && hir_type_contains_scoped_fn(hir, param, 0)
-                let task = str_eq(callee_name, "$spawn") || str_eq(callee_name, "spawn") ||
-                    contains(callee_name, ".spawn")
-                let retains = hir_type_contains_callable(hir, false, e.type_id, 0) ||
-                    ((e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
-                     hir_i64(e.data0) < hir.funcs.len() && hir.funcs.index_get(hir_i64(e.data0)).is_extern)
-                if !scoped && (task || retains) { check_closure_escape(hir, bs, ae_id, e.span, "transfer") }
-            }
+            check_callback_transfer(hir, bs, e, i, ae_id, callee_name)
             let mut mutates_arg = (i == 0 && (mut_self || builtin_mut_recv))
             if !mutates_arg && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                hir_type_contains_mut_slice(hir, e.type_id) &&
@@ -4760,6 +4773,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
             bs = borrow_check_expr(hir, bs, ae_id, consume)
+            check_callback_transfer(hir, bs, e, i, ae_id, "")
             let mut mutates_arg = (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                 hir_type_contains_mut_slice(hir, e.type_id) &&
                 call_arg_is_borrowable_b(hir, e, i, ae_id)
