@@ -126,6 +126,9 @@ pub const HIR_TY_MAYBE_UNINIT: u8 = 43
 pub const HIR_TSEMA_NONE: u32 = 0
 pub const HIR_TSEMA_UNIQUE: u32 = 1
 pub const HIR_TSEMA_COPY: u32 = 2
+pub const HIR_COPY_UNKNOWN: u32 = 0
+pub const HIR_COPY_PROVEN_COPY: u32 = 1
+pub const HIR_COPY_PROVEN_NON_COPY: u32 = 2
 pub const HIR_TSEMA_SEND: u32 = 4
 pub const HIR_TSEMA_SYNC: u32 = 8
 pub const HIR_TSEMA_THREAD_BOUND: u32 = 16
@@ -253,6 +256,7 @@ pub struct HirInternPool {
     type_index: DomainMap[String, u32],
     pub extra_u32: DomainVec[u32],
     infer_counter: DomainVec[u32],
+    tparam_value_masks: DomainMap[i64, u64],
 }
 
 pub fn prim_row(kind: u8, sema: u32, name_sym: SymId, align: u32) -> HirTypeRow {
@@ -297,6 +301,7 @@ impl HirInternPool {
             type_index: DomainMap[String, u32].with_capacity(64),
             extra_u32: DomainVec[u32].with_capacity(64),
             infer_counter: DomainVec[u32].with_capacity(1),
+            tparam_value_masks: DomainMap[i64, u64].with_capacity(16),
         }
         pool.infer_counter.push(0)
         let copy_send_sync = HIR_TSEMA_COPY | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
@@ -336,6 +341,25 @@ impl HirInternPool {
         self.type_index.destroy()
         self.extra_u32.destroy()
         self.infer_counter.destroy()
+        self.tparam_value_masks.destroy()
+    }
+
+    pub fn set_tparam_value_mask(self, base_tid: TypeId, mask: u64) -> void {
+        let key = hir_i64(base_tid)
+        let prev = self.tparam_value_masks.get(key)
+        let _ = self.tparam_value_masks.insert(key, mask)
+        let changed = if let Some(old) = prev { old != mask } else { true }
+        if changed {
+            self.refresh_composite_sema_flags()
+        }
+    }
+
+    pub fn tparam_is_value_sensitive(self, base_tid: TypeId, param_idx: i64) -> bool {
+        if let Some(mask) = self.tparam_value_masks.get(hir_i64(base_tid)) {
+            if param_idx < 0 || param_idx >= 64 { return true }
+            return (mask & (1 << builtin.bitcast[u64](param_idx))) != 0
+        }
+        return true
     }
 
     pub fn intern_sym(self, text: String) -> SymId {
@@ -415,10 +439,10 @@ impl HirInternPool {
         return false
     }
 
-    fn compute_slice_sema(self, elem: TypeId) -> u32 {
+    fn compute_slice_sema(self, elem: TypeId, is_mut: bool) -> u32 {
         let er = self.type_row(elem)
         let inner_sema = hir_normalize_sema_flags(er.sema_flags, er.cbpir_flags)
-        let mut sema = HIR_TSEMA_NONE
+        let mut sema = if is_mut { HIR_TSEMA_NONE } else { HIR_TSEMA_COPY }
         if (inner_sema & HIR_TSEMA_THREAD_BOUND) != 0 {
             sema = sema | HIR_TSEMA_THREAD_BOUND
         } else {
@@ -433,9 +457,28 @@ impl HirInternPool {
         let inner_sema = hir_normalize_sema_flags(ir.sema_flags, ir.cbpir_flags)
         let mut sema = HIR_TSEMA_NONE
         if ref_kind == HIR_REF_FROZEN || ref_kind == HIR_REF_SHARED {
+            sema = sema | HIR_TSEMA_COPY
             if (inner_sema & HIR_TSEMA_THREAD_BOUND) == 0 && (inner_sema & HIR_TSEMA_SYNC) != 0 {
                 sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
             }
+        }
+        return sema
+    }
+
+    fn compute_maybe_uninit_sema(self, inner: TypeId) -> u32 {
+        let ir = self.type_row(inner)
+        let inner_sema = hir_normalize_sema_flags(ir.sema_flags, ir.cbpir_flags)
+        let mut sema = HIR_TSEMA_NONE
+        // MaybeUninit[T] never owns a live T to drop (no HIR_TSEMA_UNIQUE),
+        // and is Copy only when T itself is Copy and not Unique.
+        if (inner_sema & HIR_TSEMA_UNIQUE) == 0 && (inner_sema & HIR_TSEMA_COPY) != 0 {
+            sema = sema | HIR_TSEMA_COPY
+        }
+        if (inner_sema & HIR_TSEMA_THREAD_BOUND) != 0 {
+            sema = sema | HIR_TSEMA_THREAD_BOUND
+        } else {
+            if (inner_sema & HIR_TSEMA_SEND) != 0 { sema = sema | HIR_TSEMA_SEND }
+            if (inner_sema & HIR_TSEMA_SYNC) != 0 { sema = sema | HIR_TSEMA_SYNC }
         }
         return sema
     }
@@ -502,11 +545,13 @@ impl HirInternPool {
                 let ar = self.type_row(self.extra_at(extra_start + hir_u32(i)))
                 if !hir_is_placeholder_type_kind(ar.kind) {
                     let asema = hir_normalize_sema_flags(ar.sema_flags, ar.cbpir_flags)
-                    if (asema & HIR_TSEMA_UNIQUE) != 0 {
-                        sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
-                    }
-                    if (asema & HIR_TSEMA_COPY) == 0 {
-                        sema = sema & ~HIR_TSEMA_COPY
+                    if self.tparam_is_value_sensitive(base_tid, i) {
+                        if (asema & HIR_TSEMA_UNIQUE) != 0 {
+                            sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+                        }
+                        if (asema & HIR_TSEMA_COPY) == 0 {
+                            sema = sema & ~HIR_TSEMA_COPY
+                        }
                     }
                     if (asema & HIR_TSEMA_THREAD_BOUND) != 0 {
                         sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
@@ -525,7 +570,7 @@ impl HirInternPool {
         if row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT || row.kind == HIR_TY_RES ||
            row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION ||
            row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
-           row.kind == HIR_TY_REF {
+           row.kind == HIR_TY_REF || row.kind == HIR_TY_MAYBE_UNINIT {
             return true
         }
         if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT) &&
@@ -543,6 +588,10 @@ impl HirInternPool {
             if inner == tid { return hir_normalize_sema_flags(row.sema_flags, row.cbpir_flags) }
             return self.compute_unary_composite_sema(inner)
         }
+        if row.kind == HIR_TY_MAYBE_UNINIT {
+            if row.first == tid { return hir_normalize_sema_flags(row.sema_flags, row.cbpir_flags) }
+            return self.compute_maybe_uninit_sema(row.first)
+        }
         if row.kind == HIR_TY_RES {
             let ok_ty = if row.extra_len > 0 && row.first != tid {
                 self.extra_at(row.extra_start)
@@ -556,7 +605,7 @@ impl HirInternPool {
             return self.compute_nary_composite_sema(row.extra_start, row.extra_len)
         }
         if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT {
-            return self.compute_slice_sema(row.first)
+            return self.compute_slice_sema(row.first, row.kind == HIR_TY_SLICE_MUT)
         }
         if row.kind == HIR_TY_REF {
             return self.compute_ref_sema(row.first, row.tag_bits)
@@ -693,7 +742,7 @@ impl HirInternPool {
     pub fn intern_slice(self, elem: TypeId, is_mut: bool) -> TypeId {
         let kind: u8 = if is_mut { HIR_TY_SLICE_MUT } else { HIR_TY_SLICE }
         let key = (if is_mut { "slicem:" } else { "slice:" }) + hir_fmt_u32(elem)
-        let sema = self.compute_slice_sema(elem)
+        let sema = self.compute_slice_sema(elem, is_mut)
         return self.intern_raw(key, HirTypeRow {
             kind: kind,
             cbpir_flags: 0,
@@ -714,7 +763,7 @@ impl HirInternPool {
     pub fn intern_maybe_uninit(self, elem: TypeId) -> TypeId {
         return self.intern_raw("uninit:" + hir_fmt_u32(elem), HirTypeRow {
             kind: HIR_TY_MAYBE_UNINIT, cbpir_flags: 0, tag_bits: 0,
-            align: self.type_row(elem).align, sema_flags: HIR_TSEMA_NONE,
+            align: self.type_row(elem).align, sema_flags: self.compute_maybe_uninit_sema(elem),
             name_sym: self.intern_sym("MaybeUninit"), pkg_sym: HIR_NONE,
             def_id: HIR_NONE, first: elem, second: 1, extra_start: 0, extra_len: 0,
         })
@@ -1097,6 +1146,89 @@ impl HirInternPool {
 
     pub fn is_numeric(self, tid: TypeId) -> bool {
         return self.is_int(tid) || self.is_float(tid)
+    }
+
+    pub fn is_const_generic_param(self, tid: TypeId) -> bool {
+        if tid == HIR_NONE { return false }
+        let idx = hir_i64(tid)
+        if idx < 0 || idx >= self.types.len() { return false }
+        let r = self.types.index_get(idx)
+        return r.kind == HIR_TY_PARAM && (r.tag_bits == 1 || str_starts_with(self.sym_text(r.name_sym), "$const$"))
+    }
+
+    pub fn copy_evidence(self, tid: TypeId) -> u32 {
+        return self.copy_evidence_at(tid, 0, true)
+    }
+
+    pub fn copy_evidence_at(self, tid: TypeId, depth: i64, semantic: bool) -> u32 {
+        if tid == HIR_NONE || depth > 64 { return HIR_COPY_UNKNOWN }
+        if self.is_const_generic_param(tid) { return HIR_COPY_PROVEN_COPY }
+        let row = self.type_row(tid)
+        let kind = row.kind
+        if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return HIR_COPY_PROVEN_NON_COPY }
+        if semantic {
+            if kind == HIR_TY_STRING || kind == HIR_TY_BYTES || kind == HIR_TY_MEM ||
+               kind == HIR_TY_INTERNAL_ERROR || kind == HIR_TY_SLICE_MUT || kind == HIR_TY_DYN {
+                return HIR_COPY_PROVEN_NON_COPY
+            }
+            if kind == HIR_TY_REF && (row.tag_bits == HIR_REF_MUT || row.tag_bits == HIR_REF_SCOPED_MUT) {
+                return HIR_COPY_PROVEN_NON_COPY
+            }
+            if kind == HIR_TY_FNPTR && (row.tag_bits & (HIR_FN_KIND_ONCE_FN | HIR_FN_KIND_MUT_FN)) != 0 {
+                return HIR_COPY_PROVEN_NON_COPY
+            }
+            if kind == HIR_TY_CLOSURE && (row.sema_flags & HIR_TSEMA_COPY) == 0 {
+                return HIR_COPY_PROVEN_NON_COPY
+            }
+        }
+        if hir_is_placeholder_type_kind(kind) { return HIR_COPY_UNKNOWN }
+        if kind == HIR_TY_MAYBE_UNINIT {
+            if !semantic { return HIR_COPY_PROVEN_COPY }
+            return self.copy_evidence_at(row.first, depth + 1, semantic)
+        }
+        // Array length (including 0) and Option runtime variant never relax Copy capability.
+        if kind == HIR_TY_OPT || kind == HIR_TY_ARRAY {
+            return self.copy_evidence_at(row.first, depth + 1, semantic)
+        }
+        if kind == HIR_TY_RES {
+            let left = self.copy_evidence_at(row.first, depth + 1, semantic)
+            let right = self.copy_evidence_at(row.second, depth + 1, semantic)
+            if left == HIR_COPY_PROVEN_NON_COPY || right == HIR_COPY_PROVEN_NON_COPY { return HIR_COPY_PROVEN_NON_COPY }
+            if left == HIR_COPY_UNKNOWN || right == HIR_COPY_UNKNOWN { return HIR_COPY_UNKNOWN }
+            return HIR_COPY_PROVEN_COPY
+        }
+        if kind == HIR_TY_STRUCT || kind == HIR_TY_ENUM {
+            if row.extra_len == 0 || row.first == HIR_NONE {
+                if semantic && (row.sema_flags & HIR_TSEMA_COPY) == 0 { return HIR_COPY_PROVEN_NON_COPY }
+                return HIR_COPY_PROVEN_COPY
+            }
+            let base_row = self.type_row(row.first)
+            if (base_row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return HIR_COPY_PROVEN_NON_COPY }
+            if semantic && (base_row.sema_flags & HIR_TSEMA_COPY) == 0 { return HIR_COPY_PROVEN_NON_COPY }
+            if (base_row.sema_flags & HIR_TSEMA_USES_TPARAM) == 0 { return HIR_COPY_PROVEN_COPY }
+            let mut evidence = HIR_COPY_PROVEN_COPY
+            let mut index: i64 = 0
+            while index < hir_i64(row.extra_len) {
+                if self.tparam_is_value_sensitive(row.first, index) {
+                    let part = self.copy_evidence_at(self.extra_at(row.extra_start + hir_u32(index)), depth + 1, semantic)
+                    if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                    if part == HIR_COPY_UNKNOWN { evidence = part }
+                }
+                index += 1
+            }
+            return evidence
+        } else if kind != HIR_TY_TUPLE && kind != HIR_TY_ERRUNION {
+            return HIR_COPY_PROVEN_COPY
+        }
+        let mut evidence = HIR_COPY_PROVEN_COPY
+        let mut index: i64 = 0
+        while index < hir_i64(row.extra_len) {
+            let part = self.copy_evidence_at(self.extra_at(row.extra_start + hir_u32(index)), depth + 1, semantic)
+            if part == HIR_COPY_PROVEN_NON_COPY { return part }
+            if part == HIR_COPY_UNKNOWN { evidence = part }
+            index += 1
+        }
+        return evidence
     }
 
     pub fn is_unique(self, tid: TypeId) -> bool {
