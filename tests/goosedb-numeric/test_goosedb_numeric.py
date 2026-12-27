@@ -254,9 +254,10 @@ class GooseDbNumericTest(unittest.TestCase):
 
     # ── R14 / R21 handoff ────────────────────────────────────────────────
     def test_r14_parameters_recorded(self):
+        target = _target_triple(self.kova)
         nominal = {
             "seed": 0x5EED1234, "warmup": 1, "runs": 3,
-            "target": _target_triple(self.kova), "backend": "llvm",
+            "target": target, "backend": "llvm",
             "optimizer": "O2", "filter": "",
         }
         self.facts["r14"] = {
@@ -304,7 +305,17 @@ class GooseDbNumericTest(unittest.TestCase):
         frozen = json.loads(BASELINE_PATH.read_text(encoding="utf8"))
         self.assertEqual(frozen["schema"], self.facts["schema"])
         self.assertEqual(frozen["corpus"], self.facts["corpus"])
-        self.assertEqual(frozen["r14"], self.facts["r14"])
+        # Replay parameters are portable; the target triple is host-specific.
+        frozen_replay = dict(frozen["r14"])
+        actual_replay = dict(self.facts["r14"])
+        frozen_replay.pop("replay", None)
+        actual_replay.pop("replay", None)
+        self.assertEqual(frozen_replay, actual_replay)
+        for key in ("seed", "warmup", "runs", "backend", "optimizer", "filter"):
+            self.assertEqual(frozen["r14"]["replay"][key],
+                             self.facts["r14"]["replay"][key])
+        self.assertEqual(self.facts["r14"]["replay"]["target"],
+                         _target_triple(self.kova))
         self.assertEqual(frozen["r21"]["compile_budget"], self.facts["r21"]["compile_budget"])
         for name, row in frozen["kernel"]["throughput"]["opt_levels"].items():
             self.assertIn(name, self.facts["kernel"]["throughput"]["opt_levels"])
