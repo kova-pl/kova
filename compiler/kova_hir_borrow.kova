@@ -1506,6 +1506,33 @@ fn collect_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if !hir_type_may_hold_borrow(hir, e.type_id, 0) { return }
+    // A child descriptor read through a slice lives in the slice backing
+    // storage. A loan through the old descriptor follows its owners, while
+    // an aggregate with inline array storage still needs the overlap check.
+    if out.destination != HIR_NONE && e.kind == HIR_EXPR_FIELD && e.data0 != HIR_NONE {
+        let dest = hir.exprs.index_get(hir_i64(out.destination))
+        let elem = hir.exprs.index_get(hir_i64(e.data0))
+        if dest.kind == HIR_EXPR_LOCAL && dest.type_id == e.type_id &&
+           elem.kind == HIR_EXPR_INDEX && elem.data0 != HIR_NONE &&
+           (elem.flags & HIR_EFLAG_SUBSLICE) == 0 && hir_type_is_slice_carrier(hir, e.type_id) {
+            let view = hir.exprs.index_get(hir_i64(elem.data0))
+            let kind = hir.pool.type_row(view.type_id).kind
+            if view.kind == HIR_EXPR_LOCAL && (kind == HIR_TY_SLICE || kind == HIR_TY_SLICE_MUT) {
+                let owners = DomainVec[LocalId].with_capacity(4)
+                defer owners.destroy()
+                collect_local_direct_owners(hir, bs, view.data0, owners)
+                for i in 0..owners.len() {
+                    let owner = owners.index_get(i)
+                    if owner == dest.data0 {
+                        collect_local_direct_owners(hir, bs, owner, out.owners)
+                    } else {
+                        push_unique_local_b(out.owners, owner)
+                    }
+                }
+                return
+            }
+        }
+    }
     // Advancing a local view replaces its descriptor. Carry its old backing
     // loans into the new definition, including when there is no local owner.
     if out.destination != HIR_NONE && e.kind == HIR_EXPR_INDEX &&

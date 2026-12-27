@@ -56,6 +56,9 @@ struct Buffer { items: [1]i64 }
 impl Buffer {
     fn as_mut_slice(mut self) -> []mut i64 { return self.items.as_mut_slice() }
 }
+struct Node { children: []mut Entry }
+struct Entry { value: Node, next: []mut Entry }
+fn lookup(items: []mut Entry) -> []mut Entry { return items }
 struct Holder { data: [1]i64, view: []i64 }
 struct Holders { a: Holder, b: Holder }
 """
@@ -257,6 +260,13 @@ class Replacement(unittest.TestCase):
             "let mut b = Buffer { items: [0] }\nb.as_mut_slice()[0] = 42",
             NARROW + 'println(f"{s[0]}")',
             'let mut a = [1, 2]\nlet mut s = a.as_mut_slice()\ns = s[1..]\ns[0] = 42',
+            """let mut node = Node { children: [] }
+            let entry = lookup(node.children)
+            if entry.len() > 0 { node = entry[0].value }""",
+            """let mut node = Node { children: [] }
+            let mut entry = node.children
+            if entry.len() > 0 { entry = entry[0].next }
+            if entry.len() > 0 { node = entry[0].value }""",
             TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.b.data.as_slice() }",
         ]
         for body in cases:
