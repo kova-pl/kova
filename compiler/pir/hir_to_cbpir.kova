@@ -50,6 +50,36 @@ fn h2c_inline_import(f: HirFunc) -> bool {
            !(f.is_generic && f.type_param_len > 0) && (f.cbpir_flags & CBPIR_FN_ALWAYSINLINE) != 0
 }
 
+fn h2c_precompute_closure_ordinals(ctx: H2cCtx) -> void {
+    let mut dense_id: u32 = 0
+    let mut ci: i64 = 0
+    while ci < ctx.hir.closures.len() {
+        let cl = ctx.hir.closures.index_get(ci)
+        let mut is_g = cl.env_struct_type_id != HIR_NONE && h2c_is_ghost_type_id(ctx.hir, cl.env_struct_type_id)
+        if !is_g && cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < ctx.hir.funcs.len() {
+            let lf = ctx.hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
+            if (lf.effect_flags & HIR_EFF_GHOST) != 0 { is_g = true }
+        }
+        if !is_g && cl.owner_fn_id != HIR_NONE && hir_i64(cl.owner_fn_id) < ctx.hir.funcs.len() {
+            let ofn = ctx.hir.funcs.index_get(hir_i64(cl.owner_fn_id))
+            if (ofn.effect_flags & HIR_EFF_GHOST) != 0 { is_g = true }
+        }
+        if !is_g {
+            if cl.env_struct_type_id != HIR_NONE {
+                let _ = ctx.closure_env_name_override.insert(hir_i64(cl.env_struct_type_id), "$closure_env_" + hir_fmt_u32(dense_id))
+            }
+            if cl.closure_type_id != HIR_NONE {
+                let _ = ctx.closure_env_name_override.insert(hir_i64(cl.closure_type_id), "$closure_" + hir_fmt_u32(dense_id))
+            }
+            if cl.lifted_fn_id != HIR_NONE {
+                let _ = ctx.closure_fn_name_override.insert(hir_i64(cl.lifted_fn_id), "$closure_fn_" + hir_fmt_u32(dense_id))
+            }
+            dense_id += 1
+        }
+        ci += 1
+    }
+}
+
 fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
     let mut entry_fn_id: u32 = CBPIR_NONE
     let mut i: i64 = 0
@@ -61,13 +91,20 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
             i += 1
             continue
         }
-        let full_name = h2c_canonical_fn_name(ctx.hir, f)
+        let has_cl_override = ctx.closure_fn_name_override.contains(i)
+        let full_name = if let Some(ov) = ctx.closure_fn_name_override.get(i) {
+            ov
+        } else {
+            h2c_canonical_fn_name(ctx.hir, f)
+        }
         let name_sym = ctx.pool.intern_sym(full_name)?
         let hir_link = ctx.hir.pool.sym_text(f.link_sym)
         let is_entry_main = !f.is_extern && !f.is_method && full_name == "main"
         let is_vthread_entry = !f.is_extern && !f.is_method && full_name == "keel_vthread_entry"
         let has_disambig = contains(full_name, "$t$")
-        let link_str = if f.is_extern {
+        let link_str = if has_cl_override {
+            hir_mangle_fn_link(ctx.hir.module.pkg_name, full_name, false, f.is_method, f.is_poly_witness)
+        } else if f.is_extern {
             full_name
         } else if is_entry_main {
             "kova_fn_main"
@@ -335,8 +372,9 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         let im = ctx.hir.impls.index_get(i)
         if im.trait_sym == HIR_NONE { i += 1; continue }
         // Imported and marker-only traits have no dispatch slots and do not
-        // need a runtime vtable global.
+        // need a runtime vtable global. Ghost types are erased completely.
         if im.is_imported || im.method_len == 0 { i += 1; continue }
+        if im.target_type_id != HIR_NONE && h2c_is_ghost_type_id(ctx.hir, im.target_type_id) { i += 1; continue }
         let initial_trait_name = ctx.hir.pool.sym_text(im.trait_sym)
         if initial_trait_name == "BitwiseCopy" || initial_trait_name == "AnyBitPattern" || initial_trait_name == "NoPadding" {
             i += 1
@@ -721,6 +759,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
             continue
         }
         let mut pb = PodBuilder.create(cb_fn_id)
+        pb.hir_fn_id = cl.lifted_fn_id
         pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if cl.may_suspend { pb.may_suspend = true; pb.has_coro = true }
         if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE || cl.invoke_mode == HIR_INVOKE_ONCE || !cl.is_send {
@@ -919,6 +958,9 @@ pub fn hir_emit_cbpir_with_options(hir: TypedHir, file_paths: DomainVec[String],
         vtable_by_key: DomainMap[String, u32].with_capacity(hir.impls.len() + 4),
         global_map: DomainVec[u32].with_capacity(hir.globals.len() + 4),
         closure_body_exprs: DomainMap[i64, u32].with_capacity(hir.closures.len() + 4),
+        closure_env_name_override: DomainMap[i64, String].with_capacity(hir.closures.len() + 4),
+        closure_fn_name_override: DomainMap[i64, String].with_capacity(hir.closures.len() + 4),
+        field_proj_ord: DomainMap[i64, u64].with_capacity(hir.field_projs.len() + 4),
         expr_in_template: DomainVec[bool].with_capacity(hir.exprs.len() + 1),
         closure_in_template: DomainVec[bool].with_capacity(hir.closures.len() + 1),
         lifted_in_template: DomainVec[bool].with_capacity(hir.funcs.len() + 1),
@@ -944,6 +986,9 @@ pub fn hir_emit_cbpir_with_options(hir: TypedHir, file_paths: DomainVec[String],
         ctx.vtable_by_key.drop()
         ctx.global_map.drop()
         ctx.closure_body_exprs.drop()
+        ctx.closure_env_name_override.drop()
+        ctx.closure_fn_name_override.drop()
+        ctx.field_proj_ord.drop()
         ctx.expr_in_template.drop()
         ctx.closure_in_template.drop()
         ctx.lifted_in_template.drop()
@@ -953,6 +998,7 @@ pub fn hir_emit_cbpir_with_options(hir: TypedHir, file_paths: DomainVec[String],
 
     let pkg_name_sym = ctx.pool.intern_sym_opt(hir.module.pkg_name)?
     h2c_precompute_template_masks(ctx)
+    h2c_precompute_closure_ordinals(ctx)
     h2c_emit_types_and_traits(mut ctx)?
     let entry_fn_id = h2c_emit_func_decls(mut ctx)?
     ctx.uses_suspend_closures = h2c_compute_uses_suspend_closures(ctx)
