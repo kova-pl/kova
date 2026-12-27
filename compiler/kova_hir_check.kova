@@ -4990,7 +4990,9 @@ fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
         let mut cells = c.cells
         for i in 0..n {
             if !repeat {
-                v = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(start) + i))?
+                let operand = c.hir.extra_u32.index_get(hir_i64(start) + i)
+                if operand == HIR_NONE { return Err("missing const aggregate operand") }
+                v = ct_expr(c, operand)?
                 if c.cells.index_get(1) != 0 { return Ok(0) }
             }
             let item = ct_copy(c, ct_member(c, e.type_id, i), v)?
@@ -5055,6 +5057,22 @@ fn ct_bind(c: CtFrame, id: PatId, v: i64) -> Result[void, String] {
         for i in 0..n {
             let sub = c.hir.extra_u32.index_get(hir_i64(p.data0) + i)
             ct_bind(c, sub, c.cells.index_get(v + i))?
+        }
+    } else if p.kind == HIR_PAT_STRUCT {
+        // Struct updates bind inherited fields from one evaluation of the base.
+        let n = ct_count(c, p.type_id)
+        let row = c.hir.pool.type_row(p.type_id)
+        if row.kind != HIR_TY_STRUCT || n < 0 || v < 4 || v > c.cells.len() - n {
+            return Err("invalid struct in const binding")
+        }
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        for i in 0..builtin.to[i64](p.flags) {
+            let at = hir_i64(p.data0) + 2 * i
+            let sym = c.hir.extra_u32.index_get(at)
+            let mut fi: i64 = 0
+            while fi < n && c.hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym != sym { fi += 1 }
+            if fi == n { return Err("unknown field in const binding") }
+            ct_bind(c, c.hir.extra_u32.index_get(at + 1), c.cells.index_get(v + fi))?
         }
     } else { return Err("unsupported pattern in const binding") }
     return Ok(void)

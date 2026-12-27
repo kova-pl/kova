@@ -1347,6 +1347,15 @@ set_tests_properties(kova_kov2099_iter_adapter_trace PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
+if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME kov2070_aggregate_construction
+        COMMAND "${Python3_EXECUTABLE}" -B tests/object_storage/test_kov2070.py)
+    set_tests_properties(kov2070_aggregate_construction PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+        TIMEOUT 300)
+endif()
+
 add_test(NAME kova_kov1959_dma_inflight_cancel
     COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1959_dma_transfer.py")
@@ -1479,6 +1488,14 @@ add_test(NAME kova_kov1981_first_party_newtype_derive_pilot
 set_tests_properties(kova_kov1981_first_party_newtype_derive_pilot PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
+add_test(NAME kova_rfc0033_derive_aspect_codec
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_rfc0033.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_rfc0033_derive_aspect_codec PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
 add_test(NAME kova_kov1791_1792_borrow_drop_runtime
@@ -1661,6 +1678,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2098_vec_into_iter_o1
         kova_kov2098_vec_into_iter_o1_sanitize
         kova_kov2099_iter_adapter_trace
+        kov2070_aggregate_construction
         kova_kov1959_dma_inflight_cancel
         kova_kov1959_dma_transfer_adapter
         kova_sim_bounded_conc_cancel_unit
@@ -1681,6 +1699,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2139_explicit_clone
         kova_kov1990_bounded_comptime_budget
         kova_kov1981_first_party_newtype_derive_pilot
+        kova_rfc0033_derive_aspect_codec
         kova_kov1791_1792_borrow_drop_runtime
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests

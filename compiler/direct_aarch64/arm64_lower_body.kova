@@ -30,7 +30,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_NEW, CBPIR_OP_TYPED_ALLOC,
     CBPIR_OP_DEFER, CBPIR_OP_TRY, CBPIR_OP_CATCH, CBPIR_OP_ORELSE, CBPIR_OP_WRAP, CBPIR_OP_ENUM_CTOR,
     CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_TY_OPT, CBPIR_TY_RES, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
-    CBPIR_TY_ARRAY, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_DYN, CBPIR_WRAP_OK, CBPIR_WRAP_ERR, CBPIR_WRAP_SOME, CBPIR_WRAP_NONE,
+    CBPIR_TY_VOID, CBPIR_TY_ARRAY, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_DYN, CBPIR_WRAP_OK, CBPIR_WRAP_ERR, CBPIR_WRAP_SOME, CBPIR_WRAP_NONE,
     CBPIR_PAT_SOME, CBPIR_PAT_NONE_OPT, CBPIR_PAT_ERR, CBPIR_PAT_OK, CBPIR_PAT_DEFAULT,
     CBPIR_PAT_NONE, CBPIR_PAT_VARIANT, CBPIR_PAT_ERRUNION,
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_FN_DPS_SRET, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A,
@@ -532,8 +532,6 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_AGGREGATE || op == CBPIR_OP_STRUCT_SPREAD {
         let al = cur.type_layout(ins.type_id)?
         let slot = fctx.ra.alloc_slot(al.size, al.align)
-        fctx.ra.zero_slot(fctx.code, slot, al.size)
-        initialize_niche_defaults(cur, unit, fctx, ins.type_id, slot)?
         let st = cur.type_row(ins.type_id)?
         if st.kind != CBPIR_TY_STRUCT {
             return Err(DirectError.Fallback("non-struct AGGREGATE"))
@@ -542,58 +540,26 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let fields = DomainVec[StructPhysicalField].with_capacity(flen)
         defer fields.drop()
         let _ = cur.struct_fields(ins.type_id, fields)?
-        let is_tagged = (ins.flags & CBPIR_IF_AUX_A) != 0
-        if is_tagged || op == CBPIR_OP_STRUCT_SPREAD {
-            let targs = DomainVec[TaggedArg].new()
-            defer targs.drop()
-            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
-            let mut i: i64 = 1
-            if !is_tagged && i < targs.len() && targs.index_get(i).tag == CBPIR_XTAG_VALUE {
-                let base = eval_val(cur, unit, fctx, targs.index_get(i).payload)?
-                store_value(cur, unit, fctx, base, ins.type_id, slot)?
-                i += 1
+        let indices = DomainVec[i64].with_capacity(fields.len())
+        let ids = DomainVec[u32].with_capacity(fields.len())
+        defer indices.drop()
+        defer ids.drop()
+        let base_id = cur.aggregate_operands(ins, fields, indices, ids)?
+        if base_id != CBPIR_NONE {
+            let base = eval_val(cur, unit, fctx, base_id)?
+            if base.type_id != ins.type_id { return Err(DirectError.InvalidCbpir("spread base type")) }
+            store_value(cur, unit, fctx, base, ins.type_id, slot)?
+        }
+        for i in 0..ids.len() {
+            let f = fields.index_get(indices.index_get(i))
+            if f.is_trap_message { return Err(DirectError.Fallback("native trap C string field access")) }
+            if ids.index_get(i) == CBPIR_NONE { continue }
+            let v = eval_val(cur, unit, fctx, ids.index_get(i))?
+            if let Operand.Void = v.op {
+                if !f.is_void && f.size > 0 { return Err(DirectError.InvalidCbpir("void aggregate operand")) }
+                continue
             }
-            while i + 1 < targs.len() {
-                let key_sym = targs.index_get(i).payload
-                let fv = eval_val(cur, unit, fctx, targs.index_get(i + 1).payload)?
-                for pi in 0..fields.len() {
-                    let fo = fields.index_get(pi)
-                    if cur.sym_eq_key_opt_eq(fo.name_sym, key_sym)? {
-                        if fo.is_trap_message {
-                            fctx.ra.release_op(fv.op)
-                            return Err(DirectError.Fallback("native trap C string field access"))
-                        }
-                        store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))?
-                        break
-                    }
-                }
-                fctx.ra.release_op(fv.op)
-                i += 2
-            }
-        } else {
-            let mut by_decl = DomainVec[i64].with_capacity(fields.len())
-            defer by_decl.drop()
-            for _ in 0..fields.len() { by_decl.push(-1) }
-            for pi in 0..fields.len() {
-                let di = fields.index_get(pi).decl_idx
-                if di >= 0 && di < by_decl.len() { by_decl.index_set(di, pi) }
-            }
-            let cnt = a64_u32_i64(ins.op1)
-            for fi in 0..cnt {
-                let vid = cur.extra_at(a64_u32_i64(ins.op0) + fi)?
-                let fv = eval_val(cur, unit, fctx, vid)?
-                if fi < 0 || fi >= by_decl.len() || by_decl.index_get(fi) < 0 {
-                    fctx.ra.release_op(fv.op)
-                    return Err(DirectError.InvalidCbpir("struct field not found"))
-                }
-                let fo = fields.index_get(by_decl.index_get(fi))
-                if fo.is_trap_message {
-                    fctx.ra.release_op(fv.op)
-                    return Err(DirectError.Fallback("native trap C string field access"))
-                }
-                store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))?
-                fctx.ra.release_op(fv.op)
-            }
+            store_value(cur, unit, fctx, v, f.type_id, slot + builtin.truncate[i32](f.offset))?
         }
         return Ok(EvalVal { op: Operand.Slot(slot, a64_i64_u32(al.size), false, false), type_id: ins.type_id })
     }
@@ -644,30 +610,51 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         let at = cur.type_row(ins.type_id)?
         let al = cur.type_layout(ins.type_id)?
-        let el = cur.type_layout(at.first)?
+        let el = cur.payload_layout(at.first, 0)?
         let stride = align_up(el.size, el.align)
+        let elem_type = cur.type_row(at.first)?
+        let repeated = op == CBPIR_OP_ARRAY_REPEAT
+        if (repeated && targs.len() != 2) ||
+           (!repeated && (targs.len() < 1 || (targs.len() - 1) * stride != al.size)) {
+            return Err(DirectError.InvalidCbpir("array length"))
+        }
         let slot = fctx.ra.alloc_slot(al.size, al.align)
-        if op == CBPIR_OP_ARRAY_REPEAT {
-            if targs.len() < 2 { return Err(DirectError.InvalidCbpir("missing repeated value")) }
-            let v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
-            if al.size > 0 {
-                store_value(cur, unit, fctx, v, at.first, slot)?
-                // Double the initialized prefix until it covers the array.
-                let mut filled = stride
-                while filled < al.size {
-                    let n = if filled > al.size - filled { al.size - filled } else { filled }
-                    fctx.ra.emit_memcpy_sp(fctx.code, slot + builtin.truncate[i32](filled), slot, n)
-                    filled += n
+        for i in 1..targs.len() {
+            let arg = targs.index_get(i)
+            if arg.tag != CBPIR_XTAG_VALUE || arg.payload == CBPIR_NONE {
+                return Err(DirectError.InvalidCbpir("missing array element"))
+            }
+            let ev = eval_val(cur, unit, fctx, arg.payload)?
+            let dest = slot + builtin.truncate[i32]((i - 1) * stride)
+            if elem_type.kind == CBPIR_TY_VOID {
+                let mut id = arg.payload
+                if a64_u32_i64(id) < fctx.result_to_inst.len() {
+                    let mapped = fctx.result_to_inst.index_get(a64_u32_i64(id))
+                    if mapped != CBPIR_NONE { id = mapped }
                 }
+                if id >= fctx.pod.insts_len { return Err(DirectError.InvalidCbpir("invalid void operand")) }
+                let src = cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(id))?
+                if src.opcode != CBPIR_OP_VOID_VAL && src.type_id != at.first {
+                    return Err(DirectError.InvalidCbpir("expected void array element"))
+                }
+                if al.size > 0 { fctx.ra.zero_slot(fctx.code, dest, el.size) }
+                fctx.ra.release_op(ev.op)
+            } else if repeated && al.size > 0 {
+                store_value(cur, unit, fctx, ev, at.first, slot)?
+            } else {
+                if al.size > 0 { fctx.ra.store_op_to_slot(fctx.code, ev.op, dest, el.size, el.is_float) }
+                fctx.ra.release_op(ev.op)
+            }
+        }
+        if repeated {
+            // Double the initialized prefix until it covers the array.
+            let mut filled = stride
+            while filled < al.size {
+                let n = if filled > al.size - filled { al.size - filled } else { filled }
+                fctx.ra.emit_memcpy_sp(fctx.code, slot + builtin.truncate[i32](filled), slot, n)
+                filled += n
             }
             return slot_val(cur, ins.type_id, slot)
-        }
-        let mut idx: i64 = 0
-        for i in 1..targs.len() {
-            let ev = eval_val(cur, unit, fctx, targs.index_get(i).payload)?
-            fctx.ra.store_op_to_slot(fctx.code, ev.op, slot + builtin.truncate[i32](idx * stride), el.size, el.is_float)
-            fctx.ra.release_op(ev.op)
-            idx += 1
         }
         return Ok(EvalVal { op: Operand.Slot(slot, a64_i64_u32(al.size), false, false), type_id: ins.type_id })
     }
@@ -1450,50 +1437,6 @@ fn store_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal
     return Ok(void)
 }
 
-fn initialize_niche_defaults(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
-                             tid: u32, s: i32) -> Result[void, DirectError] {
-    let t = cur.type_row(tid)?
-    if cur.niche_opt(tid) {
-        let none = wrap_value(cur, unit, fctx, tid, CBPIR_WRAP_NONE, empty_val())?
-        store_value(cur, unit, fctx, none, tid, s)?
-        return Ok(void)
-    }
-    if t.kind == CBPIR_TY_ARRAY {
-        let el = cur.type_layout(t.first)?
-        let stride = align_up(el.size, el.align)
-        if stride > 0 {
-            let tl = cur.type_layout(tid)?
-            for i in 0..(tl.size / stride) {
-                initialize_niche_defaults(cur, unit, fctx, t.first,
-                    s + builtin.truncate[i32](i * stride))?
-            }
-        }
-        return Ok(void)
-    }
-    if t.kind != CBPIR_TY_STRUCT { return Ok(void) }
-    let fields = DomainVec[StructPhysicalField].with_capacity(a64_u32_i64(t.extra_len))
-    defer fields.drop()
-    let _ = cur.struct_fields(tid, fields)?
-    for i in 0..fields.len() {
-        let field = fields.index_get(i)
-        if field.is_trap_message {
-            return Err(DirectError.Fallback("native trap C string field access"))
-        }
-        if cur.niche_opt(field.type_id) {
-            let none = wrap_value(cur, unit, fctx, field.type_id, CBPIR_WRAP_NONE, empty_val())?
-            store_value(cur, unit, fctx, none, field.type_id,
-                s + builtin.truncate[i32](field.offset))?
-        } else {
-            let ft = cur.type_row(field.type_id)?
-            if ft.kind == CBPIR_TY_STRUCT || ft.kind == CBPIR_TY_ARRAY {
-                initialize_niche_defaults(cur, unit, fctx, field.type_id,
-                    s + builtin.truncate[i32](field.offset))?
-            }
-        }
-    }
-    return Ok(void)
-}
-
 fn wrap_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
               tid: u32, kind: u32, val: EvalVal) -> Result[EvalVal, DirectError] {
     let t = cur.type_row(tid)?
@@ -1527,20 +1470,20 @@ fn lower_enum_ctor(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
     let l = cur.type_layout(ins.type_id)?
     let s = fctx.ra.alloc_slot(l.size, l.align)
     fctx.ra.zero_slot(fctx.code, s, l.size)
-    let mut tag: i64 = 0
-    if args.len() >= 3 {
-        let a = args.index_get(2)
-        if a.tag == CBPIR_XTAG_CONST {
-            tag = builtin.bitcast[i64]((cur.const_row(a.payload)?).bits_or_off)
-        } else if a.tag == CBPIR_XTAG_SYM {
-            let sym = cur.sym_str(a.payload)?
-            let name = sym.as_bytes()
-            for i in 0..name.len() {
-                let c = builtin.to[i64](name[i])
-                if c >= 48 && c <= 57 { tag = tag * 10 + c - 48 }
-            }
+    if args.len() < 3 || args.index_get(2).tag != CBPIR_XTAG_CONST {
+        return Err(DirectError.InvalidCbpir("missing enum tag"))
+    }
+    let tag = builtin.bitcast[i64]((cur.const_row(args.index_get(2).payload)?).bits_or_off)
+    let mut matched = false
+    for vi in 0..a64_u32_i64(t.extra_len) {
+        let variant = cur.variant_row(a64_u32_i64(t.extra_start) + vi)?
+        if a64_u32_i64(variant.tag) == tag && variant.name_sym == args.index_get(1).payload &&
+           a64_u32_i64(variant.params_len) == args.len() - 3 {
+            matched = true
+            break
         }
     }
+    if !matched { return Err(DirectError.InvalidCbpir("invalid enum variant or payload count")) }
     fctx.ra.store_op_to_slot(fctx.code, Operand.Imm(tag, a64_i64_u32(width), false), s, width, false)
     let mut pos = width
     for i in 3..args.len() {
