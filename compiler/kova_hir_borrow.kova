@@ -1766,6 +1766,10 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
         }
         i += 1
     }
+    check_closure_escape(hir, bs, val_e, span, "return")
+}
+
+fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String) {
     let cids = DomainVec[u32].with_capacity(4)
     defer cids.destroy()
     collect_closure_ids_for_expr_b(hir, bs, val_e, cids, 0)
@@ -1777,17 +1781,15 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
             let mut k: i64 = 0
             while k < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + k < hir.captures.len() {
                 let cap = hir.captures.index_get(hir_i64(ci.capture_start) + k)
-                if !cap.by_move && hir.pool.is_unique(cap.type_id) {
-                    hir.diags.error("E0713", span,
-                        "cannot return closure that borrows non-Copy `" +
-                        hir.pool.sym_text(cap.name_sym) +
-                        "`; capture it with `move` or keep the closure within the enclosing scope")
+                if hir_type_contains_borrowed_slice(hir, cap.type_id, 0) {
+                    hir.diags.error("E0712", span, "cannot " + action +
+                        " closure that captures a borrowed slice or reference from `" + hir.pool.sym_text(cap.name_sym) + "`")
                     return
                 }
-                if hir_type_contains_borrowed_slice(hir, cap.type_id, 0) {
-                    hir.diags.error("E0712", span,
-                        "cannot return closure that captures a borrowed slice or reference from `" +
-                        hir.pool.sym_text(cap.name_sym) + "`")
+                if !cap.by_move {
+                    let qualifier = if cap.is_unique { "non-Copy " } else { "" }
+                    hir.diags.error("E0713", span, "cannot " + action + " closure that borrows " + qualifier +
+                        "`" + hir.pool.sym_text(cap.name_sym) + "`; capture it explicitly with `move` or keep it within the enclosing scope")
                     return
                 }
                 if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() {
@@ -2757,7 +2759,8 @@ fn loaned_places_overlap(hir: TypedHir, bs: BorrowState, a: LoanedPlace, b: Loan
         } else if sa.kind == PROJ_DEREF && sb.kind == PROJ_DEREF {
             // Same deref step; continue comparing inner projections.
         } else {
-            return false
+            // Incomparable projection kinds do not prove disjointness.
+            return true
         }
         k += 1
     }
@@ -2787,66 +2790,53 @@ fn call_receiver_is_mut_self(hir: TypedHir, e: HirExpr) -> bool {
     return false
 }
 
+fn closure_conflicts_with_place(hir: TypedHir, bs: BorrowState, cid: u32, place: LoanedPlace,
+                                steps: DomainVec[HirPlaceStep], exclusive: bool, constructing: bool) -> bool {
+    if cid == HIR_NONE || hir_i64(cid) >= hir.closures.len() { return false }
+    let ci = hir.closures.index_get(hir_i64(cid))
+    for i in 0..hir_i64(ci.capture_len) {
+        let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        if cap.by_move {
+            if constructing && (exclusive || cap.is_unique || cap.copy_capability == HIR_COPY_UNKNOWN) &&
+               roots_alias_via_loans(hir, bs, cap.local_id, place.root_id) { return true }
+            continue
+        }
+        for j in 0..hir_i64(cap.place_len) {
+            let p = hir.capture_places.index_get(hir_i64(cap.place_start) + j)
+            if !exclusive && p.mode != HIR_CAPTURE_MUT && !type_contains_mut_slice(hir, p.type_id, 0) { continue }
+            let captured = append_capture_path(hir, p, steps)
+            if loaned_places_overlap(hir, bs, captured, place, steps) { return true }
+        }
+    }
+    return false
+}
+
 fn check_closure_against_loaned_places(hir: TypedHir, bs: BorrowState, span: AstSpan, cid: u32,
-                                       loaned: DomainVec[LoanedPlace]) -> void {
-    if cid == HIR_NONE { return }
-    let mut mi: i64 = 0
-    while mi < loaned.len() {
-        let loaned_lid = loaned.index_get(mi).root_id
-        let mut seen = false
-        let mut prev: i64 = 0
-        while prev < mi {
-            if loaned.index_get(prev).root_id == loaned_lid {
-                seen = true
-                break
-            }
-            prev += 1
+                                       loaned: DomainVec[LoanedPlace], steps: DomainVec[HirPlaceStep], constructing: bool) {
+    for i in 0..loaned.len() {
+        let place = loaned.index_get(i)
+        if hir_i64(place.root_id) >= hir.locals.len() { continue }
+        if closure_conflicts_with_place(hir, bs, cid, place, steps, true, constructing) {
+            let name = hir.pool.sym_text(hir.locals.index_get(hir_i64(place.root_id)).name_sym)
+            hir.diags.error("E0944", span, "`CALLBACK_ARGUMENT_LOAN` violation: callback captures `" + name +
+                "` while exclusively loaned as a `mut` argument; split the fields into disjoint places")
+            return
         }
-        if !seen && hir_i64(loaned_lid) < hir.locals.len() {
-            let (captured, _bm, _mv) = closure_captures_local(hir, bs, cid, loaned_lid)
-            if captured {
-                let lname = if hir_i64(loaned_lid) < hir.locals.len() {
-                    hir.pool.sym_text(hir.locals.index_get(hir_i64(loaned_lid)).name_sym)
-                } else { "value" }
-                hir.diags.error("E0944", span,
-                    "`CALLBACK_ARGUMENT_LOAN` violation: callback captures `" + lname +
-                    "` while it is exclusively loaned as `mut` argument in the same call")
-            }
-        }
-        mi += 1
     }
 }
 
 fn check_closure_against_shared_places(hir: TypedHir, bs: BorrowState, span: AstSpan, cid: u32,
                                        shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
-                                       skip_arg_idx: i64) -> void {
-    if cid == HIR_NONE { return }
-    let mut si: i64 = 0
-    while si < shared.len() {
-        if shared_args.index_get(si) == skip_arg_idx {
-            si += 1
-            continue
+                                       skip_arg_idx: i64, steps: DomainVec[HirPlaceStep], constructing: bool) {
+    for i in 0..shared.len() {
+        let place = shared.index_get(i)
+        if shared_args.index_get(i) == skip_arg_idx || hir_i64(place.root_id) >= hir.locals.len() { continue }
+        if closure_conflicts_with_place(hir, bs, cid, place, steps, false, constructing) {
+            let name = hir.pool.sym_text(hir.locals.index_get(hir_i64(place.root_id)).name_sym)
+            hir.diags.error("E0944", span, "`CALLBACK_ARGUMENT_LOAN` violation: callback cannot mutably capture or move `" +
+                name + "` while borrowed as a place argument; split the fields into disjoint places")
+            return
         }
-        let shared_lid = shared.index_get(si).root_id
-        let mut seen = false
-        let mut prev: i64 = 0
-        while prev < si {
-            if shared_args.index_get(prev) != skip_arg_idx && shared.index_get(prev).root_id == shared_lid {
-                seen = true
-                break
-            }
-            prev += 1
-        }
-        if !seen && hir_i64(shared_lid) < hir.locals.len() {
-            let (captured, by_mut, by_move) = closure_captures_local(hir, bs, cid, shared_lid)
-            if captured && (by_mut || by_move) {
-                let lname = hir.pool.sym_text(hir.locals.index_get(hir_i64(shared_lid)).name_sym)
-                hir.diags.error("E0944", span,
-                    "`CALLBACK_ARGUMENT_LOAN` violation: callback cannot mutably capture or move `" + lname +
-                    "` while it is borrowed as a place argument in the same call")
-            }
-        }
-        si += 1
     }
 }
 
@@ -3138,7 +3128,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
         }
         let mut nci: i64 = 0
         while nci < ncids.len() {
-            check_closure_against_shared_places(hir, bs, call_span, ncids.index_get(nci), shared, shared_args, skip_arg_idx)
+            check_closure_against_shared_places(hir, bs, call_span, ncids.index_get(nci), shared, shared_args, skip_arg_idx, steps, false)
             nci += 1
         }
         return
@@ -3270,7 +3260,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
             collect_closure_ids_for_expr_b(hir, bs, arg_e, fcids, 0)
             let mut fci: i64 = 0
             while fci < fcids.len() {
-                check_closure_against_shared_places(hir, bs, call_span, fcids.index_get(fci), shared, shared_args, skip_arg_idx)
+                check_closure_against_shared_places(hir, bs, call_span, fcids.index_get(fci), shared, shared_args, skip_arg_idx, steps, false)
                 fci += 1
             }
         }
@@ -3282,7 +3272,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
     }
     if e.kind == HIR_EXPR_CLOSURE {
         if !skip_self_flags && e.data0 != HIR_NONE {
-            check_closure_against_shared_places(hir, bs, call_span, e.data0, shared, shared_args, skip_arg_idx)
+            check_closure_against_shared_places(hir, bs, call_span, e.data0, shared, shared_args, skip_arg_idx, steps, true)
         }
         return
     }
@@ -3777,42 +3767,24 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
     let mut ci_idx: i64 = 0
     while ci_idx < cids.len() {
         let cid = cids.index_get(ci_idx)
+        let mut constructing = false
+        for arg in 0..a_len {
+            let aid = hir.extra_u32.index_get(a_start + arg)
+            if aid == HIR_NONE { continue }
+            let ae = hir.exprs.index_get(hir_i64(aid))
+            if ae.kind == HIR_EXPR_CLOSURE && ae.data0 == cid { constructing = true }
+        }
         if loaned.len() > 0 {
-            check_closure_against_loaned_places(hir, bs, e.span, cid, loaned)
+            check_closure_against_loaned_places(hir, bs, e.span, cid, loaned, steps, constructing)
         }
         if shared.len() > 0 {
-            check_closure_against_shared_places(hir, bs, e.span, cid, shared, shared_args, -1)
+            check_closure_against_shared_places(hir, bs, e.span, cid, shared, shared_args, -1, steps, constructing)
         }
         if shared_slices.len() > 0 {
-            check_closure_against_shared_places(hir, bs, e.span, cid, shared_slices, shared_slice_args, -1)
+            check_closure_against_shared_places(hir, bs, e.span, cid, shared_slices, shared_slice_args, -1, steps, constructing)
         }
         ci_idx += 1
     }
-}
-
-fn closure_captures_local(hir: TypedHir, bs: BorrowState, closure_id: u32, target_lid: LocalId) -> (bool, bool, bool) {
-    // Returns (captured, by_mut, is_consumed_or_move)
-    if closure_id == HIR_NONE || target_lid == HIR_NONE { return (false, false, false) }
-    if hir_i64(closure_id) >= hir.closures.len() { return (false, false, false) }
-    let ci = hir.closures.index_get(hir_i64(closure_id))
-    let mut found = false
-    let mut any_mut = false
-    let mut any_move = false
-    let mut i: i64 = 0
-    while i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + i < hir.captures.len() {
-        let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
-        if roots_alias_via_loans(hir, bs, cap.local_id, target_lid) {
-            found = true
-            if cap.by_mut || type_contains_mut_slice(hir, cap.type_id, 0) {
-                any_mut = true
-            }
-            if cap.by_move || cap.is_consumed {
-                any_move = true
-            }
-        }
-        i += 1
-    }
-    return (found, any_mut, any_move)
 }
 
 fn clone_own_states(src: DomainVec[u8]) -> DomainVec[u8] {
@@ -4624,15 +4596,19 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             })
         }
         // `CALLBACK_ARGUMENT_LOAN` check for `Field.read(root, cb)` and `Field.write(root, cb)`!
-        if (fop == HIR_FOP_READ || fop == HIR_FOP_WRITE) && root_row.kind == HIR_EXPR_LOCAL && arg_e != HIR_NONE {
-            let root_lid = root_row.data0
+        if (fop == HIR_FOP_READ || fop == HIR_FOP_WRITE) && arg_e != HIR_NONE {
+            let paths = DomainVec[HirPlaceStep].with_capacity(4)
+            defer paths.destroy()
+            let root_lid = extract_place_path(hir, expr_id, paths)
+            let place = LoanedPlace { root_id: root_lid, step_start: 0, step_len: paths.len() }
             let fop_cids = DomainVec[u32].with_capacity(2)
             defer fop_cids.destroy()
             collect_closure_ids_for_expr_b(hir, bs, arg_e, fop_cids, 0)
             let mut fci: i64 = 0
             while fci < fop_cids.len() {
-                let (captured, by_mut, by_move) = closure_captures_local(hir, bs, fop_cids.index_get(fci), root_lid)
-                if captured && (by_mut || by_move || fop == HIR_FOP_WRITE) {
+                if hir_i64(root_lid) < hir.locals.len() && closure_conflicts_with_place(hir, bs,
+                    fop_cids.index_get(fci), place, paths, fop == HIR_FOP_WRITE,
+                    hir.exprs.index_get(hir_i64(arg_e)).kind == HIR_EXPR_CLOSURE) {
                     let rname = hir.pool.sym_text(hir.locals.index_get(hir_i64(root_lid)).name_sym)
                     hir.diags.error("E0944", e.span,
                         "`CALLBACK_ARGUMENT_LOAN` violation: callback cannot capture `" + rname +
@@ -4674,6 +4650,16 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
             bs = borrow_check_expr(hir, bs, ae_id, consume)
+            if ae_id != HIR_NONE && hir.pool.is_callable(hir.exprs.index_get(hir_i64(ae_id)).type_id) {
+                let param = call_arg_param_type(hir, e, i)
+                let scoped = param != HIR_NONE && hir_type_contains_scoped_fn(hir, param, 0)
+                let task = str_eq(callee_name, "$spawn") || str_eq(callee_name, "spawn") ||
+                    contains(callee_name, ".spawn")
+                let retains = hir.pool.is_callable(e.type_id) ||
+                    ((e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+                     hir_i64(e.data0) < hir.funcs.len() && hir.funcs.index_get(hir_i64(e.data0)).is_extern)
+                if !scoped && (task || retains) { check_closure_escape(hir, bs, ae_id, e.span, "transfer") }
+            }
             let mut mutates_arg = (i == 0 && (mut_self || builtin_mut_recv))
             if !mutates_arg && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                hir_type_contains_mut_slice(hir, e.type_id) &&
@@ -5410,6 +5396,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 hir.diags.error("E0981", st.span, "thread-local address cannot escape into global or struct field")
             }
             let lhs_root = peel_place_root_local(hir, lhs_e)
+            if lhs.kind == HIR_EXPR_GLOBAL || (lhs.kind != HIR_EXPR_LOCAL &&
+               (lhs_root == HIR_NONE || bs.is_borrowed_param(lhs_root))) {
+                check_closure_escape(hir, bs, rhs_e, st.span, "store")
+            }
             if lhs_root != HIR_NONE {
                 bs_record_local_closures_from_expr(hir, bs, lhs_root, rhs_e)
                 if lhs.kind == HIR_EXPR_LOCAL ||
