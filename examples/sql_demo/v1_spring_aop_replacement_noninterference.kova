@@ -1,0 +1,198 @@
+package sql_demo.v1_spring_aop_replacement_noninterference
+
+import std.collections.{Vec}
+import std.derive
+import std.http.middleware.{auth, post, rate_limit}
+
+// KOV-2029 executable twin of examples/sql_demo/v1_spring_aop_replacement.kova.
+//
+// The original example's pure-Kova SQL engine still calls retired std APIs on
+// this baseline (`Bytes.create`, `Bytes.owned_with_capacity`,
+// `Vec.try_owned_with_capacity`), so it cannot compile here and the
+// non-interference controls below cannot execute it. This twin keeps the exact
+// annotation surface and admission/transaction/retry contract of the original
+// while staying self-contained. Middleware annotations are passive metadata:
+// tests assert the annotation block matches the original example, that only
+// marked regions are ever mutated, and that they imply no auth or proxy
+// dependencies.
+//
+// BEGIN-ANNOTATIONS
+@post("/orders")
+@auth(role: "member")
+@rate_limit(rps: 500)
+// END-ANNOTATIONS
+fn create_order(store: OrderStore, tenant: i64) -> OrderStore {
+    return insert_order(store, tenant)
+}
+
+struct OrderStore {
+    pub committed: i64,
+    pub rolled_back: i64,
+    pub attempts: i64,
+}
+
+struct SqlRowField {
+    pub name: String,
+    pub nullable: bool,
+}
+
+enum ScanErr {
+    IndexOutOfBounds,
+    MissingColumn(String),
+    AmbiguousColumn(String),
+    NullValue,
+    TypeMismatch,
+    InvalidValue,
+}
+
+enum SqlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+trait SqlScanner {
+    fn scan_value(value: SqlValue) -> Result[Self, ScanErr]
+}
+
+impl SqlScanner for i64 {
+    pub fn scan_value(value: SqlValue) -> Result[i64, ScanErr] {
+        return match value {
+            SqlValue.Int(n) => Ok(n),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl SqlScanner for String {
+    pub fn scan_value(value: SqlValue) -> Result[String, ScanErr] {
+        return match value {
+            SqlValue.Text(s) => Ok(s),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+trait SqlRowModel {
+    fn sql_fields(mut fields: Vec[SqlRowField]) -> void
+    fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[Self, ScanErr]
+}
+
+@annotation(targets: [.fn])
+struct audit_tag {
+    pub note: String = ""
+}
+
+fn load_tenant(attempt: i64) -> Result[i64, i64] {
+    if attempt < 1 { return Err(11) }
+    return Ok(7)
+}
+
+// BEGIN-CUSTOM-ANNOTATION
+@audit_tag(note: "load-order marker only")
+// END-CUSTOM-ANNOTATION
+fn marker_anchor() -> i64 {
+    return 7
+}
+
+// BEGIN-SQL-ANNOTATION
+@derive(SqlRow)
+struct OrderRow {
+    pub tenant: i64,
+    // BEGIN-SQL-COLUMN-ANNOTATION
+    @sql(column: "tenant_id")
+    // END-SQL-COLUMN-ANNOTATION
+    pub note: String = "pending",
+}
+// END-SQL-ANNOTATION
+
+fn order_columns() -> String {
+    let mut fields = Vec[SqlRowField].new()
+    defer fields.drop()
+    OrderRow.sql_fields(mut fields)
+    let mut out = ""
+    let mut i = 0
+    while i < fields.len() {
+        if i == 0 { out = fields.index_get(i).name } else { out = out + "," + fields.index_get(i).name }
+        i += 1
+    }
+    return out
+}
+
+fn renamed_columns(renamed: bool) -> String {
+    if renamed { return "tenant,renamed_id" }
+    return order_columns()
+}
+
+fn retry_plan[T](attempts: i64, f: fn(i64) -> Result[T, i64]) -> Result[T, i64] {
+    let mut attempt = 0
+    let mut last = 0
+    while attempt < attempts {
+        match f(attempt) {
+            Ok(value) => return Ok(value),
+            Err(error) => { last = error },
+        }
+        attempt += 1
+    }
+    return Err(last)
+}
+
+fn reject_permission() -> i64 { return 403 }
+fn reject_budget() -> i64 { return 429 }
+
+// Explicit admission order: path, method, permission, budget. Failure order
+// and permission outcomes come from this code, never from @auth/@rate_limit.
+fn route_orders(method: String, path: String, role: String, remaining: i64) -> i64 {
+    if path != "/orders" { return 404 }
+    if method != "POST" { return 405 }
+    if role != "member" { return reject_permission() }
+    if remaining < 1 { return reject_budget() }
+    return 200
+}
+
+fn insert_order(store: OrderStore, tenant: i64) -> OrderStore {
+    return OrderStore {
+        committed: store.committed + 1,
+        rolled_back: store.rolled_back,
+        attempts: store.attempts + 1,
+    }
+}
+
+fn reject_order(store: OrderStore, tenant: i64) -> OrderStore {
+    return OrderStore {
+        committed: store.committed,
+        rolled_back: store.rolled_back + 1,
+        attempts: store.attempts + 1,
+    }
+}
+
+fn run_order(store: OrderStore, role: String, tenant: i64) -> OrderStore {
+    let admitted = route_orders("POST", "/orders", role, 2)
+    if admitted != 200 { return store }
+    let retried = retry_plan[i64](2, load_tenant) catch { return store }
+    if retried != 7 { assert_msg(false, "retry plan failed") }
+    let anchored = marker_anchor()
+    return create_order(store, tenant + anchored - 7)
+}
+
+fn main() -> i64 {
+    let empty = OrderStore { committed: 0, rolled_back: 0, attempts: 0 }
+    let s1 = route_orders("POST", "/missing", "member", 2)
+    let s2 = route_orders("GET", "/orders", "member", 2)
+    let s3 = route_orders("POST", "/orders", "guest", 2)
+    let s4 = route_orders("POST", "/orders", "member", 0)
+    let s5 = route_orders("POST", "/orders", "member", 2)
+    let s6 = route_orders("POST", "/orders", "guest", 0)
+    let renamed = renamed_columns(false)
+    if s5 != 200 { assert_msg(false, "admission failed") }
+
+    let member = run_order(empty, "member", 7)
+    let guest = run_order(empty, "guest", 7)
+    let pending = reject_order(empty, 9)
+    println(f"admit={s1}/{s2}/{s3}/{s4}/{s5}/{s6} member={member.committed}/{member.rolled_back}/{member.attempts} guest={guest.committed}/{guest.rolled_back}/{guest.attempts} reject={pending.committed}/{pending.rolled_back}/{pending.attempts} sql={renamed}")
+    return 0
+}

@@ -218,7 +218,7 @@ class UiNightlyRegressionTests(unittest.TestCase):
             "\n"
             "fn decode_source(src: BindingSource) -> i64 {\n"
             "    return match src {\n"
-            "        .Selected(sel, key) => sel * 100 + key,\n"
+            "        .Selected { selector: sel, key } => sel * 100 + key,\n"
             "    }\n"
             "}\n"
             "\n"
