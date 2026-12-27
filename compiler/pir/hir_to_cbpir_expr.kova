@@ -88,11 +88,21 @@ import stage1.pir.hir_to_cbpir_stmt.{
 import stage1.pir.hir_to_cbpir_match.{h2c_emit_int128_const, h2c_lower_int_literal, h2c_lower_complex_if_let, h2c_lower_complex_match, h2c_pat_is_complex}
 
 fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
-    if depth > 24 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    if depth > 24 { return true }
     let e = hir.exprs.index_get(hir_i64(eid))
+    // Known non-exiting leaf kinds.
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR ||
+       e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_BOOL || e.kind == HIR_EXPR_VOID ||
+       e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_FN_REF ||
+       e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_GHOST ||
+       e.kind == HIR_EXPR_ERROR {
+        return false
+    }
     if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE ||
        e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_IF || e.kind == HIR_EXPR_MATCH ||
-       e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+       e.kind == HIR_EXPR_SELECT || e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH ||
+       e.kind == HIR_EXPR_SUSPEND {
         return true
     }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
@@ -112,7 +122,7 @@ fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
         }
         return false
     }
-    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TEMPLATE {
         if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
             return h2c_expr_may_branch_exit(hir, e.data2, depth + 1)
         }
@@ -123,10 +133,21 @@ fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
         }
         return false
     }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data2 <= 1 {
+            return h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            if h2c_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
     if e.kind == HIR_EXPR_BINARY {
         return h2c_expr_may_branch_exit(hir, e.data1, depth + 1) || h2c_expr_may_branch_exit(hir, e.data2, depth + 1)
     }
-    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_ENUM_CTOR {
+    if e.kind == HIR_EXPR_UNARY {
         return h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
     }
     if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_NEW {
@@ -135,7 +156,8 @@ fn h2c_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
     if e.kind == HIR_EXPR_INDEX {
         return h2c_expr_may_branch_exit(hir, e.data0, depth + 1) || h2c_expr_may_branch_exit(hir, e.data1, depth + 1)
     }
-    return false
+    // Fail closed for any unhandled/future expression kind so destructors cannot leak.
+    return true
 }
 
 fn h2c_try_arm_move_source(ctx: H2cCtx, expr_id: u32) -> (bool, u32, AstSpan) {

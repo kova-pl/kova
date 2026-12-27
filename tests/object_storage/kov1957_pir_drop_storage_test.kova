@@ -595,6 +595,11 @@ struct Pair {
     second: Tracked,
 }
 
+struct LabeledTracked {
+    first: Tracked,
+    label: String,
+}
+
 fn consume_tracked(move t: Tracked) {
     let _ = t
 }
@@ -605,6 +610,11 @@ fn make_tracked_ok(id: i64, log: DomainVec[i64]) -> Result[Tracked, i64] {
 }
 
 fn make_tracked_err(code: i64, log: DomainVec[i64]) -> Result[Tracked, i64] {
+    log.push(code)
+    return Err(code)
+}
+
+fn make_err_i64(code: i64, log: DomainVec[i64]) -> Result[i64, i64] {
     log.push(code)
     return Err(code)
 }
@@ -646,6 +656,14 @@ fn run_partial_init_failure(log: DomainVec[i64]) -> Result[Pair, i64] {
         second: make_tracked_err(20, log)?,
     }
     return Ok(p)
+}
+
+fn run_partial_init_template_failure(log: DomainVec[i64]) -> Result[LabeledTracked, i64] {
+    let item = LabeledTracked {
+        first: make_tracked_ok(11, log)?,
+        label: f"prefix-{make_err_i64(25, log)?}",
+    }
+    return Ok(item)
 }
 
 fn run_partial_move_scope(log: DomainVec[i64]) {
@@ -746,6 +764,19 @@ fn test_runtime_and_pir_partial_init_move_early_return() {
     assert_eq(log_init.index_get(0), 10)
     assert_eq(log_init.index_get(1), 20)
     assert_eq(log_init.index_get(2), -10)
+
+    // 6a2. Partial initialization failure inside an interpolated template string drops
+    // already-constructed earlier field once (regression for HIR_EXPR_TEMPLATE traversal).
+    let log_tmpl = DomainVec[i64].with_capacity(8)
+    defer log_tmpl.drop()
+    match run_partial_init_template_failure(log_tmpl) {
+        Ok(_item) => { assert_msg(false, "expected partial init template failure") },
+        Err(code) => { assert_eq(code, 25) },
+    }
+    assert_eq(log_tmpl.len(), 3)
+    assert_eq(log_tmpl.index_get(0), 11)
+    assert_eq(log_tmpl.index_get(1), 25)
+    assert_eq(log_tmpl.index_get(2), -11)
 
     // 6b. Partial move disarms moved field while keeping unmoved sibling obligation.
     let log_move = DomainVec[i64].with_capacity(8)

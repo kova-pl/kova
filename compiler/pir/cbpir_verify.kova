@@ -636,6 +636,12 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
     }
 
     // 6. Validate every Pod: blocks, instructions, closure env ABI, defer/cleanup balance, suspend consistency.
+    let seen_dead = DomainSet[u32].create()
+    let seen_free = DomainSet[u32].create()
+    let seen_free_raw = DomainSet[u32].create()
+    defer seen_dead.drop()
+    defer seen_free.drop()
+    defer seen_free_raw.drop()
     let mut pi: i64 = 0
     while pi < pod_count {
         let pod = cbpir_read_pod(blob, ver_u32(pi)) catch err {
@@ -671,6 +677,9 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
             if blk.tail_inst != CBPIR_NONE && ver_i64(blk.tail_inst) >= p_insts_len {
                 rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " block " + fmt_i64(bi) + " tail_inst out of pod inst range")
             }
+            if !seen_dead.is_empty() { seen_dead.clear() }
+            if !seen_free.is_empty() { seen_free.clear() }
+            if !seen_free_raw.is_empty() { seen_free_raw.clear() }
             let mut k: i64 = 0
             while k < ver_i64(blk.insts_len) {
                 let iid = cbpir_read_extra_u32(blob, ver_u32(ver_i64(blk.insts_start) + k)) catch { CBPIR_NONE }
@@ -681,32 +690,18 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
                         k += 1
                         continue
                     }
-                    let is_cur_dead = current.opcode == CBPIR_OP_NOP && (current.flags & CBPIR_IF_AUX_A) != 0
-                    let is_cur_free = current.opcode == CBPIR_OP_BOX_OP && current.op2 == CBPIR_BOX_FREE
-                    if is_cur_dead || is_cur_free {
-                        let cur_val = if is_cur_dead {
-                            current.op0
-                        } else {
-                            ver_box_free_val_id(blob, current.op0, current.op1, ext_count)
+                    if current.opcode == CBPIR_OP_NOP && (current.flags & CBPIR_IF_AUX_A) != 0 {
+                        if current.op0 != CBPIR_NONE && !seen_dead.insert(current.op0) {
+                            rep = ver_add_err(rep, "cbpir_verify: duplicate storage.dead in block " + fmt_i64(bi))
                         }
-                        let mut prior: i64 = 0
-                        while prior < k {
-                            let prev_id = cbpir_read_extra_u32(blob, ver_u32(ver_i64(blk.insts_start) + prior)) catch { CBPIR_NONE }
-                            prior += 1
-                            if prev_id == CBPIR_NONE || ver_i64(prev_id) >= p_insts_len { continue }
-                            let prev = cbpir_read_inst(blob, ver_u32(p_insts_start + ver_i64(prev_id))) catch { continue }
-                            if is_cur_dead && prev.opcode == CBPIR_OP_NOP && (prev.flags & CBPIR_IF_AUX_A) != 0 {
-                                if cur_val != CBPIR_NONE && prev.op0 == cur_val {
-                                    rep = ver_add_err(rep, "cbpir_verify: duplicate storage.dead in block " + fmt_i64(bi))
-                                    break
-                                }
-                            } else if is_cur_free && prev.opcode == CBPIR_OP_BOX_OP && prev.op2 == CBPIR_BOX_FREE {
-                                let prev_val = ver_box_free_val_id(blob, prev.op0, prev.op1, ext_count)
-                                if (cur_val != CBPIR_NONE && prev_val == cur_val) || (cur_val == CBPIR_NONE && prev.op0 == current.op0) {
-                                    rep = ver_add_err(rep, "cbpir_verify: duplicate box.free in block " + fmt_i64(bi))
-                                    break
-                                }
+                    } else if current.opcode == CBPIR_OP_BOX_OP && current.op2 == CBPIR_BOX_FREE {
+                        let cur_val = ver_box_free_val_id(blob, current.op0, current.op1, ext_count)
+                        if cur_val != CBPIR_NONE {
+                            if !seen_free.insert(cur_val) {
+                                rep = ver_add_err(rep, "cbpir_verify: duplicate box.free in block " + fmt_i64(bi))
                             }
+                        } else if !seen_free_raw.insert(current.op0) {
+                            rep = ver_add_err(rep, "cbpir_verify: duplicate box.free in block " + fmt_i64(bi))
                         }
                     }
                 }
