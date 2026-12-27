@@ -1,0 +1,520 @@
+//! KOV-2000 ([P0 · 163]): Control-flow invalidation & borrow witness conformance
+//! suite + internal cost benchmark over `stage1.hir_facts.lifetime_flow`.
+package kov2000_lifetime_flow_witness_test
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.function_snapshot.{HirSourceBlock}
+import stage1.hir_facts.lifetime_flow.{
+    HIR_EXIT_CANCEL, HIR_EXIT_CLEANUP, HIR_EXIT_EARLY_RETURN,
+    HIR_FLOW_BUDGET_EXHAUSTED, HIR_FLOW_INVALID_CFG, HIR_FLOW_OK,
+    HIR_FLOW_UNKNOWN_WRITE, HIR_FLOW_UNREACHABLE, HIR_RESOURCE_WITNESS_BYTES,
+    HirLifetimeEvent, HirLoan, HirResourceEvent, HirResourceQuery,
+    check_live_loans, resource_flow,
+}
+
+fn push_linear_cfg(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64], n: i64) {
+    for i in 0..n {
+        if i + 1 < n {
+            edges.push(i + 1)
+            blocks.push(HirSourceBlock { successor_end: edges.len() })
+        } else {
+            blocks.push(HirSourceBlock { successor_end: edges.len() })
+        }
+    }
+}
+
+fn push_diamond_cfg(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]) {
+    // 0 -> {1, 2}, 1 -> 3, 2 -> 3, 3 (exit)
+    edges.push(1)
+    edges.push(2)
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    edges.push(3)
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    edges.push(3)
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    blocks.push(HirSourceBlock { successor_end: 4 })
+}
+
+// 1. May-origin union vs must-guaranteed intersection across branches.
+fn test_may_union_vs_must_intersection() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirResourceEvent].new()
+    let origins = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer origins.drop()
+
+    push_diamond_cfg(blocks, edges)
+    // Distinct creations on arms 1 and 2 -> union = {1, 2}, must_valid = true, must_origin = -1.
+    events.push(HirResourceEvent {})
+    events.push(HirResourceEvent { slot: 1, create: true })
+    events.push(HirResourceEvent { slot: 1, create: true })
+    events.push(HirResourceEvent {})
+
+    let q = HirResourceQuery { slot: 1, target: 3 }
+    let both = resource_flow(blocks, edges, events, q, origins)
+    assert(both.complete)
+    assert(both.must_valid)
+    assert_eq(both.must_origin, -1)
+    assert_eq(origins.len(), 2)
+    assert_eq(origins.index_get(0), 1)
+    assert_eq(origins.index_get(1), 2)
+    assert(both.peak_states >= 4)
+    assert_eq(both.peak_bytes, both.peak_states * HIR_RESOURCE_WITNESS_BYTES)
+
+    // Shared creation at 0, copy_read on arm 1, idle on arm 2 -> union = {0}, must_origin = 0.
+    let _e0 = events.set(0, HirResourceEvent { slot: 1, create: true })
+    let _e1 = events.set(1, HirResourceEvent { slot: 1, copy_read: true })
+    let _e2 = events.set(2, HirResourceEvent {})
+    let shared = resource_flow(blocks, edges, events, q, origins)
+    assert(shared.complete)
+    assert(shared.must_valid)
+    assert_eq(shared.must_origin, 0)
+    assert_eq(origins.len(), 1)
+    assert_eq(origins.index_get(0), 0)
+    assert_eq(shared.failure.creation, 0)
+    assert_eq(shared.failure.invalidation, -1)
+    assert_eq(shared.failure.reuse, 3)
+
+    // Arm 1 moves whole value, arm 2 retains -> may_origins = {0}, must_valid = false.
+    let _m1 = events.set(1, HirResourceEvent { slot: 1, consume: true })
+    let partial = resource_flow(blocks, edges, events, q, origins)
+    assert(partial.complete)
+    assert(!partial.must_valid)
+    assert_eq(partial.must_origin, -1)
+    assert_eq(origins.len(), 1)
+    assert_eq(origins.index_get(0), 0)
+    assert_eq(partial.failure.creation, 0)
+    assert_eq(partial.failure.invalidation, 1)
+    assert_eq(partial.failure.reuse, 3)
+}
+
+// 2. Budget exhaustion returns conservative Unknown (never falsely proven valid).
+fn test_budget_exhaustion_conservative_unknown() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirResourceEvent].new()
+    let origins = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer origins.drop()
+
+    push_diamond_cfg(blocks, edges)
+    events.push(HirResourceEvent { slot: 1, create: true })
+    events.push(HirResourceEvent {})
+    events.push(HirResourceEvent { slot: 1, consume: true })
+    events.push(HirResourceEvent {})
+
+    // Budget too small to explore arm 2's invalidation -> MUST return Unknown, NOT must_valid!
+    let exhausted = resource_flow(blocks, edges, events,
+        HirResourceQuery { slot: 1, target: 3, budget: 4 }, origins)
+    assert(!exhausted.complete)
+    assert(!exhausted.must_valid)
+    assert_eq(exhausted.must_origin, -1)
+    assert(exhausted.budget_exhausted)
+    assert_eq(exhausted.unknown_reason, HIR_FLOW_BUDGET_EXHAUSTED)
+    assert_eq(exhausted.steps, 4)
+    assert(exhausted.peak_states >= 1)
+    assert_eq(exhausted.peak_bytes, exhausted.peak_states * HIR_RESOURCE_WITNESS_BYTES)
+
+    // Invalid CFG and unreachable target also fail conservatively.
+    let bad = resource_flow(blocks, edges, events, HirResourceQuery { slot: -1, target: 3 }, origins)
+    assert(!bad.complete)
+    assert(!bad.must_valid)
+    assert_eq(bad.unknown_reason, HIR_FLOW_INVALID_CFG)
+}
+
+// 3. R18 (KOV-2081): Guard-failure fallthrough vs arm-hit consumption.
+fn test_guard_failure_vs_arm_hit_consumption() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirResourceEvent].new()
+    let origins = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer origins.drop()
+
+    // 0 (create) -> 1 (guard test) -> {2 (arm-hit consume field 0), 3 (guard fail fallthrough -> arm 2)}
+    // 2 -> 4 (post-arm-hit target), 3 -> 5 (post-guard-fail target)
+    edges.push(1)
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    edges.push(2)
+    edges.push(3)
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    edges.push(4)
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    edges.push(5)
+    blocks.push(HirSourceBlock { successor_end: 5 })
+    blocks.push(HirSourceBlock { successor_end: 5 })
+    blocks.push(HirSourceBlock { successor_end: 5 })
+
+    events.push(HirResourceEvent { slot: 1, create: true })
+    events.push(HirResourceEvent { slot: 1, copy_read: true })
+    events.push(HirResourceEvent { slot: 1, field: 0, consume: true })
+    events.push(HirResourceEvent { slot: 1, guard_fail: true })
+    events.push(HirResourceEvent {})
+    events.push(HirResourceEvent {})
+
+    // On guard-fail fallthrough (target 5): original value remains fully valid with guard witness!
+    let guard_res = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: -1, target: 5 }, origins)
+    assert(guard_res.complete)
+    assert(guard_res.must_valid)
+    assert_eq(guard_res.must_origin, 0)
+    assert_eq(guard_res.failure.guard_fallthrough, 3)
+    assert_eq(guard_res.failure.invalidation, -1)
+
+    // On arm-hit partial move (target 4): whole read rejected, moved field 0 rejected, sibling field 1 valid!
+    let hit_whole = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: -1, target: 4 }, origins)
+    assert(hit_whole.complete)
+    assert(!hit_whole.must_valid)
+    assert_eq(hit_whole.failure.creation, 0)
+    assert_eq(hit_whole.failure.invalidation, 2)
+    assert_eq(hit_whole.failure.moved_field, 0)
+    assert_eq(hit_whole.failure.reuse, 4)
+
+    let hit_sibling = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: 1, target: 4 }, origins)
+    assert(hit_sibling.complete)
+    assert(hit_sibling.must_valid)
+    assert_eq(hit_sibling.must_origin, 0)
+}
+
+// 4. R25 (KOV-2142): Branch-move vs branch-retain merge, field reinit, Copy read,
+// and old projection never resurrecting on same-place rebind (including in a loop).
+fn test_branch_move_reinit_copy_and_no_resurrection() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirResourceEvent].new()
+    let origins = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer origins.drop()
+
+    // 0 (create) -> {1 (move field 0), 2 (retain + copy_read)} -> 3 (join) -> 4 (reinit field 0) -> 5 (use)
+    edges.push(1)
+    edges.push(2)
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    edges.push(3)
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    edges.push(3)
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    edges.push(4)
+    blocks.push(HirSourceBlock { successor_end: 5 })
+    edges.push(5)
+    blocks.push(HirSourceBlock { successor_end: 6 })
+    blocks.push(HirSourceBlock { successor_end: 6 })
+
+    events.push(HirResourceEvent { slot: 1, create: true })
+    events.push(HirResourceEvent { slot: 1, field: 0, consume: true })
+    events.push(HirResourceEvent { slot: 1, copy_read: true })
+    events.push(HirResourceEvent {})
+    events.push(HirResourceEvent { slot: 1, field: 0, create: true })
+    events.push(HirResourceEvent {})
+
+    // At join (block 3): whole read FORBIDDEN, unmoved field 1 ALLOWED.
+    let at_join = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: -1, target: 3 }, origins)
+    assert(at_join.complete)
+    assert(!at_join.must_valid)
+    assert_eq(at_join.failure.invalidation, 1)
+    assert_eq(at_join.failure.moved_field, 0)
+    assert_eq(at_join.failure.moved_mask, 1)
+
+    let join_f1 = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: 1, target: 3 }, origins)
+    assert(join_f1.complete)
+    assert(join_f1.must_valid)
+
+    // After reinitializing field 0 (block 4): whole read at block 5 RESTORED!
+    let after_reinit = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: -1, target: 5 }, origins)
+    assert(after_reinit.complete)
+    assert(after_reinit.must_valid)
+    assert_eq(after_reinit.must_origin, 0)
+
+    // If BOTH field 0 and field 1 are moved (at blocks 1 and 3), reinit of only field 0 is NOT enough!
+    let _m3 = events.set(3, HirResourceEvent { slot: 1, field: 1, consume: true })
+    let still_partial = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: -1, target: 5 }, origins)
+    assert(still_partial.complete)
+    assert(!still_partial.must_valid)
+    assert_eq(still_partial.failure.moved_mask, 2)
+
+    // Old projection (origin = 0) NEVER resurrects on same-place rebind (even with loop backedge!).
+    let rb_blocks = DomainVec[HirSourceBlock].new()
+    let rb_edges = DomainVec[i64].new()
+    let rb_events = DomainVec[HirResourceEvent].new()
+    defer rb_blocks.drop()
+    defer rb_edges.drop()
+    defer rb_events.drop()
+
+    // 0 (create origin) -> 1 (rebind same slot) -> {0 (loop back), 2 (stale projection use)}
+    rb_edges.push(1)
+    rb_blocks.push(HirSourceBlock { successor_end: 1 })
+    rb_edges.push(0)
+    rb_edges.push(2)
+    rb_blocks.push(HirSourceBlock { successor_end: 3 })
+    rb_blocks.push(HirSourceBlock { successor_end: 3 })
+
+    rb_events.push(HirResourceEvent { slot: 1, create: true })
+    rb_events.push(HirResourceEvent { slot: 1, create: true })
+    rb_events.push(HirResourceEvent {})
+
+    let stale = resource_flow(rb_blocks, rb_edges, rb_events,
+        HirResourceQuery { slot: 1, target: 2, projection_origin: 0 }, origins)
+    assert(stale.complete)
+    assert(!stale.must_valid)
+    assert(stale.failure.rebound)
+    assert_eq(stale.failure.creation, 0)
+    assert_eq(stale.failure.invalidation, 1)
+    assert_eq(stale.failure.reuse, 2)
+}
+
+// 5. R26 (KOV-2148): Reservation, short Copy read end, exclusive activation,
+// conflicting write during reservation, non-Copy & active persistent View contrast,
+// disjoint field contrast, and abnormal exit witnesses.
+fn test_mvs_reservation_activation_and_abnormal_exit() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirResourceEvent].new()
+    let origins = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer origins.drop()
+
+    // 0 (create) -> 1 (reserve f0) -> 2 (short Copy read) -> 3 (end_copy) -> 4 (activate) -> 5 (release) -> 6 (target)
+    push_linear_cfg(blocks, edges, 7)
+    events.push(HirResourceEvent { slot: 1, create: true })
+    events.push(HirResourceEvent { slot: 1, field: 0, reserve: true })
+    events.push(HirResourceEvent { slot: 1, field: 0, short_read: true, persistent: false })
+    events.push(HirResourceEvent { slot: 1, field: 0, end_copy: true })
+    events.push(HirResourceEvent { slot: 1, field: 0, activate: true })
+    events.push(HirResourceEvent { slot: 1, field: 0, release: true })
+    events.push(HirResourceEvent {})
+
+    // Witness at target 5 (entering release, right after activate): reservation, read_end, and activation are all live!
+    let q_f0_active = HirResourceQuery { slot: 1, field: 0, target: 5, reservation_field: 0 }
+    let ok_active = resource_flow(blocks, edges, events, q_f0_active, origins)
+    assert(ok_active.complete)
+    assert(ok_active.must_valid)
+    assert_eq(ok_active.failure.reservation, 1)
+    assert_eq(ok_active.failure.read_end, 3)
+    assert_eq(ok_active.failure.activation, 4)
+    assert_eq(ok_active.failure.conflict, -1)
+
+    // Witness at target 6 (after release at 5): reservation and activation are released cleanly.
+    let q_f0 = HirResourceQuery { slot: 1, field: 0, target: 6, reservation_field: 0 }
+    let ok_copy = resource_flow(blocks, edges, events, q_f0, origins)
+    assert(ok_copy.complete)
+    assert(ok_copy.must_valid)
+    assert_eq(ok_copy.failure.reservation, -1)
+    assert_eq(ok_copy.failure.read_end, 3)
+    assert_eq(ok_copy.failure.activation, -1)
+    assert_eq(ok_copy.failure.conflict, -1)
+
+    // Contrast A: non-Copy read (no end_copy before activate) -> REJECTED at activate (4).
+    let _no_end = events.set(3, HirResourceEvent {})
+    let non_copy = resource_flow(blocks, edges, events, q_f0, origins)
+    assert(non_copy.complete)
+    assert(!non_copy.must_valid)
+    assert_eq(non_copy.failure.reader, 2)
+    assert_eq(non_copy.failure.conflict, 4)
+
+    // Contrast B: active persistent View cannot be ended by end_copy -> REJECTED at activate (4).
+    let _p2 = events.set(2, HirResourceEvent { slot: 1, field: 0, short_read: true, persistent: true })
+    let _p3 = events.set(3, HirResourceEvent { slot: 1, field: 0, end_copy: true })
+    let active_view = resource_flow(blocks, edges, events, q_f0, origins)
+    assert(active_view.complete)
+    assert(!active_view.must_valid)
+    assert(active_view.failure.persistent)
+    assert_eq(active_view.failure.conflict, 4)
+
+    // Contrast C: disjoint field (persistent View on field 1 while field 0 reserved) -> ALLOWED!
+    let _disj = events.set(2, HirResourceEvent { slot: 1, field: 1, short_read: true, persistent: true })
+    let disjoint = resource_flow(blocks, edges, events, q_f0, origins)
+    assert(disjoint.complete)
+    assert(disjoint.must_valid)
+    assert_eq(disjoint.failure.conflict, -1)
+
+    // Reject conflicting write during reservation (before activate).
+    let _cw = events.set(2, HirResourceEvent { slot: 1, field: 0, write: true })
+    let write_conflict = resource_flow(blocks, edges, events, q_f0, origins)
+    assert(write_conflict.complete)
+    assert(!write_conflict.must_valid)
+    assert_eq(write_conflict.failure.conflict, 2)
+
+    // Abnormal exit (cancel / early return / cleanup) clears active reservation and records witness.
+    let ex_blocks = DomainVec[HirSourceBlock].new()
+    let ex_edges = DomainVec[i64].new()
+    let ex_events = DomainVec[HirResourceEvent].new()
+    defer ex_blocks.drop()
+    defer ex_edges.drop()
+    defer ex_events.drop()
+
+    // 0 (create) -> 1 (reserve) -> 2 (cancel exit) -> 3 (cleanup target)
+    push_linear_cfg(ex_blocks, ex_edges, 4)
+    ex_events.push(HirResourceEvent { slot: 1, create: true })
+    ex_events.push(HirResourceEvent { slot: 1, field: 0, reserve: true })
+    ex_events.push(HirResourceEvent { exit: true, exit_kind: HIR_EXIT_CANCEL })
+    ex_events.push(HirResourceEvent {})
+
+    let cancel_res = resource_flow(ex_blocks, ex_edges, ex_events,
+        HirResourceQuery { slot: 1, field: 0, target: 3, reservation_field: 0 }, origins)
+    assert(cancel_res.complete)
+    assert(cancel_res.must_valid)
+    assert_eq(cancel_res.failure.abnormal_exit, 2)
+    assert_eq(cancel_res.failure.exit_kind, HIR_EXIT_CANCEL)
+    assert_eq(cancel_res.failure.reservation, -1)
+
+    let _cleanup = ex_events.set(2, HirResourceEvent { exit: true, exit_kind: HIR_EXIT_CLEANUP })
+    let cleanup_res = resource_flow(ex_blocks, ex_edges, ex_events,
+        HirResourceQuery { slot: 1, field: 0, target: 3, reservation_field: 0 }, origins)
+    assert(cleanup_res.complete)
+    assert_eq(cleanup_res.failure.exit_kind, HIR_EXIT_CLEANUP)
+}
+
+// 6. R22 (KOV-2120): Distinct objects with same-named ops never conflated, and
+// unknown writes merge conservatively.
+fn test_distinct_objects_and_unknown_write_merge() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirResourceEvent].new()
+    let origins = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer origins.drop()
+
+    // Interleaved transactions slot=1 and slot=2 executing identical op_tag=42 on field=0.
+    push_linear_cfg(blocks, edges, 6)
+    events.push(HirResourceEvent { slot: 1, field: 0, op_tag: 42, create: true })
+    events.push(HirResourceEvent { slot: 2, field: 0, op_tag: 42, create: true })
+    events.push(HirResourceEvent { slot: 2, field: 0, op_tag: 42, consume: true })
+    events.push(HirResourceEvent { slot: 1, field: 0, op_tag: 42, copy_read: true })
+    events.push(HirResourceEvent { slot: 2, field: 0, op_tag: 42, write: true })
+    events.push(HirResourceEvent {})
+
+    // Slot 1 MUST remain completely valid despite slot 2's same-named consume/write!
+    let tx1 = resource_flow(blocks, edges, events, HirResourceQuery { slot: 1, field: 0, target: 5 }, origins)
+    assert(tx1.complete)
+    assert(tx1.must_valid)
+    assert_eq(tx1.must_origin, 0)
+    assert_eq(tx1.failure.invalidation, -1)
+
+    // Slot 2 MUST be invalidated at block 2!
+    let tx2 = resource_flow(blocks, edges, events, HirResourceQuery { slot: 2, field: 0, target: 5 }, origins)
+    assert(tx2.complete)
+    assert(!tx2.must_valid)
+    assert_eq(tx2.failure.creation, 1)
+    assert_eq(tx2.failure.invalidation, 2)
+
+    // Unknown write (slot = -1, write = true) on one branch of a diamond merges conservatively!
+    let u_blocks = DomainVec[HirSourceBlock].new()
+    let u_edges = DomainVec[i64].new()
+    let u_events = DomainVec[HirResourceEvent].new()
+    defer u_blocks.drop()
+    defer u_edges.drop()
+    defer u_events.drop()
+
+    push_diamond_cfg(u_blocks, u_edges)
+    u_events.push(HirResourceEvent { slot: 1, create: true })
+    u_events.push(HirResourceEvent { slot: -1, write: true })
+    u_events.push(HirResourceEvent {})
+    u_events.push(HirResourceEvent {})
+
+    let unk = resource_flow(u_blocks, u_edges, u_events, HirResourceQuery { slot: 1, target: 3 }, origins)
+    assert(unk.complete)
+    assert(!unk.must_valid)
+    assert_eq(unk.unknown_reason, HIR_FLOW_UNKNOWN_WRITE)
+    assert_eq(unk.failure.unknown_write, 1)
+    assert_eq(unk.failure.invalidation, 1)
+    assert_eq(unk.failure.reuse, 3)
+}
+
+// 7. Regression check on reused check_live_loans (branch, redef+read, loop).
+fn test_reused_check_live_loans_regression() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    push_linear_cfg(blocks, edges, 3)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, defines: true, reads: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(!res.complete)
+    assert_eq(res.conflict, 1)
+    assert_eq(res.witness, 2)
+}
+
+// 8. Internal benchmark: 8-stage diamond chain + loop measuring steps & peak memory.
+fn test_internal_benchmark_cost() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirResourceEvent].new()
+    let origins = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer origins.drop()
+
+    // Chain of 6 diamonds (19 blocks total) + backedge on final join.
+    let stages: i64 = 6
+    let total = 3 * stages + 1
+    for s in 0..stages {
+        let base = 3 * s
+        edges.push(base + 1)
+        edges.push(base + 2)
+        blocks.push(HirSourceBlock { successor_end: edges.len() })
+        edges.push(base + 3)
+        blocks.push(HirSourceBlock { successor_end: edges.len() })
+        edges.push(base + 3)
+        blocks.push(HirSourceBlock { successor_end: edges.len() })
+    }
+    edges.push(0)
+    blocks.push(HirSourceBlock { successor_end: edges.len() })
+
+    for i in 0..total {
+        if i == 0 {
+            events.push(HirResourceEvent { slot: 1, create: true })
+        } else if (i % 3) == 1 {
+            events.push(HirResourceEvent { slot: 1, copy_read: true })
+        } else {
+            events.push(HirResourceEvent {})
+        }
+    }
+
+    let bench = resource_flow(blocks, edges, events,
+        HirResourceQuery { slot: 1, target: total - 1, budget: 8192 }, origins)
+    assert(bench.complete)
+    assert(bench.must_valid)
+    assert_eq(bench.must_origin, 0)
+    assert(bench.steps > 0 && bench.steps < 8192)
+    // Entry (block=0, creation=-1) plus blocks 1..18 and loop backedge (block=0, creation=0) = total + 1 states.
+    assert_eq(bench.peak_states, total + 1)
+    assert_eq(bench.peak_bytes, (total + 1) * HIR_RESOURCE_WITNESS_BYTES)
+    let _ = HIR_EXIT_EARLY_RETURN
+    let _ = HIR_FLOW_OK
+    let _ = HIR_FLOW_UNREACHABLE
+}
+
+fn main() -> i64 {
+    test_may_union_vs_must_intersection()
+    test_budget_exhaustion_conservative_unknown()
+    test_guard_failure_vs_arm_hit_consumption()
+    test_branch_move_reinit_copy_and_no_resurrection()
+    test_mvs_reservation_activation_and_abnormal_exit()
+    test_distinct_objects_and_unknown_write_merge()
+    test_reused_check_live_loans_regression()
+    test_internal_benchmark_cost()
+    println("kov2000_lifetime_flow_witness_test PASS")
+    return 0
+}

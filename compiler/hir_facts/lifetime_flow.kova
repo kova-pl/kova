@@ -12,6 +12,329 @@ pub struct HirLifetimeEvent {
     pub invalidates: bool = false,
 }
 
+pub const HIR_EXIT_NONE: i64 = 0
+pub const HIR_EXIT_EARLY_RETURN: i64 = 1
+pub const HIR_EXIT_CANCEL: i64 = 2
+pub const HIR_EXIT_CLEANUP: i64 = 3
+pub const HIR_EXIT_GUARD_FAIL: i64 = 4
+
+pub const HIR_FLOW_OK: i64 = 0
+pub const HIR_FLOW_INVALID_CFG: i64 = 1
+pub const HIR_FLOW_UNREACHABLE: i64 = 2
+pub const HIR_FLOW_BUDGET_EXHAUSTED: i64 = 3
+pub const HIR_FLOW_UNKNOWN_WRITE: i64 = 4
+
+// Fixed per-state witness footprint in bytes for deterministic peak-memory accounting.
+pub const HIR_RESOURCE_WITNESS_BYTES: i64 = 128
+
+pub struct HirResourceEvent {
+    pub slot: i64 = -1,
+    pub field: i64 = -1,
+    pub op_tag: i64 = 0,
+    pub create: bool = false,
+    pub consume: bool = false,
+    pub write: bool = false,
+    pub copy_read: bool = false,
+    pub guard_fail: bool = false,
+    pub reserve: bool = false,
+    pub short_read: bool = false,
+    pub persistent: bool = false,
+    pub end_copy: bool = false,
+    pub activate: bool = false,
+    pub release: bool = false,
+    pub exit: bool = false,
+    pub exit_kind: i64 = 0,
+}
+
+pub struct HirResourceQuery {
+    pub slot: i64 = -1,
+    pub field: i64 = -1,
+    pub target: i64 = -1,
+    pub projection_origin: i64 = -1,
+    pub reservation_field: i64 = -1,
+    pub budget: i64 = 4096,
+}
+
+pub struct HirResourceWitness {
+    pub block: i64 = 0,
+    pub creation: i64 = -1,
+    pub invalidation: i64 = -1,
+    pub reuse: i64 = -1,
+    pub reservation: i64 = -1,
+    pub reader: i64 = -1,
+    pub persistent: bool = false,
+    pub moved_field: i64 = -1,
+    pub moved_mask: i64 = 0,
+    pub read_end: i64 = -1,
+    pub activation: i64 = -1,
+    pub conflict: i64 = -1,
+    pub abnormal_exit: i64 = -1,
+    pub exit_kind: i64 = 0,
+    pub guard_fallthrough: i64 = -1,
+    pub unknown_write: i64 = -1,
+    pub rebound: bool = false,
+}
+
+pub struct HirResourceResult {
+    pub complete: bool = false,
+    pub must_valid: bool = false,
+    pub must_origin: i64 = -1,
+    pub budget_exhausted: bool = false,
+    pub unknown_reason: i64 = 0,
+    pub steps: i64 = 0,
+    pub peak_states: i64 = 0,
+    pub peak_bytes: i64 = 0,
+    pub failure: HirResourceWitness = HirResourceWitness {},
+}
+
+fn overlaps_field(left: i64, right: i64) -> bool {
+    return left < 0 || right < 0 || left == right
+}
+
+fn field_bit(field: i64) -> i64 {
+    if field < 0 || field >= 62 { return -1 }
+    return 1 << field
+}
+
+fn same_resource_state(left: HirResourceWitness, right: HirResourceWitness) -> bool {
+    if left.moved_field != right.moved_field || left.moved_mask != right.moved_mask ||
+        left.persistent != right.persistent || left.rebound != right.rebound ||
+        left.exit_kind != right.exit_kind {
+        return false
+    }
+    return left.block == right.block && left.creation == right.creation &&
+        left.invalidation == right.invalidation && left.reservation == right.reservation &&
+        left.reader == right.reader && left.read_end == right.read_end &&
+        left.activation == right.activation && left.conflict == right.conflict &&
+        left.abnormal_exit == right.abnormal_exit &&
+        left.guard_fallthrough == right.guard_fallthrough &&
+        left.unknown_write == right.unknown_write
+}
+
+fn resource_budget_fail(mut result: HirResourceResult) -> HirResourceResult {
+    result.complete = false
+    result.must_valid = false
+    result.must_origin = -1
+    result.budget_exhausted = true
+    result.unknown_reason = HIR_FLOW_BUDGET_EXHAUSTED
+    result.peak_bytes = result.peak_states * HIR_RESOURCE_WITNESS_BYTES
+    return result
+}
+
+// Per-body control-flow invalidation and borrow witness engine (KOV-2000).
+// Computes may-origin union in `may_origins` and must-guaranteed intersection
+// in `result.must_valid` / `result.must_origin`. Budget exhaustion returns
+// conservative Unknown (`complete == false`, `must_valid == false`,
+// `budget_exhausted == true`).
+pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
+                     events: DomainVec[HirResourceEvent], query: HirResourceQuery,
+                     may_origins: DomainVec[i64]) -> HirResourceResult {
+    may_origins.clear()
+    let mut result = HirResourceResult {}
+    let count = blocks.len()
+    if query.slot < 0 || query.target < 0 || query.target >= count || events.len() != count || query.budget < 1 {
+        result.unknown_reason = HIR_FLOW_INVALID_CFG
+        return result
+    }
+    let states = DomainVec[HirResourceWitness].with_capacity(8)
+    defer states.drop()
+    states.push(HirResourceWitness {})
+    result.peak_states = 1
+    result.peak_bytes = HIR_RESOURCE_WITNESS_BYTES
+    let mut cursor = 0
+    let mut reached = false
+    let mut guaranteed = true
+    let mut has_must_origin = false
+    let mut common_origin: i64 = -1
+    while cursor < states.len() {
+        if result.steps >= query.budget { return resource_budget_fail(result) }
+        result.steps += 1
+        let current = states.index_get(cursor)
+        cursor += 1
+        let index = current.block
+        let begin = if index == 0 { 0 } else { blocks.index_get(index - 1).successor_end }
+        let finish = blocks.index_get(index).successor_end
+        if begin < 0 || finish < begin || finish > edges.len() {
+            result.unknown_reason = HIR_FLOW_INVALID_CFG
+            return result
+        }
+        if index == query.target {
+            if guaranteed {
+                result.failure = current
+                result.failure.reuse = index
+            }
+            reached = true
+            let mut found = false
+            for position in 0..may_origins.len() {
+                if may_origins.index_get(position) == current.creation { found = true }
+            }
+            if !found && current.creation >= 0 { may_origins.push(current.creation) }
+            let path_valid = current.creation >= 0 && current.invalidation < 0 &&
+                current.conflict < 0 && !current.rebound &&
+                (query.projection_origin < 0 || current.creation == query.projection_origin)
+            if path_valid {
+                if !has_must_origin {
+                    has_must_origin = true
+                    common_origin = current.creation
+                } else if common_origin != current.creation {
+                    common_origin = -1
+                }
+            } else if guaranteed {
+                guaranteed = false
+                common_origin = -1
+                result.failure = current
+                result.failure.reuse = index
+                if current.unknown_write >= 0 && result.unknown_reason == HIR_FLOW_OK {
+                    result.unknown_reason = HIR_FLOW_UNKNOWN_WRITE
+                }
+            }
+        }
+        let event = events.index_get(index)
+        let mut next = current
+        if event.exit {
+            next.abnormal_exit = index
+            next.exit_kind = if event.exit_kind != HIR_EXIT_NONE { event.exit_kind } else { HIR_EXIT_EARLY_RETURN }
+            next.reservation = -1
+            next.activation = -1
+            next.reader = -1
+            next.persistent = false
+        } else if event.slot == query.slot || (event.write && event.slot < 0) {
+            let is_unknown_write = event.write && event.slot < 0
+            let touches = overlaps_field(event.field, query.field)
+            let reserved = overlaps_field(event.field, query.reservation_field)
+            if is_unknown_write && touches {
+                next.unknown_write = index
+            }
+            if event.guard_fail && event.slot == query.slot && touches {
+                next.guard_fallthrough = index
+            }
+            let conflicts_reserved = reserved && next.reservation >= 0 && (
+                event.consume || event.write || event.create || event.reserve ||
+                ((event.short_read || event.copy_read) && next.activation >= 0)
+            )
+            if conflicts_reserved && next.conflict < 0 {
+                next.conflict = index
+            }
+            if event.reserve && reserved && next.reservation < 0 {
+                next.reservation = index
+                next.activation = -1
+                next.read_end = -1
+            }
+            if event.short_read && reserved && next.activation < 0 && !next.persistent {
+                next.reader = index
+                next.persistent = event.persistent
+            }
+            if event.end_copy && reserved && next.reader >= 0 && !next.persistent {
+                next.reader = -1
+                next.read_end = index
+            }
+            if event.activate && reserved {
+                if (next.reader >= 0 || next.reservation < 0) && next.conflict < 0 {
+                    next.conflict = index
+                }
+                next.activation = index
+            }
+            if event.release && reserved {
+                next.reservation = -1
+                next.activation = -1
+            }
+            // Copy reads never invalidate the source binding.
+            if touches && (event.consume || event.write || event.create) {
+                let establishes_tracked_origin = query.projection_origin == index &&
+                    event.create && event.slot == query.slot && current.creation < 0 && !current.rebound
+                if establishes_tracked_origin {
+                    next.creation = index
+                    next.invalidation = -1
+                    next.moved_field = -1
+                    next.moved_mask = 0
+                } else if event.create && event.slot == query.slot && query.projection_origin < 0 && next.conflict < 0 {
+                    if event.field < 0 || event.field == query.field {
+                        // Whole-object (re)creation or exact target-field reinit restores full validity.
+                        next.creation = index
+                        next.invalidation = -1
+                        next.moved_field = -1
+                        next.moved_mask = 0
+                        next.unknown_write = -1
+                    } else if next.creation >= 0 && next.unknown_write < 0 {
+                        // Partial field reinit clears that field from moved_mask; whole read
+                        // becomes valid again only once all moved fields are reinitialized.
+                        let bit = field_bit(event.field)
+                        if bit > 0 && next.moved_mask > 0 {
+                            if (next.moved_mask & bit) != 0 {
+                                next.moved_mask = next.moved_mask ^ bit
+                            }
+                            if next.moved_mask == 0 {
+                                next.invalidation = -1
+                                next.moved_field = -1
+                            }
+                        } else if next.moved_mask == 0 && next.moved_field == event.field {
+                            next.invalidation = -1
+                            next.moved_field = -1
+                        }
+                    }
+                } else {
+                    // Consuming move, mutating write, unknown write, or rebinding over a tracked projection.
+                    if query.projection_origin >= 0 && event.create && event.slot == query.slot {
+                        next.rebound = true
+                    }
+                    if next.invalidation < 0 {
+                        next.invalidation = index
+                        next.moved_field = event.field
+                    } else if !event.create && next.moved_field != event.field {
+                        next.moved_field = -1
+                    }
+                    if event.field < 0 || is_unknown_write {
+                        next.moved_mask = -1
+                    } else if next.moved_mask >= 0 {
+                        let bit = field_bit(event.field)
+                        if bit < 0 {
+                            next.moved_mask = -1
+                        } else {
+                            next.moved_mask = next.moved_mask | bit
+                        }
+                    }
+                }
+            }
+        }
+        if query.projection_origin == index && event.short_read && event.slot == query.slot &&
+            current.creation < 0 && !current.rebound {
+            next.creation = index
+            next.invalidation = -1
+            next.moved_field = -1
+            next.moved_mask = 0
+        }
+        for offset in begin..finish {
+            if result.steps >= query.budget { return resource_budget_fail(result) }
+            result.steps += 1
+            next.block = edges.index_get(offset)
+            if next.block < 0 || next.block >= count {
+                result.unknown_reason = HIR_FLOW_INVALID_CFG
+                return result
+            }
+            let mut seen = false
+            for position in 0..states.len() {
+                if result.steps >= query.budget { return resource_budget_fail(result) }
+                result.steps += 1
+                if same_resource_state(states.index_get(position), next) { seen = true; break }
+            }
+            if !seen {
+                states.push(next)
+                if states.len() > result.peak_states {
+                    result.peak_states = states.len()
+                    result.peak_bytes = result.peak_states * HIR_RESOURCE_WITNESS_BYTES
+                }
+            }
+        }
+    }
+    result.complete = reached
+    result.must_valid = reached && guaranteed
+    result.must_origin = if reached && guaranteed { common_origin } else { -1 }
+    if !reached && result.unknown_reason == HIR_FLOW_OK {
+        result.unknown_reason = HIR_FLOW_UNREACHABLE
+    }
+    return result
+}
+
 pub struct HirLoan {
     pub owner: i64,
     pub holder: i64,
