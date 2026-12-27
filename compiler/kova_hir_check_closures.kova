@@ -9,6 +9,7 @@ import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
+import kova_hir_pattern
 import stage1.abi_flags.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
 }
@@ -426,6 +427,42 @@ fn hir_field_proj_crosses_frozen(hir: TypedHir, root_ty: TypeId, p_id: u32) -> b
     return false
 }
 
+fn hir_field_proj_targets_ghost(hir: TypedHir, root_ty: TypeId, p_id: u32) -> bool {
+    if hir_type_contains_ghost(hir, root_ty, 0) { return true }
+    if p_id == HIR_NONE || hir_i64(p_id) >= hir.field_projs.len() { return false }
+    let fp = hir.field_projs.index_get(hir_i64(p_id))
+    let mut cur_ty = root_ty
+    let mut hi: i64 = 0
+    while hi < hir_i64(fp.hop_len) {
+        if cur_ty == HIR_NONE || hir.pool.is_error_or_unknown(cur_ty) { return false }
+        let mut crow = hir.pool.type_row(cur_ty)
+        while crow.kind == HIR_TY_REF || crow.kind == HIR_TY_PTR || crow.kind == HIR_TY_PTR_MUT {
+            cur_ty = crow.first
+            crow = hir.pool.type_row(cur_ty)
+        }
+        let def_id = hir_base_type_def_id(hir, cur_ty)
+        if def_id == HIR_NONE { return false }
+        let hop_name = hir.pool.sym_text(hir.extra_u32.index_get(hir_i64(fp.hop_start) + hi))
+        let Some(fd) = hir_find_field_on_def(hir, def_id, hop_name) else { return false }
+        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { return true }
+        let mut next_ty = fd.type_id
+        if crow.extra_len > 0 {
+            let targs = DomainVec[u32].with_capacity(hir_i64(crow.extra_len))
+            defer targs.destroy()
+            let mut gi: i64 = 0
+            while gi < hir_i64(crow.extra_len) {
+                targs.push(hir.pool.extra_at(crow.extra_start + hir_u32(gi)))
+                gi += 1
+            }
+            next_ty = hir_subst_type_list(hir, next_ty, targs)
+        }
+        if hir_type_contains_ghost(hir, next_ty, 0) { return true }
+        cur_ty = next_ty
+        hi += 1
+    }
+    return false
+}
+
 pub fn hir_find_field_on_def(hir: TypedHir, def_id: DefId, fname: String) -> Option[HirFieldDef] {
     if def_id == HIR_NONE { return None }
     let td = hir.types.index_get(hir_i64(def_id))
@@ -723,6 +760,10 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
     }
 
     let mut cur_tid = root_tid
+    if !st.in_ghost && root_tid != HIR_TID_ERROR && hir_type_contains_ghost(hir, root_tid, 0) {
+        hir.diags.error("E0988", node.span,
+            "cannot project field on @ghost type `" + hir.pool.canonical_type_key(root_tid) + "` in non-ghost runtime code")
+    }
     let mut has_inv = false
     let mut all_vis = true
     let mut is_cross_pkg = false
@@ -749,6 +790,10 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
             is_cross_pkg = true
         }
         if let Some(fd) = hir_find_field_on_def(hir, def_id, hop_name) {
+            if !st.in_ghost && ((fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 || hir_type_contains_ghost(hir, fd.type_id, 0)) {
+                hir.diags.error("E0988", node.span,
+                    "cannot project @ghost field `" + hop_name + "` in non-ghost runtime code")
+            }
             if td.is_imported && !fd.is_pub {
                 all_vis = false
                 hir.diags.error("E0961", node.span,
@@ -1086,6 +1131,11 @@ pub fn check_field_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenSt
         if root_is_frozen || hir_field_proj_crosses_frozen(hir, rrow.first, p1_id) {
             hir.diags.error("E0902", node.span,
                 "cannot mutate through `ref frozen` via `Field." + mname + "`")
+        }
+        if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, root_e, 0) &&
+           !hir_field_proj_targets_ghost(hir, rrow.first, p1_id) {
+            hir.diags.error("E0988", node.span,
+                "cannot mutate non-ghost runtime state via `Field." + mname + "` inside a `ghost` block")
         }
         let fop = if str_eq(mname, "set") { HIR_FOP_SET } else if str_eq(mname, "write") { HIR_FOP_WRITE } else { HIR_FOP_BORROW_MUT }
         let r_ty = if str_eq(mname, "borrow_mut") { hir.pool.intern_ref(rrow.second, HIR_REF_MUT) } else { HIR_TID_VOID }
@@ -1942,6 +1992,10 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         let pty = if pn.data1 != AST_NONE {
             hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, pn.data1)
         } else if scoped { row.first } else { expected_param }
+        if !st.in_ghost && hir_type_contains_ghost(hir, pty, 0) {
+            hir.diags.error("E0988", pn.span,
+                "non-ghost closure cannot accept @ghost parameter `" + pname + "`")
+        }
         let pname_sym = hir.pool.intern_sym(pname)
         param_tys.push(if scoped { hir.pool.intern_ref(pty, HIR_REF_SCOPED_MUT) } else { pty })
         param_names.push(pname_sym)
@@ -1961,6 +2015,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             loan_owner_local: HIR_NONE,
             span: pn.span,
         })
+        if st.in_ghost { hir.mark_ghost_local(lid) }
         st.bind_local(pname, lid)
         i += 1
     }
@@ -2045,6 +2100,11 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
                 actual_ret = bty
             }
         }
+    }
+
+    if !st1.in_ghost && actual_ret != HIR_NONE && hir_type_contains_ghost(hir, actual_ret, 0) {
+        hir.diags.error("E0988", node.span,
+            "non-ghost closure cannot return @ghost type")
     }
 
     // Analyze checked closure body for consuming uses of captured linear values
@@ -2135,6 +2195,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     if is_send { env_sema = env_sema | HIR_TSEMA_SEND } else { env_sema = env_sema | HIR_TSEMA_THREAD_BOUND }
     if is_sync { env_sema = env_sema | HIR_TSEMA_SYNC }
     if has_owned_unique { env_sema = env_sema | HIR_TSEMA_UNIQUE }
+    if st1.in_ghost { env_sema = env_sema | HIR_TSEMA_GHOST }
     ci = 0
     while ci < frame.captures.len() {
         let cap = frame.captures.index_get(ci)
@@ -2224,6 +2285,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     if explicit_no_panic { lifted_eff = lifted_eff | HIR_EFF_NO_PANIC }
     if frame.is_impure { lifted_eff = lifted_eff | HIR_EFF_IMPURE }
     if frame.does_alloc { lifted_eff = lifted_eff | HIR_EFF_MAY_ALLOC }
+    if st1.in_ghost { lifted_eff = lifted_eff | HIR_EFF_GHOST }
     let lifted_param_len = if omit_env_param { hir_u32(param_tys.len()) } else { hir_u32(1 + param_tys.len()) }
     hir.funcs.push(HirFunc {
         def_id: lifted_fn_id,
@@ -2349,41 +2411,248 @@ fn hir_const_int_fits_type(hir: TypedHir, tid: TypeId, val: i64, is_unsigned_hi:
     return true
 }
 
-fn hir_try_resolve_const_int_pat(hir: TypedHir, ctx: HirResolveContext, name: String, span: AstSpan, eff_exp: TypeId) -> Option[PatId] {
-    if let Some(gid) = ctx.global_by_name.get(name) {
+fn hir_try_resolve_const_pat(hir: TypedHir, ctx: HirResolveContext, file_id: u16, raw_name: String, span: AstSpan, eff_exp: TypeId) -> Option[PatId] {
+    let resolved_name = ctx.resolve_import_alias(file_id, raw_name)
+    let mut gopt = ctx.global_by_name.get(resolved_name)
+    if let None = gopt {
+        gopt = ctx.global_by_name.get(raw_name)
+    }
+    if let None = gopt {
+        gopt = ctx.global_by_name.get(hir_last_dot_segment(resolved_name))
+    }
+    let lookup_name = if ctx.const_bools.contains(resolved_name) || ctx.const_chars.contains(resolved_name) {
+        resolved_name
+    } else if ctx.const_bools.contains(raw_name) || ctx.const_chars.contains(raw_name) {
+        raw_name
+    } else {
+        hir_last_dot_segment(resolved_name)
+    }
+    if let Some(bval) = ctx.const_bools.get(lookup_name) {
+        if eff_exp != HIR_NONE && !hir.pool.is_error_or_unknown(eff_exp) &&
+           !hir.pool.types_compatible(eff_exp, HIR_TID_BOOL) {
+            hir.diags.error("E0202", span,
+                "match pattern constant `" + raw_name + "` has type `bool`, expected `" +
+                hir.pool.canonical_type_key(eff_exp) + "`")
+        }
+        let lit_sym = hir.pool.intern_sym(if bval { "true" } else { "false" })
+        return Some(hir.alloc_pat(HIR_PAT_LIT, 0, HIR_TID_BOOL, HIR_NONE, span, hir_u32(TOK_IDENT), lit_sym))
+    }
+    if let Some(cval) = ctx.const_chars.get(lookup_name) {
+        if eff_exp != HIR_NONE && !hir.pool.is_error_or_unknown(eff_exp) &&
+           !hir.pool.types_compatible(eff_exp, HIR_TID_CHAR) {
+            hir.diags.error("E0202", span,
+                "match pattern constant `" + raw_name + "` has type `char`, expected `" +
+                hir.pool.canonical_type_key(eff_exp) + "`")
+        }
+        let lit_sym = hir.pool.intern_sym(cval)
+        return Some(hir.alloc_pat(HIR_PAT_LIT, 0, HIR_TID_CHAR, HIR_NONE, span, hir_u32(TOK_CHAR), lit_sym))
+    }
+    if let Some(gid) = gopt {
         if hir_i64(gid) < hir.globals.len() {
             let g = hir.globals.index_get(hir_i64(gid))
-            if g.is_const && (g.has_const_int || g.wide_mag != 0) && !g.is_tls {
-                let pat_ty = if g.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(g.type_id) {
-                    g.type_id
-                } else {
-                    eff_exp
+            if g.is_const && !g.is_tls {
+                if g.has_const_int || g.wide_mag != 0 {
+                    let pat_ty = if g.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(g.type_id) {
+                        g.type_id
+                    } else {
+                        eff_exp
+                    }
+                    if eff_exp != HIR_NONE && !hir.pool.is_error_or_unknown(eff_exp) &&
+                       !hir.pool.types_compatible(eff_exp, pat_ty) {
+                        hir.diags.error("E0202", span,
+                            "match pattern constant `" + raw_name + "` has type `" +
+                            hir.pool.canonical_type_key(pat_ty) + "`, expected `" +
+                            hir.pool.canonical_type_key(eff_exp) + "`")
+                    }
+                    if hir.pool.type_row(pat_ty).kind == HIR_TY_BOOL {
+                        let bsym = hir.pool.intern_sym(if g.const_int != 0 { "true" } else { "false" })
+                        return Some(hir.alloc_pat(HIR_PAT_LIT, 0, HIR_TID_BOOL, HIR_NONE, span, hir_u32(TOK_IDENT), bsym))
+                    }
+                    if g.has_const_int && !hir_const_int_fits_type(hir, pat_ty, g.const_int, g.is_unsigned_hi) {
+                        hir.diags.error("E0202", span,
+                            "match pattern constant `" + raw_name + "` value out of range for type `" +
+                            hir.pool.canonical_type_key(pat_ty) + "`")
+                    }
+                    let lit_str = if g.wide_mag != 0 {
+                        hir_fmt_u128_pat(g.wide_mag)
+                    } else if g.is_unsigned_hi {
+                        hir_fmt_u128_pat(builtin.to[u128](builtin.bitcast[u64](g.const_int)))
+                    } else {
+                        hir_fmt_i64(g.const_int)
+                    }
+                    let lit_sym = hir.pool.intern_sym(lit_str)
+                    return Some(hir.alloc_pat(HIR_PAT_LIT, if g.wide_neg { 1 } else { 0 }, pat_ty, HIR_NONE, span, hir_u32(TOK_INT), lit_sym))
                 }
-                if eff_exp != HIR_NONE && !hir.pool.is_error_or_unknown(eff_exp) &&
-                   !hir.pool.types_compatible(eff_exp, pat_ty) {
-                    hir.diags.error("E0202", span,
-                        "match pattern constant `" + name + "` has type `" +
-                        hir.pool.canonical_type_key(pat_ty) + "`, expected `" +
-                        hir.pool.canonical_type_key(eff_exp) + "`")
+                if g.const_str_sym != HIR_NONE {
+                    if eff_exp != HIR_NONE && !hir.pool.is_error_or_unknown(eff_exp) &&
+                       !hir.pool.types_compatible(eff_exp, HIR_TID_STRING) {
+                        hir.diags.error("E0202", span,
+                            "match pattern constant `" + raw_name + "` has type `String`, expected `" +
+                            hir.pool.canonical_type_key(eff_exp) + "`")
+                    }
+                    return Some(hir.alloc_pat(HIR_PAT_LIT, 0, HIR_TID_STRING, HIR_NONE, span, hir_u32(TOK_STR), g.const_str_sym))
                 }
-                if g.has_const_int && !hir_const_int_fits_type(hir, pat_ty, g.const_int, g.is_unsigned_hi) {
-                    hir.diags.error("E0202", span,
-                        "match pattern constant `" + name + "` value out of range for type `" +
-                        hir.pool.canonical_type_key(pat_ty) + "`")
-                }
-                let lit_str = if g.wide_mag != 0 {
-                    hir_fmt_u128_pat(g.wide_mag)
-                } else if g.is_unsigned_hi {
-                    hir_fmt_u128_pat(builtin.to[u128](builtin.bitcast[u64](g.const_int)))
-                } else {
-                    hir_fmt_i64(g.const_int)
-                }
-                let lit_sym = hir.pool.intern_sym(lit_str)
-                return Some(hir.alloc_pat(HIR_PAT_LIT, if g.wide_neg { 1 } else { 0 }, pat_ty, HIR_NONE, span, hir_u32(TOK_INT), lit_sym))
             }
         }
     }
     return None
+}
+
+fn hir_pat_find_local_bind_flags(hir: TypedHir, pat_id: PatId, target_lid: LocalId) -> u16 {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return 0 }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_BIND {
+        if p.local_id == target_lid { return p.flags & (AST_FLAG_MUT | AST_FLAG_MOVE) }
+        return 0
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let sub_len = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < sub_len {
+            let fl = hir_pat_find_local_bind_flags(hir, hir.extra_u32.index_get(hir_i64(p.data1) + i), target_lid)
+            if fl != 0 { return fl }
+            i += 1
+        }
+        return 0
+    }
+    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE || p.kind == HIR_PAT_OR {
+        let len = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < len {
+            let fl = hir_pat_find_local_bind_flags(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i), target_lid)
+            if fl != 0 { return fl }
+            i += 1
+        }
+        return 0
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let pair_cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < pair_cnt {
+            let fl = hir_pat_find_local_bind_flags(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1), target_lid)
+            if fl != 0 { return fl }
+            i += 1
+        }
+        return 0
+    }
+    return 0
+}
+
+fn hir_pat_split_dot_prefix(raw: String) -> (bool, String, String) {
+    let n = str_len(raw)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(raw, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot <= 0 { return (false, "", raw) }
+    return (true, str_slice(raw, 0, last_dot), str_slice(raw, last_dot + 1, n))
+}
+
+// Resolves a pattern type qualifier (struct name or enum prefix) through import
+// aliases, type aliases, and nominal definitions. Returns (found, def_id, opt_res_kind)
+// where opt_res_kind is HIR_TY_OPT, HIR_TY_RES, or 0 for nominal defs.
+fn hir_pat_resolve_type_qual(hir: TypedHir, ctx: HirResolveContext, file_id: u16, raw_qual: String) -> (bool, DefId, u8) {
+    if str_eq(raw_qual, "Option") { return (true, HIR_NONE, HIR_TY_OPT) }
+    if str_eq(raw_qual, "Result") { return (true, HIR_NONE, HIR_TY_RES) }
+    let resolved = ctx.resolve_import_alias(file_id, raw_qual)
+    if str_eq(resolved, "Option") || str_eq(hir_last_dot_segment(resolved), "Option") {
+        if !ctx.type_by_name.contains(resolved) && !ctx.alias_by_name.contains(resolved) {
+            return (true, HIR_NONE, HIR_TY_OPT)
+        }
+    }
+    if str_eq(resolved, "Result") || str_eq(hir_last_dot_segment(resolved), "Result") {
+        if !ctx.type_by_name.contains(resolved) && !ctx.alias_by_name.contains(resolved) {
+            return (true, HIR_NONE, HIR_TY_RES)
+        }
+    }
+    let candidates = DomainVec[String].with_capacity(3)
+    defer candidates.destroy()
+    candidates.push(resolved)
+    if !str_eq(raw_qual, resolved) { candidates.push(raw_qual) }
+    let tail = hir_last_dot_segment(resolved)
+    if !str_eq(tail, resolved) && !str_eq(tail, raw_qual) { candidates.push(tail) }
+    let mut ci: i64 = 0
+    while ci < candidates.len() {
+        let cname = candidates.index_get(ci)
+        if let Some(atid) = ctx.alias_by_name.get(cname) {
+            let arow = hir.pool.type_row(atid)
+            if arow.kind == HIR_TY_OPT { return (true, HIR_NONE, HIR_TY_OPT) }
+            if arow.kind == HIR_TY_RES { return (true, HIR_NONE, HIR_TY_RES) }
+            if arow.def_id != HIR_NONE { return (true, arow.def_id, 0) }
+        }
+        if let Some(did) = ctx.type_by_name.get(cname) {
+            if hir_i64(did) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(did))
+                if td.kind == 255 {
+                    let arow = hir.pool.type_row(td.type_id)
+                    if arow.kind == HIR_TY_OPT { return (true, HIR_NONE, HIR_TY_OPT) }
+                    if arow.kind == HIR_TY_RES { return (true, HIR_NONE, HIR_TY_RES) }
+                    if arow.def_id != HIR_NONE { return (true, arow.def_id, 0) }
+                }
+                return (true, did, 0)
+            }
+        }
+        ci += 1
+    }
+    return (false, HIR_NONE, 0)
+}
+
+fn hir_pat_check_qual_matches_expected(hir: TypedHir, ctx: HirResolveContext, file_id: u16,
+                                       raw_qual: String, eff_exp: TypeId, span: AstSpan) -> bool {
+    if str_eq(raw_qual, "") || eff_exp == HIR_NONE || hir.pool.is_error_or_unknown(eff_exp) {
+        return true
+    }
+    let erow = hir.pool.type_row(eff_exp)
+    if erow.kind == HIR_TY_ERRUNION { return true }
+    let (found, qdef, qbuiltin) = hir_pat_resolve_type_qual(hir, ctx, file_id, raw_qual)
+    if !found {
+        hir.diags.error("E0201", span, "unresolved type `" + raw_qual + "` in pattern")
+        return false
+    }
+    if qbuiltin == HIR_TY_OPT {
+        if erow.kind != HIR_TY_OPT {
+            hir.diags.error("E0844", span,
+                "pattern type mismatch: expected `" + hir.pool.canonical_type_key(eff_exp) + "`, found `Option`")
+            return false
+        }
+        return true
+    }
+    if qbuiltin == HIR_TY_RES {
+        if erow.kind != HIR_TY_RES {
+            hir.diags.error("E0844", span,
+                "pattern type mismatch: expected `" + hir.pool.canonical_type_key(eff_exp) + "`, found `Result`")
+            return false
+        }
+        return true
+    }
+    if erow.def_id != HIR_NONE && qdef != erow.def_id {
+        let qname = hir.pool.sym_text(hir.types.index_get(hir_i64(qdef)).name_sym)
+        hir.diags.error("E0844", span,
+            "pattern type mismatch: expected `" + hir.pool.canonical_type_key(eff_exp) + "`, found `" + qname + "`")
+        return false
+    }
+    if erow.def_id == HIR_NONE {
+        let qname = hir.pool.sym_text(hir.types.index_get(hir_i64(qdef)).name_sym)
+        hir.diags.error("E0844", span,
+            "pattern type mismatch: expected `" + hir.pool.canonical_type_key(eff_exp) + "`, found `" + qname + "`")
+        return false
+    }
+    return true
+}
+
+fn hir_pat_check_dup_in_same_pat(hir: TypedHir, st: FnCheckState, pat_bind_base: i64, name: String, span: AstSpan) -> bool {
+    let mut si = pat_bind_base
+    while si < st.scopes.len() {
+        let ent = st.scopes.index_get(si)
+        if str_eq(ent.name, name) {
+            hir.diags.error("E0202", span, "identifier `" + name + "` is bound more than once in the same pattern")
+            return true
+        }
+        si += 1
+    }
+    return false
 }
 
 fn hir_rewrite_pat_local(hir: TypedHir, pat_id: PatId, from_lid: LocalId, to_lid: LocalId) -> void {
@@ -2445,89 +2714,1059 @@ fn hir_rewrite_pat_local(hir: TypedHir, pat_id: PatId, from_lid: LocalId, to_lid
 }
 
 pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_id: u32, expected: TypeId) -> (PatId, FnCheckState) {
-    return check_pattern_with_ctx(arena, hir, None, st, pat_id, expected)
+    let base = st.scopes.len()
+    return check_pattern_inner(arena, hir, None, st, pat_id, expected, false, base)
+}
+
+pub fn check_let_pattern(arena: AstArena, hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState,
+                         pat_id: u32, expected: TypeId, allow_const_bare: bool) -> (PatId, FnCheckState) {
+    let base = st.scopes.len()
+    return check_pattern_inner(arena, hir, Some(ctx), st, pat_id, expected, allow_const_bare, base)
 }
 
 pub fn check_match_pattern(arena: AstArena, hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState, pat_id: u32, expected: TypeId) -> (PatId, FnCheckState) {
-    return check_pattern_with_ctx(arena, hir, Some(ctx), st, pat_id, expected)
+    let base = st.scopes.len()
+    return check_pattern_inner(arena, hir, Some(ctx), st, pat_id, expected, true, base)
 }
 
-fn check_pattern_with_ctx(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState, pat_id: u32, expected: TypeId) -> (PatId, FnCheckState) {
+fn check_pat_path(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                  pn: AstNode, eff_exp: TypeId, erow: HirTypeRow, exp_known: bool) -> (PatId, FnCheckState) {
+    let raw_name = arena.str_at(pn.data0)
+    let is_leading_dot = (pn.flags & 1) != 0
+    if !is_leading_dot {
+        if let Some(ctx) = ctx_opt {
+            if let Some(cpat) = hir_try_resolve_const_pat(hir, ctx, pn.span.file_id, raw_name, pn.span, eff_exp) {
+                return (cpat, st)
+            }
+        }
+    }
+    let (has_prefix, qual_prefix, vname) = hir_pat_split_dot_prefix(raw_name)
+    let vsym = hir.pool.intern_sym(vname)
+    if !is_leading_dot && has_prefix {
+        if let Some(ctx) = ctx_opt {
+            if !hir_pat_check_qual_matches_expected(hir, ctx, pn.span.file_id, qual_prefix, eff_exp, pn.span) {
+                return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+            }
+        }
+    }
+    if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+        if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, vname) {
+            if vd.payload_len != 0 {
+                hir.diags.error("E0202", pn.span,
+                    "enum variant `" + vname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                    " payload field(s), found 0")
+                return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+            }
+            return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
+        }
+        let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
+        hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
+    if erow.kind == HIR_TY_OPT {
+        if str_eq(vname, "None") {
+            return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
+        }
+        if str_eq(vname, "Some") {
+            hir.diags.error("E0202", pn.span, "enum variant `Some` expects 1 payload field(s), found 0")
+        } else {
+            hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
+        }
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
+    if erow.kind == HIR_TY_RES {
+        if str_eq(vname, "Ok") || str_eq(vname, "Err") {
+            hir.diags.error("E0202", pn.span, "enum variant `" + vname + "` expects 1 payload field(s), found 0")
+        } else {
+            hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
+        }
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
+    if erow.kind == HIR_TY_ERRUNION {
+        let mut matched_def: DefId = HIR_NONE
+        if !is_leading_dot && has_prefix {
+            if let Some(ctx) = ctx_opt {
+                let (qf, qd, _) = hir_pat_resolve_type_qual(hir, ctx, pn.span.file_id, qual_prefix)
+                if qf { matched_def = qd }
+            }
+        }
+        let mut mi: i64 = 0
+        while mi < hir_i64(erow.extra_len) {
+            let mty = hir.pool.extra_at(erow.extra_start + hir_u32(mi))
+            let mrow = hir.pool.type_row(mty)
+            if mrow.kind == HIR_TY_ENUM && mrow.def_id != HIR_NONE &&
+               (matched_def == HIR_NONE || matched_def == mrow.def_id) {
+                if let Some(vd) = hir_find_variant_on_def(hir, mrow.def_id, vname) {
+                    if vd.payload_len != 0 {
+                        hir.diags.error("E0202", pn.span,
+                            "enum variant `" + vname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                            " payload field(s), found 0")
+                        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+                    }
+                    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
+                }
+            }
+            mi += 1
+        }
+        hir.diags.error("E0201", pn.span, "unknown enum variant `" + raw_name + "` for union type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
+    if exp_known {
+        hir.diags.error("E0844", pn.span,
+            "variant pattern `" + raw_name + "` cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
+    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
+}
+
+fn check_pat_tuple(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                   pn: AstNode, eff_exp: TypeId, erow: HirTypeRow, exp_known: bool,
+                   allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
+    let s = hir_i64(pn.data0)
+    let l = hir_i64(pn.data1)
+    if l == 0 {
+        if exp_known && erow.kind != HIR_TY_VOID {
+            hir.diags.error("E0844", pn.span,
+                "unit pattern `()` cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+        }
+        return (hir.alloc_pat(HIR_PAT_TUPLE, 0, eff_exp, HIR_NONE, pn.span, 0, 0), st)
+    }
+    let mut rest_idx: i64 = -1
+    let mut rest_cnt: i64 = 0
+    let mut bad_tuple = false
+    let mut ri: i64 = 0
+    while ri < l {
+        let sub_n = arena.node(arena.extra_at(hir_u32(s + ri)))
+        if sub_n.kind == AST_PAT_REST {
+            rest_cnt += 1
+            if rest_cnt == 1 { rest_idx = ri }
+            else {
+                hir.diags.error("E0842", sub_n.span, "tuple pattern cannot contain more than one `..` rest pattern")
+                bad_tuple = true
+            }
+            if sub_n.data0 != AST_NONE {
+                hir.diags.error("E0842", sub_n.span, "tuple pattern cannot bind a named rest pattern `..name`; use `..`")
+                bad_tuple = true
+            }
+        }
+        ri += 1
+    }
+    let non_rest = l - rest_cnt
+    let has_rest = rest_cnt > 0
+    if exp_known {
+        if erow.kind != HIR_TY_TUPLE {
+            hir.diags.error("E0844", pn.span,
+                "tuple pattern cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            bad_tuple = true
+        } else {
+            let exp_len = hir_i64(erow.extra_len)
+            if (!has_rest && non_rest != exp_len) || (has_rest && non_rest > exp_len) {
+                hir.diags.error("E0844", pn.span,
+                    "tuple pattern expects " + i64_text(exp_len) + " elements, got " + i64_text(non_rest))
+                bad_tuple = true
+            }
+        }
+    }
+    let target_len = if erow.kind == HIR_TY_TUPLE { hir_i64(erow.extra_len) } else { non_rest }
+    let subs = DomainVec[u32].with_capacity(if target_len > l { target_len } else { l })
+    let mut cur_st = st
+    let mut slot: i64 = 0
+    let mut i: i64 = 0
+    while i < l {
+        let sub_id = arena.extra_at(hir_u32(s + i))
+        let sub_n = arena.node(sub_id)
+        if sub_n.kind == AST_PAT_REST {
+            if i == rest_idx && erow.kind == HIR_TY_TUPLE && !bad_tuple {
+                let fill = target_len - non_rest
+                let mut fi: i64 = 0
+                while fi < fill {
+                    let ety = if slot < hir_i64(erow.extra_len) {
+                        hir.pool.extra_at(erow.extra_start + hir_u32(slot))
+                    } else { HIR_TID_UNKNOWN }
+                    subs.push(hir.alloc_pat(HIR_PAT_WILDCARD, 0, ety, HIR_NONE, sub_n.span, 0, 0))
+                    slot += 1
+                    fi += 1
+                }
+            }
+            i += 1
+            continue
+        }
+        let ety = if bad_tuple { HIR_TID_ERROR }
+            else if erow.kind == HIR_TY_TUPLE && slot < hir_i64(erow.extra_len) {
+                hir.pool.extra_at(erow.extra_start + hir_u32(slot))
+            } else { HIR_TID_UNKNOWN }
+        let (sub, next_st) = check_pattern_inner(arena, hir, ctx_opt, cur_st, sub_id, ety, allow_const_bare, pat_bind_base)
+        subs.push(sub)
+        cur_st = next_st
+        slot += 1
+        i += 1
+    }
+    if bad_tuple {
+        subs.destroy()
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
+    }
+    let ss = hir.push_extra_vec(subs)
+    let slen = hir_u32(subs.len())
+    subs.destroy()
+    return (hir.alloc_pat(HIR_PAT_TUPLE, 0, eff_exp, HIR_NONE, pn.span, ss, slen), cur_st)
+}
+
+fn check_pat_struct(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                    pn: AstNode, base_n: AstNode, raw_name: String, base_leading_dot: bool,
+                    eff_exp: TypeId, erow: HirTypeRow, allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
+    let s = hir_i64(pn.data1)
+    let l = hir_i64(pn.data2)
+    let td = hir.types.index_get(hir_i64(erow.def_id))
+    let sname = hir.pool.sym_text(td.name_sym)
+    let mut struct_invalid = false
+    if !base_leading_dot && !str_eq(raw_name, "") {
+        if let Some(ctx) = ctx_opt {
+            if !hir_pat_check_qual_matches_expected(hir, ctx, pn.span.file_id, raw_name, eff_exp, base_n.span) {
+                struct_invalid = true
+            }
+        }
+    }
+    let foreign = if let Some(pkg) = st.template_pkg { hir.pool.sym_text(td.pkg_sym) != pkg } else { td.is_imported }
+    let st_targs = DomainVec[u32].with_capacity(hir_i64(erow.extra_len) + 1)
+    let mut ti: i64 = 0
+    while ti < hir_i64(erow.extra_len) {
+        st_targs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
+        ti += 1
+    }
+    let seen_fields = DomainMap[String, bool].with_capacity(if l > 4 { l } else { 4 })
+    let pairs = DomainVec[u32].with_capacity(l * 2)
+    let mut cur_st = st
+    let mut seen_rest = false
+    let mut i: i64 = 0
+    while i < l {
+        let sub_id = arena.extra_at(hir_u32(s + i))
+        let sub_n = arena.node(sub_id)
+        if sub_n.kind == AST_PAT_REST {
+            if seen_rest {
+                hir.diags.error("E0842", sub_n.span, "struct pattern cannot contain more than one `..` rest pattern")
+                struct_invalid = true
+            }
+            if sub_n.data0 != AST_NONE {
+                hir.diags.error("E0842", sub_n.span, "struct pattern cannot bind a named rest pattern `..name`; use `..`")
+                struct_invalid = true
+            }
+            seen_rest = true
+            i += 1
+            continue
+        }
+        if sub_n.kind != AST_PAT_FIELD && sub_n.kind != AST_PAT_BIND {
+            hir.diags.error("E0841", sub_n.span, "expected a struct field pattern or `..`")
+            struct_invalid = true
+            i += 1
+            continue
+        }
+        let fname = arena.str_at(sub_n.data0)
+        let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
+        let target_allow_const = if sub_n.kind == AST_PAT_FIELD { allow_const_bare } else { false }
+        if seen_fields.contains(fname) {
+            hir.diags.error("E0841", sub_n.span, "duplicate field `" + fname + "` in pattern for struct `" + sname + "`")
+            struct_invalid = true
+        } else {
+            let _ = seen_fields.insert(fname, true)
+        }
+        let mut fty = HIR_TID_ERROR
+        if let Some(fd) = hir_find_field_on_def(hir, erow.def_id, fname) {
+            if !cur_st.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                hir.diags.error("E0988", sub_n.span,
+                    "cannot destructure @ghost field `" + fname + "` in non-ghost runtime code")
+            }
+            if foreign && !fd.is_pub {
+                let pkg_name = hir.pool.sym_text(td.pkg_sym)
+                let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
+                hir.diags.error("E0212", sub_n.span,
+                    "cannot destructure private field `" + fname + "` of struct `" + sname + "`" + pkg_suffix)
+                struct_invalid = true
+            }
+            fty = fd.type_id
+            if st_targs.len() > 0 {
+                fty = hir_subst_type_list(hir, fty, st_targs)
+            }
+        } else {
+            hir.diags.error("E0841", sub_n.span, "unknown field `" + fname + "` in pattern for struct `" + sname + "`")
+            struct_invalid = true
+        }
+        let (sub, next_st) = check_pattern_inner(arena, hir, ctx_opt, cur_st, target_pat, fty, target_allow_const, pat_bind_base)
+        pairs.push(hir.pool.intern_sym(fname))
+        pairs.push(sub)
+        cur_st = next_st
+        i += 1
+    }
+    if !seen_rest {
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let dfname = hir.pool.sym_text(fd.name_sym)
+            if !seen_fields.contains(dfname) {
+                if foreign && !fd.is_pub {
+                    let pkg_name = hir.pool.sym_text(td.pkg_sym)
+                    let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
+                    hir.diags.error("E0212", pn.span,
+                        "cannot destructure struct `" + sname + "` without `..` because field `" + dfname + "` is private" + pkg_suffix)
+                } else {
+                    hir.diags.error("E0841", pn.span,
+                        "pattern does not mention field `" + dfname + "` of struct `" + sname + "`; list it explicitly or add `..`")
+                }
+                struct_invalid = true
+            }
+            fi += 1
+        }
+    }
+    st_targs.destroy()
+    seen_fields.destroy()
+    if struct_invalid {
+        pairs.destroy()
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
+    }
+    let ps = if pairs.len() > 0 { hir.push_extra_vec(pairs) } else { 0 }
+    let pair_cnt_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](pairs.len() / 2))
+    pairs.destroy()
+    return (hir.alloc_pat(HIR_PAT_STRUCT, pair_cnt_u16, eff_exp, HIR_NONE, pn.span, ps, erow.def_id), cur_st)
+}
+
+fn check_pat_struct_variant(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                            pn: AstNode, target_enum_def: DefId, fv: HirVariantDef, vname: String,
+                            enum_targs: DomainVec[u32], eff_exp: TypeId,
+                            allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
+    let s = hir_i64(pn.data1)
+    let l = hir_i64(pn.data2)
+    let td = hir.types.index_get(hir_i64(target_enum_def))
+    let pcnt = hir_i64(fv.payload_len)
+    let mut slots = DomainVec[u32].with_capacity(pcnt)
+    let field_names = DomainVec[String].with_capacity(pcnt)
+    let field_tys = DomainVec[u32].with_capacity(pcnt)
+    let mut k: i64 = 0
+    while k < pcnt {
+        let key = hir_attr_prefix(hir, td, vname) + "=payload." + hir_fmt_i64(k)
+        field_names.push(hir.attributes.get(key) ?? "")
+        let raw_pty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + k)
+        let pty = if enum_targs.len() > 0 { hir_subst_type_list(hir, raw_pty, enum_targs) } else { raw_pty }
+        field_tys.push(pty)
+        slots.push(HIR_NONE)
+        k += 1
+    }
+    let seen_vfields = DomainMap[String, bool].with_capacity(if l > 4 { l } else { 4 })
+    let mut cur_st = st
+    let mut pat_invalid = false
+    let mut seen_rest = false
+    let mut i: i64 = 0
+    while i < l {
+        let sub_id = arena.extra_at(hir_u32(s + i))
+        let sub_n = arena.node(sub_id)
+        if sub_n.kind == AST_PAT_REST {
+            if seen_rest {
+                hir.diags.error("E0842", sub_n.span, "variant pattern cannot contain more than one `..` rest pattern")
+                pat_invalid = true
+            }
+            if sub_n.data0 != AST_NONE {
+                hir.diags.error("E0842", sub_n.span, "variant pattern cannot bind a named rest pattern `..name`; use `..`")
+                pat_invalid = true
+            }
+            seen_rest = true
+            i += 1
+            continue
+        }
+        if sub_n.kind != AST_PAT_FIELD && sub_n.kind != AST_PAT_BIND {
+            hir.diags.error("E0841", sub_n.span, "expected a variant field pattern or `..`")
+            pat_invalid = true
+            i += 1
+            continue
+        }
+        let fname = arena.str_at(sub_n.data0)
+        let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
+        let target_allow_const = if sub_n.kind == AST_PAT_FIELD { allow_const_bare } else { false }
+        if seen_vfields.contains(fname) {
+            hir.diags.error("E0841", sub_n.span, "duplicate field `" + fname + "` in pattern for variant `" + vname + "`")
+            pat_invalid = true
+        } else {
+            let _ = seen_vfields.insert(fname, true)
+        }
+        let mut fidx: i64 = -1
+        let mut fk: i64 = 0
+        while fk < pcnt {
+            if str_eq(field_names.index_get(fk), fname) { fidx = fk; break }
+            fk += 1
+        }
+        let fty = if fidx >= 0 { field_tys.index_get(fidx) } else {
+            hir.diags.error("E0841", sub_n.span, "unknown field `" + fname + "` in pattern for variant `" + vname + "`")
+            pat_invalid = true
+            HIR_TID_ERROR
+        }
+        let (sub, next_st) = check_pattern_inner(arena, hir, ctx_opt, cur_st, target_pat, fty, target_allow_const, pat_bind_base)
+        cur_st = next_st
+        if fidx >= 0 { slots.index_set(fidx, sub) }
+        i += 1
+    }
+    let mut fk2: i64 = 0
+    while fk2 < pcnt {
+        if slots.index_get(fk2) == HIR_NONE {
+            if !seen_rest {
+                hir.diags.error("E0841", pn.span,
+                    "pattern does not mention field `" + field_names.index_get(fk2) +
+                    "` of variant `" + vname + "`; list it explicitly or add `..`")
+                pat_invalid = true
+            } else {
+                slots.index_set(fk2, hir.alloc_pat(HIR_PAT_WILDCARD, 0, field_tys.index_get(fk2), HIR_NONE, pn.span, 0, 0))
+            }
+        }
+        fk2 += 1
+    }
+    seen_vfields.destroy()
+    field_names.destroy()
+    field_tys.destroy()
+    if pat_invalid {
+        slots.destroy()
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
+    }
+    let ss = if slots.len() > 0 { hir.push_extra_vec(slots) } else { 0 }
+    let sub_len_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](slots.len()))
+    slots.destroy()
+    return (hir.alloc_pat(HIR_PAT_VARIANT, sub_len_u16, eff_exp, HIR_NONE, pn.span, fv.name_sym, ss), cur_st)
+}
+
+fn check_pat_variant(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                     pn: AstNode, eff_exp: TypeId, erow: HirTypeRow, exp_known: bool,
+                     allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
+    let base_n = arena.node(pn.data0)
+    let raw_name = if base_n.kind == AST_PAT_BIND || base_n.kind == AST_PAT_PATH {
+        arena.str_at(base_n.data0)
+    } else { "" }
+    let base_leading_dot = base_n.kind == AST_PAT_PATH && (base_n.flags & 1) != 0
+    let (has_prefix, qual_prefix, vname) = hir_pat_split_dot_prefix(raw_name)
+    let vsym = hir.pool.intern_sym(vname)
+    let is_struct_syntax = (pn.flags & AST_FLAG_STRUCT_PAYLOAD) != 0
+    let s = hir_i64(pn.data1)
+    let l = hir_i64(pn.data2)
+
+    if is_struct_syntax && erow.kind == HIR_TY_STRUCT &&
+       erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+        return check_pat_struct(arena, hir, ctx_opt, st, pn, base_n, raw_name, base_leading_dot, eff_exp, erow, allow_const_bare, pat_bind_base)
+    }
+
+    let mut pat_invalid = false
+    if !base_leading_dot && has_prefix {
+        if let Some(ctx) = ctx_opt {
+            if !hir_pat_check_qual_matches_expected(hir, ctx, pn.span.file_id, qual_prefix, eff_exp, base_n.span) {
+                pat_invalid = true
+            }
+        }
+    }
+    if !pat_invalid && exp_known &&
+       erow.kind != HIR_TY_ENUM && erow.kind != HIR_TY_OPT &&
+       erow.kind != HIR_TY_RES && erow.kind != HIR_TY_ERRUNION {
+        if is_struct_syntax {
+            hir.diags.error("E0844", pn.span,
+                "struct pattern `" + raw_name + "` cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+        } else {
+            hir.diags.error("E0844", pn.span,
+                "variant pattern `" + raw_name + "` cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+        }
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
+
+    let mut target_enum_def: DefId = if erow.kind == HIR_TY_ENUM { erow.def_id } else { HIR_NONE }
+    let mut target_enum_row = erow
+    let mut found_var: Option[HirVariantDef] = None
+    if !pat_invalid && erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+        found_var = hir_find_variant_on_def(hir, erow.def_id, vname)
+        if let None = found_var {
+            let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
+            hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+            pat_invalid = true
+        }
+    } else if !pat_invalid && erow.kind == HIR_TY_ERRUNION {
+        let mut matched_def: DefId = HIR_NONE
+        if !base_leading_dot && has_prefix {
+            if let Some(ctx) = ctx_opt {
+                let (qf, qd, _) = hir_pat_resolve_type_qual(hir, ctx, pn.span.file_id, qual_prefix)
+                if qf { matched_def = qd }
+            }
+        }
+        let mut mi: i64 = 0
+        while mi < hir_i64(erow.extra_len) {
+            let mty = hir.pool.extra_at(erow.extra_start + hir_u32(mi))
+            let mrow = hir.pool.type_row(mty)
+            if mrow.kind == HIR_TY_ENUM && mrow.def_id != HIR_NONE &&
+               (matched_def == HIR_NONE || matched_def == mrow.def_id) {
+                if let Some(fv) = hir_find_variant_on_def(hir, mrow.def_id, vname) {
+                    target_enum_def = mrow.def_id
+                    target_enum_row = mrow
+                    found_var = Some(fv)
+                    break
+                }
+            }
+            mi += 1
+        }
+        if let None = found_var {
+            hir.diags.error("E0201", pn.span, "unknown enum variant `" + raw_name + "` for union type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            pat_invalid = true
+        }
+    }
+
+    let enum_targs = DomainVec[u32].with_capacity(if target_enum_row.kind == HIR_TY_ENUM { hir_i64(target_enum_row.extra_len) + 1 } else { 1 })
+    if target_enum_row.kind == HIR_TY_ENUM && target_enum_row.extra_len > 0 {
+        let mut ti: i64 = 0
+        while ti < hir_i64(target_enum_row.extra_len) {
+            enum_targs.push(hir.pool.extra_at(target_enum_row.extra_start + hir_u32(ti)))
+            ti += 1
+        }
+    }
+
+    if !pat_invalid {
+        if let Some(fv) = found_var {
+            if fv.is_struct_payload {
+                if !is_struct_syntax {
+                    enum_targs.destroy()
+                    hir.diags.error("E0844", pn.span,
+                        "struct variant `" + vname + "` must be matched with `{ ... }` syntax")
+                    return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+                }
+                let res = check_pat_struct_variant(arena, hir, ctx_opt, st, pn, target_enum_def, fv, vname, enum_targs, eff_exp, allow_const_bare, pat_bind_base)
+                enum_targs.destroy()
+                return res
+            }
+        }
+    }
+
+    if !pat_invalid && is_struct_syntax {
+        hir.diags.error("E0844", pn.span,
+            "tuple variant `" + vname + "` cannot be matched with `{ ... }` syntax")
+        pat_invalid = true
+    }
+    let mut rest_idx: i64 = -1
+    let mut rest_cnt: i64 = 0
+    let mut non_rest_cnt: i64 = 0
+    let mut ri: i64 = 0
+    while ri < l {
+        let sub_n = arena.node(arena.extra_at(hir_u32(s + ri)))
+        if sub_n.kind == AST_PAT_REST {
+            rest_cnt += 1
+            if rest_cnt == 1 { rest_idx = ri }
+            else {
+                hir.diags.error("E0842", sub_n.span, "variant pattern cannot contain more than one `..` rest pattern")
+                pat_invalid = true
+            }
+            if sub_n.data0 != AST_NONE {
+                hir.diags.error("E0842", sub_n.span, "variant pattern cannot bind a named rest pattern `..name`; use `..`")
+                pat_invalid = true
+            }
+        } else {
+            non_rest_cnt += 1
+        }
+        ri += 1
+    }
+    let has_rest = rest_cnt > 0
+    let mut expected_cnt: i64 = non_rest_cnt
+    if !pat_invalid {
+        if let Some(fv) = found_var {
+            expected_cnt = hir_i64(fv.payload_len)
+            if (!has_rest && non_rest_cnt != expected_cnt) || (has_rest && non_rest_cnt > expected_cnt) {
+                hir.diags.error("E0202", pn.span,
+                    "enum variant `" + vname + "` expects " + i64_text(expected_cnt) +
+                    " payload field(s), found " + i64_text(non_rest_cnt))
+                pat_invalid = true
+            }
+        } else if erow.kind == HIR_TY_OPT {
+            if str_eq(vname, "Some") {
+                expected_cnt = 1
+                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `Some` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else if str_eq(vname, "None") {
+                expected_cnt = 0
+                if non_rest_cnt != 0 {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `None` expects 0 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
+                pat_invalid = true
+            }
+        } else if erow.kind == HIR_TY_RES {
+            if str_eq(vname, "Ok") || str_eq(vname, "Err") {
+                expected_cnt = 1
+                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `" + vname + "` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
+                pat_invalid = true
+            }
+        }
+    }
+    let subs = DomainVec[u32].with_capacity(if expected_cnt > l { expected_cnt } else { l })
+    let mut cur_st = st
+    let mut slot: i64 = 0
+    let mut i: i64 = 0
+    while i < l {
+        let sub_id = arena.extra_at(hir_u32(s + i))
+        let sub_n = arena.node(sub_id)
+        if sub_n.kind == AST_PAT_REST {
+            if i == rest_idx && !pat_invalid {
+                let fill = expected_cnt - non_rest_cnt
+                let mut fi: i64 = 0
+                while fi < fill {
+                    let mut pty = HIR_TID_UNKNOWN
+                    if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") { pty = erow.first }
+                    else if erow.kind == HIR_TY_RES { pty = if str_eq(vname, "Err") { erow.second } else { erow.first } }
+                    else if let Some(fv) = found_var {
+                        if slot < hir_i64(fv.payload_len) {
+                            pty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + slot)
+                            if enum_targs.len() > 0 { pty = hir_subst_type_list(hir, pty, enum_targs) }
+                        }
+                    }
+                    subs.push(hir.alloc_pat(HIR_PAT_WILDCARD, 0, pty, HIR_NONE, sub_n.span, 0, 0))
+                    slot += 1
+                    fi += 1
+                }
+            }
+            i += 1
+            continue
+        }
+        let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
+        let mut pay_ty = if pat_invalid { HIR_TID_ERROR } else { HIR_TID_UNKNOWN }
+        if !pat_invalid {
+            if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") {
+                pay_ty = erow.first
+            } else if erow.kind == HIR_TY_RES {
+                pay_ty = if str_eq(vname, "Err") { erow.second } else { erow.first }
+            } else if let Some(fv) = found_var {
+                if slot < hir_i64(fv.payload_len) {
+                    pay_ty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + slot)
+                    if enum_targs.len() > 0 {
+                        pay_ty = hir_subst_type_list(hir, pay_ty, enum_targs)
+                    }
+                }
+            }
+        }
+        let (sub, next_st) = check_pattern_inner(arena, hir, ctx_opt, cur_st, target_pat, pay_ty, allow_const_bare, pat_bind_base)
+        subs.push(sub)
+        cur_st = next_st
+        slot += 1
+        i += 1
+    }
+    enum_targs.destroy()
+    if pat_invalid {
+        subs.destroy()
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
+    }
+    let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
+    let sub_len_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](subs.len()))
+    subs.destroy()
+    return (hir.alloc_pat(HIR_PAT_VARIANT, sub_len_u16, eff_exp, HIR_NONE, pn.span, vsym, ss), cur_st)
+}
+
+fn check_pat_slice(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                   pn: AstNode, eff_exp: TypeId, erow: HirTypeRow, exp_known: bool,
+                   allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
+    let s = hir_i64(pn.data0)
+    let l = hir_i64(pn.data1)
+    let valid_slice_ty = erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT ||
+        erow.kind == HIR_TY_ARRAY || erow.kind == HIR_TY_STRING || erow.kind == HIR_TY_BYTES
+    let mut slice_invalid = false
+    if exp_known && !valid_slice_ty {
+        hir.diags.error("E0844", pn.span,
+            "slice pattern cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+        slice_invalid = true
+    }
+    let elem_ty = if erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT || erow.kind == HIR_TY_ARRAY {
+        erow.first
+    } else if erow.kind == HIR_TY_STRING || erow.kind == HIR_TY_BYTES {
+        HIR_TID_U8
+    } else {
+        HIR_TID_UNKNOWN
+    }
+    let is_byte_subject = erow.kind == HIR_TY_STRING || erow.kind == HIR_TY_BYTES ||
+        ((erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT || erow.kind == HIR_TY_ARRAY) &&
+         hir.pool.type_row(erow.first).kind == HIR_TY_U8)
+    let rest_ty = if erow.kind == HIR_TY_ARRAY {
+        hir.pool.intern_slice(erow.first, false)
+    } else {
+        eff_exp
+    }
+    let subs = DomainVec[u32].with_capacity(l)
+    let mut cur_st = st
+    let mut rest_lid: LocalId = HIR_NONE
+    let mut rest_cnt: i64 = 0
+    let mut rest_named = false
+    let mut prefix_len: i64 = 0
+    let mut non_rest_cnt: i64 = 0
+    let mut i: i64 = 0
+    while i < l {
+        let sub_id = arena.extra_at(hir_u32(s + i))
+        let sub_n = arena.node(sub_id)
+        if sub_n.kind == AST_PAT_REST {
+            rest_cnt += 1
+            if rest_cnt > 1 {
+                hir.diags.error("E0842", sub_n.span, "slice pattern cannot contain more than one `..` rest pattern")
+                slice_invalid = true
+            } else {
+                prefix_len = non_rest_cnt
+            }
+            if sub_n.data0 != AST_NONE {
+                let rname = arena.str_at(sub_n.data0)
+                let _dup = hir_pat_check_dup_in_same_pat(hir, cur_st, pat_bind_base, rname, sub_n.span)
+                let lid = hir_u32(hir.locals.len())
+                if rest_cnt == 1 {
+                    rest_lid = lid
+                    rest_named = true
+                }
+                hir.locals.push(HirLocal {
+                    local_id: lid,
+                    name_sym: hir.pool.intern_sym(rname),
+                    type_id: rest_ty,
+                    is_mut: false,
+                    is_param: false,
+                    is_unique: hir.pool.is_unique(rest_ty),
+                    is_tls_ref: false,
+                    is_effects_of_cb: false,
+                    closure_id: HIR_NONE,
+                    field_proj_id: HIR_NONE,
+                    loan_owner_local: HIR_NONE,
+                    span: sub_n.span,
+                })
+                cur_st.bind_local(rname, lid)
+                subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, rest_ty, lid, sub_n.span, 0, 0))
+            }
+        } else if sub_n.kind == AST_PAT_FIELD {
+            if exp_known && !is_byte_subject {
+                hir.diags.error("E0843", sub_n.span,
+                    "fixed-width slice pattern requires byte data (`String`, `Bytes`, `[]u8`, or `[N]u8`), found `" +
+                    hir.pool.canonical_type_key(eff_exp) + "`")
+                slice_invalid = true
+            }
+            let wn = arena.node(sub_n.data1)
+            let mut width_ok = false
+            if wn.kind == AST_PAT_LIT && hir_i64(wn.data0) == TOK_INT && (wn.flags & 1) == 0 {
+                let wp = hir_parse_int_literal_128(arena.str_at(wn.data1))
+                if wp.ok && (wp.hi != 0 || wp.lo > 0) { width_ok = true }
+            }
+            if !width_ok {
+                hir.diags.error("E0843", sub_n.span, "fixed-width slice pattern requires a positive integer byte width")
+                slice_invalid = true
+            }
+            let bname = arena.str_at(sub_n.data0)
+            let _dup = hir_pat_check_dup_in_same_pat(hir, cur_st, pat_bind_base, bname, sub_n.span)
+            let lid = hir_u32(hir.locals.len())
+            hir.locals.push(HirLocal {
+                local_id: lid,
+                name_sym: hir.pool.intern_sym(bname),
+                type_id: rest_ty,
+                is_mut: false,
+                is_param: false,
+                is_unique: hir.pool.is_unique(rest_ty),
+                is_tls_ref: false,
+                is_effects_of_cb: false,
+                closure_id: HIR_NONE,
+                field_proj_id: HIR_NONE,
+                loan_owner_local: HIR_NONE,
+                span: sub_n.span,
+            })
+            cur_st.bind_local(bname, lid)
+            subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, rest_ty, lid, sub_n.span, 0, 0))
+            non_rest_cnt += 1
+        } else {
+            let ety = if slice_invalid { HIR_TID_ERROR } else { elem_ty }
+            let (sub, next_st) = check_pattern_inner(arena, hir, ctx_opt, cur_st, sub_id, ety, allow_const_bare, pat_bind_base)
+            subs.push(sub)
+            cur_st = next_st
+            non_rest_cnt += 1
+        }
+        i += 1
+    }
+    let has_rest = rest_cnt > 0
+    if !slice_invalid && erow.kind == HIR_TY_ARRAY {
+        let arr_len = hir_i64(erow.second)
+        if (!has_rest && non_rest_cnt != arr_len) || (has_rest && non_rest_cnt > arr_len) {
+            hir.diags.error("E0844", pn.span,
+                "array pattern expects " + i64_text(arr_len) + " elements, got " + i64_text(non_rest_cnt))
+            slice_invalid = true
+        }
+    }
+    if slice_invalid {
+        subs.destroy()
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
+    }
+    let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
+    let slen = hir_u32(subs.len())
+    subs.destroy()
+    let mut sflags: u16 = 0
+    if has_rest {
+        let pref_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](prefix_len)) & HIR_PAT_SLICE_PREFIX_MASK
+        sflags = HIR_PAT_SLICE_HAS_REST | pref_u16
+        if rest_named { sflags = sflags | HIR_PAT_SLICE_REST_NAMED }
+    }
+    return (hir.alloc_pat(HIR_PAT_SLICE, sflags, eff_exp, rest_lid, pn.span, ss, slen), cur_st)
+}
+
+fn check_pat_or(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                pn: AstNode, eff_exp: TypeId, allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
+    let s = hir_i64(pn.data0)
+    let l = hir_i64(pn.data1)
+    let alts = DomainVec[u32].with_capacity(l)
+    let canon_lids = DomainVec[u32].with_capacity(4)
+    let canon_flags = DomainVec[u16].with_capacity(4)
+    let mut cur_st = st
+    let mut i: i64 = 0
+    while i < l {
+        let alt_ast_id = arena.extra_at(hir_u32(s + i))
+        cur_st.scope_depth += 1
+        let scope_base = cur_st.scopes.len()
+        let (sub, mut next_st) = check_pattern_inner(arena, hir, ctx_opt, cur_st, alt_ast_id, eff_exp, allow_const_bare, scope_base)
+        alts.push(sub)
+        if i == 0 {
+            let mut si = scope_base
+            while si < next_st.scopes.len() {
+                let entry = next_st.scopes.index_get(si)
+                let mut dup = false
+                let mut ci: i64 = 0
+                while ci < canon_lids.len() {
+                    if canon_lids.index_get(ci) == entry.local_id { dup = true; break }
+                    ci += 1
+                }
+                if !dup {
+                    canon_lids.push(entry.local_id)
+                    let loc0 = hir.locals.index_get(hir_i64(entry.local_id))
+                    let mut bf: u16 = hir_pat_find_local_bind_flags(hir, sub, entry.local_id)
+                    if loc0.is_mut { bf = bf | AST_FLAG_MUT }
+                    canon_flags.push(bf)
+                }
+                si += 1
+            }
+            next_st.pop_scope()
+        } else {
+            let alt_lids = DomainVec[u32].with_capacity(4)
+            let mut si = scope_base
+            while si < next_st.scopes.len() {
+                let entry = next_st.scopes.index_get(si)
+                let mut dup = false
+                let mut ai: i64 = 0
+                while ai < alt_lids.len() {
+                    if alt_lids.index_get(ai) == entry.local_id { dup = true; break }
+                    ai += 1
+                }
+                if !dup { alt_lids.push(entry.local_id) }
+                si += 1
+            }
+            next_st.pop_scope()
+            let mut ai: i64 = 0
+            while ai < alt_lids.len() {
+                let alid = alt_lids.index_get(ai)
+                let aloc = hir.locals.index_get(hir_i64(alid))
+                let aname = hir.pool.sym_text(aloc.name_sym)
+                let mut matched_idx: i64 = -1
+                let mut ci: i64 = 0
+                while ci < canon_lids.len() {
+                    let clid = canon_lids.index_get(ci)
+                    let cloc = hir.locals.index_get(hir_i64(clid))
+                    if str_eq(hir.pool.sym_text(cloc.name_sym), aname) {
+                        matched_idx = ci
+                        break
+                    }
+                    ci += 1
+                }
+                if matched_idx < 0 {
+                    hir.diags.error("E0202", aloc.span,
+                        "variable `" + aname + "` is not bound in all or-pattern alternatives")
+                } else {
+                    let matched_canon = canon_lids.index_get(matched_idx)
+                    let mut cloc = hir.locals.index_get(hir_i64(matched_canon))
+                    let cflags = canon_flags.index_get(matched_idx)
+                    let mut aflags: u16 = hir_pat_find_local_bind_flags(hir, sub, alid)
+                    if aloc.is_mut { aflags = aflags | AST_FLAG_MUT }
+                    if !hir.pool.types_compatible(cloc.type_id, aloc.type_id) {
+                        hir.diags.error("E0202", aloc.span,
+                            "or-pattern binding `" + aname + "` has incompatible types: `" +
+                            hir.pool.canonical_type_key(cloc.type_id) + "` vs `" +
+                            hir.pool.canonical_type_key(aloc.type_id) + "`")
+                    } else if cflags != aflags {
+                        hir.diags.error("E0202", aloc.span,
+                            "or-pattern binding `" + aname + "` has inconsistent binding mode across alternatives (all alternatives must agree on `mut` and `move`)")
+                    } else {
+                        if hir.pool.is_error_or_unknown(cloc.type_id) && !hir.pool.is_error_or_unknown(aloc.type_id) {
+                            cloc.type_id = aloc.type_id
+                            cloc.is_unique = hir.pool.is_unique(aloc.type_id)
+                            let mut ls = hir.locals
+                            ls.index_set(hir_i64(matched_canon), cloc)
+                        }
+                        if alid != matched_canon {
+                            hir_rewrite_pat_local(hir, sub, alid, matched_canon)
+                        }
+                    }
+                }
+                ai += 1
+            }
+            let mut ci: i64 = 0
+            while ci < canon_lids.len() {
+                let clid = canon_lids.index_get(ci)
+                let cname = hir.pool.sym_text(hir.locals.index_get(hir_i64(clid)).name_sym)
+                let mut found_in_alt = false
+                let mut aj: i64 = 0
+                while aj < alt_lids.len() {
+                    let alid = alt_lids.index_get(aj)
+                    if str_eq(hir.pool.sym_text(hir.locals.index_get(hir_i64(alid)).name_sym), cname) {
+                        found_in_alt = true
+                        break
+                    }
+                    aj += 1
+                }
+                if !found_in_alt {
+                    hir.diags.error("E0202", arena.node(alt_ast_id).span,
+                        "variable `" + cname + "` is not bound in all or-pattern alternatives")
+                }
+                ci += 1
+            }
+            alt_lids.destroy()
+        }
+        cur_st = next_st
+        i += 1
+    }
+    let mut bi: i64 = 0
+    while bi < canon_lids.len() {
+        let clid = canon_lids.index_get(bi)
+        let cloc = hir.locals.index_get(hir_i64(clid))
+        let cname = hir.pool.sym_text(cloc.name_sym)
+        let _dup = hir_pat_check_dup_in_same_pat(hir, cur_st, pat_bind_base, cname, cloc.span)
+        cur_st.bind_local(cname, clid)
+        bi += 1
+    }
+    canon_lids.destroy()
+    canon_flags.destroy()
+    let as_ = hir.push_extra_vec(alts)
+    let alen = hir_u32(alts.len())
+    alts.destroy()
+    return (hir.alloc_pat(HIR_PAT_OR, 0, eff_exp, HIR_NONE, pn.span, as_, alen), cur_st)
+}
+
+fn check_pat_lit(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], st: FnCheckState,
+                 pn: AstNode, eff_exp: TypeId, erow: HirTypeRow, exp_known: bool) -> (PatId, FnCheckState) {
+    let raw_lit = arena.str_at(pn.data1)
+    let tok_k = hir_i64(pn.data0)
+    let mut lit_invalid = false
+    if tok_k == TOK_INT {
+        let target = if let Some(ctx) = ctx_opt { ctx.target } else { HirTargetLayout.host_default() }
+        let parsed = hir_parse_int_literal_128(raw_lit)
+        let mag = hir_literal_magnitude(parsed)
+        let negative = (pn.flags & 1) != 0
+        if exp_known && !hir.pool.is_int(eff_exp) {
+            hir.diags.error("E0844", pn.span,
+                "integer literal pattern cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            lit_invalid = true
+        }
+        if pn.data2 != 0 {
+            let suffix = arena.str_at(pn.data2 - 1)
+            let tid = hir_int_suffix_type(suffix)
+            if tid == HIR_NONE {
+                hir.diags.error("E0202", pn.span, "invalid integer suffix `" + suffix + "`")
+                lit_invalid = true
+            } else {
+                if !parsed.ok || !hir_integer_fits(mag, negative, tid, target) {
+                    hir.diags.error("E0202", pn.span, "integer literal out of range for its suffix")
+                    lit_invalid = true
+                }
+                if exp_known && hir.pool.is_int(eff_exp) && !hir.pool.types_compatible(eff_exp, tid) {
+                    hir.diags.error("E0844", pn.span,
+                        "integer literal pattern has suffix type `" + hir.pool.canonical_type_key(tid) +
+                        "`, expected `" + hir.pool.canonical_type_key(eff_exp) + "`")
+                    lit_invalid = true
+                }
+            }
+        } else if exp_known && hir.pool.is_int(eff_exp) {
+            if !parsed.ok || !hir_integer_fits(mag, negative, eff_exp, target) {
+                hir.diags.error("E0844", pn.span,
+                    "integer literal is out of range for `" + hir.pool.canonical_type_key(eff_exp) + "`")
+                lit_invalid = true
+            }
+        }
+    } else if tok_k == TOK_IDENT && (str_eq(raw_lit, "true") || str_eq(raw_lit, "false")) {
+        if exp_known && erow.kind != HIR_TY_BOOL {
+            hir.diags.error("E0844", pn.span,
+                "boolean literal pattern cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            lit_invalid = true
+        }
+    } else if tok_k == TOK_CHAR {
+        if exp_known && erow.kind != HIR_TY_CHAR {
+            hir.diags.error("E0844", pn.span,
+                "character literal pattern cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            lit_invalid = true
+        }
+    } else if tok_k == TOK_STR {
+        if exp_known && erow.kind != HIR_TY_STRING {
+            hir.diags.error("E0844", pn.span,
+                "string literal pattern cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            lit_invalid = true
+        }
+    } else if tok_k == TOK_FLOAT {
+        if exp_known && erow.kind != HIR_TY_F32 && erow.kind != HIR_TY_F64 {
+            hir.diags.error("E0844", pn.span,
+                "floating-point literal pattern cannot match value of type `" + hir.pool.canonical_type_key(eff_exp) + "`")
+            lit_invalid = true
+        }
+    }
+    if lit_invalid {
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
+    let lit_str = if tok_k == TOK_STR { hir_unescape_str(raw_lit) } else { raw_lit }
+    let lit_sym = hir.pool.intern_sym(lit_str)
+    return (hir.alloc_pat(HIR_PAT_LIT, pn.flags, eff_exp, HIR_NONE, pn.span, pn.data0, lit_sym), st)
+}
+
+fn check_pattern_inner(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
+                       pat_id: u32, expected: TypeId, allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
     if pat_id == AST_NONE {
         return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, expected, HIR_NONE, AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }, 0, 0), st)
     }
     let pn = arena.node(pat_id)
-    let eff_exp = if expected != HIR_NONE { expected } else { HIR_TID_UNKNOWN }
+    let raw_exp = if expected != HIR_NONE { expected } else { HIR_TID_UNKNOWN }
+    let eff_exp = pat_unwrap_expected_ty(hir, raw_exp)
     let erow = hir.pool.type_row(eff_exp)
+    let exp_known = eff_exp != HIR_NONE && !hir.pool.is_error_or_unknown(eff_exp) && erow.kind != HIR_TY_PARAM
+
     if pn.kind == AST_PAT_WILDCARD {
         return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, eff_exp, HIR_NONE, pn.span, 0, 0), st)
     }
+    if pn.kind == AST_PAT_REST {
+        hir.diags.error("E0842", pn.span, "unexpected `..` rest pattern outside tuple, slice, struct, or variant pattern")
+        return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+    }
     if pn.kind == AST_PAT_PATH {
-        let raw_name = arena.str_at(pn.data0)
-        if let Some(ctx) = ctx_opt {
-            if let Some(cpat) = hir_try_resolve_const_int_pat(hir, ctx, raw_name, pn.span, eff_exp) {
-                return (cpat, st)
-            }
-        }
-        let vname = hir_last_dot_segment(raw_name)
-        let vsym = hir.pool.intern_sym(vname)
-        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
-            if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, vname) {
-                if vd.payload_len != 0 {
-                    hir.diags.error("E0202", pn.span,
-                        "enum variant `" + vname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
-                        " payload field(s), found 0")
-                    return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
-                }
-                return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
-            }
-            let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
-            hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
-            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
-        }
-        if erow.kind == HIR_TY_OPT {
-            if str_eq(vname, "None") {
-                return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
-            }
-            if str_eq(vname, "Some") {
-                hir.diags.error("E0202", pn.span, "enum variant `Some` expects 1 payload field(s), found 0")
-            } else {
-                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
-            }
-            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
-        }
-        if erow.kind == HIR_TY_RES {
-            if str_eq(vname, "Ok") || str_eq(vname, "Err") {
-                hir.diags.error("E0202", pn.span, "enum variant `" + vname + "` expects 1 payload field(s), found 0")
-            } else {
-                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
-            }
-            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
-        }
-        return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
+        return check_pat_path(arena, hir, ctx_opt, st, pn, eff_exp, erow, exp_known)
     }
     if pn.kind == AST_PAT_BIND {
         let name = arena.str_at(pn.data0)
-        // Unit variant `None` on `Option[T]`
-        if str_eq(name, "None") && (erow.kind == HIR_TY_OPT || eff_exp == HIR_TID_UNKNOWN) {
-            return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, hir.pool.intern_sym("None"), 0), st)
-        }
-        // Unit enum variant matching expected enum type
-        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE {
-            if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, name) {
-                if vd.payload_len == 0 {
-                    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
+        let has_bind_mod = (pn.flags & (AST_FLAG_MUT | AST_FLAG_MOVE)) != 0
+        if !has_bind_mod {
+            if str_eq(name, "None") && (erow.kind == HIR_TY_OPT || eff_exp == HIR_TID_UNKNOWN) {
+                return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, hir.pool.intern_sym("None"), 0), st)
+            }
+            if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE {
+                if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, name) {
+                    if vd.payload_len == 0 {
+                        return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
+                    }
+                }
+            }
+            if allow_const_bare {
+                if let None = st.lookup_local(name) {
+                    if let Some(ctx) = ctx_opt {
+                        if let Some(cpat) = hir_try_resolve_const_pat(hir, ctx, pn.span.file_id, name, pn.span, eff_exp) {
+                            return (cpat, st)
+                        }
+                    }
                 }
             }
         }
-        // Integer `const` identifier in match / refutable pattern (KOV-1794)
-        if (pn.flags & AST_FLAG_MUT) == 0 {
-            if let Some(ctx) = ctx_opt {
-                if let Some(cpat) = hir_try_resolve_const_int_pat(hir, ctx, name, pn.span, eff_exp) {
-                    return (cpat, st)
-                }
-            }
-        }
+        let _dup = hir_pat_check_dup_in_same_pat(hir, st, pat_bind_base, name, pn.span)
         let lid = hir_u32(hir.locals.len())
         hir.locals.push(HirLocal {
             local_id: lid,
@@ -2547,370 +3786,21 @@ fn check_pattern_with_ctx(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirRes
         return (hir.alloc_pat(HIR_PAT_BIND, pn.flags, eff_exp, lid, pn.span, 0, 0), st)
     }
     if pn.kind == AST_PAT_TUPLE {
-        let s = hir_i64(pn.data0)
-        let l = hir_i64(pn.data1)
-        let subs = DomainVec[u32].with_capacity(l)
-        defer subs.destroy()
-        let mut cur_st = st
-        let mut i: i64 = 0
-        while i < l {
-            let ety = if erow.kind == HIR_TY_TUPLE && i < hir_i64(erow.extra_len) {
-                hir.pool.extra_at(erow.extra_start + hir_u32(i))
-            } else { HIR_TID_UNKNOWN }
-            let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, arena.extra_at(hir_u32(s + i)), ety)
-            subs.push(sub)
-            cur_st = next_st
-            i += 1
-        }
-        let ss = hir.push_extra_vec(subs)
-        return (hir.alloc_pat(HIR_PAT_TUPLE, 0, eff_exp, HIR_NONE, pn.span, ss, hir_u32(subs.len())), cur_st)
+        return check_pat_tuple(arena, hir, ctx_opt, st, pn, eff_exp, erow, exp_known, allow_const_bare, pat_bind_base)
     }
     if pn.kind == AST_PAT_VARIANT {
-        let base_n = arena.node(pn.data0)
-        let raw_name = if base_n.kind == AST_PAT_BIND || base_n.kind == AST_PAT_PATH {
-            arena.str_at(base_n.data0)
-        } else { "" }
-        let vname = hir_last_dot_segment(raw_name)
-        let vsym = hir.pool.intern_sym(vname)
-        let s = hir_i64(pn.data1)
-        let l = hir_i64(pn.data2)
-        // Struct destructuring pattern `let StructName { field: pat, shorthand } = init`
-        if (pn.flags & AST_FLAG_STRUCT_PAYLOAD) != 0 && erow.kind == HIR_TY_STRUCT &&
-           erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
-            let st_targs = DomainVec[u32].with_capacity(hir_i64(erow.extra_len) + 1)
-            defer st_targs.destroy()
-            let mut ti: i64 = 0
-            while ti < hir_i64(erow.extra_len) {
-                st_targs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
-                ti += 1
-            }
-            let pairs = DomainVec[u32].with_capacity(l * 2)
-            defer pairs.destroy()
-            let mut cur_st = st
-            let mut i: i64 = 0
-            while i < l {
-                let sub_id = arena.extra_at(hir_u32(s + i))
-                let sub_n = arena.node(sub_id)
-                if sub_n.kind == AST_PAT_REST { i += 1; continue }
-                let fname = if sub_n.kind == AST_PAT_FIELD || sub_n.kind == AST_PAT_BIND {
-                    arena.str_at(sub_n.data0)
-                } else { "" }
-                let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
-                let mut fty = HIR_TID_UNKNOWN
-                if let Some(fd) = hir_find_field_on_def(hir, erow.def_id, fname) {
-                    if !cur_st.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
-                        hir.diags.error("E0988", sub_n.span,
-                            "cannot destructure @ghost field `" + fname + "` in non-ghost runtime code")
-                    }
-                    fty = fd.type_id
-                    if st_targs.len() > 0 {
-                        fty = hir_subst_type_list(hir, fty, st_targs)
-                    }
-                }
-                let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, target_pat, fty)
-                pairs.push(hir.pool.intern_sym(fname))
-                pairs.push(sub)
-                cur_st = next_st
-                i += 1
-            }
-            let ps = if pairs.len() > 0 { hir.push_extra_vec(pairs) } else { 0 }
-            let pair_cnt_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](pairs.len() / 2))
-            return (hir.alloc_pat(HIR_PAT_STRUCT, pair_cnt_u16, eff_exp, HIR_NONE, pn.span, ps, erow.def_id), cur_st)
-        }
-        // Validate enum variant existence and payload arity
-        let mut has_rest = false
-        let mut non_rest_cnt: i64 = 0
-        let mut ri: i64 = 0
-        while ri < l {
-            let sub_n = arena.node(arena.extra_at(hir_u32(s + ri)))
-            if sub_n.kind == AST_PAT_REST {
-                has_rest = true
-            } else {
-                non_rest_cnt += 1
-            }
-            ri += 1
-        }
-        let mut pat_invalid = false
-        let mut found_var: Option[HirVariantDef] = None
-        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
-            found_var = hir_find_variant_on_def(hir, erow.def_id, vname)
-            if let Some(fv) = found_var {
-                let expected_cnt = hir_i64(fv.payload_len)
-                if (!has_rest && non_rest_cnt != expected_cnt) || (has_rest && non_rest_cnt > expected_cnt) {
-                    hir.diags.error("E0202", pn.span,
-                        "enum variant `" + vname + "` expects " + i64_text(expected_cnt) +
-                        " payload field(s), found " + i64_text(non_rest_cnt))
-                    pat_invalid = true
-                }
-            } else {
-                let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
-                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
-                pat_invalid = true
-            }
-        } else if erow.kind == HIR_TY_OPT {
-            if str_eq(vname, "Some") {
-                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
-                    hir.diags.error("E0202", pn.span,
-                        "enum variant `Some` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
-                    pat_invalid = true
-                }
-            } else if str_eq(vname, "None") {
-                if non_rest_cnt != 0 {
-                    hir.diags.error("E0202", pn.span,
-                        "enum variant `None` expects 0 payload field(s), found " + i64_text(non_rest_cnt))
-                    pat_invalid = true
-                }
-            } else {
-                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
-                pat_invalid = true
-            }
-        } else if erow.kind == HIR_TY_RES {
-            if str_eq(vname, "Ok") || str_eq(vname, "Err") {
-                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
-                    hir.diags.error("E0202", pn.span,
-                        "enum variant `" + vname + "` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
-                    pat_invalid = true
-                }
-            } else {
-                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
-                pat_invalid = true
-            }
-        }
-        let enum_targs = DomainVec[u32].with_capacity(if erow.kind == HIR_TY_ENUM { hir_i64(erow.extra_len) + 1 } else { 1 })
-        defer enum_targs.destroy()
-        if erow.kind == HIR_TY_ENUM && erow.extra_len > 0 {
-            let mut ti: i64 = 0
-            while ti < hir_i64(erow.extra_len) {
-                enum_targs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
-                ti += 1
-            }
-        }
-        let subs = DomainVec[u32].with_capacity(l)
-        defer subs.destroy()
-        let mut cur_st = st
-        let mut i: i64 = 0
-        while i < l {
-            let sub_id = arena.extra_at(hir_u32(s + i))
-            let sub_n = arena.node(sub_id)
-            let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
-            let mut pay_ty = if pat_invalid { HIR_TID_ERROR } else { HIR_TID_UNKNOWN }
-            if !pat_invalid {
-                if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") {
-                    pay_ty = erow.first
-                } else if erow.kind == HIR_TY_RES {
-                    pay_ty = if str_eq(vname, "Err") { erow.second } else { erow.first }
-                } else if let Some(fv) = found_var {
-                    if i < hir_i64(fv.payload_len) {
-                        pay_ty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + i)
-                        if enum_targs.len() > 0 {
-                            pay_ty = hir_subst_type_list(hir, pay_ty, enum_targs)
-                        }
-                    }
-                }
-            }
-            let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, target_pat, pay_ty)
-            subs.push(sub)
-            cur_st = next_st
-            i += 1
-        }
-        if pat_invalid {
-            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
-        }
-        let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
-        let sub_len_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](subs.len()))
-        return (hir.alloc_pat(HIR_PAT_VARIANT, sub_len_u16, eff_exp, HIR_NONE, pn.span, vsym, ss), cur_st)
+        return check_pat_variant(arena, hir, ctx_opt, st, pn, eff_exp, erow, exp_known, allow_const_bare, pat_bind_base)
     }
     if pn.kind == AST_PAT_SLICE {
-        let s = hir_i64(pn.data0)
-        let l = hir_i64(pn.data1)
-        let elem_ty = if erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT || erow.kind == HIR_TY_ARRAY {
-            erow.first
-        } else { HIR_TID_UNKNOWN }
-        let subs = DomainVec[u32].with_capacity(l)
-        defer subs.destroy()
-        let mut cur_st = st
-        let mut rest_lid: LocalId = HIR_NONE
-        let mut i: i64 = 0
-        while i < l {
-            let sub_id = arena.extra_at(hir_u32(s + i))
-            let sub_n = arena.node(sub_id)
-            if sub_n.kind == AST_PAT_REST {
-                if sub_n.data0 != AST_NONE {
-                    let rname = arena.str_at(sub_n.data0)
-                    let lid = hir_u32(hir.locals.len())
-                    rest_lid = lid
-                    hir.locals.push(HirLocal {
-                        local_id: lid,
-                        name_sym: hir.pool.intern_sym(rname),
-                        type_id: eff_exp,
-                        is_mut: false,
-                        is_param: false,
-                        is_unique: hir.pool.is_unique(eff_exp),
-                        is_tls_ref: false,
-                        is_effects_of_cb: false,
-                        closure_id: HIR_NONE,
-                        field_proj_id: HIR_NONE,
-                        loan_owner_local: HIR_NONE,
-                        span: sub_n.span,
-                    })
-                    cur_st.bind_local(rname, lid)
-                    subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, eff_exp, lid, sub_n.span, 0, 0))
-                }
-            } else {
-                let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, sub_id, elem_ty)
-                subs.push(sub)
-                cur_st = next_st
-            }
-            i += 1
-        }
-        let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
-        return (hir.alloc_pat(HIR_PAT_SLICE, 0, eff_exp, rest_lid, pn.span, ss, hir_u32(subs.len())), cur_st)
+        return check_pat_slice(arena, hir, ctx_opt, st, pn, eff_exp, erow, exp_known, allow_const_bare, pat_bind_base)
     }
     if pn.kind == AST_PAT_OR {
-        let s = hir_i64(pn.data0)
-        let l = hir_i64(pn.data1)
-        let alts = DomainVec[u32].with_capacity(l)
-        defer alts.destroy()
-        let canon_lids = DomainVec[u32].with_capacity(4)
-        defer canon_lids.destroy()
-        let mut cur_st = st
-        let mut i: i64 = 0
-        while i < l {
-            let alt_ast_id = arena.extra_at(hir_u32(s + i))
-            cur_st.scope_depth += 1
-            let scope_base = cur_st.scopes.len()
-            let (sub, mut next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, alt_ast_id, eff_exp)
-            alts.push(sub)
-            if i == 0 {
-                let mut si = scope_base
-                while si < next_st.scopes.len() {
-                    let entry = next_st.scopes.index_get(si)
-                    let mut dup = false
-                    let mut ci: i64 = 0
-                    while ci < canon_lids.len() {
-                        if canon_lids.index_get(ci) == entry.local_id { dup = true; break }
-                        ci += 1
-                    }
-                    if !dup {
-                        canon_lids.push(entry.local_id)
-                    }
-                    si += 1
-                }
-                next_st.pop_scope()
-            } else {
-                let alt_lids = DomainVec[u32].with_capacity(4)
-                defer alt_lids.destroy()
-                let mut si = scope_base
-                while si < next_st.scopes.len() {
-                    let entry = next_st.scopes.index_get(si)
-                    let mut dup = false
-                    let mut ai: i64 = 0
-                    while ai < alt_lids.len() {
-                        if alt_lids.index_get(ai) == entry.local_id { dup = true; break }
-                        ai += 1
-                    }
-                    if !dup {
-                        alt_lids.push(entry.local_id)
-                    }
-                    si += 1
-                }
-                next_st.pop_scope()
-                let mut ai: i64 = 0
-                while ai < alt_lids.len() {
-                    let alid = alt_lids.index_get(ai)
-                    let aloc = hir.locals.index_get(hir_i64(alid))
-                    let aname = hir.pool.sym_text(aloc.name_sym)
-                    let mut matched_canon: LocalId = HIR_NONE
-                    let mut ci: i64 = 0
-                    while ci < canon_lids.len() {
-                        let clid = canon_lids.index_get(ci)
-                        let cloc = hir.locals.index_get(hir_i64(clid))
-                        if str_eq(hir.pool.sym_text(cloc.name_sym), aname) {
-                            matched_canon = clid
-                            break
-                        }
-                        ci += 1
-                    }
-                    if matched_canon == HIR_NONE {
-                        hir.diags.error("E0202", aloc.span,
-                            "variable `" + aname + "` is not bound in all or-pattern alternatives")
-                    } else {
-                        let mut cloc = hir.locals.index_get(hir_i64(matched_canon))
-                        if !hir.pool.types_compatible(cloc.type_id, aloc.type_id) {
-                            hir.diags.error("E0202", aloc.span,
-                                "or-pattern binding `" + aname + "` has incompatible types: `" +
-                                hir.pool.canonical_type_key(cloc.type_id) + "` vs `" +
-                                hir.pool.canonical_type_key(aloc.type_id) + "`")
-                        } else {
-                            if hir.pool.is_error_or_unknown(cloc.type_id) && !hir.pool.is_error_or_unknown(aloc.type_id) {
-                                cloc.type_id = aloc.type_id
-                                cloc.is_unique = hir.pool.is_unique(aloc.type_id)
-                                let mut ls = hir.locals
-                                ls.index_set(hir_i64(matched_canon), cloc)
-                            }
-                            if alid != matched_canon {
-                                hir_rewrite_pat_local(hir, sub, alid, matched_canon)
-                            }
-                        }
-                    }
-                    ai += 1
-                }
-                let mut ci: i64 = 0
-                while ci < canon_lids.len() {
-                    let clid = canon_lids.index_get(ci)
-                    let cname = hir.pool.sym_text(hir.locals.index_get(hir_i64(clid)).name_sym)
-                    let mut found_in_alt = false
-                    let mut aj: i64 = 0
-                    while aj < alt_lids.len() {
-                        let alid = alt_lids.index_get(aj)
-                        if str_eq(hir.pool.sym_text(hir.locals.index_get(hir_i64(alid)).name_sym), cname) {
-                            found_in_alt = true
-                            break
-                        }
-                        aj += 1
-                    }
-                    if !found_in_alt {
-                        hir.diags.error("E0202", arena.node(alt_ast_id).span,
-                            "variable `" + cname + "` is not bound in all or-pattern alternatives")
-                    }
-                    ci += 1
-                }
-            }
-            cur_st = next_st
-            i += 1
-        }
-        let mut bi: i64 = 0
-        while bi < canon_lids.len() {
-            let clid = canon_lids.index_get(bi)
-            let cname = hir.pool.sym_text(hir.locals.index_get(hir_i64(clid)).name_sym)
-            cur_st.bind_local(cname, clid)
-            bi += 1
-        }
-        let as_ = hir.push_extra_vec(alts)
-        return (hir.alloc_pat(HIR_PAT_OR, 0, eff_exp, HIR_NONE, pn.span, as_, hir_u32(alts.len())), cur_st)
+        return check_pat_or(arena, hir, ctx_opt, st, pn, eff_exp, allow_const_bare, pat_bind_base)
     }
     if pn.kind == AST_PAT_LIT {
-        let raw_lit = arena.str_at(pn.data1)
-        if hir_i64(pn.data0) == TOK_INT && pn.data2 != 0 {
-            let suffix = arena.str_at(pn.data2 - 1)
-            let tid = hir_int_suffix_type(suffix)
-            if tid == HIR_NONE {
-                hir.diags.error("E0202", pn.span, "invalid integer suffix `" + suffix + "`")
-            } else {
-                let target = if let Some(ctx) = ctx_opt { ctx.target } else { HirTargetLayout.host_default() }
-                let parsed = hir_parse_int_literal_128(raw_lit)
-                let mag = hir_literal_magnitude(parsed)
-                let negative = (pn.flags & 1) != 0
-                if !parsed.ok || !hir_integer_fits(mag, negative, tid, target) {
-                    hir.diags.error("E0202", pn.span, "integer literal out of range for its suffix")
-                }
-            }
-        }
-        let lit_str = if hir_i64(pn.data0) == TOK_STR { hir_unescape_str(raw_lit) } else { raw_lit }
-        let lit_sym = hir.pool.intern_sym(lit_str)
-        return (hir.alloc_pat(HIR_PAT_LIT, pn.flags, eff_exp, HIR_NONE, pn.span, pn.data0, lit_sym), st)
+        return check_pat_lit(arena, hir, ctx_opt, st, pn, eff_exp, erow, exp_known)
     }
-    return (hir.alloc_pat(HIR_PAT_ERROR, 0, eff_exp, HIR_NONE, pn.span, 0, 0), st)
+    return (hir.alloc_pat(HIR_PAT_ERROR, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
 }
 
 pub fn unwrap_call_arg(arena: AstArena, arg_node_id: u32) -> (u32, bool) {
@@ -2923,9 +3813,12 @@ pub fn unwrap_call_arg(arena: AstArena, arg_node_id: u32) -> (u32, bool) {
 
 
 fn hir_is_diverging_call_name(name: String) -> bool {
-    return str_eq(name, "panic") || str_eq(name, "builtin.panic") ||
+    return str_eq(name, "trap") ||
+        str_eq(name, "panic") || str_eq(name, "builtin.panic") ||
         str_eq(name, "unreachable") || str_eq(name, "builtin.unreachable") ||
-        str_eq(name, "todo") || str_eq(name, "unimplemented")
+        str_eq(name, "todo") || str_eq(name, "unimplemented") ||
+        str_eq(name, "std.todo") || str_eq(name, "builtin.todo") ||
+        str_eq(name, "builtin.unimplemented")
 }
 
 fn hir_expr_has_break_depth(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
@@ -3147,12 +4040,21 @@ fn hir_expr_diverges_depth(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
         return true
     }
     if e.kind == HIR_EXPR_CALL {
-        if e.data0 == HIR_NONE && e.data3 != 0 {
-            return hir_is_diverging_call_name(hir.pool.sym_text(e.data3))
-        }
-        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
-            let f = hir.funcs.index_get(hir_i64(e.data0))
-            return hir_is_diverging_call_name(hir.pool.sym_text(f.name_sym))
+        // Only compiler-resolved builtin intrinsics (`HIR_EFLAG_BUILTIN`, `data0 == HIR_NONE`)
+        // may diverge by intrinsic name; never trust arbitrary user-defined functions named
+        // `todo`, `panic`, `unreachable`, or `assert`.
+        if e.data0 == HIR_NONE && (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != 0 {
+            let callee_name = hir.pool.sym_text(e.data3)
+            if hir_is_diverging_call_name(callee_name) { return true }
+            if (str_eq(callee_name, "assert") || str_eq(callee_name, "assert_msg") ||
+                str_eq(callee_name, "builtin.assert") || str_eq(callee_name, "builtin.assert_msg")) &&
+               e.data2 >= 1 && hir_i64(e.data1) < hir.extra_u32.len() {
+                let arg0 = hir.extra_u32.index_get(hir_i64(e.data1))
+                if arg0 != HIR_NONE && hir_i64(arg0) < hir.exprs.len() {
+                    let a0 = hir.exprs.index_get(hir_i64(arg0))
+                    if a0.kind == HIR_EXPR_BOOL && a0.data0 == 0 { return true }
+                }
+            }
         }
     }
     return false

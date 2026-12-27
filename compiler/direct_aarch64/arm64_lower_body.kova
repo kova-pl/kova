@@ -1183,9 +1183,22 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         }
         return Ok(EvalVal { op: place_pointer(pl), type_id: out_tid })
     }
-    if cname == "keel_str_byte_len" || cname == "keel_str_byte_at" || cname == "keel_str_address" ||
-        cname == "keel_str_eq_cstr" || cname == "keel_str_slice_cstr" || cname == "keel_str_slice_bytes" {
+    let is_ext_decl = (cf.flags & CBPIR_FN_EXTERN) != 0 && (cf.flags & CBPIR_FN_SL_ENTRY) == 0
+    if is_ext_decl && (cname == "keel_str_byte_len" || cname == "keel_str_byte_at" || cname == "keel_str_address" ||
+        cname == "keel_str_eq_cstr" || cname == "keel_str_slice_cstr" || cname == "keel_str_slice_bytes") {
+        if (cname == "keel_str_slice_cstr" || cname == "keel_str_slice_bytes") && !cur.is_text(out_tid) {
+            return Err(DirectError.Fallback("non-text slice primitive " + cname))
+        }
         return lower_text_call(cur, unit, fctx, ins, cname, out_tid)
+    }
+    if is_ext_decl && (cname == "keel_str_concat" || cname == "keel_buf_push_str" ||
+        cname == "keel_buf_push_str_r" || cname == "keel_buf_push_text_slice" ||
+        cname == "keel_buf_as_str" || cname == "keel_buf_take_str") {
+        let mut text_sig = cur.is_text(cf.ret_type)
+        for pi in 0..a64_u32_i64(cf.params_len) {
+            if cur.is_text((cur.field_row(a64_u32_i64(cf.params_start) + pi)?).type_id) { text_sig = true }
+        }
+        if text_sig { return Err(DirectError.Fallback("length-aware text primitive " + cname)) }
     }
     if (cf.flags & CBPIR_FN_TLS_CELL) != 0 || str_starts_with_ascii(cname, "$tls.") ||
         str_starts_with_ascii(cname, "$ffi.") || str_starts_with_ascii(cname, "$scoped_mut.") ||
@@ -1785,7 +1798,7 @@ fn slice_view(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, id: u32, ar
         if cur.is_text(v.type_id) {
             fctx.spill_ssa_temps()
             fctx.code.compute_addr(X0, SP, builtin.to[i64](base))
-            fctx.code.bl_sym(unit.intern_sym("keel_str_value_address"))
+            fctx.code.bl_sym(unit.intern_sym("keel_str_data"))
             fctx.code.str_uoff(X0, SP, builtin.to[i64](s), 8)
             fctx.code.compute_addr(X0, SP, builtin.to[i64](base))
             fctx.code.bl_sym(unit.intern_sym("keel_str_value_byte_len"))

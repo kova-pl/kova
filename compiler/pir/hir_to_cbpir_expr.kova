@@ -811,12 +811,12 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         // Keep every earlier owned operand live until construction commits.
         let mut need_partial_guard = false
         for fi in 0..flen {
+            if e.kind == HIR_EXPR_STRUCT_LIT && agg_trow.def_id != HIR_NONE && hir_i64(agg_trow.def_id) < ctx.hir.types.len() {
+                let td = ctx.hir.types.index_get(hir_i64(agg_trow.def_id))
+                if fi < hir_i64(td.field_len) && (ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            }
             let feid = if is_enum && flen == 1 { e.data1 } else { ctx.hir.extra_u32.index_get(fstart + fi) }
             if feid == HIR_NONE {
-                if e.kind == HIR_EXPR_STRUCT_LIT && agg_trow.def_id != HIR_NONE && hir_i64(agg_trow.def_id) < ctx.hir.types.len() {
-                    let td = ctx.hir.types.index_get(hir_i64(agg_trow.def_id))
-                    if fi < hir_i64(td.field_len) && (ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
-                }
                 return Err("incomplete aggregate reached PIR lowering")
             } else if fi + 1 < flen {
                 let ty = ctx.hir.exprs.index_get(hir_i64(feid)).type_id
@@ -835,7 +835,6 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         defer df_syms.drop()
         let mut fi: i64 = 0
         while fi < flen {
-            let feid = if is_enum && flen == 1 { e.data1 } else { ctx.hir.extra_u32.index_get(fstart + fi) }
             let mut f_hir_ty: TypeId = HIR_NONE
             let mut skip_ghost_field = false
             if e.kind == HIR_EXPR_STRUCT_LIT && agg_trow.def_id != HIR_NONE && hir_i64(agg_trow.def_id) < ctx.hir.types.len() {
@@ -863,6 +862,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 continue
             }
             if e.kind == HIR_EXPR_ARRAY_LIT { f_hir_ty = agg_trow.first }
+            let feid = if is_enum && flen == 1 { e.data1 } else { ctx.hir.extra_u32.index_get(fstart + fi) }
             let rv = h2c_lower_expr_with_expected(mut ctx, pb, feid, f_hir_ty)?
             let mut fval = rv.0
             pb = rv.1
@@ -1915,8 +1915,17 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             }
         }
     } else if e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_FIELD_COMPOSE {
-        // Zero-cost compile-time field projection witness -> deterministic u64 constant!
-        let cid = ctx.pool.intern_const_scalar(builtin.to[u64](e.data0), CBPIR_CONST_INT, ctx.u64_tid)?
+        // Zero-cost compile-time field projection witness -> dense u64 constant
+        // independent of erased `@ghost` field projections in HIR!
+        let fkey = hir_i64(e.data0)
+        let f_ord = if let Some(existing) = ctx.field_proj_ord.get(fkey) {
+            existing
+        } else {
+            let next_ord = builtin.bitcast[u64](ctx.field_proj_ord.len())
+            let _ = ctx.field_proj_ord.insert(fkey, next_ord)
+            next_ord
+        }
+        let cid = ctx.pool.intern_const_scalar(f_ord, CBPIR_CONST_INT, ctx.u64_tid)?
         out_id = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, cid, 0, 0, e.span)
     } else if e.kind == HIR_EXPR_FIELD_OP {
         let proj_id = h2c_find_proj_id(ctx.hir, e.data0)
