@@ -7,7 +7,7 @@ import obs_protocol.{OBS_WIRE_HEADER_SIZE, OBS_WIRE_MAX_PAYLOAD, ObsStubFrameHea
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.rand.{Csprng}
-import std.text.{byte_at, byte_len, byte_slice}
+import std.text.{byte_at, byte_len, byte_slice, contains}
 
 pub const OBS_OK: i64 = 0
 pub const OBS_PARTIAL: i64 = 1
@@ -331,11 +331,13 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
     obs_sort_events(mut events); let mut proved = Vec[bool].new()
     defer proved.drop()
     for _ in events.as_slice() { proved.push(false) }
+    let mut edge_limit_hit = false
     for i in 0..events.len() {
         let event = events.index_get(i)
         if !obs_valid_peer(event) { continue }
         if (event.kind == 256 || event.kind == 257) && event.tag == tag &&
             (event.entity != event.peer || event.generation != event.peer_generation) {
+            if slice.edges.len() >= 1024 { edge_limit_hit = true; break }
             let kind = if event.kind == 256 { "task_handoff" } else { "task_scope" }
             slice.edges.push("{\"kind\":" + obs_agent_quote(kind) + ",\"from\":" + obs_event_json(event) +
                 f",\"to\":{{\"entity_id\":{event.peer},\"generation\":{event.peer_generation}}}}}")
@@ -376,6 +378,7 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             let start = events.index_get(start_index)
             let end = events.index_get(end_index)
             if start.tag == tag && end.tag == tag && start.time <= end.time {
+                if slice.edges.len() >= 1024 { edge_limit_hit = true; break }
                 slice.edges.push(f"{{\"kind\":\"io_token_match\",\"token_id\":{start.peer},\"token_generation\":{start.peer_generation},\"from\":" +
                     obs_event_json(start) + ",\"to\":" + obs_event_json(end) + "}")
                 let _start = proved.set(start_index, true); let _end = proved.set(end_index, true)
@@ -448,14 +451,16 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
                     let first = if wait.start.time > hold.start.time { wait.start.time } else { hold.start.time }
                     let last = if wait.end_time < hold.end_time { wait.end_time } else { hold.end_time }
                     if first >= last { continue }
-                    if slice.edges.len() == 1024 { slice.envelope = obs_envelope(mut e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
+                    if slice.edges.len() >= 1024 { edge_limit_hit = true; break }
                     slice.edges.push(f"{{\"kind\":\"lock_overlap\",\"lock_id\":{wait.start.peer},\"lock_generation\":{wait.start.peer_generation},\"overlap_start_mono_ns\":{first},\"overlap_end_mono_ns\":{last},\"from\":" +
                         obs_event_json(hold.start) + ",\"to\":" + obs_event_json(wait.start) + "}")
                     let _a = proved.set(wait.start_index, true); let _b = proved.set(wait.end_index, true)
                     let _c = proved.set(hold.start_index, true); let _d = proved.set(hold.end_index, true)
                 }
+                if edge_limit_hit { break }
             }
         }
+        if edge_limit_hit { break }
         wait_group_start = wait_group_end
         hold_group_start = hold_group_end
     }
@@ -487,6 +492,13 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
                 let distance = if event.time > other.time { event.time - other.time } else { other.time - event.time }
                 if distance <= 1000000 { slice.correlated.push(obs_event_json(event)) }
             }
+        }
+    }
+    if edge_limit_hit {
+        if slice.envelope.status == OBS_OK { slice.envelope.status = OBS_PARTIAL }
+        if !contains(slice.envelope.missing, "\"causal_edge_limit\"") {
+            slice.envelope.missing = slice.envelope.missing +
+                (if slice.envelope.missing == "" { "" } else { "," }) + "\"causal_edge_limit\""
         }
     }
     return slice
