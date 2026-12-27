@@ -34,14 +34,32 @@ const BORROW_PARAM_ARG: u8 = 1
 const BORROW_PARAM_MUT_SELF: u8 = 2
 const BORROW_PARAM_SELF: u8 = 3
 
+struct ClosureLink {
+    holder: u32,
+    cid: u32,
+}
+
+// Snapshot callback definitions at the same forks as local/field ownership.
+struct BorrowFlow {
+    slots: DomainVec[u8],
+    callbacks: DomainVec[ClosureLink],
+}
+
+impl BorrowFlow {
+    fn destroy(self) {
+        self.slots.destroy()
+        self.callbacks.destroy()
+    }
+}
+
 struct LoopContext {
     depth: i64,
     header_block: i64,
     exit_block: i64,
     has_continue: bool,
-    continue_own: DomainVec[u8],
+    continue_own: BorrowFlow,
     has_break: bool,
-    break_own: DomainVec[u8],
+    break_own: BorrowFlow,
 }
 
 struct ClosureAccess {
@@ -62,7 +80,7 @@ struct BorrowState {
     body_id: BodyId,
     local_start: u32,
     local_len: u32,
-    own_states: DomainVec[u8],
+    own_states: BorrowFlow,
     // Field slots follow local slots so branches and loops snapshot both.
     field_starts: DomainVec[i64],
     field_names: DomainVec[SymId],
@@ -93,8 +111,7 @@ struct BorrowState {
     local_init_expr: DomainVec[ExprId],
     cur_cfg_block: i64,
     // Per-local closure ID edges (holder local -> closure ID) for reassigned / branch-init / wrapped closures
-    local_closure_lids: DomainVec[LocalId],
-    local_closure_cids: DomainVec[u32],
+    captured_callbacks: DomainVec[ClosureLink],
     // Per-local loan owner edges (holder local -> owner local) for branch-init / reassigned / mut-slice loans
     local_loan_holders: DomainVec[LocalId],
     local_loan_owners: DomainVec[LocalId],
@@ -183,7 +200,7 @@ impl BorrowState {
             active_closure: HIR_NONE,
             local_start: body.local_start,
             local_len: body.local_len,
-            own_states: states,
+            own_states: BorrowFlow { slots: states, callbacks: DomainVec[ClosureLink].with_capacity(8) },
             field_starts: starts, field_names: names, field_owners: owners,
             decl_loop_depth: ldepths,
             active_locals: DomainVec[LocalId].with_capacity(16),
@@ -213,8 +230,7 @@ impl BorrowState {
             loan_link_owner: DomainVec[LocalId].with_capacity(8),
             local_init_expr: init_exprs,
             cur_cfg_block: 0,
-            local_closure_lids: DomainVec[LocalId].with_capacity(8),
-            local_closure_cids: DomainVec[u32].with_capacity(8),
+            captured_callbacks: DomainVec[ClosureLink].with_capacity(4),
             local_loan_holders: DomainVec[LocalId].with_capacity(8),
             local_loan_owners: DomainVec[LocalId].with_capacity(8),
         }
@@ -250,8 +266,7 @@ impl BorrowState {
         self.loan_link_holder.destroy()
         self.loan_link_owner.destroy()
         self.local_init_expr.destroy()
-        self.local_closure_lids.destroy()
-        self.local_closure_cids.destroy()
+        self.captured_callbacks.destroy()
         self.local_loan_holders.destroy()
         self.local_loan_owners.destroy()
     }
@@ -266,13 +281,13 @@ impl BorrowState {
     fn get_own(self, lid: LocalId) -> u8 {
         let s = self.slot(lid)
         if s < 0 { return OWN_ALIVE }
-        return self.own_states.index_get(s)
+        return self.own_states.slots.index_get(s)
     }
 
     fn set_own(self, lid: LocalId, st: u8) -> void {
         let s = self.slot(lid)
         if s < 0 { return }
-        let mut os = self.own_states
+        let mut os = self.own_states.slots
         os.index_set(s, st)
         for i in self.field_starts.index_get(s)..self.field_starts.index_get(s + 1) {
             os.index_set(hir_i64(self.local_len) + i, st)
@@ -396,15 +411,11 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
         cursor += 1
         if hir_i64(cid) >= hir.closures.len() { continue }
         let ci = hir.closures.index_get(hir_i64(cid))
+        collect_callback_links(bs.captured_callbacks, cid, ids)
         for j in 0..hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + j)
-            if type_may_hold_callable(hir, cap.type_id) && hir_i64(cap.local_id) < hir.locals.len() {
-                push_unique_u32_b(ids, hir.locals.index_get(hir_i64(cap.local_id)).closure_id)
-                for link in 0..bs.local_closure_lids.len() {
-                    if bs.local_closure_lids.index_get(link) == cap.local_id {
-                        push_unique_u32_b(ids, bs.local_closure_cids.index_get(link))
-                    }
-                }
+            if !cap.by_move && type_may_hold_callable(hir, cap.type_id) {
+                collect_callback_links(bs.own_states.callbacks, cap.local_id, ids)
             }
             if cap.by_move { continue }
             for k in 0..hir_i64(cap.place_len) {
@@ -1804,6 +1815,7 @@ fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: Ast
         let cid = cids.index_get(ci_idx)
         if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
             let ci = hir.closures.index_get(hir_i64(cid))
+            collect_callback_links(bs.captured_callbacks, cid, cids)
             let mut k: i64 = 0
             while k < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + k < hir.captures.len() {
                 let cap = hir.captures.index_get(hir_i64(ci.capture_start) + k)
@@ -1817,25 +1829,6 @@ fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: Ast
                     hir.diags.error("E0713", span, "cannot " + action + " closure that borrows " + qualifier +
                         "`" + hir.pool.sym_text(cap.name_sym) + "`; capture it explicitly with `move` or keep it within the enclosing scope")
                     return
-                }
-                if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() {
-                    let cap_cid = hir.locals.index_get(hir_i64(cap.local_id)).closure_id
-                    if cap_cid != HIR_NONE {
-                        push_unique_u32_b(cids, cap_cid)
-                    }
-                    let mut lci: i64 = 0
-                    while lci < bs.local_closure_lids.len() {
-                        if bs.local_closure_lids.index_get(lci) == cap.local_id {
-                            push_unique_u32_b(cids, bs.local_closure_cids.index_get(lci))
-                        }
-                        lci += 1
-                    }
-                }
-                if cap.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(cap.type_id) {
-                    let ctr = hir.pool.type_row(cap.type_id)
-                    if ctr.kind == HIR_TY_CLOSURE && ctr.second != HIR_NONE {
-                        push_unique_u32_b(cids, ctr.second)
-                    }
                 }
                 k += 1
             }
@@ -2323,17 +2316,24 @@ fn type_may_hold_callable(hir: TypedHir, tid: TypeId) -> bool {
         k == HIR_TY_MAYBE_UNINIT
 }
 
-fn bs_record_local_closure(bs: BorrowState, lid: LocalId, cid: u32) -> void {
-    if lid == HIR_NONE || cid == HIR_NONE { return }
-    let mut i: i64 = 0
-    while i < bs.local_closure_lids.len() {
-        if bs.local_closure_lids.index_get(i) == lid && bs.local_closure_cids.index_get(i) == cid {
-            return
-        }
-        i += 1
+fn copy_callback_links(dst: DomainVec[ClosureLink], src: DomainVec[ClosureLink]) {
+    dst.clear()
+    for i in 0..src.len() { dst.push(src.index_get(i)) }
+}
+
+fn add_callback_link(links: DomainVec[ClosureLink], link: ClosureLink) {
+    for i in 0..links.len() {
+        let old = links.index_get(i)
+        if old.holder == link.holder && old.cid == link.cid { return }
     }
-    bs.local_closure_lids.push(lid)
-    bs.local_closure_cids.push(cid)
+    links.push(link)
+}
+
+fn collect_callback_links(links: DomainVec[ClosureLink], holder: u32, out: DomainVec[u32]) {
+    for i in 0..links.len() {
+        let link = links.index_get(i)
+        if link.holder == holder { push_unique_u32_b(out, link.cid) }
+    }
 }
 
 fn bs_record_local_loan_owner(bs: BorrowState, holder: LocalId, owner: LocalId) -> void {
@@ -3056,7 +3056,7 @@ fn scan_sibling_arg_block(hir: TypedHir, bs: BorrowState, call_span: AstSpan, bl
                    st.data2 != HIR_NONE && hir_i64(st.data2) < hir.exprs.len() {
                     let lhs_r = hir.exprs.index_get(hir_i64(st.data1))
                     let rhs_r = hir.exprs.index_get(hir_i64(st.data2))
-                    bs_record_local_closures_from_expr(hir, bs, lhs_root, st.data2)
+                    record_callback_assignment(hir, bs, lhs_root, st.data2, lhs_r.kind == HIR_EXPR_LOCAL)
                     if lhs_r.kind == HIR_EXPR_LOCAL ||
                        type_contains_borrow(hir, lhs_r.type_id, 0) ||
                        type_contains_borrow(hir, rhs_r.type_id, 0) ||
@@ -3764,16 +3764,22 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
             si += 1
         }
         // Reject sibling argument subexpressions that mutate or move an overlapping shared borrowed place.
+        // The speculative scan must not replace definitions before argument evaluation.
+        let mut scan = bs
+        let scratch = DomainVec[ClosureLink].with_capacity(bs.own_states.callbacks.len())
+        defer scratch.destroy()
+        copy_callback_links(scratch, bs.own_states.callbacks)
+        scan.own_states = BorrowFlow { slots: bs.own_states.slots, callbacks: scratch }
         i = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
             if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
-                scan_sibling_arg_expr(hir, bs, e.span, ae_id, false, true, i, shared, shared_args, steps, 0)
+                scan_sibling_arg_expr(hir, scan, e.span, ae_id, false, true, i, shared, shared_args, steps, 0)
             }
             i += 1
         }
         if e.kind == HIR_EXPR_INDIRECT_CALL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
-            scan_sibling_arg_expr(hir, bs, e.span, e.data0, false, true, -1, shared, shared_args, steps, 0)
+            scan_sibling_arg_expr(hir, scan, e.span, e.data0, false, true, -1, shared, shared_args, steps, 0)
         }
     }
 
@@ -3840,31 +3846,37 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
     }
 }
 
-fn clone_own_states(src: DomainVec[u8]) -> DomainVec[u8] {
-    let out = DomainVec[u8].with_capacity(src.len())
+fn clone_own_states(src: BorrowFlow) -> BorrowFlow {
+    let out = DomainVec[u8].with_capacity(src.slots.len())
     let mut i: i64 = 0
-    while i < src.len() {
-        out.push(src.index_get(i))
+    while i < src.slots.len() {
+        out.push(src.slots.index_get(i))
         i += 1
     }
-    return out
+    let callbacks = DomainVec[ClosureLink].with_capacity(src.callbacks.len())
+    copy_callback_links(callbacks, src.callbacks)
+    return BorrowFlow { slots: out, callbacks: callbacks }
 }
 
-fn restore_own_states(dst: DomainVec[u8], saved: DomainVec[u8]) -> void {
-    let mut d = dst
+fn restore_own_states(dst: BorrowFlow, saved: BorrowFlow) -> void {
+    copy_callback_links(dst.callbacks, saved.callbacks)
+    let mut d = dst.slots
     let mut i: i64 = 0
-    while i < dst.len() && i < saved.len() {
-        d.index_set(i, saved.index_get(i))
+    while i < dst.slots.len() && i < saved.slots.len() {
+        d.index_set(i, saved.slots.index_get(i))
         i += 1
     }
 }
 
-fn join_own_states(dst: DomainVec[u8], other: DomainVec[u8]) -> void {
-    let mut d = dst
+fn join_own_states(dst: BorrowFlow, other: BorrowFlow) -> void {
+    for i in 0..other.callbacks.len() {
+        add_callback_link(dst.callbacks, other.callbacks.index_get(i))
+    }
+    let mut d = dst.slots
     let mut i: i64 = 0
-    while i < dst.len() && i < other.len() {
-        let a = dst.index_get(i)
-        let b = other.index_get(i)
+    while i < dst.slots.len() && i < other.slots.len() {
+        let a = dst.slots.index_get(i)
+        let b = other.slots.index_get(i)
         if a != b {
             if a == OWN_MOVED || b == OWN_MOVED || a == OWN_MAYBE_MOVED || b == OWN_MAYBE_MOVED {
                 d.index_set(i, OWN_MAYBE_MOVED)
@@ -3977,7 +3989,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     let loc = hir.locals.index_get(hir_i64(lid))
     let mut cur = bs.get_own(lid)
     for i in bs.field_starts.index_get(s)..bs.field_starts.index_get(s + 1) {
-        if bs.own_states.index_get(hir_i64(bs.local_len) + i) >= OWN_MOVED { cur = OWN_MAYBE_MOVED }
+        if bs.own_states.slots.index_get(hir_i64(bs.local_len) + i) >= OWN_MOVED { cur = OWN_MAYBE_MOVED }
     }
     let is_once = is_once_fn_local(hir, lid)
 
@@ -4416,7 +4428,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 for i in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
                     if bs.field_names.index_get(i) != e.data1 { continue }
                     let index = hir_i64(bs.local_len) + i
-                    if bs.own_states.index_get(index) >= OWN_MOVED {
+                    if bs.own_states.slots.index_get(index) >= OWN_MOVED {
                         hir.diags.error("E0208", e.span, "use of moved field `" + hir.pool.sym_text(e.data1) + "`")
                     }
                     if is_field_move {
@@ -4434,7 +4446,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                 return bs
                             }
                         }
-                        let mut states = bs.own_states
+                        let mut states = bs.own_states.slots
                         states.index_set(index, OWN_MOVED)
                         if field_is_unique {
                             // Record the moved field index (1-based) so PIR clears only this field's drop flag.
@@ -4551,12 +4563,20 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // Walk its deferred moves too, so PIR clears the local drop flags.
         let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
         inner.active_closure = cid
-        let mut cci: i64 = 0
-        while cci < bs.local_closure_lids.len() {
-            inner.local_closure_lids.push(bs.local_closure_lids.index_get(cci))
-            inner.local_closure_cids.push(bs.local_closure_cids.index_get(cci))
-            cci += 1
+        // A moved environment retains the values at construction, even if
+        // the source holder is subsequently overwritten.
+        for i in 0..hir_i64(ci.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+            if !cap.by_move || !type_may_hold_callable(hir, cap.type_id) { continue }
+            for j in 0..bs.own_states.callbacks.len() {
+                let link = bs.own_states.callbacks.index_get(j)
+                if link.holder == cap.local_id {
+                    add_callback_link(bs.captured_callbacks, ClosureLink { holder: cid, cid: link.cid })
+                }
+            }
         }
+        copy_callback_links(inner.own_states.callbacks, bs.own_states.callbacks)
+        copy_callback_links(inner.captured_callbacks, bs.captured_callbacks)
         let mut cli: i64 = 0
         while cli < bs.local_loan_holders.len() {
             inner.local_loan_holders.push(bs.local_loan_holders.index_get(cli))
@@ -5001,19 +5021,8 @@ fn collect_closure_ids_for_expr_b(hir: TypedHir, bs: BorrowState, expr_id: ExprI
         return
     }
     if e.kind == HIR_EXPR_LOCAL {
-        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
-            let lcid = hir.locals.index_get(hir_i64(e.data0)).closure_id
-            if lcid != HIR_NONE {
-                push_unique_u32_b(out, lcid)
-            }
-            let mut ci: i64 = 0
-            while ci < bs.local_closure_lids.len() {
-                if bs.local_closure_lids.index_get(ci) == e.data0 {
-                    push_unique_u32_b(out, bs.local_closure_cids.index_get(ci))
-                }
-                ci += 1
-            }
-        }
+        collect_callback_links(bs.own_states.callbacks, e.data0, out)
+        return
     } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
         if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
             collect_closure_ids_for_expr_b(hir, bs, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, out, depth + 1)
@@ -5095,14 +5104,29 @@ fn collect_closure_ids_for_expr_b(hir: TypedHir, bs: BorrowState, expr_id: ExprI
 }
 
 fn bs_record_local_closures_from_expr(hir: TypedHir, bs: BorrowState, lid: LocalId, expr_id: ExprId) -> void {
-    if lid == HIR_NONE || expr_id == HIR_NONE { return }
+    record_callback_assignment(hir, bs, lid, expr_id, false)
+}
+
+fn record_callback_assignment(hir: TypedHir, bs: BorrowState, lid: LocalId, expr_id: ExprId, replace: bool) {
+    if lid == HIR_NONE || expr_id == HIR_NONE || hir.closures.len() == 0 { return }
     let cids = DomainVec[u32].with_capacity(4)
     defer cids.destroy()
+    // Read the RHS first, including aliases and self-assignment. Projected
+    // writes retain the definitions belonging to sibling fields.
     collect_closure_ids_for_expr_b(hir, bs, expr_id, cids, 0)
-    let mut i: i64 = 0
-    while i < cids.len() {
-        bs_record_local_closure(bs, lid, cids.index_get(i))
-        i += 1
+    let mut links = bs.own_states.callbacks
+    if replace {
+        let mut kept: i64 = 0
+        for i in 0..links.len() {
+            let link = links.index_get(i)
+            if link.holder == lid { continue }
+            if kept != i { links.index_set(kept, link) }
+            kept += 1
+        }
+        while links.len() > kept { let _ = links.pop() }
+    }
+    for i in 0..cids.len() {
+        add_callback_link(links, ClosureLink { holder: lid, cid: cids.index_get(i) })
     }
 }
 
@@ -5475,7 +5499,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 check_closure_escape(hir, bs, rhs_e, st.span, "store")
             }
             if lhs_root != HIR_NONE {
-                bs_record_local_closures_from_expr(hir, bs, lhs_root, rhs_e)
+                record_callback_assignment(hir, bs, lhs_root, rhs_e, lhs.kind == HIR_EXPR_LOCAL)
                 if lhs.kind == HIR_EXPR_LOCAL ||
                    type_contains_borrow(hir, lhs.type_id, 0) ||
                    type_contains_borrow(hir, rhs.type_id, 0) ||
@@ -5528,7 +5552,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     if slot >= 0 && bs.get_own(base.data0) == OWN_ALIVE {
                         for fi in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
                             if bs.field_names.index_get(fi) == lhs.data1 {
-                                let mut states = bs.own_states
+                                let mut states = bs.own_states.slots
                                 states.index_set(hir_i64(bs.local_len) + fi, OWN_ALIVE)
                             }
                         }
@@ -5760,13 +5784,13 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     join_own_states(backedge_own, ctx.continue_own)
                 }
                 let mut si: i64 = 0
-                while si < bs.own_states.len() {
+                while si < bs.own_states.slots.len() {
                     let owner = if si < hir_i64(bs.local_len) { si } else {
                         bs.field_owners.index_get(si - hir_i64(bs.local_len))
                     }
-                    if entry_own.index_get(si) == OWN_ALIVE &&
+                    if entry_own.slots.index_get(si) == OWN_ALIVE &&
                        bs.decl_loop_depth.index_get(owner) < bs.loop_depth &&
-                       (backedge_own.index_get(si) == OWN_MOVED || backedge_own.index_get(si) == OWN_MAYBE_MOVED) {
+                       (backedge_own.slots.index_get(si) == OWN_MOVED || backedge_own.slots.index_get(si) == OWN_MAYBE_MOVED) {
                         let lid = bs.local_start + hir_u32(owner)
                         let loc = hir.locals.index_get(hir_i64(lid))
                         if is_once_fn_local(hir, lid) {

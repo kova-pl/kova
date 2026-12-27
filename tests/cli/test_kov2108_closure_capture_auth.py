@@ -324,7 +324,7 @@ impl Clone for Tracked {
 }"""), ["snapshot"])
 
     def test_first_call_of_owned_exclusive_capture(self):
-        self.assert_accept(program("""let n: i64 = 0
+        self.assert_accept(program("""let mut n: i64 = 0
 let bump = move mut || { n += 1 }
 let mut outer = move mut || { bump() }
 outer()"""))
@@ -376,7 +376,7 @@ f()"""
                 self.assert_accept(program(body.replace("|| n", "move || n")))
 
     def test_owned_slot_replacement_drops_after_rhs(self):
-        self.assert_run(program(f"""{RESOURCE}
+        self.assert_run(program(f"""let mut t = Ticket {{ id: 71 }}
 let mut replace = move mut || {{
     t = next_ticket(t.id)
 }}
@@ -386,3 +386,20 @@ fn next_ticket(n: i64) -> Ticket {
     println(f"next {n}")
     return Ticket { id: n + 1 }
 }"""), ["next 71", "drop 71", "next 72", "drop 72"])
+
+    def test_return_reaching_callback_definitions(self):
+        def make(update):
+            return program("", f"""fn make(x: i64) -> fn() -> i64 {{
+    let mut f: fn() -> i64 = || x
+    {update}
+    return f
+}}""")
+
+        self.assert_accept(make("f = || 1"))
+        self.assert_accept(make("if x > 0 { f = || 1 } else { f = || 2 }"))
+        for update in ("if x > 0 { f = || 1 }", "f = f",
+                       "while x > 0 { f = || 1; break }"):
+            with self.subTest(update=update):
+                self.assert_reject(make(update), "E0713", "return f")
+        self.assert_reject(make("let saved = move || f()\n    f = || 1").replace(
+            "return f", "return saved"), "E0713", "return saved")
