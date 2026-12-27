@@ -2,12 +2,17 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def as_float(bits):
+    return struct.unpack(">d", struct.pack(">Q", int(bits, 16)))[0]
 
 
 class FastDotMeasureTests(unittest.TestCase):
@@ -27,7 +32,26 @@ class FastDotMeasureTests(unittest.TestCase):
             for row in rows:
                 self.assertEqual(len(row["samples_ns"]), 7)
                 self.assertGreater(row["median_ns"], 0)
-                self.assertEqual(row["grouped_reference_bits"], row["actual_bits"])
+                self.assertEqual(row["absolute_error"], 0.0)
+                if row["implementation"] == "grouped":
+                    self.assertEqual(as_float(row["actual_bits"]), as_float(row["grouped_reference_bits"]))
+                else:
+                    self.assertEqual(as_float(row["actual_bits"]), row["sequential_reference"])
+            cancellation = [row for row in rows if row["dataset"] == "cancellation" and row["length"] == 4]
+            self.assertEqual(
+                [(row["implementation"], row["actual_bits"]) for row in cancellation],
+                [("grouped", "c018000000000000"), ("sequential", "c014400000000000")],
+                cancellation,
+            )
+            grouped = next(row for row in cancellation if row["implementation"] == "grouped")
+            sequential = next(row for row in cancellation if row["implementation"] == "sequential")
+            self.assertEqual(as_float(grouped["actual_bits"]), -6.0)
+            self.assertEqual(as_float(grouped["actual_bits"]), as_float(grouped["grouped_reference_bits"]))
+            self.assertEqual(as_float(sequential["actual_bits"]), -5.0625)
+            self.assertEqual(as_float(sequential["actual_bits"]), sequential["sequential_reference"])
+            self.assertNotEqual(grouped["actual_bits"], sequential["actual_bits"])
+            self.assertEqual(grouped["absolute_error"], 0.0)
+            self.assertEqual(sequential["absolute_error"], 0.0)
 
 
 if __name__ == "__main__":

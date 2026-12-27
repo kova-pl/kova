@@ -47,19 +47,24 @@ def parse_output(stdout, compiler_version, target):
             if any(row[7:10] != samples[0][7:10] for row in samples):
                 raise ValueError("reference changed between samples")
             grouped_bits, actual_bits, sequential_bits = samples[0][7:10]
-            actual = as_float(actual_bits)
-            grouped = as_float(grouped_bits)
-            sequential = as_float(sequential_bits)
-            if not ((math.isnan(actual) and math.isnan(grouped)) or actual_bits == grouped_bits):
-                raise ValueError(f"grouped reference mismatch for {dataset=} {length=}")
-            if math.isfinite(actual) and math.isfinite(sequential):
-                absolute = abs(actual - sequential)
-                relative = absolute / abs(sequential) if sequential != 0 else None
-                absolute = describe(absolute)
-                relative = describe(relative) if relative is not None else None
-            else:
-                absolute = relative = None
+            references = {
+                "grouped": (grouped_bits, as_float(grouped_bits)),
+                "sequential": (sequential_bits, as_float(sequential_bits)),
+            }
+            observed = {
+                "grouped": (actual_bits, as_float(actual_bits)),
+                "sequential": (sequential_bits, as_float(sequential_bits)),
+            }
             for implementation, column, checksum_column in (("grouped", 3, 5), ("sequential", 4, 6)):
+                observed_bits, actual = observed[implementation]
+                reference_bits, reference = references[implementation]
+                if not ((math.isnan(actual) and math.isnan(reference)) or observed_bits == reference_bits):
+                    raise ValueError(f"{implementation} reference mismatch for {dataset=} {length=}")
+                if math.isfinite(actual) and math.isfinite(reference):
+                    absolute = describe(abs(actual - reference))
+                    relative = describe(abs(actual - reference) / abs(reference)) if reference != 0 else None
+                else:
+                    absolute = relative = None
                 timings = [row[column] for row in samples]
                 median = statistics.median(timings)
                 result.append({
@@ -71,8 +76,8 @@ def parse_output(stdout, compiler_version, target):
                     "elements_per_second": length * iterations * 1_000_000_000 / median,
                     "checksum": [describe(as_float(row[checksum_column])) for row in samples],
                     "grouped_reference_bits": f"{grouped_bits & ((1 << 64) - 1):016x}",
-                    "actual_bits": f"{actual_bits & ((1 << 64) - 1):016x}",
-                    "sequential_reference": describe(sequential),
+                    "actual_bits": f"{observed_bits & ((1 << 64) - 1):016x}",
+                    "sequential_reference": describe(references["sequential"][1]),
                     "absolute_error": absolute, "relative_error": relative,
                 })
     return result
