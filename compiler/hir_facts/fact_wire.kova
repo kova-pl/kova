@@ -32,6 +32,8 @@ import std.json.{JsonCursor, JsonDecodeErr}
 pub const FACT_WIRE_VERSION_V4: i64 = 4
 pub const FACT_WIRE_VERSION: i64 = 5
 pub const FACT_WIRE_MAX_INT: i64 = 9223372036854775807
+pub const FACT_WIRE_MAX_MASK_PARAMS: i64 = 62
+pub const FACT_WIRE_PARAM_MASK_MAX: i64 = 4611686018427387903
 pub const FACT_WIRE_TARGET_ERROR: String = "semantic fact layout target differs from the active compilation"
 pub const FACT_WIRE_ID_ERROR: String = "KFCT0003: invalid or transient identity in semantic facts"
 
@@ -235,11 +237,26 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
         return check
     }
     let param_count = item.value_count - 1
-    let all_params_mask = if param_count <= 0 { 0 } else if param_count >= 62 { FACT_WIRE_MAX_INT } else { (1 << param_count) - 1 }
     let precond = proj.precondition_mask ?? {
         check.is_unknown = true
         check.reason = "missing call precondition summary"
         return check
+    }
+    let needs_param_mask = (precond & (FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_QUIESCENT_INPUT)) != 0
+    if needs_param_mask && param_count > FACT_WIRE_MAX_MASK_PARAMS {
+        check.is_unknown = true
+        check.unknown_flags = check.unknown_flags | FACT_UNK_PRECONDITION
+        check.reason = "parameter count exceeds 62-bit precondition mask capacity; treated as conservative Unknown"
+        return check
+    }
+    let all_params_mask = if param_count <= 0 {
+        0
+    } else if param_count == FACT_WIRE_MAX_MASK_PARAMS {
+        FACT_WIRE_PARAM_MASK_MAX
+    } else if param_count < FACT_WIRE_MAX_MASK_PARAMS {
+        (1 << param_count) - 1
+    } else {
+        0
     }
     if (precond & FACT_PRECOND_LIVE_INPUT) != 0 && (live_arg_mask & all_params_mask) != all_params_mask {
         check.reason = "call precondition violated: input argument is not proven live"
@@ -675,11 +692,11 @@ pub fn bmeta_read_projection_summary(cursor: JsonCursor, kind: String, param_cou
     let precondition_mask = bmeta_fact_optional_int(cursor, FACT_PRECOND_VALID_MASK)?
     if precondition_mask.is_none() { unk = unk | FACT_UNK_PRECONDITION }
 
-    let handoff_mask = bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)?
+    let handoff_mask = bmeta_fact_optional_int(cursor, FACT_WIRE_PARAM_MASK_MAX)?
     if let Some(hmask) = handoff_mask {
         if hmask != 0 && kind != "fn" { return Err(JsonDecodeErr.InvalidSyntax) }
         let mut p: i64 = 0
-        while p < 62 {
+        while p < FACT_WIRE_MAX_MASK_PARAMS {
             if (hmask & (1 << p)) != 0 {
                 if p >= param_count { return Err(JsonDecodeErr.InvalidNumber) }
                 if param_roles_out.index_get(first_role + p) != FACT_PARAM_ROLE_MOVE_HANDOFF {

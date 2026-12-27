@@ -506,6 +506,138 @@ fn test_internal_benchmark_cost() {
     let _ = HIR_FLOW_UNREACHABLE
 }
 
+// 9. R1 review regressions:
+//   - P1 #1: Ending one short read must NOT clear a second outstanding short read.
+//   - P1 #2: short_read projection origin requires overlapping field AND live valid source (never resurrects consumed source).
+//   - P2 #3: rebound is only set once the tracked projection already exists (owner create before projection succeeds; rebind after fails).
+fn test_r1_review_regressions() {
+    let origins = DomainVec[i64].new()
+    defer origins.drop()
+
+    // P1 #1: whole-object reserve -> two short reads (field 0 & field 1) -> one end_copy -> activate MUST conflict!
+    let r_blocks = DomainVec[HirSourceBlock].new()
+    let r_edges = DomainVec[i64].new()
+    let r_events = DomainVec[HirResourceEvent].new()
+    defer r_blocks.drop()
+    defer r_edges.drop()
+    defer r_events.drop()
+
+    // 0 (create) -> 1 (reserve whole) -> 2 (short_read f0) -> 3 (short_read f1) -> 4 (end_copy f0) -> 5 (activate) -> 6 (target)
+    push_linear_cfg(r_blocks, r_edges, 7)
+    r_events.push(HirResourceEvent { slot: 1, create: true })
+    r_events.push(HirResourceEvent { slot: 1, field: -1, reserve: true })
+    r_events.push(HirResourceEvent { slot: 1, field: 0, short_read: true, persistent: false })
+    r_events.push(HirResourceEvent { slot: 1, field: 1, short_read: true, persistent: false })
+    r_events.push(HirResourceEvent { slot: 1, field: 0, end_copy: true })
+    r_events.push(HirResourceEvent { slot: 1, field: -1, activate: true })
+    r_events.push(HirResourceEvent {})
+
+    let one_ended = resource_flow(r_blocks, r_edges, r_events,
+        HirResourceQuery { slot: 1, field: -1, target: 6, reservation_field: -1 }, origins)
+    assert(one_ended.complete)
+    assert(!one_ended.must_valid)
+    assert_eq(one_ended.failure.conflict, 5)
+    assert_eq(one_ended.failure.active_readers, 1)
+    assert_eq(one_ended.failure.reader, 2)
+
+    // Ending BOTH short reads before activate SUCCEEDS!
+    let r2_blocks = DomainVec[HirSourceBlock].new()
+    let r2_edges = DomainVec[i64].new()
+    let r2_events = DomainVec[HirResourceEvent].new()
+    defer r2_blocks.drop()
+    defer r2_edges.drop()
+    defer r2_events.drop()
+
+    push_linear_cfg(r2_blocks, r2_edges, 8)
+    r2_events.push(HirResourceEvent { slot: 1, create: true })
+    r2_events.push(HirResourceEvent { slot: 1, field: -1, reserve: true })
+    r2_events.push(HirResourceEvent { slot: 1, field: 0, short_read: true, persistent: false })
+    r2_events.push(HirResourceEvent { slot: 1, field: 1, short_read: true, persistent: false })
+    r2_events.push(HirResourceEvent { slot: 1, field: 0, end_copy: true })
+    r2_events.push(HirResourceEvent { slot: 1, field: 1, end_copy: true })
+    r2_events.push(HirResourceEvent { slot: 1, field: -1, activate: true })
+    r2_events.push(HirResourceEvent {})
+
+    let both_ended = resource_flow(r2_blocks, r2_edges, r2_events,
+        HirResourceQuery { slot: 1, field: -1, target: 7, reservation_field: -1 }, origins)
+    assert(both_ended.complete)
+    assert(both_ended.must_valid)
+    assert_eq(both_ended.failure.conflict, -1)
+    assert_eq(both_ended.failure.active_readers, 0)
+    assert_eq(both_ended.failure.activation, 6)
+
+    // P1 #2a: short_read of field 1 does NOT establish projection origin for field 0.
+    let p_blocks = DomainVec[HirSourceBlock].new()
+    let p_edges = DomainVec[i64].new()
+    let p_events = DomainVec[HirResourceEvent].new()
+    defer p_blocks.drop()
+    defer p_edges.drop()
+    defer p_events.drop()
+
+    push_linear_cfg(p_blocks, p_edges, 3)
+    p_events.push(HirResourceEvent { slot: 1, field: -1, create: true })
+    p_events.push(HirResourceEvent { slot: 1, field: 1, short_read: true })
+    p_events.push(HirResourceEvent {})
+
+    let wrong_field = resource_flow(p_blocks, p_edges, p_events,
+        HirResourceQuery { slot: 1, field: 0, target: 2, projection_origin: 1 }, origins)
+    assert(wrong_field.complete)
+    assert(!wrong_field.must_valid)
+    assert_eq(wrong_field.failure.creation, -1)
+
+    // P2 #3 (positive): owner create at block 0 -> overlapping short_read projection at block 1 -> use at block 2 SUCCEEDS!
+    let _f0 = p_events.set(1, HirResourceEvent { slot: 1, field: 0, short_read: true })
+    let valid_proj = resource_flow(p_blocks, p_edges, p_events,
+        HirResourceQuery { slot: 1, field: 0, target: 2, projection_origin: 1 }, origins)
+    assert(valid_proj.complete)
+    assert(valid_proj.must_valid)
+    assert_eq(valid_proj.must_origin, 1)
+    assert(!valid_proj.failure.rebound)
+
+    // P2 #3 (negative): owner create at 0 -> projection at 1 -> rebind create at 2 -> use at 3 FAILS with rebound!
+    let rb2_blocks = DomainVec[HirSourceBlock].new()
+    let rb2_edges = DomainVec[i64].new()
+    let rb2_events = DomainVec[HirResourceEvent].new()
+    defer rb2_blocks.drop()
+    defer rb2_edges.drop()
+    defer rb2_events.drop()
+
+    push_linear_cfg(rb2_blocks, rb2_edges, 4)
+    rb2_events.push(HirResourceEvent { slot: 1, field: -1, create: true })
+    rb2_events.push(HirResourceEvent { slot: 1, field: 0, short_read: true })
+    rb2_events.push(HirResourceEvent { slot: 1, field: -1, create: true })
+    rb2_events.push(HirResourceEvent {})
+
+    let after_rebind = resource_flow(rb2_blocks, rb2_edges, rb2_events,
+        HirResourceQuery { slot: 1, field: 0, target: 3, projection_origin: 1 }, origins)
+    assert(after_rebind.complete)
+    assert(!after_rebind.must_valid)
+    assert(after_rebind.failure.rebound)
+    assert_eq(after_rebind.failure.creation, 1)
+    assert_eq(after_rebind.failure.invalidation, 2)
+
+    // P1 #2b: short_read AFTER consume MUST NOT resurrect an invalidated source!
+    let res_blocks = DomainVec[HirSourceBlock].new()
+    let res_edges = DomainVec[i64].new()
+    let res_events = DomainVec[HirResourceEvent].new()
+    defer res_blocks.drop()
+    defer res_edges.drop()
+    defer res_events.drop()
+
+    push_linear_cfg(res_blocks, res_edges, 4)
+    res_events.push(HirResourceEvent { slot: 1, field: -1, create: true })
+    res_events.push(HirResourceEvent { slot: 1, field: -1, consume: true })
+    res_events.push(HirResourceEvent { slot: 1, field: 0, short_read: true })
+    res_events.push(HirResourceEvent {})
+
+    let no_resurrect = resource_flow(res_blocks, res_edges, res_events,
+        HirResourceQuery { slot: 1, field: 0, target: 3, projection_origin: 2 }, origins)
+    assert(no_resurrect.complete)
+    assert(!no_resurrect.must_valid)
+    assert_eq(no_resurrect.failure.creation, -1)
+    assert_eq(no_resurrect.failure.invalidation, 1)
+}
+
 fn main() -> i64 {
     test_may_union_vs_must_intersection()
     test_budget_exhaustion_conservative_unknown()
@@ -515,6 +647,7 @@ fn main() -> i64 {
     test_distinct_objects_and_unknown_write_merge()
     test_reused_check_live_loans_regression()
     test_internal_benchmark_cost()
+    test_r1_review_regressions()
     println("kov2000_lifetime_flow_witness_test PASS")
     return 0
 }

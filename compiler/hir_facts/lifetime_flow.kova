@@ -62,6 +62,7 @@ pub struct HirResourceWitness {
     pub reuse: i64 = -1,
     pub reservation: i64 = -1,
     pub reader: i64 = -1,
+    pub active_readers: i64 = 0,
     pub persistent: bool = false,
     pub moved_field: i64 = -1,
     pub moved_mask: i64 = 0,
@@ -73,6 +74,7 @@ pub struct HirResourceWitness {
     pub guard_fallthrough: i64 = -1,
     pub unknown_write: i64 = -1,
     pub rebound: bool = false,
+    pub owner_live: bool = false,
 }
 
 pub struct HirResourceResult {
@@ -99,6 +101,7 @@ fn field_bit(field: i64) -> i64 {
 fn same_resource_state(left: HirResourceWitness, right: HirResourceWitness) -> bool {
     if left.moved_field != right.moved_field || left.moved_mask != right.moved_mask ||
         left.persistent != right.persistent || left.rebound != right.rebound ||
+        left.owner_live != right.owner_live || left.active_readers != right.active_readers ||
         left.exit_kind != right.exit_kind {
         return false
     }
@@ -197,6 +200,7 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
             next.reservation = -1
             next.activation = -1
             next.reader = -1
+            next.active_readers = 0
             next.persistent = false
         } else if event.slot == query.slot || (event.write && event.slot < 0) {
             let is_unknown_write = event.write && event.slot < 0
@@ -220,16 +224,24 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                 next.activation = -1
                 next.read_end = -1
             }
-            if event.short_read && reserved && next.activation < 0 && !next.persistent {
-                next.reader = index
-                next.persistent = event.persistent
+            if event.short_read && reserved && next.activation < 0 {
+                if event.persistent {
+                    next.persistent = true
+                    next.reader = index
+                } else {
+                    if next.reader < 0 { next.reader = index }
+                    if next.active_readers < count + 1 { next.active_readers += 1 }
+                }
             }
-            if event.end_copy && reserved && next.reader >= 0 && !next.persistent {
-                next.reader = -1
+            if event.end_copy && reserved && next.active_readers > 0 {
+                next.active_readers -= 1
                 next.read_end = index
+                if next.active_readers == 0 && !next.persistent {
+                    next.reader = -1
+                }
             }
             if event.activate && reserved {
-                if (next.reader >= 0 || next.reservation < 0) && next.conflict < 0 {
+                if (next.active_readers > 0 || next.persistent || next.reader >= 0 || next.reservation < 0) && next.conflict < 0 {
                     next.conflict = index
                 }
                 next.activation = index
@@ -242,20 +254,27 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
             if touches && (event.consume || event.write || event.create) {
                 let establishes_tracked_origin = query.projection_origin == index &&
                     event.create && event.slot == query.slot && current.creation < 0 && !current.rebound
+                let can_create_or_reinit = event.create && event.slot == query.slot && next.conflict < 0 &&
+                    (query.projection_origin < 0 || (current.creation < 0 && !current.rebound))
                 if establishes_tracked_origin {
+                    next.owner_live = true
                     next.creation = index
                     next.invalidation = -1
                     next.moved_field = -1
                     next.moved_mask = 0
-                } else if event.create && event.slot == query.slot && query.projection_origin < 0 && next.conflict < 0 {
+                    next.unknown_write = -1
+                } else if can_create_or_reinit {
                     if event.field < 0 || event.field == query.field {
-                        // Whole-object (re)creation or exact target-field reinit restores full validity.
-                        next.creation = index
+                        // Whole-object (re)creation or exact target-field reinit restores source validity.
+                        next.owner_live = true
+                        if query.projection_origin < 0 {
+                            next.creation = index
+                        }
                         next.invalidation = -1
                         next.moved_field = -1
                         next.moved_mask = 0
                         next.unknown_write = -1
-                    } else if next.creation >= 0 && next.unknown_write < 0 {
+                    } else if next.owner_live && next.unknown_write < 0 {
                         // Partial field reinit clears that field from moved_mask; whole read
                         // becomes valid again only once all moved fields are reinitialized.
                         let bit = field_bit(event.field)
@@ -273,8 +292,8 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                         }
                     }
                 } else {
-                    // Consuming move, mutating write, unknown write, or rebinding over a tracked projection.
-                    if query.projection_origin >= 0 && event.create && event.slot == query.slot {
+                    // Consuming move, mutating write, unknown write, or rebinding over an already-tracked projection.
+                    if query.projection_origin >= 0 && current.creation >= 0 && event.create && event.slot == query.slot {
                         next.rebound = true
                     }
                     if next.invalidation < 0 {
@@ -285,6 +304,7 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                     }
                     if event.field < 0 || is_unknown_write {
                         next.moved_mask = -1
+                        if !event.create { next.owner_live = false }
                     } else if next.moved_mask >= 0 {
                         let bit = field_bit(event.field)
                         if bit < 0 {
@@ -295,13 +315,13 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                     }
                 }
             }
-        }
-        if query.projection_origin == index && event.short_read && event.slot == query.slot &&
-            current.creation < 0 && !current.rebound {
-            next.creation = index
-            next.invalidation = -1
-            next.moved_field = -1
-            next.moved_mask = 0
+            // Establishing a tracked projection via short_read requires overlapping field and live valid source.
+            if query.projection_origin == index && event.short_read && event.slot == query.slot &&
+                touches && current.creation < 0 && !current.rebound &&
+                next.owner_live && next.invalidation < 0 && next.moved_mask == 0 &&
+                next.unknown_write < 0 && next.conflict < 0 {
+                next.creation = index
+            }
         }
         for offset in begin..finish {
             if result.steps >= query.budget { return resource_budget_fail(result) }

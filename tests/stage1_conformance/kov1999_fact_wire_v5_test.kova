@@ -34,6 +34,7 @@ import stage1.hir_facts.fact_contract.{
     fact_projection_preserves_defining_origin,
 }
 import stage1.hir_facts.fact_wire.{
+    FACT_WIRE_MAX_INT, FACT_WIRE_MAX_MASK_PARAMS, FACT_WIRE_PARAM_MASK_MAX,
     FACT_WIRE_VERSION, FACT_WIRE_VERSION_V4,
     bmeta_check_cross_pkg_call, bmeta_close_facts, bmeta_decode_fact_section,
     bmeta_encode_v5_function_facts, bmeta_encode_v5_projection_summary,
@@ -475,11 +476,106 @@ fn test_reject_private_leaks_transient_slots_and_forbidden_grants() {
     let _ = FACT_RELEASE_OWNER_CALLEE
 }
 
+// 5. R1 review regressions:
+//   - P2 #4: Exact 62-bit parameter mask for param_count == 62, and conservative Unknown for param_count > 62.
+//   - P2 #5: Reject bit 62 (4611686018427387904) in handoff_mask during v5 decoding even when param_count == 0.
+fn repeat_json_elem(elem: String, count: i64) -> String {
+    let mut out = "["
+    for i in 0..count {
+        if i > 0 { out = out + "," }
+        out = out + elem
+    }
+    return out + "]"
+}
+
+fn test_r1_review_param_mask_and_handoff_bounds() {
+    let target = "x86_64-pc-windows-msvc 8 little"
+    let v4_val = "[0,0,0,0,0,null,null,null,null,0,null,null]"
+    let v4_ff = "[null,null,null,null,null,null,null,null,null]"
+
+    // P2 #5: handoff_mask = 1 << 62 (4611686018427387904) MUST be rejected by v5 decoder even with 0 params!
+    let fn0 = "{\"name\":\"zero\",\"params\":[],\"ret\":\"i64\"}"
+    let sig0 = decl_sig(fn0, "fn")
+    let bit62_proj = "[\"pkg_m\",\"zero\",[],1,null,null,null,[],0,4611686018427387904,0,0]"
+    let bit62_rows = "[[\"fn\",\"zero\"," + build_quote(sig0) + ",[" + v4_val + "]," + v4_ff + "," + bit62_proj + "]]"
+    assert(bmeta_decode_fact_section(
+        wrap_summary("pkg_m", "[" + fn0 + "]", bmeta_encode_v5_section("pkg_m", target, bit62_rows)),
+        "pkg_m", true,
+    ).is_err())
+
+    // P2 #4a: param_count == 62 accepts exact 62-bit mask FACT_WIRE_PARAM_MASK_MAX (bits 0..61),
+    // rejects missing bit 0, and validates bit 61 handoff on MOVE_HANDOFF param 61!
+    let fn62 = "{\"name\":\"wide62\",\"params\":" + repeat_json_elem("\"i64\"", 62) + ",\"ret\":\"i64\"}"
+    let sig62 = decl_sig(fn62, "fn")
+    let roles62 = DomainVec[i64].new()
+    let caps62 = DomainVec[HirCaptureEnvFact].new()
+    defer roles62.drop()
+    defer caps62.drop()
+    for i in 0..62 {
+        roles62.push(if i == 61 { FACT_PARAM_ROLE_MOVE_HANDOFF } else { FACT_PARAM_ROLE_COPY_VALUE })
+    }
+    let proj62 = HirItemProjectionSummary {
+        defining_package: "pkg_m", defining_symbol: "wide62",
+        return_origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_QUIESCENT_INPUT),
+        handoff_mask: Some(1 << 61),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: 0,
+    }
+    let row62 = "[\"fn\",\"wide62\"," + build_quote(sig62) + "," + repeat_json_elem(v4_val, 63) + "," +
+        v4_ff + "," + bmeta_encode_v5_projection_summary(proj62, roles62, caps62) + "]"
+    let sum62 = wrap_summary("pkg_m", "[" + fn62 + "]", bmeta_encode_v5_section("pkg_m", target, "[" + row62 + "]"))
+    let Some(move f62) = (bmeta_decode_fact_section(sum62, "pkg_m", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let id62 = StableItemIdentity {
+        package_path: "pkg_m", item_kind: "fn", canonical_name: "wide62",
+        signature_digest_hex: sig62, ir_schema_version: 5,
+    }
+    assert_eq(FACT_WIRE_MAX_MASK_PARAMS, 62)
+    let ok62 = bmeta_check_cross_pkg_call(f62, id62, target, FACT_WIRE_PARAM_MASK_MAX, FACT_WIRE_PARAM_MASK_MAX, false, false, true)
+    assert(ok62.allowed)
+    assert(!ok62.is_unknown)
+    let miss62 = bmeta_check_cross_pkg_call(f62, id62, target, FACT_WIRE_PARAM_MASK_MAX - 1, FACT_WIRE_PARAM_MASK_MAX, false, false, true)
+    assert(!miss62.allowed)
+    assert(!miss62.is_unknown)
+    bmeta_close_facts(move f62)
+
+    // P2 #4b: param_count == 64 with LIVE_INPUT precondition MUST conservatively fail closed as Unknown!
+    let fn64 = "{\"name\":\"wide64\",\"params\":" + repeat_json_elem("\"i64\"", 64) + ",\"ret\":\"i64\"}"
+    let sig64 = decl_sig(fn64, "fn")
+    let roles64 = DomainVec[i64].new()
+    defer roles64.drop()
+    for _ in 0..64 { roles64.push(FACT_PARAM_ROLE_COPY_VALUE) }
+    let proj64 = HirItemProjectionSummary {
+        defining_package: "pkg_m", defining_symbol: "wide64",
+        return_origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: 0,
+    }
+    let row64 = "[\"fn\",\"wide64\"," + build_quote(sig64) + "," + repeat_json_elem(v4_val, 65) + "," +
+        v4_ff + "," + bmeta_encode_v5_projection_summary(proj64, roles64, caps62) + "]"
+    let sum64 = wrap_summary("pkg_m", "[" + fn64 + "]", bmeta_encode_v5_section("pkg_m", target, "[" + row64 + "]"))
+    let Some(move f64) = (bmeta_decode_fact_section(sum64, "pkg_m", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let id64 = StableItemIdentity {
+        package_path: "pkg_m", item_kind: "fn", canonical_name: "wide64",
+        signature_digest_hex: sig64, ir_schema_version: 5,
+    }
+    let unk64 = bmeta_check_cross_pkg_call(f64, id64, target, FACT_WIRE_MAX_INT, FACT_WIRE_MAX_INT, true, true, true)
+    assert(!unk64.allowed)
+    assert(unk64.is_unknown)
+    assert((unk64.unknown_flags & FACT_UNK_PRECONDITION) != 0)
+    bmeta_close_facts(move f64)
+}
+
 fn main() -> i64 {
     test_v5_producer_consumer_and_wrapper_defining_identity()
     test_by_value_snapshot_vs_external_projection_carrier()
     test_old_v4_missing_fields_and_kov1136_unknown_boundaries()
     test_reject_private_leaks_transient_slots_and_forbidden_grants()
+    test_r1_review_param_mask_and_handoff_bounds()
     println("kov1999_fact_wire_v5_test PASS")
     return 0
 }
