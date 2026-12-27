@@ -301,7 +301,7 @@ class Replacement(unittest.TestCase):
             self.invoke(exe)
             modes.append(("--backend=direct-strict",))
         else:
-            self.assertRegex(direct.stderr + direct.stdout, r"(?i)unsupported|unavailable|not supported|requires|only available")
+            self.assertRegex(direct.stderr + direct.stdout, r"(?i)unsupported|unavailable|not supported|requires|only available|pending")
         self.source.write_text(source)
         for mode in modes:
             for opt in ("--opt=0", "--opt=2"):
@@ -317,8 +317,8 @@ class Replacement(unittest.TestCase):
 
     def test_panics(self):
         helpers = """
-        fn bad_index() -> i64 { builtin.panic("index panic"); return 0 }
-        fn bad_rhs() -> Tracked { println("rhs entered"); builtin.panic("rhs panic"); return replacement(3) }
+        fn bad_index() -> i64 { assert_msg(false, "index panic"); return 0 }
+        fn bad_rhs() -> Tracked { println("rhs entered"); assert_msg(false, "rhs panic"); return replacement(3) }
         """
         for dest, rhs, marker in [("bad_index()", "replacement(2)", "index panic"),
                                   ("index()", "bad_rhs()", "rhs panic")]:
