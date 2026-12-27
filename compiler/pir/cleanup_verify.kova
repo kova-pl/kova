@@ -21,46 +21,36 @@
 package stage1.pir.cleanup_verify
 
 import stage1.pir.cleanup_obligations.{
-    CLEANUP_ERR_DOUBLE_DROP, CLEANUP_ERR_IMPLICIT_SUSPEND, CLEANUP_ERR_LEAKED,
-    CLEANUP_ERR_MALFORMED_EDGE, CLEANUP_ERR_PREMATURE_REUSE, CLEANUP_EXIT_CANCEL,
-    CLEANUP_EXIT_ERROR, CLEANUP_EXIT_NORMAL, CLEANUP_EXIT_UNSTARTED, CLEANUP_OK,
-    CLEANUP_REACH_TARGET,
-    CleanupProblem, CleanupReport, CleanupSite,
-    EDGE_DROP_OBLIGATION, EDGE_STORAGE_DEAD, PLACE_FIELD, PLACE_UNKNOWN, PLACE_WHOLE,
-    cleanup_code_name, cleanup_collect, cleanup_exit_class_name,
-    cleanup_obligations_new, cleanup_reachable_blocks, cleanup_report_new,
-    cleanup_site_empty, cleanup_verify,
+    CLEANUP_ERR_DOUBLE_DROP, CLEANUP_ERR_LEAKED, CLEANUP_EXIT_ERROR, CLEANUP_EXIT_NORMAL,
+    CLEANUP_OK, CleanupProblem, CleanupReport, EDGE_DROP_OBLIGATION, PLACE_AGG, PLACE_FIELD,
+    cleanup_code_name, cleanup_report_new, cleanup_verify, cleanup_reachable_blocks,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_BLKF_DEFERRED, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND, CBPIR_NONE,
-    CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST,
-    CBPIR_OP_DEFER, CBPIR_OP_DROP_FIELD, CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD,
-    CBPIR_OP_IF_EXPR, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_RETURN, CBPIR_OP_SET,
-    CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND,
-    CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR,
-    CBPIR_TY_BOOL, CBPIR_TY_STRUCT, CBPIR_TY_VOID,
-    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirPod, CbpirType,
-    cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_field,
-    cbpir_read_file, cbpir_read_func, cbpir_read_inst, cbpir_read_pod,
-    cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str, cbpir_read_type,
+    CBPIR_NONE, CBPIR_OP_AGGREGATE, CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_FIELD,
+    CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_VAR, CBPIR_OP_WITH_EXPR,
+    CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirInst, CbpirPod,
+    cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_func,
+    cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str,
 }
+import stage1.pir.hir_to_cbpir_agg.{h2c_canonical_fn_name}
+import stage1.pir.hir_to_cbpir_expr.{h2c_expr_may_branch_exit}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_has_drop_glue, h2c_is_drop_method_func, h2c_subst_type_for_owner}
 import stage1.kova_hir_model.{
-    HirBody, HirExpr, HirFunc, HirLocal, TypedHir,
-    HIR_EFLAG_MOVE, HIR_EXPR_BLOCK, HIR_EXPR_CALL, HIR_EXPR_CATCH, HIR_EXPR_CLOSURE,
-    HIR_EXPR_ERROR, HIR_EXPR_FIELD, HIR_EXPR_FIELD_PROJ, HIR_EXPR_IF, HIR_EXPR_INDEX,
-    HIR_EXPR_METHOD_CALL, HIR_EXPR_MATCH, HIR_EXPR_REF, HIR_EXPR_SELECT,
-    HIR_EXPR_STRUCT_LIT, HIR_EXPR_SUSPEND, HIR_EXPR_TRY, HIR_EXPR_TUPLE_LIT,
-    HIR_EXPR_UNSAFE, HIR_EXPR_WITH, HIR_NONE,
-    HIR_STMT_LET, HIR_STMT_RETURN,
-    HIR_TY_ARRAY, HIR_TY_ENUM, HIR_TY_OPT, HIR_TY_PARAM, HIR_TY_RES, HIR_TY_STRUCT,
-    HIR_TY_TUPLE, hir_i64,
-    HIR_EFF_MAY_SUSPEND,
+    HirBody, TypedHir, HIR_EFLAG_MOVE, HIR_EFLAG_ARRAY_REPEAT, HIR_FIELD_FLAG_GHOST,
+    HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL, HIR_EXPR_CAST,
+    HIR_EXPR_CATCH, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD, HIR_EXPR_FIELD_COMPOSE,
+    HIR_EXPR_FIELD_OP, HIR_EXPR_GHOST, HIR_EXPR_IF, HIR_EXPR_INDEX, HIR_EXPR_INDIRECT_CALL,
+    HIR_EXPR_LOCAL, HIR_EXPR_MATCH, HIR_EXPR_METHOD_CALL, HIR_EXPR_NEW, HIR_EXPR_ORELSE,
+    HIR_EXPR_SELECT, HIR_EXPR_STRUCT_LIT, HIR_EXPR_SUSPEND, HIR_EXPR_TEMPLATE, HIR_EXPR_TRY,
+    HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_WITH, HIR_NONE,
+    HIR_SFLAG_GHOST, HIR_STMT_ASSIGN, HIR_STMT_DEFER, HIR_STMT_ERRDEFER, HIR_STMT_EXPR,
+    HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE, HIR_TY_STRUCT, hir_i64,
 }
-import stage1.kova_hir_pool.{HIR_TSEMA_GHOST, HIR_TSEMA_UNIQUE, hir_fmt_i64}
+import kova_syntax_arena.{AstSpan}
+import stage1.kova_hir_pool.{hir_fmt_i64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
-import std.fmt.{fmt_i64}
-import std.text.{contains, starts_with}
+import std.text.{starts_with}
 
 pub struct CleanupExpectation {
     pub body: i64,
@@ -68,6 +58,7 @@ pub struct CleanupExpectation {
     pub kind: i64,
     pub path: String,
     pub location: String,
+    pub expr: u32,
 }
 
 pub const EXPECT_DROP_WHOLE: i64 = 1
@@ -123,25 +114,6 @@ impl CleanupVerifyReport {
 }
 
 fn cv_u32(v: i64) -> u32 { return builtin.truncate[u32](builtin.bitcast[u64](v)) }
-fn cv_i64(v: u32) -> i64 { return builtin.to[i64](v) }
-fn cv_i64_u16(v: u16) -> i64 { return builtin.to[i64](v) }
-fn cv_u64_i64(v: u64) -> i64 { return builtin.to[i64](v) }
-
-fn cv_problem(pod: i64, inst: i64, location: String, code: i64, detail: String) -> CleanupProblem {
-    return CleanupProblem { code: code, pod: pod, inst: inst, location: location, detail: detail }
-}
-
-fn empty_func(hir: TypedHir) -> HirFunc {
-    return hir.funcs.index_get(0)
-}
-
-fn cv_is_destructor_method(hir: TypedHir, f: HirFunc) -> bool {
-    let name = hir.pool.sym_text(f.name_sym)
-    if name != "drop" && !starts_with(name, "drop$m$") && !contains(name, ".drop$m$") { return false }
-    if f.param_len != 1 { return false }
-    let pm = hir.params.index_get(hir_i64(f.param_start))
-    return pm.is_self || pm.is_move
-}
 
 fn cv_add(mut r: CleanupVerifyReport, p: CleanupProblem) -> void {
     r.problems.push(p)
@@ -151,320 +123,367 @@ fn cv_add(mut r: CleanupVerifyReport, p: CleanupProblem) -> void {
     }
 }
 
-fn cv_span_text(hir: TypedHir, sp: AstSpan) -> String {
-    return "hir:" + fmt_i64(cv_i64(sp.line)) + ":" + fmt_i64(cv_i64_u16(sp.col))
+fn cv_location(sp: AstSpan) -> String {
+    return "hir:" + hir_fmt_i64(builtin.to[i64](sp.line)) + ":" + hir_fmt_i64(builtin.to[i64](sp.col))
 }
 
-// True when a HIR expression can early-exit (`?`, `return`, nested match/try).
-// Mirrors the emitter's `h2c_expr_may_branch_exit` so partial-init detection
-// matches CBPIR wrapping exactly.
-fn cv_expr_may_branch_exit(hir: TypedHir, eid: u32, depth: i64) -> bool {
-    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
-    if depth > 24 { return true }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    if e.kind == HIR_EXPR_ERROR || e.kind == HIR_EXPR_FIELD_PROJ { return false }
-    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE ||
-       e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_IF || e.kind == HIR_EXPR_MATCH ||
-       e.kind == HIR_EXPR_SELECT || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_SUSPEND {
-        return true
-    }
-    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
-        let mut i: i64 = 0
-        while i < hir_i64(e.data2) {
-            if cv_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
-            i += 1
-        }
-        return false
-    }
-    if e.kind == HIR_EXPR_TUPLE_LIT {
-        let mut i: i64 = 0
-        while i < hir_i64(e.data1) {
-            if cv_expr_may_branch_exit(hir, hir.extra_u32.index_get(hir_i64(e.data0) + i), depth + 1) { return true }
-            i += 1
-        }
-        return false
-    }
-    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST {
-        return cv_expr_may_branch_exit(hir, e.data0, depth + 1)
-    }
-    if e.kind == HIR_EXPR_INDEX {
-        return cv_expr_may_branch_exit(hir, e.data0, depth + 1) || cv_expr_may_branch_exit(hir, e.data1, depth + 1)
-    }
-    return true
+fn cv_extra(hir: TypedHir, start: u32, offset: i64) -> u32 {
+    let idx = hir_i64(start) + offset
+    if idx >= hir.extra_u32.len() { return HIR_NONE }
+    return hir.extra_u32.index_get(idx)
 }
 
-fn cv_type_needs_drop(hir: TypedHir, tid: u32, depth: i64) -> bool {
-    if tid == HIR_NONE || depth > 16 { return false }
-    if hir_i64(tid) >= hir.pool.types.len() { return false }
-    if hir.pool.is_unique(tid) { return true }
-    let row = hir.pool.type_row(tid)
-    if row.kind == HIR_TY_OPT {
-        let inner = if row.extra_len > 0 && row.first != tid { hir.pool.extra_at(row.extra_start) } else { row.first }
-        return cv_type_needs_drop(hir, inner, depth + 1)
-    }
-    if row.kind == HIR_TY_RES {
-        return cv_type_needs_drop(hir, row.first, depth + 1) || cv_type_needs_drop(hir, row.second, depth + 1)
-    }
-    if row.kind == HIR_TY_ARRAY {
-        return hir_i64(row.second) > 0 && cv_type_needs_drop(hir, row.first, depth + 1)
-    }
-    if row.kind == HIR_TY_TUPLE {
-        let mut i: i64 = 0
-        while i < hir_i64(row.extra_len) {
-            if cv_type_needs_drop(hir, hir.pool.extra_at(row.extra_start + cv_u32(i)), depth + 1) { return true }
-            i += 1
-        }
-    }
-    if row.kind == HIR_TY_PARAM { return false }
-    return false
-}
-
-// Build the per-function cleanup obligations the HIR declares, from the drop
-// sites recorded by the borrow checker plus the emitter's partial-init /
-// guarded-field rules.
-pub fn cleanup_expectations(hir: TypedHir) -> DomainVec[CleanupExpectation] {
-    let out = DomainVec[CleanupExpectation].with_capacity(8)
-    let mut bi: i64 = 0
-    while bi < hir.bodies.len() {
-        let body = hir.bodies.index_get(bi)
-        // Destructor bodies (`Drop::drop(move self)`) receive their owner by
-        // dispatch, so the `self` local's drop site is a call-frame artifact,
-        // not a deferred cleanup obligation the pod must re-register.
-        let owner = if hir_i64(body.fn_id) < hir.funcs.len() { hir.funcs.index_get(hir_i64(body.fn_id)) } else { empty_func(hir) }
-        if cv_is_destructor_method(hir, owner) { bi += 1; continue }
-        let mut di: i64 = 0
-        while di < hir_i64(body.drop_len) {
-            let ds = hir.drops.index_get(hir_i64(body.drop_start) + di)
-            if ds.local_id == HIR_NONE || hir_i64(ds.local_id) >= hir.locals.len() { di += 1; continue }
-            let loc = hir.locals.index_get(hir_i64(ds.local_id))
-            if !loc.is_unique { di += 1; continue }
-            out.push(CleanupExpectation {
-                body: bi,
-                local: hir_i64(ds.local_id),
-                kind: EXPECT_DROP_WHOLE,
-                path: "",
-                location: cv_span_text(hir, ds.span),
-            })
-            di += 1
-        }
-        // Field drops disarmed by partial moves inside this body.
-        let mut si: i64 = 0
-        while si < hir_i64(body.local_len) {
-            let lid = body.local_start + cv_u32(si)
-            if hir_i64(lid) < hir.locals.len() {
-                cv_walk_moves_for_local(hir, body, lid, out)
-            }
-            si += 1
-        }
-        bi += 1
-    }
-    return out
-}
-
-// Walk a body's blocks looking for `HIR_EFLAG_MOVE` field projections rooted at
-// this local. A move out of `owner.field` contributes an explicit partial-move
-// obligation that PIR must disarm with `$df_field:<local>.<path>`.
-fn cv_walk_moves_for_local(hir: TypedHir, body: HirBody, lid: u32, out: DomainVec[CleanupExpectation]) -> void {
-    let root = body.root_block
-    if hir_i64(root) >= hir.blocks.len() { return }
-    cv_scan_block_moves(hir, root, lid, "", out, 0)
-}
-
-fn cv_scan_block_moves(hir: TypedHir, blk: u32, lid: u32, path: String, out: DomainVec[CleanupExpectation], depth: i64) -> void {
-    if depth > 8 || blk == HIR_NONE || hir_i64(blk) >= hir.blocks.len() { return }
-    let b = hir.blocks.index_get(hir_i64(blk))
-    let mut ei: i64 = 0
-    while ei < hir_i64(b.stmt_len) {
-        let sid = b.stmt_start + cv_u32(ei)
-        if hir_i64(sid) < hir.stmts.len() {
-            let st = hir.stmts.index_get(hir_i64(sid))
-            if st.kind == HIR_STMT_LET || st.kind == HIR_STMT_RETURN {
-                cv_scan_expr_moves(hir, st.data1, lid, path, out, depth + 1)
-            } else {
-                cv_scan_expr_moves(hir, st.data0, lid, path, out, depth + 1)
-                cv_scan_expr_moves(hir, st.data1, lid, path, out, depth + 1)
-            }
-        }
-        ei += 1
-    }
-    cv_scan_expr_moves(hir, b.tail_expr, lid, path, out, depth + 1)
-}
-
-fn cv_scan_expr_moves(hir: TypedHir, eid: u32, lid: u32, path: String, out: DomainVec[CleanupExpectation], depth: i64) -> void {
-    if depth > 24 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    if e.kind == HIR_EXPR_FIELD && (e.flags & HIR_EFLAG_MOVE) != 0 {
-        // Root-local detection: walk down `data0` until we find a LOCAL whose
-        // local id equals `lid`; collect the field names into a path.
-        let root = cv_field_root_local(hir, eid, 0)
-        if root == lid {
-            let fpath = cv_field_path(hir, eid, "", 0)
-            out.push(CleanupExpectation {
-                body: 0, local: hir_i64(lid), kind: EXPECT_DROP_FIELD, path: fpath,
-                location: cv_span_text(hir, e.span),
-            })
-        }
-        return
-    }
-    if e.kind == HIR_EXPR_IF {
-        cv_scan_expr_moves(hir, e.data0, lid, path, out, depth + 1)
-        cv_scan_expr_moves(hir, e.data1, lid, path, out, depth + 1)
-        cv_scan_expr_moves(hir, e.data2, lid, path, out, depth + 1)
-        return
-    }
-    // Generic descent over the emitter's operand layouts.
-    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT ||
-       e.kind == HIR_EXPR_TUPLE_LIT {
-        let start = if e.kind == HIR_EXPR_TUPLE_LIT { e.data0 } else { e.data1 }
-        let len = if e.kind == HIR_EXPR_TUPLE_LIT { e.data1 } else { e.data2 }
-        let mut i: i64 = 0
-        while i < hir_i64(len) {
-            cv_scan_expr_moves(hir, hir.extra_u32.index_get(hir_i64(start) + i), lid, path, out, depth + 1)
-            i += 1
-        }
-    }
-}
-
-fn cv_field_root_local(hir: TypedHir, eid: u32, depth: i64) -> u32 {
-    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return HIR_NONE }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    if e.kind == HIR_EXPR_FIELD { return cv_field_root_local(hir, e.data0, depth + 1) }
-    return e.data0
-}
-
-fn cv_field_path(hir: TypedHir, eid: u32, tail: String, depth: i64) -> String {
-    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return tail }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    if e.kind != HIR_EXPR_FIELD { return tail }
-    let name = hir.pool.sym_text(e.data1)
-    let cur = if tail == "" { name } else { name + "." + tail }
-    // Mirror `h2c_drop_field_key`: fixture paths use numeric field indices.
-    return cv_field_path(hir, e.data0, cur, depth + 1)
-}
-
-fn cv_pod_owner_local(site: CleanupSite) -> i64 {
-    return site.owner_local
-}
-
-fn cv_find_site_by_local(rep: CleanupReport, local: i64) -> i64 {
-    let mut i: i64 = 0
-    while i < rep.sites.len() {
-        let s = rep.sites.index_get(i)
-        if s.edge == EDGE_DROP_OBLIGATION && cv_pod_owner_local(s) == local { return i }
-        i += 1
+fn cv_field_index(hir: TypedHir, ty: u32, name: u32) -> i64 {
+    let row = hir.pool.type_row(ty)
+    if row.kind != HIR_TY_STRUCT || hir_i64(row.def_id) >= hir.types.len() { return -1 }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    for i in 0..hir_i64(td.field_len) {
+        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if hir.pool.sym_text(f.name_sym) == hir.pool.sym_text(name) { return i }
     }
     return -1
 }
 
-// Cross-check the HIR expectations against the PIR cleanup sites and produce an
-// honest coverage report identifying backends that could not be examined.
-pub fn cleanup_verify_hir(hir: TypedHir, blob: DomainBytes) -> CleanupVerifyReport {
-    let mut r = cleanup_verify_report_new()
-    r.pir = cleanup_verify(blob)
-    r.coverage.bodies = hir.bodies.len()
-    let pod_dir = cbpir_read_section_dir(blob, 7) catch {
-        cv_add(mut r, cv_problem(-1, -1, "", CLEANUP_ERR_MALFORMED_EDGE, "cbpir: missing PodTab"))
-        return r
-    }
-    r.coverage.pods = cv_u64_i64(pod_dir.count)
-    let mut pi: i64 = 0
-    while pi < r.coverage.pods {
-        let pod = cbpir_read_pod(blob, cv_u32(pi)) catch { break }
-        let decl = cbpir_read_func(blob, pod.fn_id) catch { break }
-        if (decl.flags & CBPIR_FN_HAS_DEFER) != 0 { r.coverage.covered_funcs += 1 }
-        pi += 1
-    }
-    // A HIR body whose `drop_len` is zero and whose local set has no unique
-    // resource contributes no cleanup obligation, so it needs no matching pod.
-    let expects = cleanup_expectations(hir)
-    let mut ei: i64 = 0
-    while ei < expects.len() {
-        let e = expects.index_get(ei)
-        r.expectations.push(e)
-        r.coverage.exit_normal += 1
-        co_expectation_add_coverage(mut r, e)
-        ei += 1
-    }
-    expects.drop()
-    // Every synchronous HIR drop site must map onto a matching PIR
-    // `drop.obligation`. Suspended frames are a different contract: after
-    // `pir_coro_split` their locals are frame-promoted (`$loc_*`) and settled by
-    // the `$sl_destroy` pod, so a body whose suspension was split is covered by
-    // the frame-destruction path (checked by `cv_verify_suspended_frames`) rather
-    // than by name for name.
-    let suspended = cv_suspended_funcs(hir)
-    let mut xi: i64 = 0
-    while xi < r.expectations.len() {
-        let e = r.expectations.index_get(xi)
-        if e.kind == EXPECT_DROP_WHOLE && !cv_func_suspended(suspended, e.body) {
-            let hit = cv_find_site_by_local(r.pir, e.local)
-            if hit < 0 {
-                cv_add(mut r, cv_problem(-1, -1, e.location, CLEANUP_ERR_LEAKED, "no PIR drop.obligation for HIR local #" + hir_fmt_i64(e.local)))
-            }
-        } else if e.kind == EXPECT_DROP_WHOLE && cv_func_suspended(suspended, e.body) {
-            // A suspended capture must be settled by frame destruction.
-            let has_destroy = cv_pod_name_exists(blob, "$sl_destroy")
-            if !has_destroy {
-                cv_add(mut r, cv_problem(-1, -1, e.location, CLEANUP_ERR_LEAKED, "suspended cleaning has no $sl_destroy frame teardown"))
+fn cv_partial_init(hir: TypedHir, body: i64, eid: u32, out: DomainVec[CleanupExpectation]) -> void {
+    let e = hir.exprs.index_get(hir_i64(eid))
+    let tuple = e.kind == HIR_EXPR_TUPLE_LIT
+    let start = if tuple { e.data0 } else { e.data1 }
+    let len = hir_i64(if tuple { e.data1 } else { e.data2 })
+    let row = hir.pool.type_row(e.type_id)
+    let mut later_exit = false
+    let mut i = len
+    while i > 0 {
+        i -= 1
+        let field = cv_extra(hir, start, i)
+        if hir_i64(field) >= hir.exprs.len() { continue }
+        let mut ty = hir.exprs.index_get(hir_i64(field)).type_id
+        if tuple && i < hir_i64(row.extra_len) {
+            ty = hir.pool.extra_at(row.extra_start + cv_u32(i))
+        } else if !tuple && hir_i64(row.def_id) < hir.types.len() {
+            let def = hir.types.index_get(hir_i64(row.def_id))
+            if i < hir_i64(def.field_len) {
+                let f = hir.fields.index_get(hir_i64(def.field_start) + i)
+                if (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                ty = h2c_subst_type_for_owner(hir, e.type_id, f.type_id)
             }
         }
-        xi += 1
-    }
-    suspended.drop()
-    // CBPIR structural problems are surfaced verbatim (no PIR/R27 contract
-    // violation is silently dropped).
-    let mut pi2: i64 = 0
-    while pi2 < r.pir.problems.len() {
-        let p = r.pir.problems.index_get(pi2)
-        if (p.code == CLEANUP_ERR_DOUBLE_DROP || p.code == CLEANUP_ERR_PREMATURE_REUSE ||
-            p.code == CLEANUP_ERR_IMPLICIT_SUSPEND || p.code == CLEANUP_ERR_MALFORMED_EDGE) && !r.pir.ok {
-            cv_add(mut r, p)
+        if later_exit && hir.pool.is_unique(ty) && h2c_has_drop_glue(hir, ty, 0) {
+            out.push(CleanupExpectation {
+                body: body, local: hir_i64(eid), kind: EXPECT_PARTIAL_INIT,
+                path: hir_fmt_i64(i), location: cv_location(e.span), expr: eid,
+            })
         }
-        pi2 += 1
+        if h2c_expr_may_branch_exit(hir, field, 0) { later_exit = true }
     }
-    return r
 }
 
-fn cv_suspended_funcs(hir: TypedHir) -> DomainVec[i64] {
-    let out = DomainVec[i64].with_capacity(8)
-    let mut bi: i64 = 0
-    while bi < hir.bodies.len() {
-        let body = hir.bodies.index_get(bi)
-        if body.may_suspend || (hir_i64(body.fn_id) < hir.funcs.len() && (hir.funcs.index_get(hir_i64(body.fn_id)).effect_flags & HIR_EFF_MAY_SUSPEND) != 0) {
-            out.push(bi)
+fn cv_field_move(hir: TypedHir, body: i64, eid: u32, out: DomainVec[CleanupExpectation]) -> void {
+    let move_expr = hir.exprs.index_get(hir_i64(eid))
+    if !h2c_has_drop_glue(hir, move_expr.type_id, 0) { return }
+    let mut cur = eid
+    let mut path = ""
+    while hir_i64(cur) < hir.exprs.len() {
+        let field = hir.exprs.index_get(hir_i64(cur))
+        if field.kind == HIR_EXPR_LOCAL {
+            if (move_expr.flags & HIR_EFLAG_MOVE) != 0 ||
+                (field.flags & HIR_EFLAG_MOVE) != 0 {
+                out.push(CleanupExpectation {
+                    body: body, local: hir_i64(field.data0), kind: EXPECT_DROP_FIELD,
+                    path: path, location: cv_location(move_expr.span), expr: eid,
+                })
+            }
+            return
         }
-        bi += 1
+        if field.kind != HIR_EXPR_FIELD || hir_i64(field.data0) >= hir.exprs.len() { return }
+        let base = hir.exprs.index_get(hir_i64(field.data0))
+        let index = cv_field_index(hir, base.type_id, field.data1)
+        if index < 0 { return }
+        path = "." + hir_fmt_i64(index) + path
+        cur = field.data0
+    }
+}
+
+fn cv_body_exprs(hir: TypedHir, b: HirBody, body: i64, out: DomainVec[CleanupExpectation], mut seen: DomainVec[i64]) -> void {
+    let blocks = DomainVec[u32].with_capacity(8)
+    let exprs = DomainVec[u32].with_capacity(16)
+    defer blocks.drop()
+    defer exprs.drop()
+    blocks.push(b.root_block)
+    while !blocks.is_empty() || !exprs.is_empty() {
+        while let Some(bid) = blocks.pop() {
+            if hir_i64(bid) >= hir.blocks.len() { continue }
+            let block = hir.blocks.index_get(hir_i64(bid))
+            exprs.push(block.tail_expr)
+            for i in 0..hir_i64(block.stmt_len) {
+                let sid = cv_extra(hir, block.stmt_start, i)
+                if hir_i64(sid) >= hir.stmts.len() { continue }
+                let st = hir.stmts.index_get(hir_i64(sid))
+                if (st.flags & HIR_SFLAG_GHOST) != 0 { continue }
+                if st.kind == HIR_STMT_LET {
+                    exprs.push(st.data1)
+                    blocks.push(st.data3)
+                } else if st.kind == HIR_STMT_ASSIGN {
+                    exprs.push(st.data1)
+                    exprs.push(st.data2)
+                } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
+                    exprs.push(st.data0)
+                    blocks.push(st.data1)
+                    if st.kind == HIR_STMT_FOR { exprs.push(st.data2) }
+                } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                    st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+                    exprs.push(st.data0)
+                }
+            }
+        }
+        while let Some(eid) = exprs.pop() {
+            let idx = hir_i64(eid)
+            if idx >= hir.exprs.len() || seen.index_get(idx) == body { continue }
+            seen.index_set(idx, body)
+            let e = hir.exprs.index_get(idx)
+            if e.kind == HIR_EXPR_GHOST { continue }
+            if e.kind == HIR_EXPR_FIELD { cv_field_move(hir, body, eid, out) }
+            if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
+                cv_partial_init(hir, body, eid, out)
+            }
+            if e.kind == HIR_EXPR_IF {
+                exprs.push(e.data0)
+                blocks.push(e.data1)
+                exprs.push(e.data2)
+            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+                blocks.push(e.data0)
+                if e.kind == HIR_EXPR_WITH && e.data1 != 0 { exprs.push(e.data2) }
+            } else if e.kind == HIR_EXPR_MATCH {
+                exprs.push(e.data0)
+                for k in 0..hir_i64(e.data2) {
+                    exprs.push(cv_extra(hir, e.data1, k * 3 + 1))
+                    exprs.push(cv_extra(hir, e.data1, k * 3 + 2))
+                }
+            } else if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
+                exprs.push(e.data0)
+            } else if e.kind == HIR_EXPR_UNARY || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 <= 1) {
+                exprs.push(e.data1)
+            } else if e.kind == HIR_EXPR_BINARY {
+                exprs.push(e.data1)
+                exprs.push(e.data2)
+            } else if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_ORELSE ||
+                e.kind == HIR_EXPR_FIELD_COMPOSE || e.kind == HIR_EXPR_FIELD_OP {
+                exprs.push(e.data0)
+                exprs.push(e.data1)
+                if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_FIELD_OP { exprs.push(e.data2) }
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT ||
+                e.kind == HIR_EXPR_ENUM_CTOR || e.kind == HIR_EXPR_SUSPEND || e.kind == HIR_EXPR_INDIRECT_CALL {
+                if e.kind == HIR_EXPR_INDIRECT_CALL { exprs.push(e.data0) }
+                for k in 0..hir_i64(e.data2) { exprs.push(cv_extra(hir, e.data1, k)) }
+            } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+                exprs.push(e.data2)
+            } else if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TEMPLATE {
+                for k in 0..hir_i64(e.data1) { exprs.push(cv_extra(hir, e.data0, k)) }
+            }
+        }
+    }
+}
+
+pub fn cleanup_expectations(hir: TypedHir) -> DomainVec[CleanupExpectation] {
+    let out = DomainVec[CleanupExpectation].with_capacity(8)
+    let mut seen = DomainVec[i64].with_capacity(hir.exprs.len())
+    defer seen.drop()
+    for _ in 0..hir.exprs.len() { seen.push(-1) }
+    for bi in 0..hir.bodies.len() {
+        let body = hir.bodies.index_get(bi)
+        let self_id = if h2c_is_drop_method_func(hir, hir_i64(body.fn_id)) {
+            let f = hir.funcs.index_get(hir_i64(body.fn_id))
+            hir.params.index_get(hir_i64(f.param_start)).local_id
+        } else { HIR_NONE }
+        for di in 0..hir_i64(body.drop_len) {
+            let ds = hir.drops.index_get(hir_i64(body.drop_start) + di)
+            if ds.local_id == self_id || hir_i64(ds.local_id) >= hir.locals.len() { continue }
+            let loc = hir.locals.index_get(hir_i64(ds.local_id))
+            if !loc.is_unique || !h2c_has_drop_glue(hir, loc.type_id, 0) { continue }
+            out.push(CleanupExpectation {
+                body: bi, local: hir_i64(ds.local_id), kind: EXPECT_DROP_WHOLE,
+                path: "", location: cv_location(ds.span), expr: HIR_NONE,
+            })
+        }
+        cv_body_exprs(hir, body, bi, out, mut seen)
     }
     return out
 }
 
-fn cv_func_suspended(vec: DomainVec[i64], body: i64) -> bool {
-    let mut i: i64 = 0
-    while i < vec.len() {
-        if vec.index_get(i) == body { return true }
-        i += 1
+fn cv_inst(blob: DomainBytes, pod: CbpirPod, value: u32) -> Result[CbpirInst, String] {
+    if value >= pod.insts_len { return Err("invalid pod value") }
+    return cbpir_read_inst(blob, pod.insts_start + value)
+}
+
+fn cv_sym(blob: DomainBytes, sym: u32) -> String {
+    return cbpir_read_sym_str(blob, sym) catch { "" }
+}
+
+fn cv_zero_set(blob: DomainBytes, pod: CbpirPod, ins: CbpirInst, sym: u32) -> bool {
+    if ins.opcode != CBPIR_OP_SET || ins.op1 != 4 { return false }
+    let tag = cbpir_read_extra_u32(blob, ins.op0) catch { return false }
+    let dst = cbpir_read_extra_u32(blob, ins.op0 + 1) catch { return false }
+    let rhs_tag = cbpir_read_extra_u32(blob, ins.op0 + 2) catch { return false }
+    if tag != CBPIR_XTAG_SYM || dst != sym || rhs_tag != CBPIR_XTAG_VALUE { return false }
+    let rhs = cbpir_read_extra_u32(blob, ins.op0 + 3) catch { return false }
+    let val = cv_inst(blob, pod, rhs) catch { return false }
+    if val.opcode != CBPIR_OP_CONST { return false }
+    let c = cbpir_read_const(blob, val.op0) catch { return false }
+    return c.bits_or_off == 0
+}
+
+// Match the field operation by HIR source span and lowered field name. Move
+// lowering runs the SETs in the receiver's WITH_EXPR before projecting it.
+fn cv_field_disarmed(hir: TypedHir, blob: DomainBytes, pod: CbpirPod, e: CleanupExpectation, guard: u32) -> bool {
+    let field = hir.exprs.index_get(hir_i64(e.expr))
+    let name = hir.pool.sym_text(field.data1)
+    let mut hit = false
+    for i in 0..hir_i64(pod.insts_len) {
+        let op = cv_inst(blob, pod, cv_u32(i)) catch { continue }
+        if op.opcode != CBPIR_OP_FIELD || op.span_id >= pod.spans_len || cv_sym(blob, op.op2) != name { continue }
+        let span = cbpir_read_span(blob, pod.spans_start + op.span_id) catch { continue }
+        if span.file_id != field.span.file_id || span.line != field.span.line || span.col != field.span.col { continue }
+        let mut receiver = cv_inst(blob, pod, op.op0) catch { return false }
+        while receiver.opcode == CBPIR_OP_FIELD {
+            receiver = cv_inst(blob, pod, receiver.op0) catch { return false }
+        }
+        if receiver.opcode != CBPIR_OP_WITH_EXPR || receiver.op1 != 2 { return false }
+        let tag = cbpir_read_extra_u32(blob, receiver.op0) catch { return false }
+        let bid = cbpir_read_extra_u32(blob, receiver.op0 + 1) catch { return false }
+        if tag != CBPIR_XTAG_BLOCK || bid >= pod.blocks_len { return false }
+        let blk = cbpir_read_block(blob, pod.blocks_start + bid) catch { return false }
+        let mut clear = false
+        for k in 0..hir_i64(blk.insts_len) {
+            let id = cbpir_read_extra_u32(blob, blk.insts_start + cv_u32(k)) catch { return false }
+            let ins = cv_inst(blob, pod, id) catch { return false }
+            if cv_zero_set(blob, pod, ins, guard) { clear = true }
+        }
+        if !clear { return false }
+        hit = true
+    }
+    return hit
+}
+
+// The aggregate wrapper owns each initialized field from its temporary LET
+// through evaluation of later fields. Its defer must be installed in that
+// same wrapper, with the guard cleared only on the aggregate handoff.
+fn cv_partial_installed(blob: DomainBytes, pod: CbpirPod, defer_block: i64, guard: u32, e: CleanupExpectation) -> bool {
+    let prefix = "$agg_f_" + hir_fmt_i64(e.local) + "_" + e.path + "_"
+    for b in 0..hir_i64(pod.blocks_len) {
+        let blk = cbpir_read_block(blob, pod.blocks_start + cv_u32(b)) catch { continue }
+        let mut init = false
+        let mut armed = false
+        let mut installed = false
+        let mut cleared = false
+        let mut later_field = false
+        for k in 0..hir_i64(blk.insts_len) {
+            let id = cbpir_read_extra_u32(blob, blk.insts_start + cv_u32(k)) catch { break }
+            let ins = cv_inst(blob, pod, id) catch { break }
+            if ins.opcode == CBPIR_OP_LET {
+                let sym = cv_sym(blob, ins.op0)
+                if starts_with(sym, prefix) { init = true }
+                if ins.op0 == guard && init {
+                    let val = cv_inst(blob, pod, ins.op1) catch { break }
+                    let c = cbpir_read_const(blob, val.op0) catch { break }
+                    armed = val.opcode == CBPIR_OP_CONST && c.bits_or_off == 1
+                } else if init && starts_with(sym, "$agg_f_") && !starts_with(sym, prefix) {
+                    if !installed || cleared { break }
+                    later_field = true
+                }
+            } else if ins.opcode == CBPIR_OP_DEFER && hir_i64(ins.op0) == defer_block && armed {
+                installed = true
+            } else if cv_zero_set(blob, pod, ins, guard) {
+                cleared = installed && later_field
+                if !cleared { break }
+            }
+        }
+        if installed {
+            let tail = cv_inst(blob, pod, blk.tail_inst) catch { return false }
+            return if tail.opcode == CBPIR_OP_AGGREGATE { later_field && cleared } else { !cleared }
+        }
     }
     return false
 }
 
-fn cv_pod_name_exists(blob: DomainBytes, suffix: String) -> bool {
-    let pod_dir = cbpir_read_section_dir(blob, 7) catch { return false }
-    let mut pi: i64 = 0
-    while pi < cv_u64_i64(pod_dir.count) {
-        let pod = cbpir_read_pod(blob, cv_u32(pi)) catch { break }
-        let decl = cbpir_read_func(blob, pod.fn_id) catch { break }
-        let nm = cbpir_read_sym_str(blob, decl.name_sym) catch { "" }
-        if contains(nm, suffix) { return true }
-        pi += 1
+fn cv_verify_body(hir: TypedHir, blob: DomainBytes, bi: i64, pi: i64, pod: CbpirPod, mut r: CleanupVerifyReport) -> void {
+    for ei in 0..r.expectations.len() {
+        let e = r.expectations.index_get(ei)
+        if e.body != bi { continue }
+        let mut found = false
+        let mut valid = true
+        let mut exit_kind = CLEANUP_EXIT_NORMAL
+        for i in 0..r.pir.sites.len() {
+            let s = r.pir.sites.index_get(i)
+            if s.pod != pi || s.edge != EDGE_DROP_OBLIGATION || !s.registered || s.owner_local != e.local { continue }
+            if e.kind == EXPECT_PARTIAL_INIT && (s.place_kind != PLACE_AGG || s.path != e.path) { continue }
+            if e.kind == EXPECT_DROP_WHOLE && s.place_kind == PLACE_AGG { continue }
+            if e.kind == EXPECT_DROP_FIELD && (s.place_kind != PLACE_FIELD ||
+                (s.path != e.path && !starts_with(s.path, e.path + "."))) { continue }
+            found = true
+            exit_kind = s.exit_kind
+            let var = cv_inst(blob, pod, cv_u32(s.value)) catch { valid = false; break }
+            if e.kind == EXPECT_DROP_FIELD && (var.opcode != CBPIR_OP_VAR ||
+                !cv_field_disarmed(hir, blob, pod, e, var.op0)) { valid = false }
+            if e.kind == EXPECT_PARTIAL_INIT && (var.opcode != CBPIR_OP_VAR ||
+                !cv_partial_installed(blob, pod, s.block, var.op0, e)) { valid = false }
+        }
+        if found && valid {
+            if e.kind == EXPECT_DROP_FIELD { r.coverage.move_cases += 1 }
+            else if e.kind == EXPECT_PARTIAL_INIT { r.coverage.partial_init_cases += 1; r.coverage.exit_error += 1 }
+            else if exit_kind == CLEANUP_EXIT_ERROR { r.coverage.exit_error += 1 }
+            else { r.coverage.exit_normal += 1 }
+        } else {
+            let code = if e.kind == EXPECT_DROP_FIELD && found { CLEANUP_ERR_DOUBLE_DROP } else { CLEANUP_ERR_LEAKED }
+            let detail = if e.kind == EXPECT_DROP_FIELD {
+                "field move must disarm cleanup for local #" + hir_fmt_i64(e.local) + e.path
+            } else if e.kind == EXPECT_PARTIAL_INIT {
+                "no installed unwind cleanup for aggregate #" + hir_fmt_i64(e.local) + " field " + e.path
+            } else { "no registered drop.obligation for HIR local #" + hir_fmt_i64(e.local) }
+            cv_add(mut r, CleanupProblem { code: code, pod: pi, inst: -1, location: e.location, detail: detail })
+        }
     }
-    return false
 }
 
+// Verify the structured artifact before coroutine splitting replaces the
+// original body. The splitter separately checks each generated frame against
+// that body's cleanup plan.
+pub fn cleanup_verify_hir(hir: TypedHir, blob: DomainBytes) -> CleanupVerifyReport {
+    let mut r = cleanup_verify_report_new()
+    r.pir.destroy()
+    r.pir = cleanup_verify(blob)
+    for i in 0..r.pir.problems.len() { cv_add(mut r, r.pir.problems.index_get(i)) }
+    r.expectations.drop()
+    r.expectations = cleanup_expectations(hir)
+    r.coverage.bodies = hir.bodies.len()
+    let pod_dir = cbpir_read_section_dir(blob, 7) catch { return r }
+    r.coverage.pods = builtin.to[i64](pod_dir.count)
+    for bi in 0..hir.bodies.len() {
+        let body = hir.bodies.index_get(bi)
+        let mut matched = false
+        if hir_i64(body.fn_id) < hir.funcs.len() {
+            let name = h2c_canonical_fn_name(hir, hir.funcs.index_get(hir_i64(body.fn_id)))
+            for pi in 0..r.coverage.pods {
+                let pod = cbpir_read_pod(blob, cv_u32(pi)) catch { continue }
+                let decl = cbpir_read_func(blob, pod.fn_id) catch { continue }
+                if cv_sym(blob, decl.name_sym) != name { continue }
+                let before = r.problems.len()
+                cv_verify_body(hir, blob, bi, pi, pod, mut r)
+                matched = true
+                if r.problems.len() == before { r.coverage.covered_funcs += 1 }
+                break
+            }
+        }
+        if !matched { r.coverage.uncovered_funcs += 1 }
+    }
+    return r
+}
 
-fn co_expectation_add_coverage(mut r: CleanupVerifyReport, e: CleanupExpectation) -> void {
-    if e.kind == EXPECT_DROP_FIELD { r.coverage.move_cases += 1 }
-    else if e.kind == EXPECT_PARTIAL_INIT { r.coverage.partial_init_cases += 1 }
-    else if e.kind == EXPECT_CANCEL_CAPTURE { r.coverage.suspend_frames += 1 }
+pub fn cleanup_check_hir(hir: TypedHir, blob: DomainBytes) -> Result[void, String] {
+    let report = cleanup_verify_hir(hir, blob)
+    defer report.destroy()
+    if report.ok { return Ok(void) }
+    let first = report.problems.index_get(0)
+    return Err("cleanup_obligations: " + cleanup_code_name(first.code) + " at " +
+        first.location + " " + first.detail)
 }
 
 pub fn cleanup_verify_coverage_text(r: CleanupVerifyReport) -> String {

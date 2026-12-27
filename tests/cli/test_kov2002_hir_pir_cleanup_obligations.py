@@ -7,7 +7,7 @@ HIR->PIR cleanup contract on compiler-emitted CBPIR:
 2. `match move` arm handoff (R18),
 3. error-return cleanup (`Result` + `Err` path),
 4. suspended-frame destruction with a live unique guard (R21),
-5. ordinary values without user `Drop` produce no obligation (R27),
+5. unique values without runtime drop glue produce no obligation (R27),
 6. BOTH `--opt=0` and `--opt=2` preserve the drop/effect traces.
 
 The pure-Kova fault-injection conformance suite (`tests/stage1_conformance/
@@ -79,14 +79,44 @@ pub fn suspend_with_guard() -> i64 {
     yield()
     return g.id
 }
+pub fn suspend_before_guard() -> i64 {
+    yield()
+    let g = Guard { id: 10 }
+    yield()
+    return g.id
+}
 """,
     "plain": """package demo.kov2002_plain
+@unique
 struct Plain { id: i64 }
-fn read_it(p: Plain) -> i64 { return p.id }
 pub fn ordinary() -> i64 {
     let p = Plain { id: 5 }
-    let v = read_it(p)
-    return v
+    return p.id
+}
+""",
+    "reassign": """package demo.kov2002_reassign
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+pub fn reassign() -> i64 {
+    let mut x = Item { id: 1 }
+    x = Item { id: 2 }
+    x = Item { id: 3 }
+    return x.id
+}
+""",
+    "partial_init": """package demo.kov2002_partial_init
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+struct Triple { a: Item, b: Item, c: i64 }
+fn fallible(flag: bool) -> Result[i64, i64] {
+    if flag { return Err(1) }
+    return Ok(3)
+}
+pub fn partial_init(flag: bool) -> Result[i64, i64] {
+    let p = Triple { a: Item { id: 1 }, b: Item { id: 2 }, c: fallible(flag)? }
+    return Ok(p.a.id + p.b.id + p.c)
 }
 """,
 }
@@ -121,15 +151,20 @@ class HirPirCleanupObligationsE2E(unittest.TestCase):
             "KOVA_CLEANUP_VERIFY": "1",
         }
 
-    def _check(self, src: Path, opt: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [self.kova, "check", str(src), opt],
+    def _check(self, src: Path, opt: str, env=None) -> subprocess.CompletedProcess:
+        output = src.with_suffix(".cbpir")
+        output.unlink(missing_ok=True)
+        proc = subprocess.run(
+            [self.kova, "check", str(src), opt, f"--emit-cbpir={output}"],
             cwd=ROOT,
-            env=self.env,
+            env=self.env if env is None else env,
             text=True,
             capture_output=True,
             timeout=240,
         )
+        if proc.returncode == 0:
+            self.assertEqual(output.read_bytes()[:4], b"CBPR")
+        return proc
 
     def test_all_fixtures_verify_opt0_and_opt2(self):
         with tempfile.TemporaryDirectory(prefix="kov2002-e2e-") as tmp:
@@ -137,38 +172,51 @@ class HirPirCleanupObligationsE2E(unittest.TestCase):
                 src = Path(tmp) / f"{name}.kova"
                 src.write_text(source, encoding="utf8", newline="\n")
                 for opt in ("--opt=0", "--opt=2"):
-                    proc = self._check(src, opt)
-                    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-                    self.assertEqual(
-                        proc.returncode,
-                        0,
-                        f"cleanup verification failed for {name} {opt}:\n{combined}",
-                    )
+                    with self.subTest(fixture=name, opt=opt):
+                        proc = self._check(src, opt)
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def test_plain_value_needs_no_cleanup(self):
-        with tempfile.TemporaryDirectory(prefix="kov2002-plain-") as tmp:
-            src = Path(tmp) / "plain.kova"
-            src.write_text(FIXTURES["plain"], encoding="utf8", newline="\n")
-            proc = self._check(src, "--opt=0")
-            self.assertEqual(proc.returncode, 0, (proc.stdout or "") + (proc.stderr or ""))
+    def _cache_env(self, tmp):
+        env = self.env.copy()
+        for key in ("KOVA_NO_CACHE", "KEEL_NO_CACHE"):
+            env.pop(key, None)
+        return {
+            **env,
+            "KOVA_CACHE_DIR": str(Path(tmp) / "cache"),
+            "KEEL_GLOBAL_CACHE_DIR": str(Path(tmp) / "cache"),
+            "KOVA_ZERO_KIR_TRACE": "1",
+        }
 
-    def test_verifier_rejects_injected_leak(self):
-        # A `@unique` local whose CBPIR cleanup edge is dropped is exactly the
-        # guard `cleanup_verify` exists to catch. The synthetic-blob conformance
-        # suite proves the PIR half; here we sanity-check that the env gate is
-        # actually active (a disabled gate would let this compile clean).
+    def test_verified_cache_namespace(self):
+        with tempfile.TemporaryDirectory(prefix="kov2002-cache-") as tmp:
+            src = Path(tmp) / "main.kova"
+            src.write_text(FIXTURES["reassign"], encoding="utf8", newline="\n")
+            env = self._cache_env(tmp)
+            for gate, trace in (("0", "recomputed=1"), ("0", "recomputed=0"),
+                                ("1", "recomputed=1"), ("1", "recomputed=0")):
+                with self.subTest(gate=gate, trace=trace):
+                    proc = self._check(src, "--opt=0", {**env, "KOVA_CLEANUP_VERIFY": gate})
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn(trace, proc.stderr)
+
+    def test_verifier_rejects_suspending_destructor_even_with_warm_cache(self):
+        # The cleanup call is wrapped in EXPR_STMT. Ordinary emission has
+        # historically accepted this shape, even though it violates R27.
+        source = FIXTURES["partial"].replace("fn drop(move self) {}", "fn drop(move self) { yield() }")
         with tempfile.TemporaryDirectory(prefix="kov2002-gate-") as tmp:
-            src = Path(tmp) / "ok.kova"
-            src.write_text(FIXTURES["partial"], encoding="utf8", newline="\n")
-            off = {
-                **self.env,
-                "KOVA_CLEANUP_VERIFY": "0",
-            }
-            proc = subprocess.run(
-                [self.kova, "check", str(src), "--opt=0"],
-                cwd=ROOT, env=off, text=True, capture_output=True, timeout=240,
-            )
-            self.assertEqual(proc.returncode, 0, (proc.stdout or "") + (proc.stderr or ""))
+            src = Path(tmp) / "bad.kova"
+            src.write_text(source, encoding="utf8", newline="\n")
+            env = self._cache_env(tmp)
+            disabled = {**env, "KOVA_CLEANUP_VERIFY": "0"}
+            for trace in ("recomputed=1", "recomputed=0"):
+                proc = self._check(src, "--opt=0", disabled)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(trace, proc.stderr)
+            proc = self._check(src, "--opt=0", env)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("cleanup_obligations: implicit_suspend", proc.stderr)
+            self.assertIn("destructor call target is MAY_SUSPEND", proc.stderr)
+            self.assertFalse(src.with_suffix(".cbpir").exists())
 
 
 if __name__ == "__main__":

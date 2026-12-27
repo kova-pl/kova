@@ -9,9 +9,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_FN_HAS_DEFER, CBPIR_IF_AUX_A, CBPIR_NONE,
     CBPIR_BOX_ALLOC, CBPIR_BOX_FREE, CBPIR_OP_BOX_OP,
     CBPIR_BLKF_DEFERRED, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_DEFER,
-    CBPIR_OP_FIELD, CBPIR_OP_NOP,
+    CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_NOP, CBPIR_OP_WHILE,
     CBPIR_OP_RETURN, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR,
-    CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_VOID, CBPIR_XTAG_VALUE,
+    CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_VOID, CBPIR_XTAG_BLOCK, CBPIR_XTAG_VALUE,
     CbpirBlock, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
 import stage1.pir.cleanup_obligations.{
@@ -20,11 +20,11 @@ import stage1.pir.cleanup_obligations.{
     CLEANUP_ERR_PREMATURE_REUSE, CLEANUP_ERR_MALFORMED_EDGE, CLEANUP_ERR_LEAKED,
     cleanup_exit_class_name, cleanup_reachable_blocks,
     CLEANUP_EXIT_CANCEL, CLEANUP_EXIT_ERROR, CLEANUP_EXIT_NORMAL, CLEANUP_EXIT_UNSTARTED,
-    cleanup_site_empty,
 }
 import stage1.storage.bytes.{DomainBytes}
-import stage1.kova_hir_pool.{hir_fmt_i64}
-import stage1.kova_hir_pool.{hir_fmt_i64}
+import stage1.pir.cleanup_verify.{cleanup_check_hir}
+import stage1.kova_hir_model.{TypedHir}
+import std.text.{contains}
 
 fn u32(v: i64) -> u32 { return builtin.truncate[u32](builtin.bitcast[u64](v)) }
 
@@ -36,9 +36,8 @@ fn ty(kind: u8) -> CbpirType {
     }
 }
 
-// entry block: VAR, drop.obligation -> bb1, [dup edge], [storage.dead + FIELD], RETURN
-// block 1    : cleanup_op, RETURN
-fn build(drop_sym: String, dup: bool, cleanup_op: u16, dead_then_field: bool, with_defer: bool) -> DomainBytes {
+// The optional defer installs block 2, whose guard leads to the drop arm in block 1.
+fn build(drop_sym: String, dup: bool, cleanup_op: u16, dead_then_field: bool, with_defer: bool, operand: u32, structured: bool) -> DomainBytes {
     let pool = CbpirInternPool.create() catch { return DomainBytes.new() }
     let tv = pool.intern_type("void", ty(CBPIR_TY_VOID)) catch { return DomainBytes.new() }
     let tb = pool.intern_type("bool", ty(CBPIR_TY_BOOL)) catch { return DomainBytes.new() }
@@ -51,12 +50,8 @@ fn build(drop_sym: String, dup: bool, cleanup_op: u16, dead_then_field: bool, wi
     let i_var = u32(builtin.bitcast[i64](builtin.to[u64](pool.insts.len())))
     pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: i_var, type_id: tb, op0: df, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
     let i_br = u32(builtin.bitcast[i64](builtin.to[u64](pool.insts.len())))
-    pool.insts.push(CbpirInst { opcode: CBPIR_OP_BRANCH, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: tv, op0: i_var, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
-    let mut entry_len: i64 = 2
-    if dup {
-        pool.insts.push(CbpirInst { opcode: CBPIR_OP_BRANCH, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: tv, op0: i_var, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
-        entry_len += 1
-    }
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_BRANCH, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: tv, op0: operand, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let mut entry_len: i64 = 1
     let mut fid = u32(0)
     let mut i_dead = u32(0)
     if dead_then_field {
@@ -66,10 +61,19 @@ fn build(drop_sym: String, dup: bool, cleanup_op: u16, dead_then_field: bool, wi
         pool.insts.push(CbpirInst { opcode: CBPIR_OP_FIELD, flags: 0, result_id: fid, type_id: ti, op0: i_var, op1: 0, op2: fld, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
         entry_len += 2
     }
+    let mut while_id = CBPIR_NONE
+    if structured {
+        let args = pool.push_extra(CBPIR_XTAG_VALUE) catch { return DomainBytes.new() }
+        let _ = pool.push_extra(i_var) catch { return DomainBytes.new() }
+        let _ = pool.push_extra(CBPIR_XTAG_BLOCK) catch { return DomainBytes.new() }
+        let _ = pool.push_extra(3) catch { return DomainBytes.new() }
+        while_id = u32(pool.insts.len())
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_WHILE, flags: 0, result_id: CBPIR_NONE, type_id: tv, op0: args, op1: 4, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    }
     let mut i_def = u32(0)
     if with_defer {
         i_def = u32(builtin.bitcast[i64](builtin.to[u64](pool.insts.len())))
-        pool.insts.push(CbpirInst { opcode: CBPIR_OP_DEFER, flags: 0, result_id: CBPIR_NONE, type_id: tv, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_DEFER, flags: 0, result_id: CBPIR_NONE, type_id: tv, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
         entry_len += 1
     }
     let i_ret = u32(builtin.bitcast[i64](builtin.to[u64](pool.insts.len())))
@@ -79,28 +83,30 @@ fn build(drop_sym: String, dup: bool, cleanup_op: u16, dead_then_field: bool, wi
     pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: tv, op0: CBPIR_NONE, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
 
     let e0 = pool.push_extra(i_var) catch { return DomainBytes.new() }
-    let _ = pool.push_extra(i_br) catch { return DomainBytes.new() }
-    if dup { let _ = pool.push_extra(i_br) catch { return DomainBytes.new() } }
     if dead_then_field {
         let _ = pool.push_extra(i_dead) catch { return DomainBytes.new() }
-        let _ = pool.push_extra(fid) catch { return DomainBytes.new() }
+        let _ = pool.push_extra(if structured { while_id } else { fid }) catch { return DomainBytes.new() }
     }
-    let _ = fid
-    let _ = i_dead
     if with_defer { let _ = pool.push_extra(i_def) catch { return DomainBytes.new() } }
     let _ = pool.push_extra(i_ret) catch { return DomainBytes.new() }
     let e1 = pool.push_extra(i_cl) catch { return DomainBytes.new() }
-    let _ = pool.push_extra(i_cl) catch { return DomainBytes.new() }
+    let e2 = pool.push_extra(i_br) catch { return DomainBytes.new() }
+    if dup { let _ = pool.push_extra(i_br) catch { return DomainBytes.new() } }
     pool.blocks.push(CbpirBlock { insts_start: e0, insts_len: u32(entry_len), tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
-    pool.blocks.push(CbpirBlock { insts_start: e1, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_DEFERRED })
-    pool.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: u32(builtin.bitcast[i64](builtin.to[u64](pool.insts.len()))), spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
+    pool.blocks.push(CbpirBlock { insts_start: e1, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.blocks.push(CbpirBlock { insts_start: e2, insts_len: if dup { 2 } else { 1 }, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_DEFERRED })
+    if structured {
+        let e3 = pool.push_extra(fid) catch { return DomainBytes.new() }
+        pool.blocks.push(CbpirBlock { insts_start: e3, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    }
+    pool.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: if structured { 4 } else { 3 }, insts_start: 0, insts_len: u32(pool.insts.len()), spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
     pool.funcs.push(CbpirFuncDecl { name_sym: sn, link_sym: sn, export_sym: CBPIR_NONE, ret_type: tv, params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE, flags: CBPIR_FN_HAS_DEFER, pod_index: 0, effect_mask: 0 })
     return pool.serialize(0, sp, CBPIR_NONE, false) catch { DomainBytes.new() }
 }
 
 @test("1. healthy guarded drop is accepted")
 fn t_healthy() {
-    let blob = build("$df_7", false, CBPIR_OP_CALL_RESOLVED, false, true)
+    let blob = build("$df_7", false, CBPIR_OP_CALL_RESOLVED, false, true, 0, false)
     defer blob.drop()
     let rep = cleanup_verify(blob)
     defer rep.destroy()
@@ -112,7 +118,7 @@ fn t_healthy() {
 fn t_leaked() {
     // Same shape as the healthy drop, but the DEFER installation is missing:
     // the guarded drop edge exists yet nothing registers it for execution.
-    let blob = build("$df_13", false, CBPIR_OP_CALL_RESOLVED, false, false)
+    let blob = build("$df_13", false, CBPIR_OP_CALL_RESOLVED, false, false, 0, false)
     defer blob.drop()
     let rep = cleanup_verify(blob)
     defer rep.destroy()
@@ -122,7 +128,7 @@ fn t_leaked() {
 
 @test("3. double drop is rejected")
 fn t_double() {
-    let blob = build("$df_7", true, CBPIR_OP_CALL_RESOLVED, false, true)
+    let blob = build("$df_7", true, CBPIR_OP_CALL_RESOLVED, false, true, 0, false)
     defer blob.drop()
     let rep = cleanup_verify(blob)
     defer rep.destroy()
@@ -132,7 +138,7 @@ fn t_double() {
 
 @test("4. implicit suspend in cleanup is rejected (R27)")
 fn t_suspend_in_cleanup() {
-    let blob = build("$df_9", false, CBPIR_OP_SUSPEND_YIELD, false, true)
+    let blob = build("$df_9", false, CBPIR_OP_SUSPEND_YIELD, false, true, 0, false)
     defer blob.drop()
     let rep = cleanup_verify(blob)
     defer rep.destroy()
@@ -142,28 +148,10 @@ fn t_suspend_in_cleanup() {
 
 @test("5. premature reuse after storage.dead is rejected")
 fn t_premature() {
-    let blob = build("$df_11", false, CBPIR_OP_CALL_RESOLVED, true, true)
+    let blob = build("$drop_tmp_11", false, CBPIR_OP_CALL_RESOLVED, true, true, 0, false)
     defer blob.drop()
     let rep = cleanup_verify(blob)
     defer rep.destroy()
-    if rep.ok {
-        println("PREM DEBUG sites=" + hir_fmt_i64(rep.sites.len()))
-        let mut i: i64 = 0
-        while i < rep.sites.len() {
-            let q = rep.sites.index_get(i)
-            println("  site edge=" + hir_fmt_i64(q.edge) + " kind=" + hir_fmt_i64(q.place_kind) + " path=" + q.path + " place=" + q.place)
-            i += 1
-        }
-    }
-    if rep.ok {
-        println("PREM DEBUG sites=" + hir_fmt_i64(rep.sites.len()))
-        let mut i: i64 = 0
-        while i < rep.sites.len() {
-            let q = rep.sites.index_get(i)
-            println("  site edge=" + hir_fmt_i64(q.edge) + " kind=" + hir_fmt_i64(q.place_kind) + " path=" + q.path + " place=" + q.place)
-            i += 1
-        }
-    }
     assert_msg(!rep.ok, "field read after storage.dead must be rejected")
     assert_eq(rep.error_code, CLEANUP_ERR_PREMATURE_REUSE)
 }
@@ -188,7 +176,7 @@ fn t_exit_classes() {
 
 @test("8. reachable-block witnesses cover each pod entry")
 fn t_reachable() {
-    let blob = build("$df_21", false, CBPIR_OP_CALL_RESOLVED, false, true)
+    let blob = build("$df_21", false, CBPIR_OP_CALL_RESOLVED, false, true, 0, false)
     defer blob.drop()
     let entries = cleanup_reachable_blocks(blob)
     defer entries.drop()
@@ -238,4 +226,39 @@ fn t_double_free() {
     defer rep.destroy()
     assert_msg(!rep.ok, "two box.free edges for one allocation must be rejected")
     assert_eq(rep.error_code, CLEANUP_ERR_DOUBLE_DROP)
+}
+
+
+@test("10. missing and out-of-range cleanup operands are malformed")
+fn t_operand_bounds() {
+    for operand in [CBPIR_NONE, u32(100)] {
+        let blob = build("$df_7", false, CBPIR_OP_CALL_RESOLVED, false, true, operand, false)
+        defer blob.drop()
+        let rep = cleanup_verify(blob)
+        defer rep.destroy()
+        assert_eq(rep.error_code, CLEANUP_ERR_MALFORMED_EDGE)
+    }
+}
+
+@test("11. structured loop body cannot read dead temporary storage")
+fn t_structured_reuse() {
+    let blob = build("$drop_tmp_11", false, CBPIR_OP_CALL_RESOLVED, true, true, 0, true)
+    defer blob.drop()
+    let rep = cleanup_verify(blob)
+    defer rep.destroy()
+    assert_eq(rep.error_code, CLEANUP_ERR_PREMATURE_REUSE)
+}
+
+@test("12. compiler gate forwards a PIR registration leak")
+fn t_gate_malformed_registration() {
+    let hir = TypedHir.new("demo.kov2002")
+    defer hir.destroy()
+    let blob = build("$df_13", false, CBPIR_OP_CALL_RESOLVED, false, false, 0, false)
+    defer blob.drop()
+    let rejected = cleanup_check_hir(hir, blob) catch err {
+        assert_msg(contains(err, "cleanup_obligations: leaked_cleanup"), err)
+        return
+    }
+    let _ = rejected
+    assert_msg(false, "compiler gate accepted orphaned cleanup")
 }

@@ -7,10 +7,8 @@ import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
 import stage1.pir.cbpir_format.{CBPIR_MOD_HAS_CORO, cbpir_hash_str, cbpir_validate_blob}
-import stage1.pir.hir_to_cbpir.{hir_emit_cbpir_with_options}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir_with_cleanup_check}
 import stage1.pir.pir_coro_split.{pir_coro_split_blob}
-import stage1.pir.cleanup_verify.{cleanup_verify_hir, cleanup_verify_coverage_text}
-import stage1.pir.cleanup_obligations.{cleanup_code_name}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes}
 import std.crypto.{blake3_hex}
@@ -537,6 +535,9 @@ pub fn query_clone_cgu_handles(src: DomainVec[CguObjectHandle]) -> DomainVec[Cgu
 pub fn query_compute_pkg_input_digest_salted(pkg_name: String, file_hashes: DomainVec[u64], dep_export_digests: DomainVec[u64], cache_salt: u64) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325
     h = qdb_fnv_mix_str(h, "KOVA_PKG_INPUT_V2")
+    // A cache hit can skip HIR and the encoder altogether. Only artifacts
+    // produced by a successful gated encode may satisfy a gated request.
+    if query_cleanup_verify_enabled() { h = qdb_fnv_mix_str(h, "cleanup-verified-v1") }
     if cache_salt != 0 {
         h = qdb_fnv_mix_u64(h, cache_salt)
     }
@@ -564,7 +565,7 @@ pub fn query_compute_pkg_input_digest(pkg_name: String, file_hashes: DomainVec[u
 // ── Per-Package CBPIR v1 Artifact Builder (Real Zero-KIR Emitter!) ────────────
 
 pub fn query_encode_pkg_cbpir_ext(hir: TypedHir, file_paths: DomainVec[String], emit_contracts: bool) -> Result[DomainBytes, String] {
-    let raw_blob = hir_emit_cbpir_with_options(hir, file_paths, false, emit_contracts)?
+    let raw_blob = hir_emit_cbpir_with_cleanup_check(hir, file_paths, false, emit_contracts, query_cleanup_verify_enabled())?
     let hdr = cbpir_validate_blob(raw_blob) catch err {
         raw_blob.drop()
         return Err(err)
@@ -580,23 +581,6 @@ pub fn query_encode_pkg_cbpir_ext(hir: TypedHir, file_paths: DomainVec[String], 
             final_blob.drop()
             return Err(err)
         }
-    }
-    // KOV-2002/RFC 0063 R1: optional HIR->PIR cleanup obligation verification.
-    // Gated by KOVA_CLEANUP_VERIFY so ordinary builds pay nothing; CI and the
-    // cleanup-obligation suites enable it to prove the emitted artifact preserves
-    // the HIR drop/move/suspend cleanup contract.
-    if query_cleanup_verify_enabled() {
-        let rep = cleanup_verify_hir(hir, final_blob)
-        if !rep.ok {
-            let first = rep.problems.index_get(0)
-            let msg = "cleanup_obligations: " + cleanup_code_name(rep.error_code) +
-                " at " + first.location + " " + first.detail
-            rep.destroy()
-            final_blob.drop()
-            return Err(msg)
-        }
-        let _ = cleanup_verify_coverage_text(rep)
-        rep.destroy()
     }
     return Ok(final_blob)
 }
