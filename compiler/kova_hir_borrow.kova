@@ -44,7 +44,19 @@ struct LoopContext {
     break_own: DomainVec[u8],
 }
 
+struct ClosureAccess {
+    event: i64,
+    place: LoanedPlace,
+    writes: bool,
+    span: AstSpan,
+}
+
 struct BorrowState {
+    closure_loans: DomainVec[HirLoan],
+    closure_places: DomainVec[HirCapturePlace],
+    closure_accesses: DomainVec[ClosureAccess],
+    closure_steps: DomainVec[HirPlaceStep],
+    projection_base: ExprId,
     target: HirTargetLayout,
     body_id: BodyId,
     local_start: u32,
@@ -187,6 +199,11 @@ impl BorrowState {
             borrowed_pats: borrowed_pats,
             cfg_edge_from: edge_from,
             cfg_edge_to: edge_to,
+            closure_loans: DomainVec[HirLoan].with_capacity(4),
+            closure_places: DomainVec[HirCapturePlace].with_capacity(4),
+            closure_accesses: DomainVec[ClosureAccess].with_capacity(8),
+            closure_steps: DomainVec[HirPlaceStep].with_capacity(8),
+            projection_base: HIR_NONE,
             cfg_events: events,
             cfg_loans: loans,
             cfg_mut_loans: mut_loans,
@@ -221,6 +238,10 @@ impl BorrowState {
         self.loop_stack.destroy()
         self.cfg_edge_from.destroy()
         self.cfg_edge_to.destroy()
+        self.closure_loans.destroy()
+        self.closure_places.destroy()
+        self.closure_accesses.destroy()
+        self.closure_steps.destroy()
         self.cfg_events.destroy()
         self.cfg_loans.destroy()
         self.cfg_mut_loans.destroy()
@@ -352,7 +373,48 @@ fn build_packed_cfg(events: DomainVec[HirLifetimeEvent], edge_from: DomainVec[i6
     return (blocks, edges)
 }
 
-fn check_mut_loan_exclusivity(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
+fn append_capture_path(hir: TypedHir, p: HirCapturePlace, steps: DomainVec[HirPlaceStep]) -> LoanedPlace {
+    let start = steps.len()
+    for i in 0..hir_i64(p.step_len) {
+        steps.push(hir.capture_steps.index_get(hir_i64(p.step_start) + i))
+    }
+    return LoanedPlace { root_id: p.local_id, step_start: start, step_len: steps.len() - start }
+}
+
+fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: ExprId, issued: i64) {
+    if hir.closures.len() == 0 || expr == HIR_NONE { return }
+    let ids = DomainVec[u32].with_capacity(2)
+    defer ids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, expr, ids, 0)
+    for i in 0..ids.len() {
+        let cid = ids.index_get(i)
+        if hir_i64(cid) >= hir.closures.len() { continue }
+        let ci = hir.closures.index_get(hir_i64(cid))
+        for j in 0..hir_i64(ci.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(ci.capture_start) + j)
+            if cap.by_move { continue }
+            for k in 0..hir_i64(cap.place_len) {
+                let place = hir.capture_places.index_get(hir_i64(cap.place_start) + k)
+                bs.closure_loans.push(HirLoan { holder: hir_i64(holder), owner: hir_i64(cap.local_id), issued: issued })
+                bs.closure_places.push(place)
+            }
+        }
+    }
+}
+
+fn record_place_access(hir: TypedHir, bs: BorrowState, eid: ExprId, event: i64, writes: bool) -> bool {
+    if hir.closures.len() == 0 || eid == HIR_NONE { return false }
+    let start = bs.closure_steps.len()
+    let lid = extract_place_path(hir, eid, bs.closure_steps)
+    if lid == HIR_NONE || bs.slot(lid) < 0 { return false }
+    bs.closure_accesses.push(ClosureAccess {
+        event: event, writes: writes, span: hir.exprs.index_get(hir_i64(eid)).span,
+        place: LoanedPlace { root_id: lid, step_start: start, step_len: bs.closure_steps.len() - start },
+    })
+    return true
+}
+
+fn check_loan_exclusivity(hir: TypedHir, bs: BorrowState, closures: bool, blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                               events: DomainVec[HirLifetimeEvent], loans: DomainVec[HirLoan]) -> bool {
     let n = blocks.len()
     if n == 0 || n != events.len() || loans.len() == 0 { return false }
@@ -447,7 +509,7 @@ fn check_mut_loan_exclusivity(blocks: DomainVec[HirSourceBlock], edges: DomainVe
             cursor += 1
             if i == loan.issued { continue }
             let access = events.index_get(i)
-            if access.binding == loan.owner && (access.reads || access.invalidates) {
+            if !closures && access.binding == loan.owner && (access.reads || access.invalidates) {
                 return true
             }
             let mut edge = head.index_get(i)
@@ -460,16 +522,37 @@ fn check_mut_loan_exclusivity(blocks: DomainVec[HirSourceBlock], edges: DomainVe
                 edge = previous.index_get(edge)
             }
         }
+        if closures {
+            let p = bs.closure_places.index_get(k)
+            let captured = append_capture_path(hir, p, bs.closure_steps)
+            for j in 0..bs.closure_accesses.len() {
+                let a = bs.closure_accesses.index_get(j)
+                if a.event == loan.issued || a.event < 0 || a.event >= n || witness.index_get(a.event) < 0 { continue }
+                if !a.writes && p.mode != HIR_CAPTURE_MUT { continue }
+                if !loaned_places_overlap(hir, bs, captured, a.place, bs.closure_steps) { continue }
+                let mut name = hir.pool.sym_text(hir.locals.index_get(loan.owner).name_sym)
+                for si in 0..captured.step_len {
+                    let step = bs.closure_steps.index_get(captured.step_start + si)
+                    if step.kind == PROJ_FIELD { name = name + "." + hir.pool.sym_text(step.sym_or_local) }
+                    else { name = name + "[...]" }
+                }
+                hir.diags.error("E0944", a.span, "conflicting access to `" + name +
+                    "` while borrowed by closure `" + hir.pool.sym_text(hir.locals.index_get(loan.holder).name_sym) +
+                    "`; end the borrow or split the fields into disjoint places")
+                return true
+            }
+        }
     }
     return false
 }
 
 fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
-    if bs.cfg_loans.len() == 0 && bs.cfg_mut_loans.len() == 0 { return }
+    if bs.cfg_loans.len() == 0 && bs.cfg_mut_loans.len() == 0 && bs.closure_loans.len() == 0 { return }
     let (packed_blocks, packed_edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
     defer packed_blocks.destroy()
     defer packed_edges.destroy()
     let mut conflict = false
+    if bs.closure_loans.len() > 0 && check_loan_exclusivity(hir, bs, true, packed_blocks, packed_edges, bs.cfg_events, bs.closure_loans) { return }
     if bs.cfg_loans.len() > 0 {
         let lt_res = check_live_loans(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_loans)
         // A completed analysis has no conflict. Omitted negative defaults
@@ -479,7 +562,7 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
         }
     }
     if !conflict && bs.cfg_mut_loans.len() > 0 {
-        if check_mut_loan_exclusivity(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_mut_loans) {
+        if check_loan_exclusivity(hir, bs, false, packed_blocks, packed_edges, bs.cfg_events, bs.cfg_mut_loans) {
             conflict = true
         }
     }
@@ -4164,6 +4247,23 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     if expr_id == HIR_NONE { return bs }
     let e = hir.exprs.index_get(hir_i64(expr_id))
 
+    // Associate the maximal projection with the base's next CFG event.
+    // Index operands are separate expressions and keep their own accesses.
+    let is_base = bs.projection_base == expr_id
+    bs.projection_base = HIR_NONE
+    let deref = e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR
+    let projected = e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_FIELD_OP || deref
+    if hir.closures.len() > 0 && (projected || e.kind == HIR_EXPR_LOCAL) {
+        let destructive = (consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) &&
+            (borrow_is_move_or_unknown_copy(hir, bs, e.type_id) || is_once_fn_expr(hir, expr_id))
+        let writes = destructive || (e.flags & HIR_EFLAG_MUT_ARG) != 0 ||
+            (e.kind == HIR_EXPR_FIELD_OP && (e.data3 == HIR_FOP_SET || e.data3 == HIR_FOP_WRITE || e.data3 == HIR_FOP_BORROW_MUT)) ||
+            (e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 && hir.pool.type_row(e.type_id).kind == HIR_TY_SLICE_MUT)
+        if is_base || record_place_access(hir, bs, expr_id, bs.cfg_events.len(), writes) {
+            if projected { bs.projection_base = if deref || e.kind == HIR_EXPR_FIELD_OP { e.data1 } else { e.data0 } }
+        }
+    }
+
     if e.kind == HIR_EXPR_LOCAL {
         let lid = e.data0
         let force_move = (e.flags & HIR_EFLAG_MOVE) != 0
@@ -4463,9 +4563,24 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     "thread-local address `" + hir.pool.sym_text(cap.name_sym) +
                     "` cannot be captured by a `Send` closure")
             }
-            // `move` closure consumes captured `@unique` / `once fn` locals!
+            // Construction touches owned roots once. Borrowed projections remain
+            // live only through the subsequent definition of a callable holder.
             if cap.by_move {
-                bs = borrow_use_local(hir, bs, cap.local_id, e.span, true, false)
+                bs.closure_accesses.push(ClosureAccess {
+                    event: bs.cfg_events.len(), writes: cap.is_unique || cap.copy_capability == HIR_COPY_UNKNOWN, span: e.span,
+                    place: LoanedPlace { root_id: cap.local_id, step_start: 0, step_len: 0 },
+                })
+            } else {
+                for j in 0..hir_i64(cap.place_len) {
+                    let p = hir.capture_places.index_get(hir_i64(cap.place_start) + j)
+                    bs.closure_accesses.push(ClosureAccess {
+                        event: bs.cfg_events.len(), writes: p.mode == HIR_CAPTURE_MUT, span: e.span,
+                        place: append_capture_path(hir, p, bs.closure_steps),
+                    })
+                }
+            }
+            if cap.by_move {
+                bs = borrow_use_local(hir, bs, cap.local_id, e.span, cap.is_unique || cap.copy_capability == HIR_COPY_UNKNOWN, false)
             } else {
                 bs = borrow_use_local(hir, bs, cap.local_id, e.span, false, cap.by_mut)
                 if bs.is_borrowed_param(cap.local_id) {
@@ -4596,6 +4711,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if mutates_arg {
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
+                    let _ = record_place_access(hir, bs, ae_id, bs.cfg_events.len(), true)
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(arg_root),
                         defines: false,
@@ -4618,6 +4734,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let ce = hir.exprs.index_get(hir_i64(e.data0))
             if ce.kind == HIR_EXPR_LOCAL {
                 let is_once = is_once_fn_local(hir, ce.data0)
+                let exclusive = (hir.pool.type_row(ce.type_id).tag_bits & HIR_FN_KIND_MUT_FN) != 0
+                let _ = record_place_access(hir, bs, e.data0, bs.cfg_events.len(), is_once || exclusive)
                 bs = borrow_use_local(hir, bs, ce.data0, e.span, is_once, false)
             } else {
                 bs = borrow_check_expr(hir, bs, e.data0, is_once_fn_expr(hir, e.data0))
@@ -4655,6 +4773,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if mutates_arg {
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
+                    let _ = record_place_access(hir, bs, ae_id, bs.cfg_events.len(), true)
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(arg_root),
                         defines: false,
@@ -5242,6 +5361,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         reads: false,
                         invalidates: false,
                     })
+                    record_closure_loans(hir, bs, blid, src_e, def_blk)
                     if hir_type_may_hold_borrow(hir, loc.type_id, 0) {
                         let owners = DomainVec[LocalId].with_capacity(4)
                         if loc.loan_owner_local != HIR_NONE {
@@ -5316,6 +5436,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     reads: false,
                     invalidates: true,
                 })
+                let _ = record_place_access(hir, bs, lhs_e, def_blk, true)
+                record_closure_loans(hir, bs, lid, rhs_e, def_blk)
                 let lsl = bs.slot(lid)
                 if lsl >= 0 {
                     let mut ie_mut = bs.local_init_expr
@@ -5383,6 +5505,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         reads: false,
                         invalidates: true,
                     })
+                    let _ = record_place_access(hir, bs, lhs_e, assign_blk, true)
                     if has_new_owners {
                         if prev_owners.len() > 0 {
                             let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
