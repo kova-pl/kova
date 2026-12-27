@@ -901,6 +901,212 @@ fn main() -> void {}
             with self.subTest(label=label):
                 self.assert_err(self.run_check(src), code, label)
 
+    # ── 8. R1-P1: Fixed-Size Array Elements Invoke Explicit `.clone()` in `@derive(Clone)` ──
+
+    def test_derive_clone_fixed_array_invokes_element_clone_hooks(self):
+        runtime_src = """\
+package main
+import std.derive.{Clone, derive_clone}
+import std.sync.arc.{Arc}
+import std.mem.{__alloc_state, __free_state}
+import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered}
+
+struct TrackedItem {
+    counter_addr: usize,
+    id: i64,
+    gen: i64,
+}
+
+impl Clone for TrackedItem {
+    fn clone(self) -> TrackedItem {
+        let _ = atomic_fetch_add_i64_ordered(self.counter_addr, 1, .SeqCst)
+        return TrackedItem {
+            counter_addr: self.counter_addr,
+            id: self.id,
+            gen: self.gen + 1,
+        }
+    }
+}
+
+@derive(Clone)
+struct FixedBatch {
+    items: [3]TrackedItem,
+    arcs: [2]Arc[i64],
+    empty: [0]TrackedItem,
+}
+
+@test
+fn test_fixed_array_element_clone_runs_per_element() -> void {
+    let raw = __alloc_state(8)
+    defer __free_state(raw)
+    let counter_addr = builtin.lossy_to[usize](raw)
+    atomic_store_i64(counter_addr, 0, .SeqCst)
+
+    let batch = FixedBatch {
+        items: [
+            TrackedItem { counter_addr: counter_addr, id: 10, gen: 0 },
+            TrackedItem { counter_addr: counter_addr, id: 20, gen: 0 },
+            TrackedItem { counter_addr: counter_addr, id: 30, gen: 0 },
+        ],
+        arcs: [Arc[i64].new(101), Arc[i64].new(202)],
+        empty: [],
+    }
+    assert(atomic_load_i64(counter_addr, .SeqCst) == 0)
+    assert(batch.arcs[0].strong_count() == 1)
+    assert(batch.arcs[1].strong_count() == 1)
+
+    let cloned = batch.clone()
+    // Must invoke TrackedItem.clone() exactly 3 times (once per array element)!
+    assert(atomic_load_i64(counter_addr, .SeqCst) == 3)
+    assert(cloned.items[0].id == 10 && cloned.items[0].gen == 1)
+    assert(cloned.items[1].id == 20 && cloned.items[1].gen == 1)
+    assert(cloned.items[2].id == 30 && cloned.items[2].gen == 1)
+    assert(batch.items[0].gen == 0 && batch.items[1].gen == 0 && batch.items[2].gen == 0)
+
+    // Each Arc element in `[2]Arc[i64]` must have bumped its refcount to 2.
+    assert(batch.arcs[0].strong_count() == 2)
+    assert(batch.arcs[1].strong_count() == 2)
+    assert(cloned.arcs[0].strong_count() == 2)
+    assert(cloned.arcs[1].strong_count() == 2)
+    assert(cloned.arcs[0].read() == 101)
+    assert(cloned.arcs[1].read() == 202)
+}
+"""
+        self.assert_ok(
+            self.run_test(runtime_src),
+            "@derive(Clone) on [3]TrackedItem and [2]Arc[i64] invokes per-element .clone()",
+        )
+
+        # Oversized array (>64) with custom Clone element must be rejected cleanly, never silently shallow-copied.
+        oversized_custom_src = """\
+package main
+import std.derive.{Clone, derive_clone}
+
+@unique
+struct CustomClone { id: i64 }
+impl Clone for CustomClone {
+    fn clone(self) -> CustomClone { return CustomClone { id: self.id } }
+}
+
+@derive(Clone)
+struct TooBigCustomArray {
+    items: [65]CustomClone,
+}
+
+fn main() -> void {}
+"""
+        self.assert_err(
+            self.run_check(oversized_custom_src),
+            "E0827",
+            "[65]CustomClone must be rejected rather than silently skipping element .clone()",
+        )
+
+        # Oversized array (>64) of proven Copy elements still derives Clone cleanly.
+        oversized_copy_src = """\
+package main
+import std.derive.{Clone, derive_clone}
+
+@derive(Clone)
+struct BigCopyArray {
+    items: [128]i64,
+}
+
+fn main() -> void {
+    let a = BigCopyArray { items: [0; 128] }
+    let _ = a.clone()
+}
+"""
+        self.assert_ok(
+            self.run_check(oversized_copy_src),
+            "[128]i64 (proven Copy) derives Clone without unroll cap",
+        )
+
+    # ── 9. R1-P2: Respect Actual Declared Bounds of Generic `impl Clone` ──
+
+    def test_derive_clone_respects_declared_bounds_of_generic_impl_clone(self):
+        unconditional_runtime_src = """\
+package main
+import std.derive.{Clone, derive_clone}
+import std.mem.{__alloc_state, __free_state}
+import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered}
+
+@unique
+struct MoveOnly { id: i64 }
+
+struct EmptyWrap[T] {
+    counter_addr: usize,
+    val: Option[T],
+}
+
+// Unconditional generic Clone impl (no `T: Clone` bound): resets payload to None.
+impl[T] Clone for EmptyWrap[T] {
+    fn clone(self) -> EmptyWrap[T] {
+        let _ = atomic_fetch_add_i64_ordered(self.counter_addr, 1, .SeqCst)
+        return EmptyWrap[T] { counter_addr: self.counter_addr, val: None }
+    }
+}
+
+@derive(Clone)
+struct Holder {
+    w: EmptyWrap[MoveOnly],
+    tag: i64,
+}
+
+@test
+fn test_unconditional_generic_impl_clone_in_derive() -> void {
+    let raw = __alloc_state(8)
+    defer __free_state(raw)
+    let counter_addr = builtin.lossy_to[usize](raw)
+    atomic_store_i64(counter_addr, 0, .SeqCst)
+
+    let h = Holder {
+        w: EmptyWrap[MoveOnly] { counter_addr: counter_addr, val: Some(MoveOnly { id: 9 }) },
+        tag: 7,
+    }
+    let h2 = h.clone()
+    assert(atomic_load_i64(counter_addr, .SeqCst) == 1)
+    assert(h2.w.val.is_none())
+    assert(h2.tag == 7)
+}
+"""
+        self.assert_ok(
+            self.run_test(unconditional_runtime_src),
+            "unconditional impl[T] Clone for EmptyWrap[T] inside @derive(Clone) succeeds & invokes clone()",
+        )
+
+        bounded_neg_src = """\
+package main
+import std.derive.{Clone, derive_clone}
+
+@unique
+struct MoveOnly { id: i64 }
+
+struct BoundedWrap[T] {
+    val: Option[T],
+}
+
+impl[T: Clone] Clone for BoundedWrap[T] {
+    fn clone(self) -> BoundedWrap[T] {
+        match self.val {
+            Some(v) => { return BoundedWrap[T] { val: Some(v.clone()) } }
+            None => { return BoundedWrap[T] { val: None } }
+        }
+    }
+}
+
+@derive(Clone)
+struct BadHolder {
+    w: BoundedWrap[MoveOnly],
+}
+
+fn main() -> void {}
+"""
+        self.assert_err(
+            self.run_check(bounded_neg_src),
+            "E0827",
+            "bounded impl[T: Clone] Clone for BoundedWrap[MoveOnly] inside @derive(Clone) must still be rejected",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

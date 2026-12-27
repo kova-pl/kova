@@ -254,6 +254,7 @@ pub struct HirInternPool {
     type_index: DomainMap[String, u32],
     pub extra_u32: DomainVec[u32],
     infer_counter: DomainVec[u32],
+    tparam_value_masks: DomainMap[i64, u64],
 }
 
 pub fn prim_row(kind: u8, sema: u32, name_sym: SymId, align: u32) -> HirTypeRow {
@@ -298,6 +299,7 @@ impl HirInternPool {
             type_index: DomainMap[String, u32].with_capacity(64),
             extra_u32: DomainVec[u32].with_capacity(64),
             infer_counter: DomainVec[u32].with_capacity(1),
+            tparam_value_masks: DomainMap[i64, u64].with_capacity(16),
         }
         pool.infer_counter.push(0)
         let copy_send_sync = HIR_TSEMA_COPY | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
@@ -337,6 +339,25 @@ impl HirInternPool {
         self.type_index.destroy()
         self.extra_u32.destroy()
         self.infer_counter.destroy()
+        self.tparam_value_masks.destroy()
+    }
+
+    pub fn set_tparam_value_mask(self, base_tid: TypeId, mask: u64) -> void {
+        let key = hir_i64(base_tid)
+        let prev = self.tparam_value_masks.get(key)
+        let _ = self.tparam_value_masks.insert(key, mask)
+        let changed = if let Some(old) = prev { old != mask } else { true }
+        if changed {
+            self.refresh_composite_sema_flags()
+        }
+    }
+
+    pub fn tparam_is_value_sensitive(self, base_tid: TypeId, param_idx: i64) -> bool {
+        if let Some(mask) = self.tparam_value_masks.get(hir_i64(base_tid)) {
+            if param_idx < 0 || param_idx >= 64 { return true }
+            return (mask & (1 << builtin.bitcast[u64](param_idx))) != 0
+        }
+        return true
     }
 
     pub fn intern_sym(self, text: String) -> SymId {
@@ -522,11 +543,13 @@ impl HirInternPool {
                 let ar = self.type_row(self.extra_at(extra_start + hir_u32(i)))
                 if !hir_is_placeholder_type_kind(ar.kind) {
                     let asema = hir_normalize_sema_flags(ar.sema_flags, ar.cbpir_flags)
-                    if (asema & HIR_TSEMA_UNIQUE) != 0 {
-                        sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
-                    }
-                    if (asema & HIR_TSEMA_COPY) == 0 {
-                        sema = sema & ~HIR_TSEMA_COPY
+                    if self.tparam_is_value_sensitive(base_tid, i) {
+                        if (asema & HIR_TSEMA_UNIQUE) != 0 {
+                            sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+                        }
+                        if (asema & HIR_TSEMA_COPY) == 0 {
+                            sema = sema & ~HIR_TSEMA_COPY
+                        }
                     }
                     if (asema & HIR_TSEMA_THREAD_BOUND) != 0 {
                         sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
@@ -1173,12 +1196,25 @@ impl HirInternPool {
             return HIR_COPY_PROVEN_COPY
         }
         if kind == HIR_TY_STRUCT || kind == HIR_TY_ENUM {
-            if semantic && (row.sema_flags & HIR_TSEMA_COPY) == 0 { return HIR_COPY_PROVEN_NON_COPY }
-            if row.extra_len == 0 || row.first == HIR_NONE { return HIR_COPY_PROVEN_COPY }
+            if row.extra_len == 0 || row.first == HIR_NONE {
+                if semantic && (row.sema_flags & HIR_TSEMA_COPY) == 0 { return HIR_COPY_PROVEN_NON_COPY }
+                return HIR_COPY_PROVEN_COPY
+            }
             let base_row = self.type_row(row.first)
             if (base_row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return HIR_COPY_PROVEN_NON_COPY }
             if semantic && (base_row.sema_flags & HIR_TSEMA_COPY) == 0 { return HIR_COPY_PROVEN_NON_COPY }
             if (base_row.sema_flags & HIR_TSEMA_USES_TPARAM) == 0 { return HIR_COPY_PROVEN_COPY }
+            let mut evidence = HIR_COPY_PROVEN_COPY
+            let mut index: i64 = 0
+            while index < hir_i64(row.extra_len) {
+                if self.tparam_is_value_sensitive(row.first, index) {
+                    let part = self.copy_evidence_at(self.extra_at(row.extra_start + hir_u32(index)), depth + 1, semantic)
+                    if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                    if part == HIR_COPY_UNKNOWN { evidence = part }
+                }
+                index += 1
+            }
+            return evidence
         } else if kind != HIR_TY_TUPLE && kind != HIR_TY_ERRUNION {
             return HIR_COPY_PROVEN_COPY
         }

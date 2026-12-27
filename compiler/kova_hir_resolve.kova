@@ -2262,8 +2262,12 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             hir.diags.error("E0988", fn_ast.span,
                                 "non-ghost field `" + fname + "` cannot have @ghost type; mark field `@ghost`")
                         }
-                        if hir.pool.is_unique(fty) { any_unique = true }
-                        if hir.pool.copy_evidence(fty) == HIR_COPY_PROVEN_NON_COPY { all_copy = false }
+                        let frow = hir.pool.type_row(fty)
+                        let defer_inst_sema = (frow.kind == HIR_TY_STRUCT || frow.kind == HIR_TY_ENUM) && frow.extra_len > 0
+                        if !defer_inst_sema {
+                            if hir.pool.is_unique(fty) { any_unique = true }
+                            if hir.pool.copy_evidence(fty) == HIR_COPY_PROVEN_NON_COPY { all_copy = false }
+                        }
                         if !hir_type_preserves_send(hir, fty, 0) { all_send = false }
                         if !hir_type_preserves_sync(hir, fty, 0) { all_sync = false }
                     }
@@ -2418,8 +2422,12 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         } else {
                             hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, pnode_id)
                         }
-                        if hir.pool.is_unique(pty) { any_unique = true }
-                        if hir.pool.copy_evidence(pty) == HIR_COPY_PROVEN_NON_COPY { all_copy = false }
+                        let prow = hir.pool.type_row(pty)
+                        let defer_inst_sema = (prow.kind == HIR_TY_STRUCT || prow.kind == HIR_TY_ENUM) && prow.extra_len > 0
+                        if !defer_inst_sema {
+                            if hir.pool.is_unique(pty) { any_unique = true }
+                            if hir.pool.copy_evidence(pty) == HIR_COPY_PROVEN_NON_COPY { all_copy = false }
+                        }
                         if hir_type_uses_tparam(hir, pty, 0) { any_tparam_field = true }
                         if !hir_type_preserves_send(hir, pty, 0) { all_send = false }
                         if !hir_type_preserves_sync(hir, pty, 0) { all_sync = false }
@@ -3078,6 +3086,57 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     }
     hir_disambiguate_colliding_method_links(hir)
 
+    // Compute exact Copy/Unique value-sensitive type-parameter masks for all generic structs/enums
+    // with hydrated fields/variants before propagating Copy/Unique across instantiations.
+    let mask_cache = DomainMap[i64, u64].with_capacity(32)
+    defer mask_cache.destroy()
+    let mut mask_changed = true
+    let mut mask_iter: i64 = 0
+    while mask_changed && mask_iter < 16 {
+        mask_changed = false
+        mask_iter += 1
+        let mut ti: i64 = 0
+        while ti < hir.types.len() {
+            let td = hir.types.index_get(ti)
+            if td.type_param_len > 0 &&
+               ((td.kind == HIR_TY_STRUCT && td.field_len > 0) ||
+                (td.kind == HIR_TY_ENUM && td.variant_len > 0)) {
+                let mut mask: u64 = 0
+                if td.kind == HIR_TY_STRUCT {
+                    let mut fk: i64 = 0
+                    while fk < hir_i64(td.field_len) {
+                        let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
+                        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                            mask = mask | hir_type_value_tparam_mask(hir, fd.type_id, 0)
+                        }
+                        fk += 1
+                    }
+                } else {
+                    let mut vk: i64 = 0
+                    while vk < hir_i64(td.variant_len) {
+                        let vd = hir.variants.index_get(hir_i64(td.variant_start) + vk)
+                        let mut pk: i64 = 0
+                        while pk < hir_i64(vd.payload_len) {
+                            let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pk)
+                            mask = mask | hir_type_value_tparam_mask(hir, pty, 0)
+                            pk += 1
+                        }
+                        vk += 1
+                    }
+                }
+                let tkey = hir_i64(td.type_id)
+                let prev_opt = mask_cache.get(tkey)
+                let diff = if let Some(prev) = prev_opt { prev != mask } else { true }
+                if diff {
+                    let _ = mask_cache.insert(tkey, mask)
+                    hir.pool.set_tparam_value_mask(td.type_id, mask)
+                    mask_changed = true
+                }
+            }
+            ti += 1
+        }
+    }
+
     // Fixed-point propagation of composite needs_drop / HIR_TSEMA_UNIQUE and non-Copy across struct fields and enum variants.
     let mut changed = true
     let mut iter_cap: i64 = 0
@@ -3106,7 +3165,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             if check_unique && hir_type_is_unique(hir, fd.type_id, 0) {
                                 found_unique = true
                             }
-                            if check_copy && hir.pool.copy_evidence(fd.type_id) == HIR_COPY_PROVEN_NON_COPY {
+                            if check_copy && hir_copy_capability(hir, fd.type_id) == HIR_COPY_PROVEN_NON_COPY {
                                 clear_copy = true
                             }
                             if check_send && !hir_type_preserves_send(hir, fd.type_id, 0) {
@@ -3134,7 +3193,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             if check_unique && hir_type_is_unique(hir, pty, 0) {
                                 found_unique = true
                             }
-                            if check_copy && hir.pool.copy_evidence(pty) == HIR_COPY_PROVEN_NON_COPY {
+                            if check_copy && hir_copy_capability(hir, pty) == HIR_COPY_PROVEN_NON_COPY {
                                 clear_copy = true
                             }
                             if check_tparam && hir_type_uses_tparam(hir, pty, 0) {
@@ -3188,7 +3247,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         if hir_type_is_unique(hir, ptid, 0) {
             next_p_sema = (next_p_sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
         }
-        if (next_p_sema & HIR_TSEMA_COPY) != 0 && hir.pool.copy_evidence(ptid) == HIR_COPY_PROVEN_NON_COPY {
+        if (next_p_sema & HIR_TSEMA_COPY) != 0 && hir_copy_capability(hir, ptid) == HIR_COPY_PROVEN_NON_COPY {
             next_p_sema = next_p_sema & ~HIR_TSEMA_COPY
         }
         if (next_p_sema & HIR_TSEMA_SEND) != 0 && !hir_type_preserves_send(hir, ptid, 0) {
@@ -3553,6 +3612,55 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     hir.exports = exp
     hir.module.exports_digest = digest
     return hir
+}
+
+fn hir_type_value_tparam_mask(hir: TypedHir, tid: TypeId, depth: i64) -> u64 {
+    if tid == HIR_NONE || depth > 16 { return 0 }
+    if hir.pool.is_const_generic_param(tid) { return 0 }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM {
+        let idx = hir_i64(r.first)
+        if idx >= 0 && idx < 64 {
+            return 1 << builtin.bitcast[u64](idx)
+        }
+        return 0
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_value_tparam_mask(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_value_tparam_mask(hir, r.first, depth + 1) |
+            hir_type_value_tparam_mask(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut mask: u64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            mask = mask | hir_type_value_tparam_mask(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1)
+            i += 1
+        }
+        return mask
+    }
+    // References, shared/mutable slices, raw pointers, callables, and `dyn Trait` have
+    // Copy/Unique semantics independent of inner type parameters.
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 {
+        let base_tid = if r.first != HIR_NONE {
+            r.first
+        } else if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+            hir.types.index_get(hir_i64(r.def_id)).type_id
+        } else { HIR_NONE }
+        let mut mask: u64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if base_tid == HIR_NONE || hir.pool.tparam_is_value_sensitive(base_tid, i) {
+                let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+                mask = mask | hir_type_value_tparam_mask(hir, arg, depth + 1)
+            }
+            i += 1
+        }
+        return mask
+    }
+    return 0
 }
 
 fn hir_type_uses_tparam(hir: TypedHir, tid: TypeId, depth: i64) -> bool {

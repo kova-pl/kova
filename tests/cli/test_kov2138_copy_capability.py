@@ -926,6 +926,166 @@ fn main() -> void { bad(1) }
             with self.subTest(label=label):
                 self.assert_err(self.run_check(src), code, label)
 
+    # ── 7. R1-P2: Generic Instantiation Copy Sensitivity (Value vs Borrow/Ghost/Unused Params) ──
+
+    def test_generic_inst_copy_only_depends_on_copy_sensitive_type_params(self):
+        pos_src = """\
+package main
+
+@unique
+struct Cap { id: i64 }
+
+// Forward-referenced enclosing struct before BorrowPair declaration.
+@derive(Copy)
+struct EnclosingBefore {
+    pair: BorrowPair[i32, String],
+}
+
+struct BorrowPair[T, U] {
+    a: T,
+    b: []U,
+}
+
+@derive(Copy)
+struct EnclosingAfter {
+    pair: BorrowPair[i32, String],
+}
+
+@derive(Copy)
+struct EnclosingUniqueSlice {
+    pair: BorrowPair[i32, Cap],
+}
+
+struct PhantomOnly[T] {
+    @ghost marker: T,
+    id: i64,
+}
+
+struct UnusedParam[T] {
+    id: i64,
+}
+
+fn req_copy[T: Copy](x: T) -> (T, T) {
+    return (x, x)
+}
+
+fn check_slices(ss: []String, cs: []Cap) -> void {
+    let bp = BorrowPair[i32, String] { a: 7, b: ss }
+    let _ = req_copy(bp)
+    let _ = req_copy(EnclosingBefore { pair: bp })
+    let _ = req_copy(EnclosingAfter { pair: bp })
+    let bu = BorrowPair[i32, Cap] { a: 9, b: cs }
+    let _ = req_copy(bu)
+    let _ = req_copy(EnclosingUniqueSlice { pair: bu })
+    let _ = req_copy(UnusedParam[String] { id: 1 })
+    let _ = req_copy(UnusedParam[Cap] { id: 2 })
+}
+
+fn main() -> void {
+    let empty_s: [0]String = []
+    let empty_c: [0]Cap = []
+    check_slices(empty_s.as_slice(), empty_c.as_slice())
+}
+"""
+        self.assert_ok(
+            self.run_check(pos_src),
+            "BorrowPair[i32, String] / [i32, Cap] and enclosing structs must be Copy",
+        )
+
+        neg_direct_str = """\
+package main
+
+struct BorrowPair[T, U] {
+    a: T,
+    b: []U,
+}
+
+fn req_copy[T: Copy](x: T) -> void { let _ = x }
+
+fn main() -> void {
+    let nums = [1, 2]
+    let bp = BorrowPair[String, i32] { a: "hi", b: nums.as_slice() }
+    req_copy(bp)
+}
+"""
+        self.assert_err(
+            self.run_check(neg_direct_str),
+            "E0210",
+            "BorrowPair[String, i32] must remain non-Copy",
+        )
+
+        neg_enclosing_str = """\
+package main
+
+struct BorrowPair[T, U] {
+    a: T,
+    b: []U,
+}
+
+struct EnclosingBad {
+    pair: BorrowPair[String, i32],
+}
+
+fn req_copy[T: Copy](x: T) -> void { let _ = x }
+
+fn main() -> void {
+    let nums = [1, 2]
+    let eb = EnclosingBad { pair: BorrowPair[String, i32] { a: "hi", b: nums.as_slice() } }
+    req_copy(eb)
+}
+"""
+        self.assert_err(
+            self.run_check(neg_enclosing_str),
+            "E0210",
+            "EnclosingBad wrapping BorrowPair[String, i32] must remain non-Copy",
+        )
+
+        neg_enclosing_derive = """\
+package main
+
+struct BorrowPair[T, U] {
+    a: T,
+    b: []U,
+}
+
+@derive(Copy)
+struct EnclosingBad {
+    pair: BorrowPair[String, i32],
+}
+
+fn main() -> void {}
+"""
+        self.assert_err(
+            self.run_check(neg_enclosing_derive),
+            "E0827",
+            "@derive(Copy) on EnclosingBad wrapping BorrowPair[String, i32] must fail",
+        )
+
+        neg_unique_val = """\
+package main
+
+@unique
+struct Cap { id: i64 }
+
+struct BorrowPair[T, U] {
+    a: T,
+    b: []U,
+}
+
+fn req_copy[T: Copy](x: T) -> void { let _ = x }
+
+fn main() -> void {
+    let nums = [1, 2]
+    let bp = BorrowPair[Cap, i32] { a: Cap { id: 1 }, b: nums.as_slice() }
+    req_copy(bp)
+}
+"""
+        self.assert_err(
+            self.run_check(neg_unique_val),
+            "E0210",
+            "BorrowPair[Cap, i32] with @unique value param must remain non-Copy",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
