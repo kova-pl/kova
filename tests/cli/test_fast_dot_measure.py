@@ -18,7 +18,7 @@ class FastDotMeasureTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-B", str(ROOT / "scripts/measure_fast_dot.py"),
                  "--kova-bin", str(binary), "--json", str(report)],
-                cwd=ROOT, capture_output=True, text=True, timeout=600,
+                cwd=ROOT, capture_output=True, text=True, timeout=300,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             rows = json.loads(report.read_text(encoding="utf-8"))
