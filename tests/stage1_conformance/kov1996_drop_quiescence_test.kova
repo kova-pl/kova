@@ -1,0 +1,391 @@
+//! KOV-1996 ([P0 · 164]): Drop obligations, external quiescence & generation/reuse
+//! mapping conformance suite over `stage1.hir_facts.drop_quiescence`.
+package kov1996_drop_quiescence_test
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.fact_contract.{
+    FACT_CLEANUP_CANCEL, FACT_CLEANUP_ERROR, FACT_CLEANUP_NORMAL, StorageStrategyKind,
+}
+import stage1.hir_facts.drop_quiescence.{
+    HirLifecycleEvent, HirLifecyclePolicy,
+    LC_ABORT_PARTIAL, LC_ALLOCATE, LC_ARENA_RECLAIM, LC_CLONE, LC_COMMIT,
+    LC_DEALLOC, LC_DROP, LC_EARLY_RETURN, LC_ERR_ARENA_SKIPPED_DROP,
+    LC_ERR_DOUBLE_COMMIT, LC_ERR_DOUBLE_DROP, LC_ERR_DOUBLE_FREE,
+    LC_ERR_DROP_MOVED, LC_ERR_DROP_UNCOMMITTED, LC_ERR_DROP_WHILE_PINNED,
+    LC_ERR_INCOMPLETE_INIT, LC_ERR_LOST_OBLIGATION, LC_ERR_NOT_QUIESCENT,
+    LC_ERR_PIN_LEAKED, LC_ERR_PLACE_OCCUPIED, LC_ERR_PREMATURE_UNPIN,
+    LC_ERR_REUSE_BEFORE_DROP, LC_ERR_REUSE_WHILE_NON_QUIESCENT,
+    LC_ERR_STALE_GENERATION, LC_ERR_UNCOMMITTED_READ, LC_ERR_USE_AFTER_FREE,
+    LC_ERR_WRONG_OWNER, LC_INIT_FIELD, LC_INIT_PREFIX, LC_LATE_COMPLETION,
+    LC_MOVE, LC_OK, LC_PIN_ACQUIRE, LC_PIN_HANDOFF, LC_PIN_RELEASE,
+    LC_QUIESCE, LC_READ, LC_REPLACE, LC_REUSE,
+    STORAGE_DOMAIN_ARENA_BULK, STORAGE_DOMAIN_DIRECT_HEAP,
+    STORAGE_DOMAIN_POOL_SLOT, STORAGE_DOMAIN_STACK,
+    lifecycle_storage_kind, lifecycle_to_quiescence_fact,
+    verify_drop_quiescence_trace,
+}
+
+// 1. KOV-1953 criteria: same-slot two generations (pool), heap equivalence,
+// and handle dying while payload remains pinned.
+fn test_kov1953_pool_heap_and_handle_payload_separation() {
+    let policy = HirLifecyclePolicy { require_explicit_quiesce: true }
+
+    // Pool: gen 1 commit -> move -> pin -> last_access -> unpin -> quiesce -> drop -> reuse gen 2 -> commit -> drop.
+    let pool = DomainVec[HirLifecycleEvent].new()
+    defer pool.drop()
+    pool.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 100, owner_id: 10 })
+    pool.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 10 })
+    pool.push(HirLifecycleEvent { action: LC_MOVE, object_id: 1, generation: 1, owner_id: 10, recipient_id: 20, dest_place_id: 2 })
+    pool.push(HirLifecycleEvent { action: LC_PIN_ACQUIRE, object_id: 1, generation: 1, owner_id: 20, pin_id: 1 })
+    pool.push(HirLifecycleEvent { action: LC_LATE_COMPLETION, object_id: 1, generation: 1, pin_id: 1 })
+    pool.push(HirLifecycleEvent { action: LC_PIN_RELEASE, object_id: 1, generation: 1, owner_id: 20, pin_id: 1 })
+    pool.push(HirLifecycleEvent { action: LC_QUIESCE, object_id: 1, generation: 1 })
+    pool.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 20 })
+    pool.push(HirLifecycleEvent { action: LC_REUSE, object_id: 2, generation: 2, place_id: 3, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 100, owner_id: 10 })
+    pool.push(HirLifecycleEvent { action: LC_ABORT_PARTIAL, object_id: 2, generation: 2, owner_id: 10 })
+
+    let res_pool = verify_drop_quiescence_trace(pool, policy)
+    assert(res_pool.ok)
+    assert_eq(res_pool.error_code, LC_OK)
+    assert_eq(res_pool.drop_count, 1)
+    assert_eq(res_pool.unpin_count, 1)
+    assert_eq(res_pool.reclaim_count, 1)
+    assert_eq(res_pool.move_count, 1)
+    assert_eq(res_pool.quiescence_witness, 6)
+
+    // Handle dies on stack while payload remains pinned on direct heap!
+    let sep = DomainVec[HirLifecycleEvent].new()
+    defer sep.drop()
+    sep.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 10, generation: 1, place_id: 10, storage_domain: STORAGE_DOMAIN_DIRECT_HEAP, storage_id: 500, owner_id: 1 })
+    sep.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 10, generation: 1, owner_id: 1 })
+    sep.push(HirLifecycleEvent { action: LC_PIN_ACQUIRE, object_id: 10, generation: 1, owner_id: 1, pin_id: 50, external_write: true })
+    sep.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 11, generation: 1, place_id: 11, storage_domain: STORAGE_DOMAIN_STACK, storage_id: 501, owner_id: 1 })
+    sep.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 11, generation: 1, owner_id: 1 })
+    sep.push(HirLifecycleEvent { action: LC_DROP, object_id: 11, generation: 1, owner_id: 1 })
+    sep.push(HirLifecycleEvent { action: LC_LATE_COMPLETION, object_id: 10, generation: 1, pin_id: 50 })
+    sep.push(HirLifecycleEvent { action: LC_PIN_RELEASE, object_id: 10, generation: 1, owner_id: 1, pin_id: 50 })
+    sep.push(HirLifecycleEvent { action: LC_QUIESCE, object_id: 10, generation: 1 })
+    sep.push(HirLifecycleEvent { action: LC_DROP, object_id: 10, generation: 1, owner_id: 1 })
+    sep.push(HirLifecycleEvent { action: LC_DEALLOC, object_id: 10, generation: 1, owner_id: 1 })
+
+    let res_sep = verify_drop_quiescence_trace(sep, policy)
+    assert(res_sep.ok)
+    assert_eq(res_sep.drop_count, 2)
+    assert_eq(res_sep.unpin_count, 1)
+    assert_eq(res_sep.reclaim_count, 1)
+}
+
+// 2. R17 (KOV-2069): Partial init, commit point, uncommitted rollback cleans ONLY
+// live sub-values and NEVER calls whole-object Drop.
+fn test_partial_init_commit_and_rollback() {
+    let policy = HirLifecyclePolicy {}
+
+    // Partial init (fields 0 & 1 of {0,1,2}, prefix 2 of 4) -> abort cleans 4 sub-values, 0 whole drops.
+    let rollback = DomainVec[HirLifecycleEvent].new()
+    defer rollback.drop()
+    rollback.push(HirLifecycleEvent {
+        action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1,
+        storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 1, owner_id: 1,
+        expected_field_mask: 7, expected_prefix: 4,
+    })
+    rollback.push(HirLifecycleEvent { action: LC_INIT_FIELD, object_id: 1, generation: 1, owner_id: 1, field_index: 0 })
+    rollback.push(HirLifecycleEvent { action: LC_INIT_FIELD, object_id: 1, generation: 1, owner_id: 1, field_index: 1 })
+    rollback.push(HirLifecycleEvent { action: LC_INIT_PREFIX, object_id: 1, generation: 1, owner_id: 1, prefix_len: 2 })
+    rollback.push(HirLifecycleEvent { action: LC_ABORT_PARTIAL, object_id: 1, generation: 1, owner_id: 1, is_cancel: false })
+
+    let ok_rb = verify_drop_quiescence_trace(rollback, policy)
+    assert(ok_rb.ok)
+    assert_eq(ok_rb.drop_count, 0)
+    assert_eq(ok_rb.partial_cleanup_count, 4)
+    assert((ok_rb.cleanup_edge_mask & FACT_CLEANUP_ERROR) != 0)
+
+    // Negative: whole Drop on uncommitted object REJECTED!
+    let bad_drop = DomainVec[HirLifecycleEvent].new()
+    defer bad_drop.drop()
+    bad_drop.push(rollback.index_get(0))
+    bad_drop.push(rollback.index_get(1))
+    bad_drop.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+    let r_drop = verify_drop_quiescence_trace(bad_drop, policy)
+    assert(!r_drop.ok)
+    assert_eq(r_drop.error_code, LC_ERR_DROP_UNCOMMITTED)
+
+    // Negative: read before commit REJECTED!
+    let bad_read = DomainVec[HirLifecycleEvent].new()
+    defer bad_read.drop()
+    bad_read.push(rollback.index_get(0))
+    bad_read.push(HirLifecycleEvent { action: LC_READ, object_id: 1, generation: 1, owner_id: 1 })
+    let r_read = verify_drop_quiescence_trace(bad_read, policy)
+    assert(!r_read.ok)
+    assert_eq(r_read.error_code, LC_ERR_UNCOMMITTED_READ)
+
+    // Negative: commit with incomplete fields/prefix REJECTED!
+    let bad_commit = DomainVec[HirLifecycleEvent].new()
+    defer bad_commit.drop()
+    bad_commit.push(rollback.index_get(0))
+    bad_commit.push(rollback.index_get(1))
+    bad_commit.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    let r_inc = verify_drop_quiescence_trace(bad_commit, policy)
+    assert(!r_inc.ok)
+    assert_eq(r_inc.error_code, LC_ERR_INCOMPLETE_INIT)
+
+    // Negative: double commit REJECTED!
+    let dbl_commit = DomainVec[HirLifecycleEvent].new()
+    defer dbl_commit.drop()
+    dbl_commit.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1, storage_domain: STORAGE_DOMAIN_STACK, storage_id: 2, owner_id: 1 })
+    dbl_commit.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    dbl_commit.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    let r_dbl = verify_drop_quiescence_trace(dbl_commit, policy)
+    assert(!r_dbl.ok)
+    assert_eq(r_dbl.error_code, LC_ERR_DOUBLE_COMMIT)
+}
+
+// 3. R24 (KOV-2133): Cancel + early return + external DMA write + late completion +
+// pin handoff + strict separation of Drop, Unpin, Quiesce, and Reuse.
+fn test_cancel_late_completion_quiescence_and_witnesses() {
+    let policy = HirLifecyclePolicy { require_explicit_quiesce: true }
+
+    // Base prefix: allocate, init field 0, acquire external_write pin, handoff pin to IO worker,
+    // early return (cancel), partial abort of uncommitted field 0.
+    let base = DomainVec[HirLifecycleEvent].new()
+    defer base.drop()
+    base.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 77, owner_id: 1, expected_field_mask: 3 })
+    base.push(HirLifecycleEvent { action: LC_INIT_FIELD, object_id: 1, generation: 1, owner_id: 1, field_index: 0 })
+    base.push(HirLifecycleEvent { action: LC_PIN_ACQUIRE, object_id: 1, generation: 1, owner_id: 1, pin_id: 9, external_write: true })
+    base.push(HirLifecycleEvent { action: LC_PIN_HANDOFF, object_id: 1, generation: 1, owner_id: 1, recipient_id: 2, pin_id: 9 })
+    base.push(HirLifecycleEvent { action: LC_EARLY_RETURN, object_id: 1, generation: 1, owner_id: 1, is_cancel: true })
+    base.push(HirLifecycleEvent { action: LC_ABORT_PARTIAL, object_id: 1, generation: 1, owner_id: 1, is_cancel: true })
+
+    // Negative A: reuse while external write still non-quiescent -> REJECTED!
+    let reuse_early = DomainVec[HirLifecycleEvent].new()
+    defer reuse_early.drop()
+    for i in 0..base.len() { reuse_early.push(base.index_get(i)) }
+    reuse_early.push(HirLifecycleEvent { action: LC_REUSE, object_id: 2, generation: 2, place_id: 2, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 77, owner_id: 1 })
+    let r_early = verify_drop_quiescence_trace(reuse_early, policy)
+    assert(!r_early.ok)
+    assert_eq(r_early.error_code, LC_ERR_REUSE_WHILE_NON_QUIESCENT)
+    assert_eq(r_early.early_return_witness, 4)
+    assert_eq(r_early.late_completion_witness, -1)
+    let qfact_fail = lifecycle_to_quiescence_fact(r_early, Some(1))
+    assert_eq(qfact_fail.cancel_quiescent, Some(false))
+
+    // Negative B: premature unpin before late completion -> REJECTED!
+    let prem_unpin = DomainVec[HirLifecycleEvent].new()
+    defer prem_unpin.drop()
+    for i in 0..base.len() { prem_unpin.push(base.index_get(i)) }
+    prem_unpin.push(HirLifecycleEvent { action: LC_PIN_RELEASE, object_id: 1, generation: 1, owner_id: 2, pin_id: 9 })
+    let r_unpin = verify_drop_quiescence_trace(prem_unpin, policy)
+    assert(!r_unpin.ok)
+    assert_eq(r_unpin.error_code, LC_ERR_PREMATURE_UNPIN)
+
+    // Negative C: quiesce while external write still active -> REJECTED!
+    let prem_q = DomainVec[HirLifecycleEvent].new()
+    defer prem_q.drop()
+    for i in 0..base.len() { prem_q.push(base.index_get(i)) }
+    prem_q.push(HirLifecycleEvent { action: LC_QUIESCE, object_id: 1, generation: 1 })
+    let r_q = verify_drop_quiescence_trace(prem_q, policy)
+    assert(!r_q.ok)
+    assert_eq(r_q.error_code, LC_ERR_NOT_QUIESCENT)
+
+    // Negative D: reuse immediately after unpin WITHOUT explicit quiesce -> REJECTED (never collapse Unpin+Quiesce+Reuse)!
+    let skip_q = DomainVec[HirLifecycleEvent].new()
+    defer skip_q.drop()
+    for i in 0..base.len() { skip_q.push(base.index_get(i)) }
+    skip_q.push(HirLifecycleEvent { action: LC_LATE_COMPLETION, object_id: 1, generation: 1, pin_id: 9 })
+    skip_q.push(HirLifecycleEvent { action: LC_PIN_RELEASE, object_id: 1, generation: 1, owner_id: 2, pin_id: 9 })
+    skip_q.push(HirLifecycleEvent { action: LC_REUSE, object_id: 2, generation: 2, place_id: 2, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 77, owner_id: 1 })
+    let r_skip_q = verify_drop_quiescence_trace(skip_q, policy)
+    assert(!r_skip_q.ok)
+    assert_eq(r_skip_q.error_code, LC_ERR_REUSE_WHILE_NON_QUIESCENT)
+
+    // Positive: late_completion (6) -> pin_release (7) -> quiesce (8) -> reuse gen 2 (9) -> commit -> drop.
+    let full = DomainVec[HirLifecycleEvent].new()
+    defer full.drop()
+    for i in 0..base.len() { full.push(base.index_get(i)) }
+    full.push(HirLifecycleEvent { action: LC_LATE_COMPLETION, object_id: 1, generation: 1, pin_id: 9 })
+    full.push(HirLifecycleEvent { action: LC_PIN_RELEASE, object_id: 1, generation: 1, owner_id: 2, pin_id: 9 })
+    full.push(HirLifecycleEvent { action: LC_QUIESCE, object_id: 1, generation: 1 })
+    full.push(HirLifecycleEvent { action: LC_REUSE, object_id: 2, generation: 2, place_id: 2, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 77, owner_id: 1 })
+    full.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 2, generation: 2, owner_id: 1 })
+    full.push(HirLifecycleEvent { action: LC_DROP, object_id: 2, generation: 2, owner_id: 1 })
+
+    let r_ok = verify_drop_quiescence_trace(full, policy)
+    assert(r_ok.ok)
+    assert_eq(r_ok.early_return_witness, 4)
+    assert_eq(r_ok.late_completion_witness, 6)
+    assert_eq(r_ok.quiescence_witness, 8)
+    assert_eq(r_ok.partial_cleanup_count, 1)
+    assert_eq(r_ok.drop_count, 1)
+    assert_eq(r_ok.unpin_count, 1)
+    assert_eq(r_ok.reclaim_count, 1)
+    assert((r_ok.cleanup_edge_mask & FACT_CLEANUP_CANCEL) != 0)
+    assert((r_ok.cleanup_edge_mask & FACT_CLEANUP_NORMAL) != 0)
+    let qfact_ok = lifecycle_to_quiescence_fact(r_ok, Some(1))
+    assert_eq(qfact_ok.cancel_quiescent, Some(true))
+}
+
+// 4. Direct free must never double-free, free before drop, or drop while pinned.
+fn test_direct_free_and_double_drop_guards() {
+    let policy = HirLifecyclePolicy {}
+
+    let dbl_free = DomainVec[HirLifecycleEvent].new()
+    defer dbl_free.drop()
+    dbl_free.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1, storage_domain: STORAGE_DOMAIN_DIRECT_HEAP, storage_id: 10, owner_id: 1 })
+    dbl_free.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    dbl_free.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+    dbl_free.push(HirLifecycleEvent { action: LC_DEALLOC, object_id: 1, generation: 1, owner_id: 1 })
+    dbl_free.push(HirLifecycleEvent { action: LC_DEALLOC, object_id: 1, generation: 1, owner_id: 1 })
+    let r_df = verify_drop_quiescence_trace(dbl_free, policy)
+    assert(!r_df.ok)
+    assert_eq(r_df.error_code, LC_ERR_DOUBLE_FREE)
+
+    // Dealloc before drop -> REJECTED!
+    let free_early = DomainVec[HirLifecycleEvent].new()
+    defer free_early.drop()
+    free_early.push(dbl_free.index_get(0))
+    free_early.push(dbl_free.index_get(1))
+    free_early.push(HirLifecycleEvent { action: LC_DEALLOC, object_id: 1, generation: 1, owner_id: 1 })
+    let r_fe = verify_drop_quiescence_trace(free_early, policy)
+    assert(!r_fe.ok)
+    assert_eq(r_fe.error_code, LC_ERR_REUSE_BEFORE_DROP)
+
+    // Reuse after dealloc -> REJECTED!
+    let uaf = DomainVec[HirLifecycleEvent].new()
+    defer uaf.drop()
+    for i in 0..4 { uaf.push(dbl_free.index_get(i)) }
+    uaf.push(HirLifecycleEvent { action: LC_REUSE, object_id: 2, generation: 2, place_id: 2, storage_domain: STORAGE_DOMAIN_DIRECT_HEAP, storage_id: 10, owner_id: 1 })
+    let r_uaf = verify_drop_quiescence_trace(uaf, policy)
+    assert(!r_uaf.ok)
+    assert_eq(r_uaf.error_code, LC_ERR_USE_AFTER_FREE)
+
+    // Double drop -> REJECTED!
+    let dbl_drop = DomainVec[HirLifecycleEvent].new()
+    defer dbl_drop.drop()
+    for i in 0..3 { dbl_drop.push(dbl_free.index_get(i)) }
+    dbl_drop.push(dbl_free.index_get(2))
+    let r_dd = verify_drop_quiescence_trace(dbl_drop, policy)
+    assert(!r_dd.ok)
+    assert_eq(r_dd.error_code, LC_ERR_DOUBLE_DROP)
+
+    // Drop while pinned -> REJECTED!
+    let drop_pin = DomainVec[HirLifecycleEvent].new()
+    defer drop_pin.drop()
+    drop_pin.push(dbl_free.index_get(0))
+    drop_pin.push(dbl_free.index_get(1))
+    drop_pin.push(HirLifecycleEvent { action: LC_PIN_ACQUIRE, object_id: 1, generation: 1, owner_id: 1, pin_id: 1 })
+    drop_pin.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+    let r_dp = verify_drop_quiescence_trace(drop_pin, policy)
+    assert(!r_dp.ok)
+    assert_eq(r_dp.error_code, LC_ERR_DROP_WHILE_PINNED)
+
+    // Leaked pin at end of trace -> REJECTED!
+    let leak_pin = DomainVec[HirLifecycleEvent].new()
+    defer leak_pin.drop()
+    leak_pin.push(dbl_free.index_get(0))
+    leak_pin.push(dbl_free.index_get(1))
+    leak_pin.push(HirLifecycleEvent { action: LC_PIN_ACQUIRE, object_id: 1, generation: 1, owner_id: 1, pin_id: 1 })
+    let r_lp = verify_drop_quiescence_trace(leak_pin, policy)
+    assert(!r_lp.ok)
+    assert_eq(r_lp.error_code, LC_ERR_PIN_LEAKED)
+}
+
+// 5. R25: Compare move, explicit clone, same-place replace, and arena bulk reclaim.
+fn test_move_clone_replace_and_arena_bulk_reclaim() {
+    let policy = HirLifecyclePolicy {}
+
+    // Move revokes source place obligation (dropping old place fails; dropping dest succeeds).
+    let mv_bad = DomainVec[HirLifecycleEvent].new()
+    defer mv_bad.drop()
+    mv_bad.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 10, storage_domain: STORAGE_DOMAIN_STACK, storage_id: 1, owner_id: 1 })
+    mv_bad.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    mv_bad.push(HirLifecycleEvent { action: LC_MOVE, object_id: 1, generation: 1, owner_id: 1, recipient_id: 2, dest_place_id: 20 })
+    mv_bad.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, place_id: 10, owner_id: 2 })
+    let r_mv_bad = verify_drop_quiescence_trace(mv_bad, policy)
+    assert(!r_mv_bad.ok)
+    assert_eq(r_mv_bad.error_code, LC_ERR_DROP_MOVED)
+
+    // Wrong owner drop -> REJECTED!
+    let _wo = mv_bad.set(3, HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, place_id: 20, owner_id: 1 })
+    let r_wo = verify_drop_quiescence_trace(mv_bad, policy)
+    assert(!r_wo.ok)
+    assert_eq(r_wo.error_code, LC_ERR_WRONG_OWNER)
+
+    // Explicit clone creates independent obligation: dropping only source -> LC_ERR_LOST_OBLIGATION!
+    let cl_lost = DomainVec[HirLifecycleEvent].new()
+    defer cl_lost.drop()
+    cl_lost.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 10, storage_domain: STORAGE_DOMAIN_DIRECT_HEAP, storage_id: 1, owner_id: 1 })
+    cl_lost.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    cl_lost.push(HirLifecycleEvent { action: LC_CLONE, source_object_id: 1, source_generation: 1, object_id: 2, generation: 1, dest_place_id: 20, storage_domain: STORAGE_DOMAIN_DIRECT_HEAP, storage_id: 2, owner_id: 1 })
+    cl_lost.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+    let r_cl_lost = verify_drop_quiescence_trace(cl_lost, policy)
+    assert(!r_cl_lost.ok)
+    assert_eq(r_cl_lost.error_code, LC_ERR_LOST_OBLIGATION)
+    assert_eq(r_cl_lost.unsettled_obligations, 1)
+
+    // Dropping both source and clone succeeds!
+    cl_lost.push(HirLifecycleEvent { action: LC_DROP, object_id: 2, generation: 1, owner_id: 1 })
+    let r_cl_ok = verify_drop_quiescence_trace(cl_lost, policy)
+    assert(r_cl_ok.ok)
+    assert_eq(r_cl_ok.drop_count, 2)
+    assert_eq(r_cl_ok.clone_count, 1)
+
+    // Same-place replace: live place cannot be silently overwritten; dropped place gets gen 2; stale gen 1 read fails!
+    let rep_live = DomainVec[HirLifecycleEvent].new()
+    defer rep_live.drop()
+    rep_live.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 10, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 5, owner_id: 1 })
+    rep_live.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    rep_live.push(HirLifecycleEvent { action: LC_REPLACE, object_id: 2, generation: 2, place_id: 10, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 5, owner_id: 1 })
+    let r_rep_live = verify_drop_quiescence_trace(rep_live, policy)
+    assert(!r_rep_live.ok)
+    assert_eq(r_rep_live.error_code, LC_ERR_PLACE_OCCUPIED)
+
+    let rep_stale = DomainVec[HirLifecycleEvent].new()
+    defer rep_stale.drop()
+    rep_stale.push(rep_live.index_get(0))
+    rep_stale.push(rep_live.index_get(1))
+    rep_stale.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+    rep_stale.push(HirLifecycleEvent { action: LC_REPLACE, object_id: 2, generation: 2, place_id: 10, storage_domain: STORAGE_DOMAIN_POOL_SLOT, storage_id: 5, owner_id: 1 })
+    rep_stale.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 2, generation: 2, owner_id: 1 })
+    rep_stale.push(HirLifecycleEvent { action: LC_READ, object_id: 1, generation: 1, place_id: 10, owner_id: 1 })
+    let r_rep_stale = verify_drop_quiescence_trace(rep_stale, policy)
+    assert(!r_rep_stale.ok)
+    assert_eq(r_rep_stale.error_code, LC_ERR_STALE_GENERATION)
+
+    // Arena bulk reclaim: MUST NEVER skip pending element drops; succeeds once Drop elements dropped!
+    let arena = DomainVec[HirLifecycleEvent].new()
+    defer arena.drop()
+    arena.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1, storage_domain: STORAGE_DOMAIN_ARENA_BULK, storage_id: 1, arena_id: 7, owner_id: 1, needs_drop: true })
+    arena.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    arena.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 2, generation: 1, place_id: 2, storage_domain: STORAGE_DOMAIN_ARENA_BULK, storage_id: 2, arena_id: 7, owner_id: 1, needs_drop: false })
+    arena.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 2, generation: 1, owner_id: 1 })
+    arena.push(HirLifecycleEvent { action: LC_ARENA_RECLAIM, storage_domain: STORAGE_DOMAIN_ARENA_BULK, arena_id: 7 })
+
+    let r_skip = verify_drop_quiescence_trace(arena, policy)
+    assert(!r_skip.ok)
+    assert_eq(r_skip.error_code, LC_ERR_ARENA_SKIPPED_DROP)
+
+    let arena_ok = DomainVec[HirLifecycleEvent].new()
+    defer arena_ok.drop()
+    for i in 0..4 { arena_ok.push(arena.index_get(i)) }
+    arena_ok.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+    arena_ok.push(HirLifecycleEvent { action: LC_ARENA_RECLAIM, storage_domain: STORAGE_DOMAIN_ARENA_BULK, arena_id: 7 })
+    let r_aok = verify_drop_quiescence_trace(arena_ok, policy)
+    assert(r_aok.ok)
+    assert_eq(r_aok.drop_count, 1)
+    assert_eq(r_aok.reclaim_count, 1)
+
+    // Verify storage domain mapping to fact_contract.StorageStrategyKind.
+    match lifecycle_storage_kind(STORAGE_DOMAIN_ARENA_BULK) { .ArenaBulk => {}, _ => assert(false) }
+    match lifecycle_storage_kind(STORAGE_DOMAIN_POOL_SLOT) { .PoolGenerational => {}, _ => assert(false) }
+    match lifecycle_storage_kind(STORAGE_DOMAIN_DIRECT_HEAP) { .IndependentBlock => {}, _ => assert(false) }
+    match lifecycle_storage_kind(STORAGE_DOMAIN_STACK) { .StackOrValue => {}, _ => assert(false) }
+}
+
+fn main() -> i64 {
+    test_kov1953_pool_heap_and_handle_payload_separation()
+    test_partial_init_commit_and_rollback()
+    test_cancel_late_completion_quiescence_and_witnesses()
+    test_direct_free_and_double_drop_guards()
+    test_move_clone_replace_and_arena_bulk_reclaim()
+    println("kov1996_drop_quiescence_test PASS")
+    return 0
+}

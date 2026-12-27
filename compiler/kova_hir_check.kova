@@ -12,6 +12,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_resolve
+import kova_hir_pattern
 import kova_hir_check_closures
 import kova_hir_effects
 import kova_hir_mono
@@ -28,6 +29,7 @@ import stage1.abi_flags.{
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
 }
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 
 struct AssignPlaceInfo {
     writable: bool,
@@ -950,7 +952,9 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         if sn.data1 != AST_NONE {
             declared_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, sn.data1)
         }
+        st.allow_builder_init = (arena.node(sn.data0).kind == AST_PAT_BIND && sn.data3 == AST_NONE)
         let (init_e, mut st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data2, declared_ty)
+        st1.allow_builder_init = false
         let init_row = hir.exprs.index_get(hir_i64(init_e))
         let init_ty = init_row.type_id
         if declared_ty != HIR_NONE && !hir.pool.types_compatible(declared_ty, init_ty) &&
@@ -967,8 +971,40 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             hir.diags.error("E0988", sn.span,
                 "non-ghost `let` binding cannot have @ghost type; mark it `@ghost let`")
         }
-        let (pat_id, mut st2) = check_pattern(arena, hir, st1, sn.data0, bind_ty)
+        let has_else = sn.data3 != AST_NONE
+        let mut st_pre_pat = st1
+        let mut else_blk: u32 = HIR_NONE
+        if has_else {
+            if enter_ghost_blk {
+                hir.diags.error("E0988", sn.span, "@ghost let cannot have a diverging `else` branch")
+            }
+            let let_else_had_builders = st1.builders.len() > 0
+            let let_else_before_builders = if let_else_had_builders { builders_snapshot(st1.builders) } else { DomainVec[String].with_capacity(0) }
+            defer let_else_before_builders.destroy()
+            let (eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st1, sn.data3, HIR_TID_VOID)
+            if let_else_had_builders { builders_restore(st_e.builders, let_else_before_builders) }
+            else_blk = eb
+            st_pre_pat = st_e
+            if !hir_block_diverges(hir, else_blk) {
+                hir.diags.error("E0844", arena.node(sn.data3).span, "`let ... else` branch must diverge")
+            }
+        }
+        let (pat_id, mut st2) = check_let_pattern(arena, hir, ctx, st_pre_pat, sn.data0, bind_ty, has_else)
         let pat_row = hir.pats.index_get(hir_i64(pat_id))
+        let irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        if !has_else {
+            if !irref.is_irrefutable {
+                let wmsg = if irref.budget_exhausted {
+                    "refutable pattern in local binding: pattern is not irrefutable (coverage budget exceeded)"
+                } else {
+                    "refutable pattern in local binding: pattern is not irrefutable; missing witness: " + irref.missing_witness
+                }
+                hir.diags.error("E0844", pat_row.span, wmsg)
+            }
+        } else if irref.is_irrefutable && !irref.budget_exhausted && pat_row.kind != HIR_PAT_ERROR &&
+                  bind_ty != HIR_NONE && !hir.pool.is_error_or_unknown(bind_ty) {
+            hir.diags.error("E0847", pat_row.span, "irrefutable pattern in `let ... else`: else branch is unreachable")
+        }
         if is_ghost_let {
             hir_mark_pat_ghost_locals(hir, pat_id, 0)
         }
@@ -996,15 +1032,6 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             hir_propagate_pat_loan_owner(hir, pat_id, loan_owner, 0)
         }
         let mut st3 = st2
-        let mut else_blk: u32 = HIR_NONE
-        if sn.data3 != AST_NONE {
-            if enter_ghost_blk {
-                hir.diags.error("E0988", sn.span, "@ghost let cannot have a diverging `else` branch")
-            }
-            let (eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st2, sn.data3, HIR_TID_VOID)
-            else_blk = eb
-            st3 = st_e
-        }
         st3.in_ghost = prev_ghost_let
         st3.in_ghost_block = prev_ghost_blk
         let sflags: u16 = if is_ghost_let { HIR_SFLAG_GHOST } else { 0 }
@@ -1141,7 +1168,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let (scrut, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, sn.data1, HIR_NONE)
             cur_st = st1
             cond_e = scrut
-            let (wp, st2) = check_pattern(arena, hir, cur_st, sn.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
+            let (wp, st2) = check_match_pattern(arena, hir, ctx, cur_st, sn.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
             let w_owner = hir_init_loan_owner_local(hir, scrut)
             if w_owner != HIR_NONE {
                 hir_propagate_pat_loan_owner(hir, wp, w_owner, 0)
@@ -1153,7 +1180,11 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             cur_st = st1
             cond_e = ce
         }
+        let while_had_builders = cur_st.builders.len() > 0
+        let while_before_builders = if while_had_builders { builders_snapshot(cur_st.builders) } else { DomainVec[String].with_capacity(0) }
+        defer while_before_builders.destroy()
         let (body_blk, _bt, mut st_b) = check_block(arena, stream_opt, hir, ctx, cur_st, sn.data2, HIR_TID_VOID)
+        if while_had_builders { builders_restore(st_b.builders, while_before_builders) }
         st_b.pop_scope()
         let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, while_pat_id, 0)
         return (sid, HIR_TID_VOID, st_b)
@@ -1222,9 +1253,19 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             }
         }
         cur_st.scope_depth += 1
-        let (pat_id, st3) = check_pattern(arena, hir, cur_st, pat_ast, bind_ty)
-        let bind_local = hir.pats.index_get(hir_i64(pat_id)).local_id
+        let (pat_id, st3) = check_let_pattern(arena, hir, ctx, cur_st, pat_ast, bind_ty, false)
+        let for_pat_row = hir.pats.index_get(hir_i64(pat_id))
+        let for_irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        if !for_irref.is_irrefutable {
+            hir.diags.error("E0844", for_pat_row.span,
+                "refutable pattern in `for` loop binding: pattern is not irrefutable; missing witness: " + for_irref.missing_witness)
+        }
+        let bind_local = for_pat_row.local_id
+        let for_had_builders = st3.builders.len() > 0
+        let for_before_builders = if for_had_builders { builders_snapshot(st3.builders) } else { DomainVec[String].with_capacity(0) }
+        defer for_before_builders.destroy()
         let (body_blk, _bt, mut st4) = check_block(arena, stream_opt, hir, ctx, st3, body_ast, HIR_TID_VOID)
+        if for_had_builders { builders_restore(st4.builders, for_before_builders) }
         st4.pop_scope()
         if end_ast == AST_NONE && struct_len_fid != HIR_NONE && struct_get_fid != HIR_NONE {
             let len_fid = struct_len_fid
@@ -1232,7 +1273,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let iter_lid = hir_u32(hir.locals.len())
             hir.locals.push(HirLocal {
                 local_id: iter_lid,
-                name_sym: hir.pool.intern_sym("$for_iter_" + hir_fmt_u32(iter_lid)),
+                name_sym: hir.pool.intern_sym("$for_iter"),
                 type_id: iter_ty,
                 is_mut: false,
                 is_param: false,
@@ -1247,7 +1288,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let idx_lid = hir_u32(hir.locals.len())
             hir.locals.push(HirLocal {
                 local_id: idx_lid,
-                name_sym: hir.pool.intern_sym("$for_idx_" + hir_fmt_u32(idx_lid)),
+                name_sym: hir.pool.intern_sym("$for_idx"),
                 type_id: HIR_TID_I64,
                 is_mut: false,
                 is_param: false,
@@ -3437,10 +3478,858 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
     return root
 }
 
+struct FieldDefaultCheckCtx {
+    asts: DomainVec[AstArena],
+    hir: TypedHir,
+    ctx: HirResolveContext,
+    def_files: DomainVec[i64],
+    def_nodes: DomainVec[u32],
+    def_types: DomainVec[TypeId],
+    def_prefixes: DomainVec[String],
+    def_keys: DomainVec[String],
+    def_index: DomainMap[String, i64],
+    visiting: DomainMap[String, bool],
+    validated: DomainMap[String, bool],
+    invalid_set: DomainMap[String, bool],
+}
+
+fn fdc_is_concrete(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
+    return hir.pool.type_row(tid).kind != HIR_TY_PARAM
+}
+
+fn fdc_is_string_expr(arena: AstArena, hir: TypedHir, ctx: HirResolveContext, nid: u32) -> bool {
+    if nid == AST_NONE { return false }
+    let n = arena.node(nid)
+    if n.kind == AST_EXPR_STR || n.kind == AST_EXPR_TEMPLATE { return true }
+    if n.kind == AST_EXPR_GROUP || n.kind == AST_EXPR_COMPTIME {
+        return fdc_is_string_expr(arena, hir, ctx, n.data0)
+    }
+    if n.kind == AST_EXPR_IDENT {
+        if let Some(gid) = ctx.lookup_global(arena.file_id, arena.str_at(n.data0)) {
+            if hir_i64(gid) < hir.globals.len() {
+                return hir.globals.index_get(hir_i64(gid)).type_id == HIR_TID_STRING
+            }
+        }
+    }
+    return false
+}
+
+fn fdc_resolve_type_def(hir: TypedHir, ctx: HirResolveContext, file_id: u16, raw_name: String) -> DefId {
+    if str_eq(raw_name, "") { return HIR_NONE }
+    let lookup = ctx.resolve_import_alias(file_id, raw_name)
+    if let Some(d1) = ctx.type_by_name.get(lookup) { return d1 }
+    if let Some(d2) = ctx.type_by_name.get(raw_name) { return d2 }
+    return ctx.type_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+}
+
+fn fdc_unwrap_arg(arena: AstArena, raw_arg: u32) -> u32 {
+    if raw_arg == AST_NONE { return AST_NONE }
+    let an = arena.node(raw_arg)
+    if an.kind == AST_EXPR_ARG { return an.data1 }
+    return raw_arg
+}
+
+fn fdc_enum_target_def(arena: AstArena, hir: TypedHir, ctx: HirResolveContext, node_id: u32) -> DefId {
+    if node_id == AST_NONE { return HIR_NONE }
+    let n = arena.node(node_id)
+    let mut tname = ""
+    if n.kind == AST_EXPR_IDENT {
+        tname = arena.str_at(n.data0)
+    } else if n.kind == AST_EXPR_INDEX && arena.node(n.data0).kind == AST_EXPR_IDENT {
+        tname = arena.str_at(arena.node(n.data0).data0)
+    }
+    if str_eq(tname, "") { return HIR_NONE }
+    let def_id = fdc_resolve_type_def(hir, ctx, arena.file_id, tname)
+    if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() &&
+       hir.types.index_get(hir_i64(def_id)).kind == HIR_TY_ENUM {
+        return def_id
+    }
+    return HIR_NONE
+}
+
+fn fdc_validate_enum_struct_payload(fdc: FieldDefaultCheckCtx, arena: AstArena, lit_node: AstNode,
+                                    enum_def: DefId, vname: String, expected: TypeId, depth: i64) -> bool {
+    let hir = fdc.hir
+    let td = hir.types.index_get(hir_i64(enum_def))
+    let f_start = hir_i64(lit_node.data1)
+    let f_len = hir_i64(lit_node.data2)
+    let etargs = DomainVec[u32].with_capacity(4)
+    defer etargs.destroy()
+    if expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
+        let erow = hir.pool.type_row(expected)
+        if erow.kind == HIR_TY_ENUM && erow.def_id == enum_def && erow.extra_len > 0 {
+            for ti in 0..hir_i64(erow.extra_len) {
+                etargs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
+            }
+        }
+    }
+    let mut matched_vi: i64 = -1
+    for vi in 0..hir_i64(td.variant_len) {
+        let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+        if hir.pool.sym_text(v.name_sym) == vname && v.is_struct_payload {
+            matched_vi = vi
+            break
+        }
+    }
+    if matched_vi < 0 {
+        hir.diags.error("E0202", lit_node.span, "invalid named enum payload for " + vname)
+        return false
+    }
+    let v = hir.variants.index_get(hir_i64(td.variant_start) + matched_vi)
+    let plen = hir_i64(v.payload_len)
+    let seen = DomainVec[bool].with_capacity(plen)
+    defer seen.destroy()
+    for _k in 0..plen { seen.push(false) }
+    let key_base = hir_attr_prefix(hir, td, vname) + "=payload."
+    let mut all_ok = true
+    for fi in 0..f_len {
+        let sf = arena.node(arena.extra_at(hir_u32(f_start + fi)))
+        if sf.kind != AST_EXPR_STRUCT_FIELD || sf.flags != 0 {
+            hir.diags.error("E0202", sf.span, "invalid enum payload field in constant default")
+            return false
+        }
+        let fnm = arena.str_at(sf.data0)
+        let mut matched_k: i64 = -1
+        for k in 0..plen {
+            let pname = hir.attributes.get(key_base + hir_fmt_i64(k)) ?? ""
+            if pname == fnm {
+                matched_k = k
+                break
+            }
+        }
+        if matched_k < 0 {
+            hir.diags.error("E0202", sf.span, "unknown enum payload field `" + fnm + "` for " + vname)
+            all_ok = false
+            continue
+        }
+        if seen.index_get(matched_k) {
+            hir.diags.error("E0202", sf.span, "duplicate enum payload field `" + fnm + "` for " + vname)
+            all_ok = false
+        } else {
+            let mut seen_m = seen
+            seen_m.index_set(matched_k, true)
+        }
+        let raw_pty = hir.extra_u32.index_get(hir_i64(v.payload_start) + matched_k)
+        let pty = if etargs.len() > 0 { hir_subst_type_list(hir, raw_pty, etargs) } else { raw_pty }
+        if !fdc_validate_ast(fdc, arena, sf.data1, pty, depth + 1) { all_ok = false }
+    }
+    for k in 0..plen {
+        if !seen.index_get(k) {
+            let pname = hir.attributes.get(key_base + hir_fmt_i64(k)) ?? ""
+            hir.diags.error("E0202", lit_node.span, "missing enum payload field `" + pname + "` for " + vname)
+            all_ok = false
+        }
+    }
+    return all_ok
+}
+
+fn fdc_validate_enum_variant_args(fdc: FieldDefaultCheckCtx, arena: AstArena, call_node: AstNode,
+                                  enum_def: DefId, vname: String, expected: TypeId, depth: i64) -> bool {
+    let td = fdc.hir.types.index_get(hir_i64(enum_def))
+    let targs = DomainVec[u32].with_capacity(4)
+    defer targs.destroy()
+    if expected != HIR_NONE && !fdc.hir.pool.is_error_or_unknown(expected) {
+        let erow = fdc.hir.pool.type_row(expected)
+        if erow.kind == HIR_TY_ENUM && erow.def_id == enum_def && erow.extra_len > 0 {
+            for ti in 0..hir_i64(erow.extra_len) {
+                targs.push(fdc.hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
+            }
+        }
+    }
+    for vi in 0..hir_i64(td.variant_len) {
+        let v = fdc.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+        if fdc.hir.pool.sym_text(v.name_sym) != vname { continue }
+        if v.is_struct_payload || v.payload_len != call_node.data2 {
+            fdc.hir.diags.error("E0202", call_node.span, "enum variant payload arity mismatch in field default")
+            return false
+        }
+        let mut all_ok = true
+        for ai in 0..hir_i64(v.payload_len) {
+            let arg_expr = fdc_unwrap_arg(arena, arena.extra_at(call_node.data1 + hir_u32(ai)))
+            let raw_pty = fdc.hir.extra_u32.index_get(hir_i64(v.payload_start) + ai)
+            let pty = if targs.len() > 0 { hir_subst_type_list(fdc.hir, raw_pty, targs) } else { raw_pty }
+            if !fdc_validate_ast(fdc, arena, arg_expr, pty, depth + 1) { all_ok = false }
+        }
+        return all_ok
+    }
+    fdc.hir.diags.error("E0202", call_node.span, "unknown enum variant `" + vname + "` in field default")
+    return false
+}
+
+fn fdc_validate_entry(fdc: FieldDefaultCheckCtx, idx: i64) -> bool {
+    let key = fdc.def_keys.index_get(idx)
+    if fdc.validated.contains(key) {
+        return !fdc.invalid_set.contains(key)
+    }
+    let fidx = fdc.def_files.index_get(idx)
+    let nid = fdc.def_nodes.index_get(idx)
+    let fty = fdc.def_types.index_get(idx)
+    let prefix = fdc.def_prefixes.index_get(idx)
+    let arena = fdc.asts.index_get(fidx)
+    if fdc.visiting.contains(key) {
+        fdc.hir.diags.error("E0202", arena.node(nid).span, "cyclic struct field default")
+        let _ = fdc.invalid_set.insert(key, true)
+        let _ = fdc.hir.attributes.insert(prefix + "=default_invalid", "1")
+        return false
+    }
+    let _ = fdc.visiting.insert(key, true)
+    let ok = fdc_validate_ast(fdc, arena, nid, fty, 0)
+    let _ = fdc.visiting.remove(key)
+    let _ = fdc.validated.insert(key, true)
+    if !ok {
+        let _ = fdc.invalid_set.insert(key, true)
+        let _ = fdc.hir.attributes.insert(prefix + "=default_invalid", "1")
+    }
+    return ok
+}
+
+fn fdc_validate_ast(fdc: FieldDefaultCheckCtx, arena: AstArena, nid: u32, expected: TypeId, depth: i64) -> bool {
+    if nid == AST_NONE { return true }
+    let n = arena.node(nid)
+    if depth > 64 {
+        fdc.hir.diags.error("E0202", n.span, "field default expression exceeds maximum nesting depth")
+        return false
+    }
+    let hir = fdc.hir
+    let ctx = fdc.ctx
+    let concrete = fdc_is_concrete(hir, expected)
+
+    if n.kind == AST_EXPR_GROUP || n.kind == AST_EXPR_COMPTIME {
+        return fdc_validate_ast(fdc, arena, n.data0, expected, depth + 1)
+    }
+
+    if n.kind == AST_EXPR_INT {
+        let exp_int = if concrete && hir.pool.is_int(expected) { expected } else { HIR_NONE }
+        let ev = hir_eval_const_int_expected(arena, ctx, nid, exp_int)
+        if ev.status == HIR_CONST_EVAL_INVALID {
+            hir.diags.error("E0202", ev.span, ev.message)
+            return false
+        }
+        if concrete {
+            if n.data1 != 0 {
+                let suf_ty = hir_int_suffix_type(arena.str_at(n.data1 - 1))
+                if suf_ty == HIR_NONE || !hir.pool.types_compatible(expected, suf_ty) {
+                    hir.diags.error("E0202", n.span,
+                        "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) +
+                        "`, got `" + arena.str_at(n.data1 - 1) + "`")
+                    return false
+                }
+            } else if !hir.pool.is_int(expected) && !hir.pool.is_float(expected) {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got integer literal")
+                return false
+            }
+        }
+        return true
+    }
+
+    if n.kind == AST_EXPR_FLOAT {
+        if concrete && !hir.pool.is_float(expected) {
+            hir.diags.error("E0202", n.span,
+                "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got float literal")
+            return false
+        }
+        return true
+    }
+
+    if n.kind == AST_EXPR_STR {
+        if concrete && expected != HIR_TID_STRING {
+            hir.diags.error("E0202", n.span,
+                "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `String`")
+            return false
+        }
+        return true
+    }
+
+    if n.kind == AST_EXPR_CHAR {
+        if concrete && expected != HIR_TID_CHAR {
+            hir.diags.error("E0202", n.span,
+                "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `char`")
+            return false
+        }
+        return true
+    }
+
+    if n.kind == AST_EXPR_BOOL {
+        if concrete && expected != HIR_TID_BOOL {
+            hir.diags.error("E0202", n.span,
+                "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `bool`")
+            return false
+        }
+        return true
+    }
+
+    if n.kind == AST_EXPR_VOID {
+        if concrete && expected != HIR_TID_VOID {
+            hir.diags.error("E0202", n.span,
+                "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `void`")
+            return false
+        }
+        return true
+    }
+
+    if n.kind == AST_EXPR_IDENT {
+        let name = arena.str_at(n.data0)
+        if name == "None" {
+            if concrete && hir.pool.type_row(expected).kind != HIR_TY_OPT {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `None`")
+                return false
+            }
+            return true
+        }
+        if let Some(gid) = ctx.lookup_global(arena.file_id, name) {
+            if hir_i64(gid) < hir.globals.len() {
+                let g = hir.globals.index_get(hir_i64(gid))
+                if !g.is_const || g.is_tls {
+                    hir.diags.error("E0202", n.span, "field default must be a constant expression; `" + name + "` is not a constant")
+                    return false
+                }
+                if ctx.invalid_consts.contains(gid) {
+                    hir.diags.error("E0202", n.span, "field default references invalid constant `" + name + "`")
+                    return false
+                }
+                if concrete && !hir.pool.types_compatible(expected, g.type_id) &&
+                   !(hir.pool.is_int(g.type_id) && hir.pool.is_float(expected)) {
+                    hir.diags.error("E0202", n.span,
+                        "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) +
+                        "`, got `" + hir.pool.canonical_type_key(g.type_id) + "`")
+                    return false
+                }
+                if concrete && hir.pool.is_int(expected) {
+                    let ev = hir_eval_const_int_expected(arena, ctx, nid, expected)
+                    if ev.status == HIR_CONST_EVAL_INVALID {
+                        hir.diags.error("E0202", ev.span, ev.message)
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+        if let Some(ci) = ctx.lookup_const_int(arena.file_id, name) {
+            if concrete {
+                if ci.tid == HIR_TID_BOOL {
+                    if expected != HIR_TID_BOOL {
+                        hir.diags.error("E0202", n.span,
+                            "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `bool`")
+                        return false
+                    }
+                } else if !hir.pool.is_int(expected) && !hir.pool.is_float(expected) {
+                    hir.diags.error("E0202", n.span,
+                        "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got integer constant")
+                    return false
+                }
+            }
+            return true
+        }
+        hir.diags.error("E0202", n.span, "field default must be a constant expression; `" + name + "` is not a constant")
+        return false
+    }
+
+    if n.kind == AST_EXPR_UNARY {
+        let op = hir_i64(n.data0)
+        if op != TOK_MINUS && op != TOK_PLUS && op != TOK_TILDE && op != TOK_BANG {
+            hir.diags.error("E0202", n.span, "unsupported unary operator in constant field default")
+            return false
+        }
+        let exp_int = if concrete && hir.pool.is_int(expected) { expected } else { HIR_NONE }
+        let ev = hir_eval_const_int_expected(arena, ctx, nid, exp_int)
+        if ev.status == HIR_CONST_EVAL_INVALID {
+            hir.diags.error("E0202", ev.span, ev.message)
+            return false
+        }
+        if ev.status == HIR_CONST_EVAL_OK || ev.status == HIR_CONST_EVAL_WIDE {
+            if concrete {
+                if ev.full.tid == HIR_TID_BOOL {
+                    if expected != HIR_TID_BOOL {
+                        hir.diags.error("E0202", n.span,
+                            "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `bool`")
+                        return false
+                    }
+                } else if !hir.pool.is_int(expected) && !hir.pool.is_float(expected) {
+                    hir.diags.error("E0202", n.span,
+                        "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got integer constant")
+                    return false
+                }
+            }
+            return true
+        }
+        if op == TOK_MINUS || op == TOK_PLUS {
+            if fdc_is_string_expr(arena, hir, ctx, n.data1) || arena.node(n.data1).kind == AST_EXPR_BOOL {
+                hir.diags.error("E0202", n.span, "invalid unary operand in constant field default")
+                return false
+            }
+            let inner_exp = if concrete { expected } else { HIR_TID_F64 }
+            return fdc_validate_ast(fdc, arena, n.data1, inner_exp, depth + 1)
+        }
+        hir.diags.error("E0202", n.span, "invalid constant unary expression in field default")
+        return false
+    }
+
+    if n.kind == AST_EXPR_BINARY {
+        let op = hir_i64(n.data0)
+        let exp_int = if concrete && hir.pool.is_int(expected) { expected } else { HIR_NONE }
+        let ev = hir_eval_const_int_expected(arena, ctx, nid, exp_int)
+        if ev.status == HIR_CONST_EVAL_INVALID {
+            hir.diags.error("E0202", ev.span, ev.message)
+            return false
+        }
+        if ev.status == HIR_CONST_EVAL_OK || ev.status == HIR_CONST_EVAL_WIDE {
+            if concrete {
+                if ev.full.tid == HIR_TID_BOOL {
+                    if expected != HIR_TID_BOOL {
+                        hir.diags.error("E0202", n.span,
+                            "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `bool`")
+                        return false
+                    }
+                } else if !hir.pool.is_int(expected) && !hir.pool.is_float(expected) {
+                    hir.diags.error("E0202", n.span,
+                        "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got integer constant")
+                    return false
+                }
+            }
+            return true
+        }
+        if expected == HIR_TID_STRING || fdc_is_string_expr(arena, hir, ctx, n.data1) || fdc_is_string_expr(arena, hir, ctx, n.data2) {
+            hir.diags.error("E0202", n.span, "string concatenation is not allowed in constant field default")
+            return false
+        }
+        if op == TOK_ANDAND || op == TOK_OROR {
+            if concrete && expected != HIR_TID_BOOL {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `bool`")
+                return false
+            }
+            let lok = fdc_validate_ast(fdc, arena, n.data1, HIR_TID_BOOL, depth + 1)
+            let rok = fdc_validate_ast(fdc, arena, n.data2, HIR_TID_BOOL, depth + 1)
+            return lok && rok
+        }
+        let is_arith = op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == 47
+        if is_arith && (!concrete || hir.pool.is_float(expected)) {
+            let fexp = if concrete && hir.pool.is_float(expected) { expected } else { HIR_TID_F64 }
+            let lok = fdc_validate_ast(fdc, arena, n.data1, fexp, depth + 1)
+            let rok = fdc_validate_ast(fdc, arena, n.data2, fexp, depth + 1)
+            return lok && rok
+        }
+        hir.diags.error("E0202", n.span, "invalid constant binary expression in field default")
+        return false
+    }
+
+    if n.kind == AST_EXPR_INFERRED_VARIANT {
+        let vname = arena.str_at(n.data0)
+        if concrete {
+            let erow = hir.pool.type_row(expected)
+            if erow.kind != HIR_TY_ENUM || erow.def_id == HIR_NONE || hir_i64(erow.def_id) >= hir.types.len() {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got enum variant `." + vname + "`")
+                return false
+            }
+            let td = hir.types.index_get(hir_i64(erow.def_id))
+            for vi in 0..hir_i64(td.variant_len) {
+                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                if hir.pool.sym_text(v.name_sym) == vname && v.payload_len == 0 {
+                    return true
+                }
+            }
+            hir.diags.error("E0202", n.span, "unknown unit enum variant `." + vname + "` in field default")
+            return false
+        }
+        return true
+    }
+
+    if n.kind == AST_EXPR_FIELD {
+        let base_n = arena.node(n.data0)
+        let fname = arena.str_at(n.data1)
+        let edef = fdc_enum_target_def(arena, hir, ctx, n.data0)
+        if edef != HIR_NONE {
+            let td = hir.types.index_get(hir_i64(edef))
+            if concrete && hir_base_type_def_id(hir, expected) != edef {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) +
+                    "`, got `" + hir.pool.sym_text(td.name_sym) + "`")
+                return false
+            }
+            for vi in 0..hir_i64(td.variant_len) {
+                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                if hir.pool.sym_text(v.name_sym) == fname && v.payload_len == 0 {
+                    return true
+                }
+            }
+            hir.diags.error("E0202", n.span, "unknown unit enum variant `" + fname + "` in field default")
+            return false
+        }
+        if base_n.kind == AST_EXPR_STRUCT_LIT {
+            if !fdc_validate_ast(fdc, arena, n.data0, HIR_NONE, depth + 1) { return false }
+            let tgt = arena.node(base_n.data0)
+            let mut sname = ""
+            if tgt.kind == AST_EXPR_IDENT { sname = arena.str_at(tgt.data0) }
+            else if tgt.kind == AST_EXPR_INDEX && arena.node(tgt.data0).kind == AST_EXPR_IDENT {
+                sname = arena.str_at(arena.node(tgt.data0).data0)
+            }
+            let sdef = fdc_resolve_type_def(hir, ctx, arena.file_id, sname)
+            if sdef != HIR_NONE && hir_i64(sdef) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(sdef))
+                if td.kind == HIR_TY_STRUCT {
+                    for fk in 0..hir_i64(td.field_len) {
+                        let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
+                        if hir.pool.sym_text(fd.name_sym) == fname {
+                            if concrete && !hir.pool.types_compatible(expected, fd.type_id) {
+                                hir.diags.error("E0202", n.span,
+                                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) +
+                                    "`, got `" + hir.pool.canonical_type_key(fd.type_id) + "`")
+                                return false
+                            }
+                            return true
+                        }
+                    }
+                }
+            }
+            hir.diags.error("E0202", n.span, "unknown field `" + fname + "` in constant field default")
+            return false
+        }
+        hir.diags.error("E0202", n.span, "non-constant field access in field default")
+        return false
+    }
+
+    if n.kind == AST_EXPR_CALL {
+        let cn = arena.node(n.data0)
+        if cn.kind == AST_EXPR_IDENT {
+            let cname = arena.str_at(cn.data0)
+            if cname == "Some" && n.data2 == 1 {
+                let mut inner_exp = HIR_NONE
+                if concrete {
+                    let erow = hir.pool.type_row(expected)
+                    if erow.kind != HIR_TY_OPT {
+                        hir.diags.error("E0202", n.span,
+                            "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `Option`")
+                        return false
+                    }
+                    inner_exp = erow.first
+                }
+                return fdc_validate_ast(fdc, arena, fdc_unwrap_arg(arena, arena.extra_at(n.data1)), inner_exp, depth + 1)
+            }
+            if (cname == "Ok" || cname == "Err") && n.data2 == 1 {
+                let mut inner_exp = HIR_NONE
+                if concrete {
+                    let erow = hir.pool.type_row(expected)
+                    if erow.kind != HIR_TY_RES {
+                        hir.diags.error("E0202", n.span,
+                            "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got `Result`")
+                        return false
+                    }
+                    inner_exp = if cname == "Ok" { erow.first } else { erow.second }
+                }
+                return fdc_validate_ast(fdc, arena, fdc_unwrap_arg(arena, arena.extra_at(n.data1)), inner_exp, depth + 1)
+            }
+            hir.diags.error("E0202", n.span, "function call `" + cname + "` is not allowed in constant field default")
+            return false
+        }
+        if cn.kind == AST_EXPR_INFERRED_VARIANT {
+            let vname = arena.str_at(cn.data0)
+            if !concrete {
+                let mut all_ok = true
+                for ai in 0..hir_i64(n.data2) {
+                    if !fdc_validate_ast(fdc, arena, fdc_unwrap_arg(arena, arena.extra_at(n.data1 + hir_u32(ai))), HIR_NONE, depth + 1) { all_ok = false }
+                }
+                return all_ok
+            }
+            let erow = hir.pool.type_row(expected)
+            if erow.kind != HIR_TY_ENUM || erow.def_id == HIR_NONE || hir_i64(erow.def_id) >= hir.types.len() {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got enum variant `." + vname + "`")
+                return false
+            }
+            return fdc_validate_enum_variant_args(fdc, arena, n, erow.def_id, vname, expected, depth)
+        }
+        if cn.kind == AST_EXPR_FIELD {
+            let tdef = fdc_enum_target_def(arena, hir, ctx, cn.data0)
+            if tdef != HIR_NONE {
+                let td = hir.types.index_get(hir_i64(tdef))
+                if concrete && hir_base_type_def_id(hir, expected) != tdef {
+                    hir.diags.error("E0202", n.span,
+                        "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) +
+                        "`, got `" + hir.pool.sym_text(td.name_sym) + "`")
+                    return false
+                }
+                return fdc_validate_enum_variant_args(fdc, arena, n, tdef, arena.str_at(cn.data1), expected, depth)
+            }
+        }
+        hir.diags.error("E0202", n.span, "function calls are not allowed in constant field default")
+        return false
+    }
+
+    if n.kind == AST_EXPR_STRUCT_LIT {
+        let tgt = arena.node(n.data0)
+        let f_start = hir_i64(n.data1)
+        let f_len = hir_i64(n.data2)
+        if tgt.kind == AST_EXPR_INFERRED_VARIANT && concrete {
+            let erow = hir.pool.type_row(expected)
+            if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+                return fdc_validate_enum_struct_payload(fdc, arena, n, erow.def_id, arena.str_at(tgt.data0), expected, depth)
+            }
+        }
+        if tgt.kind == AST_EXPR_FIELD {
+            let edef = fdc_enum_target_def(arena, hir, ctx, tgt.data0)
+            if edef != HIR_NONE {
+                if concrete && hir_base_type_def_id(hir, expected) != edef {
+                    hir.diags.error("E0202", n.span, "enum variant field default type mismatch")
+                    return false
+                }
+                return fdc_validate_enum_struct_payload(fdc, arena, n, edef, arena.str_at(tgt.data1), expected, depth)
+            }
+        }
+        let mut sname = ""
+        if tgt.kind == AST_EXPR_IDENT { sname = arena.str_at(tgt.data0) }
+        else if tgt.kind == AST_EXPR_INDEX && arena.node(tgt.data0).kind == AST_EXPR_IDENT {
+            sname = arena.str_at(arena.node(tgt.data0).data0)
+        }
+        let sdef = fdc_resolve_type_def(hir, ctx, arena.file_id, sname)
+        if sdef == HIR_NONE || hir_i64(sdef) >= hir.types.len() {
+            hir.diags.error("E0202", n.span, "unknown struct `" + sname + "` in field default")
+            return false
+        }
+        let std = hir.types.index_get(hir_i64(sdef))
+        if std.kind != HIR_TY_STRUCT {
+            hir.diags.error("E0202", n.span, "`" + sname + "` is not a struct in field default")
+            return false
+        }
+        if concrete && hir_base_type_def_id(hir, expected) != sdef {
+            hir.diags.error("E0202", n.span,
+                "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) +
+                "`, got `" + hir.pool.sym_text(std.name_sym) + "`")
+            return false
+        }
+        let stargs = DomainVec[u32].with_capacity(4)
+        defer stargs.destroy()
+        if concrete {
+            let erow = hir.pool.type_row(expected)
+            if erow.kind == HIR_TY_STRUCT && erow.def_id == sdef && erow.extra_len > 0 {
+                for ti in 0..hir_i64(erow.extra_len) {
+                    stargs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
+                }
+            }
+        }
+        let fcount = hir_i64(std.field_len)
+        let seen = DomainVec[bool].with_capacity(fcount)
+        defer seen.destroy()
+        for _k in 0..fcount { seen.push(false) }
+        let mut has_spread = false
+        let mut all_ok = true
+        for fi in 0..f_len {
+            let sf = arena.node(arena.extra_at(hir_u32(f_start + fi)))
+            if sf.kind != AST_EXPR_STRUCT_FIELD { continue }
+            if sf.flags == 1 {
+                has_spread = true
+                if !fdc_validate_ast(fdc, arena, sf.data1, expected, depth + 1) { all_ok = false }
+                continue
+            }
+            let fnm = arena.str_at(sf.data0)
+            let mut matched: i64 = -1
+            for fk in 0..fcount {
+                let fd = hir.fields.index_get(hir_i64(std.field_start) + fk)
+                if hir.pool.sym_text(fd.name_sym) == fnm {
+                    matched = fk
+                    if seen.index_get(fk) {
+                        hir.diags.error("E0202", sf.span, "duplicate field " + fnm)
+                        all_ok = false
+                    } else {
+                        let mut seen_m = seen
+                        seen_m.index_set(fk, true)
+                    }
+                    if std.is_imported && !fd.is_pub {
+                        let pkg_name = hir.pool.sym_text(std.pkg_sym)
+                        let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
+                        hir.diags.error("E0212", sf.span,
+                            "cannot construct struct `" + hir.pool.sym_text(std.name_sym) + "` with private field `" + fnm + "`" + pkg_suffix)
+                        all_ok = false
+                    }
+                    let fty = if stargs.len() > 0 { hir_subst_type_list(hir, fd.type_id, stargs) } else { fd.type_id }
+                    if !fdc_validate_ast(fdc, arena, sf.data1, fty, depth + 1) { all_ok = false }
+                    break
+                }
+            }
+            if matched < 0 {
+                hir.diags.error("E0204", sf.span, "unknown field `" + fnm + "` in struct `" + sname + "`")
+                all_ok = false
+            }
+        }
+        if !has_spread {
+            for fk in 0..fcount {
+                if seen.index_get(fk) { continue }
+                let fd = hir.fields.index_get(hir_i64(std.field_start) + fk)
+                let fnm = hir.pool.sym_text(fd.name_sym)
+                if !fd.has_default {
+                    hir.diags.error("E0202", n.span, "missing field " + fnm)
+                    all_ok = false
+                    continue
+                }
+                let dep_key = hir_fmt_u32(sdef) + "." + hir_fmt_i64(fk)
+                if let Some(dep_idx) = fdc.def_index.get(dep_key) {
+                    if !fdc_validate_entry(fdc, dep_idx) { all_ok = false }
+                } else {
+                    let fkey = hir_attr_prefix(hir, std, fnm)
+                    if hir.attributes.contains(fkey + "=default_invalid") { all_ok = false }
+                }
+            }
+        }
+        return all_ok
+    }
+
+    if n.kind == AST_EXPR_ARRAY_LIT {
+        let mut elem_exp = HIR_NONE
+        if concrete {
+            let erow = hir.pool.type_row(expected)
+            if erow.kind != HIR_TY_ARRAY && erow.kind != HIR_TY_SLICE {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got array literal")
+                return false
+            }
+            elem_exp = erow.first
+            if n.flags != 1 && erow.kind == HIR_TY_ARRAY && hir_i64(erow.second) != hir_i64(n.data1) {
+                hir.diags.error("E0202", n.span, "array literal length mismatch in constant field default")
+                return false
+            }
+        }
+        let start = hir_i64(n.data0)
+        let len = hir_i64(n.data1)
+        if n.flags == 1 && len == 2 {
+            let val_ast = arena.extra_at(hir_u32(start))
+            let cnt_ast = arena.extra_at(hir_u32(start + 1))
+            let ev = hir_eval_const_int_checked(arena, ctx, cnt_ast)
+            if ev.status != HIR_CONST_EVAL_OK || ev.value < 0 {
+                hir.diags.error("E0202", n.span, "invalid array repeat length in constant field default")
+                return false
+            }
+            if concrete {
+                let erow = hir.pool.type_row(expected)
+                if erow.kind == HIR_TY_ARRAY && hir_i64(erow.second) != ev.value {
+                    hir.diags.error("E0202", n.span, "array repeat length mismatch in constant field default")
+                    return false
+                }
+            }
+            return fdc_validate_ast(fdc, arena, val_ast, elem_exp, depth + 1)
+        }
+        let mut all_ok = true
+        for ai in 0..len {
+            if !fdc_validate_ast(fdc, arena, arena.extra_at(hir_u32(start + ai)), elem_exp, depth + 1) { all_ok = false }
+        }
+        return all_ok
+    }
+
+    if n.kind == AST_EXPR_TUPLE_LIT {
+        let start = hir_i64(n.data0)
+        let len = hir_i64(n.data1)
+        let mut is_tup = false
+        let mut erow = hir.pool.type_row(HIR_TID_UNKNOWN)
+        if concrete {
+            erow = hir.pool.type_row(expected)
+            if erow.kind != HIR_TY_TUPLE || hir_i64(erow.extra_len) != len {
+                hir.diags.error("E0202", n.span,
+                    "field default type mismatch: expected `" + hir.pool.canonical_type_key(expected) + "`, got tuple literal")
+                return false
+            }
+            is_tup = true
+        }
+        let mut all_ok = true
+        for ti in 0..len {
+            let eexp = if is_tup { hir.pool.extra_at(erow.extra_start + hir_u32(ti)) } else { HIR_NONE }
+            if !fdc_validate_ast(fdc, arena, arena.extra_at(hir_u32(start + ti)), eexp, depth + 1) { all_ok = false }
+        }
+        return all_ok
+    }
+
+    hir.diags.error("E0202", n.span, "invalid constant field default")
+    return false
+}
+
+fn check_struct_field_defaults(asts: DomainVec[AstArena], hir: TypedHir, ctx: HirResolveContext) -> void {
+    let fdc = FieldDefaultCheckCtx {
+        asts: asts,
+        hir: hir,
+        ctx: ctx,
+        def_files: DomainVec[i64].with_capacity(16),
+        def_nodes: DomainVec[u32].with_capacity(16),
+        def_types: DomainVec[TypeId].with_capacity(16),
+        def_prefixes: DomainVec[String].with_capacity(16),
+        def_keys: DomainVec[String].with_capacity(16),
+        def_index: DomainMap[String, i64].with_capacity(16),
+        visiting: DomainMap[String, bool].with_capacity(16),
+        validated: DomainMap[String, bool].with_capacity(16),
+        invalid_set: DomainMap[String, bool].with_capacity(16),
+    }
+    defer {
+        fdc.def_files.destroy()
+        fdc.def_nodes.destroy()
+        fdc.def_types.destroy()
+        fdc.def_prefixes.destroy()
+        fdc.def_keys.destroy()
+        fdc.def_index.destroy()
+        fdc.visiting.destroy()
+        fdc.validated.destroy()
+        fdc.invalid_set.destroy()
+    }
+    let mut fi: i64 = 0
+    while fi < asts.len() {
+        let arena = asts.index_get(fi)
+        if arena.root != AST_NONE {
+            let root = arena.node(arena.root)
+            let d_start = hir_i64(root.data1)
+            let d_len = hir_i64(root.data2)
+            let mut di: i64 = 0
+            while di < d_len {
+                let decl = arena.node(arena.extra_at(hir_u32(d_start + di)))
+                if decl.kind == AST_STRUCT_DECL {
+                    let sname = arena.str_at(decl.data0)
+                    if let Some(def_id) = ctx.type_by_name.get(sname) {
+                        if hir_i64(def_id) < hir.types.len() {
+                            let td = hir.types.index_get(hir_i64(def_id))
+                            if td.kind == HIR_TY_STRUCT {
+                                let hdr = hir_i64(decl.data1)
+                                let f_ast_start = hir_i64(arena.extra_at(hir_u32(hdr + 2)))
+                                let f_ast_len = hir_i64(arena.extra_at(hir_u32(hdr + 3)))
+                                let mut f_idx: i64 = 0
+                                let mut j: i64 = 0
+                                while j < f_ast_len {
+                                    let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + j)))
+                                    if fn_ast.kind == AST_FIELD_DECL {
+                                        if fn_ast.data2 != AST_NONE && f_idx < hir_i64(td.field_len) {
+                                            let fd = hir.fields.index_get(hir_i64(td.field_start) + f_idx)
+                                            let key = hir_fmt_u32(def_id) + "." + hir_fmt_i64(f_idx)
+                                            let prefix = hir_attr_prefix(hir, td, hir.pool.sym_text(fd.name_sym))
+                                            let idx = fdc.def_nodes.len()
+                                            fdc.def_files.push(fi)
+                                            fdc.def_nodes.push(fn_ast.data2)
+                                            fdc.def_types.push(fd.type_id)
+                                            fdc.def_prefixes.push(prefix)
+                                            fdc.def_keys.push(key)
+                                            let _ = fdc.def_index.insert(key, idx)
+                                        }
+                                        f_idx += 1
+                                    }
+                                    j += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                di += 1
+            }
+        }
+        fi += 1
+    }
+    let mut k: i64 = 0
+    while k < fdc.def_nodes.len() {
+        let _ = fdc_validate_entry(fdc, k)
+        k += 1
+    }
+}
+
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                          mut hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
     validate_transparent_structs(hir, ctx)
+    check_struct_field_defaults(asts, hir, ctx)
     check_struct_invariants(asts, streams, hir, ctx)
     check_bodyless_fn_contracts(asts, streams, hir, ctx)
     // Hydrate exported tables before checking consumers, so reads never
@@ -3632,6 +4521,10 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         st_done.destroy()
         pi += 1
     }
+
+    // Unified static exhaustiveness, usefulness, and unreachable-arm checking
+    // after type checking and before monomorphization / PIR (KOV-2080).
+    hir_check_all_match_coverage(hir)
 
     // Snapshot direct closure suspension before pre-propagation marks closures calling indirect-call fns.
     let closure_direct_susp = DomainVec[bool].with_capacity(hir.closures.len() + 1)

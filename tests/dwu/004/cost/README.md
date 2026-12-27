@@ -21,7 +21,7 @@ Each row starts from fresh input. Limits 0, 1, 10, 4097 and 2 mean construction,
 
 | Surface | Current behavior | Target / separate follow-up |
 | --- | --- | --- |
-| `reverse` | `Vec.reverse(mut self) -> void` mutates storage. Generic `from_vec` reverses eagerly then pops to preserve order. No public iterator `reverse` function in the scanned iterator modules. | Avoid a linear setup pass for forward iteration; distinguish in-place reversal from a reverse traversal adapter and specify buffering for forward-only sources. |
+| `reverse` | `Vec.reverse(mut self) -> void` remains an explicit in-place operation. Generic `from_vec` now hands the owner to `VecIntoIter` in O(1), tracking `[head, tail)` without moving elements; only drop of unconsumed elements is O(remaining). No public iterator `reverse` function exists in the scanned iterator modules. | Keep in-place reversal distinct from forward consuming traversal; do not add a reverse adapter without specifying its buffering cost. |
 | `SliceIter.len` | Original extent 3 after one pull; `size_hint()` reports remaining lower bound 2. | Keep the legacy extent distinct from the remaining count; use the remaining hint for capacity planning. |
 | `IntIter.OutputFull` | `try_collect` into one slot from 1,2,3 returns `OutputFull`; next yields 3, so 2 was consumed. Caller sees 0 in the slot, not 1, on the tested build. | Preserve the written prefix and avoid losing the first uncollected value on retry, or explicitly specify destructive overflow. Do not assume either fix has landed. |
 

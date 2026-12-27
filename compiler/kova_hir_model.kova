@@ -194,6 +194,18 @@ pub const HIR_PAT_OR: u16 = 6
 pub const HIR_PAT_ERROR: u16 = 7
 pub const HIR_PAT_STRUCT: u16 = 8
 
+// Slice pattern metadata packed in `HirPattern.flags` for `HIR_PAT_SLICE`:
+// - bit 15 (`HIR_PAT_SLICE_HAS_REST`): pattern contains a `..` or `..rest` segment
+// - bit 14 (`HIR_PAT_SLICE_REST_NAMED`): `..rest` binds a local stored at `subs[prefix_len]`
+// - bits 0..13 (`HIR_PAT_SLICE_PREFIX_MASK`): number of sub-patterns before `..`
+pub const HIR_PAT_SLICE_HAS_REST: u16 = 32768
+pub const HIR_PAT_SLICE_REST_NAMED: u16 = 16384
+pub const HIR_PAT_SLICE_PREFIX_MASK: u16 = 16383
+
+// `HIR_EXPR_MATCH.data3` tags for compiler-desugared matches guaranteed by construction.
+pub const HIR_MATCH_FLAG_DESUGARED_IF_LET: u32 = 1
+pub const HIR_MATCH_FLAG_DESUGARED_SELECT: u32 = 2
+
 // ── Diagnostic Severity ───────────────────────────────────────────────────────
 
 pub const HIR_DIAG_ERROR: u8 = 1
@@ -253,6 +265,7 @@ pub struct HirVariantDef {
 }
 
 pub struct HirTraitDef {
+    pub parents: String,
     pub def_id: DefId,
     pub name_sym: SymId,
     pub is_pub: bool,
@@ -928,6 +941,10 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
+        return self.find_method_with_arity(type_id, method_name, -1)
+    }
+
+    pub fn find_method_with_arity(self, type_id: TypeId, method_name: String, arity: i64) -> DefId {
         let mut fallback: DefId = HIR_NONE
         let mut i: i64 = 0
         while i < self.funcs.len() {
@@ -940,6 +957,7 @@ impl TypedHir {
                     }
                 }
                 if is_inherent { return f.def_id }
+                if arity >= 0 && hir_i64(f.param_len) == arity { return f.def_id }
                 if fallback == HIR_NONE { fallback = f.def_id }
             }
             i += 1
@@ -1249,7 +1267,7 @@ pub fn hir_type_contains_ghost(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             return true
         }
     }
-    if row.kind == HIR_TY_RES || row.kind == HIR_TY_ERRUNION {
+    if row.kind == HIR_TY_RES || row.kind == HIR_TY_FIELD_PROJ {
         if row.first != HIR_NONE && row.first != tid && hir_type_contains_ghost(hir, row.first, depth + 1) {
             return true
         }
@@ -1257,7 +1275,26 @@ pub fn hir_type_contains_ghost(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             return true
         }
     }
-    if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
+    if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
+        if row.first != HIR_NONE && row.first != tid && hir_type_contains_ghost(hir, row.first, depth + 1) {
+            return true
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(row.extra_len) {
+            let et = hir.pool.extra_at(row.extra_start + hir_u32(i))
+            if et != tid && hir_type_contains_ghost(hir, et, depth + 1) { return true }
+            i += 1
+        }
+    }
+    if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION || row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
+        if row.kind == HIR_TY_ERRUNION {
+            if row.first != HIR_NONE && row.first != tid && hir_type_contains_ghost(hir, row.first, depth + 1) {
+                return true
+            }
+            if row.second != HIR_NONE && row.second != tid && hir_type_contains_ghost(hir, row.second, depth + 1) {
+                return true
+            }
+        }
         let mut i: i64 = 0
         while i < hir_i64(row.extra_len) {
             let et = hir.pool.extra_at(row.extra_start + hir_u32(i))
