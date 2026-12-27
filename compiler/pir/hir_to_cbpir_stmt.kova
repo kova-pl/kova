@@ -2641,6 +2641,11 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let op = hir_i64(st.data0)
         let lhs_row = ctx.hir.exprs.index_get(hir_i64(st.data1))
         let lhs_cb_ty = h2c_map_ty(ctx, lhs_row.type_id)
+        // A numeric field of a local aggregate has a fixed address and
+        // no destructor. Keep the original field place for SET/UPDATE.
+        // Computed projections still need to be evaluated before the RHS.
+        let direct_field = lhs_row.kind == HIR_EXPR_FIELD && ctx.hir.pool.is_numeric(lhs_row.type_id) &&
+            h2c_field_drop_key(ctx, st.data1) != ""
         let mut place_tag: u32 = CBPIR_XTAG_VALUE
         let mut place_val: u32 = CBPIR_NONE
         if lhs_row.kind == HIR_EXPR_LOCAL {
@@ -2668,13 +2673,17 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                shape != CBPIR_OP_SLICE_INDEX && shape != CBPIR_OP_DEREF {
                 return Err("hir_to_cbpir: unsupported assignment projection")
             }
-            let ptr_ty = h2c_mut_arg_ptr_type(mut ctx, lhs_cb_ty)?
-            let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$assign_place_")?
-            pb = tmp.1
-            let addr = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ptr_ty, r_lhs.0, 1, 0, st.span)
-            stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp.0, addr, ptr_ty, st.span))
-            let ptr = pb.emit_val(CBPIR_OP_VAR, 0, ptr_ty, tmp.0, 0, 0, st.span)
-            place_val = pb.emit_val(CBPIR_OP_DEREF, 0, lhs_cb_ty, ptr, 0, 0, st.span)
+            if direct_field {
+                place_val = r_lhs.0
+            } else {
+                let ptr_ty = h2c_mut_arg_ptr_type(mut ctx, lhs_cb_ty)?
+                let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$assign_place_")?
+                pb = tmp.1
+                let addr = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ptr_ty, r_lhs.0, 1, 0, st.span)
+                stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp.0, addr, ptr_ty, st.span))
+                let ptr = pb.emit_val(CBPIR_OP_VAR, 0, ptr_ty, tmp.0, 0, 0, st.span)
+                place_val = pb.emit_val(CBPIR_OP_DEREF, 0, lhs_cb_ty, ptr, 0, 0, st.span)
+            }
         }
         let r_rhs = h2c_lower_expr_with_expected(mut ctx, pb, st.data2, lhs_row.type_id)?
         let mut rhs_id = r_rhs.0
@@ -2683,9 +2692,9 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, rhs_id, 0, 0, st.span))
             return Ok(pb)
         }
-        let settle = op == H2C_TOK_EQ && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
+        let settle = op == H2C_TOK_EQ && !direct_field && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
             h2c_has_drop_glue_stmt(ctx, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
-        if place_tag == CBPIR_XTAG_VALUE || settle {
+        if (place_tag == CBPIR_XTAG_VALUE && !direct_field) || settle {
             let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$assign_rhs_")?
             pb = tmp.1
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp.0, rhs_id, lhs_cb_ty, st.span))

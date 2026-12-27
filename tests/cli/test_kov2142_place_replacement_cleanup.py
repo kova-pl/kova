@@ -431,6 +431,7 @@ class Replacement(unittest.TestCase):
             let mut a = [Tracked { id: 1 }]
             a[index()] = replacement(2)
             let mut w = Inner { value: Tracked { id: 1 } }
+            w.value.id = w.value.id + 1
             w.value = fail_value() catch { return 0 }
             return 0
         }
