@@ -1788,6 +1788,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_pal_io_fswatch_tests
         kova_rt_http_tls_tests
         kova_rt_select_cancel
+        kova_kov1997_goosedb_numeric_perf
+        kova_kov2025_dev_ci_release_matrix
+        kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
