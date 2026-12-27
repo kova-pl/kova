@@ -1238,12 +1238,34 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         llvm::Type* arr_ty = types_.get_type(ins.type_id, err);
         if (!arr_ty || !arr_ty->isArrayTy()) { err = "cbpir: expected array type"; return false; }
         auto* aty = llvm::cast<llvm::ArrayType>(arr_ty);
+        const auto* at_raw = types_.raw_type(ins.type_id);
+        if (!at_raw || !types_.raw_type(at_raw->first)) { err = "cbpir: invalid array element type"; return false; }
+        const bool unit = types_.is_void(at_raw->first);
+        auto element = [&](const TaggedArg& arg, PirVal& val) {
+            if (arg.tag != CBPIR_XTAG_VALUE || arg.payload == CBPIR_NONE) {
+                err = "cbpir: missing array element";
+                return false;
+            }
+            if (!eval_val(fctx, arg.payload, val, err)) return false;
+            if (unit) {
+                uint32_t id = arg.payload;
+                if (id < fctx.result_to_inst.size() && fctx.result_to_inst[id] != CBPIR_NONE) id = fctx.result_to_inst[id];
+                if (id >= fctx.pod->insts_len) { err = "cbpir: invalid void operand"; return false; }
+                const auto& src = view_.insts[fctx.pod->insts_start + id];
+                if (val.v || (src.opcode != CBPIR_OP_VOID_VAL && src.type_id != at_raw->first)) {
+                    err = "cbpir: expected void array element";
+                    return false;
+                }
+                val.v = builder_.getInt8(0);
+            }
+            if (!val.v) { err = "cbpir: missing array element"; return false; }
+            return true;
+        };
         if (ins.opcode == CBPIR_OP_ARRAY_REPEAT) {
             PirVal val{};
-            if (targs.size() >= 2u && !eval_val(fctx, targs[1].payload, val, err)) return false;
-            if (!val.v) { err = "cbpir: ARRAY_REPEAT missing element value"; return false; }
-            const auto* at_raw = types_.raw_type(ins.type_id);
-            if (at_raw && at_raw->first != CBPIR_NONE) {
+            if (targs.size() != 2u) { err = "cbpir: ARRAY_REPEAT missing element value"; return false; }
+            if (!element(targs[1], val)) return false;
+            if (!unit) {
                 PirVal coerced{};
                 if (!coerce_val(fctx, val, at_raw->first, coerced, err)) return false;
                 val = coerced;
@@ -1303,8 +1325,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         bool all_const = true;
         for (size_t i = 1u; i < targs.size() && evals.size() < aty->getNumElements(); ++i) {
             PirVal ev{};
-            if (!eval_val(fctx, targs[i].payload, ev, err)) return false;
-            if (!ev.v) { err = "cbpir: missing array element"; return false; }
+            if (!element(targs[i], ev)) return false;
             if (ev.v->getType() != aty->getElementType()) {
                 err = "cbpir: ARRAY_LIT element type mismatch";
                 return false;

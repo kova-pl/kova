@@ -1,6 +1,7 @@
 """KOV-2070 aggregate construction, ownership transfer and emitted IR."""
 import os
 from pathlib import Path
+import platform
 import re
 import struct
 import subprocess
@@ -60,6 +61,16 @@ fn main() {
         Ok(_w) => { print_i64(888) },
         Err(n) => { print_i64(n) },
     }
+}
+"""
+
+VOID_ARRAY = """package app
+fn effect(n: i64) { print_i64(n) }
+fn main() {
+    let xs: [3]void = [effect(1), void, effect(2)]
+    print_i64(xs.len())
+    let ys: [2]void = [effect(4); 2]
+    print_i64(ys.len())
 }
 """
 
@@ -139,6 +150,14 @@ class AggregateConstruction(unittest.TestCase):
                 with self.subTest(case=name, mode=mode):
                     output = self.invoke(source, "run", mode)
                     self.assertEqual(output.split(), list(map(str, trace)))
+
+    def test_void_array(self):
+        modes = [("--backend=llvm", "-O0"), ("--backend=llvm", "--release")]
+        if sys.platform == "darwin" and platform.machine() == "arm64":
+            modes.append(("--backend=direct-strict",))
+        for mode in modes:
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(VOID_ARRAY, "run", *mode).split(), ["1", "2", "3", "4", "2"])
 
     def test_builder_storage(self):
         src = """package app
