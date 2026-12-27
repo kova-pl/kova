@@ -185,7 +185,7 @@ fn assign_place_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
     return HIR_NONE
 }
 
-fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
+fn analyze_assign_place(hir: TypedHir, st: FnCheckState, eid: ExprId) -> AssignPlaceInfo {
     if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() {
         return assign_place_ok_no_capture()
     }
@@ -199,7 +199,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
             return assign_place_ok_no_capture()
         }
         let loc = hir.locals.index_get(hir_i64(ex.data0))
-        if !loc.is_mut {
+        if !loc.is_mut && !owned_mut_slot(st, ex.data0) {
             return assign_place_err("cannot assign to immutable `" + hir.pool.sym_text(loc.name_sym) + "`; help: add 'mut' to binding")
         }
         return AssignPlaceInfo {
@@ -232,7 +232,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
         if inner.kind == HIR_EXPR_ERROR || inner.type_id == HIR_TID_ERROR {
             return assign_place_ok_no_capture()
         }
-        let inner_place = analyze_assign_place(hir, inner_id)
+        let inner_place = analyze_assign_place(hir, st, inner_id)
         let irow = hir.pool.type_row(inner.type_id)
         if irow.kind == HIR_TY_PTR_MUT || irow.kind == HIR_TY_PTR || irow.kind == HIR_TY_REF {
             return step_deref_place(inner_place, irow)
@@ -256,7 +256,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
         if recv.kind == HIR_EXPR_ERROR || recv.type_id == HIR_TID_ERROR {
             return assign_place_ok_no_capture()
         }
-        let recv_place = analyze_assign_place(hir, recv_id)
+        let recv_place = analyze_assign_place(hir, st, recv_id)
         let (_inner_ty, _crossed, after_deref) = apply_assign_deref_chain(hir, recv_place, recv.type_id)
         return after_deref
     }
@@ -276,7 +276,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
             }
             return assign_place_ok_no_capture()
         }
-        let base_place = analyze_assign_place(hir, base_id)
+        let base_place = analyze_assign_place(hir, st, base_id)
         let (target_ty, _crossed, cur_place) = apply_assign_deref_chain(hir, base_place, base.type_id)
         if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
             return AssignPlaceInfo {
@@ -1047,15 +1047,15 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         } else if !st1.in_ghost && targets_ghost {
             hir.diags.error("E0988", sn.span, "cannot assign to @ghost state outside a ghost block")
         }
-        // Validate projected assignment place writability and upgrade outer local captures by LocalId.
-        let place = analyze_assign_place(hir, lhs_e)
+        // Validate projected assignment place writability and discover outer locals.
+        let place = analyze_assign_place(hir, st1, lhs_e)
         let mut assigned_outer_capture = false
         if !place.writable {
             hir.diags.error("E0203", sn.span, place.diag_msg)
         } else if place.capture_local_id != HIR_NONE {
             if let Some(ent) = lookup_scope_entry_by_local_id(st1, place.capture_local_id) {
                 if ent.closure_level < st1.closure_level {
-                    st1.record_capture(hir, ent, true, false)
+                    st1.record_capture(hir, ent)
                     assigned_outer_capture = true
                 }
             }

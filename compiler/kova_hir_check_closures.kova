@@ -31,6 +31,8 @@ pub struct ClosureCaptureFrame {
     pub is_move: bool,
     pub is_mut_kw: bool,
     pub captures: DomainVec[HirCapture],
+    pub places: DomainVec[HirCapturePlace],
+    pub owner: DefId,
     pub called_fns: DomainVec[DefId],
     pub has_mut_capture: bool,
     pub consumes_unique: bool,
@@ -242,56 +244,36 @@ impl FnCheckState {
         return false
     }
 
-    pub fn record_capture(self, hir: TypedHir, entry: ScopeEntry, by_mut: bool, is_consumed: bool) -> void {
+    pub fn record_capture(self, hir: TypedHir, entry: ScopeEntry) -> void {
         if self.closure_frames.len() == 0 { return }
         if entry.closure_level >= self.closure_level { return }
         // Each enclosing closure must carry the local to the point where
         // the nested closure constructs its environment.
         let mut level = entry.closure_level
         while level < self.closure_frames.len() {
-            self.record_frame_capture(hir, entry, by_mut, is_consumed, level)
+            self.record_frame_capture(hir, entry, level)
             level += 1
         }
     }
 
-    fn record_frame_capture(self, hir: TypedHir, entry: ScopeEntry, by_mut: bool,
-                            is_consumed: bool, top_idx: i64) -> void {
+    fn record_frame_capture(self, hir: TypedHir, entry: ScopeEntry, top_idx: i64) -> void {
         let mut frame = self.closure_frames.index_get(top_idx)
         let loc = hir.locals.index_get(hir_i64(entry.local_id))
         let is_linear = loc.is_unique || hir_is_once_fn_local(hir, entry.local_id)
-        let consumed_linear = is_consumed && is_linear
         if loc.is_effects_of_cb {
             frame.captures_effects_of_cb = true
         }
-        if by_mut { frame.has_mut_capture = true }
-        if consumed_linear { frame.consumes_unique = true }
-        // Check if already captured
-        let mut i: i64 = 0
-        while i < frame.captures.len() {
-            let mut c = frame.captures.index_get(i)
-            if c.local_id == entry.local_id {
-                if by_mut { c.by_mut = true }
-                if is_linear { c.is_unique = true }
-                if consumed_linear {
-                    c.is_consumed = true
-                    c.by_move = true
-                }
-                let mut cs = frame.captures
-                cs.index_set(i, c)
-                let mut fs = self.closure_frames
-                fs.index_set(top_idx, frame)
-                return
-            }
-            i += 1
+        for i in 0..frame.captures.len() {
+            if frame.captures.index_get(i).local_id == entry.local_id { return }
         }
         frame.captures.push(HirCapture {
             local_id: entry.local_id,
             name_sym: loc.name_sym,
             type_id: loc.type_id,
-            by_move: frame.is_move || consumed_linear,
-            by_mut: by_mut || frame.is_mut_kw,
+            by_move: frame.is_move,
+            by_mut: false,
             is_unique: is_linear,
-            is_consumed: consumed_linear,
+            is_consumed: false,
             mode: HIR_CAPTURE_READ,
             copy_capability: hir_copy_capability_in_fn(hir, self.fn_def_id, loc.type_id),
             env_type_id: loc.type_id,
@@ -1425,24 +1407,126 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
     return HIR_NONE
 }
 
-fn mark_frame_capture_consumed(hir: TypedHir, mut frame: ClosureCaptureFrame, lid: LocalId) -> ClosureCaptureFrame {
-    if lid == HIR_NONE || !hir_is_linear_local(hir, lid) {
-        return frame
+pub fn owned_mut_slot(st: FnCheckState, lid: LocalId) -> bool {
+    if st.closure_frames.len() == 0 { return false }
+    let frame = st.closure_frames.index_get(st.closure_frames.len() - 1)
+    if !frame.is_move || !frame.is_mut_kw { return false }
+    for i in 0..frame.captures.len() {
+        if frame.captures.index_get(i).local_id == lid { return true }
     }
-    let mut i: i64 = 0
-    while i < frame.captures.len() {
-        let mut c = frame.captures.index_get(i)
-        if c.local_id == lid {
-            c.is_unique = true
-            c.is_consumed = true
-            c.by_move = true
-            let mut cs = frame.captures
-            cs.index_set(i, c)
-            frame.consumes_unique = true
-            return frame
+    return false
+}
+
+fn same_capture_path(hir: TypedHir, a: HirCapturePlace, b: HirCapturePlace) -> bool {
+    if a.local_id != b.local_id || a.step_len != b.step_len { return false }
+    for i in 0..hir_i64(a.step_len) {
+        let x = hir.capture_steps.index_get(hir_i64(a.step_start) + i)
+        let y = hir.capture_steps.index_get(hir_i64(b.step_start) + i)
+        if x.kind != y.kind || x.sym_or_local != y.sym_or_local || x.const_idx != y.const_idx ||
+           x.has_start != y.has_start || x.start_idx != y.start_idx ||
+           x.has_end != y.has_end || x.end_idx != y.end_idx { return false }
+    }
+    return true
+}
+
+fn collect_capture_use(hir: TypedHir, frame: ClosureCaptureFrame, place: HirCapturePlace) {
+    let mut places = frame.places
+    for i in 0..places.len() {
+        let mut old = places.index_get(i)
+        if same_capture_path(hir, old, place) {
+            if (old.uses | place.uses) != old.uses && place.uses != HIR_CAPTURE_USE_READ {
+                old.span = place.span
+            }
+            old.uses = old.uses | place.uses
+            old.imprecise = old.imprecise || place.imprecise
+            places.index_set(i, old)
+            return
         }
-        i += 1
     }
+    places.push(place)
+}
+
+fn capture_root_use(hir: TypedHir, frame: ClosureCaptureFrame, lid: LocalId, uses: u8, span: AstSpan) {
+    if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return }
+    collect_capture_use(hir, frame, HirCapturePlace {
+        local_id: lid, type_id: hir.locals.index_get(hir_i64(lid)).type_id,
+        step_start: 0, step_len: 0, uses: uses, mode: HIR_CAPTURE_READ, imprecise: false, span: span,
+    })
+}
+
+fn capture_access(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId, write: bool, consume: bool) -> bool {
+    let start = hir.capture_steps.len()
+    let lid = extract_place_path(hir, eid, hir.capture_steps)
+    if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return false }
+    for i in 0..frame.captures.len() {
+        let cap = frame.captures.index_get(i)
+        if cap.local_id != lid { continue }
+        let e = hir.exprs.index_get(hir_i64(eid))
+        let linear = if start == hir.capture_steps.len() {
+            cap.is_unique || cap.copy_capability == HIR_COPY_UNKNOWN
+        } else {
+            hir.pool.is_unique(e.type_id) || hir_is_once_fn_type(hir, e.type_id) ||
+                hir_copy_capability_in_fn(hir, frame.owner, e.type_id) == HIR_COPY_UNKNOWN
+        }
+        let mut uncertain = e.kind == HIR_EXPR_FIELD_OP && find_proj_id_for_expr(hir, e.data0) == HIR_NONE
+        for j in start..hir.capture_steps.len() {
+            let step = hir.capture_steps.index_get(j)
+            if step.kind == PROJ_INDEX_DYNAMIC || step.kind == PROJ_INDEX_LOCAL ||
+               (step.kind == PROJ_SUBSLICE && (!step.has_start || !step.has_end)) { uncertain = true }
+        }
+        collect_capture_use(hir, frame, HirCapturePlace {
+            local_id: lid, type_id: e.type_id, step_start: hir_u32(start),
+            step_len: hir_u32(hir.capture_steps.len() - start),
+            uses: if write { HIR_CAPTURE_USE_WRITE } else if consume && linear { HIR_CAPTURE_USE_CONSUME } else { HIR_CAPTURE_USE_READ },
+            mode: HIR_CAPTURE_READ, imprecise: uncertain, span: e.span,
+        })
+        return true
+    }
+    return false
+}
+
+fn finalize_capture_authorization(hir: TypedHir, mut frame: ClosureCaptureFrame) -> ClosureCaptureFrame {
+    let mut captures = frame.captures
+    for i in 0..captures.len() {
+        let mut c = captures.index_get(i)
+        c.place_start = hir_u32(hir.capture_places.len())
+        for j in 0..frame.places.len() {
+            let mut p = frame.places.index_get(j)
+            if p.local_id != c.local_id { continue }
+            let writes = (p.uses & HIR_CAPTURE_USE_WRITE) != 0
+            let consumes = (p.uses & HIR_CAPTURE_USE_CONSUME) != 0
+            if writes && !frame.is_mut_kw {
+                hir.diags.error("E0961", p.span, "cannot mutate captured `" + hir.pool.sym_text(c.name_sym) +
+                    "` without explicit `mut ||` or `move mut ||`")
+            }
+            if consumes && !frame.is_move {
+                hir.diags.error("E0960", p.span, "cannot consume borrowed capture `" + hir.pool.sym_text(c.name_sym) +
+                    "`; use `move ||` to transfer ownership explicitly")
+            }
+            c.by_mut = c.by_mut || (writes && frame.is_mut_kw)
+            c.is_consumed = c.is_consumed || (consumes && frame.is_move)
+            p.mode = if consumes && frame.is_move { HIR_CAPTURE_CONSUME }
+                else if frame.is_move && writes && frame.is_mut_kw { HIR_CAPTURE_MOVE_MUT }
+                else if frame.is_move { HIR_CAPTURE_MOVE }
+                else if writes && frame.is_mut_kw { HIR_CAPTURE_MUT }
+                else { HIR_CAPTURE_READ }
+            if c.place_len == 0 { c.span = p.span }
+            hir.capture_places.push(p)
+            c.place_len += 1
+        }
+        if c.place_len == 0 {
+            hir.capture_places.push(HirCapturePlace {
+                local_id: c.local_id, type_id: c.type_id, step_start: 0, step_len: 0,
+                uses: HIR_CAPTURE_USE_READ, mode: if c.by_move { HIR_CAPTURE_MOVE } else { HIR_CAPTURE_READ },
+                imprecise: true, span: c.span,
+            })
+            c.place_len = 1
+        }
+        frame.has_mut_capture = frame.has_mut_capture || c.by_mut
+        frame.consumes_unique = frame.consumes_unique || c.is_consumed
+        captures.index_set(i, c)
+    }
+    frame.places.destroy()
     return frame
 }
 
@@ -1475,19 +1559,19 @@ fn capture_place_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
     return HIR_NONE
 }
 
-fn mark_frame_capture_mut(mut frame: ClosureCaptureFrame, lid: LocalId) -> ClosureCaptureFrame {
-    if lid == HIR_NONE { return frame }
-    let mut i: i64 = 0
-    while i < frame.captures.len() {
-        let mut c = frame.captures.index_get(i)
-        if c.local_id == lid {
-            c.by_mut = true
-            let mut cs = frame.captures
-            cs.index_set(i, c)
-            frame.has_mut_capture = true
-            return frame
-        }
-        i += 1
+// Index operands are evaluated independently. The base is already represented
+// by the full path and must not acquire a synthetic whole-root shared loan.
+fn analyze_capture_indices(hir: TypedHir, mut frame: ClosureCaptureFrame, eid: ExprId) -> ClosureCaptureFrame {
+    let mut cur = eid
+    while cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind == HIR_EXPR_INDEX {
+            frame = analyze_closure_body_expr(hir, frame, e.data1, false)
+            if (e.flags & HIR_EFLAG_SUBSLICE) != 0 { frame = analyze_closure_body_expr(hir, frame, e.data2, false) }
+            cur = e.data0
+        } else if e.kind == HIR_EXPR_FIELD { cur = e.data0 }
+        else if e.kind == HIR_EXPR_UNARY { cur = e.data1 }
+        else { break }
     }
     return frame
 }
@@ -1497,11 +1581,13 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     let e = hir.exprs.index_get(hir_i64(expr_id))
 
     if e.kind == HIR_EXPR_LOCAL {
-        let is_consuming = consume_value || (e.flags & HIR_EFLAG_MOVE) != 0
-        if is_consuming {
-            frame = mark_frame_capture_consumed(hir, frame, e.data0)
-        }
+        let _ = capture_access(hir, frame, expr_id, false, consume_value || (e.flags & HIR_EFLAG_MOVE) != 0)
         return frame
+    }
+
+    if (e.kind == HIR_EXPR_INDEX || (e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR)) &&
+       capture_access(hir, frame, expr_id, false, consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) {
+        return analyze_capture_indices(hir, frame, expr_id)
     }
 
     if e.kind == HIR_EXPR_UNARY {
@@ -1565,6 +1651,9 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                 if is_ctx { frame.is_impure = true }
             }
         }
+        if capture_access(hir, frame, expr_id, false, consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) {
+            return analyze_capture_indices(hir, frame, expr_id)
+        }
         let is_unique_field_move = (consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) && hir.pool.is_unique(e.type_id)
         return analyze_closure_body_expr(hir, frame, e.data0, is_unique_field_move)
     }
@@ -1627,11 +1716,15 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
             let mut i: i64 = 0
             while i < hir_i64(ci.capture_len) {
                 let icap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
-                if icap.by_move || icap.is_consumed {
-                    frame = mark_frame_capture_consumed(hir, frame, icap.local_id)
-                }
-                if icap.by_mut {
-                    frame = mark_frame_capture_mut(frame, icap.local_id)
+                if icap.by_move {
+                    let transfer = icap.is_unique || icap.copy_capability == HIR_COPY_UNKNOWN
+                    capture_root_use(hir, frame, icap.local_id, if transfer { HIR_CAPTURE_USE_CONSUME } else { HIR_CAPTURE_USE_READ }, e.span)
+                } else {
+                    for j in 0..hir_i64(icap.place_len) {
+                        let mut p = hir.capture_places.index_get(hir_i64(icap.place_start) + j)
+                        p.span = e.span
+                        collect_capture_use(hir, frame, p)
+                    }
                 }
                 i += 1
             }
@@ -1641,10 +1734,10 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
 
     if e.kind == HIR_EXPR_FIELD_OP {
         let fop = e.data3
-        if fop == HIR_FOP_SET || fop == HIR_FOP_WRITE || fop == HIR_FOP_BORROW_MUT {
-            frame = mark_frame_capture_mut(frame, capture_place_root_local(hir, e.data1))
-        }
-        frame = analyze_closure_body_expr(hir, frame, e.data1, false)
+        let writes = fop == HIR_FOP_SET || fop == HIR_FOP_WRITE || fop == HIR_FOP_BORROW_MUT
+        if capture_access(hir, frame, expr_id, writes, false) {
+            frame = analyze_capture_indices(hir, frame, e.data1)
+        } else { frame = analyze_closure_body_expr(hir, frame, e.data1, false) }
         if e.data2 != HIR_NONE {
             frame = analyze_closure_body_expr(hir, frame, e.data2, fop == HIR_FOP_SET)
         }
@@ -1776,7 +1869,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                     let auto_deref_raw_ptr = !is_mut && is_mut_self && ae.type_id != HIR_NONE &&
                         (hir.pool.type_row(ae.type_id).kind == HIR_TY_PTR || hir.pool.type_row(ae.type_id).kind == HIR_TY_PTR_MUT)
                     if !auto_deref_raw_ptr {
-                        frame = mark_frame_capture_mut(frame, capture_place_root_local(hir, ae_id))
+                        let _ = capture_access(hir, frame, ae_id, true, false)
                     }
                 }
                 frame = analyze_closure_body_expr(hir, frame, ae_id, consumes_arg)
@@ -1791,21 +1884,14 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
         if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
             let ce = hir.exprs.index_get(hir_i64(e.data0))
             callee_ty = ce.type_id
-            if ce.kind == HIR_EXPR_LOCAL {
-                if hir_is_once_fn_local(hir, ce.data0) {
-                    frame = mark_frame_capture_consumed(hir, frame, ce.data0)
-                }
-            } else {
-                let ce_is_once = hir_is_once_fn_type(hir, ce.type_id)
-                frame = analyze_closure_body_expr(hir, frame, e.data0, ce_is_once)
-            }
-        } else if e.data3 != HIR_NONE {
-            if hir_i64(e.data3) < hir.locals.len() {
-                callee_ty = hir.locals.index_get(hir_i64(e.data3)).type_id
-            }
-            if hir_is_once_fn_local(hir, e.data3) {
-                frame = mark_frame_capture_consumed(hir, frame, e.data3)
-            }
+            let exclusive = (hir.pool.type_row(ce.type_id).tag_bits & HIR_FN_KIND_MUT_FN) != 0
+            if exclusive { let _ = capture_access(hir, frame, e.data0, true, false) }
+            frame = analyze_closure_body_expr(hir, frame, e.data0, hir_is_once_fn_type(hir, ce.type_id))
+        } else if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.locals.len() {
+            callee_ty = hir.locals.index_get(hir_i64(e.data3)).type_id
+            let exclusive = (hir.pool.type_row(callee_ty).tag_bits & HIR_FN_KIND_MUT_FN) != 0
+            capture_root_use(hir, frame, e.data3, if hir_is_once_fn_local(hir, e.data3) { HIR_CAPTURE_USE_CONSUME }
+                else if exclusive { HIR_CAPTURE_USE_WRITE } else { HIR_CAPTURE_USE_READ }, e.span)
         }
         let callee_is_callable = callee_ty != HIR_NONE && hir.pool.is_callable(callee_ty)
         let crow = if callee_is_callable { hir.pool.type_row(callee_ty) } else { hir.pool.type_row(HIR_TID_VOID) }
@@ -1821,7 +1907,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                 let ae = hir.exprs.index_get(hir_i64(ae_id))
                 let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
                 if is_mut {
-                    frame = mark_frame_capture_mut(frame, capture_place_root_local(hir, ae_id))
+                    let _ = capture_access(hir, frame, ae_id, true, false)
                 }
                 let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
                 let mut param_is_once = false
@@ -1906,7 +1992,7 @@ fn analyze_closure_body_block(hir: TypedHir, mut frame: ClosureCaptureFrame, blo
                 }
             } else if st.kind == HIR_STMT_ASSIGN {
                 let root_lid = capture_place_root_local(hir, st.data1)
-                frame = mark_frame_capture_mut(frame, root_lid)
+                let _ = capture_access(hir, frame, st.data1, true, false)
                 if root_lid == HIR_NONE && st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
                     let mut lhs_cur = st.data1
                     let mut lhs_d: i64 = 0
@@ -1940,7 +2026,7 @@ fn analyze_closure_body_block(hir: TypedHir, mut frame: ClosureCaptureFrame, blo
                 frame = analyze_closure_body_expr(hir, frame, st.data0, false)
             } else if st.kind == HIR_STMT_DROP {
                 if st.data0 != HIR_NONE {
-                    frame = mark_frame_capture_consumed(hir, frame, st.data0)
+                    capture_root_use(hir, frame, st.data0, HIR_CAPTURE_USE_CONSUME, st.span)
                 }
             }
         }
@@ -2124,7 +2210,9 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         is_mut_kw: is_mut_kw,
         captures: DomainVec[HirCapture].with_capacity(4),
         called_fns: DomainVec[DefId].with_capacity(4),
-        has_mut_capture: is_mut_kw,
+        places: DomainVec[HirCapturePlace].with_capacity(4),
+        owner: st.fn_def_id,
+        has_mut_capture: false,
         consumes_unique: false,
         may_suspend: false,
         is_impure: false,
@@ -2271,6 +2359,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     // Analyze checked closure body for consuming uses of captured linear values
     // before finalizing capture ownership and invocation mode.
     frame = analyze_closure_body_expr(hir, frame, body_e, true)
+    frame = finalize_capture_authorization(hir, frame)
 
     // Orthogonal C1 closure classification:
     // 1. Capture mode
@@ -2292,10 +2381,6 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         let is_linear = c.is_unique || hir_is_linear_local(hir, c.local_id)
         if is_linear && !c.is_unique {
             c.is_unique = true
-        }
-        if c.is_consumed && is_linear {
-            c.by_move = true
-            frame.consumes_unique = true
         }
         c.mode = if c.is_consumed { HIR_CAPTURE_CONSUME }
             else if c.by_move && c.by_mut { HIR_CAPTURE_MOVE_MUT }
@@ -2320,9 +2405,9 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     }
     let exp_is_once = (exp_fn_kind & HIR_FN_KIND_ONCE_FN) != 0
     let exp_is_mut = (exp_fn_kind & HIR_FN_KIND_MUT_FN) != 0
-    let invoke_mode: u8 = if exp_is_once || (has_owned_unique && frame.consumes_unique) {
+    let invoke_mode: u8 = if exp_is_once || frame.consumes_unique {
         HIR_INVOKE_ONCE
-    } else if frame.has_mut_capture || exp_is_mut {
+    } else if frame.has_mut_capture || frame.is_mut_kw || exp_is_mut {
         HIR_INVOKE_EXCLUSIVE
     } else {
         HIR_INVOKE_SHARED
