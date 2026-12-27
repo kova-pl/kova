@@ -8,11 +8,11 @@ package kov2039_strict_numeric
 // `a * b + c` into an FMA, and strict IEEE-754 identity/ordering must treat
 // NaN as unordered for every one of `==`, `!=`, `<`, `<=`, `>`, `>=`.
 //
-// The extern declarations keep the fixture import-free so that the strict
-// direct backend (which rejects `std/` globals) can still build it.
+// The argv and FMA runtime calls also exercise the Direct fallback policy.
 
 extern "C" fn keel_argc() -> i64
 extern "C" fn keel_argv(index: i64) -> String
+extern "C" fn strtoll(text: String, end: *mut *mut u8, base: i32) -> i64
 extern "C" fn keel_math_fma(a: f64, b: f64, c: f64) -> f64
 extern "C" fn keel_math_fmaf(a: f32, b: f32, c: f32) -> f32
 
@@ -21,6 +21,19 @@ fn arg(index: i64) -> String {
         return unsafe { keel_argv(index) }
     }
     return ""
+}
+
+fn operand(index: i64) -> i64 {
+    assert_msg(unsafe { keel_argc() } > index, "expected a numeric operand")
+    return unsafe { strtoll(arg(index), ptr.from_addr[*mut *mut u8](0), 10) }
+}
+
+fn f64_operand(index: i64) -> f64 {
+    return builtin.bitcast[f64](operand(index))
+}
+
+fn f32_operand(index: i64) -> f32 {
+    return builtin.bitcast[f32](builtin.truncate[u32](operand(index)))
 }
 
 fn f64_bits(value: f64) -> i64 {
@@ -60,28 +73,20 @@ fn zero_class() -> i64 {
     return status
 }
 
-fn separate_f64() -> i64 {
-    let a: f64 = 1.0000000000000002
-    let b: f64 = 0.9999999999999998
-    return f64_bits(a * b + -1.0)
+fn separate_f64(a: f64, b: f64, c: f64) -> i64 {
+    return f64_bits(a * b + c)
 }
 
-fn separate_f32() -> i64 {
-    let a: f32 = 1.0000001192092896
-    let b: f32 = 0.9999998807907104
-    return f32_bits(a * b + -1.0)
+fn separate_f32(a: f32, b: f32, c: f32) -> i64 {
+    return f32_bits(a * b + c)
 }
 
-fn fused_f64() -> i64 {
-    let a: f64 = 1.0000000000000002
-    let b: f64 = 0.9999999999999998
-    return f64_bits(unsafe { keel_math_fma(a, b, -1.0) })
+fn fused_f64(a: f64, b: f64, c: f64) -> i64 {
+    return f64_bits(unsafe { keel_math_fma(a, b, c) })
 }
 
-fn fused_f32() -> i64 {
-    let a: f32 = 1.0000001192092896
-    let b: f32 = 0.9999998807907104
-    return f32_bits(unsafe { keel_math_fmaf(a, b, -1.0) })
+fn fused_f32(a: f32, b: f32, c: f32) -> i64 {
+    return f32_bits(unsafe { keel_math_fmaf(a, b, c) })
 }
 
 fn bounded_values() -> i64 {
@@ -145,10 +150,10 @@ fn infinity_values() -> i64 {
 fn run(selector: String) -> i64 {
     if selector == "nan_class" { return nan_class() }
     if selector == "zero_class" { return zero_class() }
-    if selector == "separate_f64" { return separate_f64() }
-    if selector == "separate_f32" { return separate_f32() }
-    if selector == "fused_f64" { return fused_f64() }
-    if selector == "fused_f32" { return fused_f32() }
+    if selector == "separate_f64" { return separate_f64(f64_operand(2), f64_operand(3), f64_operand(4)) }
+    if selector == "separate_f32" { return separate_f32(f32_operand(2), f32_operand(3), f32_operand(4)) }
+    if selector == "fused_f64" { return fused_f64(f64_operand(2), f64_operand(3), f64_operand(4)) }
+    if selector == "fused_f32" { return fused_f32(f32_operand(2), f32_operand(3), f32_operand(4)) }
     if selector == "f64_neg_zero_bits" { return f64_bits(-0.0) }
     if selector == "f64_pos_zero_bits" { return f64_bits(0.0) }
     if selector == "f32_neg_zero_bits" { return f32_bits(-0.0) }
@@ -166,32 +171,32 @@ fn run(selector: String) -> i64 {
     if selector == "div_rem_values" { return div_rem_values() }
     if selector == "short_circuit" { return short_circuit_values() }
     if selector == "trap_add" {
-        let left: i8 = 127
-        let right: i8 = 1
+        let left = builtin.truncate[i8](operand(2))
+        let right = builtin.truncate[i8](operand(3))
         let value: i8 = left + right
         return builtin.to[i64](value)
     }
     if selector == "trap_div" {
-        let left: i8 = -128
-        let right: i8 = -1
+        let left = builtin.truncate[i8](operand(2))
+        let right = builtin.truncate[i8](operand(3))
         let value: i8 = left / right
         return builtin.to[i64](value)
     }
     if selector == "trap_rem" {
-        let left: u8 = 5
-        let right: u8 = 0
+        let left = builtin.truncate[u8](operand(2))
+        let right = builtin.truncate[u8](operand(3))
         let value: u8 = left % right
         return builtin.to[i64](value)
     }
     if selector == "trap_shl" {
-        let left: u8 = 1
-        let right: u8 = 8
+        let left = builtin.truncate[u8](operand(2))
+        let right = builtin.truncate[u8](operand(3))
         let value: u8 = left << right
         return builtin.to[i64](value)
     }
     if selector == "trap_shr" {
-        let left: u64 = 1
-        let right: u64 = 64
+        let left = builtin.bitcast[u64](operand(2))
+        let right = builtin.bitcast[u64](operand(3))
         let value: u64 = left >> right
         return builtin.to[i64](value)
     }
@@ -201,8 +206,7 @@ fn run(selector: String) -> i64 {
 fn main() -> i64 {
     // Value selectors print their result because a process exit code only
     // carries 8 bits.  Trap selectors overflow/divide by zero inside `run`
-    // before this print is reached.  `print_i64` is import-free so the strict
-    // direct backend can still build the fixture.
+    // before this print is reached.
     print_i64(run(arg(1)))
     return 0
 }

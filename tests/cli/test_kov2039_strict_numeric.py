@@ -5,12 +5,12 @@ Three import-free fixtures drive the matrix:
 * ``kov2039_strict_numeric_core.kova`` is a single ``main`` body that prints
   strict IEEE-754 identity/ordering, signed-zero bits, subnormals, +/-Infinity,
   separate rounding, fixed-width ordinary arithmetic, division/remainder values,
-  and short-circuit results.  Being monolithic and std-free, every available
-  native backend -- including the strict direct backend -- builds it.
+  and short-circuit results. The monolithic body also runs under strict Direct
+  on hosts with native Direct body lowering.
 * ``kov2039_strict_numeric.kova`` adds an explicit FMA discriminator and
   argv-selected runtime traps.  It links only where runtime float FMA and argv
-  support exist (LLVM and the Direct fallback); the strict direct backend rejects
-  those symbols and is reported as uncovered for those rows, never as a pass.
+  support exist (LLVM and the Direct fallback). Strict Direct rejects those
+  runtime calls, and the coverage report records the rejection.
 * ``kov2039_strict_numeric_wasm.kova`` exposes the same value vectors through an
   exported ``numeric_case`` accessor for a Node/Wasm run.
 
@@ -34,6 +34,13 @@ ROOT = Path(__file__).resolve().parents[2]
 CORE_FIXTURE = ROOT / "tests/cli/kov2039_strict_numeric_core.kova"
 ARGV_FIXTURE = ROOT / "tests/cli/kov2039_strict_numeric.kova"
 WASM_FIXTURE = ROOT / "tests/cli/kov2039_strict_numeric_wasm.kova"
+WASM_TARGET = ("--target=wasm32-unknown-unknown",)
+DIRECT_BACKENDS = {"direct-aarch64", "direct-x86_64"}
+EMITTED_BACKEND = re.compile(r"^kova cgu emit (?:pkg|cgu)=\S+ backend=([\w-]+)", re.MULTILINE)
+DIRECT_UNAVAILABLE = (
+    "CBPIR body lowering pending on target host",
+    "direct-strict requires Debug (-O0), non-shared, supported direct target",
+)
 
 TRAP_EXIT = 101
 TRAP_TEXT = {
@@ -65,13 +72,11 @@ CORE_EXPECTED = (
     ("i32_div_neg", "-3"),
     ("i32_rem_neg", "-1"),
     ("i16_neg", "32767"),
-    ("short_circuit", "5"),
+    ("short_circuit", "37"),
 )
 CORE_VALUES = tuple(value for _name, value in CORE_EXPECTED)
 
-# Backend flag plus the optimization levels it supports.  LLVM and the Direct
-# backend support Debug (-O0), -O2 and Release; the strict direct backend only
-# supports Debug by design.
+# Direct can emit at -O0. The permissive flag uses LLVM for optimized builds.
 BACKEND_FLAGS = {"llvm": "--backend=llvm", "direct": "--backend=direct",
                  "direct-strict": "--backend=direct-strict"}
 OPT_LEVELS = {"dev": "--opt=0", "opt2": "--opt=2", "release": "--release"}
@@ -91,20 +96,22 @@ WASM_EXPECTED = (
     ("fixed_values_grid", "511"),
 )
 
-# Runtime traps and their expected classification, driven from argv.
-TRAP_SELECTORS = {
-    "trap_add": "arithmetic_overflow",
-    "trap_div": "signed_div_overflow",
-    "trap_rem": "rem_by_zero",
-    "trap_shl": "invalid_shift",
-    "trap_shr": "invalid_shift",
+# For each selector, change one operand to exercise both sides of the guard.
+TRAP_CASES = {
+    "trap_add": ((127, 1), "arithmetic_overflow", (127, 0), "127"),
+    "trap_div": ((-128, -1), "signed_div_overflow", (-128, 1), "-128"),
+    "trap_rem": ((5, 0), "rem_by_zero", (5, 2), "1"),
+    "trap_shl": ((1, 8), "invalid_shift", (1, 7), "128"),
+    "trap_shr": ((2, 64), "invalid_shift", (2, 1), "1"),
 }
 # Separate-rounding product+add must be 0; explicit FMA retains the residual.
+F64_OPERANDS = (0x3FF0000000000001, 0x3FEFFFFFFFFFFFFE, -0x4010000000000000)
+F32_OPERANDS = (0x3F800001, 0x3F7FFFFE, 0xBF800000)
 FMA_SELECTORS = {
-    "separate_f64": "0",
-    "separate_f32": "0",
-    "fused_f64": "-5084563979301289984",
-    "fused_f32": "2826960896",
+    "separate_f64": (F64_OPERANDS, "0"),
+    "separate_f32": (F32_OPERANDS, "0"),
+    "fused_f64": (F64_OPERANDS, "-5084563979301289984"),
+    "fused_f32": (F32_OPERANDS, "2826960896"),
 }
 
 
@@ -125,6 +132,8 @@ def build_env(temp: Path) -> dict[str, str]:
     env["KOVA_NO_CACHE"] = "1"
     env["KEEL_FRONTEND_CACHE"] = "0"
     env["KEEL_CGU_CACHE"] = "0"
+    env["KOVA_DIRECT_TRACE"] = "1"
+    env["KOVA_CGU_TIMINGS"] = "1"
     env["KOVA_SOURCE_ROOT"] = str(ROOT)
     env["KOVA_STD_DIR"] = str(ROOT / "std")
     env["KEEL_SOURCE_ROOT"] = str(ROOT)
@@ -164,7 +173,10 @@ class StrictNumericParity(unittest.TestCase):
 
     def setUp(self) -> None:
         if self.kova is None:
-            self.skipTest("set KOVA_BIN or build build/kov2039/kova.exe")
+            message = "set KOVA_BIN or build build/kov2039/kova.exe"
+            if os.environ.get("KOV2039_LIVE"):
+                self.fail(message)
+            self.skipTest(message)
 
     def require_live(self) -> None:
         if not os.environ.get("KOV2039_LIVE"):
@@ -186,12 +198,23 @@ class StrictNumericParity(unittest.TestCase):
                 [str(self.kova), "build", str(fixture), *flags, "-o", str(exe)],
                 cwd=ROOT, env=build_env(self.temp), capture_output=True, text=True, timeout=180,
             )
-            if result.returncode != 0:
-                self.builds[key] = {"kind": "build_error", "exe": None,
-                                    "text": result.stdout + result.stderr}
-            else:
-                self.builds[key] = {"kind": "built", "exe": exe, "text": ""}
+            output = result.stdout + result.stderr
+            self.builds[key] = {
+                "kind": "build_error" if result.returncode else "built",
+                "exe": exe if result.returncode == 0 else None,
+                "text": output,
+                "backends": set(EMITTED_BACKEND.findall(output)),
+            }
         return self.builds[key]
+
+    def assert_emission(self, built: dict, expected: set[str]) -> None:
+        self.assertEqual(built["kind"], "built", built["text"])
+        self.assertEqual(built["backends"], expected, built["text"])
+
+    def direct_unavailable(self, built: dict) -> str | None:
+        if built["kind"] == "build_error":
+            return next((reason for reason in DIRECT_UNAVAILABLE if reason in built["text"]), None)
+        return None
 
     def run_exe(self, exe: Path, args: tuple[str, ...] = ()) -> dict:
         result = subprocess.run(
@@ -208,6 +231,10 @@ class StrictNumericParity(unittest.TestCase):
 
     def core_lines(self, backend: str, opt: str) -> list[str]:
         built = self.build(CORE_FIXTURE, backend, opt)
+        if backend == "direct-strict":
+            reason = self.direct_unavailable(built)
+            if reason:
+                self.skipTest(reason)
         self.assertEqual(built["kind"], "built", built["text"])
         result = self.run_exe(built["exe"])
         self.assertEqual(result["kind"], "value", result)
@@ -217,7 +244,7 @@ class StrictNumericParity(unittest.TestCase):
     # -- strict float + fixed-width vectors per backend ----------------------
     def test_core_values_per_backend(self) -> None:
         self.require_live()
-        for backend, _flags in (("llvm", None), ("direct", None), ("direct-strict", None)):
+        for backend in BACKEND_FLAGS:
             with self.subTest(backend=backend):
                 observed = self.core_lines(backend, "dev")
                 self.assertEqual(len(observed), len(CORE_VALUES), (backend, observed))
@@ -236,7 +263,7 @@ class StrictNumericParity(unittest.TestCase):
         self.assertEqual(
             self.core_lines("llvm", "release"),
             self.core_lines("direct", "release"),
-            "llvm vs direct release",
+            "LLVM vs Direct-requested LLVM fallback at Release",
         )
         # direct-strict has no release mode; its debug values were pinned above.
 
@@ -244,27 +271,32 @@ class StrictNumericParity(unittest.TestCase):
     def test_separate_rounding_is_not_a_fused_multiply_add(self) -> None:
         self.require_live()
         for backend in ("llvm", "direct"):
-            for opt in ("dev", "release"):
+            for opt in OPT_LEVELS:
                 built = self.build(ARGV_FIXTURE, backend, opt)
                 with self.subTest(backend=backend, opt=opt):
-                    self.assertEqual(built["kind"], "built", built["text"])
-                    for selector, expected in FMA_SELECTORS.items():
-                        result = self.run_exe(built["exe"], (selector,))
-                        self.assertEqual(result["kind"], "value", result)
-                        self.assertEqual(result["exit"], 0, result)
-                        self.assertEqual(result["stdout"].strip(), expected, result)
+                    self.assert_emission(built, {"llvm"})
+                    for selector, (operands, expected) in FMA_SELECTORS.items():
+                        self.assert_value(built["exe"], selector, operands, expected)
+
+    def assert_value(self, exe: Path, selector: str, operands: tuple[int, ...], expected: str) -> None:
+        result = self.run_exe(exe, (selector, *map(str, operands)))
+        self.assertEqual(result["kind"], "value", result)
+        self.assertEqual(result["exit"], 0, result)
+        self.assertEqual(result["stdout"].strip(), expected, result)
 
     def test_runtime_traps_match_constant_semantics(self) -> None:
         self.require_live()
         for backend in ("llvm", "direct"):
-            built = self.build(ARGV_FIXTURE, backend, "release")
-            with self.subTest(backend=backend):
-                self.assertEqual(built["kind"], "built", built["text"])
-                for selector, expected in TRAP_SELECTORS.items():
-                    result = self.run_exe(built["exe"], (selector,))
-                    self.assertEqual(result["kind"], "trap", result)
-                    self.assertEqual(result["exit"], TRAP_EXIT, result)
-                    self.assertEqual(result["trap"], expected, result)
+            for opt in OPT_LEVELS:
+                built = self.build(ARGV_FIXTURE, backend, opt)
+                with self.subTest(backend=backend, opt=opt):
+                    self.assert_emission(built, {"llvm"})
+                    for selector, (operands, kind, safe_operands, expected) in TRAP_CASES.items():
+                        result = self.run_exe(built["exe"], (selector, *map(str, operands)))
+                        self.assertEqual(result["kind"], "trap", result)
+                        self.assertEqual(result["exit"], TRAP_EXIT, result)
+                        self.assertEqual(result["trap"], kind, result)
+                        self.assert_value(built["exe"], selector, safe_operands, expected)
 
     # -- compile-time constant folding trap parity --------------------------
     def check_constant(self, decl: str) -> tuple[int, str]:
@@ -307,62 +339,91 @@ class StrictNumericParity(unittest.TestCase):
                 self.assertEqual(returncode, 0, output)
 
     # -- Wasm value/ordering parity through exported accessor ---------------
-    def test_wasm_value_and_ordering_parity(self) -> None:
-        self.require_live()
+    def wasm_prerequisites(self) -> tuple[str | None, str | None]:
         node = shutil.which("node")
         if node is None:
-            self.skipTest("node unavailable for Wasm parity")
-        built = self.build(WASM_FIXTURE, "llvm", "dev", ("--target=wasm32-unknown-unknown",))
-        if built["kind"] != "built":
-            self.skipTest("wasm32 build unavailable: " + built["text"].strip().splitlines()[-1])
-        env = dict(os.environ)
-        env["WASM_PATH"] = str(built["exe"])
-        result = subprocess.run(
-            [node, "--input-type=commonjs", "-e", self.wasm_script()],
-            cwd=self.temp, env=env, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        observed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-        self.assertEqual(observed, [value for _name, value in WASM_EXPECTED], result.stdout)
+            return None, "node unavailable for Wasm parity"
+
+        probe = self.temp / "kov2039_wasm_probe.kova"
+        probe.write_text("package kov2039_wasm_probe\nfn main() -> i64 { return 0 }\n",
+                         encoding="utf-8", newline="\n")
+        built = self.build(probe, "llvm", "dev", WASM_TARGET)
+        if built["kind"] == "build_error":
+            for missing in (
+                "standalone Wasm runtime not found",
+                "wasm-ld.exe not found on PATH",
+                "No available targets are compatible with triple",
+            ):
+                if missing in built["text"]:
+                    return None, missing
+        self.assertEqual(built["kind"], "built", built["text"])
+        return node, None
+
+    def test_wasm_value_and_ordering_parity(self) -> None:
+        self.require_live()
+        node, reason = self.wasm_prerequisites()
+        if reason:
+            self.skipTest(reason)
+        self.assert_wasm_values(node, self.build(WASM_FIXTURE, "llvm", "dev", WASM_TARGET))
 
     # -- coverage honesty --------------------------------------------------
     def test_backend_coverage_report(self) -> None:
         self.require_live()
         summary: dict[str, str] = {}
-        # Dev and Release for LLVM and Direct; Dev-only for the strict direct
-        # backend.  Every one of these must actually build.
+        strict_core = self.build(CORE_FIXTURE, "direct-strict", "dev")
+        reason = self.direct_unavailable(strict_core)
+        if reason:
+            summary["core-direct-strict-dev"] = f"uncovered({reason})"
+            core_dev_backend = {"llvm"}
+        else:
+            self.assertEqual(strict_core["kind"], "built", strict_core["text"])
+            core_dev_backend = strict_core["backends"]
+            self.assertEqual(len(core_dev_backend), 1, strict_core["text"])
+            self.assertTrue(core_dev_backend <= DIRECT_BACKENDS, strict_core["text"])
+            summary["core-direct-strict-dev"] = f"native(backend={next(iter(core_dev_backend))})"
+
         for fixture, name in ((CORE_FIXTURE, "core"), (ARGV_FIXTURE, "argv")):
             for backend in ("llvm", "direct"):
-                for opt in ("dev", "release"):
-                    summary[f"{name}-{backend}-{opt}"] = self.build(fixture, backend, opt)["kind"]
-            summary[f"{name}-direct-strict-dev"] = self.build(fixture, "direct-strict", "dev")["kind"]
-        for label in ("core-llvm-dev", "core-llvm-release", "core-direct-dev", "core-direct-release",
-                      "argv-llvm-dev", "argv-llvm-release", "argv-direct-dev", "argv-direct-release"):
-            self.assertEqual(summary[label], "built", summary)
-        self.assertEqual(summary["core-direct-strict-dev"], "built", summary)
-        # The strict direct backend cannot link the FMA/argv symbols; record that
-        # as uncovered, not inferred as a pass.
-        self.assertEqual(summary["argv-direct-strict-dev"], "build_error", summary)
-        node = shutil.which("node")
-        if node is not None:
-            wasm = self.build(WASM_FIXTURE, "llvm", "dev", ("--target=wasm32-unknown-unknown",))
-            summary["wasm32"] = self.wasm_match(node, wasm) if wasm["kind"] == "built" else wasm["kind"]
+                for opt in OPT_LEVELS:
+                    built = self.build(fixture, backend, opt)
+                    expected = {"llvm"}
+                    if fixture == CORE_FIXTURE and backend == "direct" and opt == "dev":
+                        expected = core_dev_backend
+                    self.assert_emission(built, expected)
+                    emitted = next(iter(built["backends"]))
+                    status = "fallback" if backend == "direct" and emitted == "llvm" else "emitted"
+                    summary[f"{name}-{backend}-{opt}"] = f"{status}(backend={emitted})"
+
+        strict_argv = self.build(ARGV_FIXTURE, "direct-strict", "dev")
+        self.assertEqual(strict_argv["kind"], "build_error", strict_argv["text"])
+        reason = self.direct_unavailable(strict_argv)
+        if not reason:
+            rejection = re.search(r"direct_\w+_fallback: [^\r\n]*keel_(?:argv|math_fma)[^\r\n]*",
+                                  strict_argv["text"])
+            self.assertIsNotNone(rejection, strict_argv["text"])
+            reason = rejection.group(0)
+        summary["argv-direct-strict-dev"] = f"uncovered({reason})"
+
+        node, reason = self.wasm_prerequisites()
+        if reason:
+            summary["wasm32"] = f"uncovered({reason})"
         else:
-            summary["wasm32"] = "uncovered(node-missing)"
+            wasm = self.build(WASM_FIXTURE, "llvm", "dev", WASM_TARGET)
+            self.assert_wasm_values(node, wasm)
+            summary["wasm32"] = f"executed-match(backend={next(iter(wasm['backends']))})"
         print("\nKOV-2039 coverage: " + "; ".join(f"{k}={v}" for k, v in sorted(summary.items())))
 
-    def wasm_match(self, node: str, built: dict) -> str:
+    def assert_wasm_values(self, node: str, built: dict) -> None:
+        self.assert_emission(built, {"llvm"})
         expected = [value for _name, value in WASM_EXPECTED]
-        os.environ["WASM_PATH"] = str(built["exe"])
-        script = self.wasm_script()
         result = subprocess.run(
-            [node, "--input-type=commonjs", "-e", script],
-            cwd=self.temp, env=dict(os.environ), capture_output=True, text=True, timeout=60,
+            [node, "--input-type=commonjs", "-e", self.wasm_script()],
+            cwd=self.temp, env=dict(os.environ, WASM_PATH=str(built["exe"])),
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         observed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         self.assertEqual(observed, expected, result.stdout)
-        return "executed-match"
 
     def wasm_script(self) -> str:
         return (

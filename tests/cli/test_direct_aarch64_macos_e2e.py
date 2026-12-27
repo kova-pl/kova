@@ -219,7 +219,6 @@ fn main() {
     print_i64(zeros)
 }
 """,
-            strict=False,
         )
         self.assertEqual(out, "2\n13\n")
 
