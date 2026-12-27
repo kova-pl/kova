@@ -288,6 +288,12 @@ class Replacement(unittest.TestCase):
         cases = [
             "let mut a = [1]\na.as_mut_slice()[0] = 42",
             "let mut c = Counter { n: 0 }\nc = advance(c)",
+            """let mut c = Counter { n: 0 }
+            c = match c.n {
+                0 => c.bump(),
+                1 => c.bump(),
+                _ => c.bump(),
+            }""",
             "let mut cs = Counters { value: Counter { n: 0 } }\ncs.value = cs.value.bump()",
             """let mut a = [Counter { n: 0 }]
             unsafe {
@@ -322,6 +328,8 @@ class Replacement(unittest.TestCase):
             (NARROW + 'a = [3, 4]\nprintln(f"{s[0]}")', "E0712"),
             (TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.a.data.as_slice() }", "E0712"),
             ("let mut c = Counter { n: 0 }\nc = advance(mut c)", "E0944"),
+            ("let mut c = Counter { n: 0 }\nc = match c.n { 0 => advance(mut c), _ => c }", "E0944"),
+            ("let mut c = Counter { n: 0 }\nc = match c.bump().n { 0 => c, _ => c }", "E0944"),
             (X + "x = twice(move x, move x)", "E0208"),
             (PAIR + "p.first = twice(move p.first, move p.first)", "E0208"),
             (PAIR + "p.first = from_pair(move p)", "E0944"),
