@@ -684,7 +684,7 @@ fn hdrv_requested(names: DomainVec[String], target: String) -> bool {
     return false
 }
 
-fn hdrv_collect_derive_names(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32) -> DomainVec[String] {
+fn hdrv_collect_derive_names(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32, spans: DomainVec[AstSpan]) -> DomainVec[String] {
     let out = DomainVec[String].with_capacity(4)
     if ann_list == AST_NONE { return out }
     let ln = arena.node(ann_list)
@@ -704,6 +704,10 @@ fn hdrv_collect_derive_names(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                 while p < end && p < stream.len() {
                     let token = stream.texts.index_get(p)
                     if token != "," && token != "(" && token != ")" && token != "[" && token != "]" {
+                        let mut span = ast_span(p, p + 1, arena.file_id)
+                        span.line = hir_u32(stream.lines.index_get(p))
+                        span.col = builtin.lossy_to[u16](stream.cols.index_get(p))
+                        spans.push(span)
                         out.push(token)
                     }
                     p += 1
@@ -716,7 +720,7 @@ fn hdrv_collect_derive_names(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                     while p < rlen && (str_at(raw, p) == 32 || str_at(raw, p) == 44) { p += 1 }
                     let s = p
                     while p < rlen && str_at(raw, p) != 32 && str_at(raw, p) != 44 { p += 1 }
-                    if p > s { out.push(str_slice(raw, s, p)) }
+                    if p > s { spans.push(ann.span); out.push(str_slice(raw, s, p)) }
                 }
             }
         }
@@ -2016,6 +2020,71 @@ fn hdrv_emit_field_by_field_clone(hir: TypedHir, ctx: HirResolveContext, td: Hir
     }
 }
 
+// Each emitted member operation starts on its own line. Locate its
+// receiver in the generated token stream, skipping tag and framing calls.
+fn hdrv_record_declaration(hir: TypedHir, td: HirTypeDef, im: HirImplDef, trait_id: DefId,
+                            trait_name: String, tokens: SyntaxTokenStream, origins: DomainMap[String, AstSpan]) {
+    let prefix = hir_attr_prefix(hir, td, "")
+    if !hir.attributes.contains(prefix + "=derive_recipes") { return }
+    let recipe = hir_last_dot_segment(trait_name)
+    let request = origins.get(prefix + recipe) ?? td.span
+    hir.record_synthetic_span_origin(im.span, request)
+    let start = hir_u32(hir.derived_member_origins.len())
+    if hdrv_is_comparison_recipe(recipe) {
+        let mut cursor = hir_i64(im.span.tok_start)
+        let end = hir_i64(im.span.tok_end)
+        let count = if td.kind == HIR_TY_STRUCT { td.field_len } else { td.variant_len }
+        for i in 0..hir_i64(count) {
+            let mut variant = HIR_NONE
+            let mut n: i64 = 1
+            if td.kind == HIR_TY_ENUM {
+                let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
+                variant = v.name_sym
+                n = hir_i64(v.payload_len)
+            }
+            for j in 0..n {
+                let mut member = HIR_NONE
+                let mut source = td.span
+                let mut index = i
+                let mut receiver = "self"
+                if variant == HIR_NONE {
+                    let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+                    source = f.span
+                    member = f.name_sym
+                } else {
+                    index = j
+                    receiver = "_a" + i64_text(j)
+                    let key = hir_attr_prefix(hir, td, hir.pool.sym_text(variant))
+                    source = origins.get(key + i64_text(j)) ?? hir.variants.index_get(hir_i64(td.variant_start) + i).span
+                    member = hir.pool.intern_sym(hir.attributes.get(key + "=payload." + i64_text(j)) ?? i64_text(j))
+                }
+                let mut syn = im.span
+                while cursor + 2 < end {
+                    let pos = cursor
+                    cursor += 1
+                    if tokens.texts.index_get(pos) != receiver || tokens.texts.index_get(pos + 1) != "." { continue }
+                    if variant == HIR_NONE && tokens.texts.index_get(pos + 2) != hir.pool.sym_text(member) { continue }
+                    let line = tokens.lines.index_get(pos)
+                    while cursor < end && tokens.lines.index_get(cursor) == line { cursor += 1 }
+                    syn = ast_span(pos, cursor, HIR_SYNTHETIC_FILE_ID)
+                    hir.record_synthetic_span_origin(syn, source)
+                    break
+                }
+                hir.derived_member_origins.push(HirDerivedMemberOrigin {
+                    member_sym: member, variant_sym: variant, member_index: hir_u32(index),
+                    source_span: source, synthetic_span: syn,
+                })
+            }
+        }
+    }
+    hir.derived_declarations.push(HirDerivedDeclaration {
+        impl_id: im.def_id, owner_type_id: td.type_id, trait_id: trait_id,
+        recipe_sym: hir.pool.intern_sym(recipe), request_span: request, target_span: td.span,
+        synthetic_span: im.span, method_start: im.method_start, method_len: im.method_len,
+        member_origin_start: start, member_origin_len: hir_u32(hir.derived_member_origins.len()) - start,
+    })
+}
+
 fn hdrv_resolve_comparison_trait(ctx: HirResolveContext, name: String) -> DefId {
     if !hdrv_is_comparison_recipe(name) { return HIR_NONE }
     let pkg = if name == "Hash" { "std.hash." } else { "std.cmp." }
@@ -2204,6 +2273,8 @@ fn hdrv_collect_member_requirements(hir: TypedHir, ctx: HirResolveContext, ids: 
         if trait_id == HIR_NONE || hdrv_resolve_comparison_trait(ctx, hir.pool.sym_text(im.trait_sym)) != trait_id { continue }
         let td = hir.types.index_get(hir_i64(hir.pool.type_row(im.target_type_id).def_id))
         if !validate && td.type_param_len == 0 { continue }
+        let Some(d) = hir_derived_declaration_for_impl(hir, id) else { continue }
+        let mut origin = hir_i64(d.member_origin_start)
         for i in 0..hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + i)
             hdrv_member_requirement(hir, ctx, im, f.type_id, trait_id, f.span, validate)
@@ -2212,7 +2283,8 @@ fn hdrv_collect_member_requirements(hir: TypedHir, ctx: HirResolveContext, ids: 
             let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
             for j in 0..hir_i64(v.payload_len) {
                 let tid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
-                hdrv_member_requirement(hir, ctx, im, tid, trait_id, v.span, validate)
+                hdrv_member_requirement(hir, ctx, im, tid, trait_id, hir.derived_member_origins.index_get(origin).source_span, validate)
+                origin += 1
             }
         }
     }
@@ -2677,6 +2749,8 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     hir_lower_legacy_aspects(asts, hir, ctx)
     hdrv_index_recipes(asts, hir)
     hdrv_index_checked_constructors(hir)
+    let origins = DomainMap[String, AstSpan].with_capacity(16)
+    defer origins.destroy()
     let synth = buf_new()
     let test_names = DomainVec[String].new()
     let budgets = DomainSet[String].new()
@@ -2801,6 +2875,12 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         let member = arena.node(arena.extra_at(start + hir_u32(j)))
                         let prefix = hir_attr_prefix(hir, td, arena.str_at(member.data0))
                         hdrv_index_attrs(arena, hir, prefix, member.data3)
+                        if td.kind == HIR_TY_ENUM {
+                            for k in 0..hir_i64(member.data2) {
+                                let payload = arena.node(arena.extra_at(member.data1 + hir_u32(k)))
+                                let _ = origins.insert(prefix + i64_text(k), payload.span)
+                            }
+                        }
                         if td.kind == HIR_TY_STRUCT && member.data2 != AST_NONE {
                             let val = arena.node(member.data2)
                             let fty = hir.fields.index_get(hir_i64(td.field_start) + j).type_id
@@ -2910,12 +2990,17 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     }
                     // Emit each native recipe once in stable order, even across repeated annotations.
                     let source = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
-                    let dnames = hdrv_collect_derive_names(arena, source, ann_list)
+                    let requests = DomainVec[AstSpan].with_capacity(4)
+                    defer requests.destroy()
+                    let dnames = hdrv_collect_derive_names(arena, source, ann_list, requests)
                     if dnames.len() > 0 {
                         let recorded = buf_new()
                         for j in 0..dnames.len() {
                             if j > 0 { buf_push_str(recorded, ",") }
-                            buf_push_str(recorded, ctx.resolve_import_alias(arena.file_id, dnames.index_get(j)))
+                            let resolved = ctx.resolve_import_alias(arena.file_id, dnames.index_get(j))
+                            let key = hir_attr_prefix(hir, td, "") + hir_last_dot_segment(resolved)
+                            if !origins.contains(key) { let _ = origins.insert(key, requests.index_get(j)) }
+                            buf_push_str(recorded, resolved)
                         }
                         let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=derive_recipes", buf_as_str(recorded))
                     }
@@ -3128,9 +3213,6 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             }
             let owner_tid = if target_row.def_id != HIR_NONE {
                 let origin_td = hir.types.index_get(hir_i64(target_row.def_id))
-                if !origin_td.is_imported && !hir_is_synthetic_span(origin_td.span) {
-                    hir.record_synthetic_span_origin(decl.span, origin_td.span)
-                }
                 origin_td.type_id
             } else {
                 target_tid
@@ -3200,6 +3282,8 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), param_count)
                 hir_record_impl_type_param_bounds(syn_arena, syn_stream_opt, hir, ctx, tparams_node, impl_id, itmap, target_tid)
             }
+            hdrv_record_declaration(hir, hir.types.index_get(hir_i64(target_row.def_id)), im,
+                                     trait_id, trait_name, syn_stream, origins)
             method_ids.destroy()
         } else if decl.kind == AST_FN_DECL && test_names.len() > 0 {
             let name = syn_arena.str_at(decl.data0)
