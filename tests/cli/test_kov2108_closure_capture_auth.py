@@ -360,3 +360,17 @@ fn forward(h: Holder) -> Holder { return h }"""
         body = f"{X}\nlet h = Holder {{ cb: || x }}\nlet result = forward(h)"
         self.assert_reject(program(body, header), "E0713", "let result", "transfer")
         self.assert_accept(program(body.replace("|| x", "move || x"), header))
+
+    def test_loop_exit_invalidates_captured_locals(self):
+        for edge in ("break", "continue"):
+            with self.subTest(edge=edge):
+                body = f"""let mut f: fn() -> i64 = || 0
+for i in 0..2 {{
+    let n: i64 = i
+    f = || n
+    if i == 0 {{ {edge} }}
+    f = || 0
+}}
+f()"""
+                self.assert_reject(program(body), "E0944", edge)
+                self.assert_accept(program(body.replace("|| n", "move || n")))

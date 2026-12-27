@@ -5215,6 +5215,25 @@ fn emit_scope_drops_from(hir: TypedHir, bs: BorrowState, start_idx: i64, span: A
     }
 }
 
+// Include pattern and induction bindings, even when they have no drop glue.
+fn invalidate_loop_captures(mut bs: BorrowState, span: AstSpan) -> BorrowState {
+    if bs.closure_loans.len() == 0 || bs.loop_stack.len() == 0 { return bs }
+    let header = bs.loop_stack.index_get(bs.loop_stack.len() - 1).header_block
+    let end = bs.emit_cfg_event(HirLifetimeEvent {})
+    for i in 0..bs.closure_loans.len() {
+        let loan = bs.closure_loans.index_get(i)
+        if loan.issued < header { continue }
+        let lid = hir_u32(loan.owner)
+        let slot = bs.slot(lid)
+        if slot < 0 || bs.decl_loop_depth.index_get(slot) < bs.loop_depth { continue }
+        bs.closure_accesses.push(ClosureAccess {
+            event: end, writes: true, span: span,
+            place: LoanedPlace { root_id: lid, step_start: 0, step_len: 0 },
+        })
+    }
+    return bs
+}
+
 fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span: AstSpan) -> void {
     let mut i = bs.active_locals.len()
     while i > 0 {
@@ -5585,6 +5604,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             break
         } else if st.kind == HIR_STMT_BREAK {
             if bs.loop_depth > 0 {
+                bs = invalidate_loop_captures(bs, st.span)
                 emit_loop_drops(hir, bs, bs.loop_depth, st.span)
                 bs_record_loop_break(bs)
             }
@@ -5593,6 +5613,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             break
         } else if st.kind == HIR_STMT_CONTINUE {
             if bs.loop_depth > 0 {
+                bs = invalidate_loop_captures(bs, st.span)
                 emit_loop_drops(hir, bs, bs.loop_depth, st.span)
                 bs_record_loop_continue(bs)
             }
