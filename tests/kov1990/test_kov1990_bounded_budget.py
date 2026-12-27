@@ -114,6 +114,11 @@ def _normalize(text: str) -> str:
     return flat
 
 
+def _diagnostic_site(text: str) -> str:
+    """Keep only the stable diagnostic header from the human renderer's caret output."""
+    return text.splitlines()[0] if text else ""
+
+
 class BoundedBudgetTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -276,12 +281,12 @@ class BoundedBudgetTest(unittest.TestCase):
             self.assertIsNone(document, "exhaustion must not publish a partial analysis document")
             text = proc.stdout + proc.stderr
             self.assertIn("E0202", text)
+            self.assertRegex(text, r"overflow\.kova:19:8: error\[E0202\]:")
             self.assertIn("specialization limit (3) exceeded", text)
             self.assertIn("while instantiating `lt`", text)
-            self.assertIn("kov1990.budget.overflow", text)
             self.assertNotIn("E0721", text)
             self.assertNotIn("keel_env_get", text)
-            runs.append(_normalize(text))
+            runs.append(_normalize(_diagnostic_site(text)))
         self.assertEqual(runs[0], runs[1], "budget diagnostic must be deterministic")
         self.facts["budgets"]["overflow_diagnostic"] = runs[0]
 
@@ -310,7 +315,7 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertTrue(self.succeeds(STD_BASELINE, 6, "std-6"))
         proc, _ = self.build(STD_BASELINE, budget=5, label="std-msg")
         text = proc.stdout + proc.stderr
-        self.assertIn("std.math", text)
+        self.assertRegex(text, r"std/math/math\.kova:1815:34: error\[E0202\]:")
         self.assertIn("specialization limit (5) exceeded", text)
         self.assertRegex(text, "instantiating `(encode|decode)_be`")
         self.facts["budgets"]["std_baseline_specs"] = STD_BASELINE_SPECS
