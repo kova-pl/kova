@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -259,7 +260,13 @@ class SemanticDiffCallerImpact(unittest.TestCase):
         return json.loads(run.stdout)
 
     def test_compilable_migration_example_and_legacy_name(self) -> None:
-        entry = MIGRATION / "packages" / "facade" / "src" / "lib.kova"
+        with tempfile.TemporaryDirectory(prefix="kov1910-migration-") as td:
+            migration = Path(td) / "migration"
+            shutil.copytree(MIGRATION, migration, ignore=shutil.ignore_patterns("target"))
+            self.check_migration_example(migration)
+
+    def check_migration_example(self, migration: Path) -> None:
+        entry = migration / "packages" / "facade"
         check = subprocess.run(
             [str(self.kova), "run", str(entry), "--obs=off"],
             cwd=str(ROOT),
@@ -272,8 +279,8 @@ class SemanticDiffCallerImpact(unittest.TestCase):
         # the migrated path and the legacy-name path in one process.
         self.assertEqual(check.returncode, 44, check.stdout + check.stderr)
         surface = subprocess.run(
-            [str(self.kova), "inspect", "api-surface", str(MIGRATION), "--json"],
-            cwd=str(MIGRATION),
+            [str(self.kova), "inspect", "api-surface", str(migration), "--json"],
+            cwd=str(migration),
             env=compiler_env(),
             capture_output=True,
             text=True,
@@ -285,7 +292,7 @@ class SemanticDiffCallerImpact(unittest.TestCase):
         self.assertIn("facade.entry", symbols)
         legacy = subprocess.run(
             [str(self.kova), "query", "LegacyPoll", "--workspace", "--json"],
-            cwd=str(MIGRATION),
+            cwd=str(migration),
             env=compiler_env(),
             capture_output=True,
             text=True,
