@@ -450,6 +450,7 @@ pub struct RecoveryReceiptInput {
     pub builtin_assume_count: i64,
     pub has_full_verify_receipt: bool,
     pub has_invalidation_components: bool,
+    pub has_scope_target_functions: bool,
     pub premises_consistent: bool,
     pub reachable: bool,
     pub empty_domain: bool,
@@ -497,6 +498,7 @@ impl RecoveryReceiptInput {
             builtin_assume_count: 0,
             has_full_verify_receipt: false,
             has_invalidation_components: false,
+            has_scope_target_functions: false,
             premises_consistent: true,
             reachable: true,
             empty_domain: false,
@@ -1313,23 +1315,22 @@ pub fn conflict_parse_ledger_json(raw: String) -> Result[ConflictLedger, String]
 // ── Seed Ledger Directly from Real `kova verify` Receipts & Facts ─────────────
 
 fn verify_receipt_digest_integrity(r: RecoveryReceiptInput) -> bool {
-    if r.has_invalidation_components {
-        let expected_master = verify_compute_master_invalidation(
-            r.scope_digest, r.config_digest, r.source_digest, r.dependency_digest, r.certificate_digest,
-        )
-        if r.invalidation_digest != expected_master { return false }
+    if !r.has_full_verify_receipt || !r.has_invalidation_components {
+        return false
     }
-    if r.has_full_verify_receipt {
-        let expected_rd = verify_compute_receipt_digest(
-            r.verdict, r.status, r.exit_code,
-            r.functions_checked, r.goals_total, r.goals_proved,
-            r.goals_failed, r.goals_timeout, r.goals_unknown,
-            r.goals_unsupported, r.goals_emitted, r.goals_infra_error,
-            r.skipped_count, r.trusted_premise_count, r.builtin_assume_count,
-            r.invalidation_digest,
-        )
-        if r.receipt_digest == "" || r.receipt_digest != expected_rd { return false }
-    }
+    let expected_master = verify_compute_master_invalidation(
+        r.scope_digest, r.config_digest, r.source_digest, r.dependency_digest, r.certificate_digest,
+    )
+    if r.invalidation_digest == "" || r.invalidation_digest != expected_master { return false }
+    let expected_rd = verify_compute_receipt_digest(
+        r.verdict, r.status, r.exit_code,
+        r.functions_checked, r.goals_total, r.goals_proved,
+        r.goals_failed, r.goals_timeout, r.goals_unknown,
+        r.goals_unsupported, r.goals_emitted, r.goals_infra_error,
+        r.skipped_count, r.trusted_premise_count, r.builtin_assume_count,
+        r.invalidation_digest,
+    )
+    if r.receipt_digest == "" || r.receipt_digest != expected_rd { return false }
     return true
 }
 
@@ -1738,11 +1739,17 @@ fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceipt
         else if key == "reachable" { rec.reachable = cursor.read_bool() catch err { return Err("receipt.reachable: " + conflict_json_err_str(err)) } }
         else if key == "empty_domain" { rec.empty_domain = cursor.read_bool() catch err { return Err("receipt.empty_domain: " + conflict_json_err_str(err)) } }
         else if key == "target_fact_ids" { read_str_array(cursor, rec.target_fact_ids, "receipt.target_fact_ids")? }
-        else if key == "target_functions" { read_str_array(cursor, rec.target_functions, "receipt.target_functions")? }
+        else if key == "target_functions" {
+            rec.has_scope_target_functions = true
+            read_str_array(cursor, rec.target_functions, "receipt.target_functions")?
+        }
         else if key == "scope" {
             cursor.expect_object_start() catch err { return Err("receipt.scope: " + conflict_json_err_str(err)) }
             while let Some(sk) = (cursor.next_object_key() catch err { return Err("receipt.scope key: " + conflict_json_err_str(err)) }) {
-                if sk == "target_functions" { read_str_array(cursor, rec.target_functions, "receipt.scope.target_functions")? }
+                if sk == "target_functions" {
+                    rec.has_scope_target_functions = true
+                    read_str_array(cursor, rec.target_functions, "receipt.scope.target_functions")?
+                }
                 else { cursor.skip_value() catch err { return Err("receipt.scope." + sk + ": " + conflict_json_err_str(err)) } }
             }
         } else if key == "invalidation" {
@@ -1873,7 +1880,10 @@ fn parse_single_recovery_object(
         else if key == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.trusted_premise_count: " + conflict_json_err_str(err)) } }
         else if key == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.builtin_assume_count: " + conflict_json_err_str(err)) } }
         else if key == "target_fact_ids" { read_str_array(cursor, rec.target_fact_ids, "rec.target_fact_ids") catch err { rec.destroy(); return Err(err) } }
-        else if key == "target_functions" { read_str_array(cursor, rec.target_functions, "rec.target_functions") catch err { rec.destroy(); return Err(err) } }
+        else if key == "target_functions" {
+            rec.has_scope_target_functions = true
+            read_str_array(cursor, rec.target_functions, "rec.target_functions") catch err { rec.destroy(); return Err(err) }
+        }
         else if key == "fix_commit" { rec.fix_commit = read_opt_string(cursor, "rec.fix_commit") catch err { rec.destroy(); return Err(err) } }
         else if key == "reviewer_note" { rec.reviewer_note = read_opt_string(cursor, "rec.reviewer_note") catch err { rec.destroy(); return Err(err) } }
         else if key == "verify_receipt" {
@@ -1882,7 +1892,10 @@ fn parse_single_recovery_object(
         else if key == "scope" {
             cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.scope: " + conflict_json_err_str(err)) }
             while let Some(sk) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.scope key: " + conflict_json_err_str(err)) }) {
-                if sk == "target_functions" { read_str_array(cursor, rec.target_functions, "rec.scope.target_functions") catch err { rec.destroy(); return Err(err) } }
+                if sk == "target_functions" {
+                    rec.has_scope_target_functions = true
+                    read_str_array(cursor, rec.target_functions, "rec.scope.target_functions") catch err { rec.destroy(); return Err(err) }
+                }
                 else { cursor.skip_value() catch err { rec.destroy(); return Err("rec.scope." + sk + ": " + conflict_json_err_str(err)) } }
             }
         }
@@ -2532,13 +2545,20 @@ pub fn conflict_apply_observation(
 // ── Strict Fail-Closed Quarantine Recovery Gate ───────────────────────────────
 
 fn recovery_matches_fact(rec: RecoveryReceiptInput, fact: ProofFactRecord) -> bool {
+    if rec.target_fact_ids.len() == 0 && rec.target_functions.len() == 0 {
+        return false
+    }
+    // Explicit target_fact_ids may ONLY narrow the verified receipt's target_functions scope,
+    // NEVER expand or override it.
+    if rec.has_scope_target_functions || rec.target_functions.len() > 0 {
+        if fact.fn_name == "" || !str_vec_contains(rec.target_functions, fact.fn_name) {
+            return false
+        }
+    }
     if rec.target_fact_ids.len() > 0 {
         return str_vec_contains(rec.target_fact_ids, fact.fact_id)
     }
-    if rec.target_functions.len() > 0 && fact.fn_name != "" {
-        return str_vec_contains(rec.target_functions, fact.fn_name)
-    }
-    return false
+    return true
 }
 
 fn recovery_verdict_satisfies_fact(rec: RecoveryReceiptInput, fact: ProofFactRecord) -> (bool, String) {
@@ -2546,66 +2566,81 @@ fn recovery_verdict_satisfies_fact(rec: RecoveryReceiptInput, fact: ProofFactRec
     if canon == "STALE" {
         return (false, "rejected_stale_receipt")
     }
+    if !rec.has_full_verify_receipt || !rec.has_invalidation_components {
+        return (false, "rejected_incomplete_receipt")
+    }
     if rec.exit_code != 0 {
         return (false, "rejected_non_proved_verdict")
     }
-    if rec.status != "" && rec.status != conflict_verdict_slug(canon) {
+    if rec.status != conflict_verdict_slug(canon) {
         return (false, "rejected_non_proved_verdict")
     }
-    if rec.goals_failed != 0 || rec.goals_timeout != 0 || rec.goals_unknown != 0 ||
+    if rec.goals_total <= 0 || rec.goals_proved != rec.goals_total ||
+       rec.goals_failed != 0 || rec.goals_timeout != 0 || rec.goals_unknown != 0 ||
        rec.goals_unsupported != 0 || rec.goals_emitted != 0 || rec.goals_infra_error != 0 ||
        rec.skipped_count != 0 {
-        return (false, "rejected_non_proved_verdict")
-    }
-    if rec.goals_total > 0 && rec.goals_proved != rec.goals_total {
         return (false, "rejected_non_proved_verdict")
     }
     let ev = conflict_classify_raw_verify_evidence(
         canon, rec.premises_consistent, rec.reachable, rec.empty_domain,
         rec.trusted_premise_count, rec.builtin_assume_count,
     )
-    if rec.has_full_verify_receipt {
-        if canon == "PROVED" {
-            let honest = rec.status == "proved" && rec.exit_code == 0 && rec.goals_total > 0 &&
-                rec.goals_proved == rec.goals_total && rec.trusted_premise_count == 0 &&
-                rec.builtin_assume_count == 0
-            if !honest { return (false, "rejected_non_proved_verdict") }
-        } else if canon == "PREMISED" {
-            let honest = rec.status == "premised" && rec.exit_code == 0 && rec.goals_total > 0 &&
-                rec.goals_proved == rec.goals_total &&
-                (rec.trusted_premise_count > 0 || rec.builtin_assume_count > 0)
-            if !honest { return (false, "rejected_non_proved_verdict") }
-        } else {
-            return (false, "rejected_non_proved_verdict")
-        }
-    }
-    if ev == "proof" {
+    if canon == "PROVED" {
+        let honest = rec.trusted_premise_count == 0 && rec.builtin_assume_count == 0 && ev == "proof"
+        if !honest { return (false, "rejected_non_proved_verdict") }
         return (true, "ok")
     }
-    if ev == "conditional" && fact.verify_verdict == "PREMISED" {
+    if canon == "PREMISED" {
+        let honest = (rec.trusted_premise_count > 0 || rec.builtin_assume_count > 0) &&
+            ev == "conditional" && fact.verify_verdict == "PREMISED"
+        if !honest { return (false, "rejected_non_proved_verdict") }
         return (true, "ok")
     }
     return (false, "rejected_non_proved_verdict")
 }
 
-fn fact_has_quarantined_upstream(ledger: ConflictLedger, fact: ProofFactRecord) -> (bool, String) {
+fn fact_find_blocking_upstream(
+    ledger: ConflictLedger,
+    fact: ProofFactRecord,
+    candidates: DomainMap[i64, bool],
+) -> (bool, String, String) {
+    // Every upstream dependency MUST resolve in the ledger AND be `active`
+    // (or jointly verified in the current valid atomic candidate set `candidates`).
     let mut di: i64 = 0
     while di < fact.depends_on.len() {
         let dep_id = fact.depends_on.index_get(di)
         di += 1
         let didx = ledger_find_fact_index(ledger, dep_id)
-        if didx >= 0 {
-            let df = ledger.facts.index_get(didx)
+        if didx < 0 {
+            return (
+                true,
+                "rejected_upstream_unresolved",
+                "cannot restore consumer `" + fact.fact_id + "` because upstream dependency `" + dep_id + "` is missing/unresolved in ledger",
+            )
+        }
+        if candidates.contains(didx) {
+            continue
+        }
+        let df = ledger.facts.index_get(didx)
+        if df.status != "active" {
             if df.status == "quarantined_direct" || df.status == "quarantined_transitive" {
-                return (true, dep_id)
+                return (
+                    true,
+                    "rejected_upstream_quarantined",
+                    "cannot restore consumer `" + fact.fact_id + "` while upstream dependency `" + dep_id + "` remains `" + df.status + "`",
+                )
             }
+            return (
+                true,
+                "rejected_upstream_inactive",
+                "cannot restore consumer `" + fact.fact_id + "` while upstream dependency `" + dep_id + "` is non-active (`" + df.status + "`)",
+            )
         }
     }
-    return (false, "")
+    return (false, "", "")
 }
 
-fn validate_recovery_for_fact(
-    ledger: ConflictLedger,
+fn validate_recovery_local(
     rec: RecoveryReceiptInput,
     fact: ProofFactRecord,
 ) -> (bool, String, String) {
@@ -2613,11 +2648,18 @@ fn validate_recovery_for_fact(
     if !rec.receipt_fresh || rec.stale_reasons.len() > 0 || conflict_canonical_verdict(rec.verdict) == "STALE" {
         return (false, "rejected_stale_receipt", "stale verification receipt cannot clear quarantine")
     }
-    // 2. Cryptographic receipt_digest & invalidation_digest integrity checks
+    // 2. Recovery receipt MUST carry a non-empty receipt_digest and complete summary + invalidation digests
+    if rec.receipt_digest == "" {
+        return (false, "rejected_missing_receipt_digest", "recovery receipt missing `receipt_digest`; verifiable fresh receipt is required")
+    }
+    if !rec.has_full_verify_receipt || !rec.has_invalidation_components {
+        return (false, "rejected_incomplete_receipt", "recovery receipt must include complete `summary` and `invalidation` component digests for cryptographic verification")
+    }
+    // 3. Cryptographic SHA-256 invalidation_digest & receipt_digest integrity checks
     if !verify_receipt_digest_integrity(rec) {
         return (false, "rejected_tampered_digest", "recovery receipt failed SHA-256 receipt_digest or invalidation_digest integrity check")
     }
-    // 3. New post-fix build_id MUST be present and strictly different from the conflicting build_id
+    // 4. New post-fix build_id MUST be present and strictly different from the conflicting build_id
     if rec.build_id == "" {
         return (false, "rejected_missing_build_id", "recovery receipt missing post-fix `build_id`")
     }
@@ -2625,23 +2667,19 @@ fn validate_recovery_for_fact(
     if rec.build_id == bad_build || (fact.build_id != "" && rec.build_id == fact.build_id) {
         return (false, "rejected_same_build", "same-build receipt (`" + rec.build_id + "`) cannot clear quarantine; a fresh post-fix build_id is required")
     }
-    // 3b. Recovery receipt MUST carry a non-empty receipt_digest so empty stubs cannot clear quarantine
-    if rec.receipt_digest == "" {
-        return (false, "rejected_missing_receipt_digest", "recovery receipt missing `receipt_digest`; verifiable fresh receipt is required")
-    }
-    // 4. Reject replayed identical receipt_digest or invalidation_digest
-    if rec.receipt_digest != "" && fact.receipt_digest != "" && rec.receipt_digest == fact.receipt_digest {
+    // 5. Reject replayed identical receipt_digest or invalidation_digest
+    if fact.receipt_digest != "" && rec.receipt_digest == fact.receipt_digest {
         return (false, "rejected_stale_receipt", "recovery receipt reuses the exact quarantined `receipt_digest`")
     }
-    if rec.invalidation_digest != "" && fact.invalidation_digest != "" && rec.invalidation_digest == fact.invalidation_digest {
+    if fact.invalidation_digest != "" && rec.invalidation_digest == fact.invalidation_digest {
         return (false, "rejected_stale_receipt", "recovery receipt reuses the exact quarantined `invalidation_digest`")
     }
-    // 5. Verdict honesty check (must be genuinely PROVED, or matching PREMISED for a premised fact)
+    // 6. Verdict honesty check (must be genuinely PROVED, or matching PREMISED for a premised fact)
     let (v_ok, v_code) = recovery_verdict_satisfies_fact(rec, fact)
     if !v_ok {
         return (false, v_code, "recovery receipt verdict `" + rec.verdict + "` does not satisfy fresh proof requirements")
     }
-    // 6. Spec / rule / impl / model compatibility when explicitly specified
+    // 7. Spec / rule / impl / model_id / model_version compatibility when explicitly specified
     if rec.spec_version != "" && fact.spec_version != "" && fact.status != "unverified_spec_drift" && rec.spec_version != fact.spec_version {
         return (false, "rejected_spec_mismatch", "recovery spec_version `" + rec.spec_version + "` mismatches quarantined fact spec_version `" + fact.spec_version + "`")
     }
@@ -2651,13 +2689,11 @@ fn validate_recovery_for_fact(
     if rec.impl_version != "" && fact.impl_version != "" && fact.status != "unverified_spec_drift" && rec.impl_version != fact.impl_version {
         return (false, "rejected_spec_mismatch", "recovery impl_version `" + rec.impl_version + "` mismatches quarantined fact impl_version `" + fact.impl_version + "`")
     }
+    if rec.model_id != "" && fact.model_id != "" && fact.status != "unverified_spec_drift" && rec.model_id != fact.model_id {
+        return (false, "rejected_spec_mismatch", "recovery model_id `" + rec.model_id + "` mismatches quarantined fact model_id `" + fact.model_id + "`")
+    }
     if rec.model_version != "" && fact.model_version != "" && fact.status != "unverified_spec_drift" && rec.model_version != fact.model_version {
         return (false, "rejected_spec_mismatch", "recovery model_version `" + rec.model_version + "` mismatches quarantined fact model_version `" + fact.model_version + "`")
-    }
-    // 7. Upstream dependency check for transitive consumers
-    let (up_q, up_id) = fact_has_quarantined_upstream(ledger, fact)
-    if up_q {
-        return (false, "rejected_upstream_quarantined", "cannot restore consumer `" + fact.fact_id + "` while upstream dependency `" + up_id + "` remains quarantined")
     }
     return (true, "recovered", "quarantine cleared by fresh post-fix verification evidence on build `" + rec.build_id + "` (original witness artifacts preserved verbatim)")
 }
@@ -2667,14 +2703,14 @@ pub fn conflict_apply_recoveries(
     recoveries: DomainVec[RecoveryReceiptInput],
     out_decisions: DomainVec[RecoveryDecisionRecord],
 ) -> void {
-    // Fixed-point pass so direct roots recover before their downstream consumers
-    // when a single workspace post-fix receipt covers both root and consumers.
+    // Greatest-fixed-point candidate pruning per recovery receipt:
+    // handles acyclic chains, diamonds, AND jointly verified dependency cycles (SCCs)
+    // atomically while rejecting partial-cycle recoveries or non-active/unresolved upstreams.
     let mut ri: i64 = 0
     while ri < recoveries.len() {
         let rec = recoveries.index_get(ri)
         ri += 1
 
-        // Collect candidate quarantined facts targeted by this receipt.
         let targets = DomainVec[i64].with_capacity(8)
         let mut fi: i64 = 0
         while fi < ledger.facts.len() {
@@ -2698,7 +2734,7 @@ pub fn conflict_apply_recoveries(
                 fact_id: label,
                 accepted: false,
                 outcome: "rejected_scope_mismatch",
-                detail: "recovery receipt does not target any quarantined fact in the ledger",
+                detail: "recovery receipt scope does not cover any matching fact in the ledger",
                 prior_build_id: "",
                 new_build_id: rec.build_id,
                 receipt_digest: rec.receipt_digest,
@@ -2709,114 +2745,147 @@ pub fn conflict_apply_recoveries(
             continue
         }
 
-        let resolved = DomainMap[i64, bool].with_capacity(targets.len())
-        let mut progress = true
-        while progress {
-            progress = false
-            let mut ti: i64 = 0
-            while ti < targets.len() {
-                let fidx = targets.index_get(ti)
-                ti += 1
-                if resolved.contains(fidx) { continue }
-                let mut f = ledger.facts.index_get(fidx)
-                if f.status != "quarantined_direct" && f.status != "quarantined_transitive" && f.status != "unverified_spec_drift" {
-                    let _ = resolved.insert(fidx, true)
-                    out_decisions.push(RecoveryDecisionRecord {
-                        receipt_id: rec.receipt_id,
-                        fact_id: f.fact_id,
-                        accepted: false,
-                        outcome: "not_quarantined",
-                        detail: "fact `" + f.fact_id + "` is already `" + f.status + "` (not quarantined)",
-                        prior_build_id: f.build_id,
-                        new_build_id: rec.build_id,
-                        receipt_digest: rec.receipt_digest,
-                        invalidation_digest: rec.invalidation_digest,
-                        preserved_witness_count: ledger.preserved_witnesses.len(),
-                    })
-                    continue
-                }
-                let (ok, outcome, detail) = validate_recovery_for_fact(ledger, rec, f)
-                if ok {
-                    let prior_bid = if f.quarantine_build_id != "" { f.quarantine_build_id } else { f.build_id }
-                    let canon = conflict_canonical_verdict(rec.verdict)
-                    f.verify_verdict = canon
-                    f.verify_status = conflict_verdict_slug(canon)
-                    f.verify_evidence_kind = conflict_classify_raw_verify_evidence(
-                        canon, rec.premises_consistent, rec.reachable, rec.empty_domain,
-                        rec.trusted_premise_count, rec.builtin_assume_count,
-                    )
-                    f.status = "active"
-                    f.strong_guarantee_allowed = (f.verify_evidence_kind == "proof")
-                    f.runtime_protections_intact = true
-                    f.build_id = rec.build_id
-                    if rec.build_generation != "" { f.build_generation = rec.build_generation }
-                    if rec.spec_version != "" { f.spec_version = rec.spec_version }
-                    if rec.rule_version != "" { f.rule_version = rec.rule_version }
-                    if rec.impl_version != "" { f.impl_version = rec.impl_version }
-                    if rec.model_id != "" { f.model_id = rec.model_id }
-                    if rec.model_version != "" { f.model_version = rec.model_version }
-                    if rec.receipt_digest != "" { f.receipt_digest = rec.receipt_digest }
-                    if rec.invalidation_digest != "" { f.invalidation_digest = rec.invalidation_digest }
-                    f.quarantine_roots.clear()
-                    f.quarantine_reason = ""
-                    f.quarantine_build_id = ""
-                    f.rollback_required_optimizations.clear()
-                    f.recovery_count += 1
-                    f.last_recovery_build_id = rec.build_id
-                    f.last_recovery_receipt_digest = rec.receipt_digest
-                    // NOTE: `f.quarantine_witness_ids` and `ledger.preserved_witnesses` are NEVER cleared!
-                    let _ = ledger.facts.set(fidx, f)
-                    let _ = resolved.insert(fidx, true)
-                    progress = true
-                    out_decisions.push(RecoveryDecisionRecord {
-                        receipt_id: rec.receipt_id,
-                        fact_id: f.fact_id,
-                        accepted: true,
-                        outcome: outcome,
-                        detail: detail,
-                        prior_build_id: prior_bid,
-                        new_build_id: rec.build_id,
-                        receipt_digest: rec.receipt_digest,
-                        invalidation_digest: rec.invalidation_digest,
-                        preserved_witness_count: ledger.preserved_witnesses.len(),
-                    })
-                }
-            }
-        }
+        let candidates = DomainMap[i64, bool].with_capacity(targets.len())
+        let non_quarantined = DomainMap[i64, bool].with_capacity(targets.len())
+        let fail_outcome = DomainMap[i64, String].with_capacity(targets.len())
+        let fail_detail = DomainMap[i64, String].with_capacity(targets.len())
 
-        // Emit explicit rejection records for every targeted quarantined fact that could not recover.
+        // Phase A: Local (non-upstream) validation across all targeted facts.
         let mut ti: i64 = 0
         while ti < targets.len() {
             let fidx = targets.index_get(ti)
             ti += 1
-            if resolved.contains(fidx) { continue }
             let f = ledger.facts.index_get(fidx)
-            let (_, outcome, detail) = validate_recovery_for_fact(ledger, rec, f)
-            let prior_bid = if f.quarantine_build_id != "" { f.quarantine_build_id } else { f.build_id }
-            out_decisions.push(RecoveryDecisionRecord {
-                receipt_id: rec.receipt_id,
-                fact_id: f.fact_id,
-                accepted: false,
-                outcome: outcome,
-                detail: detail,
-                prior_build_id: prior_bid,
-                new_build_id: rec.build_id,
-                receipt_digest: rec.receipt_digest,
-                invalidation_digest: rec.invalidation_digest,
-                preserved_witness_count: ledger.preserved_witnesses.len(),
-            })
+            if f.status != "quarantined_direct" && f.status != "quarantined_transitive" && f.status != "unverified_spec_drift" {
+                let _ = non_quarantined.insert(fidx, true)
+                out_decisions.push(RecoveryDecisionRecord {
+                    receipt_id: rec.receipt_id,
+                    fact_id: f.fact_id,
+                    accepted: false,
+                    outcome: "not_quarantined",
+                    detail: "fact `" + f.fact_id + "` is already `" + f.status + "` (not quarantined)",
+                    prior_build_id: f.build_id,
+                    new_build_id: rec.build_id,
+                    receipt_digest: rec.receipt_digest,
+                    invalidation_digest: rec.invalidation_digest,
+                    preserved_witness_count: ledger.preserved_witnesses.len(),
+                })
+                continue
+            }
+            let (ok, outcome, detail) = validate_recovery_local(rec, f)
+            if ok {
+                let _ = candidates.insert(fidx, true)
+            } else {
+                let _ = fail_outcome.insert(fidx, outcome)
+                let _ = fail_detail.insert(fidx, detail)
+            }
         }
-        resolved.drop()
+
+        // Phase B: Greatest-fixed-point candidate pruning.
+        // Repeatedly remove any candidate whose upstream dependency neither resolves to
+        // an already-active fact in `ledger` nor belongs to the surviving `candidates` set.
+        let mut pruned = true
+        while pruned {
+            pruned = false
+            ti = 0
+            while ti < targets.len() {
+                let fidx = targets.index_get(ti)
+                ti += 1
+                if !candidates.contains(fidx) { continue }
+                let f = ledger.facts.index_get(fidx)
+                let (blocked, b_outcome, b_detail) = fact_find_blocking_upstream(ledger, f, candidates)
+                if blocked {
+                    let _ = candidates.remove(fidx)
+                    let _ = fail_outcome.insert(fidx, b_outcome)
+                    let _ = fail_detail.insert(fidx, b_detail)
+                    pruned = true
+                }
+            }
+        }
+
+        // Phase C: Atomically restore all surviving candidates and emit rejection records for pruned/failed targets.
+        ti = 0
+        while ti < targets.len() {
+            let fidx = targets.index_get(ti)
+            ti += 1
+            if non_quarantined.contains(fidx) { continue }
+            let mut f = ledger.facts.index_get(fidx)
+            let prior_bid = if f.quarantine_build_id != "" { f.quarantine_build_id } else { f.build_id }
+            if candidates.contains(fidx) {
+                let canon = conflict_canonical_verdict(rec.verdict)
+                f.verify_verdict = canon
+                f.verify_status = conflict_verdict_slug(canon)
+                f.verify_evidence_kind = conflict_classify_raw_verify_evidence(
+                    canon, rec.premises_consistent, rec.reachable, rec.empty_domain,
+                    rec.trusted_premise_count, rec.builtin_assume_count,
+                )
+                f.status = "active"
+                f.strong_guarantee_allowed = (f.verify_evidence_kind == "proof")
+                f.runtime_protections_intact = true
+                f.build_id = rec.build_id
+                if rec.build_generation != "" { f.build_generation = rec.build_generation }
+                if rec.spec_version != "" { f.spec_version = rec.spec_version }
+                if rec.rule_version != "" { f.rule_version = rec.rule_version }
+                if rec.impl_version != "" { f.impl_version = rec.impl_version }
+                if rec.model_id != "" { f.model_id = rec.model_id }
+                if rec.model_version != "" { f.model_version = rec.model_version }
+                if rec.receipt_digest != "" { f.receipt_digest = rec.receipt_digest }
+                if rec.invalidation_digest != "" { f.invalidation_digest = rec.invalidation_digest }
+                f.quarantine_roots.clear()
+                f.quarantine_reason = ""
+                f.quarantine_build_id = ""
+                f.rollback_required_optimizations.clear()
+                f.recovery_count += 1
+                f.last_recovery_build_id = rec.build_id
+                f.last_recovery_receipt_digest = rec.receipt_digest
+                // NOTE: `f.quarantine_witness_ids` and `ledger.preserved_witnesses` are NEVER cleared!
+                let _ = ledger.facts.set(fidx, f)
+                out_decisions.push(RecoveryDecisionRecord {
+                    receipt_id: rec.receipt_id,
+                    fact_id: f.fact_id,
+                    accepted: true,
+                    outcome: "recovered",
+                    detail: "quarantine cleared by fresh post-fix verification evidence on build `" + rec.build_id + "` (original witness artifacts preserved verbatim)",
+                    prior_build_id: prior_bid,
+                    new_build_id: rec.build_id,
+                    receipt_digest: rec.receipt_digest,
+                    invalidation_digest: rec.invalidation_digest,
+                    preserved_witness_count: ledger.preserved_witnesses.len(),
+                })
+            } else {
+                let rej_outcome = fail_outcome.get(fidx) ?? { "rejected_upstream_quarantined" }
+                let rej_detail = fail_detail.get(fidx) ?? { "recovery rejected" }
+                out_decisions.push(RecoveryDecisionRecord {
+                    receipt_id: rec.receipt_id,
+                    fact_id: f.fact_id,
+                    accepted: false,
+                    outcome: rej_outcome,
+                    detail: rej_detail,
+                    prior_build_id: prior_bid,
+                    new_build_id: rec.build_id,
+                    receipt_digest: rec.receipt_digest,
+                    invalidation_digest: rec.invalidation_digest,
+                    preserved_witness_count: ledger.preserved_witnesses.len(),
+                })
+            }
+        }
+
+        candidates.drop()
+        non_quarantined.drop()
+        fail_outcome.drop()
+        fail_detail.drop()
         targets.destroy()
     }
 
-    // Refresh quarantine_roots for any remaining transitive consumers whose upstream recovered
-    // but who still await their own fresh post-fix re-verification receipt!
+    // Refresh quarantine_roots for any remaining transitive consumers whose upstreams are all
+    // resolved and active, while keeping them quarantined until they get their own fresh receipt.
+    let empty_cands = DomainMap[i64, bool].with_capacity(1)
+    defer empty_cands.drop()
     let mut fi: i64 = 0
     while fi < ledger.facts.len() {
         let mut f = ledger.facts.index_get(fi)
         if f.status == "quarantined_transitive" {
-            let (still_blocked, _) = fact_has_quarantined_upstream(ledger, f)
+            let (still_blocked, _, _) = fact_find_blocking_upstream(ledger, f, empty_cands)
             if !still_blocked {
                 f.quarantine_roots.clear()
                 f.quarantine_reason = "upstream root recovered; consumer awaits its own fresh post-fix verification receipt"

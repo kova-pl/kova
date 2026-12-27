@@ -222,6 +222,7 @@ def compute_receipt_integrity(
     skipped_targets: int = 0,
     trusted_premise_count: int = 0,
     builtin_assume_count: int = 0,
+    target_functions: list[str] | None = None,
     salt: str = "postfix-v2",
 ) -> dict:
     """Build a cryptographically valid kova.verify.receipt.v1 object matching verify_receipt.kova."""
@@ -247,7 +248,7 @@ def compute_receipt_integrity(
         f"invalidation_digest={inv_d}"
     )
     rd = hashlib.sha256(rd_payload.encode()).hexdigest()
-    return {
+    doc = {
         "schema": "kova.verify.receipt.v1",
         "verifier_version": "kova-verify-v2",
         "verdict": verdict,
@@ -277,6 +278,9 @@ def compute_receipt_integrity(
             "builtin_assume_count": builtin_assume_count,
         },
     }
+    if target_functions is not None:
+        doc["scope"] = {"target_functions": target_functions}
+    return doc
 
 
 def make_recovery(
@@ -290,12 +294,16 @@ def make_recovery(
     model_id: str = "bv64-slot-model",
     model_version: str = "model-v1",
     target_fact_ids: list[str] | None = None,
+    target_functions: list[str] | None = None,
     receipt_fresh: bool = True,
     stale_reasons: list[str] | None = None,
     verify_receipt: dict | None = None,
     salt: str = "postfix-v2",
 ) -> dict:
-    vr = verify_receipt if verify_receipt is not None else compute_receipt_integrity(salt=salt)
+    vr = verify_receipt if verify_receipt is not None else compute_receipt_integrity(
+        target_functions=target_functions,
+        salt=salt,
+    )
     return {
         "schema": "kova.verify.recovery.v1",
         "receipt_id": receipt_id,
@@ -974,9 +982,34 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             tampered_vr = compute_receipt_integrity(salt="tampered-ok")
             tampered_vr["receipt_digest"] = "0" * 64
 
-            replayed_vr = compute_receipt_integrity(salt="replayed")
-            replayed_vr["receipt_digest"] = "a" * 64  # matches original quarantined receipt_digest!
-            # Wait: let's test both tampered (above) and valid lightweight recovery with replayed digest
+            # Also seed a ledger copy whose quarantined fact carries a real valid SHA-256 receipt
+            # so replay testing exercises full cryptographic verification before hitting replay detection.
+            orig_vr = compute_receipt_integrity(
+                target_functions=["orders::reserve_slot"],
+                salt="orig-quarantined-build-a",
+            )
+            replayed_q_data = json.loads(q_ledger.read_text(encoding="utf-8"))
+            for item in replayed_q_data["facts"]:
+                if item["fact_id"] == "fact:orders::reserve_slot":
+                    item["receipt_digest"] = orig_vr["receipt_digest"]
+                    item["invalidation_digest"] = orig_vr["invalidation"]["invalidation_digest"]
+            replayed_q_ledger = self.write_json(td, "quarantined_real_digest.json", replayed_q_data)
+            replayed_rec = self.write_json(
+                td,
+                "rec_replayed_full.json",
+                make_recovery(
+                    receipt_id="r-replayed-full",
+                    build_id=BUILD_ID_B_HEX,
+                    target_fact_ids=["fact:orders::reserve_slot"],
+                    verify_receipt=orig_vr,
+                ),
+            )
+            r_rep = self.run_kova(["verify", "reconcile", "--ledger", str(replayed_q_ledger), "--recover", str(replayed_rec), "--json"])
+            self.assertEqual(r_rep.returncode, 12, r_rep.stderr)
+            rep_doc = json.loads(r_rep.stdout)
+            self.assertEqual(rep_doc["verdict"], "RECOVERY_REJECTED")
+            self.assertIn("rejected_stale_receipt", [x["outcome"] for x in rep_doc["recoveries"]])
+
             negative_cases = [
                 (
                     "same_build",
@@ -1004,18 +1037,31 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                     "rejected_stale_receipt",
                 ),
                 (
-                    "replayed_digest",
+                    "incomplete_receipt_stub_no_summary_or_inv",
                     {
                         "schema": "kova.verify.recovery.v1",
-                        "receipt_id": "r-replayed",
+                        "receipt_id": "r-stub-no-proof",
                         "build_id": BUILD_ID_B_HEX,
                         "verdict": "PROVED",
                         "status": "proved",
-                        "receipt_digest": "a" * 64,
-                        "invalidation_digest": "1" * 64,
+                        "receipt_digest": "9" * 64,
                         "target_fact_ids": ["fact:orders::reserve_slot"],
                     },
-                    "rejected_stale_receipt",
+                    "rejected_incomplete_receipt",
+                ),
+                (
+                    "incomplete_receipt_summary_without_invalidation",
+                    {
+                        "schema": "kova.verify.recovery.v1",
+                        "receipt_id": "r-stub-summary-only",
+                        "build_id": BUILD_ID_B_HEX,
+                        "verdict": "PROVED",
+                        "status": "proved",
+                        "receipt_digest": "9" * 64,
+                        "summary": {"functions": 1, "goals_total": 2, "goals_proved": 2, "goals_failed": 0},
+                        "target_fact_ids": ["fact:orders::reserve_slot"],
+                    },
+                    "rejected_incomplete_receipt",
                 ),
                 (
                     "tampered_digest",
@@ -1067,6 +1113,17 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                     "rejected_spec_mismatch",
                 ),
                 (
+                    "model_id_mismatch",
+                    make_recovery(
+                        receipt_id="r-model-id-mismatch",
+                        build_id=BUILD_ID_B_HEX,
+                        model_id="different-model-id",
+                        model_version="model-v1",
+                        salt="modelid",
+                    ),
+                    "rejected_spec_mismatch",
+                ),
+                (
                     "unrelated_scope",
                     make_recovery(
                         receipt_id="r-unrelated",
@@ -1077,28 +1134,37 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                     "rejected_scope_mismatch",
                 ),
                 (
+                    "scope_smuggling_target_functions_mismatch",
+                    make_recovery(
+                        receipt_id="r-scope-smuggle",
+                        build_id=BUILD_ID_B_HEX,
+                        target_fact_ids=["fact:orders::reserve_slot"],
+                        target_functions=["billing::calc_tax"],
+                        salt="smuggle-scope",
+                    ),
+                    "rejected_scope_mismatch",
+                ),
+                (
+                    "scope_smuggling_empty_target_functions",
+                    make_recovery(
+                        receipt_id="r-empty-scope-fns",
+                        build_id=BUILD_ID_B_HEX,
+                        target_fact_ids=["fact:orders::reserve_slot"],
+                        target_functions=[],
+                        salt="empty-scope",
+                    ),
+                    "rejected_scope_mismatch",
+                ),
+                (
                     "consumer_before_upstream_root",
                     make_recovery(
                         receipt_id="r-consumer-only",
                         build_id=BUILD_ID_B_HEX,
                         target_fact_ids=["fact:orders::commit_batch"],
+                        target_functions=["orders::commit_batch"],
                         salt="consonly",
                     ),
                     "rejected_upstream_quarantined",
-                ),
-                (
-                    "dishonest_partial_summary_without_invalidation",
-                    {
-                        "schema": "kova.verify.recovery.v1",
-                        "receipt_id": "r-dishonest-summary",
-                        "build_id": BUILD_ID_B_HEX,
-                        "verdict": "PROVED",
-                        "status": "proved",
-                        "receipt_digest": "9" * 64,
-                        "summary": {"functions": 1, "goals_total": 2, "goals_proved": 1, "goals_failed": 1},
-                        "target_fact_ids": ["fact:orders::reserve_slot"],
-                    },
-                    "rejected_non_proved_verdict",
                 ),
             ]
 
@@ -1132,7 +1198,7 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                 outcomes = [x["outcome"] for x in rdoc["recoveries"]]
                 self.assertIn(expected_outcome, outcomes, f"case={name}, outcomes={outcomes}")
 
-            # Step 3: Partial recovery (ONLY upstream root re-verified on BUILD_ID_B) ->
+            # Step 3: Partial recovery (target_fact_ids narrows broader verified receipt scope to ONLY upstream root!) ->
             # root recovers, consumers stay quarantined awaiting their own fresh post-fix receipt!
             rec_root_only = self.write_json(
                 td,
@@ -1141,6 +1207,7 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                     receipt_id="r-root-only-b",
                     build_id=BUILD_ID_B_HEX,
                     target_fact_ids=["fact:orders::reserve_slot"],
+                    target_functions=["orders::reserve_slot", "orders::commit_batch"],
                     salt="root-only-b",
                 ),
             )
@@ -1169,6 +1236,12 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                     receipt_id="r-full-postfix-b",
                     build_id=BUILD_ID_B_HEX,
                     build_generation="gen-2",
+                    target_functions=[
+                        "orders::reserve_slot",
+                        "orders::commit_batch",
+                        "orders::settle_ledger",
+                        "orders::diamond_audit",
+                    ],
                     salt="full-postfix-b",
                 ),
             )
@@ -1361,6 +1434,231 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             # Original witness from build_a.kobs is STILL preserved verbatim!
             self.assertEqual(len(g_doc["preserved_witnesses"]), 1)
             self.assertEqual(g_doc["preserved_witnesses"][0]["witness_id"], "wit-real-clamp-1")
+
+    # ── 12. R1 Hardening: Non-Active/Unresolved Upstreams & Atomic Cycle (SCC) Recovery ─
+
+    def test_12_upstream_inactive_unresolved_and_atomic_cycle_scc_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # 12a: Consumer depending on an upstream in `unverified_spec_drift` OR missing/unresolved `dep_id`
+            # MUST NOT reactivate even with a valid complete post-fix receipt!
+            drift_and_missing_ledger = {
+                "schema": "kova.verify.conflict.ledger.v1",
+                "facts": [
+                    {
+                        "fact_id": "up_drift",
+                        "function": "fn_up_drift",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": [],
+                        "runtime_protections": ["guard"],
+                        "status": "unverified_spec_drift",
+                    },
+                    {
+                        "fact_id": "cons_drift",
+                        "function": "fn_cons_drift",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": ["up_drift"],
+                        "runtime_protections": ["guard"],
+                        "status": "quarantined_transitive",
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                    },
+                    {
+                        "fact_id": "cons_missing_dep",
+                        "function": "fn_cons_missing",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": ["fact:nonexistent_upstream"],
+                        "runtime_protections": ["guard"],
+                        "status": "quarantined_transitive",
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                    },
+                ],
+                "preserved_witnesses": [],
+                "generation_entries": [],
+                "spec_inheritance_blocks": [],
+            }
+            lp_bad = self.write_json(td, "bad_upstreams_ledger.json", drift_and_missing_ledger)
+            rec_bad = self.write_json(
+                td,
+                "rec_bad_upstreams.json",
+                make_recovery(
+                    receipt_id="r-bad-upstreams",
+                    build_id=BUILD_ID_B_HEX,
+                    spec_version="",
+                    rule_version="",
+                    impl_version="",
+                    model_id="",
+                    model_version="",
+                    target_fact_ids=["cons_drift", "cons_missing_dep"],
+                    target_functions=["fn_cons_drift", "fn_cons_missing"],
+                    salt="bad-upstreams",
+                ),
+            )
+            r_bad = self.run_kova(["verify", "reconcile", "--ledger", str(lp_bad), "--recover", str(rec_bad), "--json"])
+            self.assertEqual(r_bad.returncode, 12, f"stdout={r_bad.stdout}\nstderr={r_bad.stderr}")
+            bdoc = json.loads(r_bad.stdout)
+            self.assertEqual(bdoc["verdict"], "RECOVERY_REJECTED")
+            self.assertEqual(bdoc["summary"]["recovery_accepted"], 0)
+            outcomes_by_fact = {r["fact_id"]: r["outcome"] for r in bdoc["recoveries"]}
+            self.assertEqual(outcomes_by_fact["cons_drift"], "rejected_upstream_inactive")
+            self.assertEqual(outcomes_by_fact["cons_missing_dep"], "rejected_upstream_unresolved")
+            bfmap = self.fact_map(bdoc)
+            self.assertEqual(bfmap["cons_drift"]["status"], "quarantined_transitive")
+            self.assertEqual(bfmap["cons_missing_dep"]["status"], "quarantined_transitive")
+
+            # 12b: Jointly verified dependency cycle (A <-> B) with active external dep E:
+            #   - Partial recovery targeting ONLY A -> REJECTED (both stay quarantined)
+            #   - Atomic recovery targeting BOTH {A, B} -> BOTH recover cleanly (exit 0, RECOVERED, witness retained!)
+            scc_ledger = {
+                "schema": "kova.verify.conflict.ledger.v1",
+                "facts": [
+                    {
+                        "fact_id": "E_active",
+                        "function": "fn_ext",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": [],
+                        "runtime_protections": ["guard_e"],
+                        "status": "active",
+                    },
+                    {
+                        "fact_id": "A_cyc",
+                        "function": "fn_a_cyc",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": ["B_cyc", "E_active"],
+                        "runtime_protections": ["guard_a"],
+                        "status": "active",
+                    },
+                    {
+                        "fact_id": "B_cyc",
+                        "function": "fn_b_cyc",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": ["A_cyc"],
+                        "runtime_protections": ["guard_b"],
+                        "status": "active",
+                    },
+                ],
+                "preserved_witnesses": [],
+                "generation_entries": [],
+                "spec_inheritance_blocks": [],
+            }
+            lp_scc = self.write_json(td, "scc_ledger.json", scc_ledger)
+            obs_scc = self.write_json(
+                td,
+                "obs_scc.json",
+                make_obs(
+                    observation_id="obs-scc-a",
+                    fact_id="A_cyc",
+                    build_id=BUILD_ID_A_HEX,
+                    spec_version="",
+                    rule_version="",
+                    impl_version="",
+                    model_id="",
+                    model_version="",
+                    platform="",
+                    input_domain="",
+                    violation_observed=True,
+                    witness=make_witness(witness_id="wit-scc-a", build_id=BUILD_ID_A_HEX, fn="fn_a_cyc"),
+                ),
+            )
+            scc_q_ledger = td / "scc_quarantined.json"
+            r_scc_q = self.run_kova([
+                "verify", "reconcile",
+                "--ledger", str(lp_scc),
+                "--obs", str(obs_scc),
+                "--out-ledger", str(scc_q_ledger),
+                "--json",
+            ])
+            self.assertEqual(r_scc_q.returncode, 12, r_scc_q.stderr)
+            sq_doc = json.loads(r_scc_q.stdout)
+            sq_fmap = self.fact_map(sq_doc)
+            self.assertEqual(sq_fmap["A_cyc"]["status"], "quarantined_direct")
+            self.assertEqual(sq_fmap["B_cyc"]["status"], "quarantined_transitive")
+            self.assertEqual(sq_fmap["E_active"]["status"], "active")
+
+            # Partial cycle recovery (ONLY A_cyc) -> REJECTED because B_cyc is still quarantined!
+            rec_scc_partial = self.write_json(
+                td,
+                "rec_scc_partial.json",
+                make_recovery(
+                    receipt_id="r-scc-partial",
+                    build_id=BUILD_ID_B_HEX,
+                    spec_version="",
+                    rule_version="",
+                    impl_version="",
+                    model_id="",
+                    model_version="",
+                    target_fact_ids=["A_cyc"],
+                    target_functions=["fn_a_cyc"],
+                    salt="scc-partial",
+                ),
+            )
+            r_scc_part = self.run_kova(["verify", "reconcile", "--ledger", str(scc_q_ledger), "--recover", str(rec_scc_partial), "--json"])
+            self.assertEqual(r_scc_part.returncode, 12, r_scc_part.stderr)
+            sp_doc = json.loads(r_scc_part.stdout)
+            self.assertEqual(sp_doc["verdict"], "RECOVERY_REJECTED")
+            self.assertEqual(sp_doc["summary"]["recovery_accepted"], 0)
+            self.assertIn("rejected_upstream_quarantined", [x["outcome"] for x in sp_doc["recoveries"]])
+
+            # Atomic cycle recovery covering BOTH {A_cyc, B_cyc} -> BOTH recover atomically!
+            rec_scc_joint = self.write_json(
+                td,
+                "rec_scc_joint.json",
+                make_recovery(
+                    receipt_id="r-scc-joint",
+                    build_id=BUILD_ID_B_HEX,
+                    spec_version="",
+                    rule_version="",
+                    impl_version="",
+                    model_id="",
+                    model_version="",
+                    target_fact_ids=["A_cyc", "B_cyc"],
+                    target_functions=["fn_a_cyc", "fn_b_cyc"],
+                    salt="scc-joint",
+                ),
+            )
+            r_scc_ok = self.run_kova(["verify", "reconcile", "--ledger", str(scc_q_ledger), "--recover", str(rec_scc_joint), "--json"])
+            self.assertEqual(r_scc_ok.returncode, 0, f"stdout={r_scc_ok.stdout}\nstderr={r_scc_ok.stderr}")
+            sok_doc = json.loads(r_scc_ok.stdout)
+            self.assertEqual(sok_doc["verdict"], "RECOVERED")
+            self.assertEqual(sok_doc["summary"]["recovery_accepted"], 2)
+            self.assertEqual(sok_doc["summary"]["quarantined_total"], 0)
+            sok_fmap = self.fact_map(sok_doc)
+            self.assertEqual(sok_fmap["A_cyc"]["status"], "active")
+            self.assertEqual(sok_fmap["B_cyc"]["status"], "active")
+            self.assertEqual(len(sok_doc["preserved_witnesses"]), 1)
+            self.assertEqual(sok_doc["preserved_witnesses"][0]["witness_id"], "wit-scc-a")
+
+            # 12c: Cycle A <-> B where B ALSO depends on non-active external C (`unverified_spec_drift`):
+            # even when a fresh receipt covers BOTH {A, B}, pruning B MUST cascade to prune A!
+            scc_blocked_data = json.loads(scc_q_ledger.read_text(encoding="utf-8"))
+            scc_blocked_data["facts"].append({
+                "fact_id": "C_drifted",
+                "function": "fn_c_drifted",
+                "verify_verdict": "PROVED",
+                "build_id": BUILD_ID_A_HEX,
+                "depends_on": [],
+                "runtime_protections": ["guard_c"],
+                "status": "unverified_spec_drift",
+            })
+            for item in scc_blocked_data["facts"]:
+                if item["fact_id"] == "B_cyc":
+                    item["depends_on"].append("C_drifted")
+            lp_scc_blocked = self.write_json(td, "scc_blocked_ledger.json", scc_blocked_data)
+            r_scc_blk = self.run_kova(["verify", "reconcile", "--ledger", str(lp_scc_blocked), "--recover", str(rec_scc_joint), "--json"])
+            self.assertEqual(r_scc_blk.returncode, 12, f"stdout={r_scc_blk.stdout}\nstderr={r_scc_blk.stderr}")
+            sblk_doc = json.loads(r_scc_blk.stdout)
+            self.assertEqual(sblk_doc["verdict"], "RECOVERY_REJECTED")
+            self.assertEqual(sblk_doc["summary"]["recovery_accepted"], 0)
+            self.assertEqual(sblk_doc["summary"]["quarantined_total"], 2)
+            blk_outcomes = {r["fact_id"]: r["outcome"] for r in sblk_doc["recoveries"]}
+            self.assertEqual(blk_outcomes["B_cyc"], "rejected_upstream_inactive")
+            self.assertEqual(blk_outcomes["A_cyc"], "rejected_upstream_quarantined")
 
 
 if __name__ == "__main__":
