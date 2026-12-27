@@ -44,6 +44,22 @@ def frame(occupied=True, pinned=False, dirty=False, hot=False):
     return dict(occupied=occupied, pinned=pinned, dirty=dirty, hot=hot)
 
 
+def validate_replay_transfers(transitions, declared):
+    observed = set()
+    for scenario, point, source_owner, destination_owner in transitions:
+        expected = declared.get((scenario, point))
+        if expected is None:
+            if source_owner != destination_owner:
+                raise ContractError("TRANSFER_ROLLBACK")
+            continue
+        if (source_owner, destination_owner) != expected:
+            raise ContractError("TRANSFER_ROLLBACK")
+        observed.add((scenario, point))
+    if observed != set(declared):
+        raise ContractError("TRANSFER_ROLLBACK")
+    return "balanced"
+
+
 class ContractReplay(unittest.TestCase):
     def test_five_state_partition_and_overhead(self):
         start = sample()
@@ -106,7 +122,9 @@ class ContractReplay(unittest.TestCase):
             assert_disjoint_reservations([parent, child])
         reader = replace(start, owner_key=("domain", "reader", 1, "region"))
         with self.assertRaisesRegex(ContractError, "DUPLICATE_OWNER"):
-            assert_unique_ownership([start, replace(reader, owner_key=start.owner_key)])
+            assert_unique_ownership([start, reader])
+        with self.assertRaisesRegex(ContractError, "DUPLICATE_OWNER"):
+            assert_unique_ownership([start, start])
         weak = replace(start, accounting_boundary="weak-control")
         with self.assertRaisesRegex(ContractError, "DOUBLE_COUNT"):
             assert_disjoint_reservations([start, weak])
@@ -118,7 +136,14 @@ class ContractReplay(unittest.TestCase):
                         retired_still_pinned_bytes=65,
                         retired_blocked_other_bytes=0, reclaimable_bytes=0)
         self.assertEqual(validate_snapshot(pinned), "balanced")
+        mixed = replace(pinned,
+                        pinned_frames=(("retired-frame", 1),),
+                        reuse_frames=(("reusable-frame", 1),))
+        self.assertIsNone(validate_reuse(mixed))
         with self.assertRaisesRegex(ContractError, "PINNED_REUSE"):
+            validate_reuse(replace(mixed,
+                                   reuse_frames=(("retired-frame", 1),)))
+        with self.assertRaisesRegex(ContractError, "INCOMPARABLE_EVIDENCE"):
             validate_reuse(pinned)
         # A dirty page stays retired until its writer flushes it; the clean
         # classification may only be claimed after that blocking evidence ends.
@@ -183,28 +208,44 @@ class ContractReplay(unittest.TestCase):
                                metadata_bytes=0, alignment_delta_bytes=0,
                                live_bytes=0, retired_bytes=0,
                                reusable_bytes=0,
-                               snapshot_point="committed",
-                               owner_key=("domain", "source", 1, "region"))
+                               snapshot_point="committed")
         destination_after = replace(
             destination, sequence=2, reserved_bytes=80,
             payload_capacity=65, unused_bytes=65,
             metadata_bytes=15, alignment_delta_bytes=0,
+            backing_key=source.backing_key,
             owner_key=("domain", "destination", 1, "region"),
         )
         self.assertEqual(
             validate_handoff(
-                replace(source, backing_key=destination.backing_key),
+                source,
                 source_after,
                 destination, destination_after, 80, True,
             ),
             "balanced",
         )
+        self.assertEqual(source_after.owner_key, source.owner_key)
+        self.assertEqual(destination_after.owner_key, destination.owner_key)
+        self.assertNotEqual(source.owner_key, destination.owner_key)
         with self.assertRaisesRegex(ContractError, "RESERVED_CONSERVATION"):
             validate_handoff(
-                replace(source, backing_key=destination.backing_key),
+                source,
                 replace(source_after, reserved_bytes=10,
                                 payload_capacity=10, unused_bytes=10),
                 destination, destination_after, 80, True)
+        with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
+            validate_handoff(
+                source, source_after,
+                destination,
+                replace(destination_after,
+                        owner_key=("domain", "third", 1, "region")),
+                80, True)
+        with self.assertRaisesRegex(ContractError, "INCOMPARABLE_EVIDENCE"):
+            validate_handoff(
+                source, source_after,
+                destination,
+                replace(destination_after, backing_key=destination.backing_key),
+                80, True)
         with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
             validate_handoff(
                 source,
@@ -220,6 +261,31 @@ class ContractReplay(unittest.TestCase):
         self.assertEqual(validate_transfer_totals([65], [65]), "balanced")
         with self.assertRaisesRegex(ContractError, "RESERVED_CONSERVATION"):
             validate_transfer_totals([65], [64])
+
+    def test_declared_transfer_ownership(self):
+        declared = {
+            ("transfer", "active-b"): ("left1", "right1"),
+            ("transfer", "cross-root-after"): ("first", "second"),
+        }
+        transitions = [
+            ("page", "eviction", "page1", "page1"),
+            ("transfer", "active-a", "left1", "left1"),
+            ("transfer", "active-b", "left1", "right1"),
+            ("transfer", "cross-root-before", "first", "first"),
+            ("transfer", "cross-root-after", "first", "second"),
+        ]
+        self.assertEqual(validate_replay_transfers(transitions, declared),
+                         "balanced")
+        with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
+            validate_replay_transfers(
+                transitions[:-5] + [("page", "eviction", "page1", "page3")] +
+                transitions[-4:], declared)
+        with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
+            validate_replay_transfers(transitions[:-1], declared)
+        with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
+            validate_replay_transfers(
+                transitions[:-1] + [("transfer", "cross-root-after",
+                                     "first", "third")], declared)
 
     def test_stale_generation(self):
         start = sample(object_generation=2)
@@ -317,6 +383,23 @@ class ObservationCompatibility(unittest.TestCase):
         unknown = project_obs(dict(self.obs(), owner_gen=None), self.scope)
         self.assertFalse(unknown["identity_known"])
         self.assertIsNone(unknown["reserved_bytes"])
+
+    def test_missing_observation_provenance(self):
+        matching = sample(owner_key=("domain", 7, 11, 19),
+                          snapshot_point="retained")
+        for field_name in ("accounting_boundary", "snapshot_point"):
+            observed = dict(self.obs())
+            del observed[field_name]
+            with self.subTest(field=field_name):
+                unknown = project_obs(observed, self.scope)
+                self.assertFalse(unknown["scope_known"])
+                self.assertIsNone(unknown["reserved_bytes"])
+                self.assertEqual(unknown["reconciliation"], "unknown")
+                self.assertEqual(unknown["leak_status"], "unknown")
+                with_snapshot = project_obs(observed, self.scope, matching)
+                self.assertIsNone(with_snapshot["reserved_bytes"])
+                self.assertEqual(with_snapshot["reconciliation"], "unknown")
+                self.assertEqual(with_snapshot["leak_status"], "unknown")
 
     def test_known_dead_is_not_live(self):
         projection = project_obs(dict(self.obs(), exact_live_known=None), self.scope)
@@ -460,9 +543,35 @@ class RealAllocatorEvidence(unittest.TestCase):
                     retired_blocked_other_bytes=None if partial else v["blocked"],
                     returned_bytes_total=v["returned_total"], evidence=evidence)
                 self.assertEqual(validate_snapshot(snap), "unknown" if partial else "balanced", point)
-                assert_unique_ownership([snap])
                 snapshots[scenario].append(snap)
 
+        simultaneous_counts = {}
+        for sequence in sorted({snap.sequence for group in snapshots.values()
+                                for snap in group}):
+            simultaneous = [snap for group in snapshots.values() for snap in group
+                            if snap.sequence == sequence]
+            simultaneous_counts[sequence] = len(simultaneous)
+            assert_unique_ownership(simultaneous)
+        self.assertGreater(max(simultaneous_counts.values()), 1)
+
+        owners = {
+            "parent": ("parent1",) * 6,
+            "arena": ("arena1", "arena1", "arena1", "arena2"),
+            "page": ("page1",) * 9 + ("page3", "page3"),
+            "weak": ("weak1",) * 3,
+            "transfer": ("left1", "left1", "left1", "right1", "right1",
+                         "right1", "first", "second", "second"),
+        }
+        for scenario, group in snapshots.items():
+            for snapshot in group:
+                self.assertEqual(snapshot.owner_key[1],
+                                 owners[scenario][snapshot.sequence - 1])
+
+        transfers = {
+            ("transfer", "active-b"): ("left1", "right1"),
+            ("transfer", "cross-root-after"): ("first", "second"),
+        }
+        transitions = []
         for scenario, groups in {
             "parent": ((0, 6),), "arena": ((0, 3),),
             "page": ((0, 9), (9, 11)), "weak": ((0, 3),),
@@ -472,10 +581,15 @@ class RealAllocatorEvidence(unittest.TestCase):
                 for before, after in zip(snapshots[scenario][start:end], snapshots[scenario][start + 1:end]):
                     delta = after.returned_bytes_total - before.returned_bytes_total
                     self.assertEqual(rows[scenario][after.sequence - 1][-1]["returned_delta"], delta)
+                    declared = transfers.get((scenario, after.snapshot_point))
+                    transitions.append((scenario, after.snapshot_point,
+                                        before.owner_key[1], after.owner_key[1]))
                     validate_transition(before, after, returned_bytes_delta=delta,
                                         upstream_return=bool(delta),
-                                        transfer_commit=before.owner_key != after.owner_key,
+                                        transfer_commit=declared is not None,
                                         failed_transfer=after.snapshot_point == "failed-child")
+        self.assertEqual(validate_replay_transfers(transitions, transfers),
+                         "balanced")
 
         self.assertEqual([(x.live_bytes, x.retired_bytes, x.reusable_bytes, x.reserved_bytes)
                           for x in snapshots["parent"]],
@@ -523,6 +637,8 @@ class RealAllocatorEvidence(unittest.TestCase):
         self.assertIsNone(projected["live_bytes"])
         self.assertEqual(projected["known_dead_lower_bound_bytes"], 512)
         observed.update(owner_id=scope["owner_id"], owner_gen=scope["owner_gen"],
+                        accounting_boundary=scope["accounting_boundary"],
+                        snapshot_point=scope["snapshot_point"],
                         exact_live_known=identity["unused"])
         projected = project_obs(observed, scope)
         self.assertEqual(projected["reserved_bytes"], 2048)
@@ -533,6 +649,17 @@ class RealAllocatorEvidence(unittest.TestCase):
         self.assertEqual(projected["retained_byte_seconds"], 0)
         self.assertFalse(projected["quiescent_reclaimable"])
         self.assertEqual(projected["known_dead_lower_bound_bytes"], 512)
+        observed.pop("accounting_boundary")
+        projected = project_obs(observed, scope)
+        self.assertIsNone(projected["reserved_bytes"])
+        self.assertEqual(projected["reconciliation"], "unknown")
+        self.assertEqual(projected["leak_status"], "unknown")
+        observed["accounting_boundary"] = scope["accounting_boundary"]
+        observed.pop("snapshot_point")
+        projected = project_obs(observed, scope)
+        self.assertIsNone(projected["reserved_bytes"])
+        self.assertEqual(projected["reconciliation"], "unknown")
+        self.assertEqual(projected["leak_status"], "unknown")
 
 
 if __name__ == "__main__":

@@ -42,6 +42,8 @@ class Snapshot:
     reclaimable_bytes: int | None = None
     retired_blocked_other_bytes: int | None = None
     returned_bytes_total: int | None = None
+    reuse_frames: tuple = ()
+    pinned_frames: tuple = ()
     unit: str = "bytes"
     evidence: str = "unknown"
 
@@ -91,6 +93,21 @@ def _owner_key(value):
             raise ContractError("INCOMPARABLE_EVIDENCE")
 
 
+def _frame_keys(value):
+    if not isinstance(value, tuple):
+        raise ContractError("INCOMPARABLE_EVIDENCE")
+    seen = set()
+    for frame in value:
+        if not isinstance(frame, tuple) or len(frame) != 2:
+            raise ContractError("INCOMPARABLE_EVIDENCE")
+        frame_id, generation = frame
+        _text(frame_id)
+        _uint(generation)
+        if generation == 0 or frame in seen:
+            raise ContractError("INCOMPARABLE_EVIDENCE")
+        seen.add(frame)
+
+
 def _byte_fields(snapshot):
     for item in fields(snapshot):
         if item.name.endswith("_bytes") or item.name == "payload_capacity":
@@ -124,6 +141,8 @@ def validate_snapshot(snapshot):
     _text(snapshot.backing_key.allocation_id)
     _uint(snapshot.backing_key.incarnation)
     _owner_key(snapshot.owner_key)
+    _frame_keys(snapshot.reuse_frames)
+    _frame_keys(snapshot.pinned_frames)
     if snapshot.object_generation <= 0:
         raise ContractError("STALE_GENERATION")
     if snapshot.unit != "bytes" or snapshot.evidence not in EVIDENCE:
@@ -192,10 +211,13 @@ def validate_retirement_classification(retired_bytes, pinned_bytes,
 
 
 def validate_reuse(snapshot):
-    """Reusable storage cannot be pinned retired storage."""
+    """Reusable storage cannot include a frame with a live retired pin."""
     validate_snapshot(snapshot)
-    if (snapshot.reusable_bytes or 0) > 0 and (
-            snapshot.retired_still_pinned_bytes or 0) > 0:
+    if not snapshot.reusable_bytes or not snapshot.retired_still_pinned_bytes:
+        return
+    if not snapshot.reuse_frames or not snapshot.pinned_frames:
+        raise ContractError("INCOMPARABLE_EVIDENCE")
+    if set(snapshot.reuse_frames) & set(snapshot.pinned_frames):
         raise ContractError("PINNED_REUSE")
 
 
@@ -211,15 +233,13 @@ def assert_disjoint_reservations(snapshots):
 
 def assert_unique_ownership(snapshots):
     """A live backing has at most one owner at a snapshot time."""
-    by_sequence = {}
+    owned = set()
     for snapshot in snapshots:
         validate_snapshot(snapshot)
-        if not snapshot.reserved_bytes:
-            continue
-        owners = by_sequence.setdefault(snapshot.sequence, set())
-        if (snapshot.backing_key, snapshot.owner_key) in owners:
+        key = (snapshot.sequence, snapshot.backing_key)
+        if key in owned:
             raise ContractError("DUPLICATE_OWNER")
-        owners.add((snapshot.backing_key, snapshot.owner_key))
+        owned.add(key)
 
 
 def validate_transition(before, after, acquired_bytes=0, transferred_in_bytes=0,
@@ -303,8 +323,11 @@ def validate_handoff(source_before, source_after, destination_before,
         return "balanced"
     if source_before.backing_key != destination_after.backing_key:
         raise ContractError("INCOMPARABLE_EVIDENCE")
-    if source_after.owner_key == source_before.owner_key:
+    if (source_after.owner_key != source_before.owner_key or
+            destination_after.owner_key != destination_before.owner_key):
         raise ContractError("TRANSFER_ROLLBACK")
+    if source_before.owner_key == destination_before.owner_key:
+        raise ContractError("DUPLICATE_OWNER")
     if (source_before.reserved_bytes is None or
             destination_before.reserved_bytes is None or
             source_after.reserved_bytes is None or
@@ -320,8 +343,6 @@ def validate_handoff(source_before, source_after, destination_before,
     if (source_before.reserved_bytes + destination_before.reserved_bytes !=
             source_after.reserved_bytes + destination_after.reserved_bytes):
         raise ContractError("RESERVED_CONSERVATION")
-    if source_after.backing_key == destination_after.backing_key:
-        raise ContractError("DUPLICATE_OWNER")
     return "balanced"
 
 
@@ -435,6 +456,8 @@ def project_obs(obs, scope, snapshot=None):
 
     identity_known = all(obs.get(key) is not None
                          for key in ("owner_id", "owner_gen", "region_id"))
+    scope_known = all(obs.get(key) is not None and obs[key] == scope[key]
+                      for key in ("accounting_boundary", "snapshot_point"))
     requested = _obs_uint(obs, "requested_bytes")
     committed = _obs_uint(obs, "committed_bytes")
     retained = _obs_uint(obs, "retained_bytes_current")
@@ -442,7 +465,8 @@ def project_obs(obs, scope, snapshot=None):
     integral = _obs_uint(obs, "retained_byte_seconds")
     exact_live = _obs_bool(obs.get("exact_live_known"))
     quiescent = _obs_bool(obs.get("quiescent_reclaimable"))
-    reserved = retained if identity_known else None
+    resolved = identity_known and scope_known
+    reserved = retained if resolved else None
 
     if dead is not None and reserved is not None and dead > reserved:
         raise ContractError("PARTITION_MISMATCH")
@@ -450,26 +474,28 @@ def project_obs(obs, scope, snapshot=None):
         validate_snapshot(snapshot)
         if not identity_known:
             raise ContractError("INCOMPARABLE_EVIDENCE")
-        if (snapshot.accounting_boundary != scope["accounting_boundary"] or
-                snapshot.snapshot_point != scope["snapshot_point"]):
-            raise ContractError("INCOMPARABLE_EVIDENCE")
-        owner = snapshot.owner_key
-        if len(owner) != 4 or owner[1:] != (
-                scope["owner_id"], scope["owner_gen"], scope["region_id"]):
-            raise ContractError("INCOMPARABLE_EVIDENCE")
-        if (reserved is not None and snapshot.reserved_bytes is not None and
-                reserved != snapshot.reserved_bytes):
-            raise ContractError("PARTITION_MISMATCH")
-        if (dead is not None and snapshot.reserved_bytes is not None and
-                dead > snapshot.reserved_bytes):
-            raise ContractError("PARTITION_MISMATCH")
+        if scope_known:
+            if (snapshot.accounting_boundary != scope["accounting_boundary"] or
+                    snapshot.snapshot_point != scope["snapshot_point"]):
+                raise ContractError("INCOMPARABLE_EVIDENCE")
+            owner = snapshot.owner_key
+            if len(owner) != 4 or owner[1:] != (
+                    scope["owner_id"], scope["owner_gen"], scope["region_id"]):
+                raise ContractError("INCOMPARABLE_EVIDENCE")
+            if (reserved is not None and snapshot.reserved_bytes is not None and
+                    reserved != snapshot.reserved_bytes):
+                raise ContractError("PARTITION_MISMATCH")
+            if (dead is not None and snapshot.reserved_bytes is not None and
+                    dead > snapshot.reserved_bytes):
+                raise ContractError("PARTITION_MISMATCH")
 
-    reconciliation = ("balanced" if snapshot is not None and
+    reconciliation = ("balanced" if resolved and snapshot is not None and
                       reserved is not None and
                       validate_snapshot(snapshot) == "balanced"
                       else "unknown")
     return {
         "identity_known": identity_known,
+        "scope_known": scope_known,
         "requested_bytes": requested,
         "committed_bytes": committed,
         "reserved_bytes": reserved,
