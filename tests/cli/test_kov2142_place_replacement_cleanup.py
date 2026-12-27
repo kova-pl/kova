@@ -85,6 +85,28 @@ class Replacement(unittest.TestCase):
                     if code == "E0944":
                         self.assertIn("separate statement", output)
 
+    def test_scalar_index(self):
+        self.source.write_text(main("""
+            let mut a = [1]
+            a[index()] = { println("rhs"); 42 }
+            println(f"stored {a[0]}")
+            a[index()] += 1
+            println(f"updated {a[0]}")
+        """))
+        result = self.invoke(KOVA, "run", self.source, "--verify-llvm")
+        self.assertEqual(result.stdout.splitlines(), ["index", "rhs", "stored 42", "index", "updated 43"])
+
+    def test_bounds(self):
+        self.source.write_text(main("""
+            let mut a = [1]
+            a[index() + 2] = { println("unexpected rhs"); 42 }
+        """))
+        exe = self.tmp / "bounds"
+        self.invoke(KOVA, "build", self.source, "--opt=0", "--verify-llvm", "-o", exe)
+        result = self.invoke(exe, success=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("unexpected rhs", result.stdout)
+
     def test_observations(self):
         self.source.write_text(main(X + """
             x = inspect(x)
