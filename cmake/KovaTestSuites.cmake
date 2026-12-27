@@ -1351,6 +1351,15 @@ set_tests_properties(kova_kov2099_iter_adapter_trace PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
+if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME kov2070_aggregate_construction
+        COMMAND "${Python3_EXECUTABLE}" -B tests/object_storage/test_kov2070.py)
+    set_tests_properties(kov2070_aggregate_construction PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+        TIMEOUT 300)
+endif()
+
 add_test(NAME kova_kov1959_dma_inflight_cancel
     COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1959_dma_transfer.py")
@@ -1410,6 +1419,18 @@ add_test(NAME kova_kov2046_length_aware_text_conformance
 set_tests_properties(kova_kov2046_length_aware_text_conformance PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 180)
+add_test(NAME kova_kov2050_unicode_iteration
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2050_unicode_iteration.py)
+set_tests_properties(kova_kov2050_unicode_iteration PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 360)
+add_test(NAME kova_std_unicode16_conformance
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_std_unicode16_uax29.py)
+set_tests_properties(kova_std_unicode16_conformance PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 900)
 add_test(NAME kova_kov1901_dyn_frame_liveness
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1901_dyn_frame_liveness.py)
 set_tests_properties(kova_kov1901_dyn_frame_liveness PROPERTIES
@@ -1674,6 +1695,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2098_vec_into_iter_o1
         kova_kov2098_vec_into_iter_o1_sanitize
         kova_kov2099_iter_adapter_trace
+        kov2070_aggregate_construction
         kova_kov1959_dma_inflight_cancel
         kova_kov1959_dma_transfer_adapter
         kova_sim_bounded_conc_cancel_unit
@@ -1771,6 +1793,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_pal_io_fswatch_tests
         kova_rt_http_tls_tests
         kova_rt_select_cancel
+        kova_kov1997_goosedb_numeric_perf
+        kova_kov2025_dev_ci_release_matrix
+        kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
@@ -1822,6 +1847,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1699_string_snapshot_vs_borrowed_view
         kova_kov2046_length_aware_text
         kova_kov2046_length_aware_text_conformance
+        kova_kov2050_unicode_iteration
+        kova_std_unicode16_conformance
         kova_contract_ir_wdvc_kov1690
         kova_prod_profile_to_sim_kov1890
         kova_manager_lifecycle_witness

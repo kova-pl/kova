@@ -5,24 +5,25 @@ package std.text
 import scan
 
 import std.collections.{Vec}
+import std.internal.utf8.{Utf8Scalar, decode_utf8_scalar}
 
 // Locate and decode the valid UTF-8 scalar ending at `end` within [floor, end).
-// Returns `Scalar { code: -1, width: 1 }` when the trailing byte is invalid.
-fn trailing_scalar(bytes: TextBytes, floor: i64, end: i64) -> Scalar {
-    let last = bytes.byte(end - 1)
-    if last >= 0 && last < 128 {
-        return Scalar { code: last, width: 1 }
+// Returns `Utf8Scalar { code: -1, width: 1 }` when the trailing byte is invalid.
+fn trailing_scalar(bytes: []u8, floor: i64, end: i64) -> Utf8Scalar {
+    let last = builtin.to[i64](bytes[end - 1])
+    if last < 128 {
+        return Utf8Scalar { code: last, width: 1 }
     }
-    let invalid = Scalar { code: -1, width: 1 }
-    if last < 128 || last > 191 {
+    let invalid = Utf8Scalar { code: -1, width: 1 }
+    if last > 191 {
         return invalid
     }
     let mut pos = end - 2
     let limit = if end - 4 > floor { end - 4 } else { floor }
     while pos >= limit {
-        let ch = bytes.byte(pos)
+        let ch = builtin.to[i64](bytes[pos])
         if ch < 128 || ch > 191 {
-            let scalar = decode_scalar(bytes, pos)
+            let scalar = decode_utf8_scalar(bytes, pos)
             if scalar.code >= 0 && pos + scalar.width == end {
                 return scalar
             }
@@ -33,11 +34,11 @@ fn trailing_scalar(bytes: TextBytes, floor: i64, end: i64) -> Scalar {
     return invalid
 }
 
-fn trim_end_offset(bytes: TextBytes, floor: i64, unicode: bool) -> i64 {
-    let mut end = bytes.size
+fn trim_end_offset(bytes: []u8, floor: i64, unicode: bool) -> i64 {
+    let mut end = bytes.len()
     while end > floor {
-        let last = bytes.byte(end - 1)
-        if last >= 0 && last < 128 {
+        let last = builtin.to[i64](bytes[end - 1])
+        if last < 128 {
             if !ascii_space(last) {
                 break
             }
@@ -56,12 +57,11 @@ fn trim_end_offset(bytes: TextBytes, floor: i64, unicode: bool) -> i64 {
 }
 
 fn trim_spaces(s: String, unicode: bool) -> String {
-    let bytes = TextBytes.open(s)
-    defer bytes.close()
+    let bytes = s.as_bytes()
     let mut start = 0
-    while start < bytes.size {
-        let first = bytes.byte(start)
-        if first >= 0 && first < 128 {
+    while start < bytes.len() {
+        let first = builtin.to[i64](bytes[start])
+        if first < 128 {
             if !ascii_space(first) {
                 break
             }
@@ -69,7 +69,7 @@ fn trim_spaces(s: String, unicode: bool) -> String {
         } else if !unicode {
             break
         } else {
-            let scalar = decode_scalar(bytes, start)
+            let scalar = decode_utf8_scalar(bytes, start)
             if !unicode_space(scalar.code) {
                 break
             }
@@ -89,13 +89,12 @@ pub fn trim(s: String) -> String {
 }
 
 pub fn trim_start(s: String) -> String {
-    let bytes = TextBytes.open(s)
-    defer bytes.close()
+    let bytes = s.as_bytes()
     let mut pos = 0
-    while pos < bytes.size {
-        let scalar = decode_scalar(bytes, pos)
+    while pos < bytes.len() {
+        let scalar = decode_utf8_scalar(bytes, pos)
         if !unicode_space(scalar.code) {
-            return byte_slice(s, pos, bytes.size)
+            return byte_slice(s, pos, bytes.len())
         }
         pos += scalar.width
     }
@@ -103,8 +102,7 @@ pub fn trim_start(s: String) -> String {
 }
 
 pub fn trim_end(s: String) -> String {
-    let bytes = TextBytes.open(s)
-    defer bytes.close()
+    let bytes = s.as_bytes()
     let end = trim_end_offset(bytes, 0, true)
     return byte_slice(s, 0, end)
 }
@@ -355,8 +353,7 @@ impl Split {
             if start == self.size {
                 return None
             }
-            let bytes = TextBytes { address: self.address, size: self.size }
-            end = start + decode_scalar(bytes, start).width
+            end = start + decode_utf8_scalar(self.input.as_bytes(), start).width
             self.pos = end
         } else {
             match find_bytes_from(
@@ -434,11 +431,10 @@ pub fn replace_all(s: String, old: String, replacement: String) -> String {
         let buf = unsafe { keel_buf_text_reserve(0, size) }
         assert_msg(buf != 0, "text buffer allocation failed")
         defer { unsafe { keel_buf_free(buf) } }
-        let raw = TextBytes { address: slice_address(src), size: size }
         buf_push_bytes(buf, rep, 0, rep_size)
         let mut pos: i64 = 0
         while pos < size {
-            let limit = pos + decode_scalar(raw, pos).width
+            let limit = pos + decode_utf8_scalar(src, pos).width
             buf_push_bytes(buf, src, pos, limit)
             pos = limit
             buf_push_bytes(buf, rep, 0, rep_size)
