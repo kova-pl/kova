@@ -403,3 +403,33 @@ fn next_ticket(n: i64) -> Ticket {
                 self.assert_reject(make(update), "E0713", "return f")
         self.assert_reject(make("let saved = move || f()\n    f = || 1").replace(
             "return f", "return saved"), "E0713", "return saved")
+
+    def test_immediate_callback_returning_callable_snapshot(self):
+        header = """struct Batch { records: []i64, dropped: i64 }
+struct Snapshot { cb: fn() -> i64 }
+struct Lock { value: i64 }
+impl Lock {
+    @effects_of(f)
+    fn with_lock[R](self, f: fn(mut i64) -> R) -> R {
+        let mut state = self.value
+        return f(mut state)
+    }
+}
+fn snapshot(lock: Lock, batch: Batch) -> Snapshot {
+    return lock.with_lock(|mut s| -> Snapshot {
+        s = batch.dropped
+        return Snapshot { cb: || 1 }
+    })
+}"""
+        self.assert_accept(program("", header))
+        self.assert_accept(program("", header.replace("batch.dropped", "batch.records[0]")))
+
+    def test_escape_checks_projected_fields(self):
+        header = """struct Batch { records: []i64, dropped: i64 }
+fn snapshot(batch: Batch) -> fn() -> i64 {
+    return move || batch.dropped
+}"""
+        self.assert_accept(program("", header))
+        self.assert_reject(program("", header.replace("batch.dropped",
+            "batch.dropped + batch.records[0]")), "E0712", "return move")
+        self.assert_reject(program("", header.replace("move ||", "||")), "E0713", "return ||")

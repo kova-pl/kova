@@ -1806,6 +1806,19 @@ fn is_capture_destination(hir: TypedHir, bs: BorrowState, lid: LocalId) -> bool 
     return false
 }
 
+fn capture_contains_borrow(hir: TypedHir, cap: HirCapture) -> bool {
+    if !hir_type_contains_borrowed_slice(hir, cap.type_id, 0) { return false }
+    // Only precise field projections can exclude a borrowed sibling.
+    for i in 0..hir_i64(cap.place_len) {
+        let p = hir.capture_places.index_get(hir_i64(cap.place_start) + i)
+        if p.imprecise || p.step_len == 0 || hir_type_contains_borrowed_slice(hir, p.type_id, 0) { return true }
+        for j in 0..hir_i64(p.step_len) {
+            if hir.capture_steps.index_get(hir_i64(p.step_start) + j).kind != PROJ_FIELD { return true }
+        }
+    }
+    return cap.place_len == 0
+}
+
 fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String) {
     let cids = DomainVec[u32].with_capacity(4)
     defer cids.destroy()
@@ -1819,7 +1832,7 @@ fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: Ast
             let mut k: i64 = 0
             while k < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + k < hir.captures.len() {
                 let cap = hir.captures.index_get(hir_i64(ci.capture_start) + k)
-                if hir_type_contains_borrowed_slice(hir, cap.type_id, 0) {
+                if capture_contains_borrow(hir, cap) {
                     hir.diags.error("E0712", span, "cannot " + action +
                         " closure that captures a borrowed slice or reference from `" + hir.pool.sym_text(cap.name_sym) + "`")
                     return
@@ -2900,13 +2913,29 @@ fn call_arg_param_type(hir: TypedHir, call_e: HirExpr, arg_idx: i64) -> TypeId {
     return HIR_NONE
 }
 
+// An @effects_of parameter can only be invoked immediately (E0973).
+// A callable in the result may come from that invocation, not its argument.
+fn callback_is_scoped(hir: TypedHir, call: HirExpr, idx: i64) -> bool {
+    let param = call_arg_param_type(hir, call, idx)
+    if param != HIR_NONE && hir_type_contains_scoped_fn(hir, param, 0) { return true }
+    if call.kind == HIR_EXPR_INDIRECT_CALL || (call.flags & HIR_EFLAG_BUILTIN) != 0 || idx >= 64 { return false }
+    let bit: u64 = 1 << builtin.bitcast[u64](idx)
+    if (call.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        return hir_i64(call.data3) < hir.trait_methods.len() &&
+            (hir.trait_methods.index_get(hir_i64(call.data3)).effects_of_param_mask & bit) != 0
+    }
+    // Specialization clears the mask after resolving callback effects.
+    let origin = hir.mono_origin_fn.get(hir_i64(call.data0)) ?? call.data0
+    return hir_i64(origin) < hir.funcs.len() &&
+        (hir.funcs.index_get(hir_i64(origin)).effects_of_param_mask & bit) != 0
+}
+
 fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i64,
                            arg: ExprId, name: String) {
     if arg == HIR_NONE || hir.closures.len() == 0 { return }
     let arg_ty = hir.exprs.index_get(hir_i64(arg)).type_id
     if !hir_type_contains_callable(hir, false, arg_ty, 0) { return }
-    let param = call_arg_param_type(hir, call, idx)
-    if param != HIR_NONE && hir_type_contains_scoped_fn(hir, param, 0) { return }
+    if callback_is_scoped(hir, call, idx) { return }
     let mut retains = hir_type_contains_callable(hir, false, call.type_id, 0)
     if call.kind == HIR_EXPR_INDIRECT_CALL {
         if hir_i64(call.data0) < hir.exprs.len() {
@@ -5060,8 +5089,7 @@ fn collect_closure_ids_for_expr_b(hir: TypedHir, bs: BorrowState, expr_id: ExprI
             for i in 0..hir_i64(e.data2) {
                 let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
                 if arg == HIR_NONE || !hir_type_contains_callable(hir, false, hir.exprs.index_get(hir_i64(arg)).type_id, 0) { continue }
-                let param = call_arg_param_type(hir, e, i)
-                if param == HIR_NONE || !hir_type_contains_scoped_fn(hir, param, 0) {
+                if !callback_is_scoped(hir, e, i) {
                     collect_closure_ids_for_expr_b(hir, bs, arg, out, depth + 1)
                 }
             }
