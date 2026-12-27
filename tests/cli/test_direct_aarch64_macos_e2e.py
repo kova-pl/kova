@@ -194,6 +194,35 @@ fn main() {
         self.assertIn("25\n", out)
         self.assertIn("-1\n", out)
 
+    def test_02b_strict_float_nan_ordering(self) -> None:
+        out, _ = self.build_and_compare(
+            "strict_float_nan",
+            """
+fn classify(nan: f64) -> i64 {
+    let mut status: i64 = 0
+    if nan == nan { status += 1 }
+    if nan != nan { status += 2 }
+    if nan < nan { status += 4 }
+    if nan <= nan { status += 8 }
+    if nan > nan { status += 16 }
+    if nan >= nan { status += 32 }
+    return status
+}
+
+fn main() {
+    let nan = 0.0 / 0.0
+    print_i64(classify(nan))
+    let mut zeros: i64 = 0
+    if (-0.0) == 0.0 { zeros += 1 }
+    if (-0.0) <= 0.0 { zeros += 4 }
+    if (-0.0) >= 0.0 { zeros += 8 }
+    print_i64(zeros)
+}
+""",
+            strict=False,
+        )
+        self.assertEqual(out, "2\n13\n")
+
     def test_03_loops_recursion_and_nested_calls(self) -> None:
         out, _ = self.build_and_compare(
             "loops_rec",

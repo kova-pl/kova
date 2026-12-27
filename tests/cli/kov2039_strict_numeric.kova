@@ -1,0 +1,208 @@
+package kov2039_strict_numeric
+
+// KOV-2039 strict float / fixed-width numeric differential fixture.
+//
+// One native binary drives every case from argv so the harness can reuse a
+// single build per backend.  Traps live in never-taken branches unless the
+// selector argument asks for them; ordinary float arithmetic must never fuse
+// `a * b + c` into an FMA, and strict IEEE-754 identity/ordering must treat
+// NaN as unordered for every one of `==`, `!=`, `<`, `<=`, `>`, `>=`.
+//
+// The extern declarations keep the fixture import-free so that the strict
+// direct backend (which rejects `std/` globals) can still build it.
+
+extern "C" fn keel_argc() -> i64
+extern "C" fn keel_argv(index: i64) -> String
+extern "C" fn keel_math_fma(a: f64, b: f64, c: f64) -> f64
+extern "C" fn keel_math_fmaf(a: f32, b: f32, c: f32) -> f32
+
+fn arg(index: i64) -> String {
+    if unsafe { keel_argc() } > index {
+        return unsafe { keel_argv(index) }
+    }
+    return ""
+}
+
+fn f64_bits(value: f64) -> i64 {
+    let bits: u64 = builtin.bitcast[u64](value)
+    return builtin.to[i64](bits)
+}
+
+fn f32_bits(value: f32) -> i64 {
+    let bits: u32 = builtin.bitcast[u32](value)
+    return builtin.to[i64](builtin.to[u64](bits))
+}
+
+// Strict identity/ordering: expect exactly 0x3E (62) because every ordered
+// comparison against NaN is false and `NaN != NaN` is true.
+fn nan_class() -> i64 {
+    let nan: f64 = 0.0 / 0.0
+    let mut status: i64 = 0
+    if nan == nan { status += 1 }
+    if nan != nan { status += 2 }
+    if !(nan < nan) { status += 4 }
+    if !(nan <= nan) { status += 8 }
+    if !(nan > nan) { status += 16 }
+    if !(nan >= nan) { status += 32 }
+    return status
+}
+
+// `+0.0 == -0.0` is true and neither `<` nor `>` holds; the sign bit survives
+// a bitcast even though the values compare equal.
+fn zero_class() -> i64 {
+    let positive: f64 = 0.0
+    let negative: f64 = -0.0
+    let mut status: i64 = 0
+    if positive == negative { status += 1 }
+    if positive != negative { status += 2 }
+    if positive <= negative { status += 4 }
+    if positive >= negative { status += 8 }
+    return status
+}
+
+fn separate_f64() -> i64 {
+    let a: f64 = 1.0000000000000002
+    let b: f64 = 0.9999999999999998
+    return f64_bits(a * b + -1.0)
+}
+
+fn separate_f32() -> i64 {
+    let a: f32 = 1.0000001192092896
+    let b: f32 = 0.9999998807907104
+    return f32_bits(a * b + -1.0)
+}
+
+fn fused_f64() -> i64 {
+    let a: f64 = 1.0000000000000002
+    let b: f64 = 0.9999999999999998
+    return f64_bits(unsafe { keel_math_fma(a, b, -1.0) })
+}
+
+fn fused_f32() -> i64 {
+    let a: f32 = 1.0000001192092896
+    let b: f32 = 0.9999998807907104
+    return f32_bits(unsafe { keel_math_fmaf(a, b, -1.0) })
+}
+
+fn bounded_values() -> i64 {
+    let i8_min: i8 = -127
+    let one_i8: i8 = -1
+    let i8_sum: i8 = i8_min + one_i8
+    let u8_one: u8 = 1
+    let u8_seven: u8 = 7
+    let u8_shift: u8 = u8_one << u8_seven
+    let i32_one: i32 = 1
+    let i32_thirty_one: i32 = 31
+    let i32_shift: i32 = i32_one << i32_thirty_one
+    let u8_max: u8 = 255
+    let u8_one_r: u8 = 1
+    let u8_shr: u8 = u8_max >> u8_one_r
+    let i8_neg_one: i8 = -1
+    let i8_shr_count: i8 = 1
+    let i8_shr: i8 = i8_neg_one >> i8_shr_count
+    if builtin.to[i64](i8_sum) != -128 { return 1 }
+    if builtin.to[i64](u8_shift) != 128 { return 2 }
+    if builtin.to[i64](i32_shift) != -2147483648 { return 3 }
+    if builtin.to[i64](u8_shr) != 127 { return 4 }
+    if builtin.to[i64](i8_shr) != -1 { return 5 }
+    return 0
+}
+
+fn div_rem_values() -> i64 {
+    let i8_min: i8 = -128
+    let minus_one: i8 = -1
+    let i8_mod: i8 = i8_min % minus_one
+    let i32_left: i32 = -7
+    let i32_right: i32 = 2
+    let i32_quotient: i32 = i32_left / i32_right
+    let i32_mod: i32 = i32_left % i32_right
+    if builtin.to[i64](i8_mod) != 0 { return 1 }
+    if builtin.to[i64](i32_quotient) != -3 { return 2 }
+    if builtin.to[i64](i32_mod) != -1 { return 3 }
+    return 0
+}
+
+fn short_circuit_values() -> i64 {
+    let mut status: i64 = 0
+    if (1 < 2) && (2 < 3) { status += 1 }
+    if (1 < 2) && (2 > 3) { status += 2 }
+    if (1 > 2) || (2 < 3) { status += 4 }
+    if (1 > 2) || (2 > 3) { status += 8 }
+    return status
+}
+
+fn infinity_values() -> i64 {
+    let infinity: f64 = 1.0 / 0.0
+    let negative_infinity: f64 = -1.0 / 0.0
+    let mut status: i64 = 0
+    if infinity > 0.0 { status += 1 }
+    if infinity == infinity { status += 2 }
+    if negative_infinity < 0.0 { status += 4 }
+    if negative_infinity < infinity { status += 8 }
+    return status
+}
+
+fn run(selector: String) -> i64 {
+    if selector == "nan_class" { return nan_class() }
+    if selector == "zero_class" { return zero_class() }
+    if selector == "separate_f64" { return separate_f64() }
+    if selector == "separate_f32" { return separate_f32() }
+    if selector == "fused_f64" { return fused_f64() }
+    if selector == "fused_f32" { return fused_f32() }
+    if selector == "f64_neg_zero_bits" { return f64_bits(-0.0) }
+    if selector == "f64_pos_zero_bits" { return f64_bits(0.0) }
+    if selector == "f32_neg_zero_bits" { return f32_bits(-0.0) }
+    if selector == "f32_pos_zero_bits" { return f32_bits(0.0) }
+    if selector == "f64_min_subnormal" {
+        let value: f64 = builtin.bitcast[f64](1 as u64)
+        return f64_bits(value)
+    }
+    if selector == "f32_min_subnormal" {
+        let value: f32 = builtin.bitcast[f32](1 as u32)
+        return f32_bits(value)
+    }
+    if selector == "infinity_class" { return infinity_values() }
+    if selector == "bounded_values" { return bounded_values() }
+    if selector == "div_rem_values" { return div_rem_values() }
+    if selector == "short_circuit" { return short_circuit_values() }
+    if selector == "trap_add" {
+        let left: i8 = 127
+        let right: i8 = 1
+        let value: i8 = left + right
+        return builtin.to[i64](value)
+    }
+    if selector == "trap_div" {
+        let left: i8 = -128
+        let right: i8 = -1
+        let value: i8 = left / right
+        return builtin.to[i64](value)
+    }
+    if selector == "trap_rem" {
+        let left: u8 = 5
+        let right: u8 = 0
+        let value: u8 = left % right
+        return builtin.to[i64](value)
+    }
+    if selector == "trap_shl" {
+        let left: u8 = 1
+        let right: u8 = 8
+        let value: u8 = left << right
+        return builtin.to[i64](value)
+    }
+    if selector == "trap_shr" {
+        let left: u64 = 1
+        let right: u64 = 64
+        let value: u64 = left >> right
+        return builtin.to[i64](value)
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    // Value selectors print their result because a process exit code only
+    // carries 8 bits.  Trap selectors overflow/divide by zero inside `run`
+    // before this print is reached.  `print_i64` is import-free so the strict
+    // direct backend can still build the fixture.
+    print_i64(run(arg(1)))
+    return 0
+}
