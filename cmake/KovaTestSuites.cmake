@@ -1546,6 +1546,20 @@ set_tests_properties(kova_kov1968_query_api_contracts_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_kov1984_domain_query
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov1984_domain_query)
+add_test(NAME kova_kov1979_const_parity
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        tests.cli.test_kov1979_const_parity.ConstParity.test_constant_and_dynamic_results_match_at_both_optimization_levels)
+add_test(NAME kova_kov1979_const_diagnostics
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        tests.cli.test_kov1979_const_parity.ConstParity.test_only_explicitly_required_invalid_value_is_rejected
+        tests.cli.test_kov1979_const_parity.ConstParity.test_evaluation_budget_diagnostic_is_distinct_from_invalid_input)
+set_tests_properties(kova_kov1984_domain_query kova_kov1979_const_parity kova_kov1979_const_diagnostics PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 add_test(NAME kova_workspace_api_index_recipes_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_workspace_api_index_recipes.py)
 set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
@@ -1662,6 +1676,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_bounded_conc_cancel_unit
         kova_kov1794_const_match
         kova_kov2035_numeric_typing
+        kova_kov2039_strict_numeric
         kova_kov1796_sync_hof_recursion
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
@@ -1685,6 +1700,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_obs_profile_cli_tests
         kova_obs_profile_unit_tests
         kova_kov1968_query_api_contracts_tests
+        kova_kov1984_domain_query
+        kova_kov1979_const_parity
+        kova_kov1979_const_diagnostics
         kova_workspace_api_index_recipes_tests
         kova_substitutability_semantic_diff_tests
         kova_driver_inspect_tests
@@ -1749,6 +1767,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2000_lifetime_flow_witness
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
+        kova_kov2002_cleanup_obligations
+        kova_kov2002_hir_pir_cleanup_obligations
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests

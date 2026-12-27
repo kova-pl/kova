@@ -416,6 +416,7 @@ foreach(_suite IN ITEMS
     llvm_zero_ll_bootstrap
     kov1794_const_match
     kov2035_numeric_typing
+    kov2039_strict_numeric
     kov1796_sync_hof_recursion
     obs_export_lifecycle_and_redaction)
     add_test(NAME kova_${_suite}
@@ -425,6 +426,7 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
+set_property(TEST kova_kov2039_strict_numeric APPEND PROPERTY ENVIRONMENT "KOV2039_LIVE=1")
 # Each RSS fixture has its own compiler invocation budget. Run the two most
 # expensive fixtures separately so their cumulative time cannot exhaust the
 # suite's CTest deadline.
@@ -450,7 +452,7 @@ set_tests_properties(kova_compiler_and_lint_memory_budget
     PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300 PROCESSORS 2)
 
-set_tests_properties(kova_cgu_shard_direct_fallback PROPERTIES TIMEOUT 900)
+set_tests_properties(kova_cgu_shard_direct_fallback PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE COST 310)
 set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
 set_tests_properties(kova_lint_batch_arena_reclaim PROPERTIES TIMEOUT 600)
 add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
@@ -643,6 +645,22 @@ add_test(NAME kova_kov1999_cross_pkg_projection_summary
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov1999_cross_pkg_projection_summary.py"
         "${_keel_public_exe}")
 set_tests_properties(kova_kov1999_cross_pkg_projection_summary PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov2002_cleanup_obligations
+    COMMAND "${_keel_public_exe}" test --opt=0
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2002_cleanup_obligations_test.kova")
+set_tests_properties(kova_kov2002_cleanup_obligations PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov2002_hir_pir_cleanup_obligations
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2002_hir_pir_cleanup_obligations.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_kov2002_hir_pir_cleanup_obligations PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
