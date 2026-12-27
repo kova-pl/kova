@@ -681,6 +681,11 @@ add_test(NAME kova_sim_bounded_conc_cancel_unit COMMAND "${_keel_public_exe}" te
 set_tests_properties(kova_sim_bounded_conc_cancel_unit PROPERTIES TIMEOUT 180
     ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
 
+add_test(NAME kova_btree_ord_migration_unit COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/collections/btree_ord_migration_test.kova")
+set_tests_properties(kova_btree_ord_migration_unit PROPERTIES TIMEOUT 180
+    ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
+
 add_test(NAME kova_prod_profile_to_sim_kov1890
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_prod_profile_to_sim_kov1890.py)
 set_tests_properties(kova_prod_profile_to_sim_kov1890 PROPERTIES
