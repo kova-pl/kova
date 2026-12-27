@@ -57,6 +57,7 @@ struct BorrowState {
     closure_accesses: DomainVec[ClosureAccess],
     closure_steps: DomainVec[HirPlaceStep],
     projection_base: ExprId,
+    active_closure: u32,
     target: HirTargetLayout,
     body_id: BodyId,
     local_start: u32,
@@ -179,6 +180,7 @@ impl BorrowState {
         return BorrowState {
             target: target,
             body_id: body.body_id,
+            active_closure: HIR_NONE,
             local_start: body.local_start,
             local_len: body.local_len,
             own_states: states,
@@ -1781,6 +1783,16 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
         i += 1
     }
     check_closure_escape(hir, bs, val_e, span, "return")
+}
+
+// Both owned slots and borrowed outer bindings can outlive this invocation.
+fn is_capture_destination(hir: TypedHir, bs: BorrowState, lid: LocalId) -> bool {
+    if bs.active_closure == HIR_NONE || lid == HIR_NONE { return false }
+    let ci = hir.closures.index_get(hir_i64(bs.active_closure))
+    for i in 0..hir_i64(ci.capture_len) {
+        if hir.captures.index_get(hir_i64(ci.capture_start) + i).local_id == lid { return true }
+    }
+    return false
 }
 
 fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String) {
@@ -4514,6 +4526,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
         let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
+        inner.active_closure = cid
         let mut cci: i64 = 0
         while cci < bs.local_closure_lids.len() {
             inner.local_closure_lids.push(bs.local_closure_lids.index_get(cci))
@@ -5410,7 +5423,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 hir.diags.error("E0981", st.span, "thread-local address cannot escape into global or struct field")
             }
             let lhs_root = peel_place_root_local(hir, lhs_e)
-            if lhs.kind == HIR_EXPR_GLOBAL || lhs.kind == HIR_EXPR_UNARY || (lhs.kind != HIR_EXPR_LOCAL &&
+            if is_capture_destination(hir, bs, lhs_root) || lhs.kind == HIR_EXPR_GLOBAL ||
+               lhs.kind == HIR_EXPR_UNARY || (lhs.kind != HIR_EXPR_LOCAL &&
                (lhs_root == HIR_NONE || bs.is_borrowed_param(lhs_root))) {
                 check_closure_escape(hir, bs, rhs_e, st.span, "store")
             }

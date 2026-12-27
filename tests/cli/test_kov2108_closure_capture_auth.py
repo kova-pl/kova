@@ -335,3 +335,14 @@ let h = Holder {{ cb: || x }}
 let outer = move || (h.cb)()
 x = 8
 outer()""", "struct Holder { cb: fn() -> i64 }"), "E0944", "x = 8")
+
+    def test_invocation_local_cannot_escape_through_capture(self):
+        body = """let mut saved: fn() -> i64 = || 0
+let mut install = mut || {
+    let n: i64 = 7
+    saved = || n
+}
+install()
+saved()"""
+        self.assert_reject(program(body), "E0713", "saved = || n", "store")
+        self.assert_accept(program(body.replace("|| n", "move || n")))
