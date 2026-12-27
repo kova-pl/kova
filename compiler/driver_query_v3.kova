@@ -28,6 +28,7 @@ import driver_lsp_query_nav.{lsp_format_hir_type, lspq_format_func_signature, ls
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
+import sema_json.{sema_emit_derived}
 import kova_query_model
 import kova_query_graph
 import kova_query_scan
@@ -1501,9 +1502,10 @@ fn qv3_build_func_match(
     let short_sym = if str_eq(owner_name, "") { fname } else { "" }
     let kind = if f.is_method { "method" } else { "fn" }
     let sig = lspq_format_func_signature(hir, f)
-    let file = qv3_span_file(db, f.span)
-    let line = qv3_span_line(f.span)
-    let cur_digest = qv3_span_digest(db, f.span, fallback_digest)
+    let origin = hir_derived_origin_for_span(hir, f.span) ?? f.span
+    let file = qv3_span_file(db, origin)
+    let line = qv3_span_line(origin)
+    let cur_digest = qv3_span_digest(db, origin, fallback_digest)
 
     // AST annotations for @budget, @secret, @untrusted, @sanitizes, @lock_order, @layer, and contract error spans
     let mut budget_info = Qv3BudgetInfo {
@@ -1680,6 +1682,13 @@ fn qv3_build_func_match(
     b.field_str("signature", sig)
     b.field_str("file", file)
     b.field_i64("line", line)
+    if let Some(d) = hir_derived_declaration_for_impl(hir, f.impl_id) {
+        b.field_str("origin", "derived")
+        b.field_str("recipe", hir.pool.sym_text(d.recipe_sym))
+        b.field_i64("column", builtin.to[i64](d.request_span.col))
+    } else if hir_is_synthetic_span(f.span) {
+        b.field_str("origin", "unavailable")
+    }
 
     qv3_emit_evidence_json(
         mut b, "live_hir", freshness, is_stale, coverage, cur_digest, ev,
@@ -1937,6 +1946,18 @@ fn qv3_emit_type_construction(
     b.end_object()
 }
 
+fn qv3_emit_derived_impls(mut b: JsonBuilder, db: QueryDb, hir: TypedHir,
+                           td: HirTypeDef, root: String, include_private: bool) {
+    let decls = hir_derived_declarations_for_owner(hir, td.type_id)
+    defer decls.destroy()
+    b.begin_field_array("derived_impls")
+    for d in decls {
+        let file = qv3_relative_source_path(root, qv3_span_file(db, d.request_span))
+        sema_emit_derived(mut b, hir, d, file, "", include_private)
+    }
+    b.end_array()
+}
+
 fn qv3_build_type_match(
     db: QueryDb,
     pkg_id: u32,
@@ -2065,6 +2086,7 @@ fn qv3_build_type_match(
     b.field_i64("line", line)
     if td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM {
         qv3_emit_type_construction(mut b, db, hir, td, full_sym, source_root, include_private, has_invs)
+        qv3_emit_derived_impls(mut b, db, hir, td, source_root, include_private)
     }
 
     qv3_emit_evidence_json(
