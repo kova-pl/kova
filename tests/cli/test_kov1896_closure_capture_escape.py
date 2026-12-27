@@ -56,18 +56,16 @@ class ClosureMatrix(unittest.TestCase):
                 if 'output' in case:
                     self.assertEqual(errors, [])
                     self.assertEqual(output, case['output'])
-                elif errors or name not in ('task', 'copy'):
+                else:
                     self.assertEqual(len(errors), 1, errors)
                     if 'code' in case:
                         self.assertEqual(errors[0]['code'], case['code'])
                     self.assertIn(case.get('message', ''), errors[0]['message'])
                     self.assertEqual(errors[0]['line'], lines[1])
 
-    @unittest.expectedFailure
     def test_copy_rejected(self):
         self.assertTrue(self.results['copy'][1][0][0])
 
-    @unittest.expectedFailure
     def test_task_rejected(self):
         self.assertTrue(self.results['task'][1][0][0])
 
