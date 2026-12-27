@@ -2090,6 +2090,24 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 let ocap = hir.captures.index_get(hir_i64(orig_cl.capture_start) + cki)
                 let cty = mono_subst_type(hir, mctx, ocap.type_id)
                 let clid = mono_remap_local(mctx, ocap.local_id)
+                let storage = mono_subst_type(hir, mctx, ocap.env_type_id)
+                let place_start = hir_u32(hir.capture_places.len())
+                for pi in 0..hir_i64(ocap.place_len) {
+                    let mut place = hir.capture_places.index_get(hir_i64(ocap.place_start) + pi)
+                    place.local_id = mono_remap_local(mctx, place.local_id)
+                    place.type_id = mono_subst_type(hir, mctx, place.type_id)
+                    let start = hir_u32(hir.capture_steps.len())
+                    for si in 0..hir_i64(place.step_len) {
+                        let mut step = hir.capture_steps.index_get(hir_i64(place.step_start) + si)
+                        if step.kind == PROJ_INDEX_LOCAL { step.sym_or_local = mono_remap_local(mctx, step.sym_or_local) }
+                        // Expression identities are body-local. Keep constant bounds and
+                        // treat dynamic bounds as unknown instead of cloning side effects.
+                        if step.kind == PROJ_INDEX_DYNAMIC || step.kind == PROJ_SUBSLICE { step.sym_or_local = HIR_NONE }
+                        hir.capture_steps.push(step)
+                    }
+                    place.step_start = start
+                    hir.capture_places.push(place)
+                }
                 hir.captures.push(HirCapture {
                     local_id: clid,
                     name_sym: ocap.name_sym,
@@ -2099,15 +2117,15 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     is_unique: hir.pool.is_unique(cty),
                     is_consumed: ocap.is_consumed,
                     mode: ocap.mode,
-                    copy_capability: ocap.copy_capability,
-                    env_type_id: mono_subst_type(hir, mctx, ocap.env_type_id),
-                    place_start: ocap.place_start,
+                    copy_capability: hir_copy_capability(hir, cty),
+                    env_type_id: storage,
+                    place_start: place_start,
                     place_len: ocap.place_len,
                     span: ocap.span,
                 })
                 hir.fields.push(HirFieldDef {
                     name_sym: ocap.name_sym,
-                    type_id: cty,
+                    type_id: storage,
                     is_pub: false,
                     align: 8,
                     cbpir_flags: 0,
