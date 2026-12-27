@@ -1114,6 +1114,97 @@ impl TypedHir {
         return self.find_trait_impl_method_with_args(trait_id, type_id, method_name, empty)
     }
 
+    fn impl_matches_trait_name(self, im: HirImplDef, trait_name: String) -> bool {
+        if im.trait_sym == HIR_NONE { return false }
+        let im_name = self.pool.sym_text(im.trait_sym)
+        if str_eq(im_name, trait_name) { return true }
+        let ilen = str_len(im_name)
+        let tlen = str_len(trait_name)
+        if ilen > tlen && str_at(im_name, ilen - tlen - 1) == 46 {
+            if str_eq(str_slice(im_name, ilen - tlen, ilen), trait_name) { return true }
+        }
+        return false
+    }
+
+    fn find_builtin_trait_impl_method_exact(self, trait_name: String, type_id: TypeId, method_name: String) -> DefId {
+        if type_id == HIR_NONE { return HIR_NONE }
+        let trow = self.pool.type_row(type_id)
+        let base_tid = if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < self.types.len() {
+            self.types.index_get(hir_i64(trow.def_id)).type_id
+        } else { type_id }
+        let mut generic_match: DefId = HIR_NONE
+        let mut i: i64 = 0
+        while i < self.impls.len() {
+            let im = self.impls.index_get(i)
+            if !self.impl_matches_trait_name(im, trait_name) || im.method_len == 0 {
+                i += 1
+                continue
+            }
+            let bindings = DomainMap[i64, TypeId].with_capacity(4)
+            let mut is_exact = false
+            let mut is_gen = false
+            if let Some(head_tid) = self.impl_head_types.get(hir_i64(im.def_id)) {
+                if head_tid == type_id ||
+                   str_eq(self.pool.canonical_type_key(head_tid), self.pool.canonical_type_key(type_id)) {
+                    is_exact = true
+                } else if hir_type_contains_param(self.pool, head_tid) {
+                    if hir_match_impl_head_rec(self.pool, head_tid, type_id, bindings) {
+                        is_gen = true
+                    }
+                }
+            } else {
+                if im.target_type_id == type_id ||
+                   str_eq(self.pool.canonical_type_key(im.target_type_id), self.pool.canonical_type_key(type_id)) {
+                    is_exact = true
+                } else if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < self.types.len() {
+                    let td = self.types.index_get(hir_i64(trow.def_id))
+                    if td.type_param_len > 0 &&
+                       (im.target_type_id == base_tid || self.pool.type_row(im.target_type_id).def_id == trow.def_id) {
+                        is_gen = true
+                    }
+                }
+            }
+            bindings.destroy()
+            if is_exact || is_gen {
+                let mut mi: i64 = 0
+                while mi < hir_i64(im.method_len) {
+                    let fid = self.extra_u32.index_get(hir_i64(im.method_start) + mi)
+                    if fid != HIR_NONE && hir_i64(fid) < self.funcs.len() {
+                        let f = self.funcs.index_get(hir_i64(fid))
+                        if str_eq(self.pool.sym_text(f.name_sym), method_name) {
+                            if is_exact { return f.def_id }
+                            if generic_match == HIR_NONE { generic_match = f.def_id }
+                            break
+                        }
+                    }
+                    mi += 1
+                }
+            }
+            i += 1
+        }
+        return generic_match
+    }
+
+    pub fn find_builtin_trait_impl_method(self, trait_name: String, type_id: TypeId, method_name: String) -> DefId {
+        if type_id == HIR_NONE { return HIR_NONE }
+        let direct = self.find_builtin_trait_impl_method_exact(trait_name, type_id, method_name)
+        if direct != HIR_NONE { return direct }
+        let mut cur = type_id
+        let mut depth: i64 = 0
+        while depth < 4 && cur != HIR_NONE {
+            let r = self.pool.type_row(cur)
+            if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+                cur = r.first
+                let hit = self.find_builtin_trait_impl_method_exact(trait_name, cur, method_name)
+                if hit != HIR_NONE { return hit }
+                depth += 1
+            } else {
+                break
+            }
+        }
+        return HIR_NONE
+    }
+
     pub fn find_type_def(self, def_id: DefId) -> Option[HirTypeDef] {
         let idx = hir_i64(def_id)
         if def_id == HIR_NONE || idx < 0 || idx >= self.types.len() { return None }

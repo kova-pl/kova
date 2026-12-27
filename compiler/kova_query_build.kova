@@ -55,6 +55,7 @@ import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
+import driver_inspect_hir.{driver_inspect_hir_emit}
 import sema_json.{sema_json_emit_entry}
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
 import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
@@ -4417,4 +4418,43 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
     return 0
+}
+
+/// Run a lightweight in-memory Stage-1 TypedHir pass for `kova inspect ai-context` and `kova holes`.
+/// Never writes artifacts or modifies disk caches; preserves strict `body_facts_available: false`
+/// on semantic/syntax errors so broken programs honestly surface `["UNKNOWN"]`.
+pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result[String, String] {
+    let sess = compile_session_new("", "", "")
+    let mut qdb_cfg = QueryDbConfig.default_config()
+    qdb_cfg.max_ast_entries = 0
+    qdb_cfg.max_hir_entries = 0
+    qdb_cfg.max_memory_bytes = 0
+    let db = QueryDb.with_config(qdb_cfg)
+    defer db.destroy()
+    let graph = qbuild_discover_graph(db, path, compiler_exe, sess) catch err_msg {
+        let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
+            ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
+            bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
+        return Ok(fallback)
+    }
+    if !str_eq(graph.trusted_pure_ffi_csv, "") {
+        let mut st_cfg = db.state.index_get(0)
+        st_cfg.config.target.trusted_pure_ffi_csv = graph.trusted_pure_ffi_csv
+        let mut st_box = db.state
+        st_box.index_set(0, st_cfg)
+    }
+    let mut exec_opts = DagExecOptions.parallel(1)
+    exec_opts.emit_artifacts = false
+    exec_opts.emit_contracts = true
+    exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
+    exec_opts.cache_dir = ""
+    exec_opts.lazy_bpir = true
+    let rep = execute_dag_incremental(db, exec_opts) catch err_msg {
+        let fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
+            ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
+            bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
+        return Ok(fallback)
+    }
+    defer rep.destroy()
+    return Ok(driver_inspect_hir_emit(db, graph.entry_pkg_id, path, rep.total_errors > 0, rep.diagnostics))
 }

@@ -1271,103 +1271,632 @@ fn hdrv_forward(hir: TypedHir, target: String, method: String, callee: String,
     buf_push_str(out, callee + "[" + target + "](" + buf_as_str(args) + ") }\n")
 }
 
-fn hdrv_type_is_uncloneable_unique(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 16 || tid == HIR_NONE { return false }
-    let r = hir.pool.type_row(tid)
-    if (r.sema_flags & HIR_TSEMA_UNIQUE) == 0 { return false }
-    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
-        return hdrv_type_is_uncloneable_unique(hir, r.first, depth + 1)
-    }
-    if r.kind == HIR_TY_RES {
-        return hdrv_type_is_uncloneable_unique(hir, r.first, depth + 1) ||
-            hdrv_type_is_uncloneable_unique(hir, r.second, depth + 1)
-    }
-    if r.kind == HIR_TY_TUPLE {
-        for i in 0..hir_i64(r.extra_len) {
-            if hdrv_type_is_uncloneable_unique(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) { return true }
-        }
-        return false
-    }
-    if r.def_id == HIR_NONE || hir_i64(r.def_id) >= hir.types.len() { return true }
-    let child = hir.types.index_get(hir_i64(r.def_id))
-    let cname = hir.pool.sym_text(child.name_sym)
-    let cpkg = hir.pool.sym_text(child.pkg_sym)
-    // Standard RAII containers (`Vec[T]`, `Bytes`) are move-only for ownership
-    // yet support structural deep-clone via `std.derive.derive_clone`.
-    if cname == "Vec" && cpkg == "std.collections" {
-        if r.extra_len == 1 { return hdrv_type_is_uncloneable_unique(hir, hir.pool.extra_at(r.extra_start), depth + 1) }
-        return false
-    }
-    if cname == "Bytes" && cpkg == "std.bytes" { return false }
-    if child.is_imported || hir.attributes.contains(hir_attr_prefix(hir, child, "") + "unique") { return true }
-    let sub_args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-    defer sub_args.destroy()
-    for ai in 0..hir_i64(r.extra_len) {
-        sub_args.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
-    }
-    if child.kind == HIR_TY_STRUCT {
-        if child.field_len == 0 { return true }
-        for i in 0..hir_i64(child.field_len) {
-            let f = hir.fields.index_get(hir_i64(child.field_start) + i)
-            let ftid = if sub_args.len() > 0 { hir_subst_type_list(hir, f.type_id, sub_args) } else { f.type_id }
-            if hdrv_type_is_uncloneable_unique(hir, ftid, depth + 1) { return true }
-        }
-        return false
-    }
-    if child.kind == HIR_TY_ENUM {
-        if child.variant_len == 0 { return true }
-        for i in 0..hir_i64(child.variant_len) {
-            let v = hir.variants.index_get(hir_i64(child.variant_start) + i)
-            for j in 0..hir_i64(v.payload_len) {
-                let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
-                let stid = if sub_args.len() > 0 { hir_subst_type_list(hir, ptid, sub_args) } else { ptid }
-                if hdrv_type_is_uncloneable_unique(hir, stid, depth + 1) { return true }
+fn hdrv_invalidate_placeholder_impl(hir: TypedHir, owner_tid: TypeId, trait_name: String) -> void {
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let mut im = hir.impls.index_get(i)
+        if !im.is_imported && im.method_len == 0 && im.method_start == 0 &&
+           im.target_type_id == owner_tid && im.trait_sym != HIR_NONE {
+            let tname = hir.pool.sym_text(im.trait_sym)
+            if str_eq(tname, trait_name) || str_eq(hir_last_dot_segment(tname), trait_name) {
+                im.trait_sym = HIR_NONE
+                let mut ims = hir.impls
+                ims.index_set(i, im)
+                let _ = hir.impl_trait_ids.remove(hir_i64(im.def_id))
             }
         }
-        return false
+        i += 1
     }
-    return true
 }
 
-fn hdrv_decl_is_uncloneable_unique(hir: TypedHir, td: HirTypeDef) -> bool {
-    if (td.sema_flags & HIR_TSEMA_UNIQUE) == 0 { return false }
-    if hir.attributes.contains(hir_attr_prefix(hir, td, "") + "unique") { return true }
+fn hdrv_has_inherent_method(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), name) {
+            if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return true }
+            if hir.impls.index_get(hir_i64(f.impl_id)).trait_sym == HIR_NONE { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hdrv_has_trait_impl_for(hir: TypedHir, tid: TypeId, trait_name: String) -> (bool, bool) {
+    let r = hir.pool.type_row(tid)
+    let def_id = if r.def_id != HIR_NONE {
+        r.def_id
+    } else if r.first != HIR_NONE {
+        hir.pool.type_row(r.first).def_id
+    } else { HIR_NONE }
+    let owner_tid = if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+        hir.types.index_get(hir_i64(def_id)).type_id
+    } else { tid }
+    let mut has_any = false
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        if im.trait_sym != HIR_NONE {
+            let tname = hir.pool.sym_text(im.trait_sym)
+            if str_eq(tname, trait_name) || str_eq(hir_last_dot_segment(tname), trait_name) {
+                let target_ok = im.target_type_id == owner_tid || im.target_type_id == tid ||
+                    (def_id != HIR_NONE && hir.pool.type_row(im.target_type_id).def_id == def_id)
+                if target_ok {
+                    has_any = true
+                    let is_placeholder = !im.is_imported && im.method_len == 0 && im.method_start == 0
+                    if !is_placeholder {
+                        return (true, true)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return (has_any, false)
+}
+
+fn hdrv_type_has_nominal_trait_impl(hir: TypedHir, tid: TypeId, trait_id: DefId, trait_name: String) -> bool {
+    let r = hir.pool.type_row(tid)
+    let def_id = if r.def_id != HIR_NONE {
+        r.def_id
+    } else if r.first != HIR_NONE {
+        hir.pool.type_row(r.first).def_id
+    } else { HIR_NONE }
+    let owner_tid = if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+        hir.types.index_get(hir_i64(def_id)).type_id
+    } else { tid }
+    let tid_key = hir.pool.canonical_type_key(tid)
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        let mut tr_match = false
+        if trait_id != HIR_NONE {
+            if let Some(im_tid) = hir.impl_trait_ids.get(hir_i64(im.def_id)) {
+                if im_tid == trait_id { tr_match = true }
+            }
+        }
+        if !tr_match && im.trait_sym != HIR_NONE && !str_eq(trait_name, "") {
+            let tname = hir.pool.sym_text(im.trait_sym)
+            if str_eq(tname, trait_name) || str_eq(hir_last_dot_segment(tname), trait_name) {
+                tr_match = true
+            }
+        }
+        if tr_match {
+            let head_tid = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+            if head_tid == tid || str_eq(hir.pool.canonical_type_key(head_tid), tid_key) {
+                return true
+            }
+            if hir_type_contains_param(hir.pool, head_tid) {
+                let bmap = DomainMap[i64, TypeId].with_capacity(4)
+                let matched = hir_match_impl_head_rec(hir.pool, head_tid, tid, bmap)
+                bmap.destroy()
+                if matched { return true }
+            } else if im.target_type_id == owner_tid && r.extra_len == 0 {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// Check explicit (non-placeholder) `impl ... Clone for Target` against `tid`,
+// verifying ONLY the bounds actually declared on the matching impl.
+// Returns `(matched_valid_explicit_impl, has_local_placeholder)`.
+fn hdrv_check_explicit_clone_impl(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, clone_trait_id: DefId,
+                                  depth: i64, visited: DomainVec[u32]) -> (bool, bool) {
+    let r = hir.pool.type_row(tid)
+    let def_id = if r.def_id != HIR_NONE {
+        r.def_id
+    } else if r.first != HIR_NONE {
+        hir.pool.type_row(r.first).def_id
+    } else { HIR_NONE }
+    let owner_tid = if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+        hir.types.index_get(hir_i64(def_id)).type_id
+    } else { tid }
+    let tid_key = hir.pool.canonical_type_key(tid)
+    let mut has_placeholder = false
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        if im.trait_sym != HIR_NONE {
+            let tname = hir.pool.sym_text(im.trait_sym)
+            if str_eq(tname, "Clone") || str_eq(hir_last_dot_segment(tname), "Clone") {
+                let is_placeholder = !im.is_imported && im.method_len == 0 && im.method_start == 0
+                if is_placeholder {
+                    if im.target_type_id == owner_tid || im.target_type_id == tid ||
+                       (def_id != HIR_NONE && hir.pool.type_row(im.target_type_id).def_id == def_id) {
+                        has_placeholder = true
+                    }
+                    i += 1
+                    continue
+                }
+                let head_tid = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+                let bindings = DomainMap[i64, TypeId].with_capacity(4)
+                let mut matched = false
+                if head_tid == tid || str_eq(hir.pool.canonical_type_key(head_tid), tid_key) {
+                    matched = true
+                } else if hir_type_contains_param(hir.pool, head_tid) {
+                    if hir_match_impl_head_rec(hir.pool, head_tid, tid, bindings) {
+                        matched = true
+                    }
+                } else if im.target_type_id == owner_tid && r.extra_len == 0 {
+                    matched = true
+                } else if r.extra_len > 0 && im.target_type_id == owner_tid &&
+                          hir.impl_head_types.get(hir_i64(im.def_id)).is_none() {
+                    matched = true
+                    for ai in 0..hir_i64(r.extra_len) {
+                        let _ = bindings.insert(ai, hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                    }
+                }
+                if matched {
+                    let mut im_ok = true
+                    let mut bi: i64 = 0
+                    while bi < hir.impl_type_param_bounds.len() {
+                        let b = hir.impl_type_param_bounds.index_get(bi)
+                        if b.owner_fn_id == im.def_id {
+                            if let Some(sub_ty) = bindings.get(hir_i64(b.param_idx)) {
+                                if sub_ty != HIR_NONE && !hir.pool.is_error_or_unknown(sub_ty) {
+                                    let sub_row = hir.pool.type_row(sub_ty)
+                                    let raw_bname = hir.pool.sym_text(b.trait_sym)
+                                    let short_b = hir_last_dot_segment(raw_bname)
+                                    if str_eq(short_b, "Clone") {
+                                        let (ac, _) = hdrv_type_clone_cap(hir, ctx, sub_ty, clone_trait_id, depth + 1, visited)
+                                        if !ac { im_ok = false; break }
+                                    } else if str_eq(short_b, "Copy") {
+                                        if sub_row.kind != HIR_TY_PARAM && hir_copy_capability(hir, sub_ty) != HIR_COPY_PROVEN_COPY {
+                                            im_ok = false
+                                            break
+                                        }
+                                    } else if str_eq(short_b, "NoDrop") {
+                                        if sub_row.kind != HIR_TY_PARAM && hir_type_needs_drop_in_fn(hir, HIR_NONE, sub_ty) {
+                                            im_ok = false
+                                            break
+                                        }
+                                    } else if str_eq(short_b, "Send") {
+                                        if sub_row.kind != HIR_TY_PARAM && (sub_row.sema_flags & HIR_TSEMA_SEND) == 0 {
+                                            im_ok = false
+                                            break
+                                        }
+                                    } else if str_eq(short_b, "Sync") {
+                                        if sub_row.kind != HIR_TY_PARAM && (sub_row.sema_flags & HIR_TSEMA_SYNC) == 0 {
+                                            im_ok = false
+                                            break
+                                        }
+                                    } else if b.trait_id != HIR_NONE && sub_row.kind != HIR_TY_PARAM {
+                                        if !hdrv_type_has_nominal_trait_impl(hir, sub_ty, b.trait_id, short_b) {
+                                            im_ok = false
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        bi += 1
+                    }
+                    bindings.destroy()
+                    if im_ok {
+                        return (true, has_placeholder)
+                    }
+                } else {
+                    bindings.destroy()
+                }
+            }
+        }
+        i += 1
+    }
+    return (false, has_placeholder)
+}
+
+// Strict Clone capability check for `@derive(Clone)` (KOV-2139):
+// Returns `(can_clone, needs_method_call)`.
+// Never infers Clone from same-named inherent methods, bit layout, or movability.
+fn hdrv_type_clone_cap(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, clone_trait_id: DefId,
+                       depth: i64, visited: DomainVec[u32]) -> (bool, bool) {
+    if depth > 16 || tid == HIR_NONE { return (false, false) }
+    if hir.pool.is_const_generic_param(tid) { return (true, false) }
+    let mut vi: i64 = 0
+    while vi < visited.len() {
+        if visited.index_get(vi) == tid { return (false, false) }
+        vi += 1
+    }
+    visited.push(tid)
+    defer { let _ = visited.pop() }
+    let r = hir.pool.type_row(tid)
+    let k = r.kind
+    if k == HIR_TY_PARAM {
+        return (true, clone_trait_id != HIR_NONE)
+    }
+    if k == HIR_TY_INFER || k == HIR_TY_UNKNOWN || k == HIR_TY_ERROR || k == HIR_TY_INVALID ||
+       k == HIR_TY_DYN || k == HIR_TY_MAYBE_UNINIT || k == HIR_TY_SLICE_MUT ||
+       k == HIR_TY_MEM || k == HIR_TY_INTERNAL_ERROR || k == HIR_TY_CLOSURE {
+        return (false, false)
+    }
+    if k == HIR_TY_REF {
+        if r.tag_bits == HIR_REF_MUT || r.tag_bits == HIR_REF_SCOPED_MUT { return (false, false) }
+        return (true, false)
+    }
+    if k == HIR_TY_FNPTR {
+        if (r.tag_bits & (HIR_FN_KIND_ONCE_FN | HIR_FN_KIND_MUT_FN)) != 0 { return (false, false) }
+        return (true, false)
+    }
+    if k == HIR_TY_STRING || k == HIR_TY_BYTES {
+        return (true, false)
+    }
+    if k == HIR_TY_OPT {
+        return hdrv_type_clone_cap(hir, ctx, r.first, clone_trait_id, depth + 1, visited)
+    }
+    if k == HIR_TY_ARRAY {
+        let (ec, em) = hdrv_type_clone_cap(hir, ctx, r.first, clone_trait_id, depth + 1, visited)
+        if !ec { return (false, false) }
+        let needs_elem_clone = em || hir_copy_capability(hir, r.first) != HIR_COPY_PROVEN_COPY
+        if needs_elem_clone {
+            // Element-wise clone requires a concrete bounded array length (const-expr lengths have 0xC0000000 set).
+            if (r.second & 3221225472) != 0 || hir_i64(r.second) > 64 {
+                return (false, false)
+            }
+            return (true, true)
+        }
+        return (true, false)
+    }
+    if k == HIR_TY_RES {
+        let (ok_c, ok_m) = hdrv_type_clone_cap(hir, ctx, r.first, clone_trait_id, depth + 1, visited)
+        let (err_c, err_m) = hdrv_type_clone_cap(hir, ctx, r.second, clone_trait_id, depth + 1, visited)
+        return (ok_c && err_c, ok_m || err_m)
+    }
+    if k == HIR_TY_TUPLE || k == HIR_TY_ERRUNION {
+        let mut any_m = false
+        for i in 0..hir_i64(r.extra_len) {
+            let (ec, em) = hdrv_type_clone_cap(hir, ctx, hir.pool.extra_at(r.extra_start + hir_u32(i)), clone_trait_id, depth + 1, visited)
+            if !ec { return (false, false) }
+            if em { any_m = true }
+        }
+        return (true, any_m)
+    }
+    if k == HIR_TY_STRUCT || k == HIR_TY_ENUM {
+        let def_id = if r.def_id != HIR_NONE {
+            r.def_id
+        } else if r.first != HIR_NONE {
+            hir.pool.type_row(r.first).def_id
+        } else { HIR_NONE }
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return (false, false) }
+        let child = hir.types.index_get(hir_i64(def_id))
+        let cname = hir.pool.sym_text(child.name_sym)
+        let cpkg = hir.pool.sym_text(child.pkg_sym)
+        // Explicit shared handles (`Arc[T]`) clone via refcount increment.
+        if cname == "Arc" && (cpkg == "std.sync" || cpkg == "std.sync.arc") {
+            return (true, true)
+        }
+        let (explicit_ok, has_placeholder) = hdrv_check_explicit_clone_impl(hir, ctx, tid, clone_trait_id, depth, visited)
+        if explicit_ok {
+            return (true, true)
+        }
+        // Standard RAII containers (`Vec[T]`, `Bytes`) are move-only for ownership
+        // yet support structural deep-clone when their element is Clone.
+        if cname == "Vec" && (cpkg == "std.collections" || cpkg == "std.collections.vec") {
+            if r.extra_len == 1 {
+                return hdrv_type_clone_cap(hir, ctx, hir.pool.extra_at(r.extra_start), clone_trait_id, depth + 1, visited)
+            }
+            return (true, false)
+        }
+        if cname == "Bytes" && cpkg == "std.bytes" { return (true, false) }
+        // Proven Copy structs/enums are trivially duplicable.
+        if hir_copy_capability(hir, tid) == HIR_COPY_PROVEN_COPY {
+            return (true, false)
+        }
+        // Local `@derive(Clone)` placeholder on child: verify child itself is valid!
+        if has_placeholder && !child.is_imported {
+            if hir.attributes.contains(hir_attr_prefix(hir, child, "") + "unique") ||
+               hir_type_has_explicit_drop(hir, child.type_id) {
+                return (false, false)
+            }
+            let sub_args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer sub_args.destroy()
+            for ai in 0..hir_i64(r.extra_len) {
+                sub_args.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+            }
+            let mut any_m = false
+            if child.kind == HIR_TY_STRUCT {
+                for i in 0..hir_i64(child.field_len) {
+                    let f = hir.fields.index_get(hir_i64(child.field_start) + i)
+                    if (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                    let ftid = if sub_args.len() > 0 { hir_subst_type_list(hir, f.type_id, sub_args) } else { f.type_id }
+                    let (fc, fm) = hdrv_type_clone_cap(hir, ctx, ftid, clone_trait_id, depth + 1, visited)
+                    if !fc { return (false, false) }
+                    if fm { any_m = true }
+                }
+                return (true, any_m)
+            }
+            if child.kind == HIR_TY_ENUM {
+                for i in 0..hir_i64(child.variant_len) {
+                    let v = hir.variants.index_get(hir_i64(child.variant_start) + i)
+                    for j in 0..hir_i64(v.payload_len) {
+                        let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
+                        let stid = if sub_args.len() > 0 { hir_subst_type_list(hir, ptid, sub_args) } else { ptid }
+                        let (pc, pm) = hdrv_type_clone_cap(hir, ctx, stid, clone_trait_id, depth + 1, visited)
+                        if !pc { return (false, false) }
+                        if pm { any_m = true }
+                    }
+                }
+                return (true, any_m)
+            }
+        }
+        return (false, false)
+    }
+    return (true, false)
+}
+
+fn hdrv_decl_validate_clone(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, clone_trait_id: DefId) -> (bool, bool, String) {
+    if hir.attributes.contains(hir_attr_prefix(hir, td, "") + "unique") ||
+       hir_type_has_explicit_drop(hir, td.type_id) {
+        return (false, false, "")
+    }
+    let visited = DomainVec[u32].with_capacity(16)
+    defer visited.destroy()
+    visited.push(td.type_id)
+    let mut any_method = false
     if td.kind == HIR_TY_STRUCT {
         for i in 0..hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-            if hdrv_type_is_uncloneable_unique(hir, f.type_id, 0) { return true }
+            if (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let (fc, fm) = hdrv_type_clone_cap(hir, ctx, f.type_id, clone_trait_id, 0, visited)
+            if !fc {
+                return (false, false, "field `" + hir.pool.sym_text(f.name_sym) + "` of type `" + hir.pool.canonical_type_key(f.type_id) + "`")
+            }
+            if fm { any_method = true }
         }
-        return false
+        return (true, any_method, "")
     }
     if td.kind == HIR_TY_ENUM {
         for i in 0..hir_i64(td.variant_len) {
             let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
             for j in 0..hir_i64(v.payload_len) {
                 let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
-                if hdrv_type_is_uncloneable_unique(hir, ptid, 0) { return true }
+                let (pc, pm) = hdrv_type_clone_cap(hir, ctx, ptid, clone_trait_id, 0, visited)
+                if !pc {
+                    return (false, false, "variant `" + hir.pool.sym_text(v.name_sym) + "` payload of type `" + hir.pool.canonical_type_key(ptid) + "`")
+                }
+                if pm { any_method = true }
             }
         }
-        return false
+        return (true, any_method, "")
     }
-    return true
+    return (false, false, "")
+}
+
+fn hdrv_emit_clone_expr(hir: TypedHir, ctx: HirResolveContext, expr: String, tid: TypeId, clone_trait_id: DefId, depth: i64, out: i64) {
+    if depth > 8 || tid == HIR_NONE {
+        buf_push_str(out, expr)
+        return
+    }
+    let r = hir.pool.type_row(tid)
+    let k = r.kind
+    if k == HIR_TY_PARAM {
+        if clone_trait_id != HIR_NONE {
+            buf_push_str(out, expr + ".clone()")
+        } else {
+            buf_push_str(out, "derive_clone[" + hdrv_type_spelling(hir, tid) + "](" + expr + ")")
+        }
+        return
+    }
+    if k == HIR_TY_STRING {
+        buf_push_str(out, expr + " + \"\"")
+        return
+    }
+    if k == HIR_TY_OPT {
+        let visited = DomainVec[u32].with_capacity(8)
+        defer visited.destroy()
+        let (_, inner_m) = hdrv_type_clone_cap(hir, ctx, r.first, clone_trait_id, 0, visited)
+        if inner_m || hir_copy_capability(hir, r.first) != HIR_COPY_PROVEN_COPY {
+            let vn = "_co" + i64_text(depth)
+            buf_push_str(out, "match " + expr + " { Some(" + vn + ") => Some(")
+            hdrv_emit_clone_expr(hir, ctx, vn, r.first, clone_trait_id, depth + 1, out)
+            buf_push_str(out, "), None => None }")
+        } else {
+            buf_push_str(out, expr)
+        }
+        return
+    }
+    if k == HIR_TY_RES {
+        let visited = DomainVec[u32].with_capacity(8)
+        defer visited.destroy()
+        let (_, ok_m) = hdrv_type_clone_cap(hir, ctx, r.first, clone_trait_id, 0, visited)
+        let (_, err_m) = hdrv_type_clone_cap(hir, ctx, r.second, clone_trait_id, 0, visited)
+        if ok_m || err_m || hir_copy_capability(hir, tid) != HIR_COPY_PROVEN_COPY {
+            let vn = "_cr" + i64_text(depth)
+            let en = "_ce" + i64_text(depth)
+            buf_push_str(out, "match " + expr + " { Ok(" + vn + ") => Ok(")
+            hdrv_emit_clone_expr(hir, ctx, vn, r.first, clone_trait_id, depth + 1, out)
+            buf_push_str(out, "), Err(" + en + ") => Err(")
+            hdrv_emit_clone_expr(hir, ctx, en, r.second, clone_trait_id, depth + 1, out)
+            buf_push_str(out, ") }")
+        } else {
+            buf_push_str(out, expr)
+        }
+        return
+    }
+    if k == HIR_TY_ARRAY {
+        let visited = DomainVec[u32].with_capacity(8)
+        defer visited.destroy()
+        let (_, elem_m) = hdrv_type_clone_cap(hir, ctx, r.first, clone_trait_id, 0, visited)
+        if !elem_m && hir_copy_capability(hir, r.first) == HIR_COPY_PROVEN_COPY {
+            buf_push_str(out, expr)
+            return
+        }
+        let n = hir_i64(r.second)
+        buf_push_str(out, "[")
+        let mut ai: i64 = 0
+        while ai < n {
+            if ai > 0 { buf_push_str(out, ", ") }
+            hdrv_emit_clone_expr(hir, ctx, expr + "[" + i64_text(ai) + "]", r.first, clone_trait_id, depth + 1, out)
+            ai += 1
+        }
+        buf_push_str(out, "]")
+        return
+    }
+    if k == HIR_TY_TUPLE {
+        let visited = DomainVec[u32].with_capacity(8)
+        defer visited.destroy()
+        let (_, tup_m) = hdrv_type_clone_cap(hir, ctx, tid, clone_trait_id, 0, visited)
+        if !tup_m && hir_copy_capability(hir, tid) == HIR_COPY_PROVEN_COPY {
+            buf_push_str(out, expr)
+            return
+        }
+        buf_push_str(out, "(")
+        for i in 0..hir_i64(r.extra_len) {
+            if i > 0 { buf_push_str(out, ", ") }
+            let ety = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            hdrv_emit_clone_expr(hir, ctx, expr + "." + i64_text(i), ety, clone_trait_id, depth + 1, out)
+        }
+        buf_push_str(out, ")")
+        return
+    }
+    if k == HIR_TY_STRUCT || k == HIR_TY_ENUM {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else if r.first != HIR_NONE { hir.pool.type_row(r.first).def_id } else { HIR_NONE }
+        let (has_impl, _) = hdrv_has_trait_impl_for(hir, tid, "Clone")
+        if has_impl {
+            buf_push_str(out, expr + ".clone()")
+            return
+        }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let child = hir.types.index_get(hir_i64(def_id))
+            let cname = hir.pool.sym_text(child.name_sym)
+            let cpkg = hir.pool.sym_text(child.pkg_sym)
+            if cname == "Arc" && (cpkg == "std.sync" || cpkg == "std.sync.arc") {
+                buf_push_str(out, expr + ".clone()")
+                return
+            }
+            if cname == "Bytes" && cpkg == "std.bytes" {
+                buf_push_str(out, "Bytes.from_slice(" + expr + ".as_slice())")
+                return
+            }
+            if cname == "Vec" && (cpkg == "std.collections" || cpkg == "std.collections.vec") {
+                buf_push_str(out, "derive_clone[" + hdrv_type_spelling(hir, tid) + "](" + expr + ")")
+                return
+            }
+        }
+    }
+    buf_push_str(out, expr)
+}
+
+fn hdrv_emit_field_by_field_clone(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, target: String, clone_trait_id: DefId, body: i64) {
+    let td_name = hir.pool.sym_text(td.name_sym)
+    buf_push_str(body, "    pub fn clone(self) -> " + target + " {\n")
+    if td.kind == HIR_TY_STRUCT {
+        buf_push_str(body, "        return " + target + " {\n")
+        for i in 0..hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let fname = hir.pool.sym_text(f.name_sym)
+            buf_push_str(body, "            " + fname + ": ")
+            hdrv_emit_clone_expr(hir, ctx, "self." + fname, f.type_id, clone_trait_id, 0, body)
+            buf_push_str(body, ",\n")
+        }
+        buf_push_str(body, "        }\n    }\n")
+    } else if td.kind == HIR_TY_ENUM {
+        buf_push_str(body, "        match self {\n")
+        for i in 0..hir_i64(td.variant_len) {
+            let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            let vname = hir.pool.sym_text(v.name_sym)
+            if v.payload_len == 0 {
+                buf_push_str(body, "            " + td_name + "." + vname + " => { return " + target + "." + vname + " },\n")
+            } else if v.is_struct_payload {
+                buf_push_str(body, "            " + td_name + "." + vname + " { ")
+                for j in 0..hir_i64(v.payload_len) {
+                    if j > 0 { buf_push_str(body, ", ") }
+                    let mname = hir.attributes.get(hir_attr_prefix(hir, td, vname) + "=payload." + hir_fmt_i64(j)) ?? ("_f" + i64_text(j))
+                    buf_push_str(body, mname + ": _p" + i64_text(j))
+                }
+                buf_push_str(body, " } => { return " + target + "." + vname + " { ")
+                for j in 0..hir_i64(v.payload_len) {
+                    if j > 0 { buf_push_str(body, ", ") }
+                    let mname = hir.attributes.get(hir_attr_prefix(hir, td, vname) + "=payload." + hir_fmt_i64(j)) ?? ("_f" + i64_text(j))
+                    let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
+                    buf_push_str(body, mname + ": ")
+                    hdrv_emit_clone_expr(hir, ctx, "_p" + i64_text(j), ptid, clone_trait_id, 0, body)
+                }
+                buf_push_str(body, " } },\n")
+            } else {
+                buf_push_str(body, "            " + td_name + "." + vname + "(")
+                for j in 0..hir_i64(v.payload_len) {
+                    if j > 0 { buf_push_str(body, ", ") }
+                    buf_push_str(body, "_p" + i64_text(j))
+                }
+                buf_push_str(body, ") => { return " + target + "." + vname + "(")
+                for j in 0..hir_i64(v.payload_len) {
+                    if j > 0 { buf_push_str(body, ", ") }
+                    let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
+                    hdrv_emit_clone_expr(hir, ctx, "_p" + i64_text(j), ptid, clone_trait_id, 0, body)
+                }
+                buf_push_str(body, ") },\n")
+            }
+        }
+        buf_push_str(body, "        }\n    }\n")
+    }
 }
 
 fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params: u32,
                               hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, tr_name: String, out: i64) {
     let lookup = ctx.resolve_import_alias(arena.file_id, tr_name)
     let name = hir_last_dot_segment(lookup)
-    if (name == "Copy" && (td.sema_flags & HIR_TSEMA_UNIQUE) != 0) ||
-       (name == "Clone" && hdrv_decl_is_uncloneable_unique(hir, td)) {
-        hir.diags.error("E0827", td.span,
-            "cannot derive `" + name + "` for `@unique` type `" + hir.pool.sym_text(td.name_sym) + "`")
+    let td_name = hir.pool.sym_text(td.name_sym)
+    if name == "Copy" {
+        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+            hir.diags.error("E0827", td.span,
+                "cannot derive `Copy` for `@unique` type `" + td_name + "`")
+            hdrv_invalidate_placeholder_impl(hir, td.type_id, "Copy")
+            return
+        }
+        if hir_copy_capability(hir, td.type_id) == HIR_COPY_PROVEN_NON_COPY {
+            hir.diags.error("E0827", td.span,
+                "cannot derive `Copy` for non-Copy type `" + td_name + "`")
+            hdrv_invalidate_placeholder_impl(hir, td.type_id, "Copy")
+            return
+        }
         return
     }
     if derive_builtin_recipe(name) { return }
-    let (bounds, target) = hdrv_impl_types(arena, params, hir.pool.sym_text(td.name_sym), name)
+    let trait_id = ctx.trait_by_name.get(lookup) ?? (ctx.trait_by_name.get(name) ?? HIR_NONE)
+    if name == "Clone" {
+        if hdrv_has_inherent_method(hir, td.type_id, "clone") {
+            hir.diags.error("E0827", td.span,
+                "cannot derive `Clone` for `" + td_name + "`: conflicting inherent `clone` method already exists")
+            hdrv_invalidate_placeholder_impl(hir, td.type_id, "Clone")
+            return
+        }
+        let (clone_ok, needs_field_synth, bad_reason) = hdrv_decl_validate_clone(hir, ctx, td, trait_id)
+        if !clone_ok {
+            if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+                hir.diags.error("E0827", td.span,
+                    "cannot derive `Clone` for `@unique` type `" + td_name + "`" +
+                    (if !str_eq(bad_reason, "") { ": " + bad_reason + " is not `Clone`" } else { "" }))
+            } else {
+                hir.diags.error("E0827", td.span,
+                    "cannot derive `Clone` for `" + td_name + "`" +
+                    (if !str_eq(bad_reason, "") { ": " + bad_reason + " is not `Clone`" } else { "" }))
+            }
+            hdrv_invalidate_placeholder_impl(hir, td.type_id, "Clone")
+            return
+        }
+        if hdrv_has_method(hir, td.type_id, "clone") {
+            return
+        }
+        let (cbounds, ctarget) = hdrv_impl_types(arena, params, td_name, name)
+        let callee = hdrv_companion(hir, ctx, name, "clone", true)
+        if needs_field_synth || callee == "" {
+            let cbody = buf_new()
+            hdrv_emit_field_by_field_clone(hir, ctx, td, ctarget, trait_id, cbody)
+            let cmethods = buf_as_str(cbody)
+            if cmethods != "" {
+                buf_push_str(out, "impl" + cbounds + " " + name + " for " + ctarget + " {\n" + cmethods + "}\n")
+            }
+            return
+        }
+    }
+    let (bounds, target) = hdrv_impl_types(arena, params, td_name, name)
     let body = buf_new()
     let forwarded = DomainMap[String, bool].with_capacity(4)
     defer forwarded.destroy()
-    let trait_id = ctx.trait_by_name.get(lookup) ?? (ctx.trait_by_name.get(name) ?? HIR_NONE)
     if trait_id != HIR_NONE {
         let tr = hir.traits.index_get(hir_i64(trait_id))
         for i in 0..hir_i64(tr.method_len) {
@@ -2138,7 +2667,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             let m_start = hir_i64(syn_arena.extra_at(hir_u32(hdr + 4)))
             let m_len = hir_i64(syn_arena.extra_at(hir_u32(hdr + 5)))
             let itmap = DomainMap[String, u32].with_capacity(4)
-            let _ = collect_type_params_into_map(syn_arena, hir, tparams_node, itmap)
+            let (_itp_s, itp_l) = collect_type_params_into_map(syn_arena, hir, tparams_node, itmap)
             let target_tid = hir_resolve_ast_type(syn_arena, syn_stream_opt, hir, ctx, itmap, HIR_NONE, target_ty_node)
             let target_row = hir.pool.type_row(target_tid)
             let owner_tid = if target_row.def_id != HIR_NONE {
@@ -2153,6 +2682,10 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             let trait_name = if trait_ty_node != AST_NONE && syn_arena.node(trait_ty_node).kind == AST_TYPE_NAMED {
                 syn_arena.str_at(syn_arena.node(trait_ty_node).data0)
             } else { "" }
+            let mut syn_trait_id = if !str_eq(trait_name, "") { ctx.trait_by_name.get(trait_name) ?? HIR_NONE } else { HIR_NONE }
+            if syn_trait_id == HIR_NONE && !str_eq(trait_name, "") {
+                syn_trait_id = ctx.trait_by_name.get(hir_last_dot_segment(trait_name)) ?? HIR_NONE
+            }
             let mut trait_arg_tid: TypeId = HIR_NONE
             let trait_args = DomainVec[u32].with_capacity(2)
             if trait_ty_node != AST_NONE && syn_arena.node(trait_ty_node).kind == AST_TYPE_NAMED {
@@ -2182,6 +2715,9 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 j += 1
             }
             let ms = hir.push_extra_vec(method_ids)
+            if !str_eq(trait_name, "") {
+                hdrv_invalidate_placeholder_impl(hir, owner_tid, hir_last_dot_segment(trait_name))
+            }
             hir.impls.push(HirImplDef {
                 def_id: impl_id,
                 trait_sym: hir.pool.intern_sym_opt(trait_name),
@@ -2195,6 +2731,14 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 method_len: hir_u32(method_ids.len()),
                 span: decl.span,
             })
+            let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
+            if syn_trait_id != HIR_NONE {
+                let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), syn_trait_id)
+            }
+            if itp_l > 0 {
+                let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), itp_l)
+                hir_record_impl_type_param_bounds(syn_arena, syn_stream_opt, hir, ctx, tparams_node, impl_id, itmap, target_tid)
+            }
             method_ids.destroy()
             itmap.destroy()
         } else if decl.kind == AST_FN_DECL {
