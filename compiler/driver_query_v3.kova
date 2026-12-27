@@ -615,6 +615,15 @@ fn qv3_span_line(span: AstSpan) -> i64 {
     return hir_i64(span.line)
 }
 
+pub fn qv3_relative_source_path(root: String, path: String) -> String {
+    let r = replace_all(root, "\\", "/")
+    let p = replace_all(path, "\\", "/")
+    if r == "" { return p }
+    let prefix = if ends_with(r, "/") { r } else { r + "/" }
+    if starts_with(p, prefix) { return str_slice(p, str_len(prefix), str_len(p)) }
+    return p
+}
+
 fn qv3_normalize_query(raw: String) -> String {
     return trim(replace_all(raw, "::", "."))
 }
@@ -1004,7 +1013,7 @@ fn qv3_scan_security_anns(
     return sec
 }
 
-fn qv3_collect_sensitive_struct_fields(db: QueryDb, td: HirTypeDef, mut sensitive_fields: Vec[String]) -> void {
+fn qv3_collect_sensitive_struct_fields(db: QueryDb, td: HirTypeDef, include_private: bool, mut sensitive_fields: Vec[String]) -> void {
     if hir_is_synthetic_span(td.span) { return }
     let fidx = qdb_i64(builtin.to[u32](td.span.file_id))
     if fidx < 0 || fidx >= db.asts.len() { return }
@@ -1024,7 +1033,8 @@ fn qv3_collect_sensitive_struct_fields(db: QueryDb, td: HirTypeDef, mut sensitiv
             let mut fi: i64 = 0
             while fi < f_len {
                 let fnode = arena.node(arena.extra_at(hir_u32(f_start + fi)))
-                if fnode.kind == AST_FIELD_DECL && fnode.data3 != AST_NONE {
+                if fnode.kind == AST_FIELD_DECL && fnode.data3 != AST_NONE &&
+                   (include_private || (fnode.flags & AST_FLAG_PUB) != 0) {
                     let list_node = arena.node(fnode.data3)
                     if list_node.kind == AST_LIST {
                         let a_start = hir_i64(list_node.data0)
@@ -1470,6 +1480,7 @@ fn qv3_build_func_match(
     f: HirFunc,
     ev: Qv3EvidenceContext,
     fallback_digest: String,
+    include_private: bool,
 ) -> Qv3MatchResult {
     let pkg = qv3_pkg_name(hir)
     let fname = hir.pool.sym_text(f.name_sym)
@@ -1526,7 +1537,7 @@ fn qv3_build_func_match(
         }
     }
     if let Some(otd) = owner_td_opt {
-        qv3_collect_sensitive_struct_fields(db, otd, mut sensitive_fields)
+        qv3_collect_sensitive_struct_fields(db, otd, include_private, mut sensitive_fields)
         if !hir_is_synthetic_span(otd.span) {
             let ofidx = qdb_i64(builtin.to[u32](otd.span.file_id))
             if ofidx >= 0 && ofidx < db.asts.len() {
@@ -1576,7 +1587,7 @@ fn qv3_build_func_match(
             reqs.push(c.source_text)
         } else if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == f.def_id {
             enss.push(c.source_text)
-        } else if c.kind == HIR_CONTRACT_INVARIANT {
+        } else if c.kind == HIR_CONTRACT_INVARIANT && (include_private || c.public_source) {
             if let Some(otd) = owner_td_opt {
                 if c.owner_id == otd.def_id {
                     invs.push(c.source_text)
@@ -1747,6 +1758,185 @@ fn qv3_resolve_type_alias_target(hir: TypedHir, td: HirTypeDef) -> String {
     return ""
 }
 
+struct Qv3ConstructionSite {
+    symbol: String,
+    error_type: String,
+    origin: String,
+    visibility: String,
+    span: Option[AstSpan],
+}
+
+fn qv3_emit_construction_location(mut b: JsonBuilder, db: QueryDb, root: String, at: Option[AstSpan]) -> void {
+    if let Some(span) = at {
+        let file = qv3_span_file(db, span)
+        if file != "" && qv3_span_line(span) > 0 {
+            b.begin_field_object("location")
+            b.field_str("file", qv3_relative_source_path(root, file))
+            b.field_i64("line", qv3_span_line(span))
+            b.end_object()
+            return
+        }
+    }
+    b.field_null("location")
+}
+
+fn qv3_emit_construction_sites(mut b: JsonBuilder, db: QueryDb, root: String, key: String, sites: []Qv3ConstructionSite) -> void {
+    b.begin_field_array(key)
+    for site in sites {
+        b.begin_object()
+        b.field_str("symbol", site.symbol)
+        b.field_str("construction_origin", site.origin)
+        b.field_str("visibility", site.visibility)
+        if site.error_type != "" { b.field_str("error_type", site.error_type) }
+        qv3_emit_construction_location(mut b, db, root, site.span)
+        b.end_object()
+    }
+    b.end_array()
+}
+
+// A constructor signature is evidence of an entrypoint, not a proof that its
+// body enforces an invariant. Use only declared predicates as provenance.
+fn qv3_emit_type_construction(
+    mut b: JsonBuilder, db: QueryDb, hir: TypedHir, td: HirTypeDef,
+    full_sym: String, root: String, include_private: bool, has_invariant: bool,
+) -> void {
+    let mut checked = Vec[Qv3ConstructionSite].with_capacity(0)
+    let mut infallible = Vec[Qv3ConstructionSite].with_capacity(0)
+    let mut promises = Vec[Qv3ConstructionSite].with_capacity(0)
+    let mut checked_entry = ""
+    let mut checked_error = ""
+    let mut new_entry = ""
+    for i in 0..hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if !f.is_method || f.owner_type_id != td.type_id || f.is_imported ||
+           f.ret_type == HIR_NONE || (!include_private && !f.is_pub) ||
+           hir.mono_origin_fn.contains(i) { continue }
+        if f.param_len != 0 && hir.params.index_get(hir_i64(f.param_start)).is_self { continue }
+        let ret = hir.pool.type_row(f.ret_type)
+        let is_result = ret.kind == HIR_TY_RES
+        let value_type = if is_result { hir.pool.type_row(ret.first) } else { ret }
+        if value_type.kind != td.kind || value_type.def_id != td.def_id { continue }
+        let name = hir.pool.sym_text(f.name_sym)
+        if starts_with(name, "$") { continue }
+        let symbol = full_sym + "." + name
+        let visibility = if f.is_pub { "pub" } else { "private" }
+        let mut trusted = false
+        for c in hir.contracts {
+            if c.kind == HIR_CONTRACT_TRUSTED_PREMISE && c.owner_id == f.def_id {
+                trusted = true
+                promises.push(Qv3ConstructionSite {
+                    symbol: symbol, error_type: "", origin: "trusted_premise",
+                    visibility: visibility, span: hir.resolve_synthetic_origin(c.span),
+                })
+            }
+        }
+        // Statement premises live in HIR statements, separate from function
+        // annotations. Associate them with the source span of the factory.
+        if f.body_id != HIR_NONE {
+            let mut statement_spans = Vec[AstSpan].with_capacity(0)
+            for stmt in hir.stmts {
+                if stmt.kind != HIR_STMT_TRUSTED_PREMISE || !qv3_span_within(stmt.span, f.span) { continue }
+                trusted = true
+                // Instantiated bodies can carry the same source statement.
+                let mut seen = false
+                for span in statement_spans.as_slice() {
+                    if qv3_span_eq(span, stmt.span) { seen = true; break }
+                }
+                if seen { continue }
+                statement_spans.push(stmt.span)
+                promises.push(Qv3ConstructionSite {
+                    symbol: symbol, error_type: "", origin: "trusted_premise",
+                    visibility: visibility, span: hir.resolve_synthetic_origin(stmt.span),
+                })
+            }
+        }
+        if (is_result && name != "try_new") || (!is_result && name != "new") { continue }
+        let error_type = if is_result {
+            if include_private || hir_type_is_public(hir, ret.second, 0) {
+                lsp_format_hir_type(hir.pool, ret.second, qv3_pkg_name(hir))
+            } else {
+                "unknown"
+            }
+        } else { "none" }
+        let site = Qv3ConstructionSite {
+            symbol: symbol, error_type: error_type, visibility: visibility,
+            origin: if hir_is_synthetic_span(f.span) { "derived" } else { "handwritten" },
+            span: hir.resolve_synthetic_origin(f.span),
+        }
+        if is_result {
+            checked.push(site)
+            if !trusted {
+                checked_entry = symbol
+                checked_error = if checked_error == "" || checked_error == error_type { error_type } else { "unknown" }
+            }
+        } else {
+            infallible.push(site)
+            if !trusted { new_entry = symbol }
+        }
+    }
+    let recommended = if checked_entry != "" { checked_entry }
+        else if new_entry != "" && !has_invariant { new_entry }
+        else { "unknown" }
+    let error_type = if checked_entry != "" { checked_error }
+        else if recommended != "unknown" { "none" }
+        else { "unknown" }
+    b.begin_field_object("construction")
+    b.field_str("nominal_identity", full_sym)
+    b.field_str("visibility", if td.is_pub { "pub" } else { "private" })
+    b.field_str("recommended_constructor", recommended)
+    b.field_str("error_type", error_type)
+    b.field_str("proof_status", "unknown")
+
+    b.begin_field_object("predicate_provenance")
+    b.field_str("kind", if has_invariant { "declared_invariant" } else { "unknown" })
+    b.begin_field_array("declarations")
+    for c in hir.contracts {
+        if c.kind == HIR_CONTRACT_INVARIANT && c.owner_id == td.def_id {
+            b.begin_object()
+            qv3_emit_construction_location(mut b, db, root, hir.resolve_synthetic_origin(c.span))
+            b.end_object()
+        }
+    }
+    b.end_array()
+    b.end_object()
+
+    qv3_emit_construction_sites(mut b, db, root, "checked_constructors", checked.as_slice())
+    qv3_emit_construction_sites(mut b, db, root, "infallible_constructors", infallible.as_slice())
+    qv3_emit_construction_sites(mut b, db, root, "trusted_promises", promises.as_slice())
+
+    b.begin_field_array("defaults")
+    let mut has_private_default = false
+    if td.kind == HIR_TY_STRUCT {
+        for i in 0..hir_i64(td.field_len) {
+            let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if !field.has_default { continue }
+            if !field.is_pub {
+                has_private_default = true
+                continue
+            }
+            b.begin_object()
+            b.field_str("construction_origin", "field_default")
+            b.field_str("visibility", "pub")
+            b.field_str("field", hir.pool.sym_text(field.name_sym))
+            b.end_object()
+        }
+    }
+    if has_private_default {
+        b.begin_object()
+        b.field_str("construction_origin", "field_default")
+        b.field_str("visibility", "private")
+        b.end_object()
+    }
+    b.end_array()
+
+    b.begin_field_array("coverage_gaps")
+    b.elem_str("constructor_proof")
+    if !has_invariant { b.elem_str("predicate_provenance") }
+    if recommended == "unknown" { b.elem_str("public_constructor") }
+    b.end_array()
+    b.end_object()
+}
+
 fn qv3_build_type_match(
     db: QueryDb,
     pkg_id: u32,
@@ -1754,6 +1944,8 @@ fn qv3_build_type_match(
     td: HirTypeDef,
     ev: Qv3EvidenceContext,
     fallback_digest: String,
+    include_private: bool,
+    source_root: String,
 ) -> Qv3MatchResult {
     let pkg = qv3_pkg_name(hir)
     let tname = hir.pool.sym_text(td.name_sym)
@@ -1806,19 +1998,21 @@ fn qv3_build_type_match(
             }
         }
     }
-    qv3_collect_sensitive_struct_fields(db, td, mut sensitive_fields)
+    qv3_collect_sensitive_struct_fields(db, td, include_private, mut sensitive_fields)
     let layer = if sec.has_layer { sec.layer } else { pkg }
 
     let mut invs = Vec[String].with_capacity(4)
+    let mut invariant_count: i64 = 0
     let mut ci: i64 = 0
     while ci < hir.contracts.len() {
         let c = hir.contracts.index_get(ci)
         if c.kind == HIR_CONTRACT_INVARIANT && c.owner_id == td.def_id {
-            invs.push(c.source_text)
+            invariant_count += 1
+            if include_private || c.public_source { invs.push(c.source_text) }
         }
         ci += 1
     }
-    let has_invs = invs.len() > 0 || has_ast_inv
+    let has_invs = invariant_count > 0 || has_ast_inv
     let verify_status = if !has_invs { "none" }
         else if inv_failed { "failed" }
         else { "checked_static" }
@@ -1869,6 +2063,9 @@ fn qv3_build_type_match(
     b.field_str("signature", sig)
     b.field_str("file", file)
     b.field_i64("line", line)
+    if td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM {
+        qv3_emit_type_construction(mut b, db, hir, td, full_sym, source_root, include_private, has_invs)
+    }
 
     qv3_emit_evidence_json(
         mut b, "live_hir", freshness, is_stale, coverage, cur_digest, ev,
@@ -1937,7 +2134,7 @@ fn qv3_build_type_match(
         effects_summary: "",
         ownership_summary: own_kind + (if is_copy { " copy" } else { "" }) +
             (if !str_eq(destructor, "") { " destructor=" + destructor } else { "" }),
-        contracts_summary: "invariants=" + i64_text(invs.len()) + " status=" + verify_status,
+        contracts_summary: "invariants=" + i64_text(invariant_count) + " status=" + verify_status,
         budgets_summary: "unbounded",
         state_machine_summary: if !str_eq(smir_json, "") { "state_machine(" + tname + ")" } else { "none" },
         layer: layer,
@@ -2320,7 +2517,7 @@ fn qv3_search_pkg_hir(
     pkg_id: u32,
     hir: TypedHir,
     query_norm: String,
-    include_imported: bool,
+    include_private: bool,
     ev: Qv3EvidenceContext,
     fallback_digest: String,
     mut matches: Vec[Qv3MatchResult],
@@ -2335,12 +2532,14 @@ fn qv3_search_pkg_hir(
         let f = hir.funcs.index_get(fi)
         fi += 1
         if hir.mono_origin_fn.contains(f_idx) { continue }
-        if f.is_imported && !include_imported { continue }
+        if f.is_imported { continue }
+        if !include_private && !f.is_pub && qv3_find_impl_trait_name(hir, f) == "" { continue }
         let fname = hir.pool.sym_text(f.name_sym)
         if starts_with(fname, "$") || contains(fname, "$m$") { continue }
         let mut owner_name = ""
         if f.is_method && f.owner_type_id != HIR_NONE {
             if let Some(otd) = qv3_base_typedef(hir, f.owner_type_id) {
+                if !include_private && !otd.is_pub { continue }
                 owner_name = hir.pool.sym_text(otd.name_sym)
             }
         }
@@ -2353,7 +2552,7 @@ fn qv3_search_pkg_hir(
         let short_sym = if str_eq(owner_name, "") { fname } else { "" }
         qv3_vec_push_unique(mut all_candidates, if !str_eq(owner_sym, "") { owner_sym } else { fname })
         if qv3_matches_symbol(query_norm, full_sym, owner_sym, short_sym) {
-            matches.push(qv3_build_func_match(db, pkg_id, hir, f, ev, fallback_digest))
+            matches.push(qv3_build_func_match(db, pkg_id, hir, f, ev, fallback_digest, include_private))
         }
     }
 
@@ -2362,13 +2561,13 @@ fn qv3_search_pkg_hir(
     while ti < hir.types.len() {
         let td = hir.types.index_get(ti)
         ti += 1
-        if td.is_imported && !include_imported { continue }
+        if td.is_imported || (!include_private && !td.is_pub) { continue }
         let tname = hir.pool.sym_text(td.name_sym)
         if starts_with(tname, "$") { continue }
         let full_sym = pkg + "." + tname
         qv3_vec_push_unique(mut all_candidates, tname)
         if qv3_matches_symbol(query_norm, full_sym, "", tname) {
-            matches.push(qv3_build_type_match(db, pkg_id, hir, td, ev, fallback_digest))
+            matches.push(qv3_build_type_match(db, pkg_id, hir, td, ev, fallback_digest, include_private, ""))
         }
     }
 
@@ -2377,7 +2576,7 @@ fn qv3_search_pkg_hir(
     while tri < hir.traits.len() {
         let tr = hir.traits.index_get(tri)
         tri += 1
-        if tr.is_imported && !include_imported { continue }
+        if tr.is_imported || (!include_private && !tr.is_pub) { continue }
         let tr_name = hir.pool.sym_text(tr.name_sym)
         if starts_with(tr_name, "$") { continue }
         let tr_full_sym = pkg + "." + tr_name
@@ -2407,7 +2606,7 @@ fn qv3_search_pkg_hir(
     while gi < hir.globals.len() {
         let g = hir.globals.index_get(gi)
         gi += 1
-        if g.is_imported && !include_imported { continue }
+        if g.is_imported || (!include_private && !g.is_pub) { continue }
         if !g.is_const { continue }
         let gname = hir.pool.sym_text(g.name_sym)
         if starts_with(gname, "$") { continue }
@@ -2527,6 +2726,7 @@ fn qv3_run_file_queries(
     json_mode: bool,
     include_schema_header: bool,
     evidence_path: String,
+    include_private: bool,
 ) -> Result[String, String] {
     let ev = qv3_load_evidence(evidence_path)
     let db = QueryDb.new()
@@ -2570,7 +2770,7 @@ fn qv3_run_file_queries(
         if eidx >= 0 && eidx < db.pkg_hirs.len() {
             let he = db.pkg_hirs.index_get(eidx)
             if he.has_hir {
-                qv3_search_pkg_hir(db, entry_pid, he.hir, qnorm, false, ev, entry_digest, mut matches, mut candidates)
+                qv3_search_pkg_hir(db, entry_pid, he.hir, qnorm, include_private, ev, entry_digest, mut matches, mut candidates)
             }
         }
         // If no local match, search all other loaded packages in deterministic pkg_id order.
@@ -2623,7 +2823,7 @@ pub fn driver_query_v3_from_file(
     json_mode: bool,
     evidence_path: String,
 ) -> Result[String, String] {
-    return qv3_run_file_queries(target_path, queries, queries, compiler_exe, batch, json_mode, true, evidence_path)
+    return qv3_run_file_queries(target_path, queries, queries, compiler_exe, batch, json_mode, true, evidence_path, true)
 }
 
 // ── Public Entrypoint 2: Offline Index + Live Source Promotion for Std/X ─────
@@ -2894,6 +3094,29 @@ fn qv3_build_from_index_metadata(
     item_b.field_str("file", file)
     item_b.field_i64("line", line)
 
+    // Offline SDK rows carry signatures but no typed construction evidence.
+    if kind == "struct" || kind == "enum" {
+        item_b.begin_field_object("construction")
+        item_b.field_str("nominal_identity", symbol)
+        item_b.field_str("visibility", "pub")
+        item_b.field_str("recommended_constructor", "unknown")
+        item_b.field_str("error_type", "unknown")
+        item_b.field_str("proof_status", "unknown")
+        item_b.begin_field_object("predicate_provenance")
+        item_b.field_str("kind", "unknown")
+        item_b.begin_field_array("declarations"); item_b.end_array()
+        item_b.end_object()
+        item_b.begin_field_array("checked_constructors"); item_b.end_array()
+        item_b.begin_field_array("infallible_constructors"); item_b.end_array()
+        item_b.begin_field_array("trusted_promises"); item_b.end_array()
+        item_b.begin_field_array("defaults"); item_b.end_array()
+        item_b.begin_field_array("coverage_gaps")
+        item_b.elem_str("live_hir")
+        item_b.elem_str("constructor_proof")
+        item_b.end_array()
+        item_b.end_object()
+    }
+
     qv3_emit_evidence_json(
         mut item_b, "offline_index", idx_fresh, idx_stale, "PARTIAL", "", ev,
         missing_summaries.as_slice(),
@@ -3004,7 +3227,7 @@ pub fn driver_query_v3_from_index_record(
             lookups.push(if !str_eq(symbol, "") { symbol } else { query_text })
             displays.push(query_text)
             let live_res = qv3_run_file_queries(
-                abs_path, lookups.as_slice(), displays.as_slice(), compiler_exe, false, true, include_schema_header, evidence_path,
+                abs_path, lookups.as_slice(), displays.as_slice(), compiler_exe, false, true, include_schema_header, evidence_path, false,
             )
             match live_res {
                 Ok(live_json) => {
@@ -3233,6 +3456,7 @@ pub fn driver_query_v3_extract_pkg_surface(
     db: QueryDb,
     pkg_id: u32,
     include_private: bool,
+    source_root: String,
     mut out: Vec[Qv3SurfaceItem],
 ) -> void {
     let _ok = db.query_pkg_hir(pkg_id)
@@ -3254,7 +3478,7 @@ pub fn driver_query_v3_extract_pkg_surface(
         if !include_private && !td.is_pub { continue }
         let tname = hir.pool.sym_text(td.name_sym)
         if starts_with(tname, "$") || starts_with(tname, "_") { continue }
-        let m = qv3_build_type_match(db, pkg_id, hir, td, ev, fallback_digest)
+        let m = qv3_build_type_match(db, pkg_id, hir, td, ev, fallback_digest, include_private, source_root)
         let reexport_target = qv3_resolve_type_alias_target(hir, td)
         let is_reexport = !str_eq(reexport_target, "") && !str_eq(reexport_target, m.symbol)
         let canonical_sym = if is_reexport { reexport_target } else { m.symbol }
@@ -3387,7 +3611,7 @@ pub fn driver_query_v3_extract_pkg_surface(
                 if !include_private && !otd.is_pub && str_eq(impl_trait, "") { continue }
             }
         }
-        let fm = qv3_build_func_match(db, pkg_id, hir, f, ev, fallback_digest)
+        let fm = qv3_build_func_match(db, pkg_id, hir, f, ev, fallback_digest, include_private)
         let fdigest = qv3_span_digest(db, f.span, fallback_digest)
         let imp_target = if !str_eq(owner_name, "") { owner_name } else { fname }
         out.push(Qv3SurfaceItem {

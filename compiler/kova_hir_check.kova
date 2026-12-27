@@ -4588,6 +4588,21 @@ fn ct_conversion(hir: TypedHir, e: HirExpr) -> bool {
     return name == "builtin.lossy_to" || name == "builtin.to" || name == "builtin.truncate"
 }
 
+// Allow the same explicit validation at compile time and at runtime. A
+// literal message keeps this independent of CTFE support for String values.
+fn ct_assertion(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 == 0 || e.data2 > 2 { return false }
+    let name = hir.pool.sym_text(e.data3)
+    let plain = name == "assert" || name == "builtin.assert"
+    let with_message = name == "assert_msg" || name == "builtin.assert_msg"
+    if !plain && !with_message { return false }
+    let cond = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(e.data1))))
+    if cond.type_id != HIR_TID_BOOL { return false }
+    if e.data2 == 1 { return plain }
+    let message = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(e.data1) + 1)))
+    return message.kind == HIR_EXPR_STR
+}
+
 // Inspect the entire allocation range, including untaken branches and
 // expressions following a return. Evaluation alone cannot establish purity.
 fn ct_check_purity(mut hir: TypedHir, ctx: HirResolveContext, start: i64) {
@@ -4595,7 +4610,7 @@ fn ct_check_purity(mut hir: TypedHir, ctx: HirResolveContext, start: i64) {
         let e = hir.exprs.index_get(i)
         let k = e.kind
         if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
-            if ct_conversion(hir, e) { continue }
+            if ct_conversion(hir, e) || ct_assertion(hir, e) { continue }
             if e.data0 != HIR_NONE && (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
                 let callee = hir.funcs.index_get(hir_i64(e.data0))
                 if !callee.is_extern && (callee.is_const_fn || ct_getter(hir, ctx, callee) != HIR_NONE) { continue }
@@ -4630,7 +4645,7 @@ struct CtFrame {
 
 fn ct_charge(c: CtFrame, n: i64) -> Result[void, String] {
     let left = c.cells.index_get(0) - n
-    if left < 0 { return Err("const evaluation exceeded 1,000,000 steps") }
+    if left < 0 { return Err("const evaluation exceeded 1,000,000 steps (compile-time evaluation budget exhausted)") }
     let mut cells = c.cells
     cells.index_set(0, left)
     return Ok(void)
@@ -4790,6 +4805,14 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
         if c.cells.index_get(1) != 0 { return Ok(0) }
         return Ok(ct_cast(c, e.type_id, arg))
     }
+    if ct_assertion(c.hir, e) {
+        let start = hir_i64(e.data1)
+        let cond = ct_expr(c, c.hir.extra_u32.index_get(start))?
+        if c.cells.index_get(1) != 0 || cond != 0 { return Ok(0) }
+        if e.data2 == 1 { return Err("const assertion failed") }
+        let message = c.hir.exprs.index_get(hir_i64(c.hir.extra_u32.index_get(start + 1)))
+        return Err("const assertion failed: " + c.hir.pool.sym_text(message.data0))
+    }
     if hir_i64(e.data0) >= c.hir.funcs.len() { return Err("non-const call in const evaluation") }
     let mut f = c.hir.funcs.index_get(hir_i64(e.data0))
     if !c.upstream {
@@ -4821,7 +4844,7 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
     if !is_ct_callable || f.body_id == HIR_NONE || f.param_len != e.data2 {
         return Err("const function body unavailable")
     }
-    if c.depth >= 128 { return Err("const evaluation exceeded recursion depth of 128") }
+    if c.depth >= 128 { return Err("const evaluation exceeded recursion depth of 128 (compile-time evaluation budget exhausted)") }
     let body = next.hir.bodies.index_get(hir_i64(f.body_id))
     let start = ct_alloc(c, hir_i64(body.local_len))?
     next.base = start - hir_i64(body.local_start)
