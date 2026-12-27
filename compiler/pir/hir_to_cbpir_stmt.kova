@@ -25,7 +25,7 @@ import stage1.kova_hir_model.{
     HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_DEFER,
     HIR_STMT_DROP, HIR_STMT_EMPTY, HIR_STMT_ERRDEFER, HIR_STMT_ERROR,
     HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_TRUSTED_PREMISE, HIR_STMT_WHILE,
-    hir_subst_type_list,
+    hir_closure_may_escape, hir_scoped_cb_mask, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
     HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
@@ -258,153 +258,18 @@ pub fn h2c_is_suspend_fn_type(hir: TypedHir, tid: TypeId) -> bool {
         (r.tag_bits & HIR_FN_KIND_EXTERN_C) == 0
 }
 
-fn h2c_strip_par_suffix(name: String) -> String {
-    let mut s = name
-    if let Some(idx) = find_byte_offset(s, "$m$", 0) {
-        s = byte_slice(s, 0, idx)
-    }
-    if ends_with(s, "$poly") {
-        s = byte_slice(s, 0, byte_len(s) - 5)
-    }
-    return s
-}
-
+// Shared 1:1 with `kova_hir_effects.kova` via `stage1.kova_hir_model`:
+//   - Primary path (ordinary packages & stdlib): compiler-verified `scoped fn(...)`
+//     parameter contracts (`HIR_FN_KIND_SCOPED`, non-extern, non-`mut`).
+//   - Audited legacy fallback (exact defining-package verified; zero `std/` edits):
+//     `std.contracts.{forall_range, exists_range}` (mask 4) and
+//     `std.par.{fork, join, with_executor, with_deterministic, ParExecutor.with, chunks, for_range, map_reduce}`.
 fn h2c_scoped_par_cb_mask(ctx: H2cCtx, fn_id: u32) -> u64 {
-    if fn_id == HIR_NONE || hir_i64(fn_id) >= ctx.hir.funcs.len() { return 0 }
-    let orig_fid = ctx.hir.mono_origin_fn.get(hir_i64(fn_id)) ?? fn_id
-    if orig_fid == HIR_NONE || hir_i64(orig_fid) >= ctx.hir.funcs.len() { return 0 }
-    let orig_f = ctx.hir.funcs.index_get(hir_i64(orig_fid))
-    if orig_f.is_extern { return 0 }
-    let is_sc_pkg = if orig_f.is_imported {
-        (ctx.hir.generic_providers.get(hir_i64(orig_fid)) ?? "") == "std.contracts"
-    } else {
-        ctx.hir.module.pkg_name == "std.contracts"
-    }
-    if is_sc_pkg && !orig_f.is_extern && !orig_f.is_method && orig_f.owner_type_id == HIR_NONE {
-        let sc_name = ctx.hir.pool.sym_text(orig_f.name_sym)
-        if sc_name == "forall_range" || sc_name == "exists_range" {
-            return 4
-        }
-    }
-    if !orig_f.is_imported {
-        let pkg = ctx.hir.module.pkg_name
-        if !(pkg == "std.par" || pkg == "std.par.pool" || starts_with(pkg, "std.par.")) {
-            return 0
-        }
-    }
-    let mut canon = ""
-    if orig_f.link_sym != HIR_NONE {
-        let ln = ctx.hir.pool.sym_text(orig_f.link_sym)
-        if starts_with(ln, "kova_fn_std_par__") {
-            canon = byte_slice(ln, 17, byte_len(ln))
-        } else if starts_with(ln, "kova_fn_std_par_pool__") {
-            canon = byte_slice(ln, 22, byte_len(ln))
-        }
-    }
-    if canon == "" && orig_f.export_sym != HIR_NONE {
-        let en = ctx.hir.pool.sym_text(orig_f.export_sym)
-        if starts_with(en, "std.par.pool.") {
-            canon = byte_slice(en, 13, byte_len(en))
-        } else if starts_with(en, "std.par.") {
-            canon = byte_slice(en, 8, byte_len(en))
-        }
-    }
-    if canon == "" { return 0 }
-    canon = h2c_strip_par_suffix(canon)
-    if canon == "fork" || canon == "join" { return 3 }
-    if canon == "with_executor" || canon == "with_deterministic" || canon == "ParExecutor.with" { return 2 }
-    if canon == "chunks" { return 4 }
-    if canon == "for_range" { return 8 }
-    if canon == "map_reduce" { return 24 }
-    return 0
+    return hir_scoped_cb_mask(ctx.hir, fn_id)
 }
 
-// Conservative escape check for capturing closures: returns false only when the
-// closure is provably immediately invoked, passed directly to a known
-// non-escaping callback slot of a synchronous scoped-parallelism call
-// (`std.par.*`), or bound to a local that is never captured and only ever used
-// as the callee of `HIR_EXPR_INDIRECT_CALL`.
 fn h2c_closure_may_escape(ctx: H2cCtx, expr_id: u32) -> bool {
-    let nexprs = ctx.hir.exprs.len()
-    let mut ei: i64 = 0
-    while ei < nexprs {
-        let ex = ctx.hir.exprs.index_get(ei)
-        if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 == expr_id {
-            return false
-        }
-        if (ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL) &&
-           (ex.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 {
-            let mask = h2c_scoped_par_cb_mask(ctx, ex.data0)
-            if mask != 0 {
-                let astart = hir_i64(ex.data1)
-                let alen = hir_i64(ex.data2)
-                let mut ai: i64 = 0
-                while ai < alen && (astart + ai) < ctx.hir.extra_u32.len() {
-                    if ctx.hir.extra_u32.index_get(astart + ai) == expr_id &&
-                       ai < 64 && (mask & (1 << builtin.bitcast[u64](ai))) != 0 {
-                        return false
-                    }
-                    ai += 1
-                }
-            }
-        }
-        ei += 1
-    }
-    let nstmts = ctx.hir.stmts.len()
-    let mut lid: u32 = HIR_NONE
-    let mut si: i64 = 0
-    while si < nstmts {
-        let st = ctx.hir.stmts.index_get(si)
-        if st.kind == HIR_STMT_LET && st.data1 == expr_id {
-            if st.data2 == HIR_NONE || st.data3 != HIR_NONE { return true }
-            if st.data0 != HIR_NONE {
-                if hir_i64(st.data0) >= ctx.hir.pats.len() { return true }
-                if ctx.hir.pats.index_get(hir_i64(st.data0)).kind != HIR_PAT_BIND { return true }
-            }
-            lid = st.data2
-            break
-        }
-        si += 1
-    }
-    if lid == HIR_NONE { return true }
-    let mut ci: i64 = 0
-    while ci < ctx.hir.captures.len() {
-        if ctx.hir.captures.index_get(ci).local_id == lid { return true }
-        ci += 1
-    }
-    let uses = DomainVec[u32].with_capacity(4)
-    let call_callees = DomainVec[u32].with_capacity(4)
-    defer uses.drop()
-    defer call_callees.drop()
-    ei = 0
-    while ei < nexprs {
-        let ex = ctx.hir.exprs.index_get(ei)
-        if ex.kind == HIR_EXPR_LOCAL && ex.data0 == lid {
-            uses.push(h2c_u32(ei))
-        } else if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 != HIR_NONE && hir_i64(ex.data0) < nexprs {
-            let ce = ctx.hir.exprs.index_get(hir_i64(ex.data0))
-            if ce.kind == HIR_EXPR_LOCAL && ce.data0 == lid {
-                call_callees.push(ex.data0)
-            }
-        }
-        ei += 1
-    }
-    let mut ui: i64 = 0
-    while ui < uses.len() {
-        let u = uses.index_get(ui)
-        let mut matched = false
-        let mut ki: i64 = 0
-        while ki < call_callees.len() {
-            if call_callees.index_get(ki) == u {
-                matched = true
-                break
-            }
-            ki += 1
-        }
-        if !matched { return true }
-        ui += 1
-    }
-    return false
+    return hir_closure_may_escape(ctx.hir, expr_id)
 }
 
 pub fn h2c_lower_closure_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
