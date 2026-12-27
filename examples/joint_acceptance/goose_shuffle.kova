@@ -1,0 +1,42 @@
+package goose_shuffle
+
+import std.obs.{in_span}
+import std.obs.span.{MemorySpanCollector, field_i64, span_event, with_memory_collector}
+import std.os.{args}
+import goose_shuffle_rules.{debit}
+
+fn shuffle() -> i64 {
+    let mut source = [10, 20, 30, 40]
+    let mut stored = [0, 0, 0, 0]
+    let mut seed = 7
+    let mut left = 4
+    let mut right = 0
+    while left > 0 {
+        // Deterministic draw without replacement. Fill the hole from the tail.
+        seed = (seed * 5 + 1) % 16
+        let pick = seed % left
+        stored[right] = source[pick]
+        left = debit(left, right)
+        source[pick] = source[left]
+        right += 1
+        assert(left + right == 4)
+        span_event("record.moved", [field_i64("left", left), field_i64("right", right),
+            field_i64("record", stored[right - 1])])
+    }
+    return right
+}
+
+fn main() -> i64 {
+    let argv = args()
+    let fail = argv.len() > 1 && argv[1] == "--fail"
+    let collector = MemorySpanCollector.new()
+    let count = with_memory_collector[i64](collector, || {
+        return in_span[i64]("goose.shuffle", [field_i64("capacity", 4)], || {
+            return shuffle()
+        })
+    })
+    assert(count == 4)
+    if fail { return debit(4 - count, count) }
+    println(collector.to_json())
+    return 0
+}

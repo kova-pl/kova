@@ -71,6 +71,8 @@ with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
 add_test(NAME kova_eq_cmp_hash_baseline COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_SOURCE_DIR}/tests/kov2054/baseline.py" "${_keel_public_exe}")
 set_tests_properties(kova_eq_cmp_hash_baseline PROPERTIES TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
+add_test(NAME kova_eq_cmp_hash_traits COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/kov2055/traits.py ${_keel_public_exe})
+set_tests_properties(kova_eq_cmp_hash_traits PROPERTIES TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 
 add_test(NAME kova_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
@@ -1420,6 +1422,13 @@ set_tests_properties(kova_inspect_profile_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 120)
 
+add_test(NAME kova_kov1968_query_api_contracts_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1968_query_api_contracts.py)
+set_tests_properties(kova_kov1968_query_api_contracts_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 add_test(NAME kova_workspace_api_index_recipes_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_workspace_api_index_recipes.py)
 set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
@@ -1508,10 +1517,12 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_inspect_profile_tests
         kova_obs_profile_cli_tests
         kova_obs_profile_unit_tests
+        kova_kov1968_query_api_contracts_tests
         kova_workspace_api_index_recipes_tests
         kova_driver_inspect_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
+        kova_cgu_shard_direct_fallback
         kova_rt_abi_parity_checker
         kova_llvm_bridge_abi_tests
         kova_llvm_bridge_worker_cache
@@ -1537,6 +1548,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sync_guard_short_circuit
         kova_rt_obs_event_ledger
         kova_live_provider_adapter
+        kova_p1_65_samples
+        kova_p1_66_joint_acceptance
         kova_incident_bundle
         kova_incident_bundle_persist
         kova_incident_consumer_adapter
@@ -1560,6 +1573,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_pal_io_fswatch_tests
         kova_rt_http_tls_tests
         kova_rt_select_cancel
+        kova_kov2000_lifetime_flow_witness
+        kova_kov1996_drop_quiescence
+        kova_kov1999_cross_pkg_projection_summary
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
@@ -1587,6 +1603,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_verify_z3_tests
         kova_verify_v2_tests
         kova_verify_honesty_tests
+        kova_verify_trust_replay_tests
         kova_kov1903_evidence
         kova_kov1978_nested_invariant_coverage
         kova_kov1900_budget
