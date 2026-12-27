@@ -1,0 +1,299 @@
+//! KOV-1959 · P0-126 real-adapter evidence for `std.io.DmaTransfer`.
+//!
+//! This fixture exercises the public adapter path against the live arena and
+//! runtime pin ledger. It prints a compact evidence trace so the Python suite
+//! can distinguish real adapter observations from the simulated model.
+//!
+//! Ownership contract under test (handoff to downstream P0-182 and P0-240):
+//!   * `ArenaDmaBuffer.submit` moves the buffer and its pin into `DmaTransfer`.
+//!   * `cancel` detaches the waiter without releasing the device write.
+//!   * `complete` returns `Some(buffer)` only for a live waiter and destroys
+//!     the buffer, and therefore its pin, exactly once for an orphan.
+//!   * A completion for another operation generation is rejected with the
+//!     transfer still owning the buffer and pin.
+
+package tests.object_storage.kov1959_dma_transfer
+
+import std.io.{ArenaDmaBuffer, IoErr, kova_arena_dma_final_completion}
+import std.mem.{ArenaMgr, ByteSize, __arena_handle}
+
+// Read-only view of the runtime chunk stats used to observe pin liveness.
+@repr(.c)
+struct ChunkStats {
+    used_bytes: i64,
+    live_objects: i64,
+    active_borrows: i32,
+}
+
+extern "C" fn keel_chunk_mgr_stats(arena: i64) -> ChunkStats
+extern "C" fn kova_arena_dma_unpin(handle: *mut u8, address: *const u8) -> bool
+
+fn pin_count(handle: i64) -> i32 {
+    return unsafe { keel_chunk_mgr_stats(handle) }.active_borrows
+}
+
+fn raw_unpin(handle: i64, address: usize) -> bool {
+    let manager = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](handle)) }
+    let data = unsafe { ptr.from_addr[*const u8](address) }
+    return unsafe { kova_arena_dma_unpin(manager, data) }
+}
+
+fn byte_at(address: usize, offset: usize) -> u8 {
+    return unsafe { *ptr.from_addr[*const u8](address + offset) }
+}
+
+fn poke(address: usize, offset: usize, value: u8) -> void {
+    let slot = unsafe { ptr.from_addr[*mut u8](address + offset) }
+    unsafe { *slot = value }
+}
+
+// Submission rejection before admission: no buffer and no pin exist.
+fn rejected_before_pin(arena: ArenaMgr, trace: String) -> String {
+    let empty = ArenaDmaBuffer.allocate(arena, 0) catch {
+        return trace + "S"
+    }
+    (move empty).drop()
+    assert_msg(false, "zero-size allocation was admitted")
+    return trace
+}
+
+// Submission rejection after admission: the buffer and pin return untouched,
+// and the transfer must not release them a second time.
+fn rejected_after_pin(arena: ArenaMgr, handle: i64, trace: String) -> String {
+    let buffer = ArenaDmaBuffer.allocate(arena, 1024) catch {
+        assert_msg(false, "admitted buffer missing")
+        return trace
+    }
+    let address = buffer.address()
+    poke(address, 0, 0x51)
+    poke(address, 1023, 0x52)
+    assert_eq(pin_count(handle), 1)
+    let mut transfer = (move buffer).submit()
+    let id = transfer.operation_id()
+
+    // A completion for a foreign generation is rejected and the waiter keeps
+    // ownership, so an adapter cannot drop a live buffer on a stale packet.
+    let stale = unsafe { kova_arena_dma_final_completion(id + 1) }
+    match (move transfer).complete_failed(stale, IoErr.InvalidInput) {
+        Err(move pending) => {
+            assert_eq(pending.operation_id(), id)
+            assert_eq(pin_count(handle), 1)
+            transfer = move pending
+        },
+        Ok(move outcome) => {
+            match move outcome {
+                .Returned(_, move stolen) => { (move stolen).drop() },
+                .CanceledInFlight(_) => {},
+            }
+            assert_msg(false, "foreign completion id was accepted")
+            return trace
+        },
+    }
+
+    let own = unsafe { kova_arena_dma_final_completion(id) }
+    match (move transfer).complete_failed(own, IoErr.InvalidInput) {
+        Ok(move outcome) => match move outcome {
+            .Returned(.InvalidInput, move returned) => {
+                assert_eq(returned.address(), address)
+                assert_eq(returned.len(), 1024)
+                assert_eq(byte_at(address, 0), 0x51)
+                assert_eq(byte_at(address, 1023), 0x52)
+                (move returned).drop()
+            },
+            _ => assert_msg(false, "submission failure did not return the buffer"),
+        },
+        Err(move pending) => {
+            assert_msg(false, "own completion id was rejected")
+            let _ = pending
+            return trace
+        },
+    }
+    assert_eq(pin_count(handle), 0)
+    assert(!raw_unpin(handle, address))
+    return trace + "F"
+}
+
+// Cancelling the waiter after device takeover leaves the device write and pin
+// alive; quiescence arrives only with the final completion packet.
+fn cancel_then_quiesce(size: usize, trace: String) -> String {
+    let arena = ArenaMgr.new(ByteSize.b(524288))
+    let handle = __arena_handle(arena)
+    let buffer = ArenaDmaBuffer.allocate(arena, size) catch {
+        assert_msg(false, "cancel buffer missing")
+        return trace
+    }
+    let address = buffer.address()
+    poke(address, 0, 0x41)
+    poke(address, size - 1, 0x42)
+    let mut transfer = (move buffer).submit()
+    let id = transfer.operation_id()
+    assert_eq(pin_count(handle), 1)
+
+    match transfer.cancel(IoErr.Canceled) {
+        .CanceledInFlight(.Canceled) => {},
+        .CanceledInFlight(_) => assert_msg(false, "cancel lost its error"),
+        .Returned(_, move returned) => {
+            (move returned).drop()
+            assert_msg(false, "cancel returned a kernel-owned buffer")
+        },
+    }
+    // Waiter exit is distinct from platform quiescence: the pin stays.
+    assert_eq(pin_count(handle), 1)
+
+    // The parent retires while the device still owns the wire. Storage and
+    // payload must survive; the arena cannot be reclaimed before quiescence.
+    arena.destroy()
+    assert_eq(byte_at(address, 0), 0x41)
+    assert_eq(byte_at(address, size - 1), 0x42)
+
+    // Device takeover commits its bytes after the waiter has left.
+    poke(address, size - 1, 0x43)
+    assert_eq(byte_at(address, size - 1), 0x43)
+    let completion = unsafe { kova_arena_dma_final_completion(id) }
+    match (move transfer).complete(completion) {
+        Ok(move maybe) => match move maybe {
+            Some(move unexpected) => {
+                (move unexpected).drop()
+                assert_msg(false, "orphan completion returned ownership")
+            },
+            None => {},
+        },
+        Err(move pending) => {
+            assert_msg(false, "final completion rejected its own id")
+            match (move pending).complete(completion) {
+                _ => {},
+            }
+            return trace
+        },
+    }
+    // The orphan path destroyed the buffer and its single pin.
+    assert(!raw_unpin(handle, address))
+    return trace + "CTQ"
+}
+
+// Generation reuse: a stale completion from generation N is rejected while
+// generation N+1 owns a fresh buffer and pin.
+fn generation_reuse(trace: String) -> String {
+    let arena = ArenaMgr.new(ByteSize.b(262144))
+    let handle = __arena_handle(arena)
+    defer arena.destroy()
+
+    let first = ArenaDmaBuffer.allocate(arena, 256) catch {
+        assert_msg(false, "first reuse buffer missing")
+        return trace
+    }
+    let first_address = first.address()
+    let mut first_transfer = (move first).submit()
+    let first_id = first_transfer.operation_id()
+    let first_completion = unsafe { kova_arena_dma_final_completion(first_id) }
+    match (move first_transfer).complete(first_completion) {
+        Ok(Some(move returned)) => {
+            assert_eq(returned.address(), first_address)
+            (move returned).drop()
+        },
+        _ => {
+            assert_msg(false, "first completion lost its buffer")
+            return trace
+        },
+    }
+    assert_eq(pin_count(handle), 0)
+
+    let second = ArenaDmaBuffer.allocate(arena, 256) catch {
+        assert_msg(false, "second reuse buffer missing")
+        return trace
+    }
+    let second_address = second.address()
+    poke(second_address, 0, 0x61)
+    let mut second_transfer = (move second).submit()
+    let second_id = second_transfer.operation_id()
+    assert(second_id != first_id)
+
+    // Stale notification from generation N must not touch generation N+1.
+    match (move second_transfer).complete(first_completion) {
+        Err(move pending) => {
+            assert_eq(pin_count(handle), 1)
+            assert_eq(byte_at(second_address, 0), 0x61)
+            second_transfer = move pending
+        },
+        Ok(move maybe) => {
+            match move maybe {
+                Some(move stolen) => { (move stolen).drop() },
+                None => {},
+            }
+            assert_msg(false, "stale generation freed a newer buffer")
+            return trace
+        },
+    }
+    let fresh = unsafe { kova_arena_dma_final_completion(second_id) }
+    match (move second_transfer).complete(fresh) {
+        Ok(Some(move handed)) => {
+            assert_eq(handed.address(), second_address)
+            assert_eq(handed.len(), 256)
+            assert_eq(byte_at(second_address, 0), 0x61)
+            (move handed).drop()
+        },
+        _ => {
+            assert_msg(false, "fresh completion did not hand back ownership")
+            return trace
+        },
+    }
+    assert_eq(pin_count(handle), 0)
+    return trace + "G"
+}
+
+// Confirmed completion handoff: the transfer owns the buffer and pin, and the
+// waiter receives the same address and committed bytes exactly once.
+fn handoff(trace: String) -> String {
+    let arena = ArenaMgr.new(ByteSize.b(262144))
+    let handle = __arena_handle(arena)
+    defer arena.destroy()
+    let buffer = ArenaDmaBuffer.allocate(arena, 4096) catch {
+        assert_msg(false, "handoff buffer missing")
+        return trace
+    }
+    let address = buffer.address()
+    let mut committed: usize = 0
+    while committed < 64 {
+        poke(address, committed, 0x70)
+        committed = committed + 1
+    }
+    assert_eq(pin_count(handle), 1)
+    let transfer = (move buffer).submit()
+    let id = transfer.operation_id()
+    let completion = unsafe { kova_arena_dma_final_completion(id) }
+    match (move transfer).complete(completion) {
+        Ok(Some(move handed)) => {
+            assert_eq(handed.address(), address)
+            assert_eq(handed.len(), 4096)
+            let mut offset: usize = 0
+            while offset < 64 {
+                assert_eq(byte_at(address, offset), 0x70)
+                offset = offset + 1
+            }
+            (move handed).drop()
+        },
+        _ => {
+            assert_msg(false, "confirmed completion did not hand off ownership")
+            return trace
+        },
+    }
+    assert_eq(pin_count(handle), 0)
+    assert(!raw_unpin(handle, address))
+    return trace + "H"
+}
+
+fn main() -> i64 {
+    let mut trace = ""
+    let arena = ArenaMgr.new(ByteSize.b(262144))
+    let handle = __arena_handle(arena)
+    trace = rejected_before_pin(arena, trace)
+    assert_eq(pin_count(handle), 0)
+    trace = rejected_after_pin(arena, handle, trace)
+    arena.destroy()
+    trace = cancel_then_quiesce(4096, trace)
+    trace = cancel_then_quiesce(131089, trace)
+    trace = generation_reuse(trace)
+    trace = handoff(trace)
+    println(trace)
+    return 0
+}

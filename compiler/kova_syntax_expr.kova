@@ -31,9 +31,10 @@ fn invoke_block_hook(p: SyntaxParser) -> u32 {
 
 // ── Pattern Parser ────────────────────────────────────────────────────────────
 
-pub fn parse_pattern_list(p: SyntaxParser, close: i64) -> (u32, u32) {
+pub fn parse_pattern_list_comma(p: SyntaxParser, close: i64) -> (u32, u32, bool) {
     let items = DomainVec[u32].with_capacity(4)
     defer items.destroy()
+    let mut saw_comma = false
     while !p.at_eof() && p.peek_kind() != close {
         let pstart = p.pos()
         if p.consume_kind(TOK_DOTDOT) {
@@ -55,10 +56,16 @@ pub fn parse_pattern_list(p: SyntaxParser, close: i64) -> (u32, u32) {
             if p.pos() == before { p.advance() }
         }
         if !p.consume_kind(TOK_COMMA) { break }
+        saw_comma = true
     }
     let _end = p.expect_kind(close, "closing delimiter after patterns")
     let count = syn_to_u32(items.len())
     let start = if count > 0 { p.arena.push_extra_vec(items) } else { 0 }
+    return (start, count, saw_comma)
+}
+
+pub fn parse_pattern_list(p: SyntaxParser, close: i64) -> (u32, u32) {
+    let (start, count, _) = parse_pattern_list_comma(p, close)
     return (start, count)
 }
 
@@ -69,9 +76,12 @@ pub fn parse_pattern_atom(p: SyntaxParser) -> u32 {
     }
     defer p.leave_pat()
 
-    // Tuple pattern `(a, b)`
+    // Tuple pattern `(a, b)` or grouped pattern `(p)`
     if p.consume_kind(TOK_LPAREN) {
-        let (s, l) = parse_pattern_list(p, TOK_RPAREN)
+        let (s, l, saw_comma) = parse_pattern_list_comma(p, TOK_RPAREN)
+        if l == 1 && !saw_comma {
+            return p.arena.extra_at(s)
+        }
         return p.arena.alloc_node(AST_PAT_TUPLE, AST_FLAG_NONE, p.span_from(start), s, l, 0, 0)
     }
 
@@ -134,12 +144,16 @@ pub fn parse_pattern_atom(p: SyntaxParser) -> u32 {
         return p.arena.alloc_node(AST_PAT_WILDCARD, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
     }
 
-    // Optional binding modifiers `mut` / `move`
+    // Optional binding modifiers `mut` / `move` (and combinations like `move mut`)
     let mut bind_flags: u16 = AST_FLAG_NONE
-    if p.consume_kw("mut") {
-        bind_flags = AST_FLAG_MUT
-    } else if p.consume_kw("move") {
-        bind_flags = AST_FLAG_MOVE
+    while true {
+        if (bind_flags & AST_FLAG_MUT) == 0 && p.consume_kw("mut") {
+            bind_flags = bind_flags | AST_FLAG_MUT
+        } else if (bind_flags & AST_FLAG_MOVE) == 0 && p.consume_kw("move") {
+            bind_flags = bind_flags | AST_FLAG_MOVE
+        } else {
+            break
+        }
     }
 
     // Leading `.Variant` shorthand
