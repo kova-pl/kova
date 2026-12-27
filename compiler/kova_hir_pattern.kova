@@ -2,14 +2,13 @@
 //! unreachable-arm / redundant-OR detection, and irrefutability checking
 //! (KOV-2079 & KOV-2080) with an open-remainder domain hook for KOV-2082.
 //! Layer 1 (`kova_hir`), zero mutable globals, zero `std.fs` imports.
-package kova_stage1
+package stage1.kova_hir_pattern
 
 import runtime_abi
 import kinds
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
-import kova_hir_resolve_exports
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -132,6 +131,59 @@ pub fn pat_parse_char_code(raw: String) -> u64 {
     return builtin.bitcast[u64](esc)
 }
 
+fn pat_is_valid_int_suffix(s: String) -> bool {
+    return str_eq(s, "i8") || str_eq(s, "i16") || str_eq(s, "i32") || str_eq(s, "i64") ||
+           str_eq(s, "i128") || str_eq(s, "isize") ||
+           str_eq(s, "u8") || str_eq(s, "u16") || str_eq(s, "u32") || str_eq(s, "u64") ||
+           str_eq(s, "u128") || str_eq(s, "usize")
+}
+
+fn pat_parse_int_128(raw: String) -> (bool, u64, u64) {
+    let n = str_len(raw)
+    if n == 0 { return (false, 0, 0) }
+    let mut i: i64 = 0
+    let mut base: u64 = 10
+    if n >= 2 && str_at(raw, 0) == 48 {
+        let c1 = str_at(raw, 1)
+        if c1 == 120 || c1 == 88 { base = 16; i = 2 }
+        else if c1 == 111 || c1 == 79 { base = 8; i = 2 }
+        else if c1 == 98 || c1 == 66 { base = 2; i = 2 }
+    }
+    let u64_max: u64 = builtin.bitcast[u64](-1)
+    let mask32: u64 = 4294967295
+    let mut hi: u64 = 0
+    let mut lo: u64 = 0
+    let mut digits: i64 = 0
+    while i < n {
+        let ch = str_at(raw, i)
+        if ch == 95 { i += 1; continue }
+        if ch == 105 || ch == 117 {
+            if digits == 0 || !pat_is_valid_int_suffix(str_slice(raw, i, n)) {
+                return (false, 0, 0)
+            }
+            break
+        }
+        let mut d: i64 = -1
+        if ch >= 48 && ch <= 57 { d = ch - 48 }
+        else if ch >= 97 && ch <= 102 && base == 16 { d = 10 + (ch - 97) }
+        else if ch >= 65 && ch <= 70 && base == 16 { d = 10 + (ch - 65) }
+        if d < 0 || builtin.bitcast[u64](d) >= base { return (false, 0, 0) }
+        let du = builtin.bitcast[u64](d)
+        let lo_lo = lo & mask32
+        let lo_hi = lo >> 32
+        let p_lo = lo_lo * base + du
+        let p_mid = lo_hi * base + (p_lo >> 32)
+        let carry = p_mid >> 32
+        if hi > (u64_max - carry) / base { return (false, 0, 0) }
+        hi = hi * base + carry
+        lo = ((p_mid & mask32) << 32) | (p_lo & mask32)
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return (false, 0, 0) }
+    return (true, hi, lo)
+}
+
 fn pat_parse_int_canonical(raw: String, neg_flag: bool) -> (bool, bool, u64, u64) {
     let mut neg = neg_flag
     let mut mag_raw = raw
@@ -139,10 +191,10 @@ fn pat_parse_int_canonical(raw: String, neg_flag: bool) -> (bool, bool, u64, u64
         neg = !neg
         mag_raw = str_slice(mag_raw, 1, str_len(mag_raw))
     }
-    let parsed = hir_parse_int_literal_128(mag_raw)
-    if !parsed.ok { return (false, false, 0, 0) }
-    if parsed.hi == 0 && parsed.lo == 0 { neg = false }
-    return (true, neg, parsed.hi, parsed.lo)
+    let (ok, hi, lo) = pat_parse_int_128(mag_raw)
+    if !ok { return (false, false, 0, 0) }
+    if hi == 0 && lo == 0 { neg = false }
+    return (true, neg, hi, lo)
 }
 
 fn pat_int_lit_key(neg: bool, hi: u64, lo: u64) -> String {
