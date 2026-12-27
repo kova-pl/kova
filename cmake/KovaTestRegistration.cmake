@@ -398,6 +398,7 @@ set_tests_properties(kova_direct_x86_64_pir_diff kova_direct_x86_64_smoke PROPER
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR}")
 
 foreach(_suite IN ITEMS
+    cgu_shard_direct_fallback
     std_stage_b
     comptime_pir_vm_kov1488
     hir_facts_7d_bmeta_kov1442
