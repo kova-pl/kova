@@ -537,6 +537,7 @@ pub struct HirContract {
     pub span: AstSpan,
     pub source_text: String,
     pub reason: String,
+    pub public_source: bool = false, // Source with only public declaration references.
 }
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
@@ -702,6 +703,7 @@ pub struct TypedHir {
     pub mono_origin_fn: DomainMap[i64, DefId],
     pub impls: DomainVec[HirImplDef],
     pub impl_head_types: DomainMap[i64, TypeId],
+    pub checked_construction_heads: DomainVec[TypeId],
     pub impl_trait_ids: DomainMap[i64, DefId],
     pub impl_type_param_lens: DomainMap[i64, u32],
     pub impl_type_param_bounds: DomainVec[HirTypeParamBound],
@@ -766,6 +768,7 @@ impl TypedHir {
             mono_origin_fn: DomainMap[i64, DefId].with_capacity(16),
             impls: DomainVec[HirImplDef].with_capacity(8),
             impl_head_types: DomainMap[i64, TypeId].with_capacity(8),
+            checked_construction_heads: DomainVec[TypeId].with_capacity(0),
             impl_trait_ids: DomainMap[i64, DefId].with_capacity(8),
             impl_type_param_lens: DomainMap[i64, u32].with_capacity(8),
             impl_type_param_bounds: DomainVec[HirTypeParamBound].with_capacity(8),
@@ -819,6 +822,7 @@ impl TypedHir {
         self.mono_origin_fn.destroy()
         self.impls.destroy()
         self.impl_head_types.destroy()
+        self.checked_construction_heads.destroy()
         self.impl_trait_ids.destroy()
         self.impl_type_param_lens.destroy()
         self.impl_type_param_bounds.destroy()
@@ -1342,6 +1346,36 @@ impl TypedHir {
         if lid == HIR_NONE { return false }
         return self.attributes.contains("$ghost_local$" + self.module.pkg_name + "$" + hir_fmt_u32(lid))
     }
+}
+
+// Inspect the types that appear in a signature. A public nominal type can
+// still keep its fields and representation private.
+pub fn hir_type_is_public(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 64 || hir_i64(tid) >= hir.pool.types.len() || hir.pool.is_error_or_unknown(tid) {
+        return false
+    }
+    let r = hir.pool.type_row(tid)
+    let k = r.kind
+    if k == HIR_TY_DYN {
+        return hir_i64(r.def_id) < hir.traits.len() && hir.traits.index_get(hir_i64(r.def_id)).is_pub
+    }
+    if k == HIR_TY_STRUCT || k == HIR_TY_ENUM || k == HIR_TY_TRAIT {
+        if hir_i64(r.def_id) >= hir.types.len() || !hir.types.index_get(hir_i64(r.def_id)).is_pub {
+            return false
+        }
+    }
+    if k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF || k == HIR_TY_SLICE ||
+       k == HIR_TY_SLICE_MUT || k == HIR_TY_ARRAY || k == HIR_TY_OPT || k == HIR_TY_MAYBE_UNINIT ||
+       k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ || k == HIR_TY_FNPTR || k == HIR_TY_CLOSURE {
+        if !hir_type_is_public(hir, r.first, depth + 1) { return false }
+    }
+    if k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ || (k == HIR_TY_PARAM && r.tag_bits == 1) {
+        if !hir_type_is_public(hir, r.second, depth + 1) { return false }
+    }
+    for i in 0..hir_i64(r.extra_len) {
+        if !hir_type_is_public(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) { return false }
+    }
+    return k != HIR_TY_INVALID
 }
 
 pub fn hir_type_contains_ghost(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
@@ -1951,4 +1985,227 @@ pub fn hir_match_impl_head_rec(pool: HirInternPool, pat_tid: TypeId, concrete_ti
         return true
     }
     return str_eq(pool.canonical_type_key(pat_tid), pool.canonical_type_key(concrete_tid))
+}
+
+// ── Verified Scoped Callback Contracts & Unified Closure Escape Analysis ──────
+// Single source of truth shared 1:1 between Pass 3 effect checking
+// (`kova_hir_effects.kova`) and PIR closure lowering (`pir/hir_to_cbpir_stmt.kova`)
+// so `@no_alloc` enforcement and `CBPIR_OP_ALLOCA` vs `CBPIR_OP_NEW` never diverge.
+
+fn hir_strip_par_suffix(name: String) -> String {
+    let n = str_len(name)
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(name, i) == 36 { return str_slice(name, 0, i) }
+        i += 1
+    }
+    return name
+}
+
+// Primary non-escaping callback evidence (RFC 0060 / RFC 0050 / R22):
+// derived strictly from compiler-verified `scoped fn(...)` parameter types
+// (`HIR_FN_KIND_SCOPED`) on non-extern Kova functions/methods in ANY package
+// (ordinary packages and stdlib alike). User annotations, lint rules, extern
+// declarations, `mut` out-parameters, and spoofed function names NEVER qualify.
+fn hir_verified_scoped_param_mask(hir: TypedHir, fn_id: DefId, orig_f: HirFunc) -> u64 {
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return 0 }
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    if f.is_extern || orig_f.is_extern { return 0 }
+    let mut mask: u64 = 0
+    let p_len = hir_i64(orig_f.param_len)
+    let f_plen = hir_i64(f.param_len)
+    let mut pi: i64 = 0
+    while pi < p_len && pi < f_plen && pi < 64 {
+        let pidx = hir_i64(orig_f.param_start) + pi
+        if pidx >= hir.params.len() { break }
+        let pm = hir.params.index_get(pidx)
+        if !pm.is_self && !pm.is_mut && pm.type_id != HIR_NONE {
+            let prow = hir.pool.type_row(pm.type_id)
+            if prow.kind == HIR_TY_FNPTR && (prow.tag_bits & HIR_FN_KIND_SCOPED) != 0 {
+                mask = mask | (1 << builtin.bitcast[u64](pi))
+            }
+        }
+        pi += 1
+    }
+    return mask
+}
+
+// Audited conservative legacy fallback retained ONLY for the 10 stdlib entries
+// whose `std/` signatures have not yet added `scoped` (zero `std/` edits in
+// KOV-1994; exact scope recorded for downstream KOV-2116 / KOV-2128):
+//   - `std.contracts`: `forall_range`, `exists_range` (arg 2 -> mask 4)
+//   - `std.par` / `std.par.pool`:
+//       `fork`, `join` (args 0,1 -> mask 3),
+//       `with_executor`, `with_deterministic`, `ParExecutor.with` (arg 1 -> mask 2),
+//       `chunks` (arg 2 -> mask 4),
+//       `for_range` (arg 3 -> mask 8),
+//       `map_reduce` (args 3,4 -> mask 24; arg 5 `identity` intentionally excluded)
+// Defining package MUST match exact unmangled package identity (`generic_providers`
+// for imported fns, `hir.module.pkg_name` for local fns) so neither `package std_par`
+// link-mangle collisions nor `@export("std.par.*")` nor `std.par.*` subpackages spoof it.
+fn hir_legacy_std_scoped_cb_mask(hir: TypedHir, orig_fid: DefId, orig_f: HirFunc) -> u64 {
+    if orig_f.is_extern { return 0 }
+    let def_pkg = if orig_f.is_imported {
+        hir.generic_providers.get(hir_i64(orig_fid)) ?? ""
+    } else {
+        hir.module.pkg_name
+    }
+    if str_eq(def_pkg, "std.contracts") && !orig_f.is_method && orig_f.owner_type_id == HIR_NONE {
+        let sc_name = hir.pool.sym_text(orig_f.name_sym)
+        if str_eq(sc_name, "forall_range") || str_eq(sc_name, "exists_range") {
+            return 4
+        }
+    }
+    if !(str_eq(def_pkg, "std.par") || str_eq(def_pkg, "std.par.pool")) {
+        return 0
+    }
+    let mut canon = ""
+    if orig_f.link_sym != HIR_NONE {
+        let ln = hir.pool.sym_text(orig_f.link_sym)
+        if str_starts_with(ln, "kova_fn_std_par__") {
+            canon = str_slice(ln, 17, str_len(ln))
+        } else if str_starts_with(ln, "kova_fn_std_par_pool__") {
+            canon = str_slice(ln, 22, str_len(ln))
+        }
+    }
+    if str_eq(canon, "") && orig_f.export_sym != HIR_NONE {
+        let en = hir.pool.sym_text(orig_f.export_sym)
+        if str_starts_with(en, "std.par.pool.") {
+            canon = str_slice(en, 13, str_len(en))
+        } else if str_starts_with(en, "std.par.") {
+            canon = str_slice(en, 8, str_len(en))
+        }
+    }
+    if str_eq(canon, "") { return 0 }
+    canon = hir_strip_par_suffix(canon)
+    if str_eq(canon, "fork") || str_eq(canon, "join") { return 3 }
+    if str_eq(canon, "with_executor") || str_eq(canon, "with_deterministic") || str_eq(canon, "ParExecutor.with") { return 2 }
+    if str_eq(canon, "chunks") { return 4 }
+    if str_eq(canon, "for_range") { return 8 }
+    if str_eq(canon, "map_reduce") { return 24 }
+    return 0
+}
+
+pub fn hir_scoped_cb_mask(hir: TypedHir, fn_id: DefId) -> u64 {
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return 0 }
+    let orig_fid = hir.mono_origin_fn.get(hir_i64(fn_id)) ?? fn_id
+    if orig_fid == HIR_NONE || hir_i64(orig_fid) >= hir.funcs.len() { return 0 }
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    let orig_f = hir.funcs.index_get(hir_i64(orig_fid))
+    if f.is_extern || orig_f.is_extern { return 0 }
+    return hir_verified_scoped_param_mask(hir, fn_id, orig_f) |
+        hir_legacy_std_scoped_cb_mask(hir, orig_fid, orig_f)
+}
+
+// Conservative escape check for capturing closures: returns false ONLY when
+// the closure is provably immediately invoked, passed directly to a verified
+// non-escaping (`scoped fn`) or audited legacy `std.{par,contracts}` callback
+// parameter slot, or bound to a simple local that is never captured and only
+// ever used as an immediate callee or verified scoped callback argument.
+pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
+    let nexprs = hir.exprs.len()
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= nexprs { return true }
+    let closure_is_mut_arg = (hir.exprs.index_get(hir_i64(expr_id)).flags & HIR_EFLAG_MUT_ARG) != 0
+    let mut ei: i64 = 0
+    while ei < nexprs {
+        let ex = hir.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 == expr_id {
+            return false
+        }
+        if !closure_is_mut_arg &&
+           (ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL) &&
+           (ex.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+           ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir.funcs.len() {
+            let mask = hir_scoped_cb_mask(hir, ex.data0)
+            if mask != 0 {
+                let astart = hir_i64(ex.data1)
+                let alen = hir_i64(ex.data2)
+                let mut ai: i64 = 0
+                while ai < alen && (astart + ai) < hir.extra_u32.len() {
+                    if hir.extra_u32.index_get(astart + ai) == expr_id &&
+                       ai < 64 && (mask & (1 << builtin.bitcast[u64](ai))) != 0 {
+                        return false
+                    }
+                    ai += 1
+                }
+            }
+        }
+        ei += 1
+    }
+    let mut lid: u32 = HIR_NONE
+    let mut si: i64 = 0
+    while si < hir.stmts.len() {
+        let st = hir.stmts.index_get(si)
+        if st.kind == HIR_STMT_LET && st.data1 == expr_id {
+            if st.data2 == HIR_NONE || st.data3 != HIR_NONE { return true }
+            if st.data0 != HIR_NONE {
+                if hir_i64(st.data0) >= hir.pats.len() { return true }
+                if hir.pats.index_get(hir_i64(st.data0)).kind != HIR_PAT_BIND { return true }
+            }
+            lid = st.data2
+            break
+        }
+        si += 1
+    }
+    if lid == HIR_NONE { return true }
+    let mut ci: i64 = 0
+    while ci < hir.captures.len() {
+        if hir.captures.index_get(ci).local_id == lid { return true }
+        ci += 1
+    }
+    let uses = DomainVec[u32].with_capacity(4)
+    let safe_uses = DomainVec[u32].with_capacity(4)
+    defer uses.destroy()
+    defer safe_uses.destroy()
+    ei = 0
+    while ei < nexprs {
+        let ex = hir.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_LOCAL && ex.data0 == lid {
+            uses.push(hir_u32(ei))
+        } else if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 != HIR_NONE && hir_i64(ex.data0) < nexprs {
+            let ce = hir.exprs.index_get(hir_i64(ex.data0))
+            if ce.kind == HIR_EXPR_LOCAL && ce.data0 == lid {
+                safe_uses.push(ex.data0)
+            }
+        } else if (ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL) &&
+                  (ex.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+                  ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir.funcs.len() {
+            let mask = hir_scoped_cb_mask(hir, ex.data0)
+            if mask != 0 {
+                let astart = hir_i64(ex.data1)
+                let alen = hir_i64(ex.data2)
+                let mut ai: i64 = 0
+                while ai < alen && (astart + ai) < hir.extra_u32.len() {
+                    if ai < 64 && (mask & (1 << builtin.bitcast[u64](ai))) != 0 {
+                        let arg_eid = hir.extra_u32.index_get(astart + ai)
+                        if arg_eid != HIR_NONE && hir_i64(arg_eid) < nexprs {
+                            let ae = hir.exprs.index_get(hir_i64(arg_eid))
+                            if ae.kind == HIR_EXPR_LOCAL && ae.data0 == lid &&
+                               (ae.flags & HIR_EFLAG_MUT_ARG) == 0 {
+                                safe_uses.push(arg_eid)
+                            }
+                        }
+                    }
+                    ai += 1
+                }
+            }
+        }
+        ei += 1
+    }
+    let mut ui: i64 = 0
+    while ui < uses.len() {
+        let u = uses.index_get(ui)
+        let mut matched = false
+        let mut ki: i64 = 0
+        while ki < safe_uses.len() {
+            if safe_uses.index_get(ki) == u {
+                matched = true
+                break
+            }
+            ki += 1
+        }
+        if !matched { return true }
+        ui += 1
+    }
+    return false
 }

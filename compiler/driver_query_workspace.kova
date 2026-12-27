@@ -21,7 +21,7 @@ import kova_query_scan.{
 }
 import driver_query_v3.{
     QUERY_V3_SCHEMA_ID, Qv3SurfaceItem,
-    driver_query_v3_hydrate_sysroot, driver_query_v3_extract_pkg_surface,
+    driver_query_v3_hydrate_sysroot, driver_query_v3_extract_pkg_surface, qv3_relative_source_path,
     driver_query_v3_encode_items_envelope,
 }
 import std.bytes.{Bytes}
@@ -34,6 +34,8 @@ import std.text.{
 
 const WS_API_SURFACE_SCHEMA: String = "kova.api-surface.v1"
 const WS_INDEX_REL_PATH: String = "target/.kova/workspace_query.index"
+// This is the persisted record revision. The client envelopes stay at v2/v3.
+const WS_INDEX_ID_PREFIX: String = "query-v3-workspace-construction-2-"
 
 // ── String & Filesystem Helpers ───────────────────────────────────────────────
 
@@ -86,14 +88,7 @@ fn ws_normalize_slashes(path: String) -> String {
 }
 
 fn ws_rel_path(root: String, abs_path: String) -> String {
-    let r = ws_normalize_slashes(root)
-    let p = ws_normalize_slashes(abs_path)
-    if str_eq(r, "") { return p }
-    let prefix = if ends_with(r, "/") { r } else { r + "/" }
-    if starts_with(p, prefix) {
-        return str_slice(p, str_len(prefix), str_len(p))
-    }
-    return p
+    return qv3_relative_source_path(root, abs_path)
 }
 
 fn ws_skip_dir_name(name: String) -> bool {
@@ -596,7 +591,7 @@ fn ws_extract_packages_surface(
             db.destroy()
             return Err(e)
         }
-        driver_query_v3_extract_pkg_surface(db, entry_pid, include_private, mut items)
+        driver_query_v3_extract_pkg_surface(db, entry_pid, include_private, layout.workspace_root, mut items)
         db.destroy()
     } else {
         let mut want = HashMap[String, bool].new()
@@ -647,7 +642,7 @@ fn ws_extract_packages_surface(
             let raw_pname = db.pkgs.index_get(pidx).pkg_name
             let pname = if str_eq(raw_pname, "") { "main" } else { raw_pname }
             if filter_active && !want.contains(pname) { continue }
-            driver_query_v3_extract_pkg_surface(db, pid, include_private, mut items)
+            driver_query_v3_extract_pkg_surface(db, pid, include_private, layout.workspace_root, mut items)
         }
         db.destroy()
     }
@@ -865,7 +860,7 @@ fn ws_checksum(base: i64, first: i64, size: i64) -> String {
 }
 
 fn ws_open_index(data: String, version: String, index_path: String) -> Option[WsIndexHandle] {
-    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"sdk_id\":\"query-v3-workspace-" + version + "\",\"fingerprint\":\""
+    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"sdk_id\":\"" + WS_INDEX_ID_PREFIX + version + "\",\"fingerprint\":\""
     let length_marker = "\",\"directory_bytes\":"
     let payload_marker = ",\"payload_bytes\":"
     let directory_marker = ",\n\"directory\":{\n"
@@ -1432,7 +1427,7 @@ fn ws_serialize_index(layout: WsLayout, version: String, items: []Qv3SurfaceItem
     let payload_str = copy_string(buf_as_str(payload_buf))
 
     let header = "{\"schema_version\":2,\"version\":" + ws_json_quote(version) +
-        ",\"sdk_id\":" + ws_json_quote("query-v3-workspace-" + version) +
+        ",\"sdk_id\":" + ws_json_quote(WS_INDEX_ID_PREFIX + version) +
         ",\"fingerprint\":\"0000000000000000\",\"directory_bytes\":" + i64_text(str_len(dir_str)) +
         ",\"payload_bytes\":" + i64_text(str_len(payload_str)) + ",\n\"directory\":{\n"
     let first_key = str_len(header)

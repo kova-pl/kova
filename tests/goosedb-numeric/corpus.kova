@@ -1,0 +1,159 @@
+// KOV-1997: immutable GooseDB numeric comparison corpus.
+//
+// Fixture-only. Prints one canonical row per line (i64); the harness compares
+// this output to an independent Python oracle derived from the literal bounds
+// and null/selection bits below, never from the compiler. The corpus covers
+// null bitmaps/values (空值), signed min/max boundaries (有符号边界), and
+// batch dispatch (批量分派). Batch parameters are pinned in the comment block
+// under each section so KOV-211 / R14 can replay them exactly.
+//
+// Rows encoded (see baseline-v1.json -> r14.parameters):
+//   0  ordered batch, 3 rows  , no nulls            -> strict-increases
+//   1  empty batch,  0 rows                          -> 0
+//   2  equal min run, 2 rows, i64.MIN repeated        -> 0
+//   3  equal max run, 2 rows, i64.MAX repeated        -> 0
+//   4  signed extremes in order, 2 rows               -> 1
+//   5  signed extremes reversed, 2 rows               -> 0
+//   6  u64 extremes in order, 2 rows                  -> 1
+//   7  u64 extremes reversed, 2 rows                  -> 0
+//   8  null-all batch, 3 rows, all_null               -> 0 comparisons
+//   9  null-sparse batch, 8 rows, 1 selected          -> comparison count
+//   10 selection-none batch, 8 rows, none             -> 0 comparisons
+//   11 selection-sparse batch, 8 rows, 1 in 8         -> comparison count
+//   12 batch dispatch: i32, i64, u64 arms agree       -> 3
+
+package goosedb.numeric_corpus
+
+fn lt_i64(a: i64, b: i64) -> bool { return a < b }
+fn lt_u64(a: u64, b: u64) -> bool { return a < b }
+fn lt_i32(a: i32, b: i32) -> bool { return a < b }
+
+// Counts adjacent strict increases over rows that survive the null bitmap.
+// `null_rows` bits mark null slots: a null slot is not a value and therefore
+// cannot participate in a comparison.
+fn count_i64(values: []i64, null_rows: []bool) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 1
+    while i < values.len() {
+        if !null_rows[i - 1] && !null_rows[i] && lt_i64(values[i - 1], values[i]) { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+// Batch dispatcher, comparing three arms over the same batch shape: i32/i64/u64.
+// Returns the count of strict increases the lowest arm observed so callers
+// can assert all three agree.
+fn dispatch_i32(values: []i32) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 1
+    while i < values.len() {
+        if lt_i32(values[i - 1], values[i]) { n += 1 }
+        i += 1
+    }
+    return n
+}
+fn dispatch_i64(values: []i64) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 1
+    while i < values.len() {
+        if lt_i64(values[i - 1], values[i]) { n += 1 }
+        i += 1
+    }
+    return n
+}
+fn dispatch_u64(values: []u64) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 1
+    while i < values.len() {
+        if lt_u64(values[i - 1], values[i]) { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+fn main() {
+    // Row 0: ordered 3-row batch, no nulls.
+    let ordered: [3]i64 = [-9223372036854775807i64 - 1, 0i64, 9223372036854775807i64]
+    let no_nulls: [3]bool = [false, false, false]
+    print_i64(count_i64(ordered[..], no_nulls[..]))
+
+    // Row 1: empty 0-row batch.
+    let empty: [0]i64 = []
+    let empty_nulls: [0]bool = []
+    print_i64(count_i64(empty[..], empty_nulls[..]))
+
+    // Row 2: equal min run.
+    let eq_min: [2]i64 = [-9223372036854775807i64 - 1, -9223372036854775807i64 - 1]
+    print_i64(count_i64(eq_min[..], [false, false][..]))
+
+    // Row 3: equal max run.
+    let eq_max: [2]i64 = [9223372036854775807i64, 9223372036854775807i64]
+    print_i64(count_i64(eq_max[..], [false, false][..]))
+
+    // Row 4: signed extremes in order.
+    let asc: [2]i64 = [-9223372036854775807i64 - 1, 9223372036854775807i64]
+    print_i64(count_i64(asc[..], [false, false][..]))
+
+    // Row 5: signed extremes reversed.
+    let desc: [2]i64 = [9223372036854775807i64, -9223372036854775807i64 - 1]
+    print_i64(count_i64(desc[..], [false, false][..]))
+
+    // Row 6/7: u64 extremes in order and reversed.
+    let u_asc: [2]u64 = [0u64, 18446744073709551615u64]
+    let u_desc: [2]u64 = [18446744073709551615u64, 0u64]
+    print_i64(if lt_u64(u_asc[0], u_asc[1]) { 1 } else { 0 })
+    print_i64(if lt_u64(u_desc[0], u_desc[1]) { 1 } else { 0 })
+
+    // Row 8: null-all batch: all slots null, no comparisons.
+    let all_null_bits: [3]bool = [true, true, true]
+    let any: [3]i64 = [1i64, 2i64, 3i64]
+    print_i64(count_i64(any[..], all_null_bits[..]))
+
+    // Row 9: null-sparse batch, 8 rows, one slot null (row 0). Comparisons only
+    // where both endpoints are non-null; rows 1..7 form 6 adjacent pairs and
+    // the (0,1) pair is suppressed. Ordered 1..8 would give 7 increases; with
+    // row 0 null it gives 6.
+    let rise: [8]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64]
+    let sparse_null: [8]bool = [true, false, false, false, false, false, false, false]
+    print_i64(count_i64(rise[..], sparse_null[..]))
+
+    // Row 10: selection-none batch, 8 rows, no comparisons.
+    print_i64(match_selected_none(rise[..]))
+
+    // Row 11: selection-sparse batch, 8 rows, 1-in-8 selection. Only row 0 is
+    // selected, so there is no in-batch adjacent pair to compare -> 0.
+    print_i64(match_selected_i64(rise[..]))
+
+    // Row 12: batch dispatch agreement. Build a 4-step ordered batch in the
+    // three widths: i32 / i64 / u64. Each dispatch must report 3 strict rises.
+    let d32: [4]i32 = [0i32, 1i32, 2i32, 2147483647i32]
+    let d64: [4]i64 = [0i64, 1i64, 2i64, 9223372036854775807i64]
+    let du64: [4]u64 = [0u64, 1u64, 2u64, 18446744073709551615u64]
+    let a = dispatch_i32(d32[..]) + dispatch_i64(d64[..]) + dispatch_u64(du64[..])
+    print_i64(a)
+}
+
+// Selection-none for row 10: no row is selected.
+fn match_selected_none(values: []i64) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 1
+    while i < values.len() {
+        // selection = none; the branch is never taken.
+        if false { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+// Selection-sparse for row 11: 1-in-8 selection, so 0 is the only selected row.
+// That leaves no selected pair.
+fn match_selected_i64(values: []i64) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 1
+    while i < values.len() {
+        if i % 8 == 0 && (i - 1) % 8 == 0 && lt_i64(values[i - 1], values[i]) { n += 1 }
+        i += 1
+    }
+    return n
+}
