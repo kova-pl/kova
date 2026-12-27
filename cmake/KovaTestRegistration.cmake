@@ -77,6 +77,15 @@ set_tests_properties(kova_emit_analysis_closures_and_filter PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
+
+add_test(NAME kova_kov2108_closure_capture_auth
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+            tests/cli/test_kov2108_closure_capture_auth.py)
+set_tests_properties(kova_kov2108_closure_capture_auth PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
 add_test(NAME kova_live_compiler_opts
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_compiler_opts.py"
             "${_keel_public_exe}")
