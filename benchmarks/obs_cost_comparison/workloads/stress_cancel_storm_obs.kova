@@ -1,0 +1,228 @@
+//! KOV-304 Stress Sub-Scenario 3: Cancellation Storm Pressure — Always-On Default & Active Capture (`--obs=lite`).
+//! Runs the exact same high-frequency task cancellation storm as `stress_cancel_storm_off.kova`
+//! with native flight-recorder worker binding and optional active capture window + ring drain.
+
+package main
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.exporter.{NoopObsExporter, ObsOverflowPolicy, ObsPipeline}
+import std.process.{env_get}
+import std.sync.{Channel}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
+import std.task.{SpawnErr, TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+extern "C" fn kova_exec_bind_worker(id: u32) -> bool
+extern "C" fn kova_obs_ring_freeze(kind: u32, task: u64, out: usize) -> bool
+extern "C" fn kova_obs_ring_shutdown()
+
+fn env_i64(key: String, default_val: i64) -> i64 {
+    let raw = env_get(key) ?? { "" }
+    if raw == "" { return default_val }
+    return parse_i64(raw) ?? { default_val }
+}
+
+fn sift_down(mut data: []mut i64, start: i64, end_idx: i64) -> void {
+    let mut root = start
+    while root * 2 + 1 <= end_idx {
+        let child = root * 2 + 1
+        let mut swap_idx = root
+        if data[swap_idx] < data[child] { swap_idx = child }
+        if child + 1 <= end_idx && data[swap_idx] < data[child + 1] { swap_idx = child + 1 }
+        if swap_idx == root { return }
+        let tmp = data[root]
+        data[root] = data[swap_idx]
+        data[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn heapsort_i64(mut data: []mut i64) -> void {
+    let n = data.len()
+    if n <= 1 { return }
+    let mut start = (n - 2) / 2
+    while start >= 0 {
+        sift_down(mut data, start, n - 1)
+        if start == 0 { break }
+        start -= 1
+    }
+    let mut end_idx = n - 1
+    while end_idx > 0 {
+        let tmp = data[end_idx]
+        data[end_idx] = data[0]
+        data[0] = tmp
+        end_idx -= 1
+        sift_down(mut data, 0, end_idx)
+    }
+}
+
+fn percentile_sorted(sorted: []i64, num: i64, den: i64) -> i64 {
+    let n = sorted.len()
+    if n <= 0 { return 0 }
+    let mut idx = (n * num + den - 1) / den - 1
+    if idx < 0 { idx = 0 }
+    if idx >= n { idx = n - 1 }
+    return sorted[idx]
+}
+
+@unique
+struct StormResource {
+    dropped: SyncAtomicI64,
+    double_drops: SyncAtomicI64,
+    self_drops: SyncAtomicI64,
+}
+
+impl Drop for StormResource {
+    fn drop(move self) -> void {
+        let StormResource { dropped: move d, double_drops: move dd, self_drops: move sd } = move self
+        let prev = sd.fetch_add(1, SyncMemoryOrder.AcqRel) catch { 0 }
+        if prev != 0 {
+            let _ = dd.fetch_add(1, SyncMemoryOrder.AcqRel)
+        }
+        let _ = d.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+}
+
+fn await_cancel_with_errdefer(
+    ready: Channel[i64],
+    gate: Channel[i64],
+    errdefer_hits: SyncAtomicI64,
+    canceled_hits: SyncAtomicI64,
+) -> Result[void, i64] {
+    errdefer {
+        let _ = errdefer_hits.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+    let _ = ready.send(1)
+    let _ = gate.recv()
+    if is_canceled() {
+        let _ = canceled_hits.fetch_add(1, SyncMemoryOrder.AcqRel)
+        return Err(1)
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let mode = env_get("KOVA_OBS_BENCH_MODE") ?? { "always_on_default" }
+    let waves = env_i64("KOVA_OBS_CANCEL_WAVES", 32)
+    let tasks_per_wave = env_i64("KOVA_OBS_CANCEL_TASKS_PER_WAVE", 4)
+    if waves <= 0 || tasks_per_wave <= 0 { return 2 }
+
+    if !unsafe { kova_exec_bind_worker(1) } { return 10 }
+    defer { unsafe { kova_obs_ring_shutdown() } }
+
+    let active = mode == "active_capture"
+    let mut pipeline = ObsPipeline.new(128)
+        .add_with_policy(NoopObsExporter.new().into_exporter(), 128, ObsOverflowPolicy.DropOldest)
+
+    let created = SyncAtomicI64.new(0)
+    let dropped = SyncAtomicI64.new(0)
+    let double_drops = SyncAtomicI64.new(0)
+    let errdefer_hits = SyncAtomicI64.new(0)
+    let canceled_hits = SyncAtomicI64.new(0)
+    let mut wave_latencies = Vec[i64].with_capacity(waves)
+    defer wave_latencies.drop()
+
+    let task_mgr = TaskMgr.isolated(2, 8)
+    defer task_mgr.destroy()
+
+    let wall_start = monotonic_now_ns()
+    let mut w: i64 = 0
+    while w < waves {
+        let w_t0 = monotonic_now_ns()
+        let ready = Channel[i64].new(tasks_per_wave)
+        defer ready.destroy()
+        let gate = Channel[i64].new(1)
+        defer gate.destroy()
+        let scope = TaskScope.new(task_mgr, Deadline.none())
+        defer scope.destroy()
+
+        let mut t: i64 = 0
+        while t < tasks_per_wave {
+            let _ = created.fetch_add(1, SyncMemoryOrder.AcqRel)
+            let res = StormResource {
+                dropped: dropped.retain(),
+                double_drops: double_drops.retain(),
+                self_drops: SyncAtomicI64.new(0),
+            }
+            let ed_c = errdefer_hits.retain()
+            let cn_c = canceled_hits.retain()
+            let r_ch = ready
+            let g_ch = gate
+            let spawned = scope.spawn(move || {
+                let _owned = move res
+                let _ = await_cancel_with_errdefer(r_ch, g_ch, ed_c, cn_c)
+            })
+            if !spawned.is_ok() { return 3 }
+            t += 1
+        }
+
+        let mut r: i64 = 0
+        while r < tasks_per_wave {
+            let _ = ready.recv() catch { return 4 }
+            r += 1
+        }
+        scope.cancel()
+        if scope.join() != Err(SpawnErr.Canceled) { return 5 }
+
+        if active {
+            let ts = monotonic_now_ns()
+            let ts_u64 = if ts > 0 { builtin.lossy_to[u64](ts) } else { 0 }
+            let mut k: i64 = 0
+            while k < tasks_per_wave {
+                let tid = TaskId.from_parts(builtin.truncate[u32](w * tasks_per_wave + k + 1), 1)
+                let _ = pipeline.emit(ObsEventRecord.empty(ObsEventKind.WaitWake, 0, 401, tid, ts_u64))
+                k += 1
+            }
+            let _ = pipeline.drain_batch(64, ts_u64)
+        }
+
+        let dt = monotonic_now_ns() - w_t0
+        wave_latencies.push(if dt > 0 { dt } else { 0 })
+        w += 1
+    }
+    if active {
+        let end_ns = monotonic_now_ns()
+        let _ = pipeline.drain_batch(128, if end_ns > 0 { builtin.lossy_to[u64](end_ns) } else { 0 })
+        let _ = unsafe { kova_obs_ring_freeze(0x2003, 1, 0) }
+    }
+    let elapsed_ns = monotonic_now_ns() - wall_start
+
+    let pstats = pipeline.stats()
+    drop(move pipeline)
+
+    let total_created = created.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let total_dropped = dropped.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let total_double_drops = double_drops.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let total_errdefers = errdefer_hits.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let total_canceled = canceled_hits.load(SyncMemoryOrder.Acquire) catch { -1 }
+
+    heapsort_i64(mut wave_latencies.as_mut_slice())
+    let sorted = wave_latencies.as_slice()
+
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("scenario", "cancellation_storm")
+    jb.field_str("mode", if active { "obs_active_capture" } else { "obs_always_on_default" })
+    jb.field_i64("waves", waves)
+    jb.field_i64("tasks_per_wave", tasks_per_wave)
+    jb.field_i64("ops", waves * tasks_per_wave)
+    jb.field_i64("elapsed_ns", elapsed_ns)
+    jb.field_i64("p50_ns", percentile_sorted(sorted, 50, 100))
+    jb.field_i64("p99_ns", percentile_sorted(sorted, 99, 100))
+    jb.field_i64("p999_ns", percentile_sorted(sorted, 999, 1000))
+    jb.field_i64("max_ns", if sorted.len() > 0 { sorted[sorted.len() - 1] } else { 0 })
+    jb.field_i64("created", total_created)
+    jb.field_i64("dropped", total_dropped)
+    jb.field_i64("double_drops", total_double_drops)
+    jb.field_i64("errdefer_hits", total_errdefers)
+    jb.field_i64("canceled_tasks", total_canceled)
+    jb.field_u64("emitted_events", pstats.emitted_events)
+    jb.field_u64("exported_events", pstats.exported_events)
+    jb.field_u64("dropped_events", pstats.exporter_channel_drops)
+    jb.end_object()
+    println(jb.finish())
+    return 0
+}

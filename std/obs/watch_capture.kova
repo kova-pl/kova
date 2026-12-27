@@ -1,0 +1,727 @@
+//! Watch, Capture & Hindsight Trigger Windows (KOV-1887).
+//!
+//! Integrates the 3-axis control plane (`std.obs.control_plane`) and bounded
+//! Hindsight event ring (`std.obs.event_ring`) to support:
+//! - Pre-freeze rolling tail capture + bounded post-freeze follow-on windows
+//! - Concurrent & overlapping trigger windows strictly bounded under overload
+//! - Explicit triggerer provenance, pre/post coverage, budget, and drop accounting
+//! - Strict business-path isolation: capture failures NEVER alter business return values.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.watch_capture
+
+import std.collections.{Vec}
+import std.obs.causal_graph.{
+    CausalSlice, CausalSliceHeader, OBS_FLAG_FROZEN_TRIGGER, ObsEventRecord,
+    ObsMapSnapshot, TaskId,
+}
+import std.obs.control_plane.{
+    CompileGate, ControlDecision, ObsControlPlane, SamplingPolicy, TriggerAction,
+}
+import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy}
+
+/// Configuration & hard safety caps for watch/capture/hindsight windows.
+pub struct WatchCaptureConfig {
+    pub hindsight_ring_capacity: i64,
+    pub pre_window_ns: u64,
+    pub post_window_ns: u64,
+    pub post_max_events: i64,
+    pub max_concurrent_windows: i64,
+    pub max_sealed_windows: i64,
+    pub max_triggers_per_rate_window: u64,
+    pub rate_window_ns: u64,
+    pub total_event_budget: u64,
+    pub total_byte_budget: u64,
+}
+
+impl WatchCaptureConfig {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default_bounded() -> WatchCaptureConfig {
+        return WatchCaptureConfig {
+            hindsight_ring_capacity: 64,
+            pre_window_ns: 5_000_000_000,
+            post_window_ns: 2_000_000_000,
+            post_max_events: 32,
+            max_concurrent_windows: 2,
+            max_sealed_windows: 8,
+            max_triggers_per_rate_window: 3,
+            rate_window_ns: 30_000_000_000,
+            total_event_budget: 256,
+            total_byte_budget: 65536,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn normalized(self) -> WatchCaptureConfig {
+        return WatchCaptureConfig {
+            hindsight_ring_capacity: if self.hindsight_ring_capacity > 0 { self.hindsight_ring_capacity } else { 16 },
+            pre_window_ns: self.pre_window_ns,
+            post_window_ns: self.post_window_ns,
+            post_max_events: if self.post_max_events >= 0 { self.post_max_events } else { 0 },
+            max_concurrent_windows: if self.max_concurrent_windows > 0 { self.max_concurrent_windows } else { 1 },
+            max_sealed_windows: if self.max_sealed_windows > 0 { self.max_sealed_windows } else { 1 },
+            max_triggers_per_rate_window: self.max_triggers_per_rate_window,
+            rate_window_ns: self.rate_window_ns,
+            total_event_budget: self.total_event_budget,
+            total_byte_budget: self.total_byte_budget,
+        }
+    }
+}
+
+/// Outcome of attempting to trigger a watch/capture/hindsight window.
+@repr(.u8)
+pub enum TriggerWindowStatus {
+    Opened,
+    SuppressedByControlPlane,
+    RejectedRateLimit,
+    RejectedOverloadConcurrency,
+    RejectedBudgetExhausted,
+    RejectedInjectedFailure,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn trigger_status_name(status: TriggerWindowStatus) -> String {
+    return match status {
+        TriggerWindowStatus.Opened => "opened",
+        TriggerWindowStatus.SuppressedByControlPlane => "suppressed_by_control_plane",
+        TriggerWindowStatus.RejectedRateLimit => "rejected_rate_limit",
+        TriggerWindowStatus.RejectedOverloadConcurrency => "rejected_overload_concurrency",
+        TriggerWindowStatus.RejectedBudgetExhausted => "rejected_budget_exhausted",
+        TriggerWindowStatus.RejectedInjectedFailure => "rejected_injected_failure",
+    }
+}
+
+/// Coverage completeness verdict for a sealed capture window.
+@repr(.u8)
+pub enum WindowCoverageStatus {
+    Complete,
+    PartialDrops,
+    BudgetTruncated,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn window_coverage_name(status: WindowCoverageStatus) -> String {
+    return match status {
+        WindowCoverageStatus.Complete => "complete",
+        WindowCoverageStatus.PartialDrops => "partial_drops",
+        WindowCoverageStatus.BudgetTruncated => "budget_truncated",
+    }
+}
+
+/// Metadata recorded for every triggered capture/hindsight window.
+pub struct CaptureWindowMeta {
+    pub window_id: u64,
+    pub trigger_site_id: u32,
+    pub trigger_task: TaskId,
+    pub trigger_worker_id: u32,
+    pub trigger_reason: String,
+    pub trigger_ns: u64,
+    pub control_epoch: u64,
+    pub pre_window_start_ns: u64,
+    pub pre_window_end_ns: u64,
+    pub post_window_start_ns: u64,
+    pub post_window_end_ns: u64,
+    pub pre_event_count: i64,
+    pub post_event_count: i64,
+    pub pre_dropped_events: u64,
+    pub post_dropped_events: u64,
+    pub bytes_captured: u64,
+    pub sealed: bool,
+    pub sealed_ns: u64,
+    pub coverage: WindowCoverageStatus,
+}
+
+/// Receipt returned when attempting a watch/capture/hindsight trigger.
+pub struct WatchTriggerReceipt {
+    pub status: TriggerWindowStatus,
+    pub window_id: u64,
+    pub control_epoch: u64,
+    pub active_windows: i64,
+    pub triggers_in_rate_window: u64,
+    pub budget_events_remaining: u64,
+    pub budget_bytes_remaining: u64,
+}
+
+/// Aggregate controller stats showing bounded behavior under overload & budget exhaustion.
+pub struct WatchCaptureStats {
+    pub total_events_observed: u64,
+    pub total_triggers_attempted: u64,
+    pub total_triggers_opened: u64,
+    pub rejected_control_plane: u64,
+    pub rejected_rate_limit: u64,
+    pub rejected_overload: u64,
+    pub rejected_budget: u64,
+    pub rejected_failures: u64,
+    pub active_window_count: i64,
+    pub sealed_window_count: i64,
+    pub sealed_windows_evicted: u64,
+    pub post_events_dropped: u64,
+    pub budget_events_spent: u64,
+    pub budget_bytes_spent: u64,
+    pub ring_dropped_events: u64,
+}
+
+/// Owned capture window holding both pre-freeze Hindsight events and post-freeze events.
+@unique
+pub struct CaptureWindow {
+    pub meta: CaptureWindowMeta,
+    pub pre_records: Vec[ObsEventRecord],
+    pub post_records: Vec[ObsEventRecord],
+}
+
+impl CaptureWindow {
+    pub fn total_records(self) -> i64 {
+        return self.pre_records.len() + self.post_records.len()
+    }
+
+    pub fn into_causal_slice(move self) -> CausalSlice {
+        let CaptureWindow {
+            meta,
+            pre_records: move pre,
+            post_records: move post,
+        } = move self
+        let mut combined = Vec[ObsEventRecord].new()
+        let mut i: i64 = 0
+        while i < pre.len() {
+            combined.push(pre.index_get(i))
+            i += 1
+        }
+        i = 0
+        while i < post.len() {
+            combined.push(post.index_get(i))
+            i += 1
+        }
+        pre.drop()
+        post.drop()
+        let maps = Vec[ObsMapSnapshot].new()
+        let hdr = CausalSliceHeader {
+            slice_id: meta.window_id,
+            trigger_reason: meta.trigger_reason,
+            trigger_site_id: meta.trigger_site_id,
+            trigger_task: meta.trigger_task,
+            frozen_ns: meta.trigger_ns,
+            dropped_before_freeze: meta.pre_dropped_events.wrapping_add(meta.post_dropped_events),
+            record_count: combined.len(),
+            map_snapshot_count: 0,
+        }
+        return CausalSlice.new(hdr, move combined, move maps)
+    }
+}
+
+impl Drop for CaptureWindow {
+    fn drop(move self) -> void {
+        let CaptureWindow {
+            pre_records: move pre,
+            post_records: move post,
+            ..
+        } = move self
+        pre.drop()
+        post.drop()
+    }
+}
+
+/// Estimated wire/storage footprint of one captured `ObsEventRecord`.
+pub const WATCH_RECORD_ACCOUNTED_BYTES: u64 = 128
+
+/// Bounded Watch / Capture / Hindsight window controller.
+@unique
+pub struct WatchCaptureController {
+    config: WatchCaptureConfig,
+    control: ObsControlPlane,
+    hindsight_ring: ObsEventRing,
+    active_windows: Vec[CaptureWindow],
+    sealed_windows: Vec[CaptureWindow],
+    trigger_timestamps_ns: Vec[u64],
+    next_window_id: u64,
+    total_events_observed: u64,
+    total_triggers_attempted: u64,
+    total_triggers_opened: u64,
+    rejected_control_plane: u64,
+    rejected_rate_limit: u64,
+    rejected_overload: u64,
+    rejected_budget: u64,
+    rejected_failures: u64,
+    sealed_windows_evicted: u64,
+    post_events_dropped: u64,
+    budget_events_spent: u64,
+    budget_bytes_spent: u64,
+    inject_capture_failure: bool,
+}
+
+impl WatchCaptureController {
+    pub fn new(config: WatchCaptureConfig, move control: ObsControlPlane) -> WatchCaptureController {
+        let cfg = config.normalized()
+        let ring_cap = cfg.hindsight_ring_capacity
+        return WatchCaptureController {
+            config: cfg,
+            control: move control,
+            hindsight_ring: ObsEventRing.new(ring_cap, RingOverflowPolicy.KeepNewest),
+            active_windows: Vec[CaptureWindow].new(),
+            sealed_windows: Vec[CaptureWindow].new(),
+            trigger_timestamps_ns: Vec[u64].new(),
+            next_window_id: 1,
+            total_events_observed: 0,
+            total_triggers_attempted: 0,
+            total_triggers_opened: 0,
+            rejected_control_plane: 0,
+            rejected_rate_limit: 0,
+            rejected_overload: 0,
+            rejected_budget: 0,
+            rejected_failures: 0,
+            sealed_windows_evicted: 0,
+            post_events_dropped: 0,
+            budget_events_spent: 0,
+            budget_bytes_spent: 0,
+            inject_capture_failure: false,
+        }
+    }
+
+    pub fn set_inject_capture_failure(mut self, fail: bool) -> void {
+        self.inject_capture_failure = fail
+    }
+
+    pub fn set_rule(
+        mut self,
+        site_id: u32,
+        compile_gate: CompileGate,
+        sampling: SamplingPolicy,
+        action: TriggerAction,
+    ) -> void {
+        self.control.set_rule(site_id, compile_gate, sampling, action)
+    }
+
+    pub fn set_global_kill_switch(mut self, killed: bool) -> void {
+        self.control.set_global_kill_switch(killed)
+    }
+
+    pub fn control_epoch(self) -> u64 {
+        return self.control.config_epoch()
+    }
+
+    fn push_sealed_bounded(mut self, move win: CaptureWindow) -> void {
+        let cap = if self.config.max_sealed_windows > 0 { self.config.max_sealed_windows } else { 1 }
+        while self.sealed_windows.len() >= cap {
+            match self.sealed_windows.remove(0) {
+                Some(move evicted) => {
+                    drop(move evicted)
+                    self.sealed_windows_evicted = self.sealed_windows_evicted.wrapping_add(1)
+                },
+                None => { break },
+            }
+        }
+        self.sealed_windows.push(move win)
+    }
+
+    fn finalize_window_coverage(move win: CaptureWindow, now_ns: u64, budget_truncated: bool) -> CaptureWindow {
+        let mut w = move win
+        w.meta.sealed = true
+        w.meta.sealed_ns = now_ns
+        if budget_truncated {
+            w.meta.coverage = WindowCoverageStatus.BudgetTruncated
+        } else if w.meta.pre_dropped_events > 0 || w.meta.post_dropped_events > 0 {
+            w.meta.coverage = WindowCoverageStatus.PartialDrops
+        } else {
+            w.meta.coverage = WindowCoverageStatus.Complete
+        }
+        return move w
+    }
+
+    /// Seal any active post-freeze windows whose `post_window_end_ns <= now_ns`.
+    pub fn seal_expired_windows(mut self, now_ns: u64) -> i64 {
+        let mut sealed_now: i64 = 0
+        let mut kept = Vec[CaptureWindow].new()
+        while self.active_windows.len() > 0 {
+            match self.active_windows.remove(0) {
+                Some(move win) => {
+                    if now_ns >= win.meta.post_window_end_ns {
+                        let done = WatchCaptureController.finalize_window_coverage(move win, now_ns, false)
+                        self.push_sealed_bounded(move done)
+                        sealed_now += 1
+                    } else {
+                        kept.push(move win)
+                    }
+                },
+                None => { break },
+            }
+        }
+        while kept.len() > 0 {
+            match kept.remove(0) {
+                Some(move win) => { self.active_windows.push(move win) },
+                None => { break },
+            }
+        }
+        kept.drop()
+        return sealed_now
+    }
+
+    /// Record an event into the rolling Hindsight ring and fan out into every active overlapping post-freeze window.
+    pub fn observe_event(mut self, worker_id: u32, record: ObsEventRecord, now_ns: u64) -> void {
+        self.total_events_observed = self.total_events_observed.wrapping_add(1)
+        let _ = self.seal_expired_windows(now_ns)
+        let _ = self.hindsight_ring.publish_on_worker(worker_id, record)
+
+        if self.active_windows.len() == 0 {
+            return
+        }
+
+        let mut kept = Vec[CaptureWindow].new()
+        while self.active_windows.len() > 0 {
+            match self.active_windows.remove(0) {
+                Some(move raw_win) => {
+                    let mut win = move raw_win
+                    if now_ns >= win.meta.post_window_end_ns {
+                        let done = WatchCaptureController.finalize_window_coverage(move win, now_ns, false)
+                        self.push_sealed_bounded(move done)
+                    } else if now_ns >= win.meta.post_window_start_ns {
+                        let room_events = self.budget_events_spent < self.config.total_event_budget
+                        let room_bytes = self.budget_bytes_spent.wrapping_add(WATCH_RECORD_ACCOUNTED_BYTES) <= self.config.total_byte_budget &&
+                            self.budget_bytes_spent.wrapping_add(WATCH_RECORD_ACCOUNTED_BYTES) >= self.budget_bytes_spent
+                        let room_win = win.post_records.len() < self.config.post_max_events
+                        if room_events && room_bytes && room_win {
+                            win.post_records.push(record)
+                            win.meta.post_event_count = win.post_records.len()
+                            win.meta.bytes_captured = win.meta.bytes_captured.wrapping_add(WATCH_RECORD_ACCOUNTED_BYTES)
+                            self.budget_events_spent = self.budget_events_spent.wrapping_add(1)
+                            self.budget_bytes_spent = self.budget_bytes_spent.wrapping_add(WATCH_RECORD_ACCOUNTED_BYTES)
+                            if win.post_records.len() >= self.config.post_max_events {
+                                let done = WatchCaptureController.finalize_window_coverage(move win, now_ns, false)
+                                self.push_sealed_bounded(move done)
+                            } else {
+                                kept.push(move win)
+                            }
+                        } else {
+                            win.meta.post_dropped_events = win.meta.post_dropped_events.wrapping_add(1)
+                            self.post_events_dropped = self.post_events_dropped.wrapping_add(1)
+                            let truncated = !room_events || !room_bytes
+                            if truncated {
+                                let done = WatchCaptureController.finalize_window_coverage(move win, now_ns, true)
+                                self.push_sealed_bounded(move done)
+                            } else {
+                                kept.push(move win)
+                            }
+                        }
+                    } else {
+                        kept.push(move win)
+                    }
+                },
+                None => { break },
+            }
+        }
+        while kept.len() > 0 {
+            match kept.remove(0) {
+                Some(move win) => { self.active_windows.push(move win) },
+                None => { break },
+            }
+        }
+        kept.drop()
+    }
+
+    fn prune_rate_window(mut self, now_ns: u64) -> u64 {
+        let mut kept = Vec[u64].new()
+        let mut i: i64 = 0
+        while i < self.trigger_timestamps_ns.len() {
+            let ts = self.trigger_timestamps_ns.index_get(i)
+            if self.config.rate_window_ns > 0 && (ts > now_ns || (now_ns - ts) < self.config.rate_window_ns) {
+                kept.push(ts)
+            }
+            i += 1
+        }
+        self.trigger_timestamps_ns.clear()
+        let mut j: i64 = 0
+        while j < kept.len() {
+            self.trigger_timestamps_ns.push(kept.index_get(j))
+            j += 1
+        }
+        kept.drop()
+        return builtin.lossy_to[u64](self.trigger_timestamps_ns.len())
+    }
+
+    fn budget_remaining(self) -> (u64, u64) {
+        let rem_ev: u64 = if self.budget_events_spent < self.config.total_event_budget {
+            self.config.total_event_budget - self.budget_events_spent
+        } else {
+            0
+        }
+        let rem_b: u64 = if self.budget_bytes_spent < self.config.total_byte_budget {
+            self.config.total_byte_budget - self.budget_bytes_spent
+        } else {
+            0
+        }
+        return (rem_ev, rem_b)
+    }
+
+    /// Attempt to open a Hindsight pre/post-freeze capture window driven by the 3-axis control plane.
+    pub fn trigger_window(
+        mut self,
+        site_id: u32,
+        trigger_task: TaskId,
+        trigger_worker_id: u32,
+        trigger_reason: String,
+        now_ns: u64,
+        estimated_cost_ns: u64,
+    ) -> WatchTriggerReceipt {
+        self.total_triggers_attempted = self.total_triggers_attempted.wrapping_add(1)
+        let _ = self.seal_expired_windows(now_ns)
+        let recent = self.prune_rate_window(now_ns)
+
+        if self.inject_capture_failure {
+            self.rejected_failures = self.rejected_failures.wrapping_add(1)
+            let (rem_ev, rem_b) = self.budget_remaining()
+            return WatchTriggerReceipt {
+                status: TriggerWindowStatus.RejectedInjectedFailure,
+                window_id: 0,
+                control_epoch: self.control.config_epoch(),
+                active_windows: self.active_windows.len(),
+                triggers_in_rate_window: recent,
+                budget_events_remaining: rem_ev,
+                budget_bytes_remaining: rem_b,
+            }
+        }
+
+        let decision = self.control.evaluate(site_id, now_ns, estimated_cost_ns)
+        let allow_action = match decision.action {
+            TriggerAction.HindsightFreeze => true,
+            TriggerAction.Record => true,
+            _ => false,
+        }
+        if !decision.should_emit || !allow_action {
+            self.rejected_control_plane = self.rejected_control_plane.wrapping_add(1)
+            let (rem_ev, rem_b) = self.budget_remaining()
+            return WatchTriggerReceipt {
+                status: TriggerWindowStatus.SuppressedByControlPlane,
+                window_id: 0,
+                control_epoch: decision.effective_epoch,
+                active_windows: self.active_windows.len(),
+                triggers_in_rate_window: recent,
+                budget_events_remaining: rem_ev,
+                budget_bytes_remaining: rem_b,
+            }
+        }
+
+        if recent >= self.config.max_triggers_per_rate_window {
+            self.rejected_rate_limit = self.rejected_rate_limit.wrapping_add(1)
+            let (rem_ev, rem_b) = self.budget_remaining()
+            return WatchTriggerReceipt {
+                status: TriggerWindowStatus.RejectedRateLimit,
+                window_id: 0,
+                control_epoch: decision.effective_epoch,
+                active_windows: self.active_windows.len(),
+                triggers_in_rate_window: recent,
+                budget_events_remaining: rem_ev,
+                budget_bytes_remaining: rem_b,
+            }
+        }
+
+        if self.active_windows.len() >= self.config.max_concurrent_windows {
+            self.rejected_overload = self.rejected_overload.wrapping_add(1)
+            let (rem_ev, rem_b) = self.budget_remaining()
+            return WatchTriggerReceipt {
+                status: TriggerWindowStatus.RejectedOverloadConcurrency,
+                window_id: 0,
+                control_epoch: decision.effective_epoch,
+                active_windows: self.active_windows.len(),
+                triggers_in_rate_window: recent,
+                budget_events_remaining: rem_ev,
+                budget_bytes_remaining: rem_b,
+            }
+        }
+
+        let (rem_ev0, rem_b0) = self.budget_remaining()
+        if rem_ev0 == 0 || rem_b0 < WATCH_RECORD_ACCOUNTED_BYTES {
+            self.rejected_budget = self.rejected_budget.wrapping_add(1)
+            return WatchTriggerReceipt {
+                status: TriggerWindowStatus.RejectedBudgetExhausted,
+                window_id: 0,
+                control_epoch: decision.effective_epoch,
+                active_windows: self.active_windows.len(),
+                triggers_in_rate_window: recent,
+                budget_events_remaining: rem_ev0,
+                budget_bytes_remaining: rem_b0,
+            }
+        }
+
+        // Capture pre-freeze rolling window within `[now_ns - pre_window_ns, now_ns]`.
+        let pre_start = if now_ns >= self.config.pre_window_ns {
+            now_ns - self.config.pre_window_ns
+        } else {
+            0
+        }
+        let u64_max: u64 = 18446744073709551615
+        let post_end: u64 = if self.config.post_window_ns > (u64_max - now_ns) {
+            u64_max
+        } else {
+            now_ns + self.config.post_window_ns
+        }
+        let ring_acct = self.hindsight_ring.accounting()
+        let snapshot = self.hindsight_ring.snapshot_retained()
+        let mut pre_records = Vec[ObsEventRecord].new()
+        let mut pre_drops: u64 = ring_acct.dropped_total
+        let mut captured_bytes: u64 = 0
+        let mut budget_hit = false
+
+        let mut i: i64 = 0
+        while i < snapshot.len() {
+            let mut rec = snapshot.index_get(i)
+            if rec.mono_ns >= pre_start && rec.mono_ns <= now_ns {
+                let next_ev = self.budget_events_spent.wrapping_add(1)
+                let next_b = self.budget_bytes_spent.wrapping_add(WATCH_RECORD_ACCOUNTED_BYTES)
+                if next_ev <= self.config.total_event_budget &&
+                    next_b >= self.budget_bytes_spent &&
+                    next_b <= self.config.total_byte_budget {
+                    pre_records.push(rec.with_flag(OBS_FLAG_FROZEN_TRIGGER))
+                    self.budget_events_spent = next_ev
+                    self.budget_bytes_spent = next_b
+                    captured_bytes = captured_bytes.wrapping_add(WATCH_RECORD_ACCOUNTED_BYTES)
+                } else {
+                    pre_drops = pre_drops.wrapping_add(1)
+                    budget_hit = true
+                }
+            }
+            i += 1
+        }
+        snapshot.drop()
+
+        let win_id = self.next_window_id
+        self.next_window_id = self.next_window_id.wrapping_add(1)
+        self.trigger_timestamps_ns.push(now_ns)
+        self.total_triggers_opened = self.total_triggers_opened.wrapping_add(1)
+
+        let post_records = Vec[ObsEventRecord].new()
+        let meta = CaptureWindowMeta {
+            window_id: win_id,
+            trigger_site_id: site_id,
+            trigger_task: trigger_task,
+            trigger_worker_id: trigger_worker_id,
+            trigger_reason: trigger_reason,
+            trigger_ns: now_ns,
+            control_epoch: decision.effective_epoch,
+            pre_window_start_ns: pre_start,
+            pre_window_end_ns: now_ns,
+            post_window_start_ns: now_ns,
+            post_window_end_ns: post_end,
+            pre_event_count: pre_records.len(),
+            post_event_count: 0,
+            pre_dropped_events: pre_drops,
+            post_dropped_events: 0,
+            bytes_captured: captured_bytes,
+            sealed: false,
+            sealed_ns: 0,
+            coverage: if budget_hit {
+                WindowCoverageStatus.BudgetTruncated
+            } else if pre_drops > 0 {
+                WindowCoverageStatus.PartialDrops
+            } else {
+                WindowCoverageStatus.Complete
+            },
+        }
+        let win = CaptureWindow {
+            meta: meta,
+            pre_records: move pre_records,
+            post_records: move post_records,
+        }
+        if self.config.post_window_ns == 0 || self.config.post_max_events <= 0 || budget_hit {
+            let done = WatchCaptureController.finalize_window_coverage(move win, now_ns, budget_hit)
+            self.push_sealed_bounded(move done)
+        } else {
+            self.active_windows.push(move win)
+        }
+
+        let (rem_ev1, rem_b1) = self.budget_remaining()
+        return WatchTriggerReceipt {
+            status: TriggerWindowStatus.Opened,
+            window_id: win_id,
+            control_epoch: decision.effective_epoch,
+            active_windows: self.active_windows.len(),
+            triggers_in_rate_window: recent + 1,
+            budget_events_remaining: rem_ev1,
+            budget_bytes_remaining: rem_b1,
+        }
+    }
+
+    /// Execute a business closure and attempt a watch/hindsight trigger.
+    /// Hard invariant (KOV-1887): capture failure, budget exhaustion, rate limiting,
+    /// overload rejection, or kill-switch NEVER alters the business return value `R`.
+    pub fn observe_business_call[R](
+        mut self,
+        site_id: u32,
+        trigger_task: TaskId,
+        trigger_worker_id: u32,
+        trigger_reason: String,
+        now_ns: u64,
+        estimated_cost_ns: u64,
+        work: fn() -> R,
+    ) -> (R, WatchTriggerReceipt) {
+        let business_value = work()
+        let receipt = self.trigger_window(
+            site_id,
+            trigger_task,
+            trigger_worker_id,
+            trigger_reason,
+            now_ns,
+            estimated_cost_ns,
+        )
+        return (business_value, receipt)
+    }
+
+    pub fn active_window_count(self) -> i64 {
+        return self.active_windows.len()
+    }
+
+    pub fn sealed_window_count(self) -> i64 {
+        return self.sealed_windows.len()
+    }
+
+    pub fn take_sealed_window(mut self) -> Option[CaptureWindow] {
+        if self.sealed_windows.len() == 0 {
+            return None
+        }
+        return self.sealed_windows.remove(0)
+    }
+
+    pub fn stats(self) -> WatchCaptureStats {
+        let ring_acct = self.hindsight_ring.accounting()
+        return WatchCaptureStats {
+            total_events_observed: self.total_events_observed,
+            total_triggers_attempted: self.total_triggers_attempted,
+            total_triggers_opened: self.total_triggers_opened,
+            rejected_control_plane: self.rejected_control_plane,
+            rejected_rate_limit: self.rejected_rate_limit,
+            rejected_overload: self.rejected_overload,
+            rejected_budget: self.rejected_budget,
+            rejected_failures: self.rejected_failures,
+            active_window_count: self.active_windows.len(),
+            sealed_window_count: self.sealed_windows.len(),
+            sealed_windows_evicted: self.sealed_windows_evicted,
+            post_events_dropped: self.post_events_dropped,
+            budget_events_spent: self.budget_events_spent,
+            budget_bytes_spent: self.budget_bytes_spent,
+            ring_dropped_events: ring_acct.dropped_total,
+        }
+    }
+}
+
+impl Drop for WatchCaptureController {
+    fn drop(move self) -> void {
+        let WatchCaptureController {
+            control: move control,
+            hindsight_ring: move ring,
+            active_windows: move active,
+            sealed_windows: move sealed,
+            trigger_timestamps_ns: move ts,
+            ..
+        } = move self
+        control.drop()
+        ring.drop()
+        active.drop()
+        sealed.drop()
+        ts.drop()
+    }
+}

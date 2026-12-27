@@ -20,6 +20,11 @@
 
 /* Ready work is intrusive and needs no allocation on wake or yield. A task
  * owns exactly one queue entry from publication until the next dispatch. */
+extern bool kova_obs_active(void);
+extern void kova_obs_wait_edge(uint32_t task, uint64_t arg, uint64_t gen, bool waking, uint8_t reason);
+extern void kova_obs_lock_edge(uint16_t kind, uint32_t task, uint32_t loc, uintptr_t lock, uint64_t gen);
+extern uint64_t keel_carrier_current_owner_id(void);
+
 typedef struct ready_sched ready_sched_t;
 typedef struct obs_slot obs_slot_t;
 typedef struct ready_task {
@@ -30,6 +35,9 @@ typedef struct ready_task {
     struct ready_task *active_next, **active_link;
     uint8_t admission_lane, ops, phase;
     uint16_t resource_wait;
+    uintptr_t resource_addr;
+    uint64_t obs_wait_gen;
+    bool obs_park_committed;
     keel_sched_obs_worker_t* obs_owner;
     obs_slot_t* obs_slot;
     uint64_t request_tag;
@@ -372,6 +380,7 @@ static uint64_t obs_wait_id(const uint64_t key[2], const void* resource) {
 
 static void obs_clear_wait_target(ready_task_t* task) {
     task->resource_wait = 0;
+    task->resource_addr = 0;
     task->progress.wait_kind = KEEL_OBS_WAIT_PARKED;
     task->progress.wait_target_id = 0;
     task->progress.wait_target_gen = 0;
@@ -414,6 +423,7 @@ bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource
     uint64_t id = keyed ? obs_wait_id(task->sched->obs_wait_key, resource) : 0;
     keel_os_mutex_lock(&task->obs_owner->gate);
     task->resource_wait = wait_kind;
+    task->resource_addr = (uintptr_t)resource;
     task->progress.wait_kind = keyed ? wait_kind : KEEL_OBS_WAIT_PARKED;
     task->progress.wait_target_id = keyed && !id ? 1 : id; /* Zero denotes no target. */
     task->progress.wait_target_gen = 0;
@@ -919,9 +929,28 @@ static void ready_task_parked(void* owner) {
     ready_task_t* task = owner;
     keel_os_mutex_lock(&task->obs_owner->gate);
     uint16_t kind = task->resource_wait;
+    uint64_t wait_gen = ++task->obs_wait_gen;
+    if (!wait_gen) wait_gen = ++task->obs_wait_gen;
+    uint32_t wait_gen32 = (uint32_t)wait_gen;
+    if (!wait_gen32) wait_gen32 = 1u;
+    if (task->progress.wait_target_id != 0 && task->progress.wait_target_gen == 0) {
+        task->progress.wait_target_gen = wait_gen32;
+    }
+    task->obs_park_committed = true;
+    uint64_t target_id = task->progress.wait_target_id;
+    uintptr_t resource_addr = task->resource_addr;
+    uint64_t task_id = task->task_id;
+    uint16_t obs_kind = kind ? kind : (uint16_t)KEEL_OBS_WAIT_PARKED;
     phase_locked(task, kind == KEEL_OBS_WAIT_IO || kind == KEEL_OBS_WAIT_CHANNEL ? kind : KEEL_OBS_WAIT_PARKED);
     task->progress.since_mono_ns = keel_monotonic_now_ns();
     keel_os_mutex_unlock(&task->obs_owner->gate);
+    if (kova_obs_active() && task_id > 0 && task_id <= UINT32_MAX) {
+        if (obs_kind == KEEL_OBS_WAIT_LOCK && resource_addr) {
+            kova_obs_lock_edge(0x1009u, (uint32_t)task_id, 0u, resource_addr, wait_gen);
+        }
+        kova_obs_wait_edge((uint32_t)task_id, target_id ? target_id : (uint64_t)resource_addr,
+                           wait_gen, false, (uint8_t)obs_kind);
+    }
 }
 
 static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
@@ -931,12 +960,21 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     atomic_fetch_add_explicit(&sched->in_flight_wakes, 1, memory_order_acq_rel);
     keel_sched_obs_worker_t* obs = task->obs_owner;
     keel_os_mutex_lock(&obs->gate);
+    bool was_parked = task->obs_park_committed;
+    uint64_t wait_gen = task->obs_wait_gen;
+    uint16_t obs_kind = task->resource_wait ? task->resource_wait : (uint16_t)KEEL_OBS_WAIT_PARKED;
+    uint64_t task_id = task->task_id;
+    task->obs_park_committed = false;
     phase_locked(task, KEEL_OBS_WAIT_READY);
     task->progress.since_mono_ns = keel_monotonic_now_ns();
     obs_clear_wait_target(task);
     task->progress.async_depth = 0;
     memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
     keel_os_mutex_unlock(&obs->gate);
+    if (was_parked && kova_obs_active() && task_id > 0 && task_id <= UINT32_MAX) {
+        kova_obs_wait_edge((uint32_t)task_id, keel_carrier_current_owner_id(),
+                           wait_gen, true, (uint8_t)obs_kind);
+    }
     if (task->sim_id) keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_READY, task->sim_id, 0);
     (void)rec;
     if (task->admission_lane) {

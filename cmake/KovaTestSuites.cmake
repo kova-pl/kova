@@ -1573,6 +1573,14 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_os_crypto_tests
         kova_rt_os_crypto_prod_tests
         kova_rt_obs_stub_tests
+        kova_obs_causal_identity_test
+        kova_obs_control_plane_test
+        kova_obs_event_ring_test
+        kova_obs_watch_capture_test
+        kova_obs_why_diff_evidence_test
+        kova_obs_why_diff_cli_tests
+        kova_obs_cost_comparison_harness
+        kova_obs_export_lifecycle_and_redaction
         kova_m23_task_arena_tests
         kova_cross_manager_transfer_cancel
         kova_verify_z3_tests
