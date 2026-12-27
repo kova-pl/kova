@@ -90,8 +90,12 @@ def main():
     target = f"{platform.machine()}-{platform.system().lower()}"
     with tempfile.TemporaryDirectory(prefix="kov2040-measure-") as directory:
         executable = Path(directory) / "fast-dot"
-        subprocess.run([str(binary), "build", str(FIXTURE), "--backend=llvm", "--release", "-o", str(executable)],
-                       cwd=ROOT, env=env, check=True, timeout=300)
+        build = subprocess.run(
+            [str(binary), "build", str(FIXTURE), "--backend=llvm", "--release", "-o", str(executable)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
+        )
+        if build.returncode:
+            raise RuntimeError("compiler build failed:\n" + "\n".join((build.stdout + build.stderr).splitlines()[-80:]))
         measured = subprocess.run([str(executable)], cwd=ROOT, env=env, capture_output=True,
                                   text=True, check=True, timeout=300)
     results = parse_output(measured.stdout, version, target)
