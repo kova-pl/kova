@@ -1,9 +1,10 @@
 package collections.kov2140_vec_clone
 
-import std.collections.{BoundedVec, CapacityRejected, Vec}
+import std.collections.{BoundedVec, CapacityRejected, CollectionErrorKind, Vec}
 import std.derive.{Clone, derive_clone}
 import std.sync.arc.{Arc}
-import rt.atomic.{atomic_fetch_add_i64_ordered, atomic_load_i64}
+import std.mem.{__alloc_state, __free_state}
+import rt.atomic.{atomic_store_i64, atomic_fetch_add_i64_ordered, atomic_load_i64}
 
 fn slot_addr(base: usize, index: i64) -> usize {
     if base == 0 { return 0 }
@@ -28,10 +29,10 @@ struct Tracked {
 
 impl Clone for Tracked {
     fn clone(self) -> Tracked {
-        let count = if self.clone_addr == 0 { 0 } else { bump(self.clone_addr, 0) }
+        if self.clone_addr != 0 { let _ = bump(self.clone_addr, 0) }
         return Tracked {
             id: self.id,
-            generation: self.generation + count + 1,
+            generation: self.generation + 1,
             clone_addr: self.clone_addr,
             drop_addr: self.drop_addr,
         }
@@ -41,7 +42,10 @@ impl Clone for Tracked {
 impl Drop for Tracked {
     fn drop(move self) -> void {
         if self.drop_addr == 0 { return }
-        let _ = bump(self.drop_addr, 0)
+        let log = if self.generation == 0 { 0 } else { 6 }
+        let position = bump(self.drop_addr, log)
+        assert(position < 5)
+        atomic_store_i64(slot_addr(self.drop_addr, log + 1 + position), self.id, .SeqCst)
     }
 }
 
@@ -135,17 +139,62 @@ fn test_nested_clone_survives_drop() -> void {
     second.drop()
 }
 
-@test("Explicit Clone hook runs once per cloned element")
-fn test_explicit_clone_hook() -> void {
-    let mut source = Vec[Tracked].new()
-    source.push(tracked(0, 0))
-    source.push(tracked(1, 0))
-    source.push(tracked(2, 0))
+// Slots 0 and 13 hold the clone count and failure index. Slots 1..6
+// and 7..12 each hold a drop count followed by five IDs.
+fn clone_until_failure(slot: []Tracked) -> Result[Tracked, CollectionErrorKind] {
+    assert(slot.len() == 1)
+    if slot[0].id == load(slot[0].clone_addr, 13) {
+        return Err(CollectionErrorKind.IndexOutOfRange)
+    }
+    return Ok(slot[0].clone())
+}
 
-    let copy = source.clone()
-    assert(copy.len() == 3)
-    copy.drop()
-    source.drop()
+fn assert_drops(base: usize, start: i64, count: i64) {
+    assert(load(base, start) == count)
+    for i in 0..count { assert(load(base, start + i + 1) == count - i - 1) }
+}
+
+fn check_rollback(k: i64) {
+    let memory = __alloc_state(112)
+    assert(memory != 0)
+    defer __free_state(memory)
+    let base = builtin.lossy_to[usize](memory)
+    for i in 0..14 { atomic_store_i64(slot_addr(base, i), 0, .SeqCst) }
+    atomic_store_i64(slot_addr(base, 13), k, .SeqCst)
+    let mut source = Vec[Tracked].new()
+    for i in 0..5 { source.push(tracked(i, base)) }
+    let result = source.try_clone_with(clone_until_failure)
+    assert(source.len() == 5)
+    for i in 0..5 {
+        assert(source.as_slice()[i].id == i)
+        assert(source.as_slice()[i].generation == 0)
+    }
+    assert(load(base, 0) == k)
+    assert_drops(base, 1, 0)
+    match move result {
+        Err(kind) => {
+            assert(k < 5 && kind == CollectionErrorKind.IndexOutOfRange)
+            assert_drops(base, 7, k)
+            source.drop()
+        }
+        Ok(move copy) => {
+            assert(k == 5 && copy.len() == 5)
+            assert_drops(base, 7, 0)
+            source.drop()
+            for i in 0..5 {
+                assert(copy.as_slice()[i].id == i)
+                assert(copy.as_slice()[i].generation == 1)
+            }
+            copy.drop()
+        }
+    }
+    assert_drops(base, 1, 5)
+    assert_drops(base, 7, k)
+}
+
+@test("Fallible clone rolls back every prefix in reverse without dropping the source")
+fn test_rollback() {
+    for k in 0..6 { check_rollback(k) }
 }
 
 @test("Arc elements retain shared ownership through Vec clone")
