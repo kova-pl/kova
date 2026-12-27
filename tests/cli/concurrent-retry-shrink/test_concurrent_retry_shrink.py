@@ -137,7 +137,7 @@ class ConcurrentRetryShrink(unittest.TestCase):
         attempts_only = self.by_id["multiple_attempts_single_commit"]["expected"]
         self.assertEqual(attempts_only["counts"]["attempt"], 3)
         self.assertEqual(attempts_only["counts"]["commit"], 3)
-        self.assertEqual(attempts_only["verdict"], "CancellationException")
+        self.assertEqual(attempts_only["verdict"], "LateCommitAfterCancel")
         # A duplicate ACK must not be counted as a second payout.
         dup = self.by_id["duplicate_ack_single_commit"]["expected"]
         self.assertEqual(dup["verdict"], "DuplicateAck")
