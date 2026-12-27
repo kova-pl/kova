@@ -1080,6 +1080,14 @@ keel_enable_warnings(kova_m23_task_arena_tests)
 add_test(NAME kova_m23_task_arena_tests COMMAND kova_m23_task_arena_tests)
 set_tests_properties(kova_m23_task_arena_tests PROPERTIES TIMEOUT 60)
 
+add_executable(kova_kov2022_executor_probe tests/rt_c99/test_kov2022_executor_boundary.c)
+set_target_properties(kova_kov2022_executor_probe PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+kova_link_test_runtime(kova_kov2022_executor_probe)
+keel_apply_rpath(kova_kov2022_executor_probe)
+keel_enable_warnings(kova_kov2022_executor_probe)
+add_test(NAME kova_kov2022_executor_runtime COMMAND kova_kov2022_executor_probe --self-test)
+set_tests_properties(kova_kov2022_executor_runtime PROPERTIES TIMEOUT 120)
+
 add_executable(kova_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(kova_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
 kova_link_test_runtime(kova_stackless_coro_tests)
@@ -1717,6 +1725,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
         kova_kov1956_shared_handle_page_guard
+        kova_kov1958_retained_storage
         kova_kov2138_copy_capability
         kova_kov2139_explicit_clone
         kova_kov2057_hash_stream
@@ -1760,6 +1769,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_effects_hof_trait_ffi_xpkg
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
+        kova_kov2022_executor_boundary
+        kova_kov2022_executor_runtime
         kova_effects_core_5d_scc
         kova_kov1904_same_effect_business_trace
         kova_std_http_wire_demo
@@ -1896,6 +1907,13 @@ set_tests_properties(kova_kov1956_shared_handle_page_guard PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
+add_test(NAME kova_kov1958_retained_storage
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1958_retained_storage.py")
+set_tests_properties(kova_kov1958_retained_storage PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    PROCESSORS 2 TIMEOUT 300)
 add_test(NAME pir_drop_storage_contract
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_pir_storage.py"
             "${_keel_public_exe}")
