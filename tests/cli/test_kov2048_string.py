@@ -38,3 +38,23 @@ class StringContract(unittest.TestCase):
         output = self.reject('fn bad() -> String {\n    return "ab\\q"\n}\n')
         self.assertIn('E0002', output)
         self.assertIn('at 2:15', output)
+
+    def test_template_escapes(self):
+        output = self.reject('fn bad() -> String {\n    return f"ab\\q"\n}\n')
+        self.assertIn('E0002', output)
+        self.assertIn('at 2:16', output)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'valid.kova'
+            path.write_text('fn good(v: i64) -> String {\n    return f"a\\nb {{x}} {v}"\n}\n', encoding='utf-8')
+            result = self.invoke('check', path)
+            self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_library_imports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'imports.kova'
+            for module in ('std.json', 'std.text', 'std.http', 'std.cli',
+                           'x.config_core', 'x.yaml', 'x.toml', 'x.dotenv'):
+                with self.subTest(module=module):
+                    path.write_text(f'import {module}\nfn main() {{}}\n', encoding='utf-8')
+                    result = self.invoke('check', path)
+                    self.assertEqual(result.returncode, 0, result.stdout)

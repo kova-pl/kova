@@ -340,11 +340,11 @@ fn hdrv_impl_types_unbounded(arena: AstArena, params: u32, name: String) -> (Str
     return (buf_as_str(bounds) + "]", target + "]")
 }
 
-fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64) {
+fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64, emitted_slice_extern: bool) -> bool {
     let tname = hir.pool.sym_text(td.name_sym)
-    buf_push_str(out, "impl " + tname + " {\n")
+    let mut has_slice_extern = emitted_slice_extern
+    let mut needs_escape = false
     if td.kind == HIR_TY_STRUCT {
-        let mut needs_escape = false
         let mut scan: i64 = 0
         while scan < hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + scan)
@@ -357,17 +357,25 @@ fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64) {
             }
             scan += 1
         }
+        if needs_escape && !has_slice_extern {
+            buf_push_str(out, "extern \"C\" fn keel_str_slice_cstr(s: String, start: i64, end: i64) -> String\n")
+            has_slice_extern = true
+        }
+    }
+    buf_push_str(out, "impl " + tname + " {\n")
+    if td.kind == HIR_TY_STRUCT {
         if needs_escape {
             buf_push_str(out, "    fn __json_escape_str(__v: String) -> String {\n")
-            buf_push_str(out, "        let __hex = \"0123456789abcdef\"\n")
+            buf_push_str(out, "        let __hex = [\"0\",\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"a\",\"b\",\"c\",\"d\",\"e\",\"f\"]\n")
             buf_push_str(out, "        let mut __out = " + hdrv_quote("\"") + "\n")
-            buf_push_str(out, "        let __len = __v.len()\n")
+            buf_push_str(out, "        let __vb = __v.as_bytes()\n")
+            buf_push_str(out, "        let __len = __vb.len()\n")
             buf_push_str(out, "        let mut __start: i64 = 0\n")
             buf_push_str(out, "        let mut __i: i64 = 0\n")
             buf_push_str(out, "        while __i < __len {\n")
-            buf_push_str(out, "            let __ch = builtin.to[i64](__v[__i])\n")
+            buf_push_str(out, "            let __ch = builtin.to[i64](__vb[__i])\n")
             buf_push_str(out, "            if __ch == 34 || __ch == 92 || __ch < 32 {\n")
-            buf_push_str(out, "                if __i > __start { __out = __out + __v[__start..__i] }\n")
+            buf_push_str(out, "                if __i > __start { __out = __out + unsafe { keel_str_slice_cstr(__v, __start, __i) } }\n")
             buf_push_str(out, "                if __ch == 34 { __out = __out + " + hdrv_quote("\\\"") + " }\n")
             buf_push_str(out, "                else if __ch == 92 { __out = __out + " + hdrv_quote("\\\\") + " }\n")
             buf_push_str(out, "                else if __ch == 8 { __out = __out + " + hdrv_quote("\\b") + " }\n")
@@ -378,13 +386,13 @@ fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64) {
             buf_push_str(out, "                else {\n")
             buf_push_str(out, "                    let __hi = __ch / 16\n")
             buf_push_str(out, "                    let __lo = __ch % 16\n")
-            buf_push_str(out, "                    __out = __out + " + hdrv_quote("\\u00") + " + __hex[__hi..__hi + 1] + __hex[__lo..__lo + 1]\n")
+            buf_push_str(out, "                    __out = __out + " + hdrv_quote("\\u00") + " + __hex[__hi] + __hex[__lo]\n")
             buf_push_str(out, "                }\n")
             buf_push_str(out, "                __start = __i + 1\n")
             buf_push_str(out, "            }\n")
             buf_push_str(out, "            __i += 1\n")
             buf_push_str(out, "        }\n")
-            buf_push_str(out, "        if __len > __start { __out = __out + __v[__start..__len] }\n")
+            buf_push_str(out, "        if __len > __start { __out = __out + unsafe { keel_str_slice_cstr(__v, __start, __len) } }\n")
             buf_push_str(out, "        return __out + " + hdrv_quote("\"") + "\n")
             buf_push_str(out, "    }\n")
         }
@@ -449,15 +457,16 @@ fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64) {
         }
         buf_push_str(out, "        }\n    }\n}\n")
     }
+    return has_slice_extern
 }
 
-fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
+fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64, emitted_slice_extern: bool) -> bool {
     if !ctx.func_by_name.contains("derive_json_to_string") {
         // Fallback only for cycle-blocked bootstrap packages (e.g. `package std.json`) where `std.derive` cannot be auto-imported.
         if td.type_param_len == 0 && !hdrv_has_method(hir, td.type_id, "to_json") {
-            hdrv_emit_json_standalone_str(hir, td, out)
+            return hdrv_emit_json_standalone_str(hir, td, out, emitted_slice_extern)
         }
-        return
+        return emitted_slice_extern
     }
     let has_builder = ctx.type_by_name.contains("JsonBuilder")
     let has_cursor = ctx.type_by_name.contains("JsonCursor")
@@ -485,6 +494,7 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
     if methods != "" {
         buf_push_str(out, "impl" + bounds + " " + target + " {\n" + methods + "}\n")
     }
+    return emitted_slice_extern
 }
 
 fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
@@ -1723,6 +1733,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     defer budgets.destroy()
     defer test_names.destroy()
     let mut first_test_span: Option[AstSpan] = None
+    let mut emitted_slice_extern = ctx.func_by_name.contains("keel_str_slice_cstr")
     // Snapshot explicit imports and package-local/imported traits using unclobbered
     // `ctx.trait_by_name` (never `$tr_pkg$<i>`, which upstream attribute merges can overwrite).
     let scope_pkg = hir.module.pkg_name + "$"
@@ -1863,7 +1874,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     }
                     if hdrv_requested(dnames, "Json") {
                         let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=json_derive", "true")
-                        hdrv_emit_json(arena, decl_id, hir, ctx, td, synth)
+                        emitted_slice_extern = hdrv_emit_json(arena, decl_id, hir, ctx, td, synth, emitted_slice_extern)
                     }
                     if hdrv_requested(dnames, "Error") {
                         hdrv_emit_error(arena, decl_id, hir, ctx, td, synth)
@@ -1940,10 +1951,12 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             buf_push_str(synth, "extern \"C\" fn keel_argv(idx: i64) -> String\n")
         }
         buf_push_str(synth, "fn __kova_test_matches_at(s: String, start: i64, target: String) -> bool {\n")
-        buf_push_str(synth, "    if start + target.len() > s.len() { return false }\n")
+        buf_push_str(synth, "    let __sb = s.as_bytes()\n")
+        buf_push_str(synth, "    let __tb = target.as_bytes()\n")
+        buf_push_str(synth, "    if start + __tb.len() > __sb.len() { return false }\n")
         buf_push_str(synth, "    let mut k: i64 = 0\n")
-        buf_push_str(synth, "    while k < target.len() {\n")
-        buf_push_str(synth, "        if s[start + k] != target[k] { return false }\n")
+        buf_push_str(synth, "    while k < __tb.len() {\n")
+        buf_push_str(synth, "        if __sb[start + k] != __tb[k] { return false }\n")
         buf_push_str(synth, "        k += 1\n")
         buf_push_str(synth, "    }\n")
         buf_push_str(synth, "    return true\n")
@@ -1971,10 +1984,11 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         buf_push_str(synth, "        ai += 1\n")
         buf_push_str(synth, "    }\n")
         buf_push_str(synth, "    if filters.len() == offset { return true }\n")
+        buf_push_str(synth, "    let __fb = filters.as_bytes()\n")
         buf_push_str(synth, "    let mut start = offset\n")
-        buf_push_str(synth, "    while start < filters.len() {\n")
+        buf_push_str(synth, "    while start < __fb.len() {\n")
         buf_push_str(synth, "        let mut end = start\n")
-        buf_push_str(synth, "        while end < filters.len() && filters[end] != 44 { end += 1 }\n")
+        buf_push_str(synth, "        while end < __fb.len() && __fb[end] != 44 { end += 1 }\n")
         buf_push_str(synth, "        let size = end - start\n")
         buf_push_str(synth, "        if size == name.len() && __kova_test_matches_at(filters, start, name) { return true }\n")
         buf_push_str(synth, "        if size == qualified.len() && __kova_test_matches_at(filters, start, qualified) { return true }\n")
