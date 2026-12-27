@@ -114,3 +114,11 @@ struct Value { id: i64 }
 """
 accept(aliased_hash + "fn require_hash[T: StdHash](x: T) {}\nfn main() { require_hash(Value { id: 1 }) }")
 reject(aliased_hash.replace("id: i64", "id: f64"), detail="f64")
+
+for annotation, explicit in [("", "impl Eq for Local {}"), ("@derive(Eq)", "")]:
+    reject(f"""import std.cmp.{{Eq}}
+trait PartialEq {{}}
+{annotation}
+struct Local {{}}
+impl PartialEq for Local {{}}
+{explicit}""", "E0723", "std.cmp.PartialEq")

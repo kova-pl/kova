@@ -1172,6 +1172,8 @@ pub fn hir_expand_parent_bounds(hir: TypedHir, ctx: HirResolveContext, bounds: D
                 let mut parent_index: i64 = 0
                 while parent_index < parents.len() {
                     bound.trait_id = hir_resolve_trait_id(ctx, parents.index_get(parent_index))
+                    if bound.trait_id == HIR_NONE { parent_index += 1; continue }
+                    bound.trait_sym = hir.traits.index_get(hir_i64(bound.trait_id)).name_sym
                     let mut existing: i64 = 0
                     while existing < bounds.len() {
                         let candidate = bounds.index_get(existing)
@@ -1201,7 +1203,7 @@ pub fn hir_validate_supertraits(hir: TypedHir, ctx: HirResolveContext, im: HirIm
         let name = parents.index_get(parent_index)
         let parent_id = hir_resolve_trait_id(ctx, name)
         if (only_parent == HIR_NONE || only_parent == parent_id) &&
-           !impl_satisfies_trait_bound(hir, ctx, im.def_id, target, parent_id) {
+           (parent_id == HIR_NONE || !impl_satisfies_trait_bound(hir, ctx, im.def_id, target, parent_id)) {
             hir.diags.error("E0723", im.span, "missing supertrait " + name + " for " + target_desc)
         }
         parent_index += 1
@@ -2310,10 +2312,37 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     span: decl.span,
                 })
                 let _old = ctx.trait_by_name.insert(tname, def_id)
+                if hir.module.pkg_name != "" {
+                    let _ = ctx.trait_by_name.insert(hir.module.pkg_name + "." + tname, def_id)
+                }
             }
             i += 1
         }
         fi += 1
+    }
+
+    // Resolve forward references and aliases once in the declaring file.
+    // The same qualified parent list is used locally and in package exports.
+    for ti in 0..hir.traits.len() {
+        let mut tr = hir.traits.index_get(ti)
+        if tr.is_imported || tr.parents == "" { continue }
+        let names = DomainVec[String].with_capacity(4)
+        defer names.destroy()
+        hir_parse_csv_names(tr.parents, names)
+        tr.parents = ""
+        for raw in names {
+            let lookup = ctx.resolve_import_alias(tr.span.file_id, raw)
+            let id = hir_resolve_trait_id(ctx, lookup)
+            let mut name = lookup
+            if id != HIR_NONE {
+                let pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(id)) ?? hir.module.pkg_name
+                let short = hir.pool.sym_text(hir.traits.index_get(hir_i64(id)).name_sym)
+                name = if pkg == "" { short } else { pkg + "." + short }
+            }
+            tr.parents = tr.parents + name + ","
+        }
+        let mut traits = hir.traits
+        traits.index_set(ti, tr)
     }
 
     // Pass 2: Type aliases, struct fields, enum variants, globals/consts, traits/impls, function signatures
