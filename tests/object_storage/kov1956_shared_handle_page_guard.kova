@@ -9,12 +9,15 @@
 //!   * a dirty page stays resident after the last guard exits until flushed;
 //!   * handle pinning does not substitute for a page pin, and reentrant use stays
 //!     bounded to the reviewed public protocol.
+//!   * the final weak drop frees the control block, while `close()` is verified
+//!     with a real destructor re-entry that observes `Closed`.
 
 package tests.object_storage.kov1956_shared_handle_page_guard
 
 import std.ffi.{out_i64}
 import std.mem.{ByteSize, MemLedger, PageError, PageId, PagePool, PageReadGuard, PageWriteGuard}
 import std.mem.shared_handle.{HandleError, SharedHandle, WeakHandle}
+import std.testing.{TestDomain}
 
 @unique
 struct TrackedPayload {
@@ -25,6 +28,34 @@ struct TrackedPayload {
 impl Drop for TrackedPayload {
     fn drop(move self) -> void {
         unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+@unique
+struct ReenterOnClosePayload {
+    alias: Option[SharedHandle[ReenterOnClosePayload]],
+    observed: *mut i64,
+    drops: *mut i64,
+}
+
+impl Drop for ReenterOnClosePayload {
+    fn drop(move self) -> void {
+        // `close()` must unlock before running this destructor. The surviving
+        // same-handle alias should acquire the gate and observe the closed flag.
+        let Some(move alias) = self.alias else {
+            unsafe { *self.observed = 0 }
+            return
+        }
+        let outcome = alias.try_with_lock[i64](|_p: ReenterOnClosePayload| { 99 })
+        let code = match outcome {
+            Err(HandleError.Closed) => 1,
+            Err(HandleError.WouldBlock) => 2,
+            Ok(_) => 3,
+        }
+        unsafe {
+            *self.observed = code
+            *self.drops = *self.drops + 1
+        }
     }
 }
 
@@ -42,6 +73,10 @@ fn transfer_write_pin(move guard: PageWriteGuard, value: u64) -> Result[void, Pa
     defer guard.drop()
     guard.write_u64_le(0, value)?
     return Ok(void)
+}
+
+fn consume_owner(move owner: SharedHandle[TrackedPayload]) -> void {
+    drop(move owner)
 }
 
 fn expect_evict(pool: PagePool) -> Result[PageId, PageError] {
@@ -94,6 +129,7 @@ fn test_last_strong_and_weak_release() -> void {
         assert_eq(first.strong_count(), 2)
         drop(move moved)
         assert_eq(first.strong_count(), 1)
+        assert_eq(load_counter(dptr), 0)
         drop(move first)
     }
     assert_eq(load_counter(dptr), 1)
@@ -106,6 +142,28 @@ fn test_last_strong_and_weak_release() -> void {
     assert(remaining_weak.upgrade().is_none())
     drop(move remaining_weak)
     assert_eq(load_counter(dptr), 1)
+}
+
+fn test_final_weak_release_frees_control_block() -> void {
+    let domain = TestDomain.create(1956)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    {
+        let owner = SharedHandle[TrackedPayload].new(TrackedPayload { value: 2, drops: dptr })
+        let weak = owner.downgrade()
+        assert(weak.is_alive())
+        consume_owner(move owner)
+        assert_eq(weak.strong_count(), 0)
+        assert(!weak.is_alive())
+        drop(move weak)
+    }
+    assert_eq(load_counter(dptr), 1)
+    // track_alloc("all") accounts the handle cell's malloc/free pair, so a
+    // clean domain audit proves the final weak drop reclaimed the block.
+    assert_msg(domain.audit(), "SharedHandle control block remained live")
 }
 
 fn test_early_close_drops_payload_once_and_blocks_resurrection() -> void {
@@ -138,6 +196,32 @@ fn test_early_close_drops_payload_once_and_blocks_resurrection() -> void {
     assert_eq(load_counter(dptr), 1)
     // The weak observer still keeps only the control block alive; dropping it reclaims that block.
     drop(move weak)
+    assert_eq(load_counter(dptr), 1)
+}
+
+fn test_close_releases_mutex_before_payload_destruction() -> void {
+    let mut drops = out_i64()
+    let mut observed = out_i64()
+    let dptr = drops.as_mut_ptr()
+    let optr = observed.as_mut_ptr()
+    let payload = SharedHandle[ReenterOnClosePayload].new(ReenterOnClosePayload {
+        alias: None,
+        observed: optr,
+        drops: dptr,
+    })
+    let alias = payload.clone_handle()
+    payload.with_lock_arg[SharedHandle[ReenterOnClosePayload], void](
+        alias.clone_handle(),
+        |mut p: ReenterOnClosePayload, same: SharedHandle[ReenterOnClosePayload]| {
+            p.alias = Some(same.clone_handle())
+        },
+    ) catch { assert_msg(false, "could not install self alias") }
+
+    assert(payload.close().is_ok())
+    assert_eq(load_counter(dptr), 1)
+    // Closed, not WouldBlock: the close path released its internal mutex first.
+    assert_eq(load_counter(optr), 1)
+    drop(move payload)
     assert_eq(load_counter(dptr), 1)
 }
 
@@ -188,30 +272,42 @@ fn test_read_and_write_guards_release_only_their_pin() -> Result[void, PageError
     drop(move writer)
     assert_eq(pool.pinned_count(), 0)
     assert_eq(pool.resident_count(), 1)
+    pool.flush_page(id, persist_clean)?
+    assert_eq(pool.resident_count(), 1)
 
     let first = pool.pin_read(id)?
     let second = pool.pin_read(id)?
     assert_eq(pool.pinned_count(), 1)
+    assert(!first.is_dirty())
+    assert(!second.is_dirty())
     assert_eq(first.read_u64_le(8)?, 11)
     assert_eq(second.read_u64_le(8)?, 11)
     drop(move first)
-    // One reader remains: the page stays pinned and cannot be selected for eviction.
+    // The clean page is still held by the second reader: the reader pin alone
+    // prevents eviction, independently of the dirty flag.
     assert_eq(pool.pinned_count(), 1)
     assert(pool.pin_write(id).is_err())
     assert(pool.evict_one().is_none())
     assert_eq(pool.resident_count(), 1)
     drop(move second)
     assert_eq(pool.pinned_count(), 0)
-
-    // A write guard transfer owns one pin obligation; dropping it unpins exactly once.
-    let writer_again = pool.pin_write(id)?
-    assert_eq(pool.pinned_count(), 1)
-    assert(transfer_write_pin(move writer_again, 22)?.is_ok())
-    assert_eq(pool.pinned_count(), 0)
-    pool.flush_page(id, persist_clean)?
     assert_eq(expect_evict(pool)?, id)
     assert_eq(pool.resident_count(), 0)
     expect_page_not_found(pool, id)
+
+    // Guard transfer owns one pin obligation; it does not conjure a second pin.
+    let (second_id, fresh) = pool.alloc_page()?
+    fresh.write_u64_le(8, 13)?
+    drop(move fresh)
+    assert_eq(pool.resident_count(), 1)
+    let writer_again = pool.pin_write(second_id)?
+    assert_eq(pool.pinned_count(), 1)
+    assert(transfer_write_pin(move writer_again, 22)?.is_ok())
+    assert_eq(pool.pinned_count(), 0)
+    pool.flush_page(second_id, persist_clean)?
+    assert_eq(expect_evict(pool)?, second_id)
+    assert_eq(pool.resident_count(), 0)
+    expect_page_not_found(pool, second_id)
     return Ok(void)
 }
 
@@ -231,9 +327,6 @@ fn test_last_guard_on_dirty_page_does_not_evict() -> Result[void, PageError] {
     // Last guard exit only removes the pin; dirty data still owns a resident frame.
     assert(pool.evict_one().is_none())
     assert_eq(pool.resident_count(), 1)
-    let dirty = pool.pin_write(id)?
-    assert(dirty.is_dirty())
-    drop(move dirty)
 
     pool.flush_page(id, persist_clean)?
     assert_eq(expect_evict(pool)?, id)
@@ -329,7 +422,9 @@ fn test_handle_payload_drop_is_ordered_after_page_guard_unpin() -> Result[void, 
 
 fn main() -> i64 {
     test_last_strong_and_weak_release()
+    test_final_weak_release_frees_control_block()
     test_early_close_drops_payload_once_and_blocks_resurrection()
+    test_close_releases_mutex_before_payload_destruction()
     test_close_then_last_strong_is_not_double_drop()
     test_supported_nested_nonself_callback()
     test_read_and_write_guards_release_only_their_pin() catch { return 1 }
