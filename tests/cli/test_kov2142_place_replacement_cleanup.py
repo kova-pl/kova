@@ -44,6 +44,14 @@ OUTER = """let mut outer = Outer {
 """
 ARRAY = "let mut a = [Tracked { id: 1 }]\n"
 PARENT = "let mut parent = Parent { value: Tracked { id: 1 } }\n"
+HOLDERS = """
+struct Holder { data: [1]i64, view: []i64 }
+struct Holders { a: Holder, b: Holder }
+"""
+TWO_HOLDERS = """let mut outer = Holders {
+    a: Holder { data: [1], view: [] }, b: Holder { data: [3], view: [] }
+}
+"""
 HELPERS = """
 struct Tree { pair: Pair, sibling: Tracked }
 @unique
@@ -230,6 +238,16 @@ class Replacement(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def test_valid_replacements(self):
+        cases = [
+            TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.b.data.as_slice() }",
+        ]
+        for body in cases:
+            self.source.write_text(HOLDERS + main(body))
+            for opt in ("--opt=0", "--opt=2"):
+                with self.subTest(body=body, opt=opt):
+                    self.invoke(KOVA, "check", self.source, opt)
+
     def test_conflicts(self):
         cases = [
             ('let mut s = "old"\nlet v = s.as_bytes()\ns = "new"\nprintln(f"{v[0]}")', "E0712"),
@@ -237,6 +255,7 @@ class Replacement(unittest.TestCase):
             ("let mut a = [1]\nlet v = a.as_mut_slice()\na[0] = { v[0] = 3; 4 }", "E0944"),
             (X + PARENT + "x = move parent.value", "E0713"),
             ('let mut a = Holder { data: [1], view: [] }\na = Holder { data: [2], view: a.data.as_slice() }', "E0712"),
+            (TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.a.data.as_slice() }", "E0712"),
             (X + "x = transform(move x)", "E0944"),
             (PAIR + "p.first = transform(move p.first)", "E0944"),
             (PAIR + "p.first = from_pair(move p)", "E0944"),
@@ -251,7 +270,7 @@ class Replacement(unittest.TestCase):
             ("let x = Tracked { id: 1 }\nx.id = 2", "E0203"),
         ]
         for body, code in cases:
-            self.source.write_text(HELPERS + "struct Holder { data: [1]i64, view: []i64 }\n" + main(body))
+            self.source.write_text(HELPERS + HOLDERS + main(body))
             for opt in ("--opt=0", "--opt=2"):
                 with self.subTest(body=body, opt=opt):
                     result = self.invoke(KOVA, "check", self.source, opt, success=False)
