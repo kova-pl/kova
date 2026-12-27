@@ -1,0 +1,3524 @@
+//! Proof-vs-OBS Conflict Detection, Classification, Scoped Quarantine & Recovery Engine (KOV-1906 / RFC 0053 + R22/R23).
+//!
+//! Connects:
+//!   - KOV-1903 (raw verify verdict / zero-target / vacuous / unreachable / conditional evidence mapping)
+//!   - KOV-1827 (shared Query/Verify/Sim/OBS evidence honesty & schema alignment)
+//!   - KOV-1879 (OBS build identity & causal event correlation + KOBS v2 header checks)
+//!
+//! Enforces RFC 0053 + R22 + R23 invariants:
+//!   1. Same-build genuine contradiction (same build_id/scope/spec/rule/impl/model,
+//!      satisfied runtime premises, complete un-degraded probe, proof claimed PROVED/PREMISED,
+//!      OBS observed violation) -> QUARANTINE ONLY the affected fact(s) and their
+//!      transitive consumers, leaving unrelated facts and normal runtime protections intact.
+//!   2. Cross-build / stale-build observation (different build_id or build_generation)
+//!      -> MUST NOT auto-invalidate each other; coexist side-by-side by generation (R22).
+//!   3. Spec / business goal change, rule-vs-implementation version mismatch, or model/platform
+//!      mismatch (R22/R23) -> classify explicitly as non-applicable version drift (NOT a
+//!      soundness contradiction), preserve old proof strictly for its original scope, and
+//!      NEVER allow a new spec/rule/impl/model version to auto-inherit an old PROVED verdict.
+//!   4. Unsatisfied runtime premise / out-of-domain input / probe gap / missing instrumentation
+//!      / dropped events / clock drift (R23) -> classify explicitly as `premise_not_satisfied`
+//!      or `probe_gap`, NEVER as a proof soundness contradiction.
+//!   5. Original counterexample / OBS causal witness artifact is preserved verbatim (raw JSON +
+//!      SHA-256 digest) across quarantine, recovery, and spec upgrades (append-only, never overwritten).
+//!   6. Quarantine recovery is strictly fail-closed: ONLY fresh post-fix verification evidence
+//!      with a NEW build_id, valid non-tampered receipt/invalidation digests, valid PROVED
+//!      (or matching PREMISED) verdict, matching scope/spec, and active upstream dependencies
+//!      can restore quarantined facts. Stale, same-build, tampered, non-proved, or out-of-scope
+//!      receipts MUST NOT clear quarantine.
+package stage1.verify.verify_obs_conflict
+
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.verify_receipt.{
+    VERIFY_RECEIPT_SCHEMA,
+    receipt_sort_dedup,
+    verify_compute_master_invalidation,
+    verify_compute_receipt_digest,
+    verify_parse_receipt_json,
+}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+
+pub const VERIFY_CONFLICT_LEDGER_SCHEMA: String = "kova.verify.conflict.ledger.v1"
+pub const VERIFY_CONFLICT_REPORT_SCHEMA: String = "kova.verify.conflict.v1"
+pub const VERIFY_CONFLICT_AGENT_SCHEMA: String = "kova.verify.conflict.agent.v1"
+pub const VERIFY_OBS_OBSERVATION_SCHEMA: String = "kova.obs.verify.observation.v1"
+pub const VERIFY_RECOVERY_SCHEMA: String = "kova.verify.recovery.v1"
+
+pub const VERIFY_CONFLICT_EXIT_OK: i64 = 0
+pub const VERIFY_CONFLICT_EXIT_USAGE: i64 = 2
+pub const VERIFY_CONFLICT_EXIT_QUARANTINED: i64 = 12
+
+// ── Decoded KOBS v2 Header Summary (fed from driver_verify via kova_obs_core) ─
+
+pub struct KobsHeaderSummary {
+    pub present: bool,
+    pub valid: bool,
+    pub path: String,
+    pub error_msg: String,
+    pub build_id: String,
+    pub build_id_kind: i64,
+    pub run_id: String,
+    pub worker_id: i64,
+    pub first_seq: i64,
+    pub next_seq: i64,
+    pub slot_count: i64,
+    pub dropped_events: i64,
+    pub lost_events: i64,
+    pub clock_kind: i64,
+    pub flags: i64,
+    pub registry_version: i64,
+}
+
+impl KobsHeaderSummary {
+    pub fn none() -> KobsHeaderSummary {
+        return KobsHeaderSummary {
+            present: false,
+            valid: false,
+            path: "",
+            error_msg: "",
+            build_id: "",
+            build_id_kind: 0,
+            run_id: "",
+            worker_id: 0,
+            first_seq: 0,
+            next_seq: 0,
+            slot_count: 0,
+            dropped_events: 0,
+            lost_events: 0,
+            clock_kind: 1,
+            flags: 0,
+            registry_version: 2,
+        }
+    }
+}
+
+// ── Core Domain Structures ────────────────────────────────────────────────────
+
+pub struct EmbeddedPcoFact {
+    pub fact: String,
+    pub vc_goal: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub expr_fingerprint: String,
+}
+
+pub struct WitnessRecord {
+    pub witness_id: String,
+    pub fact_id: String,
+    pub observation_id: String,
+    pub classification: String,
+    pub build_id: String,
+    pub build_generation: String,
+    pub bundle: String,
+    pub seq: i64,
+    pub event_id: i64,
+    pub event_name: String,
+    pub task_id: i64,
+    pub task_generation: i64,
+    pub resource_id: i64,
+    pub resource_generation: i64,
+    pub wait_gen: i64,
+    pub site_id: i64,
+    pub loc: String,
+    pub fn_name: String,
+    pub raw_witness_json: String,
+    pub raw_witness_sha256: String,
+}
+
+impl WitnessRecord {
+    pub fn empty() -> WitnessRecord {
+        return WitnessRecord {
+            witness_id: "",
+            fact_id: "",
+            observation_id: "",
+            classification: "",
+            build_id: "",
+            build_generation: "",
+            bundle: "",
+            seq: 0,
+            event_id: 0,
+            event_name: "",
+            task_id: 0,
+            task_generation: 0,
+            resource_id: 0,
+            resource_generation: 0,
+            wait_gen: 0,
+            site_id: 0,
+            loc: "",
+            fn_name: "",
+            raw_witness_json: "",
+            raw_witness_sha256: "",
+        }
+    }
+}
+
+pub struct GenerationCoexistEntry {
+    pub fact_id: String,
+    pub role: String, // "proof" | "obs_observation" | "version_drift"
+    pub build_id: String,
+    pub build_generation: String,
+    pub spec_version: String,
+    pub rule_version: String,
+    pub impl_version: String,
+    pub model_id: String,
+    pub model_version: String,
+    pub platform: String,
+    pub status: String,
+    pub witness_id: String,
+}
+
+pub struct SpecInheritanceBlock {
+    pub fact_id: String,
+    pub reason: String, // "spec_version_drift" | "rule_impl_version_mismatch" | "model_mismatch"
+    pub proved_spec_version: String,
+    pub new_spec_version: String,
+    pub proved_rule_version: String,
+    pub new_rule_version: String,
+    pub proved_impl_version: String,
+    pub new_impl_version: String,
+    pub proved_model_version: String,
+    pub new_model_version: String,
+    pub auto_inherit_allowed: bool,
+    pub status: String, // "unverified_requires_reverify"
+    pub observation_id: String,
+}
+
+pub struct ProofFactRecord {
+    pub fact_id: String,
+    pub proposition: String,
+    pub fn_name: String,
+    pub goal_name: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub fn_hir_fingerprint: String,
+    // KOV-1903 / RFC 0012 raw verify verdict fields
+    pub verify_verdict: String,
+    pub verify_status: String,
+    pub verify_evidence_kind: String,
+    pub premises_consistent: bool,
+    pub reachable: bool,
+    pub empty_domain: bool,
+    pub proof_mode: String,
+    pub trusted_premise_count: i64,
+    pub builtin_assume_count: i64,
+    // KOV-1879 / R22 / R23 identity & version fields
+    pub build_id: String,
+    pub build_generation: String,
+    pub spec_version: String,
+    pub rule_version: String,
+    pub impl_version: String,
+    pub model_id: String,
+    pub model_version: String,
+    pub platform: String,
+    pub input_domain: String,
+    pub premises: DomainVec[String],
+    // RFC 0012 receipt digests
+    pub receipt_digest: String,
+    pub invalidation_digest: String,
+    // Dependency graph
+    pub depends_on: DomainVec[String],
+    pub declared_consumers: DomainVec[String],
+    // RFC 0053 R2/R3 protections & optimizations
+    pub runtime_protections: DomainVec[String],
+    pub published_optimizations: DomainVec[String],
+    pub pco_facts: DomainVec[EmbeddedPcoFact],
+    // Mutable quarantine & recovery lifecycle state
+    pub status: String,
+    pub strong_guarantee_allowed: bool,
+    pub runtime_protections_intact: bool,
+    pub quarantine_roots: DomainVec[String],
+    pub quarantine_reason: String,
+    pub quarantine_build_id: String,
+    pub quarantine_witness_ids: DomainVec[String],
+    pub rollback_required_optimizations: DomainVec[String],
+    pub recovery_count: i64,
+    pub last_recovery_build_id: String,
+    pub last_recovery_receipt_digest: String,
+    pub non_applicable_scopes: DomainVec[String],
+}
+
+impl ProofFactRecord {
+    pub fn empty() -> ProofFactRecord {
+        return ProofFactRecord {
+            fact_id: "",
+            proposition: "",
+            fn_name: "",
+            goal_name: "",
+            file: "",
+            line: 0,
+            col: 0,
+            fn_hir_fingerprint: "",
+            verify_verdict: "PROVED",
+            verify_status: "proved",
+            verify_evidence_kind: "proof",
+            premises_consistent: true,
+            reachable: true,
+            empty_domain: false,
+            proof_mode: "exact",
+            trusted_premise_count: 0,
+            builtin_assume_count: 0,
+            build_id: "",
+            build_generation: "",
+            spec_version: "",
+            rule_version: "",
+            impl_version: "",
+            model_id: "",
+            model_version: "",
+            platform: "",
+            input_domain: "",
+            premises: DomainVec[String].with_capacity(2),
+            receipt_digest: "",
+            invalidation_digest: "",
+            depends_on: DomainVec[String].with_capacity(2),
+            declared_consumers: DomainVec[String].with_capacity(2),
+            runtime_protections: DomainVec[String].with_capacity(2),
+            published_optimizations: DomainVec[String].with_capacity(2),
+            pco_facts: DomainVec[EmbeddedPcoFact].with_capacity(2),
+            status: "active",
+            strong_guarantee_allowed: true,
+            runtime_protections_intact: true,
+            quarantine_roots: DomainVec[String].with_capacity(2),
+            quarantine_reason: "",
+            quarantine_build_id: "",
+            quarantine_witness_ids: DomainVec[String].with_capacity(2),
+            rollback_required_optimizations: DomainVec[String].with_capacity(2),
+            recovery_count: 0,
+            last_recovery_build_id: "",
+            last_recovery_receipt_digest: "",
+            non_applicable_scopes: DomainVec[String].with_capacity(2),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.premises.destroy()
+        self.depends_on.destroy()
+        self.declared_consumers.destroy()
+        self.runtime_protections.destroy()
+        self.published_optimizations.destroy()
+        self.pco_facts.destroy()
+        self.quarantine_roots.destroy()
+        self.quarantine_witness_ids.destroy()
+        self.rollback_required_optimizations.destroy()
+        self.non_applicable_scopes.destroy()
+    }
+}
+
+pub struct ConflictLedger {
+    pub schema: String,
+    pub facts: DomainVec[ProofFactRecord],
+    pub preserved_witnesses: DomainVec[WitnessRecord],
+    pub generation_entries: DomainVec[GenerationCoexistEntry],
+    pub spec_inheritance_blocks: DomainVec[SpecInheritanceBlock],
+}
+
+impl ConflictLedger {
+    pub fn new() -> ConflictLedger {
+        return ConflictLedger {
+            schema: VERIFY_CONFLICT_LEDGER_SCHEMA,
+            facts: DomainVec[ProofFactRecord].with_capacity(8),
+            preserved_witnesses: DomainVec[WitnessRecord].with_capacity(4),
+            generation_entries: DomainVec[GenerationCoexistEntry].with_capacity(4),
+            spec_inheritance_blocks: DomainVec[SpecInheritanceBlock].with_capacity(4),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.facts.len() {
+            self.facts.index_get(i).destroy()
+            i += 1
+        }
+        self.facts.destroy()
+        self.preserved_witnesses.destroy()
+        self.generation_entries.destroy()
+        self.spec_inheritance_blocks.destroy()
+    }
+}
+
+pub struct ObsObservationRecord {
+    pub observation_id: String,
+    pub fact_id: String,
+    pub fn_name: String,
+    pub goal_name: String,
+    pub build_id: String,
+    pub build_generation: String,
+    pub spec_version: String,
+    pub rule_version: String,
+    pub impl_version: String,
+    pub model_id: String,
+    pub model_version: String,
+    pub platform: String,
+    pub input_domain: String,
+    pub in_proof_domain: bool,
+    pub business_goal_changed: bool,
+    pub violation_observed: bool,
+    pub premise_status: String,
+    pub unsatisfied_premises: DomainVec[String],
+    pub probe_complete: bool,
+    pub coverage: String,
+    pub confidence: String,
+    pub dropped_events: i64,
+    pub lost_events: i64,
+    pub missing_probe_sites: DomainVec[String],
+    pub broken_causal_edges: i64,
+    pub missing_wakeup: bool,
+    pub clock_drift_detected: bool,
+    pub kobs_path: String,
+    pub has_witness: bool,
+    pub witness: WitnessRecord,
+}
+
+impl ObsObservationRecord {
+    pub fn empty() -> ObsObservationRecord {
+        return ObsObservationRecord {
+            observation_id: "",
+            fact_id: "",
+            fn_name: "",
+            goal_name: "",
+            build_id: "",
+            build_generation: "",
+            spec_version: "",
+            rule_version: "",
+            impl_version: "",
+            model_id: "",
+            model_version: "",
+            platform: "",
+            input_domain: "",
+            in_proof_domain: true,
+            business_goal_changed: false,
+            violation_observed: false,
+            premise_status: "satisfied",
+            unsatisfied_premises: DomainVec[String].with_capacity(2),
+            probe_complete: true,
+            coverage: "complete",
+            confidence: "high",
+            dropped_events: 0,
+            lost_events: 0,
+            missing_probe_sites: DomainVec[String].with_capacity(2),
+            broken_causal_edges: 0,
+            missing_wakeup: false,
+            clock_drift_detected: false,
+            kobs_path: "",
+            has_witness: false,
+            witness: WitnessRecord.empty(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.unsatisfied_premises.destroy()
+        self.missing_probe_sites.destroy()
+    }
+}
+
+pub struct RecoveryReceiptInput {
+    pub receipt_id: String,
+    pub build_id: String,
+    pub build_generation: String,
+    pub spec_version: String,
+    pub rule_version: String,
+    pub impl_version: String,
+    pub model_id: String,
+    pub model_version: String,
+    pub platform: String,
+    pub verdict: String,
+    pub status: String,
+    pub exit_code: i64,
+    pub receipt_fresh: bool,
+    pub stale_reasons: DomainVec[String],
+    pub receipt_digest: String,
+    pub raw_receipt_json: String,
+    pub invalidation_digest: String,
+    pub scope_digest: String,
+    pub config_digest: String,
+    pub source_digest: String,
+    pub dependency_digest: String,
+    pub certificate_digest: String,
+    pub functions_checked: i64,
+    pub goals_total: i64,
+    pub goals_proved: i64,
+    pub goals_failed: i64,
+    pub goals_timeout: i64,
+    pub goals_unknown: i64,
+    pub goals_unsupported: i64,
+    pub goals_emitted: i64,
+    pub goals_infra_error: i64,
+    pub skipped_count: i64,
+    pub trusted_premise_count: i64,
+    pub builtin_assume_count: i64,
+    pub has_full_verify_receipt: bool,
+    pub has_invalidation_components: bool,
+    pub has_scope_target_functions: bool,
+    pub premises_consistent: bool,
+    pub reachable: bool,
+    pub empty_domain: bool,
+    pub target_fact_ids: DomainVec[String],
+    pub target_functions: DomainVec[String],
+    pub fix_commit: String,
+    pub reviewer_note: String,
+}
+
+impl RecoveryReceiptInput {
+    pub fn empty() -> RecoveryReceiptInput {
+        return RecoveryReceiptInput {
+            receipt_id: "",
+            build_id: "",
+            build_generation: "",
+            spec_version: "",
+            rule_version: "",
+            impl_version: "",
+            model_id: "",
+            model_version: "",
+            platform: "",
+            verdict: "",
+            status: "",
+            exit_code: 0,
+            receipt_fresh: true,
+            stale_reasons: DomainVec[String].with_capacity(2),
+            receipt_digest: "",
+            raw_receipt_json: "",
+            invalidation_digest: "",
+            scope_digest: "",
+            config_digest: "",
+            source_digest: "",
+            dependency_digest: "",
+            certificate_digest: "",
+            functions_checked: 0,
+            goals_total: 0,
+            goals_proved: 0,
+            goals_failed: 0,
+            goals_timeout: 0,
+            goals_unknown: 0,
+            goals_unsupported: 0,
+            goals_emitted: 0,
+            goals_infra_error: 0,
+            skipped_count: 0,
+            trusted_premise_count: 0,
+            builtin_assume_count: 0,
+            has_full_verify_receipt: false,
+            has_invalidation_components: false,
+            has_scope_target_functions: false,
+            premises_consistent: true,
+            reachable: true,
+            empty_domain: false,
+            target_fact_ids: DomainVec[String].with_capacity(2),
+            target_functions: DomainVec[String].with_capacity(2),
+            fix_commit: "",
+            reviewer_note: "",
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.stale_reasons.destroy()
+        self.target_fact_ids.destroy()
+        self.target_functions.destroy()
+    }
+}
+
+pub struct ConflictDecisionRecord {
+    pub observation_id: String,
+    pub fact_id: String,
+    pub classification: String,
+    pub conflict_bucket: String,
+    pub sub_reason: String,
+    pub detail: String,
+    pub is_soundness_contradiction: bool,
+    pub quarantine_triggered: bool,
+    pub coexist_by_generation: bool,
+    pub auto_inherit_blocked: bool,
+    pub new_spec_inherits_proof: bool,
+    pub out_of_scope_for_site: bool,
+    pub probe_degraded: bool,
+    pub proof_verdict: String,
+    pub proof_evidence_kind: String,
+    pub proof_build_id: String,
+    pub proof_build_generation: String,
+    pub obs_build_id: String,
+    pub obs_build_generation: String,
+    pub proof_spec_version: String,
+    pub obs_spec_version: String,
+    pub proof_rule_version: String,
+    pub obs_rule_version: String,
+    pub proof_impl_version: String,
+    pub obs_impl_version: String,
+    pub proof_model_version: String,
+    pub obs_model_version: String,
+    pub applicable_scope: String,
+    pub witness_id: String,
+    pub witness_sha256: String,
+    pub directly_isolated_facts: DomainVec[String],
+    pub transitively_isolated_consumers: DomainVec[String],
+    pub unaffected_active_facts: DomainVec[String],
+}
+
+impl ConflictDecisionRecord {
+    pub fn empty() -> ConflictDecisionRecord {
+        return ConflictDecisionRecord {
+            observation_id: "",
+            fact_id: "",
+            classification: "",
+            conflict_bucket: "",
+            sub_reason: "",
+            detail: "",
+            is_soundness_contradiction: false,
+            quarantine_triggered: false,
+            coexist_by_generation: false,
+            auto_inherit_blocked: false,
+            new_spec_inherits_proof: false,
+            out_of_scope_for_site: false,
+            probe_degraded: false,
+            proof_verdict: "",
+            proof_evidence_kind: "",
+            proof_build_id: "",
+            proof_build_generation: "",
+            obs_build_id: "",
+            obs_build_generation: "",
+            proof_spec_version: "",
+            obs_spec_version: "",
+            proof_rule_version: "",
+            obs_rule_version: "",
+            proof_impl_version: "",
+            obs_impl_version: "",
+            proof_model_version: "",
+            obs_model_version: "",
+            applicable_scope: "",
+            witness_id: "",
+            witness_sha256: "",
+            directly_isolated_facts: DomainVec[String].with_capacity(2),
+            transitively_isolated_consumers: DomainVec[String].with_capacity(4),
+            unaffected_active_facts: DomainVec[String].with_capacity(4),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.directly_isolated_facts.destroy()
+        self.transitively_isolated_consumers.destroy()
+        self.unaffected_active_facts.destroy()
+    }
+}
+
+pub struct RecoveryDecisionRecord {
+    pub receipt_id: String,
+    pub fact_id: String,
+    pub accepted: bool,
+    pub outcome: String,
+    pub detail: String,
+    pub prior_build_id: String,
+    pub new_build_id: String,
+    pub receipt_digest: String,
+    pub invalidation_digest: String,
+    pub preserved_witness_count: i64,
+}
+
+pub struct ConflictReconcileReport {
+    pub exit_code: i64,
+    pub verdict: String,
+    pub status: String,
+    pub error_message: String,
+    pub ledger: ConflictLedger,
+    pub decisions: DomainVec[ConflictDecisionRecord],
+    pub recoveries: DomainVec[RecoveryDecisionRecord],
+    pub active_facts: i64,
+    pub quarantined_direct: i64,
+    pub quarantined_transitive: i64,
+    pub unverified_facts: i64,
+    pub unaffected_active_facts: i64,
+    pub contradictions_count: i64,
+    pub cross_build_coexist_count: i64,
+    pub version_drift_count: i64,
+    pub premise_not_satisfied_count: i64,
+    pub probe_gap_count: i64,
+    pub non_proved_claim_count: i64,
+    pub consistent_count: i64,
+    pub recovery_accepted_count: i64,
+    pub recovery_rejected_count: i64,
+    pub runtime_protections_intact: bool,
+}
+
+impl ConflictReconcileReport {
+    pub fn new(ledger: ConflictLedger) -> ConflictReconcileReport {
+        return ConflictReconcileReport {
+            exit_code: VERIFY_CONFLICT_EXIT_OK,
+            verdict: "CLEAN",
+            status: "clean",
+            error_message: "",
+            ledger: ledger,
+            decisions: DomainVec[ConflictDecisionRecord].with_capacity(4),
+            recoveries: DomainVec[RecoveryDecisionRecord].with_capacity(4),
+            active_facts: 0,
+            quarantined_direct: 0,
+            quarantined_transitive: 0,
+            unverified_facts: 0,
+            unaffected_active_facts: 0,
+            contradictions_count: 0,
+            cross_build_coexist_count: 0,
+            version_drift_count: 0,
+            premise_not_satisfied_count: 0,
+            probe_gap_count: 0,
+            non_proved_claim_count: 0,
+            consistent_count: 0,
+            recovery_accepted_count: 0,
+            recovery_rejected_count: 0,
+            runtime_protections_intact: true,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.ledger.destroy()
+        let mut i: i64 = 0
+        while i < self.decisions.len() {
+            self.decisions.index_get(i).destroy()
+            i += 1
+        }
+        self.decisions.destroy()
+        self.recoveries.destroy()
+    }
+}
+
+// ── Generic Helpers ───────────────────────────────────────────────────────────
+
+fn conflict_json_err_str(err: JsonDecodeErr) -> String {
+    return match err {
+        JsonDecodeErr.UnexpectedEof => "unexpected EOF",
+        JsonDecodeErr.InvalidSyntax => "invalid syntax",
+        JsonDecodeErr.InvalidEscape => "invalid escape",
+        JsonDecodeErr.InvalidNumber => "invalid number",
+        JsonDecodeErr.TypeMismatch => "type mismatch",
+        JsonDecodeErr.MissingField => "missing field",
+        JsonDecodeErr.TrailingGarbage => "trailing garbage",
+        JsonDecodeErr.MaxDepthExceeded => "max depth exceeded",
+    }
+}
+
+fn str_vec_contains(xs: DomainVec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < xs.len() {
+        if xs.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn str_vec_push_unique(xs: DomainVec[String], val: String) -> void {
+    if val == "" { return }
+    if !str_vec_contains(xs, val) {
+        xs.push(val)
+    }
+}
+
+fn read_str_array(cursor: JsonCursor, out: DomainVec[String], label: String) -> Result[void, String] {
+    cursor.expect_array_start() catch err { return Err(label + ": " + conflict_json_err_str(err)) }
+    while (cursor.next_array_elem() catch err { return Err(label + " elem: " + conflict_json_err_str(err)) }) {
+        let s = cursor.read_string() catch err { return Err(label + " item: " + conflict_json_err_str(err)) }
+        str_vec_push_unique(out, s)
+    }
+    return Ok(())
+}
+
+fn read_opt_string(cursor: JsonCursor, label: String) -> Result[String, String] {
+    if cursor.is_null() {
+        cursor.read_null() catch err { return Err(label + ": " + conflict_json_err_str(err)) }
+        return Ok("")
+    }
+    let s = cursor.read_string() catch err { return Err(label + ": " + conflict_json_err_str(err)) }
+    return Ok(s)
+}
+
+// ── KOV-1903 Raw Verify Evidence Classification ───────────────────────────────
+
+pub fn conflict_canonical_verdict(raw: String) -> String {
+    if raw == "PROVED" || raw == "proved" { return "PROVED" }
+    if raw == "PREMISED" || raw == "premised" { return "PREMISED" }
+    if raw == "NO_GOALS" || raw == "no_goals" || raw == "zero-target" { return "NO_GOALS" }
+    if raw == "NOT_CHECKED" || raw == "not_checked" || raw == "emitted" || raw == "EMITTED" { return "NOT_CHECKED" }
+    if raw == "PARTIAL" || raw == "partial" { return "PARTIAL" }
+    if raw == "TIMEOUT" || raw == "timeout" { return "TIMEOUT" }
+    if raw == "UNKNOWN" || raw == "unknown" || raw == "unsupported" || raw == "UNSUPPORTED" { return "UNKNOWN" }
+    if raw == "FAILED" || raw == "failed" || raw == "disproved" || raw == "DISPROVED" { return "FAILED" }
+    if raw == "STALE" || raw == "stale" { return "STALE" }
+    if raw == "VACUOUS" || raw == "vacuous" { return "VACUOUS" }
+    if raw == "UNREACHABLE" || raw == "unreachable" { return "UNREACHABLE" }
+    if raw == "CONTRADICTORY_PREMISES" || raw == "contradictory_premises" || raw == "contradictory-premises" {
+        return "CONTRADICTORY_PREMISES"
+    }
+    if raw == "" { return "UNKNOWN" }
+    return "INFRA_ERROR"
+}
+
+pub fn conflict_verdict_slug(canon: String) -> String {
+    if canon == "PROVED" { return "proved" }
+    if canon == "PREMISED" { return "premised" }
+    if canon == "NO_GOALS" { return "no_goals" }
+    if canon == "NOT_CHECKED" { return "not_checked" }
+    if canon == "PARTIAL" { return "partial" }
+    if canon == "TIMEOUT" { return "timeout" }
+    if canon == "UNKNOWN" { return "unknown" }
+    if canon == "FAILED" { return "failed" }
+    if canon == "STALE" { return "stale" }
+    if canon == "VACUOUS" { return "vacuous" }
+    if canon == "UNREACHABLE" { return "unreachable" }
+    if canon == "CONTRADICTORY_PREMISES" { return "contradictory_premises" }
+    return "infra_error"
+}
+
+pub fn conflict_classify_raw_verify_evidence(
+    verdict: String,
+    premises_consistent: bool,
+    reachable: bool,
+    empty_domain: bool,
+    trusted_premise_count: i64,
+    builtin_assume_count: i64,
+) -> String {
+    let canon = conflict_canonical_verdict(verdict)
+    if canon == "NO_GOALS" { return "zero-target" }
+    if canon == "TIMEOUT" { return "timeout" }
+    if !premises_consistent || canon == "CONTRADICTORY_PREMISES" { return "contradictory-premises" }
+    if !reachable || canon == "UNREACHABLE" { return "unreachable" }
+    if empty_domain || canon == "VACUOUS" { return "vacuous" }
+    if canon == "PREMISED" || (canon == "PROVED" && (trusted_premise_count > 0 || builtin_assume_count > 0)) {
+        return "conditional"
+    }
+    if canon == "PROVED" { return "proof" }
+    if canon == "FAILED" { return "counterexample" }
+    if canon == "STALE" { return "stale" }
+    if canon == "NOT_CHECKED" { return "not_checked" }
+    if canon == "PARTIAL" { return "partial" }
+    if canon == "UNKNOWN" { return "unknown" }
+    return "tool_error"
+}
+
+fn conflict_fact_claims_guarantee(f: ProofFactRecord) -> bool {
+    let ev = conflict_classify_raw_verify_evidence(
+        f.verify_verdict, f.premises_consistent, f.reachable, f.empty_domain,
+        f.trusted_premise_count, f.builtin_assume_count,
+    )
+    return ev == "proof" || ev == "conditional"
+}
+
+fn conflict_fact_is_mode_a_proved(f: ProofFactRecord) -> bool {
+    let ev = conflict_classify_raw_verify_evidence(
+        f.verify_verdict, f.premises_consistent, f.reachable, f.empty_domain,
+        f.trusted_premise_count, f.builtin_assume_count,
+    )
+    if ev != "proof" { return false }
+    if f.status != "active" || !f.strong_guarantee_allowed { return false }
+    if f.trusted_premise_count > 0 || f.builtin_assume_count > 0 { return false }
+    if f.proof_mode == "bounded" || f.proof_mode == "mode_b" { return false }
+    return true
+}
+
+// ── Witness JSON Parsing (Verbatim Preservation + Causal Field Extraction) ────
+
+fn parse_witness_fields_from_raw(raw_json: String, mut w: WitnessRecord) -> WitnessRecord {
+    w.raw_witness_json = raw_json
+    w.raw_witness_sha256 = sha256_hex(raw_json)
+    let cursor = JsonCursor.create(raw_json)
+    let start_ok = cursor.expect_object_start()
+    if start_ok.is_err() { return w }
+    while true {
+        let key_res = cursor.next_object_key()
+        let Ok(key_opt) = key_res else { break }
+        let Some(k) = key_opt else { break }
+        if k == "witness_id" {
+            if let Ok(v) = cursor.read_string() { if w.witness_id == "" { w.witness_id = v } }
+            else { let _ = cursor.skip_value() }
+        } else if k == "bundle" {
+            if let Ok(v) = cursor.read_string() { w.bundle = v } else { let _ = cursor.skip_value() }
+        } else if k == "build_id" {
+            if let Ok(v) = cursor.read_string() { w.build_id = v } else { let _ = cursor.skip_value() }
+        } else if k == "build_generation" {
+            if let Ok(v) = cursor.read_string() { w.build_generation = v } else { let _ = cursor.skip_value() }
+        } else if k == "seq" {
+            if let Ok(v) = cursor.read_i64() { w.seq = v } else { let _ = cursor.skip_value() }
+        } else if k == "event_id" {
+            if let Ok(v) = cursor.read_i64() { w.event_id = v } else { let _ = cursor.skip_value() }
+        } else if k == "event" || k == "event_name" {
+            if let Ok(v) = cursor.read_string() { w.event_name = v } else { let _ = cursor.skip_value() }
+        } else if k == "task_id" {
+            if let Ok(v) = cursor.read_i64() { w.task_id = v } else { let _ = cursor.skip_value() }
+        } else if k == "task_generation" {
+            if let Ok(v) = cursor.read_i64() { w.task_generation = v } else { let _ = cursor.skip_value() }
+        } else if k == "resource_id" {
+            if let Ok(v) = cursor.read_i64() { w.resource_id = v } else { let _ = cursor.skip_value() }
+        } else if k == "resource_generation" {
+            if let Ok(v) = cursor.read_i64() { w.resource_generation = v } else { let _ = cursor.skip_value() }
+        } else if k == "wait_gen" {
+            if let Ok(v) = cursor.read_i64() { w.wait_gen = v } else { let _ = cursor.skip_value() }
+        } else if k == "site_id" {
+            if let Ok(v) = cursor.read_i64() { w.site_id = v } else { let _ = cursor.skip_value() }
+        } else if k == "loc" {
+            if let Ok(v) = cursor.read_string() { w.loc = v } else { let _ = cursor.skip_value() }
+        } else if k == "fn" || k == "fn_name" {
+            if let Ok(v) = cursor.read_string() { w.fn_name = v } else { let _ = cursor.skip_value() }
+        } else {
+            let _ = cursor.skip_value()
+        }
+    }
+    return w
+}
+
+fn parse_stored_witness_object(cursor: JsonCursor) -> Result[WitnessRecord, String] {
+    cursor.expect_object_start() catch err { return Err("witness object: " + conflict_json_err_str(err)) }
+    let mut w = WitnessRecord.empty()
+    let seen = DomainMap[String, bool].with_capacity(16)
+    defer seen.drop()
+    while let Some(key) = (cursor.next_object_key() catch err { return Err("witness key: " + conflict_json_err_str(err)) }) {
+        if seen.contains(key) { return Err("duplicate JSON key `" + key + "` in witness") }
+        let _ = seen.insert(key, true)
+        if key == "witness_id" { w.witness_id = read_opt_string(cursor, "witness.witness_id")? }
+        else if key == "fact_id" { w.fact_id = read_opt_string(cursor, "witness.fact_id")? }
+        else if key == "observation_id" { w.observation_id = read_opt_string(cursor, "witness.observation_id")? }
+        else if key == "classification" { w.classification = read_opt_string(cursor, "witness.classification")? }
+        else if key == "build_id" { w.build_id = read_opt_string(cursor, "witness.build_id")? }
+        else if key == "build_generation" { w.build_generation = read_opt_string(cursor, "witness.build_generation")? }
+        else if key == "bundle" { w.bundle = read_opt_string(cursor, "witness.bundle")? }
+        else if key == "seq" { w.seq = cursor.read_i64() catch err { return Err("witness.seq: " + conflict_json_err_str(err)) } }
+        else if key == "event_id" { w.event_id = cursor.read_i64() catch err { return Err("witness.event_id: " + conflict_json_err_str(err)) } }
+        else if key == "event" || key == "event_name" { w.event_name = read_opt_string(cursor, "witness.event")? }
+        else if key == "task_id" { w.task_id = cursor.read_i64() catch err { return Err("witness.task_id: " + conflict_json_err_str(err)) } }
+        else if key == "task_generation" { w.task_generation = cursor.read_i64() catch err { return Err("witness.task_generation: " + conflict_json_err_str(err)) } }
+        else if key == "resource_id" { w.resource_id = cursor.read_i64() catch err { return Err("witness.resource_id: " + conflict_json_err_str(err)) } }
+        else if key == "resource_generation" { w.resource_generation = cursor.read_i64() catch err { return Err("witness.resource_generation: " + conflict_json_err_str(err)) } }
+        else if key == "wait_gen" { w.wait_gen = cursor.read_i64() catch err { return Err("witness.wait_gen: " + conflict_json_err_str(err)) } }
+        else if key == "site_id" { w.site_id = cursor.read_i64() catch err { return Err("witness.site_id: " + conflict_json_err_str(err)) } }
+        else if key == "loc" { w.loc = read_opt_string(cursor, "witness.loc")? }
+        else if key == "fn" || key == "fn_name" { w.fn_name = read_opt_string(cursor, "witness.fn")? }
+        else if key == "raw_witness" {
+            let raw = cursor.read_raw_value() catch err { return Err("witness.raw_witness: " + conflict_json_err_str(err)) }
+            w.raw_witness_json = raw
+            w.raw_witness_sha256 = sha256_hex(raw)
+        } else if key == "raw_witness_sha256" {
+            let digest = read_opt_string(cursor, "witness.raw_witness_sha256")?
+            if w.raw_witness_sha256 == "" { w.raw_witness_sha256 = digest }
+        } else {
+            cursor.skip_value() catch err { return Err("witness." + key + ": " + conflict_json_err_str(err)) }
+        }
+    }
+    if w.raw_witness_json != "" {
+        w.raw_witness_sha256 = sha256_hex(w.raw_witness_json)
+    }
+    return Ok(w)
+}
+
+// ── Ledger Normalization & Transitive Quarantine Closure ──────────────────────
+
+fn ledger_find_fact_index(ledger: ConflictLedger, fact_id: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ledger.facts.len() {
+        if ledger.facts.index_get(i).fact_id == fact_id { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn ledger_find_fact_by_fn_goal(ledger: ConflictLedger, fn_name: String, goal_name: String) -> i64 {
+    if fn_name == "" { return -1 }
+    let mut first_fn_match: i64 = -1
+    let mut i: i64 = 0
+    while i < ledger.facts.len() {
+        let f = ledger.facts.index_get(i)
+        if f.fn_name == fn_name {
+            if goal_name != "" && f.goal_name == goal_name { return i }
+            if first_fn_match < 0 { first_fn_match = i }
+        }
+        i += 1
+    }
+    if goal_name == "" { return first_fn_match }
+    return -1
+}
+
+fn ledger_normalize_dependencies(ledger: ConflictLedger) -> void {
+    // Convert any provider-side `declared_consumers` into consumer-side `depends_on` edges.
+    let mut i: i64 = 0
+    while i < ledger.facts.len() {
+        let prov = ledger.facts.index_get(i)
+        let mut ci: i64 = 0
+        while ci < prov.declared_consumers.len() {
+            let cid = prov.declared_consumers.index_get(ci)
+            ci += 1
+            let cidx = ledger_find_fact_index(ledger, cid)
+            if cidx >= 0 && cidx != i {
+                let cf = ledger.facts.index_get(cidx)
+                str_vec_push_unique(cf.depends_on, prov.fact_id)
+            }
+        }
+        i += 1
+    }
+}
+
+fn ledger_enforce_honesty_invariants(ledger: ConflictLedger) -> void {
+    let mut i: i64 = 0
+    while i < ledger.facts.len() {
+        let mut f = ledger.facts.index_get(i)
+        f.verify_verdict = conflict_canonical_verdict(f.verify_verdict)
+        f.verify_status = conflict_verdict_slug(f.verify_verdict)
+        f.verify_evidence_kind = conflict_classify_raw_verify_evidence(
+            f.verify_verdict, f.premises_consistent, f.reachable, f.empty_domain,
+            f.trusted_premise_count, f.builtin_assume_count,
+        )
+        // Normal runtime protections MUST always remain intact (RFC 0053 R2/R3).
+        f.runtime_protections_intact = true
+        if !conflict_fact_claims_guarantee(f) {
+            if f.status == "active" {
+                f.status = "unverified"
+            }
+            f.strong_guarantee_allowed = false
+        } else if f.status == "quarantined_direct" || f.status == "quarantined_transitive" || f.status == "unverified_spec_drift" {
+            f.strong_guarantee_allowed = false
+        } else {
+            f.status = "active"
+            f.strong_guarantee_allowed = (f.verify_evidence_kind == "proof")
+        }
+        let _ = ledger.facts.set(i, f)
+        i += 1
+    }
+}
+
+fn ledger_collect_direct_consumers(ledger: ConflictLedger, provider_id: String, out: DomainVec[i64]) -> void {
+    let mut i: i64 = 0
+    while i < ledger.facts.len() {
+        let f = ledger.facts.index_get(i)
+        if str_vec_contains(f.depends_on, provider_id) {
+            out.push(i)
+        }
+        i += 1
+    }
+}
+
+fn ledger_bfs_transitive_consumers(ledger: ConflictLedger, root_fact_id: String, out_ids: DomainVec[String]) -> void {
+    let visited = DomainMap[String, bool].with_capacity(16)
+    defer visited.drop()
+    let queue = DomainVec[String].with_capacity(16)
+    defer queue.destroy()
+    let _ = visited.insert(root_fact_id, true)
+    queue.push(root_fact_id)
+
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let cur = queue.index_get(head)
+        head += 1
+        let nexts = DomainVec[i64].with_capacity(4)
+        ledger_collect_direct_consumers(ledger, cur, nexts)
+        let mut ni: i64 = 0
+        while ni < nexts.len() {
+            let idx = nexts.index_get(ni)
+            ni += 1
+            let fid = ledger.facts.index_get(idx).fact_id
+            if !visited.contains(fid) {
+                let _ = visited.insert(fid, true)
+                queue.push(fid)
+                str_vec_push_unique(out_ids, fid)
+            }
+        }
+        nexts.destroy()
+    }
+}
+
+pub fn conflict_propagate_quarantine(ledger: ConflictLedger) -> void {
+    // Recompute transitive consumer isolation cleanly from every `quarantined_direct` root.
+    // Cycle-safe BFS; leaves unrelated facts completely untouched.
+    let mut i: i64 = 0
+    while i < ledger.facts.len() {
+        let mut f = ledger.facts.index_get(i)
+        if f.status == "quarantined_direct" {
+            f.strong_guarantee_allowed = false
+            f.runtime_protections_intact = true
+            let mut oi: i64 = 0
+            while oi < f.published_optimizations.len() {
+                str_vec_push_unique(f.rollback_required_optimizations, f.published_optimizations.index_get(oi))
+                oi += 1
+            }
+            let _ = ledger.facts.set(i, f)
+        }
+        i += 1
+    }
+
+    let mut ri: i64 = 0
+    while ri < ledger.facts.len() {
+        let root = ledger.facts.index_get(ri)
+        ri += 1
+        if root.status != "quarantined_direct" { continue }
+        let reached = DomainVec[String].with_capacity(8)
+        ledger_bfs_transitive_consumers(ledger, root.fact_id, reached)
+        let mut ci: i64 = 0
+        while ci < reached.len() {
+            let cid = reached.index_get(ci)
+            ci += 1
+            let cidx = ledger_find_fact_index(ledger, cid)
+            if cidx < 0 { continue }
+            let mut cf = ledger.facts.index_get(cidx)
+            if cf.status != "quarantined_direct" {
+                cf.status = "quarantined_transitive"
+                cf.strong_guarantee_allowed = false
+                cf.runtime_protections_intact = true
+                str_vec_push_unique(cf.quarantine_roots, root.fact_id)
+                if cf.quarantine_build_id == "" {
+                    cf.quarantine_build_id = if root.quarantine_build_id != "" { root.quarantine_build_id } else { cf.build_id }
+                }
+                if cf.quarantine_reason == "" {
+                    cf.quarantine_reason = "transitive consumer of quarantined fact `" + root.fact_id + "`"
+                }
+                let mut oi: i64 = 0
+                while oi < cf.published_optimizations.len() {
+                    str_vec_push_unique(cf.rollback_required_optimizations, cf.published_optimizations.index_get(oi))
+                    oi += 1
+                }
+                let _ = ledger.facts.set(cidx, cf)
+            }
+        }
+        reached.destroy()
+    }
+}
+
+fn ledger_preserve_witness(ledger: ConflictLedger, w: WitnessRecord) -> void {
+    if w.witness_id == "" && w.raw_witness_json == "" { return }
+    let mut i: i64 = 0
+    while i < ledger.preserved_witnesses.len() {
+        let cur = ledger.preserved_witnesses.index_get(i)
+        if cur.witness_id == w.witness_id && cur.raw_witness_sha256 == w.raw_witness_sha256 {
+            return
+        }
+        i += 1
+    }
+    ledger.preserved_witnesses.push(w)
+}
+
+fn ledger_add_generation_entry(ledger: ConflictLedger, entry: GenerationCoexistEntry) -> void {
+    let mut i: i64 = 0
+    while i < ledger.generation_entries.len() {
+        let cur = ledger.generation_entries.index_get(i)
+        if cur.fact_id == entry.fact_id && cur.role == entry.role &&
+           cur.build_id == entry.build_id && cur.build_generation == entry.build_generation &&
+           cur.spec_version == entry.spec_version && cur.rule_version == entry.rule_version &&
+           cur.impl_version == entry.impl_version && cur.model_version == entry.model_version &&
+           cur.witness_id == entry.witness_id {
+            return
+        }
+        i += 1
+    }
+    ledger.generation_entries.push(entry)
+}
+
+fn ledger_add_spec_block(ledger: ConflictLedger, block: SpecInheritanceBlock) -> void {
+    let mut i: i64 = 0
+    while i < ledger.spec_inheritance_blocks.len() {
+        let cur = ledger.spec_inheritance_blocks.index_get(i)
+        if cur.fact_id == block.fact_id && cur.reason == block.reason &&
+           cur.new_spec_version == block.new_spec_version &&
+           cur.new_rule_version == block.new_rule_version &&
+           cur.new_impl_version == block.new_impl_version &&
+           cur.new_model_version == block.new_model_version {
+            return
+        }
+        i += 1
+    }
+    ledger.spec_inheritance_blocks.push(block)
+}
+
+// ── JSON Parsing: Conflict Ledger ─────────────────────────────────────────────
+
+fn parse_embedded_pco_fact(cursor: JsonCursor) -> Result[EmbeddedPcoFact, String] {
+    cursor.expect_object_start() catch err { return Err("pco_fact: " + conflict_json_err_str(err)) }
+    let mut item = EmbeddedPcoFact { fact: "", vc_goal: "", file: "", line: 0, col: 0, expr_fingerprint: "" }
+    while let Some(k) = (cursor.next_object_key() catch err { return Err("pco_fact key: " + conflict_json_err_str(err)) }) {
+        if k == "fact" { item.fact = read_opt_string(cursor, "pco_fact.fact")? }
+        else if k == "vc_goal" { item.vc_goal = read_opt_string(cursor, "pco_fact.vc_goal")? }
+        else if k == "file" { item.file = read_opt_string(cursor, "pco_fact.file")? }
+        else if k == "line" { item.line = cursor.read_i64() catch err { return Err("pco_fact.line: " + conflict_json_err_str(err)) } }
+        else if k == "col" { item.col = cursor.read_i64() catch err { return Err("pco_fact.col: " + conflict_json_err_str(err)) } }
+        else if k == "expr_fingerprint" { item.expr_fingerprint = read_opt_string(cursor, "pco_fact.expr_fingerprint")? }
+        else { cursor.skip_value() catch err { return Err("pco_fact." + k + ": " + conflict_json_err_str(err)) } }
+    }
+    return Ok(item)
+}
+
+fn parse_proof_fact_object(cursor: JsonCursor) -> Result[ProofFactRecord, String] {
+    cursor.expect_object_start() catch err { return Err("fact object: " + conflict_json_err_str(err)) }
+    let mut f = ProofFactRecord.empty()
+    let seen = DomainMap[String, bool].with_capacity(32)
+    defer seen.drop()
+    while let Some(key) = (cursor.next_object_key() catch err { f.destroy(); return Err("fact key: " + conflict_json_err_str(err)) }) {
+        if seen.contains(key) { f.destroy(); return Err("duplicate JSON key `" + key + "` in fact") }
+        let _ = seen.insert(key, true)
+        if key == "fact_id" { f.fact_id = read_opt_string(cursor, "fact.fact_id") catch err { f.destroy(); return Err(err) } }
+        else if key == "proposition" { f.proposition = read_opt_string(cursor, "fact.proposition") catch err { f.destroy(); return Err(err) } }
+        else if key == "function" || key == "fn_name" { f.fn_name = read_opt_string(cursor, "fact.function") catch err { f.destroy(); return Err(err) } }
+        else if key == "goal" || key == "goal_name" { f.goal_name = read_opt_string(cursor, "fact.goal") catch err { f.destroy(); return Err(err) } }
+        else if key == "file" { f.file = read_opt_string(cursor, "fact.file") catch err { f.destroy(); return Err(err) } }
+        else if key == "line" { f.line = cursor.read_i64() catch err { f.destroy(); return Err("fact.line: " + conflict_json_err_str(err)) } }
+        else if key == "col" { f.col = cursor.read_i64() catch err { f.destroy(); return Err("fact.col: " + conflict_json_err_str(err)) } }
+        else if key == "fn_hir_fingerprint" { f.fn_hir_fingerprint = read_opt_string(cursor, "fact.fn_hir_fingerprint") catch err { f.destroy(); return Err(err) } }
+        else if key == "verify_verdict" || key == "verdict" { f.verify_verdict = read_opt_string(cursor, "fact.verdict") catch err { f.destroy(); return Err(err) } }
+        else if key == "verify_status" { f.verify_status = read_opt_string(cursor, "fact.verify_status") catch err { f.destroy(); return Err(err) } }
+        else if key == "verify_evidence_kind" { f.verify_evidence_kind = read_opt_string(cursor, "fact.verify_evidence_kind") catch err { f.destroy(); return Err(err) } }
+        else if key == "premises_consistent" { f.premises_consistent = cursor.read_bool() catch err { f.destroy(); return Err("fact.premises_consistent: " + conflict_json_err_str(err)) } }
+        else if key == "reachable" { f.reachable = cursor.read_bool() catch err { f.destroy(); return Err("fact.reachable: " + conflict_json_err_str(err)) } }
+        else if key == "empty_domain" { f.empty_domain = cursor.read_bool() catch err { f.destroy(); return Err("fact.empty_domain: " + conflict_json_err_str(err)) } }
+        else if key == "proof_mode" { f.proof_mode = read_opt_string(cursor, "fact.proof_mode") catch err { f.destroy(); return Err(err) } }
+        else if key == "trusted_premise_count" { f.trusted_premise_count = cursor.read_i64() catch err { f.destroy(); return Err("fact.trusted_premise_count: " + conflict_json_err_str(err)) } }
+        else if key == "builtin_assume_count" { f.builtin_assume_count = cursor.read_i64() catch err { f.destroy(); return Err("fact.builtin_assume_count: " + conflict_json_err_str(err)) } }
+        else if key == "build_id" { f.build_id = read_opt_string(cursor, "fact.build_id") catch err { f.destroy(); return Err(err) } }
+        else if key == "build_generation" || key == "code_epoch" { f.build_generation = read_opt_string(cursor, "fact.build_generation") catch err { f.destroy(); return Err(err) } }
+        else if key == "spec_version" { f.spec_version = read_opt_string(cursor, "fact.spec_version") catch err { f.destroy(); return Err(err) } }
+        else if key == "rule_version" { f.rule_version = read_opt_string(cursor, "fact.rule_version") catch err { f.destroy(); return Err(err) } }
+        else if key == "impl_version" { f.impl_version = read_opt_string(cursor, "fact.impl_version") catch err { f.destroy(); return Err(err) } }
+        else if key == "model_id" { f.model_id = read_opt_string(cursor, "fact.model_id") catch err { f.destroy(); return Err(err) } }
+        else if key == "model_version" { f.model_version = read_opt_string(cursor, "fact.model_version") catch err { f.destroy(); return Err(err) } }
+        else if key == "platform" { f.platform = read_opt_string(cursor, "fact.platform") catch err { f.destroy(); return Err(err) } }
+        else if key == "input_domain" { f.input_domain = read_opt_string(cursor, "fact.input_domain") catch err { f.destroy(); return Err(err) } }
+        else if key == "premises" { read_str_array(cursor, f.premises, "fact.premises") catch err { f.destroy(); return Err(err) } }
+        else if key == "receipt_digest" { f.receipt_digest = read_opt_string(cursor, "fact.receipt_digest") catch err { f.destroy(); return Err(err) } }
+        else if key == "invalidation_digest" { f.invalidation_digest = read_opt_string(cursor, "fact.invalidation_digest") catch err { f.destroy(); return Err(err) } }
+        else if key == "depends_on" { read_str_array(cursor, f.depends_on, "fact.depends_on") catch err { f.destroy(); return Err(err) } }
+        else if key == "consumers" { read_str_array(cursor, f.declared_consumers, "fact.consumers") catch err { f.destroy(); return Err(err) } }
+        else if key == "runtime_protections" { read_str_array(cursor, f.runtime_protections, "fact.runtime_protections") catch err { f.destroy(); return Err(err) } }
+        else if key == "published_optimizations" { read_str_array(cursor, f.published_optimizations, "fact.published_optimizations") catch err { f.destroy(); return Err(err) } }
+        else if key == "pco_facts" {
+            cursor.expect_array_start() catch err { f.destroy(); return Err("fact.pco_facts: " + conflict_json_err_str(err)) }
+            while (cursor.next_array_elem() catch err { f.destroy(); return Err("fact.pco_facts elem: " + conflict_json_err_str(err)) }) {
+                let pf = parse_embedded_pco_fact(cursor) catch err { f.destroy(); return Err(err) }
+                f.pco_facts.push(pf)
+            }
+        }
+        else if key == "status" { f.status = read_opt_string(cursor, "fact.status") catch err { f.destroy(); return Err(err) } }
+        else if key == "strong_guarantee_allowed" { f.strong_guarantee_allowed = cursor.read_bool() catch err { f.destroy(); return Err("fact.strong_guarantee_allowed: " + conflict_json_err_str(err)) } }
+        else if key == "runtime_protections_intact" { f.runtime_protections_intact = cursor.read_bool() catch err { f.destroy(); return Err("fact.runtime_protections_intact: " + conflict_json_err_str(err)) } }
+        else if key == "quarantine_roots" { read_str_array(cursor, f.quarantine_roots, "fact.quarantine_roots") catch err { f.destroy(); return Err(err) } }
+        else if key == "quarantine_reason" { f.quarantine_reason = read_opt_string(cursor, "fact.quarantine_reason") catch err { f.destroy(); return Err(err) } }
+        else if key == "quarantine_build_id" { f.quarantine_build_id = read_opt_string(cursor, "fact.quarantine_build_id") catch err { f.destroy(); return Err(err) } }
+        else if key == "quarantine_witness_ids" { read_str_array(cursor, f.quarantine_witness_ids, "fact.quarantine_witness_ids") catch err { f.destroy(); return Err(err) } }
+        else if key == "rollback_required_optimizations" { read_str_array(cursor, f.rollback_required_optimizations, "fact.rollback_required_optimizations") catch err { f.destroy(); return Err(err) } }
+        else if key == "recovery_count" { f.recovery_count = cursor.read_i64() catch err { f.destroy(); return Err("fact.recovery_count: " + conflict_json_err_str(err)) } }
+        else if key == "last_recovery_build_id" { f.last_recovery_build_id = read_opt_string(cursor, "fact.last_recovery_build_id") catch err { f.destroy(); return Err(err) } }
+        else if key == "last_recovery_receipt_digest" { f.last_recovery_receipt_digest = read_opt_string(cursor, "fact.last_recovery_receipt_digest") catch err { f.destroy(); return Err(err) } }
+        else if key == "non_applicable_scopes" { read_str_array(cursor, f.non_applicable_scopes, "fact.non_applicable_scopes") catch err { f.destroy(); return Err(err) } }
+        else { cursor.skip_value() catch err { f.destroy(); return Err("fact." + key + ": " + conflict_json_err_str(err)) } }
+    }
+    if f.fact_id == "" {
+        f.destroy()
+        return Err("proof fact record missing required `fact_id`")
+    }
+    return Ok(f)
+}
+
+fn parse_generation_entry(cursor: JsonCursor) -> Result[GenerationCoexistEntry, String] {
+    cursor.expect_object_start() catch err { return Err("generation_entry: " + conflict_json_err_str(err)) }
+    let mut e = GenerationCoexistEntry {
+        fact_id: "", role: "", build_id: "", build_generation: "", spec_version: "",
+        rule_version: "", impl_version: "", model_id: "", model_version: "",
+        platform: "", status: "", witness_id: "",
+    }
+    while let Some(k) = (cursor.next_object_key() catch err { return Err("generation_entry key: " + conflict_json_err_str(err)) }) {
+        if k == "fact_id" { e.fact_id = read_opt_string(cursor, "gen.fact_id")? }
+        else if k == "role" { e.role = read_opt_string(cursor, "gen.role")? }
+        else if k == "build_id" { e.build_id = read_opt_string(cursor, "gen.build_id")? }
+        else if k == "build_generation" { e.build_generation = read_opt_string(cursor, "gen.build_generation")? }
+        else if k == "spec_version" { e.spec_version = read_opt_string(cursor, "gen.spec_version")? }
+        else if k == "rule_version" { e.rule_version = read_opt_string(cursor, "gen.rule_version")? }
+        else if k == "impl_version" { e.impl_version = read_opt_string(cursor, "gen.impl_version")? }
+        else if k == "model_id" { e.model_id = read_opt_string(cursor, "gen.model_id")? }
+        else if k == "model_version" { e.model_version = read_opt_string(cursor, "gen.model_version")? }
+        else if k == "platform" { e.platform = read_opt_string(cursor, "gen.platform")? }
+        else if k == "status" { e.status = read_opt_string(cursor, "gen.status")? }
+        else if k == "witness_id" { e.witness_id = read_opt_string(cursor, "gen.witness_id")? }
+        else { cursor.skip_value() catch err { return Err("gen." + k + ": " + conflict_json_err_str(err)) } }
+    }
+    return Ok(e)
+}
+
+fn parse_spec_block(cursor: JsonCursor) -> Result[SpecInheritanceBlock, String] {
+    cursor.expect_object_start() catch err { return Err("spec_block: " + conflict_json_err_str(err)) }
+    let mut b = SpecInheritanceBlock {
+        fact_id: "", reason: "", proved_spec_version: "", new_spec_version: "",
+        proved_rule_version: "", new_rule_version: "", proved_impl_version: "", new_impl_version: "",
+        proved_model_version: "", new_model_version: "", auto_inherit_allowed: false,
+        status: "unverified_requires_reverify", observation_id: "",
+    }
+    while let Some(k) = (cursor.next_object_key() catch err { return Err("spec_block key: " + conflict_json_err_str(err)) }) {
+        if k == "fact_id" { b.fact_id = read_opt_string(cursor, "spec_block.fact_id")? }
+        else if k == "reason" { b.reason = read_opt_string(cursor, "spec_block.reason")? }
+        else if k == "proved_spec_version" { b.proved_spec_version = read_opt_string(cursor, "spec_block.proved_spec_version")? }
+        else if k == "new_spec_version" { b.new_spec_version = read_opt_string(cursor, "spec_block.new_spec_version")? }
+        else if k == "proved_rule_version" { b.proved_rule_version = read_opt_string(cursor, "spec_block.proved_rule_version")? }
+        else if k == "new_rule_version" { b.new_rule_version = read_opt_string(cursor, "spec_block.new_rule_version")? }
+        else if k == "proved_impl_version" { b.proved_impl_version = read_opt_string(cursor, "spec_block.proved_impl_version")? }
+        else if k == "new_impl_version" { b.new_impl_version = read_opt_string(cursor, "spec_block.new_impl_version")? }
+        else if k == "proved_model_version" { b.proved_model_version = read_opt_string(cursor, "spec_block.proved_model_version")? }
+        else if k == "new_model_version" { b.new_model_version = read_opt_string(cursor, "spec_block.new_model_version")? }
+        else if k == "auto_inherit_allowed" { let _ = cursor.read_bool() catch { false }; b.auto_inherit_allowed = false }
+        else if k == "status" { b.status = read_opt_string(cursor, "spec_block.status")? }
+        else if k == "observation_id" { b.observation_id = read_opt_string(cursor, "spec_block.observation_id")? }
+        else { cursor.skip_value() catch err { return Err("spec_block." + k + ": " + conflict_json_err_str(err)) } }
+    }
+    b.auto_inherit_allowed = false
+    return Ok(b)
+}
+
+pub fn conflict_parse_ledger_json(raw: String) -> Result[ConflictLedger, String] {
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_object_start() catch err { return Err("malformed ledger JSON: " + conflict_json_err_str(err)) }
+    let mut ledger = ConflictLedger.new()
+    let seen = DomainMap[String, bool].with_capacity(16)
+    defer seen.drop()
+    let mut schema = ""
+    while let Some(key) = (cursor.next_object_key() catch err { ledger.destroy(); return Err("ledger key: " + conflict_json_err_str(err)) }) {
+        if seen.contains(key) { ledger.destroy(); return Err("duplicate JSON key `" + key + "` in ledger") }
+        let _ = seen.insert(key, true)
+        if key == "schema" {
+            schema = read_opt_string(cursor, "ledger.schema") catch err { ledger.destroy(); return Err(err) }
+        } else if key == "facts" {
+            cursor.expect_array_start() catch err { ledger.destroy(); return Err("ledger.facts: " + conflict_json_err_str(err)) }
+            while (cursor.next_array_elem() catch err { ledger.destroy(); return Err("ledger.facts elem: " + conflict_json_err_str(err)) }) {
+                let fact = parse_proof_fact_object(cursor) catch err { ledger.destroy(); return Err(err) }
+                if ledger_find_fact_index(ledger, fact.fact_id) >= 0 {
+                    let dup_id = fact.fact_id
+                    fact.destroy()
+                    ledger.destroy()
+                    return Err("duplicate fact_id `" + dup_id + "` in ledger")
+                }
+                ledger.facts.push(fact)
+            }
+        } else if key == "preserved_witnesses" {
+            cursor.expect_array_start() catch err { ledger.destroy(); return Err("ledger.preserved_witnesses: " + conflict_json_err_str(err)) }
+            while (cursor.next_array_elem() catch err { ledger.destroy(); return Err("ledger.preserved_witnesses elem: " + conflict_json_err_str(err)) }) {
+                let w = parse_stored_witness_object(cursor) catch err { ledger.destroy(); return Err(err) }
+                ledger_preserve_witness(ledger, w)
+            }
+        } else if key == "generation_entries" {
+            cursor.expect_array_start() catch err { ledger.destroy(); return Err("ledger.generation_entries: " + conflict_json_err_str(err)) }
+            while (cursor.next_array_elem() catch err { ledger.destroy(); return Err("ledger.generation_entries elem: " + conflict_json_err_str(err)) }) {
+                let ge = parse_generation_entry(cursor) catch err { ledger.destroy(); return Err(err) }
+                ledger_add_generation_entry(ledger, ge)
+            }
+        } else if key == "spec_inheritance_blocks" {
+            cursor.expect_array_start() catch err { ledger.destroy(); return Err("ledger.spec_inheritance_blocks: " + conflict_json_err_str(err)) }
+            while (cursor.next_array_elem() catch err { ledger.destroy(); return Err("ledger.spec_inheritance_blocks elem: " + conflict_json_err_str(err)) }) {
+                let sb = parse_spec_block(cursor) catch err { ledger.destroy(); return Err(err) }
+                ledger_add_spec_block(ledger, sb)
+            }
+        } else {
+            cursor.skip_value() catch err { ledger.destroy(); return Err("ledger." + key + ": " + conflict_json_err_str(err)) }
+        }
+    }
+    cursor.expect_eof() catch err { ledger.destroy(); return Err("ledger trailing tokens: " + conflict_json_err_str(err)) }
+    if schema != VERIFY_CONFLICT_LEDGER_SCHEMA {
+        ledger.destroy()
+        return Err("unsupported conflict ledger schema `" + schema + "` (expected `" + VERIFY_CONFLICT_LEDGER_SCHEMA + "`)")
+    }
+    ledger_normalize_dependencies(ledger)
+    ledger_enforce_honesty_invariants(ledger)
+    conflict_propagate_quarantine(ledger)
+    return Ok(ledger)
+}
+
+// ── Seed Ledger Directly from Real `kova verify` Receipts & Facts ─────────────
+
+fn verify_receipt_digest_integrity(r: RecoveryReceiptInput) -> bool {
+    if !r.has_full_verify_receipt || !r.has_invalidation_components {
+        return false
+    }
+    let expected_master = verify_compute_master_invalidation(
+        r.scope_digest, r.config_digest, r.source_digest, r.dependency_digest, r.certificate_digest,
+    )
+    if r.invalidation_digest == "" || r.invalidation_digest != expected_master { return false }
+    if r.receipt_digest == "" { return false }
+    // Prefer #970's v2 `receipt_digest` ("receipt_integrity:v2"), which binds
+    // `tcb_evidence_digest`, recomputed from the recovered receipt's verbatim bytes when the
+    // input is the raw receipt itself. Wrapped `kova.verify.recovery.v1` inputs are not a
+    // receipt document, so they fall back to the pre-#970 v1 projection below.
+    if receipt_v2_digest_matches(r) { return true }
+    let expected_rd_v1 = verify_compute_receipt_digest_legacy_v1(
+        r.verdict, r.status, r.exit_code,
+        r.functions_checked, r.goals_total, r.goals_proved,
+        r.goals_failed, r.goals_timeout, r.goals_unknown,
+        r.goals_unsupported, r.goals_emitted, r.goals_infra_error,
+        r.skipped_count, r.trusted_premise_count, r.builtin_assume_count,
+        r.invalidation_digest,
+    )
+    return r.receipt_digest == expected_rd_v1
+}
+
+fn receipt_v2_digest_matches(r: RecoveryReceiptInput) -> bool {
+    if r.raw_receipt_json == "" { return false }
+    let parsed = verify_parse_receipt_json(r.raw_receipt_json) catch { return false }
+    defer parsed.destroy()
+    if parsed.invalidation_digest != r.invalidation_digest { return false }
+    let expected = verify_compute_receipt_digest(
+        parsed.verdict, parsed.status, parsed.exit_code,
+        parsed.functions_checked, parsed.goals_total, parsed.goals_proved,
+        parsed.goals_failed, parsed.goals_timeout, parsed.goals_unknown,
+        parsed.goals_unsupported, parsed.goals_emitted, parsed.goals_infra_error,
+        parsed.skipped_count, parsed.trusted_premise_count, parsed.builtin_assume_count,
+        parsed.invalidation_digest, parsed.tcb_evidence_digest,
+    )
+    return r.receipt_digest == expected
+}
+
+fn verify_compute_receipt_digest_legacy_v1(
+    verdict: String,
+    status: String,
+    exit_code: i64,
+    functions_checked: i64,
+    goals_total: i64,
+    goals_proved: i64,
+    goals_failed: i64,
+    goals_timeout: i64,
+    goals_unknown: i64,
+    goals_unsupported: i64,
+    goals_emitted: i64,
+    goals_infra_error: i64,
+    skipped_count: i64,
+    trusted_premise_count: i64,
+    builtin_assume_count: i64,
+    invalidation_digest: String,
+) -> String {
+    let payload = "receipt_integrity:v1\nverdict=" + verdict +
+        "\nstatus=" + status +
+        "\nexit_code=" + fmt_i64(exit_code) +
+        "\nfunctions=" + fmt_i64(functions_checked) +
+        "\ngoals_total=" + fmt_i64(goals_total) +
+        "\ngoals_proved=" + fmt_i64(goals_proved) +
+        "\ngoals_failed=" + fmt_i64(goals_failed) +
+        "\ngoals_timeout=" + fmt_i64(goals_timeout) +
+        "\ngoals_unknown=" + fmt_i64(goals_unknown) +
+        "\ngoals_unsupported=" + fmt_i64(goals_unsupported) +
+        "\ngoals_emitted=" + fmt_i64(goals_emitted) +
+        "\ngoals_infra_error=" + fmt_i64(goals_infra_error) +
+        "\nskipped_targets=" + fmt_i64(skipped_count) +
+        "\ntrusted_premise_count=" + fmt_i64(trusted_premise_count) +
+        "\nbuiltin_assume_count=" + fmt_i64(builtin_assume_count) +
+        "\ninvalidation_digest=" + invalidation_digest
+    return sha256_hex(payload)
+}
+
+pub fn conflict_seed_from_verify_artifacts(
+    receipt_json: String,
+    facts_json: String,
+    build_id: String,
+    build_generation: String,
+    spec_version: String,
+    rule_version: String,
+    impl_version: String,
+    model_id: String,
+    model_version: String,
+    platform: String,
+) -> Result[ConflictLedger, String] {
+    let ledger = ConflictLedger.new()
+    let mut rec_verdict = "PROVED"
+    let mut rec_status = "proved"
+    let mut rec_digest = ""
+    let mut rec_inv = ""
+    let mut rec_tp: i64 = 0
+    let mut rec_ba: i64 = 0
+    let rec_target_fns = DomainVec[String].with_capacity(8)
+    defer rec_target_fns.destroy()
+
+    if receipt_json != "" {
+        let parsed = conflict_parse_recovery_json(receipt_json, build_id, spec_version) catch err {
+            ledger.destroy()
+            return Err("invalid --receipt JSON: " + err)
+        }
+        defer {
+            let mut pi: i64 = 0
+            while pi < parsed.len() { parsed.index_get(pi).destroy(); pi += 1 }
+            parsed.destroy()
+        }
+        if parsed.len() == 0 {
+            ledger.destroy()
+            return Err("--receipt JSON contained no verification receipt")
+        }
+        let r = parsed.index_get(0)
+        if !verify_receipt_digest_integrity(r) {
+            ledger.destroy()
+            return Err("--receipt failed receipt_digest / invalidation_digest integrity verification")
+        }
+        rec_verdict = conflict_canonical_verdict(r.verdict)
+        rec_status = conflict_verdict_slug(rec_verdict)
+        rec_digest = r.receipt_digest
+        rec_inv = r.invalidation_digest
+        rec_tp = r.trusted_premise_count
+        rec_ba = r.builtin_assume_count
+        let mut fi: i64 = 0
+        while fi < r.target_functions.len() {
+            str_vec_push_unique(rec_target_fns, r.target_functions.index_get(fi))
+            fi += 1
+        }
+    }
+
+    if facts_json != "" {
+        let cursor = JsonCursor.create(facts_json)
+        cursor.expect_object_start() catch err { ledger.destroy(); return Err("invalid --facts JSON: " + conflict_json_err_str(err)) }
+        let mut f_schema = ""
+        let mut f_inv = ""
+        while let Some(key) = (cursor.next_object_key() catch err { ledger.destroy(); return Err("--facts key: " + conflict_json_err_str(err)) }) {
+            if key == "schema" { f_schema = read_opt_string(cursor, "facts.schema") catch err { ledger.destroy(); return Err(err) } }
+            else if key == "invalidation_digest" { f_inv = read_opt_string(cursor, "facts.invalidation_digest") catch err { ledger.destroy(); return Err(err) } }
+            else if key == "functions" {
+                cursor.expect_array_start() catch err { ledger.destroy(); return Err("facts.functions: " + conflict_json_err_str(err)) }
+                while (cursor.next_array_elem() catch err { ledger.destroy(); return Err("facts.functions elem: " + conflict_json_err_str(err)) }) {
+                    cursor.expect_object_start() catch err { ledger.destroy(); return Err("facts.function obj: " + conflict_json_err_str(err)) }
+                    let mut fn_name = ""
+                    let mut file = ""
+                    let mut fp = ""
+                    let mut pmode = "exact"
+                    let mut tpc: i64 = 0
+                    let items = DomainVec[EmbeddedPcoFact].with_capacity(4)
+                    while let Some(fk) = (cursor.next_object_key() catch err { items.destroy(); ledger.destroy(); return Err("facts.fn key: " + conflict_json_err_str(err)) }) {
+                        if fk == "function" { fn_name = read_opt_string(cursor, "fn.function") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
+                        else if fk == "file" { file = read_opt_string(cursor, "fn.file") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
+                        else if fk == "fn_hir_fingerprint" { fp = read_opt_string(cursor, "fn.fn_hir_fingerprint") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
+                        else if fk == "proof_mode" { pmode = read_opt_string(cursor, "fn.proof_mode") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
+                        else if fk == "trusted_premise_count" { tpc = cursor.read_i64() catch err { items.destroy(); ledger.destroy(); return Err("fn.trusted_premise_count: " + conflict_json_err_str(err)) } }
+                        else if fk == "facts" {
+                            cursor.expect_array_start() catch err { items.destroy(); ledger.destroy(); return Err("fn.facts: " + conflict_json_err_str(err)) }
+                            while (cursor.next_array_elem() catch err { items.destroy(); ledger.destroy(); return Err("fn.facts elem: " + conflict_json_err_str(err)) }) {
+                                let it = parse_embedded_pco_fact(cursor) catch err { items.destroy(); ledger.destroy(); return Err(err) }
+                                items.push(it)
+                            }
+                        } else {
+                            cursor.skip_value() catch err { items.destroy(); ledger.destroy(); return Err("fn." + fk + ": " + conflict_json_err_str(err)) }
+                        }
+                    }
+                    let mut f = ProofFactRecord.empty()
+                    f.fact_id = "fn:" + fn_name
+                    f.proposition = fn_name + " Mode-A proved safety facts"
+                    f.fn_name = fn_name
+                    f.goal_name = if items.len() > 0 { items.index_get(0).vc_goal } else { "all_goals" }
+                    f.file = file
+                    f.line = if items.len() > 0 { items.index_get(0).line } else { 0 }
+                    f.col = if items.len() > 0 { items.index_get(0).col } else { 0 }
+                    f.fn_hir_fingerprint = fp
+                    f.verify_verdict = rec_verdict
+                    f.verify_status = rec_status
+                    f.proof_mode = pmode
+                    f.trusted_premise_count = if tpc > rec_tp { tpc } else { rec_tp }
+                    f.builtin_assume_count = rec_ba
+                    f.build_id = build_id
+                    f.build_generation = build_generation
+                    f.spec_version = spec_version
+                    f.rule_version = rule_version
+                    f.impl_version = impl_version
+                    f.model_id = model_id
+                    f.model_version = model_version
+                    f.platform = platform
+                    f.receipt_digest = rec_digest
+                    f.invalidation_digest = if rec_inv != "" { rec_inv } else { f_inv }
+                    f.runtime_protections.push("bounds_check")
+                    f.runtime_protections.push("overflow_check")
+                    let mut ii: i64 = 0
+                    while ii < items.len() {
+                        f.pco_facts.push(items.index_get(ii))
+                        ii += 1
+                    }
+                    items.destroy()
+                    if ledger_find_fact_index(ledger, f.fact_id) < 0 {
+                        ledger.facts.push(f)
+                    } else {
+                        f.destroy()
+                    }
+                }
+            } else {
+                cursor.skip_value() catch err { ledger.destroy(); return Err("--facts." + key + ": " + conflict_json_err_str(err)) }
+            }
+        }
+        cursor.expect_eof() catch err { ledger.destroy(); return Err("--facts trailing tokens: " + conflict_json_err_str(err)) }
+        if f_schema != "kova.verify.facts.v1" {
+            ledger.destroy()
+            return Err("unsupported --facts schema `" + f_schema + "` (expected `kova.verify.facts.v1`)")
+        }
+    }
+
+    // Also add any receipt target_functions not already covered by --facts (e.g. PREMISED / NO_GOALS / contract-only targets).
+    let mut ti: i64 = 0
+    while ti < rec_target_fns.len() {
+        let fn_name = rec_target_fns.index_get(ti)
+        ti += 1
+        let fid = "fn:" + fn_name
+        if ledger_find_fact_index(ledger, fid) >= 0 { continue }
+        let mut f = ProofFactRecord.empty()
+        f.fact_id = fid
+        f.proposition = fn_name + " verified contracts"
+        f.fn_name = fn_name
+        f.goal_name = "all_goals"
+        f.verify_verdict = rec_verdict
+        f.verify_status = rec_status
+        f.trusted_premise_count = rec_tp
+        f.builtin_assume_count = rec_ba
+        f.build_id = build_id
+        f.build_generation = build_generation
+        f.spec_version = spec_version
+        f.rule_version = rule_version
+        f.impl_version = impl_version
+        f.model_id = model_id
+        f.model_version = model_version
+        f.platform = platform
+        f.receipt_digest = rec_digest
+        f.invalidation_digest = rec_inv
+        f.runtime_protections.push("bounds_check")
+        f.runtime_protections.push("overflow_check")
+        ledger.facts.push(f)
+    }
+
+    ledger_enforce_honesty_invariants(ledger)
+    return Ok(ledger)
+}
+
+// ── JSON Parsing: OBS Observations ────────────────────────────────────────────
+
+fn parse_single_observation_object(cursor: JsonCursor, default_idx: i64) -> Result[ObsObservationRecord, String] {
+    cursor.expect_object_start() catch err { return Err("observation object: " + conflict_json_err_str(err)) }
+    let mut obs = ObsObservationRecord.empty()
+    let seen = DomainMap[String, bool].with_capacity(32)
+    defer seen.drop()
+    let mut explicit_premise_status = false
+    while let Some(key) = (cursor.next_object_key() catch err { obs.destroy(); return Err("observation key: " + conflict_json_err_str(err)) }) {
+        if seen.contains(key) { obs.destroy(); return Err("duplicate JSON key `" + key + "` in observation") }
+        let _ = seen.insert(key, true)
+        if key == "schema" { let _ = read_opt_string(cursor, "obs.schema") catch err { obs.destroy(); return Err(err) } }
+        else if key == "observation_id" { obs.observation_id = read_opt_string(cursor, "obs.observation_id") catch err { obs.destroy(); return Err(err) } }
+        else if key == "fact_id" { obs.fact_id = read_opt_string(cursor, "obs.fact_id") catch err { obs.destroy(); return Err(err) } }
+        else if key == "function" || key == "fn_name" { obs.fn_name = read_opt_string(cursor, "obs.function") catch err { obs.destroy(); return Err(err) } }
+        else if key == "goal" || key == "goal_name" { obs.goal_name = read_opt_string(cursor, "obs.goal") catch err { obs.destroy(); return Err(err) } }
+        else if key == "build_id" { obs.build_id = read_opt_string(cursor, "obs.build_id") catch err { obs.destroy(); return Err(err) } }
+        else if key == "build_generation" || key == "code_epoch" { obs.build_generation = read_opt_string(cursor, "obs.build_generation") catch err { obs.destroy(); return Err(err) } }
+        else if key == "spec_version" || key == "requirement_version" { obs.spec_version = read_opt_string(cursor, "obs.spec_version") catch err { obs.destroy(); return Err(err) } }
+        else if key == "rule_version" { obs.rule_version = read_opt_string(cursor, "obs.rule_version") catch err { obs.destroy(); return Err(err) } }
+        else if key == "impl_version" { obs.impl_version = read_opt_string(cursor, "obs.impl_version") catch err { obs.destroy(); return Err(err) } }
+        else if key == "model_id" { obs.model_id = read_opt_string(cursor, "obs.model_id") catch err { obs.destroy(); return Err(err) } }
+        else if key == "model_version" { obs.model_version = read_opt_string(cursor, "obs.model_version") catch err { obs.destroy(); return Err(err) } }
+        else if key == "platform" { obs.platform = read_opt_string(cursor, "obs.platform") catch err { obs.destroy(); return Err(err) } }
+        else if key == "input_domain" || key == "observed_input_domain" { obs.input_domain = read_opt_string(cursor, "obs.input_domain") catch err { obs.destroy(); return Err(err) } }
+        else if key == "in_proof_domain" { obs.in_proof_domain = cursor.read_bool() catch err { obs.destroy(); return Err("obs.in_proof_domain: " + conflict_json_err_str(err)) } }
+        else if key == "business_goal_changed" { obs.business_goal_changed = cursor.read_bool() catch err { obs.destroy(); return Err("obs.business_goal_changed: " + conflict_json_err_str(err)) } }
+        else if key == "violation_observed" { obs.violation_observed = cursor.read_bool() catch err { obs.destroy(); return Err("obs.violation_observed: " + conflict_json_err_str(err)) } }
+        else if key == "premise_status" {
+            obs.premise_status = read_opt_string(cursor, "obs.premise_status") catch err { obs.destroy(); return Err(err) }
+            explicit_premise_status = true
+        }
+        else if key == "unsatisfied_premises" { read_str_array(cursor, obs.unsatisfied_premises, "obs.unsatisfied_premises") catch err { obs.destroy(); return Err(err) } }
+        else if key == "probe_complete" { obs.probe_complete = cursor.read_bool() catch err { obs.destroy(); return Err("obs.probe_complete: " + conflict_json_err_str(err)) } }
+        else if key == "coverage" { obs.coverage = read_opt_string(cursor, "obs.coverage") catch err { obs.destroy(); return Err(err) } }
+        else if key == "confidence" { obs.confidence = read_opt_string(cursor, "obs.confidence") catch err { obs.destroy(); return Err(err) } }
+        else if key == "dropped_events" { obs.dropped_events = cursor.read_i64() catch err { obs.destroy(); return Err("obs.dropped_events: " + conflict_json_err_str(err)) } }
+        else if key == "lost_events" || key == "lost" { obs.lost_events = cursor.read_i64() catch err { obs.destroy(); return Err("obs.lost_events: " + conflict_json_err_str(err)) } }
+        else if key == "missing_probe_sites" { read_str_array(cursor, obs.missing_probe_sites, "obs.missing_probe_sites") catch err { obs.destroy(); return Err(err) } }
+        else if key == "broken_causal_edges" { obs.broken_causal_edges = cursor.read_i64() catch err { obs.destroy(); return Err("obs.broken_causal_edges: " + conflict_json_err_str(err)) } }
+        else if key == "missing_wakeup" { obs.missing_wakeup = cursor.read_bool() catch err { obs.destroy(); return Err("obs.missing_wakeup: " + conflict_json_err_str(err)) } }
+        else if key == "clock_drift_detected" { obs.clock_drift_detected = cursor.read_bool() catch err { obs.destroy(); return Err("obs.clock_drift_detected: " + conflict_json_err_str(err)) } }
+        else if key == "kobs_path" { obs.kobs_path = read_opt_string(cursor, "obs.kobs_path") catch err { obs.destroy(); return Err(err) } }
+        else if key == "witness" {
+            if cursor.is_null() {
+                cursor.read_null() catch err { obs.destroy(); return Err("obs.witness: " + conflict_json_err_str(err)) }
+            } else {
+                let raw_w = cursor.read_raw_value() catch err { obs.destroy(); return Err("obs.witness: " + conflict_json_err_str(err)) }
+                obs.has_witness = true
+                obs.witness = parse_witness_fields_from_raw(raw_w, obs.witness)
+            }
+        } else {
+            cursor.skip_value() catch err { obs.destroy(); return Err("obs." + key + ": " + conflict_json_err_str(err)) }
+        }
+    }
+    if obs.dropped_events < 0 || obs.lost_events < 0 || obs.broken_causal_edges < 0 {
+        obs.destroy()
+        return Err("observation counts (`dropped_events`, `lost_events`, `broken_causal_edges`) must be non-negative")
+    }
+    if obs.observation_id == "" {
+        obs.observation_id = "obs-" + fmt_i64(default_idx)
+    }
+    if !explicit_premise_status && obs.unsatisfied_premises.len() > 0 {
+        obs.premise_status = "violated"
+    }
+    if obs.has_witness {
+        if obs.witness.witness_id == "" { obs.witness.witness_id = "witness:" + obs.observation_id }
+        if obs.witness.observation_id == "" { obs.witness.observation_id = obs.observation_id }
+        if obs.witness.fact_id == "" { obs.witness.fact_id = obs.fact_id }
+        if obs.witness.build_id == "" { obs.witness.build_id = obs.build_id }
+        if obs.witness.build_generation == "" { obs.witness.build_generation = obs.build_generation }
+        if obs.witness.fn_name == "" { obs.witness.fn_name = obs.fn_name }
+    }
+    return Ok(obs)
+}
+
+pub fn conflict_parse_observations_json(raw: String) -> Result[DomainVec[ObsObservationRecord], String] {
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_object_start() catch err { return Err("malformed observation JSON: " + conflict_json_err_str(err)) }
+    let out = DomainVec[ObsObservationRecord].with_capacity(4)
+    let seen = DomainMap[String, bool].with_capacity(16)
+    defer seen.drop()
+    let mut schema = ""
+    let mut has_batch = false
+    let mut is_single = false
+    while let Some(key) = (cursor.next_object_key() catch err {
+        let mut ci: i64 = 0
+        while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+        out.destroy()
+        return Err("observation top key: " + conflict_json_err_str(err))
+    }) {
+        if seen.contains(key) {
+            let mut ci: i64 = 0
+            while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+            out.destroy()
+            return Err("duplicate JSON key `" + key + "` in observation input")
+        }
+        let _ = seen.insert(key, true)
+        if key == "schema" {
+            schema = read_opt_string(cursor, "obs.schema") catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err(err)
+            }
+        } else if key == "observations" {
+            has_batch = true
+            cursor.expect_array_start() catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err("observations array: " + conflict_json_err_str(err))
+            }
+            let mut idx: i64 = 1
+            while (cursor.next_array_elem() catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err("observations elem: " + conflict_json_err_str(err))
+            }) {
+                let item = parse_single_observation_object(cursor, idx) catch err {
+                    let mut ci: i64 = 0
+                    while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                    out.destroy()
+                    return Err(err)
+                }
+                out.push(item)
+                idx += 1
+            }
+        } else if key == "observation_id" || key == "fact_id" || key == "violation_observed" {
+            is_single = true
+            cursor.skip_value() catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err("observation field: " + conflict_json_err_str(err))
+            }
+        } else {
+            cursor.skip_value() catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err("observation field `" + key + "`: " + conflict_json_err_str(err))
+            }
+        }
+    }
+    cursor.expect_eof() catch err {
+        let mut ci: i64 = 0
+        while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+        out.destroy()
+        return Err("observation trailing tokens: " + conflict_json_err_str(err))
+    }
+    if schema != "" && schema != VERIFY_OBS_OBSERVATION_SCHEMA {
+        let mut ci: i64 = 0
+        while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+        out.destroy()
+        return Err("unsupported observation schema `" + schema + "` (expected `" + VERIFY_OBS_OBSERVATION_SCHEMA + "`)")
+    }
+    if !has_batch && is_single {
+        let sc = JsonCursor.create(raw)
+        let single = parse_single_observation_object(sc, 1) catch err {
+            out.destroy()
+            return Err(err)
+        }
+        out.push(single)
+    }
+    return Ok(out)
+}
+
+// ── JSON Parsing: Recovery Receipts (native kova.verify.receipt.v1 + recovery.v1)
+
+fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceiptInput) -> Result[RecoveryReceiptInput, String] {
+    cursor.expect_object_start() catch err { return Err("verify_receipt object: " + conflict_json_err_str(err)) }
+    let seen = DomainMap[String, bool].with_capacity(24)
+    defer seen.drop()
+    let mut has_summary = false
+    let mut has_inv = false
+    let mut schema = ""
+    while let Some(key) = (cursor.next_object_key() catch err { return Err("verify_receipt key: " + conflict_json_err_str(err)) }) {
+        if seen.contains(key) { return Err("duplicate JSON key `" + key + "` in verify receipt") }
+        let _ = seen.insert(key, true)
+        if key == "schema" { schema = read_opt_string(cursor, "receipt.schema")? }
+        else if key == "verdict" {
+            let v = read_opt_string(cursor, "receipt.verdict")?
+            if rec.verdict != "" && v != "" && conflict_canonical_verdict(rec.verdict) != conflict_canonical_verdict(v) {
+                return Err("conflicting `verdict` between recovery wrapper and `verify_receipt`")
+            }
+            rec.verdict = v
+        }
+        else if key == "status" {
+            let s = read_opt_string(cursor, "receipt.status")?
+            if rec.status != "" && s != "" && rec.status != s {
+                return Err("conflicting `status` between recovery wrapper and `verify_receipt`")
+            }
+            rec.status = s
+        }
+        else if key == "exit_code" { rec.exit_code = cursor.read_i64() catch err { return Err("receipt.exit_code: " + conflict_json_err_str(err)) } }
+        else if key == "receipt_digest" {
+            let d = read_opt_string(cursor, "receipt.receipt_digest")?
+            if rec.receipt_digest != "" && d != "" && rec.receipt_digest != d {
+                return Err("conflicting `receipt_digest` between recovery wrapper and `verify_receipt`")
+            }
+            rec.receipt_digest = d
+        }
+        else if key == "receipt_fresh" {
+            let rf = cursor.read_bool() catch err { return Err("receipt.receipt_fresh: " + conflict_json_err_str(err)) }
+            if !rf { rec.receipt_fresh = false }
+        }
+        else if key == "stale_reasons" { read_str_array(cursor, rec.stale_reasons, "receipt.stale_reasons")? }
+        else if key == "build_id" {
+            let b = read_opt_string(cursor, "receipt.build_id")?
+            if rec.build_id != "" && b != "" && rec.build_id != b {
+                return Err("conflicting `build_id` between recovery wrapper and `verify_receipt`")
+            }
+            if b != "" { rec.build_id = b }
+        }
+        else if key == "build_generation" { rec.build_generation = read_opt_string(cursor, "receipt.build_generation")? }
+        else if key == "spec_version" {
+            let sv = read_opt_string(cursor, "receipt.spec_version")?
+            if rec.spec_version != "" && sv != "" && rec.spec_version != sv {
+                return Err("conflicting `spec_version` between recovery wrapper and `verify_receipt`")
+            }
+            if sv != "" { rec.spec_version = sv }
+        }
+        else if key == "rule_version" { rec.rule_version = read_opt_string(cursor, "receipt.rule_version")? }
+        else if key == "impl_version" { rec.impl_version = read_opt_string(cursor, "receipt.impl_version")? }
+        else if key == "model_id" { rec.model_id = read_opt_string(cursor, "receipt.model_id")? }
+        else if key == "model_version" { rec.model_version = read_opt_string(cursor, "receipt.model_version")? }
+        else if key == "platform" { rec.platform = read_opt_string(cursor, "receipt.platform")? }
+        else if key == "premises_consistent" { rec.premises_consistent = cursor.read_bool() catch err { return Err("receipt.premises_consistent: " + conflict_json_err_str(err)) } }
+        else if key == "reachable" { rec.reachable = cursor.read_bool() catch err { return Err("receipt.reachable: " + conflict_json_err_str(err)) } }
+        else if key == "empty_domain" { rec.empty_domain = cursor.read_bool() catch err { return Err("receipt.empty_domain: " + conflict_json_err_str(err)) } }
+        else if key == "target_fact_ids" { read_str_array(cursor, rec.target_fact_ids, "receipt.target_fact_ids")? }
+        else if key == "target_functions" {
+            rec.has_scope_target_functions = true
+            read_str_array(cursor, rec.target_functions, "receipt.target_functions")?
+        }
+        else if key == "scope" {
+            cursor.expect_object_start() catch err { return Err("receipt.scope: " + conflict_json_err_str(err)) }
+            while let Some(sk) = (cursor.next_object_key() catch err { return Err("receipt.scope key: " + conflict_json_err_str(err)) }) {
+                if sk == "target_functions" {
+                    rec.has_scope_target_functions = true
+                    read_str_array(cursor, rec.target_functions, "receipt.scope.target_functions")?
+                }
+                else { cursor.skip_value() catch err { return Err("receipt.scope." + sk + ": " + conflict_json_err_str(err)) } }
+            }
+        } else if key == "invalidation" {
+            has_inv = true
+            cursor.expect_object_start() catch err { return Err("receipt.invalidation: " + conflict_json_err_str(err)) }
+            while let Some(ik) = (cursor.next_object_key() catch err { return Err("receipt.invalidation key: " + conflict_json_err_str(err)) }) {
+                if ik == "scope_digest" { rec.scope_digest = read_opt_string(cursor, "inv.scope_digest")? }
+                else if ik == "config_digest" { rec.config_digest = read_opt_string(cursor, "inv.config_digest")? }
+                else if ik == "source_digest" { rec.source_digest = read_opt_string(cursor, "inv.source_digest")? }
+                else if ik == "dependency_digest" { rec.dependency_digest = read_opt_string(cursor, "inv.dependency_digest")? }
+                else if ik == "certificate_digest" { rec.certificate_digest = read_opt_string(cursor, "inv.certificate_digest")? }
+                else if ik == "invalidation_digest" { rec.invalidation_digest = read_opt_string(cursor, "inv.invalidation_digest")? }
+                else { cursor.skip_value() catch err { return Err("inv." + ik + ": " + conflict_json_err_str(err)) } }
+            }
+        } else if key == "summary" {
+            has_summary = true
+            cursor.expect_object_start() catch err { return Err("receipt.summary: " + conflict_json_err_str(err)) }
+            while let Some(mk) = (cursor.next_object_key() catch err { return Err("receipt.summary key: " + conflict_json_err_str(err)) }) {
+                if mk == "functions" { rec.functions_checked = cursor.read_i64() catch err { return Err("summary.functions: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_total" { rec.goals_total = cursor.read_i64() catch err { return Err("summary.goals_total: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_proved" { rec.goals_proved = cursor.read_i64() catch err { return Err("summary.goals_proved: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_failed" { rec.goals_failed = cursor.read_i64() catch err { return Err("summary.goals_failed: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_timeout" { rec.goals_timeout = cursor.read_i64() catch err { return Err("summary.goals_timeout: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_unknown" { rec.goals_unknown = cursor.read_i64() catch err { return Err("summary.goals_unknown: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_unsupported" { rec.goals_unsupported = cursor.read_i64() catch err { return Err("summary.goals_unsupported: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_emitted" { rec.goals_emitted = cursor.read_i64() catch err { return Err("summary.goals_emitted: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_infra_error" { rec.goals_infra_error = cursor.read_i64() catch err { return Err("summary.goals_infra_error: " + conflict_json_err_str(err)) } }
+                else if mk == "skipped_targets" { rec.skipped_count = cursor.read_i64() catch err { return Err("summary.skipped_targets: " + conflict_json_err_str(err)) } }
+                else if mk == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64() catch err { return Err("summary.trusted_premise_count: " + conflict_json_err_str(err)) } }
+                else if mk == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64() catch err { return Err("summary.builtin_assume_count: " + conflict_json_err_str(err)) } }
+                else { cursor.skip_value() catch err { return Err("summary." + mk + ": " + conflict_json_err_str(err)) } }
+            }
+        } else {
+            cursor.skip_value() catch err { return Err("receipt." + key + ": " + conflict_json_err_str(err)) }
+        }
+    }
+    if schema != "" && schema != VERIFY_RECEIPT_SCHEMA && schema != "kova.verify.v1" {
+        return Err("unsupported embedded verify receipt schema `" + schema + "`")
+    }
+    if has_summary && has_inv {
+        rec.has_full_verify_receipt = true
+    }
+    if rec.scope_digest != "" && rec.config_digest != "" && rec.source_digest != "" &&
+       rec.dependency_digest != "" && rec.certificate_digest != "" {
+        rec.has_invalidation_components = true
+    }
+    return Ok(rec)
+}
+
+fn parse_single_recovery_object(
+    cursor: JsonCursor,
+    raw: String,
+    default_idx: i64,
+    build_id_override: String,
+    spec_version_override: String,
+) -> Result[RecoveryReceiptInput, String] {
+    cursor.expect_object_start() catch err { return Err("recovery object: " + conflict_json_err_str(err)) }
+    let mut rec = RecoveryReceiptInput.empty()
+    rec.raw_receipt_json = raw
+    let seen = DomainMap[String, bool].with_capacity(32)
+    defer seen.drop()
+    let mut has_summary = false
+    let mut has_inv = false
+    while let Some(key) = (cursor.next_object_key() catch err { rec.destroy(); return Err("recovery key: " + conflict_json_err_str(err)) }) {
+        if seen.contains(key) { rec.destroy(); return Err("duplicate JSON key `" + key + "` in recovery receipt") }
+        let _ = seen.insert(key, true)
+        if key == "schema" { let _ = read_opt_string(cursor, "rec.schema") catch err { rec.destroy(); return Err(err) } }
+        else if key == "receipt_id" { rec.receipt_id = read_opt_string(cursor, "rec.receipt_id") catch err { rec.destroy(); return Err(err) } }
+        else if key == "build_id" {
+            let b = read_opt_string(cursor, "rec.build_id") catch err { rec.destroy(); return Err(err) }
+            if rec.build_id != "" && b != "" && rec.build_id != b {
+                rec.destroy(); return Err("conflicting `build_id` between recovery wrapper and `verify_receipt`")
+            }
+            if b != "" { rec.build_id = b }
+        }
+        else if key == "build_generation" || key == "code_epoch" { rec.build_generation = read_opt_string(cursor, "rec.build_generation") catch err { rec.destroy(); return Err(err) } }
+        else if key == "spec_version" {
+            let sv = read_opt_string(cursor, "rec.spec_version") catch err { rec.destroy(); return Err(err) }
+            if rec.spec_version != "" && sv != "" && rec.spec_version != sv {
+                rec.destroy(); return Err("conflicting `spec_version` between recovery wrapper and `verify_receipt`")
+            }
+            if sv != "" { rec.spec_version = sv }
+        }
+        else if key == "rule_version" { rec.rule_version = read_opt_string(cursor, "rec.rule_version") catch err { rec.destroy(); return Err(err) } }
+        else if key == "impl_version" { rec.impl_version = read_opt_string(cursor, "rec.impl_version") catch err { rec.destroy(); return Err(err) } }
+        else if key == "model_id" { rec.model_id = read_opt_string(cursor, "rec.model_id") catch err { rec.destroy(); return Err(err) } }
+        else if key == "model_version" { rec.model_version = read_opt_string(cursor, "rec.model_version") catch err { rec.destroy(); return Err(err) } }
+        else if key == "platform" { rec.platform = read_opt_string(cursor, "rec.platform") catch err { rec.destroy(); return Err(err) } }
+        else if key == "verdict" {
+            let v = read_opt_string(cursor, "rec.verdict") catch err { rec.destroy(); return Err(err) }
+            if rec.verdict != "" && v != "" && conflict_canonical_verdict(rec.verdict) != conflict_canonical_verdict(v) {
+                rec.destroy(); return Err("conflicting `verdict` between recovery wrapper and `verify_receipt`")
+            }
+            if v != "" { rec.verdict = v }
+        }
+        else if key == "status" {
+            let s = read_opt_string(cursor, "rec.status") catch err { rec.destroy(); return Err(err) }
+            if rec.status != "" && s != "" && rec.status != s {
+                rec.destroy(); return Err("conflicting `status` between recovery wrapper and `verify_receipt`")
+            }
+            if s != "" { rec.status = s }
+        }
+        else if key == "exit_code" { rec.exit_code = cursor.read_i64() catch err { rec.destroy(); return Err("rec.exit_code: " + conflict_json_err_str(err)) } }
+        else if key == "receipt_fresh" {
+            let rf = cursor.read_bool() catch err { rec.destroy(); return Err("rec.receipt_fresh: " + conflict_json_err_str(err)) }
+            if !rf { rec.receipt_fresh = false }
+        }
+        else if key == "stale" {
+            let is_st = cursor.read_bool() catch err { rec.destroy(); return Err("rec.stale: " + conflict_json_err_str(err)) }
+            if is_st { rec.receipt_fresh = false }
+        }
+        else if key == "stale_reasons" { read_str_array(cursor, rec.stale_reasons, "rec.stale_reasons") catch err { rec.destroy(); return Err(err) } }
+        else if key == "receipt_digest" {
+            let d = read_opt_string(cursor, "rec.receipt_digest") catch err { rec.destroy(); return Err(err) }
+            if rec.receipt_digest != "" && d != "" && rec.receipt_digest != d {
+                rec.destroy(); return Err("conflicting `receipt_digest` between recovery wrapper and `verify_receipt`")
+            }
+            if d != "" { rec.receipt_digest = d }
+        }
+        else if key == "invalidation_digest" {
+            let inv = read_opt_string(cursor, "rec.invalidation_digest") catch err { rec.destroy(); return Err(err) }
+            if rec.invalidation_digest != "" && inv != "" && rec.invalidation_digest != inv {
+                rec.destroy(); return Err("conflicting `invalidation_digest` between recovery wrapper and `verify_receipt`")
+            }
+            if inv != "" { rec.invalidation_digest = inv }
+        }
+        else if key == "premises_consistent" { rec.premises_consistent = cursor.read_bool() catch err { rec.destroy(); return Err("rec.premises_consistent: " + conflict_json_err_str(err)) } }
+        else if key == "reachable" { rec.reachable = cursor.read_bool() catch err { rec.destroy(); return Err("rec.reachable: " + conflict_json_err_str(err)) } }
+        else if key == "empty_domain" { rec.empty_domain = cursor.read_bool() catch err { rec.destroy(); return Err("rec.empty_domain: " + conflict_json_err_str(err)) } }
+        else if key == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.trusted_premise_count: " + conflict_json_err_str(err)) } }
+        else if key == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.builtin_assume_count: " + conflict_json_err_str(err)) } }
+        else if key == "target_fact_ids" { read_str_array(cursor, rec.target_fact_ids, "rec.target_fact_ids") catch err { rec.destroy(); return Err(err) } }
+        else if key == "target_functions" {
+            rec.has_scope_target_functions = true
+            read_str_array(cursor, rec.target_functions, "rec.target_functions") catch err { rec.destroy(); return Err(err) }
+        }
+        else if key == "fix_commit" { rec.fix_commit = read_opt_string(cursor, "rec.fix_commit") catch err { rec.destroy(); return Err(err) } }
+        else if key == "reviewer_note" { rec.reviewer_note = read_opt_string(cursor, "rec.reviewer_note") catch err { rec.destroy(); return Err(err) } }
+        else if key == "verify_receipt" {
+            rec = parse_verify_receipt_fields_into(cursor, rec) catch err { rec.destroy(); return Err(err) }
+        }
+        else if key == "scope" {
+            cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.scope: " + conflict_json_err_str(err)) }
+            while let Some(sk) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.scope key: " + conflict_json_err_str(err)) }) {
+                if sk == "target_functions" {
+                    rec.has_scope_target_functions = true
+                    read_str_array(cursor, rec.target_functions, "rec.scope.target_functions") catch err { rec.destroy(); return Err(err) }
+                }
+                else { cursor.skip_value() catch err { rec.destroy(); return Err("rec.scope." + sk + ": " + conflict_json_err_str(err)) } }
+            }
+        }
+        else if key == "invalidation" {
+            has_inv = true
+            cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.invalidation: " + conflict_json_err_str(err)) }
+            while let Some(ik) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.invalidation key: " + conflict_json_err_str(err)) }) {
+                if ik == "scope_digest" { rec.scope_digest = read_opt_string(cursor, "inv.scope_digest") catch err { rec.destroy(); return Err(err) } }
+                else if ik == "config_digest" { rec.config_digest = read_opt_string(cursor, "inv.config_digest") catch err { rec.destroy(); return Err(err) } }
+                else if ik == "source_digest" { rec.source_digest = read_opt_string(cursor, "inv.source_digest") catch err { rec.destroy(); return Err(err) } }
+                else if ik == "dependency_digest" { rec.dependency_digest = read_opt_string(cursor, "inv.dependency_digest") catch err { rec.destroy(); return Err(err) } }
+                else if ik == "certificate_digest" { rec.certificate_digest = read_opt_string(cursor, "inv.certificate_digest") catch err { rec.destroy(); return Err(err) } }
+                else if ik == "invalidation_digest" { rec.invalidation_digest = read_opt_string(cursor, "inv.invalidation_digest") catch err { rec.destroy(); return Err(err) } }
+                else { cursor.skip_value() catch err { rec.destroy(); return Err("inv." + ik + ": " + conflict_json_err_str(err)) } }
+            }
+        }
+        else if key == "summary" {
+            has_summary = true
+            cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.summary: " + conflict_json_err_str(err)) }
+            while let Some(mk) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.summary key: " + conflict_json_err_str(err)) }) {
+                if mk == "functions" { rec.functions_checked = cursor.read_i64() catch err { rec.destroy(); return Err("summary.functions: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_total" { rec.goals_total = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_total: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_proved" { rec.goals_proved = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_proved: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_failed" { rec.goals_failed = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_failed: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_timeout" { rec.goals_timeout = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_timeout: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_unknown" { rec.goals_unknown = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_unknown: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_unsupported" { rec.goals_unsupported = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_unsupported: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_emitted" { rec.goals_emitted = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_emitted: " + conflict_json_err_str(err)) } }
+                else if mk == "goals_infra_error" { rec.goals_infra_error = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_infra_error: " + conflict_json_err_str(err)) } }
+                else if mk == "skipped_targets" { rec.skipped_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.skipped_targets: " + conflict_json_err_str(err)) } }
+                else if mk == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.trusted_premise_count: " + conflict_json_err_str(err)) } }
+                else if mk == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.builtin_assume_count: " + conflict_json_err_str(err)) } }
+                else { cursor.skip_value() catch err { rec.destroy(); return Err("summary." + mk + ": " + conflict_json_err_str(err)) } }
+            }
+        }
+        else {
+            cursor.skip_value() catch err { rec.destroy(); return Err("rec." + key + ": " + conflict_json_err_str(err)) }
+        }
+    }
+    if has_summary && has_inv {
+        rec.has_full_verify_receipt = true
+    }
+    if rec.scope_digest != "" && rec.config_digest != "" && rec.source_digest != "" &&
+       rec.dependency_digest != "" && rec.certificate_digest != "" {
+        rec.has_invalidation_components = true
+    }
+    if rec.build_id == "" && build_id_override != "" {
+        rec.build_id = build_id_override
+    }
+    if rec.spec_version == "" && spec_version_override != "" {
+        rec.spec_version = spec_version_override
+    }
+    if rec.receipt_id == "" {
+        rec.receipt_id = "recovery-" + fmt_i64(default_idx)
+    }
+    return Ok(rec)
+}
+
+pub fn conflict_parse_recovery_json(
+    raw: String,
+    build_id_override: String,
+    spec_version_override: String,
+) -> Result[DomainVec[RecoveryReceiptInput], String] {
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_object_start() catch err { return Err("malformed recovery JSON: " + conflict_json_err_str(err)) }
+    let out = DomainVec[RecoveryReceiptInput].with_capacity(2)
+    let seen = DomainMap[String, bool].with_capacity(16)
+    defer seen.drop()
+    let mut schema = ""
+    let mut has_batch = false
+    while let Some(key) = (cursor.next_object_key() catch err {
+        let mut ci: i64 = 0
+        while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+        out.destroy()
+        return Err("recovery top key: " + conflict_json_err_str(err))
+    }) {
+        if seen.contains(key) {
+            let mut ci: i64 = 0
+            while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+            out.destroy()
+            return Err("duplicate JSON key `" + key + "` in recovery input")
+        }
+        let _ = seen.insert(key, true)
+        if key == "schema" {
+            schema = read_opt_string(cursor, "rec.schema") catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err(err)
+            }
+        } else if key == "recoveries" {
+            has_batch = true
+            cursor.expect_array_start() catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err("recoveries array: " + conflict_json_err_str(err))
+            }
+            let mut idx: i64 = 1
+            while (cursor.next_array_elem() catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err("recoveries elem: " + conflict_json_err_str(err))
+            }) {
+                let item = parse_single_recovery_object(cursor, raw, idx, build_id_override, spec_version_override) catch err {
+                    let mut ci: i64 = 0
+                    while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                    out.destroy()
+                    return Err(err)
+                }
+                out.push(item)
+                idx += 1
+            }
+        } else {
+            cursor.skip_value() catch err {
+                let mut ci: i64 = 0
+                while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                out.destroy()
+                return Err("recovery field `" + key + "`: " + conflict_json_err_str(err))
+            }
+        }
+    }
+    cursor.expect_eof() catch err {
+        let mut ci: i64 = 0
+        while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+        out.destroy()
+        return Err("recovery trailing tokens: " + conflict_json_err_str(err))
+    }
+    if schema != "" && schema != VERIFY_RECOVERY_SCHEMA && schema != VERIFY_RECEIPT_SCHEMA && schema != "kova.verify.v1" {
+        let mut ci: i64 = 0
+        while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+        out.destroy()
+        return Err("unsupported recovery schema `" + schema + "`")
+    }
+    if !has_batch {
+        let sc = JsonCursor.create(raw)
+        let single = parse_single_recovery_object(sc, raw, 1, build_id_override, spec_version_override) catch err {
+            out.destroy()
+            return Err(err)
+        }
+        out.push(single)
+    }
+    return Ok(out)
+}
+
+// ── Core 4-Class Conflict Classifier (RFC 0053 + R22 + R23) ───────────────────
+
+fn record_unaffected_active(ledger: ConflictLedger, out: DomainVec[String]) -> void {
+    let mut i: i64 = 0
+    while i < ledger.facts.len() {
+        let f = ledger.facts.index_get(i)
+        if f.status == "active" {
+            str_vec_push_unique(out, f.fact_id)
+        }
+        i += 1
+    }
+}
+
+pub fn conflict_apply_observation(
+    ledger: ConflictLedger,
+    mut obs: ObsObservationRecord,
+    kobs: KobsHeaderSummary,
+) -> ConflictDecisionRecord {
+    let mut dec = ConflictDecisionRecord.empty()
+    dec.observation_id = obs.observation_id
+
+    // Cross-check real KOBS v2 header when supplied.
+    let mut kobs_invalid = false
+    let mut kobs_build_mismatch = false
+    if kobs.present {
+        if !kobs.valid {
+            kobs_invalid = true
+        } else {
+            if obs.build_id == "" && kobs.build_id != "" {
+                obs.build_id = kobs.build_id
+                if obs.has_witness && obs.witness.build_id == "" {
+                    obs.witness.build_id = kobs.build_id
+                }
+            } else if kobs.build_id != "" && obs.build_id != kobs.build_id {
+                kobs_build_mismatch = true
+            }
+            if kobs.dropped_events > obs.dropped_events {
+                obs.dropped_events = kobs.dropped_events
+            }
+            if kobs.lost_events > obs.lost_events {
+                obs.lost_events = kobs.lost_events
+            }
+            if kobs.lost_events > 0 {
+                obs.coverage = "partial"
+                obs.confidence = "low"
+                obs.probe_complete = false
+            }
+            if kobs.clock_kind == 0 || (kobs.flags & 16) != 0 {
+                obs.clock_drift_detected = true
+            }
+        }
+    }
+
+    let mut fidx = if obs.fact_id != "" { ledger_find_fact_index(ledger, obs.fact_id) } else { -1 }
+    if fidx < 0 && obs.fn_name != "" {
+        fidx = ledger_find_fact_by_fn_goal(ledger, obs.fn_name, obs.goal_name)
+    }
+    if fidx < 0 {
+        dec.fact_id = if obs.fact_id != "" { obs.fact_id } else { obs.fn_name }
+        dec.classification = "unknown_fact"
+        dec.conflict_bucket = "unknown_fact"
+        dec.sub_reason = "fact_not_found_in_ledger"
+        dec.detail = "OBS observation references fact `" + dec.fact_id + "` which is not present in the verification ledger"
+        dec.obs_build_id = obs.build_id
+        dec.obs_build_generation = obs.build_generation
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    let mut fact = ledger.facts.index_get(fidx)
+    let raw_ev = conflict_classify_raw_verify_evidence(
+        fact.verify_verdict, fact.premises_consistent, fact.reachable, fact.empty_domain,
+        fact.trusted_premise_count, fact.builtin_assume_count,
+    )
+
+    dec.fact_id = fact.fact_id
+    dec.proof_verdict = fact.verify_verdict
+    dec.proof_evidence_kind = raw_ev
+    dec.proof_build_id = fact.build_id
+    dec.proof_build_generation = fact.build_generation
+    dec.obs_build_id = obs.build_id
+    dec.obs_build_generation = obs.build_generation
+    dec.proof_spec_version = fact.spec_version
+    dec.obs_spec_version = obs.spec_version
+    dec.proof_rule_version = fact.rule_version
+    dec.obs_rule_version = obs.rule_version
+    dec.proof_impl_version = fact.impl_version
+    dec.obs_impl_version = obs.impl_version
+    dec.proof_model_version = fact.model_version
+    dec.obs_model_version = obs.model_version
+    dec.applicable_scope = "build=" + fact.build_id +
+        (if fact.spec_version != "" { ",spec=" + fact.spec_version } else { "" }) +
+        (if fact.rule_version != "" { ",rule=" + fact.rule_version } else { "" }) +
+        (if fact.impl_version != "" { ",impl=" + fact.impl_version } else { "" }) +
+        (if fact.model_version != "" { ",model=" + fact.model_version } else { "" }) +
+        (if fact.input_domain != "" { ",domain=" + fact.input_domain } else { "" })
+
+    if obs.has_witness {
+        if obs.witness.fact_id == "" { obs.witness.fact_id = fact.fact_id }
+        dec.witness_id = obs.witness.witness_id
+        dec.witness_sha256 = obs.witness.raw_witness_sha256
+    }
+
+    let builds_differ = (obs.build_id != "" && fact.build_id != "" && obs.build_id != fact.build_id) ||
+        (obs.build_generation != "" && fact.build_generation != "" && obs.build_generation != fact.build_generation)
+    let probe_is_degraded = kobs_invalid || kobs_build_mismatch || !obs.probe_complete ||
+        obs.coverage != "complete" || obs.confidence == "low" || obs.dropped_events > 0 ||
+        obs.lost_events > 0 || obs.missing_probe_sites.len() > 0 || obs.broken_causal_edges > 0 ||
+        obs.missing_wakeup || obs.clock_drift_detected
+
+    // 1. Spec / Business Goal Version Drift (R23):
+    //    Old proof stays valid ONLY for its original spec version; NEVER auto-inherited by new spec!
+    let spec_mismatch = obs.business_goal_changed ||
+        (obs.spec_version != "" && fact.spec_version != "" && obs.spec_version != fact.spec_version)
+    if spec_mismatch {
+        dec.classification = "spec_version_drift"
+        dec.conflict_bucket = "version_or_spec_drift"
+        dec.sub_reason = if obs.business_goal_changed { "business_goal_changed" } else { "spec_version_mismatch" }
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.coexist_by_generation = builds_differ
+        dec.auto_inherit_blocked = true
+        dec.new_spec_inherits_proof = false
+        dec.probe_degraded = probe_is_degraded
+        let new_spec_label = if obs.spec_version != "" { obs.spec_version } else { "revised_business_goal" }
+        dec.detail = "spec/business goal changed (`" + fact.spec_version + "` -> `" + new_spec_label +
+            "`): not a soundness contradiction of the old proof; old evidence retained for `" + fact.spec_version +
+            "` only, and new spec is blocked from auto-inheriting PROVED"
+        str_vec_push_unique(fact.non_applicable_scopes, "spec_version=" + new_spec_label)
+        let _ = ledger.facts.set(fidx, fact)
+        ledger_add_spec_block(ledger, SpecInheritanceBlock {
+            fact_id: fact.fact_id,
+            reason: "spec_version_drift",
+            proved_spec_version: fact.spec_version,
+            new_spec_version: new_spec_label,
+            proved_rule_version: fact.rule_version,
+            new_rule_version: obs.rule_version,
+            proved_impl_version: fact.impl_version,
+            new_impl_version: obs.impl_version,
+            proved_model_version: fact.model_version,
+            new_model_version: obs.model_version,
+            auto_inherit_allowed: false,
+            status: "unverified_requires_reverify",
+            observation_id: obs.observation_id,
+        })
+        ledger_add_generation_entry(ledger, GenerationCoexistEntry {
+            fact_id: fact.fact_id, role: "proof",
+            build_id: fact.build_id, build_generation: fact.build_generation,
+            spec_version: fact.spec_version, rule_version: fact.rule_version,
+            impl_version: fact.impl_version, model_id: fact.model_id,
+            model_version: fact.model_version, platform: fact.platform,
+            status: fact.status, witness_id: "",
+        })
+        ledger_add_generation_entry(ledger, GenerationCoexistEntry {
+            fact_id: fact.fact_id, role: "version_drift",
+            build_id: obs.build_id, build_generation: obs.build_generation,
+            spec_version: new_spec_label, rule_version: obs.rule_version,
+            impl_version: obs.impl_version, model_id: obs.model_id,
+            model_version: obs.model_version, platform: obs.platform,
+            status: "unverified_requires_reverify", witness_id: dec.witness_id,
+        })
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 2. Rule-vs-Implementation Version Mismatch (R22):
+    //    Explicitly non-applicable version drift, coexists by version/generation, never auto-inherited.
+    let rule_diff = obs.rule_version != "" && fact.rule_version != "" && obs.rule_version != fact.rule_version
+    let impl_diff = obs.impl_version != "" && fact.impl_version != "" && obs.impl_version != fact.impl_version
+    if rule_diff || impl_diff {
+        dec.classification = "rule_impl_version_mismatch"
+        dec.conflict_bucket = "version_or_spec_drift"
+        dec.sub_reason = if rule_diff && impl_diff {
+            "rule_and_impl_version_mismatch"
+        } else if rule_diff {
+            "rule_version_mismatch"
+        } else {
+            "impl_version_mismatch"
+        }
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.coexist_by_generation = true
+        dec.auto_inherit_blocked = true
+        dec.new_spec_inherits_proof = false
+        dec.probe_degraded = probe_is_degraded
+        dec.detail = "rule/implementation version mismatch (proof rule=`" + fact.rule_version + "`, impl=`" +
+            fact.impl_version + "` vs OBS rule=`" + obs.rule_version + "`, impl=`" + obs.impl_version +
+            "`): classified as non-applicable version drift; generations coexist without auto-inheritance"
+        str_vec_push_unique(fact.non_applicable_scopes, "rule=" + obs.rule_version + ",impl=" + obs.impl_version)
+        let _ = ledger.facts.set(fidx, fact)
+        ledger_add_spec_block(ledger, SpecInheritanceBlock {
+            fact_id: fact.fact_id,
+            reason: "rule_impl_version_mismatch",
+            proved_spec_version: fact.spec_version,
+            new_spec_version: obs.spec_version,
+            proved_rule_version: fact.rule_version,
+            new_rule_version: obs.rule_version,
+            proved_impl_version: fact.impl_version,
+            new_impl_version: obs.impl_version,
+            proved_model_version: fact.model_version,
+            new_model_version: obs.model_version,
+            auto_inherit_allowed: false,
+            status: "unverified_requires_reverify",
+            observation_id: obs.observation_id,
+        })
+        ledger_add_generation_entry(ledger, GenerationCoexistEntry {
+            fact_id: fact.fact_id, role: "proof",
+            build_id: fact.build_id, build_generation: fact.build_generation,
+            spec_version: fact.spec_version, rule_version: fact.rule_version,
+            impl_version: fact.impl_version, model_id: fact.model_id,
+            model_version: fact.model_version, platform: fact.platform,
+            status: fact.status, witness_id: "",
+        })
+        ledger_add_generation_entry(ledger, GenerationCoexistEntry {
+            fact_id: fact.fact_id, role: "version_drift",
+            build_id: obs.build_id, build_generation: obs.build_generation,
+            spec_version: obs.spec_version, rule_version: obs.rule_version,
+            impl_version: obs.impl_version, model_id: obs.model_id,
+            model_version: obs.model_version, platform: obs.platform,
+            status: "unverified_requires_reverify", witness_id: dec.witness_id,
+        })
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 3. Model / Platform Mismatch (RFC 0053):
+    let model_id_diff = obs.model_id != "" && fact.model_id != "" && obs.model_id != fact.model_id
+    let model_ver_diff = obs.model_version != "" && fact.model_version != "" && obs.model_version != fact.model_version
+    let platform_diff = obs.platform != "" && fact.platform != "" && obs.platform != fact.platform
+    if model_id_diff || model_ver_diff || platform_diff {
+        dec.classification = "model_mismatch"
+        dec.conflict_bucket = "version_or_spec_drift"
+        dec.sub_reason = if model_id_diff {
+            "model_id_mismatch"
+        } else if model_ver_diff {
+            "model_version_mismatch"
+        } else {
+            "platform_mismatch"
+        }
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.coexist_by_generation = builds_differ
+        dec.auto_inherit_blocked = true
+        dec.new_spec_inherits_proof = false
+        dec.probe_degraded = probe_is_degraded
+        dec.detail = "model/platform scope mismatch (proof model=`" + fact.model_id + "@" + fact.model_version +
+            "`, platform=`" + fact.platform + "` vs OBS model=`" + obs.model_id + "@" + obs.model_version +
+            "`, platform=`" + obs.platform + "`): non-applicable to observed model/platform; cannot auto-inherit PROVED"
+        str_vec_push_unique(fact.non_applicable_scopes, "model=" + obs.model_id + "@" + obs.model_version + ",platform=" + obs.platform)
+        let _ = ledger.facts.set(fidx, fact)
+        ledger_add_spec_block(ledger, SpecInheritanceBlock {
+            fact_id: fact.fact_id,
+            reason: "model_mismatch",
+            proved_spec_version: fact.spec_version,
+            new_spec_version: obs.spec_version,
+            proved_rule_version: fact.rule_version,
+            new_rule_version: obs.rule_version,
+            proved_impl_version: fact.impl_version,
+            new_impl_version: obs.impl_version,
+            proved_model_version: fact.model_version,
+            new_model_version: obs.model_version,
+            auto_inherit_allowed: false,
+            status: "unverified_requires_reverify",
+            observation_id: obs.observation_id,
+        })
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 4. Missing or Inconsistent Build Identity / Invalid KOBS Binary -> Probe / Identity Gap (KOV-1879):
+    if kobs_invalid || kobs_build_mismatch || obs.build_id == "" || fact.build_id == "" {
+        dec.classification = "probe_gap"
+        dec.conflict_bucket = "premise_or_probe_exclusion"
+        dec.sub_reason = if kobs_invalid {
+            "invalid_kobs_capture"
+        } else if kobs_build_mismatch {
+            "kobs_build_id_mismatch"
+        } else {
+            "missing_build_identity"
+        }
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.probe_degraded = true
+        dec.detail = if kobs_invalid {
+            "attached KOBS capture failed header validation (" + kobs.error_msg + "): cannot establish same-build contradiction"
+        } else if kobs_build_mismatch {
+            "attached KOBS build_id `" + kobs.build_id + "` contradicts observation build_id `" + obs.build_id + "`"
+        } else {
+            "missing build_id identity on proof or OBS observation: cannot correlate across builds"
+        }
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 5. Cross-Build / Stale-Build Observation (R22):
+    //    Different build_id or build_generation MUST NOT auto-invalidate each other!
+    if builds_differ {
+        dec.classification = "cross_build_coexist"
+        dec.conflict_bucket = "cross_build_coexist"
+        dec.sub_reason = if obs.build_id != fact.build_id { "different_build_id" } else { "different_build_generation" }
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.coexist_by_generation = true
+        dec.probe_degraded = probe_is_degraded
+        dec.detail = "cross-build/stale-build observation (proof build=`" + fact.build_id + "` gen=`" +
+            fact.build_generation + "` vs OBS build=`" + obs.build_id + "` gen=`" + obs.build_generation +
+            "`): coexisting side-by-side by generation without mutual invalidation"
+        ledger_add_generation_entry(ledger, GenerationCoexistEntry {
+            fact_id: fact.fact_id, role: "proof",
+            build_id: fact.build_id, build_generation: fact.build_generation,
+            spec_version: fact.spec_version, rule_version: fact.rule_version,
+            impl_version: fact.impl_version, model_id: fact.model_id,
+            model_version: fact.model_version, platform: fact.platform,
+            status: fact.status, witness_id: "",
+        })
+        ledger_add_generation_entry(ledger, GenerationCoexistEntry {
+            fact_id: fact.fact_id, role: "obs_observation",
+            build_id: obs.build_id, build_generation: obs.build_generation,
+            spec_version: obs.spec_version, rule_version: obs.rule_version,
+            impl_version: obs.impl_version, model_id: obs.model_id,
+            model_version: obs.model_version, platform: obs.platform,
+            status: if obs.violation_observed { "observed_violation_other_build" } else { "observed_ok_other_build" },
+            witness_id: dec.witness_id,
+        })
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 6. Non-Proved Upstream Verify Verdict (KOV-1903):
+    //    NO_GOALS / VACUOUS / UNREACHABLE / CONTRADICTORY_PREMISES / TIMEOUT / UNKNOWN / NOT_CHECKED / FAILED / STALE
+    //    never established a proved guarantee to contradict.
+    if !conflict_fact_claims_guarantee(fact) {
+        dec.classification = "non_proved_claim"
+        dec.conflict_bucket = "non_proved_claim"
+        dec.sub_reason = raw_ev
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.probe_degraded = probe_is_degraded
+        dec.detail = "upstream verify verdict is `" + fact.verify_verdict + "` (raw evidence: `" + raw_ev +
+            "`), not a sound proof claim; preserving raw verify status without fabricating a proof contradiction"
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 7. Unsatisfied Runtime Premise / Out-of-Input-Domain (R23):
+    let domain_mismatch = !obs.in_proof_domain ||
+        (obs.input_domain != "" && fact.input_domain != "" && obs.input_domain != fact.input_domain)
+    let premise_violated = obs.premise_status == "violated" || obs.unsatisfied_premises.len() > 0
+    if premise_violated || domain_mismatch {
+        dec.classification = "premise_not_satisfied"
+        dec.conflict_bucket = "premise_or_probe_exclusion"
+        dec.sub_reason = if premise_violated { "unsatisfied_premise" } else { "outside_input_domain" }
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.out_of_scope_for_site = true
+        dec.probe_degraded = probe_is_degraded
+        let mut pnote = ""
+        if obs.unsatisfied_premises.len() > 0 {
+            pnote = obs.unsatisfied_premises.index_get(0)
+        } else if obs.input_domain != "" {
+            pnote = obs.input_domain
+        } else {
+            pnote = "runtime_precondition_unsatisfied"
+        }
+        dec.detail = "runtime site did not satisfy proof premise/input domain (`" + pnote +
+            "`): classified as out-of-scope for this call site, NOT a proof soundness contradiction"
+        str_vec_push_unique(fact.non_applicable_scopes, "unsatisfied_premise:" + pnote)
+        let _ = ledger.facts.set(fidx, fact)
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 8. Probe Gap / Missing Instrumentation / Degraded OBS / Unknown Premise (R23 + KOV-1827 + KOV-1888):
+    if probe_is_degraded || obs.premise_status == "unknown" || obs.premise_status != "satisfied" {
+        dec.classification = "probe_gap"
+        dec.conflict_bucket = "premise_or_probe_exclusion"
+        dec.sub_reason = if obs.dropped_events > 0 {
+            "dropped_events"
+        } else if obs.lost_events > 0 {
+            "ring_wrap_loss"
+        } else if obs.missing_probe_sites.len() > 0 {
+            "missing_probe_sites"
+        } else if obs.broken_causal_edges > 0 {
+            "broken_causal_edges"
+        } else if obs.missing_wakeup {
+            "missing_wakeup"
+        } else if obs.clock_drift_detected {
+            "clock_drift_degraded"
+        } else if obs.premise_status != "satisfied" {
+            "premise_unobserved"
+        } else if obs.coverage != "complete" {
+            "incomplete_probe_coverage"
+        } else if obs.confidence == "low" {
+            "low_confidence_observation"
+        } else {
+            "incomplete_probe"
+        }
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.probe_degraded = true
+        dec.detail = "OBS instrumentation/probe gap (`" + dec.sub_reason + "`, coverage=" + obs.coverage +
+            ", confidence=" + obs.confidence + ", dropped=" + fmt_i64(obs.dropped_events) +
+            ", lost=" + fmt_i64(obs.lost_events) + "): cannot treat incomplete observation as a proof contradiction"
+        if obs.has_witness {
+            obs.witness.classification = dec.classification
+            ledger_preserve_witness(ledger, obs.witness)
+        }
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 9. Clean Consistent Same-Build Observation:
+    if !obs.violation_observed {
+        dec.classification = "consistent"
+        dec.conflict_bucket = "consistent"
+        dec.sub_reason = "no_violation_observed"
+        dec.is_soundness_contradiction = false
+        dec.quarantine_triggered = false
+        dec.detail = "same-build OBS observation recorded no violation of fact `" + fact.fact_id + "`"
+        record_unaffected_active(ledger, dec.unaffected_active_facts)
+        return dec
+    }
+
+    // 10. GENUINE SAME-BUILD CONTRADICTION -> SCOPED QUARANTINE! (RFC 0053 + R22 + R23)
+    dec.classification = "same_build_contradiction"
+    dec.conflict_bucket = "true_conflict"
+    dec.sub_reason = if raw_ev == "conditional" {
+        "same_build_premised_proof_contradiction"
+    } else {
+        "same_build_proved_guarantee_violated"
+    }
+    dec.is_soundness_contradiction = true
+    dec.quarantine_triggered = true
+    dec.detail = "TRUE CONFLICT on build `" + obs.build_id + "`: proof claimed `" + fact.verify_verdict +
+        "` under satisfied premises with complete OBS probe coverage, yet OBS observed a genuine runtime violation — isolating fact `" +
+        fact.fact_id + "` and transitive consumers while preserving normal runtime protections and verbatim witness"
+
+    fact.status = "quarantined_direct"
+    fact.strong_guarantee_allowed = false
+    fact.runtime_protections_intact = true
+    fact.quarantine_build_id = obs.build_id
+    fact.quarantine_reason = dec.detail
+    let mut oi: i64 = 0
+    while oi < fact.published_optimizations.len() {
+        str_vec_push_unique(fact.rollback_required_optimizations, fact.published_optimizations.index_get(oi))
+        oi += 1
+    }
+    if obs.has_witness {
+        obs.witness.classification = dec.classification
+        str_vec_push_unique(fact.quarantine_witness_ids, obs.witness.witness_id)
+        ledger_preserve_witness(ledger, obs.witness)
+    }
+    let _ = ledger.facts.set(fidx, fact)
+
+    // Propagate quarantine strictly to transitive consumers (zero collateral blast radius).
+    conflict_propagate_quarantine(ledger)
+
+    str_vec_push_unique(dec.directly_isolated_facts, fact.fact_id)
+    let raw_consumers = DomainVec[String].with_capacity(8)
+    ledger_bfs_transitive_consumers(ledger, fact.fact_id, raw_consumers)
+    let sorted_consumers = receipt_sort_dedup(raw_consumers)
+    raw_consumers.destroy()
+    let mut ci: i64 = 0
+    while ci < sorted_consumers.len() {
+        dec.transitively_isolated_consumers.push(sorted_consumers.index_get(ci))
+        ci += 1
+    }
+    sorted_consumers.destroy()
+    record_unaffected_active(ledger, dec.unaffected_active_facts)
+    return dec
+}
+
+// ── Strict Fail-Closed Quarantine Recovery Gate ───────────────────────────────
+
+fn recovery_matches_fact(rec: RecoveryReceiptInput, fact: ProofFactRecord) -> bool {
+    if rec.target_fact_ids.len() == 0 && rec.target_functions.len() == 0 {
+        return false
+    }
+    // Explicit target_fact_ids may ONLY narrow the verified receipt's target_functions scope,
+    // NEVER expand or override it.
+    if rec.has_scope_target_functions || rec.target_functions.len() > 0 {
+        if fact.fn_name == "" || !str_vec_contains(rec.target_functions, fact.fn_name) {
+            return false
+        }
+    }
+    if rec.target_fact_ids.len() > 0 {
+        return str_vec_contains(rec.target_fact_ids, fact.fact_id)
+    }
+    return true
+}
+
+fn recovery_verdict_satisfies_fact(rec: RecoveryReceiptInput, fact: ProofFactRecord) -> (bool, String) {
+    let canon = conflict_canonical_verdict(rec.verdict)
+    if canon == "STALE" {
+        return (false, "rejected_stale_receipt")
+    }
+    if !rec.has_full_verify_receipt || !rec.has_invalidation_components {
+        return (false, "rejected_incomplete_receipt")
+    }
+    if rec.exit_code != 0 {
+        return (false, "rejected_non_proved_verdict")
+    }
+    if rec.status != conflict_verdict_slug(canon) {
+        return (false, "rejected_non_proved_verdict")
+    }
+    if rec.goals_total <= 0 || rec.goals_proved != rec.goals_total ||
+       rec.goals_failed != 0 || rec.goals_timeout != 0 || rec.goals_unknown != 0 ||
+       rec.goals_unsupported != 0 || rec.goals_emitted != 0 || rec.goals_infra_error != 0 ||
+       rec.skipped_count != 0 {
+        return (false, "rejected_non_proved_verdict")
+    }
+    let ev = conflict_classify_raw_verify_evidence(
+        canon, rec.premises_consistent, rec.reachable, rec.empty_domain,
+        rec.trusted_premise_count, rec.builtin_assume_count,
+    )
+    if canon == "PROVED" {
+        let honest = rec.trusted_premise_count == 0 && rec.builtin_assume_count == 0 && ev == "proof"
+        if !honest { return (false, "rejected_non_proved_verdict") }
+        return (true, "ok")
+    }
+    if canon == "PREMISED" {
+        let honest = (rec.trusted_premise_count > 0 || rec.builtin_assume_count > 0) &&
+            ev == "conditional" && fact.verify_verdict == "PREMISED"
+        if !honest { return (false, "rejected_non_proved_verdict") }
+        return (true, "ok")
+    }
+    return (false, "rejected_non_proved_verdict")
+}
+
+fn fact_find_blocking_upstream(
+    ledger: ConflictLedger,
+    fact: ProofFactRecord,
+    candidates: DomainMap[i64, bool],
+) -> (bool, String, String) {
+    // Every upstream dependency MUST resolve in the ledger AND be `active`
+    // (or jointly verified in the current valid atomic candidate set `candidates`).
+    let mut di: i64 = 0
+    while di < fact.depends_on.len() {
+        let dep_id = fact.depends_on.index_get(di)
+        di += 1
+        let didx = ledger_find_fact_index(ledger, dep_id)
+        if didx < 0 {
+            return (
+                true,
+                "rejected_upstream_unresolved",
+                "cannot restore consumer `" + fact.fact_id + "` because upstream dependency `" + dep_id + "` is missing/unresolved in ledger",
+            )
+        }
+        if candidates.contains(didx) {
+            continue
+        }
+        let df = ledger.facts.index_get(didx)
+        if df.status != "active" {
+            if df.status == "quarantined_direct" || df.status == "quarantined_transitive" {
+                return (
+                    true,
+                    "rejected_upstream_quarantined",
+                    "cannot restore consumer `" + fact.fact_id + "` while upstream dependency `" + dep_id + "` remains `" + df.status + "`",
+                )
+            }
+            return (
+                true,
+                "rejected_upstream_inactive",
+                "cannot restore consumer `" + fact.fact_id + "` while upstream dependency `" + dep_id + "` is non-active (`" + df.status + "`)",
+            )
+        }
+    }
+    return (false, "", "")
+}
+
+fn validate_recovery_local(
+    rec: RecoveryReceiptInput,
+    fact: ProofFactRecord,
+) -> (bool, String, String) {
+    // 1. Freshness & non-stale checks
+    if !rec.receipt_fresh || rec.stale_reasons.len() > 0 || conflict_canonical_verdict(rec.verdict) == "STALE" {
+        return (false, "rejected_stale_receipt", "stale verification receipt cannot clear quarantine")
+    }
+    // 2. Recovery receipt MUST carry a non-empty receipt_digest and complete summary + invalidation digests
+    if rec.receipt_digest == "" {
+        return (false, "rejected_missing_receipt_digest", "recovery receipt missing `receipt_digest`; verifiable fresh receipt is required")
+    }
+    if !rec.has_full_verify_receipt || !rec.has_invalidation_components {
+        return (false, "rejected_incomplete_receipt", "recovery receipt must include complete `summary` and `invalidation` component digests for cryptographic verification")
+    }
+    // 3. Cryptographic SHA-256 invalidation_digest & receipt_digest integrity checks
+    if !verify_receipt_digest_integrity(rec) {
+        return (false, "rejected_tampered_digest", "recovery receipt failed SHA-256 receipt_digest or invalidation_digest integrity check")
+    }
+    // 4. New post-fix build_id MUST be present and strictly different from the conflicting build_id
+    if rec.build_id == "" {
+        return (false, "rejected_missing_build_id", "recovery receipt missing post-fix `build_id`")
+    }
+    let bad_build = if fact.quarantine_build_id != "" { fact.quarantine_build_id } else { fact.build_id }
+    if rec.build_id == bad_build || (fact.build_id != "" && rec.build_id == fact.build_id) {
+        return (false, "rejected_same_build", "same-build receipt (`" + rec.build_id + "`) cannot clear quarantine; a fresh post-fix build_id is required")
+    }
+    // 5. Reject replayed identical receipt_digest or invalidation_digest
+    if fact.receipt_digest != "" && rec.receipt_digest == fact.receipt_digest {
+        return (false, "rejected_stale_receipt", "recovery receipt reuses the exact quarantined `receipt_digest`")
+    }
+    if fact.invalidation_digest != "" && rec.invalidation_digest == fact.invalidation_digest {
+        return (false, "rejected_stale_receipt", "recovery receipt reuses the exact quarantined `invalidation_digest`")
+    }
+    // 6. Verdict honesty check (must be genuinely PROVED, or matching PREMISED for a premised fact)
+    let (v_ok, v_code) = recovery_verdict_satisfies_fact(rec, fact)
+    if !v_ok {
+        return (false, v_code, "recovery receipt verdict `" + rec.verdict + "` does not satisfy fresh proof requirements")
+    }
+    // 7. Spec / rule / impl / model_id / model_version compatibility when explicitly specified
+    if rec.spec_version != "" && fact.spec_version != "" && fact.status != "unverified_spec_drift" && rec.spec_version != fact.spec_version {
+        return (false, "rejected_spec_mismatch", "recovery spec_version `" + rec.spec_version + "` mismatches quarantined fact spec_version `" + fact.spec_version + "`")
+    }
+    if rec.rule_version != "" && fact.rule_version != "" && fact.status != "unverified_spec_drift" && rec.rule_version != fact.rule_version {
+        return (false, "rejected_spec_mismatch", "recovery rule_version `" + rec.rule_version + "` mismatches quarantined fact rule_version `" + fact.rule_version + "`")
+    }
+    if rec.impl_version != "" && fact.impl_version != "" && fact.status != "unverified_spec_drift" && rec.impl_version != fact.impl_version {
+        return (false, "rejected_spec_mismatch", "recovery impl_version `" + rec.impl_version + "` mismatches quarantined fact impl_version `" + fact.impl_version + "`")
+    }
+    if rec.model_id != "" && fact.model_id != "" && fact.status != "unverified_spec_drift" && rec.model_id != fact.model_id {
+        return (false, "rejected_spec_mismatch", "recovery model_id `" + rec.model_id + "` mismatches quarantined fact model_id `" + fact.model_id + "`")
+    }
+    if rec.model_version != "" && fact.model_version != "" && fact.status != "unverified_spec_drift" && rec.model_version != fact.model_version {
+        return (false, "rejected_spec_mismatch", "recovery model_version `" + rec.model_version + "` mismatches quarantined fact model_version `" + fact.model_version + "`")
+    }
+    return (true, "recovered", "quarantine cleared by fresh post-fix verification evidence on build `" + rec.build_id + "` (original witness artifacts preserved verbatim)")
+}
+
+pub fn conflict_apply_recoveries(
+    ledger: ConflictLedger,
+    recoveries: DomainVec[RecoveryReceiptInput],
+    out_decisions: DomainVec[RecoveryDecisionRecord],
+) -> void {
+    // Greatest-fixed-point candidate pruning per recovery receipt:
+    // handles acyclic chains, diamonds, AND jointly verified dependency cycles (SCCs)
+    // atomically while rejecting partial-cycle recoveries or non-active/unresolved upstreams.
+    let mut ri: i64 = 0
+    while ri < recoveries.len() {
+        let rec = recoveries.index_get(ri)
+        ri += 1
+
+        let targets = DomainVec[i64].with_capacity(8)
+        let mut fi: i64 = 0
+        while fi < ledger.facts.len() {
+            let f = ledger.facts.index_get(fi)
+            if recovery_matches_fact(rec, f) {
+                targets.push(fi)
+            }
+            fi += 1
+        }
+
+        if targets.len() == 0 {
+            let label = if rec.target_fact_ids.len() > 0 {
+                rec.target_fact_ids.index_get(0)
+            } else if rec.target_functions.len() > 0 {
+                rec.target_functions.index_get(0)
+            } else {
+                "<unspecified>"
+            }
+            out_decisions.push(RecoveryDecisionRecord {
+                receipt_id: rec.receipt_id,
+                fact_id: label,
+                accepted: false,
+                outcome: "rejected_scope_mismatch",
+                detail: "recovery receipt scope does not cover any matching fact in the ledger",
+                prior_build_id: "",
+                new_build_id: rec.build_id,
+                receipt_digest: rec.receipt_digest,
+                invalidation_digest: rec.invalidation_digest,
+                preserved_witness_count: ledger.preserved_witnesses.len(),
+            })
+            targets.destroy()
+            continue
+        }
+
+        let candidates = DomainMap[i64, bool].with_capacity(targets.len())
+        let non_quarantined = DomainMap[i64, bool].with_capacity(targets.len())
+        let fail_outcome = DomainMap[i64, String].with_capacity(targets.len())
+        let fail_detail = DomainMap[i64, String].with_capacity(targets.len())
+
+        // Phase A: Local (non-upstream) validation across all targeted facts.
+        let mut ti: i64 = 0
+        while ti < targets.len() {
+            let fidx = targets.index_get(ti)
+            ti += 1
+            let f = ledger.facts.index_get(fidx)
+            if f.status != "quarantined_direct" && f.status != "quarantined_transitive" && f.status != "unverified_spec_drift" {
+                let _ = non_quarantined.insert(fidx, true)
+                out_decisions.push(RecoveryDecisionRecord {
+                    receipt_id: rec.receipt_id,
+                    fact_id: f.fact_id,
+                    accepted: false,
+                    outcome: "not_quarantined",
+                    detail: "fact `" + f.fact_id + "` is already `" + f.status + "` (not quarantined)",
+                    prior_build_id: f.build_id,
+                    new_build_id: rec.build_id,
+                    receipt_digest: rec.receipt_digest,
+                    invalidation_digest: rec.invalidation_digest,
+                    preserved_witness_count: ledger.preserved_witnesses.len(),
+                })
+                continue
+            }
+            let (ok, outcome, detail) = validate_recovery_local(rec, f)
+            if ok {
+                let _ = candidates.insert(fidx, true)
+            } else {
+                let _ = fail_outcome.insert(fidx, outcome)
+                let _ = fail_detail.insert(fidx, detail)
+            }
+        }
+
+        // Phase B: Greatest-fixed-point candidate pruning.
+        // Repeatedly remove any candidate whose upstream dependency neither resolves to
+        // an already-active fact in `ledger` nor belongs to the surviving `candidates` set.
+        let mut pruned = true
+        while pruned {
+            pruned = false
+            ti = 0
+            while ti < targets.len() {
+                let fidx = targets.index_get(ti)
+                ti += 1
+                if !candidates.contains(fidx) { continue }
+                let f = ledger.facts.index_get(fidx)
+                let (blocked, b_outcome, b_detail) = fact_find_blocking_upstream(ledger, f, candidates)
+                if blocked {
+                    let _ = candidates.remove(fidx)
+                    let _ = fail_outcome.insert(fidx, b_outcome)
+                    let _ = fail_detail.insert(fidx, b_detail)
+                    pruned = true
+                }
+            }
+        }
+
+        // Phase C: Atomically restore all surviving candidates and emit rejection records for pruned/failed targets.
+        ti = 0
+        while ti < targets.len() {
+            let fidx = targets.index_get(ti)
+            ti += 1
+            if non_quarantined.contains(fidx) { continue }
+            let mut f = ledger.facts.index_get(fidx)
+            let prior_bid = if f.quarantine_build_id != "" { f.quarantine_build_id } else { f.build_id }
+            if candidates.contains(fidx) {
+                let canon = conflict_canonical_verdict(rec.verdict)
+                f.verify_verdict = canon
+                f.verify_status = conflict_verdict_slug(canon)
+                f.verify_evidence_kind = conflict_classify_raw_verify_evidence(
+                    canon, rec.premises_consistent, rec.reachable, rec.empty_domain,
+                    rec.trusted_premise_count, rec.builtin_assume_count,
+                )
+                f.status = "active"
+                f.strong_guarantee_allowed = (f.verify_evidence_kind == "proof")
+                f.runtime_protections_intact = true
+                f.build_id = rec.build_id
+                if rec.build_generation != "" { f.build_generation = rec.build_generation }
+                if rec.spec_version != "" { f.spec_version = rec.spec_version }
+                if rec.rule_version != "" { f.rule_version = rec.rule_version }
+                if rec.impl_version != "" { f.impl_version = rec.impl_version }
+                if rec.model_id != "" { f.model_id = rec.model_id }
+                if rec.model_version != "" { f.model_version = rec.model_version }
+                if rec.receipt_digest != "" { f.receipt_digest = rec.receipt_digest }
+                if rec.invalidation_digest != "" { f.invalidation_digest = rec.invalidation_digest }
+                f.quarantine_roots.clear()
+                f.quarantine_reason = ""
+                f.quarantine_build_id = ""
+                f.rollback_required_optimizations.clear()
+                f.recovery_count += 1
+                f.last_recovery_build_id = rec.build_id
+                f.last_recovery_receipt_digest = rec.receipt_digest
+                // NOTE: `f.quarantine_witness_ids` and `ledger.preserved_witnesses` are NEVER cleared!
+                let _ = ledger.facts.set(fidx, f)
+                out_decisions.push(RecoveryDecisionRecord {
+                    receipt_id: rec.receipt_id,
+                    fact_id: f.fact_id,
+                    accepted: true,
+                    outcome: "recovered",
+                    detail: "quarantine cleared by fresh post-fix verification evidence on build `" + rec.build_id + "` (original witness artifacts preserved verbatim)",
+                    prior_build_id: prior_bid,
+                    new_build_id: rec.build_id,
+                    receipt_digest: rec.receipt_digest,
+                    invalidation_digest: rec.invalidation_digest,
+                    preserved_witness_count: ledger.preserved_witnesses.len(),
+                })
+            } else {
+                let rej_outcome = fail_outcome.get(fidx) ?? { "rejected_upstream_quarantined" }
+                let rej_detail = fail_detail.get(fidx) ?? { "recovery rejected" }
+                out_decisions.push(RecoveryDecisionRecord {
+                    receipt_id: rec.receipt_id,
+                    fact_id: f.fact_id,
+                    accepted: false,
+                    outcome: rej_outcome,
+                    detail: rej_detail,
+                    prior_build_id: prior_bid,
+                    new_build_id: rec.build_id,
+                    receipt_digest: rec.receipt_digest,
+                    invalidation_digest: rec.invalidation_digest,
+                    preserved_witness_count: ledger.preserved_witnesses.len(),
+                })
+            }
+        }
+
+        candidates.drop()
+        non_quarantined.drop()
+        fail_outcome.drop()
+        fail_detail.drop()
+        targets.destroy()
+    }
+
+    // Refresh quarantine_roots for any remaining transitive consumers whose upstreams are all
+    // resolved and active, while keeping them quarantined until they get their own fresh receipt.
+    let empty_cands = DomainMap[i64, bool].with_capacity(1)
+    defer empty_cands.drop()
+    let mut fi: i64 = 0
+    while fi < ledger.facts.len() {
+        let mut f = ledger.facts.index_get(fi)
+        if f.status == "quarantined_transitive" {
+            let (still_blocked, _, _) = fact_find_blocking_upstream(ledger, f, empty_cands)
+            if !still_blocked {
+                f.quarantine_roots.clear()
+                f.quarantine_reason = "upstream root recovered; consumer awaits its own fresh post-fix verification receipt"
+                let _ = ledger.facts.set(fi, f)
+            }
+        }
+        fi += 1
+    }
+
+    // Re-enforce closure from any still-quarantined direct roots.
+    conflict_propagate_quarantine(ledger)
+}
+
+// ── Top-Level Reconcile Orchestrator ──────────────────────────────────────────
+
+pub fn conflict_reconcile(
+    ledger: ConflictLedger,
+    observations: DomainVec[ObsObservationRecord],
+    kobs_list: DomainVec[KobsHeaderSummary],
+    recoveries: DomainVec[RecoveryReceiptInput],
+) -> ConflictReconcileReport {
+    let mut report = ConflictReconcileReport.new(ledger)
+
+    let mut oi: i64 = 0
+    while oi < observations.len() {
+        let obs = observations.index_get(oi)
+        let kobs = if oi < kobs_list.len() { kobs_list.index_get(oi) } else { KobsHeaderSummary.none() }
+        oi += 1
+        let dec = conflict_apply_observation(report.ledger, obs, kobs)
+        if dec.classification == "same_build_contradiction" { report.contradictions_count += 1 }
+        else if dec.classification == "cross_build_coexist" { report.cross_build_coexist_count += 1 }
+        else if dec.classification == "spec_version_drift" || dec.classification == "rule_impl_version_mismatch" || dec.classification == "model_mismatch" {
+            report.version_drift_count += 1
+        }
+        else if dec.classification == "premise_not_satisfied" { report.premise_not_satisfied_count += 1 }
+        else if dec.classification == "probe_gap" { report.probe_gap_count += 1 }
+        else if dec.classification == "non_proved_claim" { report.non_proved_claim_count += 1 }
+        else if dec.classification == "consistent" { report.consistent_count += 1 }
+        report.decisions.push(dec)
+    }
+
+    if recoveries.len() > 0 {
+        conflict_apply_recoveries(report.ledger, recoveries, report.recoveries)
+        let mut ri: i64 = 0
+        while ri < report.recoveries.len() {
+            let r = report.recoveries.index_get(ri)
+            ri += 1
+            if r.accepted { report.recovery_accepted_count += 1 }
+            else if r.outcome != "not_quarantined" { report.recovery_rejected_count += 1 }
+        }
+    }
+
+    let mut fi: i64 = 0
+    while fi < report.ledger.facts.len() {
+        let f = report.ledger.facts.index_get(fi)
+        fi += 1
+        if !f.runtime_protections_intact { report.runtime_protections_intact = false }
+        if f.status == "active" {
+            report.active_facts += 1
+            report.unaffected_active_facts += 1
+        } else if f.status == "quarantined_direct" {
+            report.quarantined_direct += 1
+        } else if f.status == "quarantined_transitive" {
+            report.quarantined_transitive += 1
+        } else {
+            report.unverified_facts += 1
+        }
+    }
+
+    let total_q = report.quarantined_direct + report.quarantined_transitive
+    if report.recovery_rejected_count > 0 {
+        report.verdict = "RECOVERY_REJECTED"
+        report.status = "recovery_rejected"
+        report.exit_code = VERIFY_CONFLICT_EXIT_QUARANTINED
+    } else if total_q > 0 {
+        report.verdict = "QUARANTINED"
+        report.status = "quarantined"
+        report.exit_code = VERIFY_CONFLICT_EXIT_QUARANTINED
+    } else if report.recovery_accepted_count > 0 {
+        report.verdict = "RECOVERED"
+        report.status = "recovered"
+        report.exit_code = VERIFY_CONFLICT_EXIT_OK
+    } else if report.version_drift_count > 0 {
+        report.verdict = "NON_APPLICABLE"
+        report.status = "non_applicable"
+        report.exit_code = VERIFY_CONFLICT_EXIT_OK
+    } else if report.cross_build_coexist_count > 0 {
+        report.verdict = "COEXIST"
+        report.status = "coexist"
+        report.exit_code = VERIFY_CONFLICT_EXIT_OK
+    } else if report.premise_not_satisfied_count > 0 || report.probe_gap_count > 0 {
+        report.verdict = "NON_CONTRADICTION"
+        report.status = "non_contradiction"
+        report.exit_code = VERIFY_CONFLICT_EXIT_OK
+    } else {
+        report.verdict = "CLEAN"
+        report.status = "clean"
+        report.exit_code = VERIFY_CONFLICT_EXIT_OK
+    }
+
+    return report
+}
+
+// ── JSON Serialization: Ledger, Effective Mode-A Facts, Report, Agent, Text ──
+
+fn write_str_array(mut jb: JsonBuilder, field: String, xs: DomainVec[String]) -> void {
+    let sorted = receipt_sort_dedup(xs)
+    defer sorted.destroy()
+    jb.begin_field_array(field)
+    let mut i: i64 = 0
+    while i < sorted.len() {
+        jb.elem_str(sorted.index_get(i))
+        i += 1
+    }
+    jb.end_array()
+}
+
+fn write_witness_object(mut jb: JsonBuilder, w: WitnessRecord) -> void {
+    jb.begin_object()
+    jb.field_str("witness_id", w.witness_id)
+    jb.field_str("fact_id", w.fact_id)
+    jb.field_str("observation_id", w.observation_id)
+    jb.field_str("classification", w.classification)
+    jb.field_str("build_id", w.build_id)
+    jb.field_str("build_generation", w.build_generation)
+    jb.field_str("bundle", w.bundle)
+    jb.field_i64("seq", w.seq)
+    jb.field_i64("event_id", w.event_id)
+    jb.field_str("event", w.event_name)
+    jb.field_i64("task_id", w.task_id)
+    jb.field_i64("task_generation", w.task_generation)
+    jb.field_i64("resource_id", w.resource_id)
+    jb.field_i64("resource_generation", w.resource_generation)
+    jb.field_i64("wait_gen", w.wait_gen)
+    jb.field_i64("site_id", w.site_id)
+    jb.field_str("loc", w.loc)
+    jb.field_str("fn", w.fn_name)
+    jb.field_str("raw_witness_sha256", w.raw_witness_sha256)
+    if w.raw_witness_json != "" {
+        jb.field_raw("raw_witness", w.raw_witness_json)
+    } else {
+        jb.field_null("raw_witness")
+    }
+    jb.end_object()
+}
+
+fn write_fact_object(mut jb: JsonBuilder, f: ProofFactRecord) -> void {
+    jb.begin_object()
+    jb.field_str("fact_id", f.fact_id)
+    jb.field_str("proposition", f.proposition)
+    jb.field_str("function", f.fn_name)
+    jb.field_str("goal", f.goal_name)
+    jb.field_str("file", f.file)
+    jb.field_i64("line", f.line)
+    jb.field_i64("col", f.col)
+    jb.field_str("fn_hir_fingerprint", f.fn_hir_fingerprint)
+    jb.field_str("verify_verdict", f.verify_verdict)
+    jb.field_str("verify_status", f.verify_status)
+    jb.field_str("verify_evidence_kind", f.verify_evidence_kind)
+    jb.field_bool("premises_consistent", f.premises_consistent)
+    jb.field_bool("reachable", f.reachable)
+    jb.field_bool("empty_domain", f.empty_domain)
+    jb.field_str("proof_mode", f.proof_mode)
+    jb.field_i64("trusted_premise_count", f.trusted_premise_count)
+    jb.field_i64("builtin_assume_count", f.builtin_assume_count)
+    jb.field_str("build_id", f.build_id)
+    jb.field_str("build_generation", f.build_generation)
+    jb.field_str("spec_version", f.spec_version)
+    jb.field_str("rule_version", f.rule_version)
+    jb.field_str("impl_version", f.impl_version)
+    jb.field_str("model_id", f.model_id)
+    jb.field_str("model_version", f.model_version)
+    jb.field_str("platform", f.platform)
+    jb.field_str("input_domain", f.input_domain)
+    write_str_array(jb, "premises", f.premises)
+    jb.field_str("receipt_digest", f.receipt_digest)
+    jb.field_str("invalidation_digest", f.invalidation_digest)
+    write_str_array(jb, "depends_on", f.depends_on)
+    write_str_array(jb, "runtime_protections", f.runtime_protections)
+    write_str_array(jb, "published_optimizations", f.published_optimizations)
+    jb.begin_field_array("pco_facts")
+    let mut pi: i64 = 0
+    while pi < f.pco_facts.len() {
+        let pf = f.pco_facts.index_get(pi)
+        pi += 1
+        jb.begin_object()
+        jb.field_str("fact", pf.fact)
+        jb.field_str("vc_goal", pf.vc_goal)
+        jb.field_str("file", pf.file)
+        jb.field_i64("line", pf.line)
+        jb.field_i64("col", pf.col)
+        jb.field_str("expr_fingerprint", pf.expr_fingerprint)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.field_str("status", f.status)
+    jb.field_bool("strong_guarantee_allowed", f.strong_guarantee_allowed)
+    jb.field_bool("runtime_protections_intact", f.runtime_protections_intact)
+    write_str_array(jb, "quarantine_roots", f.quarantine_roots)
+    jb.field_str("quarantine_reason", f.quarantine_reason)
+    jb.field_str("quarantine_build_id", f.quarantine_build_id)
+    write_str_array(jb, "quarantine_witness_ids", f.quarantine_witness_ids)
+    write_str_array(jb, "rollback_required_optimizations", f.rollback_required_optimizations)
+    jb.field_i64("recovery_count", f.recovery_count)
+    jb.field_str("last_recovery_build_id", f.last_recovery_build_id)
+    jb.field_str("last_recovery_receipt_digest", f.last_recovery_receipt_digest)
+    write_str_array(jb, "non_applicable_scopes", f.non_applicable_scopes)
+    jb.end_object()
+}
+
+fn write_ledger_collections(mut jb: JsonBuilder, ledger: ConflictLedger) -> void {
+    jb.begin_field_array("facts")
+    let mut fi: i64 = 0
+    while fi < ledger.facts.len() {
+        write_fact_object(jb, ledger.facts.index_get(fi))
+        fi += 1
+    }
+    jb.end_array()
+
+    jb.begin_field_array("preserved_witnesses")
+    let mut wi: i64 = 0
+    while wi < ledger.preserved_witnesses.len() {
+        write_witness_object(jb, ledger.preserved_witnesses.index_get(wi))
+        wi += 1
+    }
+    jb.end_array()
+
+    jb.begin_field_array("generation_entries")
+    let mut gi: i64 = 0
+    while gi < ledger.generation_entries.len() {
+        let ge = ledger.generation_entries.index_get(gi)
+        gi += 1
+        jb.begin_object()
+        jb.field_str("fact_id", ge.fact_id)
+        jb.field_str("role", ge.role)
+        jb.field_str("build_id", ge.build_id)
+        jb.field_str("build_generation", ge.build_generation)
+        jb.field_str("spec_version", ge.spec_version)
+        jb.field_str("rule_version", ge.rule_version)
+        jb.field_str("impl_version", ge.impl_version)
+        jb.field_str("model_id", ge.model_id)
+        jb.field_str("model_version", ge.model_version)
+        jb.field_str("platform", ge.platform)
+        jb.field_str("status", ge.status)
+        jb.field_str("witness_id", ge.witness_id)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("spec_inheritance_blocks")
+    let mut si: i64 = 0
+    while si < ledger.spec_inheritance_blocks.len() {
+        let sb = ledger.spec_inheritance_blocks.index_get(si)
+        si += 1
+        jb.begin_object()
+        jb.field_str("fact_id", sb.fact_id)
+        jb.field_str("reason", sb.reason)
+        jb.field_str("proved_spec_version", sb.proved_spec_version)
+        jb.field_str("new_spec_version", sb.new_spec_version)
+        jb.field_str("proved_rule_version", sb.proved_rule_version)
+        jb.field_str("new_rule_version", sb.new_rule_version)
+        jb.field_str("proved_impl_version", sb.proved_impl_version)
+        jb.field_str("new_impl_version", sb.new_impl_version)
+        jb.field_str("proved_model_version", sb.proved_model_version)
+        jb.field_str("new_model_version", sb.new_model_version)
+        jb.field_bool("auto_inherit_allowed", false)
+        jb.field_str("status", sb.status)
+        jb.field_str("observation_id", sb.observation_id)
+        jb.end_object()
+    }
+    jb.end_array()
+}
+
+pub fn conflict_format_ledger_json(ledger: ConflictLedger) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", VERIFY_CONFLICT_LEDGER_SCHEMA)
+    write_ledger_collections(jb, ledger)
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
+pub fn conflict_format_effective_facts_json(ledger: ConflictLedger) -> String {
+    // Emits strict Mode-A `kova.verify.facts.v1` containing ONLY active, unconditionally
+    // proved, non-quarantined facts (all direct & transitive quarantined facts excluded).
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.facts.v1")
+    jb.field_str("verifier_version", "kova-verify-v2")
+    jb.field_bool("mode_a_only", true)
+    jb.begin_field_array("functions")
+    let mut fi: i64 = 0
+    while fi < ledger.facts.len() {
+        let f = ledger.facts.index_get(fi)
+        fi += 1
+        if !conflict_fact_is_mode_a_proved(f) { continue }
+        if f.fn_name == "" || f.pco_facts.len() == 0 { continue }
+        jb.begin_object()
+        jb.field_str("function", f.fn_name)
+        jb.field_str("file", f.file)
+        jb.field_str("fn_hir_fingerprint", f.fn_hir_fingerprint)
+        jb.field_str("proof_mode", f.proof_mode)
+        jb.field_i64("trusted_premise_count", 0)
+        jb.begin_field_array("facts")
+        let mut pi: i64 = 0
+        while pi < f.pco_facts.len() {
+            let pf = f.pco_facts.index_get(pi)
+            pi += 1
+            jb.begin_object()
+            jb.field_str("fact", pf.fact)
+            jb.field_str("vc_goal", pf.vc_goal)
+            jb.field_str("file", pf.file)
+            jb.field_i64("line", pf.line)
+            jb.field_i64("col", pf.col)
+            jb.field_str("expr_fingerprint", pf.expr_fingerprint)
+            jb.end_object()
+        }
+        jb.end_array()
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
+fn report_all_facts_unconditionally_proved(report: ConflictReconcileReport) -> bool {
+    if report.ledger.facts.len() == 0 { return false }
+    if report.quarantined_direct > 0 || report.quarantined_transitive > 0 { return false }
+    if report.recovery_rejected_count > 0 || report.ledger.spec_inheritance_blocks.len() > 0 { return false }
+    if report.unverified_facts > 0 { return false }
+    let mut i: i64 = 0
+    while i < report.ledger.facts.len() {
+        if !conflict_fact_is_mode_a_proved(report.ledger.facts.index_get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn conflict_format_json(report: ConflictReconcileReport) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", VERIFY_CONFLICT_REPORT_SCHEMA)
+    jb.field_str("evidence_schema", "kova.evidence.v1")
+    jb.field_str("verdict", report.verdict)
+    jb.field_str("status", report.status)
+    jb.field_i64("exit_code", report.exit_code)
+    jb.field_bool("proved", report_all_facts_unconditionally_proved(report))
+    jb.field_bool("obs_may_claim_proved", false)
+    jb.field_bool("runtime_protections_intact", report.runtime_protections_intact)
+    if report.error_message != "" {
+        jb.field_str("error", report.error_message)
+    }
+
+    jb.begin_field_object("summary")
+    jb.field_i64("facts_total", report.ledger.facts.len())
+    jb.field_i64("active_facts", report.active_facts)
+    jb.field_i64("quarantined_direct", report.quarantined_direct)
+    jb.field_i64("quarantined_transitive", report.quarantined_transitive)
+    jb.field_i64("quarantined_total", report.quarantined_direct + report.quarantined_transitive)
+    jb.field_i64("unverified_facts", report.unverified_facts)
+    jb.field_i64("unaffected_active_facts", report.unaffected_active_facts)
+    jb.field_i64("contradictions", report.contradictions_count)
+    jb.field_i64("cross_build_coexist", report.cross_build_coexist_count)
+    jb.field_i64("version_drift", report.version_drift_count)
+    jb.field_i64("premise_not_satisfied", report.premise_not_satisfied_count)
+    jb.field_i64("probe_gap", report.probe_gap_count)
+    jb.field_i64("non_proved_claim", report.non_proved_claim_count)
+    jb.field_i64("consistent", report.consistent_count)
+    jb.field_i64("preserved_witnesses", report.ledger.preserved_witnesses.len())
+    jb.field_i64("generation_entries", report.ledger.generation_entries.len())
+    jb.field_i64("spec_inheritance_blocks", report.ledger.spec_inheritance_blocks.len())
+    jb.field_i64("recovery_accepted", report.recovery_accepted_count)
+    jb.field_i64("recovery_rejected", report.recovery_rejected_count)
+    jb.end_object()
+
+    jb.begin_field_array("decisions")
+    let mut di: i64 = 0
+    while di < report.decisions.len() {
+        let d = report.decisions.index_get(di)
+        di += 1
+        jb.begin_object()
+        jb.field_str("observation_id", d.observation_id)
+        jb.field_str("fact_id", d.fact_id)
+        jb.field_str("classification", d.classification)
+        jb.field_str("conflict_bucket", d.conflict_bucket)
+        jb.field_str("sub_reason", d.sub_reason)
+        jb.field_str("detail", d.detail)
+        jb.field_bool("is_soundness_contradiction", d.is_soundness_contradiction)
+        jb.field_bool("quarantine_triggered", d.quarantine_triggered)
+        jb.field_bool("coexist_by_generation", d.coexist_by_generation)
+        jb.field_bool("auto_inherit_blocked", d.auto_inherit_blocked)
+        jb.field_bool("new_spec_inherits_proof", d.new_spec_inherits_proof)
+        jb.field_bool("out_of_scope_for_site", d.out_of_scope_for_site)
+        jb.field_bool("probe_degraded", d.probe_degraded)
+        jb.field_str("proof_verdict", d.proof_verdict)
+        jb.field_str("proof_evidence_kind", d.proof_evidence_kind)
+        jb.field_str("proof_build_id", d.proof_build_id)
+        jb.field_str("proof_build_generation", d.proof_build_generation)
+        jb.field_str("obs_build_id", d.obs_build_id)
+        jb.field_str("obs_build_generation", d.obs_build_generation)
+        jb.field_str("proof_spec_version", d.proof_spec_version)
+        jb.field_str("obs_spec_version", d.obs_spec_version)
+        jb.field_str("proof_rule_version", d.proof_rule_version)
+        jb.field_str("obs_rule_version", d.obs_rule_version)
+        jb.field_str("proof_impl_version", d.proof_impl_version)
+        jb.field_str("obs_impl_version", d.obs_impl_version)
+        jb.field_str("proof_model_version", d.proof_model_version)
+        jb.field_str("obs_model_version", d.obs_model_version)
+        jb.field_str("applicable_scope", d.applicable_scope)
+        jb.field_str("witness_id", d.witness_id)
+        jb.field_str("witness_sha256", d.witness_sha256)
+        write_str_array(jb, "directly_isolated_facts", d.directly_isolated_facts)
+        write_str_array(jb, "transitively_isolated_consumers", d.transitively_isolated_consumers)
+        write_str_array(jb, "unaffected_active_facts", d.unaffected_active_facts)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("recoveries")
+    let mut ri: i64 = 0
+    while ri < report.recoveries.len() {
+        let r = report.recoveries.index_get(ri)
+        ri += 1
+        jb.begin_object()
+        jb.field_str("receipt_id", r.receipt_id)
+        jb.field_str("fact_id", r.fact_id)
+        jb.field_bool("accepted", r.accepted)
+        jb.field_str("outcome", r.outcome)
+        jb.field_str("detail", r.detail)
+        jb.field_str("prior_build_id", r.prior_build_id)
+        jb.field_str("new_build_id", r.new_build_id)
+        jb.field_str("receipt_digest", r.receipt_digest)
+        jb.field_str("invalidation_digest", r.invalidation_digest)
+        jb.field_i64("preserved_witness_count", r.preserved_witness_count)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    write_ledger_collections(jb, report.ledger)
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
+pub fn conflict_format_agent(report: ConflictReconcileReport) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", VERIFY_CONFLICT_AGENT_SCHEMA)
+    jb.field_str("evidence_schema", "kova.evidence.v1")
+    jb.field_str("verdict", report.verdict)
+    jb.field_str("status", report.status)
+    jb.field_i64("exit_code", report.exit_code)
+    jb.field_bool("ok", report.exit_code == VERIFY_CONFLICT_EXIT_OK)
+    jb.field_bool("proved", report_all_facts_unconditionally_proved(report))
+    jb.field_bool("obs_may_claim_proved", false)
+    jb.field_bool("runtime_protections_intact", report.runtime_protections_intact)
+    jb.field_i64("facts_total", report.ledger.facts.len())
+    jb.field_i64("active_facts", report.active_facts)
+    jb.field_i64("quarantined_direct", report.quarantined_direct)
+    jb.field_i64("quarantined_transitive", report.quarantined_transitive)
+    jb.field_i64("preserved_witnesses", report.ledger.preserved_witnesses.len())
+    jb.field_i64("spec_inheritance_blocks", report.ledger.spec_inheritance_blocks.len())
+    jb.field_i64("recovery_accepted", report.recovery_accepted_count)
+    jb.field_i64("recovery_rejected", report.recovery_rejected_count)
+    if report.error_message != "" {
+        jb.field_str("error", report.error_message)
+    }
+
+    jb.begin_field_array("quarantined_facts")
+    let mut fi: i64 = 0
+    while fi < report.ledger.facts.len() {
+        let f = report.ledger.facts.index_get(fi)
+        fi += 1
+        if f.status != "quarantined_direct" && f.status != "quarantined_transitive" { continue }
+        jb.begin_object()
+        jb.field_str("fact_id", f.fact_id)
+        jb.field_str("status", f.status)
+        jb.field_str("quarantine_build_id", f.quarantine_build_id)
+        jb.field_bool("strong_guarantee_allowed", false)
+        jb.field_bool("runtime_protections_intact", f.runtime_protections_intact)
+        write_str_array(jb, "quarantine_roots", f.quarantine_roots)
+        write_str_array(jb, "witness_ids", f.quarantine_witness_ids)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("decisions")
+    let mut di: i64 = 0
+    while di < report.decisions.len() {
+        let d = report.decisions.index_get(di)
+        di += 1
+        jb.begin_object()
+        jb.field_str("observation_id", d.observation_id)
+        jb.field_str("fact_id", d.fact_id)
+        jb.field_str("classification", d.classification)
+        jb.field_str("sub_reason", d.sub_reason)
+        jb.field_bool("is_soundness_contradiction", d.is_soundness_contradiction)
+        jb.field_bool("quarantine_triggered", d.quarantine_triggered)
+        jb.field_bool("auto_inherit_blocked", d.auto_inherit_blocked)
+        jb.field_str("proof_evidence_kind", d.proof_evidence_kind)
+        jb.field_str("witness_id", d.witness_id)
+        jb.field_str("witness_sha256", d.witness_sha256)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("recoveries")
+    let mut ri: i64 = 0
+    while ri < report.recoveries.len() {
+        let r = report.recoveries.index_get(ri)
+        ri += 1
+        jb.begin_object()
+        jb.field_str("receipt_id", r.receipt_id)
+        jb.field_str("fact_id", r.fact_id)
+        jb.field_bool("accepted", r.accepted)
+        jb.field_str("outcome", r.outcome)
+        jb.field_str("new_build_id", r.new_build_id)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
+pub fn conflict_format_human(report: ConflictReconcileReport) -> String {
+    if report.error_message != "" {
+        return "kova verify reconcile: INFRA_ERROR: " + report.error_message + "\n"
+    }
+    let mut out = ""
+    let mut di: i64 = 0
+    while di < report.decisions.len() {
+        let d = report.decisions.index_get(di)
+        di += 1
+        out = out + "  [" + d.classification + "] " + d.observation_id + " -> " + d.fact_id +
+            " (" + d.sub_reason + ", proof=" + d.proof_verdict + "/" + d.proof_evidence_kind + ")"
+        if d.quarantine_triggered {
+            out = out + " [QUARANTINED direct=" + fmt_i64(d.directly_isolated_facts.len()) +
+                ", transitive=" + fmt_i64(d.transitively_isolated_consumers.len()) +
+                ", unaffected_active=" + fmt_i64(d.unaffected_active_facts.len()) + "]"
+        } else if d.auto_inherit_blocked {
+            out = out + " [AUTO_INHERIT_BLOCKED]"
+        } else if d.coexist_by_generation {
+            out = out + " [COEXIST_BY_GENERATION]"
+        } else if d.out_of_scope_for_site {
+            out = out + " [OUT_OF_SCOPE_SITE]"
+        } else if d.probe_degraded {
+            out = out + " [PROBE_GAP]"
+        }
+        if d.witness_id != "" {
+            out = out + " witness=" + d.witness_id + " sha256=" + d.witness_sha256
+        }
+        out = out + "\n"
+    }
+    let mut ri: i64 = 0
+    while ri < report.recoveries.len() {
+        let r = report.recoveries.index_get(ri)
+        ri += 1
+        let tag = if r.accepted { "RECOVERED" } else { "RECOVERY_REJECTED" }
+        out = out + "  [" + tag + "] " + r.receipt_id + " -> " + r.fact_id +
+            " (" + r.outcome + ", build=" + r.prior_build_id + " -> " + r.new_build_id + ")\n"
+    }
+    out = out + "kova verify reconcile: " + report.verdict + " — active=" + fmt_i64(report.active_facts) +
+        ", quarantined_direct=" + fmt_i64(report.quarantined_direct) +
+        ", quarantined_transitive=" + fmt_i64(report.quarantined_transitive) +
+        ", preserved_witnesses=" + fmt_i64(report.ledger.preserved_witnesses.len()) +
+        ", spec_blocks=" + fmt_i64(report.ledger.spec_inheritance_blocks.len()) +
+        ", runtime_protections_intact=" + (if report.runtime_protections_intact { "true" } else { "false" }) + "\n"
+    return out
+}
