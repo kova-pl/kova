@@ -128,6 +128,8 @@ def is_alias_rewrite_safe(
     target_row = summary_by_name.get(target)
     if target_row is None:
         return False, "alias target is absent from the public summary"
+    if not target_row.get("importable") or text(target_row.get("canonical_symbol")) != canonical:
+        return False, "target is not importable with the expected canonical identity"
     if text(alias.get("kind")) != text(target_row.get("kind")):
         return False, "alias and target kinds differ"
     if digest_of(alias.get("layout")) != digest_of(target_row.get("layout")):
@@ -158,7 +160,7 @@ def due_to_staleness(index: dict[str, Any], summary: dict[str, Any]) -> list[str
     if text(summary.get("freshness")) in ("stale", "unknown", "corrupt") or summary.get("stale") is True:
         out.append("public summary is stale or unknown")
     for dep in as_list(index.get("missing_dependencies")) + as_list(summary.get("missing_dependencies")):
-        dep = text(dep)
+        dep = text(dep.get("name")) if isinstance(dep, dict) else text(dep)
         if dep:
             out.append(f"missing dependency `{dep}`")
     if as_list(index.get("errors")) or as_list(summary.get("errors")):
@@ -169,7 +171,7 @@ def due_to_staleness(index: dict[str, Any], summary: dict[str, Any]) -> list[str
 def missing_dependency_reasons(index: dict[str, Any], summary: dict[str, Any]) -> list[str]:
     out: list[str] = []
     for dep in as_list(index.get("missing_dependencies")) + as_list(summary.get("missing_dependencies")):
-        dep = text(dep)
+        dep = text(dep.get("name")) if isinstance(dep, dict) else text(dep)
         if dep:
             out.append(f"missing dependency `{dep}`")
     return out
@@ -254,11 +256,10 @@ def build_impact_report(
             raw, proven, len(sites), staleness
         )
         dep_reasons = missing_dependency_reasons(index, summary)
-        if dep_reasons and classification != IMPACT.DEFINITE:
-            classification = IMPACT.UNKNOWN
+        if dep_reasons and classification != DEFINITE:
+            classification = UNKNOWN
             notes.extend(dep_reasons)
-            if classification != IMPACT.DEFINITE:
-                basis = "missing dependency evidence"
+            basis = "missing dependency evidence"
         if classification == UNKNOWN:
             any_unknown = True
         legacy_aliases: list[dict[str, Any]] = []
@@ -314,7 +315,7 @@ def build_impact_report(
     counts = {DEFINITE: 0, POTENTIAL: 0, UNKNOWN: 0, "compatible": 0}
     for declaration in declarations:
         counts[declaration["impact"]] = counts.get(declaration["impact"], 0) + 1
-    status = "PARTIAL" if any_unknown else ("IMPACTED" if counts[DEFINITE] else "CLEAN")
+    status = "PARTIAL" if any_unknown else ("IMPACTED" if counts[DEFINITE] or counts[POTENTIAL] else "CLEAN")
     return {
         "schema": IMPACT_SCHEMA,
         "schema_version": 1,

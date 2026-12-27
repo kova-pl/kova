@@ -138,6 +138,25 @@ class SemanticDiffCallerImpact(unittest.TestCase):
         self.assertEqual(orphan["impact"], IMPACT.UNKNOWN)
         self.assertIn("missing dependency", " ".join(orphan["notes"]), report)
 
+    def test_missing_dependency_representations(self) -> None:
+        for dep in ("missing", {"name": "missing", "users": ["consumer.call"]}):
+            with self.subTest(dep=dep):
+                index = {**self.index, "missing_dependencies": [dep]}
+                report = self.impact(self.diffs["unique-field"], index)
+                self.assertEqual(report["status"], "PARTIAL")
+                row = self.declaration(report, "payments.Row")
+                self.assertEqual(row["impact"], IMPACT.UNKNOWN)
+                self.assertIn("missing dependency `missing`", row["notes"])
+
+    def test_alias_target_must_be_importable_and_canonical(self) -> None:
+        rows = IMPACT.summary_symbols(self.summary)
+        for change in ({"importable": False}, {"canonical_symbol": "other.poll"}, {"canonical_symbol": ""}):
+            with self.subTest(change=change):
+                altered = dict(rows)
+                altered["payments.poll"] = {**rows["payments.poll"], **change}
+                safe, _ = IMPACT.is_alias_rewrite_safe("payments.LegacyPoll", "payments.poll", altered)
+                self.assertFalse(safe)
+
     def test_stale_compatible_is_not_silently_clean(self) -> None:
         report = self.impact(self.diffs["copy-array"], self.stale)
         row = self.declaration(report, "payments.Table")
@@ -314,6 +333,13 @@ class SemanticDiffCallerImpact(unittest.TestCase):
                 timeout=60,
             )
             self.assertEqual(strict.returncode, 1)
+            for name in ("unique-field", "param-rename"):
+                with self.subTest(name=name):
+                    args[args.index("--diff") + 1] = str(FIXTURES / f"diff-{name}.json")
+                    strict = subprocess.run(args + ["--strict"], cwd=str(ROOT), env=compiler_env(),
+                                            capture_output=True, text=True, timeout=60)
+                    self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+                    self.assertEqual(json.loads(strict.stdout)["status"], "IMPACTED")
 
     def test_no_auto_rewrite_and_unknown_never_zero(self) -> None:
         for name in ("param-rename", "passing-mode", "role-swap", "unique-field", "copy-array"):
