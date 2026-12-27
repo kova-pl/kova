@@ -122,3 +122,14 @@ trait PartialEq {{}}
 struct Local {{}}
 impl PartialEq for Local {{}}
 {explicit}""", "E0723", "std.cmp.PartialEq")
+
+conditional = """import std.cmp.{PartialEq}
+struct Inner[T] { value: T }
+impl[T: Copy] PartialEq for Inner[T] {
+    pub fn eq(self, other: Inner[T]) -> bool { return true }
+}
+@derive(PartialEq)
+struct Outer[T: Copy] { inner: Inner[T] }
+"""
+accept(conditional)
+reject(conditional.replace("Outer[T: Copy]", "Outer[T]"), detail="Inner")

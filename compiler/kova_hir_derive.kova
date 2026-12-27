@@ -2215,13 +2215,17 @@ fn hdrv_emit_comparison_impl(arena: AstArena, params: u32, hir: TypedHir, td: Hi
 // Propagate only the obligations of matching conditional heads. Iterate
 // after registration so later and mutually indirect declarations participate.
 fn hdrv_require(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef, tid: TypeId,
-                trait_id: DefId, depth: i64) {
-    if depth >= 16 || tid == HIR_NONE || trait_id == HIR_NONE { return }
+                trait_id: DefId, trait_sym: u32, depth: i64) {
+    if depth >= 16 || tid == HIR_NONE { return }
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_PARAM {
         for b in hir.impl_type_param_bounds {
-            if b.owner_fn_id == im.def_id && b.param_idx == r.first && b.trait_id == trait_id { return }
+            if b.owner_fn_id == im.def_id && b.param_idx == r.first && b.trait_id == trait_id &&
+               (trait_id != HIR_NONE || b.trait_sym == trait_sym) { return }
         }
+        // Capabilities must already be declared on the owner. Never grant
+        // ownership or marker capabilities by inference from a member.
+        if trait_id == HIR_NONE { return }
         let mut bound = HirTypeParamBound {
             owner_fn_id: im.def_id, param_idx: r.first, trait_id: trait_id,
             trait_sym: hir.traits.index_get(hir_i64(trait_id)).name_sym,
@@ -2234,7 +2238,7 @@ fn hdrv_require(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef, tid: Type
         }
         return
     }
-    if !hir_type_has_param(hir, tid) { return }
+    if trait_id == HIR_NONE || !hir_type_has_param(hir, tid) { return }
     for candidate in hir.impls {
         let id = hir_i64(candidate.def_id)
         if (hir.impl_trait_ids.get(id) ?? HIR_NONE) != trait_id { continue }
@@ -2250,7 +2254,7 @@ fn hdrv_require(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef, tid: Type
         for j in 0..hir.impl_type_param_bounds.len() {
             let b = hir.impl_type_param_bounds.index_get(j)
             if b.owner_fn_id == candidate.def_id && hir_i64(b.param_idx) < n {
-                hdrv_require(hir, ctx, im, args.index_get(hir_i64(b.param_idx)), b.trait_id, depth + 1)
+                hdrv_require(hir, ctx, im, args.index_get(hir_i64(b.param_idx)), b.trait_id, b.trait_sym, depth + 1)
             }
         }
         return
@@ -2260,7 +2264,7 @@ fn hdrv_require(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef, tid: Type
 fn hdrv_member_requirement(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef, tid: TypeId,
                             trait_id: DefId, span: AstSpan, validate: bool) {
     if !validate {
-        hdrv_require(hir, ctx, im, tid, trait_id, 0)
+        hdrv_require(hir, ctx, im, tid, trait_id, im.trait_sym, 0)
     } else if !impl_satisfies_trait_bound(hir, ctx, im.def_id, tid, trait_id) {
         hir.diags.error("E0210", span, "member type " + hir.pool.canonical_type_key(tid) +
             " does not implement " + hir.pool.sym_text(im.trait_sym))
