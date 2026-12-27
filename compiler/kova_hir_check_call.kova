@@ -1,9 +1,7 @@
-// verify_cmd: build/kova check compiler/kova_s1.kova && build/kova test tests/mut_aggregate_param_test.kova && KOVA_BIN="$PWD/build/kova" uv run --no-project --with pytest python -B -m pytest -q tests/cli/test_c4_scoped_mut_fn.py -k implicit_aggregate && git diff --check
 //! HIR Call, Method, Builtin, and Generic Resolution Checking.
 //! Split from `kova_hir_check_expr.kova` to keep compiler modules under 1,500 LOC.
 //! Pass 3 expression, call, method-call, and generic/`$poly` witness checking
 //! for `kova_hir`. Imports `kova_hir_check_closures` (no cycle back to `kova_hir_check`).
-// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import stage1.abi_flags.{CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG}
@@ -329,6 +327,11 @@ fn builtin_bitcast_scalar_bits(ctx: HirResolveContext, kind: u8) -> i64 {
 
 fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpan, src_ty: TypeId, dst_ty: TypeId) {
     if hir.pool.is_error_or_unknown(src_ty) || hir.pool.is_error_or_unknown(dst_ty) { return }
+    if hir_type_contains_scoped_fn(hir, src_ty, 0) && !hir_type_contains_scoped_fn(hir, dst_ty, 0) {
+        hir.diags.error("E0933", span,
+            "cannot bitcast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(dst_ty) + "`")
+        return
+    }
     let srow = hir.pool.type_row(src_ty)
     let drow = hir.pool.type_row(dst_ty)
     if srow.kind == HIR_TY_PARAM || drow.kind == HIR_TY_PARAM ||
@@ -627,12 +630,25 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         ret_ty = HIR_TID_I64
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "ptr_load") {
+        if args_out.len() >= 1 {
+            let a0_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if hir_type_contains_scoped_fn(hir, a0_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
+                hir.diags.error("E0933", node.span,
+                    "cannot load `scoped fn` callback as non-scoped type `" + hir.pool.canonical_type_key(targ0) + "` via `ptr_load`")
+            }
+        }
         ret_ty = targ0
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "ptr_store") || str_eq(bname, "builtin.drop_in_place") || str_eq(bname, "builtin.forget") {
+        if str_eq(bname, "ptr_store") && args_out.len() >= 3 {
+            hir_check_scoped_fn_escape(hir, args_out.index_get(2), node.span, "stored via `ptr_store`")
+        }
         ret_ty = HIR_TID_VOID
         if has_targ { flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG }
     } else if str_eq(bname, "builtin.addr") {
+        if args_out.len() >= 1 {
+            hir_check_scoped_fn_escape(hir, args_out.index_get(0), node.span, "converted to raw address via `builtin.addr`")
+        }
         ret_ty = HIR_TID_USIZE
     } else if str_eq(bname, "builtin.is_null") {
         ret_ty = HIR_TID_BOOL
@@ -649,6 +665,13 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     } else if is_simd {
         ret_ty = simd_result
     } else if str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") {
+        if args_out.len() >= 1 {
+            let a0_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if hir_type_contains_scoped_fn(hir, a0_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
+                hir.diags.error("E0933", node.span,
+                    "cannot convert `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(targ0) + "` via `" + bname + "`")
+            }
+        }
         ret_ty = hir.pool.intern_opt(targ0)
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "builtin.checked_add") || str_eq(bname, "builtin.checked_sub") || str_eq(bname, "builtin.checked_mul") {
@@ -667,7 +690,24 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         }
         ret_ty = targ0
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "builtin.ptr_cast") {
+        if args_out.len() >= 1 {
+            let a0_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if hir_type_contains_scoped_fn(hir, a0_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
+                hir.diags.error("E0933", node.span,
+                    "cannot cast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(targ0) + "` via `builtin.ptr_cast`")
+            }
+        }
+        ret_ty = targ0
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if is_builtin_ns {
+        if args_out.len() >= 1 && (str_eq(bname, "builtin.to") || str_eq(bname, "builtin.lossy_to") || str_eq(bname, "builtin.truncate")) {
+            let a0_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if hir_type_contains_scoped_fn(hir, a0_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
+                hir.diags.error("E0933", node.span,
+                    "cannot convert `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(targ0) + "` via `" + bname + "`")
+            }
+        }
         ret_ty = targ0
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "ptr.from_addr") || str_eq(bname, "ptr.null_mut") {
@@ -679,6 +719,11 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         ret_ty = if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT { targ0 } else { hir.pool.intern_ptr(targ0, false) }
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if is_atomic {
+        let mut aai: i64 = 1
+        while aai < args_out.len() {
+            hir_check_scoped_fn_escape(hir, args_out.index_get(aai), node.span, "stored via `" + bname + "`")
+            aai += 1
+        }
         if str_eq(bname, "atomic_store_u64") || str_eq(bname, "atomic_store_i64") || str_eq(bname, "atomic_store_u32") ||
            str_eq(bname, "atomic_fence") || str_eq(bname, "atomic_fence_acquire") ||
            str_eq(bname, "atomic_fence_release") || str_eq(bname, "atomic_fence_seq_cst") {
@@ -701,6 +746,9 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     } else if str_eq(bname, "__keel_channel_unpack") {
         ret_ty = if has_targ { targ0 } else { HIR_TID_UNKNOWN }
     } else if str_eq(bname, "__keel_channel_pack") {
+        if args_out.len() >= 1 {
+            hir_check_scoped_fn_escape(hir, args_out.index_get(0), node.span, "packed via `__keel_channel_pack`")
+        }
         ret_ty = HIR_TID_I64
     } else if str_eq(bname, "__keel_channel_needs_drop") {
         ret_ty = HIR_TID_BOOL
@@ -1278,6 +1326,9 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 let dst_ty = ta_vec.index_get(0)
                 if str_eq(mname, "bitcast") {
                     check_builtin_bitcast(hir, ctx, node.span, rty, dst_ty)
+                } else if hir_type_contains_scoped_fn(hir, rty, 0) && !hir_type_contains_scoped_fn(hir, dst_ty, 0) {
+                    hir.diags.error("E0933", node.span,
+                        "cannot convert `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(dst_ty) + "` via `." + mname + "`")
                 }
                 let args_out = DomainVec[u32].with_capacity(1)
                 defer args_out.destroy()
@@ -1507,6 +1558,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if str_eq(mname, "import") && a_len == 1 {
                 let (arg0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
                 let (src_e, st_im) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg0_ast, HIR_NONE)
+                hir_check_scoped_fn_escape(hir, src_e, node.span, "imported across islands via `import`")
                 let mut src_ty = hir.exprs.index_get(hir_i64(src_e)).type_id
                 let mut srow = hir.pool.type_row(src_ty)
                 while srow.kind == HIR_TY_PTR || srow.kind == HIR_TY_PTR_MUT || srow.kind == HIR_TY_REF {
@@ -1534,6 +1586,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         if str_eq(mname, "evacuate") && a_len == 1 {
             let (arg_ast_ev, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
             let (val_e, st_ev) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast_ev, HIR_NONE)
+            hir_check_scoped_fn_escape(hir, val_e, node.span, "evacuated via `evacuate`")
             let val_ty = hir.exprs.index_get(hir_i64(val_e)).type_id
             let ev_args = DomainVec[u32].with_capacity(1)
             defer ev_args.destroy()
@@ -1753,10 +1806,22 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 hir.diags.error("E0202", node.span, "slice prefetch index must be i64")
             }
             if str_eq(prim_bname, "$prim.maybe_uninit_write") && args_out.len() >= 2 {
-                let val_ty = hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id
-                if !hir.pool.types_compatible(rrow.first, val_ty) {
+                let val_e = args_out.index_get(1)
+                let val_ty = hir.exprs.index_get(hir_i64(val_e)).type_id
+                if hir_type_contains_scoped_fn(hir, val_ty, 0) {
+                    hir_check_scoped_fn_escape(hir, val_e, node.span, "written via `MaybeUninit.write`")
+                } else if !hir.pool.types_compatible(rrow.first, val_ty) {
                     hir.diags.error("E0202", node.span, "MaybeUninit.write argument type mismatch")
                 }
+            }
+            if str_eq(prim_bname, "$prim.slice_set") && args_out.len() >= 3 {
+                hir_check_scoped_fn_escape(hir, args_out.index_get(2), node.span, "stored into a slice via `set`")
+            }
+            if str_eq(prim_bname, "$prim.slice_fill") && args_out.len() >= 2 {
+                hir_check_scoped_fn_escape(hir, args_out.index_get(1), node.span, "stored into a slice via `fill`")
+            }
+            if str_eq(prim_bname, "$prim.slice_copy_from_slice") && args_out.len() >= 2 {
+                hir_check_scoped_fn_escape(hir, args_out.index_get(1), node.span, "copied into a slice via `copy_from_slice`")
             }
             let as_ = hir.push_extra_vec(args_out)
             let bsym = hir.pool.intern_sym(prim_bname)
@@ -1967,6 +2032,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
            (ctx.type_by_name.contains("std.mem.MutIsland") || ctx.type_by_name.contains("MutIsland")) {
             let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
             let (e0, st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, HIR_NONE)
+            hir_check_scoped_fn_escape(hir, e0, node.span, "frozen via `freeze`")
             let a0_ty = hir.exprs.index_get(hir_i64(e0)).type_id
             let a0_row = hir.pool.type_row(a0_ty)
             if a0_row.kind == HIR_TY_STRUCT && str_eq(hir.pool.sym_text(a0_row.name_sym), "MutIsland") {
