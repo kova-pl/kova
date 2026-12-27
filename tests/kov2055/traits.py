@@ -24,6 +24,7 @@ def run(command, path, expected=None):
 
 
 run('test', Path('tests/kov2055/relations.kova'))
+run('test', Path('tests/kov2055/hash_generic.kova'))
 with tempfile.TemporaryDirectory() as folder:
     for scalar in ('f32', 'f64'):
         for bound in ('Eq', 'Ord', 'Hash'):
@@ -40,7 +41,7 @@ fn main() -> void {{ requires[{scalar}](0.0 as {scalar}) }}
 import std.cmp.{Eq, PartialEq}
 struct Missing { value: i32 }
 impl Eq for Missing {}
-fn needs_parent[T: PartialEq](value: T) -> void {}
+fn needs_parent[T: Eq](value: T) -> void {}
 fn main() -> void { needs_parent[Missing](Missing { value: 1 }) }
 ''', encoding='utf-8')
     run('check', path, 'PartialEq')
