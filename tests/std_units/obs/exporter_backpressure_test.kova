@@ -21,7 +21,9 @@ import std.obs.exporter.{
 }
 import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
 import std.task.{TaskMgr, monotonic_now_ns}
-import std.time.{Deadline, Duration}
+import std.time.{Deadline, Duration, sleep}
+
+extern "C" fn kova_carrier_yield_once() -> void
 
 @no_suspend
 fn now_u64() -> u64 {
@@ -32,7 +34,9 @@ fn now_u64() -> u64 {
 @no_suspend
 fn busy_wait_ns(duration_ns: u64) -> void {
     let until = now_u64().saturating_add(duration_ns)
-    while now_u64() < until {}
+    while now_u64() < until {
+        unsafe { kova_carrier_yield_once() }
+    }
 }
 
 // ============================================================================
@@ -246,9 +250,12 @@ fn test_isolated_hub_fast_slow_erroring_sinks() {
     // Business emit must NEVER be stalled by the 25ms/batch slow sink (well under 20ms total).
     let emit_total = hub.emit_total_ns()
 
-    // Wait briefly (up to 40ms) for fast sink to drain all 20 events while slow sink is still busy!
-    let wait_until = now_u64().saturating_add(40_000_000)
-    while fast_view.event_count() < 20 && now_u64() < wait_until {}
+    // Wait up to 250ms for fast sink to drain all 20 events while slow sink is still busy.
+    // Sleep between polls so the carrier can schedule the fast sink's worker coroutine.
+    let wait_until = now_u64().saturating_add(250_000_000)
+    while fast_view.event_count() < 20 && now_u64() < wait_until {
+        sleep(Duration.from_micros(250))
+    }
     let fast_count = fast_view.event_count()
 
     // Slow sink has capacity 4 (DropOldest) and takes 25ms/batch, so it dropped events independently
