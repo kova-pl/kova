@@ -95,12 +95,22 @@ pub fn verify_verdict_from_name(name: String) -> i64 {
     if name == "PREMISED" || name == "premised" { return VERIFY_VERDICT_PREMISED }
     if name == "NO_GOALS" || name == "no_goals" { return VERIFY_VERDICT_NO_GOALS }
     if name == "PARTIAL" || name == "partial" { return VERIFY_VERDICT_PARTIAL }
-    if name == "NOT_CHECKED" || name == "not_checked" { return VERIFY_VERDICT_NOT_CHECKED }
+    if name == "NOT_CHECKED" || name == "not_checked" || name == "emitted" || name == "EMITTED" { return VERIFY_VERDICT_NOT_CHECKED }
     if name == "STALE" || name == "stale" { return VERIFY_VERDICT_STALE }
-    if name == "UNKNOWN" || name == "unknown" { return VERIFY_VERDICT_UNKNOWN }
+    if name == "UNKNOWN" || name == "unknown" || name == "unsupported" || name == "UNSUPPORTED" { return VERIFY_VERDICT_UNKNOWN }
     if name == "TIMEOUT" || name == "timeout" { return VERIFY_VERDICT_TIMEOUT }
-    if name == "FAILED" || name == "failed" { return VERIFY_VERDICT_FAILED }
+    if name == "FAILED" || name == "failed" || name == "disproved" || name == "DISPROVED" { return VERIFY_VERDICT_FAILED }
     return VERIFY_VERDICT_INFRA_ERROR
+}
+
+pub fn verify_evidence_class(v: i64) -> String {
+    if v == VERIFY_VERDICT_PROVED { return "proof" }
+    if v == VERIFY_VERDICT_PREMISED { return "premised_proof" }
+    if v == VERIFY_VERDICT_NO_GOALS || v == VERIFY_VERDICT_NOT_CHECKED { return "none" }
+    if v == VERIFY_VERDICT_PARTIAL || v == VERIFY_VERDICT_UNKNOWN || v == VERIFY_VERDICT_TIMEOUT { return "incomplete" }
+    if v == VERIFY_VERDICT_FAILED { return "counterexample" }
+    if v == VERIFY_VERDICT_STALE { return "stale" }
+    return "tool_error"
 }
 
 pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
@@ -120,6 +130,7 @@ pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
 
 pub struct VerifyOptions {
     pub json_output: bool,
+    pub output_format: String,
     pub emit_smt2_dir: String,
     pub emit_facts_path: String,
     pub emit_receipt_path: String,
@@ -1039,6 +1050,138 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.end_object()
     }
     jb.end_array()
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
+pub fn verify_format_agent(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let vname = verify_verdict_name(verdict)
+    let vslug = verify_status_slug(verdict)
+    let ev_class = verify_evidence_class(verdict)
+    let is_proved = verdict == VERIFY_VERDICT_PROVED
+    let is_ok = report.exit_code == VERIFY_EXIT_OK
+    let rdigest = verify_compute_receipt_digest(
+        vname, vslug, report.exit_code,
+        report.functions_checked, report.goals_total, report.goals_proved,
+        report.goals_failed, report.goals_timeout, report.goals_unknown,
+        report.goals_unsupported, report.goals_emitted, report.goals_infra_error,
+        report.skipped_targets.len(), report.trusted_premises.len(), report.builtin_assume_count,
+        report.invalidation.invalidation_digest,
+    )
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.agent.v1")
+    jb.field_str("evidence_schema", "kova.evidence.v1")
+    jb.field_str("verdict", vname)
+    jb.field_str("status", vslug)
+    jb.field_str("evidence_class", ev_class)
+    jb.field_bool("proved", is_proved)
+    jb.field_bool("ok", is_ok)
+    jb.field_i64("exit_code", report.exit_code)
+    jb.field_bool("receipt_fresh", report.receipt_fresh)
+    jb.field_str("invalidation_digest", report.invalidation.invalidation_digest)
+    jb.field_str("receipt_digest", rdigest)
+
+    let mut err_detail = report.error_message
+    if err_detail == "" && report.goals_infra_error > 0 {
+        let mut ei: i64 = 0
+        while ei < report.results.len() {
+            let r = report.results.index_get(ei)
+            ei += 1
+            if r.status == VERIFY_STATUS_SOLVER_ERROR || r.status == VERIFY_STATUS_MISSING_SOLVER {
+                err_detail = if r.error_msg != "" { r.error_msg } else { "solver_error" }
+                break
+            }
+        }
+    }
+    if err_detail != "" {
+        jb.field_str("error", err_detail)
+    }
+
+    jb.begin_field_object("summary")
+    jb.field_i64("functions", report.functions_checked)
+    jb.field_i64("goals_total", report.goals_total)
+    jb.field_i64("goals_proved", report.goals_proved)
+    jb.field_i64("goals_failed", report.goals_failed)
+    jb.field_i64("goals_timeout", report.goals_timeout)
+    jb.field_i64("goals_unknown", report.goals_unknown)
+    jb.field_i64("goals_unsupported", report.goals_unsupported)
+    jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("goals_infra_error", report.goals_infra_error)
+    jb.field_i64("skipped_targets", report.skipped_targets.len())
+    jb.field_i64("trusted_premise_count", report.trusted_premises.len())
+    jb.field_i64("builtin_assume_count", report.builtin_assume_count)
+    jb.end_object()
+
+    jb.begin_field_array("skipped")
+    let mut si: i64 = 0
+    while si < report.skipped_targets.len() {
+        let sk = report.skipped_targets.index_get(si)
+        si += 1
+        jb.begin_object()
+        jb.field_str("function", sk.fn_name)
+        jb.field_str("file", sk.file)
+        jb.field_i64("line", sk.line)
+        jb.field_i64("col", sk.col)
+        jb.field_str("reason", sk.reason)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("counterexamples")
+    let mut ri: i64 = 0
+    while ri < report.results.len() {
+        let r = report.results.index_get(ri)
+        ri += 1
+        if r.status != VERIFY_STATUS_FAILED { continue }
+        jb.begin_object()
+        jb.field_str("function", r.fn_name)
+        jb.field_str("goal", r.goal_name)
+        jb.field_str("file", r.file)
+        jb.field_i64("line", r.line)
+        jb.field_i64("col", r.col)
+        jb.begin_field_array("bindings")
+        let mut ci: i64 = 0
+        while ci < r.counterexample.len() {
+            let b = r.counterexample.index_get(ci)
+            ci += 1
+            jb.begin_object()
+            jb.field_str("name", b.name)
+            jb.field_str("type", b.kova_type)
+            jb.field_str("value", b.value)
+            jb.end_object()
+        }
+        jb.end_array()
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("timeouts")
+    ri = 0
+    while ri < report.results.len() {
+        let r = report.results.index_get(ri)
+        ri += 1
+        if r.status != VERIFY_STATUS_TIMEOUT { continue }
+        jb.begin_object()
+        jb.field_str("function", r.fn_name)
+        jb.field_str("goal", r.goal_name)
+        jb.field_str("file", r.file)
+        jb.field_i64("line", r.line)
+        jb.field_i64("col", r.col)
+        jb.end_object()
+    }
+    jb.end_array()
+
+    jb.begin_field_array("stale_reasons")
+    let mut sri: i64 = 0
+    while sri < report.stale_reasons.len() {
+        jb.elem_str(report.stale_reasons.index_get(sri))
+        sri += 1
+    }
+    jb.end_array()
+
     jb.end_object()
     return jb.finish() + "\n"
 }

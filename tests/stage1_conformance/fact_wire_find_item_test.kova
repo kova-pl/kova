@@ -1,0 +1,101 @@
+package fact_wire_find_item_test
+
+import stage1.hir_facts.fact_contract.{HirFunctionFacts, HirValueFacts, StableItemIdentity}
+import stage1.hir_facts.fact_wire.{
+    BmetaFactItem, BmetaSemanticFacts, bmeta_close_facts,
+    bmeta_query_effects_of_mask, bmeta_query_function_facts,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn make_item(pkg: String, name: String, digest: String, mask: i64, schema: u32) -> BmetaFactItem {
+    return BmetaFactItem {
+        identity: StableItemIdentity {
+            package_path: pkg,
+            item_kind: "fn",
+            canonical_name: name,
+            signature_digest_hex: digest,
+            ir_schema_version: schema,
+        },
+        first_value: 0,
+        value_count: 1,
+        function: HirFunctionFacts {},
+        effects_of_mask: mask,
+    }
+}
+
+fn main() {
+    // Empty facts table returns None.
+    let empty = BmetaSemanticFacts {
+        target: "x86_64-unknown-linux-gnu",
+        fingerprint: "",
+        items: DomainVec[BmetaFactItem].new(),
+        values: DomainVec[HirValueFacts].new(),
+    }
+    let probe_empty = StableItemIdentity {
+        package_path: "demo",
+        item_kind: "fn",
+        canonical_name: "alpha",
+        signature_digest_hex: "0001",
+        ir_schema_version: 1,
+    }
+    assert(bmeta_query_function_facts(empty, probe_empty).is_none())
+    bmeta_close_facts(move empty)
+
+    // Strictly sorted items (by item_kind + "\n" + canonical_name + "\n" + signature_digest_hex).
+    let items = DomainVec[BmetaFactItem].new()
+    items.push(make_item("demo", "alpha", "0001", 11, 1))
+    items.push(make_item("demo", "beta", "0002", 22, 1))
+    items.push(make_item("demo", "gamma", "0003", 33, 1))
+    items.push(make_item("demo", "omega", "0004", 44, 1))
+    items.push(make_item("demo", "zeta", "0005", 55, 1))
+    let values = DomainVec[HirValueFacts].new()
+    values.push(HirValueFacts {})
+
+    let facts = BmetaSemanticFacts {
+        target: "x86_64-unknown-linux-gnu",
+        fingerprint: "",
+        items: items,
+        values: values,
+    }
+
+    // First, middle, and last hits.
+    assert_eq(
+        bmeta_query_effects_of_mask(facts, StableItemIdentity {
+            package_path: "demo", item_kind: "fn", canonical_name: "alpha", signature_digest_hex: "0001", ir_schema_version: 1,
+        }),
+        Some(11),
+    )
+    assert_eq(
+        bmeta_query_effects_of_mask(facts, StableItemIdentity {
+            package_path: "demo", item_kind: "fn", canonical_name: "gamma", signature_digest_hex: "0003", ir_schema_version: 1,
+        }),
+        Some(33),
+    )
+    assert_eq(
+        bmeta_query_effects_of_mask(facts, StableItemIdentity {
+            package_path: "demo", item_kind: "fn", canonical_name: "zeta", signature_digest_hex: "0005", ir_schema_version: 1,
+        }),
+        Some(55),
+    )
+
+    // Absent keys: before first, between items, after last.
+    assert(bmeta_query_effects_of_mask(facts, StableItemIdentity {
+        package_path: "demo", item_kind: "fn", canonical_name: "aaa", signature_digest_hex: "0000", ir_schema_version: 1,
+    }).is_none())
+    assert(bmeta_query_effects_of_mask(facts, StableItemIdentity {
+        package_path: "demo", item_kind: "fn", canonical_name: "delta", signature_digest_hex: "0002", ir_schema_version: 1,
+    }).is_none())
+    assert(bmeta_query_effects_of_mask(facts, StableItemIdentity {
+        package_path: "demo", item_kind: "fn", canonical_name: "zzzz", signature_digest_hex: "9999", ir_schema_version: 1,
+    }).is_none())
+
+    // Key matches sort tuple, but package_path or ir_schema_version differs -> None.
+    assert(bmeta_query_effects_of_mask(facts, StableItemIdentity {
+        package_path: "other_pkg", item_kind: "fn", canonical_name: "gamma", signature_digest_hex: "0003", ir_schema_version: 1,
+    }).is_none())
+    assert(bmeta_query_effects_of_mask(facts, StableItemIdentity {
+        package_path: "demo", item_kind: "fn", canonical_name: "gamma", signature_digest_hex: "0003", ir_schema_version: 2,
+    }).is_none())
+
+    bmeta_close_facts(move facts)
+}

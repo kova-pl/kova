@@ -38,6 +38,9 @@ def fixtures():
     yield 'pointer', PAIR, 'let callback: fn(i64, i64) -> i64 = pair; ', 'callback(b: 1, a: 2)'
     yield 'closure', '', 'let callback = |a: i64, b: i64| -> i64 { a * 100 + b }; ', 'callback(b: 1, a: 2)'
     yield 'fields', 'struct Pair { a: i64, b: i64 }', 'let obj = Pair { b: 1, a: 2 }; ', '(obj.a * 100 + obj.b)'
+    yield 'constructor', 'enum Pair { Values(i64, i64) }', 'let obj = Pair.Values(a: 1, b: 2); ', '0'
+    yield 'default_parameter', 'fn value(a: i64 = 1) -> i64 { return a }', '', 'value()'
+    yield 'type_overload', 'fn value(a: i64) -> i64 { return a }\nfn value(a: bool) -> i64 { return 0 }', '', 'value(1)'
 
 
 def probe(exe, folder, name, definition, setup, expr):
@@ -60,6 +63,8 @@ def probe(exe, folder, name, definition, setup, expr):
         for key in ('file', 'package'):
             diagnostic.pop(key, None)
     target = 'Pair { b: 1, a: 2 }' if name == 'fields' else expr
+    if name == 'constructor':
+        target = 'Pair.Values(a: 1, b: 2)'
     build = run(exe, 'build', path, '-o', binary)
     result = {
         'file': f'{name}/main.kova', 'source': source,

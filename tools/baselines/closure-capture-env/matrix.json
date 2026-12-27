@@ -1,0 +1,205 @@
+{
+  "schema_version": 1,
+  "artifact_id": "closure-capture-env-baseline",
+  "commit": "main-0a3345a8f",
+  "base_commit": "0a3345a8f",
+  "component": "closures-and-function-objects",
+  "baseline_predecessor": {
+    "ticket": "KOV-1896",
+    "artifact": "tools/baselines/closure-capture-escape/matrix.json",
+    "status": "reused"
+  },
+  "targets_checked": [
+    {
+      "target_id": "native",
+      "status": "complete",
+      "reason_code": "NATIVE_PROBE_OBSERVED",
+      "detail": "kova check and kova run on the default toolchain (keel-llvm-sdk on PATH); stdout, diagnostics and exit codes recorded verbatim."
+    },
+    {
+      "target_id": "check",
+      "status": "complete",
+      "reason_code": "CHECK_AND_SURFACE_SCANNED",
+      "detail": "kova check --format=json for every probe plus source scans of the parser, completion, prelude, public exports and query surface."
+    }
+  ],
+  "surfaces": {
+    "keyword_table": {
+      "source": "compiler/kova_syntax_arena.kova:1243",
+      "finding": "There is no reserved-keyword table. `at_kw` is `peek_kind()==TOK_IDENT && str_eq(text, kw)`, so `bind` is an ordinary identifier decided by surrounding grammar.",
+      "new_public_bind": false
+    },
+    "completion_table": {
+      "source": "compiler/driver_lsp_query_nav.kova:1247",
+      "finding": "The closed 54-entry completion keyword/type list does not contain `bind`.",
+      "new_public_bind": false
+    },
+    "query_all_public_bind": {
+      "source": "kova query bind --layer=all --json --schema=3",
+      "finding": "Only pre-existing library members match (std.net.TcpListener.bind, std.net.UdpSocket.bind, std.http.HttpServer.bind, std.obs.logging.task_fields.TaskLogFields.bind, ...). No new keyword, type, card or prelude symbol named `bind`.",
+      "new_public_bind": false
+    },
+    "prelude_declarations": {
+      "source": "compiler/kova_hir_model.kova:1211",
+      "finding": "Known prelude names are Copy/Send/Sync/Drop/Sized and From; there is no `std.prelude.bind`, Bind, or FunctionObject declaration.",
+      "new_public_bind": false
+    },
+    "legacy_migration_message": {
+      "source": "compiler/build_script.kova:24",
+      "finding": "The only remaining `bind` route is the retired-construction migration text `E0920: \\`bind\\` construction is retired; use \\`T { ... }\\``. It is a diagnostic string in the build-script parser, not a language keyword or public symbol.",
+      "new_public_bind": false
+    }
+  },
+  "gaps": [
+    {
+      "id": "gap-unexecuted-once-code",
+      "target_rule": "Ticket requirement: an unexecuted `once` closure must be rejected on this line.",
+      "reason_code": "RECORDED_DIFFERENCE",
+      "detail": "Current compiler rejects the drop at the `cb` binding with E0942 (`once fn` closure `cb` dropped without being invoked). The ticket text names E0709; legacy tests/cli/test_m16_closures.py pins E0709 for the same construct and is an expected failure on main (0a3345a8f). E0709 is currently the `@unique` lost-Drop-owner code, so the difference is code ownership, not missing enforcement.",
+      "ticket_authority": "tests/cli/test_m16_closures.py:239 (expected-failure)."
+    },
+    {
+      "id": "gap-bind-shadow-call-crash",
+      "target_rule": "Ticket requirement: the user identifier `bind` must remain legal.",
+      "reason_code": "RECORDED_DIFFERENCE",
+      "detail": "Declarations and plain reads named `bind` (function, value binding, struct value, qualified path) compile. When a function `bind` is shadowed by a value binding and then invoked (`let bind = 5; bind(5)`), the generated program terminates with a Windows access violation (0xC0000005; signed exit -1073741819, raw child status 3221225477) instead of a diagnostic. A plain `bind(41)` with no shadow runs 42, and `bind(bind(41))` runs 43. This is an open identifier/call-dispatch boundary, recorded as `verdict=DIFF`.",
+      "ticket_authority": "Ticket: user-defined identifier named `bind` must remain legal."
+    },
+    {
+      "id": "gap-legacy-bind-construct-code",
+      "target_rule": "Ticket requirement: legacy `bind[Sealed](...)` construction must migrate to `Sealed { ... }`.",
+      "reason_code": "RECORDED_DIFFERENCE",
+      "detail": "The source route reports E0200 `unresolved identifier `bind`` while the retired build-script parser route reports E0920. Both reject and redirect to `T { ... }`; the diff is the code/atom named in the ticket.",
+      "ticket_authority": "tests/test_bc01.py:437 pins E0920 for the build-script route."
+    },
+    {
+      "id": "gap-write-after-borrow-mvs",
+      "target_rule": "Ticket requirement: a write after a closure borrowed a place must not be silently observed by the closure.",
+      "reason_code": "RECORDED_DIFFERENCE",
+      "detail": "Current build accepts `state.count = 9` after `let read = || ... state ...` and the invoked closure prints the pre-write value (`read 7`). Contracts note that MVS isolates captures by value, so this is recorded as the observed legacy behavior without asserting a rejecting target.",
+      "ticket_authority": "contracts/web/web-portable-profile.v1.md:29 (ClosureValueCapture, MVS)."
+    }
+  ],
+  "cases": [
+    {
+      "id": "implicit_mut",
+      "requirement": "Implicit mutable write in closure",
+      "probe": "tests/cli/closure-capture-env/implicit_mut.kova",
+      "source": "fn main() { let mut tally: i64 = 0; let bump = || { tally += 1 }; bump() }",
+      "current": {"kind": "diagnostic", "code": "E0203", "message": "invoking exclusive `mut` closure `bump` requires a `mut` binding; help: add 'mut' to binding"},
+      "current_observed": {"check_exit": 1, "diagnostics": [{"code": "E0203", "severity": "error", "line": 10, "message": "invoking exclusive `mut` closure `bump` requires a `mut` binding; help: add 'mut' to binding"}]},
+      "target": {"kind": "diagnostic", "code": "E0203", "message": "invoking exclusive `mut` closure requires a `mut` binding"},
+      "reason": "A closure that mutates a capture becomes an exclusive `mut fn`; invoking it from an immutable binding is already rejected. The delta pins this as the current rule and keeps the inference explicit.",
+      "verdict": "MATCH",
+      "evidence": ["tests/cli/test_m16_closures.py (E0203 inline case)", "native check E0203"]
+    },
+    {
+      "id": "write_after_borrow",
+      "requirement": "Write after borrow",
+      "probe": "tests/cli/closure-capture-env/write_after_borrow.kova",
+      "source": "let read = || { println(f\"read {state.count}\") }; state.count = 9; read()",
+      "current": {"kind": "run", "stdout": ["read 7", "drop 9"]},
+      "current_observed": {"check_exit": 0, "run_exit": 0, "diagnostics": [], "stdout": ["read 7", "drop 9"]},
+      "target": {"kind": "run", "stdout": ["read 7", "drop 9"], "detail": "MVS capture isolates the value; the closure keeps the pre-write snapshot and the owner drops the current 9."},
+      "reason": "Records that the compiler accepts the write and the closure observes the captured value, not the later write. No rejecting rule is asserted; the gap names the contract source (MVS ClosureValueCapture).",
+      "verdict": "DIFF",
+      "evidence": ["tools/baselines/closure-capture-env official run", "contracts/web/web-portable-profile.v1.md:29"]
+    },
+    {
+      "id": "readonly_move",
+      "requirement": "Read-only inside `move` closure",
+      "probe": "tests/cli/closure-capture-env/readonly_move.kova",
+      "source": "let state = Counter { count: 71 }; let read = move || { println(f\"read {state.count}\") }; read(); read()",
+      "current": {"kind": "run", "stdout": ["read 71", "read 71"]},
+      "current_observed": {"check_exit": 0, "run_exit": 0, "diagnostics": [], "stdout": ["read 71", "read 71"]},
+      "target": {"kind": "run", "stdout": ["read 71", "read 71"]},
+      "reason": "Ticket 71 established repeated read-only move closures over Copy-only reads. The delta confirms the environment is reused across calls without moving the `@unique` owner twice.",
+      "verdict": "MATCH",
+      "evidence": ["tests/cli/test_m16_closures.py::test_m14_2_repeatable_readonly_unique_move_closure", "native run"]
+    },
+    {
+      "id": "unexecuted_once",
+      "requirement": "Unexecuted `once` closure (E0709)",
+      "probe": "tests/cli/closure-capture-env/unexecuted_once.kova",
+      "source": "let cb: once fn() = move || { t.drop() } (no invocation)",
+      "current": {"kind": "diagnostic", "code": "E0942", "message": "`once fn` closure `cb` dropped without being invoked"},
+      "current_observed": {"check_exit": 1, "diagnostics": [{"code": "E0942", "severity": "error", "line": 9, "message": "`once fn` closure `cb` dropped without being invoked"}]},
+      "target": {"kind": "diagnostic", "code": "E0709", "message": "dropped without being invoked"},
+      "reason": "Ticket names E0709 for the unexecuted-closure rejection; current main rejects with E0942 on the local span. Recorded as a code-ownership difference, not missing enforcement.",
+      "verdict": "DIFF",
+      "evidence": ["tests/cli/test_m16_closures.py:239 (expected-failure in legacy suite)", "compiler/kova_hir_borrow.kova:5112"]
+    },
+    {
+      "id": "retained_callback",
+      "requirement": "Retained/stored callback",
+      "probe": "tests/cli/closure-capture-env/retained_callback.kova",
+      "source": "let store = Holder { cb: move || { println(f\"read {state.count}\") } }; (store.cb)()",
+      "current": {"kind": "run", "stdout": ["read 71"]},
+      "current_observed": {"check_exit": 0, "run_exit": 0, "diagnostics": [], "stdout": ["read 71"]},
+      "target": {"kind": "run", "stdout": ["read 71"]},
+      "reason": "Storing a capturing closure into a shared `fn` field requires moving the environment; the receiver owns it and the call reads the captured value once. Legacy U2 feedback already records the struct-field case as fixed on main.",
+      "verdict": "MATCH",
+      "evidence": ["docs/feedback/kova_w2_ui_bugs_fix.md:32 (KOVA-BUG-3 stored in Option field)", "native run"]
+    },
+    {
+      "id": "retained_callback_plain",
+      "requirement": "Retained/stored callback (non-capturing)",
+      "probe": "tests/cli/closure-capture-env/retained_callback_plain.kova",
+      "source": "let store = Holder { cb: move cb }; (store.cb)(); (store.cb)()",
+      "current": {"kind": "run", "stdout": ["stored", "stored"]},
+      "current_observed": {"check_exit": 0, "run_exit": 0, "diagnostics": [], "stdout": ["stored", "stored"]},
+      "target": {"kind": "run", "stdout": ["stored", "stored"]},
+      "reason": "A non-capturing closure lifts to a shared `fn` and remains repeatable after being stored; the environment has no owned payload to move.",
+      "verdict": "MATCH",
+      "evidence": ["native check and run"]
+    },
+    {
+      "id": "legacy_bind_fn_ident",
+      "requirement": "User-defined identifier named `bind` (must remain legal!)",
+      "probe": "tests/cli/closure-capture-env/legacy_bind_fn_ident.kova",
+      "source": "fn bind(x: i64) -> i64 { ... }; bind(41)",
+      "current": {"kind": "run", "stdout": ["42"]},
+      "current_observed": {"check_exit": 0, "run_exit": 0, "diagnostics": [], "stdout": ["42"]},
+      "target": {"kind": "run", "stdout": ["42"]},
+      "reason": "Only `bind[T](...)` construction is retired; a user function named `bind` is not blocked. The name is not reserved by the parser.",
+      "verdict": "MATCH",
+      "evidence": ["native check and run", "compiler/kova_syntax_arena.kova:1243", "tests/test_bc01.py:437"]
+    },
+    {
+      "id": "user_bind_shadow_call",
+      "requirement": "User-defined identifier named `bind` (must remain legal!)",
+      "probe": "tests/cli/closure-capture-env/user_bind_shadow_call.kova",
+      "source": "fn bind(x: i64) -> i64 { ... }; let bind = 5; println(f\"{bind(bind)}\")",
+      "current": {"kind": "surface", "symbol": "bind", "new_public_bind": false, "detail": "check accepts; run terminates with Windows access violation 0xC0000005 (exit -1073741819)"},
+      "current_observed": {"check_exit": 0, "run_exit": -1073741819, "diagnostics": [], "stdout": [], "stderr": ""},
+      "target": {"kind": "run", "stdout": ["5", "6"], "detail": "shadowed `bind` should reject as a non-callable call"},
+      "reason": "Shadowing a function named `bind` with an i64 then calling the binding is accepted by check but crashes at run. The crash is an open boundary, printed by the suite.",
+      "verdict": "DIFF",
+      "evidence": ["native check exit 0 / run exit -1073741819", "Windows STATUS_ACCESS_VIOLATION = 0xC0000005"]
+    },
+    {
+      "id": "user_bind_fn_value",
+      "requirement": "User-defined identifier named `bind` (must remain legal!)",
+      "probe": "tests/cli/closure-capture-env/user_bind_fn_value.kova",
+      "source": "fn bind(x: i64) -> i64 { ... }; let bind = 5; struct Sealed { value: i64 }",
+      "current": {"kind": "surface", "symbol": "bind", "new_public_bind": false, "detail": "check accepts; run terminates with Windows access violation 0xC0000005 (exit -1073741819)"},
+      "current_observed": {"check_exit": 0, "run_exit": -1073741819, "diagnostics": [], "stdout": [], "stderr": ""},
+      "target": {"kind": "run", "stdout": ["5", "6", "3"]},
+      "reason": "Same shadow-call bug in a mixed function/value/struct probe. Recorded so the exact boundary is auditable, not generalized to legal use of `bind` as a name.",
+      "verdict": "DIFF",
+      "evidence": ["native check exit 0 / run exit -1073741819", "extension: bind(41) alone runs 42"]
+    },
+    {
+      "id": "legacy_bind_construct",
+      "requirement": "Legacy construction migration",
+      "probe": "tests/cli/closure-capture-env/legacy_bind_construct.kova",
+      "source": "let x = bind[Sealed](value: 1)",
+      "current": {"kind": "diagnostic", "code": "E0200", "message": "unresolved identifier `bind`"},
+      "current_observed": {"check_exit": 1, "diagnostics": [{"code": "E0200", "severity": "error", "line": 4, "message": "unresolved identifier `bind`"}]},
+      "target": {"kind": "diagnostic", "code": "E0920", "message": "`bind` construction is retired; use `T { ... }`"},
+      "reason": "Retirement exists but on the build-script parser route with E0920; the ordinary source route reports E0200. Both reject legacy construction. Delta records the code/atom difference so future work does not expose a public `bind`.",
+      "verdict": "DIFF",
+      "evidence": ["tests/test_bc01.py:437 (E0920 build-script route)", "compiler/build_script.kova:24", "native check E0200"]
+    }
+  ]
+}

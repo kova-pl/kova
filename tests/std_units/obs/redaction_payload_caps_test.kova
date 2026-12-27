@@ -1,0 +1,333 @@
+//! KOV-1886 (57): Default Redaction & Payload Caps.
+//!
+//! Verifies across ALL 4 observability paths (console, exporter, capture, and error fallback):
+//! - Synthetic sensitive fields (tokens, secrets, passwords, API keys, JWTs, email/SSN/card PII)
+//!   NEVER leak raw values in default output
+//! - Deeply nested attributes (key paths and JSON values > max depth) are visibly rejected (`[REJECTED:MAX_DEPTH]`)
+//! - Oversized strings are truncated on UTF-8 boundaries with explicit `...[TRUNCATED]` marker
+//! - Unclassified fields take the conservative redaction path (`[REDACTED:UNCLASSIFIED]`)
+//! - Holds unconditionally on the default path even with dynamic probes/control plane disabled
+
+package tests.std_units.obs.redaction_payload_caps_test
+
+import std.bytes.{Bytes}
+import std.err.{ErrorDisplay, ErrorStatus, Report}
+import std.obs.{
+    LogFields as LegacyLogFields, LogLevel as LegacyLogLevel, Logger as LegacyLogger,
+    ReportFailureSink, poll_event, record_failure_at, set_log_manual_polling,
+}
+import std.obs.causal_graph.{ObsEventRecord, ObsSeverity, TaskId}
+import std.obs.exporter.{ObsPipeline}
+import std.obs.logging.fields.{LogFields}
+import std.obs.logging.output.{BinaryLayout, BufferSink, HumanLayout, JsonLayout, LogRecord, LogfmtLayout}
+import std.obs.logging.types.{LogLevel, LogValue}
+import std.obs.redaction.{
+    FieldClassification, OBS_REDACTED_MARKER, OBS_REDACTED_UNCLASSIFIED_MARKER,
+    OBS_REJECTED_DEPTH_MARKER, OBS_TRUNCATED_SUFFIX, RedactionAction,
+    RedactionPolicy, sanitize_attr, sanitize_classified_value, scrub_text_patterns,
+}
+import std.obs.sinks.log_sink.{LogSink}
+import std.obs.sinks.otel_sink.{OtelSink}
+import std.obs.sinks.slice_sink.{SliceSink}
+import std.text.{contains}
+
+struct SecretLeakError {
+    code: String,
+    message: String,
+}
+
+impl ErrorDisplay for SecretLeakError {
+    pub fn error_code(self) -> String { return self.code }
+    pub fn error_message(self) -> String { return self.message }
+}
+
+fn repeat_char(ch: String, count: i64) -> String {
+    let mut buf = Bytes.new()
+    defer buf.drop()
+    let mut i: i64 = 0
+    while i < count {
+        let _ = buf.append_str(ch)
+        i += 1
+    }
+    return buf.to_str() catch { "" }
+}
+
+@test("KOV-1886: exporter and capture paths redact secrets/PII, reject deep nesting, cap oversized strings, and conservatively scrub unclassified fields")
+fn test_redaction_exporter_and_capture_paths() {
+    let json_sink = LogSink.new_json()
+    let json_view = json_sink.clone_handle()
+
+    let pretty_sink = LogSink.new_pretty()
+    let pretty_view = pretty_sink.clone_handle()
+
+    let logfmt_sink = LogSink.new_logfmt()
+    let logfmt_view = logfmt_sink.clone_handle()
+
+    let otel_sink = OtelSink.new("redaction-svc", "0.6.2", "test")
+    let otel_view = otel_sink.clone_handle()
+
+    let slice_sink = SliceSink.new()
+    let slice_view = slice_sink.clone_handle()
+
+    // Default ObsPipeline has RedactionPolicy.default() active out of the box!
+    let mut pipe = ObsPipeline.new(16)
+        .add(json_sink.into_exporter())
+        .add(pretty_sink.into_exporter())
+        .add(logfmt_sink.into_exporter())
+        .add(otel_sink.into_exporter())
+        .add(slice_sink.into_exporter())
+
+    let t = TaskId.from_parts(57, 1)
+    let raw_token = "sk_live_SUPERSECRET9876543210"
+    let raw_bearer = "Bearer mySecretJwtTokenValue999"
+    let raw_email = "alice.private@secretcorp.example"
+    let raw_ssn = "123-45-6789"
+    let raw_unclassified_opaque = "x9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+    let deep_json = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":\"too_deep_secret\"}}}}}"
+    let oversized = "PREFIX_" + repeat_char("Z", 900) + "_TAIL_MUST_NOT_LEAK"
+
+    let rec = ObsEventRecord.log_record(
+        57, ObsSeverity.Error, t, 0x1111, 0x2222, 0x3333,
+        "auth.gateway",
+        "failed with " + raw_bearer + " for " + raw_email + " ssn=" + raw_ssn,
+        1_000_000,
+    ).with_attr_str("api_key", raw_token)
+        .with_attr_str("password", "hunter2_raw_pwd")
+        .with_attr_str("a.b.c.d.e", "deep_key_val")
+        .with_attr_str("nested_blob", deep_json)
+        .with_attr_str("huge_note", oversized)
+        .with_attr_str("custom_unclassified", raw_unclassified_opaque)
+        .with_attr_str("http.method", "POST")
+
+    let _ = pipe.emit(rec)
+    // Capture path (Hindsight freeze with secret in trigger reason!)
+    let _ = pipe.trigger_hindsight_freeze("panic with " + raw_token + " and " + raw_email, 57, t, 2_000_000)
+    assert(pipe.flush_all(3_000_000).is_ok())
+
+    let st = pipe.stats()
+    assert(st.redacted_fields >= 4)
+    assert(st.truncated_payloads >= 1)
+    assert(st.depth_rejected_fields >= 2)
+
+    let surfaces = [
+        json_view.rendered_text(),
+        pretty_view.rendered_text(),
+        logfmt_view.rendered_text(),
+        otel_view.all_payloads_joined(),
+        slice_view.last_capsule(),
+    ]
+    let mut idx: i64 = 0
+    while idx < 5 {
+        let out = surfaces[idx]
+        // ZERO raw secret / PII leakage across EVERY surface!
+        assert(!contains(out, raw_token))
+        assert(!contains(out, "mySecretJwtTokenValue999"))
+        assert(!contains(out, "hunter2_raw_pwd"))
+        assert(!contains(out, raw_email))
+        assert(!contains(out, raw_ssn))
+        assert(!contains(out, raw_unclassified_opaque))
+        assert(!contains(out, "too_deep_secret"))
+        assert(!contains(out, "deep_key_val"))
+        assert(!contains(out, "_TAIL_MUST_NOT_LEAK"))
+        // Visible markers MUST appear!
+        assert(contains(out, OBS_REDACTED_MARKER))
+        assert(contains(out, OBS_REDACTED_UNCLASSIFIED_MARKER))
+        assert(contains(out, OBS_REJECTED_DEPTH_MARKER))
+        assert(contains(out, OBS_TRUNCATED_SUFFIX))
+        // Safe public telemetry field preserved!
+        assert(contains(out, "POST"))
+        idx += 1
+    }
+}
+
+@test("KOV-1886: console layouts (JSON/Human/Logfmt), legacy Logger, and error fallback paths enforce default redaction and payload caps")
+fn test_redaction_console_and_error_fallback_paths() {
+    let raw_secret = "ghp_0123456789abcdef0123456789abcdef"
+    let raw_email = "bob.pii@example.org"
+    let oversized = repeat_char("X", 700) + "_END_MARKER"
+
+    // 1. Console layout paths (`JsonLayout`, `HumanLayout`, `LogfmtLayout`)
+    let mut lf = LogFields.empty()
+    assert(lf.set("authorization", LogValue.Text("Bearer secret_console_tok_123")))
+    assert(lf.set("deep.k1.k2.k3.k4", LogValue.Text("deep_val")))
+    assert(lf.set("big_field", LogValue.Text(oversized)))
+    assert(lf.set("env", LogValue.Text("prod")))
+
+    let sink = BufferSink.new() catch { assert(false); return }
+    defer sink.destroy()
+
+    let mut r1 = LogRecord.new(LogLevel.Warn, "console", 1, "contact " + raw_email + " token=" + raw_secret, move lf)
+    assert(JsonLayout.new().write_record(mut r1, sink.into_sink()).is_ok())
+    let json_console = sink.text() catch { "" }
+    sink.clear()
+
+    assert(HumanLayout.new().write_record(mut r1, sink.into_sink()).is_ok())
+    let human_console = sink.text() catch { "" }
+    sink.clear()
+
+    assert(LogfmtLayout.new().write_record(mut r1, sink.into_sink()).is_ok())
+    let logfmt_console = sink.text() catch { "" }
+    r1.drop()
+
+    let console_outputs = [json_console, human_console, logfmt_console]
+    let mut i: i64 = 0
+    while i < 3 {
+        let txt = console_outputs[i]
+        assert(!contains(txt, "secret_console_tok_123"))
+        assert(!contains(txt, raw_secret))
+        assert(!contains(txt, raw_email))
+        assert(!contains(txt, "deep_val"))
+        assert(!contains(txt, "_END_MARKER"))
+        assert(contains(txt, OBS_REDACTED_MARKER))
+        assert(contains(txt, OBS_REJECTED_DEPTH_MARKER))
+        assert(contains(txt, OBS_TRUNCATED_SUFFIX))
+        assert(contains(txt, "prod"))
+        i += 1
+    }
+
+    // 2. Legacy `std.obs.Logger.log_line` console path
+    let legacy = LegacyLogger.create(LegacyLogLevel.Info)
+    let line = legacy.error_line(
+        "db auth failed password=myRawDbPassword99",
+        LegacyLogFields.empty().str("api_key", raw_secret).str("env", "staging"),
+    )
+    assert(!contains(line, "myRawDbPassword99"))
+    assert(!contains(line, raw_secret))
+    assert(contains(line, OBS_REDACTED_MARKER))
+    assert(contains(line, "staging"))
+
+    // 3. Error fallback path (`record_failure_at` & `ReportFailureSink`)
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let report = Report[SecretLeakError].new(SecretLeakError {
+        code: "AUTH_FAIL",
+        message: "upstream rejected Bearer topSecretErrToken42 for " + raw_email,
+    }).with_status(ErrorStatus.Permanent)
+        .with_field("api_key", raw_secret)
+        .with_field("oversized_ctx", repeat_char("Q", 4500) + "_REPORT_TAIL")
+
+    let mut err_sink = ReportFailureSink.new()
+    let receipt = err_sink.record_at(move report, 57)
+    assert(receipt.admitted)
+
+    let Some(ev) = poll_event() else { assert(false); return }
+    let err_msg = ev.fields.get_str("error_message") ?? ""
+    assert(!contains(err_msg, "topSecretErrToken42"))
+    assert(!contains(err_msg, raw_email))
+    assert(contains(err_msg, OBS_REDACTED_MARKER))
+
+    let reports = err_sink.take_reports()
+    assert_eq(reports.len(), 1)
+    let rjson = reports[0]
+    assert(!contains(rjson, "topSecretErrToken42"))
+    assert(!contains(rjson, raw_secret))
+    assert(!contains(rjson, raw_email))
+    assert(!contains(rjson, "_REPORT_TAIL"))
+    assert(contains(rjson, OBS_REDACTED_MARKER))
+    assert(contains(rjson, OBS_TRUNCATED_SUFFIX))
+}
+
+@test("KOV-1886: explicit FieldClassification and strict_conservative policy enforce conservative path on unclassified fields")
+fn test_unclassified_conservative_path() {
+    let default_pol = RedactionPolicy.default()
+    let strict_pol = RedactionPolicy.strict_conservative()
+
+    // Explicit `FieldClassification.Unclassified` ALWAYS takes conservative redaction under default policy!
+    let unc = sanitize_classified_value("mystery_field", "plain_value", FieldClassification.Unclassified, default_pol)
+    assert(unc.redacted)
+    assert_eq(unc.value, OBS_REDACTED_UNCLASSIFIED_MARKER)
+    let is_unc_action = match unc.action {
+        RedactionAction.RedactedUnclassified => true,
+        _ => false,
+    }
+    assert(is_unc_action)
+
+    // Explicit `FieldClassification.Sensitive` ALWAYS redacts!
+    let sens = sanitize_classified_value("user_note", "hello", FieldClassification.Sensitive, default_pol)
+    assert(sens.redacted)
+    assert_eq(sens.value, OBS_REDACTED_MARKER)
+
+    // Strict conservative policy redacts any untyped non-allowlisted key, while preserving allowlisted keys!
+    let non_allow = sanitize_attr("unclassified_custom", "short_val", strict_pol)
+    assert(non_allow.redacted)
+    assert_eq(non_allow.value, OBS_REDACTED_UNCLASSIFIED_MARKER)
+
+    let allow = sanitize_attr("http.method", "GET", strict_pol)
+    assert(!allow.redacted)
+    assert_eq(allow.value, "GET")
+}
+
+@test("KOV-1886 regressions: Authorization Bearer/Basic, ReportFailureSink sensitive/deep/unclassified fields, and BinaryLayout redaction")
+fn test_redaction_auth_header_report_fields_and_binary_layout() {
+    let pol = RedactionPolicy.default()
+
+    // 1. Authorization: Bearer / Basic headers MUST NOT leak trailing credentials and MUST be idempotent!
+    let (auth_bearer, changed_b) = scrub_text_patterns("Authorization: Bearer rawSecretTok999", pol)
+    assert(changed_b)
+    assert_eq(auth_bearer, "Authorization: [REDACTED]")
+    let (auth_bearer2, changed_b2) = scrub_text_patterns(auth_bearer, pol)
+    assert(!changed_b2)
+    assert_eq(auth_bearer2, "Authorization: [REDACTED]")
+
+    let (auth_basic, changed_basic) = scrub_text_patterns("Authorization: Basic dXNlcjpwYXNz", pol)
+    assert(changed_basic)
+    assert_eq(auth_basic, "Authorization: [REDACTED]")
+
+    // 2. ReportFailureSink MUST redact non-prefixed sensitive fields, deep keys, and unclassified opaque tokens!
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let report = Report[SecretLeakError].new(SecretLeakError {
+        code: "CRED_ERR",
+        message: "Authorization: Bearer rawReportBearer777",
+    }).with_status(ErrorStatus.Permanent)
+        .with_field("password", "hunter2_raw_pwd")
+        .with_field("api_key", "my_custom_raw_key_99")
+        .with_field("a.b.c.d.e", "deep_report_val")
+        .with_field("custom_opaque", "x9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d")
+
+    let mut err_sink = ReportFailureSink.new()
+    assert(err_sink.record_at(move report, 57).admitted)
+    let reports = err_sink.take_reports()
+    assert_eq(reports.len(), 1)
+    let rjson = reports[0]
+    assert(!contains(rjson, "rawReportBearer777"))
+    assert(!contains(rjson, "hunter2_raw_pwd"))
+    assert(!contains(rjson, "my_custom_raw_key_99"))
+    assert(!contains(rjson, "deep_report_val"))
+    assert(!contains(rjson, "x9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"))
+    assert(contains(rjson, OBS_REDACTED_MARKER))
+    assert(contains(rjson, OBS_REJECTED_DEPTH_MARKER))
+    assert(contains(rjson, OBS_REDACTED_UNCLASSIFIED_MARKER))
+
+    // 3. BinaryLayout MUST apply default redaction & payload caps (no raw secret bypass!).
+    let bin_sink = BufferSink.new() catch { assert(false); return }
+    defer bin_sink.destroy()
+    let mut blf = LogFields.empty()
+    assert(blf.set("api_key", LogValue.Text("raw_binary_secret_99")))
+    assert(blf.set("deep.k1.k2.k3.k4", LogValue.Text("raw_binary_deep")))
+    let mut brec = LogRecord.new(LogLevel.Error, "bin.target", 9, "Authorization: Bearer rawBinaryTok888", move blf)
+    assert(BinaryLayout.new().write_record(mut brec, bin_sink.into_sink()).is_ok())
+    brec.drop()
+
+    // Extract ASCII bytes from binary frame to assert zero raw secret leakage and visible markers.
+    let mut ascii_buf = Bytes.new()
+    defer ascii_buf.drop()
+    let mut bi: i64 = 0
+    while bi < bin_sink.len() {
+        let b = bin_sink.at(bi) ?? builtin.truncate[u8](0)
+        if b >= builtin.truncate[u8](32) && b <= builtin.truncate[u8](126) {
+            let _ = ascii_buf.push_byte(b)
+        }
+        bi += 1
+    }
+    let bin_ascii = ascii_buf.to_str() catch { "" }
+    assert(!contains(bin_ascii, "raw_binary_secret_99"))
+    assert(!contains(bin_ascii, "raw_binary_deep"))
+    assert(!contains(bin_ascii, "rawBinaryTok888"))
+    assert(contains(bin_ascii, OBS_REDACTED_MARKER))
+    assert(contains(bin_ascii, OBS_REJECTED_DEPTH_MARKER))
+}

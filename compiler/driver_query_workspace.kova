@@ -1,0 +1,1592 @@
+//! Single-Source Workspace API Surface (`kova inspect api-surface`) and
+//! Incremental Workspace Query Overlay Index (`kova query --workspace`,
+//! `target/.kova/workspace_query.index`).
+//!
+//! Built directly on `#936` (`driver_query_v3.kova`) AST/HIR symbol identity
+//! and the offline `std_query.index` sorted-directory + FNV-1a checksum format
+//! — zero second Query schema and zero fragile regex scraping.
+package kova_stage1
+
+import runtime_abi
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write}
+import host_platform.{hps_absolute, hps_create_directory, hps_real, hps_regular, driver_tool_read, driver_tool_write}
+import host_project_build
+import std.sys.workspace.{WorkspaceManifest, ModKovaManifest, parse_mod_kova}
+import std.sys.workspace.governance.{workspace_path_excluded, workspace_path_segments, workspace_relative_path, workspace_segment_matches}
+import kova_query_model.{QueryDb, query_hash_blake3_hex}
+import kova_query_scan.{
+    scan_load_package_graph_into_db, scan_load_workspace_packages_into_db,
+    scan_package_imports_detailed, scan_normalize_path, scan_file_exists,
+    scan_dir_exists, scan_path_join, scan_path_dirname,
+}
+import driver_query_v3.{
+    QUERY_V3_SCHEMA_ID, Qv3SurfaceItem,
+    driver_query_v3_hydrate_sysroot, driver_query_v3_extract_pkg_surface,
+    driver_query_v3_encode_items_envelope,
+}
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{
+    byte_address, contains, copy_string, ends_with, find_byte_offset,
+    parse_i64, replace_all, split_vec, starts_with, to_lower, trim,
+}
+
+const WS_API_SURFACE_SCHEMA: String = "kova.api-surface.v1"
+const WS_INDEX_REL_PATH: String = "target/.kova/workspace_query.index"
+
+// ── String & Filesystem Helpers ───────────────────────────────────────────────
+
+fn ws_str_less(a: String, b: String) -> bool {
+    let na = str_len(a)
+    let nb = str_len(b)
+    let lim = if na < nb { na } else { nb }
+    let mut i: i64 = 0
+    while i < lim {
+        let ca = str_at(a, i)
+        let cb = str_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return na < nb
+}
+
+fn ws_sort_strings(mut v: Vec[String]) -> void {
+    v.sort_by(|a: String, b: String| { return ws_str_less(a, b) })
+}
+
+fn ws_push_unique(mut v: Vec[String], item: String) -> void {
+    if str_eq(item, "") { return }
+    for existing in v.as_slice() {
+        if str_eq(existing, item) { return }
+    }
+    v.push(item)
+}
+
+fn ws_list_dir_names(path: String) -> Result[Vec[String], String] {
+    let mut names = Vec[String].new()
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 { return Err("cannot enumerate " + path) }
+    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status < 0 { return Err("cannot enumerate " + path) }
+        if status == 0 { break }
+        if name != "." && name != ".." { names.push(name) }
+    }
+    names.sort_by(|a: String, b: String| { return ws_str_less(a, b) })
+    return Ok(move names)
+}
+
+fn ws_normalize_slashes(path: String) -> String {
+    return replace_all(path, "\\", "/")
+}
+
+fn ws_rel_path(root: String, abs_path: String) -> String {
+    let r = ws_normalize_slashes(root)
+    let p = ws_normalize_slashes(abs_path)
+    if str_eq(r, "") { return p }
+    let prefix = if ends_with(r, "/") { r } else { r + "/" }
+    if starts_with(p, prefix) {
+        return str_slice(p, str_len(prefix), str_len(p))
+    }
+    return p
+}
+
+fn ws_skip_dir_name(name: String) -> bool {
+    return str_eq(name, ".git") || str_eq(name, "target") ||
+        str_eq(name, ".kova-cache") || str_eq(name, "kova-out") ||
+        str_eq(name, "build") || str_eq(name, "node_modules") ||
+        starts_with(name, ".")
+}
+
+fn ws_collect_kova_files_rec(ws_root: String, exclude: []String, dir: String, depth: i64, mut out: Vec[String]) -> void {
+    if depth > 64 || !scan_dir_exists(dir) { return }
+    let names = ws_list_dir_names(dir) catch { return }
+    for name in names.as_slice() {
+        let child = scan_normalize_path(scan_path_join(dir, name))
+        if scan_dir_exists(child) {
+            if ws_skip_dir_name(name) { continue }
+            if exclude.len() > 0 {
+                if let Some(rel) = workspace_relative_path(ws_root, child) {
+                    if workspace_path_excluded(exclude, rel) { continue }
+                }
+            }
+            // Do not crawl into nested package roots when walking from an ancestor directory;
+            // included workspace members are visited from their own entries in member_dirs.
+            if scan_file_exists(scan_path_join(child, "mod.kova")) { continue }
+            ws_collect_kova_files_rec(ws_root, exclude, child, depth + 1, mut out)
+        } else if ends_with(name, ".kova") && !str_eq(name, "mod.kova") && !ends_with(name, "_test.kova") {
+            out.push(child)
+        }
+    }
+}
+
+fn ws_leaf_segment(dotted: String) -> String {
+    let n = str_len(dotted)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(dotted, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot >= 0 && last_dot + 1 < n {
+        return str_slice(dotted, last_dot + 1, n)
+    }
+    return dotted
+}
+
+fn ws_is_ident_cont(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn ws_split_keywords(text: String, mut out: Vec[String]) -> void {
+    let n = str_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        while i < n && !ws_is_ident_cont(str_at(text, i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && ws_is_ident_cont(str_at(text, i)) { i += 1 }
+        let word = str_slice(text, start, i)
+        let wl = to_lower(word)
+        if str_len(wl) >= 2 { ws_push_unique(mut out, wl) }
+        // Split snake_case and CamelCase sub-tokens for recall.
+        let wn = str_len(word)
+        let mut seg_start: i64 = 0
+        let mut k: i64 = 0
+        while k <= wn {
+            let at_end = k == wn
+            let ch = if at_end { 95 } else { str_at(word, k) }
+            let is_split = at_end || ch == 95 || (k > seg_start && ch >= 65 && ch <= 90 && str_at(word, k - 1) >= 97 && str_at(word, k - 1) <= 122)
+            if is_split {
+                if k > seg_start {
+                    let sub = to_lower(str_slice(word, seg_start, k))
+                    if str_len(sub) >= 2 { ws_push_unique(mut out, sub) }
+                }
+                seg_start = if ch == 95 { k + 1 } else { k }
+            }
+            k += 1
+        }
+    }
+}
+
+// ── Workspace Discovery & Manifest Inventory ──────────────────────────────────
+
+struct WsSourceFile {
+    abs_path: String,
+    rel_path: String,
+    pkg_name: String,
+    size: i64,
+    digest: String,
+    imports_csv: String,
+}
+
+struct WsPkgInfo {
+    package_name: String,
+    files_digest: String,
+    deps_csv: String,
+    entry_files_csv: String,
+}
+
+struct WsLayout {
+    workspace_root: String,
+    is_single_file: bool,
+    single_file_path: String,
+    manifest_digest: String,
+    search_dirs: Vec[String],
+    files: Vec[WsSourceFile],
+    packages: Vec[WsPkgInfo],
+}
+
+fn ws_resolve_dir_arg(target: String) -> String {
+    let raw = if str_eq(trim(target), "") { "." } else { trim(target) }
+    let real = hps_real(raw)
+    if !str_eq(real, "") { return scan_normalize_path(real) }
+    return scan_normalize_path(hps_absolute(raw))
+}
+
+fn ws_parse_workspace_doc(root: String) -> Option[(ModKovaManifest, bool)] {
+    let modern = scan_path_join(root, "mod.kova")
+    if scan_file_exists(modern) {
+        let src = driver_tool_read(modern) catch { return None }
+        let parsed = parse_mod_kova(src) catch { return None }
+        if parsed.workspace.is_some() { return Some((parsed, true)) }
+        if parsed.package.is_some() { return Some((parsed, false)) }
+    }
+    let separate = scan_path_join(root, "kova.work")
+    if scan_file_exists(separate) {
+        let src = driver_tool_read(separate) catch { return None }
+        let parsed = parse_mod_kova(src) catch {
+            parse_mod_kova("Workspace " + src) catch { return None }
+        }
+        if parsed.workspace.is_some() { return Some((parsed, true)) }
+    }
+    return None
+}
+
+fn ws_expand_member_pattern(ws_root: String, exclude: []String, dir: String, segs: []String, index: i64, depth: i64, mut out: Vec[String]) -> void {
+    if depth > 64 { return }
+    let canon = scan_normalize_path(dir)
+    let Some(rel) = workspace_relative_path(ws_root, canon) else { return }
+    if workspace_path_excluded(exclude, rel) { return }
+    if index == segs.len() {
+        if scan_file_exists(scan_path_join(canon, "mod.kova")) {
+            ws_push_unique(mut out, canon)
+        }
+        return
+    }
+    let part = segs[index]
+    let recursive = str_eq(part, "**")
+    if !contains(part, "*") {
+        ws_expand_member_pattern(ws_root, exclude, scan_path_join(canon, part), segs, index + 1, depth + 1, mut out)
+        return
+    }
+    if recursive {
+        ws_expand_member_pattern(ws_root, exclude, canon, segs, index + 1, depth, mut out)
+    }
+    let names = ws_list_dir_names(canon) catch { return }
+    for name in names.as_slice() {
+        if recursive && ws_skip_dir_name(name) { continue }
+        let child = scan_path_join(canon, name)
+        if (recursive || workspace_segment_matches(part, name)) && scan_dir_exists(child) {
+            ws_expand_member_pattern(ws_root, exclude, child, segs, if recursive { index } else { index + 1 }, depth + 1, mut out)
+        }
+    }
+}
+
+fn ws_collect_workspace_members(ws_root: String, w: WorkspaceManifest, mut out: Vec[String]) -> void {
+    for pat in w.members.as_slice() {
+        let segs = workspace_path_segments(pat)
+        ws_expand_member_pattern(ws_root, w.exclude.as_slice(), ws_root, segs.as_slice(), 0, 0, mut out)
+    }
+}
+
+fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
+    let resolved = ws_resolve_dir_arg(target_input)
+    if !scan_dir_exists(resolved) && !scan_file_exists(resolved) {
+        return Err("workspace path does not exist: " + target_input)
+    }
+    if scan_file_exists(resolved) && ends_with(resolved, ".kova") && !str_eq(host_path_basename(resolved), "mod.kova") {
+        let dir = scan_path_dirname(resolved)
+        let content = driver_tool_read(resolved)?
+        let hdr = scan_package_imports_detailed(content)
+        let pkg = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { "main" })
+        hdr.destroy()
+        let digest = query_hash_blake3_hex(content)
+        let mut sdirs = Vec[String].with_capacity(2)
+        sdirs.push(dir)
+        let mut files = Vec[WsSourceFile].with_capacity(1)
+        files.push(WsSourceFile {
+            abs_path: resolved,
+            rel_path: host_path_basename(resolved),
+            pkg_name: pkg,
+            size: str_len(content),
+            digest: digest,
+            imports_csv: "",
+        })
+        let mut pkgs = Vec[WsPkgInfo].with_capacity(1)
+        pkgs.push(WsPkgInfo {
+            package_name: pkg,
+            files_digest: digest,
+            deps_csv: "",
+            entry_files_csv: resolved,
+        })
+        return Ok(WsLayout {
+            workspace_root: dir,
+            is_single_file: true,
+            single_file_path: resolved,
+            manifest_digest: "",
+            search_dirs: move sdirs,
+            files: move files,
+            packages: move pkgs,
+        })
+    }
+
+    let start_dir = if scan_dir_exists(resolved) { resolved } else { scan_path_dirname(resolved) }
+    if !scan_dir_exists(start_dir) {
+        return Err("workspace path does not exist: " + target_input)
+    }
+
+    let mut ws_root = start_dir
+    let mut member_dirs = Vec[String].with_capacity(8)
+    let mut manifest_paths = Vec[String].with_capacity(8)
+    let mut ws_exclude = Vec[String].with_capacity(4)
+    let mut found_ws = false
+    let mut nearest_pkg_root = ""
+
+    // Walk up from start_dir looking for an enclosing Workspace manifest (mod.kova or kova.work).
+    let mut cur = start_dir
+    let mut up_depth: i64 = 0
+    while up_depth < 64 {
+        up_depth += 1
+        if let Some((doc, is_ws)) = ws_parse_workspace_doc(cur) {
+            if is_ws {
+                if let Some(w) = doc.workspace {
+                    let mut cand_members = Vec[String].with_capacity(8)
+                    ws_collect_workspace_members(cur, w, mut cand_members)
+                    let mut encloses = str_eq(cur, start_dir)
+                    if !encloses {
+                        for m in cand_members.as_slice() {
+                            if str_eq(m, start_dir) || starts_with(start_dir, m + "/") {
+                                encloses = true
+                                break
+                            }
+                        }
+                    }
+                    if encloses {
+                        found_ws = true
+                        ws_root = scan_normalize_path(cur)
+                        for ex in w.exclude.as_slice() {
+                            ws_push_unique(mut ws_exclude, ex)
+                        }
+                        for m in cand_members.as_slice() {
+                            ws_push_unique(mut member_dirs, m)
+                        }
+                        if doc.package.is_some() {
+                            ws_push_unique(mut member_dirs, ws_root)
+                        }
+                        let root_mod = scan_path_join(ws_root, "mod.kova")
+                        if scan_file_exists(root_mod) { ws_push_unique(mut manifest_paths, scan_normalize_path(root_mod)) }
+                        let root_work = scan_path_join(ws_root, "kova.work")
+                        if scan_file_exists(root_work) { ws_push_unique(mut manifest_paths, scan_normalize_path(root_work)) }
+                        break
+                    }
+                }
+            } else if str_eq(nearest_pkg_root, "") {
+                nearest_pkg_root = scan_normalize_path(cur)
+            }
+        }
+        let parent = scan_path_dirname(cur)
+        if str_eq(parent, cur) || str_eq(parent, "") { break }
+        cur = parent
+    }
+
+    if !found_ws {
+        if !str_eq(nearest_pkg_root, "") {
+            ws_root = nearest_pkg_root
+            let mfile = scan_path_join(ws_root, "mod.kova")
+            if scan_file_exists(mfile) { ws_push_unique(mut manifest_paths, scan_normalize_path(mfile)) }
+        }
+        ws_push_unique(mut member_dirs, ws_root)
+    }
+
+    if member_dirs.len() == 0 {
+        ws_push_unique(mut member_dirs, ws_root)
+    }
+    ws_sort_strings(mut member_dirs)
+
+    let mut search_dirs = Vec[String].with_capacity(member_dirs.len() * 2 + 2)
+    let mut raw_files = Vec[String].with_capacity(32)
+    for mdir in member_dirs.as_slice() {
+        let mmod = scan_path_join(mdir, "mod.kova")
+        if scan_file_exists(mmod) { ws_push_unique(mut manifest_paths, scan_normalize_path(mmod)) }
+        let msrc = scan_path_join(mdir, "src")
+        if scan_dir_exists(msrc) { ws_push_unique(mut search_dirs, scan_normalize_path(msrc)) }
+        ws_push_unique(mut search_dirs, mdir)
+        ws_collect_kova_files_rec(ws_root, ws_exclude.as_slice(), mdir, 0, mut raw_files)
+    }
+    ws_push_unique(mut search_dirs, ws_root)
+    ws_sort_strings(mut manifest_paths)
+    ws_sort_strings(mut raw_files)
+
+    // Deduplicate raw_files deterministically.
+    let mut unique_files = Vec[String].with_capacity(raw_files.len())
+    for rf in raw_files.as_slice() { ws_push_unique(mut unique_files, rf) }
+
+    // Compute manifest digest over sorted manifest paths & contents.
+    let mbuf = buf_new()
+    defer { unsafe { keel_buf_free(mbuf) } }
+    for mp in manifest_paths.as_slice() {
+        let content = driver_tool_read(mp) catch { "" }
+        let rel_mp = ws_rel_path(ws_root, mp)
+        buf_push_str(mbuf, i64_text(str_len(rel_mp)) + ":" + rel_mp + ":" + i64_text(str_len(content)) + ":")
+        buf_push_str(mbuf, content)
+        buf_push_byte(mbuf, 10)
+    }
+    let manifest_digest = query_hash_blake3_hex(copy_string(buf_as_str(mbuf)))
+
+    // Scan each workspace .kova file for its declared package, BLAKE3 digest, and imports.
+    let mut files = Vec[WsSourceFile].with_capacity(unique_files.len())
+    let mut pkg_name_list = Vec[String].with_capacity(16)
+    let mut pkg_seen = HashMap[String, bool].new()
+    for fpath in unique_files.as_slice() {
+        let content = driver_tool_read(fpath) catch { continue }
+        let hdr = scan_package_imports_detailed(content)
+        let pkg = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { "main" })
+        let mut imps = Vec[String].with_capacity(hdr.imports.len())
+        let mut ii: i64 = 0
+        while ii < hdr.imports.len() {
+            ws_push_unique(mut imps, copy_string(hdr.imports.index_get(ii).path))
+            ii += 1
+        }
+        hdr.destroy()
+        ws_sort_strings(mut imps)
+        let ib = buf_new()
+        for k in 0..imps.len() {
+            if k > 0 { buf_push_byte(ib, 44) }
+            buf_push_str(ib, imps.as_slice()[k])
+        }
+        let imports_csv = copy_string(buf_as_str(ib))
+        unsafe { keel_buf_free(ib) }
+        let digest = query_hash_blake3_hex(content)
+        let rel = ws_rel_path(ws_root, fpath)
+        files.push(WsSourceFile {
+            abs_path: fpath,
+            rel_path: rel,
+            pkg_name: pkg,
+            size: str_len(content),
+            digest: digest,
+            imports_csv: imports_csv,
+        })
+        if !pkg_seen.contains(pkg) {
+            let _ = pkg_seen.insert(pkg, true)
+            pkg_name_list.push(pkg)
+        }
+    }
+    ws_sort_strings(mut pkg_name_list)
+
+    // Map leaf aliases for workspace packages to resolve intra-workspace dep edges.
+    let mut leaf_to_pkg = HashMap[String, String].new()
+    let mut leaf_ambig = HashMap[String, bool].new()
+    for pn in pkg_name_list.as_slice() {
+        let leaf = ws_leaf_segment(pn)
+        if leaf_to_pkg.contains(leaf) {
+            let _ = leaf_ambig.insert(leaf, true)
+        } else {
+            let _ = leaf_to_pkg.insert(leaf, pn)
+        }
+    }
+
+    let mut packages = Vec[WsPkgInfo].with_capacity(pkg_name_list.len())
+    for pn in pkg_name_list.as_slice() {
+        let dbuf = buf_new()
+        let fbuf = buf_new()
+        let mut dep_list = Vec[String].with_capacity(8)
+        let mut fcount: i64 = 0
+        for sf in files.as_slice() {
+            if !str_eq(sf.pkg_name, pn) { continue }
+            buf_push_str(dbuf, sf.rel_path)
+            buf_push_byte(dbuf, 58)
+            buf_push_str(dbuf, i64_text(sf.size))
+            buf_push_byte(dbuf, 58)
+            buf_push_str(dbuf, sf.digest)
+            buf_push_byte(dbuf, 10)
+            if fcount > 0 { buf_push_byte(fbuf, 10) }
+            buf_push_str(fbuf, sf.abs_path)
+            fcount += 1
+            if !str_eq(sf.imports_csv, "") {
+                let parts = split_vec(sf.imports_csv, ",")
+                for imp in parts.as_slice() {
+                    if str_eq(imp, "") { continue }
+                    if pkg_seen.contains(imp) && !str_eq(imp, pn) {
+                        ws_push_unique(mut dep_list, imp)
+                    } else if !leaf_ambig.contains(imp) {
+                        if let Some(lp) = leaf_to_pkg.get(imp) {
+                            if !str_eq(lp[0], pn) { ws_push_unique(mut dep_list, lp[0]) }
+                        }
+                    }
+                }
+            }
+        }
+        let files_digest = query_hash_blake3_hex(copy_string(buf_as_str(dbuf)))
+        let entry_files_csv = copy_string(buf_as_str(fbuf))
+        unsafe { keel_buf_free(dbuf) }
+        unsafe { keel_buf_free(fbuf) }
+        ws_sort_strings(mut dep_list)
+        let depb = buf_new()
+        for di in 0..dep_list.len() {
+            if di > 0 { buf_push_byte(depb, 44) }
+            buf_push_str(depb, dep_list.as_slice()[di])
+        }
+        let deps_csv = copy_string(buf_as_str(depb))
+        unsafe { keel_buf_free(depb) }
+        packages.push(WsPkgInfo {
+            package_name: pn,
+            files_digest: files_digest,
+            deps_csv: deps_csv,
+            entry_files_csv: entry_files_csv,
+        })
+    }
+
+    return Ok(WsLayout {
+        workspace_root: ws_root,
+        is_single_file: false,
+        single_file_path: "",
+        manifest_digest: manifest_digest,
+        search_dirs: move search_dirs,
+        files: move files,
+        packages: move packages,
+    })
+}
+
+// ── Single-Source AST/HIR Surface Extraction ──────────────────────────────────
+
+fn ws_surface_item_less(a: Qv3SurfaceItem, b: Qv3SurfaceItem) -> bool {
+    if !str_eq(a.package_name, b.package_name) { return ws_str_less(a.package_name, b.package_name) }
+    if !str_eq(a.symbol, b.symbol) { return ws_str_less(a.symbol, b.symbol) }
+    if !str_eq(a.kind, b.kind) { return ws_str_less(a.kind, b.kind) }
+    if !str_eq(a.file, b.file) { return ws_str_less(a.file, b.file) }
+    return a.line < b.line
+}
+
+fn ws_rewrite_item_json_file(raw_json: String, rel_file: String) -> String {
+    let c = JsonCursor.create(raw_json)
+    c.expect_object_start() catch { return raw_json }
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    while true {
+        let next = c.next_object_field() catch { return raw_json }
+        let Some(k) = next else { break }
+        if str_eq(k, "file") {
+            c.skip_value() catch { return raw_json }
+            b.field_str("file", rel_file)
+        } else {
+            let rv = c.read_raw_value() catch { return raw_json }
+            b.field_raw(k, rv)
+        }
+    }
+    b.end_object()
+    return b.finish()
+}
+
+fn ws_normalize_item_file(ws_root: String, item: Qv3SurfaceItem) -> Qv3SurfaceItem {
+    let rel = ws_rel_path(ws_root, item.file)
+    let norm_json = ws_rewrite_item_json_file(item.item_json, rel)
+    return Qv3SurfaceItem {
+        symbol: item.symbol,
+        canonical_symbol: item.canonical_symbol,
+        reexport_of: item.reexport_of,
+        name: item.name,
+        owner: item.owner,
+        trait_name: item.trait_name,
+        kind: item.kind,
+        package_name: item.package_name,
+        visibility: item.visibility,
+        signature: item.signature,
+        file: rel,
+        line: item.line,
+        import_line: item.import_line,
+        ownership_kind: item.ownership_kind,
+        data_movement: item.data_movement,
+        failure_mode: item.failure_mode,
+        is_unique: item.is_unique,
+        destructor: item.destructor,
+        layer: item.layer,
+        source_digest: item.source_digest,
+        item_json: norm_json,
+    }
+}
+
+fn ws_extract_packages_surface(
+    layout: WsLayout,
+    target_pkgs: []String,
+    include_private: bool,
+    compiler_exe: String,
+) -> Result[Vec[Qv3SurfaceItem], String] {
+    let mut items = Vec[Qv3SurfaceItem].with_capacity(32)
+    if layout.is_single_file {
+        let db = QueryDb.new()
+        driver_query_v3_hydrate_sysroot(db, compiler_exe)
+        let entry_pid = scan_load_package_graph_into_db(db, layout.single_file_path, compiler_exe, driver_tool_read) catch e {
+            db.destroy()
+            return Err(e)
+        }
+        driver_query_v3_extract_pkg_surface(db, entry_pid, include_private, mut items)
+        db.destroy()
+    } else {
+        let mut want = HashMap[String, bool].new()
+        let filter_active = target_pkgs.len() > 0
+        for tp in target_pkgs { let _ = want.insert(tp, true) }
+
+        // Collect all files needed to compile target packages (target pkgs + their transitive workspace deps).
+        let mut need_pkgs = HashMap[String, bool].new()
+        if filter_active {
+            for tp in target_pkgs { let _ = need_pkgs.insert(tp, true) }
+            let mut changed = true
+            while changed {
+                changed = false
+                for p in layout.packages.as_slice() {
+                    if !need_pkgs.contains(p.package_name) { continue }
+                    if str_eq(p.deps_csv, "") { continue }
+                    let deps = split_vec(p.deps_csv, ",")
+                    for d in deps.as_slice() {
+                        if !str_eq(d, "") && !need_pkgs.contains(d) {
+                            let _ = need_pkgs.insert(d, true)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        let mut entry_files = Vec[String].with_capacity(layout.files.len())
+        for sf in layout.files.as_slice() {
+            if !filter_active || need_pkgs.contains(sf.pkg_name) {
+                entry_files.push(sf.abs_path)
+            }
+        }
+        if entry_files.len() == 0 {
+            return Ok(move items)
+        }
+        let db = QueryDb.new()
+        driver_query_v3_hydrate_sysroot(db, compiler_exe)
+        let ws_pids = scan_load_workspace_packages_into_db(
+            db, layout.workspace_root, entry_files.as_slice(),
+            layout.search_dirs.as_slice(), compiler_exe, driver_tool_read,
+        ) catch e {
+            db.destroy()
+            return Err(e)
+        }
+        for pid in ws_pids.as_slice() {
+            let pidx = qdb_i64(pid)
+            if pidx < 0 || pidx >= db.pkgs.len() { continue }
+            let raw_pname = db.pkgs.index_get(pidx).pkg_name
+            let pname = if str_eq(raw_pname, "") { "main" } else { raw_pname }
+            if filter_active && !want.contains(pname) { continue }
+            driver_query_v3_extract_pkg_surface(db, pid, include_private, mut items)
+        }
+        db.destroy()
+    }
+
+    let mut normalized = Vec[Qv3SurfaceItem].with_capacity(items.len())
+    for item in items.as_slice() {
+        normalized.push(ws_normalize_item_file(layout.workspace_root, item))
+    }
+    normalized.sort_by(|a: Qv3SurfaceItem, b: Qv3SurfaceItem| { return ws_surface_item_less(a, b) })
+    return Ok(move normalized)
+}
+
+// ── CLI: `kova inspect api-surface` ───────────────────────────────────────────
+
+pub const INSPECT_API_SURFACE_USAGE: String = "Usage: kova inspect api-surface [file.kova|dir] [--json|--format=json|text] [--package <pkg>] [--include-private]\n"
+
+pub fn driver_inspect_api_surface_cli(
+    args: []String,
+    compiler_exe: String,
+    out: fn(String) -> bool,
+    err: fn(String) -> bool,
+) -> i64 {
+    let mut target = "."
+    let mut target_set = false
+    let mut json_mode = false
+    let mut pkg_filter = ""
+    let mut include_private = false
+    let mut i: i64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            return driver_write(INSPECT_API_SURFACE_USAGE, out, DRIVER_SUCCESS)
+        }
+        if str_eq(arg, "--json") || str_eq(arg, "--format=json") {
+            json_mode = true
+            continue
+        }
+        if str_eq(arg, "--format=text") {
+            json_mode = false
+            continue
+        }
+        if str_eq(arg, "--include-private") {
+            include_private = true
+            continue
+        }
+        if str_eq(arg, "--package") || str_eq(arg, "-p") {
+            if i >= args.len() {
+                return driver_write("kova inspect api-surface: missing value for " + arg + "\n", err, DRIVER_USAGE)
+            }
+            pkg_filter = trim(args[i])
+            i += 1
+            if str_eq(pkg_filter, "") {
+                return driver_write("kova inspect api-surface: empty package filter\n", err, DRIVER_USAGE)
+            }
+            continue
+        }
+        if starts_with(arg, "--package=") {
+            pkg_filter = trim(str_slice(arg, 10, str_len(arg)))
+            if str_eq(pkg_filter, "") {
+                return driver_write("kova inspect api-surface: empty package filter\n", err, DRIVER_USAGE)
+            }
+            continue
+        }
+        if starts_with(arg, "--format=") {
+            return driver_write("kova inspect api-surface: unsupported format " + arg + "\n", err, DRIVER_USAGE)
+        }
+        if starts_with(arg, "-") {
+            return driver_write("kova inspect api-surface: unknown option " + arg + "\n", err, DRIVER_USAGE)
+        }
+        if target_set {
+            return driver_write("kova inspect api-surface: expected at most one target path\n", err, DRIVER_USAGE)
+        }
+        target = arg
+        target_set = true
+    }
+
+    let layout = ws_discover_layout(target) catch e {
+        return driver_write("kova inspect api-surface: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let mut filter_pkgs = Vec[String].with_capacity(1)
+    if !str_eq(pkg_filter, "") { filter_pkgs.push(pkg_filter) }
+    let items = ws_extract_packages_surface(layout, filter_pkgs.as_slice(), include_private, compiler_exe) catch e {
+        return driver_write("kova inspect api-surface: " + e + "\n", err, DRIVER_FAILURE)
+    }
+
+    if json_mode {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", WS_API_SURFACE_SCHEMA)
+        b.field_i64("schema_version", 1)
+        b.field_str("query_schema", QUERY_V3_SCHEMA_ID)
+        b.field_str("workspace_root", ws_normalize_slashes(layout.workspace_root))
+        b.begin_field_array("packages")
+        for p in layout.packages.as_slice() {
+            if !str_eq(pkg_filter, "") && !str_eq(p.package_name, pkg_filter) { continue }
+            let mut count: i64 = 0
+            for item in items.as_slice() {
+                if str_eq(item.package_name, p.package_name) { count += 1 }
+            }
+            b.begin_object()
+            b.field_str("package", p.package_name)
+            b.field_i64("symbol_count", count)
+            b.field_str("files_digest", p.files_digest)
+            b.begin_field_array("files")
+            for sf in layout.files.as_slice() {
+                if str_eq(sf.pkg_name, p.package_name) { b.elem_str(sf.rel_path) }
+            }
+            b.end_array()
+            b.end_object()
+        }
+        b.end_array()
+        b.begin_field_array("symbols")
+        for item in items.as_slice() {
+            b.begin_object()
+            b.field_str("symbol", item.symbol)
+            b.field_str("canonical_symbol", item.canonical_symbol)
+            if !str_eq(item.reexport_of, "") {
+                b.field_str("reexport_of", item.reexport_of)
+            } else {
+                b.field_null("reexport_of")
+            }
+            b.field_str("name", item.name)
+            if !str_eq(item.owner, "") { b.field_str("owner", item.owner) } else { b.field_null("owner") }
+            if !str_eq(item.trait_name, "") { b.field_str("trait", item.trait_name) } else { b.field_null("trait") }
+            b.field_str("kind", item.kind)
+            b.field_str("package", item.package_name)
+            b.field_str("visibility", item.visibility)
+            b.field_str("signature", item.signature)
+            b.field_str("import", item.import_line)
+            b.field_str("file", item.file)
+            b.field_i64("line", item.line)
+            b.field_str("layer", item.layer)
+            b.field_str("source_digest", item.source_digest)
+            b.field_raw("contract", item.item_json)
+            b.end_object()
+        }
+        b.end_array()
+        b.end_object()
+        return driver_write(b.finish() + "\n", out, DRIVER_SUCCESS)
+    }
+
+    let tb = buf_new()
+    defer { unsafe { keel_buf_free(tb) } }
+    buf_push_str(tb, "workspace_root: " + ws_normalize_slashes(layout.workspace_root) + "\n")
+    buf_push_str(tb, "symbols (" + i64_text(items.len()) + "):\n")
+    for item in items.as_slice() {
+        buf_push_str(tb, "  " + item.symbol + " [" + item.kind + "] " + item.signature)
+        if !str_eq(item.reexport_of, "") {
+            buf_push_str(tb, " -> " + item.reexport_of)
+        }
+        buf_push_str(tb, " (" + item.file + ":" + i64_text(item.line) + ")\n")
+    }
+    return driver_write(copy_string(buf_as_str(tb)), out, DRIVER_SUCCESS)
+}
+
+// ── Workspace Overlay Index Codec (`target/.kova/workspace_query.index`) ──────
+
+pub struct WsIndexHandle {
+    pub data: String,
+    pub size: i64,
+    pub version: String,
+    pub fingerprint: String,
+    pub first_key: i64,
+    pub directory_end: i64,
+    pub payload: i64,
+    pub index_path: String,
+    pub state: String,
+    pub reused_pkgs: i64,
+    pub rebuilt_pkgs: i64,
+}
+
+fn ws_byte(base: i64, offset: i64) -> i64 {
+    return builtin.to[i64](unsafe { ptr_load[u8](base, offset) })
+}
+
+fn ws_delim(base: i64, start: i64, end: i64, byte: i64) -> i64 {
+    let mut offset = start
+    while offset < end && ws_byte(base, offset) != byte { offset += 1 }
+    return offset
+}
+
+fn ws_parse_pos_i64(text: String) -> Option[i64] {
+    let size = str_len(text)
+    if size == 0 || size > 18 { return None }
+    let mut at: i64 = 0
+    while at < size {
+        let b = str_at(text, at)
+        if b < 48 || b > 57 { return None }
+        at += 1
+    }
+    return parse_i64(text)
+}
+
+fn ws_checksum(base: i64, first: i64, size: i64) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325
+    let mut at = (first / 8) * 8
+    while at + 8 <= size {
+        let word = unsafe { ptr_load[u64](base + at, 0) }
+        hash = (hash ^ word).wrapping_mul(1099511628211)
+        at += 8
+    }
+    while at < size {
+        hash = (hash ^ builtin.lossy_to[u64](ws_byte(base, at))).wrapping_mul(1099511628211)
+        at += 1
+    }
+    let mut result = ""
+    for _ in 0..16 {
+        let digit = builtin.lossy_to[i64](hash & 15)
+        result = str_slice("0123456789abcdef", digit, digit + 1) + result
+        hash = hash >> 4
+    }
+    return result
+}
+
+fn ws_open_index(data: String, version: String, index_path: String) -> Option[WsIndexHandle] {
+    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"sdk_id\":\"query-v3-workspace-" + version + "\",\"fingerprint\":\""
+    let length_marker = "\",\"directory_bytes\":"
+    let payload_marker = ",\"payload_bytes\":"
+    let directory_marker = ",\n\"directory\":{\n"
+    let records_marker = "},\n\"records\":[\n"
+    let size = str_len(data)
+    let start = str_len(header)
+    let number = start + 16 + str_len(length_marker)
+    if size <= number || str_slice(data, 0, start) != header ||
+        str_slice(data, start + 16, number) != length_marker { return None }
+    let stored_fp = str_slice(data, start, start + 16)
+    let base = byte_address(data)
+    let end = ws_delim(base, number, size, 44)
+    let length = ws_parse_pos_i64(str_slice(data, number, end)) ?? { return None }
+    let next = end + str_len(payload_marker)
+    if next >= size || str_slice(data, end, next) != payload_marker { return None }
+    let last = ws_delim(base, next, size, 44)
+    let bytes = ws_parse_pos_i64(str_slice(data, next, last)) ?? { return None }
+    let first_key = last + str_len(directory_marker)
+    if first_key > size || str_slice(data, last, first_key) != directory_marker { return None }
+    if length <= 0 || length > size - first_key { return None }
+    let directory_end = first_key + length
+    let payload = directory_end + str_len(records_marker)
+    if bytes <= 0 || bytes != size - payload - 4 || str_slice(data, size - 4, size) != "\n]}\n" ||
+        str_slice(data, directory_end, payload) != records_marker { return None }
+    if ws_checksum(base, first_key, size) != stored_fp { return None }
+    return Some(WsIndexHandle {
+        data: data, size: size, version: version, fingerprint: stored_fp,
+        first_key: first_key, directory_end: directory_end, payload: payload,
+        index_path: index_path, state: "fresh", reused_pkgs: 0, rebuilt_pkgs: 0,
+    })
+}
+
+fn ws_key_order(base: i64, start: i64, end: i64, key: String) -> i64 {
+    let key_base = byte_address(key)
+    let length = str_len(key)
+    let mut offset: i64 = 0
+    while offset < length && start + offset < end {
+        let diff = ws_byte(base, start + offset) - ws_byte(key_base, offset)
+        if diff != 0 { return diff }
+        offset += 1
+    }
+    return end - start - length
+}
+
+pub fn ws_index_find(index: WsIndexHandle, key: String) -> String {
+    let base = byte_address(index.data)
+    let mut low = index.first_key
+    let mut high = index.directory_end
+    while low < high {
+        let mut start = low + (high - low) / 2
+        while start > low && ws_byte(base, start - 1) != 10 { start -= 1 }
+        let end = ws_delim(base, start, high, 10)
+        let key_end = ws_delim(base, start + 1, end, 34)
+        let order = ws_key_order(base, start + 1, key_end, key)
+        if order == 0 {
+            if key_end + 3 >= end || str_slice(index.data, key_end, key_end + 3) != "\":\"" { return "" }
+            let stop = ws_delim(base, key_end + 3, end, 34)
+            if stop == end || stop == key_end + 3 { return "" }
+            return str_slice(index.data, key_end + 3, stop)
+        }
+        if order < 0 { low = end + 1 } else { high = start }
+    }
+    return ""
+}
+
+fn ws_read_span_raw_record(index: WsIndexHandle, span: String) -> Option[String] {
+    let length = str_len(span)
+    let colon = ws_delim(byte_address(span), 0, length, 58)
+    if colon == length { return None }
+    let offset = ws_parse_pos_i64(str_slice(span, 0, colon)) ?? { return None }
+    let size = ws_parse_pos_i64(str_slice(span, colon + 1, length)) ?? { return None }
+    let available = index.size - 4 - index.payload
+    if offset < 1 || offset >= available || size <= 0 || size >= available - offset { return None }
+    let start = index.payload + offset
+    let end = start + size
+    let base = byte_address(index.data)
+    if ws_byte(base, start - 1) != 91 || ws_byte(base, end) != 93 { return None }
+    return Some(str_slice(index.data, start - 1, end + 1))
+}
+
+fn ws_extract_json_str(raw: String, field: String) -> String {
+    let c = JsonCursor.create(raw)
+    c.expect_object_start() catch { return "" }
+    while true {
+        let next = c.next_object_field() catch { return "" }
+        let Some(k) = next else { return "" }
+        if str_eq(k, field) { return c.read_string() catch { "" } }
+        c.skip_value() catch { return "" }
+    }
+    return ""
+}
+
+fn ws_read_v3_from_spans(index: WsIndexHandle, spans_csv: String, full_symbol: String, kind: String) -> Option[String] {
+    if str_eq(spans_csv, "") { return None }
+    let spans = split_vec(spans_csv, ",")
+    let mut fallback = ""
+    for sp in spans.as_slice() {
+        if str_eq(sp, "") { continue }
+        let Some(rec) = ws_read_span_raw_record(index, sp) else { continue }
+        let c = JsonCursor.create(rec)
+        c.expect_array_start() catch { continue }
+        let ok = c.next_array_elem() catch { continue }
+        if !ok { continue }
+        let raw = c.read_raw_value() catch { continue }
+        let rsym = ws_extract_json_str(raw, "symbol")
+        let rkind = ws_extract_json_str(raw, "kind")
+        if str_eq(rsym, full_symbol) && (str_eq(kind, "") || str_eq(rkind, kind)) {
+            return Some(raw)
+        }
+        if str_eq(fallback, "") { fallback = raw }
+    }
+    if !str_eq(fallback, "") { return Some(fallback) }
+    return None
+}
+
+pub fn ws_index_read_v3_item(index: WsIndexHandle, full_symbol: String, kind: String) -> Option[String] {
+    let norm_sym = replace_all(full_symbol, "::", ".")
+    if !str_eq(kind, "") {
+        let exact = ws_index_find(index, "v:" + kind + ":" + norm_sym)
+        if let Some(found) = ws_read_v3_from_spans(index, exact, norm_sym, kind) {
+            return Some(found)
+        }
+    }
+    let by_sym = ws_index_find(index, "v:" + norm_sym)
+    if let Some(found2) = ws_read_v3_from_spans(index, by_sym, norm_sym, kind) {
+        return Some(found2)
+    }
+    let legacy = ws_index_find(index, "v:" + to_lower(norm_sym))
+    return ws_read_v3_from_spans(index, legacy, norm_sym, kind)
+}
+
+// ── Metadata Serialization & Deserialization for Incremental Refresh ──────────
+
+struct WsCachedMeta {
+    valid: bool,
+    version: String,
+    workspace_root: String,
+    manifest_digest: String,
+    files: Vec[WsSourceFile],
+    pkg_names: Vec[String],
+    pkg_digests: Vec[String],
+    pkg_deps: Vec[String],
+    items: Vec[Qv3SurfaceItem],
+}
+
+fn ws_encode_surface_item_json(mut b: JsonBuilder, item: Qv3SurfaceItem) -> void {
+    b.begin_object()
+    b.field_str("symbol", item.symbol)
+    b.field_str("canonical_symbol", item.canonical_symbol)
+    b.field_str("reexport_of", item.reexport_of)
+    b.field_str("name", item.name)
+    b.field_str("owner", item.owner)
+    b.field_str("trait_name", item.trait_name)
+    b.field_str("kind", item.kind)
+    b.field_str("package_name", item.package_name)
+    b.field_str("visibility", item.visibility)
+    b.field_str("signature", item.signature)
+    b.field_str("file", item.file)
+    b.field_i64("line", item.line)
+    b.field_str("import_line", item.import_line)
+    b.field_str("ownership_kind", item.ownership_kind)
+    b.field_str("data_movement", item.data_movement)
+    b.field_str("failure_mode", item.failure_mode)
+    b.field_bool("is_unique", item.is_unique)
+    b.field_str("destructor", item.destructor)
+    b.field_str("layer", item.layer)
+    b.field_str("source_digest", item.source_digest)
+    b.field_raw("item_json", item.item_json)
+    b.end_object()
+}
+
+fn ws_decode_surface_item_json(raw: String) -> Option[Qv3SurfaceItem] {
+    let c = JsonCursor.create(raw)
+    c.expect_object_start() catch { return None }
+    let mut item = Qv3SurfaceItem {
+        symbol: "", canonical_symbol: "", reexport_of: "", name: "", owner: "",
+        trait_name: "", kind: "", package_name: "", visibility: "pub", signature: "",
+        file: "", line: 0, import_line: "", ownership_kind: "value", data_movement: "copy",
+        failure_mode: "infallible", is_unique: false, destructor: "", layer: "",
+        source_digest: "", item_json: "{}",
+    }
+    while true {
+        let next = c.next_object_field() catch { return None }
+        let Some(k) = next else { break }
+        if str_eq(k, "symbol") { item.symbol = c.read_string() catch { return None } }
+        else if str_eq(k, "canonical_symbol") { item.canonical_symbol = c.read_string() catch { return None } }
+        else if str_eq(k, "reexport_of") { item.reexport_of = c.read_string() catch { return None } }
+        else if str_eq(k, "name") { item.name = c.read_string() catch { return None } }
+        else if str_eq(k, "owner") { item.owner = c.read_string() catch { return None } }
+        else if str_eq(k, "trait_name") { item.trait_name = c.read_string() catch { return None } }
+        else if str_eq(k, "kind") { item.kind = c.read_string() catch { return None } }
+        else if str_eq(k, "package_name") { item.package_name = c.read_string() catch { return None } }
+        else if str_eq(k, "visibility") { item.visibility = c.read_string() catch { return None } }
+        else if str_eq(k, "signature") { item.signature = c.read_string() catch { return None } }
+        else if str_eq(k, "file") { item.file = c.read_string() catch { return None } }
+        else if str_eq(k, "line") { item.line = c.read_i64() catch { return None } }
+        else if str_eq(k, "import_line") { item.import_line = c.read_string() catch { return None } }
+        else if str_eq(k, "ownership_kind") { item.ownership_kind = c.read_string() catch { return None } }
+        else if str_eq(k, "data_movement") { item.data_movement = c.read_string() catch { return None } }
+        else if str_eq(k, "failure_mode") { item.failure_mode = c.read_string() catch { return None } }
+        else if str_eq(k, "is_unique") { item.is_unique = c.read_bool() catch { return None } }
+        else if str_eq(k, "destructor") { item.destructor = c.read_string() catch { return None } }
+        else if str_eq(k, "layer") { item.layer = c.read_string() catch { return None } }
+        else if str_eq(k, "source_digest") { item.source_digest = c.read_string() catch { return None } }
+        else if str_eq(k, "item_json") { item.item_json = c.read_raw_value() catch { return None } }
+        else { c.skip_value() catch { return None } }
+    }
+    if str_eq(item.symbol, "") { return None }
+    return Some(item)
+}
+
+fn ws_encode_meta_json(layout: WsLayout, version: String, items: []Qv3SurfaceItem) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("version", version)
+    b.field_str("workspace_root", ws_normalize_slashes(layout.workspace_root))
+    b.field_str("manifest_digest", layout.manifest_digest)
+    b.begin_field_array("files")
+    for sf in layout.files.as_slice() {
+        b.begin_object()
+        b.field_str("path", sf.rel_path)
+        b.field_str("pkg", sf.pkg_name)
+        b.field_i64("size", sf.size)
+        b.field_str("digest", sf.digest)
+        b.end_object()
+    }
+    b.end_array()
+    b.begin_field_array("packages")
+    for p in layout.packages.as_slice() {
+        b.begin_object()
+        b.field_str("package", p.package_name)
+        b.field_str("files_digest", p.files_digest)
+        b.field_str("deps", p.deps_csv)
+        b.begin_field_array("items")
+        for item in items {
+            if str_eq(item.package_name, p.package_name) {
+                ws_encode_surface_item_json(mut b, item)
+            }
+        }
+        b.end_array()
+        b.end_object()
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+fn ws_decode_meta(index: WsIndexHandle) -> WsCachedMeta {
+    let empty = WsCachedMeta {
+        valid: false, version: "", workspace_root: "", manifest_digest: "",
+        files: Vec[WsSourceFile].with_capacity(0),
+        pkg_names: Vec[String].with_capacity(0),
+        pkg_digests: Vec[String].with_capacity(0),
+        pkg_deps: Vec[String].with_capacity(0),
+        items: Vec[Qv3SurfaceItem].with_capacity(0),
+    }
+    let span = ws_index_find(index, "m:meta")
+    if str_eq(span, "") { return empty }
+    let Some(rec) = ws_read_span_raw_record(index, span) else { return empty }
+    let rc = JsonCursor.create(rec)
+    rc.expect_array_start() catch { return empty }
+    let first = rc.next_array_elem() catch { return empty }
+    if !first { return empty }
+    let meta_raw = rc.read_raw_value() catch { return empty }
+
+    let c = JsonCursor.create(meta_raw)
+    c.expect_object_start() catch { return empty }
+    let mut meta = WsCachedMeta {
+        valid: false, version: "", workspace_root: "", manifest_digest: "",
+        files: Vec[WsSourceFile].with_capacity(16),
+        pkg_names: Vec[String].with_capacity(8),
+        pkg_digests: Vec[String].with_capacity(8),
+        pkg_deps: Vec[String].with_capacity(8),
+        items: Vec[Qv3SurfaceItem].with_capacity(32),
+    }
+    while true {
+        let next = c.next_object_field() catch { return empty }
+        let Some(k) = next else { break }
+        if str_eq(k, "version") { meta.version = c.read_string() catch { return empty } }
+        else if str_eq(k, "workspace_root") { meta.workspace_root = c.read_string() catch { return empty } }
+        else if str_eq(k, "manifest_digest") { meta.manifest_digest = c.read_string() catch { return empty } }
+        else if str_eq(k, "files") {
+            c.expect_array_start() catch { return empty }
+            while c.next_array_elem() catch { return empty } {
+                c.expect_object_start() catch { return empty }
+                let mut fpath = ""
+                let mut fpkg = ""
+                let mut fsize: i64 = 0
+                let mut fdig = ""
+                while true {
+                    let fnx = c.next_object_field() catch { return empty }
+                    let Some(fk) = fnx else { break }
+                    if str_eq(fk, "path") { fpath = c.read_string() catch { return empty } }
+                    else if str_eq(fk, "pkg") { fpkg = c.read_string() catch { return empty } }
+                    else if str_eq(fk, "size") { fsize = c.read_i64() catch { return empty } }
+                    else if str_eq(fk, "digest") { fdig = c.read_string() catch { return empty } }
+                    else { c.skip_value() catch { return empty } }
+                }
+                meta.files.push(WsSourceFile {
+                    abs_path: "", rel_path: fpath, pkg_name: fpkg,
+                    size: fsize, digest: fdig, imports_csv: "",
+                })
+            }
+        } else if str_eq(k, "packages") {
+            c.expect_array_start() catch { return empty }
+            while c.next_array_elem() catch { return empty } {
+                c.expect_object_start() catch { return empty }
+                let mut pn = ""
+                let mut pdig = ""
+                let mut pdeps = ""
+                while true {
+                    let pnx = c.next_object_field() catch { return empty }
+                    let Some(pk) = pnx else { break }
+                    if str_eq(pk, "package") { pn = c.read_string() catch { return empty } }
+                    else if str_eq(pk, "files_digest") { pdig = c.read_string() catch { return empty } }
+                    else if str_eq(pk, "deps") { pdeps = c.read_string() catch { return empty } }
+                    else if str_eq(pk, "items") {
+                        c.expect_array_start() catch { return empty }
+                        while c.next_array_elem() catch { return empty } {
+                            let iraw = c.read_raw_value() catch { return empty }
+                            let Some(it) = ws_decode_surface_item_json(iraw) else { return empty }
+                            meta.items.push(it)
+                        }
+                    } else {
+                        c.skip_value() catch { return empty }
+                    }
+                }
+                meta.pkg_names.push(pn)
+                meta.pkg_digests.push(pdig)
+                meta.pkg_deps.push(pdeps)
+            }
+        } else {
+            c.skip_value() catch { return empty }
+        }
+    }
+    meta.valid = true
+    return meta
+}
+
+fn ws_files_match(a: []WsSourceFile, b: []WsSourceFile) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if !str_eq(a[i].rel_path, b[i].rel_path) ||
+           !str_eq(a[i].pkg_name, b[i].pkg_name) ||
+           a[i].size != b[i].size ||
+           !str_eq(a[i].digest, b[i].digest) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// ── Workspace Overlay Index Serializer ────────────────────────────────────────
+
+fn ws_encode_v2_row(item: Qv3SurfaceItem) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("symbol", item.symbol)
+    if !str_eq(item.reexport_of, "") {
+        b.field_str("canonical_symbol", item.canonical_symbol)
+        b.field_str("reexport_of", item.reexport_of)
+    }
+    b.field_str("kind", item.kind)
+    b.field_str("module", item.package_name)
+    b.field_str("scope", "workspace")
+    b.field_str("stability", "workspace")
+    b.field_str("file", item.file)
+    b.field_i64("line", item.line)
+    b.field_str("signature", item.signature)
+    b.field_str("import", item.import_line)
+    if !str_eq(item.owner, "") {
+        b.field_str("owner", item.owner)
+        if !str_eq(item.trait_name, "") {
+            b.field_str("trait", item.trait_name)
+        } else {
+            b.field_null("trait")
+        }
+    }
+    b.end_object()
+    return b.finish()
+}
+
+fn ws_encode_module_row(pkg: String) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("symbol", pkg)
+    b.field_str("kind", "module")
+    b.field_str("module", pkg)
+    b.field_str("scope", "workspace")
+    b.field_str("stability", "workspace")
+    b.end_object()
+    return b.finish()
+}
+
+fn ws_append_payload_record(payload_buf: i64, mut payload_len: i64, mut span_map: HashMap[String, String], record_body: String) -> (i64, String) {
+    if let Some(existing) = span_map.get(record_body) {
+        return (payload_len, existing[0])
+    }
+    if payload_len > 0 {
+        buf_push_str(payload_buf, ",\n")
+        payload_len += 2
+    }
+    buf_push_byte(payload_buf, 91)
+    payload_len += 1
+    let start = payload_len
+    let body_len = str_len(record_body)
+    buf_push_str(payload_buf, record_body)
+    payload_len += body_len
+    buf_push_byte(payload_buf, 93)
+    payload_len += 1
+    let span = i64_text(start) + ":" + i64_text(body_len)
+    let _ = span_map.insert(record_body, span)
+    return (payload_len, span)
+}
+
+fn ws_dir_add_span(mut dir_keys: Vec[String], mut dir_vals: HashMap[String, String], key: String, span: String) -> void {
+    if str_eq(key, "") || str_eq(span, "") { return }
+    if let Some(prev) = dir_vals.get(key) {
+        let existing = prev[0]
+        // Deduplicate exact span in comma-separated list.
+        let parts = split_vec(existing, ",")
+        for p in parts.as_slice() {
+            if str_eq(p, span) { return }
+        }
+        let _ = dir_vals.insert(key, existing + "," + span)
+    } else {
+        dir_keys.push(key)
+        let _ = dir_vals.insert(key, span)
+    }
+}
+
+fn ws_dir_add_suggestion(mut dir_keys: Vec[String], mut dir_vals: HashMap[String, String], bucket: String, spelling: String) -> void {
+    if str_eq(bucket, "") || str_eq(spelling, "") { return }
+    let key = "s:" + bucket
+    if let Some(prev) = dir_vals.get(key) {
+        let existing = prev[0]
+        let parts = split_vec(existing, ",")
+        for p in parts.as_slice() {
+            if str_eq(p, spelling) { return }
+        }
+        let _ = dir_vals.insert(key, existing + "," + spelling)
+    } else {
+        dir_keys.push(key)
+        let _ = dir_vals.insert(key, spelling)
+    }
+}
+
+fn ws_json_quote(s: String) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.elem_str(s)
+    return b.finish()
+}
+
+fn ws_serialize_index(layout: WsLayout, version: String, items: []Qv3SurfaceItem) -> String {
+    let payload_buf = buf_new()
+    defer { unsafe { keel_buf_free(payload_buf) } }
+    let mut payload_len: i64 = 0
+    let mut span_map = HashMap[String, String].new()
+    let mut dir_keys = Vec[String].with_capacity(items.len() * 6 + 32)
+    let mut dir_vals = HashMap[String, String].new()
+
+    // 1. Metadata record (`m:meta`) for staleness detection & incremental refresh.
+    let meta_json = ws_encode_meta_json(layout, version, items)
+    let (pl0, meta_span) = ws_append_payload_record(payload_buf, payload_len, mut span_map, meta_json)
+    payload_len = pl0
+    ws_dir_add_span(mut dir_keys, mut dir_vals, "m:meta", meta_span)
+
+    // 2. Module summary records (`e:<pkg>`, `l:<kw>`).
+    for p in layout.packages.as_slice() {
+        let mod_row = ws_encode_module_row(p.package_name)
+        let rendered = p.package_name + " (workspace package)\n"
+        let rec_body = mod_row + ",\t" + ws_json_quote(rendered) + ",\t[\"value\",\"copy\",\"infallible\"]"
+        let (pl1, mspan) = ws_append_payload_record(payload_buf, payload_len, mut span_map, rec_body)
+        payload_len = pl1
+        let low_pkg = to_lower(p.package_name)
+        ws_dir_add_span(mut dir_keys, mut dir_vals, "e:" + low_pkg, mspan)
+        ws_dir_add_span(mut dir_keys, mut dir_vals, "l:" + low_pkg, mspan)
+        let mut pkws = Vec[String].with_capacity(4)
+        ws_split_keywords(p.package_name, mut pkws)
+        for kw in pkws.as_slice() {
+            ws_dir_add_span(mut dir_keys, mut dir_vals, "l:" + kw, mspan)
+        }
+    }
+
+    // 3. Symbol records (exact, short/unqualified multi-span, module, type, impl, keyword, suggestions, v3).
+    for item in items {
+        let row_json = ws_encode_v2_row(item)
+        let mut rendered = item.signature + "\n" + item.import_line + "\n"
+        if !str_eq(item.reexport_of, "") {
+            rendered = rendered + "reexport_of=" + item.reexport_of + "\n"
+        }
+        let mut cb = JsonBuilder.create()
+        cb.begin_array()
+        cb.elem_str(item.ownership_kind)
+        cb.elem_str(item.data_movement)
+        cb.elem_str(item.failure_mode)
+        cb.end_array()
+        let contract_json = cb.finish()
+        cb.close()
+        let rec_body = row_json + ",\t" + ws_json_quote(rendered) + ",\t" + contract_json
+        let (pl2, span) = ws_append_payload_record(payload_buf, payload_len, mut span_map, rec_body)
+        payload_len = pl2
+
+        let low_full = to_lower(item.symbol)
+        let low_pkg = to_lower(item.package_name)
+        let low_name = to_lower(item.name)
+        ws_dir_add_span(mut dir_keys, mut dir_vals, "e:" + low_full, span)
+        ws_dir_add_span(mut dir_keys, mut dir_vals, "d:" + low_pkg, span)
+
+        if !str_eq(item.owner, "") {
+            let owner_sym = item.owner + "." + item.name
+            let low_owner = to_lower(item.owner)
+            let low_owner_sym = low_owner + "." + low_name
+            ws_dir_add_span(mut dir_keys, mut dir_vals, "e:" + low_owner_sym, span)
+            ws_dir_add_span(mut dir_keys, mut dir_vals, "e:" + low_name, span)
+            ws_dir_add_suggestion(mut dir_keys, mut dir_vals, low_owner, owner_sym)
+            if !str_eq(item.trait_name, "") {
+                let low_tr = to_lower(item.trait_name)
+                ws_dir_add_span(mut dir_keys, mut dir_vals, "i:" + low_tr, span)
+                ws_dir_add_span(mut dir_keys, mut dir_vals, "i:" + low_tr + "." + low_owner, span)
+            }
+        } else {
+            ws_dir_add_span(mut dir_keys, mut dir_vals, "e:" + low_name, span)
+            ws_dir_add_suggestion(mut dir_keys, mut dir_vals, i64_text(str_len(low_name)), item.name)
+            if str_eq(item.kind, "struct") || str_eq(item.kind, "enum") || str_eq(item.kind, "trait") || str_eq(item.kind, "type") {
+                ws_dir_add_span(mut dir_keys, mut dir_vals, "t:" + low_name, span)
+                ws_dir_add_span(mut dir_keys, mut dir_vals, "t:" + low_full, span)
+            }
+        }
+
+        let mut kws = Vec[String].with_capacity(8)
+        ws_split_keywords(item.symbol, mut kws)
+        for kw in kws.as_slice() {
+            ws_dir_add_span(mut dir_keys, mut dir_vals, "a:" + kw, span)
+        }
+
+        // Store authoritative `#936` `kova.query.v3` record under exact-case `v:<kind>:<symbol>`.
+        let (pl3, v3_span) = ws_append_payload_record(payload_buf, payload_len, mut span_map, item.item_json)
+        payload_len = pl3
+        ws_dir_add_span(mut dir_keys, mut dir_vals, "v:" + item.kind + ":" + item.symbol, v3_span)
+    }
+
+    ws_sort_strings(mut dir_keys)
+    let dir_buf = buf_new()
+    defer { unsafe { keel_buf_free(dir_buf) } }
+    let mut di: i64 = 0
+    while di < dir_keys.len() {
+        let k = dir_keys.as_slice()[di]
+        let v = if let Some(val) = dir_vals.get(k) { val[0] } else { "" }
+        if di > 0 { buf_push_str(dir_buf, ",\n") }
+        buf_push_str(dir_buf, ws_json_quote(k))
+        buf_push_byte(dir_buf, 58)
+        buf_push_str(dir_buf, ws_json_quote(v))
+        di += 1
+    }
+    buf_push_byte(dir_buf, 10)
+    let dir_str = copy_string(buf_as_str(dir_buf))
+    let payload_str = copy_string(buf_as_str(payload_buf))
+
+    let header = "{\"schema_version\":2,\"version\":" + ws_json_quote(version) +
+        ",\"sdk_id\":" + ws_json_quote("query-v3-workspace-" + version) +
+        ",\"fingerprint\":\"0000000000000000\",\"directory_bytes\":" + i64_text(str_len(dir_str)) +
+        ",\"payload_bytes\":" + i64_text(str_len(payload_str)) + ",\n\"directory\":{\n"
+    let first_key = str_len(header)
+    let placeholder = header + dir_str + "},\n\"records\":[\n" + payload_str + "\n]}\n"
+    let fp = ws_checksum(byte_address(placeholder), first_key, str_len(placeholder))
+    let fp_pos = find_byte_offset(placeholder, "0000000000000000", 0) ?? { 0 }
+    return str_slice(placeholder, 0, fp_pos) + fp + str_slice(placeholder, fp_pos + 16, str_len(placeholder))
+}
+
+// ── Incremental Refresh & Atomic Index Load ───────────────────────────────────
+
+pub fn ws_ensure_workspace_index(
+    root_hint: String,
+    version: String,
+    compiler_exe: String,
+    force_refresh: bool,
+) -> Result[WsIndexHandle, String] {
+    let layout = ws_discover_layout(root_hint)?
+    let index_path = scan_normalize_path(scan_path_join(layout.workspace_root, WS_INDEX_REL_PATH))
+
+    let mut can_incremental = false
+    let mut cached = WsCachedMeta {
+        valid: false, version: "", workspace_root: "", manifest_digest: "",
+        files: Vec[WsSourceFile].with_capacity(0),
+        pkg_names: Vec[String].with_capacity(0),
+        pkg_digests: Vec[String].with_capacity(0),
+        pkg_deps: Vec[String].with_capacity(0),
+        items: Vec[Qv3SurfaceItem].with_capacity(0),
+    }
+
+    if !force_refresh && scan_file_exists(index_path) {
+        let raw_res = driver_tool_read(index_path)
+        match raw_res {
+            Ok(raw) => {
+                if let Some(mut opened) = ws_open_index(raw, version, index_path) {
+                    let meta = ws_decode_meta(opened)
+                    if meta.valid &&
+                       str_eq(meta.version, version) &&
+                       str_eq(meta.workspace_root, ws_normalize_slashes(layout.workspace_root)) &&
+                       str_eq(meta.manifest_digest, layout.manifest_digest) {
+                        if ws_files_match(meta.files.as_slice(), layout.files.as_slice()) {
+                            opened.state = "fresh"
+                            opened.reused_pkgs = layout.packages.len()
+                            opened.rebuilt_pkgs = 0
+                            return Ok(opened)
+                        }
+                        can_incremental = true
+                        cached = meta
+                    }
+                }
+            },
+            Err(_) => {},
+        }
+    }
+
+    let mut final_items = Vec[Qv3SurfaceItem].with_capacity(64)
+    let mut reused_pkgs: i64 = 0
+    let mut rebuilt_pkgs: i64 = 0
+    let mut state = "rebuilt"
+
+    if can_incremental {
+        // Build old package digest map.
+        let mut old_digest = HashMap[String, String].new()
+        let mut old_deps = HashMap[String, String].new()
+        let mut oi: i64 = 0
+        while oi < cached.pkg_names.len() {
+            let pn = cached.pkg_names.as_slice()[oi]
+            let _ = old_digest.insert(pn, cached.pkg_digests.as_slice()[oi])
+            let _ = old_deps.insert(pn, cached.pkg_deps.as_slice()[oi])
+            oi += 1
+        }
+        let mut cur_pkgs = HashMap[String, bool].new()
+        for p in layout.packages.as_slice() {
+            let _ = cur_pkgs.insert(p.package_name, true)
+        }
+
+        // Identify directly dirty packages (new, modified files, or changed dep list).
+        let mut dirty = HashMap[String, bool].new()
+        for p in layout.packages.as_slice() {
+            let mut is_dirty = false
+            if let Some(od) = old_digest.get(p.package_name) {
+                if !str_eq(od[0], p.files_digest) { is_dirty = true }
+            } else {
+                is_dirty = true
+            }
+            if !is_dirty {
+                if let Some(odep) = old_deps.get(p.package_name) {
+                    if !str_eq(odep[0], p.deps_csv) { is_dirty = true }
+                } else {
+                    is_dirty = true
+                }
+            }
+            if is_dirty { let _ = dirty.insert(p.package_name, true) }
+        }
+        // Any removed package also dirties dependents.
+        for opn in cached.pkg_names.as_slice() {
+            if !cur_pkgs.contains(opn) { let _ = dirty.insert(opn, true) }
+        }
+        // Propagate dirty along reverse dependency edges so re-exports & cross-pkg types refresh.
+        let mut changed = true
+        while changed {
+            changed = false
+            for p in layout.packages.as_slice() {
+                if dirty.contains(p.package_name) { continue }
+                if str_eq(p.deps_csv, "") { continue }
+                let deps = split_vec(p.deps_csv, ",")
+                for d in deps.as_slice() {
+                    if !str_eq(d, "") && dirty.contains(d) {
+                        let _ = dirty.insert(p.package_name, true)
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+
+        let mut dirty_list = Vec[String].with_capacity(layout.packages.len())
+        for p in layout.packages.as_slice() {
+            if dirty.contains(p.package_name) {
+                dirty_list.push(p.package_name)
+                rebuilt_pkgs += 1
+            } else {
+                reused_pkgs += 1
+            }
+        }
+
+        // Reuse clean package items directly from cached metadata.
+        for item in cached.items.as_slice() {
+            if cur_pkgs.contains(item.package_name) && !dirty.contains(item.package_name) {
+                final_items.push(item)
+            }
+        }
+        // Re-extract ONLY dirty packages from TypedHir.
+        if dirty_list.len() > 0 {
+            let refreshed = ws_extract_packages_surface(layout, dirty_list.as_slice(), false, compiler_exe)?
+            for item in refreshed.as_slice() { final_items.push(item) }
+        }
+        final_items.sort_by(|a: Qv3SurfaceItem, b: Qv3SurfaceItem| { return ws_surface_item_less(a, b) })
+        state = if reused_pkgs > 0 { "incremental" } else { "rebuilt" }
+    } else {
+        let empty_filter = Vec[String].with_capacity(0)
+        final_items = ws_extract_packages_surface(layout, empty_filter.as_slice(), false, compiler_exe)?
+        rebuilt_pkgs = layout.packages.len()
+        reused_pkgs = 0
+        state = "rebuilt"
+    }
+
+    let bytes = ws_serialize_index(layout, version, final_items.as_slice())
+    hpb_write(index_path, bytes)?
+    let Some(mut handle) = ws_open_index(bytes, version, index_path) else {
+        return Err("failed to reopen generated workspace index at " + index_path)
+    }
+    handle.state = state
+    handle.reused_pkgs = reused_pkgs
+    handle.rebuilt_pkgs = rebuilt_pkgs
+    return Ok(handle)
+}

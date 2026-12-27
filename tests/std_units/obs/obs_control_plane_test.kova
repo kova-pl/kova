@@ -1,0 +1,167 @@
+//! KOV-1880: 3-axis control plane & hot sampling config switch tests.
+//! Covers compile switch x sampling strategy (0%, 100%, 1/N, rate-limit, budget-cap)
+//! x trigger action, window switches, counter boundaries, disabled business equivalence,
+//! effective generation/epoch & drop denominator, and separated pressure vs trap paths.
+
+package tests.std_units.obs.obs_control_plane_test
+
+import std.obs.causal_graph.{ObsEventKind}
+import std.obs.control_plane.{
+    CompileGate, ObsControlPlane, SamplingPolicy, TriggerAction,
+}
+
+@test("KOV-1880: compile gate x sampling strategies x window switch x epoch & drop denominator")
+fn test_three_axis_matrix_and_config_switch() {
+    let mut ctrl = ObsControlPlane.new()
+    let ep0 = ctrl.config_epoch()
+    assert_eq(ep0, 1)
+
+    // 1. CompileGate.Off overrides Always + Trap -> 0% sampling, zero trap, identical business result.
+    ctrl.set_rule(10, CompileGate.Off, SamplingPolicy.Always, TriggerAction.Trap)
+    let ep1 = ctrl.config_epoch()
+    assert(ep1 > ep0)
+    let (biz_off, dec_off) = ctrl.observe_business[i64](10, 1000, 50, || -> i64 { return 12345 })
+    assert_eq(biz_off, 12345)
+    assert(!dec_off.should_emit)
+    assert(dec_off.suppressed_by_compile_gate)
+    assert(!dec_off.trap_requested)
+    assert_eq(dec_off.effective_epoch, ep1)
+    assert_eq(dec_off.sampling_rate_ppm, 0)
+    assert_eq(dec_off.drop_denominator, 1)
+
+    // 2. SamplingPolicy.Sample(0) => 0% sampling; Sample(1) => 100% sampling; Sample(4) => 25%.
+    ctrl.set_rule(20, CompileGate.On, SamplingPolicy.Sample(0), TriggerAction.Record)
+    let snap0 = ctrl.config_snapshot(20)
+    assert_eq(snap0.sampling_rate_ppm, 0)
+    assert_eq(snap0.sample_denominator, 0)
+    let d0 = ctrl.evaluate(20, 1000, 10)
+    assert(!d0.should_emit)
+    assert(d0.suppressed_by_kill_switch)
+
+    ctrl.set_sampling(20, SamplingPolicy.Sample(1))
+    let ep_s1 = ctrl.config_epoch()
+    let snap1 = ctrl.config_snapshot(20)
+    assert_eq(snap1.effective_epoch, ep_s1)
+    assert_eq(snap1.sampling_rate_ppm, 1_000_000)
+    assert_eq(snap1.sample_denominator, 1)
+    for i in 0..4 {
+        let d = ctrl.evaluate(20, 2000 + builtin.lossy_to[u64](i), 10)
+        assert(d.should_emit)
+        assert_eq(d.effective_epoch, ep_s1)
+    }
+
+    ctrl.set_sampling(20, SamplingPolicy.Sample(4))
+    let snap4 = ctrl.config_snapshot(20)
+    assert_eq(snap4.sampling_rate_ppm, 250_000)
+    assert_eq(snap4.sample_denominator, 4)
+    assert_eq(snap4.drop_denominator, 5)
+
+    // 3. RateLimited(2, 1000ns) + window rollover verification.
+    ctrl.set_rule(30, CompileGate.On, SamplingPolicy.RateLimited(2, 1000), TriggerAction.Record)
+    assert(ctrl.evaluate(30, 5000, 10).should_emit)
+    assert(ctrl.evaluate(30, 5200, 10).should_emit)
+    let r3 = ctrl.evaluate(30, 5900, 10)
+    assert(!r3.should_emit)
+    assert(r3.suppressed_by_rate_limit)
+    // Window switches at t=6000 (6000 - 5000 == 1000 >= window_ns)
+    assert(ctrl.evaluate(30, 6000, 10).should_emit)
+    let snap_rl = ctrl.config_snapshot(30)
+    assert_eq(snap_rl.window_switches, 1)
+    assert_eq(snap_rl.rate_limited_count, 1)
+    assert_eq(snap_rl.admitted_count, 3)
+    assert_eq(snap_rl.drop_denominator, 4)
+
+    // 4. BudgetCapped(100ns, 500ns) + cost overflow boundary + window switch.
+    ctrl.set_rule(40, CompileGate.On, SamplingPolicy.BudgetCapped(100, 500), TriggerAction.Record)
+    assert(ctrl.evaluate(40, 10_000, 60).should_emit)
+    let b_over = ctrl.evaluate(40, 10_100, 50)
+    assert(!b_over.should_emit)
+    assert(b_over.suppressed_by_budget)
+    // Overflowing cost u64::MAX must be safely rejected without wrapping to a small value!
+    let b_u64max = ctrl.evaluate(40, 10_200, 18446744073709551615)
+    assert(!b_u64max.should_emit)
+    assert(b_u64max.suppressed_by_budget)
+    // Non-monotonic timestamp (t=9_000 < window_start 10_000) must not underflow or prematurely reset window!
+    let b_back = ctrl.evaluate(40, 9_000, 50)
+    assert(!b_back.should_emit)
+    assert(b_back.suppressed_by_budget)
+    // Next window at t=10_500 resets budget cleanly!
+    assert(ctrl.evaluate(40, 10_500, 90).should_emit)
+    let snap_bc = ctrl.config_snapshot(40)
+    assert_eq(snap_bc.window_switches, 1)
+    assert_eq(snap_bc.budget_suppressed_count, 3)
+
+    // 5. Counter wraparound boundary (u64::MAX -> 0 without panic).
+    ctrl.set_rule(50, CompileGate.On, SamplingPolicy.Always, TriggerAction.Record)
+    let max_u64: u64 = 18446744073709551615
+    assert(ctrl.seed_rule_counters(50, max_u64, max_u64, 0, max_u64))
+    let d_wrap = ctrl.evaluate(50, 20_000, 1)
+    assert(d_wrap.should_emit)
+    assert_eq(d_wrap.drop_denominator, 0)
+
+    drop(move ctrl)
+}
+
+@test("KOV-1880: disabled business equivalence, pressure load separated from active trap termination")
+fn test_disabled_equivalence_pressure_and_trap_separation() {
+    let mut ctrl = ObsControlPlane.new()
+
+    // Separate site 60 for SignalPressure and site 70 for Trap!
+    ctrl.set_rule(60, CompileGate.On, SamplingPolicy.Always, TriggerAction.SignalPressure)
+    ctrl.set_rule(70, CompileGate.On, SamplingPolicy.Always, TriggerAction.Trap)
+
+    // Under pressure load, SignalPressure updates RuntimePressureVector and NEVER requests trap termination.
+    let mut acc_enabled: i64 = 0
+    for i in 0..5 {
+        let (v, dec) = ctrl.observe_business[i64](60, 1000 + builtin.lossy_to[u64](i) * 10, 5, || -> i64 { return 7 })
+        acc_enabled += v
+        assert(dec.should_emit)
+        assert(!dec.trap_requested)
+        ctrl.signal_pressure(ObsEventKind.WaitWake, 8500, 1000 + builtin.lossy_to[u64](i) * 10)
+    }
+    let pv = ctrl.pressure_vector()
+    assert_eq(pv.contention_pressure_bps, 8500)
+    assert_eq(pv.signals_emitted, 5)
+
+    // Active termination (Trap) tested separately on site 70.
+    let (v_trap, d_trap) = ctrl.observe_business[i64](70, 2000, 5, || -> i64 { return 99 })
+    assert_eq(v_trap, 99)
+    assert(d_trap.should_emit)
+    assert(d_trap.trap_requested)
+
+    // Emergency global kill-switch suppresses BOTH pressure & trap while preserving business result identically!
+    let ep_before_kill = ctrl.config_epoch()
+    ctrl.set_global_kill_switch(true)
+    assert(ctrl.config_epoch() > ep_before_kill)
+
+    let mut acc_disabled: i64 = 0
+    for i in 0..5 {
+        let (v, dec) = ctrl.observe_business[i64](60, 3000 + builtin.lossy_to[u64](i), 5, || -> i64 { return 7 })
+        acc_disabled += v
+        assert(!dec.should_emit)
+        assert(dec.suppressed_by_kill_switch)
+        assert(!dec.trap_requested)
+        assert_eq(dec.sampling_rate_ppm, 0)
+    }
+    assert_eq(acc_enabled, acc_disabled)
+
+    let (v_trap_killed, d_trap_killed) = ctrl.observe_business[i64](70, 4000, 5, || -> i64 { return 99 })
+    assert_eq(v_trap_killed, 99)
+    assert(!d_trap_killed.should_emit)
+    assert(!d_trap_killed.trap_requested)
+    assert_eq(ctrl.pressure_vector().signals_emitted, 5)
+
+    // Unrelated site update while globally killed must NOT spuriously advance site 60's effective_epoch,
+    // and toggling global kill switch OFF must advance site 60's effective_epoch monotonically (never regress!).
+    let ep_killed = ctrl.config_snapshot(60).effective_epoch
+    ctrl.set_rule(99, CompileGate.On, SamplingPolicy.Always, TriggerAction.Record)
+    assert_eq(ctrl.config_snapshot(60).effective_epoch, ep_killed)
+    ctrl.set_global_kill_switch(false)
+    let ep_unkilled = ctrl.config_snapshot(60).effective_epoch
+    assert(ep_unkilled > ep_killed)
+    let d_restored = ctrl.evaluate(60, 5000, 5)
+    assert(d_restored.should_emit)
+    assert_eq(d_restored.effective_epoch, ep_unkilled)
+
+    drop(move ctrl)
+}
