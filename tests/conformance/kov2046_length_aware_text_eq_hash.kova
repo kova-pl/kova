@@ -62,6 +62,7 @@ extern "C" fn keel_buf_capacity(h: i64) -> i64
 extern "C" fn keel_buf_push_byte(h: i64, ch: i64)
 extern "C" fn keel_buf_push_str(h: i64, s: String)
 extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
+extern "C" fn keel_buf_push_i64(h: i64, v: i64)
 extern "C" fn keel_buf_push_text_slice(h: i64, s: String, start: i64, end: i64)
 extern "C" fn keel_buf_as_str(h: i64) -> String
 extern "C" fn keel_buf_take_str(h: i64) -> String
@@ -702,5 +703,51 @@ fn test_from_view_borrowed_lifetime_and_evacuate() {
             unsafe { keel_str_hash(long_evac_scoped, 0x123456789abcdef0) },
             unsafe { keel_str_hash(string_to_german(expected_long), 0x123456789abcdef0) },
         )
+    }
+}
+
+@test("Scoped arena slice + keel_buf_push_str + keel_buf_as_str roundtrips short (SSO) and long (arena) SKUs")
+fn test_scoped_arena_slice_and_buf_roundtrip() {
+    let cases: [2]String = [
+        "{\"id\":100000,\"sku\":\"sku-0\",\"qty\":10,\"unit\":10000}",
+        "{\"id\":100042,\"sku\":\"sku-0123456789-abcdefghijklmnopqrstuvwxyz\",\"qty\":12,\"unit\":10050}",
+    ]
+    let expected_skus: [2]String = [
+        "sku-0",
+        "sku-0123456789-abcdefghijklmnopqrstuvwxyz",
+    ]
+    let expected_json: [2]String = [
+        "{\"id\":100000,\"sku\":\"sku-0\",\"total\":100000}",
+        "{\"id\":100042,\"sku\":\"sku-0123456789-abcdefghijklmnopqrstuvwxyz\",\"total\":120600}",
+    ]
+    let ids: [2]i64 = [100000, 100042]
+    let totals: [2]i64 = [100000, 120600]
+
+    let mut c: i64 = 0
+    while c < 2 {
+        let arena = ArenaMgr.create(ByteSize.b(65536))
+        defer arena.destroy()
+        with (mem: arena) {
+            let body = cases[c]
+            let size = body.len()
+            let sku = body[20..size - 24]
+            assert_eq(sku.len(), expected_skus[c].len())
+            assert_eq(sku, expected_skus[c])
+            let formatted = unsafe {
+                let buffer = keel_buf_new()
+                defer keel_buf_free(buffer)
+                keel_buf_push_str(buffer, "{\"id\":")
+                keel_buf_push_i64(buffer, ids[c])
+                keel_buf_push_str(buffer, ",\"sku\":\"")
+                keel_buf_push_str(buffer, sku)
+                keel_buf_push_str(buffer, "\",\"total\":")
+                keel_buf_push_i64(buffer, totals[c])
+                keel_buf_push_byte(buffer, 125)
+                keel_buf_as_str(buffer) + ""
+            }
+            assert_eq(formatted.len(), expected_json[c].len())
+            assert_eq(formatted, expected_json[c])
+        }
+        c += 1
     }
 }
