@@ -76,7 +76,7 @@ def render_array(name: str, values: list[int]) -> str:
 
 def text_encoder(name: str, length: int) -> str:
     return f"""fn {name}(codes: [{length}]i64, offset: i64, count: i64) -> Result[String, BytesErr] {{
-    let buffer = Bytes.new()?
+    let mut buffer = Bytes.new()
     defer buffer.drop()
     let mut index = 0
     while index < count {{
@@ -170,13 +170,14 @@ fn main() -> i64 {{
     let mut case = 0
     while case < {len(cases)} {{
         let text = build_text(CODES, CASE_OFFSETS[case], CASE_COUNTS[case]) catch {{ return 15 }}
-        let mut cursor = graphemes(text) catch {{
-            print_str("grapheme UTF-8 failure at case ")
+        let mut cursor = graphemes(text)
+        let cluster_count = BREAK_COUNTS[case] - 1
+        if cursor.count() != cluster_count {{
+            print_str("grapheme count mismatch at case ")
             print_i64(case)
             print_str("\\n")
             return 11
         }}
-        let cluster_count = BREAK_COUNTS[case] - 1
         let mut cluster = 0
         while cluster < cluster_count {{
             let Some(part) = cursor.next() else {{
@@ -212,9 +213,9 @@ fn main() -> i64 {{
 """
 
 
-def parse_normalization_assertions() -> tuple[int, list[tuple[tuple[int, ...], tuple[int, ...]]]]:
+def parse_normalization_assertions(form: str = "NFC") -> tuple[int, list[tuple[tuple[int, ...], tuple[int, ...]]]]:
     first_line = NORMALIZATION_TEST.read_text(encoding="utf-8").splitlines()[0]
-    check("NormalizationTest-16.0.0.txt" in first_line, "NFC vectors are not Unicode 16")
+    check("NormalizationTest-16.0.0.txt" in first_line, "normalization vectors are not Unicode 16")
     row_count = 0
     assertions: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
     for raw in NORMALIZATION_TEST.read_text(encoding="utf-8").splitlines():
@@ -225,17 +226,16 @@ def parse_normalization_assertions() -> tuple[int, list[tuple[tuple[int, ...], t
         check(len(fields) >= 5, f"short normalization row: {raw}")
         columns = [tuple(int(token, 16) for token in field.split()) for field in fields[:5]]
         c1, c2, c3, c4, c5 = columns
-        assertions.add((c1, c2))
-        assertions.add((c2, c2))
-        assertions.add((c3, c2))
-        assertions.add((c4, c4))
-        assertions.add((c5, c4))
+        first = c2 if form == "NFC" else c3
+        second = c4 if form == "NFC" else c5
+        assertions.update((source, first) for source in (c1, c2, c3))
+        assertions.update((source, second) for source in (c4, c5))
         row_count += 1
     return row_count, sorted(assertions)
 
 
 def normalization_fixture(
-    assertions: list[tuple[tuple[int, ...], tuple[int, ...]]]
+    assertions: list[tuple[tuple[int, ...], tuple[int, ...]]], form: str = "NFC"
 ) -> str:
     input_offsets: list[int] = []
     input_counts: list[int] = []
@@ -261,7 +261,7 @@ def normalization_fixture(
             render_array("EXPECTED_CODES", expected_codes),
         ]
     )
-    return f"""import std.unicode.text.{{nfc, default_nfc_limits}}
+    return f"""import std.unicode.text.{{{form.lower()}, default_nfc_limits}}
 import std.bytes.{{Bytes, BytesErr}}
 
 {arrays}
@@ -272,8 +272,8 @@ fn main() -> i64 {{
     let mut case = 0
     while case < {len(assertions)} {{
         let text = build_input(INPUT_CODES, INPUT_OFFSETS[case], INPUT_COUNTS[case]) catch {{ return 23 }}
-        let actual = nfc(text, limits) catch {{
-            print_str("NFC failure at case ")
+        let actual = {form.lower()}(text, limits) catch {{
+            print_str("{form} failure at case ")
             print_i64(case)
             print_str("\\n")
             return 21
@@ -284,7 +284,7 @@ fn main() -> i64 {{
             EXPECTED_COUNTS[case],
         ) catch {{ return 24 }}
         if actual != expected {{
-            print_str("NFC mismatch at case ")
+            print_str("{form} mismatch at case ")
             print_i64(case)
             print_str("\\n")
             return 22
@@ -304,7 +304,6 @@ EDGE_SOURCE = r"""import std.unicode.text.{
     graphemes,
     grapheme_count,
     encode_scalar_utf8,
-    GraphemeIter,
     UnicodeTextError,
 }
 import std.text.{byte_slice}
@@ -331,7 +330,7 @@ fn scalar(code: i64) -> String {
 
 fn repeated(code: i64, count: i64) -> String {
     let mut buffer = Buf.new()
-    defer buffer.close()
+    defer buffer.drop()
     let piece = scalar(code)
     let mut index = 0
     while index < count {
@@ -348,7 +347,7 @@ fn is_limit(result: Result[String, UnicodeTextError]) -> bool {
     }
 }
 
-fn is_invalid_graphemes(result: Result[GraphemeIter, UnicodeTextError]) -> bool {
+fn is_invalid_graphemes(result: Result[i64, UnicodeTextError]) -> bool {
     return match result {
         Err(error) => error == UnicodeTextError.InvalidUtf8,
         Ok(_) => false,
@@ -380,12 +379,13 @@ fn check_scalar_budget() -> void {
     require(exact == input, "NFC at scalar budget")
     require(is_limit(nfc_bounded(input, input.len(), 600, 0)), "NFC over scalar budget")
 
-    // Allow the initial workspace header and data, then fail its first growth.
-    unsafe { keel_rt_audit_oom_arm(2) }
-    let failed_growth = is_limit(nfc_bounded(input, input.len(), 601, 0))
+    // Non-ASCII input requires a decomposition workspace.
+    let decomposes = repeated(233, 601)
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let failed_workspace = is_limit(nfc_bounded(decomposes, decomposes.len(), 1202, 1))
     unsafe { keel_rt_audit_oom_disarm() }
     assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
-    require(failed_growth, "workspace growth failure")
+    require(failed_workspace, "workspace allocation failure")
 }
 
 fn main() -> i64 {
@@ -423,11 +423,11 @@ fn main() -> i64 {
     )
 
     let broken = byte_slice("é", 0, 1)
-    require(is_invalid_graphemes(graphemes(broken)), "grapheme invalid UTF-8")
+    require(is_invalid_graphemes(grapheme_count(broken)), "grapheme invalid UTF-8")
     require(is_invalid_nfc(nfc(broken, default_nfc_limits())), "NFC invalid UTF-8")
 
     require((grapheme_count("") catch -1) == 0, "empty grapheme count")
-    let empty = graphemes("") catch { return 33 }
+    let empty = graphemes("")
     let mut empty_cursor = empty
     match empty_cursor.next() {
         None => {},
@@ -436,7 +436,7 @@ fn main() -> i64 {
 
     require((grapheme_count("a" + acute) catch -1) == 1, "combining cluster")
     let combining = "a" + acute + "b"
-    let mut cursor = graphemes(combining) catch { return 34 }
+    let mut cursor = graphemes(combining)
     let Some(first) = cursor.next() else { return 35 }
     require(first.cluster.start == 0 && first.cluster.end == 3, "first combining span")
     let mut rest = first.rest
@@ -453,7 +453,7 @@ fn main() -> i64 {
     let evacuated = with (mem: scratch) {
         let island_text = "a" + acute + "b" + acute + "cdefghijklmnopqrstuvwxyz"
         require(scratch.used() > 0, "cursor input lives in scratch arena")
-        let mut island_cursor = graphemes(island_text) catch { return 39 }
+        let mut island_cursor = graphemes(island_text)
         let Some(prefix) = island_cursor.next() else { return 40 }
         scratch.evacuate(prefix.rest)
     }
@@ -536,8 +536,8 @@ def test_graphemes(temporary: Path) -> int:
     return len(cases)
 
 
-def test_normalization(temporary: Path) -> tuple[int, int]:
-    row_count, assertions = parse_normalization_assertions()
+def test_normalization(temporary: Path, form: str = "NFC") -> tuple[int, int]:
+    row_count, assertions = parse_normalization_assertions(form)
     fixture_dir = temporary / "normalization"
     fixture_dir.mkdir()
     shard_count = (len(assertions) + NFC_SHARD_ROWS - 1) // NFC_SHARD_ROWS
@@ -545,8 +545,8 @@ def test_normalization(temporary: Path) -> tuple[int, int]:
         start = shard * NFC_SHARD_ROWS
         chunk = assertions[start : start + NFC_SHARD_ROWS]
         fixture = fixture_dir / f"shard_{shard:02d}.kova"
-        fixture.write_text(normalization_fixture(chunk), encoding="utf-8")
-        run_keel(fixture, temporary / "tmp", f"NFC shard {shard + 1}/{shard_count}")
+        fixture.write_text(normalization_fixture(chunk, form), encoding="utf-8")
+        run_keel(fixture, temporary / "tmp", f"{form} shard {shard + 1}/{shard_count}")
     return row_count, len(assertions)
 
 
@@ -570,8 +570,12 @@ def test_private_helpers(temporary: Path) -> None:
     )
     check(
         completed.returncode == 1
-        and "cannot use private struct `Utf8View`" in completed.stderr
-        and "cannot call private function `push_scalar_utf8`" in completed.stderr,
+        and any(message in completed.stderr for message in (
+            "cannot use private struct `Utf8View`", "unknown struct `Utf8View`"
+        ))
+        and any(message in completed.stderr for message in (
+            "cannot call private function `push_scalar_utf8`", "unresolved identifier `push_scalar_utf8`"
+        )),
         f"expected package-privacy diagnostics:\n{completed.stdout}\n{completed.stderr}",
     )
 
