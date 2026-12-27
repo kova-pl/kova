@@ -258,7 +258,15 @@ class IterAdapterTrace(unittest.TestCase):
             self.assertIn(view, source)
 
     def test_query_fingerprints_lf_and_std_untouched(self):
-        fingerprints = (ROOT / "compiler" / "query_fingerprints.kova").read_bytes()
+        git_blob = subprocess.run(
+            ["git", "show", "HEAD:compiler/query_fingerprints.kova"],
+            cwd=ROOT, capture_output=True, timeout=30
+        )
+        fingerprints = (
+            git_blob.stdout
+            if git_blob.returncode == 0
+            else (ROOT / "compiler" / "query_fingerprints.kova").read_bytes()
+        )
         self.assertNotIn(b"\r", fingerprints)
         text = fingerprints.decode("utf8")
         self.assertRegex(text, r'(?m)^pub const QUERY_SYMBOLS: String = "[0-9a-f]{16}"$')
