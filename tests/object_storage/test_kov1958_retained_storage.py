@@ -254,6 +254,15 @@ class ContractReplay(unittest.TestCase):
                 destination, destination, 0, False,
             )
 
+    def test_failed_transfer_cumulative_return_and_acquire_is_rollback(self):
+        source = sample(sequence=1, reserved_bytes=80)
+        failed = replace(source, sequence=2, snapshot_point="failed-transfer",
+                         payload_capacity=68, reusable_bytes=3,
+                         metadata_bytes=7, returned_bytes_total=3)
+        with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
+            validate_transition(source, failed, acquired_bytes=3,
+                                upstream_return=True, failed_transfer=True)
+
     def test_global_and_cross_domain_conservation(self):
         self.assertEqual(validate_global_conservation(80, 80, 0, 0), "balanced")
         with self.assertRaisesRegex(ContractError, "RESERVED_CONSERVATION"):

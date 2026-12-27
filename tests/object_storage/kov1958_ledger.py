@@ -266,17 +266,6 @@ def validate_transition(before, after, acquired_bytes=0, transferred_in_bytes=0,
             raise ContractError("STALE_GENERATION")
 
     changed = before.owner_key != after.owner_key
-    if failed_transfer:
-        if changed or transferred_in_bytes or transferred_out_bytes:
-            raise ContractError("TRANSFER_ROLLBACK")
-        if (before.reserved_bytes is not None and after.reserved_bytes is not None and
-                before.reserved_bytes != after.reserved_bytes):
-            raise ContractError("TRANSFER_ROLLBACK")
-        if returned_bytes_delta:
-            raise ContractError("TRANSFER_ROLLBACK")
-    elif changed and not transfer_commit:
-        raise ContractError("TRANSFER_ROLLBACK")
-
     if returned_bytes_delta is None:
         if (before.returned_bytes_total is not None and
                 after.returned_bytes_total is not None):
@@ -286,6 +275,16 @@ def validate_transition(before, after, acquired_bytes=0, transferred_in_bytes=0,
                                     before.returned_bytes_total)
         else:
             returned_bytes_delta = 0
+    if failed_transfer:
+        if (changed or acquired_bytes or transferred_in_bytes or
+                transferred_out_bytes or returned_bytes_delta):
+            raise ContractError("TRANSFER_ROLLBACK")
+        if (before.reserved_bytes is not None and after.reserved_bytes is not None and
+                before.reserved_bytes != after.reserved_bytes):
+            raise ContractError("TRANSFER_ROLLBACK")
+    elif changed and not transfer_commit:
+        raise ContractError("TRANSFER_ROLLBACK")
+
     if returned_bytes_delta and not upstream_return:
         raise ContractError("FALSE_RETURN")
     if (before.returned_bytes_total is not None and
