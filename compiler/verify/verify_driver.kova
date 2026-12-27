@@ -1,3 +1,4 @@
+//! verify_cmd: if [ -z "$KOVA_BUILD_DIR" ]; then cmake --preset local-dev || exit 1; KOVA_BUILD_DIR=build/local-dev; fi && cmake --build "$KOVA_BUILD_DIR" --target kova && ctest --test-dir "$KOVA_BUILD_DIR" -R '^(kova_p1_65_samples|kova_p1_66_joint_acceptance|kova_stage1_boundary_audit)$' --no-tests=error --output-on-failure && git diff --check
 //! Native Verification Orchestrator & Human/JSON Reporter (`kova verify`).
 //!
 //! Coordinates per-function VC generation (`hir_to_smt`), deterministic `.smt2`
@@ -470,12 +471,12 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             report.solver_version = "none"
             if opts.solver_path != "" {
                 report.exit_code = VERIFY_EXIT_USAGE
-                report.error_message = "specified --solver `" + opts.solver_path + "` not found"
+                report.error_message = "UNAVAILABLE: specified --solver `" + opts.solver_path + "` not found"
                 return report
             }
             if !opts.emit_only && opts.emit_smt2_dir == "" && opts.check_receipt_path == "" {
                 report.exit_code = VERIFY_EXIT_USAGE
-                report.error_message = z3_missing_solver_hint()
+                report.error_message = "UNAVAILABLE: " + z3_missing_solver_hint()
                 return report
             }
         }
@@ -1054,8 +1055,27 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     return jb.finish() + "\n"
 }
 
-pub fn verify_format_agent(report: VerifyReport) -> String {
-    let verdict = verify_compute_verdict(report)
+// A skipped target or an earlier, lower-priority failure must not mask
+// the goal responsible for the aggregate verdict.
+fn verify_agent_goal_index(report: VerifyReport, verdict: i64) -> i64 {
+    if report.error_message != "" { return -1 }
+    if verdict != VERIFY_VERDICT_FAILED && verdict != VERIFY_VERDICT_TIMEOUT &&
+        verdict != VERIFY_VERDICT_UNKNOWN && verdict != VERIFY_VERDICT_INFRA_ERROR { return -1 }
+    for i in 0..report.results.len() {
+        let status = report.results.index_get(i).status
+        if (verdict == VERIFY_VERDICT_FAILED && status == VERIFY_STATUS_FAILED) ||
+            (verdict == VERIFY_VERDICT_TIMEOUT && status == VERIFY_STATUS_TIMEOUT) ||
+            (verdict == VERIFY_VERDICT_UNKNOWN && status == VERIFY_STATUS_UNKNOWN) ||
+            (verdict == VERIFY_VERDICT_INFRA_ERROR &&
+                (status == VERIFY_STATUS_SOLVER_ERROR || status == VERIFY_STATUS_MISSING_SOLVER)) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn verify_agent_page(report: VerifyReport, verdict: i64, elide: bool) -> String {
+    let goal_index = verify_agent_goal_index(report, verdict)
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
     let ev_class = verify_evidence_class(verdict)
@@ -1083,6 +1103,54 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
     jb.field_bool("receipt_fresh", report.receipt_fresh)
     jb.field_str("invalidation_digest", report.invalidation.invalidation_digest)
     jb.field_str("receipt_digest", rdigest)
+    jb.field_bool("solver_available", report.solver_available)
+    jb.field_bool("export_only", report.scope_export_only)
+    if elide { jb.field_bool("truncated", true) }
+    jb.field_i64("goals_total", report.goals_total)
+    jb.field_i64("goals_proved", report.goals_proved)
+    jb.field_i64("goals_failed", report.goals_failed)
+    jb.field_i64("goals_timeout", report.goals_timeout)
+    jb.field_i64("goals_unknown", report.goals_unknown)
+    jb.field_i64("goals_unsupported", report.goals_unsupported)
+    jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("goals_infra_error", report.goals_infra_error)
+    jb.field_i64("skipped_targets", report.skipped_targets.len())
+
+    let mut goal_file = ""
+    if goal_index >= 0 {
+        let r = report.results.index_get(goal_index)
+        jb.field_str("function", r.fn_name)
+        jb.field_str("goal", r.goal_name)
+        goal_file = r.file
+        if !elide {
+            let suffix = ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col)
+            jb.field_str("file", goal_file)
+            jb.field_str("loc", goal_file + suffix)
+        }
+    }
+    if report.skipped_targets.len() > 0 {
+        let sk = report.skipped_targets.index_get(0)
+        jb.field_str("skipped_function", sk.fn_name)
+        if goal_index >= 0 {
+            if !elide {
+                jb.field_str("skipped_loc",
+                    sk.file + ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col))
+            }
+        } else {
+            goal_file = sk.file
+            if !elide {
+                let suffix = ":" + fmt_i64(sk.line) + ":" + fmt_i64(sk.col)
+                jb.field_str("file", sk.file)
+                jb.field_str("loc", sk.file + suffix)
+            }
+        }
+    }
+    if goal_file == "" && report.target_files.len() > 0 {
+        goal_file = report.target_files.index_get(0)
+        let target = report.target_files.index_get(0)
+        if !elide { jb.field_str("file", target) }
+    }
+    if elide && goal_file != "" { jb.field_str("file", goal_file) }
 
     let mut err_detail = report.error_message
     if err_detail == "" && report.goals_infra_error > 0 {
@@ -1098,6 +1166,9 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
     }
     if err_detail != "" {
         jb.field_str("error", err_detail)
+    } else if report.stale_reasons.len() > 0 {
+        jb.field_str("stale_reason", report.stale_reasons.index_get(0))
+        jb.field_i64("stale_reason_count", report.stale_reasons.len())
     }
 
     jb.begin_field_object("summary")
@@ -1184,6 +1255,17 @@ pub fn verify_format_agent(report: VerifyReport) -> String {
 
     jb.end_object()
     return jb.finish() + "\n"
+}
+
+// Emit the complete evidence page. When the full locators push the page past
+// the 1024-byte Page 0 budget, keep every evidence field and elide only the
+// derived file/loc strings; nothing that carries evidence is dropped.
+pub fn verify_format_agent(report: VerifyReport) -> String {
+    let verdict = verify_compute_verdict(report)
+    let page = verify_agent_page(report, verdict, false)
+    if byte_len(page) <= 1024 { return page }
+    let elided = verify_agent_page(report, verdict, true)
+    return elided
 }
 
 pub fn verify_format_receipt_json(report: VerifyReport) -> String {
