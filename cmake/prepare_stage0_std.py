@@ -369,9 +369,9 @@ def main():
         for name in ("compiler", "runtime"):
             shutil.copytree(args.source / name, args.destination / name)
         # The seed dispatches the inherited eq method only with an explicit
-        # PartialEq bound. This adds the already implied bound while staging.
+        # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
         for name in ("std/collections/map.kova", "std/collections/index_map.kova",
-                     "compiler/storage/map.kova"):
+                     "compiler/storage/map.kova", "compiler/llvm_ir_analysis_types.kova"):
             path = args.destination / name
             source = path.read_text(encoding="utf-8")
             source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
