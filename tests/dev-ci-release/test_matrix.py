@@ -183,7 +183,7 @@ class Matrix(unittest.TestCase):
             for mode in MODES:
                 for backend in BACKENDS:
                     if name == "cancel" and backend == "direct":
-                        continue  # Covered by the dedicated expected-failure test.
+                        continue  # Covered by the dedicated platform-gated test.
                     if self.backends[backend]["status"] != "available":
                         results[f"{name}/{mode}/{backend}"] = {
                             "status": "unavailable",
@@ -225,7 +225,6 @@ class Matrix(unittest.TestCase):
                                    "cross_backend_splits": direct_splits,
                                    "verdict": "modes agree per backend"}
 
-    @unittest.expectedFailure
     def test_direct_cancel_mode_consistency_known_divergence(self):
         if self.backends["direct"]["status"] != "available":
             self.skipTest(self.backends["direct"]["reason"])
@@ -237,6 +236,17 @@ class Matrix(unittest.TestCase):
                                  text=True, capture_output=True, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
             outputs[mode] = run.stdout
+        diverged = len(set(outputs.values())) > 1
+        self.facts["semantics"]["direct_cancel_mode_consistency"] = {
+            "host_machine": platform.machine(),
+            "outputs": outputs,
+            "verdict": "modes diverge" if diverged else "modes agree",
+        }
+        if not diverged:
+            return
+        if platform.machine().lower() in ("arm64", "aarch64"):
+            self.skipTest("known direct_aarch64 cancel mode divergence: "
+                          + json.dumps(outputs, sort_keys=True))
         self.assertEqual(len(set(outputs.values())), 1, outputs)
 
     def _worktree(self, index: int) -> Path:
