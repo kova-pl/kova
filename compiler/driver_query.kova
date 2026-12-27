@@ -680,11 +680,17 @@ fn query_api_spec_by_primary(primary: String) -> Option[QueryApiContractSpec] {
     if primary == "std.text.byte_slice" {
         return Some(query_api_spec_make("std.text.byte_slice", "std.text.byte_slice", "byte_slice", "String", "borrow", "", "", "", "bytes"))
     }
-    if primary == "std.text.char_count" {
-        return Some(query_api_spec_make("std.text.char_count", "std.text.char_count", "char_count", "String", "borrow", "", "", "", "unicode_scalar"))
+    if primary == "std.unicode.text.ScalarIter.count" {
+        return Some(query_api_spec_make("std.unicode.text.ScalarIter.count", "std.unicode.text.scalariter.count", "scalar_count", "String", "borrow", "", "", "", "unicode_scalar"))
+    }
+    if primary == "std.unicode.text.scalars" {
+        return Some(query_api_spec_make("std.unicode.text.scalars", "std.unicode.text.scalars", "scalars", "String", "borrow", "", "", "", "unicode_scalar"))
     }
     if primary == "std.unicode.text.graphemes" {
         return Some(query_api_spec_make("std.unicode.text.graphemes", "std.unicode.text.graphemes", "graphemes", "String", "borrow", "", "", "", "grapheme_cluster"))
+    }
+    if primary == "std.unicode.text.utf16" {
+        return Some(query_api_spec_make("std.unicode.text.utf16", "std.unicode.text.utf16", "utf16", "String", "borrow", "", "", "", "utf16_code_unit"))
     }
     if primary == "std.cmp.Eq" {
         return Some(query_api_spec_cmp_trait("std.cmp.Eq", "equality", "std.derive.derive_eq", 32, "pub trait Eq", "import std.cmp.{Eq}"))
@@ -732,8 +738,10 @@ fn query_api_spec_by_intent(key: String) -> Option[QueryApiContractSpec] {
     if key == "allocate set" || norm == "allocate set" { return query_api_spec_by_primary("std.collections.HashSet.new") }
     if key == "byte_len string" || norm == "byte len string" { return query_api_spec_by_primary("std.text.byte_len") }
     if key == "byte_slice string" || norm == "byte slice string" { return query_api_spec_by_primary("std.text.byte_slice") }
-    if key == "char_count string" || norm == "char count string" { return query_api_spec_by_primary("std.text.char_count") }
+    if norm == "scalar count string" || norm == "char count string" { return query_api_spec_by_primary("std.unicode.text.ScalarIter.count") }
+    if norm == "scalars string" { return query_api_spec_by_primary("std.unicode.text.scalars") }
     if key == "graphemes string" || norm == "graphemes string" { return query_api_spec_by_primary("std.unicode.text.graphemes") }
+    if norm == "utf16 string" { return query_api_spec_by_primary("std.unicode.text.utf16") }
     if key == "equality generic" || norm == "equality generic" { return query_api_spec_by_primary("std.cmp.Eq") }
     if key == "total_order generic" || norm == "total order generic" { return query_api_spec_by_primary("std.cmp.Ord") }
     if key == "partial_order generic" || norm == "partial order generic" { return query_api_spec_by_primary("std.cmp.PartialOrd") }
@@ -763,6 +771,10 @@ fn query_api_alias_lookup(key: String) -> Option[(QueryApiContractSpec, String)]
     if key == "std.collections.hashset.create" || key == "hashset.create" {
         let spec = query_api_spec_by_primary("std.collections.HashSet.new") ?? { return None }
         return Some((spec, "std.collections.HashSet.create"))
+    }
+    if key == "std.text.char_count" || key == "text.char_count" {
+        let spec = query_api_spec_by_primary("std.unicode.text.ScalarIter.count") ?? { return None }
+        return Some((spec, "std.text.char_count"))
     }
     return None
 }
@@ -842,7 +854,8 @@ fn query_api_is_compat_alias_symbol(symbol: String) -> bool {
     return symbol == "std.fmt.BoundedWriter.create" ||
         symbol == "std.sync.Watch.create" ||
         symbol == "std.collections.HashMap.create" ||
-        symbol == "std.collections.HashSet.create"
+        symbol == "std.collections.HashSet.create" ||
+        symbol == "std.text.char_count"
 }
 
 fn query_api_is_legacy_key_symbol(symbol: String) -> bool {
@@ -1211,7 +1224,13 @@ fn query_enrich_row_with_contract(
         )
         return (str_slice(row, 0, str_len(row) - 1) + ",\"api_contract\":" + contract_json + "}", true)
     }
-    let Some((spec, is_expert)) = query_api_spec_for_symbol(symbol) else {
+    let mut entry = query_api_spec_for_symbol(symbol)
+    if matched_alias != "" && symbol == matched_alias {
+        if let Some((alias_spec, _)) = query_api_alias_lookup(to_lower(matched_alias)) {
+            entry = Some((alias_spec, false))
+        }
+    }
+    let Some((spec, is_expert)) = entry else {
         return (row, false)
     }
     if !json { return (row, false) }
@@ -1510,6 +1529,29 @@ fn query_row_card_cleanup(row_json: String) -> String {
     return ""
 }
 
+fn query_workspace_construction(index: WsIndexHandle, row: String, remaining: i64) -> String {
+    let field_prefix = ",\"construction\":"
+    let available = remaining - str_len(row) - str_len(field_prefix) - 1
+    if available <= 0 { return row }
+    let kind = query_row_field_str(row, "kind")
+    if kind != "struct" && kind != "enum" { return row }
+    let symbol = query_row_field_str(row, "symbol")
+    let raw = ws_index_read_v3_item(index, symbol, kind) ?? { return row }
+    let c = JsonCursor.create(raw)
+    c.expect_object_start() catch { return row }
+    while true {
+        let field = c.next_object_field() catch { return row }
+        let key = field ?? { return row }
+        if key == "construction" {
+            let construction = c.read_raw_value() catch { return row }
+            if str_len(construction) > available { return row }
+            return str_slice(row, 0, str_len(row) - 1) + field_prefix + construction + "}"
+        }
+        c.skip_value() catch { return row }
+    }
+    return row
+}
+
 fn query_semantic_index_answer(index: QueryIndex, input: QueryInput, options: QueryOptions, compiler_exe: String) -> Option[String] {
     let key = to_lower(replace_all(input.text, "::", "."))
     let (_layer, offsets) = query_results(index, key, input.selector, options.layer)
@@ -1699,7 +1741,10 @@ fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: Qu
             }
             let (raw_row, rendered, _c0, _c1, c2) = result
             let (row, _has_contract) = if is_ws {
-                (raw_row, false)
+                let enriched = if options.json && options.schema == 3 {
+                    query_workspace_construction(ws_handle, raw_row, budget - used)
+                } else { raw_row }
+                (enriched, false)
             } else {
                 query_enrich_row_with_contract(raw_row, std_index.version, c2, false, options.json, matched_alias, matched_reexport)
             }

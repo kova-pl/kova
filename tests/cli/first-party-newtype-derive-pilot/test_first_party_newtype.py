@@ -85,6 +85,8 @@ class FirstPartyNewtypeDerivePilot(unittest.TestCase):
             "Result[app.newtype_pilot.PositiveAmount,app.newtype_pilot.CorrespondenceError]",
         )
         self.assertIs(checked["is_pub"], True)
+        self.assertFalse(any(item["name"] == "new" and item.get("owner") == "PositiveAmount"
+                             for item in symbols))
 
     def test_handwritten_and_generated_roundtrip(self):
         result = run("run", str(HERE / "newtype.kova"))

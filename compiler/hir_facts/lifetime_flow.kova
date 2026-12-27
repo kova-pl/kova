@@ -133,7 +133,12 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                      events: DomainVec[HirResourceEvent], query: HirResourceQuery,
                      may_origins: DomainVec[i64]) -> HirResourceResult {
     may_origins.clear()
-    let mut result = HirResourceResult {}
+    let initial = HirResourceWitness {
+        creation: -1, invalidation: -1, reuse: -1, reservation: -1, reader: -1,
+        moved_field: -1, read_end: -1, activation: -1, conflict: -1,
+        abnormal_exit: -1, guard_fallthrough: -1, unknown_write: -1,
+    }
+    let mut result = HirResourceResult { must_origin: -1, failure: initial }
     let count = blocks.len()
     if query.slot < 0 || query.target < 0 || query.target >= count || events.len() != count || query.budget < 1 {
         result.unknown_reason = HIR_FLOW_INVALID_CFG
@@ -141,7 +146,7 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
     }
     let states = DomainVec[HirResourceWitness].with_capacity(8)
     defer states.drop()
-    states.push(HirResourceWitness {})
+    states.push(initial)
     result.peak_states = 1
     result.peak_bytes = HIR_RESOURCE_WITNESS_BYTES
     let mut cursor = 0
@@ -376,7 +381,8 @@ pub struct HirLifetimeResult {
 pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                         events: DomainVec[HirLifetimeEvent], loans: DomainVec[HirLoan]) -> HirLifetimeResult {
     let n = blocks.len()
-    if n == 0 || n != events.len() { return HirLifetimeResult {} }
+    let incomplete = HirLifetimeResult { conflict: -1, witness: -1 }
+    if n == 0 || n != events.len() { return incomplete }
     let head = DomainVec[i64].with_capacity(n)
     let previous = DomainVec[i64].with_capacity(edges.len())
     let source = DomainVec[i64].with_capacity(edges.len())
@@ -403,17 +409,17 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
     let mut start = 0
     for i in 0..n {
         let end = blocks.index_get(i).successor_end
-        if end < start || end > edges.len() { return HirLifetimeResult {} }
+        if end < start || end > edges.len() { return incomplete }
         for e in start..end {
             let target = edges.index_get(e)
-            if target < 0 || target >= n { return HirLifetimeResult {} }
+            if target < 0 || target >= n { return incomplete }
             previous.push(head.index_get(target))
             source.push(i)
             let _linked = head.set(target, e)
         }
         start = end
     }
-    if start != edges.len() { return HirLifetimeResult {} }
+    if start != edges.len() { return incomplete }
     let _entry = reachable.set(0, true)
     queue.push(0)
     let mut cursor = 0
@@ -433,9 +439,9 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
     for k in 0..loans.len() {
         let loan = loans.index_get(k)
         if loan.owner < 0 || loan.holder < 0 || loan.owner == loan.holder ||
-            loan.issued < 0 || loan.issued >= n { return HirLifetimeResult {} }
+            loan.issued < 0 || loan.issued >= n { return incomplete }
         let event = events.index_get(loan.issued)
-        if !event.defines || event.binding != loan.holder { return HirLifetimeResult {} }
+        if !event.defines || event.binding != loan.holder { return incomplete }
         if !reachable.index_get(loan.issued) { continue }
         checked += 1
         queue.clear()
@@ -494,5 +500,5 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
             }
         }
     }
-    return HirLifetimeResult { complete: true, checked: checked }
+    return HirLifetimeResult { complete: true, checked: checked, conflict: -1, witness: -1 }
 }
