@@ -4,6 +4,10 @@ import runtime_abi
 import kinds
 import fmt_rules
 
+const FMT_BYTE_LOWER_I: i64 = 105
+// Keep aligned with MAX_TEMPLATE_DEPTH in compiler/kova_syntax_arena.kova.
+const FMT_MAX_TEMPLATE_DEPTH: i64 = 128
+
 struct FmtPieces {
     kinds: i64,
     texts: i64,
@@ -129,8 +133,26 @@ fn fmt_char_end(src: String, start: i64) -> i64 {
     return i + 1
 }
 
+fn fmt_multiline_string_end(src: String, start: i64) -> i64 {
+    let len: i64 = str_len(src)
+    let mut i: i64 = start + 3
+    while i + 2 < len {
+        if str_at(src, i) == BYTE_DQUOTE &&
+            str_at(src, i + 1) == BYTE_DQUOTE &&
+            str_at(src, i + 2) == BYTE_DQUOTE {
+            return i + 3
+        }
+        i += 1
+    }
+    return -1
+}
+
 fn fmt_string_end(src: String, start: i64) -> i64 {
     let len: i64 = str_len(src)
+    if start + 2 < len && str_at(src, start + 1) == BYTE_DQUOTE &&
+        str_at(src, start + 2) == BYTE_DQUOTE {
+        return fmt_multiline_string_end(src, start)
+    }
     let mut i: i64 = start + 1
     while i < len {
         let c: i64 = str_at(src, i)
@@ -199,6 +221,10 @@ fn fmt_invalid_template() -> FmtTemplateScan {
 }
 
 fn fmt_template_end(src: String, quote: i64, word: String) -> FmtTemplateScan {
+    return fmt_template_end_depth(src, quote, word, 0)
+}
+
+fn fmt_template_end_depth(src: String, quote: i64, word: String, depth: i64) -> FmtTemplateScan {
     if !fmt_template_tag(word) {
         let message = retired_template_message(word)
         if !str_eq(message, "") {
@@ -206,6 +232,9 @@ fn fmt_template_end(src: String, quote: i64, word: String) -> FmtTemplateScan {
         }
         // Leave an ordinary quoted string for the caller's next iteration.
         return FmtTemplateScan { end: quote, reason: "" }
+    }
+    if depth >= FMT_MAX_TEMPLATE_DEPTH {
+        return FmtTemplateScan { end: -1, reason: "template nesting exceeds maximum depth" }
     }
     let len: i64 = str_len(src)
     let mut i: i64 = quote + 1
@@ -219,7 +248,7 @@ fn fmt_template_end(src: String, quote: i64, word: String) -> FmtTemplateScan {
         } else if (c == BYTE_LBRACE || c == BYTE_RBRACE) && c == next {
             i += 2
         } else if c == BYTE_LBRACE {
-            let hole = fmt_template_hole_end(src, i + 1)
+            let hole = fmt_template_hole_end_depth(src, i + 1, depth + 1)
             if hole.end < 0 { return hole }
             i = hole.end
         } else if c == BYTE_RBRACE || fmt_is_newline(c) {
@@ -238,6 +267,10 @@ fn fmt_matching_close(open: i64) -> i64 {
 }
 
 fn fmt_template_hole_end(src: String, start: i64) -> FmtTemplateScan {
+    return fmt_template_hole_end_depth(src, start, 0)
+}
+
+fn fmt_template_hole_end_depth(src: String, start: i64, template_depth: i64) -> FmtTemplateScan {
     let len: i64 = str_len(src)
     let closes: i64 = ivec_new()
     let mut depth: i64 = 0
@@ -294,7 +327,7 @@ fn fmt_template_hole_end(src: String, start: i64) -> FmtTemplateScan {
             while fmt_is_alnum(str_at(src, i)) { i += 1 }
             let word: String = str_slice(src, word_start, i)
             if str_at(src, i) == BYTE_DQUOTE {
-                let nested = fmt_template_end(src, i, word)
+                let nested = fmt_template_end_depth(src, i, word, template_depth)
                 if nested.end < 0 { return nested }
                 i = nested.end
             }
@@ -327,18 +360,27 @@ fn fmt_number_end(src: String, start: i64) -> i64 {
                 str_at(src, i) == BYTE_UNDERSCORE {
                 i += 1
             }
+            if str_at(src, i) == FMT_BYTE_LOWER_I || str_at(src, i) == BYTE_LOWER_U {
+                while fmt_is_alnum(str_at(src, i)) { i += 1 }
+            }
             return i
         }
     }
+    let mut is_float: bool = false
     while fmt_is_digit(str_at(src, i)) || str_at(src, i) == BYTE_UNDERSCORE { i += 1 }
     if str_at(src, i) == BYTE_DOT && fmt_is_digit(str_at(src, i + 1)) {
+        is_float = true
         i += 1
         while fmt_is_digit(str_at(src, i)) || str_at(src, i) == BYTE_UNDERSCORE { i += 1 }
     }
     if str_at(src, i) == BYTE_LOWER_E || str_at(src, i) == BYTE_UPPER_E {
+        is_float = true
         i += 1
         if str_at(src, i) == BYTE_PLUS || str_at(src, i) == BYTE_MINUS { i += 1 }
         while fmt_is_digit(str_at(src, i)) || str_at(src, i) == BYTE_UNDERSCORE { i += 1 }
+    }
+    if !is_float && (str_at(src, i) == FMT_BYTE_LOWER_I || str_at(src, i) == BYTE_LOWER_U) {
+        while fmt_is_alnum(str_at(src, i)) { i += 1 }
     }
     return i
 }
@@ -460,13 +502,24 @@ fn fmt_scan(content: String) -> FmtScan {
             let end: i64 = fmt_number_end(content, i)
             let text: String = str_slice(content, i, end)
             let mut kind: i64 = TOK_INT
-            let mut j: i64 = 0
-            while j < str_len(text) {
-                let byte: i64 = str_at(text, j)
-                if byte == BYTE_DOT || byte == BYTE_LOWER_E || byte == BYTE_UPPER_E {
-                    kind = TOK_FLOAT
+            let mut is_radix: bool = false
+            if str_len(text) >= 2 && str_at(text, 0) == BYTE_0 {
+                let prefix: i64 = str_at(text, 1)
+                if prefix == BYTE_LOWER_X || prefix == BYTE_UPPER_X ||
+                    prefix == BYTE_LOWER_B || prefix == BYTE_UPPER_B ||
+                    prefix == BYTE_LOWER_O || prefix == BYTE_UPPER_O {
+                    is_radix = true
                 }
-                j += 1
+            }
+            if !is_radix {
+                let mut j: i64 = 0
+                while j < str_len(text) {
+                    let byte: i64 = str_at(text, j)
+                    if byte == BYTE_DOT || byte == BYTE_LOWER_E || byte == BYTE_UPPER_E {
+                        kind = TOK_FLOAT
+                    }
+                    j += 1
+                }
             }
             fmt_add_piece(pieces, kind, text, i, false)
             i = end
