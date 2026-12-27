@@ -78,6 +78,14 @@ class ClosureAuthorization(unittest.TestCase):
         self.assert_reject(program(f"{X}\nlet f = mut || {{ x += 1 }}\nf()"),
                            "E0203", "f()")
 
+    def test_raw_pointer_capture_writes(self):
+        addr = "unsafe { builtin.stack_addr(x) }"
+        self.assert_accept(program(
+            f"{X}\nlet p = {addr}\nlet f = || {{ unsafe {{ *p = 9 }} }}\nf()"))
+        self.assert_reject(program(
+            f"{X}\nlet mut p = {addr}\nlet f = || {{ p = {addr} }}"),
+            "E0961", "let f", "captured `p`")
+
     def test_argument_receiver_and_parameter_permissions(self):
         self.assert_reject(program(f"{X}\nlet f = || increment(mut x)", INCREMENT),
                            "E0961", "increment(mut x)")
