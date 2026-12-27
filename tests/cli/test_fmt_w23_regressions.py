@@ -49,7 +49,9 @@ class FmtW23Regressions(unittest.TestCase):
             "    let f: i64 = 1_000i64\n"
             "    let g: f64 = 1.5e-3\n"
             "    let h: i64 = 0xDEAD\n"
-            "    let _ = (a, b, c, d, e, f, g, h)\n"
+            "    let i: usize = 10usize\n"
+            "    let j: isize = 10isize\n"
+            "    let _ = (a, b, c, d, e, f, g, h, i, j)\n"
             "}\n"
         )
         first = _format_stdin(source)
@@ -80,11 +82,12 @@ class FmtW23Regressions(unittest.TestCase):
             "fn main() -> void {\n"
             '    let single: String = """hello"""\n'
             '    let empty: String = """"""\n'
+            '    let in_tpl: String = f"{("""inner""")}"\n'
             '    let multi: String = """\n'
             "line1\n"
             '"quoted" \\\n'
             '"""\n'
-            "    let _ = (single, empty, multi)\n"
+            "    let _ = (single, empty, in_tpl, multi)\n"
             "}\n"
         )
         first = _format_stdin(source)
