@@ -60,14 +60,50 @@ fn hps_absolute_path(path: String) -> bool {
     return str_starts_with(path, "/")
 }
 
+fn hps_ascii_lower_byte(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn hps_has_drive_prefix(path: String) -> bool {
+    if str_len(path) < 2 || str_at(path, 1) != 58 { return false }
+    let ch = hps_ascii_lower_byte(str_at(path, 0))
+    return ch >= 97 && ch <= 122
+}
+
+fn hps_ends_with_ignore_ascii_case(text: String, suffix: String) -> bool {
+    let tlen = str_len(text)
+    let slen = str_len(suffix)
+    if slen == 0 { return true }
+    if tlen < slen { return false }
+    let start = tlen - slen
+    let mut i: i64 = 0
+    while i < slen {
+        if hps_ascii_lower_byte(str_at(text, start + i)) != hps_ascii_lower_byte(str_at(suffix, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 pub fn hps_absolute_for(path: String, cwd: String, windows: bool) -> String {
     let normalized = if windows { replace_all(path, "\\", "/") } else { path }
     let is_abs = if windows { has_drive_root(normalized) || str_starts_with(normalized, "//") } else { str_starts_with(normalized, "/") }
     if is_abs { return normalized }
-    if windows && str_starts_with(normalized, "/") && !str_starts_with(normalized, "//") && has_drive_root(cwd) {
-        return str_slice(cwd, 0, 2) + normalized
+    let base = if windows { replace_all(cwd, "\\", "/") } else { cwd }
+    if windows && hps_has_drive_prefix(normalized) {
+        if has_drive_root(base) && hps_ascii_lower_byte(str_at(base, 0)) == hps_ascii_lower_byte(str_at(normalized, 0)) {
+            let rel = str_slice(normalized, 2, str_len(normalized))
+            return if rel == "" { base } else { host_path_join(base, rel) }
+        }
+        return normalized
     }
-    return host_path_join(cwd, normalized)
+    if windows && str_starts_with(normalized, "/") && !str_starts_with(normalized, "//") && has_drive_root(base) {
+        return str_slice(base, 0, 2) + normalized
+    }
+    if base == "" { return normalized }
+    if normalized == "" { return base }
+    return host_path_join(base, normalized)
 }
 
 fn hps_absolute(path: String) -> String {
@@ -376,7 +412,7 @@ fn hps_compiler_path(compiler: String) -> String {
     if compiler == "" { return "" }
     if str_len(host_path_basename(compiler)) < str_len(compiler) {
         let suffix = host_executable_suffix()
-        if suffix != "" && hps_executable(compiler) == "" {
+        if suffix != "" && !hps_ends_with_ignore_ascii_case(compiler, suffix) && hps_executable(compiler) == "" {
             let with_suffix = hps_executable(compiler + suffix)
             if with_suffix != "" { return with_suffix }
         }
@@ -405,8 +441,11 @@ fn hps_safe_tool(tool: String) -> bool {
 pub fn hps_tool_in_with_suffix(directory: String, name: String, suffix: String) -> String {
     let directory = if directory == "" { "." } else { directory }
     let candidate = host_path_join(directory, name)
+    if suffix == "" || hps_ends_with_ignore_ascii_case(name, suffix) {
+        return hps_executable(candidate)
+    }
     let found = hps_executable(candidate + suffix)
-    return if found == "" && suffix != "" { hps_executable(candidate) } else { found }
+    return if found == "" { hps_executable(candidate) } else { found }
 }
 
 fn hps_tool_in(directory: String, name: String) -> String {

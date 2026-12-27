@@ -605,21 +605,34 @@ def test_gc_reclaims_corrupt_or_expired_ac_pinned_by_early(kova, tmp_path):
 
 
 def test_cache_clean_clears_all_known_cache_areas(kova, tmp_path):
-    """kova cache clean removes all known global cache areas while preserving gc.lock."""
+    """kova cache clean removes all 15 known global cache areas while preserving gc.lock, daemon, and toolchains."""
     cache = tmp_path / "clean_all"
     now = 2000
     samples = [
         _write_file(cache, "cas/aa/sample", b"cas", mtime=now),
+        _write_file(cache, "ac/bb/sample.ac", b"ac", mtime=now),
+        _write_file(cache, "p/cc/sample.p", b"p", mtime=now),
+        _write_file(cache, "rt/dd/sample.rt", b"rt", mtime=now),
+        _write_file(cache, "locks/sample.lock", b"lock", mtime=now),
+        _write_file(cache, "early/ee/sample.early", b"early", mtime=now),
+        _write_file(cache, "link-actions-v2/ff/sample.link", b"link", mtime=now),
+        _write_file(cache, "macho-hotpatch-v1/sample.bin", b"hotpatch", mtime=now),
+        _write_file(cache, "projection-v1/sample.proj", b"proj", mtime=now),
         _write_file(cache, "frontend-v1/entries/bb/sample.json", b"{}", mtime=now),
         _write_file(cache, "kpir/cc/sample.kpir", b"kpir", mtime=now),
         _write_file(cache, "compiler-digest/sample.digest", b"digest", mtime=now),
         _write_file(cache, "std-kbm3/sample.kbm3", b"kbm3", mtime=now),
         _write_file(cache, "native/sample.o", b"obj", mtime=now),
+        _write_file(cache, "sysroot/std.sysroot", b"sysroot", mtime=now),
     ]
     lock_file = _write_file(cache, "gc.lock", b"", mtime=now)
+    daemon_file = _write_file(cache, "daemon/active.pid", b"1234", mtime=now)
+    toolchain_file = _write_file(cache, "toolchains/nightly/bin/kova", b"bin", mtime=now)
 
     proc = kova.run("cache", "clean", "--global-cache-dir", str(cache))
     assert proc.returncode == 0, proc.stderr
     for sample in samples:
         assert not sample.exists(), f"cache clean left residue: {sample}"
     assert lock_file.is_file()
+    assert daemon_file.is_file()
+    assert toolchain_file.is_file()
