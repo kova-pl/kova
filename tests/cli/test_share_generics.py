@@ -109,6 +109,38 @@ class ShareGenerics(unittest.TestCase):
                 self.assertNotRegex(trace, r"cgu emit pkg=(left|right) ")
                 self.assertRegex(trace, r"cas_hits=[1-9]")
 
+    def test_shared_generic_fp_is_strict(self):
+        self.write("provider/lib.kova", """package provider
+@inline(never)
+pub fn strict_mix[T](a: f64, b: f64, c: f64, tag: T) -> f64 {
+    return a * b + c
+}
+pub fn local() -> f64 {
+    return strict_mix[bool](1.0000000000000002, 0.9999999999999998, -1.0, true)
+}
+""")
+        self.write("main.kova", """package main
+import provider
+fn main() {
+    let a: f64 = 1.0000000000000002
+    let b: f64 = 0.9999999999999998
+    let x = provider.strict_mix[bool](a, b, -1.0, true)
+    let y = provider.strict_mix[i64](a, b, -1.0, 7)
+    print_i64(builtin.to[i64](builtin.bitcast[u64](x)))
+    print_i64(builtin.to[i64](builtin.bitcast[u64](y)))
+    print_i64(builtin.to[i64](builtin.bitcast[u64](provider.local())))
+}
+""")
+        for sharing in (False, True):
+            with self.subTest(sharing=sharing):
+                self.cache = self.root / ("shared-fp" if sharing else "local-fp")
+                for _ in range(2):
+                    trace = self.build(("--backend=llvm",), ["0", "0", "0"], sharing=sharing)
+                if sharing:
+                    symbols = self.symbols(self.objects())
+                    self.assertRegex(symbols, r"strict_mix\$m\$bool")
+                    self.assertRegex(symbols, r"strict_mix\$m\$i64")
+
     def test_warm_content_and_backend_keys(self):
         self.write("main.kova", """package main
 import provider

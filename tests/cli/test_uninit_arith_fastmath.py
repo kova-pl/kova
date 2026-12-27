@@ -441,7 +441,7 @@ struct VecMath {
 }
 
 impl VecMath {
-        fn fast_mix_f32(self, a: f32, b: f32, c: f32) -> f32 {
+    fn fast_mix_f32(self, a: f32, b: f32, c: f32) -> f32 {
         return (a * b - c) / (self.bias + 1.0)
     }
 
@@ -544,6 +544,20 @@ fn main() -> i64 {
                     self.assertIn("E0920", combined, f"expected E0920 for @fast_math on {name}:\n{combined}")
                     self.assertIn("std.math.fast.dot", combined)
                     self.assertNotIn("W0801", combined)
+
+    def test_fast_dot_length_mismatch(self):
+        for left, right in ((0, 1), (1, 0), (1, 2), (2, 1)):
+            with self.subTest(left=left, right=right), tempfile.TemporaryDirectory(prefix="kov2040-length-") as directory:
+                entry = Path(directory) / "main.kova"
+                entry.write_text(
+                    "import std.math.fast.{dot}\n"
+                    "fn main() -> i64 {\n"
+                    "    let xs: [2]f64 = [1.0; 2]\n"
+                    f"    let _ = dot(xs[0..{left}], xs[0..{right}])\n"
+                    "    return 0\n}\n", encoding="utf-8")
+                result = self.run_kova(directory, "run", entry, status=None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("std.math.fast.dot requires equal-length slices", result.stdout + result.stderr)
 
     def test_conformance_suites(self):
         for rel in (
