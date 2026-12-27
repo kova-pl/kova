@@ -459,3 +459,43 @@ fn take(move item: Record) {}"""
         self.assert_accept(program(body, header))
         self.assert_reject(program(body.replace("take(text)", "take(move text)"), header),
                            "E0960", "let f")
+
+    def test_borrowed_capture_in_dispatch_payload(self):
+        header = """struct Scope { cache: String }
+fn dispatch(scope: Option[Scope], plan: i64) -> i64 { return plan }"""
+        body = """let frontend = Scope { cache: "" }
+let compile = |plan: i64| { return dispatch(Some(frontend), plan) }
+let _ = compile(1)
+let _ = compile(2)
+let _ = frontend.cache"""
+        self.assert_accept(program(body, header))
+        self.assert_reject(program(body.replace("Some(frontend)", "Some(move frontend)"), header),
+                           "E0960", "let compile")
+
+    def test_borrowed_capture_value_uses(self):
+        header = """struct Services { compiler: String }
+fn inspect(services: Services, snapshot: String, workspace: Option[Services]) {
+    let f = || -> Result[String, String] {
+        let mut request = services
+        request.compiler = snapshot
+        let member = if snapshot == "" { workspace } else { None }
+        return Ok(snapshot)
+    }
+    let _ = f()
+}"""
+        self.assert_accept(program("", header))
+
+    def test_generic_capture_value_and_move_parameter(self):
+        header = """struct Record { text: String }
+fn take[T](move item: T) {}
+fn store[T](item: T) {
+    let f = || Some(item)
+    let _ = f()
+}"""
+        body = 'store(Record { text: "x" })'
+        self.assert_accept(program(body, header))
+        self.assert_reject(program("store(Ticket { id: 1 })", TICKET + "\n" + header),
+                           "E0960", "let f")
+        move_header = header.replace("Some(item)", "take(item)")
+        self.assert_accept(program('store("x")', move_header))
+        self.assert_reject(program(body, move_header), "E0960", "let f")
