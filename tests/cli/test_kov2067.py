@@ -48,6 +48,14 @@ def negatives():
     yield CHECKED + '@derive(Default)\nstruct Outer { amount: Positive }', 'E0827', 'amount'
     yield CHECKED.replace('struct Positive', '@derive(Default)\nstruct Positive'), 'E0827', 'Positive'
     yield '@invariant(self.n > 0)\n@derive(Default)\nstruct Positive { n: i64 }', 'E0827', 'Positive'
+    yield """@derive(Default)
+struct Value[T] { n: T }
+impl Value[i64] {
+    fn try_new(n: i64) -> Result[Value[i64], String] {
+        if n <= 0 { return Err("positive required") }
+        return Ok(Value[i64] { n: n })
+    }
+}""", 'E0827', 'Value'
     yield PAIR + 'fn main() { let _ = Good {} }', 'E0202', 'missing field n'
     yield PAIR + 'fn main() { let _ = Pair[Good, Bad].default() }', 'E0210', 'Bad'
     for declaration, target in (
