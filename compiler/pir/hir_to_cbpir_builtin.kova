@@ -12,17 +12,19 @@ import stage1.kova_hir_pool.{
     HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_F64, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U8, HIR_TID_U16, HIR_TID_U32, HIR_TID_U64, HIR_TID_VOID,
     HIR_TSEMA_THREAD_BOUND, HIR_TSEMA_UNIQUE,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERROR,
-    HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_INFER, HIR_TY_OPT, HIR_TY_PARAM,
+    HIR_TY_ERRUNION, HIR_TY_F32, HIR_TY_F64, HIR_TY_FNPTR, HIR_TY_INFER, HIR_TY_OPT, HIR_TY_PARAM,
     HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TY_RES, HIR_TY_SLICE,
     HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
     TypeId, hir_fmt_i64, hir_fmt_u32, hir_i64,
+    hir_int_bit_width, hir_int_is_unsigned_kind, hir_is_float_kind,
+    hir_is_int_kind, hir_is_lossless_numeric_conv,
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
     CBPIR_OP_SIMD,
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
     CbpirScope, CbpirSpan, CbpirType, CbpirVariant,
-    CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP, CBPIR_CONST_BOOL, CBPIR_CONST_INT, CBPIR_CONST_UNDEF,
+    CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP, CBPIR_CONST_BOOL, CBPIR_CONST_F32, CBPIR_CONST_F64, CBPIR_CONST_INT, CBPIR_CONST_UNDEF,
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR,
     CBPIR_IF_LIKELY, CBPIR_IF_UNLIKELY, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BRANCH,
@@ -581,6 +583,389 @@ fn h2c_validate_bitcast(ctx: H2cCtx, src_cb_ty: u32, dst_cb_ty: u32, span: AstSp
         return Err(h2c_bitcast_span_prefix(span) + "builtin.bitcast requires source and destination types with equal bit width (" + hir_fmt_i64(s_bits) + "-bit source vs " + hir_fmt_i64(d_bits) + "-bit destination)")
     }
     return Ok(void)
+}
+
+fn h2c_float_int_bounds_bits(int_bits: i64, unsigned: bool, is_f32: bool, truncate_mode: bool) -> (u64, u64, bool) {
+    // Returns (lo_bits, hi_excl_bits, lo_strict).
+    if unsigned {
+        let lo_bits: u64 = if truncate_mode {
+            if is_f32 { 0xbf800000 } else { 0xbff0000000000000 }
+        } else { 0 }
+        let hi_bits: u64 = if is_f32 {
+            if int_bits == 8 { 0x43800000 }
+            else if int_bits == 16 { 0x47800000 }
+            else if int_bits == 32 { 0x4f800000 }
+            else if int_bits == 64 { 0x5f800000 }
+            else { 0x7f800000 }
+        } else {
+            if int_bits == 8 { 0x4070000000000000 }
+            else if int_bits == 16 { 0x40f0000000000000 }
+            else if int_bits == 32 { 0x41f0000000000000 }
+            else if int_bits == 64 { 0x43f0000000000000 }
+            else { 0x47f0000000000000 }
+        }
+        return (lo_bits, hi_bits, truncate_mode)
+    }
+    let hi_bits: u64 = if is_f32 {
+        if int_bits == 8 { 0x43000000 }
+        else if int_bits == 16 { 0x47000000 }
+        else if int_bits == 32 { 0x4f000000 }
+        else if int_bits == 64 { 0x5f000000 }
+        else { 0x7f000000 }
+    } else {
+        if int_bits == 8 { 0x4060000000000000 }
+        else if int_bits == 16 { 0x40e0000000000000 }
+        else if int_bits == 32 { 0x41e0000000000000 }
+        else if int_bits == 64 { 0x43e0000000000000 }
+        else { 0x47e0000000000000 }
+    }
+    if truncate_mode {
+        if int_bits == 8 {
+            return (if is_f32 { 0xc3010000 } else { 0xc060200000000000 }, hi_bits, true)
+        }
+        if int_bits == 16 {
+            return (if is_f32 { 0xc7000100 } else { 0xc0e0002000000000 }, hi_bits, true)
+        }
+        if int_bits == 32 && !is_f32 {
+            return (0xc1e0000020000000, hi_bits, true)
+        }
+    }
+    let sign_mask: u64 = if is_f32 { 0x80000000 } else { 0x8000000000000000 }
+    return (hi_bits | sign_mask, hi_bits, false)
+}
+
+fn h2c_emit_conv_assert(mut ctx: H2cCtx, mut pb: PodBuilder, cond: u32,
+                        msg: String, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let mcid = ctx.pool.intern_const_str(msg, ctx.str_tid)?
+    let msg_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, mcid, 0, 0, span)
+    let astart = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(cond)?
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(msg_v)?
+    let stmt = pb.emit_stmt(CBPIR_OP_ASSERT, 0, ctx.void_tid, astart, 4, 0, span)
+    return Ok((stmt, pb))
+}
+
+fn h2c_cbpir_kind_to_hir_kind(k: u8) -> u8 {
+    if k == CBPIR_TY_I8 { return HIR_TY_I8 }
+    if k == CBPIR_TY_I16 { return HIR_TY_I16 }
+    if k == CBPIR_TY_I32 { return HIR_TY_I32 }
+    if k == CBPIR_TY_I64 { return HIR_TY_I64 }
+    if k == CBPIR_TY_I128 { return HIR_TY_I128 }
+    if k == CBPIR_TY_ISIZE { return HIR_TY_ISIZE }
+    if k == CBPIR_TY_U8 { return HIR_TY_U8 }
+    if k == CBPIR_TY_U16 { return HIR_TY_U16 }
+    if k == CBPIR_TY_U32 { return HIR_TY_U32 }
+    if k == CBPIR_TY_U64 { return HIR_TY_U64 }
+    if k == CBPIR_TY_U128 { return HIR_TY_U128 }
+    if k == CBPIR_TY_USIZE { return HIR_TY_USIZE }
+    if k == CBPIR_TY_F32 { return HIR_TY_F32 }
+    if k == CBPIR_TY_F64 { return HIR_TY_F64 }
+    if k == CBPIR_TY_BOOL { return HIR_TY_BOOL }
+    if k == CBPIR_TY_CHAR { return HIR_TY_CHAR }
+    return HIR_TY_UNKNOWN
+}
+
+pub fn h2c_lower_lossy_float_to_int(mut ctx: H2cCtx, mut pb: PodBuilder, val_inst: u32,
+                                    src_hir: u32, dst_hir: u32, dst_cb: u32,
+                                    span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let src_cb = h2c_map_ty(ctx, src_hir)
+    let sk = ctx.hir.pool.type_row(src_hir).kind
+    let dk = if dst_hir != HIR_NONE { ctx.hir.pool.type_row(dst_hir).kind } else { h2c_cbpir_kind_to_hir_kind(ctx.pool.types.index_get(h2c_i64(dst_cb)).kind) }
+    let is_f32 = sk == HIR_TY_F32
+    let dbits = hir_int_bit_width(dk, ctx.hir.module.target_ptr_size)
+    let duns = hir_int_is_unsigned_kind(dk)
+    let fsub = if is_f32 { CBPIR_CONST_F32 } else { CBPIR_CONST_F64 }
+    let outer = pb.reserve_block(0)
+    let sym = ctx.pool.intern_sym("$f2i_" + hir_fmt_u32(outer))?
+    let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, val_inst, src_cb, span)
+    let v = pb.emit_val(CBPIR_OP_VAR, 0, src_cb, sym, 0, 0, span)
+    let (lo_bits, hi_bits, lo_strict) = h2c_float_int_bounds_bits(dbits, duns, is_f32, true)
+    let lo_cid = ctx.pool.intern_const_scalar(lo_bits, fsub, src_cb)?
+    let hi_cid = ctx.pool.intern_const_scalar(hi_bits, fsub, src_cb)?
+    let lo_c = pb.emit_val(CBPIR_OP_CONST, 0, src_cb, lo_cid, 0, 0, span)
+    let hi_c = pb.emit_val(CBPIR_OP_CONST, 0, src_cb, hi_cid, 0, 0, span)
+    let ok_lo = pb.emit_val(if lo_strict { CBPIR_OP_GT } else { CBPIR_OP_GE }, CBPIR_IF_FP, ctx.bool_tid, v, lo_c, 0, span)
+    let ok_hi = pb.emit_val(CBPIR_OP_LT, CBPIR_IF_FP, ctx.bool_tid, v, hi_c, 0, span)
+    let in_range = pb.emit_val(CBPIR_OP_LOG_AND, 0, ctx.bool_tid, ok_lo, ok_hi, 0, span)
+    let ca = h2c_emit_conv_assert(mut ctx, pb, in_range, "float-to-integer conversion out of range or non-finite", span)?
+    let chk = ca.0
+    pb = ca.1
+    let dst_fl = h2c_numeric_flags(ctx, dst_cb)
+    let mut tail = CBPIR_NONE
+    if duns {
+        let zf_cid = ctx.pool.intern_const_scalar(0, fsub, src_cb)?
+        let zf = pb.emit_val(CBPIR_OP_CONST, 0, src_cb, zf_cid, 0, 0, span)
+        let is_neg = pb.emit_val(CBPIR_OP_LT, CBPIR_IF_FP, ctx.bool_tid, v, zf, 0, span)
+        let neg_blk = pb.reserve_block(0)
+        let pos_blk = pb.reserve_block(0)
+        let zi_cid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, dst_cb)?
+        let zi = pb.emit_val(CBPIR_OP_CONST, 0, dst_cb, zi_cid, 0, 0, span)
+        let casted = pb.emit_val(CBPIR_OP_CAST, dst_fl, dst_cb, v, 0, 0, span)
+        pb.patch_block(neg_blk, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: zi, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        pb.patch_block(pos_blk, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: casted, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        tail = pb.emit_val(CBPIR_OP_IF_EXPR, 0, dst_cb, is_neg, neg_blk, pos_blk, span)
+    } else {
+        tail = pb.emit_val(CBPIR_OP_CAST, dst_fl, dst_cb, v, 0, 0, span)
+    }
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(binding)?
+    let _ = ctx.pool.push_extra(chk)?
+    pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 2, tail_inst: tail, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = ctx.pool.push_extra(outer)?
+    return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, dst_cb, start + 2, 2, 0, span), pb))
+}
+
+fn h2c_lower_checked_conv(mut ctx: H2cCtx, mut pb: PodBuilder, val_inst: u32,
+                          src_hir: u32, dst_hir: u32, dst_cb: u32, ret_cb_ty: u32,
+                          is_narrow: bool, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let src_cb = h2c_map_ty(ctx, src_hir)
+    let sk = ctx.hir.pool.type_row(src_hir).kind
+    let dk = if dst_hir != HIR_NONE { ctx.hir.pool.type_row(dst_hir).kind } else { h2c_cbpir_kind_to_hir_kind(ctx.pool.types.index_get(h2c_i64(dst_cb)).kind) }
+    let ptr_sz = ctx.hir.module.target_ptr_size
+    let fl = h2c_numeric_flags(ctx, dst_cb)
+    let src_fl = h2c_numeric_flags(ctx, src_cb)
+
+    if hir_is_lossless_numeric_conv(sk, dk, ptr_sz) {
+        let cast_v = pb.emit_val(CBPIR_OP_CAST, fl, dst_cb, val_inst, 0, 0, span)
+        if is_narrow { return Ok((cast_v, pb)) }
+        return Ok((pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, cast_v, CBPIR_WRAP_SOME, CBPIR_NONE, span), pb))
+    }
+
+    // Case 1: Int -> Int
+    if hir_is_int_kind(sk) && hir_is_int_kind(dk) {
+        let outer = pb.reserve_block(0)
+        let sym = ctx.pool.intern_sym("$narrow_" + hir_fmt_u32(outer))?
+        let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, val_inst, src_cb, span)
+        let value = pb.emit_val(CBPIR_OP_VAR, 0, src_cb, sym, 0, 0, span)
+        let csym = ctx.pool.intern_sym("$narrow_c_" + hir_fmt_u32(outer))?
+        let conv_raw = pb.emit_val(CBPIR_OP_CAST, fl, dst_cb, value, 0, 0, span)
+        let cbinding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, csym, conv_raw, dst_cb, span)
+        let converted = pb.emit_val(CBPIR_OP_VAR, 0, dst_cb, csym, 0, 0, span)
+        let restored = pb.emit_val(CBPIR_OP_CAST, src_fl, src_cb, converted, 0, 0, span)
+        let mut fits = pb.emit_val(CBPIR_OP_EQ, src_fl, ctx.bool_tid, value, restored, 0, span)
+        if src_fl != fl {
+            let signed_ty = if src_fl == 0 { src_cb } else { dst_cb }
+            let signed_val = if src_fl == 0 { value } else { converted }
+            let cid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, signed_ty)?
+            let zero = pb.emit_val(CBPIR_OP_CONST, 0, signed_ty, cid, 0, 0, span)
+            let nonnegative = pb.emit_val(CBPIR_OP_GE, 0, ctx.bool_tid, signed_val, zero, 0, span)
+            fits = pb.emit_val(CBPIR_OP_LOG_AND, 0, ctx.bool_tid, fits, nonnegative, 0, span)
+        }
+        if is_narrow {
+            let ca = h2c_emit_conv_assert(mut ctx, pb, fits, "numeric narrow out of range", span)?
+            let chk = ca.0
+            pb = ca.1
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(binding)?
+            let _ = ctx.pool.push_extra(cbinding)?
+            let _ = ctx.pool.push_extra(chk)?
+            pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 3, tail_inst: converted, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+            let _ = ctx.pool.push_extra(outer)?
+            return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 3, 2, 0, span), pb))
+        }
+        let yes = pb.reserve_block(0)
+        let no = pb.reserve_block(0)
+        let some = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, converted, CBPIR_WRAP_SOME, CBPIR_NONE, span)
+        let none = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
+        pb.patch_block(yes, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: some, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        pb.patch_block(no, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let result = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, fits, yes, no, span)
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(binding)?
+        let _ = ctx.pool.push_extra(cbinding)?
+        pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 2, tail_inst: result, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+        let _ = ctx.pool.push_extra(outer)?
+        return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 2, 2, 0, span), pb))
+    }
+
+    // Case 2: Int -> Float (guard fptosi/fptoui round-trip behind strict float range branch)
+    if hir_is_int_kind(sk) && hir_is_float_kind(dk) {
+        let is_f32 = dk == HIR_TY_F32
+        let fsub = if is_f32 { CBPIR_CONST_F32 } else { CBPIR_CONST_F64 }
+        let sbits = hir_int_bit_width(sk, ptr_sz)
+        let suns = hir_int_is_unsigned_kind(sk)
+        let outer = pb.reserve_block(0)
+        let sym = ctx.pool.intern_sym("$i2f_" + hir_fmt_u32(outer))?
+        let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, val_inst, src_cb, span)
+        let value = pb.emit_val(CBPIR_OP_VAR, 0, src_cb, sym, 0, 0, span)
+        let fsym = ctx.pool.intern_sym("$i2f_f_" + hir_fmt_u32(outer))?
+        let fraw = pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_FP, dst_cb, value, 0, 0, span)
+        let fbinding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, fsym, fraw, dst_cb, span)
+        let fv = pb.emit_val(CBPIR_OP_VAR, 0, dst_cb, fsym, 0, 0, span)
+        let (lo_bits, hi_bits, _) = h2c_float_int_bounds_bits(sbits, suns, is_f32, false)
+        let hi_cid = ctx.pool.intern_const_scalar(hi_bits, fsub, dst_cb)?
+        let hi_c = pb.emit_val(CBPIR_OP_CONST, 0, dst_cb, hi_cid, 0, 0, span)
+        let mut in_range = pb.emit_val(CBPIR_OP_LT, CBPIR_IF_FP, ctx.bool_tid, fv, hi_c, 0, span)
+        if !suns {
+            let lo_cid = ctx.pool.intern_const_scalar(lo_bits, fsub, dst_cb)?
+            let lo_c = pb.emit_val(CBPIR_OP_CONST, 0, dst_cb, lo_cid, 0, 0, span)
+            let ok_lo = pb.emit_val(CBPIR_OP_GE, CBPIR_IF_FP, ctx.bool_tid, fv, lo_c, 0, span)
+            in_range = pb.emit_val(CBPIR_OP_LOG_AND, 0, ctx.bool_tid, ok_lo, in_range, 0, span)
+        }
+        if is_narrow {
+            let ca1 = h2c_emit_conv_assert(mut ctx, pb, in_range, "numeric narrow out of range", span)?
+            let chk1 = ca1.0
+            pb = ca1.1
+            let back = pb.emit_val(CBPIR_OP_CAST, src_fl, src_cb, fv, 0, 0, span)
+            let exact = pb.emit_val(CBPIR_OP_EQ, src_fl, ctx.bool_tid, back, value, 0, span)
+            let ca2 = h2c_emit_conv_assert(mut ctx, pb, exact, "numeric narrow out of range", span)?
+            let chk2 = ca2.0
+            pb = ca2.1
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(binding)?
+            let _ = ctx.pool.push_extra(fbinding)?
+            let _ = ctx.pool.push_extra(chk1)?
+            let _ = ctx.pool.push_extra(chk2)?
+            pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 4, tail_inst: fv, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+            let _ = ctx.pool.push_extra(outer)?
+            return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 4, 2, 0, span), pb))
+        }
+        let yes_range = pb.reserve_block(0)
+        let no_range = pb.reserve_block(0)
+        let yes_exact = pb.reserve_block(0)
+        let no_exact = pb.reserve_block(0)
+        let back = pb.emit_val(CBPIR_OP_CAST, src_fl, src_cb, fv, 0, 0, span)
+        let exact = pb.emit_val(CBPIR_OP_EQ, src_fl, ctx.bool_tid, back, value, 0, span)
+        let some = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, fv, CBPIR_WRAP_SOME, CBPIR_NONE, span)
+        let none1 = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
+        let none2 = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
+        pb.patch_block(yes_exact, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: some, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        pb.patch_block(no_exact, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none1, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let inner_res = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, exact, yes_exact, no_exact, span)
+        pb.patch_block(yes_range, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: inner_res, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        pb.patch_block(no_range, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none2, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let result = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, in_range, yes_range, no_range, span)
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(binding)?
+        let _ = ctx.pool.push_extra(fbinding)?
+        pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 2, tail_inst: result, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+        let _ = ctx.pool.push_extra(outer)?
+        return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 2, 2, 0, span), pb))
+    }
+
+    // Case 3: Float -> Int (reject NaN, +/-inf, out-of-range, non-integers; +/-0.0 -> 0; zero UB)
+    if hir_is_float_kind(sk) && hir_is_int_kind(dk) {
+        let is_f32 = sk == HIR_TY_F32
+        let fsub = if is_f32 { CBPIR_CONST_F32 } else { CBPIR_CONST_F64 }
+        let dbits = hir_int_bit_width(dk, ptr_sz)
+        let duns = hir_int_is_unsigned_kind(dk)
+        let outer = pb.reserve_block(0)
+        let sym = ctx.pool.intern_sym("$cf2i_" + hir_fmt_u32(outer))?
+        let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, val_inst, src_cb, span)
+        let fv = pb.emit_val(CBPIR_OP_VAR, 0, src_cb, sym, 0, 0, span)
+        let (lo_bits, hi_bits, _) = h2c_float_int_bounds_bits(dbits, duns, is_f32, false)
+        let lo_cid = ctx.pool.intern_const_scalar(lo_bits, fsub, src_cb)?
+        let hi_cid = ctx.pool.intern_const_scalar(hi_bits, fsub, src_cb)?
+        let lo_c = pb.emit_val(CBPIR_OP_CONST, 0, src_cb, lo_cid, 0, 0, span)
+        let hi_c = pb.emit_val(CBPIR_OP_CONST, 0, src_cb, hi_cid, 0, 0, span)
+        let ok_lo = pb.emit_val(CBPIR_OP_GE, CBPIR_IF_FP, ctx.bool_tid, fv, lo_c, 0, span)
+        let ok_hi = pb.emit_val(CBPIR_OP_LT, CBPIR_IF_FP, ctx.bool_tid, fv, hi_c, 0, span)
+        let in_range = pb.emit_val(CBPIR_OP_LOG_AND, 0, ctx.bool_tid, ok_lo, ok_hi, 0, span)
+        if is_narrow {
+            let ca1 = h2c_emit_conv_assert(mut ctx, pb, in_range, "numeric narrow out of range", span)?
+            let chk1 = ca1.0
+            pb = ca1.1
+            let isym = ctx.pool.intern_sym("$cf2i_i_" + hir_fmt_u32(outer))?
+            let iv_raw = pb.emit_val(CBPIR_OP_CAST, fl, dst_cb, fv, 0, 0, span)
+            let ibinding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, isym, iv_raw, dst_cb, span)
+            let iv = pb.emit_val(CBPIR_OP_VAR, 0, dst_cb, isym, 0, 0, span)
+            let back = pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_FP, src_cb, iv, 0, 0, span)
+            let exact = pb.emit_val(CBPIR_OP_EQ, CBPIR_IF_FP, ctx.bool_tid, back, fv, 0, span)
+            let ca2 = h2c_emit_conv_assert(mut ctx, pb, exact, "numeric narrow out of range", span)?
+            let chk2 = ca2.0
+            pb = ca2.1
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(binding)?
+            let _ = ctx.pool.push_extra(chk1)?
+            let _ = ctx.pool.push_extra(ibinding)?
+            let _ = ctx.pool.push_extra(chk2)?
+            pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 4, tail_inst: iv, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+            let _ = ctx.pool.push_extra(outer)?
+            return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 4, 2, 0, span), pb))
+        }
+        let yes_range = pb.reserve_block(0)
+        let no_range = pb.reserve_block(0)
+        let yes_exact = pb.reserve_block(0)
+        let no_exact = pb.reserve_block(0)
+        let isym = ctx.pool.intern_sym("$cf2i_i_" + hir_fmt_u32(outer))?
+        let iv_raw = pb.emit_val(CBPIR_OP_CAST, fl, dst_cb, fv, 0, 0, span)
+        let ibinding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, isym, iv_raw, dst_cb, span)
+        let iv = pb.emit_val(CBPIR_OP_VAR, 0, dst_cb, isym, 0, 0, span)
+        let back = pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_FP, src_cb, iv, 0, 0, span)
+        let exact = pb.emit_val(CBPIR_OP_EQ, CBPIR_IF_FP, ctx.bool_tid, back, fv, 0, span)
+        let some = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, iv, CBPIR_WRAP_SOME, CBPIR_NONE, span)
+        let none1 = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
+        let none2 = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
+        pb.patch_block(yes_exact, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: some, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        pb.patch_block(no_exact, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none1, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let inner_res = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, exact, yes_exact, no_exact, span)
+        let ystart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(ibinding)?
+        pb.patch_block(yes_range, CbpirBlock { insts_start: ystart, insts_len: 1, tail_inst: inner_res, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        pb.patch_block(no_range, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none2, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let result = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, in_range, yes_range, no_range, span)
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(binding)?
+        pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 1, tail_inst: result, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+        let _ = ctx.pool.push_extra(outer)?
+        return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 1, 2, 0, span), pb))
+    }
+
+    // Case 4: Float -> Float narrowing (f64 -> f32)
+    if hir_is_float_kind(sk) && hir_is_float_kind(dk) {
+        let outer = pb.reserve_block(0)
+        let sym = ctx.pool.intern_sym("$cf2f_" + hir_fmt_u32(outer))?
+        let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, val_inst, src_cb, span)
+        let fv = pb.emit_val(CBPIR_OP_VAR, 0, src_cb, sym, 0, 0, span)
+        let nsym = ctx.pool.intern_sym("$cf2f_n_" + hir_fmt_u32(outer))?
+        let nraw = pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_FP, dst_cb, fv, 0, 0, span)
+        let nbinding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, nsym, nraw, dst_cb, span)
+        let nv = pb.emit_val(CBPIR_OP_VAR, 0, dst_cb, nsym, 0, 0, span)
+        let widened = pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_FP, src_cb, nv, 0, 0, span)
+        let eq_val = pb.emit_val(CBPIR_OP_EQ, CBPIR_IF_FP, ctx.bool_tid, widened, fv, 0, span)
+        let is_nan = pb.emit_val(CBPIR_OP_NE, CBPIR_IF_FP, ctx.bool_tid, fv, fv, 0, span)
+        let ok = pb.emit_val(CBPIR_OP_LOG_OR, 0, ctx.bool_tid, eq_val, is_nan, 0, span)
+        if is_narrow {
+            let ca = h2c_emit_conv_assert(mut ctx, pb, ok, "numeric narrow out of range", span)?
+            let chk = ca.0
+            pb = ca.1
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(binding)?
+            let _ = ctx.pool.push_extra(nbinding)?
+            let _ = ctx.pool.push_extra(chk)?
+            pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 3, tail_inst: nv, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+            let _ = ctx.pool.push_extra(outer)?
+            return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 3, 2, 0, span), pb))
+        }
+        let yes = pb.reserve_block(0)
+        let no = pb.reserve_block(0)
+        let some = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, nv, CBPIR_WRAP_SOME, CBPIR_NONE, span)
+        let none = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
+        pb.patch_block(yes, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: some, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        pb.patch_block(no, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let result = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, ok, yes, no, span)
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(binding)?
+        let _ = ctx.pool.push_extra(nbinding)?
+        pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 2, tail_inst: result, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+        let _ = ctx.pool.push_extra(outer)?
+        return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 2, 2, 0, span), pb))
+    }
+
+    let cast_v = pb.emit_val(CBPIR_OP_CAST, fl, dst_cb, val_inst, 0, 0, span)
+    if is_narrow { return Ok((cast_v, pb)) }
+    return Ok((pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, cast_v, CBPIR_WRAP_SOME, CBPIR_NONE, span), pb))
 }
 
 fn emit_prefetch(mut ctx: H2cCtx, mut pb: PodBuilder, address: u32, locality: u32,
@@ -1354,47 +1739,15 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         return Ok((pb.emit_val(CBPIR_OP_INTOP, fl, ret_cb_ty, v0, v1, kind, span), pb))
     }
     if (bname == "builtin.try_to" || bname == "builtin.narrow") && args_len >= 1 {
-        let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        let a0_eid = ctx.hir.extra_u32.index_get(args_start)
+        let r0 = pb.invoke_lower_expr(mut ctx, a0_eid)?
         pb = r0.1
         if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
-        let fl = h2c_numeric_flags(ctx, targ_cb)
-        let source = ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(args_start))).type_id
-        if ctx.hir.pool.is_int(source) && ctx.hir.pool.is_int(targ_hir) {
-            // Bind the operand once. The round trip catches discarded high bits,
-            // but a sign change can preserve every bit while changing the value.
-            let src = h2c_map_ty(ctx, source)
-            let outer = pb.reserve_block(0)
-            let sym = ctx.pool.intern_sym("$narrow_" + hir_fmt_u32(outer))?
-            let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, r0.0, src, span)
-            let value = pb.emit_val(CBPIR_OP_VAR, 0, src, sym, 0, 0, span)
-            let converted = pb.emit_val(CBPIR_OP_CAST, fl, targ_cb, value, 0, 0, span)
-            let src_flags = h2c_numeric_flags(ctx, src)
-            let restored = pb.emit_val(CBPIR_OP_CAST, src_flags, src, converted, 0, 0, span)
-            let mut fits = pb.emit_val(CBPIR_OP_EQ, src_flags, ctx.bool_tid, value, restored, 0, span)
-            if src_flags != fl {
-                let signed_ty = if src_flags == 0 { src } else { targ_cb }
-                let signed_val = if src_flags == 0 { value } else { converted }
-                let cid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, signed_ty)?
-                let zero = pb.emit_val(CBPIR_OP_CONST, 0, signed_ty, cid, 0, 0, span)
-                let nonnegative = pb.emit_val(CBPIR_OP_GE, 0, ctx.bool_tid, signed_val, zero, 0, span)
-                fits = pb.emit_val(CBPIR_OP_LOG_AND, 0, ctx.bool_tid, fits, nonnegative, 0, span)
-            }
-            let yes = pb.reserve_block(0)
-            let no = pb.reserve_block(0)
-            let some = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, converted, CBPIR_WRAP_SOME, CBPIR_NONE, span)
-            let none = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
-            pb.patch_block(yes, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: some, cleanups_start: 0, cleanups_len: 0, flags: 0 })
-            pb.patch_block(no, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none, cleanups_start: 0, cleanups_len: 0, flags: 0 })
-            let result = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, fits, yes, no, span)
-            let start = h2c_u32(ctx.pool.extra_u32.len())
-            let _ = ctx.pool.push_extra(binding)?
-            pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 1, tail_inst: result, cleanups_start: 0, cleanups_len: 0, flags: 0 })
-            let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
-            let _ = ctx.pool.push_extra(outer)?
-            return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 1, 2, 0, span), pb))
-        }
-        let cast_v = pb.emit_val(CBPIR_OP_CAST, fl, targ_cb, r0.0, 0, 0, span)
-        return Ok((pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, cast_v, CBPIR_WRAP_SOME, CBPIR_NONE, span), pb))
+        let src_hir = ctx.hir.exprs.index_get(hir_i64(a0_eid)).type_id
+        let is_narrow = bname == "builtin.narrow"
+        let dst_hir = targ_hir
+        let dst_cb = if targ_cb != CBPIR_NONE { targ_cb } else if is_narrow { ret_cb_ty } else { ctx.pool.types.index_get(h2c_i64(ret_cb_ty)).first }
+        return h2c_lower_checked_conv(mut ctx, pb, r0.0, src_hir, dst_hir, dst_cb, ret_cb_ty, is_narrow, span)
     }
     if (bname == "builtin.rotl" || bname == "builtin.rotr") && args_len >= 2 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
@@ -1425,9 +1778,27 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     }
     if (bname == "builtin.to" || bname == "builtin.lossy_to" || bname == "builtin.truncate" ||
         bname == "builtin.addr" || bname == "ptr.from_addr") && args_len >= 1 {
-        let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        let a0_eid = ctx.hir.extra_u32.index_get(args_start)
+        let r0 = pb.invoke_lower_expr(mut ctx, a0_eid)?
         pb = r0.1
         if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
+        let src_hir = ctx.hir.exprs.index_get(hir_i64(a0_eid)).type_id
+        let sk = ctx.hir.pool.type_row(src_hir).kind
+        let dk = if targ_hir != HIR_NONE { ctx.hir.pool.type_row(targ_hir).kind } else { h2c_cbpir_kind_to_hir_kind(ctx.pool.types.index_get(h2c_i64(ret_cb_ty)).kind) }
+        if bname == "builtin.to" &&
+           !ctx.hir.pool.is_error_or_unknown(src_hir) &&
+           (targ_hir == HIR_NONE || !ctx.hir.pool.is_error_or_unknown(targ_hir)) &&
+           sk != HIR_TY_PARAM && dk != HIR_TY_PARAM && sk != HIR_TY_INFER && dk != HIR_TY_INFER {
+            if !hir_is_lossless_numeric_conv(sk, dk, ctx.hir.module.target_ptr_size) {
+                let dst_name = if targ_hir != HIR_NONE { ctx.hir.pool.canonical_type_key(targ_hir) } else { "target" }
+                return Err(h2c_bitcast_span_prefix(span) + "conversion from `" +
+                    ctx.hir.pool.canonical_type_key(src_hir) + "` to `" +
+                    dst_name + "` is not lossless; use `builtin.try_to` or `builtin.lossy_to`")
+            }
+        }
+        if bname == "builtin.lossy_to" && hir_is_float_kind(sk) && hir_is_int_kind(dk) {
+            return h2c_lower_lossy_float_to_int(mut ctx, pb, r0.0, src_hir, targ_hir, ret_cb_ty, span)
+        }
         let fl = h2c_numeric_flags(ctx, ret_cb_ty)
         return Ok((pb.emit_val(CBPIR_OP_CAST, fl, ret_cb_ty, r0.0, 0, 0, span), pb))
     }
