@@ -328,3 +328,10 @@ impl Clone for Tracked {
 let bump = move mut || { n += 1 }
 let mut outer = move mut || { bump() }
 outer()"""))
+
+    def test_moved_aggregate_keeps_callback_loan(self):
+        self.assert_reject(program(f"""{X}
+let h = Holder {{ cb: || x }}
+let outer = move || (h.cb)()
+x = 8
+outer()""", "struct Holder { cb: fn() -> i64 }"), "E0944", "x = 8")
