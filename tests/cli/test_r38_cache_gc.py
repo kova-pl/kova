@@ -602,3 +602,24 @@ def test_gc_reclaims_corrupt_or_expired_ac_pinned_by_early(kova, tmp_path):
     assert l_early_path.is_file()
     assert l_meta_p.is_file()
     assert l_obj_p.is_file()
+
+
+def test_cache_clean_clears_all_known_cache_areas(kova, tmp_path):
+    """kova cache clean removes all known global cache areas while preserving gc.lock."""
+    cache = tmp_path / "clean_all"
+    now = 2000
+    samples = [
+        _write_file(cache, "cas/aa/sample", b"cas", mtime=now),
+        _write_file(cache, "frontend-v1/entries/bb/sample.json", b"{}", mtime=now),
+        _write_file(cache, "kpir/cc/sample.kpir", b"kpir", mtime=now),
+        _write_file(cache, "compiler-digest/sample.digest", b"digest", mtime=now),
+        _write_file(cache, "std-kbm3/sample.kbm3", b"kbm3", mtime=now),
+        _write_file(cache, "native/sample.o", b"obj", mtime=now),
+    ]
+    lock_file = _write_file(cache, "gc.lock", b"", mtime=now)
+
+    proc = kova.run("cache", "clean", "--global-cache-dir", str(cache))
+    assert proc.returncode == 0, proc.stderr
+    for sample in samples:
+        assert not sample.exists(), f"cache clean left residue: {sample}"
+    assert lock_file.is_file()
