@@ -1,6 +1,5 @@
 //! Pass 3 orchestrator for `kova_hir`: statement/block checking, C2 SCC
 //! `BODY_EFFECT_SUSPEND` propagation + call-chain diagnostics, and `hir_run_check_pass`.
-// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import runtime_abi
@@ -1071,8 +1070,28 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
                 "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
         }
+        let mut assigned_mut_param = false
+        if lhs_row.kind == HIR_EXPR_LOCAL && lhs_row.data0 != HIR_NONE && hir_i64(lhs_row.data0) < hir.locals.len() {
+            let lhs_loc = hir.locals.index_get(hir_i64(lhs_row.data0))
+            if lhs_loc.is_param && lhs_loc.is_mut {
+                if st2.closure_frames.len() > 0 {
+                    assigned_mut_param = true
+                } else if st2.fn_def_id != HIR_NONE && hir_i64(st2.fn_def_id) < hir.funcs.len() {
+                    let cur_fn = hir.funcs.index_get(hir_i64(st2.fn_def_id))
+                    let mut pmi: i64 = 0
+                    while pmi < hir_i64(cur_fn.param_len) && (hir_i64(cur_fn.param_start) + pmi) < hir.params.len() {
+                        let cpm = hir.params.index_get(hir_i64(cur_fn.param_start) + pmi)
+                        if cpm.local_id == lhs_row.data0 && cpm.is_mut && !cpm.is_move {
+                            assigned_mut_param = true
+                            break
+                        }
+                        pmi += 1
+                    }
+                }
+            }
+        }
         if lhs_row.kind == HIR_EXPR_FIELD || lhs_row.kind == HIR_EXPR_GLOBAL ||
-           lhs_row.kind == HIR_EXPR_INDEX || assigned_outer_capture ||
+           lhs_row.kind == HIR_EXPR_INDEX || assigned_outer_capture || assigned_mut_param ||
            (lhs_row.kind == HIR_EXPR_UNARY && hir_i64(lhs_row.data0) == TOK_STAR) {
             hir_check_effects_of_escape(hir, rhs_e, sn.span, "stored via assignment")
             hir_check_scoped_fn_escape(hir, rhs_e, sn.span, "stored via assignment")
@@ -4957,7 +4976,9 @@ fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
         let mut cells = c.cells
         for i in 0..n {
             if !repeat {
-                v = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(start) + i))?
+                let operand = c.hir.extra_u32.index_get(hir_i64(start) + i)
+                if operand == HIR_NONE { return Err("missing const aggregate operand") }
+                v = ct_expr(c, operand)?
                 if c.cells.index_get(1) != 0 { return Ok(0) }
             }
             let item = ct_copy(c, ct_member(c, e.type_id, i), v)?
@@ -5022,6 +5043,22 @@ fn ct_bind(c: CtFrame, id: PatId, v: i64) -> Result[void, String] {
         for i in 0..n {
             let sub = c.hir.extra_u32.index_get(hir_i64(p.data0) + i)
             ct_bind(c, sub, c.cells.index_get(v + i))?
+        }
+    } else if p.kind == HIR_PAT_STRUCT {
+        // Struct updates bind inherited fields from one evaluation of the base.
+        let n = ct_count(c, p.type_id)
+        let row = c.hir.pool.type_row(p.type_id)
+        if row.kind != HIR_TY_STRUCT || n < 0 || v < 4 || v > c.cells.len() - n {
+            return Err("invalid struct in const binding")
+        }
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        for i in 0..builtin.to[i64](p.flags) {
+            let at = hir_i64(p.data0) + 2 * i
+            let sym = c.hir.extra_u32.index_get(at)
+            let mut fi: i64 = 0
+            while fi < n && c.hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym != sym { fi += 1 }
+            if fi == n { return Err("unknown field in const binding") }
+            ct_bind(c, c.hir.extra_u32.index_get(at + 1), c.cells.index_get(v + fi))?
         }
     } else { return Err("unsupported pattern in const binding") }
     return Ok(void)
