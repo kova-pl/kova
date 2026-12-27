@@ -2010,8 +2010,24 @@ fn hdrv_emit_field_by_field_clone(hir: TypedHir, ctx: HirResolveContext, td: Hir
     }
 }
 
+// Count the raw markers before attribute indexing can collapse duplicates.
+fn hdrv_default_variant(arena: AstArena, anns: u32) -> (i64, bool) {
+    if anns == AST_NONE { return (0, false) }
+    let list = arena.node(anns)
+    let mut count: i64 = 0
+    let mut args = false
+    for i in 0..hir_i64(list.data1) {
+        let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+        if ann.kind == AST_ANNOTATION && arena.str_at(ann.data0) == "default" {
+            count += 1
+            if ann.data2 != ann.data1 { args = true }
+        }
+    }
+    return (count, args)
+}
+
 fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params: u32,
-                              hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, tr_name: String, out: i64) {
+                              hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, tr_name: String, selected: String, out: i64) {
     let lookup = ctx.resolve_import_alias(arena.file_id, tr_name)
     let name = hir_last_dot_segment(lookup)
     let td_name = hir.pool.sym_text(td.name_sym)
@@ -2061,6 +2077,17 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         hir.diags.error("E0721", td.span, "duplicate implementation of trait `" + name + "` for type `" +
             hir.pool.sym_text(td.name_sym) + "`")
         hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+        return
+    }
+    if name == "Default" && std_recipe && td.kind == HIR_TY_ENUM {
+        if selected == "" || selected == "<invalid>" {
+            if selected == "" { hir.diags.error("E0827", td.span, td_name + " requires a default unit variant") }
+            hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+            return
+        }
+        let (bounds, target) = hdrv_impl_types_unbounded(arena, params, td_name)
+        buf_push_str(out, "impl" + bounds + " " + lookup + " for " + target +
+            " { pub fn default() -> Self { return " + target + "." + selected + " } }\n")
         return
     }
     if name == "Clone" && std_recipe {
@@ -2575,8 +2602,20 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     hdrv_index_attrs(arena, hir, hir_attr_prefix(hir, td, ""), ann_list)
                     let start = arena.extra_at(hir_u32(hdr + 2))
                     let count = if td.kind == HIR_TY_STRUCT { td.field_len } else { td.variant_len }
+                    let mut selected = ""
                     for j in 0..hir_i64(count) {
                         let member = arena.node(arena.extra_at(start + hir_u32(j)))
+                        if td.kind == HIR_TY_ENUM {
+                            let (markers, args) = hdrv_default_variant(arena, member.data3)
+                            if markers > 0 {
+                                if markers != 1 || selected != "" || args || member.flags != AST_FLAG_NONE {
+                                    hir.diags.error("E0827", member.span, name + " requires a single default marker without arguments on a unit variant")
+                                    selected = "<invalid>"
+                                } else {
+                                    selected = arena.str_at(member.data0)
+                                }
+                            }
+                        }
                         let prefix = hir_attr_prefix(hir, td, arena.str_at(member.data0))
                         hdrv_index_attrs(arena, hir, prefix, member.data3)
                         if td.kind == HIR_TY_STRUCT && member.data2 != AST_NONE {
@@ -2729,7 +2768,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         let dname = dnames.index_get(dni)
                         if !derive_builtin_recipe(dname) && !seen.contains(dname) {
                             let _ = seen.insert(dname, true)
-                            hdrv_emit_extensible_trait(asts, arena, arena.extra_at(decl.data1 + 1), hir, ctx, td, dname, synth)
+                            hdrv_emit_extensible_trait(asts, arena, arena.extra_at(decl.data1 + 1), hir, ctx, td, dname, selected, synth)
                         }
                         dni += 1
                     }
