@@ -75,7 +75,7 @@ def _changed_files(base: str) -> list[str] | None:
     if not _has_revision(base):
         return None
     merge_base = subprocess.run(
-        ["git", "merge-base", base, "^"],
+        ["git", "merge-base", base, "HEAD"],
         cwd=ROOT,
         capture_output=True,
         text=True,
