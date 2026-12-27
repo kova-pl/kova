@@ -50,7 +50,11 @@ import kova_syntax_arena.{
 }
 import kova_syntax_decl.{parse_syntax_tokens, syn_parse_block}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
-import runtime_abi.{host_path_dirname, host_path_join}
+import runtime_abi.{
+    host_path_dirname, host_path_join, keel_remove_dir, keel_remove_file,
+    keel_rt_host_dir_close, keel_rt_host_dir_next, keel_rt_host_dir_open,
+}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
@@ -63,7 +67,6 @@ import stage1.verify.verify_driver.{
 import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64, fmt_u64}
-import std.fs.{OsFs}
 import std.process.{Cmd, env_get}
 import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, starts_with, trim}
 import std.time.{Duration, unix_now_ms}
@@ -1095,11 +1098,50 @@ fn replay_trap_matches_entry_requires(report: VerifyReport, fn_name: String, com
     return false
 }
 
-fn replay_cleanup_dir(tmp_root: String, sub_name: String) -> void {
-    if let Ok(fs) = OsFs.open(tmp_root) {
-        let _ = fs.remove_all(sub_name)
-        fs.destroy()
+// Remove the scratch replay directory using the compiler's own host primitives
+// (keel_remove_file/keel_remove_dir from kova_rt) so the Stage1 self-link stays
+// free of std.fs externs (keel_fs_stream_read) that are absent under
+// KOVA_BOOTSTRAP_WITHOUT_RT_CORE.
+fn replay_remove_tree(path: String) -> void {
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 {
+        let _removed = unsafe { keel_remove_file(path) }
+        return
     }
+    let names = DomainVec[String].new()
+    defer names.drop()
+    let mut cursor = DomainBytes.try_with_capacity(8) catch {
+        unsafe { keel_rt_host_dir_close(directory) }
+        return
+    }
+    defer cursor.drop()
+    let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status <= 0 { break }
+        if name != "." && name != ".." {
+            names.push(name)
+        }
+    }
+    unsafe { keel_rt_host_dir_close(directory) }
+    let mut i: i64 = 0
+    while i < names.len() {
+        let child = host_path_join(path, names.index_get(i))
+        i += 1
+        let child_dir = unsafe { keel_rt_host_dir_open(child) }
+        if child_dir != 0 {
+            unsafe { keel_rt_host_dir_close(child_dir) }
+            replay_remove_tree(child)
+        } else {
+            let _removed = unsafe { keel_remove_file(child) }
+        }
+    }
+    let _removed = unsafe { keel_remove_dir(path) }
+}
+
+fn replay_cleanup_dir(tmp_root: String, sub_name: String) -> void {
+    replay_remove_tree(host_path_join(tmp_root, sub_name))
 }
 
 fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyReport) -> VerifyReport {
