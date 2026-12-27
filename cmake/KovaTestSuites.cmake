@@ -1716,6 +1716,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_effects_hof_trait_ffi_xpkg
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
+        kova_kov2022_executor_boundary
         kova_effects_core_5d_scc
         kova_kov1904_same_effect_business_trace
         kova_std_http_wire_demo
