@@ -1,0 +1,303 @@
+//! White-box unit tests for KOV-2080 static exhaustiveness & unreachable arm engine:
+//! - Open-remainder domain hook (`HIR_TSEMA_OPEN_REMAINDER` & `PatCoverageConfig.open_foreign_enums`)
+//!   preparing the clean input interface for KOV-2082 (`@open` / `@closed`).
+//! - Conservative budget exhaustion (`max_steps`, `max_depth`, `max_slice_split`):
+//!   never falsely claims covered (emits `E0846`), never falsely reports unreachable (`W0105`).
+package kov2080_pattern_coverage_unit_tests
+
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.kova_hir_model.{HIR_EXPR_MATCH, TypedHir}
+import stage1.kova_hir_pattern.{
+    PatCoverageConfig,
+    hir_check_match_expr_coverage_with_config,
+    hir_enum_has_open_remainder,
+    pat_coverage_default_config,
+}
+import stage1.kova_hir_pool.{
+    DefId, HIR_NONE, HIR_TSEMA_OPEN_REMAINDER, HirTargetLayout, PkgExports, hir_i64, hir_u32,
+}
+import std.text.{contains}
+
+fn find_first_match_expr(hir: TypedHir) -> u32 {
+    for i in 0..hir.exprs.len() {
+        if hir.exprs.index_get(i).kind == HIR_EXPR_MATCH {
+            return hir_u32(i)
+        }
+    }
+    assert_msg(false, "expected at least one HIR_EXPR_MATCH")
+    return HIR_NONE
+}
+
+fn find_type_def(hir: TypedHir, name: String) -> DefId {
+    for i in 0..hir.types.len() {
+        let td = hir.types.index_get(i)
+        let nm = hir.pool.sym_text(td.name_sym)
+        if nm == name {
+            return hir_u32(i)
+        }
+    }
+    assert_msg(false, "expected type def: " + name)
+    return HIR_NONE
+}
+
+fn count_diag_range(hir: TypedHir, start: i64, code: String) -> i64 {
+    let mut n: i64 = 0
+    for i in start..hir.diags.items.len() {
+        if hir.diags.items.index_get(i).code == code {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn has_diag_msg_range(hir: TypedHir, start: i64, code: String, needle: String) -> bool {
+    for i in start..hir.diags.items.len() {
+        let d = hir.diags.items.index_get(i)
+        if d.code == code && contains(d.msg, needle) {
+            return true
+        }
+    }
+    return false
+}
+
+fn mark_open_remainder(hir: TypedHir, def_id: DefId) {
+    let idx = hir_i64(def_id)
+    let mut td = hir.types.index_get(idx)
+    td.sema_flags = td.sema_flags | HIR_TSEMA_OPEN_REMAINDER
+    let mut tv = hir.types
+    tv.index_set(idx, td)
+}
+
+fn mark_imported(hir: TypedHir, def_id: DefId) {
+    let idx = hir_i64(def_id)
+    let mut td = hir.types.index_get(idx)
+    td.is_imported = true
+    let mut tv = hir.types
+    tv.index_set(idx, td)
+}
+
+@test("open-remainder hook requires catch-all on flat, nested, tuple, and guarded enum matches")
+fn test_open_remainder_sema_flag_hook() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let cfg = pat_coverage_default_config()
+
+    // 1. Flat enum: closed passes, open-remainder rejects with E0846 + `_`.
+    let src_flat = "package demo\n" +
+        "enum OpenState { Ready, Busy }\n" +
+        "fn f(s: OpenState) -> i64 {\n" +
+        "    return match s {\n" +
+        "        OpenState.Ready => 1,\n" +
+        "        OpenState.Busy => 2,\n" +
+        "    }\n" +
+        "}\n"
+    let h1 = lower_source_to_hir(src_flat, "open_flat.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer h1.destroy()
+    assert_eq(h1.error_count(), 0)
+    let def1 = find_type_def(h1, "OpenState")
+    assert_msg(!hir_enum_has_open_remainder(h1, def1, cfg), "closed enum must not have open remainder")
+    mark_open_remainder(h1, def1)
+    assert_msg(hir_enum_has_open_remainder(h1, def1, cfg), "flagged enum must report open remainder")
+    let b1 = h1.diags.items.len()
+    hir_check_match_expr_coverage_with_config(h1, find_first_match_expr(h1), cfg)
+    assert_eq(count_diag_range(h1, b1, "E0846"), 1)
+    assert_msg(has_diag_msg_range(h1, b1, "E0846", "missing witness: _"), "open flat enum should report `_` witness")
+    assert_eq(count_diag_range(h1, b1, "W0105"), 0)
+
+    // 2. Nested Option[OpenState]: open-remainder reports `Some(_)`.
+    let src_nested = "package demo\n" +
+        "enum OpenState { Ready, Busy }\n" +
+        "fn f(o: Option[OpenState]) -> i64 {\n" +
+        "    return match o {\n" +
+        "        Some(OpenState.Ready) => 1,\n" +
+        "        Some(OpenState.Busy) => 2,\n" +
+        "        None => 0,\n" +
+        "    }\n" +
+        "}\n"
+    let h2 = lower_source_to_hir(src_nested, "open_nested.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer h2.destroy()
+    assert_eq(h2.error_count(), 0)
+    mark_open_remainder(h2, find_type_def(h2, "OpenState"))
+    let b2 = h2.diags.items.len()
+    hir_check_match_expr_coverage_with_config(h2, find_first_match_expr(h2), cfg)
+    assert_eq(count_diag_range(h2, b2, "E0846"), 1)
+    assert_msg(has_diag_msg_range(h2, b2, "E0846", "Some(_)"), "open nested enum should report `Some(_)` witness")
+
+    // 3. Tuple (bool, OpenState): open-remainder reports `(true, _)`.
+    let src_tuple = "package demo\n" +
+        "enum OpenState { Ready, Busy }\n" +
+        "fn f(p: (bool, OpenState)) -> i64 {\n" +
+        "    return match p {\n" +
+        "        (true, OpenState.Ready) => 1,\n" +
+        "        (true, OpenState.Busy) => 2,\n" +
+        "        (false, _) => 3,\n" +
+        "    }\n" +
+        "}\n"
+    let h3 = lower_source_to_hir(src_tuple, "open_tuple.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer h3.destroy()
+    assert_eq(h3.error_count(), 0)
+    mark_open_remainder(h3, find_type_def(h3, "OpenState"))
+    let b3 = h3.diags.items.len()
+    hir_check_match_expr_coverage_with_config(h3, find_first_match_expr(h3), cfg)
+    assert_eq(count_diag_range(h3, b3, "E0846"), 1)
+    assert_msg(has_diag_msg_range(h3, b3, "E0846", "(true, _)"), "open tuple enum should report `(true, _)` witness")
+
+    // 4. Guarded fallback still fails under open-remainder.
+    let src_guard = "package demo\n" +
+        "enum OpenState { Ready, Busy }\n" +
+        "fn f(s: OpenState, flag: bool) -> i64 {\n" +
+        "    return match s {\n" +
+        "        OpenState.Ready => 1,\n" +
+        "        OpenState.Busy => 2,\n" +
+        "        _ if flag => 3,\n" +
+        "    }\n" +
+        "}\n"
+    let h4 = lower_source_to_hir(src_guard, "open_guard.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer h4.destroy()
+    assert_eq(h4.error_count(), 0)
+    mark_open_remainder(h4, find_type_def(h4, "OpenState"))
+    let b4 = h4.diags.items.len()
+    hir_check_match_expr_coverage_with_config(h4, find_first_match_expr(h4), cfg)
+    assert_eq(count_diag_range(h4, b4, "E0846"), 1)
+
+    // 5. Unconditional `_` arm covers open-remainder AND is reachable (no W0105!).
+    let src_wild = "package demo\n" +
+        "enum OpenState { Ready, Busy }\n" +
+        "fn f(s: OpenState) -> i64 {\n" +
+        "    return match s {\n" +
+        "        OpenState.Ready => 1,\n" +
+        "        OpenState.Busy => 2,\n" +
+        "        _ => 3,\n" +
+        "    }\n" +
+        "}\n"
+    let h5 = lower_source_to_hir(src_wild, "open_wild.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer h5.destroy()
+    // When closed, `_` after all variants warned W0105.
+    assert_eq(count_diag_range(h5, 0, "W0105"), 1)
+    mark_open_remainder(h5, find_type_def(h5, "OpenState"))
+    let b5 = h5.diags.items.len()
+    hir_check_match_expr_coverage_with_config(h5, find_first_match_expr(h5), cfg)
+    assert_eq(count_diag_range(h5, b5, "E0846"), 0)
+    assert_eq(count_diag_range(h5, b5, "W0105"), 0)
+}
+
+@test("open_foreign_enums config hook toggles open-remainder behavior for imported enums")
+fn test_open_foreign_enums_config_hook() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo\n" +
+        "enum RemoteKind { Alpha, Beta }\n" +
+        "fn f(k: RemoteKind) -> i64 {\n" +
+        "    return match k {\n" +
+        "        RemoteKind.Alpha => 1,\n" +
+        "        RemoteKind.Beta => 2,\n" +
+        "    }\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "foreign_enum.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_eq(hir.error_count(), 0)
+    let def_id = find_type_def(hir, "RemoteKind")
+    mark_imported(hir, def_id)
+
+    let closed_cfg = pat_coverage_default_config()
+    let open_cfg = PatCoverageConfig {
+        max_steps: closed_cfg.max_steps,
+        max_depth: closed_cfg.max_depth,
+        max_matrix_rows: closed_cfg.max_matrix_rows,
+        max_slice_split: closed_cfg.max_slice_split,
+        open_foreign_enums: true,
+    }
+    assert_msg(!hir_enum_has_open_remainder(hir, def_id, closed_cfg), "closed config should treat imported enum as closed")
+    assert_msg(hir_enum_has_open_remainder(hir, def_id, open_cfg), "open_foreign_enums config should treat imported enum as open")
+
+    let b_closed = hir.diags.items.len()
+    hir_check_match_expr_coverage_with_config(hir, find_first_match_expr(hir), closed_cfg)
+    assert_eq(count_diag_range(hir, b_closed, "E0846"), 0)
+
+    let b_open = hir.diags.items.len()
+    hir_check_match_expr_coverage_with_config(hir, find_first_match_expr(hir), open_cfg)
+    assert_eq(count_diag_range(hir, b_open, "E0846"), 1)
+    assert_msg(has_diag_msg_range(hir, b_open, "E0846", "missing witness: _"), "open foreign enum should require `_`")
+}
+
+@test("budget exhaustion fails conservatively with E0846 and never emits false W0105")
+fn test_conservative_budget_exhaustion() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Exhaustive 8-case match over (bool, bool, bool).
+    let src = "package demo\n" +
+        "fn classify(t: (bool, bool, bool)) -> i64 {\n" +
+        "    return match t {\n" +
+        "        (true, true, true) => 1,\n" +
+        "        (true, true, false) => 2,\n" +
+        "        (true, false, true) => 3,\n" +
+        "        (true, false, false) => 4,\n" +
+        "        (false, true, true) => 5,\n" +
+        "        (false, true, false) => 6,\n" +
+        "        (false, false, true) => 7,\n" +
+        "        (false, false, false) => 8,\n" +
+        "    }\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "budget_tuple.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    // Default budget proves exhaustiveness cleanly with zero errors and zero warnings.
+    assert_eq(hir.error_count(), 0)
+    assert_eq(count_diag_range(hir, 0, "W0105"), 0)
+
+    // Tiny step budget must fail conservatively (E0846) and emit zero W0105.
+    let tiny_steps = PatCoverageConfig {
+        max_steps: 4,
+        max_depth: 32,
+        max_matrix_rows: 512,
+        max_slice_split: 24,
+        open_foreign_enums: false,
+    }
+    let b1 = hir.diags.items.len()
+    hir_check_match_expr_coverage_with_config(hir, find_first_match_expr(hir), tiny_steps)
+    assert_eq(count_diag_range(hir, b1, "E0846"), 1)
+    assert_msg(has_diag_msg_range(hir, b1, "E0846", "analysis budget"), "tiny max_steps must fail conservatively with budget E0846")
+    assert_eq(count_diag_range(hir, b1, "W0105"), 0)
+
+    // Tiny depth budget must also fail conservatively (E0846) and emit zero W0105.
+    let tiny_depth = PatCoverageConfig {
+        max_steps: 8192,
+        max_depth: 1,
+        max_matrix_rows: 512,
+        max_slice_split: 24,
+        open_foreign_enums: false,
+    }
+    let b2 = hir.diags.items.len()
+    hir_check_match_expr_coverage_with_config(hir, find_first_match_expr(hir), tiny_depth)
+    assert_eq(count_diag_range(hir, b2, "E0846"), 1)
+    assert_eq(count_diag_range(hir, b2, "W0105"), 0)
+
+    // Dynamic slice match exceeding max_slice_split must fail conservatively with zero false W0105.
+    let src_slice = "package demo\n" +
+        "fn check_slice(s: []bool) -> i64 {\n" +
+        "    return match s {\n" +
+        "        [] => 0,\n" +
+        "        [_] => 1,\n" +
+        "        [_, _] => 2,\n" +
+        "        [_, _, _, ..] => 3,\n" +
+        "    }\n" +
+        "}\n"
+    let hs = lower_source_to_hir(src_slice, "budget_slice.kova", 0, empty_exp, HirTargetLayout.host_default())
+    defer hs.destroy()
+    // Default max_slice_split=24 proves this exact length partition exhaustive!
+    assert_eq(hs.error_count(), 0)
+    assert_eq(count_diag_range(hs, 0, "W0105"), 0)
+
+    let tiny_slice = PatCoverageConfig {
+        max_steps: 8192,
+        max_depth: 32,
+        max_matrix_rows: 512,
+        max_slice_split: 2,
+        open_foreign_enums: false,
+    }
+    let bs = hs.diags.items.len()
+    hir_check_match_expr_coverage_with_config(hs, find_first_match_expr(hs), tiny_slice)
+    assert_eq(count_diag_range(hs, bs, "E0846"), 1)
+    assert_eq(count_diag_range(hs, bs, "W0105"), 0)
+}
