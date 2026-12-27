@@ -264,6 +264,7 @@ class QueryApiContractsTests(unittest.TestCase):
         graphemes = self.query_json("std.unicode.text.graphemes")["results"][0]["api_contract"]
         self.assert_valid_contract(graphemes)
         self.assertEqual(graphemes["allocation"], {"value": None, "evidence_source": "unknown"})
+        self.assertEqual(graphemes["failure_ownership"], {"value": None, "evidence_source": "unknown"})
         self.assertEqual(graphemes["extensions"]["length_unit"], {"value": "grapheme_cluster", "evidence_source": "declared"})
 
         # Method receiver extraction (`HashMap.iter_get` borrows self; `HashMap.new` is static).
@@ -326,6 +327,14 @@ class QueryApiContractsTests(unittest.TestCase):
         # Non-manifest `.create` and internal helpers remain absent.
         self.assertEqual(self.query_json("Vec.create")["results"], [])
         self.assertEqual(self.query_json("std.cmp.ordering")["results"], [])
+
+        # `--layer=all` must preserve alias, re-export, and manifest fallback contract resolution.
+        for sym in ("std.fmt.BoundedWriter.new", "std.cmp.PartialOrd", "std.collections.HashMap.create"):
+            with self.subTest(layer_all_symbol=sym):
+                base = self.query_json(sym)
+                layered = self.query_json(sym, "--layer=all")
+                self.assertEqual(len(layered["results"]), 1, layered)
+                self.assertEqual(layered["results"][0]["api_contract"], base["results"][0]["api_contract"])
 
         # Legacy keys remain resolvable on exact lookup with migration metadata,
         # while excluded from intent recommendations.
@@ -392,6 +401,11 @@ class QueryApiContractsTests(unittest.TestCase):
             self.assertEqual(
                 ws_alias["results"][0]["api_contract"]["migration"]["replacement"],
                 "std.collections.HashMap.new",
+            )
+            ws_alias_all = self.query_json("std.collections.HashMap.create", "--workspace", "--layer=all", cwd=ws)
+            self.assertEqual(
+                ws_alias_all["results"][0]["api_contract"],
+                ws_alias["results"][0]["api_contract"],
             )
             ws_std_re = self.query_json("std.collections.inline_vec.SmallVec", "--workspace", cwd=ws)
             self.assertEqual(ws_std_re["results"][0]["reexport_of"], "std.collections.SmallVec")
