@@ -807,6 +807,50 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
             spoof_diags = json.loads(res_spoof.stdout)["targets"][0]["diagnostics"]
             self.assertTrue(any(d["code"] == "E0925" for d in spoof_diags), spoof_diags)
 
+    def test_checkout_examples_are_trusted_but_external_examples_are_not(self) -> None:
+        checkout_env = _clean_env(
+            {
+                "KOVA_SOURCE_ROOT": str(ROOT),
+                "KOVA_STD_DIR": str(ROOT / "std"),
+            }
+        )
+        res_repo = _run_kova(
+            "check",
+            "--format=json",
+            str(ROOT / "examples/sql_demo/engine.kova"),
+            cwd=ROOT / "examples/sql_demo",
+            env=checkout_env,
+        )
+        repo_diags = json.loads(res_repo.stdout)["targets"][0]["diagnostics"]
+        self.assertFalse(
+            any(d["code"] == "E0925" for d in repo_diags),
+            repo_diags,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="kov1826-external-examples-") as td:
+            root = Path(td)
+            sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
+            external = root / "external_project"
+            (external / "examples").mkdir(parents=True)
+            (external / "examples/demo.kova").write_text(
+                "import std.sys.allocation.{allocate_state}\n"
+                "fn main() -> i64 { return allocate_state(8) }\n",
+                encoding="utf-8",
+            )
+            res_external = _run_kova(
+                "check",
+                "--format=json",
+                str(external / "examples/demo.kova"),
+                cwd=external,
+                env=sdk_env,
+            )
+            self.assertEqual(res_external.returncode, 1, res_external.stdout + res_external.stderr)
+            external_diags = json.loads(res_external.stdout)["targets"][0]["diagnostics"]
+            self.assertTrue(
+                any(d["code"] == "E0925" and "cannot import internal module" in d["message"] for d in external_diags),
+                external_diags,
+            )
+
     def test_build_format_agent_emits_structured_import_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-agent-") as td:
             root = Path(td)
