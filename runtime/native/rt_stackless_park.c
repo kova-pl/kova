@@ -80,6 +80,7 @@ extern int32_t kova_vscope_join_complete_stackless(int64_t scope, int32_t status
 extern int32_t kova_vsupervisor_drain_arm_stackless(int64_t supervisor, void* op, void* ctx, void* state);
 extern void kova_vscope_release_stackless_child(void* group);
 extern int32_t kova_vthread_poll_idle(int64_t manager);
+extern int64_t kova_vthread_poll_cleanup(int64_t manager, int64_t deadline_ns, int32_t first_poll);
 
 extern int32_t kova_tcp_step_connect_begin(int64_t port, int64_t* out_fd);
 extern int64_t kova_tcp_step_connect_finish(int64_t fd);
@@ -987,6 +988,7 @@ typedef enum {
     SL_POLL_RWLOCK_READ = 1,
     SL_POLL_RWLOCK_WRITE = 2,
     SL_POLL_VTHREAD_JOIN = 3,
+    SL_POLL_VTHREAD_JOIN_CLEANUP = 4,
 } sl_poll_kind_t;
 
 typedef struct {
@@ -996,6 +998,7 @@ typedef struct {
     int64_t deadline_ns;
     bool* bool_out;
     int32_t* i32_out;
+    int64_t* i64_out;
     uint32_t kind;
 } sl_poll_yield_frame_t;
 
@@ -1009,6 +1012,18 @@ static int32_t sl_poll_yield_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* c
         if (f->deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)f->deadline_ns) {
             if (f->i32_out) *f->i32_out = 0;
             goto done;
+        }
+        h->state = 1;
+        h->async_hdr.suspend_point = 1;
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_YIELD, 0, NULL, NULL);
+    }
+    if (f->kind == SL_POLL_VTHREAD_JOIN_CLEANUP) {
+        if (h->state != 0) {
+            int64_t st = kova_vthread_poll_cleanup(f->manager, f->deadline_ns, 0);
+            if (st != -4) {
+                if (f->i64_out) *f->i64_out = st;
+                goto done;
+            }
         }
         h->state = 1;
         h->async_hdr.suspend_point = 1;
@@ -1106,6 +1121,26 @@ keel_coro_frame_hdr_t* keel_sl_vthread_join_init(keel_task_ctx_t* ctx, int64_t m
     f->kind = SL_POLL_VTHREAD_JOIN;
     keel_coro_frame_link(ctx, &f->hdr, sl_poll_yield_resume, sl_poll_yield_destroy,
                          "keel.sl.vthread_join", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+keel_coro_frame_hdr_t* keel_sl_vthread_join_cleanup_init(keel_task_ctx_t* ctx, int64_t manager,
+                                                         int64_t deadline_ns, int64_t* out) {
+    int64_t st = kova_vthread_poll_cleanup(manager, deadline_ns, 1);
+    if (st != -4) {
+        if (out) *out = st;
+        return NULL;
+    }
+    uint32_t flags = 0;
+    sl_poll_yield_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    if (!f) { if (out) *out = -2; return NULL; }
+    memset(f, 0, sizeof(*f));
+    f->manager = manager;
+    f->deadline_ns = deadline_ns;
+    f->i64_out = out;
+    f->kind = SL_POLL_VTHREAD_JOIN_CLEANUP;
+    keel_coro_frame_link(ctx, &f->hdr, sl_poll_yield_resume, sl_poll_yield_destroy,
+                         "keel.sl.vthread_join_cleanup", sizeof(*f), flags);
     return &f->hdr;
 }
 

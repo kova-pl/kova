@@ -866,3 +866,41 @@ fn vthread_poll_idle(handle: i64) -> i32 {
     let sl_active: i64 = if sl != 0 { manager_stats_stackless(sl, false).active } else { 0 }
     return if stats.active == 0 && sl_active == 0 { 1 } else { 0 }
 }
+
+// Non-blocking cooperative poll step for stackless `keel_vthread_join_cleanup`.
+// Returns exact `keel_vthread_join_cleanup` status (>= 0 drained/failed, -1 invalid,
+// -2 deadline pending, -3 caller canceled) or -4 while still waiting so the stackless
+// frame can yield its carrier cooperatively.
+@export("kova_vthread_poll_cleanup")
+fn vthread_poll_cleanup(handle: i64, deadline: i64, first_poll: i32) -> i64 {
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    if manager == 0 || deadline < 0 || !manager_can_drain(manager) { return -1 }
+    if first_poll != 0 { manager_stop_admission(manager) }
+    let previous = manager_cleanup_status(manager, false)
+    if previous >= 0 { return previous }
+    if deadline > 0 && manager_now() >= deadline { return -2 }
+    if unsafe { keel_task_is_cancelled() } { return -3 }
+    if !manager_isolated(manager) {
+        manager_write[bool](manager, M_DRAINING, true)
+        defer manager_write[bool](manager, M_DRAINING, false)
+        let sl = manager_stackless(manager)
+        let sl_first = sl != 0 && manager_read[bool](manager, M_PUMP_SL)
+        manager_write[bool](manager, M_PUMP_SL, !sl_first)
+        if sl_first {
+            let st = unsafe { kova_sl_local_step(sl) }
+            if st == 0 { let _ = unsafe { kova_local_sched_step(manager_sched(manager)) } }
+        } else {
+            let st = unsafe { kova_local_sched_step(manager_sched(manager)) }
+            if st == 0 && sl != 0 { let _ = unsafe { kova_sl_local_step(sl) } }
+        }
+    }
+    let stats = manager_stats_stackful(manager)
+    let sl_now = manager_stackless(manager)
+    let sl_active: i64 = if sl_now != 0 { manager_stats_stackless(sl_now, false).active } else { 0 }
+    if stats.active == 0 && sl_active == 0 {
+        let status = manager_cleanup_status(manager, true)
+        if status >= 0 { return status }
+    }
+    return -4
+}

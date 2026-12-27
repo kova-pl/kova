@@ -69,7 +69,7 @@ class Rfc0052ProgressAndBudgetsCliTests(unittest.TestCase):
         )
 
     def test_no_suspend_rejects_drain_until(self) -> None:
-        source = """package rfc0052.neg_no_suspend_drain
+        source = """package rfc0052.neg_drain_check
 
 import std.task.{TaskMgr}
 import std.time.{Deadline}
@@ -85,24 +85,28 @@ fn main() -> void {
     illegal_drain(mgr)
 }
 """
-        with tempfile.TemporaryDirectory(prefix="kov1902-nosusp-") as td:
-            src = Path(td) / "neg_no_suspend_drain.kova"
+        with tempfile.TemporaryDirectory(prefix="kov1902-e0971-") as td:
+            src = Path(td) / "neg_drain_check.kova"
             src.write_text(source, encoding="utf-8", newline="\n")
             res = self.run_kova("check", str(src))
             combined = res.stdout + res.stderr
             self.assertNotEqual(res.returncode, 0, f"expected check failure:\n{combined}")
-            self.assertTrue(
-                "no_suspend" in combined or "suspend" in combined.lower(),
-                f"expected suspend-contract diagnostic:\n{combined}",
-            )
+            self.assertIn("E0971", combined, f"expected exact E0971 diagnostic:\n{combined}")
+            self.assertIn("illegal_drain", combined, f"expected illegal_drain in E0971:\n{combined}")
+            self.assertIn("drain_until", combined, f"expected call chain reaching drain_until:\n{combined}")
 
     def test_drain_until_stackless_and_stackful_parity(self) -> None:
         source = """package rfc0052.drain_parity
 
+import rt.atomic.{atomic_load_i64, atomic_store_i64}
+import std.mem.{__alloc_state, __free_state}
+import std.sync.{Channel}
 import std.task.{TaskMgr, CleanupDrain, DrainErr, monotonic_now_ns}
 import std.time.{Deadline}
 
 extern "C" fn keel_coro_yield()
+@no_suspend
+extern "C" fn kova_carrier_yield_once() -> void
 
 fn work(mgr: TaskMgr) -> void {
     unsafe { keel_coro_yield() }
@@ -112,6 +116,7 @@ fn work(mgr: TaskMgr) -> void {
 }
 
 fn main() -> void {
+    // 1. Local status parity (Pending, Failed(52), Invalid).
     let mgr = TaskMgr.local(1)
     assert(mgr.spawn(move || { work(mgr) }).is_ok())
     let expired = Deadline.at_ns(monotonic_now_ns() - 1000)
@@ -123,6 +128,50 @@ fn main() -> void {
     assert_eq(mgr.active(), 0)
     assert(mgr.destroy_checked() == Err(DrainErr.Failed(52)))
     assert(mgr.drain_until(Deadline.none()) == Err(DrainErr.Invalid))
+
+    // 2. Cooperative drain_until on a 1-worker isolated caller manager:
+    //    queued sibling on the SAME worker unblocks the target manager without carrier stall!
+    let dl = Deadline.at_ns(monotonic_now_ns() + 3_000_000_000)
+    let t_in_box = __alloc_state(8)
+    let d_in_box = __alloc_state(8)
+    let d_ok_box = __alloc_state(8)
+    defer { __free_state(t_in_box); __free_state(d_in_box); __free_state(d_ok_box) }
+    let t_in = builtin.lossy_to[usize](t_in_box)
+    let d_in = builtin.lossy_to[usize](d_in_box)
+    let d_ok = builtin.lossy_to[usize](d_ok_box)
+    atomic_store_i64(t_in, 0, .Relaxed)
+    atomic_store_i64(d_in, 0, .Relaxed)
+    atomic_store_i64(d_ok, 0, .Relaxed)
+
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let target = TaskMgr.isolated(1, 2)
+    let caller = TaskMgr.isolated(1, 4)
+    assert(target.spawn(move || {
+        atomic_store_i64(t_in, 1, .Release)
+        let _ = gate.recv()
+    }).is_ok())
+    while atomic_load_i64(t_in, .Acquire) == 0 {
+        assert(!dl.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+    assert(caller.spawn(move || {
+        atomic_store_i64(d_in, 1, .Release)
+        if target.drain_until(Deadline.none()) == Ok(CleanupDrain.Drained) {
+            atomic_store_i64(d_ok, 1, .Release)
+        }
+    }).is_ok())
+    while atomic_load_i64(d_in, .Acquire) == 0 {
+        assert(!dl.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+    assert(caller.spawn(move || {
+        assert(gate.send(1).is_ok())
+    }).is_ok())
+    assert(caller.join(dl))
+    assert_eq(atomic_load_i64(d_ok, .Acquire), 1)
+    assert(target.destroy_checked().is_ok())
+    assert(caller.destroy_checked().is_ok())
     println("DRAIN_PARITY_OK")
 }
 """
@@ -137,6 +186,7 @@ fn main() -> void {
                     f"mode={mode} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
                 )
                 self.assertIn("DRAIN_PARITY_OK", res.stdout)
+                self.assertNotIn("carrier stalled", res.stderr, f"mode={mode} stalled carrier:\n{res.stderr}")
 
     def test_drain_until_full_contract_sanitize_mem(self) -> None:
         source = """package rfc0052.drain_full_contract
@@ -206,7 +256,7 @@ fn caller_cancel_does_not_claim_child_completion() {
 
     def test_rfc0052_conformance_suites_sanitize_mem(self) -> None:
         suites = (
-            ("tests/conformance/kov1902_cleanup_progress.kova", 5),
+            ("tests/conformance/kov1902_cleanup_progress.kova", 7),
             ("tests/conformance/kov1917_combined_stress.kova", 2),
             ("tests/conformance/kov2021_combined_budget.kova", 5),
         )

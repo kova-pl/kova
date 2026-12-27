@@ -54,6 +54,75 @@ import std.time.{Deadline, Duration}
 extern "C" fn kova_carrier_yield_once() -> void
 
 @no_suspend
+extern "C" fn keel_perf_counters_reset() -> void
+
+@no_suspend
+extern "C" fn keel_perf_counters_snapshot(out: usize) -> void
+
+@no_suspend
+extern "C" fn keel_task_io_cancel() -> usize
+
+@no_suspend
+extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
+
+@no_suspend
+extern "C" fn keel_cancel_subscribe(
+    cancel: usize,
+    notify: extern "C" fn(usize) -> void,
+    arg: usize,
+) -> usize
+
+@no_suspend
+extern "C" fn keel_cancel_unsubscribe(sub: usize) -> void
+
+@no_suspend
+extern "C" fn keel_sl_block_on_init(
+    init_fn: extern "C" fn(usize, usize, usize) -> usize,
+    arg: usize,
+    out: usize,
+) -> i32
+
+@no_suspend
+extern "C" fn keel_sync_completion_create() -> i64
+
+@no_suspend
+extern "C" fn keel_sync_completion_destroy(comp: i64) -> void
+
+extern "C" fn keel_completion_wait(comp: i64, cancel: usize, deadline_ns: i64) -> i32
+
+// Exact C ABI layout of `keel_perf_counters_t` in `runtime/abi/include/kova/runtime/rt_perf_counters.h`.
+@repr(.c)
+struct PerfCountersSnapshot {
+    evacuate_calls: u64,
+    evacuate_bytes: u64,
+    chunk_acquires: u64,
+    chunk_slow_path_growth: u64,
+    chunk_slow_path_oversized: u64,
+    island_creates: u64,
+    island_freezes: u64,
+    island_adopts: u64,
+    local_gc_collections: u64,
+    local_gc_reclaimed_objects: u64,
+    cold_err_allocs_total: u64,
+    stackless_suspends: u64,
+    stackless_fallbacks: u64,
+    heap_alloc_total: u64,
+    stackless_frame_bytes_peak: u64,
+    cold_err_live_final: i64,
+    heap_live_bytes_final: i64,
+    heap_live_handles_final: i64,
+}
+
+@no_suspend
+fn snapshot_cold_err_allocs() -> u64 {
+    let buf = __alloc_state(144)
+    defer __free_state(buf)
+    unsafe { keel_perf_counters_snapshot(builtin.lossy_to[usize](buf)) }
+    let snap = unsafe { ptr_load[PerfCountersSnapshot](buf, 0) }
+    return snap.cold_err_allocs_total
+}
+
+@no_suspend
 fn now_u64() -> u64 {
     let raw = monotonic_now_ns()
     return if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
@@ -926,7 +995,9 @@ fn combine_primary_and_cleanup_cold(
 
 @test("KOV-1902: primary + cleanup dual failure preserves both or truncation without normal-path error trees")
 fn test_primary_and_cleanup_dual_failure_without_normal_error_tree() {
+    unsafe { keel_perf_counters_reset() }
     let base_live = AnyError.live_count()
+    let base_cold_allocs = snapshot_cold_err_allocs()
 
     // 1. Normal path & single-failure fast path construct ZERO AnyError trees!
     let mut i: i64 = 0
@@ -940,6 +1011,7 @@ fn test_primary_and_cleanup_dual_failure_without_normal_error_tree() {
         j += 1
     }
     assert_eq(AnyError.live_count(), base_live)
+    assert_eq(snapshot_cold_err_allocs(), base_cold_allocs)
 
     // 2. Simultaneous primary failure + multiple cleanup failures on TaskMgr:
     //    Primary failure preserved, first cleanup failure (101) wins, overflow failure (102)
@@ -972,8 +1044,9 @@ fn test_primary_and_cleanup_dual_failure_without_normal_error_tree() {
     assert(mgr.destroy_checked() == Err(DrainErr.Failed(101)))
     assert_eq(atomic_load_i64(primary_seen, .Acquire), 1)
     assert_eq(atomic_load_i64(cleanup_trunc, .Acquire), 1)
-    // Still zero AnyError allocations!
+    // Still zero AnyError allocations (both live count AND cumulative cold_err_allocs_total)!
     assert_eq(AnyError.live_count(), base_live)
+    assert_eq(snapshot_cold_err_allocs(), base_cold_allocs)
 
     // 3. Cold-path structured aggregate with explicit truncation marker when >1 cleanup failures occur.
     let dual = combine_primary_and_cleanup_cold(
@@ -986,6 +1059,9 @@ fn test_primary_and_cleanup_dual_failure_without_normal_error_tree() {
     assert(dual.has_code("CLEANUP_CLOSE_FAIL"))
     assert(dual.has_code("CLEANUP_TRUNCATED"))
     assert_eq(dual.cause_count(), 3)
+    // Positive control: cold-path AnyError construction DOES increment cold_err_allocs_total!
+    let after_cold_allocs = snapshot_cold_err_allocs()
+    assert(after_cold_allocs > base_cold_allocs)
     drop(move dual)
     assert_eq(AnyError.live_count(), base_live)
 
@@ -1011,4 +1087,152 @@ fn test_primary_and_cleanup_dual_failure_without_normal_error_tree() {
     assert(flush_rep.unexported_events >= 1)
     pipe.drop()
     assert_eq(AnyError.live_count(), base_live)
+    assert_eq(snapshot_cold_err_allocs(), after_cold_allocs)
+}
+
+// ============================================================================
+// Test 6: Cooperative `TaskMgr.drain_until()` on 1-Worker Stackless Manager
+// ============================================================================
+
+@test("KOV-1902: drain_until yields cooperatively on 1-worker stackless manager so queued sibling releases target")
+fn test_drain_until_cooperative_on_single_worker_stackless_manager() {
+    let overall_deadline = bounded_deadline(5000)
+    let target_entered_box = __alloc_state(8)
+    let drainer_entered_box = __alloc_state(8)
+    let sibling_ran_box = __alloc_state(8)
+    let drainer_ok_box = __alloc_state(8)
+    defer {
+        __free_state(target_entered_box)
+        __free_state(drainer_entered_box)
+        __free_state(sibling_ran_box)
+        __free_state(drainer_ok_box)
+    }
+    let target_entered = builtin.lossy_to[usize](target_entered_box)
+    let drainer_entered = builtin.lossy_to[usize](drainer_entered_box)
+    let sibling_ran = builtin.lossy_to[usize](sibling_ran_box)
+    let drainer_ok = builtin.lossy_to[usize](drainer_ok_box)
+    atomic_store_i64(target_entered, 0, .Relaxed)
+    atomic_store_i64(drainer_entered, 0, .Relaxed)
+    atomic_store_i64(sibling_ran, 0, .Relaxed)
+    atomic_store_i64(drainer_ok, 0, .Relaxed)
+
+    let release_ch = Channel[i64].new(1)
+    defer release_ch.destroy()
+
+    let target_mgr = TaskMgr.isolated(1, 2)
+    let caller_mgr = TaskMgr.isolated(1, 4)
+
+    // Target task blocks until sibling on caller_mgr sends on release_ch.
+    assert(target_mgr.spawn(move || {
+        atomic_store_i64(target_entered, 1, .Release)
+        let _ = release_ch.recv()
+    }).is_ok())
+    while atomic_load_i64(target_entered, .Acquire) == 0 {
+        assert(!overall_deadline.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+
+    // Task A occupies caller_mgr's SINGLE worker and calls target_mgr.drain_until(Deadline.none()).
+    // If drain_until blocked the carrier instead of yielding cooperatively, sibling Task B could
+    // never execute on caller_mgr and this would deadlock/timeout!
+    assert(caller_mgr.spawn(move || {
+        atomic_store_i64(drainer_entered, 1, .Release)
+        let res = target_mgr.drain_until(Deadline.none())
+        if res == Ok(CleanupDrain.Drained) {
+            atomic_store_i64(drainer_ok, 1, .Release)
+        }
+    }).is_ok())
+    while atomic_load_i64(drainer_entered, .Acquire) == 0 {
+        assert(!overall_deadline.expired())
+        unsafe { kova_carrier_yield_once() }
+    }
+
+    // Sibling Task B queued on the SAME 1-worker caller_mgr releases target_mgr's task.
+    assert(caller_mgr.spawn(move || {
+        atomic_store_i64(sibling_ran, 1, .Release)
+        assert(release_ch.send(1).is_ok())
+    }).is_ok())
+
+    assert(caller_mgr.join(overall_deadline))
+    assert_eq(atomic_load_i64(sibling_ran, .Acquire), 1)
+    assert_eq(atomic_load_i64(drainer_ok, .Acquire), 1)
+    assert_eq(target_mgr.active(), 0)
+    assert(target_mgr.destroy_checked().is_ok())
+    assert(caller_mgr.destroy_checked().is_ok())
+}
+
+// ============================================================================
+// Test 7: Nested `block_on` Cancellation Triggers Outer Cancel Token & I/O Waiters
+// ============================================================================
+
+@test("KOV-1902: canceling inside nested block_on triggers outer cancel token and token-based I/O waits")
+fn test_nested_block_on_cancel_triggers_outer_cancel_token() {
+    let overall_deadline = bounded_deadline(5000)
+    let ok_box = __alloc_state(8)
+    let sub_fired_box = __alloc_state(8)
+    let nested_inherited_box = __alloc_state(8)
+    defer {
+        __free_state(ok_box)
+        __free_state(sub_fired_box)
+        __free_state(nested_inherited_box)
+    }
+    let ok_addr = builtin.lossy_to[usize](ok_box)
+    let sub_fired = builtin.lossy_to[usize](sub_fired_box)
+    let nested_inherited = builtin.lossy_to[usize](nested_inherited_box)
+    atomic_store_i64(ok_addr, 0, .Relaxed)
+    atomic_store_i64(sub_fired, 0, .Relaxed)
+    atomic_store_i64(nested_inherited, 0, .Relaxed)
+
+    let on_outer_cancel: extern "C" fn(usize) -> void = |arg: usize| {
+        let _ = atomic_fetch_add_i64(arg, 1)
+    }
+    let cancel_inside_nested: extern "C" fn(usize, usize, usize) -> usize = |_ctx: usize, _arg: usize, _out: usize| -> usize {
+        cancel_current()
+        return 0
+    }
+    let check_nested_io_cancel: extern "C" fn(usize, usize, usize) -> usize = |_ctx: usize, _arg: usize, out: usize| -> usize {
+        let io_tok = unsafe { keel_task_io_cancel() }
+        let ok: i64 = if io_tok != 0 && unsafe { keel_cancel_is_canceled(io_tok) } { 1 } else { 0 }
+        atomic_store_i64(out, ok, .Release)
+        return 0
+    }
+
+    let mgr = TaskMgr.isolated(1, 2)
+    assert(mgr.spawn(move || {
+        let outer_io_tok = unsafe { keel_task_io_cancel() }
+        assert(outer_io_tok != 0)
+        assert(!is_canceled())
+        assert(!unsafe { keel_cancel_is_canceled(outer_io_tok) })
+
+        // Subscribe to outer task's cancel token BEFORE entering nested distinct_ctx block_on.
+        let sub = unsafe { keel_cancel_subscribe(outer_io_tok, on_outer_cancel, sub_fired) }
+        assert(sub != 0)
+        defer { unsafe { keel_cancel_unsubscribe(sub) } }
+
+        // Trigger cancel_current() inside nested distinct_ctx block_on.
+        assert_eq(unsafe { keel_sl_block_on_init(cancel_inside_nested, 0, 0) }, 0)
+
+        // Outer task MUST observe both sticky canceled AND triggered outer task_cancel token!
+        assert(is_canceled())
+        assert(unsafe { keel_cancel_is_canceled(outer_io_tok) })
+        assert_eq(atomic_load_i64(sub_fired, .Acquire), 1)
+
+        // Token-based wait using outer_io_tok MUST immediately return KEEL_SYNC_WAIT_CANCELED (2)!
+        let comp = unsafe { keel_sync_completion_create() }
+        assert(comp != 0)
+        defer { unsafe { keel_sync_completion_destroy(comp) } }
+        let wait_st = unsafe { keel_completion_wait(comp, outer_io_tok, bounded_deadline(2000).as_ns()) }
+        assert_eq(wait_st, 2)
+
+        // Reverse direction: entering another nested distinct_ctx block_on while outer is canceled
+        // MUST also trigger the nested ctx's task_cancel token for token-based I/O!
+        assert_eq(unsafe { keel_sl_block_on_init(check_nested_io_cancel, 0, nested_inherited) }, 0)
+        assert_eq(atomic_load_i64(nested_inherited, .Acquire), 1)
+
+        atomic_store_i64(ok_addr, 1, .Release)
+    }).is_ok())
+
+    assert(mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(mgr.destroy_checked().is_ok())
+    assert_eq(atomic_load_i64(ok_addr, .Acquire), 1)
 }

@@ -531,9 +531,23 @@ fn test_control_path_progress_under_total_exhaustion() {
     let held_br = byte_q.try_reserve_bytes(ByteSize.b(32)) catch { assert(false); return }
     assert(match byte_q.try_reserve_bytes(ByteSize.b(1)) { Err(ByteChanErr.OverByteQuota(_)) => true, _ => false })
 
-    // 4. Expired deadline
+    // 4. Expired deadline passed through the combined normal-admission path while all other
+    //    3 budgets are saturated -> MUST reject with DeadlineExpired without perturbing accounting!
     let expired = Deadline.at_ns(monotonic_now_ns() - 1_000_000)
     assert(expired.expired())
+    let combined_expired = reserve_order_task_mem_queue(
+        task_scope, root_mem, expired, item_q, byte_q, 1, 1,
+    )
+    assert(match combined_expired { Err(BudgetExhausted.DeadlineExpired) => true, _ => false })
+    assert(match item_q.reserve_deadline(expired) { Err(SyncErr.Timeout) => true, _ => false })
+    // Even with a fresh non-expired deadline, combined normal admission still fails on saturation.
+    let combined_saturated = reserve_order_task_mem_queue(
+        task_scope, root_mem, cleanup_deadline, item_q, byte_q, 1, 1,
+    )
+    assert(match combined_saturated { Err(BudgetExhausted.TaskCount) => true, _ => false })
+    assert_eq(mgr.active(), 2)
+    assert_eq(root_mem.used_bytes(), 64)
+    assert_eq(byte_q.snapshot().reserved_bytes, 32)
 
     // NOW execute the FULL control path under total exhaustion:
     // cancel -> close_and_poll -> join -> channel close -> release memory & queue -> drain_until!
