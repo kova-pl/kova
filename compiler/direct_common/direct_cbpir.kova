@@ -17,7 +17,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U128, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_UNKNOWN,
     CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG,
-    CBPIR_VERSION, CBPIR_XTAG_BINDING,
+    CBPIR_VERSION, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
+    CBPIR_IF_AGG_PARTIAL, CBPIR_IF_AUX_A, CBPIR_OP_STRUCT_SPREAD,
     CbpirBlock, CbpirConst, CbpirField, CbpirFuncDecl, CbpirGlobal, CbpirInst, CbpirPod,
     CbpirType, CbpirVariant,
 }
@@ -902,6 +903,74 @@ impl CbpirCursor {
             size: total_size, align: max_align, is_void: false, is_float: false,
             is_signed: false, is_scalar: false, is_text: false,
         })
+    }
+
+    // Resolve operands in evaluation order before touching the destination.
+    // Return the base value separately so spread copies it exactly once.
+    pub fn aggregate_operands(self, ins: CbpirInst, fields: DomainVec[StructPhysicalField],
+                              indices: DomainVec[i64], ids: DomainVec[u32]) -> Result[u32, DirectError] {
+        let spread = ins.opcode == CBPIR_OP_STRUCT_SPREAD
+        let tagged = (ins.flags & CBPIR_IF_AUX_A) != 0
+        let partial = (ins.flags & CBPIR_IF_AGG_PARTIAL) != 0
+        let mut base = CBPIR_NONE
+        let mut order = DomainVec[i64].with_capacity(fields.len())
+        defer order.drop()
+        for _ in 0..fields.len() { order.push(-1) }
+        if tagged || spread {
+            let args = DomainVec[TaggedArg].new()
+            defer args.drop()
+            self.parse_tagged_args(ins.op0, ins.op1, args)?
+            if partial || args.len() < 1 || args.index_get(0).tag != CBPIR_XTAG_SYM {
+                return Err(DirectError.InvalidCbpir("aggregate header"))
+            }
+            let mut i: i64 = 1
+            if spread {
+                if tagged || args.len() < 2 || args.index_get(1).tag != CBPIR_XTAG_VALUE ||
+                   args.index_get(1).payload == CBPIR_NONE {
+                    return Err(DirectError.InvalidCbpir("missing spread base"))
+                }
+                base = args.index_get(1).payload
+                i += 1
+            }
+            while i < args.len() {
+                if i + 1 >= args.len() || args.index_get(i).tag != CBPIR_XTAG_SYM ||
+                   args.index_get(i + 1).tag != CBPIR_XTAG_VALUE {
+                    return Err(DirectError.InvalidCbpir("aggregate key/value pair"))
+                }
+                let mut pi: i64 = -1
+                for k in 0..fields.len() {
+                    if self.sym_eq_key_opt_eq(fields.index_get(k).name_sym, args.index_get(i).payload)? {
+                        pi = k
+                        break
+                    }
+                }
+                if pi < 0 || order.index_get(pi) >= 0 { return Err(DirectError.InvalidCbpir("unknown or duplicate field")) }
+                order.index_set(pi, i)
+                indices.push(pi)
+                ids.push(args.index_get(i + 1).payload)
+                i += 2
+            }
+            for pi in 0..fields.len() {
+                let f = fields.index_get(pi)
+                if !spread && order.index_get(pi) < 0 && !f.is_void && f.size > 0 {
+                    return Err(DirectError.InvalidCbpir("missing aggregate field"))
+                }
+            }
+        } else {
+            if u32_to_i64(ins.op1) != fields.len() { return Err(DirectError.InvalidCbpir("aggregate arity")) }
+            for pi in 0..fields.len() { order.index_set(fields.index_get(pi).decl_idx, pi) }
+            for i in 0..fields.len() {
+                indices.push(order.index_get(i))
+                ids.push(self.extra_at(u32_to_i64(ins.op0) + i)?)
+            }
+        }
+        for i in 0..ids.len() {
+            let f = fields.index_get(indices.index_get(i))
+            if ids.index_get(i) == CBPIR_NONE && !partial && !f.is_void && f.size > 0 {
+                return Err(DirectError.InvalidCbpir("aggregate leaves a semantic field unfilled"))
+            }
+        }
+        return Ok(base)
     }
 
     pub fn struct_fields_for_abi(self, struct_tid: u32, abi: DirectAbi,
