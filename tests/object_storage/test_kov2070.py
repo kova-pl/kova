@@ -120,6 +120,31 @@ class AggregateConstruction(unittest.TestCase):
                     output = self.invoke(source, "run", mode)
                     self.assertEqual(output.split(), list(map(str, trace)))
 
+    def test_builder_storage(self):
+        src = """package app
+struct Pair { a: i64, b: i64 = 42 }
+fn build(ok: bool) -> Pair {
+    let mut b = meta.builder[Pair]()
+    comptime for (i, f) in meta.fields(comptime Pair) {
+        comptime if i == 0 { b.set(f, 11) }
+    }
+    return b.finish()
+}
+fn main() {
+    let p = build(true)
+    print_i64(p.a)
+    print_i64(p.b)
+}
+"""
+        self.assertEqual(self.invoke(src, "run", "-O0").split(), ["11", "42"])
+        path = self.src.with_suffix(".cbpir")
+        self.invoke(src, "check", "--emit-cbpir", path)
+        insts = [struct.unpack("<HH7I", row) for row in section(path.read_bytes(), 9)]
+        self.assertTrue(any(i[0] == 23 for i in insts))  # ALLOCA
+        self.assertFalse(any(i[0] == 15 and i[1] & 0x0800 for i in insts))
+        conditional = src.replace("b.set(f, 11)", "if ok { b.set(f, 11) }")
+        self.assertIn("missing builder value", self.invoke(conditional, "check", success=False))
+
     def test_array_element_width(self):
         src = """package app
 pub fn narrow(x: i8) -> [1]i8 { return [x] }

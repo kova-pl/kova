@@ -37,7 +37,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_F32, CBPIR_CONST_F64,
     CBPIR_CONST_INT,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
-    CBPIR_IF_AGG_PARTIAL, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_IF_FAIR, CBPIR_IF_LIKELY,
+    CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_IF_FAIR, CBPIR_IF_LIKELY,
     CBPIR_IF_UNLIKELY, CBPIR_IF_UNSIGNED, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE,
     CBPIR_OP_ALIGNOF, CBPIR_OP_SIZEOF, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB,
@@ -527,6 +527,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let rmv = h2c_emit_move_var(mut ctx, pb, e.data0, lsym, cb_ty, e.span)?
             out_id = rmv.0
             pb = rmv.1
+        } else if let Some(place) = pb.builder_places.get(hir_i64(e.data0)) {
+            out_id = place
         } else {
             out_id = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, e.span)
         }
@@ -750,8 +752,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         }
     } else if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_TUPLE_LIT ||
               (e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) == 0) {
-        let partial = e.kind == HIR_EXPR_STRUCT_LIT && e.data3 == 1
-        let agg_flags: u16 = if partial { CBPIR_IF_AGG_PARTIAL } else { 0 }
+        if e.kind == HIR_EXPR_STRUCT_LIT && e.data3 == 1 { return Err("builder requires local storage") }
         let fstart = if e.kind == HIR_EXPR_STRUCT_LIT { hir_i64(e.data1) } else { hir_i64(e.data0) }
         let flen = if e.kind == HIR_EXPR_STRUCT_LIT { hir_i64(e.data2) } else { hir_i64(e.data1) }
         let agg_trow = ctx.hir.pool.type_row(e.type_id)
@@ -776,7 +777,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     let td = ctx.hir.types.index_get(hir_i64(agg_trow.def_id))
                     if fi < hir_i64(td.field_len) && (ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                 }
-                if !partial { return Err("incomplete aggregate reached PIR lowering") }
+                return Err("incomplete aggregate reached PIR lowering")
             } else if fi + 1 < flen {
                 let ty = ctx.hir.exprs.index_get(hir_i64(feid)).type_id
                 if ty != HIR_NONE && (ctx.hir.pool.is_unique(ty) || h2c_has_drop_glue_stmt(ctx, ty, 0)) {
@@ -895,7 +896,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 tail_val = pb.emit_val(lop, 0, cb_ty, estart, h2c_u32(2 + vals.len() * 2), 0, e.span)
             } else {
                 for val in vals { let _ = ctx.pool.push_extra(val)? }
-                tail_val = pb.emit_val(CBPIR_OP_AGGREGATE, agg_flags, cb_ty, estart, h2c_u32(vals.len()), 0, e.span)
+                tail_val = pb.emit_val(CBPIR_OP_AGGREGATE, 0, cb_ty, estart, h2c_u32(vals.len()), 0, e.span)
             }
         }
         if need_partial_guard {

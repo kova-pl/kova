@@ -796,6 +796,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
     switch (ins.opcode) {
     case CBPIR_OP_STRUCT_SPREAD:
     case CBPIR_OP_AGGREGATE: {
+        if (ins.flags & CBPIR_IF_SCOPED) { err = "cbpir: partial aggregate value"; return false; }
         const bool spread = ins.opcode == CBPIR_OP_STRUCT_SPREAD;
         if (static_cast<size_t>(ins.op0) + static_cast<size_t>(ins.op1) > view_.extra_u32_count) {
             err = "cbpir: AGGREGATE extra args out of bounds";
@@ -844,7 +845,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             return true;
         }
         const bool is_tagged = spread || (ins.flags & CBPIR_IF_AUX_A);
-        const bool partial = !is_tagged && (ins.flags & CBPIR_IF_SCOPED); // CBPIR_IF_AGG_PARTIAL
         PirPlace slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
         if (!slot.ptr) return false;
         std::vector<uint8_t> written(sinfo->fields.size(), 0u);
@@ -919,7 +919,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (written[fi] || field.omitted_zst || types_.is_void(field.type_id)) continue;
             PirTypeLayout layout{};
             if (!types_.get_layout(field.type_id, layout, err)) return false;
-            if (!partial && layout.size) {
+            if (layout.size) {
                 err = "cbpir: AGGREGATE missing " + std::string(view_.sym_str(aggregate_type->name_sym)) +
                       "." + std::string(field.name);
                 return false;

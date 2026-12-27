@@ -1288,9 +1288,9 @@ pub fn h2c_emit_move_var(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u3
     let set_ids = DomainVec[u32].with_capacity(4)
     defer set_ids.drop()
     pb = h2c_clear_move_flags(mut ctx, pb, lid, span, set_ids)?
+    let v_inst = pb.local_place(lid, lsym, cb_ty, span)
     if set_ids.len() > 0 {
         let mbid = pb.reserve_block(0)
-        let v_inst = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
         let mstart = h2c_u32(ctx.pool.extra_u32.len())
         let mut si: i64 = 0
         while si < set_ids.len() {
@@ -1310,7 +1310,7 @@ pub fn h2c_emit_move_var(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u3
         let _ = ctx.pool.push_extra(mbid)?
         return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, estart, 2, 0, span), pb))
     }
-    return Ok((pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span), pb))
+    return Ok((v_inst, pb))
 }
 
 pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
@@ -1562,13 +1562,13 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
        h2c_find_drop_fn(ctx, hir_ty) == CBPIR_NONE &&
        ctx.hir.pool.type_row(hir_ty).kind == HIR_TY_STRUCT {
         let rsf = h2c_register_struct_field_drops(
-            mut ctx, pb, lid, lsym, hir_ty, cb_ty, span, stmt_insts, block_cleanups, HIR_NONE,
+            mut ctx, pb, lid, lsym, hir_ty, cb_ty, span, stmt_insts, block_cleanups,
         )?
         return Ok(rsf.1)
     }
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
-    let lval = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
+    let lval = pb.local_place(lid, lsym, cb_ty, span)
     pb = h2c_emit_guarded_drop_insts(mut ctx, pb, lval, hir_ty, lid, "", drop_insts, span, stmt_insts)?
     if drop_insts.len() == 0 { return Ok(pb) }
     if h2c_find_drop_fn(ctx, hir_ty) == CBPIR_NONE {
@@ -1618,8 +1618,7 @@ fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
 
 fn h2c_register_struct_field_drops(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                                    hir_ty: u32, cb_ty: u32, span: AstSpan,
-                                   stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32],
-                                   builder_start: u32) -> Result[(bool, PodBuilder), String] {
+                                   stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[(bool, PodBuilder), String] {
     let trow = ctx.hir.pool.type_row(hir_ty)
     if trow.kind != HIR_TY_STRUCT || trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
         return Ok((false, pb))
@@ -1644,7 +1643,7 @@ fn h2c_register_struct_field_drops(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32
             let fname = ctx.hir.pool.sym_text(fd.name_sym)
             let fsym = ctx.pool.intern_sym(fname)?
             let fcb_ty = h2c_map_ty(ctx, ftid)
-            let lval = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
+            let lval = pb.local_place(lid, lsym, cb_ty, span)
             let phys_idx = h2c_resolve_struct_field_idx(ctx, cb_ty, fname)
             let fval = pb.emit_val(CBPIR_OP_FIELD, 0, fcb_ty, lval, if phys_idx != CBPIR_NONE { phys_idx } else { h2c_u32(fi) }, fsym, span)
             let fdrops = DomainVec[u32].with_capacity(4)
@@ -1652,7 +1651,7 @@ fn h2c_register_struct_field_drops(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32
             pb = h2c_emit_drop_insts(mut ctx, pb, fval, ftid, fdrops, span, 1)?
             if fdrops.len() > 0 {
                 let fdf_sym = ctx.pool.intern_sym("$df_" + hir_fmt_i64(hir_i64(lid)) + "_f" + hir_fmt_i64(fi))?
-                let initialized = builder_start == HIR_NONE || ctx.hir.extra_u32.index_get(hir_i64(builder_start) + fi) != HIR_NONE
+                let initialized = !pb.builder_places.contains(hir_i64(lid))
                 let t_cid = ctx.pool.intern_const_scalar(if initialized { 1 } else { 0 }, CBPIR_CONST_BOOL, ctx.bool_tid)?
                 let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, span)
                 stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, fdf_sym, t_val, ctx.bool_tid, span))
@@ -2136,6 +2135,51 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
     }
 
     if st.kind == HIR_STMT_LET {
+        // HIR forbids direct builder reads and checks all paths at finish().
+        // Keep pending fields in a private place until that checked move.
+        if st.data1 != HIR_NONE {
+            let init = ctx.hir.exprs.index_get(hir_i64(st.data1))
+            if init.kind == HIR_EXPR_STRUCT_LIT && init.data3 == 1 {
+                if st.data2 == HIR_NONE { return Err("builder requires a local") }
+                let ty = h2c_map_ty(ctx, st.type_id)
+                let ptr = h2c_mut_arg_ptr_type(mut ctx, ty)?
+                let sr = h2c_local_sym(mut ctx, pb, st.data2)?
+                pb = sr.1
+                let slot = pb.emit_val(CBPIR_OP_ALLOCA, 0, ptr, 0, 0, 0, st.span)
+                stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sr.0, slot, ptr, st.span))
+                let addr = pb.emit_val(CBPIR_OP_VAR, 0, ptr, sr.0, 0, 0, st.span)
+                let place = pb.emit_val(CBPIR_OP_DEREF, 0, ty, addr, 0, 0, st.span)
+                let _ = pb.builder_places.insert(hir_i64(st.data2), place)
+                let guards = h2c_register_struct_field_drops(mut ctx, pb, st.data2, sr.0, st.type_id,
+                    ty, st.span, stmt_insts, block_cleanups)?
+                pb = guards.1
+                let td = ctx.hir.types.index_get(hir_i64(init.data0))
+                for fi in 0..hir_i64(init.data2) {
+                    let eid = ctx.hir.extra_u32.index_get(hir_i64(init.data1) + fi)
+                    if eid == HIR_NONE { continue }
+                    let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                    let name = ctx.hir.pool.sym_text(fd.name_sym)
+                    let idx = h2c_resolve_struct_field_idx(ctx, ty, name)
+                    let ft = ctx.hir.exprs.index_get(hir_i64(eid)).type_id
+                    let value = h2c_lower_expr_with_expected(mut ctx, pb, eid, ft)?
+                    pb = value.1
+                    let sym = ctx.pool.intern_sym(name)?
+                    let field = pb.emit_val(CBPIR_OP_FIELD, 0, h2c_map_ty(ctx, ft), place, idx, sym, st.span)
+                    let start = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+                    let _ = ctx.pool.push_extra(field)?
+                    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+                    let _ = ctx.pool.push_extra(value.0)?
+                    stmt_insts.push(pb.emit_stmt(CBPIR_OP_SET, 0, ctx.void_tid, start, 4, 0, st.span))
+                    if let Some(flag) = pb.drop_field_flag_syms.get(h2c_field_df_key(st.data2, fi)) {
+                        let arm = h2c_emit_set_bool_sym(mut ctx, pb, flag, true, st.span)?
+                        stmt_insts.push(arm.0)
+                        pb = arm.1
+                    }
+                }
+                return Ok(pb)
+            }
+        }
         let r0 = h2c_lower_expr_with_expected(mut ctx, pb, st.data1, st.type_id)?
         let mut init_id = r0.0
         pb = r0.1
@@ -2429,15 +2473,6 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         pb = sr.1
         let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, lsym, init_id, bind_ty, st.span)
         stmt_insts.push(sid)
-        // A builder owns only its initialized fields until finish moves them out.
-        if st.data1 != HIR_NONE {
-            let init = ctx.hir.exprs.index_get(hir_i64(st.data1))
-            if init.kind == HIR_EXPR_STRUCT_LIT && init.data3 == 1 {
-                let fields = h2c_register_struct_field_drops(mut ctx, pb, st.data2, lsym, st.type_id,
-                    bind_ty, st.span, stmt_insts, block_cleanups, init.data1)?
-                return Ok(fields.1)
-            }
-        }
         pb = h2c_register_local_drop(mut ctx, pb, st.data2, lsym, st.type_id, bind_ty, st.span, stmt_insts, block_cleanups)?
         return Ok(pb)
     }
@@ -2625,7 +2660,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                         let base_sym = bsr.0
                         pb = bsr.1
                         let base_cb_ty = h2c_map_ty(ctx, base_row.type_id)
-                        let base_var = pb.emit_val(CBPIR_OP_VAR, 0, base_cb_ty, base_sym, 0, 0, st.span)
+                        let base_var = pb.local_place(base_lid, base_sym, base_cb_ty, st.span)
                         let fname = ctx.hir.pool.sym_text(lhs_row.data1)
                         let phys_fidx = h2c_resolve_struct_field_idx(ctx, base_cb_ty, fname)
                         let fsym = ctx.pool.intern_sym(fname)?
@@ -3214,7 +3249,7 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                     if srow.kind == HIR_TY_STRUCT {
                         let rsf = h2c_register_struct_field_drops(
                             mut ctx, pb, pm0.local_id, self_sym, pm0.type_id, self_cb_ty,
-                            blk.span, stmt_insts, block_cleanups, HIR_NONE,
+                            blk.span, stmt_insts, block_cleanups,
                         )?
                         pb = rsf.1
                     } else {
