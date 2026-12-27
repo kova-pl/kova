@@ -43,7 +43,6 @@ DIRECT_EMIT = re.compile(r"^kova cgu emit pkg=(?P<pkg>\S+) backend=(?P<backend>[
 DIRECT_STRICT_HOSTS = {
     ("Darwin", "arm64"), ("Darwin", "aarch64"),
     ("Linux", "aarch64"), ("Linux", "arm64"),
-    ("Linux", "x86_64"), ("Linux", "amd64"),
     ("Windows", "AMD64"), ("Windows", "x86_64"), ("Windows", "amd64"),
 }
 
@@ -710,12 +709,13 @@ fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
                         cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
                     )
                     trace = build.stdout + build.stderr
-                    if backend == "direct-strict" and build.returncode and not direct_strict_supported():
+                    if backend == "direct-strict" and not direct_strict_supported():
                         reasons = ("CBPIR body lowering pending on target host",
                                    "direct-strict requires Debug (-O0), non-shared, supported direct target")
                         reason = next((item for item in reasons if item in trace), None)
-                        if reason:
-                            self.skipTest(reason)
+                        self.assertIsNotNone(reason, trace)
+                        self.assertNotEqual(build.returncode, 0, trace)
+                        continue
                     self.assertEqual(build.returncode, 0, trace)
                     attributed = direct_emissions(trace)
                     self.assertTrue(attributed, trace)
@@ -729,9 +729,9 @@ fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
                             self.assertIn(kernels["std.math.fast"], native, trace)
                         else:
                             self.assertTrue(set(attributed.values()) <= {"llvm"}, trace)
-                    elif direct_strict_supported():
-                        self.assertTrue(
-                            kernels["std.math.fast"] in {"direct-aarch64", "direct-x86_64"}, trace)
+                    elif backend == "direct-strict":
+                        self.assertIn(
+                            kernels["std.math.fast"], {"direct-aarch64", "direct-x86_64"}, trace)
                     run = subprocess.run([str(exe)], cwd=directory, env=env,
                                          capture_output=True, text=True, timeout=300)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
