@@ -98,12 +98,21 @@ def resolve_kova() -> Path:
     raise unittest.SkipTest("no kova compiler binary found; set KOVA_BIN")
 
 
-def compiler_env() -> dict[str, str]:
+def compiler_env(root: Path) -> dict[str, str]:
+    cache = (root / "cache").resolve()
     env = dict(os.environ)
     env["KOVA_SOURCE_ROOT"] = str(ROOT)
     env["KOVA_STD_DIR"] = str(ROOT / "std")
     env["KEEL_STD_DIR"] = str(ROOT / "std")
     env["PYTHONUTF8"] = "1"
+    env["KOVA_CACHE_DIR"] = str(cache)
+    env["KOVA_GLOBAL_CACHE_DIR"] = str(cache)
+    env["KEEL_GLOBAL_CACHE_DIR"] = str(cache)
+    env["KOVA_LOCAL_CACHE_DIR"] = str(cache / "local")
+    env["KEEL_LOCAL_CACHE_DIR"] = str(cache / "local")
+    env["KOVA_OBS_SYMBOL_INDEX"] = str(cache / "kova_obs_symbols.json")
+    env["KOVA_CACHE_GC_INTERVAL_SECONDS"] = "disabled"
+    env.pop("KEEL_CACHE_DIR", None)
     env.pop("KOVA_NO_CACHE", None)
     return env
 
@@ -149,11 +158,17 @@ class NumericTrapObsDegradation(unittest.TestCase):
     @classmethod
     def run_case(cls, fixture: str, flags: list[str], mode: str, case_id: str) -> dict:
         with tempfile.TemporaryDirectory(prefix="kov2038-") as td:
-            work = Path(td)
+            root = Path(td).resolve()
+            work = root / "work"
+            (root / "cache").mkdir()
+            work.mkdir()
             prior_dir = work / "prior"
             prior_dir.mkdir()
             prior = prior_dir / "prior.txt"
-            env = compiler_env()
+            env = compiler_env(root)
+            env["TMPDIR"] = str(work)
+            env["TMP"] = str(work)
+            env["TEMP"] = str(work)
             packet = work / "crash.bin" if mode != "export-failure" else work / "missing" / "crash.bin"
             env["KEEL_CRASH_OUT"] = str(packet)
             source = FIXTURES / fixture
@@ -196,6 +211,7 @@ fn main() -> i64 {
                 "stderr": res.stderr,
                 "crash_packet": packet.is_file() and packet.stat().st_size > 0,
                 "prior_written": prior.read_text(encoding="utf-8") if prior.is_file() else None,
+                "cache_root": env["KOVA_CACHE_DIR"],
             }
 
     def test_trap_cases_agree_across_modes(self) -> None:
@@ -263,6 +279,10 @@ fn main() -> i64 {
             off = self.runs[(case_id, "off")]
             self.assertEqual(off["trap"], self.manifest[case_id]["kind"])
             self.assertNotIn("span", off["stdout"].lower())
+
+    def test_each_matrix_cell_uses_a_private_build_cache(self) -> None:
+        roots = {row["cache_root"] for row in self.runs.values()}
+        self.assertEqual(len(roots), len(self.runs))
 
 
 if __name__ == "__main__":
