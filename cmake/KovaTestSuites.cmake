@@ -1070,6 +1070,14 @@ keel_enable_warnings(kova_m23_task_arena_tests)
 add_test(NAME kova_m23_task_arena_tests COMMAND kova_m23_task_arena_tests)
 set_tests_properties(kova_m23_task_arena_tests PROPERTIES TIMEOUT 60)
 
+add_executable(kova_kov2022_executor_probe tests/rt_c99/test_kov2022_executor_boundary.c)
+set_target_properties(kova_kov2022_executor_probe PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+kova_link_test_runtime(kova_kov2022_executor_probe)
+keel_apply_rpath(kova_kov2022_executor_probe)
+keel_enable_warnings(kova_kov2022_executor_probe)
+add_test(NAME kova_kov2022_executor_runtime COMMAND kova_kov2022_executor_probe --self-test)
+set_tests_properties(kova_kov2022_executor_runtime PROPERTIES TIMEOUT 120)
+
 add_executable(kova_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(kova_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
 kova_link_test_runtime(kova_stackless_coro_tests)
@@ -1717,6 +1725,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
         kova_kov2022_executor_boundary
+        kova_kov2022_executor_runtime
         kova_effects_core_5d_scc
         kova_kov1904_same_effect_business_trace
         kova_std_http_wire_demo
