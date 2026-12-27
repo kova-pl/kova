@@ -12,6 +12,9 @@ import driver_inspect_schema.{
     INSPECT_UNKNOWN, inspect_body_field, inspect_bool_field, inspect_effect_record,
     inspect_metadata, inspect_validate_profile,
 }
+import driver_inspect_task.{
+    InspectTaskRequest, driver_inspect_build_task_json, driver_inspect_render_holes_json,
+}
 import driver_lsp
 import driver_stdio
 import stage1.storage.vec.{DomainVec}
@@ -322,10 +325,20 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
         ",\"allocation_sites\":" + (if allocations_known { "[" + hps_join_rows(allocations) + "]" } else { INSPECT_UNKNOWN }) + "}"
 }
 
-struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, slim: bool, doc_tags: bool, help: bool, }
+struct InspectOptions {
+    path: String, filter: String, profile: String, manifest: String,
+    json: bool, slim: bool, doc_tags: bool, help: bool,
+    goal: String, baseline: String, budget_tokens: i64, read_only: bool,
+    api_contracts: String, allow_write: String, protect: String, acceptance: String,
+}
 
 fn inspect_options(args: DomainVec[String]) -> Result[InspectOptions, String] {
-    let mut opts = InspectOptions { path: "", filter: "", profile: "", manifest: "", json: false, slim: false, doc_tags: false, help: false }
+    let mut opts = InspectOptions {
+        path: "", filter: "", profile: "", manifest: "",
+        json: false, slim: false, doc_tags: false, help: false,
+        goal: "", baseline: "", budget_tokens: 4096, read_only: false,
+        api_contracts: "", allow_write: "", protect: "", acceptance: "",
+    }
     let mut profile_option = ""
     let mut i = 1
     while i < args.len() {
@@ -334,6 +347,7 @@ fn inspect_options(args: DomainVec[String]) -> Result[InspectOptions, String] {
         if arg == "--json" { opts.json = true; continue }
         if arg == "--slim" { opts.slim = true; continue }
         if arg == "--doc-tags" { opts.doc_tags = true; continue }
+        if arg == "--read-only" { opts.read_only = true; continue }
         if arg == "--" { continue }
         if !starts_with(arg, "-") {
             if opts.path != "" { return Err("inspect ai-context accepts exactly one source file") }
@@ -350,6 +364,16 @@ fn inspect_options(args: DomainVec[String]) -> Result[InspectOptions, String] {
         else if key == "--with-profile" { opts.profile = value; profile_option = key }
         else if key == "--obs-manifest" { opts.manifest = value; profile_option = key }
         else if key == "--format" && (value == "json" || value == "text") { opts.json = value == "json" }
+        else if key == "--goal" { opts.goal = value }
+        else if key == "--baseline" { opts.baseline = value }
+        else if key == "--api-contracts" { opts.api_contracts = value }
+        else if key == "--allow-write" { opts.allow_write = if opts.allow_write == "" { value } else { opts.allow_write + "," + value } }
+        else if key == "--protect" { opts.protect = if opts.protect == "" { value } else { opts.protect + "," + value } }
+        else if key == "--acceptance" { opts.acceptance = if opts.acceptance == "" { value } else { opts.acceptance + "," + value } }
+        else if key == "--budget-tokens" {
+            let parsed = hps_unsigned(value) ?? { return Err("invalid --budget-tokens value: " + value) }
+            opts.budget_tokens = builtin.lossy_to[i64](parsed)
+        }
         else { return Err("unknown ai-context option " + key) }
     }
     if opts.slim && profile_option != "" { return Err("--slim cannot be used with " + profile_option) }
@@ -491,7 +515,22 @@ fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> 
     }
     let attribution = if opts.profile == "" { InspectProfile { json: "", text: "" } }
         else { inspect_profile(opts.profile, opts.manifest, files, warnings, opts.filter) }
+    let task_req = InspectTaskRequest {
+        path: path,
+        source: source,
+        package_name: package,
+        filter: opts.filter,
+        goal: opts.goal,
+        baseline_rev: opts.baseline,
+        budget_tokens: opts.budget_tokens,
+        read_only: opts.read_only,
+        api_contracts_path: opts.api_contracts,
+        allow_write_csv: opts.allow_write,
+        protect_csv: opts.protect,
+        acceptance_csv: opts.acceptance,
+    }
     if opts.json {
+        let task_json = driver_inspect_build_task_json(task_req, snapshot)
         println("{\"schema_version\":1,\"command\":\"inspect.ai-context\",\"file\":" + bmeta_quote(path) +
             ",\"package\":" + bmeta_quote(package) + ",\"imports\":" + imports + ",\"symbols\":[" + hps_join_rows(symbols) +
             "],\"findings\":[" + hps_join_rows(findings) + "],\"acked_findings_count\":" + i64_text(report.acked_count) +
@@ -501,7 +540,8 @@ fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> 
             ",\"call_graph\":" + graph +
             ",\"context_uses\":" + uses +
             ",\"mgr_graph\":" + inspect_body_field(snapshot, "mgr_graph") +
-            ",\"inferred_effects\":" + inferred + doc_tags_json_field + attribution.json + "}")
+            ",\"inferred_effects\":" + inferred +
+            ",\"implementation_task\":" + task_json + doc_tags_json_field + attribution.json + "}")
     } else {
         println("file: " + path)
         println("package: " + package)
@@ -520,6 +560,79 @@ fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> 
             if ack != "" { println("    ack: " + ack) }
         }
         let _written = stage1_stdout(attribution.text)
+    }
+    return Ok(0)
+}
+
+fn host_inspect_holes(args: DomainVec[String], analyze: fn(String, String) -> Result[String, String]) -> Result[i64, String] {
+    let mut target_path = ""
+    let mut filter = ""
+    let mut json_mode = false
+    let mut read_only = false
+    let mut help = false
+    let mut i: i64 = 0
+    while i < args.len() {
+        let arg = args.index_get(i); i += 1
+        if arg == "--help" || arg == "-h" { help = true; continue }
+        if arg == "--json" { json_mode = true; continue }
+        if arg == "--read-only" { read_only = true; continue }
+        if arg == "--" { continue }
+        if !starts_with(arg, "-") {
+            if target_path != "" { return Err("holes accepts exactly one source file") }
+            target_path = arg; continue
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let key = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        let value = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+            let next = args.get(i) ?? { return Err("missing value for " + key) }
+            i += 1
+            next
+        }
+        if key == "--symbol" { filter = value }
+        else if key == "--format" && (value == "json" || value == "text") { json_mode = value == "json" }
+        else { return Err("unknown holes option " + key) }
+    }
+    if help {
+        println("usage: kova holes <file.kova> [--symbol <name>] [--read-only] [--json|--format=json]")
+        return Ok(0)
+    }
+    if target_path == "" { return Err("holes requires a .kova source file") }
+    let path = canonical_file(target_path)
+    let source = driver_tool_read(path)?
+    let snapshot = analyze(path, source)?
+    let all_files = driver_lint_array(snapshot, "files")
+    defer all_files.drop()
+    let mut package = ""
+    for file in all_files {
+        if driver_graph_path(host_path_dirname(path), driver_lint_text(file, "path")) != path { continue }
+        package = driver_lint_text(file, "package")
+        break
+    }
+    let req = InspectTaskRequest {
+        path: path,
+        source: source,
+        package_name: package,
+        filter: filter,
+        goal: "",
+        baseline_rev: "",
+        budget_tokens: 4096,
+        read_only: read_only,
+        api_contracts_path: "",
+        allow_write_csv: "",
+        protect_csv: "",
+        acceptance_csv: "",
+    }
+    let out_json = driver_inspect_render_holes_json(req, snapshot)
+    if json_mode {
+        println(out_json)
+    } else {
+        let holes_arr = driver_lint_array(out_json, "holes")
+        defer holes_arr.drop()
+        println("holes (" + i64_text(holes_arr.len()) + ") in " + path + ":")
+        for h in holes_arr {
+            println("  " + driver_lint_text(h, "qualified_symbol") + " @ line " +
+                inspect_json_raw_field(h, "line", "0") + " -> " + driver_lint_text(h, "expected_type"))
+        }
     }
     return Ok(0)
 }
