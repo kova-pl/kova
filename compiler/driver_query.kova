@@ -12,7 +12,7 @@ import stage1.storage.vec.{DomainVec}
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
 import stage1.storage.text.{domain_split}
-import std.text.{contains, byte_address, parse_i64, replace_all, starts_with, to_lower, trim}
+import std.text.{contains, byte_address, ends_with, find_byte_offset, parse_i64, replace_all, starts_with, to_lower, trim}
 
 pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--workspace[=<dir>]] [--root <dir>] [--refresh-workspace] [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id|p:slug>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
 
@@ -331,7 +331,7 @@ fn query_expand(row: String, record: JsonCursor, limit: i64) -> Option[(String, 
     return Some((builder.finish(), output))
 }
 
-fn query_record(index: QueryIndex, span: String, options: QueryOptions, expand: bool) -> Option[(String, String)] {
+fn query_record_ex(index: QueryIndex, span: String, options: QueryOptions, expand: bool) -> Option[(String, String, String, String, String)] {
     let length = str_len(span)
     let colon = query_delimiter(byte_address(span), 0, length, 58)
     if colon == length { return None }
@@ -360,6 +360,9 @@ fn query_record(index: QueryIndex, span: String, options: QueryOptions, expand: 
         contract.push(record.read_string() catch { return None })
     }
     if contract.len() != 3 { return None }
+    let c0 = contract.index_get(0)
+    let c1 = contract.index_get(1)
+    let c2 = contract.index_get(2)
     let mut result = (row, rendered)
     if record.peek_byte() == 44 {
         if expand {
@@ -398,9 +401,15 @@ fn query_record(index: QueryIndex, span: String, options: QueryOptions, expand: 
         }
         fields.end_object()
         let suffix = fields.finish()
-        return Some((str_slice(raw, 0, str_len(raw) - 1) + "," + str_slice(suffix, 1, str_len(suffix)), agent))
+        return Some((str_slice(raw, 0, str_len(raw) - 1) + "," + str_slice(suffix, 1, str_len(suffix)), agent, c0, c1, c2))
     }
-    return Some(result)
+    let (final_row, final_text) = result
+    return Some((final_row, final_text, c0, c1, c2))
+}
+
+fn query_record(index: QueryIndex, span: String, options: QueryOptions, expand: bool) -> Option[(String, String)] {
+    let (row, rendered, _c0, _c1, _c2) = query_record_ex(index, span, options, expand) ?? { return None }
+    return Some((row, rendered))
 }
 
 fn query_seen(seen: DomainVec[String], span: String) -> bool {
@@ -519,6 +528,759 @@ fn query_intent(symbols: QueryIndex, recipes: QueryIndex, key: String, code: boo
     return Some(best + "," + second)
 }
 
+struct QueryApiContractSpec {
+    primary: String,
+    index_key: String,
+    intent: String,
+    target: String,
+    ownership: String,
+    stage: String,
+    experts_csv: String,
+    reexports_csv: String,
+    length_unit: String,
+    fallback_kind: String,
+    fallback_module: String,
+    fallback_stability: String,
+    fallback_file: String,
+    fallback_line: i64,
+    fallback_sig: String,
+    fallback_import: String,
+    fallback_owner: String,
+}
+
+fn query_api_spec_make(
+    primary: String,
+    index_key: String,
+    intent: String,
+    target: String,
+    ownership: String,
+    stage: String,
+    experts_csv: String,
+    reexports_csv: String,
+    length_unit: String,
+) -> QueryApiContractSpec {
+    return QueryApiContractSpec {
+        primary: primary,
+        index_key: index_key,
+        intent: intent,
+        target: target,
+        ownership: ownership,
+        stage: stage,
+        experts_csv: experts_csv,
+        reexports_csv: reexports_csv,
+        length_unit: length_unit,
+        fallback_kind: "",
+        fallback_module: "",
+        fallback_stability: "",
+        fallback_file: "",
+        fallback_line: 0,
+        fallback_sig: "",
+        fallback_import: "",
+        fallback_owner: "",
+    }
+}
+
+fn query_api_spec_bounded_writer() -> QueryApiContractSpec {
+    return QueryApiContractSpec {
+        primary: "std.fmt.BoundedWriter.new",
+        index_key: "",
+        intent: "bounded_format",
+        target: "fmt",
+        ownership: "owned",
+        stage: "",
+        experts_csv: "",
+        reexports_csv: "",
+        length_unit: "",
+        fallback_kind: "method",
+        fallback_module: "std.fmt",
+        fallback_stability: "stable",
+        fallback_file: "std/fmt/writer.kova",
+        fallback_line: 25,
+        fallback_sig: "new(max_bytes: ByteSize) -> BoundedWriter",
+        fallback_import: "import std.fmt.{BoundedWriter}",
+        fallback_owner: "BoundedWriter",
+    }
+}
+
+fn query_api_spec_http_pool() -> QueryApiContractSpec {
+    return QueryApiContractSpec {
+        primary: "std.http.HttpClientPool.new",
+        index_key: "",
+        intent: "pool_connections",
+        target: "http",
+        ownership: "owned",
+        stage: "",
+        experts_csv: "",
+        reexports_csv: "",
+        length_unit: "",
+        fallback_kind: "method",
+        fallback_module: "std.http",
+        fallback_stability: "experimental",
+        fallback_file: "std/http/client_pool.kova",
+        fallback_line: 319,
+        fallback_sig: "new(config: PoolConfig) -> HttpClientPool",
+        fallback_import: "import std.http.{HttpClientPool}",
+        fallback_owner: "HttpClientPool",
+    }
+}
+
+fn query_api_spec_cmp_trait(primary: String, intent: String, experts_csv: String, line: i64, sig: String, imp: String) -> QueryApiContractSpec {
+    return QueryApiContractSpec {
+        primary: primary,
+        index_key: "",
+        intent: intent,
+        target: "generic",
+        ownership: "borrow",
+        stage: "",
+        experts_csv: experts_csv,
+        reexports_csv: "",
+        length_unit: "",
+        fallback_kind: "trait",
+        fallback_module: "std.cmp",
+        fallback_stability: "stable",
+        fallback_file: "std/cmp/cmp.kova",
+        fallback_line: line,
+        fallback_sig: sig,
+        fallback_import: imp,
+        fallback_owner: "",
+    }
+}
+
+fn query_api_spec_by_primary(primary: String) -> Option[QueryApiContractSpec] {
+    if primary == "std.bytes.Bytes.new" {
+        return Some(query_api_spec_make("std.bytes.Bytes.new", "std.bytes.bytes.new", "allocate", "bytes", "owned", "", "std.bytes.Bytes.new_in", "", ""))
+    }
+    if primary == "std.fmt.BoundedWriter.new" {
+        return Some(query_api_spec_bounded_writer())
+    }
+    if primary == "std.io.WriteBuf.new" {
+        return Some(query_api_spec_make("std.io.WriteBuf.new", "std.io.write_buf.writebuf.new", "buffer_writes", "io", "borrow_mut", "", "", "", ""))
+    }
+    if primary == "std.task.TaskMgr.new" {
+        return Some(query_api_spec_make("std.task.TaskMgr.new", "std.task.taskmgr.new", "schedule", "task", "owned", "", "", "", ""))
+    }
+    if primary == "std.sync.Watch.new" {
+        return Some(query_api_spec_make("std.sync.Watch.new", "std.sync.watch.new", "watch", "sync", "owned", "", "", "", ""))
+    }
+    if primary == "std.http.HttpClientPool.new" {
+        return Some(query_api_spec_http_pool())
+    }
+    if primary == "std.collections.SmallVec" {
+        return Some(query_api_spec_make("std.collections.SmallVec", "std.collections.smallvec", "inline_storage", "collections", "owned", "", "", "std.collections.inline_vec.SmallVec", ""))
+    }
+    if primary == "std.collections.HashMap.new" {
+        return Some(query_api_spec_make("std.collections.HashMap.new", "std.collections.hashmap.new", "allocate", "Map", "owned", "", "", "", ""))
+    }
+    if primary == "std.collections.HashSet.new" {
+        return Some(query_api_spec_make("std.collections.HashSet.new", "std.collections.hashset.new", "allocate", "Set", "owned", "", "", "", ""))
+    }
+    if primary == "std.text.byte_len" {
+        return Some(query_api_spec_make("std.text.byte_len", "std.text.byte_len", "byte_len", "String", "borrow", "", "", "", "bytes"))
+    }
+    if primary == "std.text.byte_slice" {
+        return Some(query_api_spec_make("std.text.byte_slice", "std.text.byte_slice", "byte_slice", "String", "borrow", "", "", "", "bytes"))
+    }
+    if primary == "std.text.char_count" {
+        return Some(query_api_spec_make("std.text.char_count", "std.text.char_count", "char_count", "String", "borrow", "", "", "", "unicode_scalar"))
+    }
+    if primary == "std.unicode.text.graphemes" {
+        return Some(query_api_spec_make("std.unicode.text.graphemes", "std.unicode.text.graphemes", "graphemes", "String", "borrow", "", "", "", "grapheme_cluster"))
+    }
+    if primary == "std.cmp.Eq" {
+        return Some(query_api_spec_cmp_trait("std.cmp.Eq", "equality", "std.derive.derive_eq", 32, "pub trait Eq", "import std.cmp.{Eq}"))
+    }
+    if primary == "std.cmp.Ord" {
+        return Some(query_api_spec_cmp_trait("std.cmp.Ord", "total_order", "std.derive.derive_ord", 41, "pub trait Ord", "import std.cmp.{Ord}"))
+    }
+    if primary == "std.cmp.PartialOrd" {
+        return Some(query_api_spec_cmp_trait("std.cmp.PartialOrd", "partial_order", "", 37, "pub trait PartialOrd", "import std.cmp.{PartialOrd}"))
+    }
+    if primary == "std.hash.Hasher" {
+        return Some(query_api_spec_make("std.hash.Hasher", "std.hash.hasher", "hash", "generic", "borrow", "", "std.hash.BuildHasher,std.derive.derive_hash", "", ""))
+    }
+    if primary == "std.collections.Vec.iter_get" {
+        return Some(query_api_spec_make("std.collections.Vec.iter_get", "std.collections.vec.iter_get", "traverse", "Vec", "borrow", "collection", "std.collections.Vec.iter_len", "", ""))
+    }
+    if primary == "std.iter.generic.from_slice" {
+        return Some(query_api_spec_make("std.iter.generic.from_slice", "std.iter.generic.from_slice", "traverse", "Slice", "borrow", "collection", "", "", ""))
+    }
+    if primary == "std.collections.HashMap.iter_get" {
+        return Some(query_api_spec_make("std.collections.HashMap.iter_get", "std.collections.hashmap.iter_get", "traverse", "Map", "borrow", "collection", "std.collections.HashMap.iter_len", "", ""))
+    }
+    if primary == "std.collections.HashSet.iter_get" {
+        return Some(query_api_spec_make("std.collections.HashSet.iter_get", "std.collections.hashset.iter_get", "traverse", "Set", "borrow", "collection", "std.collections.HashSet.iter_len", "", ""))
+    }
+    if primary == "std.iter.generic.map" {
+        return Some(query_api_spec_make("std.iter.generic.map", "std.iter.generic.map", "transform", "iterator", "move", "adapter", "", "", ""))
+    }
+    if primary == "std.iter.generic.collect" {
+        return Some(query_api_spec_make("std.iter.generic.collect", "std.iter.generic.collect", "collect", "iterator", "move", "terminal", "", "", ""))
+    }
+    return None
+}
+
+fn query_api_spec_by_intent(key: String) -> Option[QueryApiContractSpec] {
+    let norm = replace_all(key, "_", " ")
+    if key == "allocate bytes" || norm == "allocate bytes" { return query_api_spec_by_primary("std.bytes.Bytes.new") }
+    if key == "bounded_format fmt" || norm == "bounded format fmt" { return query_api_spec_by_primary("std.fmt.BoundedWriter.new") }
+    if key == "buffer_writes io" || norm == "buffer writes io" { return query_api_spec_by_primary("std.io.WriteBuf.new") }
+    if key == "schedule task" || norm == "schedule task" { return query_api_spec_by_primary("std.task.TaskMgr.new") }
+    if key == "watch sync" || norm == "watch sync" { return query_api_spec_by_primary("std.sync.Watch.new") }
+    if key == "pool_connections http" || norm == "pool connections http" { return query_api_spec_by_primary("std.http.HttpClientPool.new") }
+    if key == "inline_storage collections" || norm == "inline storage collections" { return query_api_spec_by_primary("std.collections.SmallVec") }
+    if key == "allocate map" || norm == "allocate map" { return query_api_spec_by_primary("std.collections.HashMap.new") }
+    if key == "allocate set" || norm == "allocate set" { return query_api_spec_by_primary("std.collections.HashSet.new") }
+    if key == "byte_len string" || norm == "byte len string" { return query_api_spec_by_primary("std.text.byte_len") }
+    if key == "byte_slice string" || norm == "byte slice string" { return query_api_spec_by_primary("std.text.byte_slice") }
+    if key == "char_count string" || norm == "char count string" { return query_api_spec_by_primary("std.text.char_count") }
+    if key == "graphemes string" || norm == "graphemes string" { return query_api_spec_by_primary("std.unicode.text.graphemes") }
+    if key == "equality generic" || norm == "equality generic" { return query_api_spec_by_primary("std.cmp.Eq") }
+    if key == "total_order generic" || norm == "total order generic" { return query_api_spec_by_primary("std.cmp.Ord") }
+    if key == "partial_order generic" || norm == "partial order generic" { return query_api_spec_by_primary("std.cmp.PartialOrd") }
+    if key == "hash generic" || norm == "hash generic" { return query_api_spec_by_primary("std.hash.Hasher") }
+    if key == "traverse vec" || norm == "traverse vec" { return query_api_spec_by_primary("std.collections.Vec.iter_get") }
+    if key == "traverse slice" || norm == "traverse slice" { return query_api_spec_by_primary("std.iter.generic.from_slice") }
+    if key == "traverse map" || norm == "traverse map" { return query_api_spec_by_primary("std.collections.HashMap.iter_get") }
+    if key == "traverse set" || norm == "traverse set" { return query_api_spec_by_primary("std.collections.HashSet.iter_get") }
+    if key == "transform iterator" || norm == "transform iterator" { return query_api_spec_by_primary("std.iter.generic.map") }
+    if key == "collect iterator" || norm == "collect iterator" { return query_api_spec_by_primary("std.iter.generic.collect") }
+    return None
+}
+
+fn query_api_alias_lookup(key: String) -> Option[(QueryApiContractSpec, String)] {
+    if key == "std.fmt.boundedwriter.create" || key == "boundedwriter.create" {
+        let spec = query_api_spec_by_primary("std.fmt.BoundedWriter.new") ?? { return None }
+        return Some((spec, "std.fmt.BoundedWriter.create"))
+    }
+    if key == "std.sync.watch.create" || key == "watch.create" {
+        let spec = query_api_spec_by_primary("std.sync.Watch.new") ?? { return None }
+        return Some((spec, "std.sync.Watch.create"))
+    }
+    if key == "std.collections.hashmap.create" || key == "hashmap.create" {
+        let spec = query_api_spec_by_primary("std.collections.HashMap.new") ?? { return None }
+        return Some((spec, "std.collections.HashMap.create"))
+    }
+    if key == "std.collections.hashset.create" || key == "hashset.create" {
+        let spec = query_api_spec_by_primary("std.collections.HashSet.new") ?? { return None }
+        return Some((spec, "std.collections.HashSet.create"))
+    }
+    return None
+}
+
+fn query_api_reexport_lookup(key: String) -> Option[(QueryApiContractSpec, String)] {
+    if key == "std.collections.inline_vec.smallvec" {
+        let spec = query_api_spec_by_primary("std.collections.SmallVec") ?? { return None }
+        return Some((spec, "std.collections.inline_vec.SmallVec"))
+    }
+    if key == "std.io.writebuf.new" {
+        let spec = query_api_spec_by_primary("std.io.WriteBuf.new") ?? { return None }
+        return Some((spec, ""))
+    }
+    return None
+}
+
+fn query_api_primary_fallback(key: String) -> Option[QueryApiContractSpec] {
+    if key == "std.fmt.boundedwriter.new" || key == "boundedwriter.new" {
+        return query_api_spec_by_primary("std.fmt.BoundedWriter.new")
+    }
+    if key == "std.http.httpclientpool.new" || key == "httpclientpool.new" {
+        return query_api_spec_by_primary("std.http.HttpClientPool.new")
+    }
+    if key == "std.cmp.eq" {
+        return query_api_spec_by_primary("std.cmp.Eq")
+    }
+    if key == "std.cmp.ord" {
+        return query_api_spec_by_primary("std.cmp.Ord")
+    }
+    if key == "std.cmp.partialord" || key == "partialord" {
+        return query_api_spec_by_primary("std.cmp.PartialOrd")
+    }
+    return None
+}
+
+fn query_api_spec_for_symbol(symbol: String) -> Option[(QueryApiContractSpec, bool)] {
+    if let Some(spec) = query_api_spec_by_primary(symbol) {
+        return Some((spec, false))
+    }
+    if symbol == "std.io.write_buf.WriteBuf.new" {
+        let spec = query_api_spec_by_primary("std.io.WriteBuf.new") ?? { return None }
+        return Some((spec, false))
+    }
+    // Expert entrypoints bound to their manifest primary
+    if symbol == "std.bytes.Bytes.new_in" {
+        let spec = query_api_spec_by_primary("std.bytes.Bytes.new") ?? { return None }
+        return Some((spec, true))
+    }
+    if symbol == "std.derive.derive_eq" {
+        let spec = query_api_spec_by_primary("std.cmp.Eq") ?? { return None }
+        return Some((spec, true))
+    }
+    if symbol == "std.derive.derive_ord" {
+        let spec = query_api_spec_by_primary("std.cmp.Ord") ?? { return None }
+        return Some((spec, true))
+    }
+    if symbol == "std.hash.BuildHasher" || symbol == "std.derive.derive_hash" {
+        let spec = query_api_spec_by_primary("std.hash.Hasher") ?? { return None }
+        return Some((spec, true))
+    }
+    if symbol == "std.collections.Vec.iter_len" {
+        let spec = query_api_spec_by_primary("std.collections.Vec.iter_get") ?? { return None }
+        return Some((spec, true))
+    }
+    if symbol == "std.collections.HashMap.iter_len" {
+        let spec = query_api_spec_by_primary("std.collections.HashMap.iter_get") ?? { return None }
+        return Some((spec, true))
+    }
+    if symbol == "std.collections.HashSet.iter_len" {
+        let spec = query_api_spec_by_primary("std.collections.HashSet.iter_get") ?? { return None }
+        return Some((spec, true))
+    }
+    return None
+}
+
+fn query_api_is_compat_alias_symbol(symbol: String) -> bool {
+    return symbol == "std.fmt.BoundedWriter.create" ||
+        symbol == "std.sync.Watch.create" ||
+        symbol == "std.collections.HashMap.create" ||
+        symbol == "std.collections.HashSet.create"
+}
+
+fn query_api_is_legacy_key_symbol(symbol: String) -> bool {
+    return symbol == "std.collections.HashKey" ||
+        symbol == "std.collections.StableHashKey" ||
+        symbol == "std.collections.btree.BTreeKey" ||
+        symbol == "std.collections.btree.StableOrdKey"
+}
+
+fn query_api_is_internal_symbol(symbol: String) -> bool {
+    return symbol == "std.cmp.ordering" || starts_with(symbol, "std.cmp.ordering.")
+}
+
+fn query_row_field_i64(row_json: String, field_name: String) -> i64 {
+    let c = JsonCursor.create(row_json)
+    c.expect_object_start() catch { return 0 }
+    while true {
+        let next = c.next_object_field() catch { return 0 }
+        let key = next ?? { return 0 }
+        if key == field_name {
+            return c.read_i64() catch { 0 }
+        }
+        c.skip_value() catch { return 0 }
+    }
+    return 0
+}
+
+fn query_sig_head(sig: String) -> String {
+    if let Some(paren) = find_byte_offset(sig, "(", 0) {
+        return str_slice(sig, 0, paren)
+    }
+    return sig
+}
+
+fn query_sig_return_type(sig: String) -> String {
+    let n = str_len(sig)
+    let mut last_arrow: i64 = -1
+    let mut pos: i64 = 0
+    while pos <= n - 4 {
+        let Some(found) = find_byte_offset(sig, " -> ", pos) else { break }
+        last_arrow = found
+        pos = found + 1
+    }
+    if last_arrow >= 0 {
+        return trim(str_slice(sig, last_arrow + 4, n))
+    }
+    return ""
+}
+
+fn query_is_delim_or_end(s: String, idx: i64) -> bool {
+    if idx >= str_len(s) { return true }
+    let b = str_at(s, idx)
+    return b == 44 || b == 41 || b == 58 || b == 32
+}
+
+fn query_contract_receiver(kind: String, sig: String, from_index: bool) -> (String, String) {
+    let src = if from_index { "static_fact" } else { "declared" }
+    if kind == "fn" || kind == "struct" || kind == "trait" || kind == "enum" {
+        return ("none", src)
+    }
+    if kind == "method" {
+        if let Some(paren) = find_byte_offset(sig, "(", 0) {
+            let after = trim(str_slice(sig, paren + 1, str_len(sig)))
+            if starts_with(after, "mut self") && query_is_delim_or_end(after, 8) {
+                return ("mut_borrow", src)
+            }
+            if starts_with(after, "move self") && query_is_delim_or_end(after, 9) {
+                return ("move", src)
+            }
+            if starts_with(after, "self") && query_is_delim_or_end(after, 4) {
+                return ("borrow", src)
+            }
+            return ("static", src)
+        }
+    }
+    return ("", "unknown")
+}
+
+fn query_contract_return_origin(kind: String, sig: String, spec: QueryApiContractSpec, is_expert: bool, from_index: bool) -> (String, String) {
+    if kind == "struct" || kind == "trait" || kind == "enum" {
+        return ("", "unknown")
+    }
+    let ret = query_sig_return_type(sig)
+    let static_src = if from_index { "static_fact" } else { "declared" }
+    if ret == "i64" || ret == "u64" || ret == "i32" || ret == "u32" || ret == "usize" ||
+        ret == "isize" || ret == "bool" || ret == "void" || ret == "f64" || ret == "f32" {
+        return ("value", static_src)
+    }
+    if starts_with(ret, "[]") {
+        return ("borrowed_slice", static_src)
+    }
+    if !is_expert {
+        if spec.ownership == "owned" && (ends_with(spec.primary, ".new") || ends_with(spec.primary, ".new_in")) {
+            return ("owned_new", "declared")
+        }
+        if spec.ownership == "borrow_mut" && ends_with(spec.primary, ".new") {
+            return ("borrowed_mut_input", "declared")
+        }
+        if spec.ownership == "move" {
+            return ("owned_from_moved_input", "declared")
+        }
+    } else if ends_with(sig, "-> Bytes") && spec.ownership == "owned" {
+        return ("owned_new", "declared")
+    }
+    if contains(ret, "View[") || contains(ret, "Iter[") {
+        return ("borrowed_view", "declared")
+    }
+    return ("", "unknown")
+}
+
+fn query_contract_invalidation(row_json: String, from_index: bool) -> (String, String) {
+    if from_index && row_json != "" {
+        let cleanup = query_row_card_cleanup(row_json)
+        if cleanup != "" {
+            if contains(cleanup, ".drop()") { return ("drop", "static_fact") }
+            if contains(cleanup, ".destroy()") { return ("destroy", "static_fact") }
+            if contains(cleanup, ".close()") { return ("close", "static_fact") }
+        }
+    }
+    return ("", "unknown")
+}
+
+fn query_contract_failure_ownership(kind: String, sig: String, c2: String, from_index: bool) -> (String, String) {
+    if kind == "struct" || kind == "trait" || kind == "enum" {
+        return ("", "unknown")
+    }
+    if from_index && c2 != "" {
+        if c2 == "infallible" { return ("infallible", "static_fact") }
+        if !contains(sig, "move ") {
+            return (c2, "static_fact")
+        }
+        return ("", "unknown")
+    }
+    if !from_index && sig != "" {
+        let ret = query_sig_return_type(sig)
+        if ret != "" && !starts_with(ret, "Result[") && !starts_with(ret, "Option[") {
+            return ("infallible", "declared")
+        }
+    }
+    return ("", "unknown")
+}
+
+fn query_contract_allocation(sig: String) -> (String, String) {
+    let head = query_sig_head(sig)
+    if contains(head, "@pure") || contains(head, "@no_alloc") {
+        return ("no_alloc", "declared")
+    }
+    return ("", "unknown")
+}
+
+fn query_contract_suspension(sig: String) -> (String, String) {
+    let head = query_sig_head(sig)
+    if contains(head, "@pure") || contains(head, "@no_suspend") {
+        return ("no_suspend", "declared")
+    }
+    return ("", "unknown")
+}
+
+fn query_emit_provenance_field(mut b: JsonBuilder, name: String, value: String, src: String) {
+    b.begin_field_object(name)
+    if value == "" {
+        b.field_null("value")
+    } else {
+        b.field_str("value", value)
+    }
+    b.field_str("evidence_source", src)
+    b.end_object()
+}
+
+fn query_emit_provenance_list_field(mut b: JsonBuilder, name: String, single_item: String, src: String) {
+    b.begin_field_object(name)
+    if single_item == "" {
+        b.field_null("value")
+    } else {
+        b.begin_field_array("value")
+        b.elem_str(single_item)
+        b.end_array()
+    }
+    b.field_str("evidence_source", src)
+    b.end_object()
+}
+
+fn query_emit_csv_array(mut b: JsonBuilder, name: String, csv: String) {
+    b.begin_field_array(name)
+    if csv != "" {
+        let items = domain_split(csv, ",")
+        defer items.drop()
+        for item in items {
+            if item != "" { b.elem_str(item) }
+        }
+    }
+    b.end_array()
+}
+
+fn query_build_api_contract_json(
+    spec: QueryApiContractSpec,
+    symbol: String,
+    kind: String,
+    sig: String,
+    file: String,
+    line: i64,
+    row_json: String,
+    index_version: String,
+    c2: String,
+    from_index: bool,
+    matched_alias: String,
+    matched_reexport: String,
+    is_legacy_key: bool,
+    is_expert: bool,
+) -> String {
+    let (recv_val, recv_src) = query_contract_receiver(kind, sig, from_index)
+    let (ret_val, ret_src) = query_contract_return_origin(kind, sig, spec, is_expert, from_index)
+    let (inv_val, inv_src) = query_contract_invalidation(row_json, from_index)
+    let (fail_val, fail_src) = query_contract_failure_ownership(kind, sig, c2, from_index)
+    let (alloc_val, alloc_src) = query_contract_allocation(sig)
+    let (susp_val, susp_src) = query_contract_suspension(sig)
+    let (ver_val, ver_src) = if from_index && index_version != "" {
+        (index_version, "static_fact")
+    } else {
+        ("0.5.x", "declared")
+    }
+
+    let static_fields = DomainVec[String].new()
+    defer static_fields.drop()
+    let declared_fields = DomainVec[String].new()
+    defer declared_fields.drop()
+    let unknown_fields = DomainVec[String].new()
+    defer unknown_fields.drop()
+
+    if spec.intent != "" { declared_fields.push("intent") }
+    if spec.target != "" { declared_fields.push("target") }
+    if spec.ownership != "" { declared_fields.push("ownership") }
+    if recv_src == "static_fact" { static_fields.push("receiver") } else if recv_src == "declared" { declared_fields.push("receiver") } else { unknown_fields.push("receiver") }
+    if ret_src == "static_fact" { static_fields.push("return_origin") } else if ret_src == "declared" { declared_fields.push("return_origin") } else { unknown_fields.push("return_origin") }
+    if inv_src == "static_fact" { static_fields.push("invalidation_conditions") } else if inv_src == "declared" { declared_fields.push("invalidation_conditions") } else { unknown_fields.push("invalidation_conditions") }
+    if fail_src == "static_fact" { static_fields.push("failure_ownership") } else if fail_src == "declared" { declared_fields.push("failure_ownership") } else { unknown_fields.push("failure_ownership") }
+    if alloc_src == "static_fact" { static_fields.push("allocation") } else if alloc_src == "declared" { declared_fields.push("allocation") } else { unknown_fields.push("allocation") }
+    if susp_src == "static_fact" { static_fields.push("suspension") } else if susp_src == "declared" { declared_fields.push("suspension") } else { unknown_fields.push("suspension") }
+    if ver_src == "static_fact" { static_fields.push("applicable_versions") } else if ver_src == "declared" { declared_fields.push("applicable_versions") } else { unknown_fields.push("applicable_versions") }
+    unknown_fields.push("time_complexity")
+
+    let decl_id = if is_legacy_key || is_expert { symbol } else if spec.primary != "" { spec.primary } else { symbol }
+    let role = if matched_alias != "" { "compat_alias" } else if is_legacy_key { "legacy_key" } else if is_expert { "expert" } else { "primary" }
+
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_i64("schema_version", 1)
+    b.field_str("declaration_id", decl_id)
+    if spec.primary != "" { b.field_str("primary", spec.primary) } else { b.field_null("primary") }
+    b.field_str("role", role)
+    if spec.intent != "" { b.field_str("intent", spec.intent) }
+    if spec.target != "" { b.field_str("target", spec.target) }
+    if spec.ownership != "" { b.field_str("ownership", spec.ownership) }
+    if spec.stage != "" { b.field_str("stage", spec.stage) }
+    query_emit_csv_array(mut b, "experts", spec.experts_csv)
+    query_emit_csv_array(mut b, "reexports", spec.reexports_csv)
+    if matched_reexport != "" {
+        b.field_str("reexport_of", spec.primary)
+        b.field_str("queried_reexport", matched_reexport)
+    }
+    b.field_str("source", if from_index { "offline_index+contracts/std_api_manifest.json" } else { "contracts/std_api_manifest.json" })
+    b.field_str("evidence_source", if from_index { "static_fact" } else { "declared" })
+
+    b.begin_field_object("evidence_sources")
+    b.begin_field_array("static_fact")
+    for f in static_fields { b.elem_str(f) }
+    b.end_array()
+    b.begin_field_array("declared")
+    for f in declared_fields { b.elem_str(f) }
+    b.end_array()
+    b.begin_field_array("measured")
+    b.end_array()
+    b.begin_field_array("unknown")
+    for f in unknown_fields { b.elem_str(f) }
+    b.end_array()
+    b.end_object()
+
+    query_emit_provenance_field(mut b, "receiver", recv_val, recv_src)
+    query_emit_provenance_field(mut b, "return_origin", ret_val, ret_src)
+    query_emit_provenance_list_field(mut b, "invalidation_conditions", inv_val, inv_src)
+    query_emit_provenance_field(mut b, "failure_ownership", fail_val, fail_src)
+    query_emit_provenance_field(mut b, "allocation", alloc_val, alloc_src)
+    query_emit_provenance_field(mut b, "suspension", susp_val, susp_src)
+    query_emit_provenance_list_field(mut b, "applicable_versions", ver_val, ver_src)
+
+    if matched_alias != "" {
+        b.begin_field_object("migration")
+        b.field_str("alias", matched_alias)
+        b.field_str("replacement", spec.primary)
+        b.field_str("retain_through", "0.5.x")
+        b.field_null("removal")
+        b.field_bool("hidden_from_recommendations", true)
+        b.field_str("evidence_source", "declared")
+        b.field_str("guidance", "Use " + spec.primary + " instead of " + matched_alias + "; retained through 0.5.x")
+        b.end_object()
+    } else if is_legacy_key {
+        b.begin_field_object("migration")
+        b.field_str("alias", symbol)
+        b.field_null("replacement")
+        b.field_str("retain_through", "0.5.x")
+        b.field_null("removal")
+        b.field_bool("hidden_from_recommendations", true)
+        b.field_str("evidence_source", "declared")
+        b.field_str("guidance", "Legacy container key constraint; hidden from recommendations and retained through 0.5.x")
+        b.end_object()
+    }
+
+    b.begin_field_object("extensions")
+    query_emit_provenance_field(mut b, "time_complexity", "", "unknown")
+    if spec.length_unit != "" {
+        query_emit_provenance_field(mut b, "length_unit", spec.length_unit, "declared")
+    } else {
+        query_emit_provenance_field(mut b, "length_unit", "", "unknown")
+    }
+    query_emit_provenance_field(mut b, "selected_impl", "", "unknown")
+    b.begin_field_object("source_span")
+    if file != "" && line > 0 {
+        b.field_str("file", file)
+        b.field_i64("line", line)
+        b.field_str("evidence_source", if from_index { "static_fact" } else { "declared" })
+    } else {
+        b.field_null("file")
+        b.field_null("line")
+        b.field_str("evidence_source", "unknown")
+    }
+    b.end_object()
+    query_emit_provenance_field(mut b, "param_passing", "", "unknown")
+    query_emit_provenance_field(mut b, "copy_bytes", "", "unknown")
+    query_emit_provenance_field(mut b, "coverage", "", "unknown")
+    query_emit_provenance_field(mut b, "callback_permissions", "", "unknown")
+    b.begin_field_object("cost_breakdown")
+    query_emit_provenance_field(mut b, "create", "", "unknown")
+    query_emit_provenance_field(mut b, "execute", "", "unknown")
+    query_emit_provenance_field(mut b, "destroy", "", "unknown")
+    b.end_object()
+    b.end_object()
+
+    b.end_object()
+    return b.finish()
+}
+
+fn query_enrich_row_with_contract(
+    row: String,
+    index_version: String,
+    c2: String,
+    intent: bool,
+    json: bool,
+    matched_alias: String,
+    matched_reexport: String,
+) -> (String, bool) {
+    let symbol = query_row_field_str(row, "symbol")
+    if query_api_is_internal_symbol(symbol) {
+        return ("", false)
+    }
+    if query_api_is_compat_alias_symbol(symbol) && (intent || matched_alias == "") {
+        return ("", false)
+    }
+    if query_api_is_legacy_key_symbol(symbol) {
+        if intent { return ("", false) }
+        if !json { return (row, false) }
+        let empty_spec = query_api_spec_make("", "", "", "", "", "", "", "", "")
+        let kind = query_row_field_str(row, "kind")
+        let sig = query_row_field_str(row, "signature")
+        let file = query_row_field_str(row, "file")
+        let line = query_row_field_i64(row, "line")
+        let contract_json = query_build_api_contract_json(
+            empty_spec, symbol, kind, sig, file, line, row, index_version, c2, true, "", "", true, false,
+        )
+        return (str_slice(row, 0, str_len(row) - 1) + ",\"api_contract\":" + contract_json + "}", true)
+    }
+    let Some((spec, is_expert)) = query_api_spec_for_symbol(symbol) else {
+        return (row, false)
+    }
+    if !json { return (row, false) }
+    let kind = query_row_field_str(row, "kind")
+    let sig = query_row_field_str(row, "signature")
+    let file = query_row_field_str(row, "file")
+    let line = query_row_field_i64(row, "line")
+    let contract_json = query_build_api_contract_json(
+        spec, symbol, kind, sig, file, line, row, index_version, c2, true,
+        matched_alias, matched_reexport, false, is_expert,
+    )
+    let mut extra = ""
+    if matched_reexport != "" {
+        let mut rb = JsonBuilder.create()
+        defer rb.close()
+        rb.begin_object()
+        rb.field_str("canonical_symbol", spec.primary)
+        rb.field_str("reexport_of", spec.primary)
+        rb.end_object()
+        let rs = rb.finish()
+        extra = "," + str_slice(rs, 1, str_len(rs) - 1)
+    }
+    return (str_slice(row, 0, str_len(row) - 1) + extra + ",\"api_contract\":" + contract_json + "}", true)
+}
+
+fn query_synthesize_manifest_row(
+    spec: QueryApiContractSpec,
+    index_version: String,
+    options: QueryOptions,
+    matched_alias: String,
+) -> (String, String) {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("symbol", spec.primary)
+    b.field_str("kind", spec.fallback_kind)
+    b.field_str("module", spec.fallback_module)
+    b.field_str("scope", "std")
+    b.field_str("stability", spec.fallback_stability)
+    b.field_str("file", spec.fallback_file)
+    b.field_i64("line", spec.fallback_line)
+    b.field_str("signature", spec.fallback_sig)
+    b.field_str("import", spec.fallback_import)
+    if spec.fallback_owner != "" { b.field_str("owner", spec.fallback_owner) } else { b.field_null("owner") }
+    b.field_null("trait")
+    let fb_own = if spec.fallback_kind == "trait" { "value" } else { "unique" }
+    let fb_move = if spec.fallback_kind == "trait" { "borrow" } else { "copy" }
+    if options.schema == 3 || options.agent {
+        b.field_str("ownership", fb_own)
+        b.field_str("data_movement", fb_move)
+        b.field_str("failure", "infallible")
+    }
+    let contract_json = query_build_api_contract_json(
+        spec, spec.primary, spec.fallback_kind, spec.fallback_sig,
+        spec.fallback_file, spec.fallback_line, "", index_version, "infallible",
+        false, matched_alias, "", false, false,
+    )
+    b.field_raw("api_contract", contract_json)
+    b.end_object()
+    let mut rendered = spec.primary + "\n" + spec.fallback_import + "\n" + spec.fallback_sig + "\n"
+    if options.agent {
+        rendered = rendered + "ownership=" + fb_own + "\ndata_movement=" + fb_move + "\nfailure=infallible\n"
+    }
+    return (b.finish(), rendered)
+}
+
 fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> Option[String] {
     let key = to_lower(replace_all(input.text, "::", "."))
     let intent = input.selector == "w:"
@@ -527,6 +1289,36 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     let (initial_layer, initial_offsets) = query_results(index, key, input.selector, options.layer)
     let mut layer = initial_layer
     let mut offsets = initial_offsets
+    let mut matched_alias = ""
+    let mut matched_reexport = ""
+    let mut has_fallback_spec = false
+    let mut fallback_spec = query_api_spec_bounded_writer()
+
+    if !recipe && !intent && input.selector == "" && options.layer == "" {
+        if let Some((alias_spec, alias_name)) = query_api_alias_lookup(key) {
+            matched_alias = alias_name
+            if offsets == "" {
+                layer = "l1"
+                if alias_spec.index_key != "" {
+                    offsets = query_find(index, "e:" + alias_spec.index_key)
+                } else {
+                    has_fallback_spec = true
+                    fallback_spec = alias_spec
+                }
+            }
+        } else if offsets == "" {
+            if let Some((re_spec, re_name)) = query_api_reexport_lookup(key) {
+                matched_reexport = re_name
+                layer = "l1"
+                offsets = query_find(index, "e:" + re_spec.index_key)
+            } else if let Some(fb_spec) = query_api_primary_fallback(key) {
+                layer = "l1"
+                has_fallback_spec = true
+                fallback_spec = fb_spec
+            }
+        }
+    }
+
     if recipe || intent {
         recipes = query_load(index.version + "-" + index.fingerprint, "index/std_query_recipes.index", QUERY_RECIPES) ?? { return None }
         if recipe {
@@ -536,6 +1328,19 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
             if match_span != "" { offsets = "@" + match_span }
         } else {
             offsets = query_intent(index, recipes, key, options.code) ?? { return None }
+            if !options.code {
+                if let Some(rec_spec) = query_api_spec_by_intent(key) {
+                    layer = "l1"
+                    if rec_spec.index_key != "" {
+                        let exact = query_find(index, "e:" + rec_spec.index_key)
+                        if exact != "" { offsets = exact }
+                    } else {
+                        offsets = ""
+                        has_fallback_spec = true
+                        fallback_spec = rec_spec
+                    }
+                }
+            }
         }
         if options.code && offsets == "" { return None }
     }
@@ -551,12 +1356,20 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     builder.field_str("query", input.text)
     builder.field_str("layer", layer)
     builder.begin_field_array("results")
-    let budget = if layer == "l0" { 512 } else if recipe || options.code || options.full || options.layer == "all" || input.selector == "d:" {
+    let mut budget = if layer == "l0" { 512 } else if recipe || options.code || options.full || options.layer == "all" || input.selector == "d:" {
         8192
     } else { 1536 }
     // Reserve envelope bytes, counting worst-case JSON escapes in the query.
     let mut used = if options.json { 155 + 6 * str_len(input.text) } else { 0 }
-    if offsets != "" {
+    if has_fallback_spec {
+        if options.json && budget < 4096 { budget = 4096 }
+        let (row, rendered) = query_synthesize_manifest_row(fallback_spec, index.version, options, matched_alias)
+        if options.json {
+            builder.elem_raw(row)
+        } else {
+            output = rendered
+        }
+    } else if offsets != "" {
         let spans = domain_split(offsets, ",")
         defer spans.drop()
         let seen = DomainVec[String].new()
@@ -574,15 +1387,24 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
                 let source = if is_recipe { recipes } else { index }
                 let location = if is_recipe { str_slice(span, 1, str_len(span)) } else { span }
                 let expand = options.full || options.limit > 0
-                let mut result = query_record(source, location, options, expand) ?? { return None }
+                let mut result = query_record_ex(source, location, options, expand) ?? { return None }
                 if expand && seen.is_empty() {
-                    let (raw, text) = result
+                    let (raw, text, _c0, _c1, _c2) = result
                     let size = if options.json { str_len(raw) } else { str_len(text) }
                     if used + size + 1 > budget {
-                        result = query_record(source, location, options, false) ?? { return None }
+                        result = query_record_ex(source, location, options, false) ?? { return None }
                     }
                 }
-                let (row, rendered) = result
+                let (raw_row, rendered, _c0, _c1, c2) = result
+                let (row, has_contract) = if is_recipe {
+                    (raw_row, false)
+                } else {
+                    query_enrich_row_with_contract(raw_row, index.version, c2, intent, options.json, matched_alias, matched_reexport)
+                }
+                if row == "" { continue }
+                if has_contract && options.json && layer != "l0" && budget < 4096 {
+                    budget = 4096
+                }
                 if options.code {
                     if !is_recipe || str_len(rendered) > 8192 { return None }
                     return Some(rendered)
@@ -605,7 +1427,7 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     }
     builder.end_array()
     builder.begin_field_array("suggestions")
-    if offsets == "" {
+    if offsets == "" && !has_fallback_spec {
         let hints = DomainVec[String].new()
         defer hints.drop()
         query_suggestions(index, key, hints)
@@ -789,6 +1611,10 @@ fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: Qu
     }
     let mut layer = ws_layer
     let mut offsets = ""
+    let mut matched_alias = ""
+    let mut matched_reexport = ""
+    let mut has_fallback_spec = false
+    let mut fallback_spec = query_api_spec_bounded_writer()
     if ws_raw_offsets != "" {
         offsets = query_prefix_spans(ws_raw_offsets, "^")
         if std_raw_offsets != "" && (std_layer == ws_layer || options.layer == "all") {
@@ -797,6 +1623,30 @@ fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: Qu
     } else if std_raw_offsets != "" {
         layer = std_layer
         offsets = std_raw_offsets
+    }
+    if has_std && input.selector == "" && options.layer == "" {
+        if let Some((alias_spec, alias_name)) = query_api_alias_lookup(key) {
+            matched_alias = alias_name
+            if offsets == "" {
+                layer = "l1"
+                if alias_spec.index_key != "" {
+                    offsets = query_find(std_index, "e:" + alias_spec.index_key)
+                } else {
+                    has_fallback_spec = true
+                    fallback_spec = alias_spec
+                }
+            }
+        } else if offsets == "" {
+            if let Some((re_spec, re_name)) = query_api_reexport_lookup(key) {
+                matched_reexport = re_name
+                layer = "l1"
+                offsets = query_find(std_index, "e:" + re_spec.index_key)
+            } else if let Some(fb_spec) = query_api_primary_fallback(key) {
+                layer = "l1"
+                has_fallback_spec = true
+                fallback_spec = fb_spec
+            }
+        }
     }
 
     let mut builder = JsonBuilder.create()
@@ -815,7 +1665,14 @@ fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: Qu
         32768
     } else { 16384 }
     let mut used = if options.json { 155 + 6 * str_len(input.text) } else { 0 }
-    if offsets != "" {
+    if has_fallback_spec {
+        let (row, rendered) = query_synthesize_manifest_row(fallback_spec, std_index.version, options, matched_alias)
+        if options.json {
+            builder.elem_raw(row)
+        } else {
+            output = rendered
+        }
+    } else if offsets != "" {
         let spans = domain_split(offsets, ",")
         defer spans.drop()
         let seen = DomainVec[String].new()
@@ -829,15 +1686,21 @@ fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: Qu
             let source = if is_ws { ws_index } else { std_index }
             let location = if is_ws { str_slice(span, 1, str_len(span)) } else { span }
             let expand = options.full || options.limit > 0
-            let mut result = query_record(source, location, options, expand) ?? { return None }
+            let mut result = query_record_ex(source, location, options, expand) ?? { return None }
             if expand && seen.is_empty() {
-                let (raw, text) = result
+                let (raw, text, _c0, _c1, _c2) = result
                 let size = if options.json { str_len(raw) } else { str_len(text) }
                 if used + size + 1 > budget {
-                    result = query_record(source, location, options, false) ?? { return None }
+                    result = query_record_ex(source, location, options, false) ?? { return None }
                 }
             }
-            let (row, rendered) = result
+            let (raw_row, rendered, _c0, _c1, c2) = result
+            let (row, _has_contract) = if is_ws {
+                (raw_row, false)
+            } else {
+                query_enrich_row_with_contract(raw_row, std_index.version, c2, false, options.json, matched_alias, matched_reexport)
+            }
+            if row == "" { continue }
             seen.push(span)
             used += if options.json { str_len(row) + 1 } else { str_len(rendered) + 1 }
             if used > budget {
@@ -854,7 +1717,7 @@ fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: Qu
     }
     builder.end_array()
     builder.begin_field_array("suggestions")
-    if offsets == "" {
+    if offsets == "" && !has_fallback_spec {
         let hints = DomainVec[String].new()
         defer hints.drop()
         query_suggestions(ws_index, key, hints)

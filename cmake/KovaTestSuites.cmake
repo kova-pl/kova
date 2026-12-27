@@ -1420,6 +1420,13 @@ set_tests_properties(kova_inspect_profile_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 120)
 
+add_test(NAME kova_kov1968_query_api_contracts_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1968_query_api_contracts.py)
+set_tests_properties(kova_kov1968_query_api_contracts_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 add_test(NAME kova_workspace_api_index_recipes_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_workspace_api_index_recipes.py)
 set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
@@ -1507,6 +1514,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_inspect_profile_tests
         kova_obs_profile_cli_tests
         kova_obs_profile_unit_tests
+        kova_kov1968_query_api_contracts_tests
         kova_workspace_api_index_recipes_tests
         kova_driver_inspect_tests
         kova_lint_batch_arena_reclaim
