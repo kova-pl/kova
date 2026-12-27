@@ -1,0 +1,1046 @@
+//! HIR-to-PIR cleanup obligation verifier — PIR half (KOV-2002, RFC 0063 R1).
+//!
+//! Consumes the KOV-1957 CBPIR edge families (`drop.obligation`,
+//! `storage.dead`, explicit `box.free`) and derives the cleanup partial order
+//! the emitter committed to:
+//!
+//!   1. a moved-out place must never be dropped a second time,
+//!   2. temporary storage must go dead before that place is reused,
+//!   3. no suspension may split synchronous cleanup (RFC 0034 R27),
+//!   4. a cleanup call target may never be a MAY_SUSPEND function,
+//!   5. every cleanup edge must resolve to a real value/place.
+//!
+//! The package is a thin `stage1.pir` leaf: it imports only `cbpir_format`,
+//! domain containers, and string/number helpers. The HIR expectation comparison
+//! lives in `compiler/cleanup_verify.kova`, which imports this module so that
+//! conformance tests can link only the small PIR half.
+package stage1.pir.cleanup_obligations
+
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_DEFERRED, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
+    CBPIR_FN_MAY_SUSPEND,
+    CBPIR_NONE, CBPIR_IF_SCOPED,
+    CBPIR_OP_ADDRESS_OF, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ASSERT,
+    CBPIR_OP_BITCAST, CBPIR_OP_BREAK, CBPIR_OP_CAST, CBPIR_OP_COPY, CBPIR_OP_DEREF,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXTRACT, CBPIR_OP_FMT_SPEC, CBPIR_OP_INSERT,
+    CBPIR_OP_INTOP, CBPIR_OP_LOAD, CBPIR_OP_MEM_OP, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NEG,
+    CBPIR_OP_REM, CBPIR_OP_SIMD, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STR_CONCAT,
+    CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_WIDEN, CBPIR_OP_CALL, CBPIR_OP_CONTINUE,
+    CBPIR_OP_FOR, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_SWITCH,
+    CBPIR_OP_TRY, CBPIR_OP_UNREACHABLE, CBPIR_OP_WHILE,
+    CBPIR_OP_WRAP, CBPIR_WRAP_ERR,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM,
+    CBPIR_OP_BOX_OP, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST,
+    CBPIR_OP_DEFER, CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_LT, CBPIR_OP_NOP, CBPIR_OP_RETURN,
+    CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET,
+    CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND,
+    CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR,
+    CBPIR_IF_AUX_A,
+    CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirConst, CbpirFile, CbpirFuncDecl, CbpirInst, CbpirPod, CbpirSpan,
+    cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
+    cbpir_read_func, cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir,
+    cbpir_read_span, cbpir_read_sym_str,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.runtime_abi.{str_at, str_len, str_slice, str_starts_with}
+import std.fmt.{fmt_i64}
+import std.text.{find_byte_offset, parse_i64}
+
+pub const CLEANUP_OK: i64 = 0
+pub const CLEANUP_ERR_LEAKED: i64 = 1
+pub const CLEANUP_ERR_DOUBLE_DROP: i64 = 2
+pub const CLEANUP_ERR_PREMATURE_REUSE: i64 = 3
+pub const CLEANUP_ERR_IMPLICIT_SUSPEND: i64 = 4
+pub const CLEANUP_ERR_MALFORMED_EDGE: i64 = 5
+
+pub const CLEANUP_EXIT_NORMAL: i64 = 1
+pub const CLEANUP_EXIT_ERROR: i64 = 2
+pub const CLEANUP_EXIT_CANCEL: i64 = 3
+pub const CLEANUP_EXIT_UNSTARTED: i64 = 4
+
+pub const EDGE_DROP_OBLIGATION: i64 = 1
+pub const EDGE_STORAGE_DEAD: i64 = 2
+pub const EDGE_BOX_FREE: i64 = 3
+
+pub const PLACE_WHOLE: i64 = 1
+pub const PLACE_FIELD: i64 = 2
+pub const PLACE_TEMP: i64 = 3
+pub const PLACE_AGG: i64 = 4
+pub const PLACE_UNKNOWN: i64 = 0
+
+pub struct CleanupSite {
+    pub pod: i64,
+    pub inst: i64,
+    pub block: i64,
+    pub edge: i64,
+    pub value: i64,
+    pub owner_local: i64,
+    pub place_kind: i64,
+    pub path: String,
+    pub place: String,
+    pub location: String,
+    pub registered: bool,
+    pub exit_kind: i64,
+}
+
+pub struct CleanupOrderEntry {
+    pub pod: i64,
+    pub inst: i64,
+    pub site_index: i64,
+    pub edge: i64,
+}
+
+pub struct CleanupProblem {
+    pub code: i64,
+    pub pod: i64,
+    pub inst: i64,
+    pub location: String,
+    pub detail: String,
+}
+
+pub struct CleanupReport {
+    pub ok: bool,
+    pub error_code: i64,
+    pub drop_edges: i64,
+    pub dead_edges: i64,
+    pub free_edges: i64,
+    pub suspend_splits: i64,
+    pub double_drops: i64,
+    pub premature_reuses: i64,
+    pub malformed_edges: i64,
+    pub moving_destructors: i64,
+    pub sites: DomainVec[CleanupSite],
+    pub order: DomainVec[CleanupOrderEntry],
+    pub problems: DomainVec[CleanupProblem],
+}
+
+pub fn cleanup_site_empty() -> CleanupSite {
+    return CleanupSite {
+        pod: -1, inst: -1, block: -1, edge: 0, value: -1, owner_local: -1,
+        place_kind: PLACE_WHOLE, path: "", place: "", location: "",
+        registered: false, exit_kind: CLEANUP_EXIT_NORMAL,
+    }
+}
+
+pub fn cleanup_report_new() -> CleanupReport {
+    return CleanupReport {
+        ok: true,
+        error_code: CLEANUP_OK,
+        drop_edges: 0,
+        dead_edges: 0,
+        free_edges: 0,
+        suspend_splits: 0,
+        double_drops: 0,
+        premature_reuses: 0,
+        malformed_edges: 0,
+        moving_destructors: 0,
+        sites: DomainVec[CleanupSite].with_capacity(8),
+        order: DomainVec[CleanupOrderEntry].with_capacity(8),
+        problems: DomainVec[CleanupProblem].with_capacity(4),
+    }
+}
+
+impl CleanupReport {
+    pub fn destroy(self) -> void {
+        self.sites.drop()
+        self.order.drop()
+        self.problems.drop()
+    }
+}
+
+fn co_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn co_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn co_i64_u16(v: u16) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn co_u64_i64(v: u64) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn co_add(mut rep: CleanupReport, site: CleanupSite, code: i64, detail: String) -> void {
+    rep.problems.push(CleanupProblem {
+        code: code,
+        pod: site.pod,
+        inst: site.inst,
+        location: site.location,
+        detail: detail,
+    })
+    if rep.ok {
+        rep.ok = false
+        rep.error_code = code
+    }
+    if code == CLEANUP_ERR_DOUBLE_DROP { rep.double_drops += 1 }
+    else if code == CLEANUP_ERR_PREMATURE_REUSE { rep.premature_reuses += 1 }
+    else if code == CLEANUP_ERR_IMPLICIT_SUSPEND { rep.suspend_splits += 1 }
+    else { rep.malformed_edges += 1 }
+}
+
+fn co_is_suspend_op(op: u16) -> bool {
+    return op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_SLEEP ||
+           op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND ||
+           op == CBPIR_OP_SUSPEND_CHUNK || op == CBPIR_OP_SELECT_WAIT
+}
+
+fn co_box_free_val(blob: DomainBytes, ins: CbpirInst, ext_count: i64) -> i64 {
+    let es = co_i64(ins.op0)
+    let el = co_i64(ins.op1)
+    if el < 2 || es + el > ext_count { return -1 }
+    let tag = cbpir_read_extra_u32(blob, co_u32(es)) catch { return -1 }
+    if tag != CBPIR_XTAG_VALUE { return -1 }
+    return co_i64(cbpir_read_extra_u32(blob, co_u32(es + 1)) catch { return -1 })
+}
+
+struct CoParseHead { v: i64, next: i64 }
+
+fn co_parse_prefix_i64(s: String, prefix_len: i64) -> CoParseHead {
+    let n = str_len(s)
+    let mut i = prefix_len
+    while i < n {
+        let ch = str_at(s, i)
+        if ch < 48 || ch > 57 { break }
+        i += 1
+    }
+    if i == prefix_len { return CoParseHead { v: -1, next: i } }
+    let v = parse_i64(str_slice(s, prefix_len, i)) ?? { -1 }
+    return CoParseHead { v: v, next: i }
+}
+
+// Recognizes the guarded-drop place names KOV-1957 emits:
+//   `$df_<local>`                 -> whole local
+//   `$df_field:<local>.<path>`    -> field path of a local
+pub struct CoPlaceHead { pub owner: i64, pub kind: i64, pub path: String }
+
+fn co_place_unknown() -> CoPlaceHead {
+    return CoPlaceHead { owner: -1, kind: PLACE_UNKNOWN, path: "" }
+}
+
+pub fn co_parse_place_sym(sym: String) -> CoPlaceHead {
+    if sym == "" { return CoPlaceHead { owner: -1, kind: PLACE_UNKNOWN, path: "" } }
+    if str_starts_with(sym, "$df_field:") {
+        let parsed = co_parse_prefix_i64(sym, 10)
+        let mut path = ""
+        if parsed.next < str_len(sym) { path = str_slice(sym, parsed.next, str_len(sym)) }
+        return CoPlaceHead { owner: parsed.v, kind: PLACE_FIELD, path: path }
+    }
+    if str_starts_with(sym, "$df_agg_") {
+        let expr = co_parse_prefix_i64(sym, 8)
+        let field = co_parse_prefix_i64(sym, expr.next + 1)
+        if expr.v >= 0 && field.v >= 0 {
+            return CoPlaceHead { owner: expr.v, kind: PLACE_AGG, path: fmt_i64(field.v) }
+        }
+    } else if str_starts_with(sym, "$df_") {
+        let owner = co_parse_prefix_i64(sym, 4)
+        if owner.v >= 0 {
+            if str_starts_with(str_slice(sym, owner.next, str_len(sym)), "_f") {
+                let field = co_parse_prefix_i64(sym, owner.next + 2)
+                return CoPlaceHead { owner: owner.v, kind: PLACE_FIELD, path: "." + fmt_i64(field.v) }
+            }
+            return CoPlaceHead { owner: owner.v, kind: PLACE_WHOLE, path: "" }
+        }
+    }
+    return CoPlaceHead { owner: -1, kind: PLACE_UNKNOWN, path: sym }
+}
+
+fn co_parse_sym(blob: DomainBytes, sym: u32) -> String {
+    if sym == CBPIR_NONE { return "" }
+    return cbpir_read_sym_str(blob, sym) catch { "" }
+}
+
+struct CoPodView {
+    ok: bool,
+    pod: i64,
+    blocks_start: i64,
+    blocks_len: i64,
+    insts_start: i64,
+    insts_len: i64,
+    spans_start: i64,
+    spans_len: i64,
+    entry: i64,
+}
+
+fn co_pod_view_err(pod_index: i64) -> CoPodView {
+    return CoPodView {
+        ok: false, pod: pod_index, blocks_start: 0, blocks_len: 0,
+        insts_start: 0, insts_len: 0, spans_start: 0, spans_len: 0, entry: -1,
+    }
+}
+
+fn co_pod_view(blob: DomainBytes, pod_index: i64, pod_count: i64) -> CoPodView {
+    if pod_index < 0 || pod_index >= pod_count { return co_pod_view_err(pod_index) }
+    let pod = cbpir_read_pod(blob, co_u32(pod_index)) catch { return co_pod_view_err(pod_index) }
+    return CoPodView {
+        ok: true,
+        pod: pod_index,
+        blocks_start: co_i64(pod.blocks_start),
+        blocks_len: co_i64(pod.blocks_len),
+        insts_start: co_i64(pod.insts_start),
+        insts_len: co_i64(pod.insts_len),
+        spans_start: co_i64(pod.spans_start),
+        spans_len: co_i64(pod.spans_len),
+        entry: co_i64(pod.entry_block),
+    }
+}
+
+fn co_empty_inst() -> CbpirInst {
+    return CbpirInst {
+        opcode: 0xFFFF, flags: 0, result_id: CBPIR_NONE, type_id: CBPIR_NONE,
+        op0: CBPIR_NONE, op1: CBPIR_NONE, op2: CBPIR_NONE,
+        span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    }
+}
+
+fn co_inst_at(blob: DomainBytes, t: CoPodView, pod_local_inst: i64) -> CbpirInst {
+    if !t.ok || pod_local_inst < 0 || pod_local_inst >= t.insts_len { return co_empty_inst() }
+    return cbpir_read_inst(blob, co_u32(t.insts_start + pod_local_inst)) catch { co_empty_inst() }
+}
+
+fn co_loc(blob: DomainBytes, t: CoPodView, span_id: u32, file_count: i64) -> String {
+    if !t.ok || span_id == CBPIR_NONE || co_i64(span_id) >= t.spans_len { return "pod" + fmt_i64(t.pod) }
+    let span = cbpir_read_span(blob, co_u32(t.spans_start + co_i64(span_id))) catch { return "pod" + fmt_i64(t.pod) }
+    let fid = co_i64_u16(span.file_id)
+    let mut file = ""
+    if fid >= 0 && fid < file_count {
+        let row = cbpir_read_file(blob, co_u32(fid)) catch { CbpirFile { path_sym: CBPIR_NONE, flags: 0 } }
+        file = co_parse_sym(blob, row.path_sym)
+    }
+    if file == "" {
+        return "pod" + fmt_i64(t.pod) + ":" + fmt_i64(co_i64(span.line)) + ":" + fmt_i64(co_i64_u16(span.col))
+    }
+    return file + ":" + fmt_i64(co_i64(span.line)) + ":" + fmt_i64(co_i64_u16(span.col))
+}
+
+// Resolve a value id to the place it names (whole local, field-of-local, or an
+// anonymous temporary). Values are emitted pod-locally, so `val` is a pod-local
+// instruction index.
+struct CoPlaceValue { owner: i64, kind: i64, path: String, place: String }
+
+fn co_place_value_unknown() -> CoPlaceValue {
+    return CoPlaceValue { owner: -1, kind: PLACE_UNKNOWN, path: "", place: "" }
+}
+
+fn co_place_of_value(blob: DomainBytes, t: CoPodView, val: i64) -> CoPlaceValue {
+    if val < 0 || val >= t.insts_len { return co_place_value_unknown() }
+    let mut cur = val
+    let mut depth: i64 = 0
+    let mut path = ""
+    while depth < 16 {
+        let ins = co_inst_at(blob, t, cur)
+        if ins.opcode == CBPIR_OP_VAR || ins.opcode == CBPIR_OP_LET {
+            let sym = co_parse_sym(blob, ins.op0)
+            let parsed = co_parse_place_sym(sym)
+            if parsed.kind != PLACE_UNKNOWN {
+                let full_path = parsed.path + path
+                return CoPlaceValue { owner: parsed.owner, kind: parsed.kind, path: full_path, place: sym }
+            }
+            return CoPlaceValue { owner: -1, kind: PLACE_TEMP, path: path, place: sym }
+        }
+        if ins.opcode == CBPIR_OP_FIELD {
+            path = "." + fmt_i64(co_i64(ins.op1)) + path
+            cur = co_i64(ins.op0)
+            depth += 1
+            continue
+        }
+        break
+    }
+    return co_place_value_unknown()
+}
+
+fn co_extra(blob: DomainBytes, start: u32, offset: i64) -> u32 {
+    if start == CBPIR_NONE { return CBPIR_NONE }
+    return cbpir_read_extra_u32(blob, co_u32(co_i64(start) + offset)) catch { CBPIR_NONE }
+}
+
+fn co_tag_stride(tag: u32) -> i64 {
+    return if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+}
+
+fn co_tagged(op: u16) -> bool {
+    return op == CBPIR_OP_EXPR_STMT || (op >= CBPIR_OP_SET && op <= CBPIR_OP_FOR) ||
+        (op >= CBPIR_OP_TRY && op <= CBPIR_OP_MUST_TAIL_CALL) ||
+        op == CBPIR_OP_ENUM_CTOR || op == CBPIR_OP_STRUCT_SPREAD ||
+        (op >= CBPIR_OP_ARRAY_LIT && op <= CBPIR_OP_SELECT_WAIT) ||
+        op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_ASSERT || op == CBPIR_OP_FMT_SPEC ||
+        op == CBPIR_OP_MEM_OP || op == CBPIR_OP_SIMD || op == CBPIR_OP_SPAWN_CLOSURE
+}
+
+// Append immediate value and block operands according to the two CBPIR operand
+// encodings. In particular, structured blocks can be nested inside value trees.
+fn co_operands(blob: DomainBytes, ins: CbpirInst, values: DomainVec[u32], blocks: DomainVec[u32]) -> void {
+    let op = ins.opcode
+    if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+        values.push(ins.op0)
+        if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_AUX_A) != 0 { values.push(ins.op1) }
+        else { blocks.push(ins.op1) }
+        if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 { values.push(ins.op2) }
+        else { blocks.push(ins.op2) }
+    } else if op == CBPIR_OP_JUMP {
+        blocks.push(ins.op0)
+    } else if op == CBPIR_OP_SWITCH {
+        values.push(ins.op2)
+        let mut k: i64 = 0
+        while k < co_i64(ins.op1) {
+            blocks.push(co_extra(blob, ins.op0, k))
+            k += 2
+        }
+    } else if op == CBPIR_OP_MATCH {
+        values.push(ins.op0)
+        let mut k: i64 = 0
+        while k < co_i64(ins.op2) {
+            values.push(co_extra(blob, ins.op1, k))
+            k += 1
+        }
+    } else if op == CBPIR_OP_MATCH_ARM {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 { values.push(ins.op0) }
+        else { blocks.push(ins.op0) }
+    } else if co_tagged(op) || (op == CBPIR_OP_AGGREGATE && (ins.flags & CBPIR_IF_AUX_A) != 0) {
+        let mut k: i64 = 0
+        while k + 1 < co_i64(ins.op1) {
+            let tag = co_extra(blob, ins.op0, k)
+            let arg = co_extra(blob, ins.op0, k + 1)
+            if tag == CBPIR_NONE { break }
+            if tag == CBPIR_XTAG_VALUE { values.push(arg) }
+            else if tag == CBPIR_XTAG_BLOCK { blocks.push(arg) }
+            k += co_tag_stride(tag)
+        }
+    } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_AGGREGATE {
+        let mut k: i64 = 0
+        while k < co_i64(ins.op1) {
+            let arg = co_extra(blob, ins.op0, k)
+            if arg == CBPIR_NONE { break }
+            values.push(arg)
+            k += 1
+        }
+    } else if op == CBPIR_OP_LET {
+        values.push(ins.op1)
+    } else if op == CBPIR_OP_RETURN || op == CBPIR_OP_FIELD ||
+        op == CBPIR_OP_COPY || op == CBPIR_OP_LOAD || op == CBPIR_OP_EXTRACT ||
+        op == CBPIR_OP_CAST || op == CBPIR_OP_ADDRESS_OF || op == CBPIR_OP_BITCAST ||
+        op == CBPIR_OP_WIDEN || op == CBPIR_OP_WRAP || (op >= CBPIR_OP_NEG && op <= CBPIR_OP_DEREF) {
+        values.push(ins.op0)
+    } else if (op >= CBPIR_OP_STORE && op <= CBPIR_OP_LT) || op == CBPIR_OP_INSERT ||
+        (op >= CBPIR_OP_REM && op <= CBPIR_OP_STR_CONCAT) || op == CBPIR_OP_INTOP {
+        values.push(ins.op0)
+        values.push(ins.op1)
+    }
+}
+
+fn co_add_site(mut rep: CleanupReport, site: CleanupSite) -> void {
+    let idx = rep.sites.len()
+    rep.order.push(CleanupOrderEntry {
+        pod: site.pod, inst: site.inst, site_index: idx, edge: site.edge,
+    })
+    rep.sites.push(site)
+    if site.edge == EDGE_DROP_OBLIGATION { rep.drop_edges += 1 }
+    else if site.edge == EDGE_STORAGE_DEAD { rep.dead_edges += 1 }
+    else if site.edge == EDGE_BOX_FREE { rep.free_edges += 1 }
+}
+
+fn co_terminates(op: u16) -> bool {
+    return op == CBPIR_OP_RETURN || op == CBPIR_OP_JUMP || op == CBPIR_OP_SWITCH ||
+        op == CBPIR_OP_UNREACHABLE || op == CBPIR_OP_BREAK || op == CBPIR_OP_CONTINUE
+}
+
+// Graph reachability for registration and source witnesses. Cleanup edges
+// enter through reachable DEFERs or block cleanup tables, never block flags.
+fn co_walk_blocks(blob: DomainBytes, t: CoPodView, start: i64, unwind: bool) -> DomainVec[bool] {
+    let mut seen = DomainVec[bool].with_capacity(t.blocks_len)
+    let mut seen_inst = DomainVec[bool].with_capacity(t.insts_len)
+    for _ in 0..t.blocks_len { seen.push(false) }
+    for _ in 0..t.insts_len { seen_inst.push(false) }
+    let blocks = DomainVec[u32].with_capacity(16)
+    let values = DomainVec[u32].with_capacity(16)
+    defer blocks.drop()
+    defer values.drop()
+    defer seen_inst.drop()
+    blocks.push(co_u32(start))
+    while !blocks.is_empty() {
+        let bid = blocks.pop() ?? { CBPIR_NONE }
+        let b = co_i64(bid)
+        if b >= t.blocks_len || seen.index_get(b) { continue }
+        seen.index_set(b, true)
+        let blk = cbpir_read_block(blob, co_u32(t.blocks_start + b)) catch { continue }
+        let mut terminated = false
+        for k in 0..co_i64(blk.insts_len) {
+            let id = co_extra(blob, blk.insts_start, k)
+            values.push(id)
+            if co_terminates(co_inst_at(blob, t, co_i64(id)).opcode) { terminated = true; break }
+        }
+        if !terminated { values.push(blk.tail_inst) }
+        if unwind {
+            for k in 0..co_i64(blk.cleanups_len) { blocks.push(co_extra(blob, blk.cleanups_start, k)) }
+        }
+        while !values.is_empty() {
+            let v = values.pop() ?? { CBPIR_NONE }
+            if co_i64(v) >= t.insts_len || seen_inst.index_get(co_i64(v)) { continue }
+            seen_inst.index_set(co_i64(v), true)
+            let ins = co_inst_at(blob, t, co_i64(v))
+            if ins.opcode == CBPIR_OP_DEFER && unwind { blocks.push(ins.op0) }
+            co_operands(blob, ins, values, blocks)
+        }
+    }
+    return seen
+}
+
+fn co_mark_registered(blob: DomainBytes, t: CoPodView, target: u32, mut registered: DomainVec[i64], kind: i64) -> void {
+    if co_i64(target) >= t.blocks_len { return }
+    let seen = co_walk_blocks(blob, t, co_i64(target), false)
+    defer seen.drop()
+    for b in 0..t.blocks_len {
+        if seen.index_get(b) { registered.index_set(b, kind) }
+    }
+}
+
+fn co_registered_blocks(blob: DomainBytes, t: CoPodView, reachable: DomainVec[bool]) -> DomainVec[i64] {
+    let mut registered = DomainVec[i64].with_capacity(t.blocks_len)
+    for _ in 0..t.blocks_len { registered.push(0) }
+    for b in 0..t.blocks_len {
+        if !reachable.index_get(b) { continue }
+        let blk = cbpir_read_block(blob, co_u32(t.blocks_start + b)) catch { continue }
+        for k in 0..co_i64(blk.cleanups_len) {
+            co_mark_registered(blob, t, co_extra(blob, blk.cleanups_start, k), mut registered, CLEANUP_EXIT_NORMAL)
+        }
+        for k in 0..co_i64(blk.insts_len) {
+            let ins = co_inst_at(blob, t, co_i64(co_extra(blob, blk.insts_start, k)))
+            if ins.opcode == CBPIR_OP_DEFER {
+                let kind = if (ins.flags & CBPIR_IF_AUX_A) != 0 { CLEANUP_EXIT_ERROR } else { CLEANUP_EXIT_NORMAL }
+                co_mark_registered(blob, t, ins.op0, mut registered, kind)
+            }
+            if co_terminates(ins.opcode) { break }
+        }
+    }
+    return registered
+}
+
+// Collect every KOV-1957 cleanup edge with its resolved place, source location,
+// and the cleanup exit class (normal/error/cancel/unstarted from the `$df`
+// disarming arm the edge lives in).
+pub fn cleanup_collect(blob: DomainBytes) -> CleanupReport {
+    let mut rep = cleanup_report_new()
+    let pod_dir = cbpir_read_section_dir(blob, 7) catch {
+        co_add(mut rep, cleanup_site_empty(), CLEANUP_ERR_MALFORMED_EDGE, "cbpir: missing PodTab")
+        return rep
+    }
+    let ext_dir = cbpir_read_section_dir(blob, 10) catch {
+        co_add(mut rep, cleanup_site_empty(), CLEANUP_ERR_MALFORMED_EDGE, "cbpir: missing ExtraU32Tab")
+        return rep
+    }
+    let fil_dir = cbpir_read_section_dir(blob, 13) catch {
+        co_add(mut rep, cleanup_site_empty(), CLEANUP_ERR_MALFORMED_EDGE, "cbpir: missing FileTab")
+        return rep
+    }
+    let pod_count = co_u64_i64(pod_dir.count)
+    let ext_count = co_u64_i64(ext_dir.count)
+    let file_count = co_u64_i64(fil_dir.count)
+    let mut pi: i64 = 0
+    while pi < pod_count {
+        let t = co_pod_view(blob, pi, pod_count)
+        if !t.ok { break }
+        let reachable = co_walk_blocks(blob, t, t.entry, true)
+        let registered = co_registered_blocks(blob, t, reachable)
+        let inline = co_walk_blocks(blob, t, t.entry, false)
+        let mut bi: i64 = 0
+        while bi < t.blocks_len {
+            let blk = cbpir_read_block(blob, co_u32(t.blocks_start + bi)) catch { break }
+            let mut k: i64 = 0
+            while k < co_i64(blk.insts_len) {
+                let rid = cbpir_read_extra_u32(blob, co_u32(co_i64(blk.insts_start) + k)) catch { break }
+                let ii = co_i64(rid)
+                if ii < 0 || ii >= t.insts_len { break }
+                let ins = co_inst_at(blob, t, ii)
+                let mut edge: i64 = 0
+                let mut val: i64 = -1
+                if ins.opcode == CBPIR_OP_NOP && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    edge = EDGE_STORAGE_DEAD
+                    val = co_i64(ins.op0)
+                } else if ins.opcode == CBPIR_OP_BRANCH && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    edge = EDGE_DROP_OBLIGATION
+                    val = co_i64(ins.op0)
+                } else if ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_FREE {
+                    edge = EDGE_BOX_FREE
+                    val = co_box_free_val(blob, ins, ext_count)
+                }
+                if edge != 0 {
+                    let place = co_place_of_value(blob, t, val)
+                    let registration = registered.index_get(bi)
+                    let exit_kind = if registration != 0 { registration }
+                        else if reachable.index_get(bi) { CLEANUP_EXIT_NORMAL }
+                        else { CLEANUP_EXIT_UNSTARTED }
+                    let site = CleanupSite {
+                        pod: pi, inst: ii, block: bi, edge: edge,
+                        value: val, owner_local: place.owner, place_kind: place.kind,
+                        path: place.path, place: place.place,
+                        location: co_loc(blob, t, ins.span_id, file_count),
+                        registered: registration != 0, exit_kind: exit_kind,
+                    }
+                    co_add_site(mut rep, site)
+                    if ins.op0 == CBPIR_NONE || val < 0 || val >= t.insts_len ||
+                        co_inst_at(blob, t, val).result_id == CBPIR_NONE {
+                        co_add(mut rep, site, CLEANUP_ERR_MALFORMED_EDGE, "cleanup edge has no valid pod value")
+                    } else if edge != EDGE_BOX_FREE && registration == 0 &&
+                        (!inline.index_get(bi) || (blk.flags & CBPIR_BLKF_DEFERRED) != 0) {
+                        co_add(mut rep, site, CLEANUP_ERR_LEAKED, "cleanup edge has no reachable unwind registration")
+                    } else if edge == EDGE_DROP_OBLIGATION {
+                        co_check_drop_target(blob, t, ins, site, mut rep)
+                    }
+                }
+                k += 1
+            }
+            bi += 1
+        }
+        reachable.drop()
+        registered.drop()
+        inline.drop()
+        pi += 1
+    }
+    return rep
+}
+
+// A guarded `drop.obligation` branch must route to a block whose call target is
+// a real, non-suspending destructor. R27 forbids scheduling a destructor onto
+// the coroutine machinery.
+fn co_check_drop_target(blob: DomainBytes, t: CoPodView, br: CbpirInst, site: CleanupSite, mut rep: CleanupReport) -> void {
+    if co_i64(br.op1) >= t.blocks_len {
+        co_add(mut rep, site, CLEANUP_ERR_MALFORMED_EDGE, "drop.obligation target block out of range")
+        return
+    }
+    let reachable = co_walk_blocks(blob, t, co_i64(br.op1), false)
+    let work = DomainVec[u32].with_capacity(8)
+    let ignored_blocks = DomainVec[u32].with_capacity(4)
+    let mut seen = DomainVec[bool].with_capacity(t.insts_len)
+    defer reachable.drop()
+    defer work.drop()
+    defer ignored_blocks.drop()
+    defer seen.drop()
+    for _ in 0..t.insts_len { seen.push(false) }
+    for b in 0..t.blocks_len {
+        if !reachable.index_get(b) { continue }
+        let blk = cbpir_read_block(blob, co_u32(t.blocks_start + b)) catch { continue }
+        for k in 0..co_i64(blk.insts_len) { work.push(co_extra(blob, blk.insts_start, k)) }
+        work.push(blk.tail_inst)
+    }
+    while !work.is_empty() {
+        let v = co_i64(work.pop() ?? { CBPIR_NONE })
+        if v >= t.insts_len || seen.index_get(v) { continue }
+        seen.index_set(v, true)
+        let ins = co_inst_at(blob, t, v)
+        if ins.opcode == CBPIR_OP_CALL_RESOLVED || ins.opcode == CBPIR_OP_CALL {
+            let f = cbpir_read_func(blob, ins.op2) catch { continue }
+            if (f.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                rep.moving_destructors += 1
+                co_add(mut rep, site, CLEANUP_ERR_IMPLICIT_SUSPEND, "destructor call target is MAY_SUSPEND (R27)")
+            }
+        } else if co_is_suspend_op(ins.opcode) {
+            co_add(mut rep, site, CLEANUP_ERR_IMPLICIT_SUSPEND, "suspend op inside synchronous cleanup block (R27)")
+        }
+        co_operands(blob, ins, work, ignored_blocks)
+        ignored_blocks.clear()
+    }
+}
+
+struct CoOrder {
+    pod: CoPodView,
+    site: CleanupSite,
+    payload: CoPlaceValue,
+    active_blocks: DomainVec[bool],
+}
+
+// State bits keep the guard correlated with the current generation. At joins
+// we union the possible states, so mutually exclusive branches stay separate.
+const CO_FRESH: i64 = 1
+const CO_DISARMED: i64 = 2
+const CO_DROPPED: i64 = 4
+const CO_DROPPED_DISARMED: i64 = 8
+
+struct CoFlow {
+    next: i64,
+    exits: i64,
+    errors: i64,
+    breaks: i64,
+    continues: i64,
+}
+
+fn co_flow(next: i64) -> CoFlow {
+    return CoFlow { next: next, exits: 0, errors: 0, breaks: 0, continues: 0 }
+}
+
+fn co_join(a: CoFlow, b: CoFlow) -> CoFlow {
+    return CoFlow {
+        next: a.next | b.next, exits: a.exits | b.exits,
+        errors: a.errors | b.errors, breaks: a.breaks | b.breaks, continues: a.continues | b.continues,
+    }
+}
+
+fn co_same_place(site: CleanupSite, p: CoPlaceValue) -> bool {
+    if site.place_kind != p.kind { return false }
+    if p.kind == PLACE_WHOLE || p.kind == PLACE_FIELD || p.kind == PLACE_AGG {
+        return site.owner_local == p.owner && site.path == p.path
+    }
+    return p.place != "" && site.place == p.place && site.path == p.path
+}
+
+fn co_prefix_path(parent: String, child: String) -> bool {
+    return parent == "" || parent == child || str_starts_with(child, parent + ".")
+}
+
+fn co_const_bits(blob: DomainBytes, t: CoPodView, value: u32) -> Option[u64] {
+    let c = co_inst_at(blob, t, co_i64(value))
+    if c.opcode != CBPIR_OP_CONST { return None }
+    let v = cbpir_read_const(blob, c.op0) catch { return None }
+    return Some(v.bits_or_off)
+}
+
+fn co_assignment_sym(blob: DomainBytes, t: CoPodView, ins: CbpirInst) -> String {
+    if ins.opcode == CBPIR_OP_LET { return co_parse_sym(blob, ins.op0) }
+    let tag = co_extra(blob, ins.op0, 0)
+    let dst = co_extra(blob, ins.op0, 1)
+    if tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING { return co_parse_sym(blob, dst) }
+    return co_place_of_value(blob, t, co_i64(dst)).place
+}
+
+fn co_assignment_value(blob: DomainBytes, ins: CbpirInst) -> u32 {
+    if ins.opcode == CBPIR_OP_LET { return ins.op1 }
+    return co_extra(blob, ins.op0, co_tag_stride(co_extra(blob, ins.op0, 0)) + 1)
+}
+
+fn co_drop_payload(blob: DomainBytes, t: CoPodView, target: u32) -> CoPlaceValue {
+    let seen = co_walk_blocks(blob, t, co_i64(target), false)
+    defer seen.drop()
+    for b in 0..t.blocks_len {
+        if !seen.index_get(b) { continue }
+        let blk = cbpir_read_block(blob, co_u32(t.blocks_start + b)) catch { continue }
+        for k in 0..co_i64(blk.insts_len) {
+            let ins = co_inst_at(blob, t, co_i64(co_extra(blob, blk.insts_start, k)))
+            let call = if ins.opcode == CBPIR_OP_EXPR_STMT && co_extra(blob, ins.op0, 0) == CBPIR_XTAG_VALUE {
+                co_inst_at(blob, t, co_i64(co_extra(blob, ins.op0, 1)))
+            } else { ins }
+            if call.opcode == CBPIR_OP_CALL_RESOLVED && call.op1 > 0 {
+                let place = co_place_of_value(blob, t, co_i64(co_extra(blob, call.op0, 0)))
+                if place.place != "" { return place }
+            }
+        }
+    }
+    return co_place_value_unknown()
+}
+
+fn co_order_problem(blob: DomainBytes, ctx: CoOrder, id: u32, mut rep: CleanupReport, code: i64, detail: String) -> void {
+    let mut site = cleanup_site_empty()
+    site.pod = ctx.pod.pod
+    site.inst = co_i64(id)
+    site.location = co_loc(blob, ctx.pod, co_inst_at(blob, ctx.pod, co_i64(id)).span_id, 0)
+    co_add(mut rep, site, code, detail + ctx.site.place)
+}
+
+fn co_order_write(blob: DomainBytes, ctx: CoOrder, ins: CbpirInst, state: i64) -> i64 {
+    let sym = co_assignment_sym(blob, ctx.pod, ins)
+    if ctx.site.edge == EDGE_DROP_OBLIGATION && sym == ctx.site.place {
+        if let Some(bits) = co_const_bits(blob, ctx.pod, co_assignment_value(blob, ins)) {
+            if bits == 0 {
+                return (state & CO_DISARMED) |
+                    ((state & CO_FRESH) << 1) | (state & CO_DROPPED_DISARMED) | ((state & CO_DROPPED) << 1)
+            }
+            if ins.opcode == CBPIR_OP_LET { return CO_FRESH }
+            return (state & (CO_FRESH | CO_DROPPED)) | ((state & (CO_DISARMED | CO_DROPPED_DISARMED)) >> 1)
+        }
+    }
+    if sym == "" || sym != ctx.payload.place { return state }
+    let path = if ins.opcode == CBPIR_OP_SET && co_extra(blob, ins.op0, 0) == CBPIR_XTAG_VALUE {
+        co_place_of_value(blob, ctx.pod, co_i64(co_extra(blob, ins.op0, 1))).path
+    } else { "" }
+    if !co_prefix_path(path, ctx.payload.path) { return state }
+    return (state & (CO_FRESH | CO_DISARMED)) | ((state & (CO_DROPPED | CO_DROPPED_DISARMED)) >> 2)
+}
+
+fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: CleanupReport, depth: i64) -> CoFlow {
+    if state == 0 || co_i64(id) >= ctx.pod.insts_len { return co_flow(state) }
+    if depth > ctx.pod.insts_len + ctx.pod.blocks_len {
+        co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_MALFORMED_EDGE, "cyclic cleanup operands: ")
+        return co_flow(0)
+    }
+    let t = ctx.pod
+    let ins = co_inst_at(blob, t, co_i64(id))
+    let op = ins.opcode
+    if op == CBPIR_OP_NOP && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+        let p = co_place_of_value(blob, t, co_i64(ins.op0))
+        if ctx.site.edge == EDGE_STORAGE_DEAD && co_same_place(ctx.site, p) {
+            if (state & CO_DROPPED) != 0 {
+                co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_PREMATURE_REUSE, "storage ended twice: ")
+            }
+            return co_flow(CO_DROPPED)
+        }
+        return co_flow(state)
+    }
+    if ctx.site.edge == EDGE_STORAGE_DEAD && (state & CO_DROPPED) != 0 &&
+       (op == CBPIR_OP_VAR || op == CBPIR_OP_FIELD) {
+        let read = co_place_of_value(blob, t, co_i64(id))
+        if read.place == ctx.site.place && co_prefix_path(ctx.site.path, read.path) {
+            co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_PREMATURE_REUSE, "place read after storage.dead: ")
+        }
+        // A field read uses the projected place, so do not count its base
+        // again as a whole-place read.
+        return co_flow(state)
+    }
+
+    let values = DomainVec[u32].with_capacity(4)
+    let blocks = DomainVec[u32].with_capacity(4)
+    defer values.drop()
+    defer blocks.drop()
+    co_operands(blob, ins, values, blocks)
+    let mut flow = co_flow(state)
+    let value_count = if op == CBPIR_OP_MATCH || op == CBPIR_OP_IF_EXPR { 1 } else { values.len() }
+    for k in 0..value_count {
+        // SET's first operand is a destination, not a read.
+        if op == CBPIR_OP_SET && co_extra(blob, ins.op0, 0) == CBPIR_XTAG_VALUE && k == 0 { continue }
+        let child = co_order_inst(blob, ctx, values.index_get(k), flow.next, mut rep, depth + 1)
+        flow.next = child.next
+        flow = co_join(flow, child)
+    }
+    if flow.next == 0 { return flow }
+    if op == CBPIR_OP_LET || op == CBPIR_OP_SET {
+        flow.next = co_order_write(blob, ctx, ins, flow.next)
+    } else if op == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_FREE && ctx.site.edge == EDGE_BOX_FREE &&
+        co_i64(co_extra(blob, ins.op0, 1)) == ctx.site.value {
+        if (flow.next & CO_DROPPED) != 0 {
+            co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_DOUBLE_DROP, "allocation freed twice: ")
+        }
+        flow.next = CO_DROPPED
+    } else if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+        let guarded = op == CBPIR_OP_BRANCH && (ins.flags & CBPIR_IF_AUX_A) != 0 &&
+            ctx.site.edge == EDGE_DROP_OBLIGATION && co_same_place(ctx.site, co_place_of_value(blob, t, co_i64(ins.op0)))
+        let mut yes = flow.next
+        let mut no = flow.next
+        if guarded {
+            yes = yes & (CO_FRESH | CO_DROPPED)
+            no = no & (CO_DISARMED | CO_DROPPED_DISARMED)
+            if (yes & CO_DROPPED) != 0 {
+                co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_DOUBLE_DROP, "place dropped twice without reinitialization: ")
+            }
+            if yes != 0 { yes = CO_DROPPED }
+        } else if let Some(bits) = co_const_bits(blob, t, ins.op0) {
+            if bits == 0 { yes = 0 } else { no = 0 }
+        }
+        let left = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            co_order_inst(blob, ctx, ins.op1, yes, mut rep, depth + 1)
+        } else { co_order_block(blob, ctx, ins.op1, yes, mut rep, depth + 1) }
+        let right = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 {
+            co_order_inst(blob, ctx, ins.op2, no, mut rep, depth + 1)
+        } else { co_order_block(blob, ctx, ins.op2, no, mut rep, depth + 1) }
+        flow.next = 0
+        return co_join(flow, co_join(left, right))
+    } else if op == CBPIR_OP_MATCH || op == CBPIR_OP_SWITCH {
+        let input = flow.next
+        flow.next = 0
+        if op == CBPIR_OP_MATCH {
+            for k in 1..values.len() {
+                flow = co_join(flow, co_order_inst(blob, ctx, values.index_get(k), input, mut rep, depth + 1))
+            }
+        } else {
+            for k in 0..blocks.len() {
+                flow = co_join(flow, co_order_block(blob, ctx, blocks.index_get(k), input, mut rep, depth + 1))
+            }
+        }
+        return flow
+    } else if op == CBPIR_OP_WHILE || op == CBPIR_OP_FOR {
+        let mut head = flow.next
+        for k in 0..blocks.len() {
+            while true {
+                let body = co_order_block(blob, ctx, blocks.index_get(k), head, mut rep, depth + 1)
+                flow.next = flow.next | body.breaks | body.next | body.continues
+                flow.exits = flow.exits | body.exits
+                flow.errors = flow.errors | body.errors
+                let again = head | body.next | body.continues
+                if again == head || !rep.ok { break }
+                head = again
+            }
+        }
+    } else {
+        for k in 0..blocks.len() {
+            let child = co_order_block(blob, ctx, blocks.index_get(k), flow.next, mut rep, depth + 1)
+            flow.next = child.next
+            flow = co_join(flow, child)
+        }
+    }
+    if op == CBPIR_OP_TRY {
+        flow.errors = flow.errors | flow.next
+    } else if op == CBPIR_OP_RETURN {
+        let val = co_inst_at(blob, t, co_i64(ins.op0))
+        if val.opcode == CBPIR_OP_WRAP && val.op1 == CBPIR_WRAP_ERR {
+            flow.errors = flow.errors | flow.next
+        } else {
+            flow.exits = flow.exits | flow.next
+        }
+    }
+    if op == CBPIR_OP_BREAK { flow.breaks = flow.breaks | flow.next }
+    if op == CBPIR_OP_CONTINUE { flow.continues = flow.continues | flow.next }
+    if op == CBPIR_OP_RETURN || op == CBPIR_OP_BREAK || op == CBPIR_OP_CONTINUE || op == CBPIR_OP_UNREACHABLE {
+        flow.next = 0
+    }
+    return flow
+}
+
+struct CoDefer {
+    target: u32,
+    error_only: bool,
+}
+
+fn co_order_unwind(blob: DomainBytes, ctx: CoOrder, roots: DomainVec[CoDefer], state: i64,
+                   error_exit: bool, mut rep: CleanupReport, depth: i64) -> i64 {
+    let mut out = state
+    let mut k = roots.len()
+    while k > 0 && out != 0 && rep.ok {
+        k -= 1
+        let root = roots.index_get(k)
+        if root.error_only && !error_exit { continue }
+        let result = co_order_block(blob, ctx, root.target, out, mut rep, depth + 1)
+        out = result.next | result.exits | result.errors
+    }
+    return out
+}
+
+fn co_order_block(blob: DomainBytes, ctx: CoOrder, bid: u32, state: i64, mut rep: CleanupReport, depth: i64) -> CoFlow {
+    let b = co_i64(bid)
+    if state == 0 || b >= ctx.pod.blocks_len || !rep.ok { return co_flow(state) }
+    if ctx.active_blocks.index_get(b) { return co_flow(0) }
+    let blk = cbpir_read_block(blob, co_u32(ctx.pod.blocks_start + b)) catch { return co_flow(state) }
+    let mut active = ctx.active_blocks
+    active.index_set(b, true)
+    let roots = DomainVec[CoDefer].with_capacity(4)
+    defer roots.drop()
+
+    // Table-only registrations are already active on entry. Explicit DEFER
+    // instructions take effect when execution reaches their registration.
+    let mut k = co_i64(blk.cleanups_len)
+    while k > 0 {
+        k -= 1
+        let target = co_extra(blob, blk.cleanups_start, k)
+        let mut explicit = false
+        for j in 0..co_i64(blk.insts_len) {
+            let op = co_inst_at(blob, ctx.pod, co_i64(co_extra(blob, blk.insts_start, j)))
+            if op.opcode == CBPIR_OP_DEFER && op.op0 == target { explicit = true; break }
+        }
+        if !explicit { roots.push(CoDefer { target: target, error_only: false }) }
+    }
+
+    let mut flow = co_flow(state)
+    let mut unwind = co_flow(0)
+    for k in 0..co_i64(blk.insts_len) + 1 {
+        if flow.next == 0 || !rep.ok { break }
+        let id = if k < co_i64(blk.insts_len) { co_extra(blob, blk.insts_start, k) } else { blk.tail_inst }
+        let ins = co_inst_at(blob, ctx.pod, co_i64(id))
+        if ins.opcode == CBPIR_OP_DEFER {
+            roots.push(CoDefer { target: ins.op0, error_only: (ins.flags & CBPIR_IF_AUX_A) != 0 })
+        } else {
+            if ctx.site.edge == EDGE_BOX_FREE && co_i64(id) == ctx.site.value &&
+                ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_ALLOC { flow.next = CO_FRESH }
+            flow = co_order_inst(blob, ctx, id, flow.next, mut rep, depth + 1)
+            unwind.exits = unwind.exits | co_order_unwind(blob, ctx, roots, flow.exits, false, mut rep, depth)
+            unwind.errors = unwind.errors | co_order_unwind(blob, ctx, roots, flow.errors, true, mut rep, depth)
+            unwind.breaks = unwind.breaks | co_order_unwind(blob, ctx, roots, flow.breaks, false, mut rep, depth)
+            unwind.continues = unwind.continues | co_order_unwind(blob, ctx, roots, flow.continues, false, mut rep, depth)
+        }
+    }
+    unwind.next = co_order_unwind(blob, ctx, roots, flow.next, false, mut rep, depth)
+    active.index_set(b, false)
+    return unwind
+}
+
+pub fn cleanup_verify_order(blob: DomainBytes, mut rep: CleanupReport) -> CleanupReport {
+    let pod_dir = cbpir_read_section_dir(blob, 7) catch { return rep }
+    for i in 0..rep.sites.len() {
+        if !rep.ok { break }
+        let site = rep.sites.index_get(i)
+        let t = co_pod_view(blob, site.pod, co_u64_i64(pod_dir.count))
+        let active = DomainVec[bool].with_capacity(t.blocks_len)
+        defer active.drop()
+        for _ in 0..t.blocks_len { active.push(false) }
+        let payload = if site.edge == EDGE_DROP_OBLIGATION {
+            co_drop_payload(blob, t, co_inst_at(blob, t, site.inst).op1)
+        } else { co_place_of_value(blob, t, site.value) }
+        let ctx = CoOrder { pod: t, site: site, payload: payload, active_blocks: active }
+        let _ = co_order_block(blob, ctx, co_u32(t.entry), CO_FRESH, mut rep, 0)
+    }
+    return rep
+}
+
+pub fn cleanup_verify(blob: DomainBytes) -> CleanupReport {
+    let rep = cleanup_collect(blob)
+    if !rep.ok { return rep }
+    return cleanup_verify_order(blob, rep)
+}
+
+pub fn cleanup_report_errors(rep: CleanupReport) -> i64 {
+    return rep.problems.len()
+}
+
+pub fn cleanup_report_first(rep: CleanupReport) -> CleanupProblem {
+    if rep.problems.is_empty() {
+        return CleanupProblem { code: CLEANUP_OK, pod: -1, inst: -1, location: "", detail: "" }
+    }
+    return rep.problems.index_get(0)
+}
+
+pub fn cleanup_exit_class_name(kind: i64) -> String {
+    if kind == CLEANUP_EXIT_NORMAL { return "normal" }
+    if kind == CLEANUP_EXIT_ERROR { return "error" }
+    if kind == CLEANUP_EXIT_CANCEL { return "cancel" }
+    if kind == CLEANUP_EXIT_UNSTARTED { return "unstarted" }
+    return "unknown"
+}
+
+pub fn cleanup_code_name(code: i64) -> String {
+    if code == CLEANUP_OK { return "ok" }
+    if code == CLEANUP_ERR_LEAKED { return "leaked_cleanup" }
+    if code == CLEANUP_ERR_DOUBLE_DROP { return "double_drop" }
+    if code == CLEANUP_ERR_PREMATURE_REUSE { return "premature_reuse" }
+    if code == CLEANUP_ERR_IMPLICIT_SUSPEND { return "implicit_suspend" }
+    if code == CLEANUP_ERR_MALFORMED_EDGE { return "malformed_edge" }
+    return "unknown"
+}
+
+pub const CLEANUP_REACH_DEAD: i64 = 1
+pub const CLEANUP_REACH_RETURN: i64 = 2
+pub const CLEANUP_REACH_TARGET: i64 = 3
+
+// Forward reachability label for one (pod, block) pair.
+pub struct CleanupReachEntry {
+    pub pod: i64,
+    pub block: i64,
+    pub why: i64,
+}
+
+// CFG reachability from each pod entry block. Records which blocks are reachable
+// and how control first arrives, so the HIR-side comparison can tell a live
+// cleanup obligation (reachable, normal/abnormal table) from an unstarted-frame
+// destruction path (never reached at runtime because the body never ran).
+pub fn cleanup_reachable_blocks(blob: DomainBytes) -> DomainVec[CleanupReachEntry] {
+    let out = DomainVec[CleanupReachEntry].with_capacity(8)
+    let pod_dir = cbpir_read_section_dir(blob, 7) catch { return out }
+    let pod_count = co_u64_i64(pod_dir.count)
+    let mut pi: i64 = 0
+    while pi < pod_count {
+        let t = co_pod_view(blob, pi, pod_count)
+        if t.ok { co_pod_reach(blob, t, out) }
+        pi += 1
+    }
+    return out
+}
+
+
+fn co_pod_reach(blob: DomainBytes, t: CoPodView, out: DomainVec[CleanupReachEntry]) -> void {
+    let reachable = co_walk_blocks(blob, t, t.entry, true)
+    defer reachable.drop()
+    for b in 0..t.blocks_len {
+        if reachable.index_get(b) {
+            out.push(CleanupReachEntry { pod: t.pod, block: b, why: CLEANUP_REACH_TARGET })
+        }
+    }
+}

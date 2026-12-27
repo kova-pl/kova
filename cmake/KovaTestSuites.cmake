@@ -1757,6 +1757,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2000_lifetime_flow_witness
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
+        kova_kov2002_cleanup_obligations
+        kova_kov2002_hir_pir_cleanup_obligations
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
