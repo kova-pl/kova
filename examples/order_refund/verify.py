@@ -93,9 +93,7 @@ pub fn main() -> i64 {
         program.append(f'    order = step(order, {oid}, {uid}, {version}, "{action}", '
                        f'{units or 0}, Currency.{currency or "USD"})')
     program.append("    return 0\n}")
-    build_dir = HERE.parent.parent / "build" / "mega-stdbiz"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=build_dir) as directory:
+    with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "main.kova"
         source.write_text(program[0] + """
 fn swapped(id: OrderId, user: UserId, total: Money) -> Order {
