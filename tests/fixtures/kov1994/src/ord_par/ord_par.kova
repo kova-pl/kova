@@ -1,0 +1,357 @@
+//! Reusable ordinary-package baseline for KOV-1994 (RFC 0060 / RFC 0050 / RFC 0011).
+//!
+//! Declares the exact callback contracts matching `std.par` WITHOUT living under
+//! `std.par`, using compiler-verified `scoped` parameter qualifiers so HIR effects
+//! (`@no_alloc`) and PIR lowering (`CBPIR_OP_ALLOCA` vs `CBPIR_OP_NEW`) treat it
+//! identically to `std.par` with zero package-name special-casing.
+//!
+//! Executor boundary note (RFC 0011 -> downstream KOV-2022):
+//! `OrdExecutor` selects optional scheduling policy (deterministic seeded order,
+//! worker pool, or local/pump cooperative task manager), while task resume, wake,
+//! cancellation (`SpawnErr.Canceled` / `SyncErr.Canceled`), `defer` /
+//! `with_cancel_shield` cleanup, and trap recovery (`std.err.isolate`) remain on
+//! the unified runtime protocol without library overrides.
+package ord_par
+
+import std.err.{isolate, AnyError}
+import std.par.{ParExecutor}
+import std.sync.{Channel, SyncErr}
+import std.task.{Deadline, SpawnErr, TaskMgr, TaskScope, monotonic_now_ns, par, scope, with_cancel_shield}
+import std.time.{Duration}
+
+pub enum ExecPolicy {
+    Deterministic,
+    ThreadPool,
+    LocalPump,
+}
+
+pub struct OrdExecutor {
+    pub policy: ExecPolicy,
+    pub threads: i64,
+    pub seed: u64,
+    pub max_tasks: i64,
+}
+
+@thread_local
+let mut ord_det_state: u64 = 0
+@thread_local
+let mut ord_det_active: bool = false
+
+struct DetGuard {
+    prev_active: bool,
+    prev_state: u64,
+}
+
+fn det_install(seed: u64) -> DetGuard {
+    let old = DetGuard { prev_active: ord_det_active, prev_state: ord_det_state }
+    ord_det_active = true
+    ord_det_state = seed
+    return old
+}
+
+fn det_restore(old: DetGuard) {
+    ord_det_active = old.prev_active
+    ord_det_state = old.prev_state
+}
+
+fn det_right_first() -> bool {
+    ord_det_state = ord_det_state.wrapping_add(0x9e3779b97f4a7c15)
+    let mut z = ord_det_state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return ((z ^ (z >> 31)) & 1) != 0
+}
+
+impl OrdExecutor {
+    pub fn deterministic(seed: u64) -> OrdExecutor {
+        return OrdExecutor { policy: ExecPolicy.Deterministic, threads: 0, seed: seed, max_tasks: 0 }
+    }
+
+    pub fn thread_pool(num_threads: i64) -> OrdExecutor {
+        assert_msg(num_threads > 0, "positive thread count required")
+        return OrdExecutor { policy: ExecPolicy.ThreadPool, threads: num_threads, seed: 0, max_tasks: 0 }
+    }
+
+    pub fn local_pump(max_tasks: i64) -> OrdExecutor {
+        return OrdExecutor { policy: ExecPolicy.LocalPump, threads: 1, seed: 0, max_tasks: max_tasks }
+    }
+
+    pub fn with[R](self, body: scoped @no_suspend fn() -> R) -> R {
+        return match self.policy {
+            ExecPolicy.Deterministic => {
+                let old = det_install(self.seed)
+                let res = body()
+                det_restore(old)
+                res
+            },
+            ExecPolicy.ThreadPool => {
+                // Scoped synchronous execution under the ordinary package's own
+                // verified `scoped` contract (note: `std.par.ParExecutor.with`
+                // cannot accept a `scoped` closure until `std/` migrates).
+                let old = DetGuard { prev_active: ord_det_active, prev_state: ord_det_state }
+                ord_det_active = false
+                let res = body()
+                det_restore(old)
+                res
+            },
+            ExecPolicy.LocalPump => body(),
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn with_no_alloc[R](self, body: scoped @no_alloc @no_suspend fn() -> R) -> R {
+        return body()
+    }
+}
+
+pub fn with_executor[R](exec: OrdExecutor, body: scoped @no_suspend fn() -> R) -> R {
+    return exec.with[R](body)
+}
+
+@no_alloc
+@no_suspend
+pub fn with_executor_no_alloc[R](exec: OrdExecutor, body: scoped @no_alloc @no_suspend fn() -> R) -> R {
+    return exec.with_no_alloc[R](body)
+}
+
+pub fn with_deterministic[R](seed: u64, body: scoped @no_suspend fn() -> R) -> R {
+    return OrdExecutor.deterministic(seed).with[R](body)
+}
+
+pub fn fork(left: scoped send sync @no_suspend fn() -> void, right: scoped send sync @no_suspend fn() -> void) {
+    if ord_det_active && det_right_first() {
+        right()
+        left()
+        return
+    }
+    left()
+    right()
+}
+
+pub fn join[A, B](left_fn: scoped send sync @no_suspend fn() -> A,
+                  right_fn: scoped send sync @no_suspend fn() -> B) -> (A, B) {
+    if ord_det_active && det_right_first() {
+        let b = right_fn()
+        let a = left_fn()
+        return (a, b)
+    }
+    let a = left_fn()
+    let b = right_fn()
+    return (a, b)
+}
+
+pub fn join_scoped[A, B](left_fn: scoped @no_suspend fn() -> A,
+                         right_fn: scoped @no_suspend fn() -> B) -> (A, B) {
+    return (left_fn(), right_fn())
+}
+
+@no_alloc
+@no_suspend
+pub fn join_no_alloc[A, B](left_fn: scoped send sync @no_alloc @no_suspend fn() -> A,
+                           right_fn: scoped send sync @no_alloc @no_suspend fn() -> B) -> (A, B) {
+    return (left_fn(), right_fn())
+}
+
+pub fn for_range(start: i64, end: i64, grain: i64, body_fn: scoped send sync @no_suspend fn(i64) -> void) {
+    assert(grain > 0)
+    if end <= start { return }
+    let width = builtin.bitcast[u64](end).wrapping_sub(builtin.bitcast[u64](start))
+    if width <= grain as u64 {
+        for i in start..end { body_fn(i) }
+        return
+    }
+    let mid = start + (width / 2) as i64
+    fork(|| { for_range(start, mid, grain, body_fn) },
+         || { for_range(mid, end, grain, body_fn) })
+}
+
+@no_alloc
+@no_suspend
+pub fn for_range_no_alloc(start: i64, end: i64, grain: i64,
+                          body_fn: scoped send sync @no_alloc @no_suspend fn(i64) -> void) {
+    if grain <= 0 || end <= start { return }
+    let mut i = start
+    while i < end {
+        body_fn(i)
+        i += 1
+    }
+}
+
+pub fn chunks[T: Sync](slice: []T, chunk_size: i64, body_fn: scoped send sync @no_suspend fn([]T) -> void) {
+    assert(chunk_size > 0)
+    if slice.len() == 0 { return }
+    let count = 1 + (slice.len() - 1) / chunk_size
+    for_range(0, count, 1, |i: i64| {
+        let start = i * chunk_size
+        let end = if slice.len() - start < chunk_size { slice.len() } else { start + chunk_size }
+        body_fn(slice[start..end])
+    })
+}
+
+@no_alloc
+@no_suspend
+pub fn chunks_no_alloc[T: Sync](slice: []T, chunk_size: i64,
+                                body_fn: scoped send sync @no_alloc @no_suspend fn([]T) -> void) {
+    if chunk_size <= 0 || slice.len() == 0 { return }
+    let mut start: i64 = 0
+    while start < slice.len() {
+        let end = if slice.len() - start < chunk_size { slice.len() } else { start + chunk_size }
+        body_fn(slice[start..end])
+        start = end
+    }
+}
+
+pub fn map_reduce[R: Send + Sync](start: i64, end: i64, grain: i64,
+                                  map_fn: scoped send sync @no_suspend fn(i64) -> R,
+                                  reduce_fn: scoped send sync @no_suspend fn(R, R) -> R,
+                                  identity: R) -> R {
+    assert(grain > 0)
+    if end <= start { return identity }
+    let width = builtin.bitcast[u64](end).wrapping_sub(builtin.bitcast[u64](start))
+    if width <= grain as u64 {
+        let mut result = identity
+        for i in start..end { result = reduce_fn(result, map_fn(i)) }
+        return result
+    }
+    let mid = start + (width / 2) as i64
+    let (a, b) = join[R, R](
+        || { map_reduce[R](start, mid, grain, map_fn, reduce_fn, identity) },
+        || { map_reduce[R](mid, end, grain, map_fn, reduce_fn, identity) })
+    return reduce_fn(a, b)
+}
+
+pub fn map_reduce_scoped[R](start: i64, end: i64, grain: i64,
+                            map_fn: scoped @no_suspend fn(i64) -> R,
+                            reduce_fn: scoped @no_suspend fn(R, R) -> R,
+                            identity: R) -> R {
+    assert(grain > 0)
+    if end <= start { return identity }
+    let mut acc = identity
+    let mut i = start
+    while i < end {
+        acc = reduce_fn(acc, map_fn(i))
+        i += 1
+    }
+    return acc
+}
+
+@no_alloc
+@no_suspend
+pub fn map_reduce_no_alloc[R](start: i64, end: i64, grain: i64,
+                              map_fn: scoped @no_alloc @no_suspend fn(i64) -> R,
+                              reduce_fn: scoped @no_alloc @no_suspend fn(R, R) -> R,
+                              identity: R) -> R {
+    if grain <= 0 || end <= start { return identity }
+    let mut acc = identity
+    let mut i = start
+    while i < end {
+        acc = reduce_fn(acc, map_fn(i))
+        i += 1
+    }
+    return acc
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn forall_range_ord(lo: i64, hi: i64, pred: scoped @pure @no_alloc @no_suspend fn(i64) -> bool) -> bool {
+    let mut i: i64 = lo
+    while i < hi {
+        if !pred(i) { return false }
+        i += 1
+    }
+    return true
+}
+
+// ── RFC 0011 Executor Scheduling vs Unified Resume/Wake/Cancel/Cleanup ────────
+// Demonstrates that an ordinary package can select between local/pump vs worker
+// pool scheduling while delegating ALL resume/wake/cancel/cleanup semantics to
+// the unified `std.task` runtime protocol (handoff fixture for KOV-2022).
+
+pub fn create_task_mgr_for_policy(exec: OrdExecutor) -> TaskMgr {
+    return match exec.policy {
+        ExecPolicy.LocalPump => TaskMgr.local(exec.max_tasks),
+        ExecPolicy.ThreadPool => TaskMgr.isolated(exec.threads, exec.max_tasks),
+        ExecPolicy.Deterministic => TaskMgr.local(exec.max_tasks),
+    }
+}
+
+pub fn run_cancel_drain_probe(exec: OrdExecutor) -> i64 {
+    let mgr = create_task_mgr_for_policy(exec)
+    defer mgr.destroy()
+    let ready = Channel[i64].create(1)
+    defer ready.destroy()
+    let waiting = Channel[i64].create(0)
+    defer waiting.destroy()
+    let cleaned = Channel[i64].create(1)
+    defer cleaned.destroy()
+    let baseline = AnyError.live_count()
+
+    let is_local = match exec.policy {
+        ExecPolicy.ThreadPool => false,
+        _ => true,
+    }
+    if is_local {
+        let mut sc = TaskScope.new(mgr, Deadline.none())
+        let h = sc.handle()
+        assert(sc.spawn(move || {
+            defer with_cancel_shield[void](Duration.from_ms(500), || {
+                let _ = cleaned.send(1)
+            })
+            let err_owned = AnyError.coded("CANCELED_LOSER", "discarded on local scope cancel")
+            let _ = ready.send(1)
+            let wait_res = waiting.recv()
+            assert(match wait_res { Err(SyncErr.Canceled) => true, _ => false })
+            err_owned.drop()
+        }).is_ok())
+        assert(sc.spawn(move || {
+            let _ = ready.recv()
+            h.cancel()
+        }).is_ok())
+        assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+        assert(sc.join().is_err())
+        sc.destroy()
+        assert_eq(AnyError.live_count(), baseline)
+        return cleaned.try_recv() ?? 0
+    }
+
+    let pair = par[i64, i64, AnyError](mgr,
+        move || {
+            defer with_cancel_shield[void](Duration.from_ms(500), || {
+                let _ = cleaned.send(1)
+            })
+            let err_owned = AnyError.coded("CANCELED_LOSER", "discarded on sibling error")
+            let _ = ready.send(1)
+            let wait_res = waiting.recv()
+            assert(match wait_res { Err(SyncErr.Canceled) => true, _ => false })
+            return Err(move err_owned)
+        },
+        move || {
+            let _ = ready.recv()
+            return Err(AnyError.coded("WINNING_ERR", "triggers sibling cancel"))
+        },
+    ) catch {
+        assert_msg(false, "par must not fail spawn")
+        return -1
+    }
+    match pair {
+        Err(move winner) => {
+            assert_eq(winner.code(), "WINNING_ERR")
+            winner.drop()
+        },
+        Ok(_) => assert_msg(false, "expected winning error"),
+    }
+    assert_eq(AnyError.live_count(), baseline)
+    return cleaned.try_recv() ?? 0
+}
+
+pub fn run_trap_recovery_probe(exec: OrdExecutor) -> bool {
+    let res = isolate[i64](|| {
+        return exec.with[i64](|| {
+            assert_msg(false, "ord_par branch trap")
+            return 0
+        })
+    })
+    return res.is_err()
+}
