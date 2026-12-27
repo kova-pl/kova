@@ -45,6 +45,7 @@ struct LoopContext {
 }
 
 struct BorrowState {
+    assignments: DomainVec[ExprId],
     target: HirTargetLayout,
     body_id: BodyId,
     local_start: u32,
@@ -165,6 +166,7 @@ impl BorrowState {
         // Entry CFG block 0
         events.push(HirLifetimeEvent {})
         return BorrowState {
+            assignments: DomainVec[ExprId].with_capacity(4),
             target: target,
             body_id: body.body_id,
             local_start: body.local_start,
@@ -227,6 +229,7 @@ impl BorrowState {
         self.loan_link_holder.destroy()
         self.loan_link_owner.destroy()
         self.local_init_expr.destroy()
+        self.assignments.destroy()
         self.local_closure_lids.destroy()
         self.local_closure_cids.destroy()
         self.local_loan_holders.destroy()
@@ -4309,11 +4312,84 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     return borrow_check_expr_mode(hir, bs, expr_id, consume_value, HIR_EFLAG_MOVE)
 }
 
+// Use the normal traversal so nested blocks, branches and index expressions
+// see exactly the reservations active at their point of evaluation.
+fn check_assignment_access(hir: TypedHir, bs: BorrowState, id: ExprId, moving: bool) -> void {
+    if bs.assignments.len() == 0 || id == HIR_NONE { return }
+    let e = hir.exprs.index_get(hir_i64(id))
+    let steps = DomainVec[PlaceStep].with_capacity(8)
+    defer steps.destroy()
+    let root = extract_place_path(hir, id, steps)
+    let n = steps.len()
+    let mut indirect = root == HIR_NONE
+    for k in 0..n {
+        // Indexed extraction has its own, more specific E0713.
+        let kind = steps.index_get(k).kind
+        if kind == PROJ_DEREF { indirect = true }
+        if moving && (kind == PROJ_INDEX_DYNAMIC || kind == PROJ_INDEX_CONST || kind == PROJ_INDEX_LOCAL) { return }
+    }
+    let access = LoanedPlace { root_id: root, step_start: 0, step_len: n }
+    for i in 0..bs.assignments.len() {
+        let lhs = bs.assignments.index_get(i)
+        let start = steps.len()
+        let dest = extract_place_path(hir, lhs, steps)
+        let reserved = LoanedPlace { root_id: dest, step_start: start, step_len: steps.len() - start }
+        let mut conflict = loaned_places_overlap(hir, bs, reserved, access, steps)
+        if indirect {
+            for j in start..steps.len() {
+                if steps.index_get(j).kind == PROJ_DEREF { conflict = true }
+            }
+        }
+        if root == HIR_NONE || dest == HIR_NONE {
+            let owners = DomainVec[u32].with_capacity(2)
+            defer owners.destroy()
+            collect_expr_borrow_owners(hir, if root == HIR_NONE { id } else { lhs }, owners, false, true, 0)
+            for j in 0..owners.len() {
+                if roots_alias_via_loans(hir, bs, owners.index_get(j), if root == HIR_NONE { dest } else { root }) {
+                    conflict = true
+                }
+            }
+            if indirect && dest == HIR_NONE { conflict = true }
+        }
+        if conflict {
+            hir.diags.error("E0944", e.span, "cannot move or mutate the destination during replacement; help: evaluate the operation in a separate statement, then assign its result")
+            return
+        }
+    }
+}
+
+fn check_assignment_callback(hir: TypedHir, bs: BorrowState, id: ExprId) -> void {
+    if bs.assignments.len() == 0 || id == HIR_NONE { return }
+    let ids = DomainVec[u32].with_capacity(2)
+    defer ids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, id, ids, 0)
+    for i in 0..ids.len() {
+        for j in 0..bs.assignments.len() {
+            let lid = extract_assign_root_local(hir, bs.assignments.index_get(j))
+            if lid == HIR_NONE { continue }
+            let (captured, writes, takes) = closure_captures_local(hir, bs, ids.index_get(i), lid)
+            if captured && (writes || takes) {
+                hir.diags.error("E0944", hir.exprs.index_get(hir_i64(id)).span,
+                    "callback may modify the destination during replacement; help: invoke it in a separate statement")
+                return
+            }
+        }
+    }
+}
+
 fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                           consume_value: bool, move_flag: u16) -> BorrowState {
     if expr_id == HIR_NONE { return bs }
     let e = hir.exprs.index_get(hir_i64(expr_id))
 
+    if bs.assignments.len() > 0 && (e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL ||
+       e.kind == HIR_EXPR_FIELD || (e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR)) {
+        if (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
+            check_assignment_access(hir, bs, expr_id, false)
+        } else if (consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) && borrow_is_move_or_unknown_copy(hir, bs, e.type_id) {
+            check_assignment_access(hir, bs, expr_id, true)
+        }
+    }
     if e.kind == HIR_EXPR_LOCAL {
         let lid = e.data0
         let force_move = (e.flags & HIR_EFLAG_MOVE) != 0
@@ -4435,6 +4511,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let field_is_unknown = !field_is_unique && borrow_is_unknown_copy(hir, bs, e.type_id)
         let is_field_move = consume_value && (field_is_unique || field_is_unknown)
         let base = hir.exprs.index_get(hir_i64(e.data0))
+        if is_field_move && bs.assignments.len() > 0 && hir_type_has_explicit_drop(hir, base.type_id) {
+            hir.diags.error("E0713", e.span, "cannot partially move an aggregate with explicit Drop during replacement")
+        }
         if base.kind == HIR_EXPR_LOCAL {
             let slot = bs.slot(base.data0)
             if slot >= 0 {
@@ -4650,6 +4729,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let root_row = hir.exprs.index_get(hir_i64(root_e))
         let is_mut_op = fop == HIR_FOP_SET || fop == HIR_FOP_WRITE || fop == HIR_FOP_BORROW_MUT
         bs = borrow_check_expr(hir, bs, root_e, false)
+        if is_mut_op { check_assignment_access(hir, bs, root_e, false) }
         if is_mut_op && root_row.kind == HIR_EXPR_LOCAL {
             let _b = bs.emit_cfg_event(HirLifetimeEvent {
                 binding: hir_i64(root_row.data0),
@@ -4708,6 +4788,13 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
+            if bs.assignments.len() > 0 && ae_id != HIR_NONE {
+                let arg = hir.exprs.index_get(hir_i64(ae_id))
+                if (i == 0 && (mut_self || builtin_mut_recv)) || (!consume && call_arg_is_mut_slice(hir, e, i, arg)) {
+                    check_assignment_access(hir, bs, ae_id, false)
+                }
+                check_assignment_callback(hir, bs, ae_id)
+            }
             bs = borrow_check_expr(hir, bs, ae_id, consume)
             let mut mutates_arg = (i == 0 && (mut_self || builtin_mut_recv))
             if !mutates_arg && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
@@ -4765,6 +4852,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let a_len = hir_i64(e.data2)
         // Check `once fn` consumption vs repeatable `fn` / `mut fn`, and always walk non-local callees.
         if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            check_assignment_callback(hir, bs, e.data0)
+            if is_once_fn_expr(hir, e.data0) { check_assignment_access(hir, bs, e.data0, true) }
             let ce = hir.exprs.index_get(hir_i64(e.data0))
             if ce.kind == HIR_EXPR_LOCAL {
                 let is_once = is_once_fn_local(hir, ce.data0)
@@ -4778,6 +4867,13 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
+            if bs.assignments.len() > 0 && ae_id != HIR_NONE {
+                let arg = hir.exprs.index_get(hir_i64(ae_id))
+                if (!consume && call_arg_is_mut_slice(hir, e, i, arg)) {
+                    check_assignment_access(hir, bs, ae_id, false)
+                }
+                check_assignment_callback(hir, bs, ae_id)
+            }
             bs = borrow_check_expr(hir, bs, ae_id, consume)
             let mut mutates_arg = (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                 hir_type_contains_mut_slice(hir, e.type_id) &&
@@ -5423,6 +5519,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         } else if st.kind == HIR_STMT_ASSIGN {
             let lhs_e = st.data1
             let rhs_e = st.data2
+            check_assignment_access(hir, bs, lhs_e, false)
             if is_disjoint_inplace_subslice_advance(hir, bs, hir_i64(st.data0), lhs_e, rhs_e) {
                 let rhs_sub = hir.exprs.index_get(hir_i64(rhs_e))
                 if rhs_sub.data1 != HIR_NONE { bs = borrow_check_expr(hir, bs, rhs_sub.data1, false) }
@@ -5432,9 +5529,38 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     bs.set_own(lhs_adv.data0, OWN_ALIVE)
                 }
             } else {
-            bs = borrow_check_expr(hir, bs, rhs_e, true)
             let lhs = hir.exprs.index_get(hir_i64(lhs_e))
+            bs.assignments.push(lhs_e)
+            let plain = hir_i64(st.data0) == TOK_EQ
+            let mut read_place = !plain || lhs.kind != HIR_EXPR_LOCAL
+            if plain && lhs.kind == HIR_EXPR_FIELD {
+                let base = hir.exprs.index_get(hir_i64(lhs.data0))
+                if base.kind == HIR_EXPR_LOCAL && bs.slot(base.data0) >= 0 {
+                    if bs.get_own(base.data0) >= OWN_MOVED {
+                        hir.diags.error("E0208", lhs.span, "assignment through moved parent")
+                    }
+                    let sl = bs.slot(base.data0)
+                    for fi in bs.field_starts.index_get(sl)..bs.field_starts.index_get(sl + 1) {
+                        if bs.field_names.index_get(fi) == lhs.data1 { read_place = false }
+                    }
+                }
+            }
+            if read_place { bs = borrow_check_expr(hir, bs, lhs_e, false) }
+            bs = borrow_check_expr(hir, bs, rhs_e, true)
+            let _ = bs.assignments.pop()
             let rhs = hir.exprs.index_get(hir_i64(rhs_e))
+            // Inspect the old provenance before recording any loans of the new generation.
+            if lhs.kind == HIR_EXPR_LOCAL && hir_type_may_hold_borrow(hir, rhs.type_id, 0) {
+                let retained = DomainVec[LocalId].with_capacity(4)
+                defer retained.destroy()
+                collect_expr_loan_owners(hir, bs, rhs_e, false, true, retained, 0)
+                for i in 0..retained.len() {
+                    if retained.index_get(i) == lhs.data0 {
+                        hir.diags.error("E0712", rhs.span, "replacement retains a borrow of overwritten storage")
+                        break
+                    }
+                }
+            }
             // TLS address escape via global or struct field assignment!
             if (rhs.flags & HIR_EFLAG_TLS_ADDR) != 0 && (lhs.kind == HIR_EXPR_GLOBAL || lhs.kind == HIR_EXPR_FIELD) {
                 hir.diags.error("E0981", st.span, "thread-local address cannot escape into global or struct field")
@@ -5498,7 +5624,6 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         }
                     }
                 }
-                bs = borrow_check_expr(hir, bs, lhs_e, false)
                 let lhs_root = extract_assign_root_local(hir, lhs_e)
                 if lhs_root != HIR_NONE && bs.slot(lhs_root) >= 0 {
                     let is_borrow_store = hir_type_may_hold_borrow(hir, rhs.type_id, 0)
