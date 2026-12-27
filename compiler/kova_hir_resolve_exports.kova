@@ -42,6 +42,7 @@ pub struct HirResolveContext {
     pub type_by_name: DomainMap[String, u32],
     pub alias_by_name: DomainMap[String, u32],
     pub func_by_name: DomainMap[String, u32],
+    pub local_fn_names: DomainMap[String, u32],
     pub global_by_name: DomainMap[String, u32],
     pub trait_by_name: DomainMap[String, u32],
     pub import_aliases: DomainMap[String, String],
@@ -67,6 +68,7 @@ impl HirResolveContext {
             type_by_name: DomainMap[String, u32].with_capacity(32),
             alias_by_name: DomainMap[String, u32].with_capacity(16),
             func_by_name: DomainMap[String, u32].with_capacity(64),
+            local_fn_names: DomainMap[String, u32].with_capacity(64),
             global_by_name: DomainMap[String, u32].with_capacity(16),
             trait_by_name: DomainMap[String, u32].with_capacity(16),
             import_aliases: DomainMap[String, String].with_capacity(16),
@@ -91,6 +93,7 @@ impl HirResolveContext {
         self.type_by_name.destroy()
         self.alias_by_name.destroy()
         self.func_by_name.destroy()
+        self.local_fn_names.destroy()
         self.global_by_name.destroy()
         self.trait_by_name.destroy()
         self.import_aliases.destroy()
@@ -117,6 +120,15 @@ impl HirResolveContext {
     pub fn lookup_import_alias(self, file_id: u16, local_name: String) -> Option[String] {
         let key = hir_fmt_i64(builtin.to[i64](file_id)) + ":" + local_name
         return self.import_aliases.get(key)
+    }
+
+    pub fn has_func_named(self, file_id: u16, raw_name: String) -> bool {
+        if self.local_fn_names.contains(raw_name) { return true }
+        let aliased = self.resolve_import_alias(file_id, raw_name)
+        if self.func_by_name.contains(aliased) { return true }
+        if self.func_by_name.contains(raw_name) { return true }
+        if self.lookup_import_alias(file_id, raw_name).is_some() { return true }
+        return false
     }
 
     pub fn lookup_global(self, file_id: u16, raw_name: String) -> Option[u32] {
@@ -731,6 +743,24 @@ pub fn hir_perf_allow_key(span: AstSpan, code: String) -> String {
     return "$allow$" + code + ":" + hir_fmt_i64(builtin.to[i64](span.file_id)) + ":" + hir_fmt_u32(span.tok_start)
 }
 
+pub fn hir_ann_list_is_cfg_disabled(arena: AstArena, ann_list: u32) -> bool {
+    if ann_list == AST_NONE { return false }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return false }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), "cfg") &&
+           ann.flags != 0 && ann.data3 != AST_NONE {
+            if !hir_cfg_eval_raw(arena.str_at(ann.data3)) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
 pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32, hir: TypedHir) -> ParsedAnnInfo {
     let mut info = ParsedAnnInfo.new()
     if ann_list == AST_NONE { return info }
@@ -1308,7 +1338,7 @@ fn hir_const_conv_op(name: String) -> i64 {
     return 0
 }
 
-fn hir_const_match_conv_call(arena: AstArena, node: AstNode) -> (i64, TypeId, u32) {
+fn hir_const_match_conv_call(arena: AstArena, ctx: HirResolveContext, node: AstNode) -> (i64, TypeId, u32) {
     if node.kind == AST_EXPR_CAST {
         let dst = hir_const_ast_int_type(arena, node.data1)
         if dst != HIR_NONE { return (HIR_CONST_CONV_LOSSY, dst, node.data0) }
@@ -1334,8 +1364,9 @@ fn hir_const_match_conv_call(arena: AstArena, node: AstNode) -> (i64, TypeId, u3
             return (cop, dst, base.data0)
         }
     } else if base.kind == AST_EXPR_IDENT && node.data2 == 1 {
-        let cop = hir_const_conv_op(arena.str_at(base.data0))
-        if cop != 0 {
+        let raw_name = arena.str_at(base.data0)
+        let cop = hir_const_conv_op(raw_name)
+        if cop != 0 && !ctx.has_func_named(arena.file_id, raw_name) {
             let raw_arg = arena.extra_at(node.data1)
             let an = arena.node(raw_arg)
             let arg = if an.kind == AST_EXPR_ARG { an.data1 } else { raw_arg }
@@ -1528,7 +1559,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                 continue
             }
             if node.kind == AST_EXPR_CALL || node.kind == AST_EXPR_CAST {
-                let (cop, dst_tid, arg_nid) = hir_const_match_conv_call(arena, node)
+                let (cop, dst_tid, arg_nid) = hir_const_match_conv_call(arena, ctx, node)
                 if cop != 0 && dst_tid != HIR_NONE && arg_nid != AST_NONE {
                     if frame.depth >= HIR_CONST_EVAL_MAX_DEPTH {
                         return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation depth")

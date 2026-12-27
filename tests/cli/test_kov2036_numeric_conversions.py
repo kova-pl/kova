@@ -600,6 +600,17 @@ fn main() {}
             ("const_lossy_neg1_u32", "const BAD: u32 = builtin.lossy_to[u32](-1.0)\nfn main() {}"),
             ("const_lossy_256_u8", "const BAD: u8 = builtin.lossy_to[u8](256.0)\nfn main() {}"),
             ("const_lossy_neg129_i8", "const BAD: i8 = builtin.lossy_to[i8](-129.0)\nfn main() {}"),
+            ("const_lossy_neg1_u128", "const BAD: u128 = builtin.lossy_to[u128](-1.0)\nfn main() {}"),
+            ("const_lossy_nan_u128", "const BAD: u128 = builtin.lossy_to[u128](0.0 / 0.0)\nfn main() {}"),
+            ("const_lossy_pinf_u128", "const BAD: u128 = builtin.lossy_to[u128](1.0 / 0.0)\nfn main() {}"),
+            ("const_lossy_2p128_u128", "const BAD: u128 = builtin.lossy_to[u128](builtin.bitcast[f64](0x47f0000000000000 as u64))\nfn main() {}"),
+            ("const_lossy_2p127_i128", "const BAD: i128 = builtin.lossy_to[i128](builtin.bitcast[f64](0x47e0000000000000 as u64))\nfn main() {}"),
+            ("const_narrow_frac_i128", "const BAD: i128 = builtin.narrow[i128](1.5)\nfn main() {}"),
+            ("const_narrow_neg_half_u128", "const BAD: u128 = builtin.narrow[u128](-0.5)\nfn main() {}"),
+            ("const_narrow_neg1_u128_float", "const BAD: u128 = builtin.narrow[u128](-1.0)\nfn main() {}"),
+            ("const_narrow_nan_i128", "const BAD: i128 = builtin.narrow[i128](0.0 / 0.0)\nfn main() {}"),
+            ("const_fn_narrow_neg1_u128", "const fn bad_u128(x: i64) -> u128 { return builtin.narrow[u128](x) }\nconst BAD: u128 = bad_u128(-1)\nfn main() {}"),
+            ("shadowed_builtin_narrow_still_checked", "fn narrow[T](x: i64) -> i64 { return 12 }\nconst BAD: u8 = builtin.narrow[u8](256)\nfn main() {}"),
         ]
         for label, src in cases:
             with self.subTest(case=label):
@@ -607,6 +618,59 @@ fn main() {}
                 out = res.stdout + res.stderr
                 self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed:\n{out}")
                 self.assertIn("E0202", out, f"{label} missing E0202:\n{out}")
+
+    def test_128bit_const_float_and_shadowed_conv_names(self) -> None:
+        src = """\
+fn narrow[T](x: i64) -> i64 { return 12 }
+const SHADOW_BEFORE: i64 = narrow[u8](256)
+const SHADOW_AFTER: i64 = to[u8](256)
+const fn to[T](x: i64) -> i64 { return x + 1 }
+
+const OK_U128_NEG_HALF: u128 = builtin.lossy_to[u128](-0.5)
+const OK_I128_TRUNC: i128 = builtin.lossy_to[i128](-1.5)
+const OK_I128_EXACT: i128 = builtin.narrow[i128](42.0)
+const OK_U128_NEG_ZERO: u128 = builtin.narrow[u128](-0.0)
+const OK_TRY_U128_NEG1_NONE: bool = builtin.try_to[u128](-1.0).is_none()
+const OK_TRY_I128_FRAC_NONE: bool = builtin.try_to[i128](1.5).is_none()
+const fn ct_widen_u128(x: u64) -> u128 { return builtin.to[u128](x) }
+const OK_WIDEN_U128: u128 = ct_widen_u128(99 as u64)
+
+fn main() -> i64 {
+    assert(SHADOW_BEFORE == 12)
+    assert(SHADOW_AFTER == 257)
+    assert(OK_U128_NEG_HALF == (0 as u128))
+    assert(OK_I128_TRUNC == (-1 as i128))
+    assert(OK_I128_EXACT == (42 as i128))
+    assert(OK_U128_NEG_ZERO == (0 as u128))
+    assert(OK_TRY_U128_NEG1_NONE)
+    assert(OK_TRY_I128_FRAC_NONE)
+    assert(OK_WIDEN_U128 == (99 as u128))
+    return 0
+}
+"""
+        for opt in (0, 2):
+            with self.subTest(opt=opt):
+                with tempfile.TemporaryDirectory(prefix=f"kova_kov2036_p2_o{opt}_") as td:
+                    tmp_dir = Path(td)
+                    path = tmp_dir / "p2.kova"
+                    path.write_text(src, encoding="utf-8")
+                    exe = tmp_dir / f"p2{EXE}"
+                    build = subprocess.run(
+                        [str(KOVA), "build", str(path), f"--opt={opt}", "--verify-llvm", "-o", str(exe)],
+                        env=self._env(tmp_dir),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=120,
+                    )
+                    self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+                    run = subprocess.run([str(exe)], capture_output=True, timeout=30)
+                    self.assertEqual(
+                        run.returncode,
+                        0,
+                        f"opt={opt} failed rc={run.returncode}:\n{run.stdout.decode(errors='replace')}\n{run.stderr.decode(errors='replace')}",
+                    )
 
     def test_runtime_boundary_matrix_and_const_parity(self) -> None:
         for opt in (0, 2):

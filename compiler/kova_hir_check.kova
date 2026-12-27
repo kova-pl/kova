@@ -3894,18 +3894,22 @@ fn ct_float_int_bounds(width_bits: i64, unsigned: bool, truncate_mode: bool, is_
     // Returns (lo, hi_excl, lo_strict).
     if unsigned {
         let u64_hi_bits: u64 = 0x43f0000000000000
+        let u128_hi_bits: u64 = 0x47f0000000000000
         let hi: f64 = if width_bits == 8 { 256.0 }
             else if width_bits == 16 { 65536.0 }
             else if width_bits == 32 { 4294967296.0 }
-            else { builtin.bitcast[f64](u64_hi_bits) } // 2^64
+            else if width_bits == 64 { builtin.bitcast[f64](u64_hi_bits) } // 2^64
+            else { builtin.bitcast[f64](u128_hi_bits) } // 2^128
         if truncate_mode { return (-1.0, hi, true) }
         return (0.0, hi, false)
     }
     let i64_hi_bits: u64 = 0x43e0000000000000
+    let i128_hi_bits: u64 = 0x47e0000000000000
     let hi: f64 = if width_bits == 8 { 128.0 }
         else if width_bits == 16 { 32768.0 }
         else if width_bits == 32 { 2147483648.0 }
-        else { builtin.bitcast[f64](i64_hi_bits) } // 2^63
+        else if width_bits == 64 { builtin.bitcast[f64](i64_hi_bits) } // 2^63
+        else { builtin.bitcast[f64](i128_hi_bits) } // 2^127
     if truncate_mode {
         if width_bits == 8 { return (-129.0, hi, true) }
         if width_bits == 16 { return (-32769.0, hi, true) }
@@ -3917,6 +3921,21 @@ fn ct_float_int_bounds(width_bits: i64, unsigned: bool, truncate_mode: bool, is_
 fn ct_mark_const_error(c: CtFrame) {
     let mut state = c.cells
     state.index_set(3, 1)
+}
+
+fn ct_clear_const_error(c: CtFrame) {
+    let mut state = c.cells
+    state.index_set(3, 0)
+}
+
+fn ct_f64_is_exact_int(f: f64) -> bool {
+    if !(f == f) { return false }
+    if f >= 4503599627370496.0 || f <= -4503599627370496.0 {
+        let inf_bits: u64 = 0x7ff0000000000000
+        let inf = builtin.bitcast[f64](inf_bits)
+        return f < inf && f > -inf
+    }
+    return builtin.lossy_to[f64](builtin.lossy_to[i64](f)) == f
 }
 
 fn ct_alloc_opt(c: CtFrame, is_some: bool, payload: i64) -> Result[i64, String] {
@@ -3943,6 +3962,7 @@ fn ct_convert(c: CtFrame, bname: String, src_ty: TypeId, dst_ty: TypeId, arg: i6
                 c.hir.pool.canonical_type_key(dst_ty) + "` is not lossless; use `builtin.try_to` or `builtin.lossy_to`")
         }
         if src_ty == HIR_TID_I128 || src_ty == HIR_TID_U128 || dst_ty == HIR_TID_I128 || dst_ty == HIR_TID_U128 {
+            ct_clear_const_error(c)
             return Err("128-bit const conversion uses runtime getter")
         }
         if ct_is_float(src_ty) && ct_is_float(dst_ty) {
@@ -3956,6 +3976,39 @@ fn ct_convert(c: CtFrame, bname: String, src_ty: TypeId, dst_ty: TypeId, arg: i6
         return Ok(ct_cast(c, dst_ty, arg))
     }
     if src_ty == HIR_TID_I128 || src_ty == HIR_TID_U128 || dst_ty == HIR_TID_I128 || dst_ty == HIR_TID_U128 {
+        if ct_is_float(src_ty) && (dst_ty == HIR_TID_I128 || dst_ty == HIR_TID_U128) {
+            let f = ct_f64_from_cell(src_ty, arg)
+            let duns = dst_ty == HIR_TID_U128
+            if bname == "builtin.lossy_to" || bname == "builtin.truncate" {
+                let (lo, hi, lo_strict) = ct_float_int_bounds(128, duns, true, src_ty == HIR_TID_F32)
+                let in_lo = if lo_strict { f > lo } else { f >= lo }
+                if !(in_lo && f < hi) {
+                    ct_mark_const_error(c)
+                    return Err("float-to-integer conversion out of range or non-finite in const evaluation")
+                }
+            } else {
+                let (lo, hi, _) = ct_float_int_bounds(128, duns, false, src_ty == HIR_TID_F32)
+                let ok = f >= lo && f < hi && ct_f64_is_exact_int(f)
+                if !ok {
+                    if bname == "builtin.narrow" {
+                        ct_mark_const_error(c)
+                        return Err("numeric narrow out of range in const evaluation")
+                    }
+                    return ct_alloc_opt(c, false, 0)
+                }
+            }
+        } else if !ct_is_float(src_ty) && src_ty != HIR_TID_I128 && src_ty != HIR_TID_U128 && dst_ty == HIR_TID_U128 {
+            if !ct_unsigned(src_ty) && arg < 0 {
+                if bname == "builtin.narrow" {
+                    ct_mark_const_error(c)
+                    return Err("numeric narrow out of range in const evaluation")
+                }
+                if bname == "builtin.try_to" {
+                    return ct_alloc_opt(c, false, 0)
+                }
+            }
+        }
+        ct_clear_const_error(c)
         return Err("128-bit const conversion uses runtime getter")
     }
     if bname == "builtin.lossy_to" || bname == "builtin.truncate" {
