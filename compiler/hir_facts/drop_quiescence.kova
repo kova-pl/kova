@@ -1,0 +1,799 @@
+//! Drop obligations, external quiescence, and object-generation/storage-reuse
+//! mapping (KOV-1996, RFC 0061 R1/R2/R7/R8, KOV-1953 event criteria).
+//!
+//! Strictly separates three orthogonal axes:
+//!   1. Object generation (`object_id`, `generation`)
+//!   2. Logical binding place (`place_id`)
+//!   3. Backing storage domain & slot (`storage_domain`, `storage_id`)
+//!
+//! Drop, unpin, quiescence, and physical reclaim/reuse/dealloc are distinct
+//! partial-order events and are NEVER collapsed into a single transition.
+package stage1.hir_facts
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.fact_contract.{
+    FACT_CLEANUP_CANCEL, FACT_CLEANUP_ERROR, FACT_CLEANUP_NORMAL,
+    PrefixCleanupQuiescenceFact, StorageStrategyKind,
+}
+
+// Storage domains (separate from place and object generation).
+pub const STORAGE_DOMAIN_UNKNOWN: i64 = 0
+pub const STORAGE_DOMAIN_STACK: i64 = 1
+pub const STORAGE_DOMAIN_DIRECT_HEAP: i64 = 2
+pub const STORAGE_DOMAIN_POOL_SLOT: i64 = 3
+pub const STORAGE_DOMAIN_ARENA_BULK: i64 = 4
+
+// Distinct lifecycle events (KOV-1953 + RFC 0061 R17/R24/R25).
+pub const LC_ALLOCATE: i64 = 1
+pub const LC_INIT_FIELD: i64 = 2
+pub const LC_INIT_PREFIX: i64 = 3
+pub const LC_COMMIT: i64 = 4
+pub const LC_ABORT_PARTIAL: i64 = 5
+pub const LC_READ: i64 = 6
+pub const LC_MOVE: i64 = 7
+pub const LC_CLONE: i64 = 8
+pub const LC_REPLACE: i64 = 9
+pub const LC_PIN_ACQUIRE: i64 = 10
+pub const LC_PIN_HANDOFF: i64 = 11
+pub const LC_EARLY_RETURN: i64 = 12
+pub const LC_LATE_COMPLETION: i64 = 13
+pub const LC_PIN_RELEASE: i64 = 14
+pub const LC_DROP: i64 = 15
+pub const LC_QUIESCE: i64 = 16
+pub const LC_REUSE: i64 = 17
+pub const LC_DEALLOC: i64 = 18
+pub const LC_ARENA_RECLAIM: i64 = 19
+
+// Verification diagnostic codes.
+pub const LC_OK: i64 = 0
+pub const LC_ERR_INVALID_EVENT: i64 = 1
+pub const LC_ERR_SLOT_OCCUPIED: i64 = 2
+pub const LC_ERR_PLACE_OCCUPIED: i64 = 3
+pub const LC_ERR_STALE_GENERATION: i64 = 4
+pub const LC_ERR_WRONG_OWNER: i64 = 5
+pub const LC_ERR_UNCOMMITTED_READ: i64 = 6
+pub const LC_ERR_DOUBLE_COMMIT: i64 = 7
+pub const LC_ERR_INCOMPLETE_INIT: i64 = 8
+pub const LC_ERR_DROP_UNCOMMITTED: i64 = 9
+pub const LC_ERR_DOUBLE_DROP: i64 = 10
+pub const LC_ERR_DROP_MOVED: i64 = 11
+pub const LC_ERR_DROP_WHILE_PINNED: i64 = 12
+pub const LC_ERR_PREMATURE_UNPIN: i64 = 13
+pub const LC_ERR_UNKNOWN_PIN: i64 = 14
+pub const LC_ERR_NOT_QUIESCENT: i64 = 15
+pub const LC_ERR_REUSE_WHILE_NON_QUIESCENT: i64 = 16
+pub const LC_ERR_REUSE_BEFORE_DROP: i64 = 17
+pub const LC_ERR_DOUBLE_FREE: i64 = 18
+pub const LC_ERR_USE_AFTER_FREE: i64 = 19
+pub const LC_ERR_ARENA_SKIPPED_DROP: i64 = 20
+pub const LC_ERR_LOST_OBLIGATION: i64 = 21
+pub const LC_ERR_PIN_LEAKED: i64 = 22
+pub const LC_ERR_COLLAPSED_EVENT: i64 = 23
+
+// Place states (distinct from storage slot & object generation).
+const PLACE_VACANT: i64 = 0
+const PLACE_UNCOMMITTED: i64 = 1
+const PLACE_LIVE: i64 = 2
+const PLACE_MOVED: i64 = 3
+const PLACE_DROPPED: i64 = 4
+
+pub struct HirLifecyclePolicy {
+    // When true (RFC 0061 R24 default), any externally pinned or written storage
+    // requires an explicit LC_QUIESCE event after LC_PIN_RELEASE before physical
+    // LC_REUSE, LC_DEALLOC, or LC_ARENA_RECLAIM.
+    pub require_explicit_quiesce: bool = true,
+}
+
+pub struct HirLifecycleEvent {
+    pub action: i64 = 0,
+    pub object_id: i64 = -1,
+    pub generation: i64 = 0,
+    pub place_id: i64 = -1,
+    pub dest_place_id: i64 = -1,
+    pub storage_domain: i64 = STORAGE_DOMAIN_UNKNOWN,
+    pub storage_id: i64 = -1,
+    pub arena_id: i64 = -1,
+    pub owner_id: i64 = -1,
+    pub recipient_id: i64 = -1,
+    pub source_object_id: i64 = -1,
+    pub source_generation: i64 = 0,
+    pub pin_id: i64 = -1,
+    pub field_index: i64 = -1,
+    pub expected_field_mask: i64 = 0,
+    pub prefix_len: i64 = 0,
+    pub expected_prefix: i64 = 0,
+    pub needs_drop: bool = true,
+    pub external_write: bool = false,
+    pub is_cancel: bool = false,
+}
+
+pub struct HirLifecycleResult {
+    pub ok: bool = false,
+    pub error_code: i64 = LC_OK,
+    pub error_event: i64 = -1,
+    pub early_return_witness: i64 = -1,
+    pub late_completion_witness: i64 = -1,
+    pub quiescence_witness: i64 = -1,
+    pub drop_count: i64 = 0,
+    pub partial_cleanup_count: i64 = 0,
+    pub unpin_count: i64 = 0,
+    pub reclaim_count: i64 = 0,
+    pub clone_count: i64 = 0,
+    pub move_count: i64 = 0,
+    pub unsettled_obligations: i64 = 0,
+    pub active_pins_remaining: i64 = 0,
+    pub cleanup_edge_mask: i64 = 0,
+}
+
+struct ObjectGenState {
+    object_id: i64 = -1,
+    generation: i64 = 0,
+    place_id: i64 = -1,
+    storage_domain: i64 = STORAGE_DOMAIN_UNKNOWN,
+    storage_id: i64 = -1,
+    arena_id: i64 = -1,
+    owner_id: i64 = -1,
+    needs_drop: bool = true,
+    expected_field_mask: i64 = 0,
+    expected_prefix: i64 = 0,
+    live_field_mask: i64 = 0,
+    live_prefix: i64 = 0,
+    committed: bool = false,
+    aborted: bool = false,
+    dropped: bool = false,
+    active_pins: i64 = 0,
+    active_ext_writes: i64 = 0,
+    had_external_pin: bool = false,
+    early_returned: bool = false,
+    quiesced: bool = false,
+}
+
+struct StorageSlotState {
+    storage_domain: i64 = STORAGE_DOMAIN_UNKNOWN,
+    storage_id: i64 = -1,
+    arena_id: i64 = -1,
+    current_object_idx: i64 = -1,
+    max_generation: i64 = 0,
+    deallocated: bool = false,
+    arena_reclaimed: bool = false,
+}
+
+struct PlaceBindingState {
+    place_id: i64 = -1,
+    object_idx: i64 = -1,
+    generation: i64 = 0,
+    state: i64 = PLACE_VACANT,
+}
+
+struct PinTokenState {
+    pin_id: i64 = -1,
+    object_idx: i64 = -1,
+    owner_id: i64 = -1,
+    external_write: bool = false,
+    access_ended: bool = false,
+    released: bool = false,
+}
+
+fn popcount_mask(mask: i64) -> i64 {
+    let mut x = mask
+    let mut n: i64 = 0
+    while x > 0 {
+        if (x & 1) != 0 { n += 1 }
+        x = x >> 1
+    }
+    return n
+}
+
+fn lc_fail(mut result: HirLifecycleResult, code: i64, idx: i64) -> HirLifecycleResult {
+    result.ok = false
+    result.error_code = code
+    result.error_event = idx
+    return result
+}
+
+fn find_slot(slots: DomainVec[StorageSlotState], domain: i64, storage_id: i64) -> i64 {
+    for i in 0..slots.len() {
+        let s = slots.index_get(i)
+        if s.storage_domain == domain && s.storage_id == storage_id { return i }
+    }
+    return -1
+}
+
+fn find_place(places: DomainVec[PlaceBindingState], place_id: i64) -> i64 {
+    for i in 0..places.len() {
+        if places.index_get(i).place_id == place_id { return i }
+    }
+    return -1
+}
+
+fn find_object(objects: DomainVec[ObjectGenState], object_id: i64, generation: i64) -> i64 {
+    for i in 0..objects.len() {
+        let o = objects.index_get(i)
+        if o.object_id == object_id && o.generation == generation { return i }
+    }
+    return -1
+}
+
+fn object_id_exists(objects: DomainVec[ObjectGenState], object_id: i64) -> bool {
+    for i in 0..objects.len() {
+        if objects.index_get(i).object_id == object_id { return true }
+    }
+    return false
+}
+
+fn find_pin(pins: DomainVec[PinTokenState], pin_id: i64) -> i64 {
+    for i in 0..pins.len() {
+        if pins.index_get(i).pin_id == pin_id { return i }
+    }
+    return -1
+}
+
+fn object_is_cleaned(o: ObjectGenState) -> bool {
+    if o.dropped || o.aborted { return true }
+    if o.committed && !o.needs_drop { return true }
+    return false
+}
+
+fn object_is_quiescent(o: ObjectGenState, policy: HirLifecyclePolicy) -> bool {
+    if o.active_pins > 0 || o.active_ext_writes > 0 { return false }
+    if policy.require_explicit_quiesce && o.had_external_pin && !o.quiesced { return false }
+    return true
+}
+
+fn ensure_place(places: DomainVec[PlaceBindingState], place_id: i64) -> i64 {
+    let existing = find_place(places, place_id)
+    if existing >= 0 { return existing }
+    places.push(PlaceBindingState { place_id: place_id })
+    return places.len() - 1
+}
+
+pub fn lifecycle_storage_kind(domain: i64) -> StorageStrategyKind {
+    if domain == STORAGE_DOMAIN_STACK { return StorageStrategyKind.StackOrValue }
+    if domain == STORAGE_DOMAIN_DIRECT_HEAP { return StorageStrategyKind.IndependentBlock }
+    if domain == STORAGE_DOMAIN_POOL_SLOT { return StorageStrategyKind.PoolGenerational }
+    if domain == STORAGE_DOMAIN_ARENA_BULK { return StorageStrategyKind.ArenaBulk }
+    return StorageStrategyKind.UnknownProvenance
+}
+
+// Project a verified lifecycle result into the shared PrefixCleanupQuiescenceFact
+// contract without collapsing missing evidence into positive proof.
+pub fn lifecycle_to_quiescence_fact(res: HirLifecycleResult, initialized_prefix: Option[i64]) -> PrefixCleanupQuiescenceFact {
+    if !res.ok {
+        return PrefixCleanupQuiescenceFact {
+            initialized_prefix: initialized_prefix,
+            frozen: None,
+            cleanup_edges: if res.cleanup_edge_mask != 0 { Some(res.cleanup_edge_mask) } else { None },
+            cancel_quiescent: Some(false),
+        }
+    }
+    let quiescent_known = res.active_pins_remaining == 0 && res.unsettled_obligations == 0
+    return PrefixCleanupQuiescenceFact {
+        initialized_prefix: initialized_prefix,
+        frozen: None,
+        cleanup_edges: Some(res.cleanup_edge_mask),
+        cancel_quiescent: Some(quiescent_known),
+    }
+}
+
+pub fn verify_drop_quiescence_trace(events: DomainVec[HirLifecycleEvent],
+                                    policy: HirLifecyclePolicy) -> HirLifecycleResult {
+    let mut result = HirLifecycleResult {}
+    let objects = DomainVec[ObjectGenState].with_capacity(8)
+    let slots = DomainVec[StorageSlotState].with_capacity(8)
+    let places = DomainVec[PlaceBindingState].with_capacity(8)
+    let pins = DomainVec[PinTokenState].with_capacity(8)
+    defer objects.drop()
+    defer slots.drop()
+    defer places.drop()
+    defer pins.drop()
+
+    for idx in 0..events.len() {
+        let ev = events.index_get(idx)
+        let action = ev.action
+
+        if action == LC_ALLOCATE || action == LC_REUSE || action == LC_REPLACE {
+            if ev.object_id < 0 || ev.generation < 1 || ev.place_id < 0 ||
+                ev.storage_domain == STORAGE_DOMAIN_UNKNOWN || ev.storage_id < 0 || ev.owner_id < 0 {
+                return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+            }
+            if object_id_exists(objects, ev.object_id) {
+                return lc_fail(result, LC_ERR_SLOT_OCCUPIED, idx)
+            }
+            let pidx = ensure_place(places, ev.place_id)
+            let pstate = places.index_get(pidx)
+            if pstate.state == PLACE_LIVE || pstate.state == PLACE_UNCOMMITTED {
+                return lc_fail(result, LC_ERR_PLACE_OCCUPIED, idx)
+            }
+            let sidx = find_slot(slots, ev.storage_domain, ev.storage_id)
+            if action == LC_ALLOCATE {
+                if sidx >= 0 {
+                    let existing = slots.index_get(sidx)
+                    if existing.deallocated { return lc_fail(result, LC_ERR_USE_AFTER_FREE, idx) }
+                    return lc_fail(result, LC_ERR_SLOT_OCCUPIED, idx)
+                }
+                slots.push(StorageSlotState {
+                    storage_domain: ev.storage_domain,
+                    storage_id: ev.storage_id,
+                    arena_id: ev.arena_id,
+                    current_object_idx: -1,
+                    max_generation: 0,
+                })
+            } else if action == LC_REUSE {
+                if sidx < 0 { return lc_fail(result, LC_ERR_INVALID_EVENT, idx) }
+                let existing = slots.index_get(sidx)
+                if existing.deallocated || existing.arena_reclaimed {
+                    return lc_fail(result, LC_ERR_USE_AFTER_FREE, idx)
+                }
+                if existing.current_object_idx < 0 { return lc_fail(result, LC_ERR_INVALID_EVENT, idx) }
+                let prev = objects.index_get(existing.current_object_idx)
+                if !object_is_quiescent(prev, policy) {
+                    return lc_fail(result, LC_ERR_REUSE_WHILE_NON_QUIESCENT, idx)
+                }
+                if !object_is_cleaned(prev) {
+                    return lc_fail(result, LC_ERR_REUSE_BEFORE_DROP, idx)
+                }
+                if ev.generation <= existing.max_generation {
+                    return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+                }
+                result.reclaim_count += 1
+            } else {
+                // LC_REPLACE: same-place replacement into either a fresh storage slot
+                // or a cleaned+quiescent reused slot (strictly higher generation).
+                if pstate.state == PLACE_VACANT {
+                    return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+                }
+                if ev.generation <= pstate.generation {
+                    return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+                }
+                if sidx >= 0 {
+                    let existing = slots.index_get(sidx)
+                    if existing.deallocated || existing.arena_reclaimed {
+                        return lc_fail(result, LC_ERR_USE_AFTER_FREE, idx)
+                    }
+                    if existing.current_object_idx >= 0 {
+                        let prev = objects.index_get(existing.current_object_idx)
+                        if !object_is_quiescent(prev, policy) {
+                            return lc_fail(result, LC_ERR_REUSE_WHILE_NON_QUIESCENT, idx)
+                        }
+                        if !object_is_cleaned(prev) {
+                            return lc_fail(result, LC_ERR_REUSE_BEFORE_DROP, idx)
+                        }
+                    }
+                    if ev.generation <= existing.max_generation {
+                        return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+                    }
+                } else {
+                    slots.push(StorageSlotState {
+                        storage_domain: ev.storage_domain,
+                        storage_id: ev.storage_id,
+                        arena_id: ev.arena_id,
+                        current_object_idx: -1,
+                        max_generation: 0,
+                    })
+                }
+            }
+            let slot_pos = find_slot(slots, ev.storage_domain, ev.storage_id)
+            let obj_idx = objects.len()
+            objects.push(ObjectGenState {
+                object_id: ev.object_id,
+                generation: ev.generation,
+                place_id: ev.place_id,
+                storage_domain: ev.storage_domain,
+                storage_id: ev.storage_id,
+                arena_id: ev.arena_id,
+                owner_id: ev.owner_id,
+                needs_drop: ev.needs_drop,
+                expected_field_mask: ev.expected_field_mask,
+                expected_prefix: ev.expected_prefix,
+            })
+            let mut updated_slot = slots.index_get(slot_pos)
+            updated_slot.current_object_idx = obj_idx
+            updated_slot.max_generation = ev.generation
+            let _s = slots.set(slot_pos, updated_slot)
+            let _p = places.set(pidx, PlaceBindingState {
+                place_id: ev.place_id,
+                object_idx: obj_idx,
+                generation: ev.generation,
+                state: PLACE_UNCOMMITTED,
+            })
+            continue
+        }
+
+        if action == LC_CLONE {
+            if ev.source_object_id < 0 || ev.source_generation < 1 || ev.object_id < 0 ||
+                ev.generation < 1 || ev.dest_place_id < 0 ||
+                ev.storage_domain == STORAGE_DOMAIN_UNKNOWN || ev.storage_id < 0 || ev.owner_id < 0 {
+                return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+            }
+            if object_id_exists(objects, ev.object_id) {
+                return lc_fail(result, LC_ERR_SLOT_OCCUPIED, idx)
+            }
+            let src_idx = find_object(objects, ev.source_object_id, ev.source_generation)
+            if src_idx < 0 { return lc_fail(result, LC_ERR_STALE_GENERATION, idx) }
+            let src = objects.index_get(src_idx)
+            if !src.committed || src.dropped || src.aborted {
+                return lc_fail(result, LC_ERR_UNCOMMITTED_READ, idx)
+            }
+            let dst_pidx = ensure_place(places, ev.dest_place_id)
+            let dst_p = places.index_get(dst_pidx)
+            if dst_p.state == PLACE_LIVE || dst_p.state == PLACE_UNCOMMITTED {
+                return lc_fail(result, LC_ERR_PLACE_OCCUPIED, idx)
+            }
+            let sidx = find_slot(slots, ev.storage_domain, ev.storage_id)
+            if sidx >= 0 {
+                let existing = slots.index_get(sidx)
+                if existing.deallocated || existing.arena_reclaimed {
+                    return lc_fail(result, LC_ERR_USE_AFTER_FREE, idx)
+                }
+                return lc_fail(result, LC_ERR_SLOT_OCCUPIED, idx)
+            }
+            let obj_idx = objects.len()
+            // Explicit clone creates an independent committed generation with its own
+            // cleanup obligation while preserving the source's obligation intact.
+            objects.push(ObjectGenState {
+                object_id: ev.object_id,
+                generation: ev.generation,
+                place_id: ev.dest_place_id,
+                storage_domain: ev.storage_domain,
+                storage_id: ev.storage_id,
+                arena_id: ev.arena_id,
+                owner_id: ev.owner_id,
+                needs_drop: ev.needs_drop,
+                expected_field_mask: src.expected_field_mask,
+                expected_prefix: src.expected_prefix,
+                live_field_mask: src.live_field_mask,
+                live_prefix: src.live_prefix,
+                committed: true,
+            })
+            slots.push(StorageSlotState {
+                storage_domain: ev.storage_domain,
+                storage_id: ev.storage_id,
+                arena_id: ev.arena_id,
+                current_object_idx: obj_idx,
+                max_generation: ev.generation,
+            })
+            let _p = places.set(dst_pidx, PlaceBindingState {
+                place_id: ev.dest_place_id,
+                object_idx: obj_idx,
+                generation: ev.generation,
+                state: PLACE_LIVE,
+            })
+            result.clone_count += 1
+            continue
+        }
+
+        if action == LC_ARENA_RECLAIM {
+            if ev.storage_domain != STORAGE_DOMAIN_ARENA_BULK || ev.arena_id < 0 {
+                return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+            }
+            let mut matched = 0
+            for si in 0..slots.len() {
+                let slot = slots.index_get(si)
+                if slot.storage_domain != STORAGE_DOMAIN_ARENA_BULK || slot.arena_id != ev.arena_id {
+                    continue
+                }
+                if slot.arena_reclaimed || slot.deallocated {
+                    return lc_fail(result, LC_ERR_DOUBLE_FREE, idx)
+                }
+                matched += 1
+                if slot.current_object_idx >= 0 {
+                    let obj = objects.index_get(slot.current_object_idx)
+                    if !object_is_quiescent(obj, policy) {
+                        return lc_fail(result, LC_ERR_REUSE_WHILE_NON_QUIESCENT, idx)
+                    }
+                    // Arena bulk reclaim MUST NEVER skip pending element drops or live uncommitted sub-values.
+                    let pending_committed_drop = obj.committed && obj.needs_drop && !obj.dropped
+                    let pending_uncommitted = !obj.committed && !obj.aborted &&
+                        (obj.live_field_mask != 0 || obj.live_prefix > 0)
+                    if pending_committed_drop || pending_uncommitted {
+                        return lc_fail(result, LC_ERR_ARENA_SKIPPED_DROP, idx)
+                    }
+                }
+            }
+            if matched == 0 { return lc_fail(result, LC_ERR_INVALID_EVENT, idx) }
+            for si in 0..slots.len() {
+                let mut slot = slots.index_get(si)
+                if slot.storage_domain == STORAGE_DOMAIN_ARENA_BULK && slot.arena_id == ev.arena_id {
+                    slot.arena_reclaimed = true
+                    let _s = slots.set(si, slot)
+                }
+            }
+            result.reclaim_count += 1
+            continue
+        }
+
+        if action == LC_PIN_HANDOFF || action == LC_LATE_COMPLETION || action == LC_PIN_RELEASE {
+            let pin_idx = find_pin(pins, ev.pin_id)
+            if pin_idx < 0 { return lc_fail(result, LC_ERR_UNKNOWN_PIN, idx) }
+            let mut pin = pins.index_get(pin_idx)
+            if pin.released { return lc_fail(result, LC_ERR_UNKNOWN_PIN, idx) }
+            let mut obj = objects.index_get(pin.object_idx)
+            if ev.object_id >= 0 && (obj.object_id != ev.object_id || obj.generation != ev.generation) {
+                return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+            }
+            if action == LC_PIN_HANDOFF {
+                if ev.owner_id != pin.owner_id || ev.recipient_id < 0 || ev.recipient_id == ev.owner_id {
+                    return lc_fail(result, LC_ERR_WRONG_OWNER, idx)
+                }
+                pin.owner_id = ev.recipient_id
+                let _p = pins.set(pin_idx, pin)
+                continue
+            }
+            if action == LC_LATE_COMPLETION {
+                if pin.access_ended { return lc_fail(result, LC_ERR_INVALID_EVENT, idx) }
+                pin.access_ended = true
+                if pin.external_write && obj.active_ext_writes > 0 {
+                    obj.active_ext_writes -= 1
+                }
+                if obj.early_returned && result.late_completion_witness < 0 {
+                    result.late_completion_witness = idx
+                }
+                let _p = pins.set(pin_idx, pin)
+                let _o = objects.set(pin.object_idx, obj)
+                continue
+            }
+            // LC_PIN_RELEASE: must follow completion/last_access and match current pin owner.
+            if ev.owner_id >= 0 && ev.owner_id != pin.owner_id {
+                return lc_fail(result, LC_ERR_WRONG_OWNER, idx)
+            }
+            if !pin.access_ended {
+                return lc_fail(result, LC_ERR_PREMATURE_UNPIN, idx)
+            }
+            pin.released = true
+            obj.active_pins -= 1
+            let _p = pins.set(pin_idx, pin)
+            let _o = objects.set(pin.object_idx, obj)
+            result.unpin_count += 1
+            continue
+        }
+
+        // Remaining events target an existing `(object_id, generation)` instance.
+        let obj_idx = find_object(objects, ev.object_id, ev.generation)
+        if obj_idx < 0 { return lc_fail(result, LC_ERR_STALE_GENERATION, idx) }
+        let mut obj = objects.index_get(obj_idx)
+        let slot_idx = find_slot(slots, obj.storage_domain, obj.storage_id)
+        if slot_idx < 0 { return lc_fail(result, LC_ERR_INVALID_EVENT, idx) }
+        let mut slot = slots.index_get(slot_idx)
+        if slot.deallocated || slot.arena_reclaimed {
+            if action == LC_DEALLOC { return lc_fail(result, LC_ERR_DOUBLE_FREE, idx) }
+            return lc_fail(result, LC_ERR_USE_AFTER_FREE, idx)
+        }
+        if slot.current_object_idx != obj_idx {
+            return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+        }
+        if ev.storage_domain != STORAGE_DOMAIN_UNKNOWN && ev.storage_domain != obj.storage_domain {
+            return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+        }
+        if ev.storage_id >= 0 && ev.storage_id != obj.storage_id {
+            return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+        }
+        if ev.place_id >= 0 && ev.place_id != obj.place_id {
+            let check_pidx = find_place(places, ev.place_id)
+            if action == LC_DROP && check_pidx >= 0 && places.index_get(check_pidx).state == PLACE_MOVED {
+                return lc_fail(result, LC_ERR_DROP_MOVED, idx)
+            }
+            return lc_fail(result, LC_ERR_STALE_GENERATION, idx)
+        }
+        if ev.owner_id >= 0 && ev.owner_id != obj.owner_id && action != LC_QUIESCE {
+            return lc_fail(result, LC_ERR_WRONG_OWNER, idx)
+        }
+
+        if action == LC_INIT_FIELD {
+            if obj.committed || obj.aborted || obj.dropped {
+                return lc_fail(result, LC_ERR_DOUBLE_COMMIT, idx)
+            }
+            if ev.field_index < 0 || ev.field_index >= 62 {
+                return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+            }
+            obj.live_field_mask = obj.live_field_mask | (1 << ev.field_index)
+            let _o = objects.set(obj_idx, obj)
+            continue
+        }
+
+        if action == LC_INIT_PREFIX {
+            if obj.committed || obj.aborted || obj.dropped {
+                return lc_fail(result, LC_ERR_DOUBLE_COMMIT, idx)
+            }
+            if ev.prefix_len < obj.live_prefix || (obj.expected_prefix > 0 && ev.prefix_len > obj.expected_prefix) {
+                return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+            }
+            obj.live_prefix = ev.prefix_len
+            let _o = objects.set(obj_idx, obj)
+            continue
+        }
+
+        if action == LC_COMMIT {
+            if obj.committed || obj.aborted || obj.dropped {
+                return lc_fail(result, LC_ERR_DOUBLE_COMMIT, idx)
+            }
+            if (obj.expected_field_mask != 0 && (obj.live_field_mask & obj.expected_field_mask) != obj.expected_field_mask) ||
+                (obj.expected_prefix > 0 && obj.live_prefix < obj.expected_prefix) {
+                return lc_fail(result, LC_ERR_INCOMPLETE_INIT, idx)
+            }
+            obj.committed = true
+            let _o = objects.set(obj_idx, obj)
+            let pidx = find_place(places, obj.place_id)
+            if pidx >= 0 {
+                let _p = places.set(pidx, PlaceBindingState {
+                    place_id: obj.place_id,
+                    object_idx: obj_idx,
+                    generation: obj.generation,
+                    state: PLACE_LIVE,
+                })
+            }
+            continue
+        }
+
+        if action == LC_ABORT_PARTIAL {
+            if obj.committed || obj.aborted || obj.dropped {
+                return lc_fail(result, LC_ERR_DOUBLE_DROP, idx)
+            }
+            // Uncommitted rollback cleans ONLY initialized live sub-values (never whole-object Drop).
+            let cleaned_subvalues = popcount_mask(obj.live_field_mask) + obj.live_prefix
+            result.partial_cleanup_count += cleaned_subvalues
+            result.cleanup_edge_mask = result.cleanup_edge_mask | (if ev.is_cancel { FACT_CLEANUP_CANCEL } else { FACT_CLEANUP_ERROR })
+            obj.live_field_mask = 0
+            obj.live_prefix = 0
+            obj.aborted = true
+            let _o = objects.set(obj_idx, obj)
+            let pidx = find_place(places, obj.place_id)
+            if pidx >= 0 {
+                let _p = places.set(pidx, PlaceBindingState {
+                    place_id: obj.place_id,
+                    object_idx: -1,
+                    generation: obj.generation,
+                    state: PLACE_DROPPED,
+                })
+            }
+            continue
+        }
+
+        if action == LC_READ {
+            if !obj.committed || obj.dropped || obj.aborted {
+                return lc_fail(result, LC_ERR_UNCOMMITTED_READ, idx)
+            }
+            continue
+        }
+
+        if action == LC_MOVE {
+            if !obj.committed || obj.dropped || obj.aborted {
+                return lc_fail(result, LC_ERR_UNCOMMITTED_READ, idx)
+            }
+            let new_owner = if ev.recipient_id >= 0 { ev.recipient_id } else { obj.owner_id }
+            let new_place = if ev.dest_place_id >= 0 { ev.dest_place_id } else { obj.place_id }
+            if new_owner == obj.owner_id && new_place == obj.place_id {
+                return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+            }
+            if new_place != obj.place_id {
+                let dst_pidx = ensure_place(places, new_place)
+                let dst_p = places.index_get(dst_pidx)
+                if dst_p.state == PLACE_LIVE || dst_p.state == PLACE_UNCOMMITTED {
+                    return lc_fail(result, LC_ERR_PLACE_OCCUPIED, idx)
+                }
+                let old_pidx = find_place(places, obj.place_id)
+                if old_pidx >= 0 {
+                    let _old = places.set(old_pidx, PlaceBindingState {
+                        place_id: obj.place_id,
+                        object_idx: -1,
+                        generation: obj.generation,
+                        state: PLACE_MOVED,
+                    })
+                }
+                let _dst = places.set(dst_pidx, PlaceBindingState {
+                    place_id: new_place,
+                    object_idx: obj_idx,
+                    generation: obj.generation,
+                    state: PLACE_LIVE,
+                })
+                obj.place_id = new_place
+            }
+            obj.owner_id = new_owner
+            let _o = objects.set(obj_idx, obj)
+            result.move_count += 1
+            continue
+        }
+
+        if action == LC_PIN_ACQUIRE {
+            if obj.dropped || obj.aborted { return lc_fail(result, LC_ERR_DOUBLE_DROP, idx) }
+            if ev.pin_id < 0 || find_pin(pins, ev.pin_id) >= 0 {
+                return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+            }
+            let pin_owner = if ev.recipient_id >= 0 { ev.recipient_id } else { obj.owner_id }
+            pins.push(PinTokenState {
+                pin_id: ev.pin_id,
+                object_idx: obj_idx,
+                owner_id: pin_owner,
+                external_write: ev.external_write,
+            })
+            obj.active_pins += 1
+            if ev.external_write { obj.active_ext_writes += 1 }
+            obj.had_external_pin = true
+            obj.quiesced = false
+            let _o = objects.set(obj_idx, obj)
+            continue
+        }
+
+        if action == LC_EARLY_RETURN {
+            obj.early_returned = true
+            if result.early_return_witness < 0 {
+                result.early_return_witness = idx
+            }
+            result.cleanup_edge_mask = result.cleanup_edge_mask | (if ev.is_cancel { FACT_CLEANUP_CANCEL } else { FACT_CLEANUP_ERROR })
+            let _o = objects.set(obj_idx, obj)
+            continue
+        }
+
+        if action == LC_DROP {
+            if !obj.committed {
+                return lc_fail(result, LC_ERR_DROP_UNCOMMITTED, idx)
+            }
+            if obj.dropped {
+                return lc_fail(result, LC_ERR_DOUBLE_DROP, idx)
+            }
+            if obj.active_pins > 0 || obj.active_ext_writes > 0 {
+                return lc_fail(result, LC_ERR_DROP_WHILE_PINNED, idx)
+            }
+            obj.dropped = true
+            let _o = objects.set(obj_idx, obj)
+            let pidx = find_place(places, obj.place_id)
+            if pidx >= 0 {
+                let _p = places.set(pidx, PlaceBindingState {
+                    place_id: obj.place_id,
+                    object_idx: -1,
+                    generation: obj.generation,
+                    state: PLACE_DROPPED,
+                })
+            }
+            result.drop_count += 1
+            result.cleanup_edge_mask = result.cleanup_edge_mask | (if ev.is_cancel { FACT_CLEANUP_CANCEL } else { FACT_CLEANUP_NORMAL })
+            continue
+        }
+
+        if action == LC_QUIESCE {
+            if obj.active_pins > 0 || obj.active_ext_writes > 0 {
+                return lc_fail(result, LC_ERR_NOT_QUIESCENT, idx)
+            }
+            obj.quiesced = true
+            if result.quiescence_witness < 0 { result.quiescence_witness = idx }
+            let _o = objects.set(obj_idx, obj)
+            continue
+        }
+
+        if action == LC_DEALLOC {
+            if !object_is_quiescent(obj, policy) {
+                return lc_fail(result, LC_ERR_REUSE_WHILE_NON_QUIESCENT, idx)
+            }
+            if !object_is_cleaned(obj) {
+                return lc_fail(result, LC_ERR_REUSE_BEFORE_DROP, idx)
+            }
+            slot.deallocated = true
+            let _s = slots.set(slot_idx, slot)
+            result.reclaim_count += 1
+            continue
+        }
+
+        return lc_fail(result, LC_ERR_INVALID_EVENT, idx)
+    }
+
+    // End-of-trace obligation and pin settlement check: never lose cleanup responsibility.
+    let mut unsettled = 0
+    for i in 0..objects.len() {
+        let o = objects.index_get(i)
+        if !object_is_cleaned(o) { unsettled += 1 }
+    }
+    let mut open_pins = 0
+    for i in 0..pins.len() {
+        if !pins.index_get(i).released { open_pins += 1 }
+    }
+    result.unsettled_obligations = unsettled
+    result.active_pins_remaining = open_pins
+    if open_pins > 0 {
+        return lc_fail(result, LC_ERR_PIN_LEAKED, events.len() - 1)
+    }
+    if unsettled > 0 {
+        return lc_fail(result, LC_ERR_LOST_OBLIGATION, events.len() - 1)
+    }
+    result.ok = true
+    result.error_code = LC_OK
+    return result
+}

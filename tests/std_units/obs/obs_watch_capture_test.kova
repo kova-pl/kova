@@ -1,0 +1,280 @@
+//! KOV-1887: Watch, Capture & Hindsight Trigger Windows tests.
+//! Exercises real capture paths (control plane from 51 + bounded event ring from 52)
+//! under concurrent triggers, budget exhaustion, pre/post-freeze windows, overlapping
+//! windows, overload bounding, and strict business return-value isolation.
+
+package tests.std_units.obs.obs_watch_capture_test
+
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.control_plane.{
+    CompileGate, ObsControlPlane, SamplingPolicy, TriggerAction,
+}
+import std.obs.watch_capture.{
+    TriggerWindowStatus, WatchCaptureConfig, WatchCaptureController,
+    WindowCoverageStatus, trigger_status_name, window_coverage_name,
+}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+fn ev(site: u32, task_num: u32, ts: u64) -> ObsEventRecord {
+    return ObsEventRecord.empty(ObsEventKind.Span, 1, site, TaskId.from_parts(task_num, 1), ts)
+}
+
+@test("KOV-1887: pre/post-freeze windows, overlapping windows, triggerer metadata, and CausalSlice export")
+fn test_pre_post_and_overlapping_capture_windows() {
+    let mut cfg = WatchCaptureConfig.default_bounded()
+    cfg.hindsight_ring_capacity = 8
+    cfg.pre_window_ns = 1000
+    cfg.post_window_ns = 500
+    cfg.post_max_events = 8
+    cfg.max_concurrent_windows = 2
+    cfg.max_triggers_per_rate_window = 5
+    cfg.rate_window_ns = 10_000
+    cfg.total_event_budget = 64
+    cfg.total_byte_budget = 32768
+
+    let mut ctrl = ObsControlPlane.new()
+    ctrl.set_rule(400, CompileGate.On, SamplingPolicy.Always, TriggerAction.HindsightFreeze)
+    let mut watch = WatchCaptureController.new(cfg, move ctrl)
+
+    // Record pre-freeze events: t=500 (outside pre_window for trigger@2000), t=1200, t=1600, t=1900 (inside!).
+    watch.observe_event(0, ev(400, 1, 500), 500)
+    watch.observe_event(0, ev(400, 1, 1200), 1200)
+    watch.observe_event(1, ev(400, 2, 1600), 1600)
+    watch.observe_event(1, ev(400, 2, 1900), 1900)
+
+    // Trigger Window #1 at t=2000 (pre=[1000,2000], post=[2000,2500])
+    let r1 = watch.trigger_window(400, TaskId.from_parts(10, 1), 1, "tail_latency_w1", 2000, 20)
+    assert(trigger_status_name(r1.status) == "opened")
+    assert_eq(r1.window_id, 1)
+    assert_eq(r1.active_windows, 1)
+
+    // Post event at t=2100 enters Window #1 AND the rolling ring!
+    watch.observe_event(0, ev(400, 3, 2100), 2100)
+
+    // Overlapping Trigger Window #2 at t=2200 (pre=[1200,2200], post=[2200,2700]) while Window #1 is still open!
+    let r2 = watch.trigger_window(400, TaskId.from_parts(20, 2), 2, "tail_latency_w2", 2200, 20)
+    assert(trigger_status_name(r2.status) == "opened")
+    assert_eq(r2.window_id, 2)
+    assert_eq(r2.active_windows, 2)
+
+    // Third overlapping trigger at t=2250 hits max_concurrent_windows=2 -> bounded overload rejection!
+    let r3 = watch.trigger_window(400, TaskId.from_parts(30, 3), 3, "tail_latency_w3", 2250, 20)
+    assert(trigger_status_name(r3.status) == "rejected_overload_concurrency")
+    assert_eq(r3.window_id, 0)
+
+    // Post event at t=2300 is delivered to BOTH overlapping Windows #1 and #2!
+    watch.observe_event(2, ev(400, 4, 2300), 2300)
+
+    // Event at t=2550 seals Window #1 (post_end=2500 <= 2550) and delivers to Window #2 (post_end=2700)!
+    watch.observe_event(2, ev(400, 5, 2550), 2550)
+    assert_eq(watch.active_window_count(), 1)
+    assert_eq(watch.sealed_window_count(), 1)
+
+    // Seal Window #2 at t=2800
+    assert_eq(watch.seal_expired_windows(2800), 1)
+    assert_eq(watch.active_window_count(), 0)
+    assert_eq(watch.sealed_window_count(), 2)
+
+    let Some(move w1) = watch.take_sealed_window() else { assert(false); return }
+    assert_eq(w1.meta.window_id, 1)
+    assert_eq(w1.meta.trigger_task.id(), 10)
+    assert_eq(w1.meta.trigger_worker_id, 1)
+    assert(w1.meta.trigger_reason == "tail_latency_w1")
+    assert_eq(w1.meta.pre_event_count, 3)
+    assert_eq(w1.meta.post_event_count, 2)
+    assert(window_coverage_name(w1.meta.coverage) == "complete")
+    let slice1 = w1.into_causal_slice()
+    assert_eq(slice1.header.record_count, 5)
+    drop(move slice1)
+
+    let Some(move w2) = watch.take_sealed_window() else { assert(false); return }
+    assert_eq(w2.meta.window_id, 2)
+    assert_eq(w2.meta.trigger_task.id(), 20)
+    assert_eq(w2.meta.trigger_worker_id, 2)
+    assert_eq(w2.meta.pre_event_count, 4)
+    assert_eq(w2.meta.post_event_count, 2)
+    assert(window_coverage_name(w2.meta.coverage) == "complete")
+    drop(move w2)
+
+    let st = watch.stats()
+    assert_eq(st.total_triggers_opened, 2)
+    assert_eq(st.rejected_overload, 1)
+    drop(move watch)
+
+    // Non-monotonic timestamps MUST NOT erase newer trigger timestamps or bypass rate limits,
+    // and near-u64::MAX trigger timestamps MUST saturate post_window_end_ns instead of wrapping.
+    let mut edge_cfg = WatchCaptureConfig.default_bounded()
+    edge_cfg.max_concurrent_windows = 4
+    edge_cfg.max_triggers_per_rate_window = 2
+    edge_cfg.rate_window_ns = 1000
+    edge_cfg.post_window_ns = 500
+    edge_cfg.total_event_budget = 64
+    edge_cfg.total_byte_budget = 64 * 128
+
+    let mut edge_ctrl = ObsControlPlane.new()
+    edge_ctrl.set_rule(401, CompileGate.On, SamplingPolicy.Always, TriggerAction.HindsightFreeze)
+    let mut edge_watch = WatchCaptureController.new(edge_cfg, move edge_ctrl)
+    let e1 = edge_watch.trigger_window(401, TaskId.from_parts(1, 1), 0, "mono_1", 5000, 10)
+    let e2 = edge_watch.trigger_window(401, TaskId.from_parts(2, 1), 1, "mono_2", 5200, 10)
+    assert(trigger_status_name(e1.status) == "opened")
+    assert(trigger_status_name(e2.status) == "opened")
+    // Earlier out-of-order timestamp (4900 < 5000, 5200) must NOT wipe newer timestamps!
+    let e3 = edge_watch.trigger_window(401, TaskId.from_parts(3, 1), 2, "out_of_order", 4900, 10)
+    assert(trigger_status_name(e3.status) == "rejected_rate_limit")
+    assert_eq(e3.triggers_in_rate_window, 2)
+
+    // Near u64::MAX trigger saturates post_window_end_ns to u64::MAX (does NOT wrap and seal early).
+    let u64_max: u64 = 18446744073709551615
+    let near_max: u64 = u64_max - 100
+    let e4 = edge_watch.trigger_window(401, TaskId.from_parts(4, 1), 0, "near_u64_max", near_max, 10)
+    assert(trigger_status_name(e4.status) == "opened")
+    assert_eq(edge_watch.active_window_count(), 1)
+    assert_eq(edge_watch.seal_expired_windows(u64_max - 1), 0)
+    assert_eq(edge_watch.seal_expired_windows(u64_max), 1)
+    // Drain earlier sealed windows (e1, e2) then inspect e4 (the saturated window).
+    let Some(move d1) = edge_watch.take_sealed_window() else { assert(false); return }
+    drop(move d1)
+    let Some(move d2) = edge_watch.take_sealed_window() else { assert(false); return }
+    drop(move d2)
+    let Some(move w_sat) = edge_watch.take_sealed_window() else { assert(false); return }
+    assert_eq(w_sat.meta.window_id, e4.window_id)
+    assert_eq(w_sat.meta.post_window_end_ns, u64_max)
+    drop(move w_sat)
+    drop(move edge_watch)
+}
+
+@test("KOV-1887: budget exhaustion, overload bounding, concurrent triggers, and business value isolation")
+fn test_budget_overload_concurrent_triggers_and_business_isolation() {
+    let mut cfg = WatchCaptureConfig.default_bounded()
+    cfg.hindsight_ring_capacity = 4
+    cfg.pre_window_ns = 1000
+    cfg.post_window_ns = 200
+    cfg.post_max_events = 4
+    cfg.max_concurrent_windows = 2
+    cfg.max_sealed_windows = 3
+    cfg.max_triggers_per_rate_window = 3
+    cfg.rate_window_ns = 5000
+    cfg.total_event_budget = 6
+    cfg.total_byte_budget = 6 * 128
+
+    let mut ctrl = ObsControlPlane.new()
+    ctrl.set_rule(500, CompileGate.On, SamplingPolicy.Always, TriggerAction.HindsightFreeze)
+    let mut watch = WatchCaptureController.new(cfg, move ctrl)
+
+    // Overflow tiny hindsight ring (cap 4, publish 6 events -> 2 ring drops recorded in pre coverage!)
+    for i in 0..6 {
+        watch.observe_event(0, ev(500, 1, 1000 + builtin.lossy_to[u64](i) * 10), 1000 + builtin.lossy_to[u64](i) * 10)
+    }
+
+    // Business call #1: opens capture window, returns exact business result 4242.
+    let (biz1, rec1) = watch.observe_business_call[i64](
+        500, TaskId.from_parts(1, 1), 0, "anomaly_1", 1100, 10, || -> i64 { return 4242 },
+    )
+    assert_eq(biz1, 4242)
+    assert(trigger_status_name(rec1.status) == "opened")
+
+    // Capture failure injection NEVER alters business return value!
+    watch.set_inject_capture_failure(true)
+    let (biz_fail, rec_fail) = watch.observe_business_call[i64](
+        500, TaskId.from_parts(1, 1), 0, "anomaly_injected_fail", 1150, 10, || -> i64 { return 4242 },
+    )
+    assert_eq(biz_fail, 4242)
+    assert(trigger_status_name(rec_fail.status) == "rejected_injected_failure")
+    watch.set_inject_capture_failure(false)
+
+    // Exhaust event budget (total_event_budget=6; window 1 captured 4 pre events -> 2 remaining).
+    // Feed 3 post events: 2 admitted, 3rd hits budget -> Window 1 seals as BudgetTruncated!
+    watch.observe_event(0, ev(500, 1, 1160), 1160)
+    watch.observe_event(0, ev(500, 1, 1170), 1170)
+    watch.observe_event(0, ev(500, 1, 1180), 1180)
+    assert_eq(watch.sealed_window_count(), 1)
+    let Some(move w_trunc) = watch.take_sealed_window() else { assert(false); return }
+    assert(window_coverage_name(w_trunc.meta.coverage) == "budget_truncated")
+    assert(w_trunc.meta.pre_dropped_events >= 2)
+    assert(w_trunc.meta.post_dropped_events >= 1)
+    drop(move w_trunc)
+
+    // Subsequent trigger under exhausted budget is rejected AND business value is still 4242!
+    let (biz_budget, rec_budget) = watch.observe_business_call[i64](
+        500, TaskId.from_parts(1, 1), 0, "anomaly_over_budget", 1200, 10, || -> i64 { return 4242 },
+    )
+    assert_eq(biz_budget, 4242)
+    assert(trigger_status_name(rec_budget.status) == "rejected_budget_exhausted")
+    assert_eq(rec_budget.budget_events_remaining, 0)
+
+    // Global kill switch suppresses trigger AND business value is still 4242!
+    watch.set_global_kill_switch(true)
+    let (biz_killed, rec_killed) = watch.observe_business_call[i64](
+        500, TaskId.from_parts(1, 1), 0, "anomaly_killed", 1250, 10, || -> i64 { return 4242 },
+    )
+    assert_eq(biz_killed, 4242)
+    assert(trigger_status_name(rec_killed.status) == "suppressed_by_control_plane")
+    drop(move watch)
+
+    // Concurrent multi-task overload flood test: 2 tasks x 30 triggers = 60 concurrent triggers,
+    // strictly bounded by max_concurrent_windows=2, max_triggers_per_rate_window=3, max_sealed_windows=3!
+    let mut ov_cfg = WatchCaptureConfig.default_bounded()
+    ov_cfg.max_concurrent_windows = 2
+    ov_cfg.max_sealed_windows = 3
+    ov_cfg.max_triggers_per_rate_window = 3
+    ov_cfg.rate_window_ns = 1000
+    ov_cfg.post_window_ns = 100
+    ov_cfg.total_event_budget = 500
+    ov_cfg.total_byte_budget = 500 * 128
+
+    let mut ov_ctrl = ObsControlPlane.new()
+    ov_ctrl.set_rule(600, CompileGate.On, SamplingPolicy.Always, TriggerAction.HindsightFreeze)
+    let shared = SharedHandle[WatchCaptureController].new(WatchCaptureController.new(ov_cfg, move ov_ctrl))
+    let h1 = shared.clone_handle()
+    let h2 = shared.clone_handle()
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let deadline = monotonic_now_ns() + 10_000_000_000
+
+    assert(mgr.spawn(move || {
+        for i in 0..30 {
+            let ts = 10_000 + builtin.lossy_to[u64](i) * 50
+            let val = h1.with_lock(|mut w| -> i64 {
+                w.observe_event(0, ev(600, 1, ts), ts)
+                let (res, _) = w.observe_business_call[i64](
+                    600, TaskId.from_parts(1, 1), 0, "flood_w0", ts, 5, || -> i64 { return 77 },
+                )
+                return res
+            }) catch { -1 }
+            assert_eq(val, 77)
+        }
+        h1.drop()
+    }).is_ok())
+
+    assert(mgr.spawn(move || {
+        for i in 0..30 {
+            let ts = 10_025 + builtin.lossy_to[u64](i) * 50
+            let val = h2.with_lock(|mut w| -> i64 {
+                w.observe_event(1, ev(600, 2, ts), ts)
+                let (res, _) = w.observe_business_call[i64](
+                    600, TaskId.from_parts(2, 1), 1, "flood_w1", ts, 5, || -> i64 { return 88 },
+                )
+                return res
+            }) catch { -1 }
+            assert_eq(val, 88)
+        }
+        h2.drop()
+    }).is_ok())
+
+    assert(mgr.join(Deadline.at_ns(deadline)))
+
+    let bounded_ok = shared.with_lock(|mut w| -> bool {
+        let _ = w.seal_expired_windows(100_000)
+        let st = w.stats()
+        return st.total_triggers_attempted == 60 &&
+            st.active_window_count == 0 &&
+            st.sealed_window_count <= 3 &&
+            (st.rejected_rate_limit + st.rejected_overload) > 0 &&
+            st.budget_events_spent <= 500
+    }) catch { false }
+    assert(bounded_ok)
+    shared.drop()
+}

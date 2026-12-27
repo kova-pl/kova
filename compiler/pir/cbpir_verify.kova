@@ -14,6 +14,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
     CBPIR_GLOBALF_SUSPEND_VTABLE, CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
     CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS,
+    CBPIR_OP_NOP, CBPIR_OP_BOX_OP, CBPIR_BOX_FREE,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
     CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
@@ -76,6 +77,68 @@ impl CbpirVerifyReport {
 pub struct CbpirVerifyValueIndexStats {
     pub index_builds: i64,
     pub extra_inst_decodes: i64,
+}
+
+fn ver_box_free_val_id(blob: DomainBytes, op0: u32, op1: u32, ext_count: i64) -> u32 {
+    let es = ver_i64(op0)
+    let el = ver_i64(op1)
+    if el < 2 || es + el > ext_count { return CBPIR_NONE }
+    let tag = cbpir_read_extra_u32(blob, ver_u32(es)) catch { return CBPIR_NONE }
+    if tag != CBPIR_XTAG_VALUE { return CBPIR_NONE }
+    return cbpir_read_extra_u32(blob, ver_u32(es + 1)) catch { CBPIR_NONE }
+}
+
+pub fn cbpir_storage_name(opcode: u16, flags: u16, op2: u32) -> String {
+    if (flags & CBPIR_IF_AUX_A) != 0 {
+        if opcode == CBPIR_OP_NOP { return "storage.dead" }
+        if opcode == CBPIR_OP_BRANCH { return "drop.obligation" }
+    }
+    if opcode == CBPIR_OP_BOX_OP && op2 == CBPIR_BOX_FREE { return "box.free" }
+    return ""
+}
+
+pub fn cbpir_dump_storage(blob: DomainBytes) -> String {
+    let pod_dir = cbpir_read_section_dir(blob, 7) catch { return "" }
+    let ext_dir = cbpir_read_section_dir(blob, 10) catch { return "" }
+    let pod_count = ver_u64_to_i64(pod_dir.count)
+    let ext_count = ver_u64_to_i64(ext_dir.count)
+    let mut output = ""
+    let mut pi: i64 = 0
+    while pi < pod_count {
+        let pod = cbpir_read_pod(blob, ver_u32(pi)) catch { break }
+        let fn_decl = cbpir_read_func(blob, pod.fn_id) catch {
+            pi += 1
+            continue
+        }
+        let name_str = cbpir_read_sym_str(blob, fn_decl.name_sym) catch { "fn_" + fmt_i64(ver_i64(pod.fn_id)) }
+        let p_insts_start = ver_i64(pod.insts_start)
+        let p_insts_len = ver_i64(pod.insts_len)
+        let mut pod_lines = ""
+        let mut ii: i64 = 0
+        while ii < p_insts_len {
+            let row = cbpir_read_inst(blob, ver_u32(p_insts_start + ii)) catch { break }
+            let kind = cbpir_storage_name(row.opcode, row.flags, row.op2)
+            if kind == "storage.dead" {
+                pod_lines = pod_lines + "  storage.dead %" + fmt_i64(ver_i64(row.op0)) + "\n"
+            } else if kind == "drop.obligation" {
+                pod_lines = pod_lines + "  drop.obligation %" + fmt_i64(ver_i64(row.op0)) + " -> bb" + fmt_i64(ver_i64(row.op1)) + "\n"
+            } else if kind == "box.free" {
+                let vid = ver_box_free_val_id(blob, row.op0, row.op1, ext_count)
+                let implicit_tag = if (row.flags & CBPIR_IF_AUX_A) != 0 { " [implicit]" } else { "" }
+                if vid != CBPIR_NONE {
+                    pod_lines = pod_lines + "  box.free %" + fmt_i64(ver_i64(vid)) + implicit_tag + "\n"
+                } else {
+                    pod_lines = pod_lines + "  box.free <malformed>" + implicit_tag + "\n"
+                }
+            }
+            ii += 1
+        }
+        if pod_lines != "" {
+            output = output + "fn " + name_str + ":\n" + pod_lines
+        }
+        pi += 1
+    }
+    return output
 }
 
 fn ver_u32(v: i64) -> u32 {
@@ -573,6 +636,12 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
     }
 
     // 6. Validate every Pod: blocks, instructions, closure env ABI, defer/cleanup balance, suspend consistency.
+    let seen_dead = DomainSet[u32].create()
+    let seen_free = DomainSet[u32].create()
+    let seen_free_raw = DomainSet[u32].create()
+    defer seen_dead.drop()
+    defer seen_free.drop()
+    defer seen_free_raw.drop()
     let mut pi: i64 = 0
     while pi < pod_count {
         let pod = cbpir_read_pod(blob, ver_u32(pi)) catch err {
@@ -608,11 +677,33 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
             if blk.tail_inst != CBPIR_NONE && ver_i64(blk.tail_inst) >= p_insts_len {
                 rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " block " + fmt_i64(bi) + " tail_inst out of pod inst range")
             }
+            if !seen_dead.is_empty() { seen_dead.clear() }
+            if !seen_free.is_empty() { seen_free.clear() }
+            if !seen_free_raw.is_empty() { seen_free_raw.clear() }
             let mut k: i64 = 0
             while k < ver_i64(blk.insts_len) {
                 let iid = cbpir_read_extra_u32(blob, ver_u32(ver_i64(blk.insts_start) + k)) catch { CBPIR_NONE }
                 if iid == CBPIR_NONE || ver_i64(iid) >= p_insts_len {
                     rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " block " + fmt_i64(bi) + " inst ref out of pod range")
+                } else {
+                    let current = cbpir_read_inst(blob, ver_u32(p_insts_start + ver_i64(iid))) catch {
+                        k += 1
+                        continue
+                    }
+                    if current.opcode == CBPIR_OP_NOP && (current.flags & CBPIR_IF_AUX_A) != 0 {
+                        if current.op0 != CBPIR_NONE && !seen_dead.insert(current.op0) {
+                            rep = ver_add_err(rep, "cbpir_verify: duplicate storage.dead in block " + fmt_i64(bi))
+                        }
+                    } else if current.opcode == CBPIR_OP_BOX_OP && current.op2 == CBPIR_BOX_FREE {
+                        let cur_val = ver_box_free_val_id(blob, current.op0, current.op1, ext_count)
+                        if cur_val != CBPIR_NONE {
+                            if !seen_free.insert(cur_val) {
+                                rep = ver_add_err(rep, "cbpir_verify: duplicate box.free in block " + fmt_i64(bi))
+                            }
+                        } else if !seen_free_raw.insert(current.op0) {
+                            rep = ver_add_err(rep, "cbpir_verify: duplicate box.free in block " + fmt_i64(bi))
+                        }
+                    }
                 }
                 k += 1
             }
@@ -646,6 +737,28 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
             }
             if ins.span_id != CBPIR_NONE && ver_i64(ins.span_id) >= ver_i64(pod.spans_len) && ver_i64(ins.span_id) >= spn_count {
                 rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " inst " + fmt_i64(ii) + " span_id out of range")
+            }
+            if ins.opcode == CBPIR_OP_NOP && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                if ins.flags != CBPIR_IF_AUX_A || ins.result_id != CBPIR_NONE ||
+                   !pod_val_idx.has_value_id(blob, ins.op0) || ins.op1 != CBPIR_NONE || ins.op2 != CBPIR_NONE {
+                    rep = ver_add_err(rep, "cbpir_verify: malformed storage.dead; implicit release forbidden")
+                }
+            }
+            if ins.opcode == CBPIR_OP_BRANCH && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                if ins.flags != CBPIR_IF_AUX_A || ins.result_id != CBPIR_NONE ||
+                   !pod_val_idx.has_value_id(blob, ins.op0) || ins.op1 == CBPIR_NONE ||
+                   ver_i64(ins.op1) >= p_blocks_len || ins.op1 == pod.entry_block || ins.op2 != CBPIR_NONE {
+                    rep = ver_add_err(rep, "cbpir_verify: malformed drop.obligation")
+                }
+            }
+            if ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_FREE {
+                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    rep = ver_add_err(rep, "cbpir_verify: explicit free cannot be implicit cleanup")
+                }
+                let bf_val = ver_box_free_val_id(blob, ins.op0, ins.op1, ext_count)
+                if bf_val == CBPIR_NONE || !pod_val_idx.has_value_id(blob, bf_val) {
+                    rep = ver_add_err(rep, "cbpir_verify: malformed box.free")
+                }
             }
             if (ins.flags & CBPIR_IF_HAS_CLEANUPS) != 0 && !owner_has_defer {
                 rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " inst has CLEANUPS flag without CBPIR_FN_HAS_DEFER")

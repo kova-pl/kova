@@ -315,7 +315,10 @@ pub fn run_why_waiting(
     let mut cur = target_task_id
     let mut visited = Vec[String].new()
     let mut chain_fact_ids = Vec[String].new()
+    let mut chain_fact_indices = Vec[i64].new()
     let mut cycle = false
+    let mut clock_drift_detected = false
+    let mut missing_owner_edge = false
     let mut hops: i64 = 0
     let mut step = 0
     while step < 16 {
@@ -325,10 +328,17 @@ pub fn run_why_waiting(
         while fi < facts.len() {
             if facts[fi].waiter_id == cur {
                 chain_fact_ids.push(facts[fi].fact_id)
+                chain_fact_indices.push(fi)
                 hops += 1
+                // Only flag true clock anomalies (negative monotonic timestamp or explicit drift marker),
+                // never normal healthy lock-convoy ordering where an upstream owner parked earlier.
+                if facts[fi].since_mono_ns < 0 || facts[fi].wait_category == "clock_drift" {
+                    clock_drift_detected = true
+                }
                 let next_owner = if byte_len(facts[fi].owner_id) > 0 {
                     facts[fi].owner_id
                 } else {
+                    missing_owner_edge = true
                     facts[fi].target_resource_id
                 }
                 let mut vi = 0
@@ -350,7 +360,24 @@ pub fn run_why_waiting(
         step += 1
     }
 
-    let status = if dropped_ranges.len() > 0 || hops == 0 {
+    let evidence_class = if hops == 0 {
+        "unknown"
+    } else if clock_drift_detected {
+        "clock_drift_degraded"
+    } else if dropped_ranges.len() > 0 || missing_owner_edge {
+        "candidate"
+    } else {
+        "confirmed_causal"
+    }
+    let confidence = if evidence_class == "confirmed_causal" {
+        "high"
+    } else if evidence_class == "candidate" && dropped_ranges.len() == 0 {
+        "medium"
+    } else {
+        "low"
+    }
+
+    let status = if dropped_ranges.len() > 0 || hops == 0 || clock_drift_detected || missing_owner_edge {
         ResultStatus.Partial
     } else {
         ResultStatus.Ok
@@ -360,6 +387,10 @@ pub fn run_why_waiting(
     b.begin_object()
     b.field_str("command", "why_waiting")
     b.field_str("status", result_status_name(status))
+    b.field_str("classification", evidence_class)
+    b.field_str("confidence", confidence)
+    b.field_bool("clock_drift_detected", clock_drift_detected)
+    b.field_bool("missing_owner_edge", missing_owner_edge)
     b.field_str("build_id", build_id)
     b.field_str("code_epoch", code_epoch)
     b.field_str("target_task_id", target_task_id)
@@ -375,6 +406,25 @@ pub fn run_why_waiting(
         ci += 1
     }
     b.end_array()
+    b.begin_field_array("evidence_refs")
+    let mut ri = 0
+    while ri < chain_fact_indices.len() {
+        let f = facts[chain_fact_indices.index_get(ri)]
+        b.begin_object()
+        b.field_str("kind", "wait_chain_record")
+        b.field_str("fact_id", f.fact_id)
+        b.field_str("build_id", build_id)
+        b.field_str("waiter_id", f.waiter_id)
+        b.field_str("target_resource_id", f.target_resource_id)
+        b.field_str("owner_id", f.owner_id)
+        b.field_str("wait_category", f.wait_category)
+        b.field_i64("worker_id", f.worker_id)
+        b.field_i64("worker_pid", f.worker_pid)
+        b.field_i64("since_mono_ns", f.since_mono_ns)
+        b.end_object()
+        ri += 1
+    }
+    b.end_array()
     b.end_object()
     let summary_json = b.finish()
 
@@ -382,6 +432,12 @@ pub fn run_why_waiting(
     let mut missing = Vec[String].new()
     if hops == 0 {
         missing.push("no_observed_wait_edge_for_target")
+    }
+    if clock_drift_detected {
+        missing.push("clock_timestamp_drift_detected")
+    }
+    if missing_owner_edge {
+        missing.push("missing_owner_or_wakeup_edge")
     }
     let mut drops = Vec[DroppedRange].new()
     let mut di = 0
@@ -420,6 +476,7 @@ pub fn run_why_waiting(
     let env_json = encode_result_envelope_json(move env)
     visited.drop()
     chain_fact_ids.drop()
+    chain_fact_indices.drop()
     return WhyWaitingDiagReport {
         status: status,
         error_code: "",
@@ -1172,6 +1229,90 @@ pub fn compute_obs_diff(
         quiescence_p95_delta_us: d_quiesce,
         diff_json: json_out,
     }
+}
+
+/// Version-guarded `kova obs diff` (KOV-1888): refuses and forbids emitting
+/// deterministic numeric deltas when schema versions or build contracts are incompatible.
+@io
+pub fn compute_obs_diff_versioned(
+    perm: ObsPermissionLevel,
+    tier: ObsBuildTier,
+    intensity: ObsOnlineIntensity,
+    stable: BehaviorFingerprint,
+    canary: BehaviorFingerprint,
+    stable_schema_version: i64,
+    canary_schema_version: i64,
+    require_same_build: bool,
+    thresholds: ObsDiffThresholds,
+) -> ObsDiffReport {
+    let dec = check_obs_permission(perm, tier, intensity, ObsOperationKind.ObsDiff)
+    if !dec.allowed {
+        return ObsDiffReport {
+            status: ResultStatus.Denied,
+            error_code: dec.error_code,
+            has_regression: false,
+            alloc_regression: false,
+            suspend_count_regression: false,
+            implicit_copy_regression: false,
+            quiescence_regression: false,
+            alloc_bytes_delta: 0,
+            suspends_delta: 0,
+            implicit_copies_delta: 0,
+            quiescence_p95_delta_us: 0,
+            diff_json: "",
+        }
+    }
+
+    let mut incompat_code = ""
+    if stable_schema_version <= 0 || canary_schema_version <= 0 || stable_schema_version != canary_schema_version {
+        incompat_code = "INCOMPATIBLE_SCHEMA_VERSION"
+    } else if byte_len(stable.build_id) == 0 || byte_len(canary.build_id) == 0 {
+        incompat_code = "MISSING_BUILD_ID"
+    } else if require_same_build && stable.build_id != canary.build_id {
+        incompat_code = "INCOMPATIBLE_BUILD_VERSION"
+    }
+
+    if byte_len(incompat_code) > 0 {
+        let mut b = JsonBuilder.new()
+        b.begin_object()
+        b.field_str("schema", "kova.obs-diff.v2")
+        b.field_str("command", "kova obs diff")
+        b.field_bool("compatible", false)
+        b.field_bool("refused", true)
+        b.field_bool("numeric_delta_emitted", false)
+        b.field_str("verdict", "incompatible_refused")
+        b.field_str("error_code", incompat_code)
+        b.field_str("classification", "incompatible")
+        b.field_str("confidence", "none")
+        b.field_null("delta")
+        b.begin_field_object("stable")
+        b.field_str("build_id", stable.build_id)
+        b.field_str("code_epoch", stable.code_epoch)
+        b.field_i64("schema_version", stable_schema_version)
+        b.end_object()
+        b.begin_field_object("canary")
+        b.field_str("build_id", canary.build_id)
+        b.field_str("code_epoch", canary.code_epoch)
+        b.field_i64("schema_version", canary_schema_version)
+        b.end_object()
+        b.end_object()
+        return ObsDiffReport {
+            status: ResultStatus.Unsupported,
+            error_code: incompat_code,
+            has_regression: false,
+            alloc_regression: false,
+            suspend_count_regression: false,
+            implicit_copy_regression: false,
+            quiescence_regression: false,
+            alloc_bytes_delta: 0,
+            suspends_delta: 0,
+            implicit_copies_delta: 0,
+            quiescence_p95_delta_us: 0,
+            diff_json: b.finish(),
+        }
+    }
+
+    return compute_obs_diff(perm, tier, intensity, stable, canary, thresholds)
 }
 
 // ============================================================================

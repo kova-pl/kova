@@ -265,6 +265,8 @@ int32_t keel_vthread_spawn_stackless_frame(int64_t manager, keel_sl_init_fn_t in
 int32_t keel_vscope_spawn_stackless(int64_t scope, keel_sl_init_fn_t init_fn, void* arg, void* out);
 keel_coro_frame_hdr_t* keel_sl_vthread_join_init(keel_task_ctx_t* ctx, int64_t manager, int64_t deadline_ns,
                                                  int32_t* out);
+keel_coro_frame_hdr_t* keel_sl_vthread_join_cleanup_init(keel_task_ctx_t* ctx, int64_t manager,
+                                                         int64_t deadline_ns, int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_vscope_join_init(keel_task_ctx_t* ctx, int64_t scope, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_vsupervisor_drain_init(keel_task_ctx_t* ctx, int64_t supervisor, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_offload_run_init(keel_task_ctx_t* ctx, void* pool,
