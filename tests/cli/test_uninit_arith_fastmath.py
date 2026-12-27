@@ -599,12 +599,21 @@ fn main() -> i64 {
         cases = (
             ("built-ins", "", valid_prefix, False),
             ("declared custom", declared, "@audit_tag(note: \"ok\")\n", False),
+            ("qualified custom", "import provider.{audit_tag}\n", "@provider.audit_tag(note: \"ok\")\n", False),
             ("unknown custom control", "", "@audit_tag(note: \"ok\")\n", True),
             ("unknown name control", "", "@fast_math_helper\n", True),
             ("qualified control", "", "@custom.fast_math\n", True),
         )
         for name, declarations, annotation, unknown in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="kov2040-other-ann-") as directory:
+                if name == "qualified custom":
+                    provider = Path(directory) / "provider"
+                    provider.mkdir()
+                    (provider / "lib.kova").write_text(
+                        "package provider\n"
+                        "@annotation(targets: [.fn])\n"
+                        "pub struct audit_tag { pub note: String = \"\" }\n"
+                        "pub fn identity() -> i64 { return 1 }\n", encoding="utf-8")
                 entry = Path(directory) / "main.kova"
                 entry.write_text(
                     declarations + valid_prefix + annotation + "fn f() -> i64 { return 1 }\n"
@@ -634,7 +643,7 @@ fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
         with tempfile.TemporaryDirectory(prefix="kov2040-inline-") as directory:
             entry = Path(directory) / "main.kova"
             entry.write_text(source, encoding="utf-8")
-            for opt in ("--opt=0", "--opt=2", "--release"):
+            for opt in ("--opt=0", "--opt=2", "--opt=3", "--release"):
                 with self.subTest(opt=opt):
                     ir_dir = Path(directory) / ("ir" + opt.removeprefix("--"))
                     result = subprocess.run(
