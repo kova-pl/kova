@@ -135,10 +135,10 @@ class DomainQuery(unittest.TestCase):
         self.assertNotIn("construction", legacy["results"][0])
 
         index = self.root / "target/.kova/workspace_query.index"
-        previous = index.read_bytes().replace(b"query-v3-workspace-construction-1-", b"query-v3-workspace-", 1)
+        previous = index.read_bytes().replace(b"query-v3-workspace-construction-2-", b"query-v3-workspace-construction-1-", 1)
         index.write_bytes(previous)
         self.assertEqual(self.query("Percentage", *args)["results"][0]["construction"], old_construction)
-        self.assertIn(b"query-v3-workspace-construction-1-", index.read_bytes())
+        self.assertIn(b"query-v3-workspace-construction-2-", index.read_bytes())
         index.write_bytes(index.read_bytes()[:-1])
         self.assertEqual(self.query("Percentage", *args)["results"][0]["construction"], old_construction)
 
@@ -148,6 +148,122 @@ class DomainQuery(unittest.TestCase):
         self.assertEqual(refreshed["recommended_constructor"], "unknown")
         self.assertEqual(refreshed["checked_constructors"], [])
         self.assertIn("public_constructor", refreshed["coverage_gaps"])
+
+    def test_compact_query_keeps_row_when_construction_exceeds_budget(self):
+        fields = "".join(f"    pub default_field_{i:03}: i64 = 0,\n" for i in range(240))
+        self.provider.write_text(PROVIDER + f"\npub struct WideDefaults {{\n{fields}}}\n", encoding="utf-8")
+
+        payload = self.query("WideDefaults", "--workspace", "--schema=3")
+        self.assertEqual(payload["schema_version"], 3)
+        row, = payload["results"]
+        self.assertEqual(row["symbol"], "app.domain.WideDefaults")
+        self.assertEqual(row["signature"], "pub struct WideDefaults")
+        self.assertNotIn("construction", row)
+        complete = self.query("WideDefaults", "--workspace", "--semantic")
+        self.assertEqual(len(complete["construction"]["defaults"]), 240)
+
+    def test_nested_private_constructor_error_is_redacted(self):
+        self.provider.write_text(PROVIDER + """
+enum HiddenError { Rejected }
+pub struct ErrWrap[T] { value: T }
+pub struct Wrapped { value: i64 }
+impl Wrapped {
+    pub fn try_new(value: i64) -> Result[Wrapped, ErrWrap[Option[HiddenError]]] {
+        if value < 0 { return Err(ErrWrap[Option[HiddenError]] { value: Some(HiddenError.Rejected) }) }
+        return Ok(Wrapped { value: value })
+    }
+}
+pub struct PublicWrapped { value: i64 }
+impl PublicWrapped {
+    pub fn try_new(value: i64) -> Result[PublicWrapped, ErrWrap[Option[DomainError]]] {
+        if value < 0 { return Err(ErrWrap[Option[DomainError]] { value: Some(DomainError.Invalid) }) }
+        return Ok(PublicWrapped { value: value })
+    }
+}
+""", encoding="utf-8")
+        for args in (("--file", str(self.consumer)), ("--workspace", "--semantic"), ("--workspace", "--schema=3")):
+            with self.subTest(args=args):
+                for name, expected in (("Wrapped", "unknown"), ("PublicWrapped", "ErrWrap[Option[DomainError]]")):
+                    row, = self.query(name, *args)["results"]
+                    construction = row["construction"]
+                    self.assertEqual(construction["error_type"], expected)
+                    self.assertEqual(construction["checked_constructors"][0]["error_type"], expected)
+                    self.assertNotIn("HiddenError", json.dumps(row))
+
+        owner_view = self.query("Wrapped", "--file", str(self.provider))["construction"]
+        self.assertEqual(owner_view["error_type"], "ErrWrap[Option[HiddenError]]")
+
+    def test_public_invariants_survive_public_query_views(self):
+        self.provider.write_text(PROVIDER + """
+pub const COUNT_MIN: i64 = 0
+const HIDDEN_LIMIT: i64 = 5
+type HiddenCount = i64
+@pure
+@no_suspend
+pub fn public_check(value: i64) -> bool { return value >= 0 }
+
+@invariant(self.count >= 0)
+@invariant(public_check(count) && self.count >= COUNT_MIN)
+@invariant(self.internal >= 0)
+@invariant(private_predicate(self.count))
+@invariant(self.count <= HIDDEN_LIMIT)
+@invariant(builtin.size_of[HiddenCount]() > 0)
+pub struct Counter { pub count: i64, internal: i64 }
+impl Counter {
+    pub fn read(self) -> i64 { return self.count }
+}
+""", encoding="utf-8")
+        expected = ["self.count >= 0", "public_check(count) && self.count >= COUNT_MIN"]
+        for args in (("--file", str(self.consumer)), ("--workspace", "--semantic")):
+            for symbol in ("Counter", "Counter.read"):
+                with self.subTest(args=args, symbol=symbol):
+                    row, = self.query(symbol, *args)["results"]
+                    self.assertEqual(row["contracts"]["public_guarantees"]["invariants"], expected)
+                    serialized = json.dumps(row)
+                    for private in ("self.internal", "private_predicate", "HIDDEN_LIMIT", "HiddenCount"):
+                        self.assertNotIn(private, serialized)
+
+        local = self.query("Counter", "--file", str(self.provider))["contracts"]["invariants"]
+        self.assertEqual(len(local), 6)
+
+    def test_each_trusted_premise_has_a_location(self):
+        source = PROVIDER + """
+pub struct Audited { value: i64 }
+impl Audited {
+    @trusted_premise(value >= 0, "header")
+    pub fn new(value: i64) -> Audited {
+        unsafe {
+            @trusted_premise(value < 100, "first body premise")
+            @trusted_premise(value != 42, "second body premise")
+        }
+        return Audited { value: value }
+    }
+    pub fn from_value(value: i64) -> Audited {
+        unsafe {
+            @trusted_premise(value >= 0, "third body premise")
+            @trusted_premise(value < 100, "fourth body premise")
+        }
+        return Audited { value: value }
+    }
+}
+"""
+        self.provider.write_text(source, encoding="utf-8")
+        auditors = {
+            "app.domain.Audited.new": ("header", "first body premise", "second body premise"),
+            "app.domain.Audited.from_value": ("third body premise", "fourth body premise"),
+        }
+        for args in (("--file", str(self.consumer)), ("--workspace", "--semantic")):
+            with self.subTest(args=args):
+                construction = self.query("Audited", *args)["construction"]
+                promises = construction["trusted_promises"]
+                self.assertEqual(len(promises), 5)
+                self.assertEqual(construction["recommended_constructor"], "unknown")
+                for symbol, labels in auditors.items():
+                    sites = [p["location"] for p in promises if p["symbol"] == symbol]
+                    self.assertTrue(all(s["file"].endswith("src/domain/lib.kova") for s in sites))
+                    self.assertCountEqual(
+                        [source.splitlines()[s["line"] - 1].split('"')[1] for s in sites], labels,
+                    )
 
     def test_cross_package_private_constructor_is_not_recommended(self):
         for args in (("--file", str(self.consumer)), ("--workspace", "--semantic")):

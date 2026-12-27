@@ -1587,7 +1587,7 @@ fn qv3_build_func_match(
             reqs.push(c.source_text)
         } else if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == f.def_id {
             enss.push(c.source_text)
-        } else if c.kind == HIR_CONTRACT_INVARIANT && include_private {
+        } else if c.kind == HIR_CONTRACT_INVARIANT && (include_private || c.public_source) {
             if let Some(otd) = owner_td_opt {
                 if c.owner_id == otd.def_id {
                     invs.push(c.source_text)
@@ -1832,24 +1832,31 @@ fn qv3_emit_type_construction(
         }
         // Statement premises live in HIR statements, separate from function
         // annotations. Associate them with the source span of the factory.
-        if !trusted && f.body_id != HIR_NONE {
+        if f.body_id != HIR_NONE {
+            let mut statement_spans = Vec[AstSpan].with_capacity(0)
             for stmt in hir.stmts {
                 if stmt.kind != HIR_STMT_TRUSTED_PREMISE || !qv3_span_within(stmt.span, f.span) { continue }
                 trusted = true
+                // Instantiated bodies can carry the same source statement.
+                let mut seen = false
+                for span in statement_spans.as_slice() {
+                    if qv3_span_eq(span, stmt.span) { seen = true; break }
+                }
+                if seen { continue }
+                statement_spans.push(stmt.span)
                 promises.push(Qv3ConstructionSite {
                     symbol: symbol, error_type: "", origin: "trusted_premise",
                     visibility: visibility, span: hir.resolve_synthetic_origin(stmt.span),
                 })
-                break
             }
         }
         if (is_result && name != "try_new") || (!is_result && name != "new") { continue }
         let error_type = if is_result {
-            let mut visible = true
-            if let Some(error) = qv3_base_typedef(hir, ret.second) {
-                visible = include_private || error.is_pub
+            if include_private || hir_type_is_public(hir, ret.second, 0) {
+                lsp_format_hir_type(hir.pool, ret.second, qv3_pkg_name(hir))
+            } else {
+                "unknown"
             }
-            if visible { lsp_format_hir_type(hir.pool, ret.second, qv3_pkg_name(hir)) } else { "unknown" }
         } else { "none" }
         let site = Qv3ConstructionSite {
             symbol: symbol, error_type: error_type, visibility: visibility,
@@ -2001,7 +2008,7 @@ fn qv3_build_type_match(
         let c = hir.contracts.index_get(ci)
         if c.kind == HIR_CONTRACT_INVARIANT && c.owner_id == td.def_id {
             invariant_count += 1
-            if include_private { invs.push(c.source_text) }
+            if include_private || c.public_source { invs.push(c.source_text) }
         }
         ci += 1
     }

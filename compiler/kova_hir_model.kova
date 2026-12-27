@@ -524,6 +524,7 @@ pub struct HirContract {
     pub span: AstSpan,
     pub source_text: String,
     pub reason: String,
+    pub public_source: bool = false, // Source with only public declaration references.
 }
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
@@ -1237,6 +1238,36 @@ impl TypedHir {
         if lid == HIR_NONE { return false }
         return self.attributes.contains("$ghost_local$" + self.module.pkg_name + "$" + hir_fmt_u32(lid))
     }
+}
+
+// Inspect the types that appear in a signature. A public nominal type can
+// still keep its fields and representation private.
+pub fn hir_type_is_public(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 64 || hir_i64(tid) >= hir.pool.types.len() || hir.pool.is_error_or_unknown(tid) {
+        return false
+    }
+    let r = hir.pool.type_row(tid)
+    let k = r.kind
+    if k == HIR_TY_DYN {
+        return hir_i64(r.def_id) < hir.traits.len() && hir.traits.index_get(hir_i64(r.def_id)).is_pub
+    }
+    if k == HIR_TY_STRUCT || k == HIR_TY_ENUM || k == HIR_TY_TRAIT {
+        if hir_i64(r.def_id) >= hir.types.len() || !hir.types.index_get(hir_i64(r.def_id)).is_pub {
+            return false
+        }
+    }
+    if k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF || k == HIR_TY_SLICE ||
+       k == HIR_TY_SLICE_MUT || k == HIR_TY_ARRAY || k == HIR_TY_OPT || k == HIR_TY_MAYBE_UNINIT ||
+       k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ || k == HIR_TY_FNPTR || k == HIR_TY_CLOSURE {
+        if !hir_type_is_public(hir, r.first, depth + 1) { return false }
+    }
+    if k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ || (k == HIR_TY_PARAM && r.tag_bits == 1) {
+        if !hir_type_is_public(hir, r.second, depth + 1) { return false }
+    }
+    for i in 0..hir_i64(r.extra_len) {
+        if !hir_type_is_public(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) { return false }
+    }
+    return k != HIR_TY_INVALID
 }
 
 pub fn hir_type_contains_ghost(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
