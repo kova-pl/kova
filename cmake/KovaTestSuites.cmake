@@ -1427,6 +1427,20 @@ set_tests_properties(kova_kov2137_object_copy_ownership PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
 
+add_test(NAME kova_kov2138_copy_capability
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2138_copy_capability.py)
+set_tests_properties(kova_kov2138_copy_capability PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov2139_explicit_clone
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2139_explicit_clone.py)
+set_tests_properties(kova_kov2139_explicit_clone PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
 # KOV-1990 bounded comptime/generic specialization budget: fixtures + benchmark evidence only.
 # The suite drives KOVA_MONO_MAX_SPECS itself; the LLVM SDK is put on PATH only if present.
 add_test(NAME kova_kov1990_bounded_comptime_budget
@@ -1546,6 +1560,28 @@ set_tests_properties(kova_driver_inspect_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
     TIMEOUT 600)
 
+add_test(NAME kova_kov1588_implementation_task
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov1588_implementation_task.py)
+set_tests_properties(kova_kov1588_implementation_task PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov2023_blocking_vs_suspend_protocol
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2023_blocking_vs_suspend_protocol.py)
+set_tests_properties(kova_kov2023_blocking_vs_suspend_protocol PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
+keel_source_path(_kova_call_protocol_classifier_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/call_protocol_classifier_test")
+add_test(NAME kova_call_protocol_classifier_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_call_protocol_classifier_test}" --opt=0)
+set_tests_properties(kova_call_protocol_classifier_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 add_test(NAME kova_obs_profile_cli_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_obs_profile.py)
 set_tests_properties(kova_obs_profile_cli_tests PROPERTIES
@@ -1626,6 +1662,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
         kova_official_offline_pkg_discovery_kov1826
+        kova_kov2138_copy_capability
+        kova_kov2139_explicit_clone
         kova_kov1990_bounded_comptime_budget
         kova_kov1981_first_party_newtype_derive_pilot
         kova_kov1791_1792_borrow_drop_runtime
@@ -1641,6 +1679,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_workspace_api_index_recipes_tests
         kova_substitutability_semantic_diff_tests
         kova_driver_inspect_tests
+        kova_kov1588_implementation_task
+        kova_kov2023_blocking_vs_suspend_protocol
+        kova_call_protocol_classifier_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
         kova_cgu_shard_direct_fallback
@@ -1674,6 +1715,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_p1_66_joint_acceptance
         kova_incident_bundle
         kova_incident_bundle_persist
+        kova_replay_capsule
         kova_incident_consumer_adapter
         kova_cgu_partition
         kova_link_action_input
