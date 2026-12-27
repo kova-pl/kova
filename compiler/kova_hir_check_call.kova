@@ -32,11 +32,15 @@ fn builtin_align_up(value: i64, align: i64) -> i64 {
 }
 
 fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: i64) -> (i64, i64) {
+    return builtin_layout_of_target(hir, ctx.target, tid, depth)
+}
+
+pub fn builtin_layout_of_target(hir: TypedHir, target: HirTargetLayout, tid: TypeId, depth: i64) -> (i64, i64) {
     if depth > 64 { return (0, 0) }
     if hir.pool.is_error_or_unknown(tid) { return (0, 1) }
     let row = hir.pool.type_row(tid)
-    let ptr_size = builtin.to[i64](ctx.target.ptr_size)
-    let ptr_align = builtin.to[i64](ctx.target.ptr_align)
+    let ptr_size = builtin.to[i64](target.ptr_size)
+    let ptr_align = builtin.to[i64](target.ptr_align)
     if row.kind == HIR_TY_VOID { return (0, 1) }
     if row.kind == HIR_TY_BOOL || row.kind == HIR_TY_I8 || row.kind == HIR_TY_U8 { return (1, 1) }
     if row.kind == HIR_TY_I16 || row.kind == HIR_TY_U16 { return (2, 2) }
@@ -53,7 +57,7 @@ fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: 
         return (ptr_size, ptr_align)
     }
     if row.kind == HIR_TY_ARRAY {
-        let (es, ea) = builtin_layout_of(hir, ctx, row.first, depth + 1)
+        let (es, ea) = builtin_layout_of_target(hir, target, row.first, depth + 1)
         if ea <= 0 { return (0, 0) }
         return (es * builtin.to[i64](row.second), ea)
     }
@@ -62,7 +66,7 @@ fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: 
         let mut max_align: i64 = if row.align > 0 { builtin.to[i64](row.align) } else { 1 }
         let mut i: i64 = 0
         while i < hir_i64(row.extra_len) {
-            let (es, ea) = builtin_layout_of(hir, ctx, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1)
+            let (es, ea) = builtin_layout_of_target(hir, target, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1)
             if ea <= 0 { return (0, 0) }
             size = builtin_align_up(size, ea) + es
             if ea > max_align { max_align = ea }
@@ -71,22 +75,22 @@ fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: 
         return (builtin_align_up(size, max_align), max_align)
     }
     if row.kind == HIR_TY_MAYBE_UNINIT {
-        return builtin_layout_of(hir, ctx, row.first, depth + 1)
+        return builtin_layout_of_target(hir, target, row.first, depth + 1)
     }
     if row.kind == HIR_TY_OPT {
         let inner = hir.pool.type_row(row.first)
         if inner.kind == HIR_TY_REF || inner.kind == HIR_TY_DYN {
-            return builtin_layout_of(hir, ctx, row.first, depth + 1)
+            return builtin_layout_of_target(hir, target, row.first, depth + 1)
         }
-        let (ps0, pa0) = builtin_layout_of(hir, ctx, row.first, depth + 1)
+        let (ps0, pa0) = builtin_layout_of_target(hir, target, row.first, depth + 1)
         if pa0 <= 0 { return (0, 0) }
         let ps = if ps0 == 0 { 1 } else { ps0 }
         let size = builtin_align_up(1, pa0) + ps
         return (builtin_align_up(size, pa0), pa0)
     }
     if row.kind == HIR_TY_RES {
-        let (oks0, oka) = builtin_layout_of(hir, ctx, row.first, depth + 1)
-        let (ers0, era) = builtin_layout_of(hir, ctx, row.second, depth + 1)
+        let (oks0, oka) = builtin_layout_of_target(hir, target, row.first, depth + 1)
+        let (ers0, era) = builtin_layout_of_target(hir, target, row.second, depth + 1)
         if oka <= 0 || era <= 0 { return (0, 0) }
         let oks = if oks0 == 0 { 1 } else { oks0 }
         let ers = if ers0 == 0 { 1 } else { ers0 }
@@ -99,7 +103,7 @@ fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: 
         let mut payload_size: i64 = 40
         let mut i: i64 = 0
         while i < hir_i64(row.extra_len) {
-            let (ps, pa) = builtin_layout_of(hir, ctx, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1)
+            let (ps, pa) = builtin_layout_of_target(hir, target, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1)
             if pa <= 0 { return (0, 0) }
             if ps > payload_size { payload_size = ps }
             i += 1
@@ -117,7 +121,7 @@ fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: 
             let mut variant_size: i64 = 0
             let mut pi: i64 = 0
             while pi < hir_i64(vd.payload_len) {
-                let (ps, pa) = builtin_layout_of(hir, ctx, hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi), depth + 1)
+                let (ps, pa) = builtin_layout_of_target(hir, target, hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi), depth + 1)
                 if pa <= 0 { return (0, 0) }
                 variant_size += if ps < 8 { 8 } else { builtin_align_up(ps, 8) }
                 pi += 1
@@ -134,7 +138,7 @@ fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: 
         if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() {
             return (0, if row.align > 0 { builtin.to[i64](row.align) } else { 1 })
         }
-        let layout = builtin_struct_layout(hir, ctx, tid, hir.types.index_get(hir_i64(def_id)), depth, -1)
+        let layout = builtin_struct_layout_target(hir, target, tid, hir.types.index_get(hir_i64(def_id)), depth, -1)
         return (layout.0, layout.1)
     }
     return (0, 0)
@@ -150,6 +154,11 @@ struct BuiltinFieldLayout {
 // Keep declaration indices intact for field lookup and generic substitution.
 fn builtin_struct_layout(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, td: HirTypeDef,
                          depth: i64, wanted: i64) -> (i64, i64, i64, TypeId) {
+    return builtin_struct_layout_target(hir, ctx.target, tid, td, depth, wanted)
+}
+
+fn builtin_struct_layout_target(hir: TypedHir, target: HirTargetLayout, tid: TypeId, td: HirTypeDef,
+                                depth: i64, wanted: i64) -> (i64, i64, i64, TypeId) {
     let row = hir.pool.type_row(tid)
     let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
     defer args.destroy()
@@ -166,7 +175,7 @@ fn builtin_struct_layout(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, td:
     for i in 0..hir_i64(td.field_len) {
         let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
         let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
-        let (fs, natural) = builtin_layout_of(hir, ctx, fty, depth + 1)
+        let (fs, natural) = builtin_layout_of_target(hir, target, fty, depth + 1)
         if natural <= 0 { return (0, 0, 0, HIR_NONE) }
         let mut fa = if packed && !transparent { 1 } else { natural }
         if !transparent && hir_i64(fd.align) > fa { fa = hir_i64(fd.align) }

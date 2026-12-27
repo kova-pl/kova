@@ -16,6 +16,13 @@ enum {
     KEEL_STR_TAG_ISLAND = 0x80,
     KEEL_STR_TAG_MASK = 0xc0,
     KEEL_STR_INLINE_CAP = 23,
+    KEEL_STR_VIEW_UNTERMINATED = 0x01,
+    KEEL_STR_SLICE_OK = 0,
+    KEEL_STR_SLICE_OUT_OF_RANGE = 1,
+    KEEL_STR_SLICE_INVALID_BOUNDARY = 2,
+    KEEL_CSTR_OK = 0,
+    KEEL_CSTR_EMBEDDED_NUL = 1,
+    KEEL_CSTR_OOM = 2,
 };
 
 typedef struct {
@@ -51,6 +58,9 @@ typedef keel_str_t keel_german_bytes_t;
 
 bool keel_utf8_validate(const uint8_t* data, size_t len);
 keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok);
+/* Borrow a validated UTF-8 byte span without assuming a trailing NUL terminator.
+ * Uses the borrowed non-static view tag (owner_island == NULL) so evacuation copies it out. */
+keel_str_t keel_str_from_view(const uint8_t* data, size_t len, bool* ok);
 /* lit must name valid UTF-8 with static lifetime. */
 keel_str_t keel_str_from_static(const char* lit, size_t len);
 /* NULL selects the process arena. Exhaustion traps. */
@@ -62,9 +72,12 @@ size_t keel_str_len(keel_str_t s);
 const uint8_t* keel_str_data(const keel_str_t* s);
 keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, bool* ok);
 bool keel_str_eq(keel_str_t a, keel_str_t b);
+int32_t keel_str_cmp(keel_str_t a, keel_str_t b);
+uint64_t keel_str_hash(keel_str_t s, uint64_t seed);
 bool keel_str_is_sso(keel_str_t s);
 bool keel_str_is_static(keel_str_t s);
 bool keel_str_is_island(keel_str_t s);
+bool keel_str_value_is_terminated(const keel_str_t* s);
 
 /* Compiler entry points use explicit addresses on every target. */
 /* Copy non-overlapping byte spans. Zero length permits null pointers. */
@@ -83,12 +96,19 @@ void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
 int64_t keel_str_value_byte_len(const keel_str_t* s);
 int64_t keel_str_value_byte_at(const keel_str_t* s, int64_t index);
 void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end);
+int32_t keel_str_value_slice_checked(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end);
 bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b);
+int32_t keel_str_value_cmp(const keel_str_t* a, const keel_str_t* b);
+uint64_t keel_str_value_hash(const keel_str_t* s, uint64_t seed);
+bool keel_str_value_has_nul(const keel_str_t* s);
 /* Borrow a C result for the lifetime promised by its FFI function. A null
  * owner distinguishes this view from storage allocated in a Keel island. */
 void keel_str_value_borrow_cstr(keel_str_t* out, const char* s);
 /* The scratch buffer must outlive the foreign call. */
 const char* keel_str_value_cstr(const keel_str_t* s, char scratch[24]);
+/* Checked FFI C-string adaptation: rejects embedded NUL with KEEL_CSTR_EMBEDDED_NUL
+ * and materializes non-NUL-terminated views instead of returning raw pointers. */
+const char* keel_str_value_try_cstr(const keel_str_t* s, char scratch[24], int32_t* status_out);
 /* Address-taking FFI can hold the pointer beyond a single call. */
 const char* keel_str_value_address(const keel_str_t* s);
 
@@ -185,6 +205,9 @@ int64_t keel_json_scan_unescaped(int64_t address, int64_t len);
  * Return -1 at EOF or -2 for invalid content. */
 int64_t keel_json_scan_string_run(int64_t address, int64_t size, int64_t pos);
 void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n);
+int64_t keel_buf_push_text_value(int64_t h, const keel_str_t* s);
+void keel_buf_view_text(keel_str_t* out, int64_t h);
+bool keel_buf_snapshot_text(keel_str_t* out, int64_t h);
 size_t keel_buf_byte_len(int64_t h);
 void keel_json_push_integer(int64_t h, uint64_t bits, bool negative);
 void keel_buf_push_i64(int64_t h, int64_t v);
