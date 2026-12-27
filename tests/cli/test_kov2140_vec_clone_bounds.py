@@ -29,6 +29,7 @@ fn require_copy[T: Copy](x: T) {}
 fn fail(slot: []Guard) -> Result[Guard, CollectionErrorKind] {
     return Err(CollectionErrorKind.IndexOutOfRange)
 }
+fn transform(x: Guard) -> Guard { return Guard { id: x.id } }
 fn pred(x: Guard) -> bool { return true }
 fn project(x: Guard) -> i64 { return x.id }
 fn add(a: i64, x: Guard) -> i64 { return a + x.id }
@@ -82,9 +83,10 @@ class VecBounds(unittest.TestCase):
                  "v.extend_from_slice(other.as_slice())", "v.extend_from_within(0, 0)",
                  "v.get_copy(0)", "v.get_or(0, g)", "v.index_get(0)", "v.iter_get(0)",
                  "b.get(0)", "b.iter_get(0)", "v.filter(pred)", "v.map[i64](project)",
-                 "v.fold[i64](0, add)", "v.dedup_by(same)")
-        for kind in ("Guard", "Tracked"):
-            for expr in cases if kind == "Guard" else cases[:9]:
+                 "v.fold[i64](0, add)", "v.dedup_by(same)",
+                 "v.for_each_range_mut(0, 0, transform)")
+        for kind, expressions in (("Guard", cases), ("Tracked", cases[:9])):
+            for expr in expressions:
                 with self.subTest(kind=kind, expr=expr):
                     self.reject("""fn bad() {
     let mut v = Vec[Guard].new()
@@ -92,7 +94,7 @@ class VecBounds(unittest.TestCase):
     let b = BoundedVec[Guard].new(0)
     let g = Guard { id: 1 }
     let _ = EXPR
-}""".replace("EXPR", expr).replace("Guard", kind), "E0210.*Copy")
+}""".replace("EXPR", expr).replace("Guard", kind), "E0210.*`Copy`")
 
     def test_generic_bounds(self):
         for cached in (False, True):
@@ -101,11 +103,11 @@ class VecBounds(unittest.TestCase):
                             "E0913.*Clone", cached)
                 for bound in ("Clone", "BitwiseCopy", "NoDrop"):
                     self.reject(f"fn bad[T: {bound}](v: Vec[T]) {{ let _ = v.get_copy(0) }}",
-                                "E0913.*Copy", cached)
+                                "E0913.*`Copy`", cached)
 
     def test_owner_transfer(self):
         for value in ("Vec[i64].new()", "BoundedVec[i64].new(0)"):
-            self.reject(f"fn bad() {{ require_copy({value}) }}", "E0210.*Copy")
+            self.reject(f"fn bad() {{ require_copy({value}) }}", "E0210.*`Copy`")
         self.reject("fn bad() { let v = Vec[i64].new(); let w = move v; let _ = v.len() }",
                     "E0208.*moved")
         self.reject("""fn bad() {
