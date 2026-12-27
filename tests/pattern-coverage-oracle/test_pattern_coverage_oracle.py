@@ -28,6 +28,32 @@ def compiler() -> Path:
     raise unittest.SkipTest("set KOVA_BIN to the prebuilt kova binary")
 
 
+def committed_bytes(path: Path) -> bytes | None:
+    try:
+        relative = path.resolve().relative_to(ROOT)
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "blob",
+             f"HEAD:{relative.as_posix()}"],
+            capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def autocrlf_checkout() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "config", "--bool", "core.autocrlf"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() in {"true", "input"}
+
+
 class PatternCoverageOracleTest(unittest.TestCase):
     maxDiff = None
 
@@ -238,14 +264,20 @@ class PatternCoverageOracleTest(unittest.TestCase):
     def test_files_are_lf_and_have_no_conflict_markers(self) -> None:
         paths = [HERE / "oracle.py", HERE / "test_pattern_coverage_oracle.py",
                  CORPUS, MUTATIONS, REDUCERS]
-        start_marker = "<" * 7
-        end_marker = ">" * 7
-        markers = (start_marker.encode("utf8"), end_marker.encode("utf8"))
+        markers = tuple(marker * 7 for marker in (b"<", b"=", b">"))
         for path in paths:
-            data = path.read_bytes()
-            self.assertNotIn(b"\r", data, path)
-            for marker in markers:
-                self.assertNotIn(marker, data, path)
+            working = path.read_bytes()
+            committed = committed_bytes(path)
+            lf_data = committed if committed is not None else working
+            if committed is None and autocrlf_checkout():
+                lf_data = None
+            if lf_data is not None:
+                self.assertNotIn(b"\r", lf_data, path)
+            for data in (working, committed):
+                if data is None:
+                    continue
+                for marker in markers:
+                    self.assertNotIn(marker, data, path)
 
 
 if __name__ == "__main__":
