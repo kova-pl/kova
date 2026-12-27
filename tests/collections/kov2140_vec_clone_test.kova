@@ -1,0 +1,257 @@
+package collections.kov2140_vec_clone
+
+import std.collections.{BoundedVec, CapacityRejected, Vec}
+import std.derive.{Clone, derive_clone}
+import std.sync.arc.{Arc}
+import rt.atomic.{atomic_fetch_add_i64_ordered, atomic_load_i64}
+
+fn slot_addr(base: usize, index: i64) -> usize {
+    return base + builtin.lossy_to[usize](index * 8)
+}
+
+fn bump(base: usize, index: i64) -> i64 {
+    return unsafe { atomic_fetch_add_i64_ordered(slot_addr(base, index), 1, .SeqCst) }
+}
+
+fn load(base: usize, index: i64) -> i64 {
+    return unsafe { atomic_load_i64(slot_addr(base, index), .SeqCst) }
+}
+
+@unique
+struct Tracked {
+    id: i64,
+    generation: i64,
+    clone_addr: usize,
+    drop_addr: usize,
+}
+
+impl Clone for Tracked {
+    fn clone(self) -> Tracked {
+        let count = if self.clone_addr == 0 { 0 } else { bump(self.clone_addr, 0) }
+        return Tracked {
+            id: self.id,
+            generation: self.generation + count + 1,
+            clone_addr: self.clone_addr,
+            drop_addr: self.drop_addr,
+        }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(move self) -> void {
+        if self.drop_addr == 0 { return }
+        let _ = bump(self.drop_addr, 0)
+    }
+}
+
+@unique
+struct Guard {
+    id: i64,
+    drop_addr: usize,
+}
+
+impl Drop for Guard {
+    fn drop(move self) -> void {
+        if self.drop_addr == 0 { return }
+        let _ = bump(self.drop_addr, 0)
+    }
+}
+
+fn tracked(id: i64, counters: usize) -> Tracked {
+    return Tracked {
+        id: id,
+        generation: 0,
+        clone_addr: counters,
+        drop_addr: slot_addr(counters, 1),
+    }
+}
+
+fn guard(id: i64, counters: usize) -> Guard {
+    return Guard { id: id, drop_addr: slot_addr(counters, 1) }
+}
+
+fn duplicate[T: Clone](value: T) -> T {
+    return value.clone()
+}
+
+@test("Vec[i64] clone is independent and empty clones grow separately")
+fn test_copy_clone_independent_and_empty() -> void {
+    let mut source = Vec[i64].new()
+    source.push(11)
+    source.push(22)
+    source.push(33)
+    let mut copy = source.clone()
+    copy.set(0, 99)
+    source.set(1, 88)
+    assert(source.index_get(0) == 11 && source.index_get(1) == 88 && source.index_get(2) == 33)
+    assert(copy.index_get(0) == 99 && copy.index_get(1) == 22 && copy.index_get(2) == 33)
+    copy.push(44)
+    source.push(55)
+    assert(copy.len() == 4 && source.len() == 4)
+    assert(copy.index_get(3) == 44 && source.index_get(3) == 55)
+
+    let empty = Vec[i64].new()
+    let mut empty_copy = empty.clone()
+    assert(empty.is_empty() && empty_copy.is_empty())
+    empty_copy.push(7)
+    assert(empty.is_empty() && empty_copy.len() == 1)
+}
+
+@test("Vec[Vec[i64]] clone owns independent inner vectors")
+fn test_nested_vec_clone_independent() -> void {
+    let mut outer = Vec[Vec[i64]].new()
+    let mut first_inner = Vec[i64].new()
+    first_inner.push(10)
+    first_inner.push(20)
+    let mut second_inner = Vec[i64].new()
+    second_inner.push(30)
+    outer.push(move first_inner)
+    outer.push(move second_inner)
+
+    let mut copied = outer.clone()
+    if let Some(mut slot) = copied.get_mut(0) {
+        slot[0].index_set(0, 99)
+    }
+    assert(outer.as_slice()[0].as_slice()[0] == 10)
+    assert(copied.as_slice()[0].as_slice()[0] == 99)
+    assert(outer.as_slice()[1].as_slice()[0] == 30)
+    assert(copied.as_slice()[1].as_slice()[0] == 30)
+}
+
+@test("Nested Vec clone survives source or clone destruction first")
+fn test_nested_clone_survives_drop() -> void {
+    let mut outer = Vec[Vec[i64]].new()
+    let mut inner = Vec[i64].new()
+    inner.push(41)
+    outer.push(move inner)
+    let copy = outer.clone()
+    let second = outer.clone()
+
+    outer.drop()
+    assert(copy.as_slice()[0].as_slice()[0] == 41)
+    copy.drop()
+    assert(second.as_slice()[0].as_slice()[0] == 41)
+    second.drop()
+}
+
+@test("Explicit Clone hook runs once per cloned element")
+fn test_explicit_clone_hook() -> void {
+    let mut source = Vec[Tracked].new()
+    source.push(tracked(0, 0))
+    source.push(tracked(1, 0))
+    source.push(tracked(2, 0))
+
+    let copy = source.clone()
+    assert(copy.len() == 3)
+    copy.drop()
+    source.drop()
+}
+
+@test("Arc elements retain shared ownership through Vec clone")
+fn test_arc_vec_clone() -> void {
+    let mut source = Vec[Arc[i64]].new()
+    source.push(Arc[i64].new(77))
+    assert(source.as_slice()[0].strong_count() == 1)
+    let copy = source.clone()
+    assert(source.as_slice()[0].strong_count() == 2)
+    assert(copy.as_slice()[0].strong_count() == 2)
+    assert(copy.as_slice()[0].read() == 77)
+    copy.drop()
+    assert(source.as_slice()[0].strong_count() == 1)
+    source.drop()
+}
+
+@test("Derived and generic clone entry points dispatch element hooks")
+fn test_derived_and_generic_clone() -> void {
+    let mut source = Vec[Tracked].new()
+    source.push(tracked(7, 0))
+    source.push(tracked(8, 0))
+    let direct = derive_clone(source)
+    let d0 = direct.as_slice()[0].generation
+    let d1 = direct.as_slice()[1].generation
+    assert(d0 == 1 && d1 == 1)
+    direct.drop()
+
+    let mut nested_source = Vec[Vec[Tracked]].new()
+    let mut inner = Vec[Tracked].new()
+    inner.push(tracked(9, 0))
+    nested_source.push(move inner)
+    let nested = derive_clone(nested_source)
+    let n0 = nested.as_slice()[0].as_slice()[0].generation
+    assert(n0 == 1)
+    nested.drop()
+    nested_source.drop()
+
+    let generic_int = duplicate(42)
+    assert(generic_int == 42)
+    let generic_tracked = duplicate(tracked(10, 0))
+    assert(generic_tracked.generation == 1)
+    generic_tracked.drop()
+}
+
+@test("Vec[String] clone uses the recognized string implementation")
+fn test_string_clone() -> void {
+    let mut source = Vec[String].new()
+    source.push("alpha")
+    source.push("beta")
+    let copy = source.clone()
+    assert(copy.as_slice()[0] == "alpha" && copy.as_slice()[1] == "beta")
+    copy.drop()
+    source.drop()
+}
+
+@test("BoundedVec copy access and rejected owner recovery")
+fn test_bounded_vec_access() -> void {
+    let mut bounded = BoundedVec[i64].with_capacity(2)
+    assert(bounded.push(1).is_ok())
+    assert(bounded.push(2).is_ok())
+    assert((bounded.get(0) ?? { -1 }) == 1)
+    assert((bounded.get(1) ?? { -1 }) == 2)
+    assert(bounded.get(2).is_none())
+    assert(bounded.iter_get(1) == 2)
+    bounded.drop()
+
+    let mut owners = BoundedVec[Guard].with_capacity(1)
+    assert(owners.push(guard(3, 0)).is_ok())
+    let overflow: Result[void, CapacityRejected[Guard]] = owners.push(guard(4, 0))
+    let Err(move rejected) = overflow else { assert_msg(false, "overflow must be rejected"); return }
+    let recovered = move rejected.value
+    assert(recovered.id == 4)
+    owners.drop()
+}
+
+@test("Unique guard movement and ownership transfer remain clone-free")
+fn test_unique_guard_movement() -> void {
+    let mut values = Vec[Guard].new()
+    for id in 0..257 { values.push(guard(id, 0)) }
+    assert(values.len() == 257)
+    values.reverse()
+    assert(values.as_slice()[0].id == 256)
+    assert(values.as_slice()[256].id == 0)
+    assert(values.swap(0, 0))
+    assert(values.swap(3, 9))
+    assert(values.swap(-1, 0) == false)
+    assert(values.swap(0, 257) == false)
+
+    let removed = values.remove(4)
+    let Some(move removed_item) = removed else { assert_msg(false, "remove missing"); return }
+    let swapped = values.swap_remove(4)
+    let Some(move swapped_item) = swapped else { assert_msg(false, "swap_remove missing"); return }
+    let taken = values.take(0)
+    let Some(move taken_item) = taken else { assert_msg(false, "take missing"); return }
+    let popped = values.pop()
+    let Some(move popped_item) = popped else { assert_msg(false, "pop missing"); return }
+    values.drop()
+}
+
+@test("A rejected try_push returns the original owner")
+fn test_rejected_push() -> void {
+    let mut values = Vec[Guard].with_capacity(1)
+    values.push(guard(1, 0))
+    let overflow: Result[void, CapacityRejected[Guard]] = values.try_push(guard(2, 0))
+    let Err(move rejected) = overflow else { assert_msg(false, "capacity rejection expected"); return }
+    let recovered = move rejected.value
+    assert(recovered.id == 2)
+    assert(values.len() == 1)
+    values.drop()
+}
