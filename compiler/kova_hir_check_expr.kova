@@ -892,7 +892,7 @@ fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
     let check = a.alloc_node(AST_EXPR_IDENT, 0, span, a.intern_str("assert"), 0, 0, 0)
     let guard = a.alloc_node(AST_EXPR_CALL, 0, span, check, a.push_extra(valid), 1, 0)
     stmts.push(a.alloc_node(AST_STMT_EXPR, 0, span, guard, AST_NONE, 0, 0))
-    let dispatch = a.alloc_node(AST_EXPR_MATCH, 0, span, winner, a.push_extra_vec(arms), hir_u32(arms.len()), 0)
+    let dispatch = a.alloc_node(AST_EXPR_MATCH, 0, span, winner, a.push_extra_vec(arms), hir_u32(arms.len()), HIR_MATCH_FLAG_DESUGARED_SELECT)
     return select_block(a, span, stmts, dispatch)
 }
 
@@ -1286,140 +1286,6 @@ fn struct_has_drop_impl(hir: TypedHir, def_id: DefId, spread_ty: TypeId) -> bool
             }
         }
         imi += 1
-    }
-    return false
-}
-
-fn hir_pat_is_catchall(hir: TypedHir, pat_id: PatId) -> bool {
-    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
-    let p = hir.pats.index_get(hir_i64(pat_id))
-    if p.kind == HIR_PAT_WILDCARD || p.kind == HIR_PAT_BIND { return true }
-    if p.kind == HIR_PAT_TUPLE {
-        let s = hir_i64(p.data0)
-        let l = hir_i64(p.data1)
-        let mut i: i64 = 0
-        while i < l {
-            if !hir_pat_is_catchall(hir, hir.extra_u32.index_get(s + i)) { return false }
-            i += 1
-        }
-        return true
-    }
-    if p.kind == HIR_PAT_STRUCT {
-        let s = hir_i64(p.data0)
-        let l = builtin.to[i64](p.flags)
-        let mut i: i64 = 0
-        while i < l {
-            if !hir_pat_is_catchall(hir, hir.extra_u32.index_get(s + i * 2 + 1)) { return false }
-            i += 1
-        }
-        return true
-    }
-    if p.kind == HIR_PAT_OR {
-        let s = hir_i64(p.data0)
-        let l = hir_i64(p.data1)
-        let mut i: i64 = 0
-        while i < l {
-            if hir_pat_is_catchall(hir, hir.extra_u32.index_get(s + i)) { return true }
-            i += 1
-        }
-        return false
-    }
-    return false
-}
-
-fn hir_pat_atomic_key(hir: TypedHir, pat_id: PatId) -> String {
-    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return "" }
-    let p = hir.pats.index_get(hir_i64(pat_id))
-    if p.kind == HIR_PAT_LIT {
-        let raw = hir.pool.sym_text(p.data1)
-        if hir_i64(p.data0) == TOK_INT {
-            let mut neg = (p.flags & 1) != 0
-            let mut mag_raw = raw
-            if str_len(mag_raw) > 0 && str_at(mag_raw, 0) == 45 {
-                neg = !neg
-                mag_raw = str_slice(mag_raw, 1, str_len(mag_raw))
-            }
-            let parsed = hir_parse_int_literal_128(mag_raw)
-            if !parsed.ok { return "" }
-            if parsed.hi == 0 && parsed.lo == 0 { neg = false }
-            let hi_h = builtin.truncate[u32](parsed.hi >> 32)
-            let hi_l = builtin.truncate[u32](parsed.hi)
-            let lo_h = builtin.truncate[u32](parsed.lo >> 32)
-            let lo_l = builtin.truncate[u32](parsed.lo)
-            return (if neg { "i:-:" } else { "i:+:" }) +
-                hir_fmt_u32(hi_h) + ":" + hir_fmt_u32(hi_l) + ":" +
-                hir_fmt_u32(lo_h) + ":" + hir_fmt_u32(lo_l)
-        }
-        return (if (p.flags & 1) != 0 { "l:-:" } else { "l:+:" }) + hir_fmt_u32(p.data0) + ":" + raw
-    }
-    if p.kind == HIR_PAT_VARIANT {
-        let vname = hir.pool.sym_text(p.data0)
-        let sub_len = builtin.to[i64](p.flags)
-        let mut all_catch = true
-        let mut i: i64 = 0
-        while i < sub_len {
-            if !hir_pat_is_catchall(hir, hir.extra_u32.index_get(hir_i64(p.data1) + i)) {
-                all_catch = false
-                break
-            }
-            i += 1
-        }
-        if all_catch { return "v:" + vname }
-        if sub_len == 1 {
-            let sub_k = hir_pat_atomic_key(hir, hir.extra_u32.index_get(hir_i64(p.data1)))
-            if !str_eq(sub_k, "") { return "v1:" + vname + ":" + sub_k }
-        }
-        return ""
-    }
-    return ""
-}
-
-fn hir_pat_is_covered(hir: TypedHir, pat_id: PatId, catchall_seen: bool, covered: DomainMap[String, bool]) -> bool {
-    if catchall_seen { return true }
-    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
-    let p = hir.pats.index_get(hir_i64(pat_id))
-    if p.kind == HIR_PAT_OR {
-        let s = hir_i64(p.data0)
-        let l = hir_i64(p.data1)
-        if l <= 0 { return false }
-        let mut i: i64 = 0
-        while i < l {
-            if !hir_pat_is_covered(hir, hir.extra_u32.index_get(s + i), catchall_seen, covered) {
-                return false
-            }
-            i += 1
-        }
-        return true
-    }
-    if p.kind == HIR_PAT_VARIANT {
-        let vname = hir.pool.sym_text(p.data0)
-        if covered.contains("v:" + vname) { return true }
-    }
-    let key = hir_pat_atomic_key(hir, pat_id)
-    if !str_eq(key, "") && covered.contains(key) { return true }
-    return false
-}
-
-fn hir_record_pat_coverage(hir: TypedHir, pat_id: PatId, covered: DomainMap[String, bool]) -> bool {
-    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
-    if hir_pat_is_catchall(hir, pat_id) { return true }
-    let p = hir.pats.index_get(hir_i64(pat_id))
-    if p.kind == HIR_PAT_OR {
-        let s = hir_i64(p.data0)
-        let l = hir_i64(p.data1)
-        let mut catchall = false
-        let mut i: i64 = 0
-        while i < l {
-            if hir_record_pat_coverage(hir, hir.extra_u32.index_get(s + i), covered) {
-                catchall = true
-            }
-            i += 1
-        }
-        return catchall
-    }
-    let key = hir_pat_atomic_key(hir, pat_id)
-    if !str_eq(key, "") {
-        let _ = covered.insert(key, true)
     }
     return false
 }
@@ -2012,6 +1878,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let target_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, node.data1)
         let inner_expected = if (hir.pool.is_int(target_ty) || hir.pool.is_float(target_ty)) && hir_numeric_literal_tree(arena, node.data0) { target_ty } else { HIR_NONE }
         let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data0, inner_expected)
+        let inner_ty = hir.exprs.index_get(hir_i64(inner)).type_id
+        if hir_type_contains_scoped_fn(hir, inner_ty, 0) && !hir_type_contains_scoped_fn(hir, target_ty, 0) {
+            hir.diags.error("E0933", node.span,
+                "cannot cast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(target_ty) + "`")
+        }
         let eid = hir.alloc_expr(HIR_EXPR_CAST, HIR_EFLAG_NONE, target_ty, node.span, inner, target_ty, 0, 0)
         return (eid, st1)
     }
@@ -2027,6 +1898,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             if tdid != HIR_NONE && hir_i64(tdid) < hir.types.len() {
                 let td = hir.types.index_get(hir_i64(tdid))
                 if td.kind == HIR_TY_ENUM {
+                    if !st.in_ghost && ((td.sema_flags & HIR_TSEMA_GHOST) != 0 || hir_type_contains_ghost(hir, static_inst_tid, 0)) {
+                        let ename = hir.pool.sym_text(td.name_sym)
+                        hir.diags.error("E0988", node.span,
+                            "cannot construct @ghost enum `" + ename + "." + fname + "` in non-ghost runtime code")
+                    }
                     if let Some(vd) = hir_find_variant_on_def(hir, tdid, fname) {
                         if vd.payload_len != 0 {
                             hir.diags.error("E0202", node.span,
@@ -2139,6 +2015,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                                 }
                             }
                         }
+                        if !st.in_ghost && ((td.sema_flags & HIR_TSEMA_GHOST) != 0 || hir_type_contains_ghost(hir, result_tid, 0)) {
+                            let ename = hir.pool.sym_text(td.name_sym)
+                            hir.diags.error("E0988", node.span,
+                                "cannot construct @ghost enum `" + ename + "." + variant + "` in non-ghost runtime code")
+                        }
                         for vi in 0..hir_i64(td.variant_len) {
                             let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
                             if hir.pool.sym_text(v.name_sym) != variant || !v.is_struct_payload || v.payload_len != node.data2 { continue }
@@ -2199,7 +2080,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         if let Some(did) = struct_def {
             def_id = did
-            stid = hir.types.index_get(hir_i64(did)).type_id
+            let s_td = hir.types.index_get(hir_i64(did))
+            stid = s_td.type_id
         } else if !str_eq(sname, "") {
             hir.diags.error("E0201", node.span, "unknown struct `" + sname + "`")
         }
@@ -2379,6 +2261,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 st_targs.clear()
             }
         }
+        if !cur_st.in_ghost && stid != HIR_TID_ERROR && stid != HIR_NONE && hir_type_contains_ghost(hir, stid, 0) {
+            hir.diags.error("E0988", node.span,
+                "cannot construct @ghost struct `" + hir.pool.canonical_type_key(stid) + "` in non-ghost runtime code")
+        }
         if spread_e != HIR_NONE && def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
             if st_targs.len() == 0 && stid != HIR_TID_ERROR && stid != HIR_NONE {
                 let st_row = hir.pool.type_row(stid)
@@ -2413,6 +2299,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 for j in 0..total_def_fields {
                     if field_vals.index_get(j) != HIR_NONE { continue }
                     let f = hir.fields.index_get(hir_i64(td.field_start) + j)
+                    if !cur_st.in_ghost && (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                        continue
+                    }
                     if foreign && !f.is_pub {
                         let pkg_name = hir.pool.sym_text(td.pkg_sym)
                         let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
@@ -2423,7 +2312,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     let flid = hir_u32(hir.locals.len())
                     hir.locals.push(HirLocal {
                         local_id: flid,
-                        name_sym: hir.pool.intern_sym("$spread_f_" + hir_fmt_u32(flid)),
+                        name_sym: hir.pool.intern_sym("$spread_f"),
                         type_id: fty,
                         is_mut: false,
                         is_param: false,
@@ -2694,6 +2583,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             cur_st = next_st
         }
         let (inner, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, node.data1, HIR_NONE)
+        hir_check_scoped_fn_escape(hir, inner, node.span, "allocated with `new`")
         let ity = hir.exprs.index_get(hir_i64(inner)).type_id
         let new_ref_kind = if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_REF &&
                               hir.pool.type_row(expected).tag_bits == HIR_REF_MUT {
@@ -2772,6 +2662,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let attr = meta_attr(arena, stream_opt, hir, ctx, st, node)
         if attr != HIR_NONE { return (attr, st) }
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
+        if !str_eq(op, "") && tid != HIR_NONE && !st.in_ghost && hir_type_contains_ghost(hir, tid, 0) {
+            hir.diags.error("E0988", node.span,
+                "cannot query `meta." + op + "` on @ghost type `" +
+                hir.pool.canonical_type_key(tid) + "` in non-ghost runtime code")
+        }
         if (op == "comptime_error" || op == "compile_error") && node.data2 == 1 {
             let (msg_arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
             let (msg_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, msg_arg, HIR_TID_STRING)
@@ -2818,6 +2713,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         if td.kind == HIR_TY_STRUCT {
                             for fi in 0..hir_i64(td.field_len) {
                                 let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                                if !st.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                                 if str_eq(hir.pool.sym_text(fd.name_sym), mname) { has_f = true; break }
                             }
                         }
@@ -2830,6 +2726,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let mut found_id: DefId = HIR_NONE
                 for fi in 0..hir.funcs.len() {
                     let f = hir.funcs.index_get(fi)
+                    if !st.in_ghost && hir_fn_is_ghost(hir, f) { continue }
                     if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), mname) {
                         found_id = f.def_id
                         break
@@ -3101,7 +2998,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     arms.push(HIR_NONE)
                     if else_id == HIR_NONE { else_id = hir.alloc_expr(HIR_EXPR_VOID, 0, HIR_TID_VOID, node.span, 0, 0, 0, 0) }
                     arms.push(else_id)
-                    return (hir.alloc_expr(HIR_EXPR_MATCH, 0, res_ty, node.span, cond_e, hir.push_extra_vec(arms), 2, 0), final_st)
+                    return (hir.alloc_expr(HIR_EXPR_MATCH, 0, res_ty, node.span, cond_e, hir.push_extra_vec(arms), 2, HIR_MATCH_FLAG_DESUGARED_IF_LET), final_st)
                 }
             }
         }
@@ -3118,14 +3015,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let mut res_is_untyped_int = false
         let arm_triples = DomainVec[u32].with_capacity(a_len * 3)
         defer arm_triples.destroy()
-        let covered_pats = DomainMap[String, bool].with_capacity(if a_len > 4 { a_len } else { 4 })
-        defer covered_pats.destroy()
         let match_had_builders = cur_st.builders.len() > 0
         let match_before_builders = if match_had_builders { builders_snapshot(cur_st.builders) } else { DomainVec[String].with_capacity(0) }
         defer match_before_builders.destroy()
         let mut match_merged_builders = DomainVec[String].with_capacity(0)
         let mut match_have_non_div = false
-        let mut catchall_seen = false
         let mut i: i64 = 0
         while i < a_len {
             if match_had_builders { builders_restore(cur_st.builders, match_before_builders) }
@@ -3138,20 +3032,6 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let (g, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, arm.data1, HIR_TID_BOOL)
                 guard_e = g
                 cur_st = st2
-            }
-            if pat_id != HIR_NONE && hir_i64(pat_id) < hir.pats.len() &&
-               hir.pats.index_get(hir_i64(pat_id)).type_id != HIR_TID_ERROR {
-                if hir_pat_is_covered(hir, pat_id, catchall_seen, covered_pats) {
-                    if catchall_seen {
-                        hir.diags.warn("W0105", arm.span, "unreachable match arm after catch-all pattern")
-                    } else {
-                        hir.diags.warn("W0105", arm.span, "unreachable match arm: pattern is already covered by an earlier arm")
-                    }
-                } else if guard_e == HIR_NONE {
-                    if hir_record_pat_coverage(hir, pat_id, covered_pats) {
-                        catchall_seen = true
-                    }
-                }
             }
             let (body_e, mut st3) = check_expr(arena, stream_opt, hir, ctx, cur_st, arm.data2, res_ty)
             st3.pop_scope()
@@ -3203,7 +3083,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         match_merged_builders.destroy()
         let as_ = hir.push_extra_vec(arm_triples)
-        let eid = hir.alloc_expr(HIR_EXPR_MATCH, HIR_EFLAG_NONE, res_ty, node.span, subj, as_, hir_u32(a_len), 0)
+        let eid = hir.alloc_expr(HIR_EXPR_MATCH, HIR_EFLAG_NONE, res_ty, node.span, subj, as_, hir_u32(a_len), node.data3)
         return (eid, cur_st)
     }
 

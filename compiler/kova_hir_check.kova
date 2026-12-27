@@ -12,6 +12,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_resolve
+import kova_hir_pattern
 import kova_hir_check_closures
 import kova_hir_effects
 import kova_hir_mono
@@ -969,8 +970,40 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             hir.diags.error("E0988", sn.span,
                 "non-ghost `let` binding cannot have @ghost type; mark it `@ghost let`")
         }
-        let (pat_id, mut st2) = check_pattern(arena, hir, st1, sn.data0, bind_ty)
+        let has_else = sn.data3 != AST_NONE
+        let mut st_pre_pat = st1
+        let mut else_blk: u32 = HIR_NONE
+        if has_else {
+            if enter_ghost_blk {
+                hir.diags.error("E0988", sn.span, "@ghost let cannot have a diverging `else` branch")
+            }
+            let let_else_had_builders = st1.builders.len() > 0
+            let let_else_before_builders = if let_else_had_builders { builders_snapshot(st1.builders) } else { DomainVec[String].with_capacity(0) }
+            defer let_else_before_builders.destroy()
+            let (eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st1, sn.data3, HIR_TID_VOID)
+            if let_else_had_builders { builders_restore(st_e.builders, let_else_before_builders) }
+            else_blk = eb
+            st_pre_pat = st_e
+            if !hir_block_diverges(hir, else_blk) {
+                hir.diags.error("E0844", arena.node(sn.data3).span, "`let ... else` branch must diverge")
+            }
+        }
+        let (pat_id, mut st2) = check_let_pattern(arena, hir, ctx, st_pre_pat, sn.data0, bind_ty, has_else)
         let pat_row = hir.pats.index_get(hir_i64(pat_id))
+        let irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        if !has_else {
+            if !irref.is_irrefutable {
+                let wmsg = if irref.budget_exhausted {
+                    "refutable pattern in local binding: pattern is not irrefutable (coverage budget exceeded)"
+                } else {
+                    "refutable pattern in local binding: pattern is not irrefutable; missing witness: " + irref.missing_witness
+                }
+                hir.diags.error("E0844", pat_row.span, wmsg)
+            }
+        } else if irref.is_irrefutable && !irref.budget_exhausted && pat_row.kind != HIR_PAT_ERROR &&
+                  bind_ty != HIR_NONE && !hir.pool.is_error_or_unknown(bind_ty) {
+            hir.diags.error("E0847", pat_row.span, "irrefutable pattern in `let ... else`: else branch is unreachable")
+        }
         if is_ghost_let {
             hir_mark_pat_ghost_locals(hir, pat_id, 0)
         }
@@ -998,19 +1031,6 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             hir_propagate_pat_loan_owner(hir, pat_id, loan_owner, 0)
         }
         let mut st3 = st2
-        let mut else_blk: u32 = HIR_NONE
-        if sn.data3 != AST_NONE {
-            if enter_ghost_blk {
-                hir.diags.error("E0988", sn.span, "@ghost let cannot have a diverging `else` branch")
-            }
-            let let_else_had_builders = st2.builders.len() > 0
-            let let_else_before_builders = if let_else_had_builders { builders_snapshot(st2.builders) } else { DomainVec[String].with_capacity(0) }
-            defer let_else_before_builders.destroy()
-            let (eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st2, sn.data3, HIR_TID_VOID)
-            if let_else_had_builders { builders_restore(st_e.builders, let_else_before_builders) }
-            else_blk = eb
-            st3 = st_e
-        }
         st3.in_ghost = prev_ghost_let
         st3.in_ghost_block = prev_ghost_blk
         let sflags: u16 = if is_ghost_let { HIR_SFLAG_GHOST } else { 0 }
@@ -1051,8 +1071,28 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
                 "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
         }
+        let mut assigned_mut_param = false
+        if lhs_row.kind == HIR_EXPR_LOCAL && lhs_row.data0 != HIR_NONE && hir_i64(lhs_row.data0) < hir.locals.len() {
+            let lhs_loc = hir.locals.index_get(hir_i64(lhs_row.data0))
+            if lhs_loc.is_param && lhs_loc.is_mut {
+                if st2.closure_frames.len() > 0 {
+                    assigned_mut_param = true
+                } else if st2.fn_def_id != HIR_NONE && hir_i64(st2.fn_def_id) < hir.funcs.len() {
+                    let cur_fn = hir.funcs.index_get(hir_i64(st2.fn_def_id))
+                    let mut pmi: i64 = 0
+                    while pmi < hir_i64(cur_fn.param_len) && (hir_i64(cur_fn.param_start) + pmi) < hir.params.len() {
+                        let cpm = hir.params.index_get(hir_i64(cur_fn.param_start) + pmi)
+                        if cpm.local_id == lhs_row.data0 && cpm.is_mut && !cpm.is_move {
+                            assigned_mut_param = true
+                            break
+                        }
+                        pmi += 1
+                    }
+                }
+            }
+        }
         if lhs_row.kind == HIR_EXPR_FIELD || lhs_row.kind == HIR_EXPR_GLOBAL ||
-           lhs_row.kind == HIR_EXPR_INDEX || assigned_outer_capture ||
+           lhs_row.kind == HIR_EXPR_INDEX || assigned_outer_capture || assigned_mut_param ||
            (lhs_row.kind == HIR_EXPR_UNARY && hir_i64(lhs_row.data0) == TOK_STAR) {
             hir_check_effects_of_escape(hir, rhs_e, sn.span, "stored via assignment")
             hir_check_scoped_fn_escape(hir, rhs_e, sn.span, "stored via assignment")
@@ -1147,7 +1187,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let (scrut, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, sn.data1, HIR_NONE)
             cur_st = st1
             cond_e = scrut
-            let (wp, st2) = check_pattern(arena, hir, cur_st, sn.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
+            let (wp, st2) = check_match_pattern(arena, hir, ctx, cur_st, sn.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
             let w_owner = hir_init_loan_owner_local(hir, scrut)
             if w_owner != HIR_NONE {
                 hir_propagate_pat_loan_owner(hir, wp, w_owner, 0)
@@ -1232,8 +1272,14 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             }
         }
         cur_st.scope_depth += 1
-        let (pat_id, st3) = check_pattern(arena, hir, cur_st, pat_ast, bind_ty)
-        let bind_local = hir.pats.index_get(hir_i64(pat_id)).local_id
+        let (pat_id, st3) = check_let_pattern(arena, hir, ctx, cur_st, pat_ast, bind_ty, false)
+        let for_pat_row = hir.pats.index_get(hir_i64(pat_id))
+        let for_irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        if !for_irref.is_irrefutable {
+            hir.diags.error("E0844", for_pat_row.span,
+                "refutable pattern in `for` loop binding: pattern is not irrefutable; missing witness: " + for_irref.missing_witness)
+        }
+        let bind_local = for_pat_row.local_id
         let for_had_builders = st3.builders.len() > 0
         let for_before_builders = if for_had_builders { builders_snapshot(st3.builders) } else { DomainVec[String].with_capacity(0) }
         defer for_before_builders.destroy()
@@ -1246,7 +1292,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let iter_lid = hir_u32(hir.locals.len())
             hir.locals.push(HirLocal {
                 local_id: iter_lid,
-                name_sym: hir.pool.intern_sym("$for_iter_" + hir_fmt_u32(iter_lid)),
+                name_sym: hir.pool.intern_sym("$for_iter"),
                 type_id: iter_ty,
                 is_mut: false,
                 is_param: false,
@@ -1261,7 +1307,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let idx_lid = hir_u32(hir.locals.len())
             hir.locals.push(HirLocal {
                 local_id: idx_lid,
-                name_sym: hir.pool.intern_sym("$for_idx_" + hir_fmt_u32(idx_lid)),
+                name_sym: hir.pool.intern_sym("$for_idx"),
                 type_id: HIR_TID_I64,
                 is_mut: false,
                 is_param: false,
@@ -4495,6 +4541,10 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         pi += 1
     }
 
+    // Unified static exhaustiveness, usefulness, and unreachable-arm checking
+    // after type checking and before monomorphization / PIR (KOV-2080).
+    hir_check_all_match_coverage(hir)
+
     // Snapshot direct closure suspension before pre-propagation marks closures calling indirect-call fns.
     let closure_direct_susp = DomainVec[bool].with_capacity(hir.closures.len() + 1)
     defer closure_direct_susp.destroy()
@@ -4554,6 +4604,21 @@ fn ct_conversion(hir: TypedHir, e: HirExpr) -> bool {
     return name == "builtin.lossy_to" || name == "builtin.to" || name == "builtin.truncate"
 }
 
+// Allow the same explicit validation at compile time and at runtime. A
+// literal message keeps this independent of CTFE support for String values.
+fn ct_assertion(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 == 0 || e.data2 > 2 { return false }
+    let name = hir.pool.sym_text(e.data3)
+    let plain = name == "assert" || name == "builtin.assert"
+    let with_message = name == "assert_msg" || name == "builtin.assert_msg"
+    if !plain && !with_message { return false }
+    let cond = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(e.data1))))
+    if cond.type_id != HIR_TID_BOOL { return false }
+    if e.data2 == 1 { return plain }
+    let message = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(e.data1) + 1)))
+    return message.kind == HIR_EXPR_STR
+}
+
 // Inspect the entire allocation range, including untaken branches and
 // expressions following a return. Evaluation alone cannot establish purity.
 fn ct_check_purity(mut hir: TypedHir, ctx: HirResolveContext, start: i64) {
@@ -4561,7 +4626,7 @@ fn ct_check_purity(mut hir: TypedHir, ctx: HirResolveContext, start: i64) {
         let e = hir.exprs.index_get(i)
         let k = e.kind
         if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
-            if ct_conversion(hir, e) { continue }
+            if ct_conversion(hir, e) || ct_assertion(hir, e) { continue }
             if e.data0 != HIR_NONE && (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
                 let callee = hir.funcs.index_get(hir_i64(e.data0))
                 if !callee.is_extern && (callee.is_const_fn || ct_getter(hir, ctx, callee) != HIR_NONE) { continue }
@@ -4596,7 +4661,7 @@ struct CtFrame {
 
 fn ct_charge(c: CtFrame, n: i64) -> Result[void, String] {
     let left = c.cells.index_get(0) - n
-    if left < 0 { return Err("const evaluation exceeded 1,000,000 steps") }
+    if left < 0 { return Err("const evaluation exceeded 1,000,000 steps (compile-time evaluation budget exhausted)") }
     let mut cells = c.cells
     cells.index_set(0, left)
     return Ok(void)
@@ -4756,6 +4821,14 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
         if c.cells.index_get(1) != 0 { return Ok(0) }
         return Ok(ct_cast(c, e.type_id, arg))
     }
+    if ct_assertion(c.hir, e) {
+        let start = hir_i64(e.data1)
+        let cond = ct_expr(c, c.hir.extra_u32.index_get(start))?
+        if c.cells.index_get(1) != 0 || cond != 0 { return Ok(0) }
+        if e.data2 == 1 { return Err("const assertion failed") }
+        let message = c.hir.exprs.index_get(hir_i64(c.hir.extra_u32.index_get(start + 1)))
+        return Err("const assertion failed: " + c.hir.pool.sym_text(message.data0))
+    }
     if hir_i64(e.data0) >= c.hir.funcs.len() { return Err("non-const call in const evaluation") }
     let mut f = c.hir.funcs.index_get(hir_i64(e.data0))
     if !c.upstream {
@@ -4787,7 +4860,7 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
     if !is_ct_callable || f.body_id == HIR_NONE || f.param_len != e.data2 {
         return Err("const function body unavailable")
     }
-    if c.depth >= 128 { return Err("const evaluation exceeded recursion depth of 128") }
+    if c.depth >= 128 { return Err("const evaluation exceeded recursion depth of 128 (compile-time evaluation budget exhausted)") }
     let body = next.hir.bodies.index_get(hir_i64(f.body_id))
     let start = ct_alloc(c, hir_i64(body.local_len))?
     next.base = start - hir_i64(body.local_start)
