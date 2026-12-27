@@ -56,6 +56,44 @@ Third-party libraries can define their own `@annotation(targets: [.field, .varia
 structs and `@comptime_derive` traits/companions (e.g., `@proto(tag: 1)` +
 `@derive(ProtoWire)`) with zero compiler changes.
 
+### Derivation and checked construction
+
+`@derive` is the explicit request to generate declarations. Field and variant
+annotations provide read-only inputs to the selected recipe. `kova check
+--emit-sema-json` reports derived declarations, the originating type, and the
+permitted read set. Derived impls share the ordinary trait signature and effect
+checks. An overlapping impl is an error. A same-named method or representation
+attribute grants no `Copy` authority.
+
+For a type with a checked `try_new(...) -> Result[Self, E]` constructor or a type
+invariant, supply a handwritten `Default` if the domain has a valid default.
+For `@derive(Json)`, supply `decode_json(JsonCursor)` and call the checked
+constructor there. The generated string entry points use that decoder and
+verify that it consumed the input. A field-level custom decoder can likewise
+call the checked constructor. Checked `Codec` and `SqlRow` mappings require
+explicit implementations.
+
+The generic `Default` recipe still selects the first enum variant and can wrap
+an ordinary default in `Ok`. Those fallback values establish no domain
+validity. The R17 fixture exercises those controls alongside valid round trips,
+missing fields, explicit `null`, invalid numbers, and trailing JSON input.
+
+### Migrating legacy entry hooks
+
+`KOVA_ASPECT_MODE=compat` is the default. It executes supported static entry
+hooks in annotation order, after the caller evaluates the arguments and before
+the function body. `KOVA_ASPECT_MODE=preview` reports the equivalent explicit
+calls when the parameter modes and contracts permit a mechanical edit.
+`KOVA_ASPECT_MODE=strict` rejects any unresolved legacy `@aspect` annotation.
+
+Compatibility currently recognizes file-local `@pure comptime` factories with a
+single `static_closure` return and bounded `i64` captures. The hook must return
+`void` and take its captures followed by zero or all target parameters. Other
+factory shapes and fallible hooks receive a manual migration diagnostic.
+Moving parameters and function contracts also require manual review before
+replacing the annotations. The compiler preserves the original body spans for
+debug information and invalidates cached artifacts when the aspect mode changes.
+
 ## Tooling, lint, and codegen directives
 
 | Annotation | Purpose |

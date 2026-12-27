@@ -5,10 +5,21 @@ package std.unicode.text
 import errors
 import tables
 import utf8
+import std.internal.utf8.{Utf8Scalar}
 
 pub struct GraphemeCluster {
     pub start: i64,
     pub end: i64,
+    source: String,
+}
+
+impl GraphemeCluster {
+    /// Borrow this cluster's bytes from its source text.
+    @no_alloc
+    pub fn as_bytes(self) -> []u8 {
+        let input = self.source.as_bytes()
+        return input[self.start..self.end]
+    }
 }
 
 pub struct GraphemePart {
@@ -17,8 +28,9 @@ pub struct GraphemePart {
 }
 
 pub struct GraphemeIter {
-    input: String,
+    view: Utf8View,
     position: i64,
+    first: Utf8Scalar,
 }
 
 fn unicode_text_gcb(code: i64) -> i64 {
@@ -116,8 +128,23 @@ fn unicode_text_grapheme_has_break(
     return true
 }
 
-fn unicode_text_scan_cluster(view: Utf8View, start: i64) -> GraphemeCluster {
-    let first = view.scalar_at(start)
+// Read each scalar once. The first scalar after a boundary becomes the next
+// cursor's lookahead, even if that scalar is malformed.
+@no_alloc
+fn unicode_text_scan_cluster(
+    view: Utf8View,
+    start: i64,
+    first: Utf8Scalar,
+    max_scalars: i64,
+) -> Result[GraphemePart, UnicodeTextError] {
+    if first.code < 0 {
+        return Err(UnicodeTextError.InvalidUtf8)
+    }
+    if max_scalars == 0 {
+        return Err(UnicodeTextError.LimitExceeded)
+    }
+    let mut remaining = max_scalars - 1
+    let mut lookahead = Utf8Scalar { code: 0, width: 0 }
     let mut position = start + first.width
     let mut previous = unicode_text_gcb(first.code)
     let mut regional_indicators = if previous == GCB_REGIONAL_INDICATOR { 1 } else { 0 }
@@ -129,6 +156,10 @@ fn unicode_text_scan_cluster(view: Utf8View, start: i64) -> GraphemeCluster {
 
     while position < view.size {
         let current = view.scalar_at(position)
+        lookahead = current
+        if current.code < 0 {
+            break
+        }
         let current_gcb = unicode_text_gcb(current.code)
         let current_incb = unicode_text_incb(current.code)
         if unicode_text_grapheme_has_break(
@@ -143,6 +174,11 @@ fn unicode_text_scan_cluster(view: Utf8View, start: i64) -> GraphemeCluster {
         ) {
             break
         }
+        if remaining == 0 {
+            return Err(UnicodeTextError.LimitExceeded)
+        }
+        remaining -= 1
+        lookahead = Utf8Scalar { code: 0, width: 0 }
         position += current.width
         previous = current_gcb
 
@@ -178,29 +214,26 @@ fn unicode_text_scan_cluster(view: Utf8View, start: i64) -> GraphemeCluster {
             incb_has_linker = false
         }
     }
-    return GraphemeCluster { start: start, end: position }
+    return Ok(GraphemePart {
+        cluster: GraphemeCluster { start: start, end: position, source: view.input },
+        rest: GraphemeIter { view: view, position: position, first: lookahead },
+    })
 }
 
-pub fn graphemes(text: String) -> Result[GraphemeIter, UnicodeTextError] {
-    if !unicode_text_is_valid_utf8(text) {
-        return Err(UnicodeTextError.InvalidUtf8)
+/// Start a Unicode 16.0.0 extended grapheme cursor without scanning the input.
+@no_alloc
+pub fn graphemes(text: String) -> GraphemeIter {
+    return GraphemeIter {
+        view: utf8_view(text),
+        position: 0,
+        first: Utf8Scalar { code: 0, width: 0 },
     }
-    return Ok(GraphemeIter { input: text, position: 0 })
 }
 
+/// Compatibility terminal with a typed malformed UTF-8 error.
+@no_alloc
 pub fn grapheme_count(text: String) -> Result[i64, UnicodeTextError] {
-    let mut cursor = graphemes(text)?
-    let mut count = 0
-    while true {
-        match cursor.next() {
-            Some(part) => {
-                count += 1
-                cursor = part.rest
-            },
-            None => { break },
-        }
-    }
-    return Ok(count)
+    return graphemes(text).count_checked()
 }
 
 impl GraphemeIter {
@@ -208,15 +241,57 @@ impl GraphemeIter {
         return self.position
     }
 
-    pub fn next(mut self) -> Option[GraphemePart] {
-        let view = utf8_view(self.input)
-        if self.position >= view.size {
-            return None
+    /// Return the next cluster and the remaining cursor.
+    @no_alloc
+    pub fn next(self) -> Option[GraphemePart] {
+        return self.next_bounded(self.view.size) catch None
+    }
+
+    /// Reject clusters with more than max_scalars scalar values.
+    @no_alloc
+    pub fn next_bounded(self, max_scalars: i64) -> Result[Option[GraphemePart], UnicodeTextError] {
+        if max_scalars < 0 {
+            return Err(UnicodeTextError.LimitExceeded)
         }
-        let cluster = unicode_text_scan_cluster(view, self.position)
-        return Some(GraphemePart {
-            cluster: cluster,
-            rest: GraphemeIter { input: self.input, position: cluster.end },
-        })
+        if self.position >= self.view.size {
+            return Ok(None)
+        }
+        let first = if self.first.width == 0 { self.view.scalar_at(self.position) } else { self.first }
+        let part = unicode_text_scan_cluster(self.view, self.position, first, max_scalars)?
+        return Ok(Some(part))
+    }
+
+    @no_alloc
+    fn count_checked(self) -> Result[i64, UnicodeTextError] {
+        let mut cursor = self
+        let mut total = 0
+        while cursor.position < cursor.view.size {
+            let part = cursor.next_bounded(self.view.size)? orelse { break }
+            total += 1
+            cursor = part.rest
+        }
+        return Ok(total)
+    }
+
+    /// Count remaining clusters in one pass, or return -1 on malformed UTF-8.
+    @no_alloc
+    pub fn count(self) -> i64 {
+        return self.count_checked() catch -1
+    }
+
+    /// Look up a zero-based cluster relative to this cursor.
+    @no_alloc
+    pub fn nth(self, index: i64) -> Option[GraphemeCluster] {
+        let mut cursor = self
+        let mut remaining = index
+        while remaining >= 0 {
+            let part = cursor.next() orelse { return None }
+            if remaining == 0 {
+                return Some(part.cluster)
+            }
+            remaining -= 1
+            cursor = part.rest
+        }
+        return None
     }
 }

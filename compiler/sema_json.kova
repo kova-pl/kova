@@ -14,6 +14,8 @@ import doc_tags.{
 }
 import kova_query_graph.{QueryDb}
 import kova_query_model.{HIR_DIAG_ERROR, qdb_i64}
+import kova_hir_model.{hir_attr_prefix, hir_is_synthetic_span}
+import kova_hir_pool.{HIR_NONE}
 import std.bytes.{Bytes}
 import std.collections.{HashSet, Vec}
 import std.json.{JsonBuilder}
@@ -259,6 +261,36 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
     }
     json.end_array()
     json.end_object()
+
+    if he.has_hir && he.hir.synthetic_span_origins.len() > 0 {
+        json.begin_field_array("derived_declarations")
+        for f in he.hir.funcs {
+            if f.impl_id == HIR_NONE || f.owner_type_id == HIR_NONE || f.is_imported ||
+               !hir_is_synthetic_span(f.span) { continue }
+            let row = he.hir.pool.type_row(f.owner_type_id)
+            if row.def_id == HIR_NONE { continue }
+            let td = he.hir.types.index_get(qdb_i64(row.def_id))
+            let Some(recipes) = he.hir.attributes.get(hir_attr_prefix(he.hir, td, "") + "=derive_recipes") else { continue }
+            let Some(origin) = he.hir.resolve_synthetic_origin(f.span) else { continue }
+            let origin_file = builtin.to[i64](origin.file_id)
+            let im = he.hir.impls.index_get(qdb_i64(f.impl_id))
+            json.begin_object()
+            json.field_str("name", he.hir.pool.sym_text(f.name_sym))
+            json.field_str("owner", he.hir.pool.canonical_type_key(td.type_id))
+            json.field_str("owner_visibility", if td.is_pub { "public" } else { "private" })
+            json.field_str("trait", he.hir.pool.sym_text(im.trait_sym))
+            json.field_str("requested_recipes", recipes)
+            json.field_str("file", if origin_file < db.files.len() { db.files.index_get(origin_file).path } else { input })
+            json.field_i64("line", builtin.to[i64](origin.line))
+            json.begin_field_array("read_set")
+            json.elem_str("target declaration and type parameters")
+            json.elem_str("field and variant types, defaults and metadata")
+            json.elem_str("recipe and resolved declaration signatures")
+            json.end_array()
+            json.end_object()
+        }
+        json.end_array()
+    }
 
     // Diagnostics: HIR diagnostics + W1400-W1404 doc_tag warnings.
     json.begin_field_array("diagnostics")
