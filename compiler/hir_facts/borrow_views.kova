@@ -560,24 +560,44 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 return cv_fail(res, err_code, "E0712", idx, parent.created_event, inv_ev, idx, msg)
             }
             if parent.is_snapshot {
+                if parent.range_lo < 0 || parent.range_hi < parent.range_lo {
+                    return cv_fail(res, BV_ERR_RANGE_OUT_OF_PARENT, "E0712", idx, parent.created_event, idx, idx,
+                        "snapshot parent has invalid bounds")
+                }
+                let snap_span = parent.range_hi - parent.range_lo
+                if act == CV_PROJECT_FIELD &&
+                    (ev.range_lo < 0 || ev.range_hi < ev.range_lo || ev.range_lo > snap_span || ev.range_hi > snap_span) {
+                    return cv_fail(res, BV_ERR_RANGE_OUT_OF_PARENT, "E0712", idx, parent.created_event, idx, idx,
+                        "derived snapshot projection exceeds parent bounds")
+                }
                 views.push(CursorViewState {
                     view_id: ev.view_id,
                     cursor_idx: -1,
                     generation: 0,
                     created_event: idx,
-                    range_lo: ev.range_lo,
-                    range_hi: ev.range_hi,
+                    range_lo: if act == CV_PASS_ROW_BY_VALUE { parent.range_lo } else { parent.range_lo + ev.range_lo },
+                    range_hi: if act == CV_PASS_ROW_BY_VALUE { parent.range_hi } else { parent.range_lo + ev.range_hi },
                     is_snapshot: true,
                 })
                 continue
             }
             // RFC 0062 / R26: Pass-by-value row descriptor copies the descriptor ONLY;
             // it NEVER extends the Cursor window or detaches from cursor generation!
-            let child_lo = if act == CV_PASS_ROW_BY_VALUE { parent.range_lo } else { parent.range_lo + ev.range_lo }
-            let child_hi = if act == CV_PASS_ROW_BY_VALUE { parent.range_hi } else { parent.range_lo + ev.range_hi }
-            if ev.range_lo < 0 || child_hi < child_lo || child_hi > parent.range_hi {
+            if parent.range_lo < 0 || parent.range_hi < parent.range_lo {
                 return cv_fail(res, BV_ERR_RANGE_OUT_OF_PARENT, "E0712", idx, parent.created_event, idx, idx,
-                    "derived row field projection exceeds parent row bounds")
+                    "parent row view has invalid bounds")
+            }
+            let parent_span = parent.range_hi - parent.range_lo
+            let mut child_lo = parent.range_lo
+            let mut child_hi = parent.range_hi
+            if act != CV_PASS_ROW_BY_VALUE {
+                if ev.range_lo < 0 || ev.range_hi < ev.range_lo ||
+                    ev.range_lo > parent_span || ev.range_hi > parent_span {
+                    return cv_fail(res, BV_ERR_RANGE_OUT_OF_PARENT, "E0712", idx, parent.created_event, idx, idx,
+                        "derived row field projection exceeds parent row bounds")
+                }
+                child_lo = parent.range_lo + ev.range_lo
+                child_hi = parent.range_lo + ev.range_hi
             }
             views.push(CursorViewState {
                 view_id: ev.view_id,
@@ -688,19 +708,20 @@ pub fn bv_project_subrange(parent: HirViewDescriptor, field_suffix: String,
         return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0003",
             "derived projection field path must be a valid public identifier path"), HirViewDescriptor {})
     }
+    if parent.range_lo < 0 || parent.range_hi < parent.range_lo {
+        return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
+            "parent view has invalid bounds"), HirViewDescriptor {})
+    }
+    let parent_span = parent.range_hi - parent.range_lo
+    if rel_lo > parent_span || rel_hi > parent_span {
+        return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
+            "derived subrange exceeds parent view span"), HirViewDescriptor {})
+    }
     if parent.source_kind == BV_SRC_NONE {
-        if rel_hi > parent.range_hi {
-            return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
-                "subrange exceeds owned snapshot bounds"), HirViewDescriptor {})
-        }
         return (bv_ok_result(), bv_independent_snapshot(new_view_id, rel_hi - rel_lo))
     }
     let abs_lo = parent.range_lo + rel_lo
     let abs_hi = parent.range_lo + rel_hi
-    if abs_hi > parent.range_hi {
-        return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
-            "derived subrange exceeds parent borrowed view span"), HirViewDescriptor {})
-    }
     let joined_path = if parent.field_path == "" {
         field_suffix
     } else if field_suffix == "" {
@@ -756,23 +777,36 @@ pub fn bv_destructure_pattern_view(wrapped: HirViewDescriptor, active_variant: i
     return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007", "invalid variant tag"), HirViewDescriptor {})
 }
 
+// Explicit caller-supplied precondition proofs passed to `bmeta_check_cross_pkg_call`.
+// All fields default fail-closed so callers must explicitly prove liveness,
+// quiescence, disjoint mutability, backing pin, and non-suspending context.
+pub struct HirCrossPkgCallProof {
+    pub live_arg_mask: i64 = 0,
+    pub quiescent_arg_mask: i64 = 0,
+    pub disjoint_mut_proven: bool = false,
+    pub backing_pinned_proven: bool = false,
+    pub caller_no_suspend: bool = false,
+}
+
 // KOV-2009: Cross-package derived view verifier directly consuming Mega-PR 2A's
 // `fact_wire` v5 (`bmeta_check_cross_pkg_call`, `bmeta_query_projection_summary`,
 // `bmeta_query_param_role`). Rejects legacy v4 / missing / unknown summaries,
-// verifies defining-package identity across wrappers, checks Option/Result
-// destructuring, relative subranges, container storage rejection, and post-move
-// or post-reallocation/growth invalidation.
+// checks actual caller argument proofs, preserves backing-storage loans when
+// borrowing from owned snapshots, verifies defining-package identity across
+// wrappers, checks Option/Result destructuring, relative subranges, container
+// storage rejection, and post-move or post-reallocation/growth invalidation.
 pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: StableItemIdentity,
                                         expected_target: String, expected_defining_pkg: String,
                                         expected_defining_sym: String, arg_view: HirViewDescriptor,
                                         rel_lo: i64, rel_hi: i64, active_variant: i64,
                                         matched_variant: i64, owner_live: bool, owner_moved: bool,
                                         owner_reallocated: bool, owner_gen: i64,
-                                        caller_no_suspend: bool,
+                                        proof: HirCrossPkgCallProof,
                                         into_escaping_container: bool,
                                         new_view_id: i64) -> (HirViewCheckResult, HirViewDescriptor) {
     let call_check: HirCrossPkgCallCheck = bmeta_check_cross_pkg_call(
-        facts, identity, expected_target, 1, 1, true, true, caller_no_suspend)
+        facts, identity, expected_target, proof.live_arg_mask, proof.quiescent_arg_mask,
+        proof.disjoint_mut_proven, proof.backing_pinned_proven, proof.caller_no_suspend)
     let blocking = FACT_UNK_OLD_FORMAT_V4 | FACT_UNK_PROJECTION | FACT_UNK_PRECONDITION |
         FACT_UNK_INDIRECT_OR_DYN | FACT_UNK_RECURSIVE_OR_GENERIC | FACT_UNK_TARGET_MISMATCH
     if !call_check.allowed || call_check.is_unknown || (call_check.unknown_flags & blocking) != 0 {
@@ -803,6 +837,10 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
         if !call_check.return_independent_owned {
             return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
                 "summary cannot claim independent ownership with unknown flags"), HirViewDescriptor {})
+        }
+        if rel_lo < 0 || rel_hi < rel_lo {
+            return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
+                "independent owned return has invalid subrange"), HirViewDescriptor {})
         }
         return (bv_ok_result(), bv_independent_snapshot(new_view_id, rel_hi - rel_lo))
     }
@@ -836,8 +874,27 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
         return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
             "cross-package borrowed projection lacks invalidation mask"), HirViewDescriptor {})
     }
+    // Establish a real backing-storage loan if borrowing from an owned snapshot (BV_SRC_NONE),
+    // and reject forwarding an external view from an owned snapshot that holds no external view.
+    let mut base_view = arg_view
+    if base_view.source_kind == BV_SRC_NONE {
+        if summary.return_origin_kind == FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD {
+            return (bv_err_result(BV_ERR_UNVERIFIED_EXTERNAL_FORWARD, "E0712",
+                "cannot forward external view from owned snapshot without external provenance"), HirViewDescriptor {})
+        }
+        let backing_id = if base_view.source_id >= 0 { base_view.source_id } else { base_view.view_id }
+        if backing_id < 0 {
+            return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007",
+                "borrowed v5 return on owned snapshot requires valid backing storage id"), HirViewDescriptor {})
+        }
+        base_view.source_id = backing_id
+        base_view.source_kind = BV_SRC_LOCAL_STACK
+        base_view.perm = if role == FACT_PARAM_ROLE_BORROW_EXCLUSIVE { BV_PERM_EXCLUSIVE_MUT } else { BV_PERM_SHARED }
+        base_view.generation = if base_view.generation >= 1 { base_view.generation } else { 1 }
+        base_view.invalidation_mask = summary_inv
+    }
     // Propagate subrange + pattern destructure + defining identity + invalidation mask!
-    let (proj_res, mut derived) = bv_project_subrange(arg_view, summary.return_public_path, rel_lo, rel_hi, new_view_id)
+    let (proj_res, mut derived) = bv_project_subrange(base_view, summary.return_public_path, rel_lo, rel_hi, new_view_id)
     if !proj_res.ok { return (proj_res, HirViewDescriptor {}) }
     derived.invalidation_mask = derived.invalidation_mask | summary_inv
     derived.defining_pkg = summary.defining_package
@@ -852,7 +909,7 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
             "cannot store derived cross-package borrowed view into escaping container"), HirViewDescriptor {})
     }
     let use_res = bv_check_view_use(unpacked, owner_live, owner_moved, false, owner_reallocated,
-        owner_gen, arg_view.range_hi, false)
+        owner_gen, base_view.range_hi, false)
     if !use_res.ok { return (use_res, HirViewDescriptor {}) }
     return (bv_ok_result(), unpacked)
 }

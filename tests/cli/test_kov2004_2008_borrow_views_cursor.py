@@ -634,6 +634,178 @@ fn main() -> i64 { return 0 }
             with self.subTest(case=name):
                 self.check_src(name, src, expected_rc=1, diag_substr=code)
 
+    # ── R1 Review Regressions (#6 split_at_mut, #7 non-retaining mut self, #8 two-cursor) ──
+
+    def test_r1_split_at_mut_non_retaining_mut_self_and_two_cursor_source(self):
+        # Positive runtime test covering all 3 precision improvements:
+        #   #6: disjoint `(a, b)` from `split_at_mut` packed into aggregate `(a, b)`
+        #   #7: non-retaining `mut self` method reading `input[0]` does NOT pin `input`'s owner
+        #   #8: two-buffer/two-cursor helpers returning view from ONLY arg 0 or ONLY arg 1
+        pos_src = """\
+import std.collections.{Vec}
+
+struct Holder {
+    tag: []u8,
+    copied: Vec[u8],
+}
+
+impl Holder {
+    fn copy_first(mut self, input: []u8) {
+        if input.len() > 0 {
+            self.copied.push(input[0])
+        }
+    }
+}
+
+struct Cursor {
+    buf: Vec[u8],
+}
+
+fn first_cursor_view(a: Cursor, b: Cursor) -> []u8 {
+    let _ = b.buf.len()
+    return a.buf.as_slice()
+}
+
+fn second_cursor_view(a: Cursor, b: Cursor) -> []u8 {
+    let _ = a.buf.len()
+    return b.buf.as_slice()
+}
+
+fn main() -> i64 {
+    // #6: Disjoint split_at_mut halves packed into a tuple aggregate.
+    let mut nums = Vec[i64].new()
+    nums.push(1)
+    nums.push(2)
+    nums.push(3)
+    let (left, right) = nums.as_mut_slice().split_at_mut(1)
+    let pair = (left, right)
+    pair.0[0] = 10
+    pair.1[0] = 20
+    assert_eq(pair.0[0] + pair.1[0], 30)
+
+    // #7: Non-retaining mut self method on @unique struct holding a slice.
+    let init_tag: []u8 = [1, 2]
+    let mut h = Holder { tag: init_tag, copied: Vec[u8].new() }
+    let mut src = Vec[u8].new()
+    src.push(77)
+    h.copy_first(src.as_slice())
+    src.clear()
+    src.push(88)
+    assert_eq(builtin.to[i64](h.copied[0]), 77)
+
+    // #8: Two-cursor single-source return allows mutating the unborrowed cursor!
+    let mut ca = Cursor { buf: Vec[u8].new() }
+    let mut cb = Cursor { buf: Vec[u8].new() }
+    ca.buf.push(11)
+    cb.buf.push(22)
+    let va = first_cursor_view(ca, cb)
+    cb.buf.clear()
+    assert_eq(builtin.to[i64](va[0]), 11)
+
+    cb.buf.push(33)
+    let vb = second_cursor_view(ca, cb)
+    ca.buf.clear()
+    assert_eq(builtin.to[i64](vb[0]), 33)
+
+    println("R1_PRECISION_POS_OK")
+    return 0
+}
+"""
+        self.run_src("r1_precision_pos.kova", pos_src, expect_stdout="R1_PRECISION_POS_OK")
+
+        # Corresponding negative tests verifying soundness is preserved!
+        neg_cases = (
+            (
+                "r1_6_split_at_mut_alias_same_half.kova",
+                "E0712",
+                """\
+import std.collections.{Vec}
+fn bad() -> i64 {
+    let mut nums = Vec[i64].new()
+    nums.push(1)
+    nums.push(2)
+    let (left, right) = nums.as_mut_slice().split_at_mut(1)
+    let _ = right
+    let pair = (left, left)
+    return pair.0[0]
+}
+fn main() -> i64 { return 0 }
+""",
+            ),
+            (
+                "r1_7_retaining_mut_self_still_rejects_owner_mutation.kova",
+                "E0712",
+                """\
+import std.collections.{Vec}
+struct Sink {
+    tag: []u8,
+    items: Vec[[]u8],
+}
+impl Sink {
+    fn retain_view(mut self, input: []u8) {
+        self.items.push(input)
+    }
+}
+fn bad() -> u8 {
+    let mut sink = Sink { tag: [], items: Vec[[]u8].new() }
+    let mut src = Vec[u8].new()
+    src.push(5)
+    sink.retain_view(src.as_slice())
+    src.clear()
+    return sink.items[0][0]
+}
+fn main() -> i64 { return 0 }
+""",
+            ),
+            (
+                "r1_8_two_cursor_mutate_borrowed_first_still_rejected.kova",
+                "E0712",
+                """\
+import std.collections.{Vec}
+struct Cursor { buf: Vec[u8] }
+fn first_cursor_view(a: Cursor, b: Cursor) -> []u8 {
+    let _ = b.buf.len()
+    return a.buf.as_slice()
+}
+fn bad() -> u8 {
+    let mut ca = Cursor { buf: Vec[u8].new() }
+    let mut cb = Cursor { buf: Vec[u8].new() }
+    ca.buf.push(11)
+    cb.buf.push(22)
+    let va = first_cursor_view(ca, cb)
+    ca.buf.clear()
+    return va[0]
+}
+fn main() -> i64 { return 0 }
+""",
+            ),
+            (
+                "r1_8_two_cursor_mutate_borrowed_second_still_rejected.kova",
+                "E0712",
+                """\
+import std.collections.{Vec}
+struct Cursor { buf: Vec[u8] }
+fn second_cursor_view(a: Cursor, b: Cursor) -> []u8 {
+    let _ = a.buf.len()
+    return b.buf.as_slice()
+}
+fn bad() -> u8 {
+    let mut ca = Cursor { buf: Vec[u8].new() }
+    let mut cb = Cursor { buf: Vec[u8].new() }
+    ca.buf.push(11)
+    cb.buf.push(22)
+    let vb = second_cursor_view(ca, cb)
+    cb.buf.clear()
+    return vb[0]
+}
+fn main() -> i64 { return 0 }
+""",
+            ),
+        )
+        for name, code, src in neg_cases:
+            with self.subTest(case=name):
+                self.check_src(name, src, expected_rc=1, diag_substr=code)
+
 
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and not sys.argv[1].startswith("-"):
