@@ -1,0 +1,2482 @@
+//! Unified pattern normalization, static exhaustiveness, usefulness,
+//! unreachable-arm / redundant-OR detection, and irrefutability checking
+//! (KOV-2079 & KOV-2080) with an open-remainder domain hook for KOV-2082.
+//! Layer 1 (`kova_hir`), zero mutable globals, zero `std.fs` imports.
+package stage1.kova_hir_pattern
+
+import runtime_abi
+import kinds
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+
+// ── Coverage Configuration & Open-Remainder Hook (KOV-2082) ───────────────────
+
+pub struct PatCoverageConfig {
+    pub max_steps: i64,
+    pub max_depth: i64,
+    pub max_matrix_rows: i64,
+    pub max_slice_split: i64,
+    pub open_foreign_enums: bool,
+}
+
+pub fn pat_coverage_default_config() -> PatCoverageConfig {
+    return PatCoverageConfig {
+        max_steps: 8192,
+        max_depth: 32,
+        max_matrix_rows: 512,
+        max_slice_split: 24,
+        open_foreign_enums: false,
+    }
+}
+
+pub fn hir_enum_has_open_remainder(hir: TypedHir, def_id: DefId, cfg: PatCoverageConfig) -> bool {
+    if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(def_id))
+    if (td.sema_flags & HIR_TSEMA_OPEN_REMAINDER) != 0 { return true }
+    if cfg.open_foreign_enums && td.is_imported { return true }
+    return false
+}
+
+// ── Shared Type & Literal Helpers ─────────────────────────────────────────────
+
+pub fn pat_unwrap_expected_ty(hir: TypedHir, tid: TypeId) -> TypeId {
+    if tid == HIR_NONE { return HIR_TID_UNKNOWN }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_REF && r.tag_bits == HIR_REF_SCOPED_MUT && r.first != HIR_NONE {
+        return r.first
+    }
+    return tid
+}
+
+fn pat_type_is_slice_like(hir: TypedHir, tid: TypeId) -> bool {
+    let r = hir.pool.type_row(tid)
+    return r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+           r.kind == HIR_TY_STRING || r.kind == HIR_TY_BYTES
+}
+
+fn pat_slice_elem_ty(hir: TypedHir, tid: TypeId) -> TypeId {
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_ARRAY {
+        return r.first
+    }
+    if r.kind == HIR_TY_STRING || r.kind == HIR_TY_BYTES {
+        return HIR_TID_U8
+    }
+    return HIR_TID_UNKNOWN
+}
+
+fn pat_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    return -1
+}
+
+pub fn pat_parse_char_code(raw: String) -> u64 {
+    let n = str_len(raw)
+    if n == 0 { return 0 }
+    // `kova_syntax_arena.syn_lex_char` emits TOK_CHAR as decimal codepoint text (e.g. "97" for 'a').
+    if str_at(raw, 0) != 39 {
+        let mut all_digits = true
+        let mut acc: u64 = 0
+        let mut di: i64 = 0
+        while di < n {
+            let b = str_at(raw, di)
+            if b < 48 || b > 57 { all_digits = false; break }
+            acc = acc * 10 + builtin.bitcast[u64](b - 48)
+            di += 1
+        }
+        if all_digits { return acc }
+    }
+    let mut start: i64 = 0
+    let mut end: i64 = n
+    if n >= 2 && str_at(raw, 0) == 39 && str_at(raw, n - 1) == 39 {
+        start = 1
+        end = n - 1
+    }
+    if start >= end { return 0 }
+    let b0 = str_at(raw, start)
+    if b0 != 92 || start + 1 >= end {
+        return builtin.bitcast[u64](b0)
+    }
+    let esc = str_at(raw, start + 1)
+    if esc == 110 { return 10 }
+    if esc == 114 { return 13 }
+    if esc == 116 { return 9 }
+    if esc == 48 { return 0 }
+    if esc == 92 { return 92 }
+    if esc == 39 { return 39 }
+    if esc == 34 { return 34 }
+    if esc == 120 && start + 3 < end {
+        let h1 = pat_hex_val(str_at(raw, start + 2))
+        let h2 = pat_hex_val(str_at(raw, start + 3))
+        if h1 >= 0 && h2 >= 0 {
+            return builtin.bitcast[u64](h1 * 16 + h2)
+        }
+    }
+    if esc == 117 && start + 3 < end && str_at(raw, start + 2) == 123 {
+        let mut idx = start + 3
+        let mut acc: u64 = 0
+        while idx < end && str_at(raw, idx) != 125 {
+            let hv = pat_hex_val(str_at(raw, idx))
+            if hv < 0 { break }
+            acc = (acc << 4) | builtin.bitcast[u64](hv)
+            idx += 1
+        }
+        return acc
+    }
+    return builtin.bitcast[u64](esc)
+}
+
+fn pat_is_valid_int_suffix(s: String) -> bool {
+    return str_eq(s, "i8") || str_eq(s, "i16") || str_eq(s, "i32") || str_eq(s, "i64") ||
+           str_eq(s, "i128") || str_eq(s, "isize") ||
+           str_eq(s, "u8") || str_eq(s, "u16") || str_eq(s, "u32") || str_eq(s, "u64") ||
+           str_eq(s, "u128") || str_eq(s, "usize")
+}
+
+fn pat_parse_int_128(raw: String) -> (bool, u64, u64) {
+    let n = str_len(raw)
+    if n == 0 { return (false, 0, 0) }
+    let mut i: i64 = 0
+    let mut base: u64 = 10
+    if n >= 2 && str_at(raw, 0) == 48 {
+        let c1 = str_at(raw, 1)
+        if c1 == 120 || c1 == 88 { base = 16; i = 2 }
+        else if c1 == 111 || c1 == 79 { base = 8; i = 2 }
+        else if c1 == 98 || c1 == 66 { base = 2; i = 2 }
+    }
+    let u64_max: u64 = builtin.bitcast[u64](-1)
+    let mask32: u64 = 4294967295
+    let mut hi: u64 = 0
+    let mut lo: u64 = 0
+    let mut digits: i64 = 0
+    while i < n {
+        let ch = str_at(raw, i)
+        if ch == 95 { i += 1; continue }
+        if ch == 105 || ch == 117 {
+            if digits == 0 || !pat_is_valid_int_suffix(str_slice(raw, i, n)) {
+                return (false, 0, 0)
+            }
+            break
+        }
+        let mut d: i64 = -1
+        if ch >= 48 && ch <= 57 { d = ch - 48 }
+        else if ch >= 97 && ch <= 102 && base == 16 { d = 10 + (ch - 97) }
+        else if ch >= 65 && ch <= 70 && base == 16 { d = 10 + (ch - 65) }
+        if d < 0 || builtin.bitcast[u64](d) >= base { return (false, 0, 0) }
+        let du = builtin.bitcast[u64](d)
+        let lo_lo = lo & mask32
+        let lo_hi = lo >> 32
+        let p_lo = lo_lo * base + du
+        let p_mid = lo_hi * base + (p_lo >> 32)
+        let carry = p_mid >> 32
+        if hi > (u64_max - carry) / base { return (false, 0, 0) }
+        hi = hi * base + carry
+        lo = ((p_mid & mask32) << 32) | (p_lo & mask32)
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return (false, 0, 0) }
+    return (true, hi, lo)
+}
+
+fn pat_parse_int_canonical(raw: String, neg_flag: bool) -> (bool, bool, u64, u64) {
+    let mut neg = neg_flag
+    let mut mag_raw = raw
+    if str_len(mag_raw) > 0 && str_at(mag_raw, 0) == 45 {
+        neg = !neg
+        mag_raw = str_slice(mag_raw, 1, str_len(mag_raw))
+    }
+    let (ok, hi, lo) = pat_parse_int_128(mag_raw)
+    if !ok { return (false, false, 0, 0) }
+    if hi == 0 && lo == 0 { neg = false }
+    return (true, neg, hi, lo)
+}
+
+fn pat_int_lit_key(neg: bool, hi: u64, lo: u64) -> String {
+    let hi_h = builtin.truncate[u32](hi >> 32)
+    let hi_l = builtin.truncate[u32](hi)
+    let lo_h = builtin.truncate[u32](lo >> 32)
+    let lo_l = builtin.truncate[u32](lo)
+    return (if neg { "i:-:" } else { "i:+:" }) +
+        hir_fmt_u32(hi_h) + ":" + hir_fmt_u32(hi_l) + ":" +
+        hir_fmt_u32(lo_h) + ":" + hir_fmt_u32(lo_l)
+}
+
+fn pat_fmt_u128(v: u128) -> String {
+    if v == 0 { return "0" }
+    let mut n = v
+    let mut out = ""
+    while n > 0 {
+        let d = n % 10
+        let ch = if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" } else { "9" }
+        out = ch + out
+        n = n / 10
+    }
+    return out
+}
+
+fn pat_fmt_int_val(neg: bool, hi: u64, lo: u64) -> String {
+    let mag: u128 = (builtin.to[u128](hi) << 64) | builtin.to[u128](lo)
+    if mag == 0 { return "0" }
+    let s = pat_fmt_u128(mag)
+    if neg { return "-" + s }
+    return s
+}
+
+fn pat_fmt_char_code(code: u64) -> String {
+    if code == 10 { return "'\\n'" }
+    if code == 13 { return "'\\r'" }
+    if code == 9 { return "'\\t'" }
+    if code == 0 { return "'\\0'" }
+    if code == 39 { return "'\\''" }
+    if code == 92 { return "'\\\\'" }
+    if code >= 32 && code <= 126 {
+        let idx = builtin.bitcast[i64](code) - 32
+        return "'" + str_slice(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", idx, idx + 1) + "'"
+    }
+    return "'\\u{" + pat_fmt_u128(builtin.to[u128](code)) + "}'"
+}
+
+fn pat_quote_str_witness(s: String) -> String {
+    let mut out = "\""
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let b = str_at(s, i)
+        if b == 34 { out = out + "\\\"" }
+        else if b == 92 { out = out + "\\\\" }
+        else if b == 10 { out = out + "\\n" }
+        else if b == 13 { out = out + "\\r" }
+        else if b == 9 { out = out + "\\t" }
+        else { out = out + str_slice(s, i, i + 1) }
+        i += 1
+    }
+    return out + "\""
+}
+
+fn pat_collect_type_args(hir: TypedHir, row: HirTypeRow) -> DomainVec[u32] {
+    let out = DomainVec[u32].with_capacity(hir_i64(row.extra_len) + 1)
+    let mut i: i64 = 0
+    while i < hir_i64(row.extra_len) {
+        out.push(hir.pool.extra_at(row.extra_start + hir_u32(i)))
+        i += 1
+    }
+    return out
+}
+
+fn pat_struct_field_types(hir: TypedHir, ty: TypeId) -> DomainVec[u32] {
+    let r = hir.pool.type_row(ty)
+    let out = DomainVec[u32].with_capacity(4)
+    if r.kind != HIR_TY_STRUCT || r.def_id == HIR_NONE || hir_i64(r.def_id) >= hir.types.len() {
+        return out
+    }
+    let td = hir.types.index_get(hir_i64(r.def_id))
+    let targs = pat_collect_type_args(hir, r)
+    let mut i: i64 = 0
+    while i < hir_i64(td.field_len) {
+        let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+        let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+        out.push(fty)
+        i += 1
+    }
+    targs.destroy()
+    return out
+}
+
+fn pat_enum_variant_payload_types(hir: TypedHir, ty: TypeId, variant_idx: i64) -> DomainVec[u32] {
+    let r = hir.pool.type_row(ty)
+    let out = DomainVec[u32].with_capacity(4)
+    if r.kind != HIR_TY_ENUM || r.def_id == HIR_NONE || hir_i64(r.def_id) >= hir.types.len() {
+        return out
+    }
+    let td = hir.types.index_get(hir_i64(r.def_id))
+    if variant_idx < 0 || variant_idx >= hir_i64(td.variant_len) { return out }
+    let vd = hir.variants.index_get(hir_i64(td.variant_start) + variant_idx)
+    let targs = pat_collect_type_args(hir, r)
+    let mut i: i64 = 0
+    while i < hir_i64(vd.payload_len) {
+        let raw_ty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + i)
+        let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_ty, targs) } else { raw_ty }
+        out.push(pty)
+        i += 1
+    }
+    targs.destroy()
+    return out
+}
+
+fn pat_find_enum_variant_idx(hir: TypedHir, def_id: DefId, name_sym: SymId) -> i64 {
+    if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return -1 }
+    let td = hir.types.index_get(hir_i64(def_id))
+    let want = hir.pool.sym_text(name_sym)
+    let mut i: i64 = 0
+    while i < hir_i64(td.variant_len) {
+        let vd = hir.variants.index_get(hir_i64(td.variant_start) + i)
+        if vd.name_sym == name_sym || str_eq(hir.pool.sym_text(vd.name_sym), want) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ── Normalized Pattern Arena (`NPat`) ─────────────────────────────────────────
+
+const NPAT_WILD: u16 = 0
+const NPAT_OR: u16 = 1
+const NPAT_CTOR: u16 = 2
+
+const CTOR_BOOL: u16 = 1
+const CTOR_OPT: u16 = 2
+const CTOR_RES: u16 = 3
+const CTOR_ENUM: u16 = 4
+const CTOR_OPEN_REMAINDER: u16 = 5
+const CTOR_TUPLE: u16 = 6
+const CTOR_VOID: u16 = 7
+const CTOR_STRUCT: u16 = 8
+const CTOR_ARRAY: u16 = 9
+const CTOR_SLICE_EXACT: u16 = 10
+const CTOR_SLICE_REST: u16 = 11
+const CTOR_SLICE_TAIL: u16 = 12
+const CTOR_LIT_INT: u16 = 13
+const CTOR_LIT_CHAR: u16 = 14
+const CTOR_LIT_STR: u16 = 15
+const CTOR_LIT_FLOAT: u16 = 16
+const CTOR_ERRUNION_VAR: u16 = 17
+const CTOR_OPAQUE: u16 = 18
+
+const USEFUL_NO: u8 = 0
+const USEFUL_YES: u8 = 1
+const USEFUL_BUDGET: u8 = 2
+
+struct NPatNode {
+    kind: u16,
+    ctor_kind: u16,
+    tag: i64,          // bool 0/1, opt 0/1, res 0/1, variant idx, slice len, prefix len, lit idx
+    aux: i64,          // suffix len (SLICE_REST/TAIL), def_id (ENUM/STRUCT), member idx (ERRUNION)
+    sub_start: i64,
+    sub_len: i64,
+    type_id: TypeId,
+}
+
+struct NLitEntry {
+    key: String,
+    display: String,
+    neg: bool,
+    hi: u64,
+    lo: u64,
+    char_code: u64,
+}
+
+struct PatArena {
+    nodes: DomainVec[NPatNode],
+    subs: DomainVec[i64],
+    lits: DomainVec[NLitEntry],
+    cfg: PatCoverageConfig,
+    steps_box: DomainVec[i64],
+}
+
+impl PatArena {
+    fn new(cfg: PatCoverageConfig) -> PatArena {
+        let sb = DomainVec[i64].with_capacity(1)
+        sb.push(0)
+        return PatArena {
+            nodes: DomainVec[NPatNode].with_capacity(64),
+            subs: DomainVec[i64].with_capacity(128),
+            lits: DomainVec[NLitEntry].with_capacity(16),
+            cfg: cfg,
+            steps_box: sb,
+        }
+    }
+
+    fn destroy(self) -> void {
+        self.nodes.destroy()
+        self.subs.destroy()
+        self.lits.destroy()
+        self.steps_box.destroy()
+    }
+
+    fn tick_step(self) -> i64 {
+        let next = self.steps_box.index_get(0) + 1
+        let mut sb = self.steps_box
+        sb.index_set(0, next)
+        return next
+    }
+
+    fn alloc_wild(self, ty: TypeId) -> i64 {
+        let id = self.nodes.len()
+        self.nodes.push(NPatNode {
+            kind: NPAT_WILD, ctor_kind: 0, tag: 0, aux: 0,
+            sub_start: 0, sub_len: 0, type_id: ty,
+        })
+        return id
+    }
+
+    fn push_subs(self, items: DomainVec[i64]) -> (i64, i64) {
+        let start = self.subs.len()
+        let mut i: i64 = 0
+        while i < items.len() {
+            self.subs.push(items.index_get(i))
+            i += 1
+        }
+        return (start, items.len())
+    }
+
+    fn alloc_or(self, ty: TypeId, items: DomainVec[i64]) -> i64 {
+        if items.len() == 0 { return self.alloc_wild(ty) }
+        if items.len() == 1 { return items.index_get(0) }
+        let (s, l) = self.push_subs(items)
+        let id = self.nodes.len()
+        self.nodes.push(NPatNode {
+            kind: NPAT_OR, ctor_kind: 0, tag: 0, aux: 0,
+            sub_start: s, sub_len: l, type_id: ty,
+        })
+        return id
+    }
+
+    fn alloc_ctor(self, ck: u16, tag: i64, aux: i64, ty: TypeId, items: DomainVec[i64]) -> i64 {
+        let (s, l) = self.push_subs(items)
+        let id = self.nodes.len()
+        self.nodes.push(NPatNode {
+            kind: NPAT_CTOR, ctor_kind: ck, tag: tag, aux: aux,
+            sub_start: s, sub_len: l, type_id: ty,
+        })
+        return id
+    }
+
+    fn alloc_ctor0(self, ck: u16, tag: i64, aux: i64, ty: TypeId) -> i64 {
+        let id = self.nodes.len()
+        self.nodes.push(NPatNode {
+            kind: NPAT_CTOR, ctor_kind: ck, tag: tag, aux: aux,
+            sub_start: 0, sub_len: 0, type_id: ty,
+        })
+        return id
+    }
+
+    fn intern_lit(self, entry: NLitEntry) -> i64 {
+        let mut i: i64 = 0
+        while i < self.lits.len() {
+            if str_eq(self.lits.index_get(i).key, entry.key) {
+                return i
+            }
+            i += 1
+        }
+        let id = self.lits.len()
+        self.lits.push(entry)
+        return id
+    }
+}
+
+// ── Lowering HirPattern -> NPat ───────────────────────────────────────────────
+
+fn pat_has_error_node(hir: TypedHir, pat_id: PatId, depth: i64) -> bool {
+    if depth > 48 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_ERROR || p.type_id == HIR_TID_ERROR { return true }
+    if p.kind == HIR_PAT_VARIANT {
+        let cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            if pat_has_error_node(hir, hir.extra_u32.index_get(hir_i64(p.data1) + i), depth + 1) { return true }
+            i += 1
+        }
+    } else if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE || p.kind == HIR_PAT_OR {
+        let mut i: i64 = 0
+        while i < hir_i64(p.data1) {
+            if pat_has_error_node(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i), depth + 1) { return true }
+            i += 1
+        }
+    } else if p.kind == HIR_PAT_STRUCT {
+        let cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            if pat_has_error_node(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1), depth + 1) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn pat_lookup_or_override(ov_pids: DomainVec[u32], ov_alts: DomainVec[i64], pat_id: PatId) -> i64 {
+    let mut i: i64 = 0
+    while i < ov_pids.len() {
+        if ov_pids.index_get(i) == pat_id {
+            return ov_alts.index_get(i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_ty: TypeId,
+                           ov_pids: DomainVec[u32], ov_alts: DomainVec[i64], depth: i64) -> i64 {
+    let ty = pat_unwrap_expected_ty(hir, expected_ty)
+    if depth > 48 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() {
+        return pa.alloc_wild(ty)
+    }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    let eff_ty = if ty != HIR_NONE && !hir.pool.is_error_or_unknown(ty) { ty } else { pat_unwrap_expected_ty(hir, p.type_id) }
+    let erow = hir.pool.type_row(eff_ty)
+
+    if p.kind == HIR_PAT_WILDCARD || p.kind == HIR_PAT_BIND || p.kind == HIR_PAT_ERROR {
+        return pa.alloc_wild(eff_ty)
+    }
+
+    if p.kind == HIR_PAT_OR {
+        let s = hir_i64(p.data0)
+        let l = hir_i64(p.data1)
+        let chosen = pat_lookup_or_override(ov_pids, ov_alts, pat_id)
+        if chosen >= 0 && chosen < l {
+            let sub_pid = hir.extra_u32.index_get(s + chosen)
+            return pat_lower_hir_overrides(hir, pa, sub_pid, eff_ty, ov_pids, ov_alts, depth + 1)
+        }
+        let alts = DomainVec[i64].with_capacity(l)
+        let mut i: i64 = 0
+        while i < l {
+            let sub_pid = hir.extra_u32.index_get(s + i)
+            alts.push(pat_lower_hir_overrides(hir, pa, sub_pid, eff_ty, ov_pids, ov_alts, depth + 1))
+            i += 1
+        }
+        let res = pa.alloc_or(eff_ty, alts)
+        alts.destroy()
+        return res
+    }
+
+    if p.kind == HIR_PAT_LIT {
+        let raw = hir.pool.sym_text(p.data1)
+        let tok_k = hir_i64(p.data0)
+        if tok_k == TOK_IDENT && (str_eq(raw, "true") || str_eq(raw, "false")) {
+            return pa.alloc_ctor0(CTOR_BOOL, if str_eq(raw, "true") { 1 } else { 0 }, 0, eff_ty)
+        }
+        if tok_k == TOK_INT {
+            let (ok, neg, hi, lo) = pat_parse_int_canonical(raw, (p.flags & 1) != 0)
+            if !ok { return pa.alloc_wild(eff_ty) }
+            if erow.kind == HIR_TY_BOOL {
+                return pa.alloc_ctor0(CTOR_BOOL, if hi != 0 || lo != 0 { 1 } else { 0 }, 0, eff_ty)
+            }
+            let key = pat_int_lit_key(neg, hi, lo)
+            let disp = pat_fmt_int_val(neg, hi, lo)
+            let lid = pa.intern_lit(NLitEntry { key: key, display: disp, neg: neg, hi: hi, lo: lo, char_code: 0 })
+            return pa.alloc_ctor0(CTOR_LIT_INT, lid, 0, eff_ty)
+        }
+        if tok_k == TOK_CHAR {
+            let code = pat_parse_char_code(raw)
+            let key = "c:" + pat_fmt_u128(builtin.to[u128](code))
+            let disp = pat_fmt_char_code(code)
+            let lid = pa.intern_lit(NLitEntry { key: key, display: disp, neg: false, hi: 0, lo: 0, char_code: code })
+            return pa.alloc_ctor0(CTOR_LIT_CHAR, lid, 0, eff_ty)
+        }
+        if tok_k == TOK_STR {
+            let key = "s:" + raw
+            let disp = pat_quote_str_witness(raw)
+            let lid = pa.intern_lit(NLitEntry { key: key, display: disp, neg: false, hi: 0, lo: 0, char_code: 0 })
+            return pa.alloc_ctor0(CTOR_LIT_STR, lid, 0, eff_ty)
+        }
+        if tok_k == TOK_FLOAT {
+            let neg = (p.flags & 1) != 0
+            let disp = (if neg { "-" } else { "" }) + raw
+            let key = "f:" + disp
+            let lid = pa.intern_lit(NLitEntry { key: key, display: disp, neg: neg, hi: 0, lo: 0, char_code: 0 })
+            return pa.alloc_ctor0(CTOR_LIT_FLOAT, lid, 0, eff_ty)
+        }
+        return pa.alloc_wild(eff_ty)
+    }
+
+    if p.kind == HIR_PAT_TUPLE {
+        let l = hir_i64(p.data1)
+        if erow.kind == HIR_TY_VOID && l == 0 {
+            return pa.alloc_ctor0(CTOR_VOID, 0, 0, eff_ty)
+        }
+        let arity = if erow.kind == HIR_TY_TUPLE { hir_i64(erow.extra_len) } else { l }
+        let items = DomainVec[i64].with_capacity(arity)
+        let mut i: i64 = 0
+        while i < arity {
+            let ety = if erow.kind == HIR_TY_TUPLE && i < hir_i64(erow.extra_len) {
+                hir.pool.extra_at(erow.extra_start + hir_u32(i))
+            } else { HIR_TID_UNKNOWN }
+            if i < l {
+                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, ety, ov_pids, ov_alts, depth + 1))
+            } else {
+                items.push(pa.alloc_wild(ety))
+            }
+            i += 1
+        }
+        let res = pa.alloc_ctor(CTOR_TUPLE, arity, 0, eff_ty, items)
+        items.destroy()
+        return res
+    }
+
+    if p.kind == HIR_PAT_STRUCT {
+        if erow.kind != HIR_TY_STRUCT || erow.def_id == HIR_NONE || hir_i64(erow.def_id) >= hir.types.len() {
+            return pa.alloc_wild(eff_ty)
+        }
+        let td = hir.types.index_get(hir_i64(erow.def_id))
+        let fcnt = hir_i64(td.field_len)
+        let ftys = pat_struct_field_types(hir, eff_ty)
+        let mut slots = DomainVec[i64].with_capacity(fcnt)
+        let mut fi: i64 = 0
+        while fi < fcnt {
+            slots.push(pa.alloc_wild(ftys.index_get(fi)))
+            fi += 1
+        }
+        let pair_cnt = builtin.to[i64](p.flags)
+        let mut pi: i64 = 0
+        while pi < pair_cnt {
+            let fsym = hir.extra_u32.index_get(hir_i64(p.data0) + pi * 2)
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + pi * 2 + 1)
+            let fname = hir.pool.sym_text(fsym)
+            let mut fk: i64 = 0
+            while fk < fcnt {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
+                if fd.name_sym == fsym || str_eq(hir.pool.sym_text(fd.name_sym), fname) {
+                    let sub_n = pat_lower_hir_overrides(hir, pa, sub_pid, ftys.index_get(fk), ov_pids, ov_alts, depth + 1)
+                    slots.index_set(fk, sub_n)
+                    break
+                }
+                fk += 1
+            }
+            pi += 1
+        }
+        let res = pa.alloc_ctor(CTOR_STRUCT, fcnt, hir_i64(erow.def_id), eff_ty, slots)
+        slots.destroy()
+        ftys.destroy()
+        return res
+    }
+
+    if p.kind == HIR_PAT_VARIANT {
+        let vname = hir.pool.sym_text(p.data0)
+        let sub_len = builtin.to[i64](p.flags)
+        if erow.kind == HIR_TY_OPT {
+            if str_eq(vname, "None") {
+                return pa.alloc_ctor0(CTOR_OPT, 0, 0, eff_ty)
+            }
+            if str_eq(vname, "Some") {
+                let items = DomainVec[i64].with_capacity(1)
+                let sub_n = if sub_len >= 1 {
+                    pat_lower_hir_overrides(hir, pa, hir.extra_u32.index_get(hir_i64(p.data1)), erow.first, ov_pids, ov_alts, depth + 1)
+                } else {
+                    pa.alloc_wild(erow.first)
+                }
+                items.push(sub_n)
+                let res = pa.alloc_ctor(CTOR_OPT, 1, 0, eff_ty, items)
+                items.destroy()
+                return res
+            }
+            return pa.alloc_wild(eff_ty)
+        }
+        if erow.kind == HIR_TY_RES {
+            if str_eq(vname, "Err") || str_eq(vname, "Ok") {
+                let is_ok = str_eq(vname, "Ok")
+                let pay_ty = if is_ok { erow.first } else { erow.second }
+                let items = DomainVec[i64].with_capacity(1)
+                let sub_n = if sub_len >= 1 {
+                    pat_lower_hir_overrides(hir, pa, hir.extra_u32.index_get(hir_i64(p.data1)), pay_ty, ov_pids, ov_alts, depth + 1)
+                } else {
+                    pa.alloc_wild(pay_ty)
+                }
+                items.push(sub_n)
+                let res = pa.alloc_ctor(CTOR_RES, if is_ok { 1 } else { 0 }, 0, eff_ty, items)
+                items.destroy()
+                return res
+            }
+            return pa.alloc_wild(eff_ty)
+        }
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+            let vidx = pat_find_enum_variant_idx(hir, erow.def_id, p.data0)
+            if vidx < 0 { return pa.alloc_wild(eff_ty) }
+            let ptys = pat_enum_variant_payload_types(hir, eff_ty, vidx)
+            let items = DomainVec[i64].with_capacity(ptys.len())
+            let mut i: i64 = 0
+            while i < ptys.len() {
+                if i < sub_len {
+                    let sub_pid = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+                    items.push(pat_lower_hir_overrides(hir, pa, sub_pid, ptys.index_get(i), ov_pids, ov_alts, depth + 1))
+                } else {
+                    items.push(pa.alloc_wild(ptys.index_get(i)))
+                }
+                i += 1
+            }
+            let res = pa.alloc_ctor(CTOR_ENUM, vidx, hir_i64(erow.def_id), eff_ty, items)
+            items.destroy()
+            ptys.destroy()
+            return res
+        }
+        if erow.kind == HIR_TY_ERRUNION {
+            let mut mi: i64 = 0
+            while mi < hir_i64(erow.extra_len) {
+                let mty = hir.pool.extra_at(erow.extra_start + hir_u32(mi))
+                let mrow = hir.pool.type_row(mty)
+                if mrow.kind == HIR_TY_ENUM && mrow.def_id != HIR_NONE {
+                    let vidx = pat_find_enum_variant_idx(hir, mrow.def_id, p.data0)
+                    if vidx >= 0 {
+                        let ptys = pat_enum_variant_payload_types(hir, mty, vidx)
+                        let items = DomainVec[i64].with_capacity(ptys.len())
+                        let mut i: i64 = 0
+                        while i < ptys.len() {
+                            if i < sub_len {
+                                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+                                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, ptys.index_get(i), ov_pids, ov_alts, depth + 1))
+                            } else {
+                                items.push(pa.alloc_wild(ptys.index_get(i)))
+                            }
+                            i += 1
+                        }
+                        let res = pa.alloc_ctor(CTOR_ERRUNION_VAR, vidx, mi, eff_ty, items)
+                        items.destroy()
+                        ptys.destroy()
+                        return res
+                    }
+                }
+                mi += 1
+            }
+        }
+        return pa.alloc_wild(eff_ty)
+    }
+
+    if p.kind == HIR_PAT_SLICE {
+        let elem_ty = pat_slice_elem_ty(hir, eff_ty)
+        let has_rest = (p.flags & HIR_PAT_SLICE_HAS_REST) != 0
+        let rest_named = (p.flags & HIR_PAT_SLICE_REST_NAMED) != 0
+        let total = hir_i64(p.data1)
+        let prefix_len = if has_rest {
+            let pl = hir_i64(hir_u32(builtin.to[i64](p.flags & HIR_PAT_SLICE_PREFIX_MASK)))
+            if pl > total { total } else { pl }
+        } else {
+            total
+        }
+        let suffix_start = if has_rest && rest_named { prefix_len + 1 } else { prefix_len }
+        let suffix_len = if has_rest && suffix_start <= total { total - suffix_start } else { 0 }
+
+        if erow.kind == HIR_TY_ARRAY {
+            let arr_len = hir_i64(erow.second)
+            if arr_len > pa.cfg.max_slice_split * 4 {
+                let mut all_w = true
+                let mut wi: i64 = 0
+                while wi < total {
+                    if has_rest && rest_named && wi == prefix_len { wi += 1; continue }
+                    let sp = hir.pats.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(p.data0) + wi)))
+                    if sp.kind != HIR_PAT_WILDCARD && sp.kind != HIR_PAT_BIND { all_w = false; break }
+                    wi += 1
+                }
+                if all_w { return pa.alloc_wild(eff_ty) }
+            }
+            let items = DomainVec[i64].with_capacity(arr_len)
+            let mut i: i64 = 0
+            while i < prefix_len && i < arr_len {
+                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
+                i += 1
+            }
+            let mid = arr_len - prefix_len - suffix_len
+            let mut m: i64 = 0
+            while m < mid {
+                items.push(pa.alloc_wild(elem_ty))
+                m += 1
+            }
+            let mut si: i64 = 0
+            while si < suffix_len && items.len() < arr_len {
+                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + suffix_start + si)
+                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
+                si += 1
+            }
+            while items.len() < arr_len {
+                items.push(pa.alloc_wild(elem_ty))
+            }
+            let res = pa.alloc_ctor(CTOR_ARRAY, arr_len, 0, eff_ty, items)
+            items.destroy()
+            return res
+        }
+
+        if !has_rest {
+            let items = DomainVec[i64].with_capacity(prefix_len)
+            let mut i: i64 = 0
+            while i < prefix_len {
+                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
+                i += 1
+            }
+            let res = pa.alloc_ctor(CTOR_SLICE_EXACT, prefix_len, 0, eff_ty, items)
+            items.destroy()
+            return res
+        }
+
+        // `[..]` or `[..rest]` matches every slice of any length >= 0!
+        if prefix_len == 0 && suffix_len == 0 {
+            return pa.alloc_wild(eff_ty)
+        }
+        let items = DomainVec[i64].with_capacity(prefix_len + suffix_len)
+        let mut i: i64 = 0
+        while i < prefix_len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
+            i += 1
+        }
+        let mut si: i64 = 0
+        while si < suffix_len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + suffix_start + si)
+            items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
+            si += 1
+        }
+        let res = pa.alloc_ctor(CTOR_SLICE_REST, prefix_len, suffix_len, eff_ty, items)
+        items.destroy()
+        return res
+    }
+
+    return pa.alloc_wild(eff_ty)
+}
+
+fn pat_lower_hir(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_ty: TypeId) -> i64 {
+    let empty_p = DomainVec[u32].with_capacity(0)
+    let empty_a = DomainVec[i64].with_capacity(0)
+    let res = pat_lower_hir_overrides(hir, pa, pat_id, expected_ty, empty_p, empty_a, 0)
+    empty_p.destroy()
+    empty_a.destroy()
+    return res
+}
+
+// ── Pattern Matrix & Maranget Usefulness Algorithm ────────────────────────────
+
+struct PatMatrix {
+    cols: i64,
+    cells: DomainVec[i64],
+    zero_rows: DomainVec[u8],
+}
+
+impl PatMatrix {
+    fn new(cols: i64, cap_rows: i64) -> PatMatrix {
+        let cap = if cols > 0 { cols * cap_rows } else { 0 }
+        let zcap = if cols == 0 { cap_rows } else { 0 }
+        return PatMatrix {
+            cols: cols,
+            cells: DomainVec[i64].with_capacity(if cap > 8 { cap } else { 8 }),
+            zero_rows: DomainVec[u8].with_capacity(zcap),
+        }
+    }
+
+    fn destroy(self) -> void {
+        self.cells.destroy()
+        self.zero_rows.destroy()
+    }
+
+    fn row_count(self) -> i64 {
+        if self.cols > 0 { return self.cells.len() / self.cols }
+        return self.zero_rows.len()
+    }
+
+    fn cell(self, r: i64, c: i64) -> i64 {
+        return self.cells.index_get(r * self.cols + c)
+    }
+
+    fn push_empty_row(self) -> void {
+        self.zero_rows.push(1)
+    }
+
+    fn push_single(self, npid: i64) -> void {
+        self.cells.push(npid)
+    }
+
+    fn clone(self) -> PatMatrix {
+        let out = PatMatrix {
+            cols: self.cols,
+            cells: DomainVec[i64].with_capacity(self.cells.len() + 4),
+            zero_rows: DomainVec[u8].with_capacity(self.zero_rows.len()),
+        }
+        let mut i: i64 = 0
+        while i < self.cells.len() {
+            out.cells.push(self.cells.index_get(i))
+            i += 1
+        }
+        let mut z: i64 = 0
+        while z < self.zero_rows.len() {
+            out.zero_rows.push(self.zero_rows.index_get(z))
+            z += 1
+        }
+        return out
+    }
+}
+
+struct CtorSpec {
+    ck: u16,
+    tag: i64,
+    aux: i64,
+    extra: i64, // L_split for CTOR_SLICE_TAIL
+}
+
+struct UsefulResult {
+    status: u8,
+    witnesses: DomainVec[String],
+    witness_pats: DomainVec[i64], // NPat ids for multi-witness collection at root
+}
+
+fn useful_no() -> UsefulResult {
+    return UsefulResult {
+        status: USEFUL_NO,
+        witnesses: DomainVec[String].with_capacity(0),
+        witness_pats: DomainVec[i64].with_capacity(0),
+    }
+}
+
+fn useful_budget() -> UsefulResult {
+    return UsefulResult {
+        status: USEFUL_BUDGET,
+        witnesses: DomainVec[String].with_capacity(0),
+        witness_pats: DomainVec[i64].with_capacity(0),
+    }
+}
+
+fn useful_destroy(r: UsefulResult) -> void {
+    r.witnesses.destroy()
+    r.witness_pats.destroy()
+}
+
+fn pat_expand_col0_or(pa: PatArena, mat: PatMatrix) -> (bool, PatMatrix) {
+    let rcnt = mat.row_count()
+    let out = PatMatrix.new(mat.cols, rcnt + 4)
+    let stack = DomainVec[i64].with_capacity(8)
+    let mut r: i64 = 0
+    while r < rcnt {
+        let head = mat.cell(r, 0)
+        let hn = pa.nodes.index_get(head)
+        if hn.kind != NPAT_OR {
+            if out.row_count() >= pa.cfg.max_matrix_rows {
+                stack.destroy()
+                out.destroy()
+                return (false, PatMatrix.new(mat.cols, 0))
+            }
+            let mut c: i64 = 0
+            while c < mat.cols {
+                out.cells.push(mat.cell(r, c))
+                c += 1
+            }
+        } else {
+            // Iterative flattening of nested ORs in col 0 (preserving order)
+            stack.push(head)
+            while !stack.is_empty() {
+                let Some(cur_id) = stack.pop() else { break }
+                let cn = pa.nodes.index_get(cur_id)
+                if cn.kind == NPAT_OR {
+                    let mut ai = cn.sub_len
+                    while ai > 0 {
+                        ai -= 1
+                        stack.push(pa.subs.index_get(cn.sub_start + ai))
+                    }
+                } else {
+                    if out.row_count() >= pa.cfg.max_matrix_rows {
+                        stack.destroy()
+                        out.destroy()
+                        return (false, PatMatrix.new(mat.cols, 0))
+                    }
+                    out.cells.push(cur_id)
+                    let mut c: i64 = 1
+                    while c < mat.cols {
+                        out.cells.push(mat.cell(r, c))
+                        c += 1
+                    }
+                }
+            }
+        }
+        r += 1
+    }
+    stack.destroy()
+    return (true, out)
+}
+
+fn pat_ctor_arity(hir: TypedHir, ty: TypeId, cs: CtorSpec) -> i64 {
+    if cs.ck == CTOR_BOOL || cs.ck == CTOR_VOID || cs.ck == CTOR_OPEN_REMAINDER ||
+       cs.ck == CTOR_LIT_INT || cs.ck == CTOR_LIT_CHAR || cs.ck == CTOR_LIT_STR ||
+       cs.ck == CTOR_LIT_FLOAT || cs.ck == CTOR_OPAQUE {
+        return 0
+    }
+    if cs.ck == CTOR_OPT { return if cs.tag == 1 { 1 } else { 0 } }
+    if cs.ck == CTOR_RES { return 1 }
+    if cs.ck == CTOR_TUPLE || cs.ck == CTOR_ARRAY || cs.ck == CTOR_SLICE_EXACT { return cs.tag }
+    if cs.ck == CTOR_SLICE_TAIL { return cs.tag + cs.aux }
+    if cs.ck == CTOR_STRUCT { return cs.tag }
+    if cs.ck == CTOR_ENUM {
+        let def_id = hir_u32(cs.aux)
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            if cs.tag >= 0 && cs.tag < hir_i64(td.variant_len) {
+                return hir_i64(hir.variants.index_get(hir_i64(td.variant_start) + cs.tag).payload_len)
+            }
+        }
+        return 0
+    }
+    if cs.ck == CTOR_ERRUNION_VAR {
+        let erow = hir.pool.type_row(ty)
+        if erow.kind == HIR_TY_ERRUNION && cs.aux >= 0 && cs.aux < hir_i64(erow.extra_len) {
+            let mty = hir.pool.extra_at(erow.extra_start + hir_u32(cs.aux))
+            let mrow = hir.pool.type_row(mty)
+            if mrow.kind == HIR_TY_ENUM && mrow.def_id != HIR_NONE && hir_i64(mrow.def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(mrow.def_id))
+                if cs.tag >= 0 && cs.tag < hir_i64(td.variant_len) {
+                    return hir_i64(hir.variants.index_get(hir_i64(td.variant_start) + cs.tag).payload_len)
+                }
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+fn pat_ctor_field_types(hir: TypedHir, ty: TypeId, cs: CtorSpec) -> DomainVec[u32] {
+    let r = hir.pool.type_row(ty)
+    if cs.ck == CTOR_OPT {
+        let out = DomainVec[u32].with_capacity(1)
+        if cs.tag == 1 { out.push(r.first) }
+        return out
+    }
+    if cs.ck == CTOR_RES {
+        let out = DomainVec[u32].with_capacity(1)
+        out.push(if cs.tag == 1 { r.first } else { r.second })
+        return out
+    }
+    if cs.ck == CTOR_TUPLE {
+        let out = DomainVec[u32].with_capacity(cs.tag)
+        let mut i: i64 = 0
+        while i < cs.tag {
+            if i < hir_i64(r.extra_len) {
+                out.push(hir.pool.extra_at(r.extra_start + hir_u32(i)))
+            } else {
+                out.push(HIR_TID_UNKNOWN)
+            }
+            i += 1
+        }
+        return out
+    }
+    if cs.ck == CTOR_STRUCT {
+        return pat_struct_field_types(hir, ty)
+    }
+    if cs.ck == CTOR_ENUM {
+        return pat_enum_variant_payload_types(hir, ty, cs.tag)
+    }
+    if cs.ck == CTOR_ERRUNION_VAR {
+        if r.kind == HIR_TY_ERRUNION && cs.aux >= 0 && cs.aux < hir_i64(r.extra_len) {
+            let mty = hir.pool.extra_at(r.extra_start + hir_u32(cs.aux))
+            return pat_enum_variant_payload_types(hir, mty, cs.tag)
+        }
+        return DomainVec[u32].with_capacity(0)
+    }
+    if cs.ck == CTOR_ARRAY || cs.ck == CTOR_SLICE_EXACT || cs.ck == CTOR_SLICE_TAIL {
+        let ety = pat_slice_elem_ty(hir, ty)
+        let cnt = if cs.ck == CTOR_SLICE_TAIL { cs.tag + cs.aux } else { cs.tag }
+        let out = DomainVec[u32].with_capacity(cnt)
+        let mut i: i64 = 0
+        while i < cnt {
+            out.push(ety)
+            i += 1
+        }
+        return out
+    }
+    return DomainVec[u32].with_capacity(0)
+}
+
+fn pat_node_matches_ctor(pa: PatArena, node_id: i64, cs: CtorSpec, arity: i64, field_tys: DomainVec[u32]) -> (bool, DomainVec[i64]) {
+    let n = pa.nodes.index_get(node_id)
+    let out = DomainVec[i64].with_capacity(arity)
+    if n.kind == NPAT_WILD {
+        let mut i: i64 = 0
+        while i < arity {
+            out.push(pa.alloc_wild(field_tys.index_get(i)))
+            i += 1
+        }
+        return (true, out)
+    }
+    if n.kind != NPAT_CTOR {
+        return (false, out)
+    }
+
+    // Dynamic slice specialization
+    if cs.ck == CTOR_SLICE_EXACT {
+        let len = cs.tag
+        if n.ctor_kind == CTOR_SLICE_EXACT {
+            if n.tag != len { return (false, out) }
+            let mut i: i64 = 0
+            while i < len {
+                out.push(pa.subs.index_get(n.sub_start + i))
+                i += 1
+            }
+            return (true, out)
+        }
+        if n.ctor_kind == CTOR_SLICE_REST {
+            let a = n.tag
+            let b = n.aux
+            if a + b > len { return (false, out) }
+            let mut i: i64 = 0
+            while i < a {
+                out.push(pa.subs.index_get(n.sub_start + i))
+                i += 1
+            }
+            let mid = len - a - b
+            let mut m: i64 = 0
+            while m < mid {
+                out.push(pa.alloc_wild(field_tys.index_get(a + m)))
+                m += 1
+            }
+            let mut j: i64 = 0
+            while j < b {
+                out.push(pa.subs.index_get(n.sub_start + a + j))
+                j += 1
+            }
+            return (true, out)
+        }
+        return (false, out)
+    }
+    if cs.ck == CTOR_SLICE_TAIL {
+        let pmax = cs.tag
+        let smax = cs.aux
+        if n.ctor_kind == CTOR_SLICE_REST {
+            let a = n.tag
+            let b = n.aux
+            if a > pmax || b > smax { return (false, out) }
+            let mut i: i64 = 0
+            while i < a {
+                out.push(pa.subs.index_get(n.sub_start + i))
+                i += 1
+            }
+            let mut pm: i64 = a
+            while pm < pmax {
+                out.push(pa.alloc_wild(field_tys.index_get(pm)))
+                pm += 1
+            }
+            let mut sm: i64 = 0
+            while sm < smax - b {
+                out.push(pa.alloc_wild(field_tys.index_get(pmax + sm)))
+                sm += 1
+            }
+            let mut j: i64 = 0
+            while j < b {
+                out.push(pa.subs.index_get(n.sub_start + a + j))
+                j += 1
+            }
+            return (true, out)
+        }
+        return (false, out)
+    }
+
+    if cs.ck == CTOR_OPEN_REMAINDER {
+        // Only NPAT_WILD matches the open-remainder constructor.
+        return (false, out)
+    }
+
+    if n.ctor_kind == cs.ck && n.tag == cs.tag && n.aux == cs.aux {
+        let mut i: i64 = 0
+        while i < arity {
+            if i < n.sub_len {
+                out.push(pa.subs.index_get(n.sub_start + i))
+            } else {
+                out.push(pa.alloc_wild(field_tys.index_get(i)))
+            }
+            i += 1
+        }
+        return (true, out)
+    }
+    return (false, out)
+}
+
+fn pat_specialize_matrix(pa: PatArena, mat: PatMatrix, cs: CtorSpec, arity: i64, field_tys: DomainVec[u32]) -> PatMatrix {
+    let new_cols = arity + mat.cols - 1
+    let rcnt = mat.row_count()
+    let out = PatMatrix.new(new_cols, rcnt)
+    let mut r: i64 = 0
+    while r < rcnt {
+        let (ok, subs) = pat_node_matches_ctor(pa, mat.cell(r, 0), cs, arity, field_tys)
+        if ok {
+            if new_cols == 0 {
+                out.push_empty_row()
+            } else {
+                let mut i: i64 = 0
+                while i < arity {
+                    out.cells.push(subs.index_get(i))
+                    i += 1
+                }
+                let mut c: i64 = 1
+                while c < mat.cols {
+                    out.cells.push(mat.cell(r, c))
+                    c += 1
+                }
+            }
+        }
+        subs.destroy()
+        r += 1
+    }
+    return out
+}
+
+fn pat_default_matrix(pa: PatArena, mat: PatMatrix) -> PatMatrix {
+    let new_cols = mat.cols - 1
+    let rcnt = mat.row_count()
+    let out = PatMatrix.new(new_cols, rcnt)
+    let mut r: i64 = 0
+    while r < rcnt {
+        let hn = pa.nodes.index_get(mat.cell(r, 0))
+        if hn.kind == NPAT_WILD {
+            if new_cols == 0 {
+                out.push_empty_row()
+            } else {
+                let mut c: i64 = 1
+                while c < mat.cols {
+                    out.cells.push(mat.cell(r, c))
+                    c += 1
+                }
+            }
+        }
+        r += 1
+    }
+    return out
+}
+
+fn pat_format_ctor_witness(hir: TypedHir, pa: PatArena, ty: TypeId, cs: CtorSpec, sub_wits: DomainVec[String]) -> String {
+    if cs.ck == CTOR_BOOL {
+        return if cs.tag == 1 { "true" } else { "false" }
+    }
+    if cs.ck == CTOR_VOID {
+        return "()"
+    }
+    if cs.ck == CTOR_OPEN_REMAINDER || cs.ck == CTOR_OPAQUE {
+        return "_"
+    }
+    if cs.ck == CTOR_OPT {
+        if cs.tag == 0 { return "None" }
+        let inner = if sub_wits.len() > 0 { sub_wits.index_get(0) } else { "_" }
+        return "Some(" + inner + ")"
+    }
+    if cs.ck == CTOR_RES {
+        let inner = if sub_wits.len() > 0 { sub_wits.index_get(0) } else { "_" }
+        return (if cs.tag == 1 { "Ok(" } else { "Err(" }) + inner + ")"
+    }
+    if cs.ck == CTOR_LIT_INT || cs.ck == CTOR_LIT_CHAR || cs.ck == CTOR_LIT_STR || cs.ck == CTOR_LIT_FLOAT {
+        if cs.tag >= 0 && cs.tag < pa.lits.len() {
+            return pa.lits.index_get(cs.tag).display
+        }
+        return "_"
+    }
+    if cs.ck == CTOR_TUPLE {
+        if sub_wits.len() == 0 { return "()" }
+        if sub_wits.len() == 1 { return "(" + sub_wits.index_get(0) + ",)" }
+        let mut s = "("
+        let mut i: i64 = 0
+        while i < sub_wits.len() {
+            if i > 0 { s = s + ", " }
+            s = s + sub_wits.index_get(i)
+            i += 1
+        }
+        return s + ")"
+    }
+    if cs.ck == CTOR_STRUCT {
+        let def_id = hir_u32(cs.aux)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return "_" }
+        let td = hir.types.index_get(hir_i64(def_id))
+        let sname = hir.pool.sym_text(td.name_sym)
+        if td.field_len == 0 { return sname + " {}" }
+        let mut s = sname + " { "
+        let mut i: i64 = 0
+        while i < hir_i64(td.field_len) {
+            if i > 0 { s = s + ", " }
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+            let w = if i < sub_wits.len() { sub_wits.index_get(i) } else { "_" }
+            s = s + hir.pool.sym_text(fd.name_sym) + ": " + w
+            i += 1
+        }
+        return s + " }"
+    }
+    if cs.ck == CTOR_ENUM || cs.ck == CTOR_ERRUNION_VAR {
+        let mut def_id = hir_u32(cs.aux)
+        if cs.ck == CTOR_ERRUNION_VAR {
+            let erow = hir.pool.type_row(ty)
+            if erow.kind == HIR_TY_ERRUNION && cs.aux >= 0 && cs.aux < hir_i64(erow.extra_len) {
+                let mty = hir.pool.extra_at(erow.extra_start + hir_u32(cs.aux))
+                def_id = hir.pool.type_row(mty).def_id
+            } else {
+                def_id = HIR_NONE
+            }
+        }
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return "_" }
+        let td = hir.types.index_get(hir_i64(def_id))
+        if cs.tag < 0 || cs.tag >= hir_i64(td.variant_len) { return "_" }
+        let vd = hir.variants.index_get(hir_i64(td.variant_start) + cs.tag)
+        let ename = hir.pool.sym_text(td.name_sym)
+        let vname = hir.pool.sym_text(vd.name_sym)
+        if vd.payload_len == 0 { return ename + "." + vname }
+        if vd.is_struct_payload {
+            let mut s = ename + "." + vname + " { "
+            let mut i: i64 = 0
+            while i < hir_i64(vd.payload_len) {
+                if i > 0 { s = s + ", " }
+                let key = hir_attr_prefix(hir, td, vname) + "=payload." + hir_fmt_i64(i)
+                let fname = hir.attributes.get(key) ?? ("f" + hir_fmt_i64(i))
+                let w = if i < sub_wits.len() { sub_wits.index_get(i) } else { "_" }
+                s = s + fname + ": " + w
+                i += 1
+            }
+            return s + " }"
+        }
+        let mut s = ename + "." + vname + "("
+        let mut i: i64 = 0
+        while i < hir_i64(vd.payload_len) {
+            if i > 0 { s = s + ", " }
+            let w = if i < sub_wits.len() { sub_wits.index_get(i) } else { "_" }
+            s = s + w
+            i += 1
+        }
+        return s + ")"
+    }
+    if cs.ck == CTOR_ARRAY || cs.ck == CTOR_SLICE_EXACT {
+        let mut s = "["
+        let mut i: i64 = 0
+        while i < cs.tag {
+            if i > 0 { s = s + ", " }
+            s = s + (if i < sub_wits.len() { sub_wits.index_get(i) } else { "_" })
+            i += 1
+        }
+        return s + "]"
+    }
+    if cs.ck == CTOR_SLICE_TAIL {
+        let pmax = cs.tag
+        let smax = cs.aux
+        let lsplit = cs.extra
+        if pmax == 0 && smax == 0 && lsplit == 0 {
+            return "_"
+        }
+        let mut s = "["
+        let mut items_out: i64 = 0
+        let mut i: i64 = 0
+        while i < pmax {
+            if items_out > 0 { s = s + ", " }
+            s = s + (if i < sub_wits.len() { sub_wits.index_get(i) } else { "_" })
+            items_out += 1
+            i += 1
+        }
+        let pad = lsplit - pmax - smax
+        let mut p: i64 = 0
+        while p < pad {
+            if items_out > 0 { s = s + ", " }
+            s = s + "_"
+            items_out += 1
+            p += 1
+        }
+        if items_out > 0 { s = s + ", " }
+        s = s + ".."
+        items_out += 1
+        let mut j: i64 = 0
+        while j < smax {
+            s = s + ", " + (if pmax + j < sub_wits.len() { sub_wits.index_get(pmax + j) } else { "_" })
+            j += 1
+        }
+        return s + "]"
+    }
+    return "_"
+}
+
+fn pat_build_ctor_npat(pa: PatArena, ty: TypeId, cs: CtorSpec, sub_pats: DomainVec[i64]) -> i64 {
+    if cs.ck == CTOR_OPEN_REMAINDER || cs.ck == CTOR_OPAQUE {
+        return pa.alloc_wild(ty)
+    }
+    if cs.ck == CTOR_SLICE_TAIL {
+        let pmax = cs.tag
+        let smax = cs.aux
+        if pmax == 0 && smax == 0 {
+            if cs.extra <= 0 { return pa.alloc_wild(ty) }
+            let pads = DomainVec[i64].with_capacity(cs.extra)
+            let ety = if sub_pats.len() > 0 { pa.nodes.index_get(sub_pats.index_get(0)).type_id } else { HIR_TID_UNKNOWN }
+            let mut k: i64 = 0
+            while k < cs.extra { pads.push(pa.alloc_wild(ety)); k += 1 }
+            let res = pa.alloc_ctor(CTOR_SLICE_REST, cs.extra, 0, ty, pads)
+            pads.destroy()
+            return res
+        }
+        return pa.alloc_ctor(CTOR_SLICE_REST, pmax, smax, ty, sub_pats)
+    }
+    return pa.alloc_ctor(cs.ck, cs.tag, cs.aux, ty, sub_pats)
+}
+
+fn pat_wrap_witness(hir: TypedHir, pa: PatArena, ty: TypeId, cs: CtorSpec, arity: i64, sub_res: UsefulResult) -> UsefulResult {
+    if sub_res.status != USEFUL_YES { return sub_res }
+    let sub_wits = DomainVec[String].with_capacity(arity)
+    let sub_npats = DomainVec[i64].with_capacity(arity)
+    let mut i: i64 = 0
+    while i < arity {
+        sub_wits.push(sub_res.witnesses.index_get(i))
+        sub_npats.push(sub_res.witness_pats.index_get(i))
+        i += 1
+    }
+    let head_str = pat_format_ctor_witness(hir, pa, ty, cs, sub_wits)
+    let head_npat = pat_build_ctor_npat(pa, ty, cs, sub_npats)
+    sub_wits.destroy()
+    sub_npats.destroy()
+
+    let out_wits = DomainVec[String].with_capacity(sub_res.witnesses.len() - arity + 1)
+    let out_npats = DomainVec[i64].with_capacity(sub_res.witness_pats.len() - arity + 1)
+    out_wits.push(head_str)
+    out_npats.push(head_npat)
+    let mut k = arity
+    while k < sub_res.witnesses.len() {
+        out_wits.push(sub_res.witnesses.index_get(k))
+        out_npats.push(sub_res.witness_pats.index_get(k))
+        k += 1
+    }
+    useful_destroy(sub_res)
+    return UsefulResult { status: USEFUL_YES, witnesses: out_wits, witness_pats: out_npats }
+}
+
+fn pat_prepend_witness(head_str: String, head_npat: i64, sub_res: UsefulResult) -> UsefulResult {
+    if sub_res.status != USEFUL_YES { return sub_res }
+    let out_wits = DomainVec[String].with_capacity(sub_res.witnesses.len() + 1)
+    let out_npats = DomainVec[i64].with_capacity(sub_res.witness_pats.len() + 1)
+    out_wits.push(head_str)
+    out_npats.push(head_npat)
+    let mut i: i64 = 0
+    while i < sub_res.witnesses.len() {
+        out_wits.push(sub_res.witnesses.index_get(i))
+        out_npats.push(sub_res.witness_pats.index_get(i))
+        i += 1
+    }
+    useful_destroy(sub_res)
+    return UsefulResult { status: USEFUL_YES, witnesses: out_wits, witness_pats: out_npats }
+}
+
+fn pat_concrete_default_witness(hir: TypedHir, pa: PatArena, ty: TypeId) -> (String, i64) {
+    let u = pat_unwrap_expected_ty(hir, ty)
+    let r = hir.pool.type_row(u)
+    if r.kind == HIR_TY_BOOL {
+        return ("false", pa.alloc_ctor0(CTOR_BOOL, 0, 0, u))
+    }
+    if r.kind == HIR_TY_OPT {
+        return ("None", pa.alloc_ctor0(CTOR_OPT, 0, 0, u))
+    }
+    if r.kind == HIR_TY_RES {
+        let items = DomainVec[i64].with_capacity(1)
+        items.push(pa.alloc_wild(r.first))
+        let np = pa.alloc_ctor(CTOR_RES, 1, 0, u, items)
+        items.destroy()
+        return ("Ok(_)", np)
+    }
+    if r.kind == HIR_TY_ENUM && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        if td.variant_len > 0 {
+            let cs = CtorSpec { ck: CTOR_ENUM, tag: 0, aux: hir_i64(r.def_id), extra: 0 }
+            let ftys = pat_ctor_field_types(hir, u, cs)
+            let sw = DomainVec[String].with_capacity(ftys.len())
+            let sn = DomainVec[i64].with_capacity(ftys.len())
+            let mut i: i64 = 0
+            while i < ftys.len() {
+                sw.push("_")
+                sn.push(pa.alloc_wild(ftys.index_get(i)))
+                i += 1
+            }
+            let s = pat_format_ctor_witness(hir, pa, u, cs, sw)
+            let np = pat_build_ctor_npat(pa, u, cs, sn)
+            sw.destroy()
+            sn.destroy()
+            ftys.destroy()
+            return (s, np)
+        }
+    }
+    return ("_", pa.alloc_wild(u))
+}
+
+fn pat_col0_has_ctor(pa: PatArena, mat: PatMatrix, cs: CtorSpec) -> bool {
+    let rcnt = mat.row_count()
+    let mut r: i64 = 0
+    while r < rcnt {
+        let n = pa.nodes.index_get(mat.cell(r, 0))
+        if n.kind == NPAT_CTOR && n.ctor_kind == cs.ck && n.tag == cs.tag && n.aux == cs.aux {
+            return true
+        }
+        r += 1
+    }
+    return false
+}
+
+fn pat_col0_has_any_ctor(pa: PatArena, mat: PatMatrix) -> bool {
+    let rcnt = mat.row_count()
+    let mut r: i64 = 0
+    while r < rcnt {
+        if pa.nodes.index_get(mat.cell(r, 0)).kind == NPAT_CTOR {
+            return true
+        }
+        r += 1
+    }
+    return false
+}
+
+fn pat_col0_has_int_val(pa: PatArena, mat: PatMatrix, neg: bool, hi: u64, lo: u64) -> bool {
+    let want = pat_int_lit_key(neg, hi, lo)
+    let rcnt = mat.row_count()
+    let mut r: i64 = 0
+    while r < rcnt {
+        let n = pa.nodes.index_get(mat.cell(r, 0))
+        if n.kind == NPAT_CTOR && n.ctor_kind == CTOR_LIT_INT && n.tag >= 0 && n.tag < pa.lits.len() {
+            if str_eq(pa.lits.index_get(n.tag).key, want) { return true }
+        }
+        r += 1
+    }
+    return false
+}
+
+fn pat_col0_has_char_code(pa: PatArena, mat: PatMatrix, code: u64) -> bool {
+    let rcnt = mat.row_count()
+    let mut r: i64 = 0
+    while r < rcnt {
+        let n = pa.nodes.index_get(mat.cell(r, 0))
+        if n.kind == NPAT_CTOR && n.ctor_kind == CTOR_LIT_CHAR && n.tag >= 0 && n.tag < pa.lits.len() {
+            if pa.lits.index_get(n.tag).char_code == code { return true }
+        }
+        r += 1
+    }
+    return false
+}
+
+fn pat_col0_has_str_key(pa: PatArena, mat: PatMatrix, key: String) -> bool {
+    let rcnt = mat.row_count()
+    let mut r: i64 = 0
+    while r < rcnt {
+        let n = pa.nodes.index_get(mat.cell(r, 0))
+        if n.kind == NPAT_CTOR && n.ctor_kind == CTOR_LIT_STR && n.tag >= 0 && n.tag < pa.lits.len() {
+            if str_eq(pa.lits.index_get(n.tag).key, key) { return true }
+        }
+        r += 1
+    }
+    return false
+}
+
+fn pat_pick_missing_int_ctor(pa: PatArena, mat: PatMatrix, ty: TypeId, is_signed: bool, min_v: i64, max_v: i64) -> CtorSpec {
+    // Prefer 0, 1, 2, ..., then negative values -1, -2, ...
+    let mut v: i64 = if min_v > 0 { min_v } else { 0 }
+    let hi_lim = if max_v < 1024 { max_v } else { 1024 }
+    while v <= hi_lim {
+        if !pat_col0_has_int_val(pa, mat, false, 0, builtin.bitcast[u64](v)) {
+            let key = pat_int_lit_key(false, 0, builtin.bitcast[u64](v))
+            let lid = pa.intern_lit(NLitEntry {
+                key: key, display: hir_fmt_i64(v), neg: false, hi: 0, lo: builtin.bitcast[u64](v), char_code: 0,
+            })
+            return CtorSpec { ck: CTOR_LIT_INT, tag: lid, aux: 0, extra: 0 }
+        }
+        v += 1
+    }
+    if is_signed {
+        let mut nv: i64 = -1
+        let lo_lim = if min_v > -1024 { min_v } else { -1024 }
+        while nv >= lo_lim {
+            let mag = builtin.bitcast[u64](-nv)
+            if !pat_col0_has_int_val(pa, mat, true, 0, mag) {
+                let key = pat_int_lit_key(true, 0, mag)
+                let lid = pa.intern_lit(NLitEntry {
+                    key: key, display: hir_fmt_i64(nv), neg: true, hi: 0, lo: mag, char_code: 0,
+                })
+                return CtorSpec { ck: CTOR_LIT_INT, tag: lid, aux: 0, extra: 0 }
+            }
+            nv -= 1
+        }
+    }
+    return CtorSpec { ck: CTOR_OPAQUE, tag: 0, aux: 0, extra: 0 }
+}
+
+fn pat_pick_missing_char_ctor(pa: PatArena, mat: PatMatrix) -> CtorSpec {
+    let mut c: u64 = 97 // 'a'
+    while c <= 122 {
+        if !pat_col0_has_char_code(pa, mat, c) {
+            let key = "c:" + pat_fmt_u128(builtin.to[u128](c))
+            let lid = pa.intern_lit(NLitEntry {
+                key: key, display: pat_fmt_char_code(c), neg: false, hi: 0, lo: 0, char_code: c,
+            })
+            return CtorSpec { ck: CTOR_LIT_CHAR, tag: lid, aux: 0, extra: 0 }
+        }
+        c += 1
+    }
+    let mut c2: u64 = 48 // '0'
+    while c2 <= 57 {
+        if !pat_col0_has_char_code(pa, mat, c2) {
+            let key = "c:" + pat_fmt_u128(builtin.to[u128](c2))
+            let lid = pa.intern_lit(NLitEntry {
+                key: key, display: pat_fmt_char_code(c2), neg: false, hi: 0, lo: 0, char_code: c2,
+            })
+            return CtorSpec { ck: CTOR_LIT_CHAR, tag: lid, aux: 0, extra: 0 }
+        }
+        c2 += 1
+    }
+    return CtorSpec { ck: CTOR_OPAQUE, tag: 0, aux: 0, extra: 0 }
+}
+
+fn pat_pick_missing_str_ctor(pa: PatArena, mat: PatMatrix) -> CtorSpec {
+    if !pat_col0_has_str_key(pa, mat, "s:") {
+        let lid = pa.intern_lit(NLitEntry {
+            key: "s:", display: "\"\"", neg: false, hi: 0, lo: 0, char_code: 0,
+        })
+        return CtorSpec { ck: CTOR_LIT_STR, tag: lid, aux: 0, extra: 0 }
+    }
+    let mut k: i64 = 0
+    while k < 32 {
+        let raw = "s" + hir_fmt_i64(k)
+        let key = "s:" + raw
+        if !pat_col0_has_str_key(pa, mat, key) {
+            let lid = pa.intern_lit(NLitEntry {
+                key: key, display: pat_quote_str_witness(raw), neg: false, hi: 0, lo: 0, char_code: 0,
+            })
+            return CtorSpec { ck: CTOR_LIT_STR, tag: lid, aux: 0, extra: 0 }
+        }
+        k += 1
+    }
+    return CtorSpec { ck: CTOR_OPAQUE, tag: 0, aux: 0, extra: 0 }
+}
+
+fn pat_slice_partition_params(pa: PatArena, mat: PatMatrix, q0_id: i64) -> (i64, i64, i64) {
+    let rcnt = mat.row_count()
+    let mut max_exact: i64 = -1
+    let mut max_rest_min: i64 = 0
+    let mut max_prefix: i64 = 0
+    let mut max_suffix: i64 = 0
+    let mut r: i64 = 0
+    while r <= rcnt {
+        let nid = if r < rcnt { mat.cell(r, 0) } else { q0_id }
+        let n = pa.nodes.index_get(nid)
+        if n.kind == NPAT_CTOR {
+            if n.ctor_kind == CTOR_SLICE_EXACT {
+                if n.tag > max_exact { max_exact = n.tag }
+            } else if n.ctor_kind == CTOR_SLICE_REST {
+                if n.tag > max_prefix { max_prefix = n.tag }
+                if n.aux > max_suffix { max_suffix = n.aux }
+                if n.tag + n.aux > max_rest_min { max_rest_min = n.tag + n.aux }
+            }
+        }
+        r += 1
+    }
+    let mut lsplit = max_exact + 1
+    if max_rest_min > lsplit { lsplit = max_rest_min }
+    if max_prefix + max_suffix > lsplit { lsplit = max_prefix + max_suffix }
+    return (lsplit, max_prefix, max_suffix)
+}
+
+fn pat_useful_by_ctor(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[u32],
+                      query: DomainVec[i64], cs: CtorSpec, depth: i64) -> UsefulResult {
+    let ty0 = pat_unwrap_expected_ty(hir, row_types.index_get(0))
+    let arity = pat_ctor_arity(hir, ty0, cs)
+    let field_tys = pat_ctor_field_types(hir, ty0, cs)
+    let (q_ok, q_subs) = pat_node_matches_ctor(pa, query.index_get(0), cs, arity, field_tys)
+    if !q_ok {
+        q_subs.destroy()
+        field_tys.destroy()
+        return useful_no()
+    }
+    let spec_mat = pat_specialize_matrix(pa, mat, cs, arity, field_tys)
+    let next_types = DomainVec[u32].with_capacity(arity + row_types.len() - 1)
+    let next_query = DomainVec[i64].with_capacity(arity + query.len() - 1)
+    let mut i: i64 = 0
+    while i < arity {
+        next_types.push(field_tys.index_get(i))
+        next_query.push(q_subs.index_get(i))
+        i += 1
+    }
+    let mut c: i64 = 1
+    while c < row_types.len() {
+        next_types.push(row_types.index_get(c))
+        next_query.push(query.index_get(c))
+        c += 1
+    }
+    q_subs.destroy()
+    field_tys.destroy()
+
+    let sub_res = pat_useful(hir, pa, spec_mat, next_types, next_query, depth + 1)
+    spec_mat.destroy()
+    next_types.destroy()
+    next_query.destroy()
+    return pat_wrap_witness(hir, pa, ty0, cs, arity, sub_res)
+}
+
+fn pat_collect_complete_ctors(hir: TypedHir, pa: PatArena, ty0: TypeId) -> (bool, DomainVec[CtorSpec]) {
+    let r = hir.pool.type_row(ty0)
+    let out = DomainVec[CtorSpec].with_capacity(4)
+    if r.kind == HIR_TY_BOOL {
+        out.push(CtorSpec { ck: CTOR_BOOL, tag: 0, aux: 0, extra: 0 })
+        out.push(CtorSpec { ck: CTOR_BOOL, tag: 1, aux: 0, extra: 0 })
+        return (true, out)
+    }
+    if r.kind == HIR_TY_VOID {
+        out.push(CtorSpec { ck: CTOR_VOID, tag: 0, aux: 0, extra: 0 })
+        return (true, out)
+    }
+    if r.kind == HIR_TY_OPT {
+        out.push(CtorSpec { ck: CTOR_OPT, tag: 0, aux: 0, extra: 0 })
+        out.push(CtorSpec { ck: CTOR_OPT, tag: 1, aux: 0, extra: 0 })
+        return (true, out)
+    }
+    if r.kind == HIR_TY_RES {
+        out.push(CtorSpec { ck: CTOR_RES, tag: 1, aux: 0, extra: 0 })
+        out.push(CtorSpec { ck: CTOR_RES, tag: 0, aux: 0, extra: 0 })
+        return (true, out)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        out.push(CtorSpec { ck: CTOR_TUPLE, tag: hir_i64(r.extra_len), aux: 0, extra: 0 })
+        return (true, out)
+    }
+    if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        out.push(CtorSpec { ck: CTOR_STRUCT, tag: hir_i64(td.field_len), aux: hir_i64(r.def_id), extra: 0 })
+        return (true, out)
+    }
+    if r.kind == HIR_TY_ARRAY {
+        out.push(CtorSpec { ck: CTOR_ARRAY, tag: hir_i64(r.second), aux: 0, extra: 0 })
+        return (true, out)
+    }
+    if r.kind == HIR_TY_ENUM && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            out.push(CtorSpec { ck: CTOR_ENUM, tag: vi, aux: hir_i64(r.def_id), extra: 0 })
+            vi += 1
+        }
+        if hir_enum_has_open_remainder(hir, r.def_id, pa.cfg) {
+            out.push(CtorSpec { ck: CTOR_OPEN_REMAINDER, tag: 0, aux: hir_i64(r.def_id), extra: 0 })
+        }
+        return (true, out)
+    }
+    if r.kind == HIR_TY_ERRUNION && r.extra_len > 0 {
+        let mut all_enums = true
+        let mut mi: i64 = 0
+        while mi < hir_i64(r.extra_len) {
+            let mty = hir.pool.extra_at(r.extra_start + hir_u32(mi))
+            let mrow = hir.pool.type_row(mty)
+            if mrow.kind == HIR_TY_ENUM && mrow.def_id != HIR_NONE && hir_i64(mrow.def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(mrow.def_id))
+                let mut vi: i64 = 0
+                while vi < hir_i64(td.variant_len) {
+                    out.push(CtorSpec { ck: CTOR_ERRUNION_VAR, tag: vi, aux: mi, extra: 0 })
+                    vi += 1
+                }
+                if hir_enum_has_open_remainder(hir, mrow.def_id, pa.cfg) {
+                    out.push(CtorSpec { ck: CTOR_OPEN_REMAINDER, tag: mi, aux: hir_i64(mrow.def_id), extra: 0 })
+                }
+            } else {
+                all_enums = false
+                break
+            }
+            mi += 1
+        }
+        if all_enums { return (true, out) }
+    }
+    return (false, out)
+}
+
+fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[u32],
+              query: DomainVec[i64], depth: i64) -> UsefulResult {
+    let cur_steps = pa.tick_step()
+    let rcnt = mat.row_count()
+    if cur_steps > pa.cfg.max_steps || depth > pa.cfg.max_depth || rcnt > pa.cfg.max_matrix_rows {
+        return useful_budget()
+    }
+    let n = row_types.len()
+    if n == 0 {
+        if rcnt == 0 {
+            return UsefulResult {
+                status: USEFUL_YES,
+                witnesses: DomainVec[String].with_capacity(0),
+                witness_pats: DomainVec[i64].with_capacity(0),
+            }
+        }
+        return useful_no()
+    }
+
+    let q0_id = query.index_get(0)
+    let q0 = pa.nodes.index_get(q0_id)
+    let ty0 = pat_unwrap_expected_ty(hir, row_types.index_get(0))
+    let r0 = hir.pool.type_row(ty0)
+
+    // Step A: If query head is OR, test each alternative.
+    if q0.kind == NPAT_OR {
+        let mut ai: i64 = 0
+        while ai < q0.sub_len {
+            let q_alt = DomainVec[i64].with_capacity(n)
+            q_alt.push(pa.subs.index_get(q0.sub_start + ai))
+            let mut c: i64 = 1
+            while c < n { q_alt.push(query.index_get(c)); c += 1 }
+            let res = pat_useful(hir, pa, mat, row_types, q_alt, depth + 1)
+            q_alt.destroy()
+            if res.status != USEFUL_NO { return res }
+            useful_destroy(res)
+            ai += 1
+        }
+        return useful_no()
+    }
+
+    // Step B: Uninhabited 0-variant closed enum has no values.
+    if r0.kind == HIR_TY_ENUM && r0.def_id != HIR_NONE && hir_i64(r0.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r0.def_id))
+        if td.variant_len == 0 && !hir_enum_has_open_remainder(hir, r0.def_id, pa.cfg) {
+            return useful_no()
+        }
+    }
+
+    // Step C: Expand any OR patterns in column 0 of matrix.
+    let (exp_ok, exp_mat) = pat_expand_col0_or(pa, mat)
+    if !exp_ok {
+        exp_mat.destroy()
+        return useful_budget()
+    }
+
+    // Step D: Dynamic slice / string / bytes when slice patterns are present in col 0 or query.
+    let exp_rcnt = exp_mat.row_count()
+    let is_dyn_slice = pat_type_is_slice_like(hir, ty0)
+    let mut has_slice_ctor = q0.kind == NPAT_CTOR &&
+        (q0.ctor_kind == CTOR_SLICE_EXACT || q0.ctor_kind == CTOR_SLICE_REST)
+    if is_dyn_slice && !has_slice_ctor {
+        let mut r: i64 = 0
+        while r < exp_rcnt {
+            let cn = pa.nodes.index_get(exp_mat.cell(r, 0))
+            if cn.kind == NPAT_CTOR && (cn.ctor_kind == CTOR_SLICE_EXACT || cn.ctor_kind == CTOR_SLICE_REST) {
+                has_slice_ctor = true
+                break
+            }
+            r += 1
+        }
+    }
+    if is_dyn_slice && has_slice_ctor {
+        if q0.kind == NPAT_CTOR && q0.ctor_kind == CTOR_SLICE_EXACT {
+            let cs = CtorSpec { ck: CTOR_SLICE_EXACT, tag: q0.tag, aux: 0, extra: 0 }
+            let res = pat_useful_by_ctor(hir, pa, exp_mat, row_types, query, cs, depth)
+            exp_mat.destroy()
+            return res
+        }
+        let (lsplit, pmax, smax) = pat_slice_partition_params(pa, exp_mat, q0_id)
+        if lsplit > pa.cfg.max_slice_split {
+            exp_mat.destroy()
+            return useful_budget()
+        }
+        let mut len: i64 = 0
+        while len < lsplit {
+            let cs = CtorSpec { ck: CTOR_SLICE_EXACT, tag: len, aux: 0, extra: 0 }
+            let res = pat_useful_by_ctor(hir, pa, exp_mat, row_types, query, cs, depth)
+            if res.status != USEFUL_NO {
+                exp_mat.destroy()
+                return res
+            }
+            useful_destroy(res)
+            len += 1
+        }
+        let tail_cs = CtorSpec { ck: CTOR_SLICE_TAIL, tag: pmax, aux: smax, extra: lsplit }
+        let tail_res = pat_useful_by_ctor(hir, pa, exp_mat, row_types, query, tail_cs, depth)
+        exp_mat.destroy()
+        return tail_res
+    }
+
+    // Step E: Query head is a concrete constructor.
+    if q0.kind == NPAT_CTOR {
+        let cs = CtorSpec { ck: q0.ctor_kind, tag: q0.tag, aux: q0.aux, extra: 0 }
+        let res = pat_useful_by_ctor(hir, pa, exp_mat, row_types, query, cs, depth)
+        exp_mat.destroy()
+        return res
+    }
+
+    // Step F: Query head is NPAT_WILD.
+    if !pat_col0_has_any_ctor(pa, exp_mat) {
+        // Skip ALL consecutive leading all-wild columns in one shot so wide flat
+        // structs/tuples (e.g., 35+ fields) do not consume recursion depth.
+        let mut skip: i64 = 1
+        while skip < n {
+            if pa.nodes.index_get(query.index_get(skip)).kind != NPAT_WILD { break }
+            let mut all_wild = true
+            let mut rr: i64 = 0
+            while rr < exp_rcnt {
+                if pa.nodes.index_get(exp_mat.cell(rr, skip)).kind != NPAT_WILD {
+                    all_wild = false
+                    break
+                }
+                rr += 1
+            }
+            if !all_wild { break }
+            skip += 1
+        }
+        let rem_cols = n - skip
+        let tail_mat = PatMatrix.new(rem_cols, exp_rcnt)
+        let mut rr: i64 = 0
+        while rr < exp_rcnt {
+            if rem_cols == 0 {
+                tail_mat.push_empty_row()
+            } else {
+                let mut cc: i64 = skip
+                while cc < n {
+                    tail_mat.cells.push(exp_mat.cell(rr, cc))
+                    cc += 1
+                }
+            }
+            rr += 1
+        }
+        let tail_types = DomainVec[u32].with_capacity(rem_cols)
+        let tail_query = DomainVec[i64].with_capacity(rem_cols)
+        let mut c: i64 = skip
+        while c < n {
+            tail_types.push(row_types.index_get(c))
+            tail_query.push(query.index_get(c))
+            c += 1
+        }
+        let sub_res = pat_useful(hir, pa, tail_mat, tail_types, tail_query, depth)
+        tail_mat.destroy()
+        tail_types.destroy()
+        tail_query.destroy()
+        let is_empty = exp_rcnt == 0
+        exp_mat.destroy()
+        if sub_res.status != USEFUL_YES { return sub_res }
+        let out_wits = DomainVec[String].with_capacity(skip + sub_res.witnesses.len())
+        let out_npats = DomainVec[i64].with_capacity(skip + sub_res.witness_pats.len())
+        let mut si: i64 = 0
+        while si < skip {
+            let sty = pat_unwrap_expected_ty(hir, row_types.index_get(si))
+            if is_empty && depth == 0 && si == 0 && skip == 1 {
+                let (ws, wn) = pat_concrete_default_witness(hir, pa, sty)
+                out_wits.push(ws)
+                out_npats.push(wn)
+            } else {
+                out_wits.push("_")
+                out_npats.push(pa.alloc_wild(sty))
+            }
+            si += 1
+        }
+        let mut wi: i64 = 0
+        while wi < sub_res.witnesses.len() {
+            out_wits.push(sub_res.witnesses.index_get(wi))
+            out_npats.push(sub_res.witness_pats.index_get(wi))
+            wi += 1
+        }
+        useful_destroy(sub_res)
+        return UsefulResult { status: USEFUL_YES, witnesses: out_wits, witness_pats: out_npats }
+    }
+
+    // Finite closed / open-remainder constructor domains
+    let (is_enum_domain, ctors) = pat_collect_complete_ctors(hir, pa, ty0)
+    if is_enum_domain {
+        let mut all_present = true
+        let mut missing_idx: i64 = -1
+        let mut ci: i64 = 0
+        while ci < ctors.len() {
+            let cs = ctors.index_get(ci)
+            if cs.ck == CTOR_OPEN_REMAINDER || !pat_col0_has_ctor(pa, exp_mat, cs) {
+                all_present = false
+                if missing_idx < 0 { missing_idx = ci }
+            }
+            ci += 1
+        }
+        if all_present {
+            let mut i: i64 = 0
+            while i < ctors.len() {
+                let cs = ctors.index_get(i)
+                let res = pat_useful_by_ctor(hir, pa, exp_mat, row_types, query, cs, depth)
+                if res.status != USEFUL_NO {
+                    ctors.destroy()
+                    exp_mat.destroy()
+                    return res
+                }
+                useful_destroy(res)
+                i += 1
+            }
+            ctors.destroy()
+            exp_mat.destroy()
+            return useful_no()
+        }
+        // Incomplete signature: check default matrix D(M) (Maranget Theorem 1)
+        let def_mat = pat_default_matrix(pa, exp_mat)
+        let tail_types = DomainVec[u32].with_capacity(n - 1)
+        let tail_query = DomainVec[i64].with_capacity(n - 1)
+        let mut c: i64 = 1
+        while c < n {
+            tail_types.push(row_types.index_get(c))
+            tail_query.push(query.index_get(c))
+            c += 1
+        }
+        let sub_res = pat_useful(hir, pa, def_mat, tail_types, tail_query, depth + 1)
+        def_mat.destroy()
+        tail_types.destroy()
+        tail_query.destroy()
+        let miss_cs = ctors.index_get(missing_idx)
+        ctors.destroy()
+        exp_mat.destroy()
+        if sub_res.status != USEFUL_YES { return sub_res }
+        let miss_arity = pat_ctor_arity(hir, ty0, miss_cs)
+        let miss_ftys = pat_ctor_field_types(hir, ty0, miss_cs)
+        let miss_wits = DomainVec[String].with_capacity(miss_arity)
+        let miss_npats = DomainVec[i64].with_capacity(miss_arity)
+        let mut k: i64 = 0
+        while k < miss_arity {
+            miss_wits.push("_")
+            miss_npats.push(pa.alloc_wild(miss_ftys.index_get(k)))
+            k += 1
+        }
+        let head_str = pat_format_ctor_witness(hir, pa, ty0, miss_cs, miss_wits)
+        let head_np = pat_build_ctor_npat(pa, ty0, miss_cs, miss_npats)
+        miss_wits.destroy()
+        miss_npats.destroy()
+        miss_ftys.destroy()
+        return pat_prepend_witness(head_str, head_np, sub_res)
+    }
+    ctors.destroy()
+
+    // Small 8-bit integer domain (`u8` / `i8` — exact 256 values)
+    if r0.kind == HIR_TY_U8 || r0.kind == HIR_TY_I8 {
+        let is_signed = r0.kind == HIR_TY_I8
+        let min_v: i64 = if is_signed { -128 } else { 0 }
+        let max_v: i64 = if is_signed { 127 } else { 255 }
+        let seen = DomainMap[String, bool].with_capacity(16)
+        let mut r: i64 = 0
+        while r < exp_rcnt {
+            let cn = pa.nodes.index_get(exp_mat.cell(r, 0))
+            if cn.kind == NPAT_CTOR && cn.ctor_kind == CTOR_LIT_INT && cn.tag >= 0 && cn.tag < pa.lits.len() {
+                let _ = seen.insert(pa.lits.index_get(cn.tag).key, true)
+            }
+            r += 1
+        }
+        let distinct = seen.len()
+        seen.destroy()
+        if distinct >= 256 {
+            let mut v = min_v
+            while v <= max_v {
+                let neg = v < 0
+                let mag = if neg { builtin.bitcast[u64](-v) } else { builtin.bitcast[u64](v) }
+                let key = pat_int_lit_key(neg, 0, mag)
+                let lid = pa.intern_lit(NLitEntry {
+                    key: key, display: hir_fmt_i64(v), neg: neg, hi: 0, lo: mag, char_code: 0,
+                })
+                let cs = CtorSpec { ck: CTOR_LIT_INT, tag: lid, aux: 0, extra: 0 }
+                let res = pat_useful_by_ctor(hir, pa, exp_mat, row_types, query, cs, depth)
+                if res.status != USEFUL_NO {
+                    exp_mat.destroy()
+                    return res
+                }
+                useful_destroy(res)
+                v += 1
+            }
+            exp_mat.destroy()
+            return useful_no()
+        }
+    }
+
+    // Large / infinite literal & opaque domains: always incomplete signature -> check D(M).
+    let def_mat = pat_default_matrix(pa, exp_mat)
+    let tail_types = DomainVec[u32].with_capacity(n - 1)
+    let tail_query = DomainVec[i64].with_capacity(n - 1)
+    let mut c: i64 = 1
+    while c < n {
+        tail_types.push(row_types.index_get(c))
+        tail_query.push(query.index_get(c))
+        c += 1
+    }
+    let sub_res = pat_useful(hir, pa, def_mat, tail_types, tail_query, depth + 1)
+    def_mat.destroy()
+    tail_types.destroy()
+    tail_query.destroy()
+    if sub_res.status != USEFUL_YES {
+        exp_mat.destroy()
+        return sub_res
+    }
+    let mut miss_cs = CtorSpec { ck: CTOR_OPAQUE, tag: 0, aux: 0, extra: 0 }
+    if hir.pool.is_int(ty0) {
+        let is_signed = r0.kind == HIR_TY_I8 || r0.kind == HIR_TY_I16 || r0.kind == HIR_TY_I32 ||
+            r0.kind == HIR_TY_I64 || r0.kind == HIR_TY_I128 || r0.kind == HIR_TY_ISIZE
+        let min_v: i64 = if r0.kind == HIR_TY_I8 { -128 } else if is_signed { -1024 } else { 0 }
+        let max_v: i64 = if r0.kind == HIR_TY_U8 { 255 } else if r0.kind == HIR_TY_I8 { 127 } else { 1024 }
+        miss_cs = pat_pick_missing_int_ctor(pa, exp_mat, ty0, is_signed, min_v, max_v)
+    } else if r0.kind == HIR_TY_CHAR {
+        miss_cs = pat_pick_missing_char_ctor(pa, exp_mat)
+    } else if r0.kind == HIR_TY_STRING {
+        miss_cs = pat_pick_missing_str_ctor(pa, exp_mat)
+    }
+    exp_mat.destroy()
+    let empty_sw = DomainVec[String].with_capacity(0)
+    let empty_sn = DomainVec[i64].with_capacity(0)
+    let head_str = pat_format_ctor_witness(hir, pa, ty0, miss_cs, empty_sw)
+    let head_np = pat_build_ctor_npat(pa, ty0, miss_cs, empty_sn)
+    empty_sw.destroy()
+    empty_sn.destroy()
+    return pat_prepend_witness(head_str, head_np, sub_res)
+}
+
+// ── Public Irrefutability Query (for `let`, `let else`, `for`) ────────────────
+
+pub struct PatIrrefutableResult {
+    pub is_irrefutable: bool,
+    pub budget_exhausted: bool,
+    pub missing_witness: String,
+}
+
+pub fn hir_pat_check_irrefutable(hir: TypedHir, pat_id: PatId, expected_ty: TypeId) -> PatIrrefutableResult {
+    return hir_pat_check_irrefutable_with_config(hir, pat_id, expected_ty, pat_coverage_default_config())
+}
+
+fn pat_is_trivially_irrefutable(hir: TypedHir, pat_id: PatId, expected_ty: TypeId, cfg: PatCoverageConfig, depth: i64) -> bool {
+    if depth > 64 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_WILDCARD || p.kind == HIR_PAT_BIND || p.kind == HIR_PAT_ERROR {
+        return true
+    }
+    let ty = pat_unwrap_expected_ty(hir, if expected_ty != HIR_NONE { expected_ty } else { p.type_id })
+    let erow = hir.pool.type_row(ty)
+    if p.kind == HIR_PAT_TUPLE {
+        let l = hir_i64(p.data1)
+        if l == 0 { return erow.kind == HIR_TY_VOID }
+        if erow.kind != HIR_TY_TUPLE || hir_i64(erow.extra_len) != l { return false }
+        let mut i: i64 = 0
+        while i < l {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            let ety = hir.pool.extra_at(erow.extra_start + hir_u32(i))
+            if !pat_is_trivially_irrefutable(hir, sub_pid, ety, cfg, depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        if erow.kind != HIR_TY_STRUCT || erow.def_id == HIR_NONE || hir_i64(erow.def_id) >= hir.types.len() {
+            return false
+        }
+        let pair_cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < pair_cnt {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1)
+            let sp = hir.pats.index_get(hir_i64(sub_pid))
+            if !pat_is_trivially_irrefutable(hir, sub_pid, sp.type_id, cfg, depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if p.kind == HIR_PAT_SLICE {
+        let has_rest = (p.flags & HIR_PAT_SLICE_HAS_REST) != 0
+        let rest_named = (p.flags & HIR_PAT_SLICE_REST_NAMED) != 0
+        let pref = builtin.to[i64](p.flags & HIR_PAT_SLICE_PREFIX_MASK)
+        let stored_len = hir_i64(p.data1)
+        let elem_cnt = if has_rest && rest_named { stored_len - 1 } else { stored_len }
+        if has_rest && pref == 0 && elem_cnt == 0 {
+            return true
+        }
+        if erow.kind == HIR_TY_ARRAY && !has_rest && elem_cnt == hir_i64(erow.second) {
+            let mut i: i64 = 0
+            while i < elem_cnt {
+                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+                if !pat_is_trivially_irrefutable(hir, sub_pid, erow.first, cfg, depth + 1) { return false }
+                i += 1
+            }
+            return true
+        }
+        return false
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(erow.def_id))
+            if !hir_enum_has_open_remainder(hir, erow.def_id, cfg) && td.variant_len == 1 {
+                let sub_len = builtin.to[i64](p.flags)
+                let mut i: i64 = 0
+                while i < sub_len {
+                    let sub_pid = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+                    let sp = hir.pats.index_get(hir_i64(sub_pid))
+                    if !pat_is_trivially_irrefutable(hir, sub_pid, sp.type_id, cfg, depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+pub fn hir_pat_check_irrefutable_with_config(hir: TypedHir, pat_id: PatId, expected_ty: TypeId, cfg: PatCoverageConfig) -> PatIrrefutableResult {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() {
+        return PatIrrefutableResult { is_irrefutable: true, budget_exhausted: false, missing_witness: "" }
+    }
+    let ty = pat_unwrap_expected_ty(hir, expected_ty)
+    if ty == HIR_NONE || hir.pool.is_error_or_unknown(ty) || pat_has_error_node(hir, pat_id, 0) {
+        return PatIrrefutableResult { is_irrefutable: true, budget_exhausted: false, missing_witness: "" }
+    }
+    if pat_is_trivially_irrefutable(hir, pat_id, ty, cfg, 0) {
+        return PatIrrefutableResult { is_irrefutable: true, budget_exhausted: false, missing_witness: "" }
+    }
+    let pa = PatArena.new(cfg)
+    let mat = PatMatrix.new(1, 1)
+    let np = pat_lower_hir(hir, pa, pat_id, ty)
+    mat.push_single(np)
+    let row_types = DomainVec[u32].with_capacity(1)
+    let query = DomainVec[i64].with_capacity(1)
+    row_types.push(ty)
+    query.push(pa.alloc_wild(ty))
+    let res = pat_useful(hir, pa, mat, row_types, query, 0)
+    let out = if res.status == USEFUL_NO {
+        PatIrrefutableResult { is_irrefutable: true, budget_exhausted: false, missing_witness: "" }
+    } else if res.status == USEFUL_BUDGET {
+        PatIrrefutableResult { is_irrefutable: false, budget_exhausted: true, missing_witness: "_" }
+    } else {
+        let w = if res.witnesses.len() > 0 { res.witnesses.index_get(0) } else { "_" }
+        PatIrrefutableResult { is_irrefutable: false, budget_exhausted: false, missing_witness: w }
+    }
+    useful_destroy(res)
+    row_types.destroy()
+    query.destroy()
+    mat.destroy()
+    pa.destroy()
+    return out
+}
+
+// ── Redundant OR-Alternative Detection ────────────────────────────────────────
+
+fn pat_check_nested_or_alts(hir: TypedHir, pa: PatArena, base_mat: PatMatrix,
+                            scrut_ty: TypeId, root_pat_id: PatId, cur_pat_id: PatId,
+                            ov_pids: DomainVec[u32], ov_alts: DomainVec[i64], depth: i64) -> void {
+    if depth > 32 || cur_pat_id == HIR_NONE || hir_i64(cur_pat_id) >= hir.pats.len() { return }
+    let p = hir.pats.index_get(hir_i64(cur_pat_id))
+    if p.kind == HIR_PAT_OR {
+        let s = hir_i64(p.data0)
+        let l = hir_i64(p.data1)
+        let work_mat = base_mat.clone()
+        let row_types = DomainVec[u32].with_capacity(1)
+        row_types.push(scrut_ty)
+        let mut j: i64 = 0
+        while j < l {
+            let alt_pid = hir.extra_u32.index_get(s + j)
+            ov_pids.push(cur_pat_id)
+            ov_alts.push(j)
+            let q_id = pat_lower_hir_overrides(hir, pa, root_pat_id, scrut_ty, ov_pids, ov_alts, 0)
+            let query = DomainVec[i64].with_capacity(1)
+            query.push(q_id)
+            let res = pat_useful(hir, pa, work_mat, row_types, query, 0)
+            query.destroy()
+            if res.status == USEFUL_NO {
+                let alt_span = hir.pats.index_get(hir_i64(alt_pid)).span
+                hir.diags.warn("W0105", alt_span,
+                    "unreachable or-pattern alternative: pattern is already covered")
+                useful_destroy(res)
+            } else if res.status == USEFUL_BUDGET {
+                useful_destroy(res)
+                let _ = ov_pids.pop()
+                let _ = ov_alts.pop()
+                break
+            } else {
+                useful_destroy(res)
+                // Recurse into any OR nodes nested inside this live alternative with `(cur_pat_id -> j)` pinned
+                pat_check_nested_or_alts(hir, pa, work_mat, scrut_ty, root_pat_id, alt_pid, ov_pids, ov_alts, depth + 1)
+                work_mat.push_single(q_id)
+            }
+            let _ = ov_pids.pop()
+            let _ = ov_alts.pop()
+            j += 1
+        }
+        row_types.destroy()
+        work_mat.destroy()
+        return
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            pat_check_nested_or_alts(hir, pa, base_mat, scrut_ty, root_pat_id, hir.extra_u32.index_get(hir_i64(p.data1) + i), ov_pids, ov_alts, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE {
+        let mut i: i64 = 0
+        while i < hir_i64(p.data1) {
+            pat_check_nested_or_alts(hir, pa, base_mat, scrut_ty, root_pat_id, hir.extra_u32.index_get(hir_i64(p.data0) + i), ov_pids, ov_alts, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            pat_check_nested_or_alts(hir, pa, base_mat, scrut_ty, root_pat_id, hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1), ov_pids, ov_alts, depth + 1)
+            i += 1
+        }
+    }
+}
+
+fn pat_npat_is_uncond_wild(pa: PatArena, nid: i64, depth: i64) -> bool {
+    if depth > 32 || nid < 0 || nid >= pa.nodes.len() { return false }
+    let n = pa.nodes.index_get(nid)
+    if n.kind == NPAT_WILD { return true }
+    if n.kind == NPAT_OR {
+        let mut i: i64 = 0
+        while i < n.sub_len {
+            if pat_npat_is_uncond_wild(pa, pa.subs.index_get(n.sub_start + i), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn pat_matrix_has_catchall(pa: PatArena, mat: PatMatrix) -> bool {
+    let rcnt = mat.row_count()
+    let mut r: i64 = 0
+    while r < rcnt {
+        if pat_npat_is_uncond_wild(pa, mat.cell(r, 0), 0) { return true }
+        r += 1
+    }
+    return false
+}
+
+// ── Match Expression Exhaustiveness & Unreachable Arm Pass ────────────────────
+
+pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId, cfg: PatCoverageConfig) -> void {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind != HIR_EXPR_MATCH { return }
+    if (e.data3 & (HIR_MATCH_FLAG_DESUGARED_IF_LET | HIR_MATCH_FLAG_DESUGARED_SELECT)) != 0 { return }
+    if hir_is_synthetic_span(e.span) { return }
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.exprs.len() { return }
+
+    let raw_sty = hir.exprs.index_get(hir_i64(e.data0)).type_id
+    let sty = pat_unwrap_expected_ty(hir, raw_sty)
+    if sty == HIR_NONE || hir.pool.is_error_or_unknown(sty) { return }
+
+    let a_start = hir_i64(e.data1)
+    let a_len = hir_i64(e.data2)
+    let mut any_pat_error = false
+    let mut ei: i64 = 0
+    while ei < a_len {
+        let pid = hir.extra_u32.index_get(a_start + ei * 3)
+        if pat_has_error_node(hir, pid, 0) {
+            any_pat_error = true
+            break
+        }
+        ei += 1
+    }
+    if any_pat_error { return }
+
+    let pa = PatArena.new(cfg)
+    let mat = PatMatrix.new(1, if a_len > 4 { a_len } else { 4 })
+    let row_types = DomainVec[u32].with_capacity(1)
+    row_types.push(sty)
+
+    let mut has_uncond_catchall = false
+    let mut i: i64 = 0
+    while i < a_len {
+        let pat_id = hir.extra_u32.index_get(a_start + i * 3)
+        let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
+        let np = pat_lower_hir(hir, pa, pat_id, sty)
+        let query = DomainVec[i64].with_capacity(1)
+        query.push(np)
+        let res = pat_useful(hir, pa, mat, row_types, query, 0)
+        query.destroy()
+        if res.status == USEFUL_NO {
+            let pspan = if pat_id != HIR_NONE && hir_i64(pat_id) < hir.pats.len() {
+                hir.pats.index_get(hir_i64(pat_id)).span
+            } else { e.span }
+            if pat_matrix_has_catchall(pa, mat) {
+                hir.diags.warn("W0105", pspan, "unreachable match arm after catch-all pattern")
+            } else {
+                hir.diags.warn("W0105", pspan, "unreachable match arm: pattern is already covered by earlier arm(s)")
+            }
+            useful_destroy(res)
+        } else if res.status == USEFUL_YES {
+            useful_destroy(res)
+            // Arm is reachable; check any OR alternatives inside it for redundancy.
+            let ov_p = DomainVec[u32].with_capacity(4)
+            let ov_a = DomainVec[i64].with_capacity(4)
+            pat_check_nested_or_alts(hir, pa, mat, sty, pat_id, pat_id, ov_p, ov_a, 0)
+            ov_p.destroy()
+            ov_a.destroy()
+            // Guards do NOT contribute to guaranteed coverage!
+            if guard_e == HIR_NONE {
+                mat.push_single(np)
+                if !has_uncond_catchall &&
+                   (pat_npat_is_uncond_wild(pa, np, 0) || pat_is_trivially_irrefutable(hir, pat_id, sty, cfg, 0)) {
+                    has_uncond_catchall = true
+                }
+            }
+        } else {
+            // Budget exhausted: conservatively do NOT warn unreachable, and do NOT
+            // add guarded arms; still add unconditional arm so exhaustiveness can proceed.
+            useful_destroy(res)
+            if guard_e == HIR_NONE {
+                mat.push_single(np)
+                if !has_uncond_catchall &&
+                   (pat_npat_is_uncond_wild(pa, np, 0) || pat_is_trivially_irrefutable(hir, pat_id, sty, cfg, 0)) {
+                    has_uncond_catchall = true
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Exhaustiveness check: is `_` still useful against unconditional arms in `mat`?
+    // If `mat` already contains an unconditional catch-all / trivially irrefutable arm,
+    // the match is guaranteed exhaustive even when per-arm usefulness hit the budget.
+    let check_mat = mat.clone()
+    let witnesses = DomainVec[String].with_capacity(4)
+    let mut more_missing = false
+    let mut budget_hit = false
+    if !has_uncond_catchall && !pat_matrix_has_catchall(pa, mat) {
+        let mut wc: i64 = 0
+        while wc < 4 {
+            let q = DomainVec[i64].with_capacity(1)
+            q.push(pa.alloc_wild(sty))
+            let res = pat_useful(hir, pa, check_mat, row_types, q, 0)
+            q.destroy()
+            if res.status == USEFUL_NO {
+                useful_destroy(res)
+                break
+            }
+            if res.status == USEFUL_BUDGET {
+                budget_hit = true
+                useful_destroy(res)
+                break
+            }
+            let w_str = if res.witnesses.len() > 0 { res.witnesses.index_get(0) } else { "_" }
+            let w_np = if res.witness_pats.len() > 0 { res.witness_pats.index_get(0) } else { pa.alloc_wild(sty) }
+            useful_destroy(res)
+            if wc == 3 {
+                more_missing = true
+                break
+            }
+            // Avoid duplicate witness strings (e.g. opaque `_`)
+            let mut dup = false
+            let mut wi: i64 = 0
+            while wi < witnesses.len() {
+                if str_eq(witnesses.index_get(wi), w_str) { dup = true; break }
+                wi += 1
+            }
+            if dup { break }
+            witnesses.push(w_str)
+            if pa.nodes.index_get(w_np).kind == NPAT_WILD {
+                // Wildcard witness already summarizes all remaining inputs.
+                break
+            }
+            check_mat.push_single(w_np)
+            wc += 1
+        }
+    }
+
+    if budget_hit && witnesses.len() == 0 {
+        hir.diags.error("E0846", e.span,
+            "non-exhaustive match: pattern coverage could not be proven within analysis budget; add a `_` arm")
+    } else if witnesses.len() > 0 {
+        let mut msg = "non-exhaustive match: missing witness: "
+        let mut wi: i64 = 0
+        while wi < witnesses.len() {
+            if wi > 0 { msg = msg + ", " }
+            msg = msg + witnesses.index_get(wi)
+            wi += 1
+        }
+        if more_missing { msg = msg + ", ..." }
+        hir.diags.error("E0846", e.span, msg)
+    }
+
+    witnesses.destroy()
+    check_mat.destroy()
+    row_types.destroy()
+    mat.destroy()
+    pa.destroy()
+}
+
+pub fn hir_check_all_match_coverage(hir: TypedHir) -> void {
+    let cfg = pat_coverage_default_config()
+    let n = hir.exprs.len()
+    let mut i: i64 = 0
+    while i < n {
+        if hir.exprs.index_get(i).kind == HIR_EXPR_MATCH {
+            hir_check_match_expr_coverage_with_config(hir, hir_u32(i), cfg)
+        }
+        i += 1
+    }
+}
