@@ -1,4 +1,3 @@
-//! verify_cmd: "${KOVA_BIN:-./build/kova}" test --sanitize=mem tests/std_units/core/files_test.kova && KOVA_BIN="${KOVA_BIN:-./build/kova}" python3 -B -m unittest tests.cli.test_kov1792_borrowed_escapes && "${KOVA_BIN:-./build/kova}" test tests/conformance/io_bufreader_overflow_test.kova && uv run --with pytest pytest -q tests/cli/test_kov1791_borrowed_match_drop.py && python3 -B scripts/check_cpp_loc_guard.py
 //! Pass 4 for `kova_hir`: CFG lowering + `hir_facts.lifetime_flow.check_live_loans`,
 //! `@unique` affine move-flow, `once fn` linearity, `CALLBACK_ARGUMENT_LOAN`
 //! exclusivity (incl. `Field.read`/`borrow` and `mut` args), drop/defer/errdefer
@@ -19,7 +18,7 @@ import kova_hir_check_call
 import kova_hir_check_expr
 import kova_hir_check
 import kova_hir_perf_lint
-import stage1.hir_facts.function_snapshot.{HirSourceBlock}
+import stage1.hir_facts.function_snapshot.{HirSourceAnchor, HirSourceBlock}
 import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
 import stage1.storage.vec.{DomainVec}
 import std.text.{contains, starts_with}
@@ -193,7 +192,7 @@ impl BorrowState {
         let loans = DomainVec[HirLoan].with_capacity(8)
         let mut_loans = DomainVec[HirLoan].with_capacity(8)
         // Entry CFG block 0
-        events.push(HirLifetimeEvent {})
+        events.push(HirLifetimeEvent { binding: -1 })
         return BorrowState {
             target: target,
             body_id: body.body_id,
@@ -365,7 +364,7 @@ fn build_packed_cfg(events: DomainVec[HirLifetimeEvent], edge_from: DomainVec[i6
     while bi < n {
         offsets.push(running)
         running += counts.index_get(bi)
-        blocks.push(HirSourceBlock { successor_end: running })
+        blocks.push(HirSourceBlock { successor_end: running, cleanup_mask: -1, anchor: HirSourceAnchor {} })
         bi += 1
     }
     let edges = DomainVec[i64].with_capacity(running)
@@ -4368,7 +4367,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs.cur_cfg_block = lhs_blk
             } else {
                 join_own_states(bs.own_states, before)
-                let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
+                let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
                 if lhs_blk >= 0 { bs.add_cfg_edge(lhs_blk, join_blk) }
                 if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
                 bs.cur_cfg_block = join_blk
@@ -4417,7 +4416,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs.cur_cfg_block = ok_blk
             } else {
                 join_own_states(bs.own_states, before)
-                let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
+                let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
                 if ok_blk >= 0 { bs.add_cfg_edge(ok_blk, join_blk) }
                 if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
                 bs.cur_cfg_block = join_blk
@@ -4959,7 +4958,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             bs.diverged = prev_div
         } else {
             join_own_states(bs.own_states, after_then)
-            let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
+            let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             if then_end >= 0 { bs.add_cfg_edge(then_end, join_blk) }
             if else_end >= 0 { bs.add_cfg_edge(else_end, join_blk) }
             bs.cur_cfg_block = join_blk
@@ -4981,7 +4980,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         bs = borrow_check_expr(hir, bs, e.data0, match_owns_scrutinee && is_place)
         if a_len > 0 {
             let scrut_blk = bs.cur_cfg_block
-            let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
+            let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             let before = clone_own_states(bs.own_states)
             defer before.destroy()
             let acc = clone_own_states(bs.own_states)
@@ -5686,8 +5685,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             let entry_own = clone_own_states(bs.own_states)
             defer entry_own.destroy()
 
-            let header_blk = bs.new_cfg_block(HirLifetimeEvent {})
-            let exit_blk = bs.new_cfg_block(HirLifetimeEvent {})
+            let header_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
+            let exit_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             if bs.cur_cfg_block >= 0 {
                 bs.add_cfg_edge(bs.cur_cfg_block, header_blk)
             }

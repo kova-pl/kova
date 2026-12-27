@@ -2019,6 +2019,38 @@ static void test_pir_malformed_rejection(void)
            KOVA_LLVM_BRIDGE_INVALID_IR);
     kova_llvm_bridge_cgu_destroy(cgu);
 
+    /* Reject both constant and runtime i64 operands in [1]i8 before storage. */
+    for (int runtime = 0; runtime <= 1; ++runtime) {
+        cbpir_builder a;
+        cb_init(&a);
+        uint32_t pkg_id = cb_sym(&a, "bad_array");
+        uint32_t byte = cb_type(&a, 3, 0, 0, 1, cb_sym(&a, "i8"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t wide = cb_type(&a, 6, 0, 0, 8, cb_sym(&a, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t one = cb_const_int(&a, 1, wide);
+        uint32_t arr = cb_type(&a, 28, 0, 0, 1, cb_sym(&a, "[1]i8"), byte, one, 0, 0);
+        uint32_t x = cb_sym(&a, "x");
+        uint32_t param = cb_field(&a, x, wide, 8, 0);
+        uint32_t fn = cb_func(&a, "bad", "bad", arr, param, 1, 0, TB_NONE);
+        cb_inst(&a, runtime ? 50 /* VAR */ : 3 /* CONST */, 0, 0, wide, runtime ? x : one, 0, 0, TB_NONE);
+        uint32_t args = cb_extra(&a, 2);
+        cb_extra(&a, arr);
+        cb_extra(&a, 1);
+        cb_extra(&a, 0);
+        cb_inst(&a, 73 /* ARRAY_LIT */, 0, 1, arr, args, 4, 0, TB_NONE);
+        cb_inst(&a, 20 /* RETURN */, 0, TB_NONE, arr, 1, 0, 0, TB_NONE);
+        uint32_t entry = cb_extra(&a, 2);
+        cb_block(&a, entry, 1, 1);
+        a.funcs[fn].pod_index = 0;
+        a.pods[a.pod_count++] = (test_cbpir_pod){fn, 0, 1, 0, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+        size_t len = 0;
+        uint8_t *blob = cb_serialize(&a, 0, pkg_id, TB_NONE, &len);
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, len, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "ARRAY_LIT element type mismatch") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
     /* Build a valid minimal blob and corrupt it in several ways */
     cbpir_builder b;
     cb_init(&b);

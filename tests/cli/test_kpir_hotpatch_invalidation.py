@@ -295,7 +295,12 @@ fn check_reader_index(pir: PirModule, digest: PirDigest, changed: PirDigest) -> 
         )
 
     def timings(self, log):
-        return json.loads(next(line for line in log.splitlines() if line.startswith('{"project_resolve_us"')))
+        for line in log.splitlines():
+            if line.startswith("{"):
+                record = json.loads(line)
+                if "cgu_misses" in record:
+                    return record
+        self.fail("missing compiler timing record\n" + log[-3000:])
 
     def declaration_edit(self, name, original, changed, consumer_text, first, second, kind):
         root = self.directory / name
@@ -470,15 +475,15 @@ pub fn read_value() -> i64 {
         self.assertIn("kova llvm input: pir-module", log)
         self.command(output)
 
-    def test_moving_an_inline_aspect_statement_invalidates_debug_cgu(self):
+    def test_changing_an_aspect_capture_invalidates_cached_cgu(self):
         source = self.directory / "aspect.kova"
         original = """\
-fn hook() {}
+fn hook(amount: i64, mut x: i64) { x += amount }
 @pure
-comptime fn aspect_factory() -> ComptimeClosure {
-    return static_closure(hook)
+comptime fn aspect_factory(amount: i64) -> ComptimeClosure {
+    return static_closure(hook, amount)
 }
-@aspect(aspect_factory())
+@aspect(aspect_factory(0))
 fn target(mut x: i64) -> i64 {
     let increment = x + 2
 
@@ -493,14 +498,15 @@ fn main() -> i64 {
         source.write_text(original, encoding="utf-8")
         exe = self.directory / ("aspect.exe" if os.name == "nt" else "aspect")
         def build():
-            return self.timings(self.build_native(source, exe, KEEL_KIR_LOCS="1"))
+            return self.timings(self.build_native(source, exe))
 
         self.assertGreater(build()["cgu_misses"], 0)
         self.assertEqual(build()["cgu_misses"], 0)
-        source.write_text(original.replace("\n\n    x = increment * 3\n", "\n    x = increment * 3\n\n"),
+        self.command(exe)
+        source.write_text(original.replace("@aspect(aspect_factory(0))", "@aspect(aspect_factory(1))"),
                           encoding="utf-8")
         self.assertGreater(build()["cgu_misses"], 0)
-        self.command(exe)
+        self.command(exe, status=3)
 
     def test_direct_executable_dispatches_uds_patches_and_reclaims_retired_slabs(self):
         native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")

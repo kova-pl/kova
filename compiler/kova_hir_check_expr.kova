@@ -1,7 +1,5 @@
 //! Pass 3 expression, call, method-call, and generic/`$poly` witness checking
 //! for `kova_hir`. Imports `kova_hir_check_closures` (no cycle back to `kova_hir_check`).
-// verify_cmd: KOVA_NO_CACHE=1 ./build/kova run tests/std_units/task/test_local_with.kova && KOVA_NO_CACHE=1 ./build/kova run tests/std_units/task/test_local_named_slots.kova && git diff --check
-// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import runtime_abi
@@ -14,7 +12,7 @@ import kova_hir_check_closures
 import kova_hir_mono
 import stage1.storage.vec.{DomainVec}
 
-import kova_hir_derive.{hir_wire_kind, hir_wire_shape, hdrv_extract_quoted_args, derive_snake_case}
+import kova_hir_derive.{hir_wire_kind, hir_wire_shape, hdrv_extract_quoted_args, derive_snake_case, hir_requires_checked_construction}
 import stage1.storage.map.{DomainMap}
 import std.text.{to_upper, replace_all}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
@@ -975,6 +973,10 @@ fn check_meta_construct(arena: AstArena, stream: Option[SyntaxTokenStream], hir:
     let name = meta_param(arena, closure, 0)
     let body = arena.extra_at(closure.data0 + 3)
     let td = hir.types.index_get(hir_i64(row.def_id))
+    if hir_requires_checked_construction(hir, td, owner) {
+        return meta_error(hir, st, node.span, "structural meta construction of `" + hir.pool.sym_text(td.name_sym) +
+            "` requires its checked constructor")
+    }
     let mut count = td.field_len
     let mut sym = HIR_NONE
     let mut start = td.field_start
@@ -1290,6 +1292,7 @@ fn struct_has_drop_impl(hir: TypedHir, def_id: DefId, spread_ty: TypeId) -> bool
     return false
 }
 
+@no_suspend
 pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, st_in: FnCheckState, node_id: u32, expected: TypeId) -> (ExprId, FnCheckState) {
     let mut st = st_in
@@ -1349,14 +1352,25 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                             if let Some(decoder) = hir.attributes.get(d.prefix + "json.decoder") {
                                 let fid = hir.find_method_on_type(d.type_id, decoder)
                                 if fid != HIR_NONE {
+                                    let fn_def = hir.funcs.index_get(hir_i64(fid))
+                                    let result = hir.pool.type_row(fn_def.ret_type)
+                                    if fn_def.param_len != 1 || result.kind != HIR_TY_RES ||
+                                       !hir.pool.types_compatible(d.type_id, result.first) {
+                                        return meta_error(hir, st, node.span, "custom JSON decoder must have signature `fn(String) -> Result[FieldType, Error]`")
+                                    }
+                                    let param = hir.params.index_get(hir_i64(fn_def.param_start))
+                                    if param.is_self || param.is_mut || param.type_id != HIR_TID_STRING {
+                                        return meta_error(hir, st, node.span, "custom JSON decoder requires one plain String parameter")
+                                    }
                                     let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
                                     let (e, next) = check_expr(arena, stream_opt, hir, ctx, st, arg, HIR_TID_STRING)
                                     let args = DomainVec[u32].new()
                                     defer args.destroy()
                                     args.push(e)
-                                    let ret = hir.funcs.index_get(hir_i64(fid)).ret_type
-                                    return (hir.alloc_expr(HIR_EXPR_CALL, 0, ret, node.span, fid, hir.push_extra_vec(args), 1, 0), next)
+                                    hir_record_call_edge_in_state(hir, next, fid, node.span)
+                                    return (hir.alloc_expr(HIR_EXPR_CALL, 0, fn_def.ret_type, node.span, fid, hir.push_extra_vec(args), 1, 0), next)
                                 }
+                                return meta_error(hir, st, node.span, "unresolved custom JSON decoder `" + decoder + "`")
                             }
                         }
                         let val = meta_property(hir, d, prop, node.span)
@@ -1527,6 +1541,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             let eid = hir.alloc_expr(HIR_EXPR_GLOBAL, HIR_EFLAG_NONE, g.type_id, node.span, gid, 0, 0, 0)
             return (eid, st)
+        }
+        if hir.attributes.contains("$aspect_factory$" + name) {
+            return meta_error(hir, st, node.span, "legacy aspect factory `" + name + "` cannot escape into runtime code")
         }
         if let Some(fid) = ctx.func_by_name.get(name) {
             let f = hir.funcs.index_get(hir_i64(fid))
@@ -2318,7 +2335,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     let sub_pid = hir.alloc_pat(HIR_PAT_BIND, 0, fty, flid, spread_span, 0, 0)
                     pairs.push(f.name_sym)
                     pairs.push(sub_pid)
-                    let field_e = hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_NONE, fty, spread_span, flid, 0, 0, 0)
+                    let field_e = hir.alloc_expr(HIR_EXPR_LOCAL, if hir.pool.is_unique(fty) { HIR_EFLAG_MOVE } else { HIR_EFLAG_NONE }, fty, spread_span, flid, 0, 0, 0)
                     let mut values = field_vals
                     values.index_set(j, field_e)
                 }
@@ -2831,7 +2848,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             let def = hir_base_type_def_id(hir, tid)
             if def != HIR_NONE && hir.types.index_get(hir_i64(def)).kind == HIR_TY_STRUCT {
-                let count = hir.types.index_get(hir_i64(def)).field_len
+                let td = hir.types.index_get(hir_i64(def))
+                if hir_requires_checked_construction(hir, td, tid) {
+                    return meta_error(hir, st, node.span, "meta.builder cannot construct `" +
+                        hir.pool.sym_text(td.name_sym) + "`; use its checked constructor")
+                }
+                let count = td.field_len
                 let fields = DomainVec[u32].new()
                 defer fields.destroy()
                 let btargs = DomainVec[u32].with_capacity(4)
@@ -2842,7 +2864,6 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         btargs.push(hir.pool.extra_at(brow.extra_start + hir_u32(ti)))
                     }
                 }
-                let td = hir.types.index_get(hir_i64(def))
                 let mut cur_st = st
                 for i in 0..hir_i64(count) {
                     let f = hir.fields.index_get(hir_i64(td.field_start) + i)
@@ -2886,7 +2907,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                        (hir.attributes.contains(fkey + "=default") || hir.attributes.contains(fkey + "=expr")) { continue }
                     hir.diags.error("E0202", node.span, "missing builder value for " + member)
                 }
-                return (hir.alloc_expr(HIR_EXPR_LOCAL, 0, owner, node.span, lid, 0, 0, 0), st)
+                return (hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_MOVE, owner, node.span, lid, 0, 0, 0), st)
             }
         }
         if tid != HIR_NONE {
