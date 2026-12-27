@@ -591,6 +591,8 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
     if arg_idx == 0 && call_e.kind == HIR_EXPR_METHOD_CALL {
         if call_e.data2 <= 1 || hir_type_contains_mut_slice_c(hir, ae.type_id, 0) ||
            hir_type_contains_mut_slice_c(hir, call_e.type_id, 0) ||
+           hir.pool.is_unique(ae.type_id) || tk == HIR_TY_BYTES ||
+           tk == HIR_TY_ARRAY || hir_type_contains_any_slice_c(hir, ae.type_id, 0) ||
            tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
            tk == HIR_TY_PARAM || tk == HIR_TY_DYN {
             return true
@@ -615,6 +617,7 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
     if hir_type_contains_any_slice_c(hir, ae.type_id, 0) {
         return hir_type_contains_ro_slice_c(hir, call_e.type_id, 0)
     }
+    let mut param_is_move = false
     if call_e.kind != HIR_EXPR_INDIRECT_CALL && (call_e.flags & HIR_EFLAG_BUILTIN) == 0 {
         if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
             if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
@@ -622,6 +625,7 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
                 if arg_idx == 0 && tm.has_self { return true }
                 if arg_idx < hir_i64(tm.param_len) && hir_i64(tm.param_start) + arg_idx < hir.params.len() {
                     let pm = hir.params.index_get(hir_i64(tm.param_start) + arg_idx)
+                    param_is_move = pm.is_move
                     if pm.is_mut || pm.is_self { return true }
                 }
             }
@@ -629,9 +633,14 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
             let cfn = hir.funcs.index_get(hir_i64(call_e.data0))
             if arg_idx < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + arg_idx < hir.params.len() {
                 let pm = hir.params.index_get(hir_i64(cfn.param_start) + arg_idx)
+                param_is_move = pm.is_move
                 if pm.is_mut || pm.is_self { return true }
             }
         }
+    }
+    if !param_is_move && (hir.pool.is_unique(ae.type_id) ||
+        tk == HIR_TY_BYTES || tk == HIR_TY_ARRAY) {
+        return true
     }
     return false
 }
@@ -640,6 +649,11 @@ fn hir_unwrap_borrow_source_local(hir: TypedHir, expr_id: ExprId, depth: i64) ->
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind == HIR_EXPR_LOCAL {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() &&
+           !hir.pool.is_unique(e.type_id) && !hir_type_contains_mut_slice_c(hir, e.type_id, 0) {
+            let lown = hir.locals.index_get(hir_i64(e.data0)).loan_owner_local
+            if lown != HIR_NONE { return lown }
+        }
         return e.data0
     }
     if e.kind == HIR_EXPR_FIELD {

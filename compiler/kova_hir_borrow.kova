@@ -85,6 +85,12 @@ struct BorrowState {
     // Per-local loan owner edges (holder local -> owner local) for branch-init / reassigned / mut-slice loans
     local_loan_holders: DomainVec[LocalId],
     local_loan_owners: DomainVec[LocalId],
+    // Closure capture tracking (for callback writeback / container escape prevention)
+    in_closure: bool,
+    closure_captured_locals: DomainVec[LocalId],
+    // CFG blocks corresponding to potential suspension points in this body
+    suspend_blocks: DomainVec[i64],
+    suspend_spans: DomainVec[AstSpan],
 }
 
 impl BorrowState {
@@ -185,6 +191,10 @@ impl BorrowState {
             local_closure_cids: DomainVec[u32].with_capacity(8),
             local_loan_holders: DomainVec[LocalId].with_capacity(8),
             local_loan_owners: DomainVec[LocalId].with_capacity(8),
+            in_closure: false,
+            closure_captured_locals: DomainVec[LocalId].with_capacity(4),
+            suspend_blocks: DomainVec[i64].with_capacity(4),
+            suspend_spans: DomainVec[AstSpan].with_capacity(4),
         }
     }
 
@@ -218,6 +228,9 @@ impl BorrowState {
         self.local_closure_cids.destroy()
         self.local_loan_holders.destroy()
         self.local_loan_owners.destroy()
+        self.closure_captured_locals.destroy()
+        self.suspend_blocks.destroy()
+        self.suspend_spans.destroy()
     }
 
     fn slot(self, lid: LocalId) -> i64 {
@@ -451,6 +464,109 @@ fn check_mut_loan_exclusivity(blocks: DomainVec[HirSourceBlock], edges: DomainVe
     return false
 }
 
+fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
+                              blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]) -> void {
+    let n = blocks.len()
+    if n == 0 || n != bs.cfg_events.len() || bs.cfg_loans.len() == 0 || bs.suspend_blocks.len() == 0 { return }
+    let head = DomainVec[i64].with_capacity(n)
+    let previous = DomainVec[i64].with_capacity(edges.len())
+    let source = DomainVec[i64].with_capacity(edges.len())
+    let queue = DomainVec[i64].with_capacity(n)
+    let active = DomainVec[i64].with_capacity(n)
+    let live = DomainVec[i64].with_capacity(n)
+    defer head.destroy()
+    defer previous.destroy()
+    defer source.destroy()
+    defer queue.destroy()
+    defer active.destroy()
+    defer live.destroy()
+    for _ in 0..n {
+        head.push(-1)
+        active.push(-1)
+        live.push(-1)
+    }
+    let mut start: i64 = 0
+    for i in 0..n {
+        let end = blocks.index_get(i).successor_end
+        if end < start || end > edges.len() { return }
+        for e in start..end {
+            let target = edges.index_get(e)
+            if target < 0 || target >= n { return }
+            previous.push(head.index_get(target))
+            source.push(i)
+            let mut h = head
+            h.index_set(target, e)
+        }
+        start = end
+    }
+    for k in 0..bs.cfg_loans.len() {
+        let loan = bs.cfg_loans.index_get(k)
+        if loan.owner < 0 || loan.holder < 0 || loan.owner == loan.holder ||
+           loan.issued < 0 || loan.issued >= n { continue }
+        if loan.holder >= hir.locals.len() || loan.owner >= hir.locals.len() { continue }
+        let hloc = hir.locals.index_get(loan.holder)
+        if !hir_type_contains_borrowed_slice(hir, hloc.type_id, 0) { continue }
+        let oloc = hir.locals.index_get(loan.owner)
+        let is_short_local_or_mut = !oloc.is_param || oloc.is_mut ||
+            hir_type_contains_mut_slice(hir, hloc.type_id)
+        if !is_short_local_or_mut { continue }
+        let issued_ev = bs.cfg_events.index_get(loan.issued)
+        if !issued_ev.defines || issued_ev.binding != loan.holder { continue }
+        queue.clear()
+        queue.push(loan.issued)
+        let mut a_mut = active
+        a_mut.index_set(loan.issued, k)
+        let mut cursor: i64 = 0
+        while cursor < queue.len() {
+            let i = queue.index_get(cursor)
+            cursor += 1
+            let begin = if i == 0 { 0 } else { blocks.index_get(i - 1).successor_end }
+            for e in begin..blocks.index_get(i).successor_end {
+                let target = edges.index_get(e)
+                if active.index_get(target) == k { continue }
+                let next = bs.cfg_events.index_get(target)
+                if next.binding == loan.holder && next.defines { continue }
+                a_mut.index_set(target, k)
+                queue.push(target)
+            }
+        }
+        queue.clear()
+        let mut l_mut = live
+        for i in 0..n {
+            let access = bs.cfg_events.index_get(i)
+            let holder_use = access.reads || (access.invalidates && !access.defines)
+            if access.binding == loan.holder && holder_use && active.index_get(i) == k {
+                l_mut.index_set(i, k)
+                queue.push(i)
+            }
+        }
+        cursor = 0
+        while cursor < queue.len() {
+            let i = queue.index_get(cursor)
+            cursor += 1
+            if i == loan.issued { continue }
+            let mut edge = head.index_get(i)
+            while edge >= 0 {
+                let pred = source.index_get(edge)
+                if active.index_get(pred) == k && live.index_get(pred) != k {
+                    l_mut.index_set(pred, k)
+                    queue.push(pred)
+                }
+                edge = previous.index_get(edge)
+            }
+        }
+        for si in 0..bs.suspend_blocks.len() {
+            let sb = bs.suspend_blocks.index_get(si)
+            if sb >= 0 && sb < n && sb != loan.issued &&
+               active.index_get(sb) == k && live.index_get(sb) == k {
+                hir.diags.error("E0912", bs.suspend_spans.index_get(si),
+                    "short-lived borrow or Arena view is live across a suspension point")
+                return
+            }
+        }
+    }
+}
+
 fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     if bs.cfg_loans.len() == 0 && bs.cfg_mut_loans.len() == 0 { return }
     let (packed_blocks, packed_edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
@@ -473,6 +589,8 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     if conflict {
         hir.diags.error("E0712", span,
             "cannot move or modify an owner while its slice is borrowed")
+    } else if bs.suspend_blocks.len() > 0 && bs.cfg_loans.len() > 0 {
+        check_loans_across_suspend(hir, bs, packed_blocks, packed_edges)
     }
 }
 
@@ -906,7 +1024,11 @@ fn hir_type_may_hold_borrow(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             defer targs.destroy()
             let mut ai: i64 = 0
             while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                let ta = hir.pool.extra_at(r.extra_start + hir_u32(ai))
+                if hir_type_contains_borrowed_slice(hir, ta, 0) {
+                    return true
+                }
+                targs.push(ta)
                 ai += 1
             }
             let mut fi: i64 = 0
@@ -931,7 +1053,11 @@ fn hir_type_may_hold_borrow(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             defer targs.destroy()
             let mut ai: i64 = 0
             while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                let ta = hir.pool.extra_at(r.extra_start + hir_u32(ai))
+                if hir_type_contains_borrowed_slice(hir, ta, 0) {
+                    return true
+                }
+                targs.push(ta)
                 ai += 1
             }
             let mut vi: i64 = 0
@@ -997,7 +1123,11 @@ fn hir_type_contains_any_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> 
             defer targs.destroy()
             let mut ai: i64 = 0
             while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                let ta = hir.pool.extra_at(r.extra_start + hir_u32(ai))
+                if hir_type_contains_any_slice_depth(hir, ta, depth + 1) {
+                    return true
+                }
+                targs.push(ta)
                 ai += 1
             }
             let mut fi: i64 = 0
@@ -1022,7 +1152,11 @@ fn hir_type_contains_any_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> 
             defer targs.destroy()
             let mut ai: i64 = 0
             while ai < hir_i64(r.extra_len) {
-                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                let ta = hir.pool.extra_at(r.extra_start + hir_u32(ai))
+                if hir_type_contains_any_slice_depth(hir, ta, depth + 1) {
+                    return true
+                }
+                targs.push(ta)
                 ai += 1
             }
             let mut vi: i64 = 0
@@ -1130,6 +1264,15 @@ fn hir_type_contains_ro_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> b
     return false
 }
 
+fn hir_type_is_pure_ro_view_carrier(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) || hir.pool.is_unique(tid) { return false }
+    let rk = hir.pool.type_row(tid).kind
+    if rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT || rk == HIR_TY_REF { return false }
+    return hir_type_contains_ro_slice_depth(hir, tid, 0) &&
+        !hir_type_contains_mut_slice(hir, tid) &&
+        !hir_type_contains_array_depth(hir, tid, 0)
+}
+
 fn call_arg_is_borrowable_b(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_eid: ExprId) -> bool {
     if arg_eid == HIR_NONE || hir_i64(arg_eid) >= hir.exprs.len() { return false }
     if arg_idx == 0 && (call_e.flags & HIR_EFLAG_BUILTIN) != 0 {
@@ -1141,6 +1284,9 @@ fn call_arg_is_borrowable_b(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_ei
         if call_e.data2 <= 1 || hir_type_contains_mut_slice(hir, ae.type_id) ||
            hir_type_contains_mut_slice(hir, call_e.type_id) ||
            hir_name_is_slice_borrow(hir_resolved_callee_name(hir, call_e)) ||
+           hir.pool.is_unique(ae.type_id) || tk == HIR_TY_BYTES ||
+           tk == HIR_TY_ARRAY || hir_type_contains_any_slice_depth(hir, ae.type_id, 0) ||
+           hir_type_contains_array_depth(hir, ae.type_id, 0) ||
            tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
            tk == HIR_TY_PARAM || tk == HIR_TY_DYN {
             return true
@@ -1157,6 +1303,7 @@ fn call_arg_is_borrowable_b(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_ei
     if hir_type_contains_any_slice_depth(hir, ae.type_id, 0) {
         return hir_type_contains_ro_slice_depth(hir, call_e.type_id, 0)
     }
+    let mut param_is_move = false
     if (call_e.flags & HIR_EFLAG_BUILTIN) == 0 && call_e.kind != HIR_EXPR_INDIRECT_CALL {
         if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
             if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
@@ -1164,6 +1311,7 @@ fn call_arg_is_borrowable_b(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_ei
                 if arg_idx == 0 && tm.has_self { return true }
                 if arg_idx < hir_i64(tm.param_len) && hir_i64(tm.param_start) + arg_idx < hir.params.len() {
                     let pm = hir.params.index_get(hir_i64(tm.param_start) + arg_idx)
+                    param_is_move = pm.is_move
                     if pm.is_mut || pm.is_self { return true }
                 }
             }
@@ -1171,9 +1319,14 @@ fn call_arg_is_borrowable_b(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_ei
             let cfn = hir.funcs.index_get(hir_i64(call_e.data0))
             if arg_idx < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + arg_idx < hir.params.len() {
                 let pm = hir.params.index_get(hir_i64(cfn.param_start) + arg_idx)
+                param_is_move = pm.is_move
                 if pm.is_mut || pm.is_self { return true }
             }
         }
+    }
+    if !param_is_move && (hir.pool.is_unique(ae.type_id) ||
+        tk == HIR_TY_BYTES || tk == HIR_TY_ARRAY || hir_type_contains_array_depth(hir, ae.type_id, 0)) {
+        return true
     }
     return false
 }
@@ -1251,8 +1404,10 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
     }
     if e.kind == HIR_EXPR_FIELD {
         if hir_type_is_direct_borrow_handle(hir, e.type_id, 0) &&
-           peel_place_root_local(hir, e.data0) == HIR_NONE {
-            collect_expr_loan_owners(hir, bs, e.data0, true, follow_wrapper_calls, out, depth + 1)
+           (peel_place_root_local(hir, e.data0) == HIR_NONE ||
+            follow_wrapper_calls ||
+            !hir_type_is_direct_mut_slice_view_depth(hir, e.type_id, 0)) {
+            collect_expr_loan_owners(hir, bs, e.data0, !follow_wrapper_calls, follow_wrapper_calls, out, depth + 1)
             return
         }
         collect_expr_borrow_roots(hir, bs, e.data0, out, mark_temp, follow_wrapper_calls, depth + 1)
@@ -1300,7 +1455,12 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
             while ai < hir_i64(e.data2) {
                 let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
                 if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
-                    collect_expr_borrow_roots(hir, bs, arg_eid, out, mark_temp, follow_wrapper_calls, depth + 1)
+                    let arg_ty = hir.exprs.index_get(hir_i64(arg_eid)).type_id
+                    if hir_type_is_pure_ro_view_carrier(hir, arg_ty) {
+                        collect_expr_loan_owners(hir, bs, arg_eid, false, follow_wrapper_calls, out, depth + 1)
+                    } else {
+                        collect_expr_borrow_roots(hir, bs, arg_eid, out, mark_temp, follow_wrapper_calls, depth + 1)
+                    }
                 }
                 ai += 1
             }
@@ -1639,12 +1799,13 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
         let is_borrowed_param = is_borrowed_param_slice_return(hir, bs.body_id, cur)
         let is_handle_param = utk == HIR_TY_SLICE || utk == HIR_TY_SLICE_MUT || utk == HIR_TY_REF ||
             utk == HIR_TY_PTR || utk == HIR_TY_PTR_MUT ||
-            hir_type_contains_any_slice_depth(hir, ult.type_id, 0)
+            (!ult.is_unique && hir_type_contains_any_slice_depth(hir, ult.type_id, 0) &&
+             !hir_type_contains_array_depth(hir, ult.type_id, 0))
+        let is_self_param = str_eq(hir.pool.sym_text(ult.name_sym), "self")
         let param_ok = is_handle_param ||
             (is_borrowed_param && utk != HIR_TY_STRING &&
                 (ult.is_mut || ult.is_unique || utk == HIR_TY_PARAM || utk == HIR_TY_DYN ||
-                 str_eq(hir.pool.sym_text(ult.name_sym), "self") ||
-                 call_place_is_borrowed(hir, ult.type_id, bs.target)))
+                 (is_self_param && !hir_type_contains_array_depth(hir, ult.type_id, 0))))
         if !param_ok { return false }
     }
     return true
@@ -4253,6 +4414,163 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
     }
 }
 
+fn bs_is_closure_captured(bs: BorrowState, lid: LocalId) -> bool {
+    if !bs.in_closure || lid == HIR_NONE { return false }
+    let mut i: i64 = 0
+    while i < bs.closure_captured_locals.len() {
+        if bs.closure_captured_locals.index_get(i) == lid { return true }
+        i += 1
+    }
+    return false
+}
+
+fn expr_borrows_from_closure_local_or_param(hir: TypedHir, bs: BorrowState, expr_id: ExprId) -> bool {
+    if !bs.in_closure || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if !hir_type_contains_borrowed_slice(hir, e.type_id, 0) { return false }
+    let owners = DomainVec[LocalId].with_capacity(4)
+    defer owners.destroy()
+    collect_expr_loan_owners(hir, bs, expr_id, false, true, owners, 0)
+    if owners.len() == 0 {
+        collect_expr_borrow_roots(hir, bs, expr_id, owners, true, true, 0)
+    }
+    let mut i: i64 = 0
+    while i < owners.len() {
+        let ow = owners.index_get(i)
+        if ow == BORROW_TEMP_OWNER || !bs_is_closure_captured(bs, ow) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn check_aggregate_mut_slice_aliasing(hir: TypedHir, bs: BorrowState, span: AstSpan, start: i64, len: i64) -> void {
+    if len < 2 { return }
+    let places = DomainVec[LoanedPlace].with_capacity(len + 2)
+    let place_elem_idx = DomainVec[i64].with_capacity(len + 2)
+    let is_mut_sl = DomainVec[bool].with_capacity(len + 2)
+    let steps = DomainVec[PlaceStep].with_capacity(len * 2)
+    defer places.destroy()
+    defer place_elem_idx.destroy()
+    defer is_mut_sl.destroy()
+    defer steps.destroy()
+
+    let mut has_mut_slice = false
+    let mut i: i64 = 0
+    while i < len {
+        let sub = hir.extra_u32.index_get(start + i)
+        if sub != HIR_NONE && hir_i64(sub) < hir.exprs.len() {
+            let se = hir.exprs.index_get(hir_i64(sub))
+            let mut_s = hir_type_contains_mut_slice(hir, se.type_id)
+            if mut_s || hir_type_contains_any_slice_depth(hir, se.type_id, 0) {
+                let before_len = places.len()
+                collect_slice_place_paths(hir, sub, i, mut_s, places, place_elem_idx, is_mut_sl, steps, 0)
+                if mut_s && places.len() > before_len { has_mut_slice = true }
+            }
+        }
+        i += 1
+    }
+    if !has_mut_slice || places.len() < 2 { return }
+
+    let mut j: i64 = 0
+    while j < places.len() {
+        let pj = places.index_get(j)
+        let ej = place_elem_idx.index_get(j)
+        let mj = is_mut_sl.index_get(j)
+        let mut k: i64 = j + 1
+        while k < places.len() {
+            if place_elem_idx.index_get(k) != ej {
+                let pk = places.index_get(k)
+                let mk = is_mut_sl.index_get(k)
+                if (mj || mk) &&
+                   (loaned_places_overlap(hir, bs, pj, pk, steps) ||
+                    local_borrows_from(hir, bs, pj.root_id, pk.root_id) ||
+                    local_borrows_from(hir, bs, pk.root_id, pj.root_id)) {
+                    hir.diags.error("E0712", span,
+                        "cannot duplicate or alias exclusive mutable slice in the same aggregate")
+                    return
+                }
+            }
+            k += 1
+        }
+        j += 1
+    }
+}
+
+fn call_is_task_spawn(hir: TypedHir, e: HirExpr, callee_name: String) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
+        if str_eq(hir.pool.sym_text(e.data3), "$spawn") { return true }
+    }
+    if str_eq(callee_name, "spawn") || hir_str_ends_with(callee_name, ".spawn") {
+        if e.kind == HIR_EXPR_METHOD_CALL && e.data1 != HIR_NONE && e.data2 >= 2 {
+            let recv_id = hir.extra_u32.index_get(hir_i64(e.data1))
+            if recv_id != HIR_NONE && hir_i64(recv_id) < hir.exprs.len() {
+                let rty = hir.exprs.index_get(hir_i64(recv_id)).type_id
+                let rdef = hir_base_type_def_id(hir, rty)
+                if rdef != HIR_NONE && hir_i64(rdef) < hir.types.len() {
+                    let tname = hir.pool.sym_text(hir.types.index_get(hir_i64(rdef)).name_sym)
+                    if str_eq(tname, "TaskMgr") || str_eq(tname, "TaskScope") ||
+                       str_eq(tname, "LimitMgr") || str_eq(tname, "SpawnPermit") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn call_may_suspend_borrow(hir: TypedHir, e: HirExpr, callee_name: String) -> bool {
+    if str_eq(callee_name, "keel_coro_yield") || str_eq(callee_name, "keel_sync_chan_reserve") ||
+       str_eq(callee_name, "keel_sync_chan_recv") || str_eq(callee_name, "keel_sync_chan_send") ||
+       str_eq(callee_name, "keel_io_reactor_sleep_ns") || str_eq(callee_name, "keel_vthread_join") ||
+       str_eq(callee_name, "keel_vthread_scope_join") {
+        return true
+    }
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 && (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 &&
+       e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+        let cfn = hir.funcs.index_get(hir_i64(e.data0))
+        if (cfn.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (cfn.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+            return true
+        }
+        if cfn.body_id != HIR_NONE && hir_i64(cfn.body_id) < hir.bodies.len() {
+            if hir.bodies.index_get(hir_i64(cfn.body_id)).may_suspend { return true }
+        }
+    }
+    return false
+}
+
+fn indirect_call_may_suspend_borrow(hir: TypedHir, bs: BorrowState, e: HirExpr) -> bool {
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.exprs.len() { return false }
+    let ce = hir.exprs.index_get(hir_i64(e.data0))
+    let cty = ce.type_id
+    if !hir.pool.is_callable(cty) { return false }
+    let crow = hir.pool.type_row(cty)
+    if (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0 {
+        return false
+    }
+    let cids = DomainVec[u32].with_capacity(2)
+    defer cids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, e.data0, cids, 0)
+    if cids.len() > 0 {
+        let mut any_susp = false
+        let mut ci: i64 = 0
+        while ci < cids.len() {
+            let cid = cids.index_get(ci)
+            if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
+                if hir.closures.index_get(hir_i64(cid)).may_suspend {
+                    any_susp = true
+                    break
+                }
+            }
+            ci += 1
+        }
+        return any_susp
+    }
+    return true
+}
+
 fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consume_value: bool) -> BorrowState {
     return borrow_check_expr_mode(hir, bs, expr_id, consume_value, HIR_EFLAG_MOVE)
 }
@@ -4461,7 +4779,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     (ek == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
                 is_unit_ctor = !is_builtin_payload
             }
-            if hir.pool.is_unique(elem_e.type_id) && !is_unit_ctor {
+            if (hir.pool.is_unique(elem_e.type_id) || hir_type_contains_mut_slice(hir, elem_e.type_id)) && !is_unit_ctor {
                 if rep_count > 1 {
                     hir.diags.error("E0713", e.span,
                         "cannot repeat non-Copy value in array literal; construct each element explicitly")
@@ -4490,6 +4808,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             bs = borrow_check_expr(hir, bs, sub, e.kind != HIR_EXPR_TEMPLATE)
             i += 1
         }
+        if e.kind != HIR_EXPR_TEMPLATE {
+            check_aggregate_mut_slice_aliasing(hir, bs, e.span, start, len)
+        }
         return bs
     }
 
@@ -4512,6 +4833,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
         let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
+        inner.in_closure = true
         let mut cci: i64 = 0
         while cci < bs.local_closure_lids.len() {
             inner.local_closure_lids.push(bs.local_closure_lids.index_get(cci))
@@ -4543,6 +4865,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         while i < hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
             let cap_loc = hir.locals.index_get(hir_i64(cap.local_id))
+            inner.closure_captured_locals.push(cap.local_id)
             inner.set_own(cap.local_id, OWN_ALIVE)
             // TLS address captured in a `Send` closure escapes thread!
             if cap_loc.is_tls_ref && ci.is_send {
@@ -4620,6 +4943,20 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         return bs
     }
 
+    if e.kind == HIR_EXPR_SUSPEND {
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut si: i64 = 0
+        while si < a_len {
+            bs = borrow_check_expr(hir, bs, hir.extra_u32.index_get(a_start + si), false)
+            si += 1
+        }
+        let sblk = bs.emit_cfg_event(HirLifetimeEvent {})
+        bs.suspend_blocks.push(sblk)
+        bs.suspend_spans.push(e.span)
+        return bs
+    }
+
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
@@ -4694,6 +5031,105 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             i += 1
         }
         check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
+        // Reject spawning tasks with closures capturing borrowed views (KOV-2008 / KOV-2011).
+        if call_is_task_spawn(hir, e, callee_name) {
+            let spawn_cids = DomainVec[u32].with_capacity(2)
+            defer spawn_cids.destroy()
+            let mut sci: i64 = 0
+            while sci < a_len {
+                collect_closure_ids_for_expr_b(hir, bs, hir.extra_u32.index_get(a_start + sci), spawn_cids, 0)
+                sci += 1
+            }
+            let mut ci_k: i64 = 0
+            while ci_k < spawn_cids.len() {
+                let cid = spawn_cids.index_get(ci_k)
+                if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
+                    let ci = hir.closures.index_get(hir_i64(cid))
+                    let mut cap_i: i64 = 0
+                    while cap_i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + cap_i < hir.captures.len() {
+                        let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cap_i)
+                        if hir_type_contains_borrowed_slice(hir, cap.type_id, 0) {
+                            hir.diags.error("E0712", e.span,
+                                "cannot spawn task with closure capturing borrowed view `" +
+                                hir.pool.sym_text(cap.name_sym) + "`")
+                            break
+                        }
+                        cap_i += 1
+                    }
+                }
+                ci_k += 1
+            }
+        }
+        // Container mutation / callback writeback loan propagation (`out.push(view)` etc.).
+        if e.kind == HIR_EXPR_METHOD_CALL && a_len >= 2 && (mut_self || builtin_mut_recv) &&
+           !str_eq(callee_name, "read") && !str_eq(callee_name, "write") &&
+           !hir_str_ends_with(callee_name, ".read") && !hir_str_ends_with(callee_name, ".write") {
+            let recv_id = hir.extra_u32.index_get(a_start)
+            let recv_root = extract_assign_root_local(hir, recv_id)
+            if recv_root != HIR_NONE && bs.slot(recv_root) >= 0 {
+                let recv_ty = hir.locals.index_get(hir_i64(recv_root)).type_id
+                if hir.pool.is_unique(recv_ty) && hir_type_contains_borrowed_slice(hir, recv_ty, 0) {
+                    let prev_owners = DomainVec[LocalId].with_capacity(4)
+                    defer prev_owners.destroy()
+                    let new_owners = DomainVec[LocalId].with_capacity(4)
+                    defer new_owners.destroy()
+                    let mut any_new = false
+                    let mut bi_arg: i64 = 1
+                    while bi_arg < a_len {
+                        let arg_eid = hir.extra_u32.index_get(a_start + bi_arg)
+                        if arg_eid != HIR_NONE && hir_i64(arg_eid) < hir.exprs.len() {
+                            let ae = hir.exprs.index_get(hir_i64(arg_eid))
+                            let arg_has_slice = hir_type_contains_borrowed_slice(hir, ae.type_id, 0)
+                            let mut_compat = !hir_type_contains_mut_slice(hir, ae.type_id) ||
+                                hir_type_contains_mut_slice(hir, recv_ty) ||
+                                hir_type_contains_any_slice_depth(hir, recv_ty, 0)
+                            if arg_has_slice && mut_compat {
+                                if bs.in_closure && bs_is_closure_captured(bs, recv_root) &&
+                                   expr_borrows_from_closure_local_or_param(hir, bs, arg_eid) {
+                                    hir.diags.error("E0712", e.span,
+                                        "cannot store borrowed view into outer container `" +
+                                        hir.pool.sym_text(hir.locals.index_get(hir_i64(recv_root)).name_sym) +
+                                        "` inside callback")
+                                } else {
+                                    if !any_new {
+                                        collect_local_direct_owners(hir, bs, recv_root, prev_owners)
+                                    }
+                                    bs_record_escape_links_from_expr(hir, bs, recv_root, arg_eid)
+                                    collect_expr_loan_owners(hir, bs, arg_eid, false, true, new_owners, 0)
+                                    any_new = true
+                                }
+                            }
+                        }
+                        bi_arg += 1
+                    }
+                    if any_new && new_owners.len() > 0 {
+                        let mut has_ext = false
+                        let mut ni: i64 = 0
+                        while ni < new_owners.len() {
+                            if new_owners.index_get(ni) != recv_root { has_ext = true; break }
+                            ni += 1
+                        }
+                        if has_ext {
+                            let cblk = bs.emit_cfg_event(HirLifetimeEvent {
+                                binding: hir_i64(recv_root),
+                                defines: true,
+                                reads: false,
+                                invalidates: true,
+                            })
+                            if prev_owners.len() > 0 {
+                                bs_record_loans_for_holder_list(hir, bs, recv_root, prev_owners, cblk, false)
+                            }
+                            bs_record_loans_for_holder_list(hir, bs, recv_root, new_owners, cblk, false)
+                        }
+                    }
+                }
+            }
+        }
+        if call_may_suspend_borrow(hir, e, callee_name) {
+            let sblk = bs.emit_cfg_event(HirLifetimeEvent {})
+            bs.suspend_blocks.push(sblk)
+            bs.suspend_spans.push(e.span)
+        }
         return bs
     }
 
@@ -4753,6 +5189,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             i += 1
         }
         check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
+        if indirect_call_may_suspend_borrow(hir, bs, e) {
+            let sblk = bs.emit_cfg_event(HirLifetimeEvent {})
+            bs.suspend_blocks.push(sblk)
+            bs.suspend_spans.push(e.span)
+        }
         return bs
     }
 
@@ -5377,6 +5818,13 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 hir.diags.error("E0981", st.span, "thread-local address cannot escape into global or struct field")
             }
             let lhs_root = peel_place_root_local(hir, lhs_e)
+            if bs.in_closure && lhs_root != HIR_NONE && bs_is_closure_captured(bs, lhs_root) &&
+               expr_borrows_from_closure_local_or_param(hir, bs, rhs_e) {
+                hir.diags.error("E0712", st.span,
+                    "cannot store borrowed view into captured outer variable `" +
+                    hir.pool.sym_text(hir.locals.index_get(hir_i64(lhs_root)).name_sym) +
+                    "` inside callback")
+            }
             if lhs_root != HIR_NONE {
                 bs_record_local_closures_from_expr(hir, bs, lhs_root, rhs_e)
                 if lhs.kind == HIR_EXPR_LOCAL ||
