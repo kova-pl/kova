@@ -486,7 +486,9 @@ fn check_loan_exclusivity(hir: TypedHir, bs: BorrowState, closures: bool, blocks
         if loan.owner < 0 || loan.holder < 0 || loan.owner == loan.holder ||
            loan.issued < 0 || loan.issued >= n { continue }
         let event = events.index_get(loan.issued)
-        if !event.defines || event.binding != loan.holder { continue }
+        // A field store can add a callable to an aggregate without killing
+        // loans held by its other fields. Only whole-holder definitions kill.
+        if event.binding != loan.holder || (!event.defines && !closures) { continue }
         if !reachable.index_get(loan.issued) { continue }
         queue.clear()
         queue.push(loan.issued)
@@ -2039,6 +2041,9 @@ fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32,
                     invalidates: false,
                 })
                 let ploc = hir.locals.index_get(hir_i64(p_lid))
+                if type_may_hold_callable(hir, ploc.type_id) {
+                    record_closure_loans(hir, bs, p_lid, scrut_e, db)
+                }
                 if hir_type_may_hold_borrow(hir, ploc.type_id, 0) {
                     let powners = DomainVec[LocalId].with_capacity(4)
                     if ploc.loan_owner_local != HIR_NONE {
@@ -4664,7 +4669,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let scoped = param != HIR_NONE && hir_type_contains_scoped_fn(hir, param, 0)
                 let task = str_eq(callee_name, "$spawn") || str_eq(callee_name, "spawn") ||
                     contains(callee_name, ".spawn")
-                let retains = hir.pool.is_callable(e.type_id) ||
+                let retains = hir_type_contains_callable(hir, false, e.type_id, 0) ||
                     ((e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
                      hir_i64(e.data0) < hir.funcs.len() && hir.funcs.index_get(hir_i64(e.data0)).is_extern)
                 if !scoped && (task || retains) { check_closure_escape(hir, bs, ae_id, e.span, "transfer") }
@@ -5405,7 +5410,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 hir.diags.error("E0981", st.span, "thread-local address cannot escape into global or struct field")
             }
             let lhs_root = peel_place_root_local(hir, lhs_e)
-            if lhs.kind == HIR_EXPR_GLOBAL || (lhs.kind != HIR_EXPR_LOCAL &&
+            if lhs.kind == HIR_EXPR_GLOBAL || lhs.kind == HIR_EXPR_UNARY || (lhs.kind != HIR_EXPR_LOCAL &&
                (lhs_root == HIR_NONE || bs.is_borrowed_param(lhs_root))) {
                 check_closure_escape(hir, bs, rhs_e, st.span, "store")
             }
@@ -5505,6 +5510,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         invalidates: true,
                     })
                     let _ = record_place_access(hir, bs, lhs_e, assign_blk, true)
+                    if type_may_hold_callable(hir, rhs.type_id) {
+                        record_closure_loans(hir, bs, lhs_root, rhs_e, assign_blk)
+                    }
                     if has_new_owners {
                         if prev_owners.len() > 0 {
                             let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
@@ -5639,6 +5647,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                             bs_record_escape_links_from_expr(hir, bs, st.data3, st.data0)
                             fowners.destroy()
                         }
+                        record_closure_loans(hir, bs, st.data3, st.data0, db)
                         bs_record_local_closures_from_expr(hir, bs, st.data3, st.data0)
                         bs_record_local_loans_from_expr(hir, bs, st.data3, st.data0)
                     }
@@ -5773,6 +5782,18 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         }
     }
     if !returned {
+        // End-of-scope invalidates even a Copy source. A later use of a
+        // holder defined outside this block must not dereference its slot.
+        if bs.closure_loans.len() > 0 && declared.len() > 0 && blk.scope_depth > 1 {
+            let end = bs.emit_cfg_event(HirLifetimeEvent {})
+            for i in 0..declared.len() {
+                let lid = declared.index_get(i)
+                bs.closure_accesses.push(ClosureAccess {
+                    event: end, writes: true, span: blk.span,
+                    place: LoanedPlace { root_id: lid, step_start: 0, step_len: 0 },
+                })
+            }
+        }
         emit_block_drops(hir, bs, declared, blk.span)
     }
     while bs.active_locals.len() > active_mark {

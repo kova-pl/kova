@@ -296,6 +296,23 @@ fn make() -> fn() -> i64 {{
         self.assert_accept(program("", header.replace("|| x", "move || x")))
         self.assert_accept(program("", header.replace("|| x", "|| 1")))
 
+        retain = """struct Holder { cb: fn() -> i64 }
+fn retain(cb: fn() -> i64) -> Holder { return Holder { cb: cb } }"""
+        self.assert_reject(program(f"{X}\nlet box = retain(|| x)", retain), "E0713", "let box")
+        self.assert_accept(program(f"{X}\nlet box = retain(move || x)", retain))
+
+    def test_aggregate_holders(self):
+        header = "struct Holder { cb: fn() -> i64 }"
+        self.assert_reject(program(f"""{X}
+let mut h = Holder {{ cb: || 0 }}
+h.cb = || x
+x = 8
+(h.cb)()""", header), "E0944", "x = 8")
+        self.assert_reject(program(f"""{X}
+let (f, y) = (|| x, 1)
+x = 8
+f()"""), "E0944", "x = 8")
+
     def test_snapshot_does_not_clone(self):
         self.assert_run(program("""let x = Tracked { n: 7 }
 let read = move || x.n
