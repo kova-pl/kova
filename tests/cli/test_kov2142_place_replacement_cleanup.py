@@ -44,6 +44,7 @@ OUTER = """let mut outer = Outer {
 """
 ARRAY = "let mut a = [Tracked { id: 1 }]\n"
 PARENT = "let mut parent = Parent { value: Tracked { id: 1 } }\n"
+NARROW = "let mut a = [1, 2]\nlet mut s = a.as_slice()\ns = s[1..]\n"
 HOLDERS = """
 struct Holder { data: [1]i64, view: []i64 }
 struct Holders { a: Holder, b: Holder }
@@ -241,6 +242,8 @@ class Replacement(unittest.TestCase):
     def test_valid_replacements(self):
         cases = [
             "let mut a = [1]\na.as_mut_slice()[0] = 42",
+            NARROW + 'println(f"{s[0]}")',
+            'let mut a = [1, 2]\nlet mut s = a.as_mut_slice()\ns = s[1..]\ns[0] = 42',
             TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.b.data.as_slice() }",
         ]
         for body in cases:
@@ -256,6 +259,7 @@ class Replacement(unittest.TestCase):
             ("let mut a = [1]\nlet v = a.as_mut_slice()\na[0] = { v[0] = 3; 4 }", "E0944"),
             (X + PARENT + "x = move parent.value", "E0713"),
             ('let mut a = Holder { data: [1], view: [] }\na = Holder { data: [2], view: a.data.as_slice() }', "E0712"),
+            (NARROW + 'a = [3, 4]\nprintln(f"{s[0]}")', "E0712"),
             (TWO_HOLDERS + "outer.a = Holder { data: [2], view: outer.a.data.as_slice() }", "E0712"),
             (X + "x = transform(move x)", "E0944"),
             (PAIR + "p.first = transform(move p.first)", "E0944"),
