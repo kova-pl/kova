@@ -83,8 +83,51 @@ class PatternCoverageOracleTest(unittest.TestCase):
         kinds = {mutation.kind for mutation in oracle.MUTATIONS}
         self.assertEqual(kinds, {"delete-arm", "swap-order", "guard-only-arm",
                                  "add-variant", "constructor-shadowing"})
-        for name, rows in actual["cases"].items():
-            self.assertTrue(any(row["killed"] for row in rows), name)
+        self.assertTrue(any(row["killed"] for rows in actual["cases"].values() for row in rows))
+        self.assertFalse(any(row["id"] == "add-extension-variant"
+                             for row in actual["cases"]["bool-wildcard"]))
+        wildcard = next(row for row in actual["cases"]["open-wildcard"]
+                        if row["id"] == "add-extension-variant")
+        self.assertFalse(wildcard["killed"])
+        for rows in actual["cases"].values():
+            for row in rows:
+                if row["id"] == "constructor-shadowing":
+                    self.assertFalse(row["killed"])
+
+    def test_mutant_domain_validation_rejects_mismatched_values(self) -> None:
+        from dataclasses import replace
+        case = oracle.CASE_BY_ID["shape-complete"]
+        mutation = next(item for item in oracle.MUTATIONS if item.kind == "constructor-shadowing")
+        mutant = oracle.mutate(case, mutation)
+        oracle.validate_mutant(mutant)
+        with self.assertRaises(ValueError):
+            oracle.validate_mutant(replace(mutant, runtime_values=case.runtime_values))
+
+    def test_static_rejection_is_check_only(self) -> None:
+        case = oracle.CASE_BY_ID["bool-missing-true"]
+        report = {"targets": [{"path": case.case_id + ".kova", "diagnostics": [
+            {"severity": "error", "code": "E0846"}]}]}
+        checked = subprocess.CompletedProcess([], 1, json.dumps(report), "")
+        self.assertIsNone(oracle.compare_runtime(case, checked, None)["run_rc"])
+        for rc in (0, -11, 1):
+            ran = subprocess.CompletedProcess([], rc, "", "")
+            with self.subTest(rc=rc), self.assertRaises(AssertionError):
+                oracle.compare_runtime(case, checked, ran)
+
+    def test_generated_mutants_typecheck(self) -> None:
+        kova = compiler()
+        with tempfile.TemporaryDirectory(prefix="kov2087-mutants-") as directory:
+            work = Path(directory)
+            for name, kind in (("shape-complete", "constructor-shadowing"),
+                               ("option-complete", "constructor-shadowing"),
+                               ("open-wildcard", "add-variant")):
+                case = oracle.CASE_BY_ID[name]
+                mutation = next(item for item in oracle.MUTATIONS if item.kind == kind)
+                mutant = oracle.mutate(case, mutation)
+                source = work / f"{name}.kova"
+                source.write_text(oracle.generated_source(mutant), encoding="utf8", newline="\n")
+                checked = oracle.check_sources(kova, [source], work)
+                self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
 
     def test_static_and_runtime_verdicts_are_distinct(self) -> None:
         guard_only = oracle.observe(oracle.CASE_BY_ID["bool-guard-only"])

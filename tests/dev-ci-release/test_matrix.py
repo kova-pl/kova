@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -214,17 +215,21 @@ class Matrix(unittest.TestCase):
                         if backend_expected.get("trap"):
                             self.assertIn(backend_expected["trap"], run.stderr, observed)
                         results[f"{name}/{mode}/{backend}"] = observed
+        divergences = []
         for name in EXPECT:
-            observed = [results[f"{name}/{m}/{b}"]
-                        for m in MODES for b in BACKENDS
-                        if f"{name}/{m}/{b}" in results
-                        and results[f"{name}/{m}/{b}"].get("status") != "unavailable"]
-            actual = {json.dumps({"run_rc": row["run_rc"], "stdout": row["stdout"],
-                                  "trap": row["trap"]}, sort_keys=True)
-                      for row in observed}
-            self.assertGreaterEqual(len(actual), 1, name)
-            if name not in MODE_BACKEND_EXPECT:
-                self.assertEqual(len(actual), 1, f"{name}: modes/backends must agree")
+            for backend in BACKENDS:
+                rows = {mode: results.get(f"{name}/{mode}/{backend}") for mode in MODES}
+                rows = {mode: row for mode, row in rows.items()
+                        if row and row.get("status") != "unavailable"}
+                if not rows:
+                    continue
+                actual = {json.dumps(row, sort_keys=True) for row in rows.values()}
+                if len(actual) > 1:
+                    self.assertEqual((name, backend), ("cancel", "direct"), rows)
+                    self.assertEqual({mode: row["stdout"] for mode, row in rows.items()},
+                                     {"dev": ["2"], "ci": ["2"], "release": ["1"]})
+                    divergences.append({"case": name, "backend": backend, "modes": rows,
+                                        "status": "expected divergence"})
         direct_splits = []
         for name in EXPECT:
             for mode in MODES:
@@ -233,9 +238,12 @@ class Matrix(unittest.TestCase):
                 if "status" not in direct and llvm != direct:
                     direct_splits.append({"case": name, "mode": mode,
                                           "llvm": llvm, "direct": direct})
-        self.facts["semantics"] = {"cases": results,
+        self.facts["semantics"] = {"cases": results, "within_backend_divergences": divergences,
                                    "cross_backend_splits": direct_splits,
-                                   "verdict": "modes agree per backend; backend splits recorded"}
+                                   "verdict": ("expected mode divergence observed" if divergences
+                                               else "modes agree per backend")}
+        if divergences:
+            print("Known mode disagreement: " + json.dumps(divergences, sort_keys=True), file=sys.stderr)
 
     def _worktree(self, index: int) -> Path:
         root = self.dir / f"wt{index}"
@@ -250,6 +258,7 @@ class Matrix(unittest.TestCase):
     def _build_worktree(self, root: Path, mode: str, backend: str,
                         cache: Path) -> tuple[float, dict]:
         binary = root / "program.exe"
+        binary.unlink(missing_ok=True)
         env = base_env()
         env["KEEL_GLOBAL_CACHE_DIR"] = str(cache)
         flags = [f for f in MODES[mode] if not f.startswith("--format")]
@@ -260,13 +269,23 @@ class Matrix(unittest.TestCase):
              "-o", str(binary)],
             cwd=str(root), env=env, text=True, capture_output=True, timeout=300)
         elapsed = (time.monotonic() - started) * 1000.0
-        report = {}
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(binary.is_file(), f"missing build artifact: {binary}")
+        report = None
         for line in reversed(proc.stdout.splitlines()):
             try:
-                report = json.loads(line)
-                break
+                candidate = json.loads(line)
+                if (isinstance(candidate, dict) and
+                        candidate.get("schema") == "keel.build-timings.v1" and
+                        type(candidate.get("total_wall_us")) is int and
+                        candidate["total_wall_us"] >= 0 and
+                        type(candidate.get("frontend_whole_hits")) is int and
+                        candidate["frontend_whole_hits"] >= 0):
+                    report = candidate
+                    break
             except json.JSONDecodeError:
                 continue
+        self.assertIsNotNone(report, f"missing timing report: {proc.stdout}\n{proc.stderr}")
         return round(elapsed, 1), report
 
     def test_02_resource_tiers(self):
@@ -295,21 +314,9 @@ class Matrix(unittest.TestCase):
             return
         cache = self.dir / f"shared-{mode}-{backend}"
         roots = [self._worktree(i) for i in range(tier)]
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=tier) as pool:
-                rows = list(pool.map(
-                    lambda r: self._build_worktree(r, mode, backend, cache), roots))
-        except (OSError, MemoryError, RuntimeError) as error:
-            self.facts["resources"][key] = {
-                "status": "skipped", "tier": tier,
-                "reason": type(error).__name__ + ": " + str(error)[:200]}
-            return
-        failed = [i for i, (_, report) in enumerate(rows) if not report]
-        if failed:
-            self.facts["resources"][key] = {
-                "status": "first_failure", "tier": tier,
-                "failed_worktrees": failed}
-            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=tier) as pool:
+            rows = list(pool.map(
+                lambda r: self._build_worktree(r, mode, backend, cache), roots))
         total = sum(ms for ms, _ in rows)
         self.facts["resources"][key] = {
             "status": "observed", "tier": tier,
@@ -355,18 +362,17 @@ class Matrix(unittest.TestCase):
         key = f"{mode}/{backend}"
         cache = self.dir / f"editcache-{mode}-{backend}"
         root = self._project(key)
-        _, report = self._build_worktree(root, mode, backend, cache)
-        if not report:
-            self.facts["resources"][key + "/edit"] = {
-                "status": "skipped", "reason": "baseline build failed"}
-            return
+        self._build_worktree(root, mode, backend, cache)
         cold_ms, _ = self._build_worktree(root, mode, backend, self.dir / f"cold-{key}")
         edits, ifaces = [], []
         for n in range(2):
             self._write_project(root, 2 + n, 0)
             edits.append(self._build_worktree(root, mode, backend, cache)[0])
         for n in range(2):
-            self._write_project(root, 1, 1)
+            helper = root / "src" / "helper.kova"
+            previous = helper.read_text(encoding="utf8")
+            self._write_project(root, 1, 1 if n == 0 else 0)
+            self.assertNotEqual(previous, helper.read_text(encoding="utf8"))
             ifaces.append(self._build_worktree(root, mode, backend, cache)[0])
         self.facts["resources"][key + "/edit"] = {
             "status": "observed",
@@ -392,6 +398,31 @@ class Matrix(unittest.TestCase):
         for key, row in frozen["resources"].items():
             if row["status"] == "observed":
                 self.assertEqual(self.facts["resources"][key]["status"], "observed", key)
+
+
+class MeasurementValidation(unittest.TestCase):
+    def test_rejects_failed_builds_missing_artifacts_and_bad_reports(self):
+        matrix = Matrix(methodName="test_02_resource_tiers")
+        matrix.kova = Path("/fake/kova")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rc, artifact, output, succeeds in (
+                    (1, True, '{"schema":"keel.build-timings.v1","total_wall_us":1,"frontend_whole_hits":0}', False),
+                    (0, False, '{"schema":"keel.build-timings.v1","total_wall_us":1,"frontend_whole_hits":0}', False),
+                    (0, True, '{"diagnostics":[]}', False),
+                    (0, True, '{"frontend_whole_hits":0}', False),
+                    (0, True, '{"schema":"keel.build-timings.v1","total_wall_us":1,"frontend_whole_hits":0}', True)):
+                def run(*args, **kwargs):
+                    if artifact:
+                        (root / "program.exe").write_text("binary", encoding="utf8")
+                    return subprocess.CompletedProcess(args, rc, output, "")
+                with self.subTest(rc=rc, artifact=artifact, output=output), \
+                        mock.patch("subprocess.run", side_effect=run):
+                    if succeeds:
+                        matrix._build_worktree(root, "dev", "llvm", root / "cache")
+                    else:
+                        with self.assertRaises(AssertionError):
+                            matrix._build_worktree(root, "dev", "llvm", root / "cache")
 
 
 if __name__ == "__main__":

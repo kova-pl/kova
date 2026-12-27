@@ -243,13 +243,15 @@ class GooseDbNumericTest(unittest.TestCase):
         # (the counters are pure functions of the deterministic xorshift batch).
         first = self.run_kova("run", str(KERNEL), extra_env={"KOV_BENCH_BATCH_ROWS": "4096"})
         second = self.run_kova("run", str(KERNEL), extra_env={"KOV_BENCH_BATCH_ROWS": "4096"})
-        counts = [line for line in first.stdout.splitlines() if line.strip().isdigit()]
-        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertEqual(counts, [line for line in second.stdout.splitlines()
-                                  if line.strip().isdigit()])
+        expected_count = json.loads(BASELINE_PATH.read_text(encoding="utf8"))["kernel"]["error_delta"]["row_count"]
+        for run in (first, second):
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            counts = [line.strip() for line in run.stdout.splitlines() if line.strip().isdigit()]
+            self.assertEqual(len(counts), 1, run.stdout)
+            self.assertEqual(int(counts[0]), expected_count)
         self.facts["kernel"]["error_delta"] = {
             "counter_replay": "bit-identical across two runs",
-            "row_count": int(counts[-1]) if counts else 0,
+            "row_count": int(counts[0]),
         }
 
     # ── R14 / R21 handoff ────────────────────────────────────────────────

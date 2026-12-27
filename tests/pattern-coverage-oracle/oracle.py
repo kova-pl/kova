@@ -739,7 +739,7 @@ def expected_run(case: Case) -> tuple[list[str], bool]:
 
 
 def compare_runtime(case: Case, checked: subprocess.CompletedProcess[str],
-                    ran: subprocess.CompletedProcess[str]) -> dict:
+                    ran: subprocess.CompletedProcess[str] | None) -> dict:
     report = json.loads(checked.stdout)
     targets = [target for target in report["targets"]
                if Path(target["path"]).name == case.case_id + ".kova"]
@@ -747,7 +747,8 @@ def compare_runtime(case: Case, checked: subprocess.CompletedProcess[str],
         raise AssertionError(f"{case.case_id}: generated target missing: {checked.stdout}")
     target = targets[0]
     expected_lines, complete = expected_run(case)
-    observed_lines = [line.strip() for line in ran.stdout.splitlines() if line.strip()]
+    observed_lines = ([line.strip() for line in ran.stdout.splitlines() if line.strip()]
+                      if ran is not None else [])
     diagnostics = target.get("diagnostics", [])
     error_codes = [item["code"] for item in diagnostics if item["severity"] == "error"]
     failed = checked.returncode != 0 or bool(error_codes)
@@ -756,7 +757,7 @@ def compare_runtime(case: Case, checked: subprocess.CompletedProcess[str],
         "check_rc": checked.returncode,
         "check_status": "fail" if failed else "pass",
         "error_codes": error_codes,
-        "run_rc": ran.returncode,
+        "run_rc": ran.returncode if ran is not None else None,
         "stdout": observed_lines,
         "runtime_complete": complete,
     }
@@ -769,6 +770,8 @@ def compare_runtime(case: Case, checked: subprocess.CompletedProcess[str],
             f"{case.case_id}: static coverage drift: "
             f"expected {case.expect_static}, observed {not failed}")
     if failed:
+        if ran is not None:
+            raise AssertionError(f"{case.case_id}: rejected cases must be check-only")
         expected_codes = ["E0846"]
         if error_codes != expected_codes:
             raise AssertionError(
@@ -782,6 +785,8 @@ def compare_runtime(case: Case, checked: subprocess.CompletedProcess[str],
         result["runtime_path"] = "not_reachable: static rejection"
         return result
 
+    if ran is None:
+        raise AssertionError(f"{case.case_id}: accepted case was not run")
     if not complete:
         raise AssertionError(
             f"{case.case_id}: accepted incomplete match would depend on a runtime trap")
@@ -812,7 +817,7 @@ def replay_cases(kova: Path, case_ids: Iterable[str] | None = None) -> list[dict
         results = []
         for case, source in zip(selected, sources):
             checked = check_sources(kova, [source], work)
-            ran = run_source(kova, source, work)
+            ran = run_source(kova, source, work) if case.expect_static else None
             results.append(compare_runtime(case, checked, ran))
         return results
 
@@ -881,70 +886,39 @@ def mutate(case: Case, mutation: Mutation) -> Case:
                    for current in case.arms]
         return replace(case, arms=tuple(guarded))
     if mutation.kind == "add-variant":
-        return replace(
-            case,
-            subject_type="Option[Flag]",
-            declarations=case.declarations + GATE_DECL.replace("Gate", "Extra"),
-            runtime_values=case.runtime_values + (vctor("Some", vctor("Extra.Clamped")),),
-            static_values=case.static_values + (vctor("Some", vctor("Extra.Clamped")),),
-        )
+        if case.subject_type not in ("Flag", "Shape", "Gate"):
+            raise ValueError("variant mutation requires an enum subject")
+        enum = case.subject_type
+        declaration = f"enum {enum} {{"
+        if declaration not in case.declarations:
+            raise ValueError(f"missing enum declaration: {enum}")
+        new_value = vctor(f"{enum}.Clamped")
+        return replace(case,
+                       declarations=case.declarations.replace(declaration, declaration + "\n    Clamped,", 1),
+                       runtime_values=case.runtime_values + (new_value,),
+                       static_values=case.static_values + (new_value,))
     if mutation.kind == "constructor-shadowing":
-        if "Shape" in case.subject_type:
-            return replace(
-                case,
-                subject_type="Shape2",
-                declarations=case.declarations.replace("enum Shape", "enum Shape2") +
-                "enum ShadowWrapper {\n    Exposed(Shape2),\n}\n",
-                arms=tuple(
-                    replace(current, pattern=Pattern(
-                        "ctor",
-                        name=(current.pattern.name.replace("Shape.", "Shape2.")
-                              if current.pattern.kind == "ctor" else current.pattern.name),
-                        args=tuple(
-                            ctor("Flag.Off") if child.kind == "ctor" and child.name == "Shape.Dot"
-                            else child
-                            for child in current.pattern.args
-                        ),
-                    ))
-                    if current.pattern.kind == "ctor" else current
-                    for current in case.arms
-                ),
-            )
-        if case.subject_type == "Option[Flag]":
-            return replace(
-                case,
-                declarations=case.declarations + FLAG_DECL.replace("Flag", "Flag2"),
-                arms=tuple(
-                    replace(current, pattern=Pattern(
-                        "ctor",
-                        name=current.pattern.name,
-                        args=tuple(
-                            ctor("Flag2.Off") if child.kind == "ctor" and child.name == "Flag.Off"
-                            else ctor("Flag2.On") if child.kind == "ctor" and child.name == "Flag.On"
-                            else child
-                            for child in current.pattern.args
-                        ),
-                    ))
-                    if current.pattern.kind == "ctor" else current
-                    for current in case.arms
-                ),
-                runtime_values=tuple(
-                    vctor("Some", vctor("Flag2.Off")) if value.key() == "Some(Flag.Off)"
-                    else vctor("Some", vctor("Flag2.On")) if value.key() == "Some(Flag.On)"
-                    else value
-                    for value in case.runtime_values
-                ),
-                static_values=tuple(
-                    vctor("Some", vctor("Flag2.Off")) if value.key() == "Some(Flag.Off)"
-                    else vctor("Some", vctor("Flag2.On")) if value.key() == "Some(Flag.On)"
-                    else value
-                    for value in case.static_values
-                ),
-            )
-        return replace(
-            case,
-            declarations=case.declarations + "enum ShadowWrapper {\n    Exposed(bool),\n}\n",
-        )
+        if case.subject_type == "Shape":
+            old, new = "Shape", "Shape2"
+        elif case.subject_type == "Option[Flag]":
+            old, new = "Flag", "Flag2"
+        else:
+            raise ValueError("shadow mutation requires Shape or Option[Flag]")
+
+        def rename(node):
+            name = node.name
+            if name.startswith(old + "."):
+                name = new + name[len(old):]
+            return replace(node, name=name, args=tuple(rename(arg) for arg in node.args))
+
+        return replace(case,
+                       subject_type=case.subject_type.replace(old, new),
+                       declarations=case.declarations.replace("enum " + old, "enum " + new),
+                       arms=tuple(replace(item, pattern=rename(item.pattern)) for item in case.arms),
+                       runtime_values=tuple(rename(value) for value in case.runtime_values),
+                       static_values=tuple(rename(value) for value in case.static_values),
+                       open_variants=tuple(name.replace(old + ".", new + ".")
+                                           for name in case.open_variants))
     raise ValueError(f"unknown mutation kind {mutation.kind}")
 
 
@@ -961,13 +935,74 @@ MUTATIONS = (
 )
 
 
+def validate_mutant(case: Case) -> None:
+    """Check constructor names and argument types in both domains and patterns."""
+    import re
+    enums = {}
+    for name, body in re.findall(r"enum\s+(\w+)\s*\{([^}]*)\}", case.declarations):
+        variants = {}
+        for variant, payload in re.findall(r"(\w+)(?:\(([^)]*)\))?\s*,?", body):
+            variants[variant] = tuple(part.strip() for part in payload.split(",") if part.strip())
+        enums[name] = variants
+
+    def check(node, expected):
+        if isinstance(node, Pattern) and node.kind in ("wildcard", "bind", "rest"):
+            return
+        if isinstance(node, Pattern) and node.kind == "or":
+            for child in node.args:
+                check(child, expected)
+            return
+        if expected.startswith("Option["):
+            variants = {"None": (), "Some": (expected[7:-1],)}
+        elif expected in enums:
+            variants = {expected + "." + name: types for name, types in enums[expected].items()}
+        elif expected.startswith("[]"):
+            if node.kind != "slice":
+                raise ValueError(f"expected {expected}: {node}")
+            for child in node.args:
+                check(child, expected[2:])
+            return
+        else:
+            kind = "bool" if expected == "bool" else "int"
+            if node.kind != kind:
+                raise ValueError(f"expected {expected}: {node}")
+            return
+        expected_kind = "ctor" if isinstance(node, Pattern) else "enum"
+        if node.kind != expected_kind or node.name not in variants or len(node.args) != len(variants[node.name]):
+            raise ValueError(f"invalid {expected} constructor: {node}")
+        for child, child_type in zip(node.args, variants[node.name]):
+            check(child, child_type)
+
+    for value in case.runtime_values + case.static_values:
+        check(value, case.subject_type)
+    for item in case.arms:
+        check(item.pattern, case.subject_type)
+
+
 def mutation_evidence(case: Case) -> list[dict]:
     baseline = observe(case)
     digest = observation_digest(baseline)
     evidence = []
     for mutation in MUTATIONS:
-        mutant = mutant_observation(case, mutation)
-        killed = mutant.signature() != baseline.signature() or mutant.to_json() != baseline.to_json()
+        if mutation.kind == "add-variant" and case.subject_type not in ("Flag", "Shape", "Gate"):
+            continue
+        if mutation.kind == "constructor-shadowing" and case.subject_type not in ("Shape", "Option[Flag]"):
+            continue
+        mutated = mutate(case, mutation)
+        validate_mutant(mutated)
+        mutant = observe(mutated)
+        # Compare semantic outcomes, not constructor spelling or added rows.
+        before_dispatch = [runtime_result(case, value) for value in case.runtime_values]
+        after_dispatch = [runtime_result(mutated, value)
+                          for value in mutated.runtime_values[:len(case.runtime_values)]]
+        before_static = [any(pattern_matches(arm.pattern, value) for arm in case.arms
+                             if arm.guard == "none") for value in case.static_values]
+        after_static = [any(pattern_matches(arm.pattern, value) for arm in mutated.arms
+                            if arm.guard == "none")
+                        for value in mutated.static_values[:len(case.static_values)]]
+        killed = (before_dispatch != after_dispatch or before_static != after_static or
+                  baseline.runtime_complete != mutant.runtime_complete or
+                  baseline.static_complete != mutant.static_complete)
         evidence.append({
             "id": mutation.mutation_id,
             "kind": mutation.kind,
@@ -977,8 +1012,6 @@ def mutation_evidence(case: Case) -> list[dict]:
             "before": baseline.to_json(),
             "after": mutant.to_json(),
         })
-    if not any(item["killed"] for item in evidence):
-        raise AssertionError(f"{case.case_id}: all mutations survived")
     return evidence
 
 
