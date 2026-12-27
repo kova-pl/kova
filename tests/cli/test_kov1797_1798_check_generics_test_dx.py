@@ -403,6 +403,25 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         self.assertNotEqual(r4.returncode, 0, "zero-match forwarded --filter must not exit 0")
         self.assertIn("0 tests matched filter", r4.stderr)
 
+        # A derive-bearing test package must still synthesize the full test
+        # runner helper set without tripping RFC0033's E0827 function guard.
+        src = self._write(
+            "derive_test_runner.kova",
+            "import std.derive.{Codec}\n"
+            "@derive(Codec)\n"
+            "struct FilterRow { pub value: i64 }\n"
+            '@test("derive meets test runner")\n'
+            "fn test_derive_meets_runner() -> void {\n"
+            '    assert_eq(FilterRow { value: 7 }.encode_json(), "{\\"value\\":7}")\n'
+            "}\n",
+        )
+        r5 = self._run("test", str(src), "--filter", "derive")
+        combined = r5.stdout + r5.stderr
+        self.assertEqual(r5.returncode, 0, combined)
+        self.assertIn("[PASS] test_derive_meets_runner", r5.stdout)
+        self.assertNotIn("E0827", combined)
+        self.assertNotIn("__kova_test_", combined)
+
         # Multi-member workspace: matching one member must pass; matching zero members must fail
         ws_dir = self.tmp / "filter_ws"
         self._write(
