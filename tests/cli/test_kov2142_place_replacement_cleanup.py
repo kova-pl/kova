@@ -336,6 +336,32 @@ class Replacement(unittest.TestCase):
                 with self.subTest(body=body, opt=opt):
                     self.invoke(KOVA, "check", self.source, opt)
 
+    def test_cli_slot_updates(self):
+        source = """
+struct Slot { values: []mut i64, count: i64 }
+impl Slot {
+    fn record(mut self, n: i64) -> Slot { self.count += n; return self }
+}
+struct Table { data: []mut Slot }
+fn merge(n: i64, table: Table) -> Result[Table, i64] { return Ok(table) }
+fn update(mut table: Table, index: i64) -> Result[Table, i64] {
+    let mut slot = table.data[index]
+    table.data[index] = slot.record(1)
+    table = merge(index, table)?
+    return Ok(table)
+}
+fn main() -> i64 { return 0 }
+"""
+        for opt in ("--opt=0", "--opt=2"):
+            with self.subTest(opt=opt):
+                self.source.write_text(source)
+                self.invoke(KOVA, "check", self.source, opt)
+                # Only the immediate receiver supplies the replacement.
+                self.source.write_text(source.replace("slot.record(1)", "slot.record(1).record(2)"))
+                result = self.invoke(KOVA, "check", self.source, opt, success=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("E0944", result.stderr + result.stdout)
+
     def test_conflicts(self):
         cases = [
             ('let mut s = "old"\nlet v = s.as_bytes()\ns = "new"\nprintln(f"{v[0]}")', "E0712"),
