@@ -532,6 +532,14 @@ impl HttpClientConn {
         self.socket.close()
     }
 
+    /// Close the connection with the runtime's graceful TLS shutdown bounded by
+    /// the same absolute deadline that bounds the operation.
+    @no_suspend
+    pub fn close_until(self, deadline: Deadline) -> void {
+        self.socket.set_close_deadline(deadline.as_ns())
+        self.socket.close()
+    }
+
 }
 
 impl Drop for HttpClientConn {
@@ -730,18 +738,16 @@ impl HttpClient {
             let conn = HttpClientConn.connect_tls_with_deadline(target.host, target.port, TlsClientConfig.new(target.host), budget.deadline)?
                 .with_limits(budget.limits)
                 .with_timeouts(budget.stage_timeouts)
-            // One-shot TLS close: a peer that withholds close_notify is bounded only
-            // by the runtime's fixed close grace (CLOSE_NS, 100ms). Clamping it needs
-            // a runtime ABI change, so this stays honestly documented rather than
-            // over-claimed. The pooled-close grace cannot leak into a checkout because
-            // expired idle conns are now dropped outside the pool mutex.
-            defer conn.close()
+            // One-shot TLS close uses the operation deadline as its graceful
+            // shutdown bound, so a peer that withholds close_notify cannot outlive
+            // the budget. Pooled evictions close outside the state mutex.
+            defer conn.close_until(budget.deadline)
             return conn.exchange_budget(request.method, move wire, budget)
         }
         let conn = HttpClientConn.connect_with_deadline(target.host, target.port, budget.deadline)?
             .with_limits(budget.limits)
             .with_timeouts(budget.stage_timeouts)
-        defer conn.close()
+        defer conn.close_until(budget.deadline)
         return conn.exchange_budget(request.method, move wire, budget)
     }
 
