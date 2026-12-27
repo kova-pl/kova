@@ -1725,6 +1725,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_verify_v2_tests
         kova_verify_honesty_tests
         kova_verify_trust_replay_tests
+        kova_verify_ghost_erasure_kov1871
         kova_kov1903_evidence
         kova_kov1906_verify_obs_conflict
         kova_kov1978_nested_invariant_coverage
