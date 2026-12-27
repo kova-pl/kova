@@ -322,3 +322,9 @@ println("snapshot")""", """struct Tracked { n: i64 }
 impl Clone for Tracked {
     fn clone(self) -> Tracked { println("clone"); return Tracked { n: self.n } }
 }"""), ["snapshot"])
+
+    def test_first_call_of_owned_exclusive_capture(self):
+        self.assert_accept(program("""let n: i64 = 0
+let bump = move mut || { n += 1 }
+let mut outer = move mut || { bump() }
+outer()"""))
