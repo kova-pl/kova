@@ -594,20 +594,29 @@ fn main() -> i64 {
                     self.assertNotIn("W0801", combined)
 
     def test_unrelated_annotations_unchanged(self):
+        valid_prefix = "@inline(never)\n@hot\n@no_alloc\n@no_suspend\n"
+        declared = "@annotation(targets: [.fn])\nstruct audit_tag { pub note: String = \"\" }\n"
         cases = (
-            ("@inline(never)\n@hot\n@no_alloc\n@no_suspend\nfn f() -> i64 { return 1 }", False),
-            ("@fast_math_helper\nfn f() -> i64 { return 1 }", True),
-            ("@custom.fast_math\nfn f() -> i64 { return 1 }", True),
+            ("built-ins", "", valid_prefix, False),
+            ("declared custom", declared, "@audit_tag(note: \"ok\")\n", False),
+            ("unknown custom control", "", "@audit_tag(note: \"ok\")\n", True),
+            ("unknown name control", "", "@fast_math_helper\n", True),
+            ("qualified control", "", "@custom.fast_math\n", True),
         )
-        for source, unknown in cases:
-            with self.subTest(source=source), tempfile.TemporaryDirectory(prefix="kov2040-other-ann-") as directory:
+        for name, declarations, annotation, unknown in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="kov2040-other-ann-") as directory:
                 entry = Path(directory) / "main.kova"
-                entry.write_text(source + "\nfn main() -> i64 { return f() - 1 }\n", encoding="utf-8")
+                entry.write_text(
+                    declarations + valid_prefix + annotation + "fn f() -> i64 { return 1 }\n"
+                    "fn main() -> i64 { return f() - 1 }\n", encoding="utf-8")
                 result = self.run_kova(directory, "check", "--format=json", entry, status=None)
                 diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
                 codes = {item["code"] for item in diagnostics}
+                errors = [item for item in diagnostics if item["severity"] == "error"]
                 self.assertNotIn("E0920", codes, diagnostics)
                 self.assertEqual("W0801" in codes, unknown, diagnostics)
+                self.assertEqual(result.returncode, 0, diagnostics)
+                self.assertEqual(errors, [], diagnostics)
 
     def test_inlined_dot_caller_is_strict(self):
         source = r"""
