@@ -1,0 +1,417 @@
+"""KOV-1958 retained-storage reconciliation.
+
+ContractReplay exercises the deterministic five-state, retirement, transfer and
+second-chance contracts. ObservationCompatibility checks ResourceFacts-style
+unknown propagation. RealAllocatorEvidence feeds the Kova fixture through the
+same oracle and rejects skipped or synthetic coverage.
+"""
+from dataclasses import replace
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+from kov1958_ledger import (
+    BackingKey, ContractError, Snapshot, StorageLedger, WorkDelta,
+    assert_disjoint_reservations, assert_unique_ownership, model_clock,
+    project_obs, validate_global_conservation, validate_handoff,
+    validate_reuse, validate_snapshot, validate_transfer_totals,
+    validate_transition, validate_work,
+)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = Path(__file__).with_name("kov1958_retained_storage.kova")
+
+
+def sample(**changes):
+    scenario = changes.pop("scenario", "page")
+    sequence = changes.pop("sequence", 0)
+    base = Snapshot(
+        scenario, sequence, "initial", "slab",
+        BackingKey("page", "one", 1),
+        ("domain", "owner", 1, "region"), live_bytes=0, retired_bytes=0,
+        reusable_bytes=0, unused_bytes=65, payload_capacity=65,
+        metadata_bytes=10, alignment_delta_bytes=5, reserved_bytes=80,
+        retired_still_pinned_bytes=0, reclaimable_bytes=0,
+        retired_blocked_other_bytes=0, returned_bytes_total=0, evidence="model",
+    )
+    return replace(base, **changes)
+
+
+def frame(occupied=True, pinned=False, dirty=False, hot=False):
+    return dict(occupied=occupied, pinned=pinned, dirty=dirty, hot=hot)
+
+
+class ContractReplay(unittest.TestCase):
+    def test_five_state_partition_and_overhead(self):
+        start = sample()
+        self.assertEqual(validate_snapshot(start), "balanced")
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            validate_snapshot(replace(start, alignment_delta_bytes=6))
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            validate_snapshot(replace(start, payload_capacity=64, unused_bytes=64))
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            validate_snapshot(replace(start, retired_bytes=1))
+        unknown = replace(start, metadata_bytes=None)
+        self.assertEqual(validate_snapshot(unknown), "unknown")
+        self.assertEqual(validate_snapshot(replace(start, reserved_bytes=None)), "unknown")
+
+    def test_negative_and_overflowing_bytes(self):
+        for invalid in (-1, True, 1.5, 1 << 64):
+            for field_name in ("live_bytes", "reserved_bytes"):
+                with self.subTest(invalid=invalid, field=field_name):
+                    with self.assertRaisesRegex(ContractError, "INVALID_BYTES"):
+                        validate_snapshot(replace(start := sample(), **{field_name: invalid}))
+
+    def test_reserved_conservation_and_logical_exit(self):
+        start = sample()
+        allocated = replace(start, sequence=1, snapshot_point="allocated",
+                            live_bytes=0, retired_bytes=0, reusable_bytes=0,
+                            unused_bytes=65)
+        self.assertEqual(validate_transition(start, allocated, acquired_bytes=0),
+                         "balanced")
+        with self.assertRaisesRegex(ContractError, "RESERVED_CONSERVATION"):
+            validate_transition(start, replace(
+                start, sequence=1, reserved_bytes=0, payload_capacity=0,
+                unused_bytes=0, metadata_bytes=0, alignment_delta_bytes=0))
+        ledger = StorageLedger()
+        ledger.record(start)
+        ledger.transition(replace(start, sequence=1, snapshot_point="allocated",
+                                  live_bytes=0, retired_bytes=0,
+                                  reusable_bytes=0, unused_bytes=65))
+        logical = replace(start, sequence=1, reserved_bytes=0,
+                          live_bytes=0, retired_bytes=0, reusable_bytes=0,
+                          unused_bytes=65, metadata_bytes=0,
+                          alignment_delta_bytes=0, returned_bytes_total=0)
+        retired = replace(start, sequence=2, snapshot_point="retired",
+                          reserved_bytes=60,
+                          live_bytes=0, retired_bytes=0, reusable_bytes=0,
+                          unused_bytes=60, metadata_bytes=0,
+                          alignment_delta_bytes=0,
+                          retired_still_pinned_bytes=0,
+                          retired_blocked_other_bytes=0,
+                          reclaimable_bytes=0)
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            validate_transition(logical, retired)
+
+    def test_double_count_views(self):
+        start = sample()
+        with self.assertRaisesRegex(ContractError, "DOUBLE_COUNT"):
+            assert_disjoint_reservations([start, start])
+        parent = replace(start, accounting_boundary="parent-logical")
+        child = replace(start, accounting_boundary="child-physical")
+        with self.assertRaisesRegex(ContractError, "DOUBLE_COUNT"):
+            assert_disjoint_reservations([parent, child])
+        reader = replace(start, owner_key=("domain", "reader", 1, "region"))
+        with self.assertRaisesRegex(ContractError, "DUPLICATE_OWNER"):
+            assert_unique_ownership([start, replace(reader, owner_key=start.owner_key)])
+        weak = replace(start, accounting_boundary="weak-control")
+        with self.assertRaisesRegex(ContractError, "DOUBLE_COUNT"):
+            assert_disjoint_reservations([start, weak])
+
+    def test_pinned_reuse_and_dirty_blocking(self):
+        pinned = sample(sequence=1, live_bytes=0, retired_bytes=65, unused_bytes=0,
+                        reusable_bytes=65, payload_capacity=130,
+                        reserved_bytes=145,
+                        retired_still_pinned_bytes=65,
+                        retired_blocked_other_bytes=0, reclaimable_bytes=0)
+        self.assertEqual(validate_snapshot(pinned), "balanced")
+        with self.assertRaisesRegex(ContractError, "PINNED_REUSE"):
+            validate_reuse(pinned)
+        # A dirty page stays retired until its writer flushes it; the clean
+        # classification may only be claimed after that blocking evidence ends.
+        from kov1958_ledger import validate_retirement_classification
+        with self.assertRaisesRegex(ContractError, "BLOCKED_RECLAIM"):
+            validate_retirement_classification(
+                65, 0, 0, 65, dirty_bytes=65)
+        validate_retirement_classification(65, 0, 65, 0, dirty_bytes=65)
+        validate_retirement_classification(65, 0, 0, 65)
+
+    def test_eviction_is_not_slab_return(self):
+        before = sample(sequence=1, live_bytes=0, retired_bytes=65,
+                        payload_capacity=65, unused_bytes=0,
+                        retired_blocked_other_bytes=0, reclaimable_bytes=65)
+        after = replace(before, sequence=2, retired_bytes=0, reusable_bytes=65,
+                        reclaimable_bytes=0, unused_bytes=0)
+        self.assertEqual(validate_transition(before, after), "balanced")
+        with self.assertRaisesRegex(ContractError, "FALSE_RETURN"):
+            validate_transition(before, after, returned_bytes_delta=65)
+        with self.assertRaisesRegex(ContractError, "DOUBLE_RETURN"):
+            validate_transition(before, after, returned_bytes_delta=65,
+                                upstream_return=True, failed_transfer=False)
+
+    def test_double_return_and_cumulative_flow(self):
+        start = sample(sequence=1, returned_bytes_total=0)
+        first = replace(start, sequence=2, reserved_bytes=20,
+                        payload_capacity=5, unused_bytes=5,
+                        metadata_bytes=10, alignment_delta_bytes=5,
+                        live_bytes=0, retired_bytes=0, reusable_bytes=0,
+                        returned_bytes_total=60)
+        self.assertEqual(validate_transition(start, first, returned_bytes_delta=60,
+                                             upstream_return=True), "balanced")
+        with self.assertRaisesRegex(ContractError, "DOUBLE_RETURN"):
+            validate_transition(start, replace(start, sequence=2,
+                                               returned_bytes_total=120),
+                                returned_bytes_delta=60, upstream_return=True)
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            validate_transition(start, replace(first, sequence=3,
+                                               payload_capacity=64))
+
+    def test_failed_and_committed_transfers(self):
+        source = sample(sequence=1, reserved_bytes=80,
+                        backing_key=BackingKey("pool", "source", 1))
+        destination = replace(source, owner_key=("domain", "destination", 1, "region"),
+                              reserved_bytes=0, payload_capacity=0,
+                              unused_bytes=0, metadata_bytes=0,
+                              alignment_delta_bytes=0, live_bytes=0,
+                              retired_bytes=0, reusable_bytes=0,
+                              backing_key=BackingKey("pool", "destination", 1))
+        failed = replace(source, sequence=2, snapshot_point="failed-transfer",
+                         owner_key=source.owner_key)
+        self.assertEqual(validate_transition(source, failed, failed_transfer=True),
+                         "balanced")
+        with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
+            validate_transition(
+                source,
+                replace(failed, owner_key=destination.owner_key),
+                failed_transfer=True,
+            )
+        source_after = replace(source, sequence=2, reserved_bytes=0,
+                               payload_capacity=0, unused_bytes=0,
+                               metadata_bytes=0, alignment_delta_bytes=0,
+                               live_bytes=0, retired_bytes=0,
+                               reusable_bytes=0,
+                               snapshot_point="committed",
+                               owner_key=("domain", "source", 1, "region"))
+        destination_after = replace(
+            destination, sequence=2, reserved_bytes=80,
+            payload_capacity=65, unused_bytes=65,
+            metadata_bytes=15, alignment_delta_bytes=0,
+            owner_key=("domain", "destination", 1, "region"),
+        )
+        self.assertEqual(
+            validate_handoff(
+                replace(source, backing_key=destination.backing_key),
+                source_after,
+                destination, destination_after, 80, True,
+            ),
+            "balanced",
+        )
+        with self.assertRaisesRegex(ContractError, "RESERVED_CONSERVATION"):
+            validate_handoff(
+                replace(source, backing_key=destination.backing_key),
+                replace(source_after, reserved_bytes=10,
+                                payload_capacity=10, unused_bytes=10),
+                destination, destination_after, 80, True)
+        with self.assertRaisesRegex(ContractError, "TRANSFER_ROLLBACK"):
+            validate_handoff(
+                source,
+                replace(source, sequence=2,
+                        owner_key=destination.owner_key),
+                destination, destination, 0, False,
+            )
+
+    def test_global_and_cross_domain_conservation(self):
+        self.assertEqual(validate_global_conservation(80, 80, 0, 0), "balanced")
+        with self.assertRaisesRegex(ContractError, "RESERVED_CONSERVATION"):
+            validate_global_conservation(80, 80, 20, 0)
+        self.assertEqual(validate_transfer_totals([65], [65]), "balanced")
+        with self.assertRaisesRegex(ContractError, "RESERVED_CONSERVATION"):
+            validate_transfer_totals([65], [64])
+
+    def test_stale_generation(self):
+        start = sample(object_generation=2)
+        stale = replace(start, sequence=1, object_generation=0)
+        with self.assertRaisesRegex(ContractError, "STALE_GENERATION"):
+            validate_transition(start, stale)
+        older = sample(object_generation=1)
+        reused = replace(older, sequence=1, object_generation=2,
+                         snapshot_point="reused")
+        self.assertEqual(validate_transition(older, reused), "balanced")
+        with self.assertRaisesRegex(ContractError, "STALE_GENERATION"):
+            validate_transition(stale := replace(start, object_generation=0),
+                                replace(stale, object_generation=-1))
+
+    def test_mismatched_evidence(self):
+        start = sample()
+        for changed in (
+            dict(unit="pages"),
+            dict(evidence="guess"),
+            dict(accounting_boundary="other-slab"),
+            dict(backing_key=BackingKey("arena", "one", 1)),
+        ):
+            with self.assertRaisesRegex(ContractError, "INCOMPARABLE_EVIDENCE"):
+                validate_transition(start, replace(start, sequence=1, **changed))
+        with self.assertRaisesRegex(ContractError, "INCOMPARABLE_EVIDENCE"):
+            validate_transition(start, start)
+
+    def test_work_patterns(self):
+        cases = {
+            "all pinned": ([frame(pinned=True)] * 3, 0, 6, 1, 130, 0),
+            "all dirty": ([frame(dirty=True)] * 3, 0, 6, 1, 130, 0),
+            "hot clean": ([frame(hot=True)], 0, 2, 1, 65, 1),
+            "zero work limit": ([frame()], 0, 0, 1, 65, 0),
+            "zero reclaim limit": ([frame()], 0, 2, 0, 65, 0),
+            "partial batch": ([frame(), frame(pinned=True)], 0, 2, 1, 65, 1),
+        }
+        for name, (frames, hand, scans, count_limit, byte_limit, expected) in cases.items():
+            with self.subTest(name=name):
+                state, _, work = model_clock(frames, hand, scans, count_limit,
+                                             byte_limit, 65)
+                self.assertGreaterEqual(work.scan_count, 0)
+                self.assertEqual(work.reclaim_count, expected)
+                self.assertEqual(sum(1 for item in state if item["occupied"]),
+                                 sum(1 for item in frames if item["occupied"]) - expected)
+        _, _, work = model_clock([frame(hot=True)], 0, 2, 1, 65, 65)
+        self.assertEqual((work.scan_count, work.reclaim_count), (2, 1))
+        _, _, work = model_clock([frame(hot=True)] * 3, 0, 2, 1, 65, 65)
+        self.assertEqual((work.scan_count, work.reclaim_count), (2, 0))
+
+    def test_work_budgets(self):
+        work = WorkDelta(2, 2, 1, 65, 0, 2, 1, 65)
+        validate_work(work, 65)
+        with self.assertRaisesRegex(ContractError, "SCAN_BUDGET"):
+            validate_work(replace(work, scan_count=3), 65)
+        with self.assertRaisesRegex(ContractError, "SCAN_BUDGET"):
+            validate_work(replace(work, scan_work_units=3), 65)
+        with self.assertRaisesRegex(ContractError, "RECLAIM_BUDGET"):
+            validate_work(replace(work, reclaim_count_budget=0), 65)
+        with self.assertRaisesRegex(ContractError, "RECLAIM_BUDGET"):
+            validate_work(replace(work, reclaim_bytes_budget=64), 65)
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            validate_work(replace(work, reclaim_bytes=64), 65)
+
+
+class ObservationCompatibility(unittest.TestCase):
+    scope = dict(owner_id=7, owner_gen=11, region_id=19,
+                 accounting_boundary="slab", snapshot_point="retained")
+
+    def obs(self, **changes):
+        base = dict(self.scope, requested_bytes=96, committed_bytes=80,
+                    retained_bytes_current=80, known_dead_lower_bound_bytes=8,
+                    retained_byte_seconds=240, exact_live_known=0,
+                    quiescent_reclaimable=False)
+        base.update(changes)
+        return base
+
+    def test_missing_and_null_are_unknown(self):
+        missing = project_obs(
+            dict(self.scope, retained_bytes_current=None), self.scope)
+        self.assertIsNone(missing["reserved_bytes"])
+        self.assertEqual(missing["reconciliation"], "unknown")
+        self.assertEqual(project_obs({}, self.scope)["live_bytes"], None)
+        self.assertIsNone(project_obs({}, self.scope)["reclaimable_bytes"])
+
+    def test_known_zero_is_zero(self):
+        zero = project_obs(dict(self.obs(), retained_bytes_current=0,
+                                known_dead_lower_bound_bytes=0), self.scope)
+        self.assertEqual(zero["reserved_bytes"], 0)
+        self.assertEqual(zero["known_dead_lower_bound_bytes"], 0)
+        missing_dead = project_obs(dict(self.obs(), known_dead_lower_bound_bytes=None),
+                                   self.scope)
+        self.assertIsNone(missing_dead["known_dead_lower_bound_bytes"])
+
+    def test_missing_owner_generation(self):
+        unknown = project_obs(dict(self.obs(), owner_gen=None), self.scope)
+        self.assertFalse(unknown["identity_known"])
+        self.assertIsNone(unknown["reserved_bytes"])
+
+    def test_known_dead_is_not_live(self):
+        projection = project_obs(dict(self.obs(), exact_live_known=None), self.scope)
+        self.assertIsNone(projection["live_bytes"])
+        self.assertEqual(projection["known_dead_lower_bound_bytes"], 8)
+        self.assertFalse(projection["exact_live_known"] or False)
+
+    def test_retained_only_has_no_leak_or_reclaim_inference(self):
+        projection = project_obs(self.obs(quiescent_reclaimable=True), self.scope)
+        self.assertEqual(projection["reserved_bytes"], 80)
+        self.assertEqual(projection["leak_status"], "unknown")
+        self.assertIsNone(projection["reclaimable_bytes"])
+        self.assertEqual(projection["retained_byte_seconds"], 240)
+
+    def test_positive_reusable_and_pinned_are_not_leaks(self):
+        reusable = sample(sequence=1, reusable_bytes=65, unused_bytes=0,
+                          payload_capacity=65, metadata_bytes=10,
+                          alignment_delta_bytes=5, reserved_bytes=80)
+        pinned = sample(sequence=1, retired_bytes=65,
+                        retired_still_pinned_bytes=65, unused_bytes=0)
+        projection = project_obs(dict(self.scope, retained_bytes_current=80),
+                                 self.scope, replace(reusable,
+                                                     snapshot_point="retained",
+                                                     owner_key=("domain", 7, 11, 19)))
+        self.assertEqual(projection["leak_status"], "no_unexplained_residual")
+        projection = project_obs(dict(self.scope, retained_bytes_current=80),
+                                 self.scope, replace(pinned,
+                                                     snapshot_point="retained",
+                                                     owner_key=("domain", 7, 11, 19)))
+        self.assertEqual(projection["leak_status"], "no_unexplained_residual")
+
+    def test_contradictory_known_values(self):
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            project_obs(dict(self.scope, retained_bytes_current=8,
+                             known_dead_lower_bound_bytes=9), self.scope)
+        with self.assertRaisesRegex(ContractError, "INCOMPARABLE_EVIDENCE"):
+            project_obs(dict(self.obs(), owner_gen=12), self.scope)
+        matching = sample(owner_key=("domain", 7, 11, 19),
+                          snapshot_point="retained")
+        with self.assertRaisesRegex(ContractError, "INCOMPARABLE_EVIDENCE"):
+            project_obs(self.obs(accounting_boundary="other"), self.scope, matching)
+        with self.assertRaisesRegex(ContractError, "PARTITION_MISMATCH"):
+            project_obs(dict(self.obs(), retained_bytes_current=81),
+                        self.scope, matching)
+
+
+def resolve_compiler():
+    candidates = []
+    value = os.environ.get("KOVA_BIN")
+    if value:
+        candidates.append(Path(value))
+    for relative in (Path("build") / "kov1958" / "kova.exe",
+                     Path("build") / "kov1958" / "kova"):
+        candidates.append(ROOT / relative)
+    found = shutil.which("kova")
+    if found:
+        candidates.append(Path(found))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError("Unable to locate kova; set KOVA_BIN to the compiler executable.")
+
+
+class RealAllocatorEvidence(unittest.TestCase):
+    """Execute the live fixture; no scenario may fall back to model rows."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.kova = resolve_compiler()
+        env = os.environ.copy()
+        env.setdefault("KOVA_SOURCE_ROOT", str(ROOT))
+        env.setdefault("KEEL_SOURCE_ROOT", str(ROOT))
+        env.setdefault("KOVA_STD_DIR", str(ROOT / "std"))
+        env.setdefault("KEEL_STD_DIR", str(ROOT / "std"))
+        cls.result = subprocess.run(
+            [str(cls.kova), "run", str(FIXTURE), "--sanitize=mem"],
+            cwd=ROOT, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=240,
+        )
+        if cls.result.returncode != 0:
+            raise AssertionError(cls.result.stdout + "\n" + cls.result.stderr)
+        cls.rows = [line for line in cls.result.stdout.splitlines()
+                    if line.startswith("K1958|")]
+        if "leak" in cls.result.stderr.lower() or "error" in cls.result.stderr.lower():
+            raise AssertionError(cls.result.stderr)
+
+    def test_fixture_has_required_scenarios(self):
+        scenarios = {row.split("|")[1] for row in self.rows}
+        self.assertEqual(scenarios, {"parent", "arena", "page", "weak", "transfer", "obs"})
+        self.assertGreaterEqual(len(self.rows), 30)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+if __name__ == '__main__':
+    unittest.main()
