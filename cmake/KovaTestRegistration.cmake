@@ -648,6 +648,30 @@ set_tests_properties(kova_fact_wire_find_item PROPERTIES
     ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 180)
 
+add_test(NAME kova_kov1997_goosedb_numeric_perf
+    COMMAND "${Python3_EXECUTABLE}" -B
+        tests/goosedb-numeric/test_goosedb_numeric.py)
+set_tests_properties(kova_kov1997_goosedb_numeric_perf PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONUTF8=1"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov2025_dev_ci_release_matrix
+    COMMAND "${Python3_EXECUTABLE}" -B
+        tests/dev-ci-release/test_matrix.py)
+set_tests_properties(kova_kov2025_dev_ci_release_matrix PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONUTF8=1"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov2087_pattern_coverage_oracle
+    COMMAND "${Python3_EXECUTABLE}" -B
+        tests/pattern-coverage-oracle/test_pattern_coverage_oracle.py)
+set_tests_properties(kova_kov2087_pattern_coverage_oracle PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONUTF8=1"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov2000_lifetime_flow_witness
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2000_lifetime_flow_witness.py"
         "${_keel_public_exe}")

@@ -31,7 +31,7 @@ def probe():
             yield f'if byte_at(text, {offset}) as i64 != {value} {{ return 4 }}'
         yield f'if char_count(text) != {len(offsets)-1} {{ return 5 }}'
         yield f'if (grapheme_count(text) catch -1) != {len(clusters)-1} {{ return 6 }}'
-        yield 'let mut cursor = graphemes(text) catch { return 7 }'
+        yield 'let mut cursor = graphemes(text)'
         for position, (start, end) in enumerate(zip(clusters, clusters[1:])):
             yield f'let Some(part{position}) = cursor.next() else {{ return 8 }}'
             yield f'if part{position}.cluster.start != {start} || part{position}.cluster.end != {end} {{ return 9 }}'
