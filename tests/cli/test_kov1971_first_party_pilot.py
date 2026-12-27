@@ -85,6 +85,17 @@ class FirstPartyPilotTests(unittest.TestCase):
             self.assertIn(sym, primaries)
             self.assertNotIn(sym, aliases)
 
+        # Every consumed std entrypoint listed in the manifest must have a
+        # concrete call site in the pilot implementation, not just an import.
+        otlp_src = (ROOT / "x/otel/otlp.kova").read_text(encoding="utf-8")
+        call_sites = {
+            "std.text.byte_len": "byte_len(",
+            "std.collections.Vec.iter_get": ".iter_get(",
+        }
+        for sym in PILOT_MANIFEST["std_entrypoints_consumed"]:
+            self.assertIn(sym, call_sites, f"missing call-site expectation for {sym}")
+            self.assertIn(call_sites[sym], otlp_src, f"call site for {sym} missing from x/otel/otlp.kova")
+
         # Reuse contracts/targets/host-target-matrix.json platforms
         matrix_targets = {row["target"] for row in TARGET_MATRIX["rows"]}
         for target in PILOT_MANIFEST["applicable_platforms"]["native_targets"]:
@@ -95,7 +106,6 @@ class FirstPartyPilotTests(unittest.TestCase):
         self.assertEqual(wasm_info["pure_encoding"], "unknown")
 
         # Cross-check exact constant values in x/otel/otlp.kova
-        otlp_src = (ROOT / "x/otel/otlp.kova").read_text(encoding="utf-8")
         for cap_name, cap in PILOT_MANIFEST["bounded_defaults"].items():
             const_short = cap["constant"].split(".")[-1]
             m = re.search(rf"pub const {re.escape(const_short)}\s*:\s*i64\s*=\s*(\d+)", otlp_src)

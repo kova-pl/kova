@@ -208,14 +208,19 @@ impl RetryPolicy {
 ///
 /// Honest stage coverage (without runtime ABI changes):
 /// - Bounded: pre-call validation, pool lease reserve/checkout, TLS handshake
-///   (`TlsClientConfig.deadline_ns`), request send (re-clamped per slice/chunk),
+///   (`TlsClientConfig.deadline_ns`), request send (the runtime reuses the
+///   existing wire flag/idle slot as an absolute send `Deadline` across partial
+///   writes and TLS records; 4 KiB slices re-anchor it before each call),
 ///   response header and body reads (re-clamped per wire read so slow-drip progress
 ///   cannot reset past `deadline`), retry decision, and backoff sleep.
 /// - Partially bounded: TCP connect / DNS (`keel_tcp_connect_addr`) is checked
 ///   immediately before dialing and immediately after returning, but an in-flight
 ///   kernel SYN-ACK/DNS wait does not accept a per-call deadline parameter without
 ///   changing the runtime ABI (only an enclosing `TaskScope` deadline/cancel can
-///   interrupt an in-flight kernel connect).
+///   interrupt an in-flight kernel connect). Inside a single runtime send call a
+///   blocking kernel write/TLS record is bounded by the absolute `Deadline`
+///   passed to its wait, but cannot be preempted mid-syscall without an ABI
+///   change; the 4 KiB slicing keeps that boundary at one write/record.
 pub struct HttpOperationBudget {
     pub deadline: Deadline,
     pub retry: RetryPolicy,
@@ -436,6 +441,8 @@ impl PooledConn {
         let response = self.entry.conn.exchange_budget(method, move request, budget) catch error {
             self.outcome = if error == HttpErr.Canceled { LeaseOutcome.Unused } else { LeaseOutcome.Failed }
             self.entry.conn.socket.disconnect()
+            // Keep the shared base slot in sync; the wire is discarded on failure.
+            self.entry.conn.set_timeouts(self.pool.config.timeouts)
             return Err(error)
         }
         self.entry.conn.set_timeouts(self.pool.config.timeouts)
@@ -476,7 +483,8 @@ struct PoolState {
 }
 
 impl PoolState {
-    fn sweep(mut self, config: PoolConfig) -> void {
+    fn sweep(mut self, config: PoolConfig) -> Vec[IdleConn] {
+        let mut expired_out = Vec[IdleConn].new()
         let now = pool_now_ms()
         let mut i = self.origins.len()
         while i > 0 {
@@ -486,7 +494,7 @@ impl PoolState {
             while j > 0 {
                 j -= 1
                 if now - row[0].idle.as_slice()[j].idle_since >= config.idle_timeout_ms {
-                    if let Some(expired) = row[0].idle.swap_remove(j) { expired.drop() }
+                    if let Some(expired) = row[0].idle.swap_remove(j) { expired_out.push(move expired) }
                     self.stats.idle -= 1
                     self.stats.evicted += 1
                 }
@@ -498,10 +506,11 @@ impl PoolState {
                 if let Some(empty) = self.origins.swap_remove(i) { empty.idle.drop() }
             }
         }
+        return expired_out
     }
 
-    fn reserve(mut self, target: HttpUrl, config: PoolConfig) -> Result[Option[IdleConn], PoolErr] {
-        self.sweep(config)
+    fn reserve(mut self, target: HttpUrl, config: PoolConfig) -> ReservedIdle {
+        let expired = self.sweep(config)
         let mut i = 0
         while i < self.origins.len() {
             if self.origins.as_slice()[i].matches(target) { break }
@@ -511,22 +520,30 @@ impl PoolState {
             self.origins.push(Origin { host: target.host, port: target.port, secure: target.secure, active: 0,
                 breaker: CircuitBreaker.new(config.failure_threshold, config.cooldown_ms), idle: Vec[IdleConn].new() })
         }
-        let Some(row) = self.origins.get_mut(i) else { return Err(PoolErr.AtCapacity) }
-        if row[0].active >= config.max_conns_per_host { return Err(PoolErr.AtCapacity) }
+        let Some(row) = self.origins.get_mut(i) else {
+            return ReservedIdle { conn: None, expired: move expired, error: Some(PoolErr.AtCapacity) }
+        }
+        if row[0].active >= config.max_conns_per_host {
+            return ReservedIdle { conn: None, expired: move expired, error: Some(PoolErr.AtCapacity) }
+        }
         // Wait for outstanding calls to finish before admitting a recovery probe.
-        if row[0].breaker.state != CircuitState.Closed && row[0].active > 0 { return Err(PoolErr.CircuitOpen) }
-        if !row[0].breaker.allow_request() { return Err(PoolErr.CircuitOpen) }
+        if row[0].breaker.state != CircuitState.Closed && row[0].active > 0 {
+            return ReservedIdle { conn: None, expired: move expired, error: Some(PoolErr.CircuitOpen) }
+        }
+        if !row[0].breaker.allow_request() {
+            return ReservedIdle { conn: None, expired: move expired, error: Some(PoolErr.CircuitOpen) }
+        }
         row[0].active += 1
         self.stats.active += 1
         if row[0].idle.len() > 0 {
             self.stats.reused += 1
             self.stats.idle -= 1
         }
-        return Ok(row[0].idle.pop())
+        return ReservedIdle { conn: row[0].idle.pop(), expired: move expired, error: None }
     }
 
     fn finish(mut self, target: HttpUrl, outcome: LeaseOutcome, fresh: bool, move returned: Option[IdleConn],
-        config: PoolConfig) -> void {
+        config: PoolConfig) -> Option[IdleConn] {
         let mut i = 0
         while i < self.origins.len() {
             let Some(row) = self.origins.get_mut(i) else { break }
@@ -550,12 +567,41 @@ impl PoolState {
                     if config.idle_timeout_ms > 0 && row[0].idle.len() < config.max_idle_per_host {
                         row[0].idle.push(move conn)
                         self.stats.idle += 1
-                    } else { self.stats.evicted += 1 }
+                    } else {
+                        self.stats.evicted += 1
+                        return Some(move conn)
+                    }
                 }
-                return
+                return None
             }
             i += 1
         }
+        return move returned
+    }
+}
+
+struct ReservedIdle {
+    conn: Option[IdleConn],
+    expired: Vec[IdleConn],
+    error: Option[PoolErr],
+}
+
+// Close expired idle connections outside `PoolState`'s mutex so a stalled
+// TLS `close_notify` cannot hold the lock through another origin's checkout.
+fn close_expired_idle(move expired: Vec[IdleConn]) -> void {
+    let mut batch = move expired
+    while batch.len() > 0 {
+        if let Some(stale) = batch.pop() { stale.drop() }
+    }
+    batch.drop()
+}
+
+impl ReservedIdle {
+    fn finish(move self) -> Result[Option[IdleConn], PoolErr] {
+        let ReservedIdle { conn: lease, expired: expired, error: error } = move self
+        close_expired_idle(move expired)
+        if let Some(failure) = error { return Err(failure) }
+        return Ok(lease)
     }
 }
 
@@ -583,7 +629,8 @@ impl HttpClientPool {
 
     pub fn evict_idle(self) -> void {
         let config = self.config
-        self.state.with_lock[void](|mut state| { state.sweep(config) })
+        let expired = self.state.with_lock[Vec[IdleConn]](|mut state| { return state.sweep(config) })
+        close_expired_idle(move expired)
     }
 
     fn release(self, target: HttpUrl, outcome: LeaseOutcome, fresh: bool, move returned: Option[IdleConn]) -> void {
@@ -591,7 +638,10 @@ impl HttpClientPool {
         // with_lock accepts a reusable closure. Transfer the unique connection once.
         let slot = LockSlot[Option[IdleConn]].new(move returned)
         defer slot.destroy()
-        self.state.with_lock[void](|mut state| { state.finish(target, outcome, fresh, slot.replace(None), config) })
+        let evicted = self.state.with_lock[Option[IdleConn]](|mut state| {
+            return state.finish(target, outcome, fresh, slot.replace(None), config)
+        })
+        if let Some(conn) = move evicted { conn.drop() }
     }
 
     pub fn retain(self) -> HttpClientPool {
@@ -616,9 +666,10 @@ impl HttpClientPool {
         let mut target = address
         target.host = to_lower(target.host)
         let config: PoolConfig = self.config
-        let idle = self.state.with_lock[Result[Option[IdleConn], PoolErr]](|mut state| {
+        let reserved = self.state.with_lock[ReservedIdle](|mut state| {
             return state.reserve(target, config)
-        })?
+        })
+        let idle = reserved.finish()?
         let mut fresh = false
         let lease: IdleConn = match move idle {
             Some(conn) => move conn,
@@ -643,16 +694,17 @@ impl HttpClientPool {
         let mut target = address
         target.host = to_lower(target.host)
         let config: PoolConfig = self.config
-        let idle = self.state.with_lock[Result[Option[IdleConn], PoolErr]](|mut state| {
+        let reserved = self.state.with_lock[ReservedIdle](|mut state| {
             return state.reserve(target, config)
-        })?
+        })
+        let idle = reserved.finish() catch error { return Err(error) }
+        let _ = budget.check() catch error {
+            self.release(target, LeaseOutcome.Unused, false, move idle)
+            return Err(PoolErr.Http(error))
+        }
         let mut fresh = false
         let lease: IdleConn = match move idle {
             Some(move conn) => {
-                let _ = budget.check() catch error {
-                    self.release(target, LeaseOutcome.Unused, false, Some(move conn))
-                    return Err(PoolErr.Http(error))
-                }
                 move conn
             },
             None => {

@@ -15,7 +15,8 @@ import std.io.{write_all}
 import std.net.{TcpListener}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
-import std.time.{Deadline}
+import std.text.{repeat}
+import std.time.{Deadline, Duration}
 import x.otel.{
     OTLP_DEFAULT_MAX_CONCURRENT_EXPORTS,
     OTLP_DEFAULT_MAX_QUEUE_SPANS,
@@ -335,4 +336,144 @@ fn test_retry_cap_rejection_relaxation_and_non_retryable() {
     assert_eq(counts.recv() catch { -1 }, 2)
     assert_eq(counts.recv() catch { -1 }, 3)
     assert_eq(counts.recv() catch { -1 }, 1)
+}
+
+@test("queue cap honors a mutated max_batch_size as one authoritative queue limit")
+fn test_queue_cap_honors_mutated_max_batch_size() {
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    exp.max_batch_size = 2
+    assert(exp.record_span(make_span(1)).is_ok())
+    assert(exp.record_span(make_span(2)).is_ok())
+    assert(match exp.record_span(make_span(3)) {
+        Err(OtlpExportErr.BatchFull) => true,
+        _ => false,
+    })
+    assert_eq(exp.pending_len(), 2)
+    assert_eq(exp.dropped_overflow, 1)
+}
+
+@test("OTLP retry honors Retry-After and returns TimedOut before exceeding deadline")
+fn test_retry_after_respects_deadline() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+
+    assert(mgr.spawn(move || {
+        defer listener.close()
+        let mut p = listener.accept() catch { return }
+        let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
+        let resp = Bytes.from_str(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ) catch { p.close(); return }
+        defer resp.drop()
+        write_all(mut p, resp.as_slice()) catch {}
+        p.close()
+    }).is_ok())
+
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/v1/traces"
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    assert(exp.record_span(make_span(7)).is_ok())
+    let res = exp.flush_http_until(url, Deadline.after(Duration.from_ms(80)))
+    assert_msg(match res {
+        Err(OtlpExportErr.TimedOut) => true,
+        _ => false,
+    }, "Retry-After: 1 must not sleep or retry past an 80ms deadline")
+    assert_eq(exp.retry_attempts, 0)
+    assert_eq(exp.pending_len(), 1)
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("oversized outbound OTLP payload is PayloadTooLarge and does not bump response rejection")
+fn test_oversized_outbound_payload_is_distinct_error() {
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    let mut giant = make_span(9)
+    giant.name = repeat("x", 9 * 1024 * 1024)
+    assert(exp.record_span(giant).is_ok())
+    let res = exp.flush_http_url("http://127.0.0.1:1/v1/traces")
+    assert_msg(match res {
+        Err(OtlpExportErr.PayloadTooLarge) => true,
+        _ => false,
+    }, "outbound payload over the HTTP body limit must report PayloadTooLarge")
+    assert_eq(exp.rejected_response_too_large, 0)
+    assert_eq(exp.retry_attempts, 0)
+    assert_eq(exp.pending_len(), 1)
+}
+
+@test("shared concurrency gate rejects a real concurrent OTLP flush")
+fn test_shared_concurrency_gate_real_flushes() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let seen = Channel[i64].new(1)
+    defer seen.destroy()
+    let release = Channel[i64].new(1)
+    defer release.destroy()
+    let results = Channel[i64].new(1)
+    defer results.destroy()
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+
+    let s_seen = seen
+    let s_release = release
+    assert(mgr.spawn(move || {
+        defer listener.close()
+        let mut p = listener.accept() catch { let _ = s_seen.send(-1); return }
+        let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
+        let _ = s_seen.send(1)
+        let _ = s_release.recv()
+        let resp = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch {
+            p.close()
+            return
+        }
+        defer resp.drop()
+        write_all(mut p, resp.as_slice()) catch {}
+        p.close()
+    }).is_ok())
+
+    let one = OtlpExportBounds.defaults().with_max_concurrent_exports(1) catch { assert(false); return }
+    let mut first = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", one) catch { assert(false); return }
+    let gate = first.shared_gate()
+    let mut second = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", one) catch { assert(false); return }
+    second = second.with_shared_gate(gate)
+    assert(first.record_span(make_span(11)).is_ok())
+    assert(second.record_span(make_span(12)).is_ok())
+
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/v1/traces"
+    let first_url = url
+    let out_results = results
+    assert(mgr.spawn(move || {
+        let code: i64 = match first.flush_http_url(first_url) {
+            Ok(200) => 1,
+            Ok(other) => 1000 + other,
+            Err(OtlpExportErr.ConcurrencyLimitExceeded) => 2,
+            Err(OtlpExportErr.TransportFailed) => -1,
+            Err(OtlpExportErr.ResponseTooLarge) => -2,
+            Err(OtlpExportErr.RetryLimitExceeded) => -3,
+            Err(OtlpExportErr.TimedOut) => -4,
+            Err(OtlpExportErr.Canceled) => -5,
+            Err(OtlpExportErr.PayloadTooLarge) => -6,
+            _ => 0,
+        }
+        let _ = out_results.send(code)
+    }).is_ok())
+
+    assert_eq(seen.recv() catch { 0 }, 1)
+    let second_url = url
+    let second_res = second.flush_http_url(second_url)
+    assert_msg(match second_res {
+        Err(OtlpExportErr.ConcurrencyLimitExceeded) => true,
+        _ => false,
+    }, "shared gate must reject a second exporter while the first export is in flight")
+    let _ = release.send(1)
+    assert_eq(results.recv() catch { 0 }, 1)
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
 }
