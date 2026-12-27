@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import re
 import subprocess
 import tempfile
@@ -36,6 +37,23 @@ def llvm_definitions(ir: str, name_fragment: str) -> list[str]:
         match.group(0) for match in LLVM_DEFINITION.finditer(ir)
         if name_fragment in match.group(0).split("(", 1)[0].rsplit("@", 1)[-1]
     ]
+
+
+DIRECT_EMIT = re.compile(r"^kova cgu emit pkg=(?P<pkg>\S+) backend=(?P<backend>[\w-]+)", re.M)
+DIRECT_STRICT_HOSTS = {
+    ("Darwin", "arm64"), ("Darwin", "aarch64"),
+    ("Linux", "aarch64"), ("Linux", "arm64"),
+    ("Linux", "x86_64"), ("Linux", "amd64"),
+    ("Windows", "AMD64"), ("Windows", "x86_64"), ("Windows", "amd64"),
+}
+
+
+def direct_emissions(trace: str) -> dict[str, str]:
+    return {match.group("pkg"): match.group("backend") for match in DIRECT_EMIT.finditer(trace)}
+
+
+def direct_strict_supported() -> bool:
+    return (platform.system(), platform.machine()) in DIRECT_STRICT_HOSTS
 
 
 def extract_llvm_fn(ir: str, name_fragment: str) -> str:
@@ -674,23 +692,45 @@ fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
                         cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
                     )
                     trace = build.stdout + build.stderr
-                    if backend == "direct-strict" and build.returncode:
+                    if backend == "direct-strict" and build.returncode and not direct_strict_supported():
                         reasons = ("CBPIR body lowering pending on target host",
                                    "direct-strict requires Debug (-O0), non-shared, supported direct target")
                         reason = next((item for item in reasons if item in trace), None)
                         if reason:
                             self.skipTest(reason)
                     self.assertEqual(build.returncode, 0, trace)
-                    emitted = set(re.findall(r"^kova cgu emit (?:pkg|cgu)=\S+ backend=([\w-]+)", trace, re.M))
-                    self.assertTrue(emitted, trace)
+                    attributed = direct_emissions(trace)
+                    self.assertTrue(attributed, trace)
+                    kernels = {pkg: kind for pkg, kind in attributed.items() if pkg == "std.math.fast"}
+                    self.assertEqual(kernels, {"std.math.fast": attributed["std.math.fast"]}, trace)
                     if backend == "llvm":
-                        self.assertEqual(emitted, {"llvm"})
-                    if backend == "direct-strict":
-                        self.assertTrue(emitted <= {"direct-aarch64", "direct-x86_64"}, emitted)
+                        self.assertEqual(set(attributed.values()), {"llvm"}, trace)
+                    elif backend == "direct":
+                        native = ("direct-aarch64", "direct-x86_64")
+                        if any(kind in native for kind in attributed.values()):
+                            self.assertIn(kernels["std.math.fast"], native, trace)
+                        else:
+                            self.assertTrue(set(attributed.values()) <= {"llvm"}, trace)
+                    elif direct_strict_supported():
+                        self.assertTrue(
+                            kernels["std.math.fast"] in {"direct-aarch64", "direct-x86_64"}, trace)
                     run = subprocess.run([str(exe)], cwd=directory, env=env,
                                          capture_output=True, text=True, timeout=300)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     self.assertEqual(run.stdout.split(), ["0", "0", "1"])
+
+    def test_direct_emission_attribution(self):
+        native = {"direct-aarch64", "direct-x86_64"}
+        for trace, expected in (
+            ("kova cgu emit pkg=main backend=llvm lower_us=1 opt_us=2 obj_us=3", {"main": "llvm"}),
+            ("kova cgu emit pkg=std.math.fast backend=direct-aarch64 total_us=4", {"std.math.fast": "direct-aarch64"}),
+            ("kova cgu emit pkg=left backend=direct-x86_64 total_us=5\nkova cgu emit pkg=right backend=llvm lower_us=6", {"left": "direct-x86_64", "right": "llvm"}),
+        ):
+            with self.subTest(trace=trace):
+                attributed = direct_emissions(trace)
+                self.assertEqual(attributed, expected)
+                if "std.math.fast" in expected:
+                    self.assertIn(attributed["std.math.fast"], native)
 
     def test_conformance_suites(self):
         for rel in (
