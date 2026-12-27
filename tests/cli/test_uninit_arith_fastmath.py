@@ -631,13 +631,19 @@ fn main() -> i64 {
 import std.math.fast.{dot}
 @inline(always)
 fn dot_wrapper(xs: []f64, ys: []f64) -> f64 { return dot(xs, ys) }
+@inline(never)
+pub fn neighbor(x: f64, y: f64) -> f64 { return x * y }
 @export("kov2040_caller")
 pub fn caller(x: f64, y: f64) -> f64 {
     let xs: [4]f64 = [x, y, x, y]
     let ys: [4]f64 = [y, x, y, x]
-    return dot_wrapper(xs[0..4], ys[0..4]) + x * y
+    return dot_wrapper(xs[0..4], ys[0..4])
 }
-fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
+fn main() -> i64 {
+    assert(caller(2.0, 3.0) == 24.0)
+    assert(neighbor(2.0, 3.0) == 6.0)
+    return 0
+}
 """
         with tempfile.TemporaryDirectory(prefix="kov2040-inline-") as directory:
             entry = Path(directory) / "main.kova"
@@ -672,12 +678,37 @@ fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
                         caller_ir = extract_llvm_fn(ir, "caller")
                     except AssertionError as error:
                         self.fail(f"{error}\n{format_ir_definitions(ir)}")
-                    self.assertRegex(caller_ir, r"fmul")
-                    self.assertRegex(caller_ir, r"fadd")
+                    neighbor_ir = llvm_definitions(ir, "neighbor")
+                    self.assertEqual(len(neighbor_ir), 1, ir)
+                    self.assertRegex(neighbor_ir[0], r"fmul")
+                    self.assertNotIn("fadd", neighbor_ir[0])
+                    self.assertNotRegex(neighbor_ir[0], PROHIBITED_FP_FLAGS)
+                    self.assertNotRegex(neighbor_ir[0], FUSED_FP)
+                    caller_has_arith = re.search(r"\b(?:fmul|fadd|fsub|fdiv)\b", caller_ir)
+                    wrapper_ir = llvm_definitions(ir, "dot_wrapper")
+                    if caller_has_arith:
+                        self.assertRegex(caller_ir, r"fmul")
+                        self.assertRegex(caller_ir, r"fadd")
+                    elif re.search(r"call[^\n]*std_math_fast__dot", caller_ir):
+                        self.assertEqual(len(dot_definitions), 1, ir)
+                        self.assertRegex(dot_definitions[0], r"fmul")
+                        self.assertRegex(dot_definitions[0], r"fadd")
+                        self.assertNotRegex(dot_definitions[0], PROHIBITED_FP_FLAGS)
+                        self.assertNotRegex(dot_definitions[0], FUSED_FP)
+                    elif re.search(r"call[^\n]*dot_wrapper", caller_ir):
+                        self.assertEqual(len(wrapper_ir), 1, ir)
+                        self.assertRegex(wrapper_ir[0], r"call[^\n]*std_math_fast__dot")
+                        self.assertNotRegex(wrapper_ir[0], r"\b(?:fmul|fadd|fsub|fdiv)\b")
+                        self.assertEqual(len(dot_definitions), 1, ir)
+                        self.assertRegex(dot_definitions[0], r"fmul")
+                        self.assertRegex(dot_definitions[0], r"fadd")
+                        self.assertNotRegex(dot_definitions[0], PROHIBITED_FP_FLAGS)
+                        self.assertNotRegex(dot_definitions[0], FUSED_FP)
+                    else:
+                        self.fail(f"caller neither contains dot arithmetic nor calls dot:\n{caller_ir}")
                     self.assertNotRegex(caller_ir, PROHIBITED_FP_FLAGS)
                     self.assertNotRegex(caller_ir, FUSED_FP)
-                    if opt != "--opt=0":
-                        self.assertNotRegex(caller_ir, r"call[^\n]*dot_wrapper")
+                    self.assertNotRegex(caller_ir, r"call[^\n]*\bdot_wrapper\b")
 
     def test_fast_dot_length_mismatch(self):
         for left, right in ((0, 1), (1, 0), (1, 2), (2, 1)):
