@@ -120,6 +120,15 @@ class AggregateConstruction(unittest.TestCase):
                     output = self.invoke(source, "run", mode)
                     self.assertEqual(output.split(), list(map(str, trace)))
 
+    def test_array_element_width(self):
+        src = """package app
+pub fn narrow(x: i8) -> [1]i8 { return [x] }
+fn main() {}
+"""
+        ir = self.invoke(src, "check", "-O0", "--emit-llvm")
+        self.assertIn("store i8 ", ir)
+        self.invoke(src.replace("x: i8", "x: i64"), "check", success=False)
+
     def test_missing_field(self):
         for binding in ("const BAD: Bad =", "fn main() { let bad ="):
             with self.subTest(binding=binding):

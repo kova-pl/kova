@@ -1305,6 +1305,10 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             PirVal ev{};
             if (!eval_val(fctx, targs[i].payload, ev, err)) return false;
             if (!ev.v) { err = "cbpir: missing array element"; return false; }
+            if (ev.v->getType() != aty->getElementType()) {
+                err = "cbpir: ARRAY_LIT element type mismatch";
+                return false;
+            }
             if (!llvm::isa<llvm::Constant>(ev.v)) all_const = false;
             evals.push_back(ev);
         }
