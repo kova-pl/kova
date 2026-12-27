@@ -1313,6 +1313,16 @@ fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirType
 
 // Keep the declaration's bounds on the impl, but only names on the target.
 fn hdrv_impl_types(arena: AstArena, params: u32, name: String, trait_name: String) -> (String, String) {
+    let all = DomainSet[u32].new()
+    defer all.destroy()
+    if params != AST_NONE {
+        for i in 0..hir_i64(arena.node(params).data1) { let _ = all.insert(hir_u32(i)) }
+    }
+    return hdrv_default_impl_types(arena, params, name, trait_name, all)
+}
+
+fn hdrv_default_impl_types(arena: AstArena, params: u32, name: String, trait_name: String,
+                           needed: DomainSet[u32]) -> (String, String) {
     if params == AST_NONE { return ("", name) }
     let list = arena.node(params)
     let bounds = buf_new()
@@ -1331,8 +1341,9 @@ fn hdrv_impl_types(arena: AstArena, params: u32, name: String, trait_name: Strin
             hdrv_emit_ast_type(arena, tp.data1, name, bounds)
             continue
         }
-        buf_push_str(bounds, param + ": ")
-        let mut present = false
+        buf_push_str(bounds, param)
+        let mut present = !needed.contains(hir_u32(i))
+        if !present || tp.data2 > 0 { buf_push_str(bounds, ": ") }
         for j in 0..hir_i64(tp.data2) {
             let id = arena.extra_at(tp.data1 + hir_u32(j))
             let bound = arena.node(id)
@@ -2010,6 +2021,113 @@ fn hdrv_emit_field_by_field_clone(hir: TypedHir, ctx: HirResolveContext, td: Hir
     }
 }
 
+// A generated blanket impl would also cover every specialized checked head.
+// A hand-written impl for a disjoint head remains legal.
+fn hdrv_default_overlaps_checked_head(hir: TypedHir, td: HirTypeDef) -> bool {
+    if hir_requires_checked_construction(hir, td, td.type_id) { return true }
+    for head in hir.checked_construction_heads {
+        if hir.pool.type_row(head).def_id == td.def_id { return true }
+    }
+    return false
+}
+
+// A placeholder promises a future method, not evidence for its fields.
+// Walk the instantiated declaration and collect only bounds actually used.
+fn hdrv_check_explicit_default_impl(hir: TypedHir, tid: TypeId, trait_id: DefId,
+                                    active: DomainVec[u32], needed: DomainSet[u32]) -> bool {
+    if tid == HIR_NONE || active.len() >= 64 { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_RES { return false }
+    if row.kind == HIR_TY_PARAM {
+        let _ = needed.insert(row.first)
+        return true
+    }
+    for prior in active {
+        if prior == tid { return false }
+    }
+    active.push(tid)
+    defer { let _ = active.pop() }
+    for im in hir.impls {
+        if !hir.impl_matches_trait(im, trait_id) { continue }
+        if !im.is_imported && im.method_len == 0 && im.method_start == 0 {
+            if row.def_id == HIR_NONE || hir_i64(row.def_id) >= hir.types.len() { continue }
+            let child = hir.types.index_get(hir_i64(row.def_id))
+            if child.type_id != im.target_type_id || child.is_imported { continue }
+            if hir_requires_checked_construction(hir, child, tid) { return false }
+            return hdrv_decl_validate_default(hir, child, tid, trait_id, active, needed) == ""
+        }
+        let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+        let bindings = DomainMap[i64, TypeId].with_capacity(4)
+        defer bindings.destroy()
+        if !hir_match_impl_head_rec(hir.pool, head, tid, bindings) { continue }
+        for bound in hir.impl_type_param_bounds {
+            if bound.owner_fn_id != im.def_id { continue }
+            let Some(arg) = bindings.get(hir_i64(bound.param_idx)) else { return false }
+            if bound.trait_id == trait_id {
+                if !hdrv_check_explicit_default_impl(hir, arg, trait_id, active, needed) { return false }
+            } else if bound.trait_id != HIR_NONE && hir.pool.type_row(arg).kind != HIR_TY_PARAM &&
+                      !hdrv_type_has_nominal_trait_impl(hir, arg, bound.trait_id, "") {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
+fn hdrv_decl_validate_default(hir: TypedHir, td: HirTypeDef, tid: TypeId, trait_id: DefId,
+                              active: DomainVec[u32], needed: DomainSet[u32]) -> String {
+    let row = hir.pool.type_row(tid)
+    let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+    defer args.destroy()
+    for i in 0..hir_i64(row.extra_len) {
+        args.push(hir.pool.extra_at(row.extra_start + hir_u32(i)))
+    }
+    for i in 0..hir_i64(td.field_len) {
+        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+        let name = hir.pool.sym_text(f.name_sym)
+        if f.has_default {
+            if hir.attributes.contains(hir_attr_prefix(hir, td, name) + "=default_invalid") { return name }
+            continue
+        }
+        let ft = if args.len() == 0 { f.type_id } else { hir_subst_type_list(hir, f.type_id, args) }
+        if !hdrv_check_explicit_default_impl(hir, ft, trait_id, active, needed) {
+            return name + ": " + hdrv_type_spelling(hir, ft)
+        }
+    }
+    return ""
+}
+
+fn hdrv_emit_default_impl(arena: AstArena, params: u32, hir: TypedHir, td: HirTypeDef,
+                          lookup: String, selected: String, needed: DomainSet[u32], out: i64) {
+    let (bounds, target) = hdrv_default_impl_types(arena, params, hir.pool.sym_text(td.name_sym), lookup, needed)
+    buf_push_str(out, "impl" + bounds + " " + lookup + " for " + target +
+        " { pub fn default() -> Self { return " + target)
+    if td.kind == HIR_TY_ENUM {
+        buf_push_str(out, "." + selected)
+    } else {
+        buf_push_str(out, " { ")
+        for i in 0..hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+            // Literal lowering supplies the validated declaration constant.
+            if f.has_default || (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let ty = hdrv_type_spelling(hir, f.type_id)
+            buf_push_str(out, hir.pool.sym_text(f.name_sym) + ": ")
+            if hir.pool.type_row(f.type_id).kind == HIR_TY_PARAM {
+                buf_push_str(out, ty + ".default(), ")
+            } else {
+                // Dispatch through the bound for structural types (Option)
+                // and to avoid resolving a same-named inherent method.
+                let prefix = if hir.module.pkg_name == "std.derive" { "" } else { HDRV_STD_ALIAS + "." }
+                buf_push_str(out, prefix + "derive_default[" + ty + "](), ")
+            }
+        }
+        buf_push_str(out, "}")
+    }
+    buf_push_str(out, " } }\n")
+}
+
 // Count the raw markers before attribute indexing can collapse duplicates.
 fn hdrv_default_variant(arena: AstArena, anns: u32) -> (i64, bool) {
     if anns == AST_NONE { return (0, false) }
@@ -2059,7 +2177,7 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
         return
     }
-    if hdrv_nominal_requires_checked_construction(td) && name == "Default" && std_recipe {
+    if name == "Default" && std_recipe && hdrv_default_overlaps_checked_head(hir, td) {
         hir.diags.error("E0827", td.span, "cannot prove a valid default for `" + hir.pool.sym_text(td.name_sym) +
             "`; implement Default using the checked constructor")
         hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
@@ -2079,15 +2197,24 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
         return
     }
-    if name == "Default" && std_recipe && td.kind == HIR_TY_ENUM {
-        if selected == "" || selected == "<invalid>" {
+    if name == "Default" && std_recipe {
+        if td.kind == HIR_TY_ENUM && (selected == "" || selected == "<invalid>") {
             if selected == "" { hir.diags.error("E0827", td.span, td_name + " requires a default unit variant") }
             hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
             return
         }
-        let (bounds, target) = hdrv_impl_types_unbounded(arena, params, td_name)
-        buf_push_str(out, "impl" + bounds + " " + lookup + " for " + target +
-            " { pub fn default() -> Self { return " + target + "." + selected + " } }\n")
+        let needed = DomainSet[u32].new()
+        defer needed.destroy()
+        let active = DomainVec[u32].new()
+        defer active.destroy()
+        let bad = hdrv_decl_validate_default(hir, td, td.type_id, trait_id, active, needed)
+        if bad != "" || hdrv_has_inherent_method(hir, td.type_id, "default") {
+            hir.diags.error("E0827", td.span, "cannot derive Default for " + td_name +
+                (if bad == "" { ": conflicting inherent default method" } else { ": no Default for field " + bad }))
+            hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+            return
+        }
+        hdrv_emit_default_impl(arena, params, hir, td, lookup, selected, needed, out)
         return
     }
     if name == "Clone" && std_recipe {
