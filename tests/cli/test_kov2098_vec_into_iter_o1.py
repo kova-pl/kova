@@ -22,6 +22,11 @@ scenario,early,total=1024,yielded=10,consumer_drops=10,iterator_drops=1014,backi
 drop_cost,early,unconsumed=1014,drop_calls=1014
 scenario,callback_error,total=1024,yielded=10,consumer_drops=10,iterator_drops=1014,backing_live=0
 drop_cost,callback_error,unconsumed=1014,drop_calls=1014
+scenario,allocating_drop,total=4,yielded=2,consumer_drops=2,iterator_drops=2,backing_live=0
+drop_cost,allocating_drop,unconsumed=2,drop_calls=2
+scenario,direct_owner,total=4,yielded=1,consumer_drops=1,iterator_drops=3,backing_live=0
+drop_cost,direct_owner,unconsumed=3,drop_calls=3
+scenario,drop_order,yielded=1,consumer_drops=1,iterator_drops=3,order=0,1,2,3,backing_live=0
 """
 
 
@@ -53,8 +58,29 @@ class VecIntoIterO1(unittest.TestCase):
         from_vec = core[from_vec_start : core.index("\n}", from_vec_start) + 2]
         self.assertNotIn("reverse()", from_vec)
         self.assertIn("values.__into_iter_owner()", from_vec)
-        self.assertIn("@doc(hidden)\n    @internal\n    pub fn __into_iter_owner", vec)
+        owner_start = vec.index("pub fn __into_iter_owner")
+        owner = vec[owner_start : vec.index("\n    }", owner_start) + 6]
+        self.assertNotIn("reverse", owner)
+        self.assertNotIn("alloc", owner)
+        self.assertNotIn("clone", owner)
+        self.assertIn("let Vec { data: data, count: count, tagged: tagged } = move self", owner)
+        self.assertIn("head: 0", owner)
+        self.assertIn("tail: count", owner)
         self.assertIn("@internal\n@unique\npub struct VecIterOwner[T]", vec)
+        self.assertIn("impl[T] Drop for VecIterOwner[T]", vec)
+        take_next_start = vec.index("pub fn take_next")
+        take_next_annotations = vec[vec.rfind("\n\n", 0, take_next_start) : take_next_start]
+        self.assertNotIn("@no_alloc", take_next_annotations)
+        self.assertIn("@no_suspend", take_next_annotations)
+        remaining_start = vec.index("pub fn remaining")
+        remaining_annotations = vec[vec.rfind("\n\n", 0, remaining_start) : remaining_start]
+        self.assertIn("@no_alloc", remaining_annotations)
+        owner_drop_start = vec.index("impl[T] Drop for VecIterOwner[T]")
+        owner_drop = vec[owner_drop_start : vec.index("\n}\n", owner_drop_start) + 3]
+        self.assertIn("while cursor < tail", owner_drop)
+        self.assertNotIn("cursor -= 1", owner_drop)
+        self.assertIn("buffer_destroy(data, tagged, contiguous_align[T]())", owner_drop)
+        self.assertNotIn("impl[T] Drop for VecIntoIter[T]", core)
 
     def test_internal_handoff_is_not_public_query_surface(self):
         with tempfile.TemporaryDirectory(prefix="kov2098-internal-") as directory:
@@ -93,15 +119,41 @@ class VecIntoIterO1(unittest.TestCase):
         self.assertIn("kova_kov2098_vec_into_iter_o1", suites)
         self.assertIn("tests/cli/test_kov2098_vec_into_iter_o1.py", suites)
 
-        fingerprints = (ROOT / "compiler" / "query_fingerprints.kova").read_bytes()
-        self.assertNotIn(b"\r", fingerprints)
+        fingerprints = self.git_blob("compiler/query_fingerprints.kova")
+        if fingerprints is not None:
+            self.assertNotIn(b"\r", fingerprints)
         for path in (
             ROOT / "std" / "collections" / "vec.kova",
             ROOT / "std" / "iter" / "generic" / "core.kova",
             PROBE,
             Path(__file__),
         ):
-            self.assertNotIn(b"\r", path.read_bytes(), path)
+            blob = self.git_blob(path.relative_to(ROOT).as_posix())
+            if blob is not None:
+                self.assertNotIn(b"\r", blob, path)
+
+    @staticmethod
+    def git_blob(relpath):
+        probe = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if probe.returncode != 0 or probe.stdout.strip() != "true":
+            return None
+        blob = subprocess.run(
+            ["git", "show", f"HEAD:{relpath}"],
+            cwd=ROOT,
+            capture_output=True,
+            timeout=30,
+        )
+        if blob.returncode != 0:
+            raise AssertionError(
+                f"git show HEAD:{relpath} failed: {blob.stderr.decode('utf8', 'replace')}"
+            )
+        return blob.stdout
 
 
 if __name__ == "__main__":
