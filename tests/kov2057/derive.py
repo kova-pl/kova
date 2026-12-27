@@ -106,3 +106,11 @@ struct Wrapper[T0] { value: T0 }
 """
 reject(wrapper + "impl[T0] Eq for Wrapper[T0] {}", "E0723", "PartialEq")
 accept(wrapper + "impl[T0: PartialEq] Eq for Wrapper[T0] {}")
+
+aliased_hash = """import std.hash.Hash as StdHash
+trait Hash { fn hash(self) -> i64 }
+@derive(StdHash)
+struct Value { id: i64 }
+"""
+accept(aliased_hash + "fn require_hash[T: StdHash](x: T) {}\nfn main() { require_hash(Value { id: 1 }) }")
+reject(aliased_hash.replace("id: i64", "id: f64"), detail="f64")
