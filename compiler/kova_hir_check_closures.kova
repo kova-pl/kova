@@ -1270,6 +1270,161 @@ fn hir_pat_binds_linear(hir: TypedHir, pat_id: PatId) -> bool {
     return false
 }
 
+pub const PROJ_FIELD: u8 = 1
+pub const PROJ_INDEX_CONST: u8 = 2
+pub const PROJ_INDEX_LOCAL: u8 = 3
+pub const PROJ_INDEX_DYNAMIC: u8 = 4
+pub const PROJ_DEREF: u8 = 5
+pub const PROJ_SUBSLICE: u8 = 6
+
+pub fn extract_const_int_expr(hir: TypedHir, expr_id: ExprId) -> (bool, i64) {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return (false, 0) }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_INT {
+        if let Some(n) = hir_parse_int_literal(hir.pool.sym_text(e.data0)) {
+            return (true, n)
+        }
+        return (false, 0)
+    }
+    if e.kind == HIR_EXPR_GLOBAL {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+            let g = hir.globals.index_get(hir_i64(e.data0))
+            if g.is_const && g.has_const_int {
+                return (true, g.const_int)
+            }
+        }
+        return (false, 0)
+    }
+    if e.kind == HIR_EXPR_CAST {
+        if hir.pool.is_int(e.type_id) {
+            return extract_const_int_expr(hir, e.data0)
+        }
+        return (false, 0)
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_MINUS {
+        let (ok, v) = extract_const_int_expr(hir, e.data1)
+        if ok { return (true, -v) }
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        if op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR {
+            let (ok1, v1) = extract_const_int_expr(hir, e.data1)
+            if ok1 {
+                let (ok2, v2) = extract_const_int_expr(hir, e.data2)
+                if ok2 {
+                    if op == TOK_PLUS { return (true, v1 + v2) }
+                    if op == TOK_MINUS { return (true, v1 - v2) }
+                    return (true, v1 * v2)
+                }
+            }
+        }
+    }
+    return (false, 0)
+}
+
+pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[HirPlaceStep]) -> u32 {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL {
+        return e.data0
+    }
+    // Paths live for a single call check, during which the local table is fixed.
+    if e.kind == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
+        return hir_u32(hir.locals.len()) + e.data0
+    }
+    if e.kind == HIR_EXPR_FIELD_OP {
+        let root = extract_place_path(hir, e.data1, steps_out)
+        let pid = find_proj_id_for_expr(hir, e.data0)
+        if root == HIR_NONE || pid == HIR_NONE || hir_i64(pid) >= hir.field_projs.len() { return root }
+        let proj = hir.field_projs.index_get(hir_i64(pid))
+        let mut i: i64 = 0
+        while i < hir_i64(proj.hop_len) {
+            steps_out.push(HirPlaceStep {
+                kind: PROJ_FIELD, sym_or_local: hir.extra_u32.index_get(hir_i64(proj.hop_start) + i),
+                const_idx: 0, has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+            })
+            i += 1
+        }
+        return root
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        let root = extract_place_path(hir, e.data0, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        steps_out.push(HirPlaceStep {
+            kind: PROJ_FIELD, sym_or_local: e.data1, const_idx: 0,
+            has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+        })
+        return root
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        let root = extract_place_path(hir, e.data0, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            let mut has_s = false
+            let mut s_val: i64 = 0
+            if e.data1 == HIR_NONE {
+                has_s = true
+                s_val = 0
+            } else {
+                let (ok_s, vs) = extract_const_int_expr(hir, e.data1)
+                has_s = ok_s
+                s_val = vs
+            }
+            let mut has_e = false
+            let mut e_val: i64 = 0
+            if e.data2 != HIR_NONE {
+                let (ok_e, ve) = extract_const_int_expr(hir, e.data2)
+                if ok_e {
+                    has_e = true
+                    let is_incl = (e.data3 & hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))) != 0
+                    e_val = if is_incl { ve + 1 } else { ve }
+                }
+            }
+            steps_out.push(HirPlaceStep {
+                kind: PROJ_SUBSLICE, sym_or_local: expr_id, const_idx: 0,
+                has_start: has_s, start_idx: s_val, has_end: has_e, end_idx: e_val,
+            })
+        } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let (is_const, cval) = extract_const_int_expr(hir, e.data1)
+            if is_const {
+                steps_out.push(HirPlaceStep {
+                    kind: PROJ_INDEX_CONST, sym_or_local: HIR_NONE, const_idx: cval,
+                    has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                })
+            } else {
+                let idx_e = hir.exprs.index_get(hir_i64(e.data1))
+                if idx_e.kind == HIR_EXPR_LOCAL {
+                    steps_out.push(HirPlaceStep {
+                        kind: PROJ_INDEX_LOCAL, sym_or_local: idx_e.data0, const_idx: 0,
+                        has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                    })
+                } else {
+                    steps_out.push(HirPlaceStep {
+                        kind: PROJ_INDEX_DYNAMIC, sym_or_local: e.data1, const_idx: 0,
+                        has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                    })
+                }
+            }
+        } else {
+            steps_out.push(HirPlaceStep {
+                kind: PROJ_INDEX_DYNAMIC, sym_or_local: HIR_NONE, const_idx: 0,
+                has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+            })
+        }
+        return root
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+        let root = extract_place_path(hir, e.data1, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        steps_out.push(HirPlaceStep {
+            kind: PROJ_DEREF, sym_or_local: HIR_NONE, const_idx: 0,
+            has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+        })
+        return root
+    }
+    return HIR_NONE
+}
+
 fn mark_frame_capture_consumed(hir: TypedHir, mut frame: ClosureCaptureFrame, lid: LocalId) -> ClosureCaptureFrame {
     if lid == HIR_NONE || !hir_is_linear_local(hir, lid) {
         return frame
