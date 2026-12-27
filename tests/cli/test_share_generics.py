@@ -14,6 +14,14 @@ if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64"):
     MODES.append(("--backend=direct",))
 
 
+def llvm_definitions(ir, name_fragment):
+    pattern = re.compile(
+        rf"^define\b[^\n]*@[^\s(]*{re.escape(name_fragment)}[^\s(]*\([^\n]*\n.*?\n\}}",
+        re.MULTILINE | re.DOTALL,
+    )
+    return pattern.findall(ir)
+
+
 class ShareGenerics(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="share-generics-")
@@ -40,6 +48,18 @@ class ShareGenerics(unittest.TestCase):
         run = subprocess.run([self.exe], capture_output=True, text=True, timeout=240)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.split(), expected)
+        return result.stderr
+
+    def check(self, flags, *, sharing=True, ir_dir=None):
+        options = dict(KOVA_SOURCE_ROOT=str(ROOT), KOVA_SHARE_GENERICS=str(int(sharing)),
+                       KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
+        if ir_dir is not None:
+            options["KOVA_EMIT_LLVM_DIR"] = str(ir_dir)
+        env = dict(os.environ, **options)
+        result = subprocess.run(
+            [KOVA, "check", self.root / "main.kova", *flags, "--emit-llvm"], env=env,
+            capture_output=True, text=True, timeout=240)
+        self.assertEqual(result.returncode, 0, result.stderr)
         return result.stderr
 
     def objects(self, kind="m22-mono"):
@@ -131,15 +151,36 @@ fn main() {
     print_i64(builtin.to[i64](builtin.bitcast[u64](provider.local())))
 }
 """)
+        prohibited = re.compile(r"\b(?:fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b")
+        fused = re.compile(r"llvm\.(?:fmuladd|fma)\.")
+        traces = {}
+        objects = {}
         for sharing in (False, True):
             with self.subTest(sharing=sharing):
                 self.cache = self.root / ("shared-fp" if sharing else "local-fp")
-                for _ in range(2):
+                ir_dir = self.root / ("ir-shared" if sharing else "ir-local")
+                self.check(("--backend=llvm",), sharing=sharing, ir_dir=ir_dir)
+                for cold in (True, False):
                     trace = self.build(("--backend=llvm",), ["0", "0", "0"], sharing=sharing)
+                    key = (sharing, cold)
+                    traces[key] = trace
+                    objects[key] = self.objects()
                 if sharing:
                     symbols = self.symbols(self.objects())
                     self.assertRegex(symbols, r"strict_mix\$m\$bool")
                     self.assertRegex(symbols, r"strict_mix\$m\$i64")
+                    self.assertEqual(len(self.objects()), 2, traces[(True, False)])
+                    self.assertEqual(objects[(True, True)], objects[(True, False)])
+                    self.assertRegex(traces[(True, False)], r"cas_hits=[1-9]")
+                    ir = "\n".join(path.read_text(encoding="utf-8") for path in sorted(ir_dir.glob("*.ll")))
+                    self.assertTrue(ir, f"no emitted LLVM IR under {ir_dir}")
+                    for name in ("strict_mix$m$bool", "strict_mix$m$i64"):
+                        definitions = llvm_definitions(ir, name)
+                        self.assertEqual(len(definitions), 1, (name, ir))
+                        self.assertEqual(sum("fmul" in item for item in definitions), 1, definitions)
+                        self.assertIn("fadd", definitions[0], definitions)
+                        self.assertNotRegex(definitions[0], prohibited)
+                        self.assertNotRegex(definitions[0], fused)
 
     def test_warm_content_and_backend_keys(self):
         self.write("main.kova", """package main
