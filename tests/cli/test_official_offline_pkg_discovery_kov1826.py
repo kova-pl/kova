@@ -710,6 +710,21 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
                     bad_diags = json.loads(res_bad.stdout)["targets"][0]["diagnostics"]
                     self.assertTrue(any(d["code"] == "W0113" for d in bad_diags), (bad_attr, bad_diags))
 
+    def test_compiler_virtual_std_sched_resolves_without_filesystem_package(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1826-sched-") as td:
+            root = Path(td)
+            sdk_env = _stage_offline_sdk(root / "sdk", include_x=False)
+            src = root / "main.kova"
+            src.write_text(
+                "import std.sched.{yield}\n"
+                "fn main() { yield() }\n",
+                encoding="utf-8",
+            )
+            res = _run_kova("check", "--format=json", str(src), cwd=root, env=sdk_env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            codes = [d["code"] for d in json.loads(res.stdout)["targets"][0]["diagnostics"]]
+            self.assertNotIn("E0151", codes)
+
     def test_contract_helpers_are_importable(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-contracts-") as td:
             root = Path(td)
