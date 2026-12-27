@@ -611,6 +611,40 @@ fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("std.math.fast.dot requires equal-length slices", result.stdout + result.stderr)
 
+    def test_fast_dot_backend_parity(self):
+        fixture = ROOT / "tests/cli/fast_dot_backend_parity.kova"
+        modes = [("llvm", "--opt=0"), ("llvm", "--opt=2"), ("llvm", "--release"),
+                 ("direct", "--opt=0"), ("direct", "--opt=2"), ("direct", "--release"),
+                 ("direct-strict", "--opt=0")]
+        with tempfile.TemporaryDirectory(prefix="kov2040-backend-") as directory:
+            for backend, opt in modes:
+                with self.subTest(backend=backend, opt=opt):
+                    exe = Path(directory) / (backend + opt.replace("=", "-"))
+                    env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                               KOVA_DIRECT_TRACE="1", KOVA_CGU_TIMINGS="1", KOVA_NO_CACHE="1")
+                    build = subprocess.run(
+                        [str(KOVA), "build", str(fixture), f"--backend={backend}", opt, "-o", str(exe)],
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
+                    )
+                    trace = build.stdout + build.stderr
+                    if backend == "direct-strict" and build.returncode:
+                        reasons = ("CBPIR body lowering pending on target host",
+                                   "direct-strict requires Debug (-O0), non-shared, supported direct target")
+                        reason = next((item for item in reasons if item in trace), None)
+                        if reason:
+                            self.skipTest(reason)
+                    self.assertEqual(build.returncode, 0, trace)
+                    emitted = set(re.findall(r"^kova cgu emit (?:pkg|cgu)=\S+ backend=([\w-]+)", trace, re.M))
+                    self.assertTrue(emitted, trace)
+                    if backend == "llvm":
+                        self.assertEqual(emitted, {"llvm"})
+                    if backend == "direct-strict":
+                        self.assertTrue(emitted <= {"direct-aarch64", "direct-x86_64"}, emitted)
+                    run = subprocess.run([str(exe)], cwd=directory, env=env,
+                                         capture_output=True, text=True, timeout=300)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(run.stdout.split(), ["0", "0", "1"])
+
     def test_conformance_suites(self):
         for rel in (
             "tests/conformance/maybe_uninit_write_buf_test.kova",
