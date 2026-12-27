@@ -62,10 +62,55 @@ def path_without_z3() -> str:
     return os.pathsep.join(kept)
 
 
+def compute_tcb_evidence_digest(doc: dict) -> str:
+    tcb = doc['tcb']
+    evidence = doc['evidence']
+    proof = evidence['formal_proof']
+    lines = [
+        'tcb_evidence:v1',
+        f"kernel_version={tcb['kernel_version']}",
+        f"used_axioms_count={tcb['used_axioms_count']}",
+        f"unused_axioms_excluded={int(tcb['unused_axioms_excluded'])}",
+        f"debug_runtime_guards_do_not_prove={int(evidence['debug_runtime_guards_do_not_prove'])}",
+    ]
+    for key in ('goals_total', 'goals_proved', 'goals_failed', 'goals_timeout',
+                'goals_unknown', 'goals_unsupported', 'goals_emitted',
+                'mode_a_targets', 'mode_b_targets', 'unverified_targets'):
+        lines.append(f'fp_{key}={proof[key]}')
+
+    def row(record, keys):
+        def encode(value):
+            if isinstance(value, bool):
+                return str(int(value))
+            if isinstance(value, list):
+                return ','.join(value)
+            return str(value)
+        return '|'.join(encode(record[key]) for key in keys.split())
+
+    lines.append('[used_axioms]')
+    for axiom in tcb['used_axioms']:
+        lines.append(row(axiom, 'axiom_id symbol definition_digest targets'))
+    lines.append('[trusted_entry_points]')
+    for entry in tcb['trusted_entry_points']:
+        lines.append(row(entry, 'kind name version used_count'))
+    lines.append('[debug_runtime_guards]')
+    for guard in evidence['debug_runtime_guards']:
+        lines.append(row(guard, 'function kind expr file line col enforced_in_debug '
+                                'enforced_in_release proves_obligation'))
+    lines.append('[targets]')
+    for target in doc['targets']:
+        target = dict(target, used_axioms=[axiom['symbol'] for axiom in target['used_axioms']])
+        lines.append(row(target, 'function ret_type file line col proof_mode trust_mode '
+                                 'verdict raw_verdict solver_version goals_total goals_proved '
+                                 'goals_failed trusted_premise_count builtin_assume_count '
+                                 'debug_guard_count model_divergence used_axioms trusted_entry_points'))
+    return hashlib.sha256('\n'.join(lines).encode('utf-8')).hexdigest()
+
+
 def compute_receipt_digest(doc: dict) -> str:
     s = doc["summary"]
     payload = (
-        f"receipt_integrity:v1\nverdict={doc['verdict']}\nstatus={doc['status']}\n"
+        f"receipt_integrity:v2\nverdict={doc['verdict']}\nstatus={doc['status']}\n"
         f"exit_code={doc['exit_code']}\nfunctions={s['functions']}\ngoals_total={s['goals_total']}\n"
         f"goals_proved={s['goals_proved']}\ngoals_failed={s['goals_failed']}\n"
         f"goals_timeout={s['goals_timeout']}\ngoals_unknown={s['goals_unknown']}\n"
@@ -74,6 +119,7 @@ def compute_receipt_digest(doc: dict) -> str:
         f"trusted_premise_count={s['trusted_premise_count']}\n"
         f"builtin_assume_count={s['builtin_assume_count']}\n"
         f"invalidation_digest={doc['invalidation']['invalidation_digest']}"
+        f"\ntcb_evidence_digest={compute_tcb_evidence_digest(doc)}"
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

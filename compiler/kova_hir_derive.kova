@@ -1385,13 +1385,7 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
             let method = hir.pool.sym_text(tm.name_sym)
             if hdrv_has_method(hir, td.type_id, method) { continue }
             let callee = hdrv_companion(hir, ctx, name, method, tr.method_len == 1)
-            if callee == "" {
-                if name == "Eq" && method == "ne" && forwarded.contains("eq") {
-                    buf_push_str(body, "    pub fn ne(self, other: " + target + ") -> bool { return !self.eq(other) }\n")
-                    let _ = forwarded.insert(method, true)
-                }
-                continue
-            }
+            if callee == "" { continue }
             hdrv_forward(hir, target, method, callee, tm.param_start, tm.param_len, tm.ret_type, tm.has_self, body)
             let _ = forwarded.insert(method, true)
         }
@@ -1789,6 +1783,43 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             }
         }
     }
+    let const_floats = DomainMap[String, String].with_capacity(16)
+    let const_strs = DomainMap[String, String].with_capacity(16)
+    defer const_floats.destroy()
+    defer const_strs.destroy()
+    let mut cfi: i64 = 0
+    while cfi < asts.len() {
+        let carena = asts.index_get(cfi)
+        if carena.root != AST_NONE {
+            let croot = carena.node(carena.root)
+            let cd_start = hir_i64(croot.data1)
+            let cd_len = hir_i64(croot.data2)
+            let mut ci: i64 = 0
+            while ci < cd_len {
+                let cdecl = carena.node(carena.extra_at(hir_u32(cd_start + ci)))
+                if cdecl.kind == AST_CONST_DECL && cdecl.data2 != AST_NONE {
+                    let cpat = carena.node(cdecl.data0)
+                    if cpat.kind == AST_PAT_BIND {
+                        let cname = carena.str_at(cpat.data0)
+                        let cval = carena.node(cdecl.data2)
+                        if cval.kind == AST_EXPR_FLOAT {
+                            let _ = const_floats.insert(cname, carena.str_at(cval.data0))
+                        } else if cval.kind == AST_EXPR_UNARY &&
+                                  (hir_i64(cval.data0) == TOK_MINUS || hir_i64(cval.data0) == TOK_PLUS) &&
+                                  carena.node(cval.data1).kind == AST_EXPR_FLOAT {
+                            let fraw = carena.str_at(carena.node(cval.data1).data0)
+                            let fsigned = if hir_i64(cval.data0) == TOK_MINUS { "-" + fraw } else { fraw }
+                            let _ = const_floats.insert(cname, fsigned)
+                        } else if cval.kind == AST_EXPR_STR {
+                            let _ = const_strs.insert(cname, carena.str_at(cval.data0))
+                        }
+                    }
+                }
+                ci += 1
+            }
+        }
+        cfi += 1
+    }
     let mut fi: i64 = 0
     while fi < asts.len() {
         let arena = asts.index_get(fi)
@@ -1817,46 +1848,105 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         hdrv_index_attrs(arena, hir, prefix, member.data3)
                         if td.kind == HIR_TY_STRUCT && member.data2 != AST_NONE {
                             let val = arena.node(member.data2)
+                            let fty = hir.fields.index_get(hir_i64(td.field_start) + j).type_id
                             let source = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
+                            let mut struct_default_matches = false
+                            if val.kind == AST_EXPR_STRUCT_LIT && val.data2 == 0 {
+                                let tgt = arena.node(val.data0)
+                                let mut tname = ""
+                                if tgt.kind == AST_EXPR_IDENT { tname = arena.str_at(tgt.data0) }
+                                else if tgt.kind == AST_EXPR_INDEX && arena.node(tgt.data0).kind == AST_EXPR_IDENT {
+                                    tname = arena.str_at(arena.node(tgt.data0).data0)
+                                }
+                                let fdef = hir_base_type_def_id(hir, fty)
+                                if fdef != HIR_NONE && hir_i64(fdef) < hir.types.len() {
+                                    let ftd = hir.types.index_get(hir_i64(fdef))
+                                    if ftd.kind == HIR_TY_STRUCT && hir.pool.sym_text(ftd.name_sym) == hir_last_dot_segment(tname) {
+                                        struct_default_matches = true
+                                    }
+                                }
+                            }
                             if val.kind == AST_EXPR_STR || val.kind == AST_EXPR_INT || val.kind == AST_EXPR_FLOAT {
                                 let raw = arena.str_at(val.data0)
                                 let _ = hir.attributes.insert(prefix + "=default", if val.kind == AST_EXPR_STR { hir_unescape_str(raw) } else { raw })
+                                let dkind = if val.kind == AST_EXPR_STR { "str" } else if val.kind == AST_EXPR_FLOAT { "float" } else { "int" }
+                                let _ = hir.attributes.insert(prefix + "=default_kind", dkind)
                             } else if val.kind == AST_EXPR_UNARY && (hir_i64(val.data0) == TOK_MINUS || hir_i64(val.data0) == TOK_PLUS) &&
                                       (arena.node(val.data1).kind == AST_EXPR_INT || arena.node(val.data1).kind == AST_EXPR_FLOAT) {
                                 let inner = arena.node(val.data1)
                                 let raw = arena.str_at(inner.data0)
                                 let signed = if hir_i64(val.data0) == TOK_MINUS { "-" + raw } else { raw }
                                 let _ = hir.attributes.insert(prefix + "=default", signed)
-                            } else if val.kind == AST_EXPR_STRUCT_LIT && val.data2 == 0 {
+                                let _ = hir.attributes.insert(prefix + "=default_kind", if inner.kind == AST_EXPR_FLOAT { "float" } else { "int" })
+                            } else if struct_default_matches {
                                 let _ = hir.attributes.insert(prefix + "=default", "{}")
+                                let _ = hir.attributes.insert(prefix + "=default_kind", "struct")
                             } else if val.kind == AST_EXPR_IDENT && arena.str_at(val.data0) == "None" {
                                 let _ = hir.attributes.insert(prefix + "=default", "None")
+                                let _ = hir.attributes.insert(prefix + "=default_kind", "none")
                             } else if val.kind == AST_EXPR_BOOL {
                                 let _ = hir.attributes.insert(prefix + "=default", if val.flags == 0 { "false" } else { "true" })
+                                let _ = hir.attributes.insert(prefix + "=default_kind", "bool")
                             } else {
+                                let exp_int = if hir.pool.is_int(fty) { fty } else { HIR_NONE }
+                                let ev = hir_eval_const_int_expected(arena, ctx, member.data2, exp_int)
+                                if ev.status == HIR_CONST_EVAL_OK && !ev.is_unsigned_hi {
+                                    if ev.full.tid == HIR_TID_BOOL {
+                                        let _ = hir.attributes.insert(prefix + "=default", if ev.value != 0 { "true" } else { "false" })
+                                        let _ = hir.attributes.insert(prefix + "=default_kind", "bool")
+                                        continue
+                                    }
+                                    if hir.pool.is_int(fty) || hir.pool.is_float(fty) || hir.pool.type_row(fty).kind == HIR_TY_PARAM {
+                                        let _ = hir.attributes.insert(prefix + "=default", i64_text(ev.value))
+                                        let _ = hir.attributes.insert(prefix + "=default_kind", "int")
+                                        continue
+                                    }
+                                }
+                                if val.kind == AST_EXPR_IDENT {
+                                    let iname = arena.str_at(val.data0)
+                                    if let Some(fval) = const_floats.get(iname) {
+                                        let _ = hir.attributes.insert(prefix + "=default", fval)
+                                        let _ = hir.attributes.insert(prefix + "=default_kind", "float")
+                                        continue
+                                    }
+                                    if let Some(sval) = const_strs.get(iname) {
+                                        let _ = hir.attributes.insert(prefix + "=default", hir_unescape_str(sval))
+                                        let _ = hir.attributes.insert(prefix + "=default_kind", "str")
+                                        continue
+                                    }
+                                }
                                 let Some(tokens) = source else { continue }
                                 let mut raw = ""
-                                for k in hir_i64(val.span.tok_start)..hir_i64(val.span.tok_end) {
+                                let t_start = hir_i64(val.span.tok_start)
+                                let t_end = hir_i64(val.span.tok_end)
+                                for k in t_start..t_end {
                                     let tk = tokens.kinds.index_get(k)
                                     let tt = tokens.texts.index_get(k)
+                                    let prev_dot = k > t_start && tokens.kinds.index_get(k - 1) == TOK_DOT
+                                    let next_colon = k + 1 < t_end && tokens.kinds.index_get(k + 1) == TOK_COLON
                                     if tk == TOK_STR {
                                         raw = raw + "\"" + tt + "\" "
                                     } else if tk == TOK_CHAR {
                                         raw = raw + hdrv_quote_char(tt) + " "
+                                    } else if tk == TOK_IDENT && !prev_dot && !next_colon && tt != "None" {
+                                        if let Some(fval) = const_floats.get(tt) {
+                                            raw = raw + fval + " "
+                                        } else if let Some(sval) = const_strs.get(tt) {
+                                            raw = raw + "\"" + sval + "\" "
+                                        } else if let Some(ci) = ctx.lookup_const_int(arena.file_id, tt) {
+                                            if ci.tid == HIR_TID_BOOL {
+                                                raw = raw + (if ci.mag != 0 { "true " } else { "false " })
+                                            } else if ci.mag <= builtin.to[u128](9223372036854775807) {
+                                                let iv = builtin.truncate[i64](ci.mag)
+                                                raw = raw + i64_text(if ci.neg { -iv } else { iv }) + " "
+                                            } else {
+                                                raw = raw + tt + " "
+                                            }
+                                        } else {
+                                            raw = raw + tt + " "
+                                        }
                                     } else {
                                         raw = raw + tt + " "
-                                    }
-                                }
-                                if val.kind == AST_EXPR_BINARY && hir_i64(val.data0) == TOK_PLUS {
-                                    let left = arena.node(val.data1)
-                                    let right = arena.node(val.data2)
-                                    if left.kind == AST_EXPR_INT && right.kind == AST_EXPR_INT {
-                                        if let Some(a) = hir_parse_int_literal(arena.str_at(left.data0)) {
-                                            if let Some(b) = hir_parse_int_literal(arena.str_at(right.data0)) {
-                                                let _ = hir.attributes.insert(prefix + "=default", i64_text(a + b))
-                                                continue
-                                            }
-                                        }
                                     }
                                 }
                                 let _ = hir.attributes.insert(prefix + "=expr", raw)

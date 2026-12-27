@@ -4,29 +4,55 @@ import stage1.build_dag_json
 
 import stage1.hir_facts.fact_contract.{
     AccessKeepaliveFact, AccessModalityKind, CanonicalPlaceIntervalFact, FnEffectCostFact,
-    HirFunctionFacts, HirValueFacts, KeepaliveKind, LayoutWitnessFact, PrefixCleanupQuiescenceFact,
-    FACT_IDENTITY_HANDLE, FACT_UNIQUE_LINEAR, FACT_VALUE_COPY, FACT_VALUE_CLONE,
+    HirCaptureEnvFact, HirCrossPkgCallCheck, HirFunctionFacts, HirItemProjectionSummary,
+    HirValueFacts, KeepaliveKind, LayoutWitnessFact, PrefixCleanupQuiescenceFact,
+    FACT_CALL_PERM_FN_ONCE_MOVE, FACT_CALL_PERM_UNKNOWN,
+    FACT_EXIT_DROP_VALID_MASK, FACT_IDENTITY_HANDLE, FACT_INV_ALL_MASK,
+    FACT_PARAM_ROLE_BORROW_EXCLUSIVE, FACT_PARAM_ROLE_BORROW_SHARED,
+    FACT_PARAM_ROLE_COPY_VALUE, FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER,
+    FACT_PARAM_ROLE_MOVE_HANDOFF, FACT_PARAM_ROLE_UNKNOWN,
+    FACT_PRECOND_DISJOINT_MUT, FACT_PRECOND_LIVE_INPUT, FACT_PRECOND_NO_SUSPEND_CALLER,
+    FACT_PRECOND_PINNED_BACKING, FACT_PRECOND_QUIESCENT_INPUT, FACT_PRECOND_VALID_MASK,
+    FACT_RELEASE_OWNER_MANAGER, FACT_RELEASE_OWNER_UNKNOWN,
+    FACT_RET_ORIGIN_INDEPENDENT_OWNED, FACT_RET_ORIGIN_PARAM_BORROW,
+    FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD, FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN,
+    FACT_RET_ORIGIN_UNKNOWN, FACT_UNIQUE_LINEAR,
+    FACT_UNK_ALL_MASK, FACT_UNK_CAPTURE_ENV, FACT_UNK_EXIT_DROP, FACT_UNK_INDIRECT_OR_DYN,
+    FACT_UNK_INVALIDATION, FACT_UNK_OLD_FORMAT_V4, FACT_UNK_PRECONDITION,
+    FACT_UNK_PROJECTION, FACT_UNK_RECURSIVE_OR_GENERIC, FACT_UNK_TARGET_MISMATCH,
+    FACT_VALUE_CLONE, FACT_VALUE_COPY,
     StableItemIdentity, StableLocalIdentity, StorageStrategyKind, TypeCapabilityFlagsV2,
+    fact_projection_allows_copy, fact_projection_allows_independent_owned,
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.crypto.{blake3_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
 
-pub const FACT_WIRE_VERSION: i64 = 4
+pub const FACT_WIRE_VERSION_V4: i64 = 4
+pub const FACT_WIRE_VERSION: i64 = 5
 pub const FACT_WIRE_MAX_INT: i64 = 9223372036854775807
+pub const FACT_WIRE_MAX_MASK_PARAMS: i64 = 62
+pub const FACT_WIRE_PARAM_MASK_MAX: i64 = 4611686018427387903
 pub const FACT_WIRE_TARGET_ERROR: String = "semantic fact layout target differs from the active compilation"
 pub const FACT_WIRE_ID_ERROR: String = "KFCT0003: invalid or transient identity in semantic facts"
 
-// Rows are closed, fixed-width tuples. The package is the summary's package,
-// and parameter roots are implicit in the row and parameter ordinal. Neither
-// expression IDs nor the CFG's loan slots have a wire representation.
+// Rows are closed, fixed-width tuples. v4 carries 5-element rows and is decoded
+// conservatively with unknown projection summaries. v5 bumps the wire version to
+// carry a closed 6th element for cross-package parameter roles, return projections,
+// capture/env origins, visible call preconditions, handoff and exit/drop edges.
+// Neither expression IDs, CFG temporary slots, nor private bodies are serialized.
 pub struct BmetaFactItem {
     pub identity: StableItemIdentity,
     pub first_value: i64,
     pub value_count: i64,
     pub function: HirFunctionFacts,
     pub effects_of_mask: i64 = 0,
+    pub projection: HirItemProjectionSummary = HirItemProjectionSummary {},
+    pub first_param_role: i64 = 0,
+    pub param_role_count: i64 = 0,
+    pub first_capture: i64 = 0,
+    pub capture_count: i64 = 0,
 }
 
 pub struct BmetaSemanticFacts {
@@ -35,14 +61,27 @@ pub struct BmetaSemanticFacts {
     pub items: DomainVec[BmetaFactItem],
     // Each item indexes its result and parameters in wire order.
     pub values: DomainVec[HirValueFacts],
+    pub wire_version: i64 = FACT_WIRE_VERSION,
+    pub param_roles: Option[DomainVec[i64]] = None,
+    pub captures: Option[DomainVec[HirCaptureEnvFact]] = None,
 }
 
 pub fn bmeta_fact_fingerprint(facts: BmetaSemanticFacts) -> String { return facts.fingerprint }
 
 pub fn bmeta_fact_layout_target(facts: BmetaSemanticFacts) -> String { return facts.target }
 
+pub fn bmeta_fact_wire_version(facts: BmetaSemanticFacts) -> i64 { return facts.wire_version }
+
 pub fn bmeta_close_facts(move facts: BmetaSemanticFacts) {
-    let BmetaSemanticFacts { items: move items, values: move values, .. } = move facts
+    let BmetaSemanticFacts {
+        items: move items,
+        values: move values,
+        param_roles: move param_roles,
+        captures: move captures,
+        ..
+    } = move facts
+    if let Some(move roles) = move param_roles { roles.drop() }
+    if let Some(move caps) = move captures { caps.drop() }
     values.drop()
     items.drop()
 }
@@ -108,8 +147,152 @@ pub fn bmeta_query_effects_of_mask(facts: BmetaSemanticFacts, identity: StableIt
     return Some(item.effects_of_mask)
 }
 
+pub fn bmeta_query_projection_summary(facts: BmetaSemanticFacts, identity: StableItemIdentity,
+                                      expected_target: String) -> Option[HirItemProjectionSummary] {
+    let item = facts.find_item(identity) ?? { return None }
+    let mut summary = item.projection
+    if expected_target == "" || facts.target != expected_target {
+        summary.unknown_flags = summary.unknown_flags | FACT_UNK_TARGET_MISMATCH
+    }
+    return Some(summary)
+}
+
+pub fn bmeta_query_param_role(facts: BmetaSemanticFacts, identity: StableItemIdentity,
+                              parameter: i64) -> Option[i64] {
+    if identity.item_kind != "fn" { return None }
+    let item = facts.find_item(identity) ?? { return None }
+    if parameter < 0 || parameter >= item.param_role_count { return None }
+    let roles = facts.param_roles ?? { return Some(FACT_PARAM_ROLE_UNKNOWN) }
+    return Some(roles.index_get(item.first_param_role + parameter))
+}
+
+pub fn bmeta_query_capture_count(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[i64] {
+    let item = facts.find_item(identity) ?? { return None }
+    if !item.projection.captures_known { return None }
+    return Some(item.capture_count)
+}
+
+pub fn bmeta_query_capture_env(facts: BmetaSemanticFacts, identity: StableItemIdentity,
+                               capture_index: i64) -> Option[HirCaptureEnvFact] {
+    let item = facts.find_item(identity) ?? { return None }
+    if capture_index < 0 || capture_index >= item.capture_count { return None }
+    let caps = facts.captures ?? { return None }
+    return Some(caps.index_get(item.first_capture + capture_index))
+}
+
+pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableItemIdentity,
+                                  expected_target: String, live_arg_mask: i64,
+                                  quiescent_arg_mask: i64, disjoint_mut_proven: bool,
+                                  pinned_backing_proven: bool, caller_no_suspend: bool) -> HirCrossPkgCallCheck {
+    let Some(item) = facts.find_item(identity) else {
+        return HirCrossPkgCallCheck {
+            allowed: false,
+            is_unknown: true,
+            unknown_flags: FACT_UNK_PROJECTION | FACT_UNK_PRECONDITION,
+            reason: "missing cross-package semantic summary",
+        }
+    }
+    let target_ok = expected_target != "" && facts.target == expected_target
+    let mut proj = item.projection
+    if !target_ok {
+        proj.unknown_flags = proj.unknown_flags | FACT_UNK_TARGET_MISMATCH
+    }
+    let ret_val = facts.values.index_get(item.first_value)
+    let independent = fact_projection_allows_independent_owned(proj)
+    let copyable = fact_projection_allows_copy(ret_val)
+    let blocking_unknown = FACT_UNK_PROJECTION | FACT_UNK_OLD_FORMAT_V4 |
+        FACT_UNK_PRECONDITION | FACT_UNK_INDIRECT_OR_DYN | FACT_UNK_RECURSIVE_OR_GENERIC
+    let has_blocking_unknown = (proj.unknown_flags & blocking_unknown) != 0
+    let mut check = HirCrossPkgCallCheck {
+        allowed: false,
+        is_unknown: has_blocking_unknown,
+        target_matched: target_ok,
+        return_independent_owned: independent,
+        return_copyable: copyable,
+        defining_package: proj.defining_package,
+        defining_symbol: proj.defining_symbol,
+        return_origin_kind: proj.return_origin_kind,
+        return_source_param: proj.return_source_param,
+        return_public_path: proj.return_public_path,
+        return_invalidation_mask: proj.return_invalidation_mask,
+        handoff_mask: proj.handoff_mask,
+        exit_drop_mask: proj.exit_drop_mask,
+        unknown_flags: proj.unknown_flags,
+        reason: "",
+    }
+    if (proj.unknown_flags & FACT_UNK_OLD_FORMAT_V4) != 0 {
+        check.reason = "legacy v4 summary lacks v5 projection contract; treated as conservative Unknown"
+        return check
+    }
+    if (proj.unknown_flags & FACT_UNK_INDIRECT_OR_DYN) != 0 {
+        check.reason = "indirect or dyn call target has conservative Unknown projection summary"
+        return check
+    }
+    if (proj.unknown_flags & FACT_UNK_RECURSIVE_OR_GENERIC) != 0 {
+        check.reason = "recursive or unconstrained generic projection is conservative Unknown"
+        return check
+    }
+    if has_blocking_unknown {
+        check.reason = "missing or incomplete projection/precondition summary fields"
+        return check
+    }
+    let param_count = item.value_count - 1
+    let precond = proj.precondition_mask ?? {
+        check.is_unknown = true
+        check.reason = "missing call precondition summary"
+        return check
+    }
+    let needs_param_mask = (precond & (FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_QUIESCENT_INPUT)) != 0
+    if needs_param_mask && param_count > FACT_WIRE_MAX_MASK_PARAMS {
+        check.is_unknown = true
+        check.unknown_flags = check.unknown_flags | FACT_UNK_PRECONDITION
+        check.reason = "parameter count exceeds 62-bit precondition mask capacity; treated as conservative Unknown"
+        return check
+    }
+    let all_params_mask = if param_count <= 0 {
+        0
+    } else if param_count == FACT_WIRE_MAX_MASK_PARAMS {
+        FACT_WIRE_PARAM_MASK_MAX
+    } else if param_count < FACT_WIRE_MAX_MASK_PARAMS {
+        (1 << param_count) - 1
+    } else {
+        0
+    }
+    if (precond & FACT_PRECOND_LIVE_INPUT) != 0 && (live_arg_mask & all_params_mask) != all_params_mask {
+        check.reason = "call precondition violated: input argument is not proven live"
+        return check
+    }
+    if (precond & FACT_PRECOND_QUIESCENT_INPUT) != 0 && (quiescent_arg_mask & all_params_mask) != all_params_mask {
+        check.reason = "call precondition violated: input storage is not proven quiescent"
+        return check
+    }
+    if (precond & FACT_PRECOND_DISJOINT_MUT) != 0 && !disjoint_mut_proven {
+        check.reason = "call precondition violated: mutable arguments are not proven disjoint"
+        return check
+    }
+    if (precond & FACT_PRECOND_PINNED_BACKING) != 0 && !pinned_backing_proven {
+        check.reason = "call precondition violated: backing storage is not proven pinned"
+        return check
+    }
+    if (precond & FACT_PRECOND_NO_SUSPEND_CALLER) != 0 && !caller_no_suspend {
+        check.reason = "call precondition violated: caller may suspend across scoped call"
+        return check
+    }
+    check.allowed = true
+    return check
+}
+
 pub fn bmeta_fact_digest(owner: String, target: String, rows: String) -> String {
     return blake3_hex("kova.semantic-facts.v4\n" + owner + "\n" + target + "\n" + rows)
+}
+
+pub fn bmeta_fact_digest_v5(owner: String, target: String, rows: String) -> String {
+    return blake3_hex("kova.semantic-facts.v5\n" + owner + "\n" + target + "\n" + rows)
+}
+
+pub fn bmeta_fact_digest_version(version: i64, owner: String, target: String, rows: String) -> String {
+    if version == FACT_WIRE_VERSION { return bmeta_fact_digest_v5(owner, target, rows) }
+    return bmeta_fact_digest(owner, target, rows)
 }
 
 pub fn bmeta_fact_before(left: String, right: String) -> bool {
@@ -195,8 +378,19 @@ pub fn bmeta_fact_text(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {
     return cursor.read_string()
 }
 
+@no_suspend
+pub fn bmeta_fact_optional_text(cursor: JsonCursor) -> Result[Option[String], JsonDecodeErr] {
+    bmeta_fact_next(cursor)?
+    if cursor.is_null() { cursor.read_null()?; return Ok(None) }
+    return Ok(Some(cursor.read_string()?))
+}
+
 pub fn bmeta_fact_alpha(byte: u8) -> bool {
     return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+pub fn bmeta_fact_letter(byte: u8) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
 }
 
 pub fn bmeta_fact_name(name: String) -> bool {
@@ -205,6 +399,39 @@ pub fn bmeta_fact_name(name: String) -> bool {
         let byte = name.as_bytes()[i]
         if start {
             if !bmeta_fact_alpha(byte) { return false }
+            start = false
+        } else if byte == 46 {
+            start = true
+        } else if !bmeta_fact_alpha(byte) && !(byte >= 48 && byte <= 57) {
+            return false
+        }
+    }
+    return !start
+}
+
+fn path_starts_with(text: String, offset: i64, prefix: String) -> bool {
+    if offset + prefix.len() > text.len() { return false }
+    for i in 0..prefix.len() {
+        if text.as_bytes()[offset + i] != prefix.as_bytes()[i] { return false }
+    }
+    return true
+}
+
+// Public projection paths may only contain public dotted field identifiers.
+// Leading underscores (private layout fields), transient CFG/expr slot names,
+// hex addresses, and non-identifier punctuation are strictly rejected.
+pub fn bmeta_fact_public_path(path: String) -> bool {
+    if path.len() == 0 { return true }
+    let mut start = true
+    for i in 0..path.len() {
+        let byte = path.as_bytes()[i]
+        if start {
+            if !bmeta_fact_letter(byte) { return false }
+            if path_starts_with(path, i, "expr_") || path_starts_with(path, i, "cfg_") ||
+                path_starts_with(path, i, "tmp_") || path_starts_with(path, i, "slot_") ||
+                path_starts_with(path, i, "raw_") || path_starts_with(path, i, "priv_") {
+                return false
+            }
             start = false
         } else if byte == 46 {
             start = true
@@ -318,7 +545,224 @@ pub fn bmeta_read_function_facts(cursor: JsonCursor) -> Result[HirFunctionFacts,
     })
 }
 
+pub fn bmeta_read_capture_fact(cursor: JsonCursor, param_count: i64) -> Result[HirCaptureEnvFact, JsonDecodeErr] {
+    cursor.expect_array_start()?
+    let raw_field = bmeta_fact_optional_text(cursor)?
+    let mut field_name = ""
+    let mut field_known = false
+    if let Some(name) = raw_field {
+        if name.len() == 0 || !bmeta_fact_public_path(name) { return Err(JsonDecodeErr.InvalidSyntax) }
+        field_name = name
+        field_known = true
+    }
+    let source_param = bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)?
+    if let Some(p) = source_param {
+        if p < 0 || p >= param_count { return Err(JsonDecodeErr.InvalidNumber) }
+    }
+    let origin_opt = bmeta_fact_optional_int(cursor, FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN)?
+    let origin_kind = origin_opt ?? { FACT_RET_ORIGIN_UNKNOWN }
+    if origin_kind == FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    // Unknown environment fields MUST NEVER claim independent ownership.
+    if !field_known && origin_kind == FACT_RET_ORIGIN_INDEPENDENT_OWNED {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let call_perm = (bmeta_fact_optional_int(cursor, FACT_CALL_PERM_FN_ONCE_MOVE)?) ?? { FACT_CALL_PERM_UNKNOWN }
+    let inv_mask = bmeta_fact_optional_int(cursor, FACT_INV_ALL_MASK)?
+    if origin_kind == FACT_RET_ORIGIN_PARAM_BORROW || origin_kind == FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD {
+        let m = inv_mask ?? { 0 }
+        if m <= 0 { return Err(JsonDecodeErr.InvalidSyntax) }
+    }
+    let release_owner = (bmeta_fact_optional_int(cursor, FACT_RELEASE_OWNER_MANAGER)?) ?? { FACT_RELEASE_OWNER_UNKNOWN }
+    bmeta_fact_end(cursor)?
+    return Ok(HirCaptureEnvFact {
+        field_name: field_name,
+        field_known: field_known,
+        source_param: source_param,
+        origin_kind: origin_kind,
+        call_perm: call_perm,
+        invalidation_mask: inv_mask,
+        release_owner: release_owner,
+    })
+}
+
+pub fn bmeta_read_projection_summary(cursor: JsonCursor, kind: String, param_count: i64,
+                                     mut param_roles_out: DomainVec[i64],
+                                     mut captures_out: DomainVec[HirCaptureEnvFact]) -> Result[HirItemProjectionSummary, JsonDecodeErr] {
+    cursor.expect_array_start()?
+    let defining_pkg = bmeta_fact_text(cursor)?
+    let defining_sym = bmeta_fact_text(cursor)?
+    if !bmeta_fact_name(defining_pkg) || !bmeta_fact_name(defining_sym) {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let mut unk: i64 = 0
+    let first_role = param_roles_out.len()
+    bmeta_fact_next(cursor)?
+    if cursor.is_null() {
+        cursor.read_null()?
+        if param_count > 0 { unk = unk | FACT_UNK_PROJECTION }
+        for _ in 0..param_count { param_roles_out.push(FACT_PARAM_ROLE_UNKNOWN) }
+    } else {
+        cursor.expect_array_start()?
+        let mut parsed_roles = 0
+        while cursor.next_array_elem()? {
+            let role = if cursor.is_null() {
+                cursor.read_null()?
+                FACT_PARAM_ROLE_UNKNOWN
+            } else {
+                let r = cursor.read_i64()?
+                if r < 0 || r > FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER { return Err(JsonDecodeErr.InvalidNumber) }
+                r
+            }
+            param_roles_out.push(role)
+            parsed_roles += 1
+        }
+        if parsed_roles != param_count { return Err(JsonDecodeErr.InvalidSyntax) }
+    }
+
+    let origin_opt = bmeta_fact_optional_int(cursor, FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN)?
+    let return_origin_kind = origin_opt ?? { FACT_RET_ORIGIN_UNKNOWN }
+    if origin_opt.is_none() || return_origin_kind == FACT_RET_ORIGIN_UNKNOWN {
+        unk = unk | FACT_UNK_PROJECTION
+    }
+    if return_origin_kind == FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+
+    let return_source_param = bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)?
+    let raw_path = bmeta_fact_optional_text(cursor)?
+    let return_public_path = raw_path ?? { "" }
+    if !bmeta_fact_public_path(return_public_path) {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let return_invalidation_mask = bmeta_fact_optional_int(cursor, FACT_INV_ALL_MASK)?
+    if return_invalidation_mask.is_none() &&
+        (return_origin_kind == FACT_RET_ORIGIN_PARAM_BORROW ||
+         return_origin_kind == FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD ||
+         return_origin_kind == FACT_RET_ORIGIN_UNKNOWN) {
+        unk = unk | FACT_UNK_INVALIDATION
+    }
+
+    // Validate return projection origin consistency against parameter roles (RFC 0061 R26).
+    if return_origin_kind == FACT_RET_ORIGIN_PARAM_BORROW {
+        let src_p = return_source_param ?? { return Err(JsonDecodeErr.InvalidSyntax) }
+        if kind != "fn" || src_p < 0 || src_p >= param_count { return Err(JsonDecodeErr.InvalidNumber) }
+        let role = param_roles_out.index_get(first_role + src_p)
+        // NEVER promise returning a borrow of a by-value Copy/snapshot parameter's own local storage!
+        if role != FACT_PARAM_ROLE_BORROW_SHARED && role != FACT_PARAM_ROLE_BORROW_EXCLUSIVE {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        let inv = return_invalidation_mask ?? { 0 }
+        if inv <= 0 { return Err(JsonDecodeErr.InvalidSyntax) }
+    } else if return_origin_kind == FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD {
+        let src_p = return_source_param ?? { return Err(JsonDecodeErr.InvalidSyntax) }
+        if kind != "fn" || src_p < 0 || src_p >= param_count { return Err(JsonDecodeErr.InvalidNumber) }
+        let role = param_roles_out.index_get(first_role + src_p)
+        if role != FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER &&
+            role != FACT_PARAM_ROLE_BORROW_SHARED && role != FACT_PARAM_ROLE_BORROW_EXCLUSIVE {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        // Forwarding a pre-existing external projection MUST preserve invalidation conditions.
+        let inv = return_invalidation_mask ?? { 0 }
+        if inv <= 0 { return Err(JsonDecodeErr.InvalidSyntax) }
+    } else if return_origin_kind == FACT_RET_ORIGIN_INDEPENDENT_OWNED {
+        if return_source_param.is_some() || return_public_path != "" {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+    }
+
+    let mut captures_known = false
+    bmeta_fact_next(cursor)?
+    if cursor.is_null() {
+        cursor.read_null()?
+        unk = unk | FACT_UNK_CAPTURE_ENV
+    } else {
+        captures_known = true
+        cursor.expect_array_start()?
+        while cursor.next_array_elem()? {
+            let cap = bmeta_read_capture_fact(cursor, param_count)?
+            if !cap.field_known || cap.origin_kind == FACT_RET_ORIGIN_UNKNOWN {
+                unk = unk | FACT_UNK_CAPTURE_ENV
+            }
+            captures_out.push(cap)
+        }
+    }
+
+    let precondition_mask = bmeta_fact_optional_int(cursor, FACT_PRECOND_VALID_MASK)?
+    if precondition_mask.is_none() { unk = unk | FACT_UNK_PRECONDITION }
+
+    let handoff_mask = bmeta_fact_optional_int(cursor, FACT_WIRE_PARAM_MASK_MAX)?
+    if let Some(hmask) = handoff_mask {
+        if hmask != 0 && kind != "fn" { return Err(JsonDecodeErr.InvalidSyntax) }
+        let mut p: i64 = 0
+        while p < FACT_WIRE_MAX_MASK_PARAMS {
+            if (hmask & (1 << p)) != 0 {
+                if p >= param_count { return Err(JsonDecodeErr.InvalidNumber) }
+                if param_roles_out.index_get(first_role + p) != FACT_PARAM_ROLE_MOVE_HANDOFF {
+                    return Err(JsonDecodeErr.InvalidSyntax)
+                }
+            }
+            p += 1
+        }
+    }
+
+    let exit_drop_mask = bmeta_fact_optional_int(cursor, FACT_EXIT_DROP_VALID_MASK)?
+    if exit_drop_mask.is_none() { unk = unk | FACT_UNK_EXIT_DROP }
+
+    let explicit_unk = bmeta_fact_int(cursor, FACT_UNK_ALL_MASK)?
+    let merged_unk = explicit_unk | unk
+    // Never allow claiming independent ownership alongside projection/indirect/recursive unknown flags.
+    if return_origin_kind == FACT_RET_ORIGIN_INDEPENDENT_OWNED &&
+        (merged_unk & (FACT_UNK_PROJECTION | FACT_UNK_INDIRECT_OR_DYN | FACT_UNK_RECURSIVE_OR_GENERIC)) != 0 {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+
+    bmeta_fact_end(cursor)?
+    return Ok(HirItemProjectionSummary {
+        defining_package: defining_pkg,
+        defining_symbol: defining_sym,
+        return_origin_kind: return_origin_kind,
+        return_source_param: return_source_param,
+        return_public_path: return_public_path,
+        return_invalidation_mask: return_invalidation_mask,
+        captures_known: captures_known,
+        precondition_mask: precondition_mask,
+        handoff_mask: handoff_mask,
+        exit_drop_mask: exit_drop_mask,
+        unknown_flags: merged_unk,
+    })
+}
+
+fn bmeta_conservative_v4_projection(owner: String, name: String) -> HirItemProjectionSummary {
+    return HirItemProjectionSummary {
+        defining_package: owner,
+        defining_symbol: name,
+        return_origin_kind: FACT_RET_ORIGIN_UNKNOWN,
+        return_source_param: None,
+        return_public_path: "",
+        return_invalidation_mask: None,
+        captures_known: false,
+        precondition_mask: None,
+        handoff_mask: None,
+        exit_drop_mask: None,
+        unknown_flags: FACT_UNK_OLD_FORMAT_V4 | FACT_UNK_PROJECTION | FACT_UNK_INVALIDATION |
+            FACT_UNK_CAPTURE_ENV | FACT_UNK_PRECONDITION | FACT_UNK_EXIT_DROP,
+    }
+}
+
 pub fn bmeta_read_fact_item(cursor: JsonCursor, owner: String, mut values: DomainVec[HirValueFacts]) -> Result[BmetaFactItem, JsonDecodeErr] {
+    let mut roles = DomainVec[i64].new()
+    let mut caps = DomainVec[HirCaptureEnvFact].new()
+    defer roles.drop()
+    defer caps.drop()
+    return bmeta_read_fact_item_version(cursor, owner, FACT_WIRE_VERSION_V4, mut values, mut roles, mut caps)
+}
+
+pub fn bmeta_read_fact_item_version(cursor: JsonCursor, owner: String, version: i64,
+                                    mut values: DomainVec[HirValueFacts],
+                                    mut param_roles_out: DomainVec[i64],
+                                    mut captures_out: DomainVec[HirCaptureEnvFact]) -> Result[BmetaFactItem, JsonDecodeErr] {
     cursor.expect_array_start()?
     let kind = bmeta_fact_text(cursor)?
     let name = bmeta_fact_text(cursor)?
@@ -327,7 +771,8 @@ pub fn bmeta_read_fact_item(cursor: JsonCursor, owner: String, mut values: Domai
         return Err(JsonDecodeErr.InvalidSyntax)
     }
     let identity = StableItemIdentity {
-        package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature, ir_schema_version: 4,
+        package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature,
+        ir_schema_version: builtin.lossy_to[u32](version),
     }
     bmeta_fact_next(cursor)?
     cursor.expect_array_start()?
@@ -341,15 +786,36 @@ pub fn bmeta_read_fact_item(cursor: JsonCursor, owner: String, mut values: Domai
     if count == 0 || (kind == "type" && count != 1) { return Err(JsonDecodeErr.InvalidSyntax) }
     bmeta_fact_next(cursor)?
     let function = bmeta_read_function_facts(cursor)?
+    let first_role = param_roles_out.len()
+    let first_cap = captures_out.len()
+    let param_count = count - 1
+    let mut projection = bmeta_conservative_v4_projection(owner, name)
+    if version == FACT_WIRE_VERSION {
+        bmeta_fact_next(cursor)?
+        projection = bmeta_read_projection_summary(cursor, kind, param_count, mut param_roles_out, mut captures_out)?
+    } else {
+        for _ in 0..param_count { param_roles_out.push(FACT_PARAM_ROLE_UNKNOWN) }
+    }
     bmeta_fact_end(cursor)?
-    return Ok(BmetaFactItem { identity: identity, first_value: first, value_count: count, function: function })
+    return Ok(BmetaFactItem {
+        identity: identity,
+        first_value: first,
+        value_count: count,
+        function: function,
+        projection: projection,
+        first_param_role: first_role,
+        param_role_count: param_roles_out.len() - first_role,
+        first_capture: first_cap,
+        capture_count: captures_out.len() - first_cap,
+    })
 }
 
 pub fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[String, i64],
                     mut effects_of_masks: DomainMap[String, i64]) -> Result[BmetaSemanticFacts, JsonDecodeErr] {
     let cursor = JsonCursor.create(input)
     cursor.expect_array_start()?
-    if (bmeta_fact_int(cursor, FACT_WIRE_VERSION)?) != FACT_WIRE_VERSION || !bmeta_fact_name(owner) {
+    let version = bmeta_fact_int(cursor, FACT_WIRE_VERSION)?
+    if (version != FACT_WIRE_VERSION_V4 && version != FACT_WIRE_VERSION) || !bmeta_fact_name(owner) {
         return Err(JsonDecodeErr.InvalidSyntax)
     }
     let target = bmeta_fact_text(cursor)?
@@ -359,11 +825,17 @@ pub fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[Str
     let rows = cursor.read_raw_value()?
     bmeta_fact_end(cursor)?
     cursor.expect_eof()?
-    if bmeta_fact_digest(owner, target, rows) != fingerprint { return Err(JsonDecodeErr.InvalidSyntax) }
+    if bmeta_fact_digest_version(version, owner, target, rows) != fingerprint { return Err(JsonDecodeErr.InvalidSyntax) }
     let mut facts = BmetaSemanticFacts {
-        target: target, fingerprint: fingerprint, items: DomainVec[BmetaFactItem].new(), values: DomainVec[HirValueFacts].new(),
+        target: target,
+        fingerprint: fingerprint,
+        items: DomainVec[BmetaFactItem].new(),
+        values: DomainVec[HirValueFacts].new(),
+        wire_version: version,
+        param_roles: Some(DomainVec[i64].new()),
+        captures: Some(DomainVec[HirCaptureEnvFact].new()),
     }
-    bmeta_read_rows(rows, owner, mut exports, mut effects_of_masks, mut facts) catch error {
+    bmeta_read_rows_version(rows, owner, version, mut exports, mut effects_of_masks, mut facts) catch error {
         bmeta_close_facts(move facts)
         return Err(error)
     }
@@ -373,11 +845,22 @@ pub fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[Str
 pub fn bmeta_read_rows(rows: String, owner: String, mut exports: DomainMap[String, i64],
                    mut effects_of_masks: DomainMap[String, i64],
                    mut facts: BmetaSemanticFacts) -> Result[void, JsonDecodeErr] {
+    return bmeta_read_rows_version(rows, owner, facts.wire_version, mut exports, mut effects_of_masks, mut facts)
+}
+
+pub fn bmeta_read_rows_version(rows: String, owner: String, version: i64,
+                               mut exports: DomainMap[String, i64],
+                               mut effects_of_masks: DomainMap[String, i64],
+                               mut facts: BmetaSemanticFacts) -> Result[void, JsonDecodeErr] {
     let list = JsonCursor.create(rows)
     list.expect_array_start()?
+    let mut roles_buf = facts.param_roles ?? { DomainVec[i64].new() }
+    let mut caps_buf = facts.captures ?? { DomainVec[HirCaptureEnvFact].new() }
+    facts.param_roles = Some(roles_buf)
+    facts.captures = Some(caps_buf)
     let mut previous = ""
     while list.next_array_elem()? {
-        let mut item = bmeta_read_fact_item(list, owner, mut facts.values)?
+        let mut item = bmeta_read_fact_item_version(list, owner, version, mut facts.values, mut roles_buf, mut caps_buf)?
         let identity = item.identity
         let key = identity.item_kind + "\n" + identity.canonical_name + "\n" + identity.signature_digest_hex
         if !exports.contains(key) || exports.index_get(key) != item.value_count ||
@@ -394,6 +877,106 @@ pub fn bmeta_read_rows(rows: String, owner: String, mut exports: DomainMap[Strin
         facts.items.push(item)
     }
     return list.expect_eof()
+}
+
+// === v5 Canonical Encoder Helpers (for Separate Producer -> Consumer Bmeta) ===
+
+fn fact_opt_int_json(value: Option[i64]) -> String {
+    if let Some(n) = value { return build_i64_text(n) }
+    return "null"
+}
+
+fn fact_opt_bool_json(value: Option[bool]) -> String {
+    if let Some(b) = value { return if b { "true" } else { "false" } }
+    return "null"
+}
+
+pub fn bmeta_encode_v5_value_facts(value: HirValueFacts) -> String {
+    let extent = if let Some(iv) = value.interval { Some(iv.hi) } else { None }
+    let witnesses = (if value.layout.in_bounds { 1 } else { 0 }) |
+        (if value.layout.aligned { 2 } else { 0 }) |
+        (if value.layout.bit_valid { 4 } else { 0 }) |
+        (if value.layout.frozen_backing { 8 } else { 0 })
+    return "[" + build_i64_text(value.capabilities.known) + "," +
+        build_i64_text(value.capabilities.flags) + "," +
+        build_i64_text(bmeta_fact_storage_tag(value.storage)) + "," +
+        build_i64_text(bmeta_fact_access_tag(value.modality.access)) + "," +
+        build_i64_text(bmeta_fact_keepalive_tag(value.modality.keepalive)) + "," +
+        fact_opt_int_json(extent) + "," +
+        fact_opt_int_json(value.layout.size) + "," +
+        fact_opt_int_json(value.layout.alignment) + "," +
+        fact_opt_bool_json(value.layout.repr_c) + "," +
+        build_i64_text(witnesses) + "," +
+        fact_opt_bool_json(value.lifecycle.frozen) + "," +
+        fact_opt_int_json(value.lifecycle.initialized_prefix) + "]"
+}
+
+pub fn bmeta_encode_v5_function_facts(func: HirFunctionFacts) -> String {
+    let trap_opt: Option[bool] = if func.effects.trap_free { Some(true) } else { None }
+    return "[" + fact_opt_int_json(func.effects.allocation_upper_bound) + "," +
+        fact_opt_int_json(func.effects.copy_bytes_upper_bound) + "," +
+        fact_opt_bool_json(func.effects.may_suspend) + "," +
+        fact_opt_int_json(func.effects.scoped_mut_mask) + "," +
+        fact_opt_bool_json(trap_opt) + "," +
+        fact_opt_int_json(func.cleanup.cleanup_edges) + "," +
+        fact_opt_bool_json(func.cleanup.cancel_quiescent) + "," +
+        fact_opt_bool_json(func.effects.may_block) + "," +
+        fact_opt_bool_json(func.effects.may_panic) + "]"
+}
+
+pub fn bmeta_encode_v5_capture(cap: HirCaptureEnvFact) -> String {
+    let field_json = if cap.field_known { build_quote(cap.field_name) } else { "null" }
+    return "[" + field_json + "," +
+        fact_opt_int_json(cap.source_param) + "," +
+        build_i64_text(cap.origin_kind) + "," +
+        build_i64_text(cap.call_perm) + "," +
+        fact_opt_int_json(cap.invalidation_mask) + "," +
+        build_i64_text(cap.release_owner) + "]"
+}
+
+pub fn bmeta_encode_v5_projection_summary(proj: HirItemProjectionSummary,
+                                          param_roles: DomainVec[i64],
+                                          captures: DomainVec[HirCaptureEnvFact]) -> String {
+    let roles_buf = build_buf_new()
+    build_buf_push_str(roles_buf, "[")
+    for i in 0..param_roles.len() {
+        if i > 0 { build_buf_push_str(roles_buf, ",") }
+        build_buf_push_str(roles_buf, build_i64_text(param_roles.index_get(i)))
+    }
+    build_buf_push_str(roles_buf, "]")
+
+    let caps_json = if !proj.captures_known {
+        "null"
+    } else {
+        let cb = build_buf_new()
+        build_buf_push_str(cb, "[")
+        for i in 0..captures.len() {
+            if i > 0 { build_buf_push_str(cb, ",") }
+            build_buf_push_str(cb, bmeta_encode_v5_capture(captures.index_get(i)))
+        }
+        build_buf_push_str(cb, "]")
+        build_buf_as_str(cb)
+    }
+
+    let path_json = if proj.return_public_path == "" { "null" } else { build_quote(proj.return_public_path) }
+    return "[" + build_quote(proj.defining_package) + "," +
+        build_quote(proj.defining_symbol) + "," +
+        build_buf_as_str(roles_buf) + "," +
+        build_i64_text(proj.return_origin_kind) + "," +
+        fact_opt_int_json(proj.return_source_param) + "," +
+        path_json + "," +
+        fact_opt_int_json(proj.return_invalidation_mask) + "," +
+        caps_json + "," +
+        fact_opt_int_json(proj.precondition_mask) + "," +
+        fact_opt_int_json(proj.handoff_mask) + "," +
+        fact_opt_int_json(proj.exit_drop_mask) + "," +
+        build_i64_text(proj.unknown_flags) + "]"
+}
+
+pub fn bmeta_encode_v5_section(owner: String, target: String, rows_json: String) -> String {
+    let digest = bmeta_fact_digest_v5(owner, target, rows_json)
+    return "[" + build_i64_text(FACT_WIRE_VERSION) + "," + build_quote(target) + "," +
+        build_quote(digest) + "," + rows_json + "]"
 }
 
 // A method's receiver and trait arguments are part of the signature digest.

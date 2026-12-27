@@ -10,8 +10,10 @@ package kova_stage1
 
 import driver_check.{driver_discover_sources, driver_sources_destroy}
 import driver_cli.{DRIVER_SUCCESS, DRIVER_USAGE, driver_unsigned, driver_write}
-import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory}
+import host_frontend_cache.{hfc_read_bytes}
+import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
 import kinds.{TOK_IDENT, TOK_STR}
+import kova_obs_core.{kova_obs_header}
 import kova_hir_borrow.{hir_run_borrow_pass_for_target}
 import kova_hir_check.{hir_run_check_pass_with_templates}
 import kova_hir_check_closures.{FnCheckState}
@@ -50,19 +52,36 @@ import kova_syntax_arena.{
 }
 import kova_syntax_decl.{parse_syntax_tokens, syn_parse_block}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
-import runtime_abi.{host_path_dirname}
+import runtime_abi.{
+    host_path_dirname, host_path_join, keel_remove_dir, keel_remove_file,
+    keel_rt_host_dir_close, keel_rt_host_dir_next, keel_rt_host_dir_open,
+}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.verify_driver.{
     VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_STALE, VERIFY_EXIT_USAGE,
-    VerifyOptions, VerifyReport, verify_finalize_report,
+    TargetReplayReport, VerifyOptions, VerifyReport, verify_finalize_report,
     verify_format_agent, verify_format_facts_json, verify_format_human,
     verify_format_json, verify_format_receipt_json, verify_run_hir,
 }
+import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
+import stage1.verify.verify_obs_conflict.{
+    ConflictLedger, KobsHeaderSummary, ObsObservationRecord, RecoveryReceiptInput,
+    VERIFY_CONFLICT_EXIT_USAGE,
+    conflict_format_agent, conflict_format_effective_facts_json,
+    conflict_format_human, conflict_format_json, conflict_format_ledger_json,
+    conflict_parse_ledger_json, conflict_parse_observations_json,
+    conflict_parse_recovery_json, conflict_reconcile,
+    conflict_seed_from_verify_artifacts,
+}
 import std.crypto.{sha256_hex}
-import std.fmt.{fmt_i64}
-import std.text.{byte_at, byte_len, byte_slice, copy_string, ends_with, starts_with}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.mem.buffer.{buffer_slice}
+import std.process.{Cmd, env_get}
+import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, starts_with, trim}
+import std.time.{Duration, unix_now_ms}
 
 pub fn driver_verify_usage() -> String {
     return "Usage: kova verify [options] <file|dir>...\n\n" +
@@ -71,18 +90,23 @@ pub fn driver_verify_usage() -> String {
         "Options:\n" +
         "  --json                       Emit structured JSON report (schema: kova.verify.v1)\n" +
         "  --format <text|json|agent>   Select output format (text, json, or compact agent summary)\n" +
-        "  --emit-smt2 <dir>            Write deterministic .smt2 VC scripts into <dir> (works even without z3)\n" +
+        "  --emit-smt2 <dir>            Write deterministic .smt2 VC scripts into <dir> (works even without z3; alias: --emit-smt)\n" +
         "  --emit-only, --dry-run       Emit/enumerate VCs without invoking z3 (verdict: NOT_CHECKED)\n" +
         "  --emit-facts <path>          Export Mode-A proved safety facts JSON (schema: kova.verify.facts.v1)\n" +
         "  --emit-receipt <path>        Write verification receipt JSON (schema: kova.verify.receipt.v1)\n" +
         "  --check-receipt <path>       Validate cached receipt against current digests (verdict: STALE on drift)\n" +
         "  --solver <path>              Path to z3 binary (overrides Z3_BIN and PATH)\n" +
         "  --timeout-ms <ms>            Per-VC solver timeout in milliseconds (default: 10000)\n" +
+        "  --rlimit <n>                 Per-VC SMT solver resource limit (0 = unlimited)\n" +
+        "  --replay-counterexamples     Compile and replay concrete counterexamples at runtime (flags model_divergence)\n" +
         "  --fn <name>                  Verify only the exact named function\n" +
         "  --filter <pattern>           Verify contract targets matching substring or `*` glob (0-match -> NO_GOALS)\n" +
         "  --unroll <k>                 Bounded unroll limit for unannotated loops (default: 8)\n" +
         "  --assertion-profile <name>   Assertion/verification config profile recorded in receipt digest (default: default)\n" +
         "  -h, --help                   Show this help message\n\n" +
+        "Subcommands:\n" +
+        "  reconcile [options]          Reconcile proof facts/receipts with OBS observations,\n" +
+        "                               isolate same-build conflicts, and verify post-fix recovery (RFC 0053)\n\n" +
         "Exit codes & RFC 0012 verdicts:\n" +
         "  0   PROVED (all >0 goals proved, 0 skips/premises), PREMISED (proved with @trusted_premise/assume),\n" +
         "      NOT_CHECKED (export-only), or NO_GOALS (0 matching verification goals)\n" +
@@ -601,6 +625,10 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             defer up_hdr.destroy()
             let up_pkg = if up_hdr.pkg_name != "" { up_hdr.pkg_name } else { up_path }
             let _ = file_pkg_map.insert(up_path, up_pkg)
+            if up_pkg == "std.contracts.axioms" || ends_with(up_path, "contracts/axioms.kova") || ends_with(up_path, "contracts\\axioms.kova") {
+                report.axioms_source = up_src
+                report.axioms_source_path = up_path
+            }
             let fid = db.register_file(up_path, up_src, 0, byte_len(up_src))
             if let Some(fvec) = pkg_files.get(up_pkg) {
                 fvec.push(fid)
@@ -848,10 +876,1081 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     }, report)
 }
 
+// ── Native Counterexample Runtime Replay & `model_divergence` Detector ────────
+
+fn replay_is_scalar_type(ty: String) -> bool {
+    return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" ||
+        ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" ||
+        ty == "bool"
+}
+
+fn replay_parse_dec_u64(s: String) -> Option[u64] {
+    let n = byte_len(s)
+    if n == 0 { return None }
+    let max_u64: u64 = 18446744073709551615
+    let mut acc: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return None }
+        let ud: u64 = builtin.lossy_to[u64](c - 48)
+        if acc > (max_u64 - ud) / 10 { return None }
+        acc = acc * 10 + ud
+        i += 1
+    }
+    return Some(acc)
+}
+
+fn replay_format_literal(ty: String, raw_val: String) -> Option[String] {
+    let v = trim(raw_val)
+    if v == "" { return None }
+    if ty == "bool" {
+        if v == "true" || v == "false" { return Some(v) }
+        return None
+    }
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
+        let Some(uval) = replay_parse_dec_u64(v) else { return None }
+        if ty == "u8" && uval > 255 { return None }
+        if ty == "u16" && uval > 65535 { return None }
+        if ty == "u32" && uval > 4294967295 { return None }
+        return Some(fmt_u64(uval))
+    }
+    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" {
+        let neg = byte_at(v, 0) == 45
+        let mag_str = if neg { byte_slice(v, 1, byte_len(v)) } else { v }
+        let Some(mag) = replay_parse_dec_u64(mag_str) else { return None }
+        if ty == "i8" {
+            if neg {
+                if mag > 128 { return None }
+                if mag == 128 { return Some("builtin.lossy_to[i8](-128)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 127 { return None }
+            return Some(fmt_u64(mag))
+        }
+        if ty == "i16" {
+            if neg {
+                if mag > 32768 { return None }
+                if mag == 32768 { return Some("builtin.lossy_to[i16](-32768)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 32767 { return None }
+            return Some(fmt_u64(mag))
+        }
+        if ty == "i32" {
+            if neg {
+                if mag > 2147483648 { return None }
+                if mag == 2147483648 { return Some("builtin.lossy_to[i32](-2147483648)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 2147483647 { return None }
+            return Some(fmt_u64(mag))
+        }
+        // i64 / isize
+        if neg {
+            if mag > 9223372036854775808 { return None }
+            if mag == 9223372036854775808 {
+                if ty == "isize" { return Some("builtin.lossy_to[isize](-9223372036854775807 - 1)") }
+                return Some("(-9223372036854775807 - 1)")
+            }
+            if mag == 0 { return Some("0") }
+            return Some("-" + fmt_u64(mag))
+        }
+        if mag > 9223372036854775807 { return None }
+        return Some(fmt_u64(mag))
+    }
+    return None
+}
+
+fn replay_is_ident_char(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn replay_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn replay_find_fn_main(src: String) -> Option[(i64, i64)] {
+    let n = byte_len(src)
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(src, i)
+        if c == 34 {
+            i += 1
+            while i < n {
+                let sc = byte_at(src, i)
+                if sc == 92 { i += 2; continue }
+                if sc == 34 { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if c == 47 && i + 1 < n && byte_at(src, i + 1) == 47 {
+            i += 2
+            while i < n && byte_at(src, i) != 10 { i += 1 }
+            continue
+        }
+        if c == 47 && i + 1 < n && byte_at(src, i + 1) == 42 {
+            i += 2
+            let mut depth: i64 = 1
+            while i + 1 < n && depth > 0 {
+                if byte_at(src, i) == 47 && byte_at(src, i + 1) == 42 { depth += 1; i += 2 }
+                else if byte_at(src, i) == 42 && byte_at(src, i + 1) == 47 { depth -= 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        if i + 6 < n && byte_slice(src, i, i + 2) == "fn" {
+            let prev_ok = i == 0 || !replay_is_ident_char(byte_at(src, i - 1))
+            if prev_ok && replay_is_ws(byte_at(src, i + 2)) {
+                let mut j = i + 2
+                while j < n && replay_is_ws(byte_at(src, j)) { j += 1 }
+                if j + 4 < n && byte_slice(src, j, j + 4) == "main" {
+                    let mut k = j + 4
+                    while k < n && (byte_at(src, k) == 32 || byte_at(src, k) == 9) { k += 1 }
+                    if k < n && byte_at(src, k) == 40 {
+                        return Some((i, k + 1))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fn replay_format_ret_expr(ret_ty: String, var_name: String) -> String {
+    if ret_ty == "i64" { return "fmt_i64(" + var_name + ")" }
+    if ret_ty == "i8" || ret_ty == "i16" || ret_ty == "i32" {
+        return "fmt_i64(builtin.to[i64](" + var_name + "))"
+    }
+    if ret_ty == "isize" { return "fmt_i64(builtin.lossy_to[i64](" + var_name + "))" }
+    if ret_ty == "u64" { return "fmt_u64(" + var_name + ")" }
+    if ret_ty == "u8" || ret_ty == "u16" || ret_ty == "u32" || ret_ty == "usize" {
+        return "fmt_u64(builtin.lossy_to[u64](" + var_name + "))"
+    }
+    if ret_ty == "bool" { return "(if " + var_name + " { \"true\" } else { \"false\" })" }
+    if ret_ty == "void" { return "\"void\"" }
+    return "\"__non_scalar__\""
+}
+
+fn replay_rewrite_sut_source(src: String) -> (String, bool, i64) {
+    let mut out = src
+    // Rewrite `package ...` line to `package replay_sut` (or prepend if absent).
+    let n = byte_len(out)
+    let mut found_pkg = false
+    let mut pos: i64 = 0
+    while pos < n {
+        let mut line_end = pos
+        while line_end < n && byte_at(out, line_end) != 10 { line_end += 1 }
+        let line = trim(byte_slice(out, pos, line_end))
+        if starts_with(line, "package ") {
+            let before = byte_slice(out, 0, pos)
+            let after = byte_slice(out, line_end, n)
+            out = before + "package replay_sut" + after
+            found_pkg = true
+            break
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+    }
+    let mut line_delta: i64 = 0
+    if !found_pkg {
+        out = "package replay_sut\n" + out
+        line_delta = 1
+    }
+    // Avoid duplicate `main()` if target file defines one.
+    let mut renamed_main = false
+    if let Some((mstart, mparen_end)) = replay_find_fn_main(out) {
+        out = byte_slice(out, 0, mstart) + "fn __kova_replay_sut_main(" + byte_slice(out, mparen_end, byte_len(out))
+        renamed_main = true
+    }
+    return (out, renamed_main, line_delta)
+}
+
+fn replay_extract_marker_val(stdout_s: String) -> Option[String] {
+    let marker = "__KOVA_REPLAY_OK__:"
+    let Some(off) = find_byte_offset(stdout_s, marker, 0) else { return None }
+    let start = off + byte_len(marker)
+    let mut end = start
+    let n = byte_len(stdout_s)
+    while end < n && byte_at(stdout_s, end) != 10 && byte_at(stdout_s, end) != 13 {
+        end += 1
+    }
+    return Some(trim(byte_slice(stdout_s, start, end)))
+}
+
+fn replay_goal_has_debug_ensures(report: VerifyReport, fn_name: String, file: String, line: i64, col: i64) -> bool {
+    let mut i: i64 = 0
+    while i < report.debug_guards.len() {
+        let dg = report.debug_guards.index_get(i)
+        if dg.fn_name == fn_name && dg.kind == "ensures_debug_guard" && dg.enforced_in_debug &&
+           dg.file == file && dg.line == line && dg.col == col {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn replay_trap_matches_entry_requires(report: VerifyReport, fn_name: String, combined: String,
+                                      line_delta: i64, exclude_line: i64) -> bool {
+    let mut i: i64 = 0
+    while i < report.debug_guards.len() {
+        let dg = report.debug_guards.index_get(i)
+        i += 1
+        if dg.fn_name == fn_name && dg.kind == "requires_debug_guard" && dg.enforced_in_debug &&
+           dg.line != exclude_line {
+            let prefix = "contract violation: @requires(" + dg.expr + ") at "
+            let line_tag = ":" + fmt_i64(dg.line + line_delta)
+            if contains(combined, prefix) && contains(combined, line_tag) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Remove the scratch replay directory using the compiler's own host primitives
+// (keel_remove_file/keel_remove_dir from kova_rt) so the Stage1 self-link stays
+// free of std.fs externs (keel_fs_stream_read) that are absent under
+// KOVA_BOOTSTRAP_WITHOUT_RT_CORE.
+fn replay_remove_tree(path: String) -> void {
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 {
+        let _removed = unsafe { keel_remove_file(path) }
+        return
+    }
+    let names = DomainVec[String].new()
+    defer names.drop()
+    let mut cursor = DomainBytes.try_with_capacity(8) catch {
+        unsafe { keel_rt_host_dir_close(directory) }
+        return
+    }
+    defer cursor.drop()
+    let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status <= 0 { break }
+        if name != "." && name != ".." {
+            names.push(name)
+        }
+    }
+    unsafe { keel_rt_host_dir_close(directory) }
+    let mut i: i64 = 0
+    while i < names.len() {
+        let child = host_path_join(path, names.index_get(i))
+        i += 1
+        let child_dir = unsafe { keel_rt_host_dir_open(child) }
+        if child_dir != 0 {
+            unsafe { keel_rt_host_dir_close(child_dir) }
+            replay_remove_tree(child)
+        } else {
+            let _removed = unsafe { keel_remove_file(child) }
+        }
+    }
+    let _removed = unsafe { keel_remove_dir(path) }
+}
+
+fn replay_cleanup_dir(tmp_root: String, sub_name: String) -> void {
+    replay_remove_tree(host_path_join(tmp_root, sub_name))
+}
+
+fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyReport) -> VerifyReport {
+    let tmp_root = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
+    let is_win = env_get("PATHEXT").is_some()
+    let bin_name = if is_win { "replay_bin.exe" } else { "replay_bin" }
+    let stamp = unix_now_ms()
+    let mut ri: i64 = 0
+    while ri < report.results.len() {
+        let mut r = report.results.index_get(ri)
+        if r.status != VERIFY_STATUS_FAILED {
+            ri += 1
+            continue
+        }
+        if r.kind == "bounded_check" {
+            r.replay = TargetReplayReport {
+                status: "skipped_unreplayable",
+                model_divergence: false,
+                smt_result: "",
+                runtime_result: "",
+                runtime_exit_code: 0,
+                detail: "bounded unroll limit check is a solver bound check, not a runtime violation",
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        // Locate matching target metadata (inputs & return type).
+        let mut tgt_idx: i64 = -1
+        let mut ti: i64 = 0
+        while ti < report.targets.len() {
+            let t = report.targets.index_get(ti)
+            if t.fn_name == r.fn_name && t.file == r.file {
+                tgt_idx = ti
+                break
+            }
+            ti += 1
+        }
+        if tgt_idx < 0 {
+            r.replay = TargetReplayReport {
+                status: "skipped_unreplayable",
+                model_divergence: false,
+                smt_result: "",
+                runtime_result: "",
+                runtime_exit_code: 0,
+                detail: "target function signature unavailable for replay",
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        let mut tgt = report.targets.index_get(tgt_idx)
+        // Find SMT `result` prediction if any.
+        let mut smt_res = ""
+        let mut ci: i64 = 0
+        while ci < r.counterexample.len() {
+            let b = r.counterexample.index_get(ci)
+            if b.kind == "result" || b.name == "result" {
+                smt_res = b.value
+                break
+            }
+            ci += 1
+        }
+        // Validate all target inputs are scalar, present, and strictly valid concrete literals.
+        let mut can_replay = true
+        let mut skip_reason = ""
+        let arg_decls = DomainVec[String].with_capacity(tgt.inputs.len())
+        let arg_names = DomainVec[String].with_capacity(tgt.inputs.len())
+        let mut ini: i64 = 0
+        while ini < tgt.inputs.len() {
+            let inp = tgt.inputs.index_get(ini)
+            ini += 1
+            if !replay_is_scalar_type(inp.kova_type) {
+                can_replay = false
+                skip_reason = "parameter `" + inp.name + "` has non-scalar type `" + inp.kova_type + "`"
+                break
+            }
+            let mut found_val = ""
+            let mut found = false
+            ci = 0
+            while ci < r.counterexample.len() {
+                let b = r.counterexample.index_get(ci)
+                if b.name == inp.name && b.kind == "param" {
+                    found_val = b.value
+                    found = true
+                    break
+                }
+                ci += 1
+            }
+            if !found {
+                can_replay = false
+                skip_reason = "counterexample missing concrete value for parameter `" + inp.name + "`"
+                break
+            }
+            let Some(lit_expr) = replay_format_literal(inp.kova_type, found_val) else {
+                can_replay = false
+                skip_reason = "counterexample value for parameter `" + inp.name + "` is not a valid concrete `" + inp.kova_type + "` literal"
+                break
+            }
+            let vname = "__rp_" + fmt_i64(ini)
+            arg_decls.push("    let " + vname + ": " + inp.kova_type + " = " + lit_expr + "\n")
+            arg_names.push(vname)
+        }
+        if !can_replay {
+            arg_decls.destroy()
+            arg_names.destroy()
+            r.replay = TargetReplayReport {
+                status: "skipped_unreplayable",
+                model_divergence: false,
+                smt_result: smt_res,
+                runtime_result: "",
+                runtime_exit_code: 0,
+                detail: skip_reason,
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        let sut_src_res = driver_tool_read(r.file)
+        if let Err(rerr) = sut_src_res {
+            arg_decls.destroy()
+            arg_names.destroy()
+            r.replay = TargetReplayReport {
+                status: "replay_error",
+                model_divergence: false,
+                smt_result: smt_res,
+                runtime_result: "",
+                runtime_exit_code: 0,
+                detail: "cannot read source file for replay: " + rerr,
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        let sut_raw = sut_src_res catch { "" }
+        let sub_name = "kova_verify_replay_" + fmt_i64(stamp) + "_" + fmt_i64(ri)
+        let replay_dir = host_path_join(tmp_root, sub_name)
+        let _ = hps_create_directory(replay_dir)
+        let sut_path = host_path_join(replay_dir, "replay_sut.kova")
+        let harness_path = host_path_join(replay_dir, "replay_harness.kova")
+        let bin_path = host_path_join(replay_dir, bin_name)
+        let (sut_rewritten_base, renamed_main, line_delta) = replay_rewrite_sut_source(sut_raw)
+        let mut invoke_body = ""
+        let mut ai: i64 = 0
+        while ai < arg_decls.len() {
+            invoke_body = invoke_body + arg_decls.index_get(ai)
+            ai += 1
+        }
+        let mut call_args = ""
+        ai = 0
+        while ai < arg_names.len() {
+            if ai > 0 { call_args = call_args + ", " }
+            call_args = call_args + arg_names.index_get(ai)
+            ai += 1
+        }
+        arg_decls.destroy()
+        arg_names.destroy()
+        let call_fn = if r.fn_name == "main" && renamed_main { "__kova_replay_sut_main" } else { r.fn_name }
+        let ret_is_scalar = replay_is_scalar_type(tgt.ret_type)
+        // Expose a `pub` wrapper inside `replay_sut` so even private (non-`pub`) target functions can be replayed!
+        let sut_wrapper = if tgt.ret_type == "void" {
+            "\npub fn __kova_verify_replay_invoke() -> void {\n" + invoke_body +
+            "    " + call_fn + "(" + call_args + ")\n}\n"
+        } else if !ret_is_scalar {
+            "\npub fn __kova_verify_replay_invoke() -> void {\n" + invoke_body +
+            "    let _ = " + call_fn + "(" + call_args + ")\n}\n"
+        } else {
+            "\npub fn __kova_verify_replay_invoke() -> " + tgt.ret_type + " {\n" + invoke_body +
+            "    return " + call_fn + "(" + call_args + ")\n}\n"
+        }
+        let sut_rewritten = sut_rewritten_base + sut_wrapper
+        let hsrc = if tgt.ret_type == "void" {
+            "package kova_verify_replay_harness\n" +
+            "import replay_sut.{__kova_verify_replay_invoke}\n" +
+            "pub fn main() -> i64 {\n" +
+            "    __kova_verify_replay_invoke()\n" +
+            "    println(\"__KOVA_REPLAY_OK__:void\")\n" +
+            "    return 0\n}\n"
+        } else if !ret_is_scalar {
+            "package kova_verify_replay_harness\n" +
+            "import replay_sut.{__kova_verify_replay_invoke}\n" +
+            "pub fn main() -> i64 {\n" +
+            "    __kova_verify_replay_invoke()\n" +
+            "    println(\"__KOVA_REPLAY_OK__:__non_scalar__\")\n" +
+            "    return 0\n}\n"
+        } else {
+            "package kova_verify_replay_harness\n" +
+            "import replay_sut.{__kova_verify_replay_invoke}\n" +
+            "import std.fmt.{fmt_i64, fmt_u64}\n" +
+            "pub fn main() -> i64 {\n" +
+            "    let __rp_res = __kova_verify_replay_invoke()\n" +
+            "    println(\"__KOVA_REPLAY_OK__:\" + " + replay_format_ret_expr(tgt.ret_type, "__rp_res") + ")\n" +
+            "    return 0\n}\n"
+        }
+        let w1 = driver_tool_write(sut_path, sut_rewritten)
+        let w2 = driver_tool_write(harness_path, hsrc)
+        if w1.is_err() || w2.is_err() {
+            replay_cleanup_dir(tmp_root, sub_name)
+            r.replay = TargetReplayReport {
+                status: "replay_error",
+                model_divergence: false,
+                smt_result: smt_res,
+                runtime_result: "",
+                runtime_exit_code: 0,
+                detail: "failed to write temporary replay harness",
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        // Phase 1: Build replay binary separately so compile failures are NEVER misclassified as runtime traps.
+        let mut build_ok = false
+        let mut build_code: i64 = -1
+        let mut build_out = ""
+        let mut build_err = ""
+        if let Ok(mut bcmd) = Cmd.new(compiler_exe) {
+            bcmd.push_arg("build")
+            bcmd.push_arg(harness_path)
+            bcmd.push_arg("-o")
+            bcmd.push_arg(bin_path)
+            bcmd.set_timeout(Duration.from_millis(30000))
+            bcmd.set_max_output_bytes(262144)
+            if let Ok(out_b) = (move bcmd).output() {
+                build_ok = !out_b.timed_out
+                build_code = out_b.exit_code
+                build_out = out_b.stdout_str() catch { "" }
+                build_err = out_b.stderr_str() catch { "" }
+            }
+        }
+        if !build_ok || build_code != 0 {
+            replay_cleanup_dir(tmp_root, sub_name)
+            let bdetail = if trim(build_err) != "" { trim(build_err) } else { trim(build_out) }
+            r.replay = TargetReplayReport {
+                status: "replay_error",
+                model_divergence: false,
+                smt_result: smt_res,
+                runtime_result: "",
+                runtime_exit_code: build_code,
+                detail: "replay harness failed to compile: " + bdetail,
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        // Phase 2: Execute compiled replay binary directly.
+        let mut run_ok = false
+        let mut run_code: i64 = -1
+        let mut run_out = ""
+        let mut run_err = ""
+        if let Ok(mut rcmd) = Cmd.new(bin_path) {
+            rcmd.set_timeout(Duration.from_millis(30000))
+            rcmd.set_max_output_bytes(262144)
+            if let Ok(out_p) = (move rcmd).output() {
+                run_ok = !out_p.timed_out
+                run_code = out_p.exit_code
+                run_out = out_p.stdout_str() catch { "" }
+                run_err = out_p.stderr_str() catch { "" }
+            }
+        }
+        replay_cleanup_dir(tmp_root, sub_name)
+        if !run_ok {
+            r.replay = TargetReplayReport {
+                status: "replay_error",
+                model_divergence: false,
+                smt_result: smt_res,
+                runtime_result: "",
+                runtime_exit_code: -1,
+                detail: "failed to execute compiled replay binary",
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        let combined = run_out + "\n" + run_err
+        let marker_opt = replay_extract_marker_val(run_out)
+        if run_code == 0 {
+            if let Some(rt_val) = marker_opt {
+                if r.kind == "safety" {
+                    r.replay = TargetReplayReport {
+                        status: "model_divergence",
+                        model_divergence: true,
+                        smt_result: smt_res,
+                        runtime_result: rt_val,
+                        runtime_exit_code: run_code,
+                        detail: "model_divergence: SMT predicted safety violation `" + r.goal_name +
+                            "`, but runtime replay exited 0 cleanly with result=" + rt_val,
+                    }
+                    report.replay_diverged += 1
+                    tgt.model_divergence = true
+                    report.targets.index_set(tgt_idx, tgt)
+                } else if r.kind == "ensures" {
+                    if smt_res != "" && rt_val != "__non_scalar__" && rt_val != smt_res {
+                        r.replay = TargetReplayReport {
+                            status: "model_divergence",
+                            model_divergence: true,
+                            smt_result: smt_res,
+                            runtime_result: rt_val,
+                            runtime_exit_code: run_code,
+                            detail: "model_divergence: runtime replay returned `" + rt_val +
+                                "`, disagreeing with SMT model result `" + smt_res + "`",
+                        }
+                        report.replay_diverged += 1
+                        tgt.model_divergence = true
+                        report.targets.index_set(tgt_idx, tgt)
+                    } else if replay_goal_has_debug_ensures(report, r.fn_name, r.file, r.line, r.col) {
+                        r.replay = TargetReplayReport {
+                            status: "model_divergence",
+                            model_divergence: true,
+                            smt_result: smt_res,
+                            runtime_result: rt_val,
+                            runtime_exit_code: run_code,
+                            detail: "model_divergence: SMT predicted @ensures violation, but runtime replay satisfied debug @ensures and exited 0 (result=" + rt_val + ")",
+                        }
+                        report.replay_diverged += 1
+                        tgt.model_divergence = true
+                        report.targets.index_set(tgt_idx, tgt)
+                    } else {
+                        r.replay = TargetReplayReport {
+                            status: "confirmed",
+                            model_divergence: false,
+                            smt_result: smt_res,
+                            runtime_result: rt_val,
+                            runtime_exit_code: run_code,
+                            detail: "runtime replay reproduced SMT result `" + rt_val + "`",
+                        }
+                        report.replay_confirmed += 1
+                    }
+                } else if smt_res != "" && rt_val != "__non_scalar__" && rt_val != smt_res {
+                    r.replay = TargetReplayReport {
+                        status: "model_divergence",
+                        model_divergence: true,
+                        smt_result: smt_res,
+                        runtime_result: rt_val,
+                        runtime_exit_code: run_code,
+                        detail: "model_divergence: runtime replay returned `" + rt_val +
+                            "`, disagreeing with SMT model result `" + smt_res + "`",
+                    }
+                    report.replay_diverged += 1
+                    tgt.model_divergence = true
+                    report.targets.index_set(tgt_idx, tgt)
+                } else {
+                    r.replay = TargetReplayReport {
+                        status: "confirmed",
+                        model_divergence: false,
+                        smt_result: smt_res,
+                        runtime_result: rt_val,
+                        runtime_exit_code: run_code,
+                        detail: "runtime replay completed with result `" + rt_val + "`",
+                    }
+                    report.replay_confirmed += 1
+                }
+            } else {
+                r.replay = TargetReplayReport {
+                    status: "replay_error",
+                    model_divergence: false,
+                    smt_result: smt_res,
+                    runtime_result: "",
+                    runtime_exit_code: run_code,
+                    detail: "replay harness exited 0 without emitting replay marker",
+                }
+            }
+        } else if contains(combined, "contract violation: @requires(") {
+            let is_call_req = starts_with(r.goal_name, "call_requires_")
+            let hit_entry_req = replay_trap_matches_entry_requires(report, r.fn_name, combined, line_delta, r.line)
+            let hit_callee_req = is_call_req && !hit_entry_req && (
+                contains(combined, ":" + fmt_i64(r.line + line_delta)) ||
+                contains(combined, ":" + fmt_i64(r.line))
+            )
+            if hit_callee_req {
+                r.replay = TargetReplayReport {
+                    status: "confirmed",
+                    model_divergence: false,
+                    smt_result: smt_res,
+                    runtime_result: "trapped(callee @requires, exit=" + fmt_i64(run_code) + ")",
+                    runtime_exit_code: run_code,
+                    detail: "runtime replay confirmed callee @requires violation (`" + r.goal_name + "`, exit " + fmt_i64(run_code) + ")",
+                }
+                report.replay_confirmed += 1
+            } else {
+                r.replay = TargetReplayReport {
+                    status: "model_divergence",
+                    model_divergence: true,
+                    smt_result: smt_res,
+                    runtime_result: "trapped(@requires)",
+                    runtime_exit_code: run_code,
+                    detail: "model_divergence: SMT counterexample violated function @requires precondition at runtime",
+                }
+                report.replay_diverged += 1
+                tgt.model_divergence = true
+                report.targets.index_set(tgt_idx, tgt)
+            }
+        } else {
+            let kind_note = if contains(combined, "contract violation: @ensures(") {
+                "runtime replay trapped on debug @ensures violation (exit " + fmt_i64(run_code) + ")"
+            } else {
+                "runtime replay confirmed trap/failure (exit " + fmt_i64(run_code) + ")"
+            }
+            r.replay = TargetReplayReport {
+                status: "confirmed",
+                model_divergence: false,
+                smt_result: smt_res,
+                runtime_result: "trapped(exit=" + fmt_i64(run_code) + ")",
+                runtime_exit_code: run_code,
+                detail: kind_note,
+            }
+            report.replay_confirmed += 1
+        }
+        report.results.index_set(ri, r)
+        ri += 1
+    }
+    return report
+}
+
+// ── Proof-vs-OBS Conflict Reconciliation Subcommand (`kova verify reconcile`) ─
+
+pub fn driver_verify_reconcile_usage() -> String {
+    return "Usage: kova verify reconcile [options]\n\n" +
+        "Reconcile formal verification proofs/receipts with runtime OBS observations\n" +
+        "(RFC 0053 + R22/R23): classify same-build contradictions, cross-build coexistence,\n" +
+        "spec/rule/impl/model drift, and premise/probe gaps; isolate affected facts &\n" +
+        "transitive consumers while preserving verbatim witnesses and runtime protections;\n" +
+        "and gate quarantine recovery on fresh post-fix verification receipts.\n\n" +
+        "Options:\n" +
+        "  --ledger <path>                  Input conflict ledger JSON (kova.verify.conflict.ledger.v1)\n" +
+        "  --receipt <path>                 Seed facts from kova verify receipt JSON (kova.verify.receipt.v1)\n" +
+        "  --facts <path>                   Seed Mode-A facts from kova verify --emit-facts JSON (kova.verify.facts.v1)\n" +
+        "  --build-id <id>                  Build ID for seeded --receipt/--facts\n" +
+        "  --build-generation <gen>         Build generation/epoch for seeded --receipt/--facts\n" +
+        "  --spec-version <ver>             Spec version for seeded --receipt/--facts\n" +
+        "  --rule-version <ver>             Rule version for seeded --receipt/--facts\n" +
+        "  --impl-version <ver>             Implementation version for seeded --receipt/--facts\n" +
+        "  --model-id <id>                  Model ID for seeded --receipt/--facts\n" +
+        "  --model-version <ver>            Model version for seeded --receipt/--facts\n" +
+        "  --platform <triple>              Platform triple for seeded --receipt/--facts\n" +
+        "  --obs <path>                     OBS observation JSON (repeatable; kova.obs.verify.observation.v1)\n" +
+        "  --kobs <path>                    Optional KOBS v2 binary capture for build_id/drop/clock-drift validation\n" +
+        "  --recover <path>                 Fresh post-fix recovery receipt JSON (repeatable)\n" +
+        "  --recovery-build-id <id>         Post-fix build_id override for raw kova.verify.receipt.v1 recovery\n" +
+        "  --recovery-spec-version <ver>    Spec version override for raw kova.verify.receipt.v1 recovery\n" +
+        "  --out-ledger <path>              Write updated conflict ledger JSON (kova.verify.conflict.ledger.v1)\n" +
+        "  --emit-effective-facts <path>    Write filtered Mode-A facts JSON excluding quarantined facts\n" +
+        "  --json                           Emit structured JSON report (schema: kova.verify.conflict.v1)\n" +
+        "  --format <text|json|agent>       Select output format (text, json, or compact agent summary)\n" +
+        "  -h, --help                       Show this help message\n\n" +
+        "Exit codes:\n" +
+        "  0   CLEAN / COEXIST / NON_APPLICABLE / NON_CONTRADICTION / RECOVERED (zero active quarantines)\n" +
+        "  12  QUARANTINED or RECOVERY_REJECTED (active same-build contradiction or rejected recovery)\n" +
+        "  2   INFRA_ERROR (invalid CLI usage, malformed/duplicate JSON, or I/O error)\n"
+}
+
+fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
+    if path == "" { return KobsHeaderSummary.none() }
+    let owner = hfc_read_bytes(hps_real(path), 4194304) catch {
+        return KobsHeaderSummary {
+            present: true, valid: false, path: path, error_msg: "cannot read .kobs capture `" + path + "`",
+            build_id: "", build_id_kind: 0, run_id: "", worker_id: 0, first_seq: 0, next_seq: 0,
+            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0,
+        }
+    }
+    defer owner.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
+    let [..data] = buffer_slice[u8](address, owner.len())
+    let h = kova_obs_header(data) catch msg {
+        return KobsHeaderSummary {
+            present: true, valid: false, path: path, error_msg: msg,
+            build_id: "", build_id_kind: 0, run_id: "", worker_id: 0, first_seq: 0, next_seq: 0,
+            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0,
+        }
+    }
+    let lost_u64 = if h.worker_id == 4294967295 && h.next_seq == h.slot_count {
+        h.dropped_events
+    } else if h.dropped_events > h.first_seq {
+        h.dropped_events
+    } else {
+        h.first_seq
+    }
+    return KobsHeaderSummary {
+        present: true,
+        valid: true,
+        path: path,
+        error_msg: "",
+        build_id: h.identity.id,
+        build_id_kind: builtin.lossy_to[i64](h.identity.kind),
+        run_id: h.run_id,
+        worker_id: builtin.lossy_to[i64](h.worker_id),
+        first_seq: builtin.lossy_to[i64](h.first_seq),
+        next_seq: builtin.lossy_to[i64](h.next_seq),
+        slot_count: builtin.lossy_to[i64](h.slot_count),
+        dropped_events: builtin.lossy_to[i64](h.dropped_events),
+        lost_events: builtin.lossy_to[i64](lost_u64),
+        clock_kind: builtin.lossy_to[i64](h.clock_kind),
+        flags: builtin.lossy_to[i64](h.flags),
+        registry_version: builtin.lossy_to[i64](h.registry_version),
+    }
+}
+
+fn verify_reconcile_parse_opt_val(argv: DomainVec[String], idx: i64, arg: String, flag: String) -> (bool, String, i64) {
+    let prefix = flag + "="
+    if starts_with(arg, prefix) {
+        let val = byte_slice(arg, byte_len(prefix), byte_len(arg))
+        if val == "" { return (false, "", idx) }
+        return (true, val, idx)
+    }
+    if arg == flag {
+        if idx >= argv.len() || starts_with(argv.index_get(idx), "-") {
+            return (false, "", idx)
+        }
+        return (true, argv.index_get(idx), idx + 1)
+    }
+    return (false, "", idx)
+}
+
+fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut output_format = "text"
+    let mut json_output = false
+    let mut format_explicit = false
+    let mut ledger_path = ""
+    let mut receipt_path = ""
+    let mut facts_path = ""
+    let mut build_id = ""
+    let mut build_generation = ""
+    let mut spec_version = ""
+    let mut rule_version = ""
+    let mut impl_version = ""
+    let mut model_id = ""
+    let mut model_version = ""
+    let mut platform = ""
+    let mut kobs_path = ""
+    let mut recovery_build_id = ""
+    let mut recovery_spec_version = ""
+    let mut out_ledger_path = ""
+    let mut emit_effective_facts_path = ""
+    let obs_paths = DomainVec[String].with_capacity(4)
+    defer obs_paths.destroy()
+    let recover_paths = DomainVec[String].with_capacity(4)
+    defer recover_paths.destroy()
+
+    let mut i: i64 = 3
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            return driver_write(driver_verify_reconcile_usage(), out, DRIVER_SUCCESS)
+        }
+        if arg == "--json" {
+            if format_explicit && output_format != "json" {
+                return driver_write("kova verify reconcile: error: --json cannot be combined with --format=" + output_format + "\n", err, DRIVER_USAGE)
+            }
+            json_output = true
+            output_format = "json"
+            continue
+        }
+        if arg == "--format" || starts_with(arg, "--format=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--format")
+            if !ok {
+                return driver_write("kova verify reconcile: error: missing value for --format (expected text|json|agent)\n", err, DRIVER_USAGE)
+            }
+            i = next_i
+            if val != "text" && val != "json" && val != "agent" {
+                return driver_write("kova verify reconcile: error: invalid --format `" + val + "` (expected text|json|agent)\n", err, DRIVER_USAGE)
+            }
+            if json_output && val != "json" {
+                return driver_write("kova verify reconcile: error: --json cannot be combined with --format=" + val + "\n", err, DRIVER_USAGE)
+            }
+            if format_explicit && output_format != val {
+                return driver_write("kova verify reconcile: error: conflicting --format options\n", err, DRIVER_USAGE)
+            }
+            format_explicit = true
+            output_format = val
+            if val == "json" { json_output = true }
+            continue
+        }
+        if arg == "--ledger" || starts_with(arg, "--ledger=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--ledger")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --ledger\n", err, DRIVER_USAGE) }
+            i = next_i; ledger_path = val; continue
+        }
+        if arg == "--receipt" || starts_with(arg, "--receipt=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--receipt")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --receipt\n", err, DRIVER_USAGE) }
+            i = next_i; receipt_path = val; continue
+        }
+        if arg == "--facts" || starts_with(arg, "--facts=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--facts")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --facts\n", err, DRIVER_USAGE) }
+            i = next_i; facts_path = val; continue
+        }
+        if arg == "--build-id" || starts_with(arg, "--build-id=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--build-id")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --build-id\n", err, DRIVER_USAGE) }
+            i = next_i; build_id = val; continue
+        }
+        if arg == "--build-generation" || starts_with(arg, "--build-generation=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--build-generation")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --build-generation\n", err, DRIVER_USAGE) }
+            i = next_i; build_generation = val; continue
+        }
+        if arg == "--spec-version" || starts_with(arg, "--spec-version=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--spec-version")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --spec-version\n", err, DRIVER_USAGE) }
+            i = next_i; spec_version = val; continue
+        }
+        if arg == "--rule-version" || starts_with(arg, "--rule-version=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--rule-version")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --rule-version\n", err, DRIVER_USAGE) }
+            i = next_i; rule_version = val; continue
+        }
+        if arg == "--impl-version" || starts_with(arg, "--impl-version=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--impl-version")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --impl-version\n", err, DRIVER_USAGE) }
+            i = next_i; impl_version = val; continue
+        }
+        if arg == "--model-id" || starts_with(arg, "--model-id=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--model-id")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --model-id\n", err, DRIVER_USAGE) }
+            i = next_i; model_id = val; continue
+        }
+        if arg == "--model-version" || starts_with(arg, "--model-version=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--model-version")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --model-version\n", err, DRIVER_USAGE) }
+            i = next_i; model_version = val; continue
+        }
+        if arg == "--platform" || starts_with(arg, "--platform=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--platform")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --platform\n", err, DRIVER_USAGE) }
+            i = next_i; platform = val; continue
+        }
+        if arg == "--obs" || starts_with(arg, "--obs=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--obs")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --obs\n", err, DRIVER_USAGE) }
+            i = next_i; obs_paths.push(val); continue
+        }
+        if arg == "--kobs" || starts_with(arg, "--kobs=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--kobs")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --kobs\n", err, DRIVER_USAGE) }
+            i = next_i; kobs_path = val; continue
+        }
+        if arg == "--recover" || starts_with(arg, "--recover=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--recover")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --recover\n", err, DRIVER_USAGE) }
+            i = next_i; recover_paths.push(val); continue
+        }
+        if arg == "--recovery-build-id" || starts_with(arg, "--recovery-build-id=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--recovery-build-id")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --recovery-build-id\n", err, DRIVER_USAGE) }
+            i = next_i; recovery_build_id = val; continue
+        }
+        if arg == "--recovery-spec-version" || starts_with(arg, "--recovery-spec-version=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--recovery-spec-version")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --recovery-spec-version\n", err, DRIVER_USAGE) }
+            i = next_i; recovery_spec_version = val; continue
+        }
+        if arg == "--out-ledger" || starts_with(arg, "--out-ledger=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--out-ledger")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --out-ledger\n", err, DRIVER_USAGE) }
+            i = next_i; out_ledger_path = val; continue
+        }
+        if arg == "--emit-effective-facts" || starts_with(arg, "--emit-effective-facts=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--emit-effective-facts")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --emit-effective-facts\n", err, DRIVER_USAGE) }
+            i = next_i; emit_effective_facts_path = val; continue
+        }
+        return driver_write("kova verify reconcile: error: unknown option `" + arg + "`\n", err, DRIVER_USAGE)
+    }
+
+    if ledger_path == "" && receipt_path == "" && facts_path == "" {
+        return driver_write("kova verify reconcile: error: expected --ledger <path> or --receipt/--facts input\n" + driver_verify_reconcile_usage(), err, DRIVER_USAGE)
+    }
+    if ledger_path != "" && (receipt_path != "" || facts_path != "") {
+        return driver_write("kova verify reconcile: error: --ledger cannot be combined with --receipt/--facts seeding\n", err, DRIVER_USAGE)
+    }
+
+    let ledger_res = if ledger_path != "" {
+        let raw = driver_tool_read(ledger_path) catch rerr {
+            return driver_write("kova verify reconcile: error: cannot read --ledger `" + ledger_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        conflict_parse_ledger_json(raw)
+    } else {
+        let receipt_raw = if receipt_path != "" {
+            driver_tool_read(receipt_path) catch rerr {
+                return driver_write("kova verify reconcile: error: cannot read --receipt `" + receipt_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+        } else { "" }
+        let facts_raw = if facts_path != "" {
+            driver_tool_read(facts_path) catch rerr {
+                return driver_write("kova verify reconcile: error: cannot read --facts `" + facts_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+        } else { "" }
+        conflict_seed_from_verify_artifacts(
+            receipt_raw, facts_raw, build_id, build_generation, spec_version,
+            rule_version, impl_version, model_id, model_version, platform,
+        )
+    }
+    let ledger = ledger_res catch perr {
+        return driver_write("kova verify reconcile: error: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+    }
+
+    let observations = DomainVec[ObsObservationRecord].with_capacity(4)
+    let kobs_list = DomainVec[KobsHeaderSummary].with_capacity(4)
+    let recoveries = DomainVec[RecoveryReceiptInput].with_capacity(4)
+    defer {
+        let mut oi: i64 = 0
+        while oi < observations.len() { observations.index_get(oi).destroy(); oi += 1 }
+        observations.destroy()
+        kobs_list.destroy()
+        let mut ri: i64 = 0
+        while ri < recoveries.len() { recoveries.index_get(ri).destroy(); ri += 1 }
+        recoveries.destroy()
+    }
+
+    let cli_kobs = if kobs_path != "" { verify_probe_kobs_file(kobs_path) } else { KobsHeaderSummary.none() }
+
+    let mut opi: i64 = 0
+    while opi < obs_paths.len() {
+        let op = obs_paths.index_get(opi)
+        opi += 1
+        let raw_obs = driver_tool_read(op) catch rerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: cannot read --obs `" + op + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let parsed_obs = conflict_parse_observations_json(raw_obs) catch perr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --obs `" + op + "`: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let mut pi: i64 = 0
+        while pi < parsed_obs.len() {
+            let item = parsed_obs.index_get(pi)
+            pi += 1
+            let item_kobs = if item.kobs_path != "" {
+                verify_probe_kobs_file(item.kobs_path)
+            } else {
+                cli_kobs
+            }
+            observations.push(item)
+            kobs_list.push(item_kobs)
+        }
+        parsed_obs.destroy()
+    }
+
+    let mut rpi: i64 = 0
+    while rpi < recover_paths.len() {
+        let rp = recover_paths.index_get(rpi)
+        rpi += 1
+        let raw_rec = driver_tool_read(rp) catch rerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: cannot read --recover `" + rp + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let parsed_rec = conflict_parse_recovery_json(raw_rec, recovery_build_id, recovery_spec_version) catch perr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --recover `" + rp + "`: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let mut pi: i64 = 0
+        while pi < parsed_rec.len() {
+            recoveries.push(parsed_rec.index_get(pi))
+            pi += 1
+        }
+        parsed_rec.destroy()
+    }
+
+    let report = conflict_reconcile(ledger, observations, kobs_list, recoveries)
+    defer report.destroy()
+
+    if out_ledger_path != "" {
+        let lparent = host_path_dirname(out_ledger_path)
+        if lparent != "" && lparent != "." { let _ = hps_create_directory(lparent) }
+        driver_tool_write(out_ledger_path, conflict_format_ledger_json(report.ledger)) catch werr {
+            return driver_write("kova verify reconcile: error: failed to write --out-ledger `" + out_ledger_path + "`: " + werr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+    }
+
+    if emit_effective_facts_path != "" {
+        let fparent = host_path_dirname(emit_effective_facts_path)
+        if fparent != "" && fparent != "." { let _ = hps_create_directory(fparent) }
+        driver_tool_write(emit_effective_facts_path, conflict_format_effective_facts_json(report.ledger)) catch werr {
+            return driver_write("kova verify reconcile: error: failed to write --emit-effective-facts `" + emit_effective_facts_path + "`: " + werr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+    }
+
+    if output_format == "agent" {
+        return driver_write(conflict_format_agent(report), out, report.exit_code)
+    }
+    if json_output || output_format == "json" {
+        return driver_write(conflict_format_json(report), out, report.exit_code)
+    }
+    return driver_write(conflict_format_human(report), out, report.exit_code)
+}
+
 // ── CLI Entrypoint (`kova verify ...`) ────────────────────────────────────────
 
 pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
                          out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    if argv.len() >= 3 && argv.index_get(2) == "reconcile" {
+        return driver_verify_reconcile_cli(argv, out, err)
+    }
     let mut opts = VerifyOptions {
         json_output: false,
         output_format: "text",
@@ -861,10 +1960,12 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         check_receipt_path: "",
         solver_path: "",
         timeout_ms: 10000,
+        rlimit: 0,
         fn_filter: "",
         pattern_filter: "",
         unroll_bound: 8,
         emit_only: false,
+        replay_counterexamples: false,
         assertion_profile: "default",
     }
     let inputs = DomainVec[String].with_capacity(4)
@@ -913,6 +2014,10 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         }
         if arg == "--emit-only" || arg == "--dry-run" {
             opts.emit_only = true
+            continue
+        }
+        if arg == "--replay-counterexamples" {
+            opts.replay_counterexamples = true
             continue
         }
         if arg == "--emit-receipt" {
@@ -979,9 +2084,9 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             opts.assertion_profile = val
             continue
         }
-        if arg == "--emit-smt2" {
+        if arg == "--emit-smt2" || arg == "--emit-smt" {
             if i >= argv.len() || starts_with(argv.index_get(i), "-") {
-                return driver_write("kova verify: error: missing directory for --emit-smt2\n", err, DRIVER_USAGE)
+                return driver_write("kova verify: error: missing directory for " + arg + "\n", err, DRIVER_USAGE)
             }
             opts.emit_smt2_dir = argv.index_get(i)
             i += 1
@@ -991,6 +2096,14 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             let val = byte_slice(arg, 12, byte_len(arg))
             if val == "" {
                 return driver_write("kova verify: error: missing directory for --emit-smt2\n", err, DRIVER_USAGE)
+            }
+            opts.emit_smt2_dir = val
+            continue
+        }
+        if starts_with(arg, "--emit-smt=") {
+            let val = byte_slice(arg, 11, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing directory for --emit-smt\n", err, DRIVER_USAGE)
             }
             opts.emit_smt2_dir = val
             continue
@@ -1063,6 +2176,23 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             opts.timeout_ms = builtin.lossy_to[i64](ms)
             continue
         }
+        if arg == "--rlimit" || starts_with(arg, "--rlimit=") {
+            let val = if arg == "--rlimit" {
+                if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                    return driver_write("kova verify: error: missing value for --rlimit\n", err, DRIVER_USAGE)
+                }
+                let v = argv.index_get(i)
+                i += 1
+                v
+            } else {
+                byte_slice(arg, 9, byte_len(arg))
+            }
+            let Some(rl) = driver_unsigned(val) else {
+                return driver_write("kova verify: error: invalid --rlimit value: " + val + "\n", err, DRIVER_USAGE)
+            }
+            opts.rlimit = builtin.lossy_to[i64](rl)
+            continue
+        }
         if arg == "--unroll" || starts_with(arg, "--unroll=") {
             let val = if arg == "--unroll" {
                 if i >= argv.len() || starts_with(argv.index_get(i), "-") {
@@ -1114,6 +2244,10 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     if opts.fn_filter != "" && report.fn_filter_matches == 0 && report.error_message == "" {
         report.exit_code = VERIFY_EXIT_USAGE
         report.error_message = "no function matching `--fn " + opts.fn_filter + "` found in target"
+    }
+
+    if opts.replay_counterexamples && report.error_message == "" && report.goals_failed > 0 {
+        report = verify_run_counterexample_replays(compiler_exe, report)
     }
 
     report = verify_finalize_report(opts, |path: String| -> Result[String, String] {

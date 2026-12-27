@@ -22,7 +22,9 @@ import std.obs.exporter.{
 }
 import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
 import std.task.{TaskMgr, monotonic_now_ns}
-import std.time.{Deadline, Duration}
+import std.time.{Deadline, Duration, sleep}
+
+extern "C" fn kova_carrier_yield_once() -> void
 
 @no_suspend
 fn now_u64() -> u64 {
@@ -33,7 +35,9 @@ fn now_u64() -> u64 {
 @no_suspend
 fn busy_wait_ns(duration_ns: u64) -> void {
     let until = now_u64().saturating_add(duration_ns)
-    while now_u64() < until {}
+    while now_u64() < until {
+        unsafe { kova_carrier_yield_once() }
+    }
 }
 
 // Reentrant exporter that attempts to call `sync_flush_on_exit_bounded` & `sync_flush_on_panic_bounded`
@@ -240,28 +244,29 @@ fn test_hung_sink_timeout_and_early_worker_exit() {
     let hung_mgr = TaskMgr.isolated(1, 0)
     defer hung_mgr.destroy()
 
-    let fw = fast_w.clone_handle()
     let hw = hung_w.clone_handle()
     let ew = early_w.clone_handle()
-    let fast_started = mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok()
     let hung_started = hung_mgr.spawn(move || { hw.run_worker_loop(2); hw.drop() }).is_ok()
-    // Early-exiting worker drains at most 1 batch then exits immediately!
-    let early_started = mgr.spawn(move || {
-        let wait_end = now_u64().saturating_add(30_000_000)
-        while now_u64() < wait_end {
-            let n = ew.drain_once(2) catch { 0 }
-            if n > 0 { break }
-        }
-        ew.mark_worker_exited()
-        ew.drop()
-    }).is_ok()
-
     let t = TaskId.from_parts(3, 1)
     let mut k: u64 = 1
     while k <= 6 {
         let _ = hub.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "life", "ev", k, 0, builtin.bitcast[i64](k), 0))
         k += 1
     }
+    // Deterministically drain the fast sink before starting the bounded flush.
+    // The hung sink remains stuck for 250ms and the early worker exits below.
+    let fast_drained = fast_w.drain_once(6).is_ok()
+    // Early-exiting worker drains at most 1 batch then exits immediately!
+    let early_started = mgr.spawn(move || {
+        let wait_end = now_u64().saturating_add(30_000_000)
+        while now_u64() < wait_end {
+            let n = ew.drain_once(2) catch { 0 }
+            if n > 0 { break }
+            sleep(Duration.from_micros(250))
+        }
+        ew.mark_worker_exited()
+        ew.drop()
+    }).is_ok()
 
     // Bounded flush with 30ms timeout MUST return quickly (~30ms, well below 250ms hung sink)!
     let rep = hub.flush_with_timeout(FlushReason.GracefulExit, 30_000_000)
@@ -272,8 +277,8 @@ fn test_hung_sink_timeout_and_early_worker_exit() {
     let joined = mgr.join(deadline)
     let hung_joined = hung_mgr.join(deadline)
     assert(hung_joined)
-    assert(fast_started)
     assert(hung_started)
+    assert(fast_drained)
     assert(early_started)
     assert(rep.timed_out)
     assert(rep.elapsed_ns < 180_000_000)
