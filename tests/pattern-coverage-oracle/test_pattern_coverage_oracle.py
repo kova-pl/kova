@@ -83,7 +83,30 @@ class PatternCoverageOracleTest(unittest.TestCase):
         kinds = {mutation.kind for mutation in oracle.MUTATIONS}
         self.assertEqual(kinds, {"delete-arm", "swap-order", "guard-only-arm",
                                  "add-variant", "constructor-shadowing"})
-        self.assertTrue(any(row["killed"] for rows in actual["cases"].values() for row in rows))
+        groups = {
+            "Bool": {case.case_id for case in oracle.CASES if case.subject_type == "bool"},
+            "Option": {case.case_id for case in oracle.CASES
+                       if case.subject_type.startswith("Option[")},
+            "Enum": {"flag-constructor", "shape-complete", "shape-pair-gap"},
+            "Slice": {case.case_id for case in oracle.CASES if case.subject_type.startswith("[]")},
+            "Nested-OR": {"option-nested-or", "shape-complete"},
+            "Guard": {case.case_id for case in oracle.CASES
+                      if any(arm.guard != "none" for arm in case.arms)},
+            "Open-Variant": {case.case_id for case in oracle.CASES if case.open_variants},
+        }
+        self.assertEqual(set.union(*groups.values()), set(oracle.CASE_BY_ID))
+        for group, case_ids in groups.items():
+            with self.subTest(group=group):
+                self.assertTrue(case_ids)
+                self.assertTrue(any(row["killed"] for name in case_ids
+                                    for row in actual["cases"][name]))
+        for name, rows in actual["cases"].items():
+            with self.subTest(case=name):
+                self.assertTrue(rows, "case has no applicable mutations")
+                self.assertTrue(any(row["killed"] for row in rows), "case has no semantic kill")
+        overlap = next(row for row in actual["cases"]["slice-head-tail"]
+                       if row["id"] == "swap-overlapping-arms")
+        self.assertTrue(overlap["killed"])
         self.assertFalse(any(row["id"] == "add-extension-variant"
                              for row in actual["cases"]["bool-wildcard"]))
         wildcard = next(row for row in actual["cases"]["open-wildcard"]

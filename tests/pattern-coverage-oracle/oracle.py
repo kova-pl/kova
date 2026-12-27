@@ -865,8 +865,9 @@ def _remove_first(values: tuple[Arm, ...], target: Arm) -> tuple[Arm, ...]:
 
 def mutate(case: Case, mutation: Mutation) -> Case:
     if mutation.kind == "delete-arm":
-        target = next((current for current in case.arms
-                       if current.pattern.kova() == mutation.detail), None)
+        target = (case.arms[0] if mutation.detail == "first" and case.arms else
+                  next((current for current in case.arms
+                        if current.pattern.kova() == mutation.detail), None))
         if target is None:
             return case
         return replace(case, arms=_remove_first(case.arms, target))
@@ -874,12 +875,25 @@ def mutate(case: Case, mutation: Mutation) -> Case:
         arms = list(case.arms)
         if len(arms) < 2:
             return case
-        first, second = (int(part) for part in mutation.detail.split(","))
+        if mutation.detail == "overlap":
+            pairs = ((i, j) for i in range(len(arms)) for j in range(i + 1, len(arms)))
+            pair = next(((i, j) for i, j in pairs
+                         if arms[i].guard != "false" and arms[j].guard != "false"
+                         and arms[i].result != arms[j].result
+                         and any(pattern_matches(arms[i].pattern, value)
+                                 and pattern_matches(arms[j].pattern, value)
+                                 for value in case.runtime_values)), None)
+            if pair is None:
+                return case
+            first, second = pair
+        else:
+            first, second = (int(part) for part in mutation.detail.split(","))
         arms[first], arms[second] = arms[second], arms[first]
         return replace(case, arms=tuple(arms))
     if mutation.kind == "guard-only-arm":
-        target = next((current for current in case.arms
-                       if current.pattern.kova() == mutation.detail), None)
+        target = (case.arms[0] if mutation.detail == "first" and case.arms else
+                  next((current for current in case.arms
+                        if current.pattern.kova() == mutation.detail), None))
         if target is None:
             return case
         guarded = [replace(current, guard="true") if current == target else current
@@ -927,9 +941,9 @@ def mutant_observation(case: Case, mutation: Mutation) -> Observation:
 
 
 MUTATIONS = (
-    Mutation("delete-bool-true", "delete-arm", "true"),
-    Mutation("swap-bool", "swap-order", "0,1"),
-    Mutation("guard-only-bool", "guard-only-arm", "true"),
+    Mutation("delete-first-arm", "delete-arm", "first"),
+    Mutation("swap-overlapping-arms", "swap-order", "overlap"),
+    Mutation("guard-only-first-arm", "guard-only-arm", "first"),
     Mutation("add-extension-variant", "add-variant", "append Extension.Clamped"),
     Mutation("constructor-shadowing", "constructor-shadowing", "Shape"),
 )
@@ -984,11 +998,18 @@ def mutation_evidence(case: Case) -> list[dict]:
     digest = observation_digest(baseline)
     evidence = []
     for mutation in MUTATIONS:
+        # An empty match is not a useful well-formed generated mutant.
+        if mutation.kind == "delete-arm" and len(case.arms) < 2:
+            continue
+        if mutation.kind == "swap-order" and len(case.arms) < 2:
+            continue
         if mutation.kind == "add-variant" and case.subject_type not in ("Flag", "Shape", "Gate"):
             continue
         if mutation.kind == "constructor-shadowing" and case.subject_type not in ("Shape", "Option[Flag]"):
             continue
         mutated = mutate(case, mutation)
+        if mutated == case:
+            continue
         validate_mutant(mutated)
         mutant = observe(mutated)
         # Compare semantic outcomes, not constructor spelling or added rows.
