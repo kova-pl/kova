@@ -1,0 +1,316 @@
+//! KOV-1884 (55): Log, Metric (`Counter`/`Gauge`/`Histogram`), and Cross-Task `Span` Interop.
+//!
+//! Verifies on the SAME event batch (`KOV-1604` + `#939`):
+//! - Structured logs, Counter, Gauge, Histogram, and cross-task parent->child Spans
+//! - Escaping parity across JSON, Pretty, Logfmt, OTLP, and `.kova-capsule` (quotes, newlines, C1/U+2028/U+2029)
+//! - Attribute truncation visibility (> 8 inline attributes -> `OBS_FLAG_ATTRS_TRUNCATED` across all surfaces)
+//! - Histogram exact inclusive upper bounds (`value <= le[i]` + `+Inf`) & deterministic shard merge
+//! - Cross-task span inheritance & idempotent cancellation finalization
+//! - Same event NEVER double-counted across replay / multi-sink export
+
+package tests.std_units.obs.interop_log_metric_span_test
+
+import rt.obs.task_context.{set_current_task_trace}
+import std.collections.{Vec}
+import std.mem.{SharedHandle}
+import std.obs.{Counter, Gauge, Histogram, MetricLabel, MetricsRegistry}
+import std.obs.causal_graph.{
+    OBS_MAX_RECORD_ATTRS, ObsEventRecord, ObsMapSnapshot, ObsSeverity, TaskId,
+}
+import std.obs.exporter.{ObsPipeline}
+import std.obs.interop.{
+    EventBatchDedupAggregator, PipelineSpanGuard, ShardedHistogram,
+    merge_map_snapshots, merge_shard_slice, valid_histogram_bounds,
+}
+import std.obs.logging.fields.{LogFields}
+import std.obs.logging.logger.{ObsLogFacade}
+import std.obs.logging.routing.{Callsite}
+import std.obs.logging.types.{LogLevel, LogValue}
+import std.obs.sinks.log_sink.{LogSink}
+import std.obs.sinks.otel_sink.{OtelSink}
+import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
+import std.obs.sinks.slice_sink.{SliceSink}
+import std.task.{TaskMgr}
+import std.text.{contains}
+import std.time.{Deadline}
+
+@test("KOV-1884: cross-check logs, Counter, Gauge, Histogram, and cross-task Spans on SAME event batch without double-counting")
+fn test_interop_same_event_batch_and_cross_task_spans() {
+    let _ = set_current_task_trace(0, 0, 0)
+    defer { let _ = set_current_task_trace(0, 0, 0) }
+
+    let json_sink = LogSink.new_json()
+    let json_view = json_sink.clone_handle()
+
+    let pretty_sink = LogSink.new_pretty()
+    let pretty_view = pretty_sink.clone_handle()
+
+    let logfmt_sink = LogSink.new_logfmt()
+    let logfmt_view = logfmt_sink.clone_handle()
+
+    let otel_sink = OtelSink.new("interop-svc", "0.6.2", "test")
+    let otel_view = otel_sink.clone_handle()
+
+    let sim_sink = SimLedgerSink.new()
+    let sim_view = sim_sink.clone_handle()
+
+    let slice_sink = SliceSink.new()
+    let slice_view = slice_sink.clone_handle()
+
+    let shared_pipe = SharedHandle[ObsPipeline].new(
+        ObsPipeline.new(64)
+            .add(json_sink.into_exporter())
+            .add(pretty_sink.into_exporter())
+            .add(logfmt_sink.into_exporter())
+            .add(otel_sink.into_exporter())
+            .add(sim_sink.into_exporter())
+            .add(slice_sink.into_exporter()),
+    )
+    defer shared_pipe.drop()
+
+    // 1. Enter coarse root span and spawn a child task inheriting trace_id + parent_span_id!
+    let mut root_span = PipelineSpanGuard.enter(shared_pipe, 100, "http.handle", true, 0x1111222233334444)
+    let root_trace_hi = root_span.trace_id_hi()
+    let root_trace_lo = root_span.trace_id_lo()
+    let root_span_id = root_span.span_id_u64()
+
+    let mgr = TaskMgr.local(4)
+    defer mgr.destroy()
+
+    let child_pipe = shared_pipe.clone_handle()
+    assert(mgr.spawn(move || {
+        // Child task inherits root trace_id and links parent_span_id == root_span_id!
+        let mut child_span = PipelineSpanGuard.enter(child_pipe, 101, "db.query", true, 0x5555666677778888)
+        assert_eq(child_span.trace_id_hi(), root_trace_hi)
+        assert_eq(child_span.trace_id_lo(), root_trace_lo)
+        assert_eq(child_span.parent_span_id_u64(), root_span_id)
+
+        // Emit structured log with escaping edge-cases + >8 attributes (triggering truncation!).
+        let mut facade = ObsLogFacade.new(LogLevel.Info, child_pipe)
+        let mut lf = LogFields.empty()
+        assert(lf.set("a1", LogValue.Text("line1\n\"quoted\"\\slash")))
+        assert(lf.set("a2", LogValue.Int(2)))
+        assert(lf.set("a3", LogValue.Int(3)))
+        assert(lf.set("a4", LogValue.Int(4)))
+        assert(lf.set("a5", LogValue.Int(5)))
+        assert(lf.set("a6", LogValue.Int(6)))
+        assert(lf.set("a7", LogValue.Int(7)))
+        assert(lf.set("a8", LogValue.Int(8)))
+        assert(lf.set("a9_overflow", LogValue.Text("dropped_attr")))
+        let out = facade.log(LogLevel.Warn, "db.client", Callsite.new(101), "query\n\"escaped\"\\ok", lf)
+        assert(out.admitted)
+        lf.drop()
+        facade.set_flush_on_drop(false)
+        facade.drop()
+
+        // Mark child span cancelled and explicitly finish TWICE -> MUST finalize ONCE (no double-count)!
+        child_span.mark_cancelled("upstream_timeout")
+        assert(child_span.finish())
+        assert(!child_span.finish())
+        child_span.drop()
+        child_pipe.drop()
+    }).is_ok())
+
+    assert(mgr.join(Deadline.none()))
+
+    // Finish root span explicitly then drop -> idempotent (emits exit exactly once).
+    assert(root_span.finish())
+    assert(!root_span.finish())
+    root_span.drop()
+
+    // Freeze slice and flush all 6 sinks.
+    let _ = shared_pipe.with_lock(|mut p| -> void {
+        let _ = p.trigger_hindsight_freeze("interop_check", 100, TaskId.root(), 9_000_000)
+        assert(p.flush_all(9_100_000).is_ok())
+    })
+
+    // Expect EXACTLY 5 events: root enter, child enter, child log, child exit, root exit (zero double-emit!).
+    let sim_sum = sim_view.summary()
+    assert_eq(sim_sum.total_events, 5)
+    assert_eq(sim_sum.span_events, 5)
+    assert_eq(sim_sum.log_events, 1)
+
+    // Cross-check EventBatchDedupAggregator: feeding the SAME 5 events TWICE MUST NOT double-count!
+    let mut agg = EventBatchDedupAggregator.new("span_latency_ns", [1000, 10_000, 100_000, 1_000_000]) catch {
+        assert(false)
+        return
+    }
+    let mut i: i64 = 0
+    while i < sim_view.event_count() {
+        let Some(rec) = sim_view.event_at(i) else { assert(false); return }
+        assert(agg.ingest_record(rec))
+        i += 1
+    }
+    // Replay exact same 5 events -> every single one MUST be skipped!
+    i = 0
+    while i < sim_view.event_count() {
+        let Some(rec) = sim_view.event_at(i) else { assert(false); return }
+        assert(!agg.ingest_record(rec))
+        i += 1
+    }
+
+    let isum = agg.summary()
+    assert_eq(isum.unique_events_counted, 5)
+    assert_eq(isum.duplicate_events_skipped, 5)
+    assert_eq(isum.log_events_counted, 1)
+    assert_eq(isum.span_enters_counted, 2)
+    assert_eq(isum.span_exits_counted, 2)
+    assert_eq(isum.cancelled_spans_counted, 1)
+    assert_eq(isum.truncated_attr_events, 1)
+    assert_eq(isum.active_spans_gauge, 0)
+    assert_eq(isum.latency_sample_count, 2)
+
+    // Verify escaping & attribute truncation parity across JSON, Pretty, Logfmt, OTLP, and Slice!
+    let jtxt = json_view.rendered_text()
+    let ptxt = pretty_view.rendered_text()
+    let ltxt = logfmt_view.rendered_text()
+    let otxt = otel_view.all_payloads_joined()
+    let cap = slice_view.last_capsule()
+
+    assert(contains(jtxt, "\"attrs_truncated\":true"))
+    assert(contains(ptxt, "attrs_truncated=true"))
+    assert(contains(ltxt, "attrs_truncated=true"))
+    assert(contains(otxt, "\"droppedAttributesCount\":1"))
+    assert(contains(cap, "\"attrs_truncated\":true"))
+
+    // Escaping check: embedded newline & quotes escaped cleanly across formats.
+    assert(contains(jtxt, "query\\n\\\"escaped\\\"\\\\ok"))
+    assert(contains(ptxt, "msg=\"query\\n\\\"escaped\\\"\\\\ok\""))
+    assert(contains(ltxt, "msg=\"query\\n\\\"escaped\\\"\\\\ok\""))
+    assert(contains(otxt, "\"message\":\"cancelled\""))
+    assert(contains(otxt, "\"code\":2"))
+
+    // Verify OtelSink exported 2 coarse spans (child + root Exit only; Enter deduplicated!) & 1 correlated log.
+    assert_eq(otel_view.exported_spans(), 2)
+    assert_eq(otel_view.exported_logs(), 1)
+    assert_eq(OBS_MAX_RECORD_ATTRS, 8)
+    agg.drop()
+}
+
+@test("KOV-1884: histogram inclusive upper bounds, Counter/Gauge/Histogram snapshots, and deterministic shard merge")
+fn test_histogram_bounds_and_shard_merge() {
+    // 1. Exact inclusive upper-bound classification (<= le[i]) + trailing +Inf bucket.
+    let mut s1 = ShardedHistogram.new(10, "rpc_latency_ns", [10, 50, 100, 500]) catch { assert(false); return }
+    s1.observe(0)    // <= 10 -> b0
+    s1.observe(10)   // == 10 (inclusive!) -> b0
+    s1.observe(11)   // <= 50 -> b1
+    s1.observe(50)   // == 50 (inclusive!) -> b1
+    s1.observe(100)  // == 100 (inclusive!) -> b2
+    s1.observe(500)  // == 500 (inclusive!) -> b3
+    s1.observe(501)  // > 500 -> +Inf (b4)
+    assert_eq(s1.count, 7)
+    assert_eq(s1.bucket_total(), 7)
+    assert_eq(s1.bucket_counts[0], 2)
+    assert_eq(s1.bucket_counts[1], 2)
+    assert_eq(s1.bucket_counts[2], 1)
+    assert_eq(s1.bucket_counts[3], 1)
+    assert_eq(s1.bucket_counts[4], 1)
+
+    // Invalid (non-strictly-increasing) bounds MUST be rejected.
+    assert(ShardedHistogram.new(11, "bad_hist", [10, 10, 100, 500]).is_err())
+
+    // 2. Deterministic shard merge across two workers.
+    let mut s2 = ShardedHistogram.new(10, "rpc_latency_ns", [10, 50, 100, 500]) catch { assert(false); return }
+    s2.observe(5)    // b0
+    s2.observe(1000) // +Inf (b4)
+
+    let merged_hist = merge_map_snapshots(s1.to_snapshot(1000), s2.to_snapshot(2000)) catch { assert(false); return }
+    assert_eq(merged_hist.count, 9)
+    assert_eq(merged_hist.sum, 2177)
+    assert_eq(merged_hist.min_val, 0)
+    assert_eq(merged_hist.max_val, 1000)
+    assert_eq(merged_hist.bucket_counts[0], 3)
+    assert_eq(merged_hist.bucket_counts[1], 2)
+    assert_eq(merged_hist.bucket_counts[2], 1)
+    assert_eq(merged_hist.bucket_counts[3], 1)
+    assert_eq(merged_hist.bucket_counts[4], 2)
+    assert_eq(merged_hist.captured_ns, 2000)
+
+    // Mismatched histogram bounds MUST fail shard merge cleanly.
+    let s_other = ShardedHistogram.new(10, "rpc_latency_ns", [10, 60, 100, 500]) catch { assert(false); return }
+    assert(merge_map_snapshots(s1.to_snapshot(1000), s_other.to_snapshot(2000)).is_err())
+
+    // 3. Counter and Gauge shard merges + bridge from std.obs Counter/Gauge/Histogram!
+    let mut c1 = Counter.create("orders_total") catch { assert(false); return }
+    c1 = c1.add(5) catch { assert(false); return }
+    let mut c2 = Counter.create("orders_total") catch { assert(false); return }
+    c2 = c2.add(7) catch { assert(false); return }
+    let c_shards = [c1.to_map_snapshot(1, 1000), c2.to_map_snapshot(1, 2000)]
+    let c_merged = merge_shard_slice(c_shards[..]) catch { assert(false); return }
+    assert_eq(c_merged.sum, 12)
+    assert_eq(c_merged.captured_ns, 2000)
+
+    let mut g1 = Gauge.create("inflight_jobs") catch { assert(false); return }
+    g1 = g1.set(4)
+    let mut g2 = Gauge.create("inflight_jobs") catch { assert(false); return }
+    g2 = g2.set(9)
+    let g_merged = merge_map_snapshots(g1.to_map_snapshot(2, 1000), g2.to_map_snapshot(2, 2500)) catch { assert(false); return }
+    assert_eq(g_merged.sum, 9) // latest timestamp wins for Gauge
+    assert_eq(g_merged.min_val, 4)
+    assert_eq(g_merged.max_val, 9)
+
+    // Standalone std.obs.Histogram -> ObsMapSnapshot disjoint buckets match exact counts!
+    let mut h = Histogram.with_bounds("req_ms", 10, 50, 100, 500) catch { assert(false); return }
+    h = h.observe(10) catch { assert(false); return }
+    h = h.observe(50) catch { assert(false); return }
+    h = h.observe(600) catch { assert(false); return }
+    let h_snap = h.to_map_snapshot(3, 3000)
+    assert_eq(h_snap.count, 3)
+    assert_eq(h_snap.sum, 660)
+    assert_eq(h_snap.bucket_counts[0], 1)
+    assert_eq(h_snap.bucket_counts[1], 1)
+    assert_eq(h_snap.bucket_counts[2], 0)
+    assert_eq(h_snap.bucket_counts[3], 0)
+    assert_eq(h_snap.bucket_counts[4], 1)
+
+    // 4. Regression: Registry-backed Histograms with >4 bounds and <4 bounds preserve exact totals and increasing bounds!
+    let reg = MetricsRegistry.create()
+    defer reg.destroy()
+    let mut labels = Vec[MetricLabel].new()
+    defer labels.drop()
+
+    let mut five_bounds = Vec[i64].new()
+    defer five_bounds.drop()
+    five_bounds.push(10)
+    five_bounds.push(20)
+    five_bounds.push(30)
+    five_bounds.push(40)
+    five_bounds.push(50)
+    let mut h5 = reg.histogram("lat5_ns", "5-bound hist", mut labels, mut five_bounds) catch { assert(false); return }
+    h5 = h5.observe(5) catch { assert(false); return }
+    h5 = h5.observe(100) catch { assert(false); return }
+    let h5_snap = h5.to_map_snapshot(4, 4000)
+    assert(valid_histogram_bounds(h5_snap.bucket_le))
+    assert_eq(h5_snap.count, 2)
+    let h5_tot = h5_snap.bucket_counts[0] + h5_snap.bucket_counts[1] + h5_snap.bucket_counts[2] +
+        h5_snap.bucket_counts[3] + h5_snap.bucket_counts[4]
+    assert_eq(h5_tot, 2)
+    assert_eq(h5_snap.bucket_counts[0], 1)
+    assert_eq(h5_snap.bucket_counts[4], 1)
+
+    let mut two_bounds = Vec[i64].new()
+    defer two_bounds.drop()
+    two_bounds.push(100)
+    two_bounds.push(200)
+    let mut h2 = reg.histogram("lat2_ns", "2-bound hist", mut labels, mut two_bounds) catch { assert(false); return }
+    h2 = h2.observe(50) catch { assert(false); return }
+    h2 = h2.observe(150) catch { assert(false); return }
+    h2 = h2.observe(300) catch { assert(false); return }
+    let h2_snap = h2.to_map_snapshot(5, 5000)
+    assert(valid_histogram_bounds(h2_snap.bucket_le))
+    assert_eq(h2_snap.count, 3)
+    assert_eq(h2_snap.bucket_counts[0], 1)
+    assert_eq(h2_snap.bucket_counts[1], 1)
+    assert_eq(h2_snap.bucket_counts[2], 0)
+    assert_eq(h2_snap.bucket_counts[3], 0)
+    assert_eq(h2_snap.bucket_counts[4], 1)
+
+    // 5. Regression: EventBatchDedupAggregator MUST NOT count `"cancelled"=false` as a cancelled span!
+    let mut agg_nc = EventBatchDedupAggregator.new("nc_lat_ns", [10, 50, 100, 500]) catch { assert(false); return }
+    let mut rec_nc = ObsEventRecord.span_exit(1, TaskId.root(), 1, 2, 3, 0, "ok_span", 25, 1000)
+        .with_attr_bool("cancelled", false)
+    rec_nc.seq = 1
+    assert(agg_nc.ingest_record(rec_nc))
+    assert_eq(agg_nc.summary().cancelled_spans_counted, 0)
+    agg_nc.drop()
+}

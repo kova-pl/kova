@@ -1,0 +1,1025 @@
+//! Default runtime redaction, sensitive-field scrubbing, nesting depth limits,
+//! and UTF-8-safe payload caps for `std.obs`.
+//!
+//! Runs unconditionally on the default observability path (console, exporter,
+//! capture, and error fallback) with zero dependency on dynamic eBPF probes.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.redaction
+
+import std.bytes.{Bytes}
+import std.obs.causal_graph.{
+    OBS_FLAG_SECRET_SCRUBBED, OBS_MAX_RECORD_ATTRS, ObsAttrValue, ObsEventRecord,
+}
+import std.text.{byte_at, byte_len, byte_slice}
+
+/// Default maximum byte length for a single string attribute or message payload.
+pub const OBS_DEFAULT_MAX_STRING_BYTES: i64 = 512
+
+/// Default maximum allowed key or structured nesting depth before rejection.
+pub const OBS_DEFAULT_MAX_ATTR_DEPTH: i64 = 4
+
+/// Default maximum byte length for error-fallback / serialized report payloads.
+pub const OBS_DEFAULT_MAX_REPORT_BYTES: i64 = 4096
+
+pub const OBS_REDACTED_MARKER: String = "[REDACTED]"
+pub const OBS_REDACTED_UNCLASSIFIED_MARKER: String = "[REDACTED:UNCLASSIFIED]"
+pub const OBS_REJECTED_DEPTH_MARKER: String = "[REJECTED:MAX_DEPTH]"
+pub const OBS_TRUNCATED_SUFFIX: String = "...[TRUNCATED]"
+
+/// Explicit sensitivity classification for structured fields.
+@repr(.u8)
+pub enum FieldClassification {
+    Public,
+    Sensitive,
+    Unclassified,
+}
+
+/// Visible outcome describing how redaction or payload bounds affected a value.
+@repr(.u8)
+pub enum RedactionAction {
+    Kept,
+    RedactedSensitive,
+    RedactedUnclassified,
+    RejectedMaxDepth,
+    TruncatedPayload,
+}
+
+/// Configurable redaction and payload-cap policy (enabled by default).
+pub struct RedactionPolicy {
+    pub enabled: bool,
+    pub max_string_bytes: i64,
+    pub max_attr_depth: i64,
+    pub max_report_bytes: i64,
+    pub conservative_unclassified: bool,
+    pub strict_default_deny: bool,
+    pub redact_secrets: bool,
+    pub redact_pii: bool,
+}
+
+impl RedactionPolicy {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default() -> RedactionPolicy {
+        return RedactionPolicy {
+            enabled: true,
+            max_string_bytes: OBS_DEFAULT_MAX_STRING_BYTES,
+            max_attr_depth: OBS_DEFAULT_MAX_ATTR_DEPTH,
+            max_report_bytes: OBS_DEFAULT_MAX_REPORT_BYTES,
+            conservative_unclassified: true,
+            strict_default_deny: false,
+            redact_secrets: true,
+            redact_pii: true,
+        }
+    }
+
+    /// Strict default-deny policy: every unclassified field outside the explicit
+    /// safe telemetry allowlist is redacted conservatively regardless of value shape.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn strict_conservative() -> RedactionPolicy {
+        return RedactionPolicy {
+            enabled: true,
+            max_string_bytes: OBS_DEFAULT_MAX_STRING_BYTES,
+            max_attr_depth: OBS_DEFAULT_MAX_ATTR_DEPTH,
+            max_report_bytes: OBS_DEFAULT_MAX_REPORT_BYTES,
+            conservative_unclassified: true,
+            strict_default_deny: true,
+            redact_secrets: true,
+            redact_pii: true,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn with_caps(max_string_bytes: i64, max_attr_depth: i64, max_report_bytes: i64) -> RedactionPolicy {
+        let mut p = RedactionPolicy.default()
+        if max_string_bytes > 0 { p.max_string_bytes = max_string_bytes }
+        if max_attr_depth > 0 { p.max_attr_depth = max_attr_depth }
+        if max_report_bytes > 0 { p.max_report_bytes = max_report_bytes }
+        return p
+    }
+}
+
+/// Detailed result of sanitizing a single field or string payload.
+pub struct RedactionOutcome {
+    pub value: String,
+    pub action: RedactionAction,
+    pub redacted: bool,
+    pub truncated: bool,
+    pub rejected: bool,
+}
+
+/// Cumulative counters for redaction, truncation, and depth rejection on a record or payload.
+pub struct RedactionAudit {
+    pub redacted_count: u64,
+    pub unclassified_redacted_count: u64,
+    pub truncated_count: u64,
+    pub depth_rejected_count: u64,
+}
+
+impl RedactionAudit {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn empty() -> RedactionAudit {
+        return RedactionAudit {
+            redacted_count: 0,
+            unclassified_redacted_count: 0,
+            truncated_count: 0,
+            depth_rejected_count: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn merge(self, other: RedactionAudit) -> RedactionAudit {
+        return RedactionAudit {
+            redacted_count: self.redacted_count.wrapping_add(other.redacted_count),
+            unclassified_redacted_count: self.unclassified_redacted_count.wrapping_add(other.unclassified_redacted_count),
+            truncated_count: self.truncated_count.wrapping_add(other.truncated_count),
+            depth_rejected_count: self.depth_rejected_count.wrapping_add(other.depth_rejected_count),
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn had_modification(self) -> bool {
+        return self.redacted_count > 0 || self.truncated_count > 0 || self.depth_rejected_count > 0
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ascii_lower(ch: i64) -> i64 {
+    if ch >= 65 && ch <= 90 { return ch + 32 }
+    return ch
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_ascii_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_ascii_alpha(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_ascii_alnum(ch: i64) -> bool {
+    return is_ascii_alpha(ch) || is_ascii_digit(ch)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_token_char(ch: i64) -> bool {
+    return is_ascii_alnum(ch) || ch == 95 || ch == 45 || ch == 46 || ch == 43 || ch == 47 || ch == 61
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_email_char(ch: i64) -> bool {
+    return is_ascii_alnum(ch) || ch == 46 || ch == 95 || ch == 45 || ch == 43
+}
+
+@no_suspend
+fn contains_ci(haystack: String, needle: String) -> bool {
+    let h_len = byte_len(haystack)
+    let n_len = byte_len(needle)
+    if n_len == 0 { return true }
+    if n_len > h_len { return false }
+    let mut i: i64 = 0
+    while i <= h_len - n_len {
+        let mut j: i64 = 0
+        while j < n_len && ascii_lower(byte_at(haystack, i + j)) == ascii_lower(byte_at(needle, j)) {
+            j += 1
+        }
+        if j == n_len { return true }
+        i += 1
+    }
+    return false
+}
+
+@no_suspend
+fn starts_with_ci(text: String, offset: i64, prefix: String) -> bool {
+    let t_len = byte_len(text)
+    let p_len = byte_len(prefix)
+    if offset < 0 || offset + p_len > t_len { return false }
+    let mut i: i64 = 0
+    while i < p_len {
+        if ascii_lower(byte_at(text, offset + i)) != ascii_lower(byte_at(prefix, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@no_suspend
+fn equals_ci(a: String, b: String) -> bool {
+    let a_len = byte_len(a)
+    if a_len != byte_len(b) { return false }
+    return starts_with_ci(a, 0, b)
+}
+
+/// Returns true if `key` names a sensitive secret, credential, token, or PII field.
+@no_suspend
+pub fn is_sensitive_key(key: String) -> bool {
+    if byte_len(key) == 0 { return false }
+    if contains_ci(key, "password") || contains_ci(key, "passwd") || contains_ci(key, "pwd") { return true }
+    if contains_ci(key, "secret") || contains_ci(key, "token") || contains_ci(key, "api_key") { return true }
+    if contains_ci(key, "apikey") || contains_ci(key, "authorization") || contains_ci(key, "auth_header") { return true }
+    if contains_ci(key, "cookie") || contains_ci(key, "credential") || contains_ci(key, "private_key") { return true }
+    if contains_ci(key, "access_key") || contains_ci(key, "session_id") || contains_ci(key, "jwt") { return true }
+    if contains_ci(key, "bearer") || contains_ci(key, "ssn") || contains_ci(key, "credit_card") { return true }
+    if contains_ci(key, "card_number") || contains_ci(key, "cvv") || contains_ci(key, "email") { return true }
+    if contains_ci(key, "phone") || contains_ci(key, "mobile") || contains_ci(key, "pii") { return true }
+    if equals_ci(key, "auth") || equals_ci(key, "x-api-key") || equals_ci(key, "x-auth") { return true }
+    return false
+}
+
+/// Returns true if `key` belongs to the explicit safe public telemetry allowlist.
+@no_suspend
+pub fn is_known_safe_key(key: String) -> bool {
+    if starts_with_ci(key, 0, "kova.") { return true }
+    if starts_with_ci(key, 0, "service.") { return true }
+    if starts_with_ci(key, 0, "deployment.") { return true }
+    if starts_with_ci(key, 0, "http.") { return true }
+    if starts_with_ci(key, 0, "redaction.") { return true }
+    if equals_ci(key, "trace_id") || equals_ci(key, "span_id") || equals_ci(key, "parent_span_id") { return true }
+    if equals_ci(key, "parent_id") || equals_ci(key, "request_id") || equals_ci(key, "site_id") { return true }
+    if equals_ci(key, "level") || equals_ci(key, "target") || equals_ci(key, "span") { return true }
+    if equals_ci(key, "env") || equals_ci(key, "region") || equals_ci(key, "status") { return true }
+    if equals_ci(key, "error_code") || equals_ci(key, "error_status") || equals_ci(key, "error_message") { return true }
+    if equals_ci(key, "cancelled") || equals_ci(key, "cancel_reason") || equals_ci(key, "attrs_truncated") { return true }
+    return false
+}
+
+/// Measure dotted/bracketed attribute key path nesting depth (e.g. "a.b.c" -> 3).
+@no_suspend
+pub fn key_nesting_depth(key: String) -> i64 {
+    let n = byte_len(key)
+    if n == 0 { return 0 }
+    let mut depth: i64 = 1
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(key, i)
+        if ch == 46 || ch == 91 {
+            depth += 1
+        }
+        i += 1
+    }
+    return depth
+}
+
+/// Measure maximum structured nesting depth (`{`, `[`) inside a string value.
+@no_suspend
+pub fn value_nesting_depth(text: String) -> i64 {
+    let n = byte_len(text)
+    let mut cur: i64 = 0
+    let mut max_d: i64 = 0
+    let mut in_str = false
+    let mut escaped = false
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(text, i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if ch == 92 {
+                escaped = true
+            } else if ch == 34 {
+                in_str = false
+            }
+        } else {
+            if ch == 34 {
+                in_str = true
+            } else if ch == 123 || ch == 91 {
+                cur += 1
+                if cur > max_d { max_d = cur }
+            } else if ch == 125 || ch == 93 {
+                if cur > 0 { cur -= 1 }
+            }
+        }
+        i += 1
+    }
+    return max_d
+}
+
+/// Heuristic for opaque high-entropy secret/token values on unclassified fields.
+@no_suspend
+pub fn looks_like_opaque_secret(text: String) -> bool {
+    let n = byte_len(text)
+    if n < 24 { return false }
+    let mut has_alpha = false
+    let mut has_digit = false
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(text, i)
+        if ch <= 32 { return false }
+        if is_ascii_alpha(ch) { has_alpha = true }
+        if is_ascii_digit(ch) { has_digit = true }
+        if !is_token_char(ch) { return false }
+        i += 1
+    }
+    return has_alpha && has_digit
+}
+
+/// Truncate `text` to at most `max_bytes` on a UTF-8 character boundary and append
+/// `"...[TRUNCATED]"` so truncation is always explicitly visible.
+pub fn truncate_utf8_with_marker(text: String, max_bytes: i64) -> (String, bool) {
+    let n = byte_len(text)
+    if max_bytes <= 0 || n <= max_bytes {
+        return (text, false)
+    }
+    let suffix_len = byte_len(OBS_TRUNCATED_SUFFIX)
+    if max_bytes <= suffix_len {
+        return (OBS_TRUNCATED_SUFFIX, true)
+    }
+    let mut cut = max_bytes - suffix_len
+    while cut > 0 && (byte_at(text, cut) & 192) == 128 {
+        cut -= 1
+    }
+    return (byte_slice(text, 0, cut) + OBS_TRUNCATED_SUFFIX, true)
+}
+
+@no_suspend
+fn match_secret_prefix_end(text: String, pos: i64, n: i64) -> i64 {
+    let matched_prefix = starts_with_ci(text, pos, "sk_live_") ||
+        starts_with_ci(text, pos, "sk_test_") ||
+        starts_with_ci(text, pos, "pk_live_") ||
+        starts_with_ci(text, pos, "ghp_") ||
+        starts_with_ci(text, pos, "gho_") ||
+        starts_with_ci(text, pos, "akia") ||
+        starts_with_ci(text, pos, "eyj")
+    if !matched_prefix { return -1 }
+    let mut end = pos
+    let mut dots: i64 = 0
+    while end < n && is_token_char(byte_at(text, end)) {
+        if byte_at(text, end) == 46 { dots += 1 }
+        end += 1
+    }
+    if starts_with_ci(text, pos, "eyj") {
+        if dots < 2 || end - pos < 16 { return -1 }
+    } else if end - pos < 10 {
+        return -1
+    }
+    return end
+}
+
+@no_suspend
+fn match_bearer_end(text: String, pos: i64, n: i64) -> i64 {
+    let mut p_len: i64 = 0
+    if starts_with_ci(text, pos, "bearer ") {
+        p_len = 7
+    } else if starts_with_ci(text, pos, "basic ") {
+        p_len = 6
+    } else {
+        return -1
+    }
+    let mut end = pos + p_len
+    while end < n && byte_at(text, end) == 32 { end += 1 }
+    let tok_start = end
+    while end < n && is_token_char(byte_at(text, end)) {
+        end += 1
+    }
+    if end - tok_start < 4 { return -1 }
+    return end
+}
+
+@no_suspend
+fn match_kv_secret_end(text: String, pos: i64, n: i64) -> (i64, i64) {
+    // Match inline key=val or key:val where key is password/passwd/secret/token/api_key/apikey/authorization.
+    let mut key_len: i64 = 0
+    if starts_with_ci(text, pos, "password") { key_len = 8 }
+    else if starts_with_ci(text, pos, "passwd") { key_len = 6 }
+    else if starts_with_ci(text, pos, "api_key") { key_len = 7 }
+    else if starts_with_ci(text, pos, "apikey") { key_len = 6 }
+    else if starts_with_ci(text, pos, "secret") { key_len = 6 }
+    else if starts_with_ci(text, pos, "token") { key_len = 5 }
+    else if starts_with_ci(text, pos, "authorization") { key_len = 13 }
+    else { return (-1, -1) }
+
+    // Ensure word boundary before key (start of string or non-alnum).
+    if pos > 0 && is_ascii_alnum(byte_at(text, pos - 1)) {
+        return (-1, -1)
+    }
+
+    let mut cur = pos + key_len
+    // Allow optional closing quote if inside JSON like "api_key":"val".
+    let quoted_key = cur < n && byte_at(text, cur) == 34
+    if quoted_key { cur += 1 }
+    while cur < n && byte_at(text, cur) == 32 { cur += 1 }
+    if cur >= n { return (-1, -1) }
+    let sep = byte_at(text, cur)
+    if sep != 61 && sep != 58 { return (-1, -1) }
+    cur += 1
+    while cur < n && byte_at(text, cur) == 32 { cur += 1 }
+    if cur >= n { return (-1, -1) }
+
+    if byte_at(text, cur) == 34 {
+        let val_start = cur + 1
+        let mut end = val_start
+        while end < n {
+            let ch = byte_at(text, end)
+            if ch == 92 && end + 1 < n {
+                end += 2
+            } else if ch == 34 {
+                break
+            } else {
+                end += 1
+            }
+        }
+        if end > val_start {
+            return (val_start, end)
+        }
+        return (-1, -1)
+    }
+
+    let val_start = cur
+    if starts_with_ci(text, cur, "[redacted") || starts_with_ci(text, cur, "[rejected:") {
+        return (-1, -1)
+    }
+    let bearer_end = match_bearer_end(text, cur, n)
+    if bearer_end > cur {
+        return (val_start, bearer_end)
+    }
+    let mut end = val_start
+    while end < n {
+        let ch = byte_at(text, end)
+        if ch <= 32 || ch == 44 || ch == 59 || ch == 125 || ch == 93 || ch == 34 || ch == 39 {
+            break
+        }
+        end += 1
+    }
+    if end > val_start {
+        return (val_start, end)
+    }
+    return (-1, -1)
+}
+
+@no_suspend
+fn match_ssn_end(text: String, pos: i64, n: i64) -> i64 {
+    if pos + 11 > n { return -1 }
+    if pos > 0 && is_ascii_digit(byte_at(text, pos - 1)) { return -1 }
+    if pos + 11 < n && is_ascii_digit(byte_at(text, pos + 11)) { return -1 }
+    if byte_at(text, pos + 3) != 45 || byte_at(text, pos + 6) != 45 { return -1 }
+    let mut i: i64 = 0
+    while i < 11 {
+        if i != 3 && i != 6 && !is_ascii_digit(byte_at(text, pos + i)) {
+            return -1
+        }
+        i += 1
+    }
+    return pos + 11
+}
+
+@no_suspend
+fn match_email_end(text: String, pos: i64, n: i64) -> i64 {
+    if pos > 0 && is_email_char(byte_at(text, pos - 1)) { return -1 }
+    let mut cur = pos
+    while cur < n && is_email_char(byte_at(text, cur)) { cur += 1 }
+    if cur == pos || cur >= n || byte_at(text, cur) != 64 { return -1 }
+    let at_pos = cur
+    cur += 1
+    let mut has_dot = false
+    let mut after_dot: i64 = 0
+    while cur < n && (is_ascii_alnum(byte_at(text, cur)) || byte_at(text, cur) == 46 || byte_at(text, cur) == 45) {
+        if byte_at(text, cur) == 46 {
+            has_dot = true
+            after_dot = 0
+        } else if has_dot {
+            after_dot += 1
+        }
+        cur += 1
+    }
+    if cur <= at_pos + 2 || !has_dot || after_dot < 2 { return -1 }
+    return cur
+}
+
+@no_suspend
+fn match_card_digits_end(text: String, pos: i64, n: i64) -> i64 {
+    if !is_ascii_digit(byte_at(text, pos)) { return -1 }
+    if pos > 0 && is_ascii_digit(byte_at(text, pos - 1)) { return -1 }
+    let mut cur = pos
+    let mut digits: i64 = 0
+    let mut seps: i64 = 0
+    while cur < n {
+        let ch = byte_at(text, cur)
+        if is_ascii_digit(ch) {
+            digits += 1
+            cur += 1
+        } else if (ch == 45 || ch == 32) && cur + 1 < n && is_ascii_digit(byte_at(text, cur + 1)) {
+            seps += 1
+            cur += 1
+        } else {
+            break
+        }
+    }
+    // Require grouped 13..19 digits (at least 2 separators like 4111-1111-1111-1111)
+    // so ordinary timestamps or 16-digit nanosecond counters are never misclassified as PANs.
+    if digits >= 13 && digits <= 19 && seps >= 2 {
+        return cur
+    }
+    return -1
+}
+
+/// Fast zero-alloc scan checking whether `text` contains any secret/PII pattern to scrub.
+@no_suspend
+fn has_text_pattern_match(text: String, policy: RedactionPolicy) -> bool {
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        if policy.redact_secrets {
+            if match_bearer_end(text, i, n) > i { return true }
+            if match_secret_prefix_end(text, i, n) > i { return true }
+            let (kv_val_start, kv_val_end) = match_kv_secret_end(text, i, n)
+            if kv_val_start > i && kv_val_end > kv_val_start { return true }
+        }
+        if policy.redact_pii {
+            if match_ssn_end(text, i, n) > i { return true }
+            if match_email_end(text, i, n) > i { return true }
+            if match_card_digits_end(text, i, n) > i { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Scan free-form text and replace embedded secrets and PII patterns with `[REDACTED]`.
+pub fn scrub_text_patterns(text: String, policy: RedactionPolicy) -> (String, bool) {
+    if !policy.enabled || (!policy.redact_secrets && !policy.redact_pii) {
+        return (text, false)
+    }
+    let n = byte_len(text)
+    if n == 0 || !has_text_pattern_match(text, policy) {
+        return (text, false)
+    }
+
+    let mut buf = Bytes.new()
+    defer buf.drop()
+    let mut changed = false
+    let mut i: i64 = 0
+    while i < n {
+        if policy.redact_secrets {
+            let bearer_end = match_bearer_end(text, i, n)
+            if bearer_end > i {
+                let _ = buf.append_str(OBS_REDACTED_MARKER)
+                changed = true
+                i = bearer_end
+                continue
+            }
+            let pref_end = match_secret_prefix_end(text, i, n)
+            if pref_end > i {
+                let _ = buf.append_str(OBS_REDACTED_MARKER)
+                changed = true
+                i = pref_end
+                continue
+            }
+            let (kv_val_start, kv_val_end) = match_kv_secret_end(text, i, n)
+            if kv_val_start > i && kv_val_end > kv_val_start {
+                let mut k = i
+                while k < kv_val_start {
+                    let _ = buf.push_byte(builtin.truncate[u8](byte_at(text, k)))
+                    k += 1
+                }
+                let _ = buf.append_str(OBS_REDACTED_MARKER)
+                changed = true
+                i = kv_val_end
+                continue
+            }
+        }
+        if policy.redact_pii {
+            let ssn_end = match_ssn_end(text, i, n)
+            if ssn_end > i {
+                let _ = buf.append_str(OBS_REDACTED_MARKER)
+                changed = true
+                i = ssn_end
+                continue
+            }
+            let email_end = match_email_end(text, i, n)
+            if email_end > i {
+                let _ = buf.append_str(OBS_REDACTED_MARKER)
+                changed = true
+                i = email_end
+                continue
+            }
+            let card_end = match_card_digits_end(text, i, n)
+            if card_end > i {
+                let _ = buf.append_str(OBS_REDACTED_MARKER)
+                changed = true
+                i = card_end
+                continue
+            }
+        }
+        let _ = buf.push_byte(builtin.truncate[u8](byte_at(text, i)))
+        i += 1
+    }
+    if !changed {
+        return (text, false)
+    }
+    let out = match buf.to_str() {
+        Ok(s) => s,
+        Err(_) => OBS_REDACTED_MARKER,
+    }
+    return (out, true)
+}
+
+/// Sanitize an explicitly classified field (`Public`, `Sensitive`, or `Unclassified`).
+pub fn sanitize_classified_value(
+    key: String,
+    value: String,
+    cls: FieldClassification,
+    policy: RedactionPolicy,
+) -> RedactionOutcome {
+    if !policy.enabled {
+        return RedactionOutcome {
+            value: value,
+            action: RedactionAction.Kept,
+            redacted: false,
+            truncated: false,
+            rejected: false,
+        }
+    }
+    match cls {
+        FieldClassification.Sensitive => {
+            return RedactionOutcome {
+                value: OBS_REDACTED_MARKER,
+                action: RedactionAction.RedactedSensitive,
+                redacted: true,
+                truncated: false,
+                rejected: false,
+            }
+        },
+        FieldClassification.Unclassified => {
+            if policy.conservative_unclassified {
+                return RedactionOutcome {
+                    value: OBS_REDACTED_UNCLASSIFIED_MARKER,
+                    action: RedactionAction.RedactedUnclassified,
+                    redacted: true,
+                    truncated: false,
+                    rejected: false,
+                }
+            }
+        },
+        FieldClassification.Public => {},
+    }
+    return sanitize_attr_inner(key, value, policy, true)
+}
+
+fn sanitize_attr_inner(
+    key: String,
+    value: String,
+    policy: RedactionPolicy,
+    explicitly_public: bool,
+) -> RedactionOutcome {
+    if !policy.enabled {
+        return RedactionOutcome {
+            value: value,
+            action: RedactionAction.Kept,
+            redacted: false,
+            truncated: false,
+            rejected: false,
+        }
+    }
+
+    // 1. Sensitive key name ALWAYS redacted, even if caller tagged it Public.
+    if is_sensitive_key(key) {
+        return RedactionOutcome {
+            value: OBS_REDACTED_MARKER,
+            action: RedactionAction.RedactedSensitive,
+            redacted: true,
+            truncated: false,
+            rejected: false,
+        }
+    }
+
+    // 2. Enforce nesting depth limits on key paths and structured values.
+    if policy.max_attr_depth > 0 {
+        if key_nesting_depth(key) > policy.max_attr_depth || value_nesting_depth(value) > policy.max_attr_depth {
+            return RedactionOutcome {
+                value: OBS_REJECTED_DEPTH_MARKER,
+                action: RedactionAction.RejectedMaxDepth,
+                redacted: false,
+                truncated: false,
+                rejected: true,
+            }
+        }
+    }
+
+    // 3. Unclassified fields take conservative path:
+    //    - In strict_default_deny mode, any key outside safe allowlist is redacted.
+    //    - In default mode, any non-allowlisted key carrying an opaque token/high-entropy value is conservatively redacted.
+    if !explicitly_public && !is_known_safe_key(key) {
+        if policy.strict_default_deny {
+            return RedactionOutcome {
+                value: OBS_REDACTED_UNCLASSIFIED_MARKER,
+                action: RedactionAction.RedactedUnclassified,
+                redacted: true,
+                truncated: false,
+                rejected: false,
+            }
+        }
+        if policy.conservative_unclassified && looks_like_opaque_secret(value) {
+            return RedactionOutcome {
+                value: OBS_REDACTED_UNCLASSIFIED_MARKER,
+                action: RedactionAction.RedactedUnclassified,
+                redacted: true,
+                truncated: false,
+                rejected: false,
+            }
+        }
+    }
+
+    // 4. Scrub embedded secrets & PII patterns inside string values.
+    let (scrubbed, did_redact) = scrub_text_patterns(value, policy)
+
+    // 5. Enforce UTF-8-safe string payload cap with explicit truncation marker.
+    let (capped, did_trunc) = truncate_utf8_with_marker(scrubbed, policy.max_string_bytes)
+    let action = if did_redact {
+        RedactionAction.RedactedSensitive
+    } else if did_trunc {
+        RedactionAction.TruncatedPayload
+    } else {
+        RedactionAction.Kept
+    }
+    return RedactionOutcome {
+        value: capped,
+        action: action,
+        redacted: did_redact,
+        truncated: did_trunc,
+        rejected: false,
+    }
+}
+
+/// Sanitize an untyped attribute key/value pair under `policy`.
+pub fn sanitize_attr(key: String, value: String, policy: RedactionPolicy) -> RedactionOutcome {
+    return sanitize_attr_inner(key, value, policy, false)
+}
+
+/// Sanitize a free-form message or detail string (pattern scrubbing + depth cap + payload cap).
+pub fn sanitize_message(text: String, policy: RedactionPolicy) -> RedactionOutcome {
+    if !policy.enabled {
+        return RedactionOutcome {
+            value: text,
+            action: RedactionAction.Kept,
+            redacted: false,
+            truncated: false,
+            rejected: false,
+        }
+    }
+    if policy.max_attr_depth > 0 && value_nesting_depth(text) > policy.max_attr_depth {
+        return RedactionOutcome {
+            value: OBS_REJECTED_DEPTH_MARKER,
+            action: RedactionAction.RejectedMaxDepth,
+            redacted: false,
+            truncated: false,
+            rejected: true,
+        }
+    }
+    let (scrubbed, did_redact) = scrub_text_patterns(text, policy)
+    let (capped, did_trunc) = truncate_utf8_with_marker(scrubbed, policy.max_string_bytes)
+    let action = if did_redact {
+        RedactionAction.RedactedSensitive
+    } else if did_trunc {
+        RedactionAction.TruncatedPayload
+    } else {
+        RedactionAction.Kept
+    }
+    return RedactionOutcome {
+        value: capped,
+        action: action,
+        redacted: did_redact,
+        truncated: did_trunc,
+        rejected: false,
+    }
+}
+
+@no_suspend
+fn find_json_string_end(text: String, quote_start: i64, n: i64) -> i64 {
+    if quote_start < 0 || quote_start >= n || byte_at(text, quote_start) != 34 {
+        return -1
+    }
+    let mut i = quote_start + 1
+    while i < n {
+        let ch = byte_at(text, i)
+        if ch == 92 && i + 1 < n {
+            i += 2
+        } else if ch == 34 {
+            return i
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn append_json_escaped(mut buf: Bytes, text: String) -> void {
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(text, i)
+        if ch == 34 {
+            let _ = buf.append_str("\\\"")
+        } else if ch == 92 {
+            let _ = buf.append_str("\\\\")
+        } else if ch == 10 {
+            let _ = buf.append_str("\\n")
+        } else if ch == 13 {
+            let _ = buf.append_str("\\r")
+        } else if ch == 9 {
+            let _ = buf.append_str("\\t")
+        } else {
+            let _ = buf.push_byte(builtin.truncate[u8](ch))
+        }
+        i += 1
+    }
+}
+
+/// Sanitize structured JSON `{"key":"<k>","value":"<v>"...}` field entries inside
+/// serialized error reports (e.g. `Report.format_json()`) through `sanitize_attr`.
+fn scrub_report_json_fields(payload: String, policy: RedactionPolicy) -> (String, RedactionAudit) {
+    let mut audit = RedactionAudit.empty()
+    let n = byte_len(payload)
+    if n == 0 { return (payload, audit) }
+
+    let key_pat = "\"key\":\""
+    let val_pat = ",\"value\":\""
+    let kp_len = byte_len(key_pat)
+    let vp_len = byte_len(val_pat)
+
+    // Fast zero-alloc check: only rebuild if at least one structured field entry modifies its value.
+    let mut any_change = false
+    let mut scan: i64 = 0
+    while scan + kp_len < n {
+        if starts_with_ci(payload, scan, key_pat) {
+            let k_start = scan + kp_len
+            let k_end = find_json_string_end(payload, k_start - 1, n)
+            if k_end > k_start && starts_with_ci(payload, k_end + 1, val_pat) {
+                let v_start = k_end + 1 + vp_len
+                let v_end = find_json_string_end(payload, v_start - 1, n)
+                if v_end >= v_start {
+                    let k = byte_slice(payload, k_start, k_end)
+                    let v = byte_slice(payload, v_start, v_end)
+                    let out = sanitize_attr(k, v, policy)
+                    if out.redacted || out.truncated || out.rejected || out.value != v {
+                        any_change = true
+                        break
+                    }
+                    scan = v_end + 1
+                    continue
+                }
+            }
+        }
+        scan += 1
+    }
+    if !any_change {
+        return (payload, audit)
+    }
+
+    let mut buf = Bytes.new()
+    defer buf.drop()
+    let mut i: i64 = 0
+    while i < n {
+        if i + kp_len < n && starts_with_ci(payload, i, key_pat) {
+            let k_start = i + kp_len
+            let k_end = find_json_string_end(payload, k_start - 1, n)
+            if k_end > k_start && starts_with_ci(payload, k_end + 1, val_pat) {
+                let v_start = k_end + 1 + vp_len
+                let v_end = find_json_string_end(payload, v_start - 1, n)
+                if v_end >= v_start {
+                    let k = byte_slice(payload, k_start, k_end)
+                    let v = byte_slice(payload, v_start, v_end)
+                    let out = sanitize_attr(k, v, policy)
+                    if out.redacted {
+                        audit.redacted_count = audit.redacted_count.wrapping_add(1)
+                        match out.action {
+                            RedactionAction.RedactedUnclassified => {
+                                audit.unclassified_redacted_count = audit.unclassified_redacted_count.wrapping_add(1)
+                            },
+                            _ => {},
+                        }
+                    }
+                    if out.truncated { audit.truncated_count = audit.truncated_count.wrapping_add(1) }
+                    if out.rejected { audit.depth_rejected_count = audit.depth_rejected_count.wrapping_add(1) }
+                    let _ = buf.append_str(byte_slice(payload, i, v_start))
+                    if out.redacted || out.truncated || out.rejected || out.value != v {
+                        append_json_escaped(mut buf, out.value)
+                    } else {
+                        let _ = buf.append_str(v)
+                    }
+                    let _ = buf.push_byte(builtin.truncate[u8](34))
+                    i = v_end + 1
+                    continue
+                }
+            }
+        }
+        let _ = buf.push_byte(builtin.truncate[u8](byte_at(payload, i)))
+        i += 1
+    }
+    let out_str = match buf.to_str() {
+        Ok(s) => s,
+        Err(_) => OBS_REDACTED_MARKER,
+    }
+    return (out_str, audit)
+}
+
+/// Sanitize a complete serialized error/capture JSON report payload under `policy`.
+pub fn sanitize_report_payload(payload: String, policy: RedactionPolicy) -> (String, RedactionAudit) {
+    let mut audit = RedactionAudit.empty()
+    if !policy.enabled {
+        return (payload, audit)
+    }
+    let (fields_scrubbed, field_audit) = scrub_report_json_fields(payload, policy)
+    audit = audit.merge(field_audit)
+    let (scrubbed, did_redact) = scrub_text_patterns(fields_scrubbed, policy)
+    if did_redact {
+        audit.redacted_count = audit.redacted_count.wrapping_add(1)
+    }
+    let (capped, did_trunc) = truncate_utf8_with_marker(scrubbed, policy.max_report_bytes)
+    if did_trunc {
+        audit.truncated_count = audit.truncated_count.wrapping_add(1)
+    }
+    return (capped, audit)
+}
+
+/// Sanitize all string fields (`label`, `detail`, and inline `attrs`) of an `ObsEventRecord`.
+pub fn sanitize_event_record(record: ObsEventRecord, policy: RedactionPolicy) -> (ObsEventRecord, RedactionAudit) {
+    let mut audit = RedactionAudit.empty()
+    if !policy.enabled {
+        return (record, audit)
+    }
+    let mut rec = record
+
+    if byte_len(rec.label) > 0 {
+        let out_lbl = sanitize_message(rec.label, policy)
+        rec.label = out_lbl.value
+        if out_lbl.redacted { audit.redacted_count = audit.redacted_count.wrapping_add(1) }
+        if out_lbl.truncated { audit.truncated_count = audit.truncated_count.wrapping_add(1) }
+        if out_lbl.rejected { audit.depth_rejected_count = audit.depth_rejected_count.wrapping_add(1) }
+    }
+    if byte_len(rec.detail) > 0 {
+        let out_det = sanitize_message(rec.detail, policy)
+        rec.detail = out_det.value
+        if out_det.redacted { audit.redacted_count = audit.redacted_count.wrapping_add(1) }
+        if out_det.truncated { audit.truncated_count = audit.truncated_count.wrapping_add(1) }
+        if out_det.rejected { audit.depth_rejected_count = audit.depth_rejected_count.wrapping_add(1) }
+    }
+
+    let count = builtin.to[i64](rec.attr_count)
+    let mut i: i64 = 0
+    while i < count && i < OBS_MAX_RECORD_ATTRS {
+        let key = rec.attrs[i].key
+        if is_sensitive_key(key) {
+            rec.attrs[i].value = ObsAttrValue.Text(OBS_REDACTED_MARKER)
+            audit.redacted_count = audit.redacted_count.wrapping_add(1)
+        } else if policy.max_attr_depth > 0 && key_nesting_depth(key) > policy.max_attr_depth {
+            rec.attrs[i].value = ObsAttrValue.Text(OBS_REJECTED_DEPTH_MARKER)
+            audit.depth_rejected_count = audit.depth_rejected_count.wrapping_add(1)
+        } else {
+            match rec.attrs[i].value {
+                ObsAttrValue.Text(text) => {
+                    let out = sanitize_attr(key, text, policy)
+                    rec.attrs[i].value = ObsAttrValue.Text(out.value)
+                    if out.redacted {
+                        audit.redacted_count = audit.redacted_count.wrapping_add(1)
+                        match out.action {
+                            RedactionAction.RedactedUnclassified => {
+                                audit.unclassified_redacted_count = audit.unclassified_redacted_count.wrapping_add(1)
+                            },
+                            _ => {},
+                        }
+                    }
+                    if out.truncated { audit.truncated_count = audit.truncated_count.wrapping_add(1) }
+                    if out.rejected { audit.depth_rejected_count = audit.depth_rejected_count.wrapping_add(1) }
+                },
+                _ => {
+                    if policy.strict_default_deny && !is_known_safe_key(key) {
+                        rec.attrs[i].value = ObsAttrValue.Text(OBS_REDACTED_UNCLASSIFIED_MARKER)
+                        audit.redacted_count = audit.redacted_count.wrapping_add(1)
+                        audit.unclassified_redacted_count = audit.unclassified_redacted_count.wrapping_add(1)
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+
+    rec.flags = rec.flags | OBS_FLAG_SECRET_SCRUBBED
+    return (rec, audit)
+}

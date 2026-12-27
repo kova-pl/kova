@@ -1490,6 +1490,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_fixed_int_semantics
         kova_sim_bounded_conc_cancel_unit
         kova_kov1794_const_match
+        kova_kov2035_numeric_typing
         kova_kov1796_sync_hof_recursion
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
@@ -1573,6 +1574,14 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_os_crypto_tests
         kova_rt_os_crypto_prod_tests
         kova_rt_obs_stub_tests
+        kova_obs_causal_identity_test
+        kova_obs_control_plane_test
+        kova_obs_event_ring_test
+        kova_obs_watch_capture_test
+        kova_obs_why_diff_evidence_test
+        kova_obs_why_diff_cli_tests
+        kova_obs_cost_comparison_harness
+        kova_obs_export_lifecycle_and_redaction
         kova_m23_task_arena_tests
         kova_cross_manager_transfer_cancel
         kova_verify_z3_tests
@@ -1593,6 +1602,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
         kova_kov1923_small_domain_enum
+        kova_emit_analysis_closures_and_filter
+        kova_fact_wire_find_item
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
