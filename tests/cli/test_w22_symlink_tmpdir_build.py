@@ -27,8 +27,22 @@ class SymlinkTmpdirBuildTest(unittest.TestCase):
             sym_tmp.symlink_to(real_tmp)
 
             proj = work / "proj"
-            (proj / "src").mkdir(parents=True)
-            (proj / "csrc").mkdir(parents=True)
+            proj.mkdir(parents=True)
+            env = os.environ.copy()
+            env["TMPDIR"] = str(sym_tmp)
+            env["KOVA_NO_CACHE"] = "1"
+
+            init = subprocess.run(
+                [str(COMPILER), "init", str(proj)],
+                cwd=work,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
+            )
+            self.assertEqual(init.returncode, 0, f"{init.stdout}\n{init.stderr}")
+
+            (proj / "csrc").mkdir(parents=True, exist_ok=True)
             (proj / "csrc" / "helper.c").write_text(
                 "long long helper_add(long long a, long long b) { return a + b; }\n",
                 encoding="utf-8",
@@ -38,22 +52,15 @@ class SymlinkTmpdirBuildTest(unittest.TestCase):
                 "fn main() -> i64 { return if helper_add(20, 22) == 42 { 0 } else { 1 } }\n",
                 encoding="utf-8",
             )
-            (proj / "mod.kova").write_text(
-                'package = "sym_tmp_demo"\n'
-                'version = "0.1.0"\n'
-                'entry = "src/main.kova"\n',
-                encoding="utf-8",
-            )
             (proj / "build.kova").write_text(
-                "fn build(mut b: Build) {\n"
-                '    b.add_c_source_files(["csrc/helper.c"])\n'
+                "pub fn build(mut b: Build) -> void {\n"
+                '    let app = b.add_exe("sym_tmp_demo", b.path("src/main.kova"))\n'
+                '    app.add_c_source_files([b.path("csrc/helper.c")], [])\n'
+                '    b.install_artifact(app)\n'
                 "}\n",
                 encoding="utf-8",
             )
 
-            env = os.environ.copy()
-            env["TMPDIR"] = str(sym_tmp)
-            env["KOVA_NO_CACHE"] = "1"
             proc = subprocess.run(
                 [str(COMPILER), "build"],
                 cwd=proj,
@@ -63,6 +70,12 @@ class SymlinkTmpdirBuildTest(unittest.TestCase):
                 timeout=180,
             )
             self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
+
+            built = proj / "kova-out" / "bin" / f"sym_tmp_demo{EXE}"
+            self.assertTrue(built.is_file(), f"expected built binary at {built}")
+            run_bin = subprocess.run([str(built)], cwd=proj, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run_bin.returncode, 0, f"{run_bin.stdout}\n{run_bin.stderr}")
+
             leftovers = list(real_tmp.iterdir())
             self.assertEqual(leftovers, [], f"scratch temp entries leaked under symlink TMPDIR: {leftovers}")
 
