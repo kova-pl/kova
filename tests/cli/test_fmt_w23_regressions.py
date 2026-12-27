@@ -133,6 +133,93 @@ class FmtW23Regressions(unittest.TestCase):
         self.assertEqual(first, expected)
         self.assertEqual(_format_stdin(first), expected)
 
+    def test_multiline_string_comment_like_closing_line_not_stolen_by_imports(self):
+        cases = [
+            (
+                "line_comment_prefix",
+                (
+                    "package main\n"
+                    "\n"
+                    'const S: String = """\n'
+                    '// closing line """\n'
+                    "import std.text\n"
+                    "import std.io\n"
+                ),
+                (
+                    "package main\n"
+                    "\n"
+                    'const S: String = """\n'
+                    '// closing line """\n'
+                    "import std.io\n"
+                    "import std.text\n"
+                ),
+            ),
+            (
+                "block_comment_prefix",
+                (
+                    "package main\n"
+                    "\n"
+                    'const S: String = """\n'
+                    '/* closing line """\n'
+                    "import std.text\n"
+                    "import std.io\n"
+                ),
+                (
+                    "package main\n"
+                    "\n"
+                    'const S: String = """\n'
+                    '/* closing line """\n'
+                    "import std.io\n"
+                    "import std.text\n"
+                ),
+            ),
+            (
+                "line_comment_prefix_then_multiline_block_comment",
+                (
+                    "package main\n"
+                    "\n"
+                    'const S: String = """\n'
+                    '// closing """ /*\n'
+                    "trailing comment\n"
+                    "*/\n"
+                    "import std.text\n"
+                    "import std.io\n"
+                ),
+                (
+                    "package main\n"
+                    "\n"
+                    'const S: String = """\n'
+                    '// closing """ /*\n'
+                    "trailing comment\n"
+                    "*/\n"
+                    "import std.io\n"
+                    "import std.text\n"
+                ),
+            ),
+        ]
+        for name, source, expected in cases:
+            with self.subTest(case=name):
+                first = _format_stdin(source)
+                self.assertEqual(first, expected)
+                self.assertEqual(_format_stdin(first), expected)
+
+                with tempfile.TemporaryDirectory(prefix=f"kova-fmt-ml-{name}-") as tmp:
+                    src_path = Path(tmp) / "main.kova"
+                    src_path.write_text(first, encoding="utf-8")
+                    check = subprocess.run(
+                        [str(COMPILER), "check", "--format=json", str(src_path)],
+                        capture_output=True,
+                        check=False,
+                        timeout=60,
+                    )
+                    self.assertEqual(
+                        check.returncode,
+                        0,
+                        f"kova check failed after fmt ({name}): {check.stdout.decode('utf-8', errors='replace')} {check.stderr.decode('utf-8', errors='replace')}",
+                    )
+                    payload = json.loads(check.stdout.decode("utf-8"))
+                    self.assertEqual(payload.get("diagnostics", []), [])
+
     def test_template_nesting_depth_limit(self):
         def _nested_template(depth: int) -> str:
             expr = 'f"{' * depth + "1" + '}"' * depth
