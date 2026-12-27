@@ -241,9 +241,78 @@ fn obs_test_slice_edges_and_scale() {
     assert_eq(s_scale.edges.len(), 512)
     assert_eq(s_scale.correlated.len(), 2303)
 }
+fn obs_test_slice_edge_limit_and_preservation() {
+    // (1) task_handoff exceeding 1024 must cap at 1024, downgrade OBS_OK -> OBS_PARTIAL,
+    // append causal_edge_limit, and still run the 1ms correlated scan.
+    let mut ev_handoff = obs_empty_evidence("b")
+    ev_handoff.start = 0; ev_handoff.end = 1000000000
+    for i in 0..1030 {
+        let t = builtin.lossy_to[u64](1000000 + i * 100)
+        ev_handoff.events.push(ObsEvent {
+            time: t, entity: builtin.lossy_to[u64](10 + i), tag: 7, generation: 1,
+            site: 1, worker: 0, kind: 256, flags: 0,
+            peer: builtin.lossy_to[u64](5000 + i), peer_generation: 1, interval: 0,
+        })
+    }
+    // Unproved event within 1ms of tag=7 events must still be correlated.
+    ev_handoff.events.push(ObsEvent {
+        time: 1000050, entity: 99999, tag: 99, generation: 1,
+        site: 2, worker: 1, kind: 10, flags: 0, peer: 0, peer_generation: 0, interval: 0,
+    })
+    let s_handoff = obs_slice(mut ev_handoff, OBS_OK, 1, 7, 0, "")
+    assert_eq(s_handoff.edges.len(), 1024)
+    assert_eq(s_handoff.envelope.status, OBS_PARTIAL)
+    assert_msg(contains(s_handoff.envelope.missing, "\"causal_edge_limit\""), "handoff cap records causal_edge_limit")
+    assert_msg(s_handoff.correlated.len() >= 1, "handoff cap still runs correlated scan")
+
+    // (2) io_token_match exceeding 1024 preserves upstream missing reasons and caps at 1024.
+    let mut ev_io = obs_empty_evidence("b")
+    ev_io.start = 0; ev_io.end = 1000000000
+    ev_io.event_history_missing = true
+    for i in 0..1026 {
+        let t = builtin.lossy_to[u64](2000000 + i * 100)
+        let tok = builtin.lossy_to[u64](10000 + i)
+        ev_io.events.push(ObsEvent { time: t, entity: 1, tag: 7, generation: 1, site: 1, worker: 0, kind: 262, flags: 0, peer: tok, peer_generation: 1, interval: 0 })
+        ev_io.events.push(ObsEvent { time: t + 10, entity: 2, tag: 7, generation: 1, site: 1, worker: 0, kind: 263, flags: 0, peer: tok, peer_generation: 1, interval: 0 })
+    }
+    let s_io = obs_slice(mut ev_io, OBS_OK, 1, 7, 0, "upstream_gap")
+    assert_eq(s_io.edges.len(), 1024)
+    assert_eq(s_io.envelope.status, OBS_PARTIAL)
+    assert_msg(contains(s_io.envelope.missing, "\"upstream_gap\""), "io cap preserves caller missing")
+    assert_msg(contains(s_io.envelope.missing, "\"event_history\""), "io cap preserves evidence missing")
+    assert_msg(contains(s_io.envelope.missing, "\"causal_edge_limit\""), "io cap appends causal_edge_limit")
+
+    // (3) lock_overlap exceeding 1024 preserves non-OK upstream status and still correlates unproved events.
+    let mut ev_lock = obs_empty_evidence("b")
+    ev_lock.start = 0; ev_lock.end = 1000000000
+    // 32 holds x 33 waits on lock 77 = 1056 overlaps (> 1024)
+    for h in 0..32 {
+        let ent = builtin.lossy_to[u64](100 + h)
+        let iv = builtin.lossy_to[u64](1 + h)
+        ev_lock.events.push(ObsEvent { time: 1000, entity: ent, tag: 7, generation: 1, site: 1, worker: 0, kind: 258, flags: 0, peer: 77, peer_generation: 1, interval: iv })
+        ev_lock.events.push(ObsEvent { time: 5000, entity: ent, tag: 7, generation: 1, site: 1, worker: 0, kind: 259, flags: 0, peer: 77, peer_generation: 1, interval: iv })
+    }
+    for w in 0..33 {
+        let ent = builtin.lossy_to[u64](500 + w)
+        let iv = builtin.lossy_to[u64](100 + w)
+        ev_lock.events.push(ObsEvent { time: 2000, entity: ent, tag: 7, generation: 1, site: 2, worker: 1, kind: 260, flags: 0, peer: 77, peer_generation: 1, interval: iv })
+        ev_lock.events.push(ObsEvent { time: 4000, entity: ent, tag: 7, generation: 1, site: 2, worker: 1, kind: 261, flags: 0, peer: 77, peer_generation: 1, interval: iv })
+    }
+    ev_lock.events.push(ObsEvent {
+        time: 2500, entity: 88888, tag: 99, generation: 1,
+        site: 3, worker: 2, kind: 10, flags: 0, peer: 0, peer_generation: 0, interval: 0,
+    })
+    let s_lock = obs_slice(mut ev_lock, OBS_UNAVAILABLE, 1, 7, 0, "collector_gap")
+    assert_eq(s_lock.edges.len(), 1024)
+    assert_eq(s_lock.envelope.status, OBS_UNAVAILABLE)
+    assert_msg(contains(s_lock.envelope.missing, "\"collector_gap\""), "lock cap preserves upstream missing")
+    assert_msg(contains(s_lock.envelope.missing, "\"causal_edge_limit\""), "lock cap appends causal_edge_limit")
+    assert_msg(s_lock.correlated.len() >= 1, "lock cap does not drop correlated events")
+}
 fn main() -> i64 {
     obs_test_scope(obs_test_exchange)
     obs_test_scope(obs_test_wire); obs_test_scope(obs_test_agent); obs_test_scope(obs_test_pages); obs_test_scope(obs_test_backpressure)
     obs_test_scope(obs_test_slice_edges_and_scale)
+    obs_test_scope(obs_test_slice_edge_limit_and_preservation)
     return 0
 }
