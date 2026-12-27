@@ -176,6 +176,13 @@ class ObsBusinessTraceIsolation(unittest.TestCase):
             self.assertNotIn(banned, probe)
         self.assertIn("ObsEventRecord.span_enter", probe)
 
+    def test_observation_runs_during_settlement(self) -> None:
+        probe = PROBE.read_text(encoding="utf-8")
+        workload = probe.split("fn business_workload", 1)[1].split("struct Telemetry", 1)[0]
+        transition = workload.split("permits_held += 1", 1)[1].split("committed += 1", 1)[0]
+        for operation in ("pipeline.emit_controlled", "ring.publish", "pipeline.emit(", "pipeline.flush_all"):
+            self.assertIn(operation, transition)
+
     def test_stale_or_missing_obs_state_is_not_zero_cost(self) -> None:
         stale_row = {
             "mode": "stale",
