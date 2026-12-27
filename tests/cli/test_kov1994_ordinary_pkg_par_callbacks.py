@@ -737,8 +737,19 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                 ("bitcast_strip", "fn bad(cb: scoped fn() -> i64) -> fn() -> i64 { return unsafe { builtin.bitcast[fn() -> i64](cb) } }\n"),
                 ("new_arena_alloc", "import std.mem.{ArenaMgr}\nfn bad(a: ArenaMgr, cb: scoped fn() -> i64) { let _r = new(a) cb }\n"),
                 ("ptr_store_escape", "fn bad(cb: scoped fn() -> i64, dst: *mut fn() -> i64) { unsafe { ptr_store[fn() -> i64](dst, 0, cb) } }\n"),
+                ("ptr_load_strip", "fn bad(cb: scoped fn() -> i64) -> fn() -> i64 { return unsafe { ptr_load[fn() -> i64](builtin.stack_addr(cb), 0) } }\n"),
                 ("builtin_addr_escape", "fn bad(cb: scoped fn() -> i64) -> usize { return unsafe { builtin.addr(builtin.stack_addr(cb)) } }\n"),
                 ("builtin_ptr_cast_strip", "fn bad(cb: scoped fn() -> i64) -> *mut fn() -> i64 { return unsafe { builtin.ptr_cast[*mut fn() -> i64](builtin.stack_addr(cb)) } }\n"),
+                ("builtin_to_strip", "fn bad(cb: scoped fn() -> i64) -> usize { return unsafe { builtin.to[usize](builtin.stack_addr(cb)) } }\n"),
+                ("method_to_strip", "fn bad(cb: scoped fn() -> i64) -> usize { return unsafe { builtin.stack_addr(cb).to[usize]() } }\n"),
+                ("channel_pack_escape", "fn bad(cb: scoped fn() -> i64) -> i64 { return unsafe { __keel_channel_pack(cb) } }\n"),
+                ("maybe_uninit_write_same", "fn bad(cb: scoped fn() -> i64, mut out: MaybeUninit[scoped fn() -> i64]) { let _ = out.write(cb) }\n"),
+                ("maybe_uninit_write_strip", "fn bad(cb: scoped fn() -> i64, mut out: MaybeUninit[fn() -> i64]) { let _ = out.write(cb) }\n"),
+                ("slice_set_escape", "fn bad(cb: scoped fn() -> i64, out: []mut scoped fn() -> i64) { out.set(0, cb) }\n"),
+                ("slice_fill_escape", "fn bad(cb: scoped fn() -> i64, out: []mut scoped fn() -> i64) { out.fill(cb) }\n"),
+                ("slice_copy_escape", "fn bad(src: []scoped fn() -> i64, out: []mut scoped fn() -> i64) { out.copy_from_slice(src) }\n"),
+                ("field_set_escape", "struct Box { f: fn() -> i64 }\nfn bad(cb: scoped fn() -> i64, mut b: Box) { let p = field(Box.f); p.set(mut b, cb) }\n"),
+                ("evacuate_escape", "import std.mem.{ArenaMgr}\nfn bad(a: ArenaMgr, cb: scoped fn() -> i64) { let _x = a.evacuate(cb) }\n"),
             ]
             for label, code in escape_cases:
                 with self.subTest(escape=label):

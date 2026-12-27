@@ -1,98 +1,58 @@
-//! Stage-1 white-box conformance tests for KOV-1994 (RFC 0060 / RFC 0050 / R22):
-//! - Single source of truth (`hir_scoped_cb_mask` + `hir_closure_may_escape`)
-//!   shared 1:1 by Pass 3 effects (`kova_hir_effects.kova`) and PIR lowering
-//!   (`pir/hir_to_cbpir_stmt.kova`).
-//! - Quadrant 1: Exact legacy recognition scope across `std.par` and `std.contracts`.
-//! - Quadrant 2: Ordinary package with verified `scoped fn(...)` contracts
-//!   (direct, method with `self`, generic monomorphized, `let`-bound scoped uses).
-//! - Quadrant 3: Spoofed package names (`spoof_par`, link-mangle collision `std_par`,
-//!   subpackage `std.par.spoof`, `@export("std.par.fork")`, custom `@noescape`,
-//!   `extern "C"`, and `mut` out-parameters) MUST return mask 0 and escape=true.
-//! - Quadrant 4: Deliberate `scoped fn` escape attempts MUST fail with E0933.
+//! Stage-1 lightweight white-box conformance tests for KOV-1994 (RFC 0060 / RFC 0050 / R22).
+//!
+//! Intentionally imports ONLY the tiny isolated HIR model layers
+//! (`stage1.kova_hir_pool`, `stage1.kova_hir_model`, `stage1.kova_syntax_arena`,
+//! `stage1.storage.vec`) — ZERO `stage1.kova_hir_borrow` / monolithic `kova_stage1`
+//! import — so cold `--opt=0` compile+run completes in a few seconds on 4-vCPU CI.
+//! Full end-to-end lowering / `E0933` / `E0219` / PIR LLVM IR verification lives
+//! in `tests/cli/test_kov1994_ordinary_pkg_par_callbacks.py`.
 package kova_kov1994_scoped_cb_contract_tests
 
 import stage1.kova_hir_pool.{
-    HirTargetLayout, PkgExports,
-    HIR_NONE, HIR_EXPR_CLOSURE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_FN_KIND_FN, HIR_FN_KIND_NO_SUSPEND, HIR_FN_KIND_SCOPED,
+    HIR_FN_KIND_SEND, HIR_FN_KIND_SYNC, HIR_FN_KIND_NO_ALLOC,
 }
 import stage1.kova_hir_model.{
-    TypedHir, HirFunc, HirParam,
+    TypedHir, HirFunc, HirParam, HirCapture,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL,
+    HIR_EXPR_INDIRECT_CALL, HIR_EXPR_CLOSURE,
+    HIR_EFLAG_NONE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_BUILTIN, HIR_EFLAG_TRAIT_METHOD,
+    HIR_STMT_LET, HIR_STMT_RETURN, HIR_PAT_BIND, HIR_PAT_TUPLE,
     hir_scoped_cb_mask, hir_closure_may_escape, hir_mangle_fn_link,
 }
-import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.storage.vec.{DomainVec}
 
-extern "C" fn keel_eprintln(s: String)
-
-fn assert_no_hir_errors(hir: TypedHir, label: String) {
-    if hir.error_count() > 0 {
-        let mut i: i64 = 0
-        while i < hir.diags.items.len() {
-            let d = hir.diags.items.index_get(i)
-            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
-            i += 1
-        }
-        let first = hir.diags.items.index_get(0)
-        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
-    }
+fn dummy_span() -> AstSpan {
+    return AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }
 }
 
-fn has_diag_code(hir: TypedHir, code: String) -> bool {
-    let mut i: i64 = 0
-    while i < hir.diags.items.len() {
-        if hir.diags.items.index_get(i).code == code {
-            return true
-        }
-        i += 1
-    }
-    return false
-}
-
-fn find_fn_id(hir: TypedHir, name: String) -> u32 {
-    let mut i: i64 = 0
-    while i < hir.funcs.len() {
-        let f = hir.funcs.index_get(i)
-        if hir.pool.sym_text(f.name_sym) == name {
-            return f.def_id
-        }
-        i += 1
-    }
-    return HIR_NONE
-}
-
-fn find_first_closure_expr(hir: TypedHir) -> u32 {
-    let mut i: i64 = 0
-    while i < hir.exprs.len() {
-        if hir.exprs.index_get(i).kind == HIR_EXPR_CLOSURE {
-            return builtin.to[u32](i)
-        }
-        i += 1
-    }
-    return HIR_NONE
-}
-
-fn add_synthetic_imported_fn(hir: TypedHir, pkg: String, name: String, is_method: bool,
-                             is_extern: bool, export_name: String, cb_scoped_mask: u64,
-                             param_count: i64) -> u32 {
+fn add_synthetic_fn(hir: TypedHir, pkg: String, name: String, is_imported: bool,
+                    is_method: bool, is_extern: bool, export_name: String,
+                    cb_scoped_mask: u64, mut_mask: u64, param_count: i64) -> u32 {
     let fid = builtin.to[u32](hir.funcs.len())
     let p_start = builtin.to[u32](hir.params.len())
     let empty_ps = DomainVec[u32].with_capacity(0)
     defer empty_ps.destroy()
-    let scoped_cb_ty = hir.pool.intern_fn_type(HIR_FN_KIND_FN | HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_SCOPED, empty_ps, HIR_TID_VOID)
+    let scoped_cb_ty = hir.pool.intern_fn_type(
+        HIR_FN_KIND_FN | HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_SCOPED | HIR_FN_KIND_SEND | HIR_FN_KIND_SYNC | HIR_FN_KIND_NO_ALLOC,
+        empty_ps, HIR_TID_VOID)
     let plain_cb_ty = hir.pool.intern_fn_type(HIR_FN_KIND_FN | HIR_FN_KIND_NO_SUSPEND, empty_ps, HIR_TID_VOID)
     let mut pi: i64 = 0
     while pi < param_count {
-        let is_sc = (cb_scoped_mask & (1 << builtin.bitcast[u64](pi))) != 0
-        let pty = if is_sc { scoped_cb_ty } else { plain_cb_ty }
+        let bit: u64 = 1 << builtin.bitcast[u64](pi)
+        let is_sc = (cb_scoped_mask & bit) != 0
+        let is_m = (mut_mask & bit) != 0
+        let is_self_p = is_method && pi == 0
+        let pty = if is_self_p { HIR_TID_I64 } else if is_sc { scoped_cb_ty } else { plain_cb_ty }
         hir.params.push(HirParam {
             name_sym: hir.pool.intern_sym("p"),
             type_id: pty,
-            is_mut: false,
+            is_mut: is_m,
             is_move: false,
-            is_self: is_method && pi == 0,
-            is_callback: true,
+            is_self: is_self_p,
+            is_callback: !is_self_p,
             local_id: HIR_NONE,
         })
         pi += 1
@@ -107,7 +67,7 @@ fn add_synthetic_imported_fn(hir: TypedHir, pkg: String, name: String, is_method
         owner_type_id: if is_method { HIR_TID_I64 } else { HIR_NONE },
         impl_id: HIR_NONE,
         is_pub: true,
-        is_imported: true,
+        is_imported: is_imported,
         is_method: is_method,
         is_const_fn: false,
         is_extern: is_extern,
@@ -123,207 +83,254 @@ fn add_synthetic_imported_fn(hir: TypedHir, pkg: String, name: String, is_method
         effect_flags: 0,
         effects_of_param_mask: 0,
         body_id: HIR_NONE,
-        span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+        span: dummy_span(),
     })
-    let _ = hir.generic_providers.insert(builtin.to[i64](fid), pkg)
+    if is_imported {
+        let _ = hir.generic_providers.insert(builtin.to[i64](fid), pkg)
+    }
     return fid
 }
 
-@test("Q1: exact legacy std.par and std.contracts scope audit + spoof immunity")
+fn push_call_expr(hir: TypedHir, kind: u16, flags: u16, callee_fid: u32, args: DomainVec[u32]) -> u32 {
+    let a_start = hir.push_extra_vec(args)
+    return hir.alloc_expr(kind, flags, HIR_TID_VOID, dummy_span(), callee_fid, a_start, builtin.to[u32](args.len()), 0)
+}
+
+fn alloc_dummy_int(hir: TypedHir) -> u32 {
+    return hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, HIR_TID_I64, dummy_span(), hir.pool.intern_sym("0"), 0, 0, 0)
+}
+
+fn alloc_closure_expr(hir: TypedHir, flags: u16) -> u32 {
+    return hir.alloc_expr(HIR_EXPR_CLOSURE, flags, HIR_TID_VOID, dummy_span(), 0, 0, 0, 0)
+}
+
+fn bind_let_local(hir: TypedHir, init_expr: u32, lid: u32, pat_kind: u16, else_expr: u32) -> u32 {
+    let pid = hir.alloc_pat(pat_kind, 0, HIR_TID_VOID, lid, dummy_span(), 0, 0)
+    return hir.alloc_stmt(HIR_STMT_LET, 0, HIR_TID_VOID, dummy_span(), pid, init_expr, lid, else_expr)
+}
+
+@test("Q1: exact legacy std.par and std.contracts scope audit + mono suffix + spoof immunity")
 fn test_q1_legacy_scope_and_spoof_immunity() {
-    let imp = PkgExports.empty()
-    defer imp.destroy()
-    let hir = lower_source_to_hir("fn main() -> i64 { return 0 }\n", "q1_base.kova", 1, imp, HirTargetLayout.host_default())
+    let hir = TypedHir.new("q1_consumer")
     defer hir.destroy()
-    assert_no_hir_errors(hir, "q1_base")
 
     // Exact 10 legacy entries retained only while std/ lacks scoped qualifiers:
-    let f_forall = add_synthetic_imported_fn(hir, "std.contracts", "forall_range", false, false, "", 0, 3)
-    let f_exists = add_synthetic_imported_fn(hir, "std.contracts", "exists_range", false, false, "", 0, 3)
-    let f_fork = add_synthetic_imported_fn(hir, "std.par", "fork", false, false, "", 0, 2)
-    let f_join = add_synthetic_imported_fn(hir, "std.par", "join", false, false, "", 0, 2)
-    let f_wexec = add_synthetic_imported_fn(hir, "std.par", "with_executor", false, false, "", 0, 2)
-    let f_wdet = add_synthetic_imported_fn(hir, "std.par", "with_deterministic", false, false, "", 0, 2)
-    let f_pwith = add_synthetic_imported_fn(hir, "std.par", "ParExecutor.with", true, false, "", 0, 2)
-    let f_chunks = add_synthetic_imported_fn(hir, "std.par", "chunks", false, false, "", 0, 3)
-    let f_for_range = add_synthetic_imported_fn(hir, "std.par", "for_range", false, false, "", 0, 4)
-    let f_map_red = add_synthetic_imported_fn(hir, "std.par", "map_reduce", false, false, "", 0, 6)
+    let f_forall = add_synthetic_fn(hir, "std.contracts", "forall_range", true, false, false, "", 0, 0, 3)
+    let f_exists = add_synthetic_fn(hir, "std.contracts", "exists_range", true, false, false, "", 0, 0, 3)
+    let f_fork = add_synthetic_fn(hir, "std.par", "fork", true, false, false, "", 0, 0, 2)
+    let f_join = add_synthetic_fn(hir, "std.par", "join", true, false, false, "", 0, 0, 2)
+    let f_wexec = add_synthetic_fn(hir, "std.par", "with_executor", true, false, false, "", 0, 0, 2)
+    let f_wdet = add_synthetic_fn(hir, "std.par", "with_deterministic", true, false, false, "", 0, 0, 2)
+    let f_pwith = add_synthetic_fn(hir, "std.par", "ParExecutor.with", true, true, false, "", 0, 0, 2)
+    let f_chunks = add_synthetic_fn(hir, "std.par", "chunks", true, false, false, "", 0, 0, 3)
+    let f_for_range = add_synthetic_fn(hir, "std.par", "for_range", true, false, false, "", 0, 0, 4)
+    let f_map_red = add_synthetic_fn(hir, "std.par", "map_reduce", true, false, false, "", 0, 0, 6)
+    let f_pool_fork = add_synthetic_fn(hir, "std.par.pool", "fork", true, false, false, "", 0, 0, 2)
+    // Monomorphized legacy suffix (`join$i64$i64`) resolved through `mono_origin_fn`:
+    let f_join_mono = add_synthetic_fn(hir, "std.par", "join$i64$i64", true, false, false, "", 0, 0, 2)
+    let _ = hir.mono_origin_fn.insert(builtin.to[i64](f_join_mono), f_join)
 
     assert_eq(hir_scoped_cb_mask(hir, f_forall), 4)
     assert_eq(hir_scoped_cb_mask(hir, f_exists), 4)
     assert_eq(hir_scoped_cb_mask(hir, f_fork), 3)
     assert_eq(hir_scoped_cb_mask(hir, f_join), 3)
+    assert_eq(hir_scoped_cb_mask(hir, f_join_mono), 3)
     assert_eq(hir_scoped_cb_mask(hir, f_wexec), 2)
     assert_eq(hir_scoped_cb_mask(hir, f_wdet), 2)
     assert_eq(hir_scoped_cb_mask(hir, f_pwith), 2)
     assert_eq(hir_scoped_cb_mask(hir, f_chunks), 4)
     assert_eq(hir_scoped_cb_mask(hir, f_for_range), 8)
     assert_eq(hir_scoped_cb_mask(hir, f_map_red), 24)
+    assert_eq(hir_scoped_cb_mask(hir, f_pool_fork), 3)
     // Arg 5 (`identity`) of `std.par.map_reduce` MUST remain excluded (bit 5 == 0):
     assert_eq(hir_scoped_cb_mask(hir, f_map_red) & 32, 0)
 
     // Spoofed packages MUST NEVER match the legacy fallback:
     // 1. Link-mangle collision `std_par` (hir_mangle_pkg_name("std_par") == "std_par")
-    let f_spoof_mangle = add_synthetic_imported_fn(hir, "std_par", "fork", false, false, "", 0, 2)
+    let f_spoof_mangle = add_synthetic_fn(hir, "std_par", "fork", true, false, false, "", 0, 0, 2)
     assert_eq(hir_scoped_cb_mask(hir, f_spoof_mangle), 0)
     // 2. Subpackage prefix spoof `std.par.spoof`
-    let f_spoof_subpkg = add_synthetic_imported_fn(hir, "std.par.spoof", "fork", false, false, "", 0, 2)
+    let f_spoof_subpkg = add_synthetic_fn(hir, "std.par.spoof", "fork", true, false, false, "", 0, 0, 2)
     assert_eq(hir_scoped_cb_mask(hir, f_spoof_subpkg), 0)
     // 3. `@export("std.par.fork")` from an ordinary package
-    let f_spoof_export = add_synthetic_imported_fn(hir, "evil_pkg", "fake", false, false, "std.par.fork", 0, 2)
+    let f_spoof_export = add_synthetic_fn(hir, "evil_pkg", "fake", true, false, false, "std.par.fork", 0, 0, 2)
     assert_eq(hir_scoped_cb_mask(hir, f_spoof_export), 0)
     // 4. Same-name ordinary package without `scoped`
-    let f_spoof_ord = add_synthetic_imported_fn(hir, "spoof_par", "map_reduce", false, false, "", 0, 6)
+    let f_spoof_ord = add_synthetic_fn(hir, "spoof_par", "map_reduce", true, false, false, "", 0, 0, 6)
     assert_eq(hir_scoped_cb_mask(hir, f_spoof_ord), 0)
     // 5. Extern function claiming `scoped` parameter MUST NEVER qualify (body unverified!)
-    let f_extern_scoped = add_synthetic_imported_fn(hir, "ord_par", "ext_cb", false, true, "", 1, 1)
+    let f_extern_scoped = add_synthetic_fn(hir, "ord_par", "ext_cb", true, false, true, "", 1, 0, 1)
     assert_eq(hir_scoped_cb_mask(hir, f_extern_scoped), 0)
-    // 6. Ordinary package WITH verified `scoped` contract gets exact parameter mask!
-    let f_ord_verified = add_synthetic_imported_fn(hir, "ord_par", "map_reduce", false, false, "", 24, 6)
-    assert_eq(hir_scoped_cb_mask(hir, f_ord_verified), 24)
+    // 6. `mut` parameter even with `scoped fn` type MUST NOT qualify (bit cleared)
+    let f_mut_scoped = add_synthetic_fn(hir, "ord_par", "mut_out_cb", true, false, false, "", 1, 1, 1)
+    assert_eq(hir_scoped_cb_mask(hir, f_mut_scoped), 0)
+    // 7. Unknown `std.par` function not in audited table returns 0
+    let f_unknown_std_par = add_synthetic_fn(hir, "std.par", "unknown_fn", true, false, false, "", 0, 0, 2)
+    assert_eq(hir_scoped_cb_mask(hir, f_unknown_std_par), 0)
 }
 
 @test("Q2: ordinary package verified scoped contracts match std.par masks and escape=false")
 fn test_q2_ordinary_package_verified_contract_parity() {
-    let src = """package ord_par
-
-pub struct OrdExec {
-    seed: u64,
-}
-
-impl OrdExec {
-    pub fn with[R](self, body: scoped @no_alloc @no_suspend fn() -> R) -> R {
-        return body()
-    }
-}
-
-pub fn fork(left: scoped sync @no_suspend fn() -> void, right: scoped sync @no_suspend fn() -> void) {
-    left()
-    right()
-}
-
-pub fn join[A, B](left_fn: scoped sync @no_suspend fn() -> A, right_fn: scoped sync @no_suspend fn() -> B) -> (A, B) {
-    return (left_fn(), right_fn())
-}
-
-pub fn for_range(start: i64, end: i64, grain: i64, body_fn: scoped sync @no_suspend fn(i64) -> void) {
-    if grain <= 0 { return }
-    let mut i = start
-    while i < end {
-        body_fn(i)
-        i += 1
-    }
-}
-
-pub fn map_reduce[R](start: i64, end: i64, grain: i64,
-                     map_fn: scoped sync @no_alloc @no_suspend fn(i64) -> R,
-                     reduce_fn: scoped sync @no_alloc @no_suspend fn(R, R) -> R,
-                     identity: R) -> R {
-    if grain <= 0 || end <= start { return identity }
-    let mut acc = identity
-    let mut i = start
-    while i < end {
-        acc = reduce_fn(acc, map_fn(i))
-        i += 1
-    }
-    return acc
-}
-
-@no_alloc
-pub fn caller_direct(bias: i64) -> i64 {
-    let exec = OrdExec { seed: 7 }
-    return exec.with[i64](|| bias + 1)
-}
-
-@no_alloc
-pub fn caller_let_bound(bias: i64) -> i64 {
-    let step = |i: i64| -> i64 { return i + bias }
-    let red = |a: i64, b: i64| -> i64 { return a + b }
-    return map_reduce[i64](0, 4, 1, step, red, 0)
-}
-"""
-    let imp = PkgExports.empty()
-    defer imp.destroy()
-    let hir = lower_source_to_hir(src, "q2_ord_par.kova", 2, imp, HirTargetLayout.host_default())
-    defer hir.destroy()
-    assert_no_hir_errors(hir, "q2_ord_par")
-
-    assert_eq(hir_scoped_cb_mask(hir, find_fn_id(hir, "fork")), 3)
-    assert_eq(hir_scoped_cb_mask(hir, find_fn_id(hir, "join")), 3)
-    assert_eq(hir_scoped_cb_mask(hir, find_fn_id(hir, "for_range")), 8)
-    assert_eq(hir_scoped_cb_mask(hir, find_fn_id(hir, "map_reduce")), 24)
-    assert_eq(hir_scoped_cb_mask(hir, find_fn_id(hir, "with")), 2)
-
-    // Every closure in `caller_direct` and `caller_let_bound` is proven non-escaping:
-    let mut found_closures: i64 = 0
-    let mut ei: i64 = 0
-    while ei < hir.exprs.len() {
-        if hir.exprs.index_get(ei).kind == HIR_EXPR_CLOSURE {
-            assert_msg(!hir_closure_may_escape(hir, builtin.to[u32](ei)),
-                "verified scoped ordinary-pkg closure must have hir_closure_may_escape == false")
-            found_closures += 1
-        }
-        ei += 1
-    }
-    assert_msg(found_closures >= 3, "expected at least 3 capturing closures")
-}
-
-@test("Q3: custom @noescape annotation and lookalike names stay escaping (mask=0, E0219)")
-fn test_q3_user_annotation_and_lookalike_no_privilege() {
-    let src = """package spoof_par
-
-@annotation(targets: [.fn])
-struct noescape {}
-
-@noescape
-pub fn fork(a: @no_suspend fn() -> i64, b: @no_suspend fn() -> i64) -> i64 {
-    return a() + b()
-}
-
-@no_alloc
-pub fn caller(x: i64) -> i64 {
-    return fork(|| x + 1, || x + 2)
-}
-"""
-    let imp = PkgExports.empty()
-    defer imp.destroy()
-    let hir = lower_source_to_hir(src, "q3_spoof_par.kova", 3, imp, HirTargetLayout.host_default())
+    let hir = TypedHir.new("ord_par")
     defer hir.destroy()
 
-    assert_eq(hir_scoped_cb_mask(hir, find_fn_id(hir, "fork")), 0)
-    let cl = find_first_closure_expr(hir)
-    assert_msg(cl != HIR_NONE, "expected closure expr")
-    assert_msg(hir_closure_may_escape(hir, cl), "user @noescape annotation must NOT grant noescape")
-    assert_msg(has_diag_code(hir, "E0219"), "@no_alloc caller of unverified @noescape spoof must fail with E0219")
+    let f_fork = add_synthetic_fn(hir, "ord_par", "fork", false, false, false, "", 3, 0, 2)
+    let f_join_gen = add_synthetic_fn(hir, "ord_par", "join", false, false, false, "", 3, 0, 2)
+    let f_join_mono = add_synthetic_fn(hir, "ord_par", "join$i64$i64", false, false, false, "", 0, 0, 2)
+    let _ = hir.mono_origin_fn.insert(builtin.to[i64](f_join_mono), f_join_gen)
+    let f_for_range = add_synthetic_fn(hir, "ord_par", "for_range", false, false, false, "", 8, 0, 4)
+    let f_map_reduce = add_synthetic_fn(hir, "ord_par", "map_reduce", true, false, false, "", 24, 0, 6)
+    let f_exec_with = add_synthetic_fn(hir, "ord_par", "OrdExec.with", true, true, false, "", 2, 0, 2)
+
+    assert_eq(hir_scoped_cb_mask(hir, f_fork), 3)
+    assert_eq(hir_scoped_cb_mask(hir, f_join_gen), 3)
+    assert_eq(hir_scoped_cb_mask(hir, f_join_mono), 3)
+    assert_eq(hir_scoped_cb_mask(hir, f_for_range), 8)
+    assert_eq(hir_scoped_cb_mask(hir, f_map_reduce), 24)
+    assert_eq(hir_scoped_cb_mask(hir, f_map_reduce) & 32, 0)
+    assert_eq(hir_scoped_cb_mask(hir, f_exec_with), 2)
+
+    // 2a. Immediate indirect call `(|| x)()` -> escape == false
+    let cl_imm = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let _ = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, HIR_TID_VOID, dummy_span(), cl_imm, 0, 0, HIR_NONE)
+    assert_msg(!hir_closure_may_escape(hir, cl_imm), "immediately invoked closure must not escape")
+
+    // 2b. Direct call to monomorphized ordinary-pkg `join$i64$i64(cl_l, cl_r)` -> escape == false
+    let cl_l = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let cl_r = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let join_args = DomainVec[u32].with_capacity(2)
+    defer join_args.destroy()
+    join_args.push(cl_l)
+    join_args.push(cl_r)
+    let _ = push_call_expr(hir, HIR_EXPR_CALL, HIR_EFLAG_NONE, f_join_mono, join_args)
+    assert_msg(!hir_closure_may_escape(hir, cl_l), "scoped arg 0 of mono ordinary-pkg join must not escape")
+    assert_msg(!hir_closure_may_escape(hir, cl_r), "scoped arg 1 of mono ordinary-pkg join must not escape")
+
+    // 2c. Method call `exec.with(cl_m)` (self at slot 0, scoped cb at slot 1) -> escape == false
+    let self_e = alloc_dummy_int(hir)
+    let cl_m = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let meth_args = DomainVec[u32].with_capacity(2)
+    defer meth_args.destroy()
+    meth_args.push(self_e)
+    meth_args.push(cl_m)
+    let _ = push_call_expr(hir, HIR_EXPR_METHOD_CALL, HIR_EFLAG_NONE, f_exec_with, meth_args)
+    assert_msg(!hir_closure_may_escape(hir, cl_m), "scoped arg 1 of ordinary-pkg method must not escape")
+
+    // 2d. `let`-bound local closure used ONLY in indirect call + verified scoped call -> escape == false
+    let cl_let = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let lid_ok: u32 = 10
+    let _ = bind_let_local(hir, cl_let, lid_ok, HIR_PAT_BIND, HIR_NONE)
+    let loc_use1 = hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_NONE, HIR_TID_VOID, dummy_span(), lid_ok, 0, 0, 0)
+    let _ = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, HIR_TID_VOID, dummy_span(), loc_use1, 0, 0, lid_ok)
+    let loc_use2 = hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_NONE, HIR_TID_VOID, dummy_span(), lid_ok, 0, 0, 0)
+    let mr_args = DomainVec[u32].with_capacity(6)
+    defer mr_args.destroy()
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(loc_use2)
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(alloc_dummy_int(hir))
+    let _ = push_call_expr(hir, HIR_EXPR_CALL, HIR_EFLAG_NONE, f_map_reduce, mr_args)
+    assert_msg(!hir_closure_may_escape(hir, cl_let), "let-bound closure used only in indirect + verified scoped calls must not escape")
 }
 
-@test("Q4: deliberate scoped fn escape attempts are rejected with E0933")
-fn test_q4_deliberate_escapes_rejected_e0933() {
-    let cases: [7]String = [
-        "fn bad(cb: scoped fn() -> i64) -> fn() -> i64 { return cb }\n",
-        "fn bad(cb: scoped fn() -> i64, mut out: scoped fn() -> i64) { out = cb }\n",
-        "fn bad(cb: scoped fn() -> i64) -> fn() -> i64 { return cb as fn() -> i64 }\n",
-        "fn bad(cb: scoped fn() -> i64) -> fn() -> i64 { return unsafe { builtin.bitcast[fn() -> i64](cb) } }\n",
-        "fn bad(cb: scoped fn() -> i64, dst: *mut fn() -> i64) { unsafe { ptr_store[fn() -> i64](dst, 0, cb) } }\n",
-        "fn bad(cb: scoped fn() -> i64) -> usize { return unsafe { builtin.addr(builtin.stack_addr(cb)) } }\n",
-        "fn bad(cb: scoped fn() -> i64) -> *mut fn() -> i64 { return unsafe { builtin.ptr_cast[*mut fn() -> i64](builtin.stack_addr(cb)) } }\n",
-    ]
-    let imp = PkgExports.empty()
-    defer imp.destroy()
-    let mut i: i64 = 0
-    while i < 7 {
-        let hir = lower_source_to_hir(cases[i], "escape_probe.kova", 4, imp, HirTargetLayout.host_default())
-        assert_msg(has_diag_code(hir, "E0933"), "expected E0933 for deliberate escape case")
-        hir.destroy()
-        i += 1
-    }
+@test("Q3 & Q4: spoofs, non-scoped slots, captures, mut-arg, trait/builtin calls, and mixed locals stay escaping")
+fn test_q3_q4_escape_soundness_boundaries() {
+    let hir = TypedHir.new("escape_audit")
+    defer hir.destroy()
+
+    let f_spoof = add_synthetic_fn(hir, "spoof_par", "fork", true, false, false, "", 0, 0, 2)
+    let f_ord_mr = add_synthetic_fn(hir, "ord_par", "map_reduce", true, false, false, "", 24, 0, 6)
+    let f_ord_one = add_synthetic_fn(hir, "ord_par", "run_one", true, false, false, "", 1, 0, 1)
+
+    // 1. Spoof call (`spoof_par.fork`, mask == 0) -> escape == true
+    let cl_spoof = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let sp_args = DomainVec[u32].with_capacity(2)
+    defer sp_args.destroy()
+    sp_args.push(cl_spoof)
+    sp_args.push(alloc_dummy_int(hir))
+    let _ = push_call_expr(hir, HIR_EXPR_CALL, HIR_EFLAG_NONE, f_spoof, sp_args)
+    assert_msg(hir_closure_may_escape(hir, cl_spoof), "spoof_par.fork closure MUST remain escaping")
+
+    // 2. Arg 5 (`identity`) of `ord_par.map_reduce` (bit 5 == 0) -> escape == true
+    let cl_id = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let mr_args = DomainVec[u32].with_capacity(6)
+    defer mr_args.destroy()
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(alloc_dummy_int(hir))
+    mr_args.push(cl_id)
+    let _ = push_call_expr(hir, HIR_EXPR_CALL, HIR_EFLAG_NONE, f_ord_mr, mr_args)
+    assert_msg(hir_closure_may_escape(hir, cl_id), "map_reduce arg 5 (`identity`) MUST remain escaping")
+
+    // 3. Closure with `HIR_EFLAG_MUT_ARG` -> escape == true even in a scoped slot
+    let cl_mut_arg = alloc_closure_expr(hir, HIR_EFLAG_MUT_ARG)
+    let ma_args = DomainVec[u32].with_capacity(1)
+    defer ma_args.destroy()
+    ma_args.push(cl_mut_arg)
+    let _ = push_call_expr(hir, HIR_EXPR_CALL, HIR_EFLAG_NONE, f_ord_one, ma_args)
+    assert_msg(hir_closure_may_escape(hir, cl_mut_arg), "MUT_ARG closure MUST remain escaping")
+
+    // 4. Builtin / trait-method flagged call -> escape == true
+    let cl_builtin = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let b_args = DomainVec[u32].with_capacity(1)
+    defer b_args.destroy()
+    b_args.push(cl_builtin)
+    let _ = push_call_expr(hir, HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, f_ord_one, b_args)
+    assert_msg(hir_closure_may_escape(hir, cl_builtin), "BUILTIN call MUST NOT grant scoped privilege")
+
+    let cl_trait = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let t_args = DomainVec[u32].with_capacity(1)
+    defer t_args.destroy()
+    t_args.push(cl_trait)
+    let _ = push_call_expr(hir, HIR_EXPR_METHOD_CALL, HIR_EFLAG_TRAIT_METHOD, f_ord_one, t_args)
+    assert_msg(hir_closure_may_escape(hir, cl_trait), "TRAIT_METHOD call MUST NOT grant scoped privilege")
+
+    // 5. Mixed `let`-bound local: used once in verified scoped call AND once returned -> escape == true
+    let cl_mixed = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let lid_mixed: u32 = 20
+    let _ = bind_let_local(hir, cl_mixed, lid_mixed, HIR_PAT_BIND, HIR_NONE)
+    let m_use1 = hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_NONE, HIR_TID_VOID, dummy_span(), lid_mixed, 0, 0, 0)
+    let m1_args = DomainVec[u32].with_capacity(1)
+    defer m1_args.destroy()
+    m1_args.push(m_use1)
+    let _ = push_call_expr(hir, HIR_EXPR_CALL, HIR_EFLAG_NONE, f_ord_one, m1_args)
+    let m_use2 = hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_NONE, HIR_TID_VOID, dummy_span(), lid_mixed, 0, 0, 0)
+    let _ = hir.alloc_stmt(HIR_STMT_RETURN, 0, HIR_TID_VOID, dummy_span(), m_use2, 0, 0, 0)
+    assert_msg(hir_closure_may_escape(hir, cl_mixed), "mixed scoped+returned local MUST remain escaping")
+
+    // 6. `let`-bound local captured by another closure (`hir.captures`) -> escape == true
+    let cl_cap = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let lid_cap: u32 = 21
+    let _ = bind_let_local(hir, cl_cap, lid_cap, HIR_PAT_BIND, HIR_NONE)
+    hir.captures.push(HirCapture {
+        local_id: lid_cap,
+        name_sym: hir.pool.intern_sym("cb"),
+        type_id: HIR_TID_VOID,
+        by_move: false,
+        by_mut: false,
+        is_unique: false,
+        is_consumed: false,
+    })
+    assert_msg(hir_closure_may_escape(hir, cl_cap), "captured local closure MUST remain escaping")
+
+    // 7. `let ... else` (`data3 != HIR_NONE`) and non-bind pattern (`HIR_PAT_TUPLE`) -> escape == true
+    let cl_else = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let _ = bind_let_local(hir, cl_else, 22, HIR_PAT_BIND, alloc_dummy_int(hir))
+    assert_msg(hir_closure_may_escape(hir, cl_else), "let-else bound closure MUST remain escaping")
+
+    let cl_pat = alloc_closure_expr(hir, HIR_EFLAG_NONE)
+    let _ = bind_let_local(hir, cl_pat, 23, HIR_PAT_TUPLE, HIR_NONE)
+    assert_msg(hir_closure_may_escape(hir, cl_pat), "non-bind pattern closure MUST remain escaping")
 }
 
 fn main() -> i64 {
     test_q1_legacy_scope_and_spoof_immunity()
     test_q2_ordinary_package_verified_contract_parity()
-    test_q3_user_annotation_and_lookalike_no_privilege()
-    test_q4_deliberate_escapes_rejected_e0933()
+    test_q3_q4_escape_soundness_boundaries()
     println("kov1994_scoped_cb_contract_test PASS")
     return 0
 }
