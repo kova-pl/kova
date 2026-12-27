@@ -51,7 +51,6 @@ struct Parent { value: Tracked }
 impl Drop for Parent {
     fn drop(move self) {
         println(f"parent drop {self.value.id}")
-        self.value.drop()
     }
 }
 fn make_parent() -> Parent {
@@ -96,7 +95,7 @@ CASES = {
     """, "index|rhs 2|drop 1|new 2|drop 9|drop 2"),
     "pointer": (ARRAY + """
         unsafe {
-            let p = a.as_mut_slice().as_mut_ptr()
+            let p = a.as_mut_slice().as_mut_ptr();
             *p = replacement(2)
         }
         println(f"new {a[0].id}")
@@ -130,6 +129,80 @@ CASES = {
 }
 
 
+HELPERS += """
+fn fail_value() -> Result[Tracked, i64] {
+    println("fail")
+    return Err(1)
+}
+fn fail_index() -> Result[i64, i64] {
+    println("index fail")
+    return Err(1)
+}
+fn propagate() -> Result[i64, i64] {
+    let mut x = Tracked { id: 1 }
+    errdefer println(f"still {x.id}")
+    x = fail_value()?
+    return Ok(0)
+}
+fn index_error() -> Result[i64, i64] {
+    let mut a = [Tracked { id: 1 }]
+    errdefer println(f"still {a[0].id}")
+    a[fail_index()?] = replacement(2)
+    return Ok(0)
+}
+fn independent() -> Result[i64, i64] {
+    let mut x = Tracked { id: 1 }
+    let other = Tracked { id: 9 }
+    errdefer println(f"still {x.id}")
+    x = {
+        consume(move other)
+        fail_value()?
+    }
+    return Ok(0)
+}
+fn partial() -> Result[i64, i64] {
+    let mut p = Pair { first: Tracked { id: 1 }, second: Tracked { id: 9 } }
+    errdefer println(f"still {p.first.id}")
+    p = Pair { first: replacement(2), second: fail_value()? }
+    return Ok(0)
+}
+fn handled(mut x: Tracked) {
+    x = fail_value() catch { println(f"unchanged {x.id}"); return }
+}
+"""
+
+CASES.update({
+    "scalar": ("""
+        let mut a = [1]
+        a[index()] = { println("rhs"); 42 }
+        println(f"stored {a[0]}")
+        a[index()] += 1
+        println(f"updated {a[0]}")
+    """, "index|rhs|stored 42|index|updated 43"),
+    "propagate": ('let _ = propagate() catch { println("caught"); 0 }',
+                  "fail|still 1|drop 1|caught"),
+    "early": (ARRAY + """
+        a[index()] = fail_value() catch {
+            println(f"unchanged {a[0].id}")
+            return
+        }
+    """, "index|fail|unchanged 1|drop 1"),
+    "recover": (X + """
+        x = fail_value() catch { println(f"recover {x.id}"); replacement(2) }
+        println(f"new {x.id}")
+    """, "fail|recover 1|rhs 2|drop 1|new 2|drop 2"),
+    "index_error": ('let _ = index_error() catch { println("caught"); 0 }',
+                    "index fail|still 1|drop 1|caught"),
+    "index_recover": (ARRAY + 'a[fail_index() catch { println("fallback"); 0 }] = replacement(2)',
+                      "index fail|fallback|rhs 2|drop 1|drop 2"),
+    "independent": ('let _ = independent() catch { println("caught"); 0 }',
+                    "consume 9|drop 9|fail|still 1|drop 1|caught"),
+    "partial": ('let _ = partial() catch { println("caught"); 0 }',
+                "rhs 2|fail|drop 2|still 1|drop 9|drop 1|caught"),
+    "retry": (X + "handled(mut x)\nx = replacement(2)", "fail|unchanged 1|rhs 2|drop 1|drop 2"),
+})
+
+
 def runtime_suite():
     functions, calls, expected = [], [], []
     for name, (body, trace) in CASES.items():
@@ -159,6 +232,11 @@ class Replacement(unittest.TestCase):
 
     def test_conflicts(self):
         cases = [
+            ('let mut s = "old"\nlet v = s.as_bytes()\ns = "new"\nprintln(f"{v[0]}")', "E0712"),
+            ('let mut s = "old"\nlet mut v: []u8 = []\n{ v = s.as_bytes() }\ns = "new"\nprintln(f"{v[0]}")', "E0712"),
+            ("let mut a = [1]\nlet v = a.as_mut_slice()\na[0] = { v[0] = 3; 4 }", "E0944"),
+            (X + PARENT + "x = move parent.value", "E0713"),
+            ('let mut a = Holder { data: [1], view: [] }\na = Holder { data: [2], view: a.data.as_slice() }', "E0712"),
             (X + "x = transform(move x)", "E0944"),
             (PAIR + "p.first = transform(move p.first)", "E0944"),
             (PAIR + "p.first = from_pair(move p)", "E0944"),
@@ -173,7 +251,7 @@ class Replacement(unittest.TestCase):
             ("let x = Tracked { id: 1 }\nx.id = 2", "E0203"),
         ]
         for body, code in cases:
-            self.source.write_text(main(body))
+            self.source.write_text(HELPERS + "struct Holder { data: [1]i64, view: []i64 }\n" + main(body))
             for opt in ("--opt=0", "--opt=2"):
                 with self.subTest(body=body, opt=opt):
                     result = self.invoke(KOVA, "check", self.source, opt, success=False)
@@ -188,20 +266,67 @@ class Replacement(unittest.TestCase):
 
     def test_runtime(self):
         source, expected = runtime_suite()
+        exe = self.tmp / "trace"
+        self.source.write_text("fn main() -> i64 { return 0 }")
+        direct = self.invoke(KOVA, "build", self.source, "--backend=direct-strict",
+                             "-o", exe, success=False)
+        modes = [("--backend=llvm", "--verify-llvm"), ()]
+        if direct.returncode == 0:
+            self.invoke(exe)
+            modes.append(("--backend=direct-strict",))
+        else:
+            self.assertRegex(direct.stderr + direct.stdout, r"(?i)unsupported|unavailable|not supported|requires|only available")
         self.source.write_text(source)
-        result = self.invoke(KOVA, "run", self.source, "--backend=llvm", "--verify-llvm", "--opt=0")
-        self.assertEqual(result.stdout.splitlines(), expected)
+        for mode in modes:
+            for opt in ("--opt=0", "--opt=2"):
+                with self.subTest(mode=mode, opt=opt):
+                    self.invoke(KOVA, "build", self.source, *mode, opt, "-o", exe)
+                    result = self.invoke(exe)
+                    self.assertEqual(result.stdout.splitlines(), expected)
 
-    def test_scalar_index(self):
-        self.source.write_text(main("""
-            let mut a = [1]
-            a[index()] = { println("rhs"); 42 }
-            println(f"stored {a[0]}")
-            a[index()] += 1
-            println(f"updated {a[0]}")
-        """))
-        result = self.invoke(KOVA, "run", self.source, "--verify-llvm")
-        self.assertEqual(result.stdout.splitlines(), ["index", "rhs", "stored 42", "index", "updated 43"])
+    def test_memory_sanitizer(self):
+        self.source.write_text(main(ARRAY + "a[index()] = replacement(2)"))
+        result = self.invoke(KOVA, "run", self.source, "--backend=llvm", "--sanitize=mem", "--verify-llvm")
+        self.assertEqual(result.stdout.splitlines(), ["index", "rhs 2", "drop 1", "drop 2"])
+
+    def test_panics(self):
+        helpers = """
+        fn bad_index() -> i64 { builtin.panic("index panic"); return 0 }
+        fn bad_rhs() -> Tracked { println("rhs entered"); builtin.panic("rhs panic"); return replacement(3) }
+        """
+        for dest, rhs, marker in [("bad_index()", "replacement(2)", "index panic"),
+                                  ("index()", "bad_rhs()", "rhs panic")]:
+            with self.subTest(marker=marker):
+                self.source.write_text(helpers + main(ARRAY + f'a[{dest}] = {rhs}\nprintln("committed")'))
+                exe = self.tmp / "trap"
+                self.invoke(KOVA, "build", self.source, "--backend=llvm", "--verify-llvm", "-o", exe)
+                result = self.invoke(exe, success=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(marker, result.stderr + result.stdout)
+                self.assertNotIn("committed", result.stdout)
+                self.assertNotIn("rhs 2", result.stdout)
+                if dest == "index()":
+                    self.assertEqual(result.stdout.splitlines()[:2], ["index", "rhs entered"])
+                self.assertEqual(result.stdout.splitlines().count("index"), int(dest == "index()"))
+
+    def test_pir(self):
+        self.source.write_text(HEADER + """
+        fn fail_value() -> Result[Tracked, i64] { return Err(1) }
+        pub fn probe_replacement() -> i64 {
+            let mut a = [Tracked { id: 1 }]
+            a[index()] = replacement(2)
+            let mut w = Inner { value: Tracked { id: 1 } }
+            w.value = fail_value() catch { return 0 }
+            return 0
+        }
+        """)
+        blob = self.tmp / "replace.cbpir"
+        self.invoke(KOVA, "check", self.source, "--emit-cbpir", blob)
+        path = self.tmp / "replace.hex"
+        path.write_text(blob.read_bytes().hex())
+        self.env["KOV2142_HEX"] = str(path)
+        self.invoke(KOVA, "test", "--opt=0",
+                    ROOT / "tests/object_storage/kov2142_place_replacement_test.kova")
 
     def test_bounds(self):
         self.source.write_text(main("""
@@ -214,6 +339,18 @@ class Replacement(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("unexpected rhs", result.stdout)
 
+    def test_generic_and_read_only(self):
+        for source, code in [
+            ("fn bad[T](x: T, mut y: (T, T)) { y = (x, x) }", "E0208"),
+            ("fn bad(x: ref frozen Tracked) { x.id = 2 }", "E0203"),
+            ("fn bad(a: []Tracked) { a[0] = replacement(1) }", "E0203"),
+        ]:
+            self.source.write_text(HEADER + source)
+            for opt in ("--opt=0", "--opt=2"):
+                result = self.invoke(KOVA, "check", self.source, opt, success=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(code, result.stderr + result.stdout)
+
     def test_observations(self):
         self.source.write_text(main(X + """
             x = inspect(x)
@@ -224,6 +361,7 @@ class Replacement(unittest.TestCase):
             x = cb()
         """))
         self.invoke(KOVA, "check", self.source)
+        self.invoke(KOVA, "check", self.source, "--target=wasm32-unknown-unknown")
 
 
 if __name__ == "__main__":
