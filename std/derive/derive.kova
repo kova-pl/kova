@@ -9,21 +9,8 @@ import std.json.{JsonBuilder, JsonCursor}
 import std.fmt.{Buf}
 import std.text.{byte_slice}
 
-pub enum Ordering {
-    Less,
-    Equal,
-    Greater,
-}
-
-pub fn ordering_from_i64(a: i64, b: i64) -> Ordering {
-    if a < b { return Ordering.Less }
-    if a > b { return Ordering.Greater }
-    return Ordering.Equal
-}
-
-pub trait Ord {
-    fn cmp(self, other: Self) -> Ordering
-}
+import std.cmp.{PartialEq, Ord, Ordering}
+import std.hash.{Hash, DefaultHasher}
 
 pub trait Default {
     fn default() -> Self
@@ -42,185 +29,18 @@ pub struct comptime_derive {}
 // Reflect a single field so the same predicates work for top-level values.
 struct TypeOf[T] { value: T }
 
-fn compare_bytes(a: []u8, b: []u8) -> Ordering {
-    for i in 0..a.len() {
-        if i == b.len() { return Ordering.Greater }
-        if a[i] < b[i] { return Ordering.Less }
-        if a[i] > b[i] { return Ordering.Greater }
-    }
-    return ordering_from_i64(a.len(), b.len())
+pub fn derive_eq[T: PartialEq](a: T, b: T) -> bool {
+    return a.eq(b)
 }
 
-@comptime_derive
-pub fn derive_eq[T](a: T, b: T) -> bool {
-    comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if meta.kind[T]() == TypeKind.Vec {
-            if a.len() != b.len() { return false }
-            for i in 0..a.len() {
-                if !derive_eq(a[i], b[i]) { return false }
-            }
-        } else comptime if meta.kind[T]() == TypeKind.Bytes {
-            return compare_bytes(a.as_slice(), b.as_slice()) == Ordering.Equal
-        } else comptime if k.is_optional {
-            if let Some(x) = a {
-                if let Some(y) = b { return derive_eq(x, y) }
-                return false
-            }
-            return b.is_none()
-        } else comptime if k.is_result {
-            match a {
-                Ok(x) => { match b {
-                    Ok(y) => { return derive_eq(x, y) },
-                    Err(e) => { return false },
-                } },
-                Err(x) => { match b {
-                    Ok(y) => { return false },
-                    Err(e) => { return derive_eq(x, e) },
-                } },
-            }
-        } else comptime if k.is_enum {
-            return meta.match_variant_pair(a, b, |v, left, right| {
-                let mut same = true
-                comptime for p in left {
-                    same = same && derive_eq[p.Type](p.value, meta.payload_get(right, p))
-                }
-                same
-            }, |x, y| false)
-        } else comptime if k.is_struct {
-            comptime for f in meta.fields[T]() {
-                if !derive_eq[f.Type](meta.field_get(a, f), meta.field_get(b, f)) { return false }
-            }
-        } else {
-            return a == b
-        }
-    }
-    return true
+pub fn derive_ord[T: Ord](a: T, b: T) -> Ordering {
+    return a.cmp(b)
 }
 
-@comptime_derive
-pub fn derive_ord[T](a: T, b: T) -> Ordering {
-    comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.type_name == "char" {
-            return derive_ord[u32](builtin.bitcast[u32](a), builtin.bitcast[u32](b))
-        } else comptime if meta.kind[T]() == TypeKind.Vec {
-            for i in 0..a.len() {
-                if i == b.len() { return Ordering.Greater }
-                let order = derive_ord(a[i], b[i])
-                if order != Ordering.Equal { return order }
-            }
-            return ordering_from_i64(a.len(), b.len())
-        } else comptime if meta.kind[T]() == TypeKind.Bytes {
-            return compare_bytes(a.as_slice(), b.as_slice())
-        } else comptime if k.is_string {
-            return compare_bytes(a.as_bytes(), b.as_bytes())
-        } else comptime if k.is_optional {
-            if let Some(x) = a {
-                if let Some(y) = b { return derive_ord(x, y) }
-                return Ordering.Greater
-            }
-            if b.is_some() { return Ordering.Less }
-        } else comptime if k.is_result {
-            match a {
-                Ok(x) => { match b {
-                    Ok(y) => { return derive_ord(x, y) },
-                    Err(e) => { return Ordering.Less },
-                } },
-                Err(x) => { match b {
-                    Ok(y) => { return Ordering.Greater },
-                    Err(e) => { return derive_ord(x, e) },
-                } },
-            }
-        } else comptime if k.is_enum {
-            return meta.match_variant_pair(a, b, |v, left, right| {
-                let mut order = Ordering.Equal
-                comptime for p in left {
-                    if order == Ordering.Equal {
-                        order = derive_ord[p.Type](p.value, meta.payload_get(right, p))
-                    }
-                }
-                order
-            }, |x, y| ordering_from_i64(x.index, y.index))
-        } else comptime if k.is_struct {
-            comptime for f in meta.fields[T]() {
-                let order = derive_ord[f.Type](meta.field_get(a, f), meta.field_get(b, f))
-                if order != Ordering.Equal { return order }
-            }
-        } else comptime if k.is_bool {
-            if a != b { return if a { Ordering.Greater } else { Ordering.Less } }
-        } else {
-            if a < b { return Ordering.Less }
-            if a > b { return Ordering.Greater }
-        }
-    }
-    return Ordering.Equal
-}
-
-fn mix_byte(state: u64, byte: u8) -> u64 {
-    return (state ^ builtin.to[u64](byte)).wrapping_mul(1099511628211)
-}
-
-fn mix_word(mut state: u64, mut word: u64) -> u64 {
-    for i in 0..8 {
-        state = mix_byte(state, builtin.to[u8](word & 255))
-        word = word >> 8
-    }
-    return state
-}
-
-fn mix_bytes(mut state: u64, data: []u8) -> u64 {
-    for i in 0..data.len() { state = mix_byte(state, data[i]) }
-    return state
-}
-
-// Feed nested members into one FNV-1a stream. Lengths delimit variable-size values.
-fn hash_into[T](mut state: u64, val: T) -> u64 {
-    comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.type_name == "char" {
-            return hash_into[u32](state, builtin.bitcast[u32](val))
-        } else comptime if k.is_string {
-            return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_bytes())
-        } else comptime if meta.kind[T]() == TypeKind.Bytes {
-            return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_slice())
-        } else comptime if meta.kind[T]() == TypeKind.Vec {
-            state = mix_word(state, builtin.to[u64](val.len()))
-            for i in 0..val.len() { state = hash_into(state, val.index_get(i)) }
-        } else comptime if k.is_optional {
-            if let Some(x) = val { return hash_into(mix_byte(state, 1), x) }
-            return mix_byte(state, 0)
-        } else comptime if k.is_result {
-            match val {
-                Ok(x) => { return hash_into(mix_byte(state, 0), x) },
-                Err(e) => { return hash_into(mix_byte(state, 1), e) },
-            }
-        } else comptime if k.is_enum {
-            return meta.match_variant(val, |v, payloads| {
-                let mut acc = mix_word(state, builtin.to[u64](v.index))
-                comptime for p in payloads { acc = hash_into[p.Type](acc, p.value) }
-                acc
-            })
-        } else comptime if k.is_struct {
-            comptime for f in meta.fields[T]() {
-                state = hash_into[f.Type](state, meta.field_get(val, f))
-            }
-        } else comptime if k.is_bool {
-            if val { return mix_byte(state, 1) }
-            return mix_byte(state, 0)
-        } else comptime if k.type_name == "i128" || k.type_name == "u128" {
-            let low = builtin.to[u64](val)
-            return mix_word(mix_word(state, low), builtin.to[u64](val >> 64))
-        } else comptime if k.is_float {
-            if val == 0.0 { return mix_word(state, 0) }
-            return mix_word(state, builtin.bitcast[u64](builtin.to[f64](val)))
-        } else {
-            return mix_word(state, builtin.to[u64](val))
-        }
-    }
-    return state
-}
-
-@comptime_derive
-pub fn derive_hash[T](val: T) -> u64 {
-    return hash_into[T](14695981039346656037, val)
+pub fn derive_hash[T: Hash](val: T) -> u64 {
+    let mut state = DefaultHasher.new()
+    val.hash_into(mut state)
+    return state.finish()
 }
 
 @comptime_derive

@@ -143,11 +143,11 @@ fn work() {}
 
     def test_duplicate_impl_is_rejected(self):
         source = """\
-import std.derive.{Eq}
+import std.cmp.{PartialEq}
 
-@derive(Eq)
+@derive(PartialEq)
 struct Key { n: i64 }
-impl Eq for Key { fn eq(self, rhs: Key) -> bool { return false } }
+impl PartialEq for Key { fn eq(self, rhs: Key) -> bool { return false } }
 """
         result = self.compile(source, "check", status=1)
         self.assertIn("E0721", result)
