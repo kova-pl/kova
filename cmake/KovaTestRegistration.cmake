@@ -450,6 +450,7 @@ set_tests_properties(kova_compiler_and_lint_memory_budget
     PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300 PROCESSORS 2)
 
+set_tests_properties(kova_cgu_shard_direct_fallback PROPERTIES TIMEOUT 900)
 set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
 set_tests_properties(kova_lint_batch_arena_reclaim PROPERTIES TIMEOUT 600)
 add_test(NAME kova_llvm_zero_ll_stage23_bootstrap

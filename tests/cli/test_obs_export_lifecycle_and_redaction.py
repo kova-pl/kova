@@ -194,6 +194,8 @@ import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.time.{Deadline, Duration}
 
+extern "C" fn kova_carrier_yield_once() -> void
+
 @no_suspend
 fn now_u64() -> u64 {
     let raw = monotonic_now_ns()
@@ -206,7 +208,9 @@ impl ObsExporter for HungSink {
     @no_suspend fn name(self) -> String { return "hung" }
     @no_suspend fn export_batch(mut self, _b: ObsBatchView) -> Result[void, ObsExportErr] {
         let until = now_u64().saturating_add(400_000_000)
-        while now_u64() < until {}
+        while now_u64() < until {
+            unsafe { kova_carrier_yield_once() }
+        }
         return Ok(void)
     }
     @no_suspend fn export_slice(mut self, _s: CausalSliceView) -> Result[void, ObsExportErr] { return Ok(void) }
@@ -226,10 +230,8 @@ fn main() {
     let mgr = TaskMgr.isolated(3, 0)
     defer mgr.destroy()
 
-    let fw1 = fw.clone_handle()
     let hw1 = hw.clone_handle()
     let ew1 = ew.clone_handle()
-    let _ = mgr.spawn(move || { fw1.run_worker_loop(4); fw1.drop() })
     let _ = mgr.spawn(move || { hw1.run_worker_loop(2); hw1.drop() })
     let _ = mgr.spawn(move || {
         // Early worker exits immediately without draining remaining events!
@@ -244,9 +246,14 @@ fn main() {
         k += 1
     }
 
+    // Drain the fast sink deterministically before starting the bounded flush.
+    let fast_drained = fw.drain_once(5).is_ok()
     let rep = hub.flush_with_timeout(FlushReason.GracefulExit, 40_000_000)
     let timed = if rep.timed_out { "true" } else { "false" }
     println("HUNG_FLUSH timed_out=" + timed + " exported=" + fmt_u64(rep.exported_events) + " unexported=" + fmt_u64(rep.unexported_events) + " fast=" + fmt_u64(builtin.lossy_to[u64](fast_v.event_count())))
+    if !fast_drained {
+        println("FAST_DRAIN_FAILED")
+    }
     let _ = hub.shutdown_with_timeout(30_000_000)
     let _ = mgr.join(Deadline.after(Duration.from_millis(800)))
     fw.drop()
@@ -259,12 +266,15 @@ fn main() {
         self.assertLess(elapsed, 5.0)
         self.assertIn("HUNG_FLUSH timed_out=true", res.stdout)
         self.assertIn("fast=5", res.stdout)
+        self.assertNotIn("FAST_DRAIN_FAILED", res.stdout)
         self.assertNotIn("unexported=0", res.stdout)
 
     def test_forced_termination_sigkill_non_guaranteed(self):
         source = '''
 import std.obs.exporter.{FlushGuarantee, forced_termination_flush_report}
 import std.task.{monotonic_now_ns}
+
+extern "C" fn kova_carrier_yield_once() -> void
 
 fn main() {
     let rep = forced_termination_flush_report(3)
@@ -275,7 +285,9 @@ fn main() {
     eprintln("READY " + tag)
     // Wait until SIGKILL arrives; exit hooks cannot run on SIGKILL.
     let until = monotonic_now_ns() + 10_000_000_000
-    while monotonic_now_ns() < until {}
+    while monotonic_now_ns() < until {
+        unsafe { kova_carrier_yield_once() }
+    }
     eprintln("FLUSH_SHOULD_NOT_RUN")
 }
 '''

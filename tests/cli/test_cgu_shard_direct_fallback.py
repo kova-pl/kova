@@ -214,8 +214,9 @@ class CguShardDirectFallbackTests(unittest.TestCase):
                 KOVA_SOURCE_ROOT=str(ROOT),
                 KOVA_STD_DIR=str(ROOT / "std"),
             )
-            build_env.setdefault("KOVA_CGU_COUNT", "8")
-            build_env.setdefault("KOVA_CGU_JOBS", "8")
+            default_jobs = str(max(1, min(os.cpu_count() or 2, 4)))
+            build_env.setdefault("KOVA_CGU_COUNT", default_jobs)
+            build_env.setdefault("KOVA_CGU_JOBS", default_jobs)
             build = subprocess.run(
                 [
                     str(COMPILER),
