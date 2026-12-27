@@ -809,7 +809,12 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         // A call can unwind even when no explicit branch occurs in its arguments.
         // Keep every earlier owned operand live until construction commits.
         let mut need_partial_guard = false
-        for fi in 0..flen {
+        // Only a later runtime operand can interrupt construction.
+        let mut last_runtime = -1
+        let mut scan = flen
+        while scan > 0 {
+            scan -= 1
+            let fi = scan
             if e.kind == HIR_EXPR_STRUCT_LIT && agg_trow.def_id != HIR_NONE && hir_i64(agg_trow.def_id) < ctx.hir.types.len() {
                 let td = ctx.hir.types.index_get(hir_i64(agg_trow.def_id))
                 if fi < hir_i64(td.field_len) && (ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
@@ -817,7 +822,9 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let feid = if is_enum && flen == 1 { e.data1 } else { ctx.hir.extra_u32.index_get(fstart + fi) }
             if feid == HIR_NONE {
                 return Err("incomplete aggregate reached PIR lowering")
-            } else if fi + 1 < flen {
+            } else if last_runtime < 0 {
+                last_runtime = fi
+            } else {
                 let ty = ctx.hir.exprs.index_get(hir_i64(feid)).type_id
                 if ty != HIR_NONE && (ctx.hir.pool.is_unique(ty) || h2c_has_drop_glue(ctx.hir, ty, 0)) {
                     need_partial_guard = true
@@ -883,15 +890,18 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 fi += 1
                 continue
             }
-            let fsym = ctx.pool.intern_sym(f"$agg_f_{expr_id}_{fi}_{pb.insts.len()}")?
+            let runtime_field = vals.len()
+            let fsym = ctx.pool.intern_sym(f"$agg_f_{wrap_blk}_{runtime_field}_{pb.insts.len()}")?
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, fsym, fval, f_cb_ty, e.span))
             let fvar = pb.emit_val(CBPIR_OP_VAR, 0, f_cb_ty, fsym, 0, 0, e.span)
-            if fi + 1 < flen && eff_hir_ty != HIR_NONE {
+            if fi < last_runtime && eff_hir_ty != HIR_NONE {
                 let fdrops = DomainVec[u32].with_capacity(4)
                 defer fdrops.drop()
                 pb = h2c_emit_drop_insts(mut ctx, pb, fvar, eff_hir_ty, fdrops, e.span, 0)?
                 if fdrops.len() > 0 {
-                    let df_sym = ctx.pool.intern_sym(f"$df_agg_{expr_id}_{fi}_{pb.insts.len()}")?
+                    let df_sym = ctx.pool.intern_sym(f"$df_agg_{wrap_blk}_{runtime_field}_{pb.insts.len()}")?
+                    // The verifier needs HIR identities, but serialized names must survive proof edits.
+                    let _ = pb.drop_field_flag_syms.insert(f"$df_agg_{expr_id}_{fi}", df_sym)
                     let t_cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
                     let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, e.span)
                     stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, df_sym, t_val, ctx.bool_tid, e.span))
