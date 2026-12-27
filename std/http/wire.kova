@@ -9,7 +9,9 @@ import std.io.{Reader, Writer, IoErr}
 import std.mem.{ArenaMgr}
 import std.net
 import std.net.address.{AddrPort}
+import std.task.{is_canceled}
 import std.text
+import std.time.{Deadline, now_mono_ns}
 import std.tls
 
 import octets
@@ -130,6 +132,10 @@ struct HttpSocket {
     limits: HttpLimits,
     managed: bool,
     plain_fd: i64 = -1,
+    base_header_ns: u64 = 0,
+    base_idle_ns: u64 = 0,
+    op_deadline_ns: i64 = 0,
+    check_cancel: bool = false,
 }
 
 impl HttpSocket {
@@ -183,6 +189,58 @@ impl HttpSocket {
             timeouts.read_header_ns,
             timeouts.idle_ns,
         ) }
+    }
+
+    fn restore_base_timeouts(self) -> void {
+        unsafe { keel_http_wire_timeouts(
+            self.handle.raw(),
+            self.base_header_ns,
+            self.base_idle_ns,
+        ) }
+    }
+
+    fn with_op_budget(self, stage_timeouts: HttpTimeouts, deadline: Deadline, limits: HttpLimits) -> HttpSocket {
+        let header_ns = if stage_timeouts.read_header_ns != 0 { stage_timeouts.read_header_ns } else { self.base_header_ns }
+        let idle_ns = if stage_timeouts.idle_ns != 0 { stage_timeouts.idle_ns } else { self.base_idle_ns }
+        return HttpSocket {
+            handle: self.handle,
+            limits: limits,
+            managed: self.managed,
+            plain_fd: self.plain_fd,
+            base_header_ns: header_ns,
+            base_idle_ns: idle_ns,
+            op_deadline_ns: deadline.as_ns(),
+            check_cancel: true,
+        }
+    }
+
+    fn prepare_op_wire(self) -> Result[void, HttpErr] {
+        if self.op_deadline_ns == 0 && !self.check_cancel { return Ok(void) }
+        let now = now_mono_ns()
+        let status = http_check_deadline_at(self.op_deadline_ns, now, is_canceled())
+        if status < 0 { return Err(http_wire_error(status)) }
+        if self.op_deadline_ns != 0 {
+            let rem = builtin.bitcast[u64](self.op_deadline_ns - now)
+            unsafe { keel_http_wire_timeouts(
+                self.handle.raw(),
+                http_deadline_clamp_ns(self.base_header_ns, rem),
+                http_deadline_clamp_ns(self.base_idle_ns, rem),
+            ) }
+        } else {
+            unsafe { keel_http_wire_timeouts(
+                self.handle.raw(),
+                self.base_header_ns,
+                self.base_idle_ns,
+            ) }
+        }
+        return Ok(void)
+    }
+
+    fn check_op_after_io(self) -> Result[void, HttpErr] {
+        if self.op_deadline_ns == 0 && !self.check_cancel { return Ok(void) }
+        let status = http_check_deadline_at(self.op_deadline_ns, now_mono_ns(), is_canceled())
+        if status < 0 { return Err(http_wire_error(status)) }
+        return Ok(void)
     }
 
     fn set_request(self, keep_alive: bool, head_only: bool) -> void {
@@ -245,12 +303,23 @@ impl HttpSocket {
     // Keep bounded scanning separate from header parsing so request errors can
     // be sent before the connection is closed.
     fn receive_raw_head(self, request: bool) -> Result[Option[String], HttpErr] {
+        self.prepare_op_wire()?
         let handle = self.handle.raw()
         let limit = max_head_bytes()
         let used = unsafe { keel_http_wire_scan_begin(handle, if request { 1 } else { 0 }, limit) }
         if used < 0 { return Err(http_wire_error(used)) }
         if used == 0 { return Ok(None) }
-        let mut state = HttpScanState { handle: handle, used: used }
+        // Re-clamp immediately after the first byte arrives (especially on reused wires
+        // where scan_begin anchors header_ns at first byte).
+        self.prepare_op_wire()?
+        let mut state = HttpScanState {
+            handle: handle,
+            used: used,
+            op_deadline_ns: self.op_deadline_ns,
+            base_header_ns: self.base_header_ns,
+            base_idle_ns: self.base_idle_ns,
+            check_cancel: self.check_cancel,
+        }
         let mut pos = 0
         while true {
             let end = state.line(pos, true, limit)
@@ -262,6 +331,7 @@ impl HttpSocket {
                 break
             }
         }
+        self.check_op_after_io()?
         let mut head_bytes = Bytes.try_with_capacity(pos) catch { return Err(HttpErr.OutOfMemory) }
         defer head_bytes.drop()
         let _ = http_wire_read(handle, mut head_bytes, pos)?
@@ -292,16 +362,62 @@ impl HttpSocket {
     }
 
     fn read_block(self, dst: usize, max_bytes: ByteSize) -> Result[i64, HttpErr] {
+        self.prepare_op_wire()?
         let limit = builtin.try_to[i64](max_bytes.as_bytes()) ?? 9223372036854775807
         let handle = self.handle.raw()
         let count = unsafe { keel_http_wire_read_to_close(handle, limit) }
         if count < 0 { return Err(http_wire_error(count)) }
         if count == 0 { return Ok(0) }
-        return http_wire_take(handle, dst, count)
+        let taken = http_wire_take(handle, dst, count)?
+        self.check_op_after_io()?
+        return Ok(taken)
     }
 
     fn send_spans(self, head: String, address: i64, size: i64) -> Result[void, HttpErr] {
+        self.prepare_op_wire()?
         let head_size = byte_len(head)
+        // Under an active total operation deadline, slice large bodies so
+        // wire-level idle_ns resets on partial send progress cannot outlive the deadline.
+        if self.op_deadline_ns != 0 && size > 16384 {
+            let first = 16384
+            let sent0 = unsafe { keel_http_wire_send_parts(
+                self.handle.raw(),
+                head,
+                head_size,
+                address,
+                first,
+            ) }
+            if sent0 != head_size + first {
+                self.disconnect()
+                return Err(http_wire_error(sent0))
+            }
+            let mut offset = first
+            while offset < size {
+                self.prepare_op_wire() catch error {
+                    self.disconnect()
+                    return Err(error)
+                }
+                let remaining = size - offset
+                let chunk = if remaining < 16384 { remaining } else { 16384 }
+                let sent = unsafe { keel_http_wire_send_parts(
+                    self.handle.raw(),
+                    "",
+                    0,
+                    address + offset,
+                    chunk,
+                ) }
+                if sent != chunk {
+                    self.disconnect()
+                    return Err(http_wire_error(sent))
+                }
+                offset += chunk
+            }
+            self.check_op_after_io() catch error {
+                self.disconnect()
+                return Err(error)
+            }
+            return Ok(void)
+        }
         let sent = unsafe { keel_http_wire_send_parts(
             self.handle.raw(),
             head,
@@ -312,6 +428,10 @@ impl HttpSocket {
         if sent != head_size + size {
             self.disconnect()
             return Err(http_wire_error(sent))
+        }
+        self.check_op_after_io() catch error {
+            self.disconnect()
+            return Err(error)
         }
         return Ok(void)
     }
@@ -363,6 +483,7 @@ impl HttpBodyReader {
         let handle = self.socket.handle.raw()
         let max_line = scan_min(max_head_bytes(), self.overhead_budget + 1)
         while true {
+            self.socket.prepare_op_wire()?
             let room = max_line - line.len()
             if room <= 0 { return Err(HttpErr.MessageTooLarge) }
             let used = unsafe { keel_http_wire_read_to_close(handle, room) }
@@ -371,6 +492,7 @@ impl HttpBodyReader {
             let address = unsafe { keel_http_wire_scan_data(handle) }
             let lf = scan_find(address, 0, used, 10)
             let _ = http_wire_read(handle, mut line, if lf < 0 { used } else { lf + 1 })?
+            self.socket.check_op_after_io()?
             if lf >= 0 {
                 if line.len() < 2 || line.at(line.len() - 2) != Some(13) { return Err(HttpErr.Malformed) }
                 if line.len() > self.overhead_budget { return Err(HttpErr.MessageTooLarge) }
@@ -424,6 +546,7 @@ impl HttpBodyReader {
             if self.done { return Ok(0) }
         }
         if self.close_delimited && self.budget == 0 {
+            self.socket.prepare_op_wire()?
             let count = unsafe { keel_http_wire_read_to_close(self.socket.handle.raw(), 1) }
             if count < 0 { return Err(http_wire_error(count)) }
             if count > 0 { return Err(HttpErr.MessageTooLarge) }
