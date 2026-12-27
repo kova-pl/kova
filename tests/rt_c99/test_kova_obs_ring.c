@@ -385,6 +385,45 @@ static void kova_obs_check_concurrent_close_and_emit(void) {
     assert(!kova_obs_ring_mapped_bytes());
 }
 
+static void kova_obs_check_shutdown_idempotency_and_conservation(void) {
+    kova_obs_ring_test_reset();
+    assert(kova_obs_ring_init(99, NULL));
+    const kova_obs_ring_header_t *h0 = kova_obs_ring_acquire_worker(0);
+    const kova_obs_ring_header_t *h1 = kova_obs_ring_acquire_worker(1);
+    assert(h0 && h1);
+    const uint32_t cap = h0->slot_count;
+    assert(cap == KOVA_OBS_RING_DEFAULT_SLOTS);
+
+    /* Migrate writes across worker 0 and worker 1 past wraparound; enforce conservation! */
+    const unsigned total_w0 = cap + 37u;
+    const unsigned total_w1 = 25u;
+    assert(kova_obs_ring_acquire_worker(0) == h0);
+    for (unsigned i = 0; i < total_w0; ++i)
+        kova_obs_emit(KOVA_OBS_EV_TASK_PARK, 0, i + 1u, 0, i, 1);
+    assert(kova_obs_ring_acquire_worker(1) == h1);
+    for (unsigned i = 0; i < total_w1; ++i)
+        kova_obs_emit(KOVA_OBS_EV_TASK_UNPARK, 0, i + 1u, 0, i, 1);
+
+    kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 4096};
+    assert(kova_obs_ring_read_worker_snapshot(0, &snap));
+    assert(snap.header.next_seq == total_w0);
+    assert(snap.count + snap.header.dropped_events == snap.header.next_seq);
+    assert(kova_obs_ring_read_worker_snapshot(1, &snap));
+    assert(snap.header.next_seq == total_w1);
+    assert(snap.count == total_w1 && snap.header.dropped_events == 0);
+
+    /* Repeated shutdown must be strictly idempotent (zero double-free) and reject late commits! */
+    kova_obs_ring_shutdown();
+    kova_obs_ring_shutdown();
+    kova_obs_ring_shutdown();
+    assert(kova_obs_ring_mapped_bytes() == 0);
+    /* Late commit after shutdown must silently drop without crashing or remapping. */
+    kova_obs_emit(KOVA_OBS_EV_TASK_PARK, 0, 777, 0, 1, 2);
+    assert(kova_obs_ring_mapped_bytes() == 0);
+    assert(!kova_obs_ring_read_worker_snapshot(0, &snap));
+    kova_obs_ring_test_reset();
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--emit")) {
         assert(!kova_obs_ring_mapped_bytes());
@@ -462,5 +501,6 @@ int main(int argc, char **argv) {
         assert(!kova_obs_ring_mapped_bytes());
     }
     kova_obs_check_concurrent_close_and_emit();
+    kova_obs_check_shutdown_idempotency_and_conservation();
     return 0;
 }

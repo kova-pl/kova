@@ -1,0 +1,473 @@
+//! KOV-1888: OBS `why` & `diff` Evidence Explanation tests built on `#949` event identity
+//! (`std.obs.causal_graph`) and wait-chain records.
+//!
+//! Covers ALL 4 required sample classes on the same wait/stall scenario:
+//!   1. Complete causal chain -> `confirmed_causal` (high confidence, exact causal links)
+//!   2. Missing wakeup / broken edge -> distinguishes `candidate` vs `unknown` (never fabricates confirmed causality)
+//!   3. Clock / timestamp drift -> `clock_drift_degraded` (downgraded confidence, explicit drift flag)
+//!   4. Incompatible build / schema / registry versions -> `diff` refuses and forbids numeric delta (`delta: null`)
+//!   5. Every explanation item carries a traceable `EvidenceRef`.
+
+package tests.std_units.obs.obs_why_diff_evidence_test
+
+import std.collections.{Vec}
+import std.obs.causal_graph.{
+    BuildIdentity, DomainId, ObsEventRecord, RecordedCausalEvent,
+    SourceLocEntry, TaskId, WaitWakeOp,
+}
+import std.obs.evidence_explain.{
+    ConfidenceLevel, DiffIncompatibilityReason, EvidenceRef, EvidenceRefKind,
+    ExplanationClass, OBS_EVIDENCE_REGISTRY_V2, OBS_EVIDENCE_SCHEMA_V2,
+    ObsDiffBundle, WhyScenarioInput, confidence_level_name,
+    diff_incompatibility_name, diff_obs_evidence, explain_obs_why,
+    explanation_class_name, render_diff_json, render_why_json,
+}
+import std.text.{contains}
+
+fn make_symbols(build_id: String) -> Vec[SourceLocEntry] {
+    let mut symbols = Vec[SourceLocEntry].new()
+    symbols.push(SourceLocEntry {
+        build_id: build_id,
+        site_id: 101,
+        symbol: "orders::acquire_book",
+        file: "orders.kova",
+        line: 88,
+    })
+    symbols.push(SourceLocEntry {
+        build_id: build_id,
+        site_id: 102,
+        symbol: "orders::release_book",
+        file: "orders.kova",
+        line: 112,
+    })
+    return symbols
+}
+
+@test("KOV-1888 Class 1: complete causal wait-chain yields confirmed_causal with traceable evidence_refs")
+fn test_class1_complete_causal_chain() {
+    let build_a = BuildIdentity.new("build-sha-aaaa1111", "epoch-1", 0x1000)
+    let dom = DomainId.new(10)
+    let waiter = TaskId.from_parts(101, 1)
+    let holder = TaskId.from_parts(202, 1)
+    let symbols = make_symbols(build_a.build_id)
+
+    let mut events = Vec[RecordedCausalEvent].new()
+
+    // Prior completed generation (gen=1) on same resource_id=9001 stays live in `events`
+    // to prove gen=2 wake never aliases gen=1 and latest gen=2 chain is cleanly selected!
+    let mut stale_wait = ObsEventRecord.wait_edge(101, waiter, holder, WaitWakeOp.LockContended, 9001, 1, "book_lock", 400)
+    stale_wait.domain_id = dom
+    events.push(RecordedCausalEvent.new(8, 0, build_a.build_id, 0, 9001, 1, 1, stale_wait))
+
+    let mut stale_wake = ObsEventRecord.wake_edge(102, waiter, holder, 9001, 100, "book_lock", 500)
+    stale_wake.domain_id = dom
+    events.push(RecordedCausalEvent.new(9, 0, build_a.build_id, 1, 9001, 1, 2, stale_wake))
+
+    // Complete causal chain for gen=2: holder acquires -> waiter contends/waits -> holder releases -> wake.
+    let mut acq = ObsEventRecord.wait_edge(101, holder, TaskId.root(), WaitWakeOp.LockAcquire, 9001, 2, "book_lock", 900)
+    acq.domain_id = dom
+    events.push(RecordedCausalEvent.new(10, 0, build_a.build_id, 1, 9001, 2, 3, acq))
+
+    let mut wait_ev = ObsEventRecord.wait_edge(101, waiter, holder, WaitWakeOp.LockContended, 9001, 2, "book_lock", 1_000)
+    wait_ev.domain_id = dom
+    events.push(RecordedCausalEvent.new(11, 0, build_a.build_id, 0, 9001, 2, 4, wait_ev))
+
+    let mut rel = ObsEventRecord.wait_edge(102, holder, TaskId.root(), WaitWakeOp.LockRelease, 9001, 2, "book_lock", 2_500)
+    rel.domain_id = dom
+    events.push(RecordedCausalEvent.new(12, 0, build_a.build_id, 1, 9001, 2, 5, rel))
+
+    let mut wake_ev = ObsEventRecord.wake_edge(102, waiter, holder, 9001, 1_600, "book_lock", 2_600)
+    wake_ev.domain_id = dom
+    events.push(RecordedCausalEvent.new(13, 0, build_a.build_id, 1, 9001, 2, 6, wake_ev))
+
+    let input = WhyScenarioInput {
+        bundle_id: "bundle-complete-01",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        target_task: waiter,
+        dropped_events: 0,
+        clock_domain_consistent: true,
+        max_allowed_drift_ns: 0,
+    }
+
+    let report = explain_obs_why(input, events.as_slice(), symbols.as_slice())
+    assert(explanation_class_name(report.classification) == "confirmed_causal")
+    assert(confidence_level_name(report.confidence) == "high")
+    assert(report.coverage == "complete")
+    assert_eq(report.root_blocker_task.id(), holder.id())
+    assert(report.wait_duration_valid)
+    assert_eq(report.wait_duration_ns, 1_600)
+    assert(!report.missing_wakeup)
+    assert(!report.clock_drift_detected)
+    assert(report.reused_resource_rejections >= 1)
+    assert_eq(report.wall_clock_fabricated_edges, 0)
+    assert(report.has_role("wait_begin"))
+    assert(report.has_role("lock_holder"))
+    assert(report.has_role("wake_edge"))
+    assert(report.all_items_traceable())
+
+    let json = render_why_json(report)
+    assert(contains(json, "\"classification\":\"confirmed_causal\""))
+    assert(contains(json, "\"confidence\":\"high\""))
+    assert(contains(json, "\"bundle_id\":\"bundle-complete-01\""))
+    assert(contains(json, "\"source_loc\":\"orders.kova:88\""))
+    assert(contains(json, "\"symbol\":\"orders::acquire_book\""))
+
+    drop(move report)
+    events.drop()
+    symbols.drop()
+}
+
+@test("KOV-1888 Class 2: missing wakeup distinguishes candidate explanation vs UNKNOWN without fabricating causality")
+fn test_class2_missing_wakeup_candidate_vs_unknown() {
+    let build_a = BuildIdentity.new("build-sha-aaaa1111", "epoch-1", 0x1000)
+    let dom = DomainId.new(10)
+    let waiter = TaskId.from_parts(101, 1)
+    let holder = TaskId.from_parts(202, 1)
+    let symbols = make_symbols(build_a.build_id)
+
+    // 2a. Candidate case: holder lock_acquire + waiter lock_contended(gen=2), wake missing
+    //     (only a mismatched gen=99 wake exists, which MUST be rejected by #949 correlation).
+    let mut cand_events = Vec[RecordedCausalEvent].new()
+    let mut acq = ObsEventRecord.wait_edge(101, holder, TaskId.root(), WaitWakeOp.LockAcquire, 9001, 2, "book_lock", 900)
+    acq.domain_id = dom
+    cand_events.push(RecordedCausalEvent.new(20, 0, build_a.build_id, 1, 9001, 2, 1, acq))
+
+    let mut wait_ev = ObsEventRecord.wait_edge(101, waiter, holder, WaitWakeOp.LockContended, 9001, 2, "book_lock", 1_000)
+    wait_ev.domain_id = dom
+    cand_events.push(RecordedCausalEvent.new(21, 0, build_a.build_id, 0, 9001, 2, 2, wait_ev))
+
+    let mut wrong_gen_wake = ObsEventRecord.wake_edge(102, waiter, holder, 9001, 500, "book_lock", 1_500)
+    wrong_gen_wake.domain_id = dom
+    cand_events.push(RecordedCausalEvent.new(22, 0, build_a.build_id, 1, 9001, 99, 3, wrong_gen_wake))
+
+    let cand_input = WhyScenarioInput {
+        bundle_id: "bundle-missing-wake-cand",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        target_task: waiter,
+        dropped_events: 0,
+        clock_domain_consistent: true,
+        max_allowed_drift_ns: 0,
+    }
+    let cand_report = explain_obs_why(cand_input, cand_events.as_slice(), symbols.as_slice())
+    assert(explanation_class_name(cand_report.classification) == "candidate")
+    assert(confidence_level_name(cand_report.confidence) == "medium")
+    assert(cand_report.coverage == "partial")
+    assert(cand_report.missing_wakeup)
+    assert(cand_report.reused_resource_rejections >= 1)
+    assert_eq(cand_report.root_blocker_task.id(), holder.id())
+    assert(cand_report.has_role("candidate_blocker"))
+    assert(cand_report.has_role("missing_wakeup"))
+    assert(cand_report.all_items_traceable())
+    drop(move cand_report)
+    cand_events.drop()
+
+    // 2b. UNKNOWN case: waiter parked with NO corroborated holder and NO matching wake (dropped events).
+    let mut unk_events = Vec[RecordedCausalEvent].new()
+    let mut bare_wait = ObsEventRecord.wait_edge(101, waiter, TaskId.root(), WaitWakeOp.WaitBegin, 9002, 4, "opaque_chan", 3_000)
+    bare_wait.domain_id = dom
+    unk_events.push(RecordedCausalEvent.new(30, 0, build_a.build_id, 0, 9002, 4, 1, bare_wait))
+
+    let unk_input = WhyScenarioInput {
+        bundle_id: "bundle-missing-wake-unknown",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        target_task: waiter,
+        dropped_events: 4,
+        clock_domain_consistent: true,
+        max_allowed_drift_ns: 0,
+    }
+    let unk_report = explain_obs_why(unk_input, unk_events.as_slice(), symbols.as_slice())
+    assert(explanation_class_name(unk_report.classification) == "unknown")
+    assert(confidence_level_name(unk_report.confidence) == "low")
+    assert(unk_report.missing_wakeup)
+    assert(!unk_report.root_blocker_task.is_valid())
+    assert(unk_report.has_role("missing_wakeup"))
+    assert(unk_report.all_items_traceable())
+
+    let unk_json = render_why_json(unk_report)
+    assert(contains(unk_json, "\"classification\":\"unknown\""))
+    assert(contains(unk_json, "\"missing_wakeup\":true"))
+    drop(move unk_report)
+    unk_events.drop()
+
+    // 2c. Released prior holder OR different-gen/different-domain holder MUST NOT be blamed as candidate!
+    let mut stale_holder_events = Vec[RecordedCausalEvent].new()
+    let prior_holder = TaskId.from_parts(500, 1)
+    let mut acq_prior = ObsEventRecord.wait_edge(101, prior_holder, TaskId.root(), WaitWakeOp.LockAcquire, 9001, 5, "book_lock", 100)
+    acq_prior.domain_id = dom
+    stale_holder_events.push(RecordedCausalEvent.new(60, 0, build_a.build_id, 1, 9001, 5, 1, acq_prior))
+    let mut rel_prior = ObsEventRecord.wait_edge(102, prior_holder, TaskId.root(), WaitWakeOp.LockRelease, 9001, 5, "book_lock", 200)
+    rel_prior.domain_id = dom
+    stale_holder_events.push(RecordedCausalEvent.new(61, 0, build_a.build_id, 1, 9001, 5, 2, rel_prior))
+    let mut acq_other_gen = ObsEventRecord.wait_edge(101, holder, TaskId.root(), WaitWakeOp.LockAcquire, 9001, 4, "book_lock", 250)
+    acq_other_gen.domain_id = dom
+    stale_holder_events.push(RecordedCausalEvent.new(62, 0, build_a.build_id, 1, 9001, 4, 3, acq_other_gen))
+    let mut stuck_wait = ObsEventRecord.wait_edge(101, waiter, TaskId.root(), WaitWakeOp.LockContended, 9001, 5, "book_lock", 300)
+    stuck_wait.domain_id = dom
+    stale_holder_events.push(RecordedCausalEvent.new(63, 0, build_a.build_id, 0, 9001, 5, 4, stuck_wait))
+
+    let sh_rep = explain_obs_why(unk_input, stale_holder_events.as_slice(), symbols.as_slice())
+    assert(explanation_class_name(sh_rep.classification) == "unknown")
+    assert(!sh_rep.root_blocker_task.is_valid())
+    drop(move sh_rep)
+    stale_holder_events.drop()
+
+    // 2d. Earlier completed wait (gen=1) MUST NOT hide subsequent stuck wait (gen=2)!
+    let mut seq_events = Vec[RecordedCausalEvent].new()
+    let mut w1 = ObsEventRecord.wait_edge(101, waiter, holder, WaitWakeOp.WaitBegin, 9001, 1, "book_lock", 100)
+    w1.domain_id = dom
+    seq_events.push(RecordedCausalEvent.new(70, 0, build_a.build_id, 0, 9001, 1, 1, w1))
+    let mut k1 = ObsEventRecord.wake_edge(102, waiter, holder, 9001, 50, "book_lock", 150)
+    k1.domain_id = dom
+    seq_events.push(RecordedCausalEvent.new(71, 0, build_a.build_id, 1, 9001, 1, 2, k1))
+    let mut w2 = ObsEventRecord.wait_edge(101, waiter, TaskId.root(), WaitWakeOp.WaitBegin, 9001, 2, "book_lock", 300)
+    w2.domain_id = dom
+    seq_events.push(RecordedCausalEvent.new(72, 0, build_a.build_id, 0, 9001, 2, 3, w2))
+
+    let seq_rep = explain_obs_why(cand_input, seq_events.as_slice(), symbols.as_slice())
+    assert(explanation_class_name(seq_rep.classification) == "unknown")
+    assert(seq_rep.missing_wakeup)
+    drop(move seq_rep)
+    seq_events.drop()
+    symbols.drop()
+}
+
+@test("KOV-1888 Class 3: clock/timestamp drift flags drift and downgrades confidence instead of confirmed_causal")
+fn test_class3_clock_timestamp_drift() {
+    let build_a = BuildIdentity.new("build-sha-aaaa1111", "epoch-1", 0x1000)
+    let dom = DomainId.new(10)
+    let waiter = TaskId.from_parts(101, 1)
+    let holder = TaskId.from_parts(202, 1)
+    let symbols = make_symbols(build_a.build_id)
+
+    // Same causal chain, except wake timestamp regresses before wait timestamp (900 < 1000 -> -100ns drift!).
+    let mut drift_events = Vec[RecordedCausalEvent].new()
+    let mut acq = ObsEventRecord.wait_edge(101, holder, TaskId.root(), WaitWakeOp.LockAcquire, 9001, 5, "book_lock", 800)
+    acq.domain_id = dom
+    drift_events.push(RecordedCausalEvent.new(40, 0, build_a.build_id, 1, 9001, 5, 1, acq))
+
+    let mut wait_ev = ObsEventRecord.wait_edge(101, waiter, holder, WaitWakeOp.LockContended, 9001, 5, "book_lock", 1_000)
+    wait_ev.domain_id = dom
+    drift_events.push(RecordedCausalEvent.new(41, 0, build_a.build_id, 0, 9001, 5, 2, wait_ev))
+
+    let mut drifted_wake = ObsEventRecord.wake_edge(102, waiter, holder, 9001, 0, "book_lock", 900)
+    drifted_wake.domain_id = dom
+    drift_events.push(RecordedCausalEvent.new(42, 0, build_a.build_id, 1, 9001, 5, 3, drifted_wake))
+
+    let input = WhyScenarioInput {
+        bundle_id: "bundle-clock-drift",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        target_task: waiter,
+        dropped_events: 0,
+        clock_domain_consistent: true,
+        max_allowed_drift_ns: 0,
+    }
+    let report = explain_obs_why(input, drift_events.as_slice(), symbols.as_slice())
+    assert(report.clock_drift_detected)
+    assert_eq(report.clock_drift_ns, -100)
+    assert(explanation_class_name(report.classification) == "clock_drift_degraded")
+    assert(confidence_level_name(report.confidence) == "low")
+    assert(!report.wait_duration_valid)
+    assert(report.has_role("clock_drift"))
+    assert(report.all_items_traceable())
+
+    let json = render_why_json(report)
+    assert(contains(json, "\"clock_drift_detected\":true"))
+    assert(contains(json, "\"classification\":\"clock_drift_degraded\""))
+    assert(contains(json, "\"confidence\":\"low\""))
+    assert(!contains(json, "\"classification\":\"confirmed_causal\""))
+    drop(move report)
+    drift_events.drop()
+
+    // 3b. Out-of-order same-worker clock regression (higher arrival_order placed earlier in slice) MUST still be caught!
+    let mut ooo_drift = Vec[RecordedCausalEvent].new()
+    let mut ooo_later = ObsEventRecord.wake_edge(102, waiter, holder, 9001, 0, "book_lock", 850)
+    ooo_later.domain_id = dom
+    ooo_drift.push(RecordedCausalEvent.new(44, 0, build_a.build_id, 0, 9001, 6, 2, ooo_later))
+    let mut ooo_earlier = ObsEventRecord.wait_edge(101, waiter, holder, WaitWakeOp.LockContended, 9001, 6, "book_lock", 1_000)
+    ooo_earlier.domain_id = dom
+    ooo_drift.push(RecordedCausalEvent.new(43, 0, build_a.build_id, 0, 9001, 6, 1, ooo_earlier))
+    let ooo_rep = explain_obs_why(input, ooo_drift.as_slice(), symbols.as_slice())
+    assert(ooo_rep.clock_drift_detected)
+    assert(explanation_class_name(ooo_rep.classification) == "clock_drift_degraded")
+    drop(move ooo_rep)
+    ooo_drift.drop()
+    symbols.drop()
+}
+
+@test("KOV-1888 Class 4: diff refuses deterministic numeric delta on incompatible build or schema versions")
+fn test_class4_diff_version_compatibility_gate() {
+    let build_a = BuildIdentity.new("build-sha-aaaa1111", "epoch-1", 0x1000)
+    let build_b = BuildIdentity.new("build-sha-bbbb2222", "epoch-2", 0x2000)
+    let waiter = TaskId.from_parts(101, 1)
+
+    let ref_base = EvidenceRef {
+        ref_kind: EvidenceRefKind.WaitChainRecord,
+        bundle_id: "base.kobs",
+        build_id: build_a.build_id,
+        event_id: 11,
+        span_id: 0,
+        task_id: waiter,
+        resource_id: 9001,
+        resource_gen: 2,
+        worker_id: 0,
+        site_id: 101,
+        source_loc: "orders.kova:88",
+        symbol: "orders::acquire_book",
+    }
+    let ref_head_same = EvidenceRef {
+        ref_kind: EvidenceRefKind.WaitChainRecord,
+        bundle_id: "head.kobs",
+        build_id: build_a.build_id,
+        event_id: 111,
+        span_id: 0,
+        task_id: waiter,
+        resource_id: 9001,
+        resource_gen: 3,
+        worker_id: 0,
+        site_id: 101,
+        source_loc: "orders.kova:88",
+        symbol: "orders::acquire_book",
+    }
+    let ref_head_diff_build = EvidenceRef {
+        ref_kind: EvidenceRefKind.WaitChainRecord,
+        bundle_id: "head-other-build.kobs",
+        build_id: build_b.build_id,
+        event_id: 211,
+        span_id: 0,
+        task_id: waiter,
+        resource_id: 9001,
+        resource_gen: 3,
+        worker_id: 0,
+        site_id: 101,
+        source_loc: "",
+        symbol: "",
+    }
+
+    let base_bundle = ObsDiffBundle {
+        bundle_id: "base.kobs",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        dropped_events: 0,
+        clock_drift_detected: false,
+        missing_wakeup: false,
+        wait_count: 2,
+        lock_contentions: 1,
+        total_wait_ns: 1_000_000,
+        alloc_bytes: 4096,
+        primary_ref: ref_base,
+    }
+
+    // 4a. Compatible diff (same build, same schema v2, same registry v2) -> numeric delta emitted.
+    let head_ok = ObsDiffBundle {
+        bundle_id: "head.kobs",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        dropped_events: 0,
+        clock_drift_detected: false,
+        missing_wakeup: false,
+        wait_count: 5,
+        lock_contentions: 4,
+        total_wait_ns: 3_500_000,
+        alloc_bytes: 8192,
+        primary_ref: ref_head_same,
+    }
+    let ok_rep = diff_obs_evidence(base_bundle, head_ok)
+    assert(ok_rep.compatible && !ok_rep.refused && ok_rep.numeric_delta_emitted && ok_rep.timing_delta_emitted)
+    assert(explanation_class_name(ok_rep.classification) == "confirmed_causal")
+    assert(confidence_level_name(ok_rep.confidence) == "high")
+    assert_eq(ok_rep.wait_count_delta, 3)
+    assert_eq(ok_rep.lock_contention_delta, 3)
+    assert_eq(ok_rep.total_wait_ns_delta, 2_500_000)
+    assert_eq(ok_rep.alloc_bytes_delta, 4096)
+    assert(ok_rep.all_items_traceable())
+    let ok_json = render_diff_json(ok_rep)
+    assert(contains(ok_json, "\"compatible\":true"))
+    assert(contains(ok_json, "\"wait_count\":3"))
+    drop(move ok_rep)
+
+    // 4b. Incompatible DIFFERENT BUILD -> REFUSED, numeric_delta_emitted=false, delta:null!
+    let head_bad_build = ObsDiffBundle {
+        bundle_id: "head-other-build.kobs",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_b,
+        dropped_events: 0,
+        clock_drift_detected: false,
+        missing_wakeup: false,
+        wait_count: 9,
+        lock_contentions: 8,
+        total_wait_ns: 9_000_000,
+        alloc_bytes: 16384,
+        primary_ref: ref_head_diff_build,
+    }
+    let build_rep = diff_obs_evidence(base_bundle, head_bad_build)
+    assert(!build_rep.compatible && build_rep.refused && !build_rep.numeric_delta_emitted)
+    assert(diff_incompatibility_name(build_rep.incompatibility) == "incompatible_build_version")
+    assert(explanation_class_name(build_rep.classification) == "incompatible")
+    assert(confidence_level_name(build_rep.confidence) == "none")
+    assert(build_rep.all_items_traceable())
+    let build_json = render_diff_json(build_rep)
+    assert(contains(build_json, "\"refused\":true"))
+    assert(contains(build_json, "\"numeric_delta_emitted\":false"))
+    assert(contains(build_json, "\"delta\":null"))
+    assert(contains(build_json, "\"reason\":\"incompatible_build_version\""))
+    drop(move build_rep)
+
+    // 4c. Incompatible SCHEMA VERSION (v2 vs v3) -> REFUSED, delta:null!
+    let head_bad_schema = ObsDiffBundle {
+        bundle_id: "head-v3.kobs",
+        schema_version: 3,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        dropped_events: 0,
+        clock_drift_detected: false,
+        missing_wakeup: false,
+        wait_count: 5,
+        lock_contentions: 4,
+        total_wait_ns: 3_500_000,
+        alloc_bytes: 8192,
+        primary_ref: ref_head_same,
+    }
+    let schema_rep = diff_obs_evidence(base_bundle, head_bad_schema)
+    assert(!schema_rep.compatible && schema_rep.refused && !schema_rep.numeric_delta_emitted)
+    assert(diff_incompatibility_name(schema_rep.incompatibility) == "incompatible_schema_version")
+    let schema_json = render_diff_json(schema_rep)
+    assert(contains(schema_json, "\"delta\":null"))
+    assert(contains(schema_json, "\"reason\":\"incompatible_schema_version\""))
+    drop(move schema_rep)
+
+    // 4d. Compatible build & schema, but head has clock drift -> timing delta withheld (`total_wait_ns: null`).
+    let head_drifted = ObsDiffBundle {
+        bundle_id: "head-drifted.kobs",
+        schema_version: OBS_EVIDENCE_SCHEMA_V2,
+        registry_version: OBS_EVIDENCE_REGISTRY_V2,
+        build: build_a,
+        dropped_events: 0,
+        clock_drift_detected: true,
+        missing_wakeup: false,
+        wait_count: 4,
+        lock_contentions: 2,
+        total_wait_ns: 999_999,
+        alloc_bytes: 4096,
+        primary_ref: ref_head_same,
+    }
+    let drift_rep = diff_obs_evidence(base_bundle, head_drifted)
+    assert(drift_rep.compatible && !drift_rep.refused && drift_rep.clock_drift_detected)
+    assert(!drift_rep.timing_delta_emitted)
+    assert(explanation_class_name(drift_rep.classification) == "clock_drift_degraded")
+    assert(confidence_level_name(drift_rep.confidence) == "low")
+    let drift_json = render_diff_json(drift_rep)
+    assert(contains(drift_json, "\"total_wait_ns\":null"))
+    assert(contains(drift_json, "\"classification\":\"clock_drift_degraded\""))
+    drop(move drift_rep)
+}

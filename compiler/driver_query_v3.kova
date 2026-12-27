@@ -1459,6 +1459,10 @@ fn qv3_emit_security_json(
 
 // ── Per-Symbol TypedHir v3 Record Builders ────────────────────────────────────
 
+fn qv3_pkg_name(hir: TypedHir) -> String {
+    return if !str_eq(hir.module.pkg_name, "") { hir.module.pkg_name } else { "main" }
+}
+
 fn qv3_build_func_match(
     db: QueryDb,
     pkg_id: u32,
@@ -1467,7 +1471,7 @@ fn qv3_build_func_match(
     ev: Qv3EvidenceContext,
     fallback_digest: String,
 ) -> Qv3MatchResult {
-    let pkg = hir.module.pkg_name
+    let pkg = qv3_pkg_name(hir)
     let fname = hir.pool.sym_text(f.name_sym)
     let mut owner_name = ""
     let mut owner_td_opt: Option[HirTypeDef] = None
@@ -1729,6 +1733,20 @@ fn qv3_build_func_match(
     }
 }
 
+fn qv3_resolve_type_alias_target(hir: TypedHir, td: HirTypeDef) -> String {
+    if td.kind != 255 || td.type_id == HIR_NONE { return "" }
+    let r = hir.pool.type_row(td.type_id)
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TRAIT {
+        let tpkg = if r.pkg_sym != HIR_NONE { hir.pool.sym_text(r.pkg_sym) } else { "" }
+        let tname = hir.pool.sym_text(r.name_sym)
+        if !str_eq(tpkg, "") && !str_eq(tname, "") {
+            return tpkg + "." + tname
+        }
+        return tname
+    }
+    return ""
+}
+
 fn qv3_build_type_match(
     db: QueryDb,
     pkg_id: u32,
@@ -1737,10 +1755,15 @@ fn qv3_build_type_match(
     ev: Qv3EvidenceContext,
     fallback_digest: String,
 ) -> Qv3MatchResult {
-    let pkg = hir.module.pkg_name
+    let pkg = qv3_pkg_name(hir)
     let tname = hir.pool.sym_text(td.name_sym)
     let full_sym = pkg + "." + tname
-    let kind = if td.kind == HIR_TY_ENUM { "enum" } else if td.kind == HIR_TY_TRAIT { "trait" } else { "struct" }
+    let kind = if td.kind == HIR_TY_ENUM { "enum" }
+        else if td.kind == HIR_TY_TRAIT { "trait" }
+        else if td.kind == 255 { "type" }
+        else { "struct" }
+    let reexport_target = qv3_resolve_type_alias_target(hir, td)
+    let is_reexport = !str_eq(reexport_target, "") && !str_eq(reexport_target, full_sym)
     let sig = lspq_format_type_signature(hir, td)
     let file = qv3_span_file(db, td.span)
     let line = qv3_span_line(td.span)
@@ -1803,12 +1826,19 @@ fn qv3_build_type_match(
     let smir_json = hir.attributes.get("$smir$" + tname) ?? { "" }
     let own_kind = qv3_ownership_kind(hir, td.type_id)
     let destructor = qv3_find_destructor(hir, td.type_id)
-    let is_unique = (td.sema_flags & HIR_TSEMA_UNIQUE) != 0
-    let is_copy = (td.sema_flags & HIR_TSEMA_COPY) != 0
-    let is_send = (td.sema_flags & HIR_TSEMA_SEND) != 0
-    let is_sync = (td.sema_flags & HIR_TSEMA_SYNC) != 0
-    let is_thread_bound = (td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 ||
-        (td.cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0
+    let eff_td = if td.kind == 255 && td.type_id != HIR_NONE {
+        qv3_base_typedef(hir, td.type_id) ?? { td }
+    } else { td }
+    let pool_sema: u32 = if td.type_id != HIR_NONE { hir.pool.type_row(td.type_id).sema_flags } else { 0 }
+    let pool_cbpir: u8 = if td.type_id != HIR_NONE { hir.pool.type_row(td.type_id).cbpir_flags } else { 0 }
+    let eff_sema = eff_td.sema_flags | pool_sema
+    let eff_cbpir = eff_td.cbpir_flags | pool_cbpir
+    let is_unique = (eff_sema & HIR_TSEMA_UNIQUE) != 0 || str_eq(own_kind, "unique")
+    let is_copy = !is_unique && (eff_sema & HIR_TSEMA_COPY) != 0
+    let is_send = (eff_sema & HIR_TSEMA_SEND) != 0
+    let is_sync = (eff_sema & HIR_TSEMA_SYNC) != 0
+    let is_thread_bound = (eff_sema & HIR_TSEMA_THREAD_BOUND) != 0 ||
+        (eff_cbpir & CBPIR_TYF_THREAD_BOUND) != 0
 
     let mut missing_summaries = Vec[String].with_capacity(2)
     let (freshness, is_stale, formal_status, missing_formal_summary) =
@@ -1831,6 +1861,10 @@ fn qv3_build_type_match(
     b.begin_object()
     b.field_str("schema", QUERY_V3_SCHEMA_ID)
     b.field_str("symbol", full_sym)
+    if is_reexport {
+        b.field_str("canonical_symbol", reexport_target)
+        b.field_str("reexport_of", reexport_target)
+    }
     b.field_str("kind", kind)
     b.field_str("signature", sig)
     b.field_str("file", file)
@@ -1918,7 +1952,7 @@ fn qv3_build_trait_match(
     ev: Qv3EvidenceContext,
     fallback_digest: String,
 ) -> Qv3MatchResult {
-    let pkg = hir.module.pkg_name
+    let pkg = qv3_pkg_name(hir)
     let tr_name = hir.pool.sym_text(tr.name_sym)
     let full_sym = pkg + "." + tr_name
     let mut sig = ""
@@ -2061,7 +2095,7 @@ fn qv3_build_trait_method_match(
     ev: Qv3EvidenceContext,
     fallback_digest: String,
 ) -> Qv3MatchResult {
-    let pkg = hir.module.pkg_name
+    let pkg = qv3_pkg_name(hir)
     let tr_name = hir.pool.sym_text(tr.name_sym)
     let mname = hir.pool.sym_text(tm.name_sym)
     let full_sym = pkg + "." + tr_name + "." + mname
@@ -2292,7 +2326,7 @@ fn qv3_search_pkg_hir(
     mut matches: Vec[Qv3MatchResult],
     mut all_candidates: Vec[String],
 ) -> void {
-    let pkg = hir.module.pkg_name
+    let pkg = qv3_pkg_name(hir)
 
     // 1. Functions and methods (including generic templates; excluding monomorphized clones)
     let mut fi: i64 = 0
@@ -2365,6 +2399,22 @@ fn qv3_search_pkg_hir(
                 }
             }
             mi += 1
+        }
+    }
+
+    // 4. Constants
+    let mut gi: i64 = 0
+    while gi < hir.globals.len() {
+        let g = hir.globals.index_get(gi)
+        gi += 1
+        if g.is_imported && !include_imported { continue }
+        if !g.is_const { continue }
+        let gname = hir.pool.sym_text(g.name_sym)
+        if starts_with(gname, "$") { continue }
+        let full_sym = pkg + "." + gname
+        qv3_vec_push_unique(mut all_candidates, gname)
+        if qv3_matches_symbol(query_norm, full_sym, "", gname) {
+            matches.push(qv3_build_const_match(db, pkg_id, hir, g, ev, fallback_digest))
         }
     }
 }
@@ -3006,6 +3056,444 @@ pub fn driver_query_v3_from_index_miss(
         "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
     )
     b.begin_field_array("results")
+    b.end_array()
+    b.begin_field_array("suggestions")
+    for hint in suggestions {
+        b.elem_str(hint)
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+// ── Public Surface & Workspace Index Helpers (Single-Source AST/HIR Identity) ─
+
+pub struct Qv3SurfaceItem {
+    pub symbol: String,
+    pub canonical_symbol: String,
+    pub reexport_of: String,
+    pub name: String,
+    pub owner: String,
+    pub trait_name: String,
+    pub kind: String,
+    pub package_name: String,
+    pub visibility: String,
+    pub signature: String,
+    pub file: String,
+    pub line: i64,
+    pub import_line: String,
+    pub ownership_kind: String,
+    pub data_movement: String,
+    pub failure_mode: String,
+    pub is_unique: bool,
+    pub destructor: String,
+    pub layer: String,
+    pub source_digest: String,
+    pub item_json: String,
+}
+
+fn qv3_build_const_match(
+    db: QueryDb,
+    pkg_id: u32,
+    hir: TypedHir,
+    g: HirGlobal,
+    ev: Qv3EvidenceContext,
+    fallback_digest: String,
+) -> Qv3MatchResult {
+    let pkg = qv3_pkg_name(hir)
+    let gname = hir.pool.sym_text(g.name_sym)
+    let full_sym = pkg + "." + gname
+    let ty_str = lsp_format_hir_type(hir.pool, g.type_id, pkg)
+    let sig = (if g.is_pub { "pub " } else { "" }) + (if g.is_const { "const " } else { "let " }) + gname + ": " + ty_str
+    let file = qv3_span_file(db, g.span)
+    let line = qv3_span_line(g.span)
+    let cur_digest = qv3_span_digest(db, g.span, fallback_digest)
+
+    let mut secret_params = Vec[String].with_capacity(0)
+    let mut untrusted_params = Vec[String].with_capacity(0)
+    let sensitive_fields = Vec[String].with_capacity(0)
+    let mut sec = Qv3SecurityInfo {
+        sanitizes: false, has_lock_order: false, lock_order: "", has_layer: false, layer: "",
+    }
+    let (has_pkg_ann, pkg_ast_idx, pkg_ann_list) = qv3_find_pkg_ann_list(db, pkg_id, g.span)
+    if has_pkg_ann && pkg_ast_idx >= 0 && pkg_ast_idx < db.asts.len() && pkg_ann_list != AST_NONE {
+        let pkg_ae = db.asts.index_get(pkg_ast_idx)
+        if pkg_ae.has_arena {
+            sec = qv3_scan_security_anns(pkg_ae.arena, pkg_ann_list, mut secret_params, mut untrusted_params, sec)
+        }
+    }
+    let layer = if sec.has_layer { sec.layer } else { pkg }
+    let mut missing_summaries = Vec[String].with_capacity(0)
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", QUERY_V3_SCHEMA_ID)
+    b.field_str("symbol", full_sym)
+    b.field_str("kind", "const")
+    b.field_str("signature", sig)
+    b.field_str("file", file)
+    b.field_i64("line", line)
+    qv3_emit_evidence_json(
+        mut b, "live_hir", "FRESH", false, "COMPLETE", cur_digest, ev,
+        missing_summaries.as_slice(),
+        "NOT_CHECKED", "NOT_CHECKED", "CHECKED", "CHECKED",
+        "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "CHECKED",
+    )
+    b.begin_field_object("effects")
+    b.field_str("status", "NOT_CHECKED")
+    b.begin_field_array("public_guarantees"); b.end_array()
+    b.begin_field_object("inferred_facts")
+    b.field_str("status", "NOT_CHECKED")
+    b.begin_field_array("guaranteed_no"); b.end_array()
+    b.begin_field_array("may"); b.end_array()
+    b.end_object()
+    b.begin_field_array("lattice"); b.end_array()
+    b.begin_field_array("declared"); b.end_array()
+    b.begin_field_array("inferred_may"); b.end_array()
+    b.begin_field_array("polymorphic_over"); b.end_array()
+    b.begin_field_array("scoped_caps_required"); b.end_array()
+    b.end_object()
+    b.begin_field_object("ownership")
+    b.field_str("kind", "value")
+    b.field_bool("is_unique", false)
+    b.field_bool("is_copy", true)
+    b.field_bool("is_send", true)
+    b.field_bool("is_sync", true)
+    b.field_bool("is_thread_bound", false)
+    b.begin_field_array("params"); b.end_array()
+    b.field_null("destructor")
+    b.end_object()
+    let empty_str = Vec[String].with_capacity(0)
+    qv3_emit_contracts_json(mut b, empty_str.as_slice(), empty_str.as_slice(), empty_str.as_slice(), "none", "NOT_CHECKED")
+    let _bs = qv3_emit_budgets_json(mut b, Qv3BudgetInfo {
+        declared: false, has_max_heap: false, max_heap_allocs: 0,
+        has_max_stack: false, max_stack_bytes: 0, allow_recursion: false, status: "unbounded",
+    })
+    b.field_null("state_machine")
+    qv3_emit_security_json(mut b, secret_params.as_slice(), untrusted_params.as_slice(), sensitive_fields.as_slice(), sec)
+    b.field_str("layer", layer)
+    b.end_object()
+    return Qv3MatchResult {
+        symbol: full_sym, kind: "const", signature: sig, file: file, line: line,
+        item_json: b.finish(), effects_summary: "", ownership_summary: "value copy",
+        contracts_summary: "none", budgets_summary: "unbounded", state_machine_summary: "none", layer: layer,
+    }
+}
+
+fn qv3_surface_movement(sig: String) -> String {
+    if contains(sig, "move ") { return "move" }
+    if contains(sig, "self") || contains(sig, "[]") || contains(sig, "mut ") { return "borrow" }
+    return "copy"
+}
+
+fn qv3_surface_failure(sig: String) -> String {
+    let n = str_len(sig)
+    let mut last_arrow: i64 = -1
+    let mut pos: i64 = 0
+    while pos <= n - 4 {
+        let Some(found) = find_byte_offset(sig, " -> ", pos) else { break }
+        last_arrow = found
+        pos = found + 1
+    }
+    if last_arrow >= 0 {
+        let ret = trim(str_slice(sig, last_arrow + 4, n))
+        if starts_with(ret, "Result[") || starts_with(ret, "Option[") {
+            return ret
+        }
+    }
+    return "infallible"
+}
+
+fn qv3_find_impl_trait_name(hir: TypedHir, f: HirFunc) -> String {
+    if !f.is_method || f.impl_id == HIR_NONE { return "" }
+    let idx = hir_i64(f.impl_id)
+    if idx < 0 || idx >= hir.impls.len() { return "" }
+    let im = hir.impls.index_get(idx)
+    if im.trait_sym == HIR_NONE { return "" }
+    return hir.pool.sym_text(im.trait_sym)
+}
+
+pub fn driver_query_v3_hydrate_sysroot(db: QueryDb, compiler_exe: String) -> void {
+    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    let bundle = if !str_eq(sysroot_override, "") {
+        sysroot_override
+    } else {
+        sysroot_find_existing_bundle(compiler_exe)
+    }
+    if !str_eq(bundle, "") && scan_file_exists(bundle) {
+        match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
+    }
+}
+
+pub fn driver_query_v3_pkg_digest(db: QueryDb, pkg_id: u32) -> String {
+    return qv3_pkg_entry_digest(db, pkg_id)
+}
+
+pub fn driver_query_v3_extract_pkg_surface(
+    db: QueryDb,
+    pkg_id: u32,
+    include_private: bool,
+    mut out: Vec[Qv3SurfaceItem],
+) -> void {
+    let _ok = db.query_pkg_hir(pkg_id)
+    let pidx = qdb_i64(pkg_id)
+    if pidx < 0 || pidx >= db.pkg_hirs.len() { return }
+    let he = db.pkg_hirs.index_get(pidx)
+    if !he.has_hir { return }
+    let hir = he.hir
+    let pkg = qv3_pkg_name(hir)
+    let ev = qv3_empty_evidence()
+    let fallback_digest = qv3_pkg_entry_digest(db, pkg_id)
+
+    // 1. Structs, enums, and type aliases (including transparent re-exports)
+    let mut ti: i64 = 0
+    while ti < hir.types.len() {
+        let td = hir.types.index_get(ti)
+        ti += 1
+        if td.is_imported { continue }
+        if !include_private && !td.is_pub { continue }
+        let tname = hir.pool.sym_text(td.name_sym)
+        if starts_with(tname, "$") || starts_with(tname, "_") { continue }
+        let m = qv3_build_type_match(db, pkg_id, hir, td, ev, fallback_digest)
+        let reexport_target = qv3_resolve_type_alias_target(hir, td)
+        let is_reexport = !str_eq(reexport_target, "") && !str_eq(reexport_target, m.symbol)
+        let canonical_sym = if is_reexport { reexport_target } else { m.symbol }
+        let own_kind = qv3_ownership_kind(hir, td.type_id)
+        let eff_td = if td.kind == 255 && td.type_id != HIR_NONE {
+            qv3_base_typedef(hir, td.type_id) ?? { td }
+        } else { td }
+        let pool_sema: u32 = if td.type_id != HIR_NONE { hir.pool.type_row(td.type_id).sema_flags } else { 0 }
+        let is_unique = ((eff_td.sema_flags | pool_sema) & HIR_TSEMA_UNIQUE) != 0 || str_eq(own_kind, "unique")
+        let destr = qv3_find_destructor(hir, td.type_id)
+        let digest = qv3_span_digest(db, td.span, fallback_digest)
+        out.push(Qv3SurfaceItem {
+            symbol: m.symbol,
+            canonical_symbol: canonical_sym,
+            reexport_of: if is_reexport { reexport_target } else { "" },
+            name: tname,
+            owner: "",
+            trait_name: "",
+            kind: m.kind,
+            package_name: pkg,
+            visibility: if td.is_pub { "pub" } else { "private" },
+            signature: m.signature,
+            file: m.file,
+            line: m.line,
+            import_line: "import " + pkg + ".{" + tname + "}",
+            ownership_kind: own_kind,
+            data_movement: if is_unique { "move" } else { "copy" },
+            failure_mode: "infallible",
+            is_unique: is_unique,
+            destructor: destr,
+            layer: m.layer,
+            source_digest: digest,
+            item_json: m.item_json,
+        })
+    }
+
+    // 2. Traits and trait methods
+    let mut tri: i64 = 0
+    while tri < hir.traits.len() {
+        let tr = hir.traits.index_get(tri)
+        tri += 1
+        if tr.is_imported { continue }
+        if !include_private && !tr.is_pub { continue }
+        let tr_name = hir.pool.sym_text(tr.name_sym)
+        if starts_with(tr_name, "$") || starts_with(tr_name, "_") { continue }
+        let tm_res = qv3_build_trait_match(db, pkg_id, hir, tr, ev, fallback_digest)
+        let tr_digest = qv3_span_digest(db, tr.span, fallback_digest)
+        out.push(Qv3SurfaceItem {
+            symbol: tm_res.symbol,
+            canonical_symbol: tm_res.symbol,
+            reexport_of: "",
+            name: tr_name,
+            owner: "",
+            trait_name: "",
+            kind: "trait",
+            package_name: pkg,
+            visibility: if tr.is_pub { "pub" } else { "private" },
+            signature: tm_res.signature,
+            file: tm_res.file,
+            line: tm_res.line,
+            import_line: "import " + pkg + ".{" + tr_name + "}",
+            ownership_kind: "value",
+            data_movement: "borrow",
+            failure_mode: "infallible",
+            is_unique: false,
+            destructor: "",
+            layer: tm_res.layer,
+            source_digest: tr_digest,
+            item_json: tm_res.item_json,
+        })
+        let mut mi: i64 = 0
+        while mi < hir_i64(tr.method_len) {
+            let tm_idx = hir_i64(tr.method_start) + mi
+            if tm_idx >= 0 && tm_idx < hir.trait_methods.len() {
+                let tm = hir.trait_methods.index_get(tm_idx)
+                let mname = hir.pool.sym_text(tm.name_sym)
+                let mm = qv3_build_trait_method_match(db, pkg_id, hir, tr, tm, tm_idx, ev, fallback_digest)
+                let md = qv3_span_digest(db, tm.span, fallback_digest)
+                out.push(Qv3SurfaceItem {
+                    symbol: mm.symbol,
+                    canonical_symbol: mm.symbol,
+                    reexport_of: "",
+                    name: mname,
+                    owner: tr_name,
+                    trait_name: tr_name,
+                    kind: "method",
+                    package_name: pkg,
+                    visibility: if tr.is_pub { "pub" } else { "private" },
+                    signature: mm.signature,
+                    file: mm.file,
+                    line: mm.line,
+                    import_line: "import " + pkg + ".{" + tr_name + "}",
+                    ownership_kind: "value",
+                    data_movement: qv3_surface_movement(mm.signature),
+                    failure_mode: qv3_surface_failure(mm.signature),
+                    is_unique: false,
+                    destructor: "",
+                    layer: mm.layer,
+                    source_digest: md,
+                    item_json: mm.item_json,
+                })
+            }
+            mi += 1
+        }
+    }
+
+    // 3. Functions and methods (inherent + trait impl)
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f_idx = fi
+        let f = hir.funcs.index_get(fi)
+        fi += 1
+        if hir.mono_origin_fn.contains(f_idx) { continue }
+        if f.is_imported || f.is_extern { continue }
+        let fname = hir.pool.sym_text(f.name_sym)
+        if starts_with(fname, "$") || contains(fname, "$m$") || starts_with(fname, "_") { continue }
+        let impl_trait = qv3_find_impl_trait_name(hir, f)
+        let is_effective_pub = f.is_pub || !str_eq(impl_trait, "")
+        if !include_private && !is_effective_pub { continue }
+        let mut owner_name = ""
+        let mut owner_is_unique = false
+        let mut owner_destr = ""
+        let mut owner_own_kind = "value"
+        if f.is_method && f.owner_type_id != HIR_NONE {
+            if let Some(otd) = qv3_base_typedef(hir, f.owner_type_id) {
+                owner_name = hir.pool.sym_text(otd.name_sym)
+                owner_is_unique = (otd.sema_flags & HIR_TSEMA_UNIQUE) != 0
+                owner_destr = qv3_find_destructor(hir, otd.type_id)
+                owner_own_kind = qv3_ownership_kind(hir, otd.type_id)
+                if !include_private && !otd.is_pub && str_eq(impl_trait, "") { continue }
+            }
+        }
+        let fm = qv3_build_func_match(db, pkg_id, hir, f, ev, fallback_digest)
+        let fdigest = qv3_span_digest(db, f.span, fallback_digest)
+        let imp_target = if !str_eq(owner_name, "") { owner_name } else { fname }
+        out.push(Qv3SurfaceItem {
+            symbol: fm.symbol,
+            canonical_symbol: fm.symbol,
+            reexport_of: "",
+            name: fname,
+            owner: owner_name,
+            trait_name: impl_trait,
+            kind: fm.kind,
+            package_name: pkg,
+            visibility: if is_effective_pub { "pub" } else { "private" },
+            signature: fm.signature,
+            file: fm.file,
+            line: fm.line,
+            import_line: "import " + pkg + ".{" + imp_target + "}",
+            ownership_kind: owner_own_kind,
+            data_movement: qv3_surface_movement(fm.signature),
+            failure_mode: qv3_surface_failure(fm.signature),
+            is_unique: owner_is_unique,
+            destructor: owner_destr,
+            layer: fm.layer,
+            source_digest: fdigest,
+            item_json: fm.item_json,
+        })
+    }
+
+    // 4. Constants
+    let mut gi: i64 = 0
+    while gi < hir.globals.len() {
+        let g = hir.globals.index_get(gi)
+        gi += 1
+        if g.is_imported || !g.is_const { continue }
+        if !include_private && !g.is_pub { continue }
+        let gname = hir.pool.sym_text(g.name_sym)
+        if starts_with(gname, "$") || starts_with(gname, "_") { continue }
+        let gm = qv3_build_const_match(db, pkg_id, hir, g, ev, fallback_digest)
+        let gdigest = qv3_span_digest(db, g.span, fallback_digest)
+        out.push(Qv3SurfaceItem {
+            symbol: gm.symbol,
+            canonical_symbol: gm.symbol,
+            reexport_of: "",
+            name: gname,
+            owner: "",
+            trait_name: "",
+            kind: "const",
+            package_name: pkg,
+            visibility: if g.is_pub { "pub" } else { "private" },
+            signature: gm.signature,
+            file: gm.file,
+            line: gm.line,
+            import_line: "import " + pkg + ".{" + gname + "}",
+            ownership_kind: "value",
+            data_movement: "copy",
+            failure_mode: "infallible",
+            is_unique: false,
+            destructor: "",
+            layer: gm.layer,
+            source_digest: gdigest,
+            item_json: gm.item_json,
+        })
+    }
+}
+
+pub fn driver_query_v3_encode_items_envelope(
+    query_text: String,
+    item_jsons: []String,
+    suggestions: []String,
+    include_schema_header: bool,
+    source_name: String,
+) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    if include_schema_header {
+        b.field_str("schema", QUERY_V3_SCHEMA_ID)
+        b.field_i64("schema_version", 3)
+    }
+    b.field_str("query", query_text)
+    b.field_bool("found", item_jsons.len() > 0)
+    if item_jsons.len() > 0 {
+        let cursor = JsonCursor.create(item_jsons[0])
+        let mut ok = true
+        cursor.expect_object_start() catch { ok = false }
+        while ok {
+            let next = cursor.next_object_field() catch { break }
+            let Some(k) = next else { break }
+            let raw_val = cursor.read_raw_value() catch { break }
+            if !str_eq(k, "schema") {
+                b.field_raw(k, raw_val)
+            }
+        }
+    } else {
+        let mut miss_ms = Vec[String].with_capacity(1)
+        miss_ms.push("symbol_not_found")
+        qv3_emit_evidence_json(
+            mut b, source_name, "FRESH", false, "NONE", "", qv3_empty_evidence(),
+            miss_ms.as_slice(),
+            "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
+            "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED", "NOT_CHECKED",
+        )
+    }
+    b.begin_field_array("results")
+    for raw in item_jsons {
+        b.elem_raw(raw)
+    }
     b.end_array()
     b.begin_field_array("suggestions")
     for hint in suggestions {

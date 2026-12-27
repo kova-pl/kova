@@ -238,15 +238,14 @@ impl HttpClientConn {
         })
     }
 
-    fn request_head(self, content_type: String) -> Result[String, HttpErr] {
+    fn outbound_head(host: String, content_type: String) -> Result[String, HttpErr] {
         if !is_field_value(content_type) { return Err(HttpErr.Malformed) }
-        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
         let headers = "Host: " + host
         return Ok(if content_type == "" { headers } else { headers + "\r\nContent-Type: " + content_type })
     }
 
-    fn request_headers(self, extra_headers: String, content_type: String) -> Result[String, HttpErr] {
-        let base = self.request_head(content_type)?
+    fn outbound_headers(host: String, extra_headers: String, content_type: String) -> Result[String, HttpErr] {
+        let base = HttpClientConn.outbound_head(host, content_type)?
         let mut end = byte_len(extra_headers)
         while end >= 2 && http_byte(extra_headers, end - 2) == 13 && http_byte(extra_headers, end - 1) == 10 {
             end -= 2
@@ -257,15 +256,30 @@ impl HttpClientConn {
         return Ok(headers)
     }
 
-    fn prepare_request(self, method: HttpMethod, path: String, headers: String, move body: Bytes,
+    fn prepare_wire(limit: i64, method: HttpMethod, path: String, headers: String, move body: Bytes,
         keep_alive: bool) -> Result[PreparedRequest, HttpErr] {
         let parts = split_target(path)
         let mut request = HttpRequest { method: method.as_str(), path: parts.path, query: parts.query,
             headers: http_trace_request_headers(headers), body: move body }
         let fields = inspect_headers(request.headers)?
-        let head = format_request_head(mut request, fields, keep_alive, self.socket.limits.body_bytes)?
+        let head = format_request_head(mut request, fields, keep_alive, limit)?
         let HttpRequest { body: move payload, .. } = move request
         return Ok(PreparedRequest { head: head, chunked: fields.chunked, body: move payload })
+    }
+
+    fn request_head(self, content_type: String) -> Result[String, HttpErr] {
+        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
+        return HttpClientConn.outbound_head(host, content_type)
+    }
+
+    fn request_headers(self, extra_headers: String, content_type: String) -> Result[String, HttpErr] {
+        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
+        return HttpClientConn.outbound_headers(host, extra_headers, content_type)
+    }
+
+    fn prepare_request(self, method: HttpMethod, path: String, headers: String, move body: Bytes,
+                       keep_alive: bool) -> Result[PreparedRequest, HttpErr] {
+        return HttpClientConn.prepare_wire(self.socket.limits.body_bytes, method, path, headers, move body, keep_alive)
     }
 
     fn send_prepared(self, move request: PreparedRequest) -> Result[void, HttpErr] {
@@ -287,9 +301,10 @@ impl HttpClientConn {
 
     fn request_with_connection(self, method: HttpMethod, path: String, content_type: String,
         body: String, keep_alive: bool) -> Result[HttpResponse, HttpErr] {
-        let bytes = http_bytes_from_text(body)?
-        self.send_request(method, path, self.request_head(content_type)?, move bytes, keep_alive)?
-        return self.receive(method)
+        let request = HttpOutboundRequest.create(method).with_content_type(content_type).with_body(body)
+        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
+        let wire = request.prepare(host, HttpRequestPath { value: path }, keep_alive, self.socket.limits.body_bytes)?
+        return self.exchange(method, move wire)
     }
 
     pub fn request(self, method: HttpMethod, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
@@ -297,14 +312,20 @@ impl HttpClientConn {
     }
 
     pub fn request_bytes(self, method: HttpMethod, path: String, content_type: String, move body: Bytes) -> Result[HttpResponse, HttpErr] {
-        self.send_request(method, path, self.request_head(content_type)?, move body, true)?
-        return self.receive(method)
+        let wire = self.prepare_request(method, path, self.request_head(content_type)?, move body, true)?
+        return self.exchange(method, move wire)
     }
 
     fn prepare_with_headers(self, method: HttpMethod, path: String, extra_headers: String,
         content_type: String, body: String) -> Result[PreparedRequest, HttpErr] {
         let bytes = http_bytes_from_text(body)?
         return self.prepare_request(method, path, self.request_headers(extra_headers, content_type)?, move bytes, true)
+    }
+
+    pub fn execute(self, path: HttpRequestPath, request: HttpOutboundRequest) -> Result[HttpResponse, HttpErr] {
+        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
+        let wire = request.prepare(host, path, true, self.socket.limits.body_bytes)?
+        return self.exchange(request.method, move wire)
     }
 
     fn exchange(self, method: HttpMethod, move request: PreparedRequest) -> Result[HttpResponse, HttpErr] {
@@ -314,8 +335,8 @@ impl HttpClientConn {
 
     pub fn request_with_headers(self, method: HttpMethod, path: String, extra_headers: String,
         content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
-        let request = self.prepare_with_headers(method, path, extra_headers, content_type, body)?
-        return self.exchange(method, move request)
+        let request = HttpOutboundRequest.create(method).with_headers(extra_headers).with_content_type(content_type).with_body(body)
+        return self.execute(HttpRequestPath { value: path }, request)
     }
 
     pub fn request_stream(self, method: HttpMethod, path: String, extra_headers: String,
@@ -369,6 +390,50 @@ impl HttpClientConn {
 impl Drop for HttpClientConn {
     fn drop(move self) -> void {
         self.socket.close()
+    }
+}
+
+pub struct HttpTargetUrl {
+    pub value: String
+}
+
+pub struct HttpRequestPath {
+    pub value: String
+}
+
+pub struct HttpOutboundRequest {
+    method: HttpMethod,
+    headers: String,
+    content_type: String,
+    body: String
+}
+
+impl HttpOutboundRequest {
+    pub fn create(method: HttpMethod) -> HttpOutboundRequest {
+        return HttpOutboundRequest { method: method, headers: "", content_type: "", body: "" }
+    }
+
+    fn prepare_target(self, target: HttpUrl) -> Result[PreparedRequest, HttpErr] {
+        return self.prepare(format_http_host(target.host, target.port, target.secure)?,
+            HttpRequestPath { value: target.path }, true, max_body_bytes())
+    }
+
+    pub fn with_headers(self, headers: String) -> HttpOutboundRequest {
+        return HttpOutboundRequest { method: self.method, headers: headers, content_type: self.content_type, body: self.body }
+    }
+
+    pub fn with_content_type(self, content_type: String) -> HttpOutboundRequest {
+        return HttpOutboundRequest { method: self.method, headers: self.headers, content_type: content_type, body: self.body }
+    }
+
+    pub fn with_body(self, body: String) -> HttpOutboundRequest {
+        return HttpOutboundRequest { method: self.method, headers: self.headers, content_type: self.content_type, body: body }
+    }
+
+    fn prepare(self, host: String, path: HttpRequestPath, keep_alive: bool, limit: i64) -> Result[PreparedRequest, HttpErr] {
+        let headers = HttpClientConn.outbound_headers(host, self.headers, self.content_type)?
+        let bytes = http_bytes_from_text(self.body)?
+        return HttpClientConn.prepare_wire(limit, self.method, path.value, headers, move bytes, keep_alive)
     }
 }
 
@@ -495,39 +560,37 @@ impl HttpClient {
         return HttpClient.exchange(port, .Post, path, content_type, body)
     }
 
-    fn open_url(url: String) -> Result[HttpUrl, HttpErr] {
-        return parse_http_url(url)
+    fn execute_url(url: HttpTargetUrl, request: HttpOutboundRequest, timeout: bool, timeout_ns: u64) -> Result[HttpResponse, HttpErr] {
+        let target = parse_http_url(url.value)?
+        let wire = request.prepare_target(target)?
+        if target.secure {
+            let conn = HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))?
+            defer conn.close()
+            if timeout { conn.set_timeouts(HttpTimeouts { idle_ns: timeout_ns, read_header_ns: timeout_ns }) }
+            return conn.exchange(request.method, move wire)
+        }
+        let conn = HttpClientConn.connect(target.host, target.port)?
+        defer conn.close()
+        if timeout { conn.set_timeouts(HttpTimeouts { idle_ns: timeout_ns, read_header_ns: timeout_ns }) }
+        return conn.exchange(request.method, move wire)
+    }
+
+    pub fn execute(url: HttpTargetUrl, request: HttpOutboundRequest) -> Result[HttpResponse, HttpErr] {
+        return HttpClient.execute_url(url, request, false, 0)
     }
 
     pub fn get_url(url: String) -> Result[HttpResponse, HttpErr] {
-        let target = HttpClient.open_url(url)?
-        if target.secure {
-            let conn = HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))?
-            defer conn.close()
-            return conn.request(.Get, target.path, "", "")
-        }
-        let conn = HttpClientConn.connect(target.host, target.port)?
-        defer conn.close()
-        return conn.request(.Get, target.path, "", "")
+        return HttpClient.execute(HttpTargetUrl { value: url }, HttpOutboundRequest.create(HttpMethod.Get))
     }
 
     pub fn post_url(url: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
-        return HttpClient.post_url_with_timeout(url, content_type, body, 0)
+        let request = HttpOutboundRequest.create(HttpMethod.Post).with_content_type(content_type).with_body(body)
+        return HttpClient.execute(HttpTargetUrl { value: url }, request)
     }
 
-    pub fn post_url_with_timeout(url: String, content_type: String, body: String,
-        timeout_ns: u64) -> Result[HttpResponse, HttpErr] {
-        let target = HttpClient.open_url(url)?
-        if target.secure {
-            let conn = HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))?
-            defer conn.close()
-            conn.set_timeouts(HttpTimeouts { idle_ns: timeout_ns, read_header_ns: timeout_ns })
-            return conn.request(.Post, target.path, content_type, body)
-        }
-        let conn = HttpClientConn.connect(target.host, target.port)?
-        defer conn.close()
-        conn.set_timeouts(HttpTimeouts { idle_ns: timeout_ns, read_header_ns: timeout_ns })
-        return conn.request(.Post, target.path, content_type, body)
+    pub fn post_url_with_timeout(url: String, content_type: String, body: String, timeout_ns: u64) -> Result[HttpResponse, HttpErr] {
+        let request = HttpOutboundRequest.create(HttpMethod.Post).with_content_type(content_type).with_body(body)
+        return HttpClient.execute_url(HttpTargetUrl { value: url }, request, true, timeout_ns)
     }
 }
 

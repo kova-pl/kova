@@ -275,14 +275,14 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         self.assertIn("error[E0101]: expected a type", ast.stderr)
 
     def test_v01_grammar_and_fmt(self) -> None:
-        # test_v01_grammar_and_fmt: typed/move params, named arguments, tuple let
+        # test_v01_grammar_and_fmt: typed/move params, positional arguments, tuple let
         # and match guard all format; module doc and decl doc survive via
         # --emit-sema-json; indentation normalizes to four columns.
         code = (
             "//! Module doc\n"
             "/// Function doc\n"
             "pub fn settle(move x: i64, mut y: i64) -> i64 {\n"
-            "  let (a, b) = pair(uid: x, mut y)\n"
+            "  let (a, b) = pair(x, mut y)\n"
             "  return match a {\n"
             "    .Pending => 0,\n"
             "    _ if b > 0 => b,\n"
@@ -292,7 +292,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         )
         formatted = self.fmt(code)
         self.assertEqual(self.fmt(formatted), formatted)
-        self.assertIn("    let (a, b) = pair(uid: x, mut y)", formatted)
+        self.assertIn("    let (a, b) = pair(x, mut y)", formatted)
         self.assertIn("    return match a {", formatted)
         metadata = self.invoke(
             ["check", str(self.source("v01_format.kova", formatted)), "--emit-sema-json"]
@@ -311,7 +311,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         syntax_doc = json.loads(syntax.stdout)
         self.assertEqual(syntax.returncode, 0, syntax_doc)
         self.assertEqual(syntax_doc["diagnostics"], [])
-        status, valid = self.check_json(formatted.replace("uid: x, mut y", "uid: x, y"), "--syntax-only")
+        status, valid = self.check_json(formatted.replace("x, mut y", "x, y"), "--syntax-only")
         self.assertEqual(status, 0, valid)
         self.assertEqual(valid["diagnostics"], [])
 
