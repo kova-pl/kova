@@ -1,5 +1,6 @@
 """Pillar 4 CLI/LLVM IR coverage for MaybeUninit, WriteBuf, std.math arith, and @fast_math."""
 
+import json
 import os
 import re
 import subprocess
@@ -519,6 +520,14 @@ fn main() -> i64 {
                 self.assertIn("@fast_math", combined)
                 self.assertIn("std.math.fast.dot", combined)
                 self.assertNotIn("W0801", combined)
+                structured = self.run_kova(directory, "check", "--format=json", entry, status=None)
+                diagnostics = json.loads(structured.stdout)["targets"][0]["diagnostics"]
+                retired = [item for item in diagnostics if item["code"] == "E0920"]
+                self.assertEqual(len(retired), 1, diagnostics)
+                prefix = source[:source.index("@fast_math")]
+                self.assertEqual(retired[0]["line"], prefix.count("\n") + 1)
+                self.assertEqual(retired[0]["col"], len(prefix.rsplit("\n", 1)[-1]) + 1)
+                self.assertFalse({item["code"] for item in diagnostics} & {"E0201", "E0801", "W0801"})
 
     def test_fast_math_rejected_on_non_function_items(self):
         cases = {
@@ -544,6 +553,49 @@ fn main() -> i64 {
                     self.assertIn("E0920", combined, f"expected E0920 for @fast_math on {name}:\n{combined}")
                     self.assertIn("std.math.fast.dot", combined)
                     self.assertNotIn("W0801", combined)
+
+    def test_unrelated_annotations_unchanged(self):
+        cases = (
+            ("@inline(never)\n@hot\n@no_alloc\n@no_suspend\nfn f() -> i64 { return 1 }", False),
+            ("@fast_math_helper\nfn f() -> i64 { return 1 }", True),
+            ("@custom.fast_math\nfn f() -> i64 { return 1 }", True),
+        )
+        for source, unknown in cases:
+            with self.subTest(source=source), tempfile.TemporaryDirectory(prefix="kov2040-other-ann-") as directory:
+                entry = Path(directory) / "main.kova"
+                entry.write_text(source + "\nfn main() -> i64 { return f() - 1 }\n", encoding="utf-8")
+                result = self.run_kova(directory, "check", "--format=json", entry, status=None)
+                diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+                codes = {item["code"] for item in diagnostics}
+                self.assertNotIn("E0920", codes, diagnostics)
+                self.assertEqual("W0801" in codes, unknown, diagnostics)
+
+    def test_inlined_dot_caller_is_strict(self):
+        source = r"""
+import std.math.fast.{dot}
+@inline(always)
+fn dot_wrapper(xs: []f64, ys: []f64) -> f64 { return dot(xs, ys) }
+@export("kov2040_caller")
+pub fn caller(x: f64, y: f64) -> f64 {
+    let xs: [4]f64 = [x, y, x, y]
+    let ys: [4]f64 = [y, x, y, x]
+    return dot_wrapper(xs[0..4], ys[0..4]) + x * y
+}
+fn main() -> i64 { assert(caller(2.0, 3.0) == 30.0); return 0 }
+"""
+        with tempfile.TemporaryDirectory(prefix="kov2040-inline-") as directory:
+            entry = Path(directory) / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            flags = re.compile(r"\b(?:fadd|fsub|fmul|fdiv|call)\s+(?:(?:fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b)")
+            for opt in ("--opt=0", "--opt=2", "--release"):
+                with self.subTest(opt=opt):
+                    ir = self.run_kova(directory, "check", opt, "--emit-llvm", entry).stdout
+                    caller = extract_llvm_fn(ir, "caller")
+                    self.assertRegex(caller, r"\b(?:fadd|fmul)\b")
+                    self.assertNotRegex(caller, flags)
+                    self.assertNotRegex(caller, r"llvm\.(?:fma|fmuladd)\.")
+                    if opt != "--opt=0":
+                        self.assertNotRegex(caller, r"call[^\n]*dot_wrapper")
 
     def test_fast_dot_length_mismatch(self):
         for left, right in ((0, 1), (1, 0), (1, 2), (2, 1)):
