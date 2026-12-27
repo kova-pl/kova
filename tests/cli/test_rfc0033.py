@@ -285,7 +285,12 @@ impl Positive {
 }
 fn main() { let _ = derive_default[Result[Positive, String]]() }
 '''
-        self.assertIn("Result has no default", self.compile(source, "check", status=1))
+        for target in ("Result[Positive, String]", "Positive"):
+            with self.subTest(target=target):
+                result = self.compile(source.replace("Result[Positive, String]]()", target + "]()"), "check", status=1)
+                self.assertIn("E0210", result)
+                self.assertIn(target.split("[")[0], result)
+                self.assertIn("Default", result)
 
     def test_result_has_no_generic_default(self):
         source = '''
@@ -293,11 +298,13 @@ import std.derive.{derive_default}
 fn main() { let _ = derive_default[Result[i64, String]]() }
 '''
         result = self.compile(source, "check", status=1)
-        self.assertIn("E0827", result)
-        self.assertIn("Result has no default", result)
+        self.assertIn("E0210", result)
+        self.assertIn("Result[i64,String]", result)
+        self.assertIn("Default", result)
 
     def test_checked_constructor_only_guards_its_impl_head(self):
         domain = """
+import std.derive.{Default}
 pub struct Value[T] { pub n: T }
 impl Value[i64] {
     fn try_new(n: i64) -> Result[Value[i64], String] {
@@ -305,13 +312,17 @@ impl Value[i64] {
         return Ok(Value[i64] { n: n })
     }
 }
+impl Default for Value[bool] {
+    fn default() -> Self { return Value[bool] { n: false } }
+}
 """
         imports = "import std.derive.{derive_default}\n"
         valid = "fn main() { assert(!derive_default[Value[bool]]().n) }\n"
         invalid = "fn main() { let _ = derive_default[Value[i64]]() }\n"
         self.compile(imports + domain + valid, "run")
         checked = self.compile(imports + domain + invalid, "check", status=1)
-        self.assertIn("checked constructor", checked)
+        self.assertIn("Value[i64]", checked)
+        self.assertIn("E0210", checked)
         with tempfile.TemporaryDirectory(prefix="kova-rfc0033-specialized-head-") as tmp:
             root = Path(tmp)
             (root / "mod.kova").write_text('Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8", newline="\n")
@@ -322,7 +333,8 @@ impl Value[i64] {
             self.invoke(root, "check")
             main.write_text(header + invalid, encoding="utf-8", newline="\n")
             checked = self.invoke(root, "check", status=1)
-            self.assertIn("checked constructor", checked)
+            self.assertIn("Value[i64]", checked)
+            self.assertIn("E0210", checked)
 
     def test_custom_clone_recipe_can_use_checked_constructor(self):
         self.compile("""
@@ -348,8 +360,9 @@ fn main() {
 
     def test_first_variant_is_no_default_proof_for_checked_enum(self):
         result = self.compile('''
-import std.derive.{derive_default}
-enum Mode { Reserved, Active }
+import std.derive.{Default, derive_default}
+@derive(Default)
+enum Mode { Reserved, @default Active }
 impl Mode {
     fn try_new(active: bool) -> Result[Mode, String] {
         if !active { return Err("reserved") }
@@ -363,7 +376,10 @@ fn main() { let _ = derive_default[Mode]() }
     def test_json_default_metadata_cannot_construct_domain(self):
         source = (ROOT / "tests/cli/rfc0033_checked_decode.kova").read_text(encoding="utf-8")
         source = source.replace('@json(decoder: "decode_field")', '@json(decoder: "decode_field", default: true)')
-        self.assertIn("checked constructor", self.compile(source, "check", status=1))
+        result = self.compile(source, "check", status=1)
+        self.assertIn("E0210", result)
+        self.assertIn("Positive", result)
+        self.assertIn("Default", result)
 
     def test_clone_checks_payloads_after_first_variant(self):
         result = self.compile('''
