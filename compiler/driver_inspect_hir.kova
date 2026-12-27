@@ -1,0 +1,1283 @@
+//! Stage-1 TypedHir semantic snapshot builder for `kova inspect ai-context` and `kova holes`.
+//! Extracts real HIR call graphs, 5D effect summaries, `BorrowSummary` / `return_borrow_mask`
+//! (`NAIL-1`), `HIR::TypedHole` (`todo`/`unimplemented`) sites with `expected_type` & local
+//! bindings, struct/enum fields, and RTS reverse-dependency `covering_tests` without
+//! touching legacy KIR or importing `std.fs`.
+package kova_stage1
+
+import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
+import kova_hir_model
+import kova_hir_pool
+import kova_query_graph.{QueryDb}
+import kova_query_model.{HIR_DIAG_ERROR, qdb_i64}
+import runtime_abi
+import stage1.abi_flags.{CBPIR_FN_MAY_SUSPEND}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder}
+import std.text.{contains, starts_with}
+
+fn dih_type_name(hir: TypedHir, tid: TypeId, depth: i64) -> String {
+    if depth > 6 || tid == HIR_NONE { return "UNKNOWN" }
+    let r = hir.pool.type_row(tid)
+    let k = r.kind
+    if k == HIR_TY_VOID { return "void" }
+    if k == HIR_TY_BOOL { return "bool" }
+    if k == HIR_TY_CHAR { return "char" }
+    if k == HIR_TY_I8 { return "i8" }
+    if k == HIR_TY_I16 { return "i16" }
+    if k == HIR_TY_I32 { return "i32" }
+    if k == HIR_TY_I64 { return "i64" }
+    if k == HIR_TY_I128 { return "i128" }
+    if k == HIR_TY_ISIZE { return "isize" }
+    if k == HIR_TY_U8 { return "u8" }
+    if k == HIR_TY_U16 { return "u16" }
+    if k == HIR_TY_U32 { return "u32" }
+    if k == HIR_TY_U64 { return "u64" }
+    if k == HIR_TY_U128 { return "u128" }
+    if k == HIR_TY_USIZE { return "usize" }
+    if k == HIR_TY_F32 { return "f32" }
+    if k == HIR_TY_F64 { return "f64" }
+    if k == HIR_TY_STRING { return "String" }
+    if k == HIR_TY_SLICE { return "[]" + dih_type_name(hir, r.first, depth + 1) }
+    if k == HIR_TY_SLICE_MUT { return "[]mut " + dih_type_name(hir, r.first, depth + 1) }
+    if k == HIR_TY_PTR { return "*const " + dih_type_name(hir, r.first, depth + 1) }
+    if k == HIR_TY_PTR_MUT { return "*mut " + dih_type_name(hir, r.first, depth + 1) }
+    if k == HIR_TY_REF {
+        let pref = if r.tag_bits == HIR_REF_MUT || r.tag_bits == HIR_REF_SCOPED_MUT { "mut " } else { "ref " }
+        return pref + dih_type_name(hir, r.first, depth + 1)
+    }
+    if k == HIR_TY_OPT { return "Option[" + dih_type_name(hir, r.first, depth + 1) + "]" }
+    if k == HIR_TY_RES {
+        return "Result[" + dih_type_name(hir, r.first, depth + 1) + ", " + dih_type_name(hir, r.second, depth + 1) + "]"
+    }
+    if k == HIR_TY_ARRAY {
+        return "[" + dih_type_name(hir, r.first, depth + 1) + "; " + i64_text(hir_i64(r.second)) + "]"
+    }
+    if k == HIR_TY_TUPLE {
+        let mut s = "("
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            if ti > 0 { s = s + ", " }
+            s = s + dih_type_name(hir, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1)
+            ti += 1
+        }
+        return s + ")"
+    }
+    if k == HIR_TY_FNPTR || k == HIR_TY_CLOSURE {
+        let mut s = "fn("
+        let mut pi: i64 = 0
+        while pi < hir_i64(r.extra_len) {
+            if pi > 0 { s = s + ", " }
+            s = s + dih_type_name(hir, hir.pool.extra_at(r.extra_start + hir_u32(pi)), depth + 1)
+            pi += 1
+        }
+        return s + ") -> " + dih_type_name(hir, r.first, depth + 1)
+    }
+    if k == HIR_TY_STRUCT || k == HIR_TY_ENUM || k == HIR_TY_DYN || k == HIR_TY_PARAM {
+        let base = hir.pool.sym_text(r.name_sym)
+        if base == "" { return "UNKNOWN" }
+        if (k == HIR_TY_STRUCT || k == HIR_TY_ENUM) && r.extra_len > 0 {
+            let mut s = base + "["
+            let mut gi: i64 = 0
+            while gi < hir_i64(r.extra_len) {
+                if gi > 0 { s = s + ", " }
+                s = s + dih_type_name(hir, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1)
+                gi += 1
+            }
+            return s + "]"
+        }
+        return if k == HIR_TY_DYN { "dyn " + base } else { base }
+    }
+    let fallback = hir.pool.sym_text(r.name_sym)
+    return if fallback != "" { fallback } else { "UNKNOWN" }
+}
+
+fn dih_fn_owner_name(hir: TypedHir, f: HirFunc) -> String {
+    if !f.is_method || f.owner_type_id == HIR_NONE { return "" }
+    let mut cur = f.owner_type_id
+    let mut d: i64 = 0
+    while d < 6 && cur != HIR_NONE {
+        let r = hir.pool.type_row(cur)
+        if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+            cur = r.first
+            d += 1
+        } else {
+            if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+                return hir.pool.sym_text(hir.types.index_get(hir_i64(r.def_id)).name_sym)
+            }
+            return hir.pool.sym_text(r.name_sym)
+        }
+    }
+    return ""
+}
+
+fn dih_fn_qualified(hir: TypedHir, pkg: String, f: HirFunc) -> String {
+    let nm = hir.pool.sym_text(f.name_sym)
+    let owner = dih_fn_owner_name(hir, f)
+    let base = if owner != "" { owner + "." + nm } else { nm }
+    return if pkg != "" { pkg + "." + base } else { base }
+}
+
+fn dih_fn_signature(hir: TypedHir, f: HirFunc) -> String {
+    let mut s = "fn " + hir.pool.sym_text(f.name_sym) + "("
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pidx = hir_i64(f.param_start) + pi
+        if pidx >= hir.params.len() { break }
+        if pi > 0 { s = s + ", " }
+        let p = hir.params.index_get(pidx)
+        if p.is_move { s = s + "move " }
+        if p.is_mut { s = s + "mut " }
+        s = s + hir.pool.sym_text(p.name_sym) + ": " + dih_type_name(hir, p.type_id, 0)
+        pi += 1
+    }
+    return s + ") -> " + dih_type_name(hir, f.ret_type, 0)
+}
+
+fn dih_fn_ownership(hir: TypedHir, f: HirFunc) -> String {
+    let mut s = ""
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pidx = hir_i64(f.param_start) + pi
+        if pidx >= hir.params.len() { break }
+        let p = hir.params.index_get(pidx)
+        let nm = hir.pool.sym_text(p.name_sym)
+        let mode = if p.is_move && p.is_mut {
+            "move mut"
+        } else if p.is_move {
+            "move"
+        } else if p.is_mut {
+            "mut"
+        } else if p.is_self {
+            "read-only"
+        } else {
+            ""
+        }
+        if mode != "" {
+            if s != "" { s = s + ", " }
+            s = s + nm + ": " + mode
+        }
+        pi += 1
+    }
+    return s
+}
+
+fn dih_expr_param_borrow_mask(hir: TypedHir, eid: ExprId, local_masks: DomainMap[i64, u64], depth: i64) -> u64 {
+    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return 0 }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_LOCAL {
+        if e.data0 != HIR_NONE {
+            return local_masks.get(hir_i64(e.data0)) ?? { 0 }
+        }
+        return 0
+    }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_UNARY {
+        return dih_expr_param_borrow_mask(hir, e.data0, local_masks, depth + 1)
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        return dih_expr_param_borrow_mask(hir, e.data0, local_masks, depth + 1) |
+            dih_expr_param_borrow_mask(hir, e.data1, local_masks, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            let blk = hir.blocks.index_get(hir_i64(e.data0))
+            return dih_expr_param_borrow_mask(hir, blk.tail_expr, local_masks, depth + 1)
+        }
+        return 0
+    }
+    if e.kind == HIR_EXPR_IF {
+        let mut m: u64 = 0
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            m = m | dih_expr_param_borrow_mask(hir, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, local_masks, depth + 1)
+        }
+        if e.data2 != HIR_NONE {
+            m = m | dih_expr_param_borrow_mask(hir, e.data2, local_masks, depth + 1)
+        }
+        return m
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let mut m: u64 = 0
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut mi: i64 = 0
+        while mi < a_len {
+            let body_idx = a_start + mi * 3 + 2
+            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+                m = m | dih_expr_param_borrow_mask(hir, hir.extra_u32.index_get(body_idx), local_masks, depth + 1)
+            }
+            mi += 1
+        }
+        return m
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let mut m: u64 = 0
+            let mut fi: i64 = 0
+            while fi < hir_i64(e.data2) && (hir_i64(e.data1) + fi) < hir.extra_u32.len() {
+                m = m | dih_expr_param_borrow_mask(hir, hir.extra_u32.index_get(hir_i64(e.data1) + fi), local_masks, depth + 1)
+                fi += 1
+            }
+            return m
+        }
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            if e.data2 != 0 || (e.data1 != 0 && (str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err"))) {
+                return dih_expr_param_borrow_mask(hir, e.data1, local_masks, depth + 1)
+            }
+        }
+        return 0
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut m: u64 = 0
+        let mut fi: i64 = 0
+        while fi < hir_i64(e.data2) && (hir_i64(e.data1) + fi) < hir.extra_u32.len() {
+            m = m | dih_expr_param_borrow_mask(hir, hir.extra_u32.index_get(hir_i64(e.data1) + fi), local_masks, depth + 1)
+            fi += 1
+        }
+        return m
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+        if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return dih_expr_param_borrow_mask(hir, e.data2, local_masks, depth + 1)
+        }
+        let mut m: u64 = 0
+        let mut ti: i64 = 0
+        while ti < hir_i64(e.data1) && (hir_i64(e.data0) + ti) < hir.extra_u32.len() {
+            m = m | dih_expr_param_borrow_mask(hir, hir.extra_u32.index_get(hir_i64(e.data0) + ti), local_masks, depth + 1)
+            ti += 1
+        }
+        return m
+    }
+    if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
+       e.data1 != HIR_NONE && e.data2 > 0 {
+        let mut m: u64 = 0
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) && (hir_i64(e.data1) + ai) < hir.extra_u32.len() {
+            let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            m = m | dih_expr_param_borrow_mask(hir, arg_eid, local_masks, depth + 1)
+            ai += 1
+        }
+        return m
+    }
+    return 0
+}
+
+struct DihHoleRecord {
+    symbol: String,
+    qualified_symbol: String,
+    file: String,
+    line: i64,
+    col: i64,
+    kind: String,
+    message: String,
+    expected_type: String,
+    local_bindings_csv: String,
+}
+
+fn dih_is_todo_call_name(name: String) -> bool {
+    return str_eq(name, "todo") || str_eq(name, "unimplemented") ||
+        str_eq(name, "std.todo") || str_eq(name, "builtin.todo") ||
+        str_eq(name, "builtin.unimplemented")
+}
+
+fn dih_format_visible_bindings(hir: TypedHir, f: HirFunc, vis_locals: DomainVec[u32]) -> String {
+    let mut out = ""
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pidx = hir_i64(f.param_start) + pi
+        if pidx >= hir.params.len() { break }
+        let p = hir.params.index_get(pidx)
+        let pnm = hir.pool.sym_text(p.name_sym)
+        if pnm != "" && !starts_with(pnm, "$") && !starts_with(pnm, "_") {
+            let entry = pnm + ": " + dih_type_name(hir, p.type_id, 0)
+            out = if out == "" { entry } else { out + "\n" + entry }
+        }
+        pi += 1
+    }
+    let mut vi: i64 = 0
+    while vi < vis_locals.len() {
+        let lid = vis_locals.index_get(vi)
+        vi += 1
+        if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { continue }
+        let loc = hir.locals.index_get(hir_i64(lid))
+        if loc.is_param { continue }
+        let nm = hir.pool.sym_text(loc.name_sym)
+        if nm == "" || starts_with(nm, "$") || starts_with(nm, "_") { continue }
+        let entry = nm + ": " + dih_type_name(hir, loc.type_id, 0)
+        out = if out == "" { entry } else { out + "\n" + entry }
+    }
+    return out
+}
+
+fn dih_push_pattern_locals(hir: TypedHir, pid: PatId, vis_locals: DomainVec[u32], depth: i64) -> void {
+    if depth > 12 || pid == HIR_NONE || hir_i64(pid) >= hir.pats.len() { return }
+    let pat = hir.pats.index_get(hir_i64(pid))
+    if pat.local_id != HIR_NONE {
+        vis_locals.push(pat.local_id)
+    }
+    if pat.kind == HIR_PAT_TUPLE || pat.kind == HIR_PAT_SLICE || pat.kind == HIR_PAT_OR || pat.kind == HIR_PAT_STRUCT {
+        let mut i: i64 = 0
+        while i < hir_i64(pat.data1) && (hir_i64(pat.data0) + i) < hir.extra_u32.len() {
+            dih_push_pattern_locals(hir, hir.extra_u32.index_get(hir_i64(pat.data0) + i), vis_locals, depth + 1)
+            i += 1
+        }
+    } else if pat.kind == HIR_PAT_VARIANT {
+        if pat.data1 != HIR_NONE && hir_i64(pat.data1) < hir.pats.len() {
+            dih_push_pattern_locals(hir, pat.data1, vis_locals, depth + 1)
+        }
+    }
+}
+
+fn dih_pop_scope(vis_locals: DomainVec[u32], mark: i64) -> void {
+    while vis_locals.len() > mark {
+        let _ = vis_locals.pop()
+    }
+}
+
+fn dih_walk_block_holes(
+    db: QueryDb,
+    hir: TypedHir,
+    pkg: String,
+    f: HirFunc,
+    bid: u32,
+    vis_locals: DomainVec[u32],
+    holes_out: DomainVec[DihHoleRecord],
+    depth: i64,
+) -> bool {
+    if depth > 24 || bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { return false }
+    let mark = vis_locals.len()
+    let mut found = false
+    let blk = hir.blocks.index_get(hir_i64(bid))
+    let mut si: i64 = 0
+    while si < hir_i64(blk.stmt_len) {
+        let sidx = hir_i64(blk.stmt_start) + si
+        si += 1
+        if sidx >= hir.extra_u32.len() { break }
+        let sid = hir.extra_u32.index_get(sidx)
+        if sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { continue }
+        let s = hir.stmts.index_get(hir_i64(sid))
+        if s.kind == HIR_STMT_LET {
+            // Walk RHS initializer BEFORE introducing the new binding into lexical scope!
+            if s.data1 != HIR_NONE {
+                if dih_walk_expr_holes(db, hir, pkg, f, s.data1, vis_locals, holes_out, depth + 1) { found = true }
+            }
+            if s.data3 != HIR_NONE {
+                if dih_walk_block_holes(db, hir, pkg, f, s.data3, vis_locals, holes_out, depth + 1) { found = true }
+            }
+            if s.data0 != HIR_NONE {
+                dih_push_pattern_locals(hir, s.data0, vis_locals, 0)
+            } else if s.data2 != HIR_NONE {
+                vis_locals.push(s.data2)
+            }
+        } else if s.kind == HIR_STMT_ASSIGN {
+            if s.data1 != HIR_NONE {
+                if dih_walk_expr_holes(db, hir, pkg, f, s.data1, vis_locals, holes_out, depth + 1) { found = true }
+            }
+            if s.data2 != HIR_NONE {
+                if dih_walk_expr_holes(db, hir, pkg, f, s.data2, vis_locals, holes_out, depth + 1) { found = true }
+            }
+        } else if s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+            if s.data0 != HIR_NONE {
+                if dih_walk_expr_holes(db, hir, pkg, f, s.data0, vis_locals, holes_out, depth + 1) { found = true }
+            }
+        } else if s.kind == HIR_STMT_WHILE {
+            if s.data0 != HIR_NONE {
+                if dih_walk_expr_holes(db, hir, pkg, f, s.data0, vis_locals, holes_out, depth + 1) { found = true }
+            }
+            if s.data1 != HIR_NONE {
+                if dih_walk_block_holes(db, hir, pkg, f, s.data1, vis_locals, holes_out, depth + 1) { found = true }
+            }
+        } else if s.kind == HIR_STMT_FOR {
+            if s.data0 != HIR_NONE {
+                if dih_walk_expr_holes(db, hir, pkg, f, s.data0, vis_locals, holes_out, depth + 1) { found = true }
+            }
+            if s.data2 != HIR_NONE {
+                if dih_walk_expr_holes(db, hir, pkg, f, s.data2, vis_locals, holes_out, depth + 1) { found = true }
+            }
+            let fmark = vis_locals.len()
+            if s.data3 != HIR_NONE { vis_locals.push(s.data3) }
+            if s.data1 != HIR_NONE {
+                if dih_walk_block_holes(db, hir, pkg, f, s.data1, vis_locals, holes_out, depth + 1) { found = true }
+            }
+            dih_pop_scope(vis_locals, fmark)
+        }
+    }
+    if blk.tail_expr != HIR_NONE {
+        if dih_walk_expr_holes(db, hir, pkg, f, blk.tail_expr, vis_locals, holes_out, depth + 1) { found = true }
+    }
+    dih_pop_scope(vis_locals, mark)
+    return found
+}
+
+fn dih_walk_expr_holes(
+    db: QueryDb,
+    hir: TypedHir,
+    pkg: String,
+    f: HirFunc,
+    eid: ExprId,
+    vis_locals: DomainVec[u32],
+    holes_out: DomainVec[DihHoleRecord],
+    depth: i64,
+) -> bool {
+    if depth > 28 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    let mut found = false
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        // Only classify actual compiler builtin typed holes (`HIR_EFLAG_BUILTIN`),
+        // NEVER a user-defined `fn todo()`!
+        let is_builtin = (e.flags & HIR_EFLAG_BUILTIN) != 0
+        if is_builtin && e.data3 != HIR_NONE && dih_is_todo_call_name(hir.pool.sym_text(e.data3)) {
+            found = true
+            let mut hole_msg = ""
+            if e.data2 > 0 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.extra_u32.len() {
+                let a0 = hir.extra_u32.index_get(hir_i64(e.data1))
+                if a0 != HIR_NONE && hir_i64(a0) < hir.exprs.len() {
+                    let ae = hir.exprs.index_get(hir_i64(a0))
+                    if ae.kind == HIR_EXPR_STR && ae.data0 != HIR_NONE {
+                        hole_msg = hir.pool.sym_text(ae.data0)
+                    }
+                }
+            }
+            let fid = builtin.to[i64](e.span.file_id)
+            let ffid = builtin.to[i64](f.span.file_id)
+            let hfile = if fid >= 0 && fid < db.files.len() {
+                db.files.index_get(fid).path
+            } else if ffid >= 0 && ffid < db.files.len() {
+                db.files.index_get(ffid).path
+            } else {
+                ""
+            }
+            let hline = if hir_i64(e.span.line) > 0 { hir_i64(e.span.line) } else { hir_i64(f.span.line) }
+            let hcol_raw = builtin.to[i64](e.span.col)
+            let hcol = if hcol_raw > 0 { hcol_raw } else { 1 }
+            let ret_ty_str = dih_type_name(hir, f.ret_type, 0)
+            let exp_ty = if e.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(e.type_id) &&
+                            hir.pool.type_row(e.type_id).kind != HIR_TY_VOID {
+                dih_type_name(hir, e.type_id, 0)
+            } else {
+                ret_ty_str
+            }
+            holes_out.push(DihHoleRecord {
+                symbol: hir.pool.sym_text(f.name_sym),
+                qualified_symbol: dih_fn_qualified(hir, pkg, f),
+                file: hfile,
+                line: hline,
+                col: hcol,
+                kind: "typed_hole_todo",
+                message: hole_msg,
+                expected_type: exp_ty,
+                local_bindings_csv: dih_format_visible_bindings(hir, f, vis_locals),
+            })
+        }
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) && (hir_i64(e.data1) + ai) < hir.extra_u32.len() {
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            if dih_walk_expr_holes(db, hir, pkg, f, arg, vis_locals, holes_out, depth + 1) { found = true }
+            ai += 1
+        }
+        return found
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        return dih_walk_block_holes(db, hir, pkg, f, e.data0, vis_locals, holes_out, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data0, vis_locals, holes_out, depth + 1) { found = true }
+        if dih_walk_block_holes(db, hir, pkg, f, e.data1, vis_locals, holes_out, depth + 1) { found = true }
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data2, vis_locals, holes_out, depth + 1) { found = true }
+        return found
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data0, vis_locals, holes_out, depth + 1) { found = true }
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut mi: i64 = 0
+        while mi < a_len {
+            let amark = vis_locals.len()
+            let pat_idx = a_start + mi * 3
+            let grd_idx = a_start + mi * 3 + 1
+            let body_idx = a_start + mi * 3 + 2
+            if pat_idx >= 0 && pat_idx < hir.extra_u32.len() {
+                dih_push_pattern_locals(hir, hir.extra_u32.index_get(pat_idx), vis_locals, 0)
+            }
+            if grd_idx >= 0 && grd_idx < hir.extra_u32.len() {
+                if dih_walk_expr_holes(db, hir, pkg, f, hir.extra_u32.index_get(grd_idx), vis_locals, holes_out, depth + 1) { found = true }
+            }
+            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+                if dih_walk_expr_holes(db, hir, pkg, f, hir.extra_u32.index_get(body_idx), vis_locals, holes_out, depth + 1) { found = true }
+            }
+            dih_pop_scope(vis_locals, amark)
+            mi += 1
+        }
+        return found
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data1, vis_locals, holes_out, depth + 1) { found = true }
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data2, vis_locals, holes_out, depth + 1) { found = true }
+        return found
+    }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CAST ||
+       e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_NEW {
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data0, vis_locals, holes_out, depth + 1) { found = true }
+        if e.kind == HIR_EXPR_INDEX && e.data1 != HIR_NONE {
+            if dih_walk_expr_holes(db, hir, pkg, f, e.data1, vis_locals, holes_out, depth + 1) { found = true }
+        }
+        return found
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data0, vis_locals, holes_out, depth + 1) { found = true }
+        if dih_walk_expr_holes(db, hir, pkg, f, e.data1, vis_locals, holes_out, depth + 1) { found = true }
+        return found
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT {
+        let mut fi: i64 = 0
+        while fi < hir_i64(e.data2) && (hir_i64(e.data1) + fi) < hir.extra_u32.len() {
+            if dih_walk_expr_holes(db, hir, pkg, f, hir.extra_u32.index_get(hir_i64(e.data1) + fi), vis_locals, holes_out, depth + 1) { found = true }
+            fi += 1
+        }
+        return found
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+        if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return dih_walk_expr_holes(db, hir, pkg, f, e.data2, vis_locals, holes_out, depth + 1)
+        }
+        let mut ti: i64 = 0
+        while ti < hir_i64(e.data1) && (hir_i64(e.data0) + ti) < hir.extra_u32.len() {
+            if dih_walk_expr_holes(db, hir, pkg, f, hir.extra_u32.index_get(hir_i64(e.data0) + ti), vis_locals, holes_out, depth + 1) { found = true }
+            ti += 1
+        }
+        return found
+    }
+    return false
+}
+
+// Compute `return_borrow_mask` (NAIL-1) + scan `HIR::TypedHole` + allocation sites for one function.
+struct DihFnBodyFacts {
+    return_borrow_mask: u64,
+    borrow_provenance: String,
+    has_hole: bool,
+    has_while: bool,
+    alloc_lines: DomainVec[i64],
+    alloc_kinds: DomainVec[String],
+    alloc_in_loop: DomainVec[bool],
+}
+
+fn dih_analyze_fn_body(
+    db: QueryDb,
+    hir: TypedHir,
+    pkg: String,
+    f: HirFunc,
+    holes_out: DomainVec[DihHoleRecord],
+) -> DihFnBodyFacts {
+    let alloc_lines = DomainVec[i64].new()
+    let alloc_kinds = DomainVec[String].new()
+    let alloc_in_loop = DomainVec[bool].new()
+    let mut facts = DihFnBodyFacts {
+        return_borrow_mask: 0,
+        borrow_provenance: "hir_body_flow",
+        has_hole: false,
+        has_while: false,
+        alloc_lines: alloc_lines,
+        alloc_kinds: alloc_kinds,
+        alloc_in_loop: alloc_in_loop,
+    }
+    if f.is_imported || f.is_extern || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() {
+        facts.borrow_provenance = if f.is_extern { "extern_unknown" } else { "signature_only" }
+        return facts
+    }
+    let bd = hir.bodies.index_get(hir_i64(f.body_id))
+    let ret_may_borrow = hir_type_contains_borrowed_slice(hir, f.ret_type, 0)
+
+    // Seed param local_id -> (1 << param_idx) map.
+    let local_masks = DomainMap[i64, u64].with_capacity(16)
+    defer local_masks.destroy()
+    let mut borrowable_param_mask: u64 = 0
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) && pi < 62 {
+        let pidx = hir_i64(f.param_start) + pi
+        if pidx >= hir.params.len() { break }
+        let p = hir.params.index_get(pidx)
+        let bit: u64 = 1 << builtin.bitcast[u64](pi)
+        if p.local_id != HIR_NONE {
+            let _ = local_masks.insert(hir_i64(p.local_id), bit)
+        }
+        if hir_type_contains_borrowed_slice(hir, p.type_id, 0) || p.is_self || p.is_mut {
+            borrowable_param_mask = borrowable_param_mask | bit
+        }
+        pi += 1
+    }
+
+    // Collect all reachable blocks and statements for two-pass local mask propagation + hole/alloc scan.
+    let all_blocks = DomainVec[u32].with_capacity(8)
+    let block_in_loop = DomainVec[bool].with_capacity(8)
+    defer all_blocks.destroy()
+    defer block_in_loop.destroy()
+
+    let work_b = DomainVec[u32].with_capacity(8)
+    let work_loop = DomainVec[bool].with_capacity(8)
+    let work_e = DomainVec[u32].with_capacity(16)
+    let work_e_loop = DomainVec[bool].with_capacity(16)
+    let seen_b = DomainMap[i64, bool].with_capacity(16)
+    let seen_e = DomainMap[i64, bool].with_capacity(32)
+    defer work_b.destroy()
+    defer work_loop.destroy()
+    defer work_e.destroy()
+    defer work_e_loop.destroy()
+    defer seen_b.destroy()
+    defer seen_e.destroy()
+
+    if bd.root_block != HIR_NONE && hir_i64(bd.root_block) < hir.blocks.len() {
+        work_b.push(bd.root_block)
+        work_loop.push(false)
+        // Walk lexical scopes in source order to collect HIR::TypedHole records with exact visible bindings.
+        let vis_locals = DomainVec[u32].with_capacity(16)
+        defer vis_locals.drop()
+        if dih_walk_block_holes(db, hir, pkg, f, bd.root_block, vis_locals, holes_out, 0) {
+            facts.has_hole = true
+        }
+    }
+
+    let return_exprs = DomainVec[u32].with_capacity(4)
+    defer return_exprs.destroy()
+
+    while work_b.len() > 0 || work_e.len() > 0 {
+        while let Some(bid) = work_b.pop() {
+            let in_lp = work_loop.pop() ?? { false }
+            if bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { continue }
+            if seen_b.contains(hir_i64(bid)) { continue }
+            let _ = seen_b.insert(hir_i64(bid), true)
+            all_blocks.push(bid)
+            block_in_loop.push(in_lp)
+            let blk = hir.blocks.index_get(hir_i64(bid))
+            if blk.tail_expr != HIR_NONE {
+                work_e.push(blk.tail_expr)
+                work_e_loop.push(in_lp)
+                if bid == bd.root_block {
+                    return_exprs.push(blk.tail_expr)
+                }
+            }
+            let mut si: i64 = 0
+            while si < hir_i64(blk.stmt_len) {
+                let sidx = hir_i64(blk.stmt_start) + si
+                si += 1
+                if sidx >= hir.extra_u32.len() { break }
+                let sid = hir.extra_u32.index_get(sidx)
+                if sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { continue }
+                let s = hir.stmts.index_get(hir_i64(sid))
+                if s.kind == HIR_STMT_LET {
+                    if s.data1 != HIR_NONE {
+                        work_e.push(s.data1)
+                        work_e_loop.push(in_lp)
+                    }
+                    if s.data3 != HIR_NONE {
+                        work_b.push(s.data3)
+                        work_loop.push(in_lp)
+                    }
+                } else if s.kind == HIR_STMT_ASSIGN {
+                    if s.data1 != HIR_NONE { work_e.push(s.data1); work_e_loop.push(in_lp) }
+                    if s.data2 != HIR_NONE { work_e.push(s.data2); work_e_loop.push(in_lp) }
+                } else if s.kind == HIR_STMT_RETURN {
+                    if s.data0 != HIR_NONE {
+                        return_exprs.push(s.data0)
+                        work_e.push(s.data0)
+                        work_e_loop.push(in_lp)
+                    }
+                } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+                    if s.data0 != HIR_NONE { work_e.push(s.data0); work_e_loop.push(in_lp) }
+                } else if s.kind == HIR_STMT_WHILE {
+                    facts.has_while = true
+                    if s.data0 != HIR_NONE { work_e.push(s.data0); work_e_loop.push(true) }
+                    if s.data1 != HIR_NONE { work_b.push(s.data1); work_loop.push(true) }
+                } else if s.kind == HIR_STMT_FOR {
+                    facts.has_while = true
+                    if s.data0 != HIR_NONE { work_e.push(s.data0); work_e_loop.push(true) }
+                    if s.data1 != HIR_NONE { work_b.push(s.data1); work_loop.push(true) }
+                    if s.data2 != HIR_NONE { work_e.push(s.data2); work_e_loop.push(true) }
+                }
+            }
+        }
+        while let Some(eid) = work_e.pop() {
+            let in_lp = work_e_loop.pop() ?? { false }
+            if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { continue }
+            if seen_e.contains(hir_i64(eid)) { continue }
+            let _ = seen_e.insert(hir_i64(eid), true)
+            let e = hir.exprs.index_get(hir_i64(eid))
+
+            if e.kind == HIR_EXPR_NEW {
+                facts.alloc_lines.push(hir_i64(e.span.line))
+                facts.alloc_kinds.push("new")
+                facts.alloc_in_loop.push(in_lp)
+                if e.data0 != HIR_NONE { work_e.push(e.data0); work_e_loop.push(in_lp) }
+            } else if e.kind == HIR_EXPR_BINARY {
+                if hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+                    facts.alloc_lines.push(hir_i64(e.span.line))
+                    facts.alloc_kinds.push("string_concat")
+                    facts.alloc_in_loop.push(in_lp)
+                }
+                if e.data1 != HIR_NONE { work_e.push(e.data1); work_e_loop.push(in_lp) }
+                if e.data2 != HIR_NONE { work_e.push(e.data2); work_e_loop.push(in_lp) }
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+                let mut ai: i64 = 0
+                while ai < hir_i64(e.data2) && (hir_i64(e.data1) + ai) < hir.extra_u32.len() {
+                    let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+                    if arg != HIR_NONE { work_e.push(arg); work_e_loop.push(in_lp) }
+                    ai += 1
+                }
+            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+                if e.data0 != HIR_NONE { work_b.push(e.data0); work_loop.push(in_lp) }
+            } else if e.kind == HIR_EXPR_IF {
+                if e.data0 != HIR_NONE { work_e.push(e.data0); work_e_loop.push(in_lp) }
+                if e.data1 != HIR_NONE { work_b.push(e.data1); work_loop.push(in_lp) }
+                if e.data2 != HIR_NONE { work_e.push(e.data2); work_e_loop.push(in_lp) }
+            } else if e.kind == HIR_EXPR_MATCH {
+                if e.data0 != HIR_NONE { work_e.push(e.data0); work_e_loop.push(in_lp) }
+                let a_start = hir_i64(e.data1)
+                let a_len = hir_i64(e.data2)
+                let mut mi: i64 = 0
+                while mi < a_len {
+                    let body_idx = a_start + mi * 3 + 2
+                    if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+                        let be = hir.extra_u32.index_get(body_idx)
+                        if be != HIR_NONE { work_e.push(be); work_e_loop.push(in_lp) }
+                    }
+                    mi += 1
+                }
+            } else if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CAST ||
+                      e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_UNARY {
+                if e.data0 != HIR_NONE { work_e.push(e.data0); work_e_loop.push(in_lp) }
+                if e.kind == HIR_EXPR_INDEX && e.data1 != HIR_NONE { work_e.push(e.data1); work_e_loop.push(in_lp) }
+            } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+                if e.data0 != HIR_NONE { work_e.push(e.data0); work_e_loop.push(in_lp) }
+                if e.data1 != HIR_NONE { work_e.push(e.data1); work_e_loop.push(in_lp) }
+            } else if e.kind == HIR_EXPR_STRUCT_LIT {
+                let mut fi: i64 = 0
+                while fi < hir_i64(e.data2) && (hir_i64(e.data1) + fi) < hir.extra_u32.len() {
+                    let fe = hir.extra_u32.index_get(hir_i64(e.data1) + fi)
+                    if fe != HIR_NONE { work_e.push(fe); work_e_loop.push(in_lp) }
+                    fi += 1
+                }
+            } else if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+                if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+                    if e.data2 != HIR_NONE { work_e.push(e.data2); work_e_loop.push(in_lp) }
+                } else {
+                    let mut ti: i64 = 0
+                    while ti < hir_i64(e.data1) && (hir_i64(e.data0) + ti) < hir.extra_u32.len() {
+                        let te = hir.extra_u32.index_get(hir_i64(e.data0) + ti)
+                        if te != HIR_NONE { work_e.push(te); work_e_loop.push(in_lp) }
+                        ti += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // Bounded fixpoint propagation of param borrow masks through local bindings (`let` & `assign`).
+    if ret_may_borrow {
+        let mut iter: i64 = 0
+        while iter < 4 {
+            let mut changed = false
+            let mut bi: i64 = 0
+            while bi < all_blocks.len() {
+                let blk = hir.blocks.index_get(hir_i64(all_blocks.index_get(bi)))
+                bi += 1
+                let mut si: i64 = 0
+                while si < hir_i64(blk.stmt_len) {
+                    let sidx = hir_i64(blk.stmt_start) + si
+                    si += 1
+                    if sidx >= hir.extra_u32.len() { break }
+                    let sid = hir.extra_u32.index_get(sidx)
+                    if sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { continue }
+                    let s = hir.stmts.index_get(hir_i64(sid))
+                    if s.kind == HIR_STMT_LET && s.data2 != HIR_NONE && s.data1 != HIR_NONE {
+                        let lid = hir_i64(s.data2)
+                        let rhs_m = dih_expr_param_borrow_mask(hir, s.data1, local_masks, 0)
+                        let prev = local_masks.get(lid) ?? { 0 }
+                        if (prev | rhs_m) != prev {
+                            let _ = local_masks.insert(lid, prev | rhs_m)
+                            changed = true
+                        }
+                    } else if s.kind == HIR_STMT_ASSIGN && s.data1 != HIR_NONE && s.data2 != HIR_NONE {
+                        let lhs = hir.exprs.index_get(hir_i64(s.data1))
+                        if lhs.kind == HIR_EXPR_LOCAL && lhs.data0 != HIR_NONE {
+                            let lid = hir_i64(lhs.data0)
+                            let rhs_m = dih_expr_param_borrow_mask(hir, s.data2, local_masks, 0)
+                            let prev = local_masks.get(lid) ?? { 0 }
+                            if (prev | rhs_m) != prev {
+                                let _ = local_masks.insert(lid, prev | rhs_m)
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed { break }
+            iter += 1
+        }
+        let mut ret_mask: u64 = 0
+        let mut ri: i64 = 0
+        while ri < return_exprs.len() {
+            ret_mask = ret_mask | dih_expr_param_borrow_mask(hir, return_exprs.index_get(ri), local_masks, 0)
+            ri += 1
+        }
+        if facts.has_hole && ret_mask == 0 {
+            facts.return_borrow_mask = borrowable_param_mask
+            facts.borrow_provenance = "incomplete_hole"
+        } else {
+            facts.return_borrow_mask = ret_mask
+            facts.borrow_provenance = "hir_body_flow"
+        }
+    }
+    return facts
+}
+
+fn dih_str_in_vec(v: DomainVec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn dih_fn_is_test(hir: TypedHir, f: HirFunc) -> bool {
+    let nm = hir.pool.sym_text(f.name_sym)
+    if starts_with(nm, "test_") { return true }
+    if let Some(_t) = hir.attributes.get("$test$" + hir_fmt_u32(f.def_id)) { return true }
+    if let Some(_t2) = hir.attributes.get("test:" + nm) { return true }
+    return false
+}
+
+/// Build the semantic JSON snapshot consumed by `host_inspect_context` and `host_inspect_holes`.
+/// When `had_errors` is true, strictly preserves `body_facts_available: false` and omits `imports`
+/// so broken/incomplete programs honestly surface `["UNKNOWN"]` for body facts and imports.
+pub fn driver_inspect_hir_emit(
+    db: QueryDb,
+    entry_pkg_id: u32,
+    target_file: String,
+    had_errors: bool,
+    diag_lines: DomainVec[String],
+) -> String {
+    let pid = qdb_i64(entry_pkg_id)
+    let pkg_rec = db.pkgs.index_get(pid)
+    let pkg_name = pkg_rec.pkg_name
+    let he = db.pkg_hirs.index_get(pid)
+
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.sema/2")
+    json.field_str("path", target_file)
+    json.field_bool("body_facts_available", !had_errors && he.has_hir)
+
+    // Files array (omit imports on error so legacy broken-file tests observe `imports: ["UNKNOWN"]`).
+    json.begin_field_array("files")
+    let mut fi: i64 = 0
+    while fi < pkg_rec.file_ids.len() {
+        let fid = qdb_i64(pkg_rec.file_ids.index_get(fi))
+        let f_rec = db.files.index_get(fid)
+        json.begin_object()
+        json.field_str("path", f_rec.path)
+        json.field_str("package", pkg_name)
+        if !had_errors && he.has_hir {
+            json.begin_field_array("imports")
+            let mut ii: i64 = 0
+            while ii < pkg_rec.dep_pkg_ids.len() {
+                let dep_pid = qdb_i64(pkg_rec.dep_pkg_ids.index_get(ii))
+                if dep_pid >= 0 && dep_pid < db.pkgs.len() {
+                    let dep_nm = db.pkgs.index_get(dep_pid).pkg_name
+                    if dep_nm != "" { json.elem_str(dep_nm) }
+                }
+                ii += 1
+            }
+            json.end_array()
+        }
+        json.end_object()
+        fi += 1
+    }
+    json.end_array()
+
+    // Diagnostics array for missing_context reporting.
+    json.begin_field_array("diagnostics")
+    if he.has_hir {
+        let mut di: i64 = 0
+        while di < he.hir.diags.items.len() {
+            let d = he.hir.diags.items.index_get(di)
+            di += 1
+            let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+            let dfid = builtin.to[i64](d.span.file_id)
+            let dfile = if dfid >= 0 && dfid < db.files.len() { db.files.index_get(dfid).path } else { target_file }
+            json.begin_object()
+            json.field_str("code", d.code)
+            json.field_str("severity", sev)
+            json.field_str("file", dfile)
+            let dcol_raw = builtin.to[i64](d.span.col)
+            json.field_i64("line", if hir_i64(d.span.line) > 0 { hir_i64(d.span.line) } else { 1 })
+            json.field_i64("col", if dcol_raw > 0 { dcol_raw } else { 1 })
+            json.field_str("message", d.msg)
+            json.end_object()
+        }
+    }
+    let mut rdi: i64 = 0
+    while rdi < diag_lines.len() {
+        json.begin_object()
+        json.field_str("code", "E0000")
+        json.field_str("severity", "error")
+        json.field_str("file", target_file)
+        json.field_i64("line", 1)
+        json.field_i64("col", 1)
+        json.field_str("message", diag_lines.index_get(rdi))
+        json.end_object()
+        rdi += 1
+    }
+    json.end_array()
+
+    if had_errors || !he.has_hir {
+        json.begin_field_array("symbols")
+        json.end_array()
+        json.end_object()
+        return json.finish()
+    }
+
+    let hir = he.hir
+    let holes = DomainVec[DihHoleRecord].new()
+    defer holes.drop()
+
+    // Emit symbols (functions, methods, structs, enums, traits, fields) with NAIL-1 return_borrow_mask.
+    let fn_alloc_lines_all = DomainVec[DomainVec[i64]].new()
+    let fn_alloc_kinds_all = DomainVec[DomainVec[String]].new()
+    let fn_alloc_loops_all = DomainVec[DomainVec[bool]].new()
+    let fn_names_for_eff = DomainVec[String].new()
+    let fn_flags_for_eff = DomainVec[u64].new()
+    let fn_susp_for_eff = DomainVec[bool].new()
+    defer {
+        let mut k: i64 = 0
+        while k < fn_alloc_lines_all.len() {
+            fn_alloc_lines_all.index_get(k).drop()
+            fn_alloc_kinds_all.index_get(k).drop()
+            fn_alloc_loops_all.index_get(k).drop()
+            k += 1
+        }
+        fn_alloc_lines_all.drop()
+        fn_alloc_kinds_all.drop()
+        fn_alloc_loops_all.drop()
+        fn_names_for_eff.drop()
+        fn_flags_for_eff.drop()
+        fn_susp_for_eff.drop()
+    }
+
+    json.begin_field_array("symbols")
+    // 1. Types (structs, enums, and their fields).
+    let mut ti: i64 = 0
+    while ti < hir.types.len() {
+        let td = hir.types.index_get(ti)
+        ti += 1
+        if td.is_imported { continue }
+        let tname = hir.pool.sym_text(td.name_sym)
+        if tname == "" || starts_with(tname, "$") { continue }
+        let tqual = if pkg_name != "" { pkg_name + "." + tname } else { tname }
+        let tkind = if td.kind == HIR_TY_ENUM { "enum" } else { "struct" }
+        let tfid = builtin.to[i64](td.span.file_id)
+        let tfile = if tfid >= 0 && tfid < db.files.len() { db.files.index_get(tfid).path } else { target_file }
+        json.begin_object()
+        json.field_str("name", tname)
+        json.field_str("qualified_name", tqual)
+        json.field_str("kind", tkind)
+        json.field_str("signature", (if td.is_pub { "pub " } else { "" }) + tkind + " " + tname)
+        json.field_str("file", tfile)
+        json.field_i64("line", if hir_i64(td.span.line) > 0 { hir_i64(td.span.line) } else { 1 })
+        json.field_i64("end_line", if hir_i64(td.span.line) > 0 { hir_i64(td.span.line) } else { 1 })
+        json.field_i64("offset", hir_i64(td.span.tok_start))
+        json.field_bool("is_pub", td.is_pub)
+        json.begin_field_array("effects")
+        json.end_array()
+        json.begin_field_array("fields")
+        let mut fli: i64 = 0
+        while fli < hir_i64(td.field_len) {
+            let fidx = hir_i64(td.field_start) + fli
+            if fidx >= hir.fields.len() { break }
+            let fld = hir.fields.index_get(fidx)
+            json.elem_str(hir.pool.sym_text(fld.name_sym) + ": " + dih_type_name(hir, fld.type_id, 0))
+            fli += 1
+        }
+        json.end_array()
+        json.end_object()
+
+        // Also emit `field` rows so legacy `inspect_fields_size` estimates struct byte size accurately.
+        let mut fli2: i64 = 0
+        while fli2 < hir_i64(td.field_len) {
+            let fidx = hir_i64(td.field_start) + fli2
+            if fidx >= hir.fields.len() { break }
+            let fld = hir.fields.index_get(fidx)
+            json.begin_object()
+            json.field_str("name", hir.pool.sym_text(fld.name_sym))
+            json.field_str("owner", tname)
+            json.field_str("kind", "field")
+            json.field_str("type", dih_type_name(hir, fld.type_id, 0))
+            json.field_str("file", tfile)
+            json.field_i64("line", if hir_i64(fld.span.line) > 0 { hir_i64(fld.span.line) } else { 1 })
+            json.end_object()
+            fli2 += 1
+        }
+    }
+
+    // 2. Traits.
+    let mut tri: i64 = 0
+    while tri < hir.traits.len() {
+        let tr = hir.traits.index_get(tri)
+        tri += 1
+        if tr.is_imported { continue }
+        let trname = hir.pool.sym_text(tr.name_sym)
+        if trname == "" || starts_with(trname, "$") { continue }
+        let trqual = if pkg_name != "" { pkg_name + "." + trname } else { trname }
+        let trfid = builtin.to[i64](tr.span.file_id)
+        let trfile = if trfid >= 0 && trfid < db.files.len() { db.files.index_get(trfid).path } else { target_file }
+        json.begin_object()
+        json.field_str("name", trname)
+        json.field_str("qualified_name", trqual)
+        json.field_str("kind", "trait")
+        json.field_str("signature", (if tr.is_pub { "pub " } else { "" }) + "trait " + trname)
+        json.field_str("file", trfile)
+        json.field_i64("line", if hir_i64(tr.span.line) > 0 { hir_i64(tr.span.line) } else { 1 })
+        json.field_i64("end_line", if hir_i64(tr.span.line) > 0 { hir_i64(tr.span.line) } else { 1 })
+        json.field_bool("is_pub", tr.is_pub)
+        json.begin_field_array("effects")
+        json.end_array()
+        json.end_object()
+    }
+
+    // 3. Functions & methods.
+    let mut fni: i64 = 0
+    while fni < hir.funcs.len() {
+        let f = hir.funcs.index_get(fni)
+        fni += 1
+        if f.is_imported || f.is_poly_witness { continue }
+        let fname = hir.pool.sym_text(f.name_sym)
+        if fname == "" || starts_with(fname, "$") || contains(fname, "$m$") { continue }
+        let fqual = dih_fn_qualified(hir, pkg_name, f)
+        let ffid = builtin.to[i64](f.span.file_id)
+        let ffile = if ffid >= 0 && ffid < db.files.len() { db.files.index_get(ffid).path } else { target_file }
+        let body_facts = dih_analyze_fn_body(db, hir, pkg_name, f, holes)
+        let ef = f.effect_flags
+        let may_susp = (ef & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0
+        let l3_abi = if may_susp { "resumable_l1_anchored" } else { "direct" }
+
+        fn_names_for_eff.push(fqual)
+        fn_flags_for_eff.push(ef)
+        fn_susp_for_eff.push(may_susp)
+        fn_alloc_lines_all.push(body_facts.alloc_lines)
+        fn_alloc_kinds_all.push(body_facts.alloc_kinds)
+        fn_alloc_loops_all.push(body_facts.alloc_in_loop)
+
+        json.begin_object()
+        json.field_str("name", fname)
+        json.field_str("qualified_name", fqual)
+        let owner_nm = dih_fn_owner_name(hir, f)
+        if owner_nm != "" { json.field_str("owner", owner_nm) }
+        json.field_str("kind", "fn")
+        json.field_str("signature", dih_fn_signature(hir, f))
+        json.field_str("ownership", dih_fn_ownership(hir, f))
+        json.field_str("file", ffile)
+        json.field_i64("line", if hir_i64(f.span.line) > 0 { hir_i64(f.span.line) } else { 1 })
+        json.field_i64("end_line", if hir_i64(f.span.line) > 0 { hir_i64(f.span.line) } else { 1 })
+        json.field_i64("offset", hir_i64(f.span.tok_start))
+        json.field_bool("is_pub", f.is_pub)
+        json.field_bool("is_extern", f.is_extern)
+        json.field_bool("is_test", dih_fn_is_test(hir, f))
+        json.field_i64("return_borrow_mask", builtin.lossy_to[i64](body_facts.return_borrow_mask))
+        json.field_str("borrow_provenance", body_facts.borrow_provenance)
+        json.begin_field_array("borrowed_params")
+        let mut bpi: i64 = 0
+        while bpi < hir_i64(f.param_len) && bpi < 62 {
+            let pidx = hir_i64(f.param_start) + bpi
+            if pidx >= hir.params.len() { break }
+            let bit: u64 = 1 << builtin.bitcast[u64](bpi)
+            if (body_facts.return_borrow_mask & bit) != 0 {
+                json.elem_str(hir.pool.sym_text(hir.params.index_get(pidx).name_sym))
+            }
+            bpi += 1
+        }
+        json.end_array()
+        json.begin_field_array("param_modes")
+        let mut pmi: i64 = 0
+        while pmi < hir_i64(f.param_len) && pmi < 62 {
+            let pidx = hir_i64(f.param_start) + pmi
+            if pidx >= hir.params.len() { break }
+            let p = hir.params.index_get(pidx)
+            let pmode = if p.is_move && p.is_mut { "move mut" } else if p.is_move { "move" } else if p.is_mut { "mut" } else { "borrow" }
+            let bit: u64 = 1 << builtin.bitcast[u64](pmi)
+            json.begin_object()
+            json.field_str("name", hir.pool.sym_text(p.name_sym))
+            json.field_str("type", dih_type_name(hir, p.type_id, 0))
+            json.field_str("mode", pmode)
+            json.field_bool("is_borrow_source", (body_facts.return_borrow_mask & bit) != 0)
+            json.end_object()
+            pmi += 1
+        }
+        json.end_array()
+        json.begin_field_array("effects")
+        if (ef & HIR_EFF_PURE) != 0 { json.elem_str("pure") }
+        if (ef & HIR_EFF_NO_IO) != 0 { json.elem_str("no_io") }
+        if (ef & HIR_EFF_NO_ALLOC) != 0 { json.elem_str("no_alloc") }
+        if (ef & HIR_EFF_NO_SUSPEND) != 0 { json.elem_str("no_suspend") }
+        if (ef & HIR_EFF_NO_PANIC) != 0 { json.elem_str("no_panic") }
+        if (ef & HIR_EFF_IO) != 0 { json.elem_str("io") }
+        if (ef & HIR_EFF_MUT_GLOBAL) != 0 { json.elem_str("mut_global") }
+        json.end_array()
+        json.begin_field_array("inferred_effect_labels")
+        if (ef & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0 { json.elem_str("may_io") }
+        if (ef & (HIR_EFF_IMPURE | HIR_EFF_MAY_IO | HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) != 0 { json.elem_str("impure") }
+        if (ef & HIR_EFF_MAY_ALLOC) != 0 { json.elem_str("may_alloc") }
+        if may_susp { json.elem_str("may_suspend") }
+        if (ef & HIR_EFF_MAY_PANIC) != 0 { json.elem_str("may_panic") }
+        json.end_array()
+        json.field_str("l3_entry_abi", l3_abi)
+        json.end_object()
+    }
+    json.end_array()
+
+    // Call graph array from HIR `call_edges`.
+    json.begin_field_array("call_graph")
+    let mut cei: i64 = 0
+    while cei < hir.call_edges.len() {
+        let ce = hir.call_edges.index_get(cei)
+        cei += 1
+        let caller_i = hir_i64(ce.caller_fn_id)
+        let callee_i = hir_i64(ce.callee_fn_id)
+        if caller_i < 0 || caller_i >= hir.funcs.len() || callee_i < 0 || callee_i >= hir.funcs.len() { continue }
+        let caller_f = hir.funcs.index_get(caller_i)
+        let callee_f = hir.funcs.index_get(callee_i)
+        let caller_nm = dih_fn_qualified(hir, pkg_name, caller_f)
+        let callee_nm = dih_fn_qualified(hir, if callee_f.is_imported { "" } else { pkg_name }, callee_f)
+        json.begin_object()
+        json.field_str("caller", caller_nm)
+        json.field_str("callee", callee_nm)
+        json.field_i64("line", if hir_i64(ce.span.line) > 0 { hir_i64(ce.span.line) } else { 1 })
+        json.end_object()
+    }
+    json.end_array()
+
+    json.begin_field_array("context_uses")
+    json.end_array()
+
+    json.begin_field_object("mgr_graph")
+    json.begin_field_array("nodes")
+    json.end_array()
+    json.begin_field_array("edges")
+    json.end_array()
+    json.end_object()
+
+    json.begin_field_array("references")
+    json.end_array()
+
+    // Schema-compliant `inferred_effects` array (matching `driver_inspect_schema.inspect_effect_record`).
+    json.begin_field_array("inferred_effects")
+    let mut ei: i64 = 0
+    while ei < fn_names_for_eff.len() {
+        let ef = fn_flags_for_eff.index_get(ei)
+        let may_susp = fn_susp_for_eff.index_get(ei)
+        let alines = fn_alloc_lines_all.index_get(ei)
+        let akinds = fn_alloc_kinds_all.index_get(ei)
+        let aloops = fn_alloc_loops_all.index_get(ei)
+        json.begin_object()
+        json.field_str("function", fn_names_for_eff.index_get(ei))
+        json.field_bool("may_allocate", (ef & HIR_EFF_MAY_ALLOC) != 0)
+        json.field_bool("may_suspend", may_susp)
+        json.field_bool("has_side_effects", (ef & (HIR_EFF_MAY_IO | HIR_EFF_IO | HIR_EFF_IMPURE | HIR_EFF_MUT_GLOBAL)) != 0)
+        json.field_bool("may_evacuate", false)
+        json.field_bool("may_cold_err", (ef & HIR_EFF_MAY_PANIC) != 0)
+        json.begin_field_array("allocations")
+        let mut ai: i64 = 0
+        while ai < alines.len() {
+            json.begin_object()
+            json.field_str("kind", akinds.index_get(ai))
+            json.field_i64("line", alines.index_get(ai))
+            json.field_bool("managed", akinds.index_get(ai) == "new")
+            json.field_bool("in_loop", aloops.index_get(ai))
+            json.end_object()
+            ai += 1
+        }
+        json.end_array()
+        json.end_object()
+        ei += 1
+    }
+    json.end_array()
+
+    // HIR::TypedHole records.
+    json.begin_field_array("typed_holes")
+    let mut hi: i64 = 0
+    while hi < holes.len() {
+        let h = holes.index_get(hi)
+        hi += 1
+        json.begin_object()
+        json.field_str("symbol", h.symbol)
+        json.field_str("qualified_symbol", h.qualified_symbol)
+        json.field_str("file", h.file)
+        json.field_i64("line", h.line)
+        json.field_i64("col", h.col)
+        json.field_str("kind", h.kind)
+        json.field_str("message", h.message)
+        json.field_str("expected_type", h.expected_type)
+        json.field_str("local_bindings_nl", h.local_bindings_csv)
+        json.end_object()
+    }
+    json.end_array()
+
+    // RTS test reverse-dependency index: for each test function, emit its transitive callees.
+    json.begin_field_array("rts_tests")
+    let mut tfi: i64 = 0
+    while tfi < hir.funcs.len() {
+        let tf = hir.funcs.index_get(tfi)
+        tfi += 1
+        if tf.is_imported || tf.is_extern || !dih_fn_is_test(hir, tf) { continue }
+        let tname = hir.pool.sym_text(tf.name_sym)
+        let tqual = dih_fn_qualified(hir, pkg_name, tf)
+        let visited = DomainVec[i64].new()
+        let queue = DomainVec[i64].new()
+        defer visited.drop()
+        defer queue.drop()
+        visited.push(hir_i64(tf.def_id))
+        queue.push(hir_i64(tf.def_id))
+        let mut qh: i64 = 0
+        while qh < queue.len() {
+            let cur_id = queue.index_get(qh)
+            qh += 1
+            let mut ei2: i64 = 0
+            while ei2 < hir.call_edges.len() {
+                let edge = hir.call_edges.index_get(ei2)
+                ei2 += 1
+                if hir_i64(edge.caller_fn_id) == cur_id {
+                    let dst_id = hir_i64(edge.callee_fn_id)
+                    let mut seen_dst = false
+                    let mut vi: i64 = 0
+                    while vi < visited.len() {
+                        if visited.index_get(vi) == dst_id { seen_dst = true; break }
+                        vi += 1
+                    }
+                    if !seen_dst {
+                        visited.push(dst_id)
+                        queue.push(dst_id)
+                    }
+                }
+            }
+        }
+        json.begin_object()
+        json.field_str("test_name", tname)
+        json.field_str("qualified_name", tqual)
+        json.begin_field_array("covers")
+        let mut vi2: i64 = 0
+        while vi2 < visited.len() {
+            let did = visited.index_get(vi2)
+            vi2 += 1
+            if did >= 0 && did < hir.funcs.len() {
+                let cf = hir.funcs.index_get(did)
+                json.elem_str(dih_fn_qualified(hir, if cf.is_imported { "" } else { pkg_name }, cf))
+            }
+        }
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+
+    json.end_object()
+    return json.finish()
+}
