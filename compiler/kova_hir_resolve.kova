@@ -1189,6 +1189,25 @@ pub fn hir_expand_parent_bounds(hir: TypedHir, ctx: HirResolveContext, bounds: D
     }
 }
 
+pub fn hir_validate_supertraits(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef,
+                                 target: TypeId, tr: HirTraitDef, only_parent: DefId) {
+    if tr.parents == "" { return }
+    let target_desc = hir.pool.canonical_type_key(target)
+    let parents = DomainVec[String].with_capacity(4)
+    defer parents.destroy()
+    hir_parse_csv_names(tr.parents, parents)
+    let mut parent_index: i64 = 0
+    while parent_index < parents.len() {
+        let name = parents.index_get(parent_index)
+        let parent_id = hir_resolve_trait_id(ctx, name)
+        if (only_parent == HIR_NONE || only_parent == parent_id) &&
+           !impl_satisfies_trait_bound(hir, ctx, im.def_id, target, parent_id) {
+            hir.diags.error("E0723", im.span, "missing supertrait " + name + " for " + target_desc)
+        }
+        parent_index += 1
+    }
+}
+
 fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                            hir: TypedHir, ctx: HirResolveContext, chk: PendingTraitImplCheck,
                            all_pending_trait_args: DomainVec[u32],
@@ -1208,17 +1227,7 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     let tr = hir.traits.index_get(hir_i64(chk.trait_id))
     let mut im = hir.impls.index_get(hir_i64(chk.impl_id))
     let target_desc = hir.pool.canonical_type_key(chk.target_tid)
-    let parents = DomainVec[String].with_capacity(4)
-    hir_parse_csv_names(tr.parents, parents)
-    let mut parent_index: i64 = 0
-    while parent_index < parents.len() {
-        let name = parents.index_get(parent_index)
-        let parent_id = hir_resolve_trait_id(ctx, name)
-        if !impl_satisfies_trait_bound(hir, ctx, im.def_id, chk.target_tid, parent_id) {
-            hir.diags.error("E0723", chk.span, "missing supertrait " + name + " for " + target_desc)
-        }
-        parent_index += 1
-    }
+    hir_validate_supertraits(hir, ctx, im, chk.target_tid, tr, HIR_NONE)
     let trait_tp_len = trait_tp_lens.get(hir_i64(chk.trait_id)) ?? hir_u32(0)
 
     let trait_args = DomainVec[u32].with_capacity(chk.trait_arg_len)

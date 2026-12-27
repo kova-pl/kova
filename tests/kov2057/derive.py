@@ -91,3 +91,18 @@ struct Local { value: i64 }
 fn main() { let x = Local { value: 1 }; assert(x.cmp(x).is_eq()) }
 """)
     check(path, "run")
+
+
+def accept(source):
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "main.kova"
+        path.write_text("package main\n" + source + "\n")
+        check(path)
+
+
+wrapper = """import std.cmp.{PartialEq, Eq}
+@derive(PartialEq)
+struct Wrapper[T0] { value: T0 }
+"""
+reject(wrapper + "impl[T0] Eq for Wrapper[T0] {}", "E0723", "PartialEq")
+accept(wrapper + "impl[T0: PartialEq] Eq for Wrapper[T0] {}")
