@@ -235,6 +235,24 @@ fn main() { let _ = Positive.default() }
         result = self.compile(source, "check", status=1)
         self.assertIn("cannot prove a valid default", result)
 
+    def test_inherent_default_does_not_authorize_checked_derive(self):
+        source = '''
+import std.derive.{Default}
+@derive(Default)
+struct Positive { n: i64 }
+impl Positive {
+    fn try_new(n: i64) -> Result[Positive, String] {
+        if n <= 0 { return Err("not positive") }
+        return Ok(Positive { n: n })
+    }
+    fn default() -> Positive { return Positive { n: 1 } }
+}
+fn main() { let _ = Positive.default() }
+'''
+        result = self.compile(source, "check", status=1)
+        self.assertIn("E0827", result)
+        self.assertIn("cannot prove a valid default", result)
+
     def test_codec_cannot_bypass_checked_constructor(self):
         source = r"""
 import std.derive.{Codec}
