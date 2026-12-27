@@ -6,6 +6,23 @@ RFC 0010 object/storage event replay for allocate, move, pin, commit/abort,
 unlock, and destructor ordering. Negative cases cover premature unlock, double
 drop, reuse while pinned, lost responsibility, wrong owner, and stale access.
 
+## KOV-1956 · SharedHandle release and PageGuard unpin separation
+
+`test_kov1956_shared_handle_page_guard.py` runs
+`kov1956_shared_handle_page_guard.kova` under the memory sanitizer and checks
+compiler negatives for accidental guard copies. The runtime fixture separates
+the last strong `SharedHandle` release from page unpinning: payload destruction
+happens exactly once, `close()` blocks weak resurrection while the control
+block remains observable, and read/write guard drops release only that pin.
+Dirty pages remain resident after the last guard exits, and unpin/eviction never
+returns the preallocated pool slab's `MemLedger` charge. It also covers stale
+page identity after eviction, the R25 Handle clone-versus-Guard move boundary,
+different-handle nested locking, and early close without double-drop.
+
+Set `KOVA_BIN` to the compiler and run
+`python -B tests/object_storage/test_kov1956_shared_handle_page_guard.py -v`, or
+CTest `-R '^kova_kov1956_shared_handle_page_guard$'`.
+
 ## KOV-1959 · in-flight DMA cancel and late completion
 
 `test_kov1959_dma_transfer.py` has two layers:

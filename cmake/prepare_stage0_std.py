@@ -339,8 +339,11 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
-    parser.add_argument("--portable-seed", action="store_true",
-                        help="apply compatibility transformations for the portable seed")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--seed-0-5-0", action="store_true",
+                      help="stage Tier 0 with explicit defaults for the 0.5.0 bitcode seed")
+    mode.add_argument("--portable-seed", action="store_true",
+                      help="apply compatibility transformations for the portable seed")
     parser.add_argument("--seed-key-adapters", action="store_true",
                         help="stage the Stage-1 build SDK for a bootstrap compiler needing key adapters")
     args = parser.parse_args()
@@ -389,7 +392,9 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if args.portable_seed:
+            if args.seed_0_5_0:
+                shutil.copy2(path, destination)
+            elif args.portable_seed:
                 stage_std_source(path, destination)
             elif path.suffix == ".kova":
                 destination.write_text(
@@ -400,6 +405,19 @@ def main():
                 )
             else:
                 shutil.copy2(path, destination)
+    if args.seed_0_5_0:
+        # This seed leaves an absent operand for omitted Option defaults.
+        workspace = args.destination / "std/sys/workspace/workspace.kova"
+        source = workspace.read_text(encoding="utf-8")
+        ctor = "return BuildManifest {"
+        if source.count(ctor) != 1:
+            raise ValueError("expected one BuildManifest constructor in Tier 0")
+        workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
+        # The seed resolves stage1 and rt relative to the selected std root.
+        for name in ("compiler", "runtime"):
+            shutil.copytree(args.source / name, args.destination / name)
+        link_source(args.destination / "runtime", args.destination / "rt")
+        return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map
         # values. The seed cannot instantiate their affine replacements. Pin only

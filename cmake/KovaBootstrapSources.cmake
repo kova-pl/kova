@@ -757,7 +757,7 @@ elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0
     set(_keel_bootstrap_needs_key_adapters ON)
 endif()
 if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
-   AND NOT (KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_GREATER_EQUAL "0.5.0")
+   AND NOT (KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_GREATER "0.5.0")
    AND NOT (_kova_bootstrap_compiler_version VERSION_GREATER_EQUAL "0.5.0"))
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
@@ -766,6 +766,10 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
     set(_keel_bootstrap_seed_outputs)
     if(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_LESS "0.5.0")
         list(APPEND _keel_bootstrap_prepare_args --portable-seed)
+    elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
+        # Only this seed needs the explicit BuildManifest.lint initializer.
+        set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-0.5.0")
+        list(APPEND _keel_bootstrap_prepare_args --seed-0-5-0)
     else()
         # Keep outputs separate when reconfiguring between bootstrap modes.
         set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native")

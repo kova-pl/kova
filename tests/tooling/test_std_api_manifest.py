@@ -99,7 +99,7 @@ class ManifestTest(unittest.TestCase):
         self.assertTrue({'bytes', 'fmt', 'io', 'collections', 'task', 'sync', 'http', 'cmp', 'derive', 'hash'} <=
                         {name.split('.')[1] for entry in entries
                          for name in [entry['primary'], *entry.get('experts', [])]})
-        self.assertTrue({'byte_len', 'byte_slice', 'char_count', 'graphemes'} <= {entry['intent'] for entry in entries})
+        self.assertTrue({'byte_len', 'byte_slice', 'scalar_count', 'scalars', 'graphemes', 'utf16'} <= {entry['intent'] for entry in entries})
         self.assertEqual(self.data['target_only'], [{'intent': 'as_bytes', 'target': 'String', 'ownership': 'borrow'}])
         self.assertEqual({entry['target'] for entry in entries if entry.get('stage') == 'collection'},
                          {'Vec', 'Slice', 'Map', 'Set'})

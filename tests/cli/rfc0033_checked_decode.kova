@@ -1,0 +1,59 @@
+// R17. Compare structural fallback values with checked decode entry points.
+import std.derive.{derive_default}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+
+enum Mode { Unset, Active }
+
+@derive(Json)
+pub struct Positive { pub value: i64 }
+
+impl Positive {
+    pub fn try_new(value: i64) -> Result[Positive, String] {
+        if value <= 0 { return Err("positive value required") }
+        return Ok(Positive { value: value })
+    }
+
+    pub fn decode_json(cursor: JsonCursor) -> Result[Positive, JsonDecodeErr] {
+        cursor.expect_object_start()?
+        let Some(field) = cursor.next_object_field()? else { return Err(JsonDecodeErr.MissingField) }
+        if field != "value" { return Err(JsonDecodeErr.MissingField) }
+        let value = cursor.read_i64()?
+        if !(cursor.next_object_field()?).is_none() { return Err(JsonDecodeErr.InvalidSyntax) }
+        let checked = Positive.try_new(value) catch { return Err(JsonDecodeErr.InvalidNumber) }
+        return Ok(checked)
+    }
+
+    pub fn decode_field(raw: String) -> Result[Positive, String] {
+        return Positive.from_json(raw)
+    }
+}
+
+@derive(Json)
+pub struct Record {
+    @json(decoder: "decode_field")
+    pub amount: Positive,
+}
+
+fn main() {
+    // The generic recipe deliberately picks the first variant and wraps an
+    // ordinary integer default in Ok. Neither is evidence of domain validity.
+    assert_msg(derive_default[Mode]() == Mode.Unset, "ordinary enum default selects the first variant")
+    let fallback = derive_default[Result[i64, String]]()
+    assert_msg(fallback.is_ok(), "ordinary Result default uses Ok")
+    assert_eq(fallback catch { return }, 0)
+
+    let good = Positive.try_new(12) catch { assert_msg(false, "12 is a valid input"); return }
+    let encoded = good.to_json()
+    let decoded = Positive.from_json(encoded) catch { assert_msg(false, "round trip failed for " + encoded); return }
+    assert_eq(decoded.value, 12)
+    assert_msg(Positive.from_json_typed("{\"value\":-1}").is_err(), "negative input rejected")
+    assert_msg(Positive.from_json_typed("{\"value\":0}").is_err(), "zero input rejected")
+    assert_msg(Positive.from_json_typed("{\"value\":null}").is_err(), "null input rejected")
+    assert_msg(Positive.from_json_typed("{\"value\":12} {}").is_err(), "trailing input rejected")
+
+    let record = Record.from_json("{\"amount\":{\"value\":12}}") catch { assert_msg(false, "custom field decoder accepts 12"); return }
+    assert_eq(record.amount.value, 12)
+    assert_msg(Record.from_json("{\"amount\":{\"value\":-2}}").is_err(), "custom field decoder rejects negatives")
+    assert_msg(Record.from_json("{}").is_err(), "missing required field rejected")
+    assert_msg(Record.from_json("{\"amount\":null}").is_err(), "explicit null rejected for a required field")
+}
