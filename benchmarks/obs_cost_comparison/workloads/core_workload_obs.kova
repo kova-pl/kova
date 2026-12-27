@@ -1,0 +1,243 @@
+//! KOV-304 Core Workload — OBS Always-On Default & Active Capture (`--obs=lite`).
+//! Executes the exact same business kernel (`run_business_op`) as `core_workload_off.kova`
+//! and produces the exact same deterministic checksum.
+//! Mode selected via `KOVA_OBS_BENCH_MODE`:
+//!   - `always_on_default`: binds native worker flight recorder (`kova_exec_bind_worker`)
+//!     with default always-on hooks and no active capture window open.
+//!   - `active_capture`: binds native worker flight recorder + opens bounded active
+//!     capture window (`WatchCaptureController` + `ObsPipeline` drain + `kova_obs_ring_freeze`).
+
+package main
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.mem.{ByteSize}
+import std.mem.scope_arena.{ArenaErr, ScopeArena}
+import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.control_plane.{CompileGate, ObsControlPlane, SamplingPolicy, TriggerAction}
+import std.obs.exporter.{NoopObsExporter, ObsOverflowPolicy, ObsPipeline}
+import std.obs.watch_capture.{WatchCaptureConfig, WatchCaptureController}
+import std.process.{env_get}
+import std.task.{monotonic_now_ns}
+import std.text.{parse_i64}
+
+extern "C" fn kova_exec_bind_worker(id: u32) -> bool
+extern "C" fn kova_obs_ring_freeze(kind: u32, task: u64, out: usize) -> bool
+extern "C" fn kova_obs_ring_shutdown()
+
+fn env_i64(key: String, default_val: i64) -> i64 {
+    let raw = env_get(key) ?? { "" }
+    if raw == "" { return default_val }
+    return parse_i64(raw) ?? { default_val }
+}
+
+fn sift_down(mut data: []mut i64, start: i64, end_idx: i64) -> void {
+    let mut root = start
+    while root * 2 + 1 <= end_idx {
+        let child = root * 2 + 1
+        let mut swap_idx = root
+        if data[swap_idx] < data[child] {
+            swap_idx = child
+        }
+        if child + 1 <= end_idx && data[swap_idx] < data[child + 1] {
+            swap_idx = child + 1
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp = data[root]
+        data[root] = data[swap_idx]
+        data[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn heapsort_i64(mut data: []mut i64) -> void {
+    let n = data.len()
+    if n <= 1 { return }
+    let mut start = (n - 2) / 2
+    while start >= 0 {
+        sift_down(mut data, start, n - 1)
+        if start == 0 { break }
+        start -= 1
+    }
+    let mut end_idx = n - 1
+    while end_idx > 0 {
+        let tmp = data[end_idx]
+        data[end_idx] = data[0]
+        data[0] = tmp
+        end_idx -= 1
+        sift_down(mut data, 0, end_idx)
+    }
+}
+
+fn percentile_sorted(sorted: []i64, num: i64, den: i64) -> i64 {
+    let n = sorted.len()
+    if n <= 0 { return 0 }
+    let mut idx = (n * num + den - 1) / den - 1
+    if idx < 0 { idx = 0 }
+    if idx >= n { idx = n - 1 }
+    return sorted[idx]
+}
+
+fn run_business_op(mut arena: ScopeArena, block: []u8, op_idx: i64, mut sum: i64) -> Result[i64, ArenaErr] {
+    let blocks: i64 = if op_idx % 64 == 0 { 16 } else { 2 }
+    let mut b: i64 = 0
+    while b < blocks {
+        let _ = arena.alloc_slice_copy[u8](block)?
+        b += 1
+    }
+    sum += arena.bytes_used()
+    let mut k: i64 = 0
+    while k < 4096 {
+        sum = (sum * 48271 + 1 + op_idx) % 2147483647
+        k += 1
+    }
+    arena.reset()
+    return Ok(sum)
+}
+
+fn main() -> i64 {
+    let mode = env_get("KOVA_OBS_BENCH_MODE") ?? { "always_on_default" }
+    let ops = env_i64("KOVA_OBS_BENCH_OPS", 10000)
+    if ops <= 0 { return 2 }
+
+    if !unsafe { kova_exec_bind_worker(1) } { return 10 }
+    defer { unsafe { kova_obs_ring_shutdown() } }
+
+    let mut arena = ScopeArena.with_bounds("obs_cost_requests", ByteSize.b(4096), ByteSize.b(1048576)) catch { return 3 }
+    let block: [1024]u8 = [7; 1024]
+    let mut latencies = Vec[i64].with_capacity(ops)
+    defer latencies.drop()
+
+    let active = mode == "active_capture"
+
+    let mut sum: i64 = 17
+    let mut emitted_events: u64 = 0
+    let mut captured_events: u64 = 0
+    let mut exported_events: u64 = 0
+    let mut dropped_events: u64 = 0
+    let mut sampling_rate_ppm: u64 = 0
+    let mut active_windows_opened: u64 = 0
+    let mut ring_frozen = false
+
+    if !active {
+        let wall_start = monotonic_now_ns()
+        let mut i: i64 = 0
+        while i < ops {
+            let op_t0 = monotonic_now_ns()
+            sum = run_business_op(mut arena, block[..], i, sum) catch { return 4 }
+            let dt = monotonic_now_ns() - op_t0
+            latencies.push(if dt > 0 { dt } else { 0 })
+            i += 1
+        }
+        let elapsed_ns = monotonic_now_ns() - wall_start
+        drop(move arena)
+
+        heapsort_i64(mut latencies.as_mut_slice())
+        let sorted = latencies.as_slice()
+        let mut jb = JsonBuilder.new()
+        jb.begin_object()
+        jb.field_str("mode", "obs_always_on_default")
+        jb.field_i64("ops", ops)
+        jb.field_i64("checksum", sum)
+        jb.field_i64("elapsed_ns", elapsed_ns)
+        jb.field_i64("p50_ns", percentile_sorted(sorted, 50, 100))
+        jb.field_i64("p99_ns", percentile_sorted(sorted, 99, 100))
+        jb.field_i64("p999_ns", percentile_sorted(sorted, 999, 1000))
+        jb.field_i64("max_ns", if sorted.len() > 0 { sorted[sorted.len() - 1] } else { 0 })
+        jb.field_u64("emitted_events", 0)
+        jb.field_u64("captured_events", 0)
+        jb.field_u64("exported_events", 0)
+        jb.field_u64("dropped_events", 0)
+        jb.field_u64("sampling_rate_ppm", 0)
+        jb.field_u64("active_windows_opened", 0)
+        jb.field_bool("ring_frozen", false)
+        jb.end_object()
+        println(jb.finish())
+        return 0
+    }
+
+    // Active capture mode: live WatchCaptureController + ObsPipeline ring drain + freeze.
+    let mut wcfg = WatchCaptureConfig.default_bounded()
+    wcfg.hindsight_ring_capacity = 256
+    wcfg.pre_window_ns = 10_000_000_000
+    wcfg.post_window_ns = 5_000_000_000
+    wcfg.post_max_events = 128
+    wcfg.max_concurrent_windows = 2
+    wcfg.max_sealed_windows = 8
+    wcfg.max_triggers_per_rate_window = 16
+    wcfg.rate_window_ns = 60_000_000_000
+    wcfg.total_event_budget = 4096
+    wcfg.total_byte_budget = 4096 * 128
+
+    let mut ctrl = ObsControlPlane.new()
+    ctrl.set_rule(101, CompileGate.On, SamplingPolicy.Always, TriggerAction.HindsightFreeze)
+    let mut watch = WatchCaptureController.new(wcfg, move ctrl)
+    let mut pipeline = ObsPipeline.new(256)
+        .add_with_policy(NoopObsExporter.new().into_exporter(), 256, ObsOverflowPolicy.DropOldest)
+
+    let task = TaskId.from_parts(1, 1)
+    let wall_start = monotonic_now_ns()
+    let mut i: i64 = 0
+    while i < ops {
+        let op_t0 = monotonic_now_ns()
+        sum = run_business_op(mut arena, block[..], i, sum) catch { return 4 }
+        let op_t1 = monotonic_now_ns()
+        let ts_u64 = if op_t1 > 0 { builtin.lossy_to[u64](op_t1) } else { 0 }
+        let rec = ObsEventRecord.empty(ObsEventKind.Span, 0, 101, task, ts_u64)
+        watch.observe_event(1, rec, ts_u64)
+        let _ = pipeline.emit(rec)
+        if i % 64 == 63 {
+            let _ = pipeline.drain_batch(64, ts_u64)
+        }
+        if i == ops / 2 {
+            let _ = watch.trigger_window(101, task, 1, "active_capture_window", ts_u64, 10)
+        }
+        let dt = monotonic_now_ns() - op_t0
+        latencies.push(if dt > 0 { dt } else { 0 })
+        i += 1
+    }
+    let end_ns = monotonic_now_ns()
+    let end_u64 = if end_ns > 0 { builtin.lossy_to[u64](end_ns) } else { 0 }
+    let _ = pipeline.drain_batch(256, end_u64)
+    let _ = watch.seal_expired_windows(end_u64.wrapping_add(10_000_000_000))
+    ring_frozen = unsafe { kova_obs_ring_freeze(0x2003, 1, 0) }
+    let elapsed_ns = monotonic_now_ns() - wall_start
+
+    let pstats = pipeline.stats()
+    let wstats = watch.stats()
+    emitted_events = pstats.emitted_events
+    captured_events = wstats.total_events_observed
+    exported_events = pstats.exported_events
+    dropped_events = pstats.exporter_channel_drops
+    sampling_rate_ppm = 1_000_000
+    active_windows_opened = wstats.total_triggers_opened
+
+    drop(move pipeline)
+    drop(move watch)
+    drop(move arena)
+
+    heapsort_i64(mut latencies.as_mut_slice())
+    let sorted = latencies.as_slice()
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("mode", "obs_active_capture")
+    jb.field_i64("ops", ops)
+    jb.field_i64("checksum", sum)
+    jb.field_i64("elapsed_ns", elapsed_ns)
+    jb.field_i64("p50_ns", percentile_sorted(sorted, 50, 100))
+    jb.field_i64("p99_ns", percentile_sorted(sorted, 99, 100))
+    jb.field_i64("p999_ns", percentile_sorted(sorted, 999, 1000))
+    jb.field_i64("max_ns", if sorted.len() > 0 { sorted[sorted.len() - 1] } else { 0 })
+    jb.field_u64("emitted_events", emitted_events)
+    jb.field_u64("captured_events", captured_events)
+    jb.field_u64("exported_events", exported_events)
+    jb.field_u64("dropped_events", dropped_events)
+    jb.field_u64("sampling_rate_ppm", sampling_rate_ppm)
+    jb.field_u64("active_windows_opened", active_windows_opened)
+    jb.field_bool("ring_frozen", ring_frozen)
+    jb.end_object()
+    println(jb.finish())
+    return 0
+}

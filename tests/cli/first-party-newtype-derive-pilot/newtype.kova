@@ -1,0 +1,205 @@
+// KOV-1981 first-party newtype derive pilot.
+//
+// This fixture stays inside the existing derive mechanism:
+// `@derive(...)` dispatches to public `@comptime_derive` recipes below and
+// the compiler materializes the generated `impl` into TypedHir. No compiler /
+// keyword / privileged HIR edit is required.
+//
+// Honest gaps recorded here for KOV-2028 / KOV-1983:
+// - `@derive` currently emits only public methods and has no per-target
+//   visibility override. Field privacy is supplied by the Kova `private`
+//   field modifier; generated helpers themselves are `pub` (visible in
+//   `kova check --emit-sema-json`).
+// - `fn new(value: i64) -> Self` default bodies are materialized, while
+//   `fn try_new(value: i64) -> Result[Self, E]` default bodies currently
+//   produce "no associated function" diagnostics. The checked constructor
+//   therefore remains handwritten in this pilot and is covered by
+//   `checked_handwritten.kova`.
+package app.newtype_pilot
+
+import std.meta
+import std.derive.{comptime_derive}
+
+// ── Handwritten control (KOV-1976 signature parity) ─────────────────────────
+
+pub struct HandId {
+    value: i64,
+}
+
+impl HandId {
+    pub fn new(value: i64) -> HandId {
+        return HandId { value: value }
+    }
+
+    pub fn value(self) -> i64 {
+        return self.value
+    }
+}
+
+pub struct HandPositiveAmount {
+    value: i64,
+}
+
+impl HandPositiveAmount {
+    pub fn try_new(value: i64) -> Result[HandPositiveAmount, CorrespondenceError] {
+        if !newtype_is_positive(value) {
+            return Err(CorrespondenceError.NonPositive)
+        }
+        return Ok(HandPositiveAmount { value: value })
+    }
+}
+
+// ── Error vocabulary ────────────────────────────────────────────────────────
+
+pub enum CorrespondenceError {
+    NonPositive,
+    Reversed,
+    Empty,
+}
+
+pub enum TemperatureError {
+    NonFinite,
+}
+
+// ── Predicate bound to the checked constructor ──────────────────────────────
+
+@pure
+@no_suspend
+pub fn newtype_is_positive(value: i64) -> bool {
+    return value > 0
+}
+
+@pure
+@no_suspend
+pub fn newtype_range_ordered(start: i64, end: i64) -> bool {
+    return start <= end
+}
+
+// ── Generated single-field newtype constructor ──────────────────────────────
+//
+// The predicate-independent path omits both keys on `new`. Field privacy is
+// enforced by the struct declaration, while the frozen sema fixture pins the
+// exact generated signature and public flag for KOV-2028 / KOV-1983.
+
+@comptime_derive
+pub fn derive_newtype_unconstrained_new[T](value: i64) -> T {
+    comptime for field in meta.fields[T]() {
+        comptime if field.index > 0 {
+            meta.comptime_error(
+                "`" + meta.type_name[T]() +
+                "` has multiple fields; provide a handwritten constructor instead of `@derive(UnconstrainedNewtype)`"
+            )
+        }
+    }
+    return meta.construct_struct[T](|_field| value)
+}
+
+@comptime_derive
+pub trait UnconstrainedNewtype {
+    fn new(value: i64) -> Self {
+        return derive_newtype_unconstrained_new[Self](value)
+    }
+}
+
+@derive(UnconstrainedNewtype)
+pub struct UserId {
+    value: i64,
+}
+
+@derive(UnconstrainedNewtype)
+pub struct OrderId {
+    value: i64,
+}
+
+// ── Constrained single-field newtype (bound to a checked predicate) ─────────
+//
+// `try_new` on a one-field struct is the only checked shape allowed by the
+// pilot. It maps the predicate failure to `CorrespondenceError.NonPositive`.
+
+@derive(UnconstrainedNewtype)
+pub struct PositiveAmount {
+    value: i64,
+}
+
+impl PositiveAmount {
+    pub fn try_new(value: i64) -> Result[PositiveAmount, CorrespondenceError] {
+        if !newtype_is_positive(value) {
+            return Err(CorrespondenceError.NonPositive)
+        }
+        return Ok(derive_newtype_unconstrained_new[PositiveAmount](value))
+    }
+}
+
+// Multi-field rejection lives in `multi_field_rejected.kova`; the positive
+// pair is `DateRange.try_new`.
+
+pub struct DateRange {
+    start: i64,
+    end: i64,
+}
+
+impl DateRange {
+    pub fn try_new(start: i64, end: i64) -> Result[DateRange, CorrespondenceError] {
+        if !newtype_range_ordered(start, end) {
+            return Err(CorrespondenceError.Reversed)
+        }
+        return Ok(DateRange { start: start, end: end })
+    }
+}
+
+// ── R16 opt-in traits ───────────────────────────────────────────────────────
+//
+// `@repr(.transparent)` does not inherit Eq / Ord / Hash. Each opt-in is a
+// separate `@derive(...)`; float vs business ID cases are kept distinct.
+
+@repr(.transparent)
+@derive(Eq, Ord, Hash, Clone, Debug)
+pub struct BusinessId {
+    value: i64,
+}
+
+@repr(.transparent)
+pub struct FloatRatio {
+    value: f64,
+}
+
+@repr(.transparent)
+@derive(Eq, Ord, Hash, Clone, Debug)
+pub struct FloatRatioOpted {
+    value: f64,
+}
+
+// ── NonCopy consumption (KOV-1975 layout + KOV-1977 matrix) ─────────────────
+
+@unique
+pub struct JobHandle {
+    value: i64,
+}
+
+impl JobHandle {
+    pub fn new(value: i64) -> JobHandle {
+        return JobHandle { value: value }
+    }
+}
+
+pub fn consume_job(move job: JobHandle) -> i64 {
+    return job.value
+}
+
+fn main() -> i64 {
+    let hand = HandId.new(7)
+    if hand.value() != 7 { return 1 }
+    let user = UserId.new(11)
+    let order = OrderId.new(13)
+    if user.value != 11 { return 2 }
+    if order.value != 13 { return 3 }
+    let amount = PositiveAmount.try_new(5) catch { return 4 }
+    if amount.value != 5 { return 5 }
+    match PositiveAmount.try_new(0) {
+        Ok(_) => { return 6 }
+        Err(error) => { if error != CorrespondenceError.NonPositive { return 7 } }
+    }
+    let hand_amount = HandPositiveAmount.try_new(1) catch { return 8 }
+    if hand_amount.value != 1 { return 9 }
+    return 0
+}

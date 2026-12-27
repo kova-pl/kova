@@ -1,0 +1,451 @@
+//! Executable trace probe for the KOV-2099 iterator differential suite.
+//! Each row is `case,event,event,...`; the Python oracle computes the
+//! handwritten-reference expectation independently from these rows.
+
+package kov2099.trace_probe
+
+import std.iter.generic
+import std.mem.{__alloc_state, __free_state}
+import std.sync.{LockSlot}
+import std.iter.{IntIter}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+extern "C" fn keel_atomic_i64_store(address: usize, value: i64, order: i32) -> void
+extern "C" fn keel_atomic_i64_fetch_add(address: usize, value: i64, order: i32) -> i64
+
+const SEQ_CST: i32 = 4
+
+struct Counter {
+    address: usize,
+}
+
+impl Counter {
+    fn create() -> Counter {
+        let address = builtin.lossy_to[usize](__alloc_state(8))
+        assert(address != 0)
+        unsafe { keel_atomic_i64_store(address, 0, SEQ_CST) }
+        return Counter { address: address }
+    }
+
+    @no_suspend
+    fn bump(self) -> void {
+        let _ = unsafe { keel_atomic_i64_fetch_add(self.address, 1, SEQ_CST) }
+    }
+
+    @no_suspend
+    fn get(self) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.address, SEQ_CST) }
+    }
+
+    fn destroy(self) -> void {
+        __free_state(builtin.lossy_to[i64](self.address))
+    }
+}
+
+pub struct Traced[T] {
+    input: SliceIter[T],
+    pulls: Counter,
+}
+
+impl[T] Traced[T] {
+    fn create(input: SliceIter[T], pulls: Counter) -> Traced[T] {
+        return Traced[T] { input: input, pulls: pulls }
+    }
+}
+
+impl[T] Iterator for Traced[T] {
+    type Item = T
+
+    pub fn next(mut self) -> Option[T] {
+        self.pulls.bump()
+        return self.input.next()
+    }
+}
+
+@unique
+struct DropProbe {
+    drops: LockSlot[i64],
+    id: i64,
+}
+
+impl Drop for DropProbe {
+    fn drop(move self) -> void {
+        self.drops.set(self.drops.get() + 1)
+    }
+}
+
+fn emit_result[T](tag: String, result: Option[T], convert: @no_suspend fn(T) -> i64) {
+    match result {
+        Some(value) => { println(tag + "," + value_string(convert(value))) },
+        None => { println(tag + ",none") },
+    }
+}
+
+fn value_string(value: i64) -> String {
+    return f"{value}"
+}
+
+@no_suspend
+fn pass(value: i64) -> i64 { return value }
+
+@no_suspend
+fn is_even(value: i64) -> bool { return value % 2 == 0 }
+
+@no_suspend
+fn times_ten(value: i64) -> i64 { return value * 10 }
+
+@no_suspend
+fn expand(value: i64) -> SliceIter[i64] {
+    if value == 1 { return from_slice[i64]([]) }
+    if value == 2 { return from_slice[i64]([]) }
+    if value == 3 { return from_slice[i64]([30, 31]) }
+    return from_slice[i64]([])
+}
+
+fn construction_laziness() {
+    let pulls = Counter.create()
+    defer pulls.destroy()
+    let mut mapped = map[i64, i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        times_ten,
+    )
+    let mut filtered = filter[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        is_even,
+    )
+    let mut filtered_mapped = filter_map[i64, i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        |value| { return Some(value) },
+    )
+    let mut limited = take[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        0,
+    )
+    let mut skipped = skip[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        0,
+    )
+    let mut taken_while = take_while[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        |value| { return value >= 0 },
+    )
+    let mut skipped_while = skip_while[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        |value| { return value < 0 },
+    )
+    let mut enumerated = enumerate[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+    )
+    let mut chained = chain[i64, Traced[i64], RangeIter](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        range(0, 0),
+    )
+    let mut zipped = zip[i64, i64, Traced[i64], Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        Traced[i64].create(from_slice[i64]([9]), pulls),
+    )
+    let mut flattened = flat_map[i64, i64, Traced[i64], SliceIter[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+        |value| { return from_slice[i64]([value]) },
+    )
+    let mut peeked = peekable[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1]), pulls),
+    )
+    println("construction,pulls=" + value_string(pulls.get()) + ",adapters=12")
+    emit_result[i64]("construction/map_next", mapped.next(), pass)
+    emit_result[i64]("construction/filter_next", filtered.next(), pass)
+    emit_result[i64]("construction/filter_map_next", filtered_mapped.next(), pass)
+    emit_result[i64]("construction/take_next", limited.next(), pass)
+    emit_result[i64]("construction/skip_next", skipped.next(), pass)
+    emit_result[i64]("construction/take_while_next", taken_while.next(), pass)
+    emit_result[i64]("construction/skip_while_next", skipped_while.next(), pass)
+    match enumerated.next() {
+        Some(entry) => { println("construction/enumerate_next," + value_string(entry.value)) },
+        None => { println("construction/enumerate_next,none") },
+    }
+    emit_result[i64]("construction/chain_next", chained.next(), pass)
+    match zipped.next() {
+        Some(pair) => { println("construction/zip_next," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println("construction/zip_next,none") },
+    }
+    emit_result[i64]("construction/flat_map_next", flattened.next(), pass)
+    emit_result[i64]("construction/peekable_next", peeked.next(), pass)
+    println("construction,final_pulls=" + value_string(pulls.get()))
+}
+
+fn filter_map_take_trace() {
+    let source_pulls = Counter.create()
+    defer source_pulls.destroy()
+    let predicate_calls = Counter.create()
+    defer predicate_calls.destroy()
+    let map_calls = Counter.create()
+    defer map_calls.destroy()
+    let mut filtered = filter[i64, SliceIter[i64]](from_slice[i64]([1, 2, 3, 4, 6]), |value| {
+        predicate_calls.bump()
+        return is_even(value)
+    })
+    let mut mapped = map[i64, i64, FilterIter[i64, SliceIter[i64]]](filtered, |value| {
+        map_calls.bump()
+        return times_ten(value)
+    })
+    let mut pipeline = take[i64, MapIter[i64, i64, FilterIter[i64, SliceIter[i64]]]](mapped, 2)
+    emit_result[i64]("filter_map_take/next1", pipeline.next(), pass)
+    emit_result[i64]("filter_map_take/next2", pipeline.next(), pass)
+    emit_result[i64]("filter_map_take/next3", pipeline.next(), pass)
+    emit_result[i64]("filter_map_take/next4", pipeline.next(), pass)
+    println("filter_map_take,predicate=" + value_string(predicate_calls.get()) +
+        ",map=" + value_string(map_calls.get()) +
+        ",upstream=" + value_string(source_pulls.get()))
+}
+
+fn negative_counts() {
+    let negative_take_pulls = Counter.create()
+    defer negative_take_pulls.destroy()
+    let mut negative_take = take[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([7, 8]), negative_take_pulls),
+        -1,
+    )
+    emit_result[i64]("negative/take_next1", negative_take.next(), pass)
+    emit_result[i64]("negative/take_next2", negative_take.next(), pass)
+    println("negative/take,pulls=" + value_string(negative_take_pulls.get()))
+
+    let negative_skip_pulls = Counter.create()
+    defer negative_skip_pulls.destroy()
+    let mut negative_skip = skip[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([7, 8]), negative_skip_pulls),
+        -1,
+    )
+    emit_result[i64]("negative/skip_next1", negative_skip.next(), pass)
+    emit_result[i64]("negative/skip_next2", negative_skip.next(), pass)
+    emit_result[i64]("negative/skip_next3", negative_skip.next(), pass)
+    println("negative/skip,pulls=" + value_string(negative_skip_pulls.get()))
+
+    let minimum: i64 = -9223372036854775808
+    let negative_min_take_pulls = Counter.create()
+    defer negative_min_take_pulls.destroy()
+    let mut negative_min_take = take[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([7]), negative_min_take_pulls),
+        minimum,
+    )
+    emit_result[i64]("negative/take_min_next", negative_min_take.next(), pass)
+    println("negative/take_min,pulls=" + value_string(negative_min_take_pulls.get()))
+
+    let negative_min_skip_pulls = Counter.create()
+    defer negative_min_skip_pulls.destroy()
+    let mut negative_min_skip = skip[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([7]), negative_min_skip_pulls),
+        minimum,
+    )
+    emit_result[i64]("negative/skip_min_next", negative_min_skip.next(), pass)
+    println("negative/skip_min,pulls=" + value_string(negative_min_skip_pulls.get()))
+
+    let legacy_take = IntIter.from_values([7, 8]).take(-1)
+    match legacy_take.next() {
+        Ok(Some(value)) => { println("legacy/take_next1," + value_string(value)) },
+        Ok(None) => { println("legacy/take_next1,none") },
+        Err(_) => { println("legacy/take_next1,error") },
+    }
+    match legacy_take.next() {
+        Ok(Some(value)) => { println("legacy/take_next2," + value_string(value)) },
+        Ok(None) => { println("legacy/take_next2,none") },
+        Err(_) => { println("legacy/take_next2,error") },
+    }
+
+    let legacy_skip = IntIter.from_values([7, 8]).skip(-1)
+    match legacy_skip.next() {
+        Ok(Some(value)) => { println("legacy/skip_next1," + value_string(value)) },
+        Ok(None) => { println("legacy/skip_next1,none") },
+        Err(_) => { println("legacy/skip_next1,error") },
+    }
+    match legacy_skip.next() {
+        Ok(Some(value)) => { println("legacy/skip_next2," + value_string(value)) },
+        Ok(None) => { println("legacy/skip_next2,none") },
+        Err(_) => { println("legacy/skip_next2,error") },
+    }
+    match legacy_skip.next() {
+        Ok(Some(value)) => { println("legacy/skip_next3," + value_string(value)) },
+        Ok(None) => { println("legacy/skip_next3,none") },
+        Err(_) => { println("legacy/skip_next3,error") },
+    }
+
+    let legacy_minimum = IntIter.from_values([7]).take(minimum)
+    match legacy_minimum.next() {
+        Ok(Some(value)) => { println("legacy/take_min," + value_string(value)) },
+        Ok(None) => { println("legacy/take_min,none") },
+        Err(_) => { println("legacy/take_min,error") },
+    }
+
+    let legacy_skip_minimum = IntIter.from_values([7]).skip(minimum)
+    match legacy_skip_minimum.next() {
+        Ok(Some(value)) => { println("legacy/skip_min," + value_string(value)) },
+        Ok(None) => { println("legacy/skip_min,none") },
+        Err(_) => { println("legacy/skip_min,error") },
+    }
+}
+
+fn peek_trace() {
+    let pulls = Counter.create()
+    defer pulls.destroy()
+    let mut peeked = peekable[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([5, 6, 7]), pulls),
+    )
+    emit_result[i64]("peek/peek1", peeked.peek(), pass)
+    emit_result[i64]("peek/peek2", peeked.peek(), pass)
+    emit_result[i64]("peek/peek3", peeked.peek(), pass)
+    println("peek/after_peeks,pulls=" + value_string(pulls.get()))
+    emit_result[i64]("peek/next1", peeked.next(), pass)
+    println("peek/after_next1,pulls=" + value_string(pulls.get()))
+    emit_result[i64]("peek/next2", peeked.next(), pass)
+    println("peek/after_next2,pulls=" + value_string(pulls.get()))
+    emit_result[i64]("peek/peek4", peeked.peek(), pass)
+    emit_result[i64]("peek/peek5", peeked.peek(), pass)
+    emit_result[i64]("peek/next3", peeked.next(), pass)
+    println("peek/after_next3,pulls=" + value_string(pulls.get()))
+    emit_result[i64]("peek/peek6", peeked.peek(), pass)
+    emit_result[i64]("peek/peek7", peeked.peek(), pass)
+    println("peek/final_pulls=" + value_string(pulls.get()))
+}
+
+fn zip_trace(left_values: []i64, right_values: []i64, tag: String) {
+    let left_pulls = Counter.create()
+    defer left_pulls.destroy()
+    let right_pulls = Counter.create()
+    defer right_pulls.destroy()
+    let mut zipped = zip[i64, i64, Traced[i64], Traced[i64]](
+        Traced[i64].create(from_slice[i64](left_values), left_pulls),
+        Traced[i64].create(from_slice[i64](right_values), right_pulls),
+    )
+    let first = zipped.next()
+    match first {
+        Some(pair) => { println(tag + "/next1," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println(tag + "/next1,none") },
+    }
+    println(tag + "/after_next1,left=" + value_string(left_pulls.get()) + ",right=" + value_string(right_pulls.get()))
+    let second = zipped.next()
+    match second {
+        Some(pair) => { println(tag + "/next2," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println(tag + "/next2,none") },
+    }
+    println(tag + "/after_next2,left=" + value_string(left_pulls.get()) + ",right=" + value_string(right_pulls.get()))
+    let third = zipped.next()
+    match third {
+        Some(pair) => { println(tag + "/next3," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println(tag + "/next3,none") },
+    }
+    println(tag + "/after_next3,left=" + value_string(left_pulls.get()) + ",right=" + value_string(right_pulls.get()))
+    let fourth = zipped.next()
+    match fourth {
+        Some(pair) => { println(tag + "/next4," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println(tag + "/next4,none") },
+    }
+    println(tag + "/final,left=" + value_string(left_pulls.get()) + ",right=" + value_string(right_pulls.get()))
+}
+
+fn flat_map_trace() {
+    let outer_pulls = Counter.create()
+    defer outer_pulls.destroy()
+    let inner_pulls = Counter.create()
+    defer inner_pulls.destroy()
+    let mut flattened = flat_map[i64, i64, Traced[i64], Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1, 2, 3, 4]), outer_pulls),
+        |value| {
+            return Traced[i64].create(expand(value), inner_pulls)
+        },
+    )
+    emit_result[i64]("flat_map/next1", flattened.next(), pass)
+    emit_result[i64]("flat_map/next2", flattened.next(), pass)
+    emit_result[i64]("flat_map/next3", flattened.next(), pass)
+    emit_result[i64]("flat_map/next4", flattened.next(), pass)
+    emit_result[i64]("flat_map/next5", flattened.next(), pass)
+    emit_result[i64]("flat_map/next6", flattened.next(), pass)
+    println("flat_map,outer=" + value_string(outer_pulls.get()) +
+        ",inner=" + value_string(inner_pulls.get()))
+}
+
+fn find_trace() {
+    let pulls = Counter.create()
+    defer pulls.destroy()
+    let mut source = map[i64, i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([9, 8, 7, 6, 5]), pulls),
+        times_ten,
+    )
+    let found = find[i64, MapIter[i64, i64, Traced[i64]]](source, |value| { return value == 70 })
+    match found {
+        Some(value) => { println("find/result," + value_string(value)) },
+        None => { println("find/result,none") },
+    }
+    println("find,pulls=" + value_string(pulls.get()))
+}
+
+fn drop_trace() {
+    let drops = LockSlot[i64].new(0)
+    defer drops.destroy()
+    let before = unsafe { keel_rt_audit_live_handles() }
+    {
+        let mut values = Vec[DropProbe].new()
+        values.push(DropProbe { drops: drops, id: 1 })
+        values.push(DropProbe { drops: drops, id: 2 })
+        values.push(DropProbe { drops: drops, id: 3 })
+        let mut source = from_vec[DropProbe](move values)
+        let mut mapped = map[DropProbe, i64, VecIntoIter[DropProbe]](source, |item: DropProbe| {
+            return item.id
+        })
+        emit_result[i64]("drop/next1", mapped.next(), pass)
+    }
+    println("drop,drops=" + value_string(drops.get()) +
+        ",live_delta=" + value_string(unsafe { keel_rt_audit_live_handles() } - before))
+}
+
+fn exhaustion_trace() {
+    let pulls = Counter.create()
+    defer pulls.destroy()
+    let mut limited = take[i64, Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1, 2, 3]), pulls),
+        2,
+    )
+    emit_result[i64]("exhaustion/take1", limited.next(), pass)
+    emit_result[i64]("exhaustion/take2", limited.next(), pass)
+    emit_result[i64]("exhaustion/take3", limited.next(), pass)
+    emit_result[i64]("exhaustion/take4", limited.next(), pass)
+    emit_result[i64]("exhaustion/take5", limited.next(), pass)
+    println("exhaustion/take,pulls=" + value_string(pulls.get()))
+
+    let zip_left_pulls = Counter.create()
+    defer zip_left_pulls.destroy()
+    let zip_right_pulls = Counter.create()
+    defer zip_right_pulls.destroy()
+    let mut zipped = zip[i64, i64, Traced[i64], Traced[i64]](
+        Traced[i64].create(from_slice[i64]([1, 2, 3]), zip_left_pulls),
+        Traced[i64].create(from_slice[i64]([10]), zip_right_pulls),
+    )
+    match zipped.next() {
+        Some(pair) => { println("exhaustion/zip1," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println("exhaustion/zip1,none") },
+    }
+    match zipped.next() {
+        Some(pair) => { println("exhaustion/zip2," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println("exhaustion/zip2,none") },
+    }
+    match zipped.next() {
+        Some(pair) => { println("exhaustion/zip3," + value_string(pair.first) + ":" + value_string(pair.second)) },
+        None => { println("exhaustion/zip3,none") },
+    }
+    println("exhaustion/zip,left=" + value_string(zip_left_pulls.get()) +
+        ",right=" + value_string(zip_right_pulls.get()))
+}
+
+@io
+pub fn main() -> i64 {
+    construction_laziness()
+    filter_map_take_trace()
+    negative_counts()
+    peek_trace()
+    zip_trace([1, 2, 3], [10, 20], "zip/long_left")
+    zip_trace([1], [10, 20, 30], "zip/long_right")
+    flat_map_trace()
+    find_trace()
+    drop_trace()
+    exhaustion_trace()
+    return 0
+}

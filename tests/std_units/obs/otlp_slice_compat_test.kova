@@ -1,0 +1,235 @@
+//! KOV-1885 (56): OTLP & Local Incident Slice Compatibility (100% Offline).
+//!
+//! Verifies:
+//! - Local offline receiver fixture comparing OTLP JSON, `LogSink` JSON, and `.kova-capsule` slices
+//! - High-cardinality attributes bounded via cardinality cap (`__overflow__` folding)
+//! - Empty batches handled cleanly across all sinks without corrupt payloads
+//! - Unknown optional fields in OTLP, Log JSON, and `.kova-capsule` ignored cleanly
+//! - Units (`ns`, `By`, `1`), timestamps, correlation IDs (`traceId`/`spanId`),
+//!   histogram totals (`sum(bucketCounts) == count`), and aggregation loss accounting
+//! - External OTLP adapter (`OtelSink`) can be disabled independently with zero impact on sibling sinks
+//! - 100% offline (zero network calls)
+
+package tests.std_units.obs.otlp_slice_compat_test
+
+import std.fmt.{fmt_i64}
+import std.obs.causal_graph.{
+    BoundaryOp, DomainId, MemOp, ObsBatchView, ObsEventRecord, ObsMapSnapshot,
+    ObsSeverity, TaskId, WaitWakeOp,
+}
+import std.obs.exporter.{ObsExporter, ObsPipeline}
+import std.obs.sinks.log_sink.{LogSink}
+import std.obs.sinks.otel_sink.{
+    OTEL_OVERFLOW_ATTR_VALUE, OtelSink, compare_otlp_log_slice,
+    infer_otlp_metric_unit, parse_log_json_summary, parse_otlp_payload_summary,
+    parse_slice_capsule_summary,
+}
+import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
+import std.obs.sinks.slice_sink.{SliceSink}
+import std.text.{byte_at, byte_len, byte_slice, contains}
+
+@test("KOV-1885: offline OTLP receiver cross-checks OTLP, logs, and slices with high-cardinality attrs, units, histogram totals, and unknown optional fields")
+fn test_offline_otlp_log_slice_compatibility() {
+    let log_sink = LogSink.new_json()
+    let log_view = log_sink.clone_handle()
+
+    // Strict cardinality cap of 3 distinct attribute values to exercise folding into __overflow__.
+    let otel_sink = OtelSink.with_options("checkout-api", "0.6.2", "offline-test", true, 3)
+    let otel_view = otel_sink.clone_handle()
+
+    let slice_sink = SliceSink.new()
+    let slice_view = slice_sink.clone_handle()
+
+    let mut pipe = ObsPipeline.new(32)
+        .add(log_sink.into_exporter())
+        .add(otel_sink.into_exporter())
+        .add(slice_sink.into_exporter())
+
+    let t1 = TaskId.from_parts(77, 1)
+    let t2 = TaskId.from_parts(88, 1)
+    let trace_hi: u64 = 0x123456789abcdef0
+    let trace_lo: u64 = 0x0fedcba987654321
+    let span_id: u64 = 0xabcdef0123456789
+
+    // 1. Emit coarse span Exit + correlated log + fine-grained WAIT/MEM events + high-cardinality attrs!
+    let ev_span = ObsEventRecord.span_exit(
+        56, t1, trace_hi, trace_lo, span_id, 0, "POST /v1/checkout", 12_500_000, 5_000_000_000,
+    ).with_coarse_span()
+        .with_attr_str("http.method", "POST")
+        .with_attr_str("tenant", "t0")
+    let _ = pipe.emit(ev_span)
+
+    // High-cardinality logs on same trace/span (6 distinct tenant values into cap=3 -> 3 admitted, 3 folded!).
+    let mut k: i64 = 1
+    while k <= 5 {
+        let ev_log = ObsEventRecord.log_record(
+            56, ObsSeverity.Info, t1, trace_hi, trace_lo, span_id, "checkout", "item priced", 5_000_000_000 + builtin.lossy_to[u64](k * 1000),
+        ).with_attr_str("tenant", "t" + fmt_i64(k))
+        let _ = pipe.emit(ev_log)
+        k += 1
+    }
+
+    // Fine-grained WAIT_WAKE and MEM events MUST stay in local slice & logs, skipped by OTLP spans!
+    let _ = pipe.emit(ObsEventRecord.wait_edge(56, t2, t1, WaitWakeOp.LockContended, 404, 1, "cart_lock", 5_000_020_000))
+    let _ = pipe.emit(ObsEventRecord.mem_event(56, t1, DomainId.new(4), MemOp.Alloc, 4096, 65536, "req_arena", 5_000_030_000))
+
+    // Attach histogram metric with `_ns` unit suffix (`infer_otlp_metric_unit` -> `"ns"`).
+    assert_eq(infer_otlp_metric_unit("checkout_latency_ns"), "ns")
+    assert_eq(infer_otlp_metric_unit("payload_bytes"), "By")
+    assert_eq(infer_otlp_metric_unit("requests_total"), "1")
+    let hist = ObsMapSnapshot.histogram(
+        560, "checkout_latency_ns", 10, 42_000_000, 1_000_000, 25_000_000,
+        [2_000_000, 5_000_000, 10_000_000, 20_000_000],
+        [3, 4, 1, 1, 1],
+        5_000_040_000,
+    )
+    pipe.record_map_snapshot(hist)
+
+    let _ = pipe.trigger_hindsight_freeze("compat_audit", 56, t1, 5_000_050_000)
+    assert(pipe.flush_all(5_000_060_000).is_ok())
+
+    // Verify cardinality folding & aggregation loss accounting!
+    assert_eq(otel_view.cardinality_overflow_hits(), 3)
+    assert_eq(otel_view.skipped_fine_grained(), 2)
+    assert(otel_view.aggregation_loss_count() >= 5)
+
+    // Parse all 3 artifacts offline and cross-verify via `compare_otlp_log_slice`!
+    let otlp_payload = otel_view.all_payloads_joined()
+    assert(contains(otlp_payload, OTEL_OVERFLOW_ATTR_VALUE))
+    assert(contains(otlp_payload, "\"unit\":\"ns\""))
+    assert(contains(otlp_payload, "\"aggregationTemporality\":2"))
+
+    // Extract the first JSON payload (batch payload before slice payload).
+    let first_otlp = otel_view.last_payload()
+    assert(byte_len_nonzero(first_otlp))
+
+    // Parse batch OTLP directly (payload 0 is the batch with spans+logs+metrics).
+    let otlp_batch_json = extract_first_line(otlp_payload)
+    let otlp_sum = parse_otlp_payload_summary(otlp_batch_json) catch { assert(false); return }
+    assert_eq(otlp_sum.span_count, 1)
+    assert_eq(otlp_sum.log_count, 5)
+    assert_eq(otlp_sum.metric_count, 1)
+    assert_eq(otlp_sum.first_metric_name, "checkout_latency_ns")
+    assert_eq(otlp_sum.first_metric_unit, "ns")
+    assert_eq(otlp_sum.histogram_count, 10)
+    assert_eq(otlp_sum.histogram_bucket_total, 10)
+    assert_eq(otlp_sum.histogram_sum, 42_000_000)
+    assert_eq(otlp_sum.histogram_bounds_len, 4)
+    assert_eq(otlp_sum.histogram_buckets_len, 5)
+    assert_eq(otlp_sum.overflow_attr_count, 3)
+
+    let Some(first_log_line) = log_view.line_at(0) else { assert(false); return }
+    let log_sum = parse_log_json_summary(first_log_line) catch { assert(false); return }
+    let slice_sum = parse_slice_capsule_summary(slice_view.last_capsule()) catch { assert(false); return }
+    assert_eq(slice_sum.schema, "kova.causal-slice/1")
+    assert_eq(slice_sum.record_count, 8)
+    assert_eq(slice_sum.histogram_count, 10)
+    assert_eq(slice_sum.histogram_bucket_total, 10)
+
+    let compat = compare_otlp_log_slice(otlp_sum, log_sum, slice_sum)
+    assert(compat.trace_ids_match)
+    assert(compat.span_ids_match)
+    assert(compat.timestamps_ordered)
+    assert(compat.histogram_totals_match)
+    assert(compat.histogram_otlp_spec_valid)
+    assert(compat.units_present)
+    assert_eq(compat.overflow_attrs_observed, 3)
+
+    // Verify unknown optional fields are tolerated cleanly in OTLP, Log JSON, AND `.kova-capsule`!
+    let otlp_with_unknown = "{\"futureEnvelopeMeta\":{\"v\":9},\"resourceSpans\":[{\"extraRes\":true,\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"extraScope\":1,\"scope\":{},\"spans\":[{\"traceId\":\"123456789abcdef00fedcba987654321\",\"spanId\":\"abcdef0123456789\",\"startTimeUnixNano\":\"100\",\"endTimeUnixNano\":\"200\",\"unknownSpanExt\":[1,2,3]}]}]}]}"
+    let unk_otlp = parse_otlp_payload_summary(otlp_with_unknown) catch { assert(false); return }
+    assert_eq(unk_otlp.span_count, 1)
+    assert_eq(unk_otlp.unknown_fields_ignored, 4)
+    assert_eq(unk_otlp.first_trace_id, "123456789abcdef00fedcba987654321")
+
+    let log_with_unknown = "{\"level\":\"info\",\"kind\":\"SPAN\",\"mono_ns\":100,\"trace_id\":\"123456789abcdef00fedcba987654321\",\"span_id\":\"abcdef0123456789\",\"msg\":\"hi\",\"future_field\":{\"nested\":true}}"
+    let unk_log = parse_log_json_summary(log_with_unknown) catch { assert(false); return }
+    assert_eq(unk_log.unknown_fields_ignored, 1)
+
+    let slice_with_unknown = "{\"schema\":\"kova.causal-slice/1\",\"future_root\":42,\"header\":{\"slice_id\":1,\"frozen_ns\":500,\"dropped_before_freeze\":0,\"record_count\":0,\"map_snapshot_count\":0,\"future_hdr\":\"ok\"},\"events\":[],\"map_snapshots\":[]}"
+    let unk_slice = parse_slice_capsule_summary(slice_with_unknown) catch { assert(false); return }
+    assert_eq(unk_slice.unknown_fields_ignored, 2)
+}
+
+@test("KOV-1885: empty batches are handled cleanly and OtelSink can be disabled independently of sibling sinks")
+fn test_empty_batches_and_independent_otel_disable() {
+    let mut direct_otel = OtelSink.new("empty-svc", "0.6.2", "test")
+    let direct_view = direct_otel.clone_handle()
+
+    // Empty batch directly into OtelSink: no crash, no bogus payload, empty_batches_seen == 1.
+    let empty_recs: [0]ObsEventRecord = []
+    let empty_maps: [0]ObsMapSnapshot = []
+    let empty_view = ObsBatchView {
+        batch_seq: 1,
+        records: empty_recs[..],
+        map_snapshots: empty_maps[..],
+        dropped_events: 0,
+        flushed_ns: 1000,
+    }
+    assert(direct_otel.export_batch(empty_view).is_ok())
+    assert_eq(direct_view.payload_count(), 0)
+    assert_eq(direct_view.empty_batches_seen(), 1)
+    direct_otel.drop()
+
+    // Attach disabled OtelSink alongside active LogSink, SliceSink, and SimLedgerSink on SAME pipeline!
+    let otel_disabled = OtelSink.new_disabled("disabled-svc", "0.6.2", "test")
+    let otel_view = otel_disabled.clone_handle()
+    assert(!otel_view.is_enabled())
+
+    let log_sink = LogSink.new_json()
+    let log_view = log_sink.clone_handle()
+
+    let sim_sink = SimLedgerSink.new()
+    let sim_view = sim_sink.clone_handle()
+
+    let slice_sink = SliceSink.new()
+    let slice_view = slice_sink.clone_handle()
+
+    let mut pipe = ObsPipeline.new(16)
+        .add(otel_disabled.into_exporter())
+        .add(log_sink.into_exporter())
+        .add(sim_sink.into_exporter())
+        .add(slice_sink.into_exporter())
+
+    let t = TaskId.from_parts(9, 1)
+    let ev = ObsEventRecord.log_record(56, ObsSeverity.Info, t, 1, 2, 3, "billing", "invoice paid", 2000)
+    let _ = pipe.emit(ev)
+    let _ = pipe.trigger_hindsight_freeze("local_only_freeze", 56, t, 3000)
+    assert(pipe.flush_all(4000).is_ok())
+
+    // OTLP adapter was independently disabled: 0 payloads, skipped batches > 0!
+    assert_eq(otel_view.payload_count(), 0)
+    assert_eq(otel_view.exported_logs(), 0)
+    assert_eq(otel_view.exported_slices(), 0)
+    assert(otel_view.disabled_skipped_batches() >= 2)
+
+    // Meanwhile ALL local sibling sinks operated at 100% fidelity!
+    assert_eq(log_view.written_record_count(), 1)
+    assert_eq(log_view.written_slice_count(), 1)
+    assert_eq(sim_view.event_count(), 1)
+    assert_eq(slice_view.capsule_count(), 1)
+
+    // Re-enabling OtelSink dynamically resumes OTLP export without rebuilding pipeline!
+    otel_view.set_enabled(true)
+    assert(otel_view.is_enabled())
+    let _ = pipe.emit(ObsEventRecord.log_record(56, ObsSeverity.Warn, t, 1, 2, 3, "billing", "re-enabled", 5000))
+    assert(pipe.flush_all(6000).is_ok())
+    assert_eq(otel_view.exported_logs(), 1)
+    assert_eq(otel_view.payload_count(), 1)
+}
+
+fn byte_len_nonzero(s: String) -> bool {
+    return byte_len(s) > 0
+}
+
+fn extract_first_line(text: String) -> String {
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(text, i) == 10 {
+            return byte_slice(text, 0, i)
+        }
+        i += 1
+    }
+    return text
+}

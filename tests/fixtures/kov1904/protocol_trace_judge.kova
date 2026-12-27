@@ -1,0 +1,622 @@
+package kov1904_protocol_trace_judge
+
+import std.collections.{Vec}
+
+// Two operation-local commit states. There is intentionally no shared Failure enum.
+enum ChargeCommitState {
+    CommittedBeforeTimeout,
+    CommitUnknown,
+}
+
+enum CallbackCommitState {
+    CommittedBeforeTimeout,
+    CommitUnknown,
+}
+
+enum Operation { Save, Charge, Callback }
+enum AttemptOutcome { Started, CancelObserved, TimedOut }
+enum TraceKind { Attempt, Ack, Commit, Cleanup }
+enum Retryability { Permitted, Forbidden, Unknown }
+enum Judgement { Pass, DuplicateCommit, OutOfOrder, Indeterminate, Unknown, CancellationException }
+enum CheckState { Pass, Violated, Indeterminate, NotApplicable }
+
+struct TraceOp {
+    kind: TraceKind,
+    seq: i64,
+    cause: i64,
+    operation: Operation,
+    outcome: AttemptOutcome,
+    charge_commit: Option[ChargeCommitState],
+    callback_commit: Option[CallbackCommitState],
+}
+
+struct Counts {
+    attempt: i64,
+    ack: i64,
+    commit: i64,
+    cleanup: i64,
+}
+
+fn attempt_op(seq: i64, cause: i64, operation: Operation, outcome: AttemptOutcome) -> TraceOp {
+    return TraceOp {
+        kind: TraceKind.Attempt,
+        seq: seq,
+        cause: cause,
+        operation: operation,
+        outcome: outcome,
+        charge_commit: None,
+        callback_commit: None,
+    }
+}
+
+fn save_commit(seq: i64, cause: i64) -> TraceOp {
+    return TraceOp {
+        kind: TraceKind.Commit,
+        seq: seq,
+        cause: cause,
+        operation: Operation.Save,
+        outcome: AttemptOutcome.Started,
+        charge_commit: None,
+        callback_commit: None,
+    }
+}
+
+fn charge_commit(seq: i64, cause: i64, state: ChargeCommitState) -> TraceOp {
+    return TraceOp {
+        kind: TraceKind.Commit,
+        seq: seq,
+        cause: cause,
+        operation: Operation.Charge,
+        outcome: AttemptOutcome.Started,
+        charge_commit: Some(state),
+        callback_commit: None,
+    }
+}
+
+fn callback_commit(seq: i64, cause: i64, state: CallbackCommitState) -> TraceOp {
+    return TraceOp {
+        kind: TraceKind.Commit,
+        seq: seq,
+        cause: cause,
+        operation: Operation.Callback,
+        outcome: AttemptOutcome.Started,
+        charge_commit: None,
+        callback_commit: Some(state),
+    }
+}
+
+fn ack_op(seq: i64, cause: i64, operation: Operation) -> TraceOp {
+    return TraceOp {
+        kind: TraceKind.Ack,
+        seq: seq,
+        cause: cause,
+        operation: operation,
+        outcome: AttemptOutcome.Started,
+        charge_commit: None,
+        callback_commit: None,
+    }
+}
+
+fn cleanup_op(seq: i64, cause: i64, operation: Operation) -> TraceOp {
+    return TraceOp {
+        kind: TraceKind.Cleanup,
+        seq: seq,
+        cause: cause,
+        operation: operation,
+        outcome: AttemptOutcome.Started,
+        charge_commit: None,
+        callback_commit: None,
+    }
+}
+
+fn is_operation(op: TraceOp, operation: Operation) -> bool {
+    match op.operation {
+        Operation.Save => return operation == Operation.Save,
+        Operation.Charge => return operation == Operation.Charge,
+        Operation.Callback => return operation == Operation.Callback,
+    }
+}
+
+fn is_kind(op: TraceOp, kind: TraceKind) -> bool {
+    match op.kind {
+        TraceKind.Attempt => return kind == TraceKind.Attempt,
+        TraceKind.Ack => return kind == TraceKind.Ack,
+        TraceKind.Commit => return kind == TraceKind.Commit,
+        TraceKind.Cleanup => return kind == TraceKind.Cleanup,
+    }
+}
+
+fn count_operations(ops: []TraceOp) -> Counts {
+    // Counts are derived from explicit trace operations only. Effects, error
+    // status, annotations, and function names are deliberately absent here.
+    let mut attempt = 0
+    let mut ack = 0
+    let mut commit = 0
+    let mut cleanup = 0
+    let mut index = 0
+    while index < ops.len() {
+        let op = ops[index]
+        match op.kind {
+            TraceKind.Attempt => { attempt = attempt + 1 },
+            TraceKind.Ack => { ack = ack + 1 },
+            TraceKind.Commit => { commit = commit + 1 },
+            TraceKind.Cleanup => { cleanup = cleanup + 1 },
+        }
+        index = index + 1
+    }
+    return Counts { attempt: attempt, ack: ack, commit: commit, cleanup: cleanup }
+}
+
+fn find_op(ops: []TraceOp, kind: TraceKind, operation: Operation) -> i64 {
+    let mut index = 0
+    while index < ops.len() {
+        let op = ops[index]
+        if is_kind(op, kind) && is_operation(op, operation) {
+            return index
+        }
+        index = index + 1
+    }
+    return -1
+}
+
+fn count_op(ops: []TraceOp, kind: TraceKind, operation: Operation) -> i64 {
+    let mut count = 0
+    let mut index = 0
+    while index < ops.len() {
+        let op = ops[index]
+        if is_kind(op, kind) && is_operation(op, operation) {
+            count = count + 1
+        }
+        index = index + 1
+    }
+    return count
+}
+
+fn monotonic_sequence(ops: []TraceOp) -> bool {
+    let mut index = 1
+    while index < ops.len() {
+        if ops[index].seq <= ops[index - 1].seq {
+            return false
+        }
+        index = index + 1
+    }
+    return true
+}
+
+fn causes_in_range(ops: []TraceOp) -> bool {
+    let mut index = 0
+    while index < ops.len() {
+        let cause = ops[index].cause
+        if index == 0 {
+            if cause != -1 { return false }
+        } else {
+            if cause < 0 || cause >= ops.len() { return false }
+        }
+        index = index + 1
+    }
+    return true
+}
+
+fn causes_point_backward(ops: []TraceOp) -> bool {
+    let mut index = 1
+    while index < ops.len() {
+        if ops[index].cause >= index {
+            return false
+        }
+        index = index + 1
+    }
+    return true
+}
+
+fn reaches(ops: []TraceOp, start_index: i64, target_index: i64) -> bool {
+    let mut cursor = start_index
+    let mut steps = 0
+    while cursor >= 0 && steps <= ops.len() {
+        if cursor == target_index {
+            return true
+        }
+        if cursor >= ops.len() {
+            return false
+        }
+        cursor = ops[cursor].cause
+        steps = steps + 1
+    }
+    return false
+}
+
+fn save_before_charge(ops: []TraceOp) -> CheckState {
+    let save_index = find_op(ops, TraceKind.Commit, Operation.Save)
+    let charge_index = find_op(ops, TraceKind.Commit, Operation.Charge)
+    if save_index < 0 || charge_index < 0 {
+        return CheckState.Indeterminate
+    }
+    if save_index >= charge_index {
+        return CheckState.Violated
+    }
+    // Sequence order alone is not causal evidence: the charge commit must
+    // reach the save commit through explicit cause links.
+    if !reaches(ops, charge_index, save_index) {
+        return CheckState.Indeterminate
+    }
+    return CheckState.Pass
+}
+
+fn one_callback_at_most(ops: []TraceOp) -> CheckState {
+    let commits = count_op(ops, TraceKind.Commit, Operation.Callback)
+    let acks = count_op(ops, TraceKind.Ack, Operation.Callback)
+    if commits > 1 || acks > 1 {
+        return CheckState.Violated
+    }
+    if commits == 0 || acks == 0 {
+        return CheckState.Indeterminate
+    }
+    let charge_ack = find_op(ops, TraceKind.Ack, Operation.Charge)
+    let callback_commit_index = find_op(ops, TraceKind.Commit, Operation.Callback)
+    let callback_ack_index = find_op(ops, TraceKind.Ack, Operation.Callback)
+    if charge_ack < 0 || callback_commit_index < 0 || callback_ack_index < 0 {
+        return CheckState.Indeterminate
+    }
+    if !reaches(ops, callback_commit_index, charge_ack) {
+        return CheckState.Indeterminate
+    }
+    if !reaches(ops, callback_ack_index, callback_commit_index) {
+        return CheckState.Indeterminate
+    }
+    return CheckState.Pass
+}
+
+fn find_cancel_index(ops: []TraceOp) -> i64 {
+    let mut index = 0
+    while index < ops.len() {
+        let op = ops[index]
+        if is_kind(op, TraceKind.Attempt) {
+            match op.outcome {
+                AttemptOutcome.CancelObserved => return index,
+                _ => {},
+            }
+        }
+        index = index + 1
+    }
+    return -1
+}
+
+fn cancellation_exception(ops: []TraceOp) -> CheckState {
+    let cancel_index = find_cancel_index(ops)
+    if cancel_index < 0 {
+        return CheckState.NotApplicable
+    }
+    let mut index = cancel_index + 1
+    while index < ops.len() {
+        let op = ops[index]
+        if is_kind(op, TraceKind.Commit) || is_kind(op, TraceKind.Ack) {
+            return CheckState.Violated
+        }
+        index = index + 1
+    }
+    let cleanup_index = find_op(ops, TraceKind.Cleanup, ops[cancel_index].operation)
+    if cleanup_index >= 0 && !reaches(ops, cleanup_index, cancel_index) {
+        return CheckState.Indeterminate
+    }
+    return CheckState.Pass
+}
+
+fn commit_state_check(ops: []TraceOp, kind: TraceKind, operation: Operation) -> CheckState {
+    let index = find_op(ops, kind, operation)
+    if index < 0 {
+        return CheckState.NotApplicable
+    }
+    let op = ops[index]
+    if is_operation(op, Operation.Charge) {
+        match op.charge_commit {
+            Some(state) => match state {
+                ChargeCommitState.CommittedBeforeTimeout => return CheckState.Pass,
+                ChargeCommitState.CommitUnknown => return CheckState.Indeterminate,
+            },
+            None => return CheckState.Indeterminate,
+        }
+    }
+    if is_operation(op, Operation.Callback) {
+        match op.callback_commit {
+            Some(state) => match state {
+                CallbackCommitState.CommittedBeforeTimeout => return CheckState.Pass,
+                CallbackCommitState.CommitUnknown => return CheckState.Indeterminate,
+            },
+            None => return CheckState.Indeterminate,
+        }
+    }
+    return CheckState.Pass
+}
+
+fn has_unknown_commit_state(ops: []TraceOp) -> bool {
+    let charge_index = find_op(ops, TraceKind.Commit, Operation.Charge)
+    if charge_index >= 0 {
+        let op = ops[charge_index]
+        if has_callback_state_on_charge(op) {
+            return true
+        }
+        match op.charge_commit {
+            Some(state) => match state {
+                ChargeCommitState.CommitUnknown => return true,
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    let callback_index = find_op(ops, TraceKind.Commit, Operation.Callback)
+    if callback_index >= 0 {
+        let op = ops[callback_index]
+        if has_charge_state_on_callback(op) {
+            return true
+        }
+        match op.callback_commit {
+            Some(state) => match state {
+                CallbackCommitState.CommitUnknown => return true,
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    return false
+}
+
+fn has_callback_state_on_charge(op: TraceOp) -> bool {
+    match op.charge_commit {
+        Some(_) => return false,
+        None => match op.callback_commit {
+            Some(_) => return true,
+            None => return false,
+        },
+    }
+}
+
+fn has_charge_state_on_callback(op: TraceOp) -> bool {
+    match op.callback_commit {
+        Some(_) => return false,
+        None => match op.charge_commit {
+            Some(_) => return true,
+            None => return false,
+        },
+    }
+}
+
+fn judge(ops: []TraceOp) -> Judgement {
+    if !causes_in_range(ops) {
+        return Judgement.Indeterminate
+    }
+    if !causes_point_backward(ops) {
+        return Judgement.Indeterminate
+    }
+    if !monotonic_sequence(ops) {
+        return Judgement.OutOfOrder
+    }
+
+    let cancellation = cancellation_exception(ops)
+    if cancellation == CheckState.Indeterminate {
+        return Judgement.Indeterminate
+    }
+    if cancellation == CheckState.Violated {
+        return Judgement.OutOfOrder
+    }
+    if cancellation == CheckState.Pass {
+        return Judgement.CancellationException
+    }
+
+    let save_order = save_before_charge(ops)
+    let callback_once = one_callback_at_most(ops)
+    if save_order == CheckState.Violated {
+        return Judgement.OutOfOrder
+    }
+    if callback_once == CheckState.Violated {
+        return Judgement.DuplicateCommit
+    }
+    if save_order == CheckState.Indeterminate || callback_once == CheckState.Indeterminate {
+        return Judgement.Indeterminate
+    }
+    let charge_index = find_op(ops, TraceKind.Commit, Operation.Charge)
+    if charge_index >= 0 && has_callback_state_on_charge(ops[charge_index]) {
+        return Judgement.Unknown
+    }
+    let callback_index = find_op(ops, TraceKind.Commit, Operation.Callback)
+    if callback_index >= 0 && has_charge_state_on_callback(ops[callback_index]) {
+        return Judgement.Unknown
+    }
+    if has_unknown_commit_state(ops) {
+        return Judgement.Unknown
+    }
+    if commit_state_check(ops, TraceKind.Commit, Operation.Charge) == CheckState.Indeterminate {
+        return Judgement.Indeterminate
+    }
+    if commit_state_check(ops, TraceKind.Commit, Operation.Callback) != CheckState.Pass {
+        return Judgement.Indeterminate
+    }
+    return Judgement.Pass
+}
+
+fn retryability(verdict: Judgement) -> Retryability {
+    match verdict {
+        Judgement.CancellationException => return Retryability.Permitted,
+        Judgement.Pass => return Retryability.Forbidden,
+        Judgement.DuplicateCommit => return Retryability.Forbidden,
+        Judgement.OutOfOrder => return Retryability.Forbidden,
+        Judgement.Indeterminate => return Retryability.Unknown,
+        Judgement.Unknown => return Retryability.Unknown,
+    }
+}
+
+fn verdict_name(verdict: Judgement) -> String {
+    match verdict {
+        Judgement.Pass => return "Pass",
+        Judgement.DuplicateCommit => return "DuplicateCommit",
+        Judgement.OutOfOrder => return "OutOfOrder",
+        Judgement.Indeterminate => return "Indeterminate",
+        Judgement.Unknown => return "Unknown",
+        Judgement.CancellationException => return "CancellationException",
+    }
+}
+
+fn retry_name(value: Retryability) -> String {
+    match value {
+        Retryability.Permitted => return "Permitted",
+        Retryability.Forbidden => return "Forbidden",
+        Retryability.Unknown => return "Unknown",
+    }
+}
+
+fn check_name(value: CheckState) -> String {
+    match value {
+        CheckState.Pass => return "pass",
+        CheckState.Violated => return "violated",
+        CheckState.Indeterminate => return "indeterminate",
+        CheckState.NotApplicable => return "not_applicable",
+    }
+}
+
+fn print_case(id: String, ops: []TraceOp) -> void {
+    let counts = count_operations(ops)
+    let verdict = judge(ops)
+    println(f"{{\"id\":\"{id}\",\"verdict\":\"{verdict_name(verdict)}\",\"retryability\":\"{retry_name(retryability(verdict))}\",\"counts\":{{\"attempt\":{counts.attempt},\"ack\":{counts.ack},\"commit\":{counts.commit},\"cleanup\":{counts.cleanup}}},\"checks\":{{\"save_before_charge\":\"{check_name(save_before_charge(ops))}\",\"at_most_once_callback\":\"{check_name(one_callback_at_most(ops))}\",\"cancellation_exception\":\"{check_name(cancellation_exception(ops))}\"}}}}")
+}
+
+fn golden_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.Started))
+    ops.push(save_commit(2, 0))
+    ops.push(ack_op(3, 1, Operation.Save))
+    ops.push(charge_commit(4, 2, ChargeCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(5, 3, Operation.Charge))
+    ops.push(callback_commit(6, 4, CallbackCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(7, 5, Operation.Callback))
+    ops.push(cleanup_op(8, 6, Operation.Callback))
+    return ops
+}
+
+fn duplicate_callback_trace() -> Vec[TraceOp] {
+    let mut ops = golden_trace()
+    ops.push(callback_commit(9, 6, CallbackCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(10, 8, Operation.Callback))
+    return ops
+}
+
+fn out_of_order_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.Started))
+    ops.push(charge_commit(2, 0, ChargeCommitState.CommittedBeforeTimeout))
+    ops.push(save_commit(3, 0))
+    ops.push(ack_op(4, 1, Operation.Charge))
+    ops.push(ack_op(5, 2, Operation.Save))
+    ops.push(callback_commit(6, 3, CallbackCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(7, 5, Operation.Callback))
+    ops.push(cleanup_op(8, 6, Operation.Callback))
+    return ops
+}
+
+fn missing_causal_edge_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.Started))
+    ops.push(save_commit(2, 0))
+    ops.push(ack_op(3, 1, Operation.Save))
+    ops.push(charge_commit(4, 0, ChargeCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(5, 3, Operation.Charge))
+    ops.push(callback_commit(6, 4, CallbackCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(7, 5, Operation.Callback))
+    ops.push(cleanup_op(8, 6, Operation.Callback))
+    return ops
+}
+
+fn unknown_commit_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.Started))
+    ops.push(save_commit(2, 0))
+    ops.push(ack_op(3, 1, Operation.Save))
+    ops.push(charge_commit(4, 2, ChargeCommitState.CommitUnknown))
+    ops.push(ack_op(5, 3, Operation.Charge))
+    ops.push(callback_commit(6, 4, CallbackCommitState.CommitUnknown))
+    ops.push(ack_op(7, 5, Operation.Callback))
+    ops.push(cleanup_op(8, 6, Operation.Callback))
+    return ops
+}
+
+fn cancelled_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.CancelObserved))
+    ops.push(cleanup_op(2, 0, Operation.Charge))
+    return ops
+}
+
+fn missing_callback_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.Started))
+    ops.push(save_commit(2, 0))
+    ops.push(ack_op(3, 1, Operation.Save))
+    ops.push(charge_commit(4, 2, ChargeCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(5, 3, Operation.Charge))
+    ops.push(cleanup_op(6, 4, Operation.Charge))
+    return ops
+}
+
+fn unlinked_cancel_cleanup_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.CancelObserved))
+    // The JSON fixture uses a dangling id. The executable model cannot name a
+    // nonexistent index, so a forward cause expresses the same invalid edge.
+    ops.push(cleanup_op(2, 1, Operation.Charge))
+    return ops
+}
+
+fn bad_commit_state_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    // The executable model cannot attach a callback-local enum to a charge
+    // commit. A wrong-typed copy expresses that malformed evidence.
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.Started))
+    ops.push(save_commit(2, 0))
+    ops.push(ack_op(3, 1, Operation.Save))
+    ops.push(TraceOp {
+        kind: TraceKind.Commit,
+        seq: 4,
+        cause: 2,
+        operation: Operation.Charge,
+        outcome: AttemptOutcome.Started,
+        charge_commit: None,
+        callback_commit: Some(CallbackCommitState.CommittedBeforeTimeout),
+    })
+    ops.push(ack_op(5, 3, Operation.Charge))
+    ops.push(TraceOp {
+        kind: TraceKind.Commit,
+        seq: 6,
+        cause: 4,
+        operation: Operation.Callback,
+        outcome: AttemptOutcome.Started,
+        charge_commit: Some(ChargeCommitState.CommittedBeforeTimeout),
+        callback_commit: None,
+    })
+    ops.push(ack_op(7, 5, Operation.Callback))
+    ops.push(cleanup_op(8, 6, Operation.Callback))
+    return ops
+}
+
+fn duplicate_unlinked_callback_trace() -> Vec[TraceOp] {
+    let mut ops = Vec[TraceOp].new()
+    ops.push(attempt_op(1, -1, Operation.Charge, AttemptOutcome.Started))
+    ops.push(save_commit(2, 0))
+    ops.push(ack_op(3, 1, Operation.Save))
+    ops.push(charge_commit(4, 2, ChargeCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(5, 3, Operation.Charge))
+    ops.push(callback_commit(6, 4, CallbackCommitState.CommittedBeforeTimeout))
+    ops.push(ack_op(7, 5, Operation.Callback))
+    ops.push(callback_commit(8, 0, CallbackCommitState.CommittedBeforeTimeout))
+    return ops
+}
+
+fn main() -> i64 {
+    print_case("baseline_save_before_charge", golden_trace().as_slice())
+    print_case("duplicate_callback_commit_same_mask", duplicate_callback_trace().as_slice())
+    print_case("out_of_order_charge_same_mask", out_of_order_trace().as_slice())
+    print_case("missing_causal_edge", missing_causal_edge_trace().as_slice())
+    print_case("charge_commit_unknown", unknown_commit_trace().as_slice())
+    print_case("explicit_cancellation_before_commit", cancelled_trace().as_slice())
+    print_case("missing_callback_evidence_never_pass", missing_callback_trace().as_slice())
+    print_case("cancellation_cleanup_without_causal_link", unlinked_cancel_cleanup_trace().as_slice())
+    print_case("bad_commit_state_enum_is_not_pass", bad_commit_state_trace().as_slice())
+    print_case("duplicate_commit_without_shared_cause", duplicate_unlinked_callback_trace().as_slice())
+    return 0
+}

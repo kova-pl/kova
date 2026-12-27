@@ -35,21 +35,14 @@ namespace {
 constexpr uint32_t kMaxFpFmtPrecision = 18u;
 
 bool parse_fp_format_precision(std::string_view spec, uint32_t& out_precision) noexcept {
-    // Follows compiler/fmt.kova:fmt_valid_format_spec for floating-point precision:
-    // '.' followed by one or more ASCII digits in 0..18, terminated by 'f'.
-    if (spec.size() < 3u || spec.front() != '.' || spec.back() != 'f') {
-        return false;
-    }
+    // Follows compiler/fmt.kova:fmt_valid_format_spec: '.' + ASCII digits in 0..18 + 'f'.
+    if (spec.size() < 3u || spec.front() != '.' || spec.back() != 'f') return false;
     uint32_t precision = 0u;
     for (size_t i = 1u; i + 1u < spec.size(); ++i) {
         const unsigned char c = static_cast<unsigned char>(spec[i]);
-        if (c < '0' || c > '9') {
-            return false;
-        }
+        if (c < '0' || c > '9') return false;
         const uint32_t digit = static_cast<uint32_t>(c - '0');
-        if (precision > (kMaxFpFmtPrecision - digit) / 10u) {
-            return false;
-        }
+        if (precision > (kMaxFpFmtPrecision - digit) / 10u) return false;
         precision = precision * 10u + digit;
     }
     out_precision = precision;
@@ -219,65 +212,47 @@ void PirLowerer::apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name
 
     if (name == "keel_trap_with_kind" || name == "keel_trap") {
         known_runtime = true;
-        fn->addFnAttr(llvm::Attribute::Cold);
-        fn->addFnAttr(llvm::Attribute::NoReturn);
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        fn->addFnAttr(llvm::Attribute::Cold); fn->addFnAttr(llvm::Attribute::NoReturn); fn->addFnAttr(llvm::Attribute::NoUnwind);
     } else if (name == "keel_obs_record_err_origin" || name == "keel_obs_record_err_propagation") {
         known_runtime = true;
-        fn->addFnAttr(llvm::Attribute::Cold);
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
-        fn->addFnAttr(llvm::Attribute::WillReturn);
+        fn->addFnAttr(llvm::Attribute::Cold); fn->addFnAttr(llvm::Attribute::NoUnwind); fn->addFnAttr(llvm::Attribute::WillReturn);
     } else if (!has_sret &&
-               (name == "keel_evidence_compiler_get" || name == "keel_evidence_manager_get" ||
-                name == "keel_scope_get" || name == "keel_str_len" || name == "keel_str_byte_len" ||
-                name == "keel_str_value_byte_len" || name == "keel_str_value_eq" ||
-                name == "keel_str_eq" || name == "keel_str_eq_cstr" ||
-                name == "keel_str_byte_at" || name == "keel_str_byte_at_known" ||
-                name == "keel_str_data" || name == "keel_str_is_island" ||
-                name == "keel_gbytes_len" || name == "keel_gbytes_data" ||
-                name == "keel_buf_byte_len" || name == "keel_buf_as_str" ||
-                name == "keel_buf_data_address" || name == "keel_buf_capacity" ||
-                name == "strlen")) {
+               (name == "keel_evidence_compiler_get" || name == "keel_evidence_manager_get" || name == "keel_scope_get" ||
+                name == "keel_str_len" || name == "keel_str_byte_len" || name == "keel_str_value_byte_len" ||
+                name == "keel_str_value_eq" || name == "keel_str_eq" || name == "keel_str_eq_cstr" ||
+                name == "keel_str_value_cmp" || name == "keel_str_cmp" || name == "keel_str_value_hash" ||
+                name == "keel_str_hash" || name == "keel_str_value_has_nul" || name == "keel_str_value_is_terminated" ||
+                name == "keel_str_byte_at" || name == "keel_str_byte_at_known" || name == "keel_str_data" ||
+                name == "keel_str_is_island" || name == "keel_gbytes_len" || name == "keel_gbytes_data" ||
+                name == "keel_buf_byte_len" || name == "keel_buf_as_str" || name == "keel_buf_data_address" ||
+                name == "keel_buf_capacity" || name == "strlen")) {
         known_runtime = true;
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
-        fn->addFnAttr(llvm::Attribute::WillReturn);
+        fn->addFnAttr(llvm::Attribute::NoUnwind); fn->addFnAttr(llvm::Attribute::WillReturn);
         fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
     } else if (name == "keel_arena_alloc" || name == "malloc" || name.starts_with("keel_alloc_")) {
         known_runtime = true;
         fn->addFnAttr(llvm::Attribute::NoUnwind);
-        if (name == "malloc") {
-            fn->addFnAttr(llvm::Attribute::WillReturn);
-        }
-        if (fn->getReturnType()->isPointerTy()) {
-            fn->addRetAttr(llvm::Attribute::NoAlias);
-        }
+        if (name == "malloc") fn->addFnAttr(llvm::Attribute::WillReturn);
+        if (fn->getReturnType()->isPointerTy()) fn->addRetAttr(llvm::Attribute::NoAlias);
     } else if (name == "free" || name == "keel_mem_push" || name == "keel_mem_pop" ||
-               name == "keel_evidence_ctx_push" || name == "keel_evidence_ctx_pop" ||
-               name == "keel_buf_free" || name == "keel_buf_reset" ||
-               name == "keel_cancel_shield_enter" || name == "keel_cancel_shield_leave" ||
-               name == "keel_bench_profile_enter" || name == "keel_bench_profile_leave" ||
-               name == "keel_rt_set_args" || name == "keel_tls_register" ||
-               name == "keel_str_value_cstr" ||
+               name == "keel_evidence_ctx_push" || name == "keel_evidence_ctx_pop" || name == "keel_buf_free" ||
+               name == "keel_buf_reset" || name == "keel_cancel_shield_enter" || name == "keel_cancel_shield_leave" ||
+               name == "keel_bench_profile_enter" || name == "keel_bench_profile_leave" || name == "keel_rt_set_args" ||
+               name == "keel_tls_register" || name == "keel_str_value_cstr" ||
                name == "kova_rt_ffi_trap_enter" || name == "kova_rt_ffi_trap_exit") {
         known_runtime = true;
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
-        fn->addFnAttr(llvm::Attribute::WillReturn);
+        fn->addFnAttr(llvm::Attribute::NoUnwind); fn->addFnAttr(llvm::Attribute::WillReturn);
     } else if (name.starts_with("keel_") || name == "snprintf" || name == "_snprintf") {
-        known_runtime = true;
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        known_runtime = true; fn->addFnAttr(llvm::Attribute::NoUnwind);
     }
 
     if (known_runtime && !fn->isVarArg()) {
         for (unsigned i = 0; i < fn->arg_size(); ++i) {
             llvm::Type* pty = fn->getArg(i)->getType();
-            if (pty->isIntegerTy() || pty->isFloatingPointTy()) {
-                fn->addParamAttr(i, llvm::Attribute::NoUndef);
-            }
+            if (pty->isIntegerTy() || pty->isFloatingPointTy()) fn->addParamAttr(i, llvm::Attribute::NoUndef);
         }
         llvm::Type* rty = fn->getReturnType();
-        if (!fn->doesNotReturn() && (rty->isIntegerTy() || rty->isFloatingPointTy())) {
-            fn->addRetAttr(llvm::Attribute::NoUndef);
-        }
+        if (!fn->doesNotReturn() && (rty->isIntegerTy() || rty->isFloatingPointTy())) fn->addRetAttr(llvm::Attribute::NoUndef);
     }
 }
 
@@ -329,43 +304,32 @@ llvm::GlobalVariable* PirLowerer::get_c_string_global(std::string_view bytes) {
 }
 
 llvm::Constant* PirLowerer::make_kova_text_constant(std::string_view raw_bytes) {
-    if (raw_bytes.empty()) {
-        return llvm::ConstantAggregateZero::get(types_.text_type());
-    }
+    if (raw_bytes.empty()) return llvm::ConstantAggregateZero::get(types_.text_type());
     auto* gv = get_c_string_global(raw_bytes);
     auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
-    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
     auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
     auto* null_ptr = llvm::ConstantPointerNull::get(types_.ptr_type());
-    auto* tag_arr = llvm::ConstantDataArray::get(
-        ctx_, llvm::ArrayRef<uint8_t>{0u, 0u, 0u, 0x40u});
+    auto* tag_arr = llvm::ConstantDataArray::get(ctx_, llvm::ArrayRef<uint8_t>{0u, 0u, 0u, 0x40u});
     auto* zero_align = llvm::ConstantAggregateZero::get(llvm::ArrayType::get(i64_ty, 0));
     auto* len_c = llvm::ConstantInt::get(i32_ty, static_cast<uint32_t>(raw_bytes.size()));
-    (void)i8_ty;
     if (config_.is_wasm32) {
         auto* zero32 = llvm::ConstantInt::get(i32_ty, 0);
-        return llvm::ConstantStruct::get(types_.text_type(),
-            {gv, zero32, null_ptr, zero32, len_c, tag_arr, zero_align});
+        return llvm::ConstantStruct::get(types_.text_type(), {gv, zero32, null_ptr, zero32, len_c, tag_arr, zero_align});
     }
-    return llvm::ConstantStruct::get(types_.text_type(),
-        {gv, null_ptr, len_c, tag_arr, zero_align});
+    return llvm::ConstantStruct::get(types_.text_type(), {gv, null_ptr, len_c, tag_arr, zero_align});
 }
 
-bool PirLowerer::emit_string_as_cstr(FnCtx& fctx, const PirVal& str_val,
-                                     llvm::Value*& out_ptr, std::string& err) {
+bool PirLowerer::emit_string_as_cstr(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err) {
     PirPlace slot = alloc_local(fctx, str_val.type_id, err, "str.tmp");
     if (!slot.ptr) return false;
     builder_.CreateAlignedStore(str_val.v, slot.ptr, llvm::Align(slot.align));
-    auto* scratch = create_entry_alloca(
-        fctx, llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), 24), 8, "cstr.buf");
-    auto* fn = get_runtime_fn("keel_str_value_cstr", types_.ptr_type(),
-                              {types_.ptr_type(), types_.ptr_type()});
+    auto* scratch = create_entry_alloca(fctx, llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), 24), 8, "cstr.buf");
+    auto* fn = get_runtime_fn("keel_str_value_cstr", types_.ptr_type(), {types_.ptr_type(), types_.ptr_type()});
     out_ptr = builder_.CreateCall(fn, {slot.ptr, scratch});
     return true;
 }
 
-bool PirLowerer::emit_string_address(FnCtx& fctx, const PirVal& str_val,
-                                     llvm::Value*& out_ptr, std::string& err) {
+bool PirLowerer::emit_string_address(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err) {
     PirPlace slot = alloc_local(fctx, str_val.type_id, err, "str.addr.tmp");
     if (!slot.ptr) return false;
     builder_.CreateAlignedStore(str_val.v, slot.ptr, llvm::Align(slot.align));
@@ -374,38 +338,34 @@ bool PirLowerer::emit_string_address(FnCtx& fctx, const PirVal& str_val,
     return true;
 }
 
-bool PirLowerer::emit_string_view(FnCtx& fctx, const PirVal& str_val,
-                                  llvm::Value*& out_ptr, std::string& err) {
-    PirPlace slot = alloc_local(fctx, str_val.type_id, err, "str.view.tmp");
-    if (!slot.ptr) return false;
-    builder_.CreateAlignedStore(str_val.v, slot.ptr, llvm::Align(slot.align));
+bool PirLowerer::emit_string_view(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err, llvm::Value* place_ptr) {
+    llvm::Value* inline_ptr = place_ptr;
+    if (!inline_ptr) {
+        PirPlace slot = alloc_local(fctx, str_val.type_id, err, "str.view.tmp");
+        if (!slot.ptr) return false;
+        builder_.CreateAlignedStore(str_val.v, slot.ptr, llvm::Align(slot.align));
+        inline_ptr = slot.ptr;
+    }
     const unsigned meta_idx = config_.is_wasm32 ? 5u : 3u;
     auto* tag = builder_.CreateExtractValue(str_val.v, {meta_idx, 3u});
     auto* is_inline = builder_.CreateICmpULT(tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
-    auto* ext_ptr = builder_.CreateExtractValue(str_val.v, {0u});
-    out_ptr = builder_.CreateSelect(is_inline, slot.ptr, ext_ptr);
+    out_ptr = builder_.CreateSelect(is_inline, inline_ptr, builder_.CreateExtractValue(str_val.v, {0u}));
     return true;
 }
 
-bool PirLowerer::emit_from_cstr(FnCtx& fctx, llvm::Value* cstr_ptr, uint32_t str_tid,
-                                PirVal& out, std::string& err) {
+bool PirLowerer::emit_from_cstr(FnCtx& fctx, llvm::Value* cstr_ptr, uint32_t str_tid, PirVal& out, std::string& err) {
     PirPlace slot = alloc_local(fctx, str_tid, err, "cstr.out");
     if (!slot.ptr) return false;
-    auto* fn = get_runtime_fn("keel_str_value_borrow_cstr", llvm::Type::getVoidTy(ctx_),
-                              {types_.ptr_type(), types_.ptr_type()});
+    auto* fn = get_runtime_fn("keel_str_value_borrow_cstr", llvm::Type::getVoidTy(ctx_), {types_.ptr_type(), types_.ptr_type()});
     builder_.CreateCall(fn, {slot.ptr, cstr_ptr});
-    out = {builder_.CreateAlignedLoad(types_.text_type(), slot.ptr, llvm::Align(slot.align)),
-           str_tid, 0};
+    out = {builder_.CreateAlignedLoad(types_.text_type(), slot.ptr, llvm::Align(slot.align)), str_tid, 0};
     return true;
 }
 
 PirLowerer::CAbiFamily PirLowerer::c_abi_family() const noexcept {
     if (config_.is_wasm) return CAbiFamily::Wasm;
-    if (starts_with(config_.triple, "aarch64") || starts_with(config_.triple, "arm64")) {
-        return CAbiFamily::Aapcs64;
-    }
-    if (config_.is_windows) return CAbiFamily::Win64;
-    return CAbiFamily::SysV;
+    if (starts_with(config_.triple, "aarch64") || starts_with(config_.triple, "arm64")) return CAbiFamily::Aapcs64;
+    return config_.is_windows ? CAbiFamily::Win64 : CAbiFamily::SysV;
 }
 
 bool PirLowerer::collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
@@ -823,67 +783,105 @@ bool PirLowerer::apply_c_abi_call_attrs(llvm::CallInst* call, uint64_t sret_alig
                                     ret_abi, param_abis, err);
 }
 
-bool PirLowerer::emit_text_ffi(FnCtx& fctx, std::string_view name, const CbpirInst& ins,
-                               PirVal& out, std::string& err) {
+bool PirLowerer::emit_text_ffi(FnCtx& fctx, std::string_view name, const CbpirFuncDecl& cf,
+                               const CbpirInst& ins, PirVal& out, std::string& err) {
+    auto param_text = [&](uint32_t i) -> bool {
+        return i < cf.params_len && static_cast<size_t>(cf.params_start) + i < view_.field_count &&
+               types_.is_text(view_.fields[cf.params_start + i].type_id);
+    };
+    const bool ret_text = types_.is_text(cf.ret_type);
     auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-    if (ins.op1 < 1u) {
-        err = "cbpir: text FFI missing argument";
-        return false;
+    auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
+    auto* void_ty = llvm::Type::getVoidTy(ctx_);
+    auto* ptr_ty = types_.ptr_type();
+    auto* word_ty = types_.word_type();
+    auto as_i64 = [&](llvm::Value* v) { return v->getType() == i64_ty ? v : builder_.CreateIntCast(v, i64_ty, true); };
+    auto arg = [&](uint32_t i, PirVal& v) { return eval_val(fctx, view_.extra_u32[ins.op0 + i], v, err); };
+    if (name == "keel_str_byte_len" && ins.op1 >= 1u && param_text(0)) {
+        PirVal t{}; if (!arg(0, t) || !emit_slice_len(fctx, t, out, err)) return false;
+        out.type_id = ins.type_id; return true;
     }
-    PirVal text{};
-    if (!eval_val(fctx, view_.extra_u32[ins.op0], text, err)) return false;
-    if (name == "keel_str_byte_len") {
-        if (!emit_slice_len(fctx, text, out, err)) return false;
-        out.type_id = ins.type_id;
+    if (name == "keel_str_address" && ins.op1 >= 1u && param_text(0)) {
+        PirVal t{}; llvm::Value* p = nullptr;
+        if (!arg(0, t) || !emit_string_address(fctx, t, p, err)) return false;
+        out = {builder_.CreatePtrToInt(p, i64_ty), ins.type_id, 0}; return true;
+    }
+    if (name == "keel_str_eq_cstr" && ins.op1 >= 2u && param_text(0) && param_text(1)) {
+        PirVal a{}, b{}, eq{};
+        if (!arg(0, a) || !arg(1, b) || !emit_equal(fctx, a, b, eq, err)) return false;
+        out = {builder_.CreateZExt(eq.v, i64_ty), ins.type_id, 0}; return true;
+    }
+    if (name == "keel_str_byte_at" && ins.op1 >= 2u && param_text(0)) {
+        PirVal t{}, idx{}, len{}; llvm::Value* base = nullptr;
+        if (!arg(0, t) || !arg(1, idx) || !emit_string_view(fctx, t, base, err) || !emit_slice_len(fctx, t, len, err)) return false;
+        auto* fn = get_runtime_fn("keel_str_byte_at_known", i64_ty, {ptr_ty, i64_ty, i64_ty});
+        out = {builder_.CreateCall(fn, {base, len.v, as_i64(idx.v)}), ins.type_id, 0}; return true;
+    }
+    if ((name == "keel_str_slice_cstr" || name == "keel_str_slice_bytes") && ins.op1 >= 3u && param_text(0) && ret_text) {
+        PirVal t{}, f{}, l{};
+        if (!arg(0, t) || !arg(1, f) || !arg(2, l)) return false;
+        PirPlace in_s = alloc_local(fctx, t.type_id, err, "str.slice.in"), out_s = alloc_local(fctx, ins.type_id, err, "str.slice.out");
+        if (!in_s.ptr || !out_s.ptr) return false;
+        builder_.CreateAlignedStore(t.v, in_s.ptr, llvm::Align(in_s.align));
+        auto* fn = get_runtime_fn("keel_str_value_slice_bytes", void_ty, {ptr_ty, ptr_ty, i64_ty, i64_ty});
+        builder_.CreateCall(fn, {out_s.ptr, in_s.ptr, as_i64(f.v), as_i64(l.v)});
+        out = {builder_.CreateAlignedLoad(types_.text_type(), out_s.ptr, llvm::Align(out_s.align)), ins.type_id, 0}; return true;
+    }
+    if (name == "keel_str_concat" && ins.op1 >= 2u && param_text(0) && param_text(1) && ret_text) {
+        PirVal a{}, b{}; if (!arg(0, a) || !arg(1, b)) return false;
+        CbpirInst syn = ins; syn.opcode = CBPIR_OP_STR_CONCAT; return emit_binary(fctx, syn, a, b, out, err);
+    }
+    if ((name == "keel_buf_push_str" || name == "keel_buf_push_str_r") && ins.op1 >= 2u && param_text(1)) {
+        PirVal h{}, t{}, len{}; llvm::Value* base = nullptr;
+        if (!arg(0, h) || !arg(1, t) || !emit_string_view(fctx, t, base, err) || !emit_slice_len(fctx, t, len, err)) return false;
+        llvm::Value* hv = as_i64(h.v);
+        llvm::Value* lw = len.v->getType() == word_ty ? len.v : builder_.CreateZExtOrTrunc(len.v, word_ty);
+        auto* span = get_runtime_fn("keel_buf_push_span", void_ty, {i64_ty, ptr_ty, word_ty});
+        if (name == "keel_buf_push_str") { create_coerced_call(span, {hv, base, lw}); out = {nullptr, ins.type_id, 0}; return true; }
+        auto* blen = get_runtime_fn("keel_buf_byte_len", word_ty, {i64_ty});
+        llvm::Value* before = create_coerced_call(blen, {hv});
+        create_coerced_call(span, {hv, base, lw});
+        llvm::Value* after = create_coerced_call(blen, {hv});
+        llvm::Value* ok = builder_.CreateOr(
+            builder_.CreateOr(builder_.CreateICmpEQ(hv, llvm::ConstantInt::get(i64_ty, 0)),
+                              builder_.CreateICmpEQ(lw, llvm::ConstantInt::get(word_ty, 0))),
+            builder_.CreateICmpNE(after, before));
+        out = {builder_.CreateSelect(ok, llvm::ConstantInt::get(i64_ty, 0), llvm::ConstantInt::get(i64_ty, -1)), ins.type_id, 0};
         return true;
     }
-    if (name == "keel_str_address") {
-        llvm::Value* p = nullptr;
-        if (!emit_string_address(fctx, text, p, err)) return false;
-        out = {builder_.CreatePtrToInt(p, i64_ty), ins.type_id, 0};
-        return true;
+    if (name == "keel_buf_push_text_slice" && ins.op1 >= 4u && param_text(1)) {
+        PirVal h{}, t{}, s{}, e{}; llvm::Value* base = nullptr;
+        if (!arg(0, h) || !arg(1, t) || !arg(2, s) || !arg(3, e) || !emit_string_view(fctx, t, base, err)) return false;
+        auto* fn = get_runtime_fn("keel_buf_push_text_slice", void_ty, {i64_ty, ptr_ty, i64_ty, i64_ty});
+        create_coerced_call(fn, {as_i64(h.v), base, as_i64(s.v), as_i64(e.v)});
+        out = {nullptr, ins.type_id, 0}; return true;
     }
-    if (name == "keel_str_eq_cstr") {
-        if (ins.op1 < 2u) { err = "cbpir: keel_str_eq_cstr needs 2 args"; return false; }
-        PirVal rhs{};
-        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 1u], rhs, err)) return false;
-        PirVal eq{};
-        if (!emit_equal(fctx, text, rhs, eq, err)) return false;
-        out = {builder_.CreateZExt(eq.v, i64_ty), ins.type_id, 0};
-        return true;
-    }
-    if (name == "keel_str_byte_at") {
-        if (ins.op1 < 2u) { err = "cbpir: keel_str_byte_at needs 2 args"; return false; }
-        PirVal idx{};
-        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 1u], idx, err)) return false;
-        llvm::Value* base = nullptr;
-        if (!emit_string_view(fctx, text, base, err)) return false;
-        PirVal len{};
-        if (!emit_slice_len(fctx, text, len, err)) return false;
-        llvm::Value* iv = idx.v;
-        if (iv->getType() != i64_ty) iv = builder_.CreateIntCast(iv, i64_ty, true);
-        auto* fn = get_runtime_fn("keel_str_byte_at_known", i64_ty,
-                                  {types_.ptr_type(), i64_ty, i64_ty});
-        out = {builder_.CreateCall(fn, {base, len.v, iv}), ins.type_id, 0};
-        return true;
-    }
-    if (name == "keel_str_slice_cstr" || name == "keel_str_slice_bytes") {
-        if (ins.op1 < 3u) { err = "cbpir: keel_str_slice_bytes needs 3 args"; return false; }
-        PirVal first{}, last{};
-        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 1u], first, err)) return false;
-        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 2u], last, err)) return false;
-        PirPlace in_slot = alloc_local(fctx, text.type_id, err, "str.slice.in");
-        PirPlace out_slot = alloc_local(fctx, ins.type_id, err, "str.slice.out");
-        if (!in_slot.ptr || !out_slot.ptr) return false;
-        builder_.CreateAlignedStore(text.v, in_slot.ptr, llvm::Align(in_slot.align));
-        llvm::Value* fv = first.v->getType() == i64_ty ? first.v : builder_.CreateIntCast(first.v, i64_ty, true);
-        llvm::Value* lv = last.v->getType() == i64_ty ? last.v : builder_.CreateIntCast(last.v, i64_ty, true);
-        auto* fn = get_runtime_fn("keel_str_value_slice_bytes", llvm::Type::getVoidTy(ctx_),
-                                  {types_.ptr_type(), types_.ptr_type(), i64_ty, i64_ty});
-        builder_.CreateCall(fn, {out_slot.ptr, in_slot.ptr, fv, lv});
-        out = {builder_.CreateAlignedLoad(types_.text_type(), out_slot.ptr, llvm::Align(out_slot.align)),
-               ins.type_id, 0};
-        return true;
+    if ((name == "keel_buf_as_str" || name == "keel_buf_take_str") && ins.op1 >= 1u && ret_text) {
+        PirVal h{}; if (!arg(0, h)) return false;
+        llvm::Value* hv = as_i64(h.v);
+        llvm::Value* p = create_coerced_call(get_runtime_fn("keel_buf_as_str", ptr_ty, {i64_ty}), {hv});
+        if (!p->getType()->isPointerTy()) p = builder_.CreateIntToPtr(p, ptr_ty);
+        llvm::Value* l = create_coerced_call(get_runtime_fn("keel_buf_byte_len", word_ty, {i64_ty}), {hv});
+        if (l->getType() != word_ty) l = builder_.CreateZExtOrTrunc(l, word_ty);
+        if (name == "keel_buf_take_str") {
+            PirPlace out_s = alloc_local(fctx, ins.type_id, err, "buf.str");
+            if (!out_s.ptr) return false;
+            create_coerced_call(get_runtime_fn("keel_str_value_copy", void_ty, {ptr_ty, ptr_ty, word_ty, i32_ty}),
+                                {out_s.ptr, p, l, llvm::ConstantInt::get(i32_ty, 0)});
+            out = {builder_.CreateAlignedLoad(types_.text_type(), out_s.ptr, llvm::Align(out_s.align)), ins.type_id, 0}; return true;
+        }
+        if (config_.pointer_bits > 32u)
+            emit_trap_if(fctx, builder_.CreateICmpUGT(l, llvm::ConstantInt::get(word_ty, 0xffffffffULL)), 1, "buffer string length overflow");
+        llvm::Value* l32 = l->getType() == i32_ty ? l : builder_.CreateTrunc(l, i32_ty);
+        auto* tag = llvm::ConstantDataArray::get(ctx_, llvm::ArrayRef<uint8_t>{0u, 0u, 0u, 0x80u});
+        auto* z0 = llvm::ConstantAggregateZero::get(llvm::ArrayType::get(i64_ty, 0));
+        auto* np = llvm::ConstantPointerNull::get(ptr_ty);
+        auto* z32 = llvm::ConstantInt::get(i32_ty, 0);
+        llvm::Value* tmpl = config_.is_wasm32
+            ? llvm::ConstantStruct::get(types_.text_type(), {np, z32, np, z32, z32, tag, z0})
+            : llvm::ConstantStruct::get(types_.text_type(), {np, np, z32, tag, z0});
+        llvm::Value* v = builder_.CreateInsertValue(builder_.CreateInsertValue(tmpl, p, {0u}), l32, {config_.is_wasm32 ? 4u : 2u});
+        out = {v, ins.type_id, 0}; return true;
     }
     return false;
 }
@@ -1069,27 +1067,16 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
 
 bool PirLowerer::emit_arena_alloc(FnCtx& fctx, llvm::Value* mgr_ptr, llvm::Value* size_i64,
                                   uint64_t align, llvm::Value*& out_ptr) {
-    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-    auto* alloc_fn = get_runtime_fn("keel_arena_alloc", types_.ptr_type(),
-                                    {types_.ptr_type(), i64_ty});
-    llvm::Value* req_size = size_i64;
-    if (align > 16u) {
-        req_size = builder_.CreateAdd(size_i64, llvm::ConstantInt::get(i64_ty, align - 1u));
-    }
-    llvm::Value* raw_ptr = create_coerced_call(alloc_fn, {mgr_ptr, req_size});
-    if (!raw_ptr->getType()->isPointerTy()) {
-        raw_ptr = builder_.CreateIntToPtr(raw_ptr, types_.ptr_type());
-    }
-    if (align <= 16u) {
-        out_ptr = raw_ptr;
-        return true;
-    }
     (void)fctx;
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* alloc_fn = get_runtime_fn("keel_arena_alloc", types_.ptr_type(), {types_.ptr_type(), i64_ty});
+    llvm::Value* req_size = (align > 16u) ? builder_.CreateAdd(size_i64, llvm::ConstantInt::get(i64_ty, align - 1u)) : size_i64;
+    llvm::Value* raw_ptr = create_coerced_call(alloc_fn, {mgr_ptr, req_size});
+    if (!raw_ptr->getType()->isPointerTy()) raw_ptr = builder_.CreateIntToPtr(raw_ptr, types_.ptr_type());
+    if (align <= 16u) { out_ptr = raw_ptr; return true; }
     auto* wty = types_.word_type();
-    llvm::Value* addr = builder_.CreatePtrToInt(raw_ptr, wty);
-    llvm::Value* rounded = builder_.CreateAdd(addr, llvm::ConstantInt::get(wty, align - 1u));
-    llvm::Value* mask = llvm::ConstantInt::get(wty, ~static_cast<uint64_t>(align - 1u));
-    out_ptr = builder_.CreateIntToPtr(builder_.CreateAnd(rounded, mask), types_.ptr_type());
+    llvm::Value* rounded = builder_.CreateAdd(builder_.CreatePtrToInt(raw_ptr, wty), llvm::ConstantInt::get(wty, align - 1u));
+    out_ptr = builder_.CreateIntToPtr(builder_.CreateAnd(rounded, llvm::ConstantInt::get(wty, ~static_cast<uint64_t>(align - 1u))), types_.ptr_type());
     return true;
 }
 
