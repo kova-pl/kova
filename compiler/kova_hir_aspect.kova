@@ -7,7 +7,7 @@ import kova_syntax_arena
 import kova_syntax_expr.{parse_expr}
 import kova_hir_pool
 import kova_hir_model
-import kova_hir_resolve.{hir_is_legacy_aspect_factory}
+import kova_hir_resolve.{hir_has_aspect_factory_signature, hir_legacy_aspect_closure, hir_aspect_mode_is_strict, hir_reject_unmigrated_aspect}
 import kova_hir_resolve_exports
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -18,7 +18,7 @@ fn aspect_find_factory(arena: AstArena, name: String) -> Option[AstNode] {
     for i in 0..hir_i64(root.data2) {
         let decl = arena.node(arena.extra_at(root.data1 + hir_u32(i)))
         if decl.kind != AST_FN_DECL || arena.str_at(decl.data0) != name { continue }
-        if found.is_some() || !hir_is_legacy_aspect_factory(arena, decl) { return None }
+        if found.is_some() || !hir_has_aspect_factory_signature(arena, decl) { return None }
         found = Some(decl)
     }
     return found
@@ -29,17 +29,7 @@ fn aspect_factory_body(arena: AstArena, factory: AstNode) -> Option[AstNode] {
     if ann_id == AST_NONE || arena.extra_at(factory.data1 + 1) != AST_NONE { return None }
     let anns = arena.node(ann_id)
     if anns.data1 != 1 || arena.str_at(arena.node(arena.extra_at(anns.data0)).data0) != "pure" { return None }
-    let body_id = arena.extra_at(factory.data1 + 5)
-    if body_id == AST_NONE { return None }
-    let body = arena.node(body_id)
-    if body.kind != AST_BLOCK || body.data1 != 1 { return None }
-    let stmt = arena.node(arena.extra_at(body.data0))
-    if stmt.kind != AST_STMT_RETURN || stmt.data0 == AST_NONE { return None }
-    let call = arena.node(stmt.data0)
-    if call.kind != AST_EXPR_CALL || call.data2 == 0 { return None }
-    let callee = arena.node(call.data0)
-    if callee.kind != AST_EXPR_IDENT || arena.str_at(callee.data0) != "static_closure" { return None }
-    return Some(call)
+    return hir_legacy_aspect_closure(arena, factory)
 }
 
 // Substitute only constant factory parameters. The existing bounded constant
@@ -119,6 +109,7 @@ fn aspect_entry_call(arena: AstArena, ann: AstNode, f: HirFunc,
     let hook_name = arena.node(arena.extra_at(closure.data1))
     if hook_name.kind != AST_EXPR_IDENT { return Err("hook must name an ordinary function") }
     let hook = arena.str_at(hook_name.data0)
+    if bindings.contains(hook) { return Err("factory parameter shadows the hook") }
     if ctx.resolve_import_alias(arena.file_id, hook) != hook || ctx.global_by_name.contains(hook) {
         return Err("hook name is ambiguous at the decorated function")
     }
@@ -203,8 +194,8 @@ pub fn hir_lower_legacy_aspects(asts: DomainVec[AstArena], hir: TypedHir, ctx: H
         for i in 0..hir_i64(list.data1) {
             let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
             if arena.str_at(ann.data0) != "aspect" { continue }
-            if mode == "strict" || (mode != "" && mode != "compat" && mode != "preview") {
-                hir.diags.error("E0812", ann.span, "unmigrated behavioral @aspect; replace it with explicit ordinary calls (KOVA_ASPECT_MODE=preview)")
+            if hir_aspect_mode_is_strict(mode) {
+                hir_reject_unmigrated_aspect(hir, ann.span)
                 continue
             }
             if f.is_generic || f.is_comptime || f.is_extern || f.owner_type_id != HIR_NONE || body.kind != AST_BLOCK {

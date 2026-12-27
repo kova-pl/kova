@@ -13,20 +13,20 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DeriveAspectDecodeTest(unittest.TestCase):
-    def invoke(self, path, *args, mode="compat", status=0):
+    def invoke(self, path, *args, mode="compat", status=0, query_check=False):
         result = subprocess.run(
             [os.environ["KOVA_BIN"], *args, str(path)], cwd=path.parent,
-            env={**os.environ, "KOVA_ASPECT_MODE": mode},
+            env={**os.environ, "KOVA_ASPECT_MODE": mode, "KOVA_QUERY_CHECK": "1" if query_check else "0"},
             text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=120,
         )
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def compile(self, source, *args, mode="compat", status=0):
+    def compile(self, source, *args, **options):
         with tempfile.TemporaryDirectory(prefix="kova-rfc0033-") as tmp:
             path = Path(tmp) / "main.kova"
             path.write_text(source, encoding="utf-8", newline="\n")
-            return self.invoke(path, *args, mode=mode, status=status)
+            return self.invoke(path, *args, **options)
 
     def test_aspect_compat_and_strict(self):
         source = (ROOT / "tests/conformance/comptime_hof_aspect_modal_effects.kova").read_text(encoding="utf-8")
@@ -53,6 +53,48 @@ fn main() { let mut n = 1; work(mut n); assert_eq(n, 124) }
         preview = self.compile(source, "check", mode="preview")
         first = preview.index("update(2, mut number)")
         self.assertGreater(preview.index("update(3, mut number)"), first)
+
+    def test_query_check_preserves_client_aspect_mode(self):
+        path = ROOT / "tests/conformance/comptime_hof_aspect_modal_effects.kova"
+        for mode, status, diagnostic in (
+            ("preview", 0, "W0812"),
+            ("strict", 1, "unmigrated behavioral @aspect"),
+        ):
+            with self.subTest(mode=mode):
+                args = ("check", "--format=json")
+                normal = self.invoke(path, *args, mode=mode, status=status)
+                query = self.invoke(path, *args, mode=mode, status=status, query_check=True)
+                self.assertIn(diagnostic, query)
+                self.assertEqual(json.loads(query), json.loads(normal))
+
+    def test_user_comptime_closure_type_is_ordinary(self):
+        self.compile("""
+struct ComptimeClosure { n: i64 }
+comptime fn build() -> ComptimeClosure { return ComptimeClosure { n: 5 } }
+fn main() { assert_eq(build().n, 5) }
+""", "run")
+
+    def test_factory_parameter_cannot_shadow_hook(self):
+        source = """
+fn hook() {}
+@pure
+comptime fn stage(hook: i64) -> ComptimeClosure { return static_closure(hook) }
+@aspect(stage(1))
+fn work() {}
+"""
+        for mode in ("compat", "preview"):
+            with self.subTest(mode=mode):
+                result = self.compile(source, "check", mode=mode, status=1)
+                self.assertIn("factory parameter shadows the hook", result)
+
+    def test_strict_validates_aspect_on_factory(self):
+        result = self.compile("""
+fn hook() {}
+@pure
+@aspect(stage())
+comptime fn stage() -> ComptimeClosure { return static_closure(hook) }
+""", "check", mode="strict", status=1)
+        self.assertIn("unmigrated behavioral @aspect", result)
 
     def test_unsupported_aspect_fails_closed(self):
         source = """\
@@ -226,6 +268,56 @@ impl Positive {
 fn main() { let _ = derive_default[Result[Positive, String]]() }
 '''
         self.assertIn("checked constructor", self.compile(source, "check", status=1))
+
+    def test_checked_constructor_only_guards_its_impl_head(self):
+        domain = """
+pub struct Value[T] { pub n: T }
+impl Value[i64] {
+    fn try_new(n: i64) -> Result[Value[i64], String] {
+        if n <= 0 { return Err("not positive") }
+        return Ok(Value[i64] { n: n })
+    }
+}
+"""
+        imports = "import std.derive.{derive_default}\n"
+        valid = "fn main() { assert(!derive_default[Value[bool]]().n) }\n"
+        invalid = "fn main() { let _ = derive_default[Value[i64]]() }\n"
+        self.compile(imports + domain + valid, "run")
+        checked = self.compile(imports + domain + invalid, "check", status=1)
+        self.assertIn("checked constructor", checked)
+        with tempfile.TemporaryDirectory(prefix="kova-rfc0033-specialized-head-") as tmp:
+            root = Path(tmp)
+            (root / "mod.kova").write_text('Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8", newline="\n")
+            (root / "domain.kova").write_text("package domain\n" + domain, encoding="utf-8", newline="\n")
+            main = root / "main.kova"
+            header = "package app\nimport domain.{Value}\n" + imports
+            main.write_text(header + valid, encoding="utf-8", newline="\n")
+            self.invoke(root, "check")
+            main.write_text(header + invalid, encoding="utf-8", newline="\n")
+            checked = self.invoke(root, "check", status=1)
+            self.assertIn("checked constructor", checked)
+
+    def test_custom_clone_recipe_can_use_checked_constructor(self):
+        self.compile("""
+import std.derive.{comptime_derive}
+@comptime_derive
+trait Clone {
+    fn clone(self) -> Result[Self, String] { return Self.try_new(self.n) }
+}
+@derive(Clone)
+struct Positive { n: i64 }
+impl Positive {
+    fn try_new(n: i64) -> Result[Positive, String] {
+        if n <= 0 { return Err("not positive") }
+        return Ok(Positive { n: n })
+    }
+}
+fn main() {
+    let original = Positive.try_new(5) catch { assert(false); return }
+    let cloned = original.clone() catch { assert(false); return }
+    assert_eq(cloned.n, 5)
+}
+""", "run")
 
     def test_first_variant_is_no_default_proof_for_checked_enum(self):
         result = self.compile('''
