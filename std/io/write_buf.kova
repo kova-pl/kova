@@ -39,6 +39,7 @@ fn write_buf_slice_mut(data: usize, count: usize) -> []mut u8 {
 pub struct WriteBuf {
     // Keep the caller's loan visible even though writes use a cached address.
     backing: Option[[]mut u8],
+    slots: Option[[]mut MaybeUninit[u8]],
     data: usize,
     cap: usize,
     filled: usize,
@@ -55,6 +56,7 @@ impl WriteBuf {
         let data = unsafe { builtin.addr(buf.as_mut_ptr()) }
         return WriteBuf {
             backing: None,
+            slots: Some(buf),
             data: data,
             cap: cap,
             filled: 0,
@@ -71,6 +73,7 @@ impl WriteBuf {
         let data = unsafe { builtin.addr(buf.as_mut_ptr()) }
         return WriteBuf {
             backing: Some(buf),
+            slots: None,
             data: data,
             cap: cap,
             filled: 0,
@@ -160,17 +163,14 @@ impl WriteBuf {
     @no_suspend
     pub fn append(mut self, src: []u8) -> usize {
         let src_len = builtin.lossy_to[usize](src.len())
-        let rem = self.cap - self.filled
+        let rem = self.remaining()
         let n = if src_len < rem { src_len } else { rem }
         if n > 0 {
-            let dst_addr = builtin.lossy_to[i64](self.data + self.filled)
+            let dst_addr = unsafe { builtin.lossy_to[i64](builtin.addr(self.unfilled_ptr())) }
             let src_addr = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
             let count = builtin.lossy_to[i64](n)
             unsafe { let _ = memmove(dst_addr, src_addr, count) }
-            self.filled += n
-            if self.filled > self.initialized {
-                self.initialized = self.filled
-            }
+            unsafe { self.advance(n) }
         }
         return n
     }
@@ -180,15 +180,12 @@ impl WriteBuf {
     @no_alloc
     @no_suspend
     pub fn put_byte(mut self, b: u8) -> bool {
-        if self.filled >= self.cap {
+        if self.remaining() == 0 {
             return false
         }
-        let slot = unsafe { ptr.from_addr[*mut u8](self.data + self.filled) }
+        let slot = unsafe { self.unfilled_ptr() }
         unsafe { *slot = b }
-        self.filled += 1
-        if self.filled > self.initialized {
-            self.initialized = self.filled
-        }
+        unsafe { self.advance(1) }
         return true
     }
 
@@ -230,10 +227,7 @@ impl WriteBuf {
         if n > rem {
             return Err(IoErr.InvalidInput)
         }
-        self.filled += n
-        if self.filled > self.initialized {
-            self.initialized = self.filled
-        }
+        unsafe { self.advance(n) }
         return Ok(n)
     }
 
@@ -241,7 +235,7 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn unfilled_ptr(mut self) -> *mut u8 {
+    fn unfilled_ptr(mut self) -> *mut u8 {
         return unsafe { ptr.from_addr[*mut u8](self.data + self.filled) }
     }
 
@@ -252,12 +246,11 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn advance(mut self, n: usize) -> void {
+    fn advance(mut self, n: usize) -> void {
         assert_msg(n <= self.cap - self.filled, "WriteBuf.advance exceeds remaining capacity")
-        self.filled += n
-        if self.filled > self.initialized {
-            self.initialized = self.filled
-        }
+        let end = self.filled + n
+        unsafe { self.set_init(end) }
+        self.filled = end
     }
 
     /// Raise the initialized high-water mark to at least `n` bytes from index 0.
@@ -268,7 +261,7 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn set_init(mut self, n: usize) -> void {
+    fn set_init(mut self, n: usize) -> void {
         assert_msg(n <= self.cap, "WriteBuf.set_init exceeds capacity")
         if n > self.initialized {
             self.initialized = n

@@ -313,7 +313,8 @@ fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
     }
     if pkg == "std.io" && owner == "WriteBuf" {
         if name == "unfilled_ptr" { return STORAGE_CURSOR_PTR }
-        if name == "set_init" || name == "advance" || name == "advance_written" || name == "set_len" {
+        if name == "set_init" { return STORAGE_CURSOR_INIT }
+        if name == "advance" || name == "advance_written" || name == "set_len" {
             return STORAGE_CURSOR_ADVANCE
         }
     }
@@ -324,4 +325,15 @@ pub fn check_storage_call(hir: TypedHir, arena: AstArena, caller: DefId, local_u
                           span: AstSpan, fid: DefId, escapes: bool) -> void {
     let op = storage_target(hir, hir.funcs.index_get(hir_i64(fid)))
     if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, escapes) }
+}
+
+// Private fields are package-visible. Guard projections and literals too,
+// so a sibling cannot bypass the operation checks by editing a watermark.
+pub fn check_cursor_access(hir: TypedHir, arena: AstArena, caller: DefId, span: AstSpan,
+                           td: HirTypeDef, construct: bool, closure: bool) -> void {
+    if hir.pool.sym_text(td.name_sym) != "WriteBuf" || hir.pool.sym_text(td.pkg_sym) != "std.io" { return }
+    let op = if construct { STORAGE_CURSOR_CONSTRUCT } else { STORAGE_CURSOR_FIELD }
+    // A projection is not itself an unsafe call. Only the defining body
+    // may access the representation, never a nested closure.
+    require_storage(hir, arena, caller, !closure, span, op, false)
 }
