@@ -1,0 +1,41 @@
+"""KOV-2094/2095/2096: positional parameter semantic-diff contracts."""
+
+from __future__ import annotations
+
+import unittest
+
+from _pack3_harness import Pack3TestCase
+
+
+OLD_API = """\
+pub fn transfer(src: i64, dst: i64) -> i64 { src - dst }
+"""
+
+NEW_ROLE_SWAP = """\
+pub fn transfer(dst: i64, src: i64) -> i64 { src - dst }
+"""
+
+
+class PositionalParamDiffTests(Pack3TestCase):
+    def api_diff(self, old: str, new: str):
+        old_path = self.harness.write("old/main.kova", old)
+        new_path = self.harness.write("new/main.kova", new)
+        return self.harness.run_json(
+            ["inspect-public-api", "--old", old_path, "--new", new_path, "--format=json"]
+        )
+
+    def test_same_type_role_swap_is_high_severity(self):
+        report = self.api_diff(OLD_API, NEW_ROLE_SWAP)
+        self.assertEqual(report["changes"][0]["kind"], "same_type_role_swap")
+
+    def test_signature_break_is_error(self):
+        report = self.api_diff(OLD_API, "pub fn transfer(src: i64, dst: i64, tag: i64) -> i64 { src - dst }\n")
+        self.assertEqual(report["changes"][0]["severity"], "error")
+
+    def test_benign_rename_is_advisory(self):
+        report = self.api_diff(OLD_API, "pub fn transfer(from_: i64, dst: i64) -> i64 { from_ - dst }\n")
+        self.assertEqual(report["changes"][0]["kind"], "param_rename")
+
+
+if __name__ == "__main__":
+    unittest.main()
