@@ -1,0 +1,97 @@
+"""Receiver and closure evaluation, ownership, and caller permissions."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+TRACE = ROOT / "tests/stage1_conformance/kov2109_callable_binding.kova"
+HEADER = """@unique
+struct Ticket { id: i64 }
+impl Ticket {
+    fn read(self) -> i64 { return self.id }
+    fn finish(move self) -> i64 { return self.id }
+    fn noisy(self) { println("effect") }
+}
+fn run(move cb: once fn() -> i64) -> i64 { return cb() }
+"""
+
+
+def invoke(path, *args):
+    return subprocess.run(
+        [BIN, *args, path], cwd=path.parent, text=True, capture_output=True,
+        timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                              KOVA_STD_DIR=str(ROOT / "std")))
+
+
+class Evaluation(unittest.TestCase):
+    def test_receiver_then_arguments_then_body(self):
+        reference = ["receiver", "bound", "arg 2", "arg 3", "body",
+                     "arg 5", "arg 6", "body"]
+        direct = ["receiver", "arg 2", "arg 3", "body"]
+        for level in ("-O0", "-O2"):
+            with self.subTest(level=level):
+                result = invoke(TRACE, "run", level, "--verify-llvm")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), reference * 2 + direct)
+
+    def test_repeatable_owner_and_once_caller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "main.kova"
+            path.write_text(HEADER + """fn main() {
+    let t = Ticket { id: 7 }
+    let f = move || t.read()
+    assert(f() == 7)
+    assert(f() == 7)
+    assert(run(move f) == 7)
+    let other = Ticket { id: 9 }
+    assert(run(move || other.read()) == 9)
+    let last = Ticket { id: 11 }
+    let consume = move || last.finish()
+    assert(consume() == 11)
+    println("done")
+}
+""")
+            result = invoke(path, "run", "-O0", "--verify-llvm")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["done"])
+
+
+class Permissions(unittest.TestCase):
+    def reject(self, body, code, fragment=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "main.kova"
+            path.write_text(HEADER + "fn main() {\nlet t = Ticket { id: 7 }\n" + body + "\n}\n")
+            result = invoke(path, "check", "--format=json")
+            self.assertEqual(result.returncode, 1, (body, result.stderr))
+            diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+            errors = [d for d in diagnostics if d["severity"] == "error"]
+            self.assertTrue(any(d["code"] == code and
+                                (not fragment or fragment in d["message"])
+                                for d in errors), (body, errors))
+
+    def test_read_only_owner_cannot_be_copied(self):
+        self.reject("let f = move || t.read()\nlet g = f\ng()", "E0713", "cannot copy")
+
+    def test_transfer_invalidates_owner(self):
+        self.reject("let f = move || t.read()\nrun(move f)\nf()", "E0208")
+
+    def test_caller_restriction_and_body_consumption(self):
+        for binding in ("let f: once fn() -> i64 = move || t.read()",
+                        "let f = move || t.finish()"):
+            with self.subTest(binding=binding):
+                self.reject(binding + "\nf()\nf()", "E0941")
+
+    def test_borrowed_receiver(self):
+        self.reject("let f = || t.read()\nt.finish()\nf()", "E0944")
+
+    def test_lifted_effect(self):
+        self.reject("let f: @pure fn() = || t.noisy()", "E0209", "noisy")
+
+    def test_method_reference_is_not_a_field(self):
+        self.reject("let f = t.read", "E0204", "read")
