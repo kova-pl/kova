@@ -664,7 +664,7 @@ fn hir_find_annotation_type(hir: TypedHir, name: String) -> Option[HirTypeDef] {
 }
 
 fn hir_builtin_annotation_targets(name: String) -> u32 {
-    if str_eq(name, "unique") || str_eq(name, "thread_bound") ||
+    if name == "open" || name == "closed" || str_eq(name, "unique") || str_eq(name, "thread_bound") ||
        str_eq(name, "sync_lock_guard") || str_eq(name, "derive") {
         return HIR_ANN_TGT_STRUCT | HIR_ANN_TGT_ENUM
     }
@@ -712,7 +712,10 @@ pub fn hir_validate_decl_annotations(arena: AstArena, ctx: HirResolveContext, an
             i += 1
             continue
         }
-        if name == "aspect" {
+        let short = hir_last_dot_segment(name)
+        if short != name && (short == "open" || short == "closed") {
+            hir.diags.error("E0801", ann.span, "openness annotations are unqualified compiler built-ins")
+        } else if name == "aspect" {
             if target_kind != HIR_ANN_TGT_FN {
                 hir.diags.error("E0812", ann.span, "behavioral @aspect requires a function body; manual migration required")
             }
@@ -849,6 +852,14 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
         if hir_is_frontend_only_annotation(name) {
             // Consumed & STRIPPED from TypedHir!
             info.stripped_count += 1
+            if name == "open" || name == "closed" {
+                if has_args { hir.diags.error("E0801", ann.span, "@" + name + " takes no arguments") }
+                let mode = if name == "open" { HIR_TSEMA_OPEN_REMAINDER } else { HIR_TSEMA_CLOSED }
+                let prev = info.sema_flags & HIR_TSEMA_EVOLUTION_MASK
+                if prev != 0 {
+                    hir.diags.error("E0801", ann.span, if prev == mode { "duplicate @" + name } else { "conflicting @open and @closed" })
+                } else { info.sema_flags = info.sema_flags | mode }
+            }
             if name == "internal" { info.is_internal = true }
             if str_eq(name, "deprecated") {
                 info.is_deprecated = true

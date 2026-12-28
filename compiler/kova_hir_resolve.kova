@@ -2018,9 +2018,27 @@ fn hir_disambiguate_colliding_method_links(hir: TypedHir) {
     }
 }
 
+fn hir_decl_evolution(hir: TypedHir, decl: AstNode, name: String, sema: u32, strict: bool) -> u32 {
+    if (sema & HIR_TSEMA_ANNOTATION) != 0 && (name == "open" || name == "closed") {
+        hir.diags.error("E0801", decl.span, "reserved built-in annotation @" + name)
+    }
+    let mode = sema & HIR_TSEMA_EVOLUTION_MASK
+    if decl.kind == AST_ENUM_DECL && (name == "Option" || name == "Result" || name == "Ordering") {
+        if mode == HIR_TSEMA_OPEN_REMAINDER {
+            hir.diags.error("E0801", decl.span, name + " is permanently @closed")
+        }
+        return (sema & ~HIR_TSEMA_EVOLUTION_MASK) | HIR_TSEMA_BUILTIN_CLOSED
+    }
+    if mode != 0 { return sema }
+    if (decl.flags & AST_FLAG_PUB) == 0 { return sema | HIR_TSEMA_PRIVATE_CLOSED }
+    if strict { hir.diags.error("E0801", decl.span, "public type " + name + " requires @open or @closed") }
+    return sema | HIR_TSEMA_STAGED
+}
+
 pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                               mut hir: TypedHir, mut ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
     hir.module.file_count = hir_u32(asts.len())
+    let strict_evolution = unsafe { keel_env_get("KOVA_REQUIRE_TYPE_OPENNESS") } == "1"
 
     let trait_eff_flags = DomainMap[i64, u64].with_capacity(16)
     defer trait_eff_flags.destroy()
@@ -2132,7 +2150,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
-                let mut sema = ann.sema_flags
+                let mut sema = hir_decl_evolution(hir, decl, sname, ann.sema_flags, strict_evolution)
                 // Default structs are Send+Sync unless @thread_bound
                 if (sema & HIR_TSEMA_THREAD_BOUND) == 0 {
                     sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
@@ -2215,7 +2233,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
-                let mut sema = ann.sema_flags
+                let mut sema = hir_decl_evolution(hir, decl, ename, ann.sema_flags, strict_evolution)
                 if (sema & HIR_TSEMA_THREAD_BOUND) == 0 {
                     sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
                 }
