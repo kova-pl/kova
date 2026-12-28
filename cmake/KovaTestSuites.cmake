@@ -1628,6 +1628,20 @@ set_tests_properties(kova_kov2023_blocking_vs_suspend_protocol PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+foreach(_fwb_suite IN ITEMS
+    assoc_and_query
+    std_api_governance
+    cache_and_lock
+    backend_and_arith
+    noninterference)
+    add_test(NAME kova_final_wave_b_${_fwb_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_final_wave_b_${_fwb_suite}.py)
+    set_tests_properties(kova_final_wave_b_${_fwb_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+        TIMEOUT 300)
+endforeach()
+
 keel_source_path(_kova_call_protocol_classifier_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/call_protocol_classifier_test")
 add_test(NAME kova_call_protocol_classifier_tests
     COMMAND "${_keel_public_exe}" test "${_kova_call_protocol_classifier_test}" --opt=0)
@@ -1759,6 +1773,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_driver_inspect_tests
         kova_kov1588_implementation_task
         kova_kov2023_blocking_vs_suspend_protocol
+        kova_final_wave_b_assoc_and_query
+        kova_final_wave_b_std_api_governance
+        kova_final_wave_b_cache_and_lock
+        kova_final_wave_b_backend_and_arith
+        kova_final_wave_b_noninterference
         kova_call_protocol_classifier_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
