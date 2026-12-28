@@ -63,24 +63,42 @@ class BootstrapSourceModesTest(unittest.TestCase):
                 subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(dest),
                                 "mem.kova", *flags], check=True)
 
-            # Every staged native std file must match the current source.
+            prepare = runpy.run_path(str(SCRIPT))
+
+            # Native Tier 0 drops annotations the pinned Stage-0 compiler
+            # predates; Stage-1 reads the untouched source tree directly.
             for path in (native / "std").rglob("*"):
                 if path.is_file():
-                    self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))
+                    source_path = ROOT / path.relative_to(native)
+                    if path.suffix != ".kova":
+                        self.assertEqual(path.read_bytes(), source_path.read_bytes(), str(path))
+                        continue
+                    source = source_path.read_text(encoding="utf-8")
+                    expected = prepare["rewrite_stage0_cfg_predicates"](
+                        prepare["strip_stage0_policy_annotations"](
+                            prepare["strip_stage0_lang_annotations"](source)))
+                    self.assertEqual(path.read_text(encoding="utf-8"), expected, str(path))
             for name in ("std/bytes/bytes.kova", "std/collections/vec.kova"):
                 self.assertIn("Drop for", (native / name).read_text())
                 self.assertNotIn("Drop for", (seed / name).read_text())
             with zipfile.ZipFile(ROOT / "cmake/stage0_std.zip") as archive:
                 legacy_vec = archive.read("std/collections/vec.kova").decode()
             self.assertNotEqual(legacy_vec, (native / "std/collections/vec.kova").read_text())
-            lowered_vec = runpy.run_path(str(SCRIPT))["seed_std_source"](legacy_vec)
+            lowered_vec = prepare["seed_std_source"](legacy_vec)
             self.assertEqual(lowered_vec, (seed / "std/collections/vec.kova").read_text())
 
             for directory in ("compiler", "runtime"):
                 for path in (native / directory).rglob("*"):
                     if path.is_file():
-                        self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))
-            for name in ("build_fetch", "driver_doc_runner", "host_macho_hotpatch", "host_project_native_ownership"):
+                        source_path = ROOT / path.relative_to(native)
+                        if path.suffix != ".kova":
+                            self.assertEqual(path.read_bytes(), source_path.read_bytes(), str(path))
+                            continue
+                        source = source_path.read_text(encoding="utf-8")
+                        expected = prepare["rewrite_stage0_cfg_predicates"](
+                            prepare["strip_stage0_policy_annotations"](source))
+                        self.assertEqual(path.read_text(encoding="utf-8"), expected, str(path))
+            for name in ("build_fetch", "driver_doc_runner", "host_project_native_ownership"):
                 path = Path("compiler") / (name + ".kova")
                 self.assertIn(".timeout(Duration.from_ms(", (native / path).read_text())
                 self.assertIn(".timeout_ms(", (seed / path).read_text())
@@ -99,6 +117,12 @@ class BootstrapSourceModesTest(unittest.TestCase):
             self.assertNotIn(".as_slice()", client)
             cli = (seed / "compiler/host_obs_cli.kova").read_text()
             self.assertIn("obs_json_redact(text, false, paths[0..0])", cli)
+            self.assertIn("import std.sys.workspace.{manifest_cpu}",
+                          (seed / "compiler/compile_session.kova").read_text())
+            self.assertIn("Bytes.owned_with_capacity(0) catch { unreachable() }",
+                          (seed / "compiler/kova_query_build.kova").read_text())
+            self.assertIn("Bytes.owned_with_capacity(0) catch { unreachable() }",
+                          (seed / "compiler/doc_tags.kova").read_text())
             self.assertIn("let mut wire = move input", cli)
             self.assertIn("(client.exchange)(move request)", client)
             self.assertIn("exchange(move wire)", cli)

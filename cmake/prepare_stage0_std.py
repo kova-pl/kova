@@ -125,6 +125,7 @@ SEED_MANIFEST_NAMES = {
     "DomainDocument": "ModKovaManifest",
     "DomainLint": "ManifestLint",
     "domain_manifest_new": "manifest_new",
+    "domain_manifest_cpu": "manifest_cpu",
     "domain_dependency_release": "manifest_dependency_destroy",
     "domain_manifest_release": "build_manifest_destroy",
     "domain_workspace_release": "workspace_manifest_destroy",
@@ -263,8 +264,12 @@ def seed_compiler_source(name, text):
         constructor = {
             "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
             "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
+            "doc_tags.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
             "host_debug_format.kova": 'Bytes.create() catch { return Err("cannot write " + path) }',
             "obs_server.kova": "Bytes.create() catch { return None }",
+            "kpgo_export.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
+            "kpgo_ir.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
+            "sema_json.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
             "table_derive_json.kova": "Bytes.create() catch error { return Err(JsonTableError.Storage(error)) }",
             "wasm32_direct_emitter.kova": "try Bytes.create()",
             "lkp_to_pir.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
@@ -276,6 +281,7 @@ def seed_compiler_source(name, text):
             'host_hotpatch_uds.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'dev_hotpatch_diff.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'kova_obs_sidecar.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'kova_query_build.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'kova_query_dag.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'kova_query_graph.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
         }[name]
