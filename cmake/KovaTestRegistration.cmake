@@ -355,11 +355,6 @@ if(KEEL_PREBUILT_STAGE1_COMPILER AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     list(APPEND _keel_native_test_runtime_env "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>")
 endif()
 
-add_test(NAME kova_eq_cmp_hash_laws
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2060/laws.py" "${_keel_public_exe}")
-set_tests_properties(kova_eq_cmp_hash_laws PROPERTIES TIMEOUT 180
-    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}")
-
 add_test(NAME kova_rt_core_replay_conformance
     COMMAND "${_keel_public_exe}" run --release
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p0_dst_shrink.kova")
@@ -515,28 +510,6 @@ endforeach()
 set(_keel_library_conformance_env "KEEL_FRONTEND_CACHE=0;KEEL_CGU_CACHE=0")
 list(APPEND _keel_library_conformance_env ${_keel_native_test_runtime_env})
 
-add_test(NAME kova_kov2091_positional_calls
-    COMMAND "${_keel_public_exe}" run --opt=0
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2091_positional_calls.kova")
-set_tests_properties(kova_kov2091_positional_calls PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 180)
-
-add_test(NAME kova_kov2091_positional_calls_cli
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2091_positional_calls.py")
-set_tests_properties(kova_kov2091_positional_calls_cli PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-    TIMEOUT 300)
-
-add_test(NAME kova_kov2093_call_roles
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2093_call_roles)
-set_tests_properties(kova_kov2093_call_roles PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 300)
-
 foreach(_fixture IN ITEMS
     rt_atomic_nosuspend
     rt_atomic_adapters
@@ -567,6 +540,45 @@ foreach(_fixture IN ITEMS
     set_tests_properties(kova_${_name} PROPERTIES TIMEOUT 120
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
+
+add_test(NAME kova_eq_cmp_hash_law_replay
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2060/test_laws.py")
+set_tests_properties(kova_eq_cmp_hash_law_replay PROPERTIES TIMEOUT 300
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}")
+
+add_test(NAME kova_kov2109_callable_permissions
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2109_callable_binding.Permissions)
+set_tests_properties(kova_kov2109_callable_permissions PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
+    TIMEOUT 360)
+
+add_test(NAME kova_eq_cmp_hash_laws
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2060/laws.py" "${_keel_public_exe}")
+set_tests_properties(kova_eq_cmp_hash_laws PROPERTIES TIMEOUT 180
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}")
+
+add_test(NAME kova_kov2091_positional_calls
+    COMMAND "${_keel_public_exe}" run --opt=0
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2091_positional_calls.kova")
+set_tests_properties(kova_kov2091_positional_calls PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov2091_positional_calls_cli
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2091_positional_calls.py")
+set_tests_properties(kova_kov2091_positional_calls_cli PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov2093_call_roles
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2093_call_roles)
+set_tests_properties(kova_kov2093_call_roles PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
 
 add_test(NAME kova_offline_package_identity_kov2024
     COMMAND "${Python3_EXECUTABLE}" -B

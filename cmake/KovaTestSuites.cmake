@@ -68,11 +68,6 @@ add_test(NAME kova_eq_cmp_hash_baseline COMMAND "${Python3_EXECUTABLE}"
 set_tests_properties(kova_eq_cmp_hash_baseline PROPERTIES TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 add_test(NAME kova_eq_cmp_hash_traits COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/kov2055/traits.py ${_keel_public_exe})
 set_tests_properties(kova_eq_cmp_hash_traits PROPERTIES TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
-add_test(NAME kova_eq_cmp_hash_law_replay
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2060/test_laws.py")
-set_tests_properties(kova_eq_cmp_hash_law_replay PROPERTIES TIMEOUT 300
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}")
-
 add_test(NAME kova_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
 # These intentional failures cannot publish a check snapshot.
@@ -1444,13 +1439,6 @@ set_tests_properties(kova_kov2107_closure_capture_env PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 180)
 
-add_test(NAME kova_kov2109_callable_permissions
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2109_callable_binding.Permissions)
-set_tests_properties(kova_kov2109_callable_permissions PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
-    TIMEOUT 360)
-
 set_property(TEST kova_kov1896_closure_capture_escape kova_kov2107_closure_capture_env
     kova_kov2108_closure_capture_auth kova_kov2109_callable_evaluation
     kova_kov2109_callable_permissions APPEND PROPERTY LABELS closure_capture)
@@ -1691,6 +1679,7 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov1797_1798_check_generics_test_dx
         kova_eq_cmp_hash_laws
         kova_eq_cmp_hash_law_replay
         kova_stage1_boundary_audit
