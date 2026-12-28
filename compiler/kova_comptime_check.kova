@@ -642,7 +642,126 @@ fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
     return enabled
 }
 
+// One inline table per rule in the consumer's [checks.rules]. Never look
+// for these grants in a dependency, an ancestor project or the caller's cwd.
+struct CcRulePin {
+    id: String,
+    package_name: String,
+    version: String,
+    source: String,
+    digest: String,
+    revision: String,
+    subdir: String,
+    facts: String,
+    scope: String,
+    budget: i64,
+    policy: String,
+}
+
+fn cc_parse_pin(line: String) -> Result[CcRulePin, String] {
+    let eq = cc_index_of(line, "=")
+    if eq <= 0 { return Err("expected rule ID and inline table") }
+    let id = cc_strip_quotes(str_slice(line, 0, eq))
+    let rhs = trim(str_slice(line, eq + 1, line.len()))
+    if id == "" || !starts_with(rhs, "{") || !ends_with(rhs, "}") {
+        return Err("invalid rule table for " + id)
+    }
+    let mut pin = CcRulePin {
+        id: id, package_name: "", version: "", source: "", digest: "", revision: "",
+        subdir: "", facts: "", scope: "", budget: 0, policy: "",
+    }
+    let fields = cc_split_top_level(str_slice(rhs, 1, rhs.len() - 1), ",")
+    let mut seen = Vec[String].new()
+    for i in 0..fields.len() {
+        let field = fields.index_get(i)
+        let pos = cc_index_of(field, "=")
+        if pos <= 0 { return Err("invalid field for " + id) }
+        let key = trim(str_slice(field, 0, pos))
+        if cc_vec_str_contains(mut seen, key) { return Err("duplicate field " + key) }
+        seen.push(key)
+        let raw = trim(str_slice(field, pos + 1, field.len()))
+        if key == "budget" {
+            if raw.len() > 6 { return Err("invalid rule budget") }
+            pin.budget = cc_parse_i64(raw)
+            if cc_fmt_i64(pin.budget) != raw { return Err("invalid rule budget") }
+            continue
+        }
+        let value = cc_strip_quotes(raw)
+        if raw != "\"" + value + "\"" || contains(value, "\"") { return Err("expected quoted " + key) }
+        if key == "package" { pin.package_name = value }
+        else if key == "version" { pin.version = value }
+        else if key == "source" { pin.source = value }
+        else if key == "digest" { pin.digest = value }
+        else if key == "revision" { pin.revision = value }
+        else if key == "subdir" { pin.subdir = value }
+        else if key == "facts" { pin.facts = value }
+        else if key == "scope" { pin.scope = value }
+        else if key == "policy" { pin.policy = value }
+        else { return Err("unknown rule field " + key) }
+    }
+    if pin.policy != "required" && pin.policy != "advisory" && pin.policy != "disabled" {
+        return Err("invalid policy for " + id)
+    }
+    if pin.scope != "project" || pin.facts != "v1" { return Err("unsupported scope or fact version for " + id) }
+    if pin.budget <= 0 || pin.budget > 200000 { return Err("invalid rule budget for " + id) }
+    if pin.package_name == "" || pin.version == "" || pin.source == "" || pin.digest == "" {
+        return Err("incomplete package pin for " + id)
+    }
+    return Ok(pin)
+}
+
+fn cc_load_pins(project: String, mut pins: Vec[CcRulePin]) -> String {
+    if project == "" { return "" }
+    let path = cc_join_path(project, "kova.toml")
+    if !scan_file_exists(path) { return "" }
+    let content = driver_tool_read(path) catch { return "cannot read project kova.toml" }
+    let mut active = false
+    let mut start: i64 = 0
+    for i in 0..(content.len() + 1) {
+        if i < content.len() && str_slice(content, i, i + 1) != "\n" { continue }
+        let line = cc_strip_toml_comment(str_slice(content, start, i))
+        start = i + 1
+        if line == "" { continue }
+        if starts_with(line, "[") {
+            active = line == "[checks.rules]"
+            continue
+        }
+        if !active { continue }
+        let pin = cc_parse_pin(line) catch err { return err }
+        for j in 0..pins.len() {
+            if pins.index_get(j).id == pin.id { return "duplicate rule " + pin.id }
+        }
+        pins.push(pin)
+    }
+    return ""
+}
+
+fn cc_pin_matches(db: QueryDb, desc: CcCheckerDesc, deps: DomainVec[LockedDependency], pin: CcRulePin) -> bool {
+    if desc.checker_id != pin.id { return false }
+    let Some(dep) = scan_owner(desc.span.file, deps) else { return false }
+    return db.pkgs.index_get(desc.pkg_id).pkg_name == "ki_" + dep.instance + "." + pin.package_name &&
+        dep.package == pin.package_name && dep.version == pin.version && dep.source == pin.source &&
+        dep.digest == pin.digest && dep.revision == pin.revision && dep.subdir == pin.subdir
+}
+
+fn cc_pin_failure(db: QueryDb, mut report: ComptimeCheckReport, id: String, reason: String, advisory: bool) {
+    cc_record_status(mut report, id, "NOT_CHECKED", reason, false)
+    if advisory { report.warn_count += 1 } else { report.error_count += 1 }
+    let pid = cc_first_user_pkg_id(db)
+    if pid >= 0 {
+        let he = db.pkg_hirs.index_get(pid)
+        let sp = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 }
+        let message = "[" + id + "] " + reason
+        if advisory { he.hir.diags.warn("E0298", sp, message) }
+        else { he.hir.diags.error("E0298", sp, message) }
+    }
+    let severity = if advisory { "warning" } else { "error" }
+    report.formatted_lines.push(severity + "[E0298] [" + id + "]: " + reason)
+}
+
 pub fn has_comptime_check_candidates(db: QueryDb, input_path: String) -> bool {
+    let mut pins = Vec[CcRulePin].new()
+    if cc_load_pins(scan_find_project_root(input_path), mut pins) != "" || pins.len() > 0 { return true }
     if cc_read_enabled_checks_from_toml(input_path).len() > 0 {
         return true
     }
@@ -3612,6 +3731,33 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
     let project = scan_find_project_root(input_path)
     let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
     let mut idx = cc_build_index(db)
+    let mut pins = Vec[CcRulePin].new()
+    let config_error = cc_load_pins(project, mut pins)
+    if config_error != "" {
+        cc_pin_failure(db, mut report, "checks.rules", config_error, false)
+        return report
+    }
+    // Resolve even when no checker was discovered. A missing required
+    // artifact must never become a successful empty check.
+    let mut selected = Vec[i64].new()
+    for pi in 0..pins.len() {
+        let pin = pins.index_get(pi)
+        let mut found: i64 = -1
+        if pin.policy != "disabled" {
+            for ki in 0..idx.checkers.len() {
+                if cc_pin_matches(db, idx.checkers.index_get(ki), deps, pin) {
+                    found = ki
+                    break
+                }
+            }
+            if found < 0 {
+                cc_pin_failure(db, mut report, pin.id, "missing rule artifact or locked package identity mismatch", pin.policy == "advisory")
+            }
+        } else {
+            cc_record_status(mut report, pin.id, "DISABLED", "disabled by project", true)
+        }
+        selected.push(found)
+    }
     if idx.checkers.len() == 0 && toml_enabled.len() == 0 {
         return report
     }
@@ -3676,22 +3822,41 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
         let desc = idx.checkers.index_get(ci)
         ci += 1
 
+        let mut advisory = false
+        let mut budget = desc.budget
         if cc_external_checker(db, desc, project, deps) {
-            cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "third-party rule requires a project pin", true)
-            continue
-        }
-        // G4: Skip unactivated checkers (no silent global pollution), recording visible NOT_CHECKED status.
-        if !cc_checker_is_activated(mut idx, desc, mut toml_enabled) {
+            let mut granted = false
+            let mut configured = false
+            for pi in 0..pins.len() {
+                let pin = pins.index_get(pi)
+                if pin.id == desc.checker_id { configured = true }
+                if selected.index_get(pi) != ci - 1 { continue }
+                granted = true
+                advisory = pin.policy == "advisory"
+                if pin.budget < budget { budget = pin.budget }
+            }
+            if !granted {
+                if !configured {
+                    cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "third-party rule requires a project pin", true)
+                }
+                continue
+            }
+        } else if !cc_checker_is_activated(mut idx, desc, mut toml_enabled) {
             cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "not activated by user annotation or kova.toml [checks]", true)
             continue
         }
 
         let he = db.pkg_hirs.index_get(desc.pkg_id)
         if !he.has_hir || desc.fn_def_id < 0 || desc.fn_def_id >= he.hir.funcs.len() {
-            cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "checker HIR body unavailable", true)
+            cc_pin_failure(db, mut report, desc.checker_id, "checker HIR body unavailable", advisory)
             continue
         }
         let f = he.hir.funcs.index_get(desc.fn_def_id)
+
+        if f.body_id == HIR_NONE || cc_i64(f.body_id) >= he.hir.bodies.len() {
+            cc_pin_failure(db, mut report, desc.checker_id, "checker HIR body unavailable", advisory)
+            continue
+        }
 
         // G2: Mandatory `@pure` + `@no_io` sandbox check.
         if !desc.has_pure || !desc.has_no_io {
@@ -3737,7 +3902,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
             continue
         }
 
-        let effective_budget = if env_budget > 0 && env_budget < desc.budget { env_budget } else { desc.budget }
+        let effective_budget = if env_budget > 0 && env_budget < budget { env_budget } else { budget }
         let mut vm = CcVm {
             checker_id: desc.checker_id,
             checker_pkg_id: desc.pkg_id,
@@ -3783,7 +3948,8 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
 
         let mut di: i64 = 0
         while di < vm.diags.len() {
-            let d = vm.diags.index_get(di)
+            let mut d = vm.diags.index_get(di)
+            if advisory { d.severity = 2 }
             if d.severity == 1 { report.error_count += 1 }
             else { report.warn_count += 1 }
             report.formatted_lines.push(cc_format_diag(d))
