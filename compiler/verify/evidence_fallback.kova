@@ -1,0 +1,60 @@
+// Shadow evaluation cannot authorize PIR guard or cleanup elision.
+package stage1.verify.evidence_fallback
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.fact_contract.{PrefixCleanupQuiescenceFact}
+
+pub struct EvidenceDepKey {
+    pub rule_version: String,
+    pub proof_digest: String,
+    pub code_digest: String,
+    pub target_id: String,
+}
+
+pub struct ShadowBaseline {
+    pub guard_kept: bool,
+    pub rejected: bool,
+    pub type_hash: String,
+    pub dispatch_sym: String,
+    pub cleanup: PrefixCleanupQuiescenceFact,
+}
+
+pub struct ShadowFallbackResult {
+    pub guard_kept: bool,
+    pub rejected: bool,
+    pub type_hash: String,
+    pub dispatch_sym: String,
+    pub cleanup: PrefixCleanupQuiescenceFact,
+    pub pco_elision_enabled: bool,
+    pub fallback_triggered: bool,
+    pub counterexample_isolated: bool,
+    pub reason: String,
+}
+
+pub fn verify_is_rule_revoked(version: String, revoked: DomainVec[String]) -> bool {
+    for rule in revoked {
+        if rule == version { return true }
+    }
+    return false
+}
+
+pub fn shadow_evaluate_evidence(base: ShadowBaseline, dep: EvidenceDepKey, expected: EvidenceDepKey,
+    revoked: DomainVec[String], solver_present: bool, cached_verdict: String,
+    forged_pass: bool, live_counterexample: bool) -> ShadowFallbackResult {
+    let reason = if live_counterexample { "counterexample_dominates_cached_pass" }
+        else if !solver_present { "missing_solver" }
+        else if dep.target_id == "" || dep.target_id != expected.target_id { "target_mismatch" }
+        else if dep.rule_version == "" || dep.rule_version != expected.rule_version ||
+            verify_is_rule_revoked(dep.rule_version, revoked) { "revoked_or_drifted_rule" }
+        else if dep.proof_digest == "" || dep.code_digest == "" ||
+            dep.code_digest != expected.code_digest || dep.proof_digest != expected.proof_digest { "stale_proof" }
+        else if forged_pass { "forged_success" }
+        else if cached_verdict != "PROVED" { "unproved" }
+        else { "" }
+    return ShadowFallbackResult {
+        guard_kept: live_counterexample || base.guard_kept, rejected: live_counterexample || base.rejected,
+        type_hash: base.type_hash, dispatch_sym: base.dispatch_sym, cleanup: base.cleanup,
+        pco_elision_enabled: false, fallback_triggered: reason != "",
+        counterexample_isolated: live_counterexample, reason: reason,
+    }
+}
