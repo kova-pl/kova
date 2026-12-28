@@ -1827,10 +1827,22 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
 }
 
 // Declarations may follow their uses. Validate names after collecting all traits.
-fn hir_validate_bound_members(hir: TypedHir, bounds: DomainVec[HirTypeParamBound]) -> void {
+fn hir_validate_bound_members(hir: TypedHir, bounds: DomainVec[HirTypeParamBound], impl_bounds: bool) -> void {
     for i in 0..bounds.len() {
         let b = bounds.index_get(i)
         if b.assoc_len == 0 { continue }
+        // The provider validates its private members. Their declarations
+        // arrive only when mono imports the provider's generic body.
+        if b.trait_id == HIR_NONE {
+            let owner = hir_i64(b.owner_fn_id)
+            let imported = if impl_bounds {
+                owner < hir.impls.len() && hir.impls.index_get(owner).is_imported
+            } else {
+                owner < hir.funcs.len() && hir.funcs.index_get(owner).is_imported
+            }
+            let name = hir.pool.sym_text(b.trait_sym)
+            if imported && name != hir_last_dot_segment(name) { continue }
+        }
         let names = DomainVec[String].with_capacity(4)
         defer names.destroy()
         hir_parse_csv_names(hir.attributes.get("$tr_assocs$" + hir_fmt_u32(b.trait_id)) ?? "", names)
@@ -1911,7 +1923,9 @@ fn hir_rebind_imported_private_bounds(hir: TypedHir) {
             let mut ti: i64 = 0
             while ti < hir.traits.len() {
                 let tr = hir.traits.index_get(ti)
-                if !tr.is_imported && hir.pool.sym_text(tr.name_sym) == hir_last_dot_segment(name) {
+                if !tr.is_imported && hir.pool.sym_text(tr.name_sym) == hir_last_dot_segment(name) &&
+                   (bound.assoc_len == 0 || name == hir.pool.sym_text(tr.name_sym) ||
+                    name == hir.module.pkg_name + "." + hir.pool.sym_text(tr.name_sym)) {
                     bound.trait_id = tr.def_id
                     let mut bounds_ref = hir.type_param_bounds
                     bounds_ref.index_set(bi, bound)
@@ -1930,7 +1944,9 @@ fn hir_rebind_imported_private_bounds(hir: TypedHir) {
             let mut ti: i64 = 0
             while ti < hir.traits.len() {
                 let tr = hir.traits.index_get(ti)
-                if !tr.is_imported && hir.pool.sym_text(tr.name_sym) == hir_last_dot_segment(name) {
+                if !tr.is_imported && hir.pool.sym_text(tr.name_sym) == hir_last_dot_segment(name) &&
+                   (bound.assoc_len == 0 || name == hir.pool.sym_text(tr.name_sym) ||
+                    name == hir.module.pkg_name + "." + hir.pool.sym_text(tr.name_sym)) {
                     bound.trait_id = tr.def_id
                     let mut ibounds_ref = hir.impl_type_param_bounds
                     ibounds_ref.index_set(ibi, bound)
@@ -3318,8 +3334,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         bound_index += 1
     }
 
-    hir_validate_bound_members(hir, hir.type_param_bounds)
-    hir_validate_bound_members(hir, hir.impl_type_param_bounds)
+    hir_validate_bound_members(hir, hir.type_param_bounds, false)
+    hir_validate_bound_members(hir, hir.impl_type_param_bounds, true)
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0
     while tci < pending_trait_impl_checks.len() {

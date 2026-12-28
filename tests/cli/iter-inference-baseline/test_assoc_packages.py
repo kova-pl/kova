@@ -77,3 +77,15 @@ fn main() {{}}
         error = self.invoke('build', main, 1, '-o', str(out))
         self.assertIn('E0202', error)
         self.assertIn('Element = bool', error)
+
+    def test_import_private_associated_bound(self):
+        provider = self.project / 'provider.kova'
+        private = PROVIDER.replace('pub trait Source', 'trait Source')
+        provider.write_text(private)
+        consumer = """import provider.{Token, probe}
+fn main() { let token = Token { value: 1 } }
+"""
+        self.check(consumer)
+        self.check(consumer.replace('fn main', 'trait Source { type Other }\nfn main'))
+        provider.write_text(private.replace('Element = X', 'Unknown = X'))
+        self.check(consumer, 'E0883')
