@@ -232,7 +232,7 @@ fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
     let mut escaped: Option[[]i64] = None
-    run_mut(v.as_slice(), |elem| {
+    run_mut(v.as_slice(), mut |elem| {
         escaped = Some(elem.items.as_slice())
     })
     v.clear()
@@ -250,7 +250,7 @@ fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
     let mut out = Vec[[]i64].new()
-    run_mut(v.as_slice(), |elem| {
+    run_mut(v.as_slice(), mut |elem| {
         out.push(elem.items.as_slice())
     })
     v.clear()
@@ -332,7 +332,7 @@ fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
     let mut escaped: Option[[]i64] = None
-    run_mut(v.as_slice(), |elem| {
+    run_mut(v.as_slice(), mut |elem| {
         stash(mut escaped, elem.items.as_slice())
     })
     v.clear()
@@ -351,7 +351,7 @@ fn main() {
     let dummy: [1]i64 = [0]
     let mut slots: [1][]i64 = [dummy[0..1]]
     let ms = slots.as_mut_slice()
-    let _ = v.view_at(0, move |elem| {
+    let _ = v.view_at(0, move mut |elem| {
         ms[0] = elem.items.as_slice()
         return 0
     })
@@ -370,8 +370,8 @@ fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
     let mut escaped: Option[[]i64] = None
-    run_mut(v.as_slice(), |elem| {
-        let mut inner = || {
+    run_mut(v.as_slice(), mut |elem| {
+        let mut inner = mut || {
             escaped = Some(elem.items.as_slice())
         }
         inner()
@@ -391,7 +391,7 @@ fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
     let mut escaped: Option[fn() -> i64] = None
-    run_mut(v.as_slice(), |elem| {
+    run_mut(v.as_slice(), mut |elem| {
         let inner = || -> i64 { elem.items.len() }
         let outer = move || -> i64 { inner() }
         escaped = Some(outer)
@@ -633,7 +633,7 @@ fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
     let mut escaped: Option[Vec[[]i64]] = None
-    run_mut(v.as_slice(), |elem| {
+    run_mut(v.as_slice(), mut |elem| {
         let mut r = Vec[[]i64].new()
         r.push(elem.items.as_slice())
         escaped = Some(move r)
@@ -801,7 +801,7 @@ fn call_mut(mut f: mut fn() -> void) { f() }
 fn bad_closure_push_outer() -> Vec[[]i64] {
     let arr: [2]i64 = [1, 2]
     let mut out = Vec[[]i64].new()
-    call_mut(|| { out.push(arr[0..2]) })
+    call_mut(mut || { out.push(arr[0..2]) })
     return move out
 }
 fn main() { let _ = bad_closure_push_outer() }
@@ -1050,7 +1050,7 @@ fn main() {
 fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
-    let _ = v.view_at(0, |elem| {
+    let _ = v.view_at(0, mut |elem| {
         v.push(make_bucket(2))
         return elem.id
     })
@@ -1065,7 +1065,7 @@ fn main() {
 fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
-    let _ = view_at(v.as_slice(), 0, |elem| {
+    let _ = view_at(v.as_slice(), 0, mut |elem| {
         v.reserve(64)
         return elem.id
     })
@@ -1243,7 +1243,7 @@ fn main() {
     let arr: [2]i64 = [1, 2]
     let outer_s = arr[0..2]
     let mut dst: Option[[]i64] = None
-    call_mut(|| { dst = Some(outer_s) })
+    call_mut(mut || { dst = Some(outer_s) })
     if let Some(s) = dst { assert_eq(s[0], 1) }
 }
 """,
@@ -1258,7 +1258,7 @@ fn main() {
     backing.push(7)
     let outer_s = backing.as_slice()
     let mut out = Vec[[]i64].new()
-    call_mut(|| { out.push(outer_s) })
+    call_mut(mut || { out.push(outer_s) })
     assert_eq(out.index_get(0)[0], 7)
 }
 """,
@@ -1269,7 +1269,7 @@ fn main() {
 fn call_mut(mut cb: mut fn() -> void) { cb() }
 fn stash_outer(outer_s: []i64) -> i64 {
     let mut dst: Option[[]i64] = None
-    call_mut(|| { dst = Some(outer_s) })
+    call_mut(mut || { dst = Some(outer_s) })
     return if let Some(s) = dst { s[0] } else { 0 }
 }
 fn main() {
@@ -1393,7 +1393,7 @@ fn main() {
     let outer_arr: [2]i64 = [10, 20]
     let outer_s = outer_arr[0..2]
     let mut escaped: Option[Vec[[]i64]] = None
-    run_mut(|| {
+    run_mut(mut || {
         let mut r = Vec[[]i64].new()
         r.push(outer_s)
         let r2 = move r
