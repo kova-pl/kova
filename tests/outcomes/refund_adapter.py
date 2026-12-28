@@ -88,9 +88,29 @@ class Ledger(Service):
                           op=op, operation=operation))
 
     def events(self):
-        return [json.loads(row[0]) for row in self.db.execute("SELECT body FROM events ORDER BY version")]
+        events = []
+        rows = self.db.execute("SELECT key, version, body FROM events ORDER BY version")
+        for revision, (key, version, body) in enumerate(rows, 1):
+            if not isinstance(body, str):
+                raise ValueError("InvalidEventBody")
+            event = json.loads(body)
+            if (decode(event) or version != revision or event["version"] != version
+                    or event["key"] != key):
+                raise ValueError("EventIdentityMismatch")
+            events.append(event)
+        return events
 
     def audit(self):
+        return self.audited_prefix()[1]
+
+    def audited_prefix(self):
+        if not self.db.in_transaction:
+            with self.db:
+                self.db.execute("BEGIN")
+                return self._audit_snapshot()
+        return self._audit_snapshot()
+
+    def _audit_snapshot(self):
         events = self.events()
         rows = self.domain.replay(events)
         entries = list(self.db.execute("SELECT key, version, delta FROM ledger ORDER BY version"))
@@ -107,7 +127,7 @@ class Ledger(Service):
                     or not 0 <= credit <= paid
                     or row != [event["kind"], "Paid", str(paid - credit), str(version)]):
                 raise ValueError("LedgerMismatch")
-        return paid - credit
+        return events, paid - credit
 
     def append(self, item):
         if error := decode(item):
@@ -136,12 +156,14 @@ class Ledger(Service):
             return
         if op == "read":
             # A generic successful read is insufficient. Require the exact transaction.
-            if item["key"] == key and item in self.events():
-                try:
-                    self.audit()
-                except ValueError:
-                    peer.sendall(b"rejected")
-                    return
+            try:
+                events, _ = self.audited_prefix()
+            except json.JSONDecodeError:
+                raise
+            except ValueError:
+                peer.sendall(b"rejected")
+                return
+            if item["key"] == key and item in events:
                 peer.sendall(b"committed")
             return
         if op != "write" or key != item["key"]:

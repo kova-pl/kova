@@ -10,6 +10,7 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
+from operations import CommitError
 from refund_adapter import CommitUnknown, Domain, Err, Ledger, Ok, Refunds
 
 TESTS = Path(__file__).resolve().parents[1]
@@ -107,6 +108,16 @@ class Loopback(unittest.TestCase):
         client.pending.execute("""CREATE TRIGGER keep_pending BEFORE DELETE ON pending
                                   BEGIN SELECT RAISE(ABORT, 'busy'); END""")
         self.assert_pending(client, "IntegrityError")
+
+    def test_reconciliation_checks_event_columns(self):
+        for change in ("key = 'tx-other'", "version = 4"):
+            with self.subTest(change=change):
+                client = self.pending_client()
+                with client.service.db as db:
+                    db.execute(f"UPDATE events SET {change} WHERE version = 2")
+                with self.assertRaisesRegex(ValueError, "EventIdentityMismatch"):
+                    client.service.audit()
+                self.assert_pending(client, CommitError.REJECTED)
 
     def test_schedules(self):
         for case in PACK["cases"]:
