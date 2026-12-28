@@ -1276,6 +1276,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     }
     let external = DomainMap[String, bool].with_capacity(8)
     defer external.destroy()
+    let trusted_files = DomainMap[u32, bool].with_capacity(64)
+    defer trusted_files.destroy()
     let experimental = DomainMap[String, String].with_capacity(8)
     defer experimental.destroy()
     let mut entry_pkg_name = ""
@@ -1343,7 +1345,9 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         if !vec_contains_u32(drec.file_ids, fid) { drec.file_ids.push(fid) }
 
         let cur_is_trusted = owner.is_none() && qbuild_is_trusted_source(cur_path, content, reference, trusted_dirs, std_env_dirs)
-        if !cur_is_trusted {
+        if cur_is_trusted {
+            let _ = trusted_files.insert(fid, true)
+        } else {
             let _ = external.insert(pname, true)
             let mut forbidden_import = false
             for spec in hdr.imports {
@@ -1599,6 +1603,16 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                         bindings = bindings + "!" + provider + "=" + name + "\n"
                     }
                 }
+            }
+            // A white-box harness can share a package with compiler sources.
+            // Preserve file access without granting verified provider status.
+            let mut files = db.files
+            for fid in dp.file_ids {
+                if !trusted_files.contains(fid) { continue }
+                let mut file = files.index_get(qdb_i64(fid))
+                file.resolved_imports = file.resolved_imports + "#source=file\n"
+                file.content_hash = qdb_fnv_mix_str(file.content_hash, "#source=file\n")
+                files.index_set(qdb_i64(fid), file)
             }
         } else { bindings = bindings + "#source=verified\n" }
         scan_bind_files(db, dp.file_ids, dp.pkg_name, bindings)

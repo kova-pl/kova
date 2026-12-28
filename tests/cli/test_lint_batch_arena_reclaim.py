@@ -88,7 +88,9 @@ class LintBatchArenaReclaimTests(CliTest):
         )
         stdout = proc.stdout.decode("utf-8").replace("\r\n", "\n")
         stderr = proc.stderr.decode("utf-8").replace("\r\n", "\n")
-        tail = "\n".join((stdout + "\n" + stderr).splitlines()[-80:])
+        lines = (stdout + "\n" + stderr).splitlines()
+        errors = [line for line in lines if re.search(r"\[E\d+\]|error:", line)]
+        tail = "\n".join((errors or lines)[-80:])
         self.assertEqual(proc.returncode, status, tail)
         return stdout, stderr
 
