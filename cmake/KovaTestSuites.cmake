@@ -1810,6 +1810,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2009_2011_derived_views_suspend
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
+        kova_kov1910_semantic_diff_caller_impact
+        kova_kov2030_obs_business_trace_isolation
+        kova_kov2038_numeric_trap_obs_degradation
+        kova_kov1907_concurrent_retry_shrink
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
