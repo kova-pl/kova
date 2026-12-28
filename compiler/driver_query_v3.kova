@@ -2801,6 +2801,82 @@ fn qv3_format_text(query_text: String, matches: []Qv3MatchResult) -> String {
 
 // ── Public Entrypoint 1: Live TypedHir Query Over Source File / Project ───────
 
+fn qv3_load_live(db: QueryDb, target_path: String, compiler_exe: String) -> Result[u32, String] {
+    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    let bundle = if !str_eq(sysroot_override, "") {
+        sysroot_override
+    } else {
+        sysroot_find_existing_bundle(compiler_exe)
+    }
+    if !str_eq(bundle, "") && scan_file_exists(bundle) {
+        match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
+    }
+
+    let entry_pid = scan_load_package_graph_into_db(db, target_path, compiler_exe, driver_tool_read) catch err_msg {
+        return Err(err_msg)
+    }
+    let _ok = db.query_pkg_hir(entry_pid)
+    return Ok(entry_pid)
+}
+
+// Lint consumes live impls separately from type checking. Never add a warning
+// to the HIR diagnostic bag or mutate the operator selection tables.
+pub fn comparison_lint_snapshot(path: String, compiler_exe: String) -> Result[String, String] {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let pid = qv3_load_live(db, path, compiler_exe)?
+    let entry = db.pkg_hirs.index_get(qdb_i64(pid))
+    if !entry.has_hir { return Ok("{}") }
+    let hir = entry.hir
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.begin_field_array("lints")
+    for im in hir.impls {
+        let name = comparison_trait(hir, im)
+        if (name != "Hash" && name != "Ord") || !comparison_derived(hir, im) || im.method_len == 0 { continue }
+        let Some(span) = hir.resolve_synthetic_origin(im.span) else { continue }
+        let mut equality = ""
+        for other in hir.impls {
+            if other.target_type_id != im.target_type_id { continue }
+            let eq = comparison_trait(hir, other)
+            if (eq == "PartialEq" || eq == "Eq") && !comparison_derived(hir, other) {
+                equality = eq
+                if eq == "PartialEq" { break }
+            }
+        }
+        if equality == "" { continue }
+        let file = qv3_span_file(db, span)
+        let source = driver_tool_read(file) catch { continue }
+        // Reflection tokens may already be retired. Lint offsets are byte offsets.
+        let mut offset: i64 = 0
+        let mut line: i64 = 1
+        while line < qv3_span_line(span) && offset < str_len(source) {
+            if str_at(source, offset) == 10 { line += 1 }
+            offset += 1
+        }
+        let col = builtin.to[i64](span.col)
+        if col > 0 { offset += col - 1 }
+        b.begin_object()
+        b.field_str("file", file)
+        b.field_i64("end_line", line)
+        b.field_i64("end_col", col + 1)
+        b.field_i64("line", qv3_span_line(span))
+        b.field_i64("col", builtin.to[i64](span.col))
+        b.field_i64("offset", offset)
+        b.field_i64("length", 1)
+        b.field_str("code", "W1214")
+        b.field_str("severity", "warning")
+        b.field_str("message", hir.pool.canonical_type_key(im.target_type_id) + ": review manual " + equality +
+            " and derived " + name + " for consistency. Equal values must " +
+            (if name == "Hash" { "hash alike." } else { "compare equal." }))
+        b.end_object()
+    }
+    b.end_array()
+    b.end_object()
+    return Ok(b.finish())
+}
+
 fn qv3_run_file_queries(
     target_path: String,
     lookup_queries: []String,
@@ -2814,21 +2890,10 @@ fn qv3_run_file_queries(
 ) -> Result[String, String] {
     let ev = qv3_load_evidence(evidence_path)
     let db = QueryDb.new()
-    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
-    let bundle = if !str_eq(sysroot_override, "") {
-        sysroot_override
-    } else {
-        sysroot_find_existing_bundle(compiler_exe)
-    }
-    if !str_eq(bundle, "") && scan_file_exists(bundle) {
-        match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
-    }
-
-    let entry_pid = scan_load_package_graph_into_db(db, target_path, compiler_exe, driver_tool_read) catch err_msg {
+    let entry_pid = qv3_load_live(db, target_path, compiler_exe) catch err_msg {
         db.destroy()
         return Err(err_msg)
     }
-    let _ok = db.query_pkg_hir(entry_pid)
     let entry_digest = qv3_pkg_entry_digest(db, entry_pid)
 
     let mut out_text = ""
