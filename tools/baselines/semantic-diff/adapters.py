@@ -96,14 +96,41 @@ def collect_trace(root, kova, env, cases):
                 binary = Path(tmp) / (mode + name)
                 build = run([kova, 'build', source, flag, '-o', binary], root, env)
                 result = run([binary], root, env) if build['exit_code'] == 0 else None
+                if build['timeout']:
+                    status, reason = 'timeout', 'fixture build timed out'
+                elif build['exit_code'] is None:
+                    status, reason = 'error', 'fixture build did not complete'
+                elif build['exit_code'] != 0:
+                    status, reason = 'compile_error', 'fixture build failed'
+                else:
+                    status, reason = classify_trace_result(name, result)
                 for case in cases:
                     if 'trace:' + name in case['sources']:
                         rows.append({'case_id': case['id'], 'consumer': 'trace', 'mode': mode,
                                      'fixture': name, 'source_sha256': sha(source),
-                                     'status': 'executed' if result and result['exit_code'] is not None else 'error',
+                                     'status': status, 'reason': reason,
                                      'events': result['stdout'].splitlines() if result else [],
                                      'build': build, 'raw': result})
     return rows
+
+
+def classify_trace_result(name, result):
+    if result is None:
+        return 'error', 'fixture was not executed'
+    if result.get('timeout'):
+        return 'timeout', 'fixture execution timed out'
+    exit_code = result.get('exit_code')
+    if exit_code is None:
+        return 'error', 'fixture execution did not complete'
+    if name == 'trap':
+        if exit_code == 0:
+            return 'unexpected_success', 'isolated trap fixture exited successfully'
+        if 'KOV1894 isolated trap' not in result.get('stderr', ''):
+            return 'unexpected_outcome', 'isolated trap diagnostic was not observed'
+        return 'executed', None
+    if exit_code != 0:
+        return 'unexpected_exit', f'fixture exited {exit_code}'
+    return 'executed', None
 
 
 def collect_numeric(root, kova, env, cases, output):

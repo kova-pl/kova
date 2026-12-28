@@ -106,7 +106,8 @@ def collect(root, kova, z3, cases, args):
         differences.append(result)
     gaps = failures[:]
     for r in rows:
-        if (r.get('status') in ('unknown', 'unsupported', 'skipped_env', 'error', 'timeout', 'compile_error', 'nonzero_or_trap')
+        if (r.get('status') in ('unknown', 'unsupported', 'skipped_env', 'error', 'timeout', 'compile_error',
+                                'nonzero_or_trap', 'unexpected_exit', 'unexpected_success', 'unexpected_outcome')
                 or r.get('verdict') == 'SKIPPED' or r.get('observed', {}).get('kind') in ('unavailable', 'crash')):
             gaps.append({'case_id': r['case_id'], 'consumer': r['consumer'],
                          'status': r.get('status', r.get('verdict')), 'reason': r.get('reason') or (r.get('verdict', {}).get('reason', '') if isinstance(r.get('verdict'), dict) else '')})
