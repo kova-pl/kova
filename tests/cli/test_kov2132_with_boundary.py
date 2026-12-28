@@ -37,6 +37,28 @@ fn consumer() {{
         probe(compiler, root, name + "_live", start + release + read + end,
               "fn consumer", "E0712")
 
+    pair = header + """
+fn consumer(flag: bool) {
+    let a = ArenaMgr.create(ByteSize.b(4096))
+    let b = ArenaMgr.create(ByteSize.b(4096))
+"""
+    for kind, choice in (("branch", "if flag { a } else { b }"),
+                         ("arms", "match flag { true => a, false => b }")):
+        for retired in ("a", "b"):
+            probe(compiler, root, kind + retired, pair + f"""
+    let item = with (mem: {choice}) {{ new Item {{ value: 42 }} }}
+    {retired}.destroy()
+    assert_eq(item.value, 42)
+}}
+""", "fn consumer", "E0712")
+    probe(compiler, root, "temporary", pair + """
+    let item = with (mem: if flag { a } else { ArenaMgr.create(ByteSize.b(4096)) }) {
+        new Item { value: 42 }
+    }
+    assert_eq(item.value, 42)
+}
+""", "new Item", "E0712")
+
     probe(compiler, root, "escape", header + """
 fn leak() -> ref Item {
     let arena = ArenaMgr.create(ByteSize.b(4096))
