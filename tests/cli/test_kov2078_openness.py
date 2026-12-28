@@ -96,6 +96,15 @@ class Openness(unittest.TestCase):
         self.assertIn("requires @open or @closed", self.cli(*args, strict=True, ok=False))
         self.cli(*args)
 
+    def test_associated_type_annotations(self):
+        for ann in ("@open", "@closed", "@fake.open", "@closed(1)"):
+            for decl in (f"trait T {{ {ann} type Item }}",
+                         "trait T { type Item }\nstruct S {}\n"
+                         f"impl T for S {{ {ann} type Item = i64 }}"):
+                with self.subTest(decl=decl):
+                    self.source.write_text("package seed\n" + decl + "\n")
+                    self.assertIn("E0801", self.cli("check", self.source.name, ok=False))
+
     def test_derive(self):
         self.source.write_text("package seed\n@derive(Debug)\n@open\n"
                                "pub struct Label { pub value: i64 }\n")
