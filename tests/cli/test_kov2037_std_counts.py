@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -46,12 +47,27 @@ fn main() {{
         subprocess.run([KOVA, "run", "tests/fixtures/kov2037_std_counts.kova"],
                        cwd=ROOT, check=True, timeout=120)
 
+    @unittest.skipUnless(shutil.which("node") and shutil.which("wasm-ld"),
+                         "requires Node and wasm-ld")
+    def test_write_buf_wasm32(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wasm = Path(tmp) / "write_buf.wasm"
+            subprocess.run([KOVA, "build", "tests/fixtures/kov2037_write_buf.kova",
+                            "--target=wasm32-unknown-unknown", "--backend=llvm", "-o", wasm],
+                           cwd=ROOT, check=True, timeout=120)
+            subprocess.run(["node", "-e", """
+                const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+                const instance = new WebAssembly.Instance(mod, {});
+                process.exitCode = instance.exports.write_buf_case();
+            """, wasm], check=True, timeout=30)
+
     def test_targets(self):
         for target in ("wasm32-unknown-unknown", "i686-unknown-linux-gnu"):
             with self.subTest(target=target):
-                subprocess.run([KOVA, "check", "--target=" + target,
-                                "tests/fixtures/kov2037_target_counts.kova"],
-                               cwd=ROOT, check=True, timeout=120)
+                for fixture in ("kov2037_target_counts.kova", "kov2037_write_buf.kova"):
+                    subprocess.run([KOVA, "check", "--target=" + target,
+                                    ROOT / "tests/fixtures" / fixture],
+                                   cwd=ROOT, check=True, timeout=120)
 
 
 if __name__ == "__main__":
