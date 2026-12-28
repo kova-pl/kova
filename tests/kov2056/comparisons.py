@@ -126,6 +126,8 @@ fn main() { assert_ne(1i64, 2i64) }
             invoke("check")
             for op in ("==", "!="):
                 src.write_text(f"""package main
+@ensures(result >= 0 && result == n)
+fn checked(n: u64) -> u64 {{ return n }}
 fn same(a: String, b: String) -> bool {{ return a {op} b }}
 fn main() {{ let _ = same("a", "b") }}
 """, encoding="utf8")
