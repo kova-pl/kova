@@ -270,5 +270,16 @@ class TestMalformedReport(unittest.TestCase):
         self.assertNotIn('Traceback', result.stderr)
 
 
+class TestCTestRegistration(unittest.TestCase):
+    def test_live_compiler_and_timeout_are_registered(self):
+        text = (ROOT / 'cmake/KovaTestSuites.cmake').read_text(encoding='utf-8')
+        start = text.index('add_test(NAME kova_kov1916_semantic_diff')
+        end = text.index('\nadd_test(', start + 1)
+        block = text[start:end]
+        self.assertIn('KOVA_BIN=${_keel_public_exe}', block)
+        self.assertIn('TIMEOUT 300', block)
+        self.assertNotIn('TIMEOUT 60', block)
+
+
 if __name__ == '__main__':
     unittest.main()
