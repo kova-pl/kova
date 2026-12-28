@@ -1331,6 +1331,13 @@ set_tests_properties(kova_kov2080_pattern_coverage_unit_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 120)
 
+add_test(NAME kova_kov2062_comparison_run
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2062/parity.py"
+            "${_keel_public_exe}" run)
+set_tests_properties(kova_kov2062_comparison_run PROPERTIES
+    ENVIRONMENT "${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 add_test(NAME kova_kov1791_borrowed_match_drop
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
 set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
@@ -1703,6 +1710,8 @@ set_tests_properties(kova_kov1798_std_w0801 PROPERTIES
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov2062_comparison_check
+        kova_kov2062_comparison_run
         kova_comparison_reject
         kova_comparison_dispatch
         kova_stage1_boundary_audit
