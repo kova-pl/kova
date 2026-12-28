@@ -2581,8 +2581,16 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
             hir_record_effect_mono_call(hir, eid, callee_fid, cur_st.fn_def_id, targs, cb_susp_mask)
         } else if !in_generic && !had_arg_error && !has_error_targ {
             let kind_str = if is_method { "generic method `" } else { "generic function `" }
+            let mut hint = ""
+            for k in 0..targs.len() {
+                if targs.index_get(k) == HIR_NONE && k < hir_i64(f.type_param_len) {
+                    let tp = hir.extra_u32.index_get(hir_i64(f.type_param_start) + k)
+                    hint = " for `" + hir.pool.sym_text(hir.pool.type_row(tp).name_sym) + "`"
+                    break
+                }
+            }
             hir.diags.error("E0202", span,
-                "cannot infer type arguments for " + kind_str + callee_label + "`; specify explicit type arguments")
+                "cannot infer type arguments for " + kind_str + callee_label + "`; specify explicit type arguments" + hint)
         }
         return
     }
@@ -3328,6 +3336,97 @@ pub fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, caller_
     return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, actual_ty, trait_id, 0, active)
 }
 
+fn call_has_assoc_bounds(hir: TypedHir, ctx: HirResolveContext, fid: DefId) -> bool {
+    ensure_fn_bounds_indexed(hir, ctx)
+    let mut bi = ctx.bounds_by_fn_head.get(hir_i64(fid)) ?? -1
+    while bi >= 0 {
+        if hir.type_param_bounds.index_get(bi).assoc_len > 0 { return true }
+        bi = ctx.bounds_by_fn_next.index_get(bi)
+    }
+    return false
+}
+
+// Match the original callee pattern. A substituted parameter may already
+// refer to the caller and its index cannot be used to address callee slots.
+fn unify_assoc_input(hir: TypedHir, pattern: TypeId, actual: TypeId, targs: DomainVec[u32]) -> void {
+    let inferred = DomainVec[u32].with_capacity(targs.len())
+    defer inferred.destroy()
+    for i in 0..targs.len() { inferred.push(HIR_NONE) }
+    hir_unify_generic_param(hir, pattern, actual, inferred)
+    let mut slots = targs
+    for i in 0..slots.len() {
+        if slots.index_get(i) == HIR_NONE { slots.index_set(i, inferred.index_get(i)) }
+    }
+}
+
+// Run only after positional call resolution. A productive pass fills at
+// least one empty slot. No argument expression is evaluated a second time.
+fn infer_call_assoc_equalities(hir: TypedHir, ctx: HirResolveContext, caller: DefId, fid: DefId,
+                               targs: DomainVec[u32], span: AstSpan, final_pass: bool) -> bool {
+    ensure_fn_bounds_indexed(hir, ctx)
+    let first = ctx.bounds_by_fn_head.get(hir_i64(fid)) ?? -1
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut bi = first
+        while bi >= 0 {
+            let b = hir.type_param_bounds.index_get(bi)
+            bi = ctx.bounds_by_fn_next.index_get(bi)
+            if b.assoc_len == 0 || hir_i64(b.param_idx) >= targs.len() { continue }
+            let actual = targs.index_get(hir_i64(b.param_idx))
+            if hir.pool.is_error_or_unknown(actual) { continue }
+            for j in 0..hir_i64(b.assoc_len) {
+                let eq = hir.assoc_eqs.index_get(hir_i64(b.assoc_start) + j)
+                let row = hir.pool.type_row(eq.rhs)
+                let slot = if row.kind == HIR_TY_PARAM { hir_i64(row.first) } else { -1 }
+                let empty = slot >= 0 && slot < targs.len() && targs.index_get(slot) == HIR_NONE
+                if !empty && !final_pass { continue }
+                let active = DomainVec[u32].with_capacity(8)
+                defer active.destroy()
+                let mut origins = DomainVec[String].with_capacity(2)
+                defer origins.destroy()
+                let (count, ty) = resolve_unique_assoc(hir, ctx, caller, actual, b, eq.name_sym, targs, active, origins)
+                if count == 1 && empty && !hir.pool.is_error_or_unknown(ty) {
+                    let mut slots = targs
+                    slots.index_set(slot, ty)
+                    changed = true
+                    continue
+                }
+                if !final_pass { continue }
+                let name = hir.pool.sym_text(eq.name_sym)
+                let label = bound_trait_display_name(hir, b)
+                let target = hir.pool.canonical_type_key(actual)
+                if count > 1 {
+                    hir_sort_strings(origins)
+                    let mut sources = ""
+                    for k in 0..origins.len() {
+                        if k > 0 { sources = sources + ", " }
+                        sources = sources + origins.index_get(k)
+                    }
+                    hir.diags.error("E0721", span, "conflicting implementations of " + label + " for " +
+                        target + " (" + sources + "). Remove a conflicting implementation")
+                    return false
+                }
+                if count == -1 { continue }
+                if count != 1 {
+                    let code = if hir.pool.type_row(actual).kind == HIR_TY_PARAM { "E0913" } else { "E0210" }
+                    hir.diags.error(code, span, "no applicable implementation of " + label + " proving " + target + "." + name)
+                    return false
+                }
+                let expected = hir_subst_type_list(hir, eq.rhs, targs)
+                if !assoc_same_type(hir, expected, ty) {
+                    let origin = if origins.len() > 0 { origins.index_get(0) } else { hir.pool.canonical_type_key(ty) }
+                    let code = if hir.funcs.index_get(hir_i64(fid)).is_method { "E0210" } else { "E0202" }
+                    hir.diags.error(code, span, "expected " + label + "[" + name + " = " +
+                        hir.pool.canonical_type_key(expected) + "] for " + target + ", found " + origin)
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
 pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                            callee_fid: DefId, callee_name: String,
                            inferred_targs: DomainVec[u32], span: AstSpan) -> bool {
@@ -3702,11 +3801,14 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if infer_ctor || variable != HIR_NONE {
         hir_unify_generic_param(hir, mf.ret_type, expected, targs)
     }
+    let has_assocs = mf.is_generic && call_has_assoc_bounds(hir, ctx, method_fid)
     let mut ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
     if mf.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, targs)
+        if has_assocs { unify_assoc_input(hir, mf.ret_type, expected, targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, targs) }
         ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
     }
+    if has_assocs { let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, false) }
     let mut cflags: u16 = if mf.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
 
     let total_params = hir_i64(mf.param_len)
@@ -3767,7 +3869,13 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         let p_raw_before_unify = p_exp
         if mf.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
-            hir_unify_generic_param(hir, p_exp, aty, targs)
+            if has_assocs {
+                unify_assoc_input(hir, p_raw, aty, targs)
+                let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, false)
+                p_exp = p_raw
+            } else {
+                hir_unify_generic_param(hir, p_exp, aty, targs)
+            }
             ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
             p_exp = hir_subst_type_list(hir, p_exp, targs)
         }
@@ -3813,14 +3921,17 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     if mf.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, targs)
+        if has_assocs { unify_assoc_input(hir, mf.ret_type, expected, targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, targs) }
         ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
     }
 
-    if mf.is_generic && !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, method_fid, mname, targs, node.span) {
+    if mf.is_generic && ((has_assocs && !infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, true)) ||
+        !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, method_fid, mname, targs, node.span)) {
         return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
+    if has_assocs { ret_ty = hir_subst_type_list(hir, mf.ret_type, targs) }
     if mf.effects_of_param_mask != 0 {
         if cb_susp_mask != 0 {
             let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }
@@ -3934,11 +4045,14 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         inferred_targs.push(if it_i < expl_targs.len() { expl_targs.index_get(it_i) } else { HIR_NONE })
         it_i += 1
     }
+    let has_assocs = f.is_generic && call_has_assoc_bounds(hir, ctx, fid)
     if f.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, inferred_targs)
+        if has_assocs { unify_assoc_input(hir, f.ret_type, expected, inferred_targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, inferred_targs) }
         ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
     }
 
+    if has_assocs { let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, false) }
     let args_out = DomainVec[u32].with_capacity(a_len)
     defer args_out.destroy()
     let mut cb_susp_mask: u64 = 0
@@ -3950,6 +4064,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         let mut p_exp = if has_fixed_sig && ai < expected_arity {
             hir.params.index_get(hir_i64(f.param_start) + ai).type_id
         } else { HIR_NONE }
+        let p_raw = p_exp
         p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         let saved_allow_move_fn_ref = cur_st.allow_fn_ref_move_param
         let is_std_testing_det = str_eq(hir.pool.sym_text(f.link_sym),
@@ -3979,7 +4094,13 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         let p_raw_before_unify = p_exp
         if f.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
-            hir_unify_generic_param(hir, p_exp, aty, inferred_targs)
+            if has_assocs {
+                unify_assoc_input(hir, p_raw, aty, inferred_targs)
+                let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, false)
+                p_exp = p_raw
+            } else {
+                hir_unify_generic_param(hir, p_exp, aty, inferred_targs)
+            }
             ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
             p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         }
@@ -4027,14 +4148,17 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     if f.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, inferred_targs)
+        if has_assocs { unify_assoc_input(hir, f.ret_type, expected, inferred_targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, inferred_targs) }
         ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
     }
 
-    if f.is_generic && !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, fid, direct_name, inferred_targs, node.span) {
+    if f.is_generic && ((has_assocs && !infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, true)) ||
+        !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, fid, direct_name, inferred_targs, node.span)) {
         return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
+    if has_assocs { ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs) }
     if f.effects_of_param_mask != 0 {
         if cb_susp_mask != 0 {
             let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }
