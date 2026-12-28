@@ -2625,6 +2625,7 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
         }
         i += 1
     }
+    check_linear_transfer(hir, bs, val_e)
     check_closure_escape(hir, bs, val_e, span, "return")
 }
 
@@ -3094,6 +3095,7 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
 // A declared move also transfers non-unique non-Copy values (e.g. String).
 fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> BorrowState {
     let consume = call_arg_should_consume(hir, call, index, eid)
+    if consume { check_linear_transfer(hir, bs, eid) }
     bs = borrow_walk_expr(hir, bs, eid, consume, HIR_EFLAG_MOVE, consume && (call.flags & HIR_EFLAG_BUILTIN) == 0)
     if !consume || eid == HIR_NONE || (call.flags & HIR_EFLAG_BUILTIN) != 0 { return bs }
     let arg = hir.exprs.index_get(hir_i64(eid))
@@ -7089,6 +7091,31 @@ fn bs_record_pat_bindings_from_expr(hir: TypedHir, bs: BorrowState, pat_id: PatI
 
 // ── Statement & Block Borrow/Drop/TLS Checking ────────────────────────────────
 
+fn check_linear_environment(hir: TypedHir, cid: u32, span: AstSpan) -> void {
+    if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
+        let cl = hir.closures.index_get(hir_i64(cid))
+        for i in 0..hir_i64(cl.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(cl.capture_start) + i)
+            if cap.by_move && (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
+                hir.diags.error("E0709", span, "unconsumed linear capture `" + hir.pool.sym_text(cap.name_sym) + "`")
+            }
+        }
+    }
+}
+
+// The erased callable signature cannot promise that the receiver invokes it.
+fn check_linear_transfer(hir: TypedHir, bs: BorrowState, eid: ExprId) -> void {
+    if !is_once_fn_expr(hir, eid) { return }
+    let ids = DomainVec[u32].with_capacity(2)
+    defer ids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, eid, ids, 0)
+    let arg = hir.exprs.index_get(hir_i64(eid))
+    if arg.kind == HIR_EXPR_LOCAL {
+        push_unique_u32_b(ids, hir.locals.index_get(hir_i64(arg.data0)).closure_id)
+    }
+    for cid in ids { check_linear_environment(hir, cid, arg.span) }
+}
+
 fn emit_local_exit(hir: TypedHir, bs: BorrowState, lid: LocalId, span: AstSpan, is_err: bool) -> void {
     let loc = hir.locals.index_get(hir_i64(lid))
     let st = bs.get_own(lid)
@@ -7099,15 +7126,7 @@ fn emit_local_exit(hir: TypedHir, bs: BorrowState, lid: LocalId, span: AstSpan, 
     if loc.is_unique && (hir.pool.type_row(loc.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
         hir.diags.error("E0709", loc.span, "unconsumed linear resource `" + hir.pool.sym_text(loc.name_sym) + "`")
     }
-    if once && loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
-        let cl = hir.closures.index_get(hir_i64(loc.closure_id))
-        for i in 0..hir_i64(cl.capture_len) {
-            let cap = hir.captures.index_get(hir_i64(cl.capture_start) + i)
-            if cap.by_move && (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
-                hir.diags.error("E0709", loc.span, "unconsumed linear capture `" + hir.pool.sym_text(cap.name_sym) + "`")
-            }
-        }
-    }
+    if once { check_linear_environment(hir, loc.closure_id, loc.span) }
     if loc.is_unique || once {
         hir.drops.push(HirDropSite {
             body_id: bs.body_id,

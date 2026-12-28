@@ -161,6 +161,16 @@ class Cleanup(unittest.TestCase):
                 self.trace(TASK_IMPORTS + PROBE + CANCEL, flags, (12,), (12, 13))
 
 
+DEBT = """
+@unique
+@must_use("settle")
+struct Debt { id: i64 }
+impl Debt { fn settle(move self) { let Debt { id: id } = move self } }
+fn main() {
+    let d = Debt { id: 15 }
+"""
+
+
 class Diagnostics(unittest.TestCase):
     def reject(self, source, code, message):
         for flags in BACKENDS:
@@ -194,14 +204,14 @@ fn main() {
 """, "E0941", "once")
 
     def test_unsettled_linear_owner(self):
-        debt = """
-@unique
-@must_use("settle")
-struct Debt { id: i64 }
-impl Debt { fn settle(move self) { let Debt { id: id } = move self } }
-fn main() {
-    let d = Debt { id: 15 }
-"""
+        debt = DEBT
         self.reject(debt + "}\n", "E0709", "resource `d`")
         self.reject(debt + "    let job: once fn() = move || { d.settle() }\n}\n",
                     "E0709", "capture `d`")
+
+    def test_linear_transfer(self):
+        self.reject("fn ignore(move job: once fn()) {}\n" + DEBT + """
+    let job: once fn() = move || { d.settle() }
+    ignore(move job)
+}
+""", "E0709", "capture `d`")
