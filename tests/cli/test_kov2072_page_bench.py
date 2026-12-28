@@ -26,8 +26,16 @@ def check_ir(compiler):
     before, read = code.split("\n" + direct + ":", 1)
     zero_path = before.split("\n" + zero + ":", 1)[1]
     memset = re.search(r"@memset\(i64 ([^,]+), i32 0, i64 ([^)]+)\)", zero_path)
-    assert memset and code.count("@memset(") == 1, code
-    address, extent = memset.groups()
+    if memset:
+        assert code.count("@memset(") == 1, code
+        address, extent = memset.groups()
+    else:
+        imemset = re.search(r"@llvm\.memset\.p0\.i64\(ptr [^%]*?(%[\w.]+), i8 0, i64 ([^,]+), i1 false\)", zero_path)
+        assert imemset, code
+        ptr_reg, extent = imemset.groups()
+        p2i = re.search(r"(%[\w.]+) = ptrtoint ptr " + re.escape(ptr_reg) + r" to i64", code)
+        assert p2i, code
+        address = p2i.group(1)
     call = next(line for line in read.splitlines() if "@keel_osfs_read_fd(" in line)
     assert "i64 {}, i64 {})".format(address, extent) in call, call
     assert code.count("@keel_osfs_read_fd(") == 1

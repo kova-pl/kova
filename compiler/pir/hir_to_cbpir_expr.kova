@@ -2042,6 +2042,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                         unreach_hit = aval
                         break
                     }
+                    let mut stage_place = mut_receiver
                     if param_hir_ty != HIR_NONE {
                         let param_cb_ty = h2c_map_ty(ctx, param_hir_ty)
                         let ae_row = ctx.hir.exprs.index_get(hir_i64(ae_id))
@@ -2049,25 +2050,29 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                         let dr = h2c_maybe_coerce_dyn(mut ctx, pb, aval, src_cb_ty, param_cb_ty, e.span)?
                         aval = dr.0
                         pb = dr.1
-                        if param_scoped_mut && (ae_row.flags & HIR_EFLAG_MUT_ARG) == 0 {
-                            let pmut_ty = h2c_mut_arg_ptr_type(mut ctx, param_cb_ty)?
-                            aval = pb.emit_val(CBPIR_OP_ALLOCA, CBPIR_IF_AUX_A, pmut_ty, aval, 0, 0, e.span)
+                        if param_scoped_mut {
+                            if (ae_row.flags & HIR_EFLAG_MUT_ARG) == 0 {
+                                let pmut_ty = h2c_mut_arg_ptr_type(mut ctx, param_cb_ty)?
+                                aval = pb.emit_val(CBPIR_OP_ALLOCA, CBPIR_IF_AUX_A, pmut_ty, aval, 0, 0, e.span)
+                            } else {
+                                stage_place = true
+                            }
                         }
                     }
                     if stage {
-                        // Stage the place of mut self, not a copy of its value.
+                        // Stage the place of mut self and scoped mut arguments, not a copy of their value.
                         // Later arguments can exit early, so evaluate it once
                         // before arming cleanup for transferred operands.
                         let ty = pb.insts.index_get(h2c_i64(aval)).type_id
-                        let staged_ty = if mut_receiver { h2c_mut_arg_ptr_type(mut ctx, ty)? } else { ty }
-                        if mut_receiver {
+                        let staged_ty = if stage_place { h2c_mut_arg_ptr_type(mut ctx, ty)? } else { ty }
+                        if stage_place {
                             aval = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, staged_ty, aval, 1, 0, e.span)
                         }
                         let protect = ai + 1 < alen && h2c_owned_operand(ctx, param_hir_ty, param_move)
                         let tmp = h2c_stage_operand(mut ctx, pb, expr_id, wrap, ai, ai, protect, aval, staged_ty,
                             param_hir_ty, e.span, stmts, cleanups, flags)?
                         pb = tmp.1
-                        aval = if mut_receiver { pb.emit_val(CBPIR_OP_DEREF, 0, ty, tmp.0, 0, 0, e.span) } else { tmp.0 }
+                        aval = if stage_place { pb.emit_val(CBPIR_OP_DEREF, 0, ty, tmp.0, 0, 0, e.span) } else { tmp.0 }
                     }
                     arg_vals.push(aval)
                     ai += 1

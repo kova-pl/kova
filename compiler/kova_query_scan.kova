@@ -2828,6 +2828,34 @@ fn qscan_vec_str_or(items: Vec[String], idx: i64, fallback: String) -> String {
 }
 
 // return the entry package's `pkg_id`.
+fn scan_mark_verified_std_package(db: QueryDb, fids: DomainVec[u32], std_dir: String) -> void {
+    if fids.len() == 0 || std_dir == "" { return }
+    let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
+    let dist = host_executable_distribution(exe)
+    let mut reference = if dist != "" { dist } else { host_source_ancestor(exe) }
+    if reference == "" { reference = host_source_ancestor(host_path_join(host_root_path("."), "kova")) }
+    let root = unsafe { keel_rt_host_realpath(std_dir) }
+    if reference == "" || root == "" { return }
+    let prefix = scan_normalize_path(root) + "/"
+    for fid in fids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if scan_ends_with(file.path, ".bmeta") { return }
+        let path = scan_normalize_path(unsafe { keel_rt_host_realpath(file.path) })
+        if !scan_starts_with(path, prefix) { return }
+        let rel = str_slice(path, str_len(prefix), str_len(path))
+        let source = scan_path_join(scan_path_join(reference, "std"), rel)
+        if path != source && (!scan_file_exists(source) || unsafe { keel_read_file(source) } != file.content) {
+            return
+        }
+    }
+    let mut files = db.files
+    for fid in fids {
+        let mut ft = files.index_get(qdb_i64(fid))
+        ft.verified_source = true
+        files.index_set(qdb_i64(fid), ft)
+    }
+}
+
 pub fn scan_load_package_graph_into_db(
     db: QueryDb,
     target_input: String,
@@ -3082,6 +3110,9 @@ pub fn scan_load_package_graph_into_db(
                 }
             }
             ki += 1
+        }
+        if scan_starts_with(pname, "std.") {
+            scan_mark_verified_std_package(db, fids, roots.std_dir)
         }
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
@@ -3373,6 +3404,9 @@ pub fn scan_load_workspace_packages_into_db(
                 }
             }
             ki += 1
+        }
+        if scan_starts_with(pname, "std.") {
+            scan_mark_verified_std_package(db, fids, roots.std_dir)
         }
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)

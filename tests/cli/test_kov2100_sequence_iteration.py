@@ -270,7 +270,7 @@ fn save(mut out: {ty}, s: []i64) {{
     let mut it = iter[i64](v.as_slice())
     let Some(item) = it.next() else { return || { return 0 } }
     return || { return item[0] }
-}""", "E0712", "cannot return a borrowed", 5)
+}""", "E0712", "captures a borrowed slice", 5)
         self.reject("""fn bad() -> SliceMutIter[i64] {
     let mut v = Vec[i64].new()
     return iter_mut[i64](v.as_mut_slice())
