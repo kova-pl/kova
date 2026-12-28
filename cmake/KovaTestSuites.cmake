@@ -1686,8 +1686,42 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_comparison_dispatch
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2056/comparisons.py"
+            "${_keel_public_exe}" dispatch)
+set_tests_properties(kova_comparison_dispatch PROPERTIES TIMEOUT 240 ENVIRONMENT "${_keel_library_conformance_env}")
+
+add_test(NAME kova_comparison_lint_evidence
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2061/evidence.py"
+            "${_keel_public_exe}" lint)
+set_tests_properties(kova_comparison_lint_evidence PROPERTIES
+    TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
+
+add_test(NAME kova_kov2062_comparison_run
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2062/parity.py"
+            "${_keel_public_exe}" run)
+set_tests_properties(kova_kov2062_comparison_run PROPERTIES
+    ENVIRONMENT "${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov2144_copy_cost_cli
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/kov2144_copy_cost.py" "${_keel_public_exe}")
+set_tests_properties(kova_kov2144_copy_cost_cli PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov2144_copy_cost_cli
+        kova_kov2144_copy_cost_o0
+        kova_kov2144_copy_cost_o2
+        kova_kov2062_comparison_check
+        kova_kov2062_comparison_run
+        kova_comparison_query_evidence
+        kova_comparison_lint_evidence
+        kova_comparison_reject
+        kova_comparison_dispatch
         kova_stage1_boundary_audit
         kova_http_outbound
         kova_m22_zero_kir_build

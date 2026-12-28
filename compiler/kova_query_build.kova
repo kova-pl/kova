@@ -55,6 +55,7 @@ import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
+import driver_copy_cost.{driver_copy_cost_report}
 import driver_inspect_hir.{driver_inspect_hir_emit}
 import sema_json.{sema_json_emit_entry}
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
@@ -89,7 +90,7 @@ import std.mem.{ArenaMgr}
 import stage1.storage.command.{domain_command}
 import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
-import std.text.{contains, copy_string, ends_with, starts_with}
+import std.text.{parse_i64, contains, copy_string, ends_with, starts_with}
 import runtime_abi.{host_path_basename}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
@@ -4983,6 +4984,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 /// Never writes artifacts or modifies disk caches; preserves strict `body_facts_available: false`
 /// on semantic/syntax errors so broken programs honestly surface `["UNKNOWN"]`.
 pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result[String, String] {
+    return qbuild_hir_report(path, compiler_exe, "inspect", 0, 0)
+}
+
+pub fn qbuild_hir_report(path: String, compiler_exe: String, mode: String,
+                         threshold: i64, width: i64) -> Result[String, String] {
     let sess = compile_session_new("", "", "")
     let mut qdb_cfg = QueryDbConfig.default_config()
     qdb_cfg.max_ast_entries = 0
@@ -4993,6 +4999,7 @@ pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result
     let locked_dep_roots = DomainVec[String].new()
     defer locked_dep_roots.destroy()
     let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots) catch err_msg {
+        if mode != "inspect" { return Err(err_msg) }
         let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
             bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
@@ -5011,11 +5018,22 @@ pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result
     exec_opts.cache_dir = ""
     exec_opts.lazy_bpir = true
     let rep = execute_dag_incremental(db, exec_opts) catch err_msg {
+        if mode != "inspect" { return Err(err_msg) }
         let fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
             bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
         return Ok(fallback)
     }
     defer rep.destroy()
+    if mode != "inspect" {
+        if rep.total_errors > 0 { return Err("copy costs unavailable, check " + path) }
+        let mut limit = threshold
+        if limit < 0 {
+            let raw = env_get("KOVA_COPY_THRESHOLD_BYTES") ?? { "" }
+            limit = if raw == "" { hir_i64(qdb_cfg.target.max_copy_bytes) } else { parse_i64(raw) ?? { -1 } }
+            if limit < 0 { return Err("invalid KOVA_COPY_THRESHOLD_BYTES") }
+        }
+        return driver_copy_cost_report(db, graph.entry_pkg_id, path, mode, limit, width)
+    }
     return Ok(driver_inspect_hir_emit(db, graph.entry_pkg_id, path, rep.total_errors > 0, rep.diagnostics))
 }

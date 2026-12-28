@@ -547,6 +547,35 @@ foreach(_fixture IN ITEMS
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
 
+add_test(NAME kova_comparison_reject
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2056/comparisons.py"
+            "${_keel_public_exe}" reject)
+set_tests_properties(kova_comparison_reject PROPERTIES TIMEOUT 240 ENVIRONMENT "${_keel_library_conformance_env}")
+
+add_test(NAME kova_comparison_query_evidence
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2061/evidence.py"
+            "${_keel_public_exe}" query)
+set_tests_properties(kova_comparison_query_evidence PROPERTIES
+    TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
+
+add_test(NAME kova_kov2062_comparison_check
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2062/parity.py"
+            "${_keel_public_exe}" check)
+set_tests_properties(kova_kov2062_comparison_check PROPERTIES
+    ENVIRONMENT "${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+foreach(_opt IN ITEMS 0 2)
+    add_test(NAME kova_kov2144_copy_cost_o${_opt}
+        COMMAND "${_keel_public_exe}" run --backend=llvm --opt=${_opt}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2144_copy_cost.kova")
+    set_tests_properties(kova_kov2144_copy_cost_o${_opt} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+        PASS_REGULAR_EXPRESSION "snapshot=41 before=42 after=99"
+        TIMEOUT 180)
+endforeach()
+
 # Resolve rt.obs imports from the source tree in out-of-tree builds.
 set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"

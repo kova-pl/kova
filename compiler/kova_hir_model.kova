@@ -173,6 +173,10 @@ pub const HIR_EFLAG_BUILTIN: u16 = 256
 pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
 pub const HIR_EFLAG_TRAIT_METHOD: u16 = 1024
 pub const HIR_EFLAG_DYN_SYNC: u16 = 2048
+// Comparison method call or bootstrap binary awaiting a concrete type.
+pub const HIR_EFLAG_COMPARISON: u16 = 8192
+// Snapshot applies to non-array operands, including method calls.
+pub const HIR_EFLAG_COPY_SNAPSHOT: u16 = 4096
 pub const HIR_EFLAG_ARRAY_REPEAT: u16 = 4096
 pub const HIR_EFLAG_SLICE_LIT: u16 = 8192
 pub const HIR_EFLAG_SUBSLICE: u16 = 16384
@@ -587,6 +591,29 @@ pub struct HirContract {
 }
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
+
+// Imported summaries can omit coordinates. Keep the defining package
+// instead of reporting a misleading position in the consumer's file.
+pub fn hir_decl_location(pkg: String, span: AstSpan) -> String {
+    if span.line == 0 && span.tok_end == 0 { return pkg + " (source position unavailable)" }
+    let file = pkg + " file " + hir_fmt_i64(builtin.to[i64](span.file_id))
+    if span.line == 0 { return file + " token " + hir_fmt_u32(span.tok_start) }
+    return file + ":" + hir_fmt_u32(span.line) + ":" + hir_fmt_i64(builtin.to[i64](span.col))
+}
+
+pub fn hir_impl_location(hir: TypedHir, id: DefId) -> String {
+    let pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(id)) ?? hir.module.pkg_name
+    return hir_decl_location(pkg, hir.impls.index_get(hir_i64(id)).span)
+}
+
+pub fn comparison_declaration(hir: TypedHir, ty: TypeId) -> String {
+    let row = hir.pool.type_row(ty)
+    if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && hir_i64(row.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        return " (type declared at " + hir_decl_location(hir.pool.sym_text(td.pkg_sym), td.span) + ")"
+    }
+    return ""
+}
 
 pub struct HirDiag {
     pub code: String,
@@ -2258,6 +2285,15 @@ pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
         }
         if !matched { return true }
         ui += 1
+    }
+    return false
+}
+
+// Shared BORROW_LARGE exclusion for lowering and read-only cost reports.
+pub fn hir_has_writer_param(hir: TypedHir, f: HirFunc) -> bool {
+    for j in 0..hir_i64(f.param_len) {
+        let param = hir.params.index_get(hir_i64(f.param_start) + j)
+        if param.is_mut && (!param.is_move || param.is_self) { return true }
     }
     return false
 }
