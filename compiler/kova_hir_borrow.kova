@@ -1656,6 +1656,10 @@ fn hir_type_is_scalar_non_borrow_b(hir: TypedHir, tid: TypeId) -> bool {
 struct ReturnParamSources {
     body: HirBody,
     local_masks: DomainVec[i64],
+    // Shared across forks of this specialization: explicit returns inside
+    // initializers must survive even if the initialized value is discarded.
+    exits: DomainVec[i64],
+    weak_updates: bool,
     call_depth: i64,
     condition: LocalId,
     evidence: i64,
@@ -1756,6 +1760,8 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
         let mut mask: i64 = 0
+        let mut arm = sources
+        arm.weak_updates = true
         let mut mi: i64 = 0
         while mi < a_len {
             let pat_id = hir.extra_u32.index_get(a_start + mi * 3)
@@ -1771,7 +1777,7 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
                 pi += 1
             }
             plids.destroy()
-            let bm = expr_param_source_mask_b(hir, sources, hir.extra_u32.index_get(a_start + mi * 3 + 2), depth + 1)
+            let bm = expr_param_source_mask_b(hir, arm, hir.extra_u32.index_get(a_start + mi * 3 + 2), depth + 1)
             if bm < 0 { return -1 }
             mask = mask | bm
             mi += 1
@@ -1781,7 +1787,9 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
         let m0 = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
         if m0 < 0 { return -1 }
-        let m1 = expr_param_source_mask_b(hir, sources, e.data1, depth + 1)
+        let mut fallback = sources
+        fallback.weak_updates = true
+        let m1 = expr_param_source_mask_b(hir, fallback, e.data1, depth + 1)
         if m1 < 0 { return -1 }
         return m0 | m1
     }
@@ -1903,7 +1911,9 @@ fn block_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
                 lids.destroy()
             }
             if st.data3 != HIR_NONE {
-                let em = block_param_source_mask_b(hir, sources, st.data3, depth + 1)
+                let mut failure = sources
+                failure.weak_updates = true
+                let em = block_param_source_mask_b(hir, failure, st.data3, depth + 1)
                 if em < 0 { return -1 }
                 ret_mask = ret_mask | em
             }
@@ -1915,13 +1925,20 @@ fn block_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
                 let sl = hir_i64(lroot) - hir_i64(sources.body.local_start)
                 if sl >= 0 && sl < sources.local_masks.len() {
                     let mut lm = sources.local_masks
-                    lm.index_set(sl, sources.local_masks.index_get(sl) | rm)
+                    // Only a whole-local assignment on an isolated path kills
+                    // the previous definition. Field writes retain siblings.
+                    let replace = !sources.weak_updates && hir_i64(st.data0) == TOK_EQ &&
+                        hir.exprs.index_get(hir_i64(st.data1)).kind == HIR_EXPR_LOCAL
+                    let prior = if replace { 0 } else { sources.local_masks.index_get(sl) }
+                    lm.index_set(sl, prior | rm)
                 }
             }
         } else if st.kind == HIR_STMT_RETURN {
             if st.data0 != HIR_NONE {
                 let rm = expr_param_source_mask_b(hir, sources, st.data0, depth + 1)
                 if rm < 0 { return -1 }
+                let mut exits = sources.exits
+                exits.index_set(0, sources.exits.index_get(0) | rm)
                 return ret_mask | rm
             }
         } else if st.kind == HIR_STMT_EXPR {
@@ -1980,6 +1997,8 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
         let mut mask: i64 = 0
+        let mut arm = sources
+        arm.weak_updates = true
         let mut mi: i64 = 0
         while mi < a_len {
             let pat_id = hir.extra_u32.index_get(a_start + mi * 3)
@@ -1995,7 +2014,7 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
                 pi += 1
             }
             plids.destroy()
-            let bm = stmt_expr_returns_param_mask_b(hir, sources, hir.extra_u32.index_get(a_start + mi * 3 + 2), depth + 1)
+            let bm = stmt_expr_returns_param_mask_b(hir, arm, hir.extra_u32.index_get(a_start + mi * 3 + 2), depth + 1)
             if bm < 0 { return -1 }
             mask = mask | bm
             mi += 1
@@ -2040,8 +2059,15 @@ fn body_mask_b(hir: TypedHir, cfn: HirFunc, depth: i64, condition: LocalId, evid
         }
         pi += 1
     }
-    let sources = ReturnParamSources { body: body, local_masks: local_masks, call_depth: depth, condition: condition, evidence: evidence }
-    return block_param_source_mask_b(hir, sources, body.root_block, 0)
+    let exits = DomainVec[i64].with_capacity(1)
+    defer exits.destroy()
+    exits.push(0)
+    let sources = ReturnParamSources {
+        body: body, local_masks: local_masks, exits: exits, weak_updates: false,
+        call_depth: depth, condition: condition, evidence: evidence,
+    }
+    let mask = block_param_source_mask_b(hir, sources, body.root_block, 0)
+    return mask | exits.index_get(0)
 }
 
 fn opaque_sources_b(reason: i64) -> HirConditionalViewSources {
