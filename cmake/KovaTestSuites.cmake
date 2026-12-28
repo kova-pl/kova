@@ -1186,6 +1186,13 @@ set_tests_properties(kova_kov2068_storage_cli PROPERTIES
   ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
   TIMEOUT 180)
 
+add_test(NAME kova_kov2069_manager_slots_cli
+  COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2069_manager_slots.py "${_keel_public_exe}"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_kov2069_manager_slots_cli PROPERTIES
+  ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
+  TIMEOUT 180)
+
 add_test(NAME kova_kov2130_manager_cli
   COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2130_manager_authorization.py "${_keel_public_exe}"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1821,6 +1828,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2000_lifetime_flow_witness
         kova_kov2068_storage
         kova_kov2068_storage_cli
+        kova_kov2069_manager_slots
+        kova_kov2069_manager_slots_cli
         kova_kov2130_manager_authorization
         kova_kov2130_manager_cli
         kova_manager_resource_flow
