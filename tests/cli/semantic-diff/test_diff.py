@@ -60,6 +60,7 @@ class TestProofReachability(unittest.TestCase):
         self.assertEqual(compare.check_reachability({'d': '2', 'rhs': 'entered'}, conditions), 'reached')
         self.assertEqual(compare.check_reachability({'d': '0', 'rhs': 'entered'}, conditions), 'unreached')
         self.assertEqual(compare.check_reachability({'d': '2'}, conditions), 'unknown')
+        self.assertEqual(compare.check_reachability({'d': '2', 'rhs': 'skipped'}, conditions), 'unreached')
         self.assertEqual(compare.check_reachability({'rhs': 'short_circuit'}, conditions), 'unknown')
 
     def test_unknown_and_unreached(self):
@@ -138,6 +139,10 @@ class TestReportReplay(unittest.TestCase):
             run_diff.validate(report)
         report = copy.deepcopy(self.report)
         report['provenance']['compiler'].pop('sha256')
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        report = copy.deepcopy(self.report)
+        report['provenance']['inputs'] = {}
         with self.assertRaises(ValueError):
             run_diff.validate(report)
         report = copy.deepcopy(self.report)

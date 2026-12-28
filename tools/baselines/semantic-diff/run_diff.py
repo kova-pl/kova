@@ -95,13 +95,23 @@ def validate(report):
     prov = report['provenance']
     if not isinstance(prov, dict) or not all(prov.get(k) for k in ('commit', 'compiler', 'inputs', 'argv')):
         raise ValueError('missing provenance')
-    if len(prov['compiler'].get('sha256', '')) != 64 or not all(len(x) == 64 for x in prov['inputs'].values()):
-        raise ValueError('missing input or compiler hash')
+    def valid_hash(value):
+        return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+    if not isinstance(prov.get('compiler'), dict) or not valid_hash(prov['compiler'].get('sha256')):
+        raise ValueError('missing compiler hash')
+    if not isinstance(prov.get('inputs'), dict) or not {CATALOG, SCHEMA} <= prov['inputs'].keys():
+        raise ValueError('missing input hashes')
+    if not all(valid_hash(x) for x in prov['inputs'].values()):
+        raise ValueError('invalid input hash')
     if not all(isinstance(report[k], list) for k in ('observations', 'differences', 'gaps')):
         raise ValueError('invalid report arrays')
     ids = {c['id'] for c in report['cases']}
     if any(row.get('case_id') not in ids for row in report['observations'] + report['differences']):
         raise ValueError('unknown case identity')
+    if not isinstance(report['summary'], dict) or not isinstance(report['replay'], dict):
+        raise ValueError('invalid summary or replay')
+    if report['summary'].get('cases') != len(report['cases']) or report['summary'].get('observations') != len(report['observations']) or report['summary'].get('gaps') != len(report['gaps']):
+        raise ValueError('summary counts do not match report')
     expected = report['replay'].get('sha256')
     copy = dict(report)
     copy['replay'] = dict(report['replay'])
