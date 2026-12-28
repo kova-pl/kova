@@ -1654,18 +1654,15 @@ pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir
     return h2c_emit_remaining_drops(mut ctx, pb, val_id, hir_ty, out_insts, span, depth, HIR_NONE, false)
 }
 
+pub fn h2c_or_choice_sym(mut ctx: H2cCtx, pid: u32) -> Result[u32, String] {
+    return ctx.pool.intern_sym("$match_choice_" + hir_fmt_i64(hir_i64(pid)))
+}
+
 // Match the projection used by the normal recursive drop glue. Missing
 // patterns and wildcards retain the entire drop obligation.
 fn h2c_payload_pattern(ctx: H2cCtx, pid: u32, index: i64, name: u32) -> u32 {
     if pid == HIR_NONE { return HIR_NONE }
     let p = ctx.hir.pats.index_get(hir_i64(pid))
-    if p.kind == HIR_PAT_OR {
-        for i in 0..hir_i64(p.data1) {
-            let alt = ctx.hir.extra_u32.index_get(hir_i64(p.data0) + i)
-            let child = h2c_payload_pattern(ctx, alt, index, name)
-            if child != HIR_NONE { return child }
-        }
-    }
     if p.kind == HIR_PAT_STRUCT {
         for i in 0..builtin.to[i64](p.flags) {
             let at = hir_i64(p.data0) + i * 2
@@ -1696,6 +1693,27 @@ fn h2c_emit_remaining_drops(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hi
                            pat_id: u32, partial_struct: bool) -> Result[PodBuilder, String] {
     if pat_id != HIR_NONE {
         let pat = ctx.hir.pats.index_get(hir_i64(pat_id))
+        if pat.kind == HIR_PAT_OR {
+            let choice = h2c_or_choice_sym(mut ctx, pat_id)?
+            for i in 0..hir_i64(pat.data1) {
+                let alt = ctx.hir.extra_u32.index_get(hir_i64(pat.data0) + i)
+                let drops = DomainVec[u32].new()
+                defer drops.drop()
+                pb = h2c_emit_remaining_drops(mut ctx, pb, val_id, hir_ty, drops, span, depth, alt, partial_struct)?
+                if drops.len() == 0 { continue }
+                let blk = pb.reserve_block(0)
+                let start = h2c_u32(ctx.pool.extra_u32.len())
+                for j in 0..drops.len() { let _ = ctx.pool.push_extra(drops.index_get(j))? }
+                pb.patch_block(blk, CbpirBlock { insts_start: start, insts_len: h2c_u32(drops.len()),
+                    tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+                let c = ctx.pool.intern_const_scalar(builtin.to[u64](i + 1), CBPIR_CONST_INT, ctx.i64_tid)?
+                let v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, c, 0, 0, span)
+                let actual = pb.emit_val(CBPIR_OP_VAR, 0, ctx.i64_tid, choice, 0, 0, span)
+                let hit = pb.emit_val(CBPIR_OP_EQ, 0, ctx.bool_tid, actual, v, 0, span)
+                out_insts.push(pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, hit, blk, CBPIR_NONE, span))
+            }
+            return Ok(pb)
+        }
         if pat.kind == HIR_PAT_BIND && pat.data1 == 0 && pat.local_id != HIR_NONE { return Ok(pb) }
     }
     if depth > 16 || hir_ty == HIR_NONE ||
