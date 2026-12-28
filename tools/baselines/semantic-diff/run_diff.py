@@ -9,6 +9,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import copy
 
 import adapters
 import compare
@@ -127,6 +128,24 @@ def collect(root, kova, z3, cases, args):
     return report
 
 
+def build_catalogue(root, document):
+    mapped = {s for c in document['cases'] for s in c['sources']}
+    expanded = copy.deepcopy(document)
+    numeric_path = root / 'tests/cli/fixed-width-numeric-trap-matrix/oracle-v1.json'
+    numeric = json.loads(numeric_path.read_text(encoding='utf-8'))
+    for row in numeric['cases']:
+        source = 'numeric:' + row['id']
+        if source not in mapped:
+            expanded['cases'].append({'id': 'numeric.' + row['id'], 'sources': [source]})
+    e1_path = root / 'tools/fv_verify/e1_four_way_parity.py'
+    e1 = adapters.load_module('semantic_catalog_e1', e1_path)
+    for row in e1.build_e1_corpus():
+        source = 'e1:' + row.case_id
+        if source not in mapped:
+            expanded['cases'].append({'id': 'e1.' + row.case_id, 'sources': [source]})
+    return expanded
+
+
 def validate(report):
     keys = {'schema_version', 'provenance', 'cases', 'observations', 'differences', 'gaps', 'summary', 'replay'}
     if not isinstance(report, dict) or set(report) != keys or report['schema_version'] != 1:
@@ -201,19 +220,8 @@ def main(argv=None):
         errors = compare.validate_cases(document)
         if errors:
             raise ValueError('; '.join(errors))
-        if not args.case:
-            # Preserve every upstream numeric and E1 case, including unpaired rows.
-            mapped = {s for c in document['cases'] for s in c['sources']}
-            numeric = json.loads((root / 'tests/cli/fixed-width-numeric-trap-matrix/oracle-v1.json').read_text())
-            for row in numeric['cases']:
-                source = 'numeric:' + row['id']
-                if source not in mapped:
-                    document['cases'].append({'id': 'numeric.' + row['id'], 'sources': [source]})
-            e1 = adapters.load_module('semantic_catalog_e1', root / 'tools/fv_verify/e1_four_way_parity.py')
-            for row in e1.build_e1_corpus():
-                source = 'e1:' + row.case_id
-                if source not in mapped:
-                    document['cases'].append({'id': 'e1.' + row.case_id, 'sources': [source]})
+        # Dynamic IDs must remain selectable even when only one case is requested.
+        document = build_catalogue(root, document)
         cases = [c for c in document['cases'] if not args.case or c['id'] == args.case]
         if not cases:
             raise ValueError('unknown case')

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 TOOL = ROOT / 'tools/baselines/semantic-diff'
@@ -184,6 +185,39 @@ class TestReportReplay(unittest.TestCase):
         result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'), '--input-dir',
                                  str(self.output / 'broken'), '--validate-only'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
+
+
+class TestCaseSelection(unittest.TestCase):
+    def test_dynamic_ids_selectable_without_collection(self):
+        with tempfile.TemporaryDirectory(prefix='semantic-selection-') as tmp:
+            root = Path(tmp)
+            (root / 'tests/cli/semantic-diff').mkdir(parents=True)
+            (root / 'tests/cli/fixed-width-numeric-trap-matrix').mkdir(parents=True)
+            (root / 'tools/fv_verify').mkdir(parents=True)
+            (root / 'tests/cli/semantic-diff/cases-v1.json').write_text(json.dumps({
+                'schema_version': 1,
+                'cases': [{'id': 'mapped', 'sources': ['numeric:kept']}]}))
+            (root / 'tests/cli/fixed-width-numeric-trap-matrix/oracle-v1.json').write_text(json.dumps({
+                'cases': [{'id': 'i64_max_add_one_trap'}]}))
+            (root / 'tools/fv_verify/e1_four_way_parity.py').write_text(
+                'class Row:\n    case_id = "wd_i64_div_by_zero"\n'
+                'def build_e1_corpus():\n    return [Row()]\n')
+            output = root / 'out'
+            seen = {}
+            def fake_collect(repo, kova, z3, cases, argv):
+                seen['cases'] = cases
+                return {'schema_version': 1, 'provenance': {}, 'cases': cases,
+                        'observations': [{'case_id': cases[0]['id']}],
+                        'differences': [], 'gaps': [], 'summary': {},
+                        'replay': {}}
+            with mock.patch.object(run_diff, 'collect', side_effect=fake_collect), \
+                 mock.patch.object(run_diff, 'validate', return_value=None):
+                rc = run_diff.main(['--repo-root', str(root), '--kova', sys.executable,
+                                    '--case', 'numeric.i64_max_add_one_trap',
+                                    '--output-dir', str(output)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen['cases'], [{'id': 'numeric.i64_max_add_one_trap',
+                                          'sources': ['numeric:i64_max_add_one_trap']}])
 
 
 if __name__ == '__main__':
