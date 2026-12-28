@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ def source(name):
     return (FIXTURES / (name + ".kova")).read_text(encoding="utf-8")
 
 
-def invoke(program, *args, module=None):
+def invoke(program, *args, module=None, cancel_at_commit=False):
     with tempfile.TemporaryDirectory(prefix="kov2112-") as directory:
         path = Path(directory) / "main.kova"
         path.write_text(program, encoding="utf-8")
@@ -25,17 +26,28 @@ def invoke(program, *args, module=None):
             jobs = path.parent / "jobs"
             jobs.mkdir()
             (jobs / "jobs.kova").write_text(module, encoding="utf-8")
+        std = ROOT / "std"
+        if cancel_at_commit:
+            # Already-canceled submitters fail prepare. Cancel after reservation
+            # so the real scheduler commits and dispatches the discard entry.
+            std = shutil.copytree(std, path.parent / "std")
+            task = std / "task/task.kova"
+            code = task.read_text(encoding="utf-8")
+            commit = "unsafe { keel_vthread_spawn_permit_commit(permit, invoke, discard) }"
+            if code.count(commit) != 1:
+                raise AssertionError("expected one limiter commit")
+            task.write_text(code.replace(commit, "cancel_current()\n        " + commit), encoding="utf-8")
         return subprocess.run(
             [BIN, *args, path], cwd=directory, capture_output=True, text=True,
             timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
-                                  KOVA_STD_DIR=str(ROOT / "std")))
+                                  KOVA_STD_DIR=str(std)))
 
 
 class Worker(unittest.TestCase):
-    def trace(self, program, expected):
+    def trace(self, program, expected, **options):
         for level in ("-O0", "-O2"):
             with self.subTest(level=level):
-                result = invoke(program, "run", level, "--verify-llvm", "--sanitize=mem")
+                result = invoke(program, "run", level, "--verify-llvm", "--sanitize=mem", **options)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), expected)
 
@@ -94,6 +106,25 @@ fn main()""").replace("assert(scope.spawn(move f).is_ok())", "submit(scope, move
                 else:
                     self.trace(program + "    assert(result.is_ok()); assert(scope.join().is_ok())\n}\n",
                                ["exec", "drop 41"])
+
+    def test_limit_discard(self):
+        program = source("cancel").split("    let ready")[0].replace("TaskMgr,", "LimitMgr, TaskMgr,")
+        program += """
+    assert(scope.spawn(move || {
+        let lim = LimitMgr.new(TaskMgr.local(2), 1)
+        let mut t = Ticket { id: 40 }
+        let mut job: send mut fn() = move mut || { t.id += 1; println("exec") }
+        assert(lim.spawn(move job).is_ok())
+        assert_eq(lim.admitted_count(), 1)
+        println("accepted")
+        let inner = lim.inner()
+        inner.destroy()
+    }).is_ok())
+    let _ = scope.join()
+}
+"""
+        self.trace(program, ["accepted", "drop 40"], cancel_at_commit=True)
+        self.trace(program, ["accepted", "exec", "drop 41"])
 
     def test_dynamic_reentry(self):
         for level in ("-O0", "-O2"):

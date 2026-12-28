@@ -35,7 +35,7 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
 import stage1.pir.cbpir_format.{
-    CbpirBlock, CbpirType, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_WEAK_ODR,
+    CbpirBlock, CbpirType, CbpirField, CbpirFuncDecl, CBPIR_FN_EXTERN, CBPIR_OP_ADD, CBPIR_OP_SIZEOF, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_WEAK_ODR,
     CBPIR_BLKF_DEFERRED, CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP,
     CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_F32, CBPIR_CONST_F64,
     CBPIR_CONST_INT,
@@ -1666,6 +1666,99 @@ fn h2c_exclusive_owner(ctx: H2cCtx, lid: u32, ty: u32) -> u32 {
     return ctx.owner_layouts.index_get(hir_i64(lid))
 }
 
+// A never-invoked task still owns every moved slot, including nested
+// exclusive descriptors whose destructor is known only at the spawn site.
+fn h2c_drop_environment(mut ctx: H2cCtx, mut pb: PodBuilder, cid: u32, env: u32,
+                        drops: DomainVec[u32], span: AstSpan) -> Result[PodBuilder, String] {
+    let cl = ctx.hir.closures.index_get(hir_i64(cid))
+    let mut i = hir_i64(cl.capture_len)
+    while i > 0 {
+        i -= 1
+        let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + i)
+        if !cap.by_move { continue }
+        let nested = h2c_exclusive_owner(ctx, cap.local_id, cap.type_id)
+        let exclusive = hir_i64(nested) < ctx.hir.closures.len() &&
+            ctx.hir.closures.index_get(hir_i64(nested)).invoke_mode == HIR_INVOKE_EXCLUSIVE
+        if !exclusive && !h2c_has_drop_glue(ctx.hir, cap.type_id, 0) { continue }
+        let sym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
+        let slot = pb.emit_val(CBPIR_OP_FIELD, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i), sym, span)
+        if exclusive {
+            let ty = h2c_map_ty(ctx, ctx.hir.closures.index_get(hir_i64(nested)).env_struct_type_id)
+            let ptr = h2c_mut_arg_ptr_type(mut ctx, ty)?
+            let inner = pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr, slot, 1, 0, span)
+            pb = h2c_drop_environment(mut ctx, pb, nested, inner, drops, span)?
+        } else {
+            pb = h2c_emit_drop_insts(mut ctx, pb, slot, cap.type_id, drops, span, 0)?
+        }
+    }
+    return Ok(pb)
+}
+
+fn h2c_permit_extern(mut ctx: H2cCtx, name: String, ret: u32, param: u32) -> Result[u32, String] {
+    if let Some(id) = ctx.fn_by_name.get(name) {
+        if (ctx.pool.funcs.index_get(h2c_i64(id)).flags & CBPIR_FN_EXTERN) != 0 { return Ok(id) }
+    }
+    let sym = ctx.pool.intern_sym(name)?
+    let id = h2c_u32(ctx.pool.funcs.len())
+    ctx.pool.funcs.try_push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: ret,
+        params_start: param, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0,
+    }) catch { return Err("permit extern allocation failed") }
+    let _ = ctx.fn_by_name.insert(name, id)
+    return Ok(id)
+}
+
+pub fn h2c_limit_discard(mut ctx: H2cCtx, e: HirExpr, lifted: u32) -> Result[u32, String] {
+    let run = ctx.pool.funcs.index_get(h2c_i64(lifted))
+    let name = ctx.pool.sym_str(run.link_sym) + "$discard"
+    if let Some(existing) = ctx.fn_by_name.get(name) { return Ok(existing) }
+    let sym = ctx.pool.intern_sym(name)?
+    let arg = ctx.pool.intern_sym("$permit")?
+    let param = h2c_u32(ctx.pool.fields.len())
+    ctx.pool.fields.try_push(CbpirField {
+        name_sym: arg, type_id: ctx.i64_tid, align: 0, flags: 0,
+    }) catch { return Err("permit parameter allocation failed") }
+    let storage = h2c_permit_extern(mut ctx, "keel_vthread_spawn_permit_storage", ctx.i64_tid, param)?
+    let release = h2c_permit_extern(mut ctx, "free", ctx.void_tid, param)?
+    let fid = h2c_u32(ctx.pool.funcs.len())
+    ctx.pool.funcs.try_push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: ctx.void_tid,
+        params_start: param, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_WEAK_ODR, pod_index: CBPIR_NONE, effect_mask: 0,
+    }) catch { return Err("permit discard allocation failed") }
+    let _ = ctx.fn_by_name.insert(name, fid)
+    let mut pb = PodBuilder.create(fid)
+    defer pb.destroy()
+    let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
+    let drops = DomainVec[u32].with_capacity(4)
+    defer drops.drop()
+    let permit = pb.emit_val(CBPIR_OP_VAR, 0, ctx.i64_tid, arg, 0, 0, e.span)
+    let args = ctx.pool.push_extra(permit)?
+    // NativeTask stores the aligned environment address in its second word.
+    let raw = pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, ctx.i64_tid, args, 1, storage, e.span)
+    let word = pb.emit_val(CBPIR_OP_SIZEOF, 0, ctx.i64_tid, ctx.i64_tid, 0, 0, e.span)
+    let addr = pb.emit_val(CBPIR_OP_ADD, 0, ctx.i64_tid, raw, word, 0, e.span)
+    let ptr = h2c_mut_arg_ptr_type(mut ctx, ctx.i64_tid)?
+    let cell = pb.emit_val(CBPIR_OP_CAST, 0, ptr, addr, 0, 0, e.span)
+    let data = pb.emit_val(CBPIR_OP_DEREF, 0, ctx.i64_tid, cell, 0, 0, e.span)
+    let cl = ctx.hir.closures.index_get(hir_i64(e.data0))
+    let env_ty = h2c_mut_arg_ptr_type(mut ctx, h2c_map_ty(ctx, cl.env_struct_type_id))?
+    let env = pb.emit_val(CBPIR_OP_CAST, 0, env_ty, data, 0, 0, e.span)
+    pb = h2c_drop_environment(mut ctx, pb, e.data0, env, drops, e.span)?
+    let free_call = pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, ctx.void_tid, args, 1, release, e.span)
+    drops.push(free_call)
+    drops.push(pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, CBPIR_NONE, 0, 0, e.span))
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    for i in 0..drops.len() { let _ = ctx.pool.push_extra(drops.index_get(i))? }
+    pb.patch_block(bid, CbpirBlock {
+        insts_start: start, insts_len: h2c_u32(drops.len()), tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    h2c_commit_pod(mut ctx, pb, e.span)?
+    return Ok(fid)
+}
+
 pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                            hir_ty: u32, cb_ty: u32, span: AstSpan,
                            stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
@@ -1692,15 +1785,7 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
             let env_ty = h2c_map_ty(ctx, cl.env_struct_type_id)
             let ptr = h2c_mut_arg_ptr_type(mut ctx, env_ty)?
             let env = pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr, lval, 1, 0, span)
-            let mut i = hir_i64(cl.capture_len)
-            while i > 0 {
-                i -= 1
-                let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + i)
-                if !cap.by_move || !h2c_has_drop_glue(ctx.hir, cap.type_id, 0) { continue }
-                let sym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
-                let slot = pb.emit_val(CBPIR_OP_FIELD, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i), sym, span)
-                pb = h2c_emit_drop_insts(mut ctx, pb, slot, cap.type_id, drop_insts, span, 0)?
-            }
+            pb = h2c_drop_environment(mut ctx, pb, cid, env, drop_insts, span)?
         }
     } else {
         pb = h2c_emit_guarded_drop_insts(mut ctx, pb, lval, hir_ty, h2c_drop_field_key(lid, ""), true, true, drop_insts, span, stmt_insts)?
