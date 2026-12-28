@@ -8,7 +8,7 @@ Optional `experts` are specialized alternatives, not synonyms. `aliases` maps co
 
 ## Handoffs
 
-- R15: `byte_len` and `byte_slice` use bytes, `char_count` counts Unicode scalar values, and experimental `graphemes` segments user-perceived characters. String `as_bytes` is `target_only`, not a live ID. Runtime tracing belongs to 213 and migration to 219.
+- R15: `byte_len` and `byte_slice` use bytes, `scalars(text).count()` counts Unicode scalar values and is the preferred replacement for `char_count`. `graphemes(text)` uses Unicode 16.0.0 extended grapheme boundaries, and `utf16(text)` yields UTF-16 code units. String `as_bytes` is `target_only`, not a live ID. Runtime tracing belongs to 213 and migration to 219.
 - R16: `std.cmp` and `std.hash` contracts are distinct from experimental `std.derive` helpers. `legacy_keys` records existing container constraints without recommending them. `internal` is excluded from public suggestions. Trace and migration remain with 222 and 231.
 - R19: `positional_roles` gives existing examples of domain types, policy enums, request values and configuration structs. Calls remain positional; no named arguments. Consumer cost belongs to 263.
 - R20: `stage` separates collection traversal, adapters and terminals. Vec uses its traversal protocol, Slice uses the slice iterator factory, and Map and Set describe the hash containers, not invented methods on `Map` or a `Set` declaration. Further specialist coverage and examples belong to 268/273.

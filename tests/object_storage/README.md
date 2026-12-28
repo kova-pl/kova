@@ -6,6 +6,66 @@ RFC 0010 object/storage event replay for allocate, move, pin, commit/abort,
 unlock, and destructor ordering. Negative cases cover premature unlock, double
 drop, reuse while pinned, lost responsibility, wrong owner, and stale access.
 
+## KOV-1956 · SharedHandle release and PageGuard unpin separation
+
+`test_kov1956_shared_handle_page_guard.py` runs
+`kov1956_shared_handle_page_guard.kova` under the memory sanitizer and checks
+compiler negatives for accidental guard copies. The runtime fixture separates
+the last strong `SharedHandle` release from page unpinning: payload destruction
+happens exactly once, `close()` blocks weak resurrection while the control
+block remains observable, and read/write guard drops release only that pin.
+Dirty pages remain resident after the last guard exits, and unpin/eviction never
+returns the preallocated pool slab's `MemLedger` charge. It also covers stale
+page identity after eviction, the R25 Handle clone-versus-Guard move boundary,
+different-handle nested locking, and early close without double-drop.
+
+Set `KOVA_BIN` to the compiler and run
+`python -B tests/object_storage/test_kov1956_shared_handle_page_guard.py -v`, or
+CTest `-R '^kova_kov1956_shared_handle_page_guard$'`.
+
+## KOV-1958 · retained-storage reconciliation
+
+`test_kov1958_retained_storage.py` combines deterministic contract replay and
+negative cases with `kov1958_retained_storage.kova`, which runs real allocator
+operations under the memory sanitizer. The ledger partitions payload capacity
+into live, retired, reusable and unused bytes; reserved bytes equal payload
+capacity plus separate metadata and alignment overhead. Reserved is the total,
+not an additional quantity to add to its components.
+
+Every snapshot declares its backing, owner, accounting boundary and sampling
+point. Samples are taken after an operation completes; process-wide idle pool
+statistics are sampled at quiescence. The logical parent-token boundary excludes
+allocator overhead. Page reservations cover the prepaid slab, and arena chunk
+reservations include the chunk header. A retired object is classified first as
+pinned by a surviving lifetime lease, then as blocked by dirty state or other
+cleanup, and finally as reclaimable. Returned bytes are an upstream flow, not a
+current state: unpinning, eviction, and transfer alone do not return a slab.
+
+Evidence is labeled measured, derived, model or unknown. Layout overhead is
+derived from the target and allocator contract; modeled page-clock work is
+separate from real allocator observations. Arena reset, page reuse and a weak
+control block retain the same physical backing despite logical generation
+changes. Parent balances include child charges; the idle cache is an attribution
+of the same backing and must not be added to an inclusive root balance. A
+committed cross-domain transfer changes the owner without duplicating the
+backing or returning it upstream; a failed admission preserves its source.
+
+The observation projection maps retained bytes to reserved only when owner,
+generation, scope and sampling point agree. Requested and committed bytes stay
+separate, known-dead bytes remain a lower bound, and quiescence is an eligibility
+flag rather than a reclaimed byte count. Missing fields remain unknown, distinct
+from known zero. The fixture explicitly constructs an observation ledger; it is
+not automatic allocator telemetry.
+
+The `336` work contract checks scan, reclaim-count and reclaim-byte budgets and
+uses page size to derive reclaimed payload. Real `PagePool` exposes successful
+reclaim counts but not exact internal scan counts, so those counts are unknown;
+clock-model visits and algorithmic bounds are not presented as measurements.
+
+Run `python3 -B tests/object_storage/test_kov1958_retained_storage.py -v` with
+`KOVA_BIN` pointing to the compiler, or use CTest
+`-R '^kova_kov1958_retained_storage$'` after configuring the build.
+
 ## KOV-1959 · in-flight DMA cancel and late completion
 
 `test_kov1959_dma_transfer.py` has two layers:
