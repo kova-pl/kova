@@ -1688,8 +1688,16 @@ add_test(NAME kova_comparison_dispatch
             "${_keel_public_exe}" dispatch)
 set_tests_properties(kova_comparison_dispatch PROPERTIES TIMEOUT 240 ENVIRONMENT "${_keel_library_conformance_env}")
 
+add_test(NAME kova_comparison_lint_evidence
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2061/evidence.py"
+            "${_keel_public_exe}" lint)
+set_tests_properties(kova_comparison_lint_evidence PROPERTIES
+    TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_comparison_query_evidence
+        kova_comparison_lint_evidence
         kova_comparison_reject
         kova_comparison_dispatch
         kova_stage1_boundary_audit
