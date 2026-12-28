@@ -8,10 +8,6 @@ import kova_hir_model
 import kova_hir_resolve_exports
 import stage1.kova_hir_manager_authorization
 
-fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence) -> void {
-    manager_require_at(hir, span, operation, evidence, "", None)
-}
-
 fn manager_require_at(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence,
                       name: String, definition: Option[AstSpan]) -> void {
     let reason = manager_authorize(operation, evidence)
@@ -29,7 +25,6 @@ fn manager_require_at(hir: TypedHir, span: AstSpan, operation: u32, evidence: Ma
                d.span.tok_start == span.tok_start && d.span.tok_end == span.tok_end { return }
         }
     }
-    if name == "" { hir.diags.error("E0223", span, detail); return }
     let boundary = if reason == MANAGER_NEEDS_UNSAFE { "missing_protection" } else { "restricted_operation" }
     hir.diags.reject("E0223", span, boundary, name, definition, detail + ": " + name)
 }
@@ -52,7 +47,8 @@ pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bo
     let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
     if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() {
         if im.trait_sym != HIR_NONE && hir_last_dot_segment(hir.pool.sym_text(im.trait_sym)) == "MemManager" {
-            hir.diags.error("E0223", im.span, "missing manager trait identity")
+            hir.diags.reject("E0223", im.span, "restricted_operation", "MemManager",
+                Some(im.span), "missing manager trait identity")
         }
         return
     }
@@ -70,19 +66,21 @@ pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bo
         caller: "", entry: MANAGER_PROVIDER, escapes: false, local_unsafe: false,
     }
     if manager_authorize(MANAGER_PROVIDER, evidence) != MANAGER_ALLOWED {
-        manager_require(hir, im.span, MANAGER_PROVIDER, evidence)
+        manager_require_at(hir, im.span, MANAGER_PROVIDER, evidence, evidence.owner + ".MemManager", Some(im.span))
         return
     }
     let key = hir.pool.manager_impl_key(tid, im.target_type_id)
     if hir.pool.manager_impls.contains(key) {
         let _ = hir.pool.manager_impls.insert(key, HIR_NONE)
-        hir.diags.error("E0223", im.span, "ambiguous manager provider")
+        hir.diags.reject("E0223", im.span, "restricted_operation", evidence.owner + ".MemManager",
+                Some(im.span), "ambiguous manager provider")
         return
     }
     // Check every vtable slot, including the non-restricted operations.
     // A valid reset alone cannot attest to the other method definitions.
     if !manager_dispatch_complete(hir, im, tr, evidence.owner) {
-        hir.diags.error("E0223", im.span, "incomplete or ambiguous manager implementation")
+        hir.diags.reject("E0223", im.span, "restricted_operation", evidence.owner + ".MemManager",
+                Some(im.span), "incomplete or ambiguous manager implementation")
         return
     }
     let _ = hir.pool.manager_impls.insert(key, im.def_id)
@@ -119,12 +117,12 @@ pub fn check_manager_slot(hir: TypedHir, local_unsafe: bool, span: AstSpan, slot
     let tr = hir.traits.index_get(hir_i64(tm.trait_id))
     let origin = hir.trait_origin(tm.trait_id)
     let in_table = slot >= tr.method_start && slot < tr.method_start + tr.method_len && tm.has_self
-    manager_require(hir, span, MANAGER_RESET, ManagerEvidence {
+    manager_require_at(hir, span, MANAGER_RESET, ManagerEvidence {
         defining_package: origin, verified: hir.attributes.contains("#verified." + origin),
         owner_package: origin, owner: hir_last_dot_segment(hir.pool.sym_text(tr.name_sym)),
         caller: "", escapes: false, entry: if in_table { MANAGER_RESET } else { 0 },
         local_unsafe: local_unsafe,
-    })
+    }, hir_last_dot_segment(hir.pool.sym_text(tr.name_sym)) + ".reset", if tr.is_imported { None } else { Some(tm.span) })
 }
 
 fn manager_definition_entry(hir: TypedHir, fid: DefId, owner: String) -> u32 {
@@ -184,7 +182,7 @@ pub fn check_manager_function(hir: TypedHir, local_unsafe: bool, span: AstSpan, 
         pkg = hir.pool.sym_text(row.pkg_sym)
         if pkg != "std.mem" && origin != "std.mem" { return }
         // Other std.mem types (e.g. ScopeArena) have ordinary methods too.
-        if owner == "" { hir.diags.error("E0223", span, "missing storage owner"); return }
+        if owner == "" { hir.diags.reject("E0223", span, "restricted_operation", name, Some(f.span), "missing storage owner"); return }
         if name == "reset" && manager_storage_provider(owner) { op = MANAGER_RESET }
         if name == "free_slot" && owner == "PoolMgr" { op = MANAGER_FREE_SLOT }
         if name == "destroy" && manager_storage_provider(owner) { op = MANAGER_DESTROY }
@@ -195,11 +193,11 @@ pub fn check_manager_function(hir: TypedHir, local_unsafe: bool, span: AstSpan, 
         if name == "custom_mem_used" { op = MANAGER_BRIDGE_USED }
     }
     if op == 0 { return }
-    manager_require(hir, span, op, ManagerEvidence {
+    manager_require_at(hir, span, op, ManagerEvidence {
         defining_package: origin, verified: !f.is_extern && hir.attributes.contains("#verified." + origin),
         owner_package: pkg, owner: owner, caller: "", entry: manager_definition_entry(hir, fid, owner), escapes: escapes,
         local_unsafe: local_unsafe,
-    })
+    }, if owner == "" { name } else { owner + "." + name }, if f.is_imported { None } else { Some(f.span) })
 }
 
 fn reject_empty_storage_at(hir: TypedHir, span: AstSpan, op: u32, name: String, definition: Option[AstSpan]) -> void {

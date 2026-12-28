@@ -115,6 +115,23 @@ fn probe(dst: []mut u8) {
                 self.assertEqual(sites[1]["spread"]["location"]["line"], 8)
                 self.assertIn("..base", text)
 
+    def test_manager_operation_denials(self):
+        for receiver, operation in (("dyn MemManager", "MemManager.reset"), ("PoolMgr", "PoolMgr.reset")):
+            with self.subTest(receiver=receiver):
+                self.source.write_text("package app.main\nimport std.mem.{MemManager, PoolMgr}\n"
+                                       f"fn probe(m: {receiver}) -> void {{ m.reset() }}\n")
+                error, = [d for d in self.check() if d["code"] == "E0223"]
+                rejection, = [d for d in self.query("probe")["construction_rejections"] if d["code"] == "E0223"]
+                for d in (error, rejection):
+                    self.assertEqual(d["operation"], operation)
+                    self.assertEqual(d["reason"], "missing_protection")
+                at = error["definition"]
+                self.assertEqual(at, rejection["definition"]["location"])
+                lines = Path(at["file"]).read_text().splitlines()
+                self.assertIn("fn reset(", lines[at["line"] - 1])
+                self.assertIn(operation.split(".")[0], next(line for line in reversed(lines[:at["line"]])
+                                                            if line.startswith(("impl ", "pub trait "))))
+
     def test_trust_and_lint_independence(self):
         src = """package app.main
 import std.derive.{Default}
