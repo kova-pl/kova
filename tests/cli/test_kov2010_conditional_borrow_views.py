@@ -157,6 +157,20 @@ return match v { Ok(x) => x.bytes[0], Err(y) => y.bytes[0] }""", True,
                 self.check("let v = guarded(a, b, true)\nright[0] = 9\n" + READ, True,
                            extra="fn guarded(a: View, b: View, flag: bool) -> View {\n" + body + "\n}")
 
+    def test_loop_carried_owners(self):
+        for copies in ("v = x", "v = y\ny = x", "let z = x\nv = z"):
+            for flag in ("true", "false", "flag"):
+                with self.subTest(copies=copies, flag=flag):
+                    self.check(f"""let mut x = a
+let mut y = a
+let mut v = a
+for i in 0..3 {{
+    {copies}
+    x = choose(a, b, {flag})
+}}
+right[0] = 9
+{READ}""", flag != "true")
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {

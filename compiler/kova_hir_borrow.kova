@@ -48,6 +48,14 @@ struct LoopContext {
     break_own: DomainVec[u8],
 }
 
+struct LoopViewDef {
+    holder: LocalId,
+    rhs: ExprId,
+    issued: i64,
+    condition: LocalId,
+    evidence: i64,
+}
+
 struct BranchRange {
     condition: LocalId,
     evidence: i64,
@@ -59,6 +67,7 @@ struct BorrowState {
     condition: LocalId,
     evidence: i64,
     branches: DomainVec[BranchRange],
+    loop_views: DomainVec[LoopViewDef],
     target: HirTargetLayout,
     body_id: BodyId,
     local_start: u32,
@@ -223,6 +232,7 @@ impl BorrowState {
             cfg_loans: loans,
             condition: HIR_NONE,
             evidence: -1,
+            loop_views: DomainVec[LoopViewDef].with_capacity(0),
             branches: DomainVec[BranchRange].with_capacity(2),
             cfg_mut_loans: mut_loans,
             loan_link_holder: DomainVec[LocalId].with_capacity(8),
@@ -270,6 +280,7 @@ impl BorrowState {
         self.cfg_events.destroy()
         self.cfg_loans.destroy()
         self.branches.destroy()
+        self.loop_views.destroy()
         self.cfg_mut_loans.destroy()
         self.loan_link_holder.destroy()
         self.loan_link_owner.destroy()
@@ -2810,6 +2821,58 @@ fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: 
     while ei < esc_owners.len() {
         bs_add_loan_link(bs, holder_lid, esc_owners.index_get(ei))
         ei += 1
+    }
+}
+
+fn remember_loop_view_b(hir: TypedHir, bs: BorrowState, holder: LocalId, rhs: ExprId, issued: i64) -> void {
+    if bs.loop_depth == 0 && bs.loop_stack.len() == 0 { return }
+    let ty = hir.locals.index_get(hir_i64(holder)).type_id
+    if !hir_type_is_pure_ro_view_carrier(hir, ty) && hir.pool.type_row(ty).kind != HIR_TY_SLICE { return }
+    bs.loop_views.push(LoopViewDef { holder: holder, rhs: rhs, issued: issued,
+        condition: bs.condition, evidence: bs.evidence })
+}
+
+// Replay only owner collection, never CFG events or move diagnostics. Links
+// grow monotonically over a finite set of locals, including nested loops.
+fn close_loop_views_b(hir: TypedHir, state: BorrowState, start: i64, loan_start: i64) -> void {
+    if start == state.loop_views.len() { return }
+    let mut bs = state
+    let owners = DomainVec[LocalId].with_capacity(4)
+    defer owners.destroy()
+    let mut changed = true
+    while changed {
+        let before = bs.loan_link_holder.len()
+        for i in start..bs.loop_views.len() {
+            let d = bs.loop_views.index_get(i)
+            bs.condition = d.condition
+            bs.evidence = d.evidence
+            owners.clear()
+            collect_expr_loan_owners(hir, bs, d.rhs, false, false, owners, 0)
+            for j in 0..owners.len() { bs_add_loan_link(bs, d.holder, owners.index_get(j)) }
+        }
+        changed = before != bs.loan_link_holder.len()
+    }
+    // Preserve the original definition site so a later assignment kills
+    // the additional loan just like a first-iteration loan.
+    for i in start..bs.loop_views.len() {
+        let d = bs.loop_views.index_get(i)
+        owners.clear()
+        collect_local_direct_owners(hir, bs, d.holder, owners)
+        let mut j: i64 = 0
+        while j < owners.len() {
+            let owner = owners.index_get(j)
+            j += 1
+            if owner == d.holder || bs.slot(owner) < 0 { continue }
+            collect_local_direct_owners(hir, bs, owner, owners)
+            let mut found = false
+            for k in loan_start..bs.cfg_loans.len() {
+                let loan = bs.cfg_loans.index_get(k)
+                if loan.issued == d.issued && loan.owner == hir_i64(owner) { found = true; break }
+            }
+            if !found {
+                bs.cfg_loans.push(HirLoan { owner: hir_i64(owner), holder: hir_i64(d.holder), issued: d.issued })
+            }
+        }
     }
 }
 
@@ -7179,6 +7242,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         invalidates: false,
                     })
                     if hir_type_may_hold_borrow(hir, loc.type_id, 0) {
+                        remember_loop_view_b(hir, bs, blid, src_e, def_blk)
                         let owners = DomainVec[LocalId].with_capacity(4)
                         let has_exact_mask = src_e != HIR_NONE && hir_i64(src_e) < hir.exprs.len() &&
                             callee_return_source_param_mask(hir, hir.exprs.index_get(hir_i64(src_e)), 0) >= 0
@@ -7283,6 +7347,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     ie_mut.index_set(lsl, rhs_e)
                 }
                 if hir_type_may_hold_borrow(hir, rhs.type_id, 0) {
+                    remember_loop_view_b(hir, bs, lid, rhs_e, def_blk)
                     let owners = DomainVec[LocalId].with_capacity(4)
                     collect_expr_loan_owners(hir, bs, rhs_e, true, false, owners, 0)
                     if owners.len() > 0 {
@@ -7401,6 +7466,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             let entry_own = clone_own_states(bs.own_states)
             defer entry_own.destroy()
 
+            let view_start = bs.loop_views.len()
+            let loan_start = bs.cfg_loans.len()
             let header_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             let exit_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             if bs.cur_cfg_block >= 0 {
@@ -7522,6 +7589,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             // Check if any outer `@unique` or `once fn` local was consumed on a reachable backedge without reinit.
             let has_backedge = !body_div || ctx.has_continue
             if has_backedge {
+                close_loop_views_b(hir, bs, view_start, loan_start)
                 let backedge_own = clone_own_states(if !body_div { body_end_own } else { ctx.continue_own })
                 defer backedge_own.destroy()
                 if !body_div && ctx.has_continue {
@@ -7567,6 +7635,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
 
             bs.cur_cfg_block = exit_blk
             bs.loop_depth -= 1
+            if bs.loop_depth == 0 { bs.loop_views.clear() }
             bs.diverged = prev_div
             let cur_al_depth = bs.arena_loop_mem_depth
             let cur_al_alloc = bs.arena_loop_has_alloc
