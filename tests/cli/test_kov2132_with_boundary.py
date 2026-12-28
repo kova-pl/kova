@@ -95,6 +95,18 @@ fn consumer() {
     probe(compiler, root, "copy_idle", reset_copy.replace("RELEASE", "").replace(
         "assert_eq(item.value, 42)", "assert_eq(item.value, 42)\n    unsafe { other.reset() }"))
 
+    probe(compiler, root, "local_callback", "import std.task.{Local}\n" + header + """
+fn consumer(slot: Local[i64]) {
+    let arena = ArenaMgr.create(ByteSize.b(4096))
+    let item = with (mem: arena) {
+        let cb = || new Item { value: 42 }
+        slot.with(1, cb)
+    }
+    arena.destroy()
+    assert_eq(item.value, 42)
+}
+""", "fn consumer", "E0712")
+
     probe(compiler, root, "lent", "import std.task.{TaskMgr}\n" + header + """
 fn consumer(mgr: TaskMgr) {
     let arena = ArenaMgr.create(ByteSize.b(65536))
