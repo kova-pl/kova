@@ -111,3 +111,6 @@ Run `tests/dwu/043/run_tests.sh`, `tests/std_units/collections/btree_ord_migrati
 and `tests/kov2059/btree_ord_negative.py`.
 
 See `btree_contract.kova` for the reference-only Kova surface.
+
+See [map and set traversal](../ITERATION.md) for read-only key slots,
+exclusive value views and ownership transfer in ascending order.

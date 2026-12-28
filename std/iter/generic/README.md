@@ -144,3 +144,6 @@ See `iterator_contract.kova` for the reference surface and
 Run `tests/dwu/004/run_tests.sh` to check and execute every DWU 004 fixture.
 The runner uses an explicit `KOVA` override first, then `./build/kova`, then
 `kova` from `PATH`. It exits immediately when no compiler can be resolved.
+
+See [map and set traversal](../../collections/ITERATION.md) for borrowed
+key and value projections, ordered drains and transfer to `VecIntoIter`.
