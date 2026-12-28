@@ -1,0 +1,74 @@
+package cursor_api
+
+import std.mem.pinned_buffer.{PinnedBuffer}
+
+pub struct Header { pub payload: []u8 }
+pub struct RowView { pub header: Header, pub tag: i64 }
+pub struct BatchView { pub rows: []u8 }
+pub struct Cursor { buf: PinnedBuffer[u8], seq: i64, closed: bool }
+
+impl Cursor {
+    pub fn new() -> Cursor {
+        return Cursor { buf: PinnedBuffer[u8].with_capacity(4), seq: 0, closed: false }
+    }
+
+    pub fn next(mut self) -> Option[RowView] {
+        if self.closed { return None }
+        self.seq += 1
+        self.buf.clear()
+        self.buf.push(builtin.lossy_to[u8](self.seq))
+        return Some(RowView { tag: self.seq, header: Header { payload: self.buf.as_slice() } })
+    }
+
+    pub fn next_result(mut self, fail: bool) -> Result[RowView, i64] {
+        if self.closed { return Err(1) }
+        self.buf.clear()
+        self.buf.push(42)
+        if fail { return Err(42) }
+        return Ok(RowView { tag: self.seq, header: Header { payload: self.buf.as_slice() } })
+    }
+
+    pub fn external(self, data: []u8) -> []u8 {
+        return data[1..3]
+    }
+
+    pub fn next_batch(mut self) -> Option[BatchView] {
+        if self.closed { return None }
+        self.buf.clear()
+        self.buf.push(1)
+        self.buf.push(2)
+        return Some(BatchView { rows: self.buf.as_slice() })
+    }
+
+    pub fn reset(mut self) { self.buf.clear(); self.seq = 0 }
+    pub fn close(mut self) { self.buf.clear(); self.closed = true }
+
+    pub fn scan(mut self, mut f: scoped @no_suspend mut fn(RowView) -> void) {
+        if let Some(row) = self.next() { f(row) }
+    }
+}
+
+pub struct OpaqueRow { private_bytes: []u8 }
+
+impl OpaqueRow {
+    pub fn read_byte(self) -> u8 { return self.private_bytes[0] }
+}
+
+impl Cursor {
+    pub fn opaque(mut self) -> Option[OpaqueRow] {
+        self.buf.clear()
+        self.buf.push(42)
+        return Some(OpaqueRow { private_bytes: self.buf.as_slice() })
+    }
+}
+
+pub fn published_wait() {
+    let _ = select { tick_ns(0) => 0 }
+}
+
+struct Layer1 { data: []u8 }
+struct Layer2 { inner: Layer1 }
+struct Layer3 { inner: Layer2 }
+struct Layer4 { inner: Layer3 }
+struct Layer5 { inner: Layer4 }
+pub struct DeepOpaque { hidden: Layer5 }

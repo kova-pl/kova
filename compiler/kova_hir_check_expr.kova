@@ -1759,6 +1759,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
             }
             let mut ex = in_expr
+            // E0845 points at the forbidden operator. Ordinary uses retain
+            // the operand span so E0208 identifies the moved value.
+            if st1.in_match_guard { ex.span = node.span }
             ex.flags = ex.flags | HIR_EFLAG_MOVE
             let mut es = hir.exprs
             es.index_set(hir_i64(inner), ex)
@@ -3098,27 +3101,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         } else if had_builders {
             builders_restore(final_st.builders, if_before_builders)
         }
-        // Nested payloads need recursive pattern dispatch, including the
-        // fallback when the outer tag matches but an inner one does not.
-        if is_let {
-            let pat = hir.pats.index_get(hir_i64(if_pat_id))
-            if pat.kind == HIR_PAT_VARIANT {
-                for i in 0..builtin.to[i64](pat.flags) {
-                    let sub = hir.extra_u32.index_get(hir_i64(pat.data1) + i)
-                    let kind = hir.pats.index_get(hir_i64(sub)).kind
-                    if kind == HIR_PAT_BIND || kind == HIR_PAT_WILDCARD { continue }
-                    let arms = DomainVec[u32].with_capacity(6)
-                    defer arms.destroy()
-                    arms.push(if_pat_id)
-                    arms.push(HIR_NONE)
-                    arms.push(hir.alloc_expr(HIR_EXPR_BLOCK, 0, then_ty, node.span, then_blk, 0, 0, 0))
-                    arms.push(hir.alloc_pat(HIR_PAT_WILDCARD, 0, pat.type_id, HIR_NONE, node.span, 0, 0))
-                    arms.push(HIR_NONE)
-                    if else_id == HIR_NONE { else_id = hir.alloc_expr(HIR_EXPR_VOID, 0, HIR_TID_VOID, node.span, 0, 0, 0, 0) }
-                    arms.push(else_id)
-                    return (hir.alloc_expr(HIR_EXPR_MATCH, 0, res_ty, node.span, cond_e, hir.push_extra_vec(arms), 2, HIR_MATCH_FLAG_DESUGARED_IF_LET), final_st)
-                }
-            }
+        if is_let && hir_let_needs_match(hir, if_pat_id) {
+            let yes = hir.alloc_expr(HIR_EXPR_BLOCK, 0, then_ty, node.span, then_blk, 0, 0, 0)
+            if else_id == HIR_NONE { else_id = hir.alloc_expr(HIR_EXPR_VOID, 0, HIR_TID_VOID, node.span, 0, 0, 0, 0) }
+            return (hir_let_match(hir, node.span, cond_e, if_pat_id, yes, else_id, res_ty), final_st)
         }
         let eid = hir.alloc_expr(HIR_EXPR_IF, node.flags, res_ty, node.span, cond_e, then_blk, else_id, if_pat_id)
         return (eid, final_st)
@@ -3147,9 +3133,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             cur_st = st1
             let mut guard_e: ExprId = HIR_NONE
             if arm.data1 != AST_NONE {
+                let was_in_guard = cur_st.in_match_guard
+                cur_st.in_match_guard = true
                 let (g, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, arm.data1, HIR_TID_BOOL)
                 guard_e = g
                 cur_st = st2
+                cur_st.in_match_guard = was_in_guard
             }
             let (body_e, mut st3) = check_expr(arena, stream_opt, hir, ctx, cur_st, arm.data2, res_ty)
             st3.pop_scope()
@@ -3285,3 +3274,34 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
 
 // ── Call & Method Call Checking (C1 + C2 + C3 + A5/A8/A9 + $poly) ─────────────
 
+
+// A flat let arm has no owner for an unmatched temporary or the residual
+// fields after a move. Use match's ownership analysis and selected-arm drops.
+// Nested tests also need the fallback when only the outer tag matches.
+pub fn hir_let_needs_match(hir: TypedHir, pat_id: PatId) -> bool {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    let pat = hir.pats.index_get(hir_i64(pat_id))
+    if hir.pool.is_unique(pat.type_id) { return true }
+    if pat.kind == HIR_PAT_VARIANT {
+        for i in 0..builtin.to[i64](pat.flags) {
+            let sub = hir.extra_u32.index_get(hir_i64(pat.data1) + i)
+            let kind = hir.pats.index_get(hir_i64(sub)).kind
+            if kind != HIR_PAT_BIND && kind != HIR_PAT_WILDCARD { return true }
+        }
+    }
+    return false
+}
+
+pub fn hir_let_match(hir: TypedHir, span: AstSpan, subject: ExprId, pat_id: PatId,
+                     yes: ExprId, no: ExprId, result: TypeId) -> ExprId {
+    let arms = DomainVec[u32].with_capacity(6)
+    defer arms.destroy()
+    arms.push(pat_id)
+    arms.push(HIR_NONE)
+    arms.push(yes)
+    let ty = hir.exprs.index_get(hir_i64(subject)).type_id
+    arms.push(hir.alloc_pat(HIR_PAT_WILDCARD, 0, ty, HIR_NONE, span, 0, 0))
+    arms.push(HIR_NONE)
+    arms.push(no)
+    return hir.alloc_expr(HIR_EXPR_MATCH, 0, result, span, subject, hir.push_extra_vec(arms), 2, HIR_MATCH_FLAG_DESUGARED_IF_LET)
+}

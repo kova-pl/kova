@@ -1,0 +1,145 @@
+import std.ffi.{out_i64}
+
+@unique
+struct Ticket { id: i64, trace: *mut i64 }
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        unsafe { *self.trace = 10 * *self.trace + self.id }
+    }
+}
+
+struct Pair { left: Ticket, right: Ticket }
+enum Payload { A(Ticket, Ticket), B(Ticket, Ticket) }
+
+fn ticket(id: i64, trace: *mut i64) -> Ticket {
+    return Ticket { id: id, trace: trace }
+}
+
+fn select_ticket(trace: *mut i64, accept: bool) -> i64 {
+    let pair = Pair { left: ticket(1, trace), right: ticket(2, trace) }
+    match pair {
+        Pair { left: move x, right: y } if accept => {
+            assert(unsafe { *trace } == 0)
+            return x.id + y.id
+        },
+        Pair { left: x, .. } => {
+            assert(unsafe { *trace } == 0)
+            assert_eq(x.id, 1)
+        },
+    }
+    return pair.right.id
+}
+
+@test("guard commits only the selected field and preserves its sibling")
+fn test_guard() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    assert_eq(select_ticket(ptr, false), 2)
+    assert_eq(unsafe { *ptr }, 21)
+    unsafe { *ptr = 0 }
+    assert_eq(select_ticket(ptr, true), 3)
+    assert_eq(unsafe { *ptr }, 12)
+}
+
+fn consume(move p: Payload, accept: bool) -> i64 {
+    return match move p {
+        Payload.A(move x, _) | Payload.B(_, move x) if accept => x.id,
+        Payload.A(move y, _) | Payload.B(_, move y) => y.id,
+    }
+}
+
+@test("OR alternatives transfer different projections and drop the remaining payload")
+fn test_or_cleanup() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    assert_eq(consume(Payload.A(ticket(1, ptr), ticket(2, ptr)), false), 1)
+    assert_eq(unsafe { *ptr }, 12)
+    unsafe { *ptr = 0 }
+    assert_eq(consume(Payload.B(ticket(1, ptr), ticket(2, ptr)), true), 2)
+    assert_eq(unsafe { *ptr }, 21)
+}
+
+@test("temporary wildcard keeps the owner across guard failure")
+fn test_temporary() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    match Payload.A(ticket(1, ptr), ticket(2, ptr)) {
+        Payload.A(move x, _) if x.id == 0 => assert(false),
+        _ => assert(unsafe { *ptr } == 0),
+    }
+    assert_eq(unsafe { *ptr }, 21)
+}
+
+enum Tagged { Pair(bool, Ticket, Ticket) }
+
+@test("same-variant OR selects the actual payload projection")
+fn test_same_tag() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    let p = Tagged.Pair(false, ticket(1, ptr), ticket(2, ptr))
+    match move p {
+        Tagged.Pair(true, move x, _) | Tagged.Pair(false, _, move x) => assert_eq(x.id, 2),
+    }
+    assert_eq(unsafe { *ptr }, 21)
+}
+
+fn check_exit(fail: bool) -> Result[bool, i64] {
+    if fail { return Err(17) }
+    return Ok(true)
+}
+
+fn exit_arm(trace: *mut i64, mode: i64) -> Result[i64, i64] {
+    let p = Payload.A(ticket(1, trace), ticket(2, trace))
+    match move p {
+        Payload.A(move x, _) if {
+            if mode == 4 { return Err(19) }
+            check_exit(mode == 3)?
+        } => {
+            assert_eq(unsafe { *trace }, 0)
+            if mode == 1 { return Ok(x.id) }
+            let ok = check_exit(mode == 2)?
+            assert(ok)
+            assert_eq(x.id, 1)
+        },
+        _ => assert(false),
+    }
+    assert_eq(unsafe { *trace }, 12)
+    return Ok(0)
+}
+
+@test("guard exits drop the intact payload and arm exits drop binding then residual")
+fn test_match_exit_order() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    for mode in 0..5 {
+        unsafe { *ptr = 0 }
+        match exit_arm(ptr, mode) {
+            Ok(value) => { assert(mode < 2); assert_eq(value, mode) },
+            Err(code) => { assert(mode >= 2); assert_eq(code, if mode == 4 { 19 } else { 17 }) },
+        }
+        assert_eq(unsafe { *ptr }, if mode >= 3 { 21 } else { 12 })
+    }
+}
+
+struct TaggedPair { tag: bool, a: Ticket, b: Ticket }
+
+fn choose_field(trace: *mut i64, tag: bool) {
+    let p = TaggedPair { tag: tag, a: ticket(1, trace), b: ticket(2, trace) }
+    match p {
+        TaggedPair { tag: true, a: move x, .. } |
+        TaggedPair { tag: false, b: move x, .. } => assert_eq(x.id, if tag { 1 } else { 2 }),
+    }
+    assert_eq(unsafe { *trace }, if tag { 1 } else { 2 })
+}
+
+@test("struct OR leaves the unselected field alive until scope exit")
+fn test_struct_choice() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    choose_field(ptr, true)
+    assert_eq(unsafe { *ptr }, 12)
+    unsafe { *ptr = 0 }
+    choose_field(ptr, false)
+    assert_eq(unsafe { *ptr }, 21)
+}

@@ -222,7 +222,7 @@ class PatternCoverageOracleTest(unittest.TestCase):
                               case.expect_runtime), (path, static_complete, runtime_complete))
         self.assertTrue(any(result["runtime_path"] == "executed" for result in results))
 
-    def test_slice_witnesses_are_check_only(self) -> None:
+    def test_slice_coverage_and_missing_witnesses(self) -> None:
         kova = compiler()
         expected = {
             "slice-rest-complete": (True, None),

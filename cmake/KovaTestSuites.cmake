@@ -402,6 +402,15 @@ if(KEEL_NODE_EXECUTABLE)
             set_tests_properties(kova_wasm_trace_recorder_tests PROPERTIES
                 ENVIRONMENT "CLANG=${KEEL_WASM_CLANG}")
         endif()
+        set(_kova_match_targets "")
+        foreach(_arch IN ITEMS wasm32 wasm64)
+            if(KEEL_HAS_RUNTIME_${_arch})
+                list(APPEND _kova_match_targets "${_arch}")
+            endif()
+        endforeach()
+        list(JOIN _kova_match_targets " " _kova_match_archs)
+        set_property(TEST kova_kov2083_match_parity APPEND PROPERTY ENVIRONMENT
+            "KOVA_MATCH_NODE=${KEEL_NODE_EXECUTABLE}" "KOVA_MATCH_WASM=${_kova_match_archs}")
         function(kova_add_wasm_node_test name mode)
             add_test(NAME "${name}" COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_cli.mjs"
@@ -1327,6 +1336,35 @@ set_tests_properties(kova_kov2080_pattern_coverage_unit_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 120)
 
+add_test(NAME kova_kov2081_match_ownership
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2081_match_ownership.py)
+set_tests_properties(kova_kov2081_match_ownership PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov2081_match_cancel
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2081_match_cancel.py)
+set_tests_properties(kova_kov2081_match_cancel PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 260)
+
+add_test(NAME kova_kov2083_match_cancel
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2083_match_cancel.py)
+set_tests_properties(kova_kov2083_match_cancel PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 260)
+
+add_test(NAME kova_kov2081_match_cleanup
+    COMMAND "${_keel_public_exe}" test --sanitize=mem
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov2081_match_cleanup_test.kova")
+set_tests_properties(kova_kov2081_match_cleanup PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1791_borrowed_match_drop
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
 set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
@@ -1621,6 +1659,13 @@ set_tests_properties(kova_kov1588_implementation_task PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_kov1913_worktree_handoff
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov1913_worktree_handoff.py)
+set_tests_properties(kova_kov1913_worktree_handoff PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 add_test(NAME kova_kov2023_blocking_vs_suspend_protocol
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2023_blocking_vs_suspend_protocol.py)
 set_tests_properties(kova_kov2023_blocking_vs_suspend_protocol PROPERTIES
@@ -1722,6 +1767,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_comparison_lint_evidence
         kova_comparison_reject
         kova_comparison_dispatch
+        kova_kov1913_worktree_handoff
         kova_stage1_boundary_audit
         kova_http_outbound
         kova_m22_zero_kir_build
@@ -1749,6 +1795,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2077_match_evolution
         kova_kov2079_kov2080_pattern_matching
         kova_kov2080_pattern_coverage_unit_tests
+        kova_kov2081_match_ownership
+        kova_kov2081_match_cancel
+        kova_kov2081_match_cleanup
+        kova_kov2083_match_parity
+        kova_kov2083_match_cancel
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
@@ -1847,6 +1898,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_mega2b_borrow_views_conformance
         kova_kov2004_2008_borrow_views_cursor
         kova_kov2009_2011_derived_views_suspend
+        kova_kov2101_cursor_published
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
         kova_kov1910_semantic_diff_caller_impact

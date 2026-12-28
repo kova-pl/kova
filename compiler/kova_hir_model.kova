@@ -23,6 +23,12 @@ import stage1.storage.map.{DomainMap}
 
 // ── Effect & Semantic Bitmasks ────────────────────────────────────────────────
 
+pub fn hir_builtin_consumes_arg(name: String, index: i64) -> bool {
+    if name == "ptr_store" { return index == 2 }
+    return index == 0 && (name == "drop" || name == "builtin.drop_in_place" ||
+        name == "builtin.forget" || name == "$spawn" || name == "$prim.arena_evacuate")
+}
+
 pub const HIR_EFF_NONE: u64 = 0
 pub const HIR_EFF_MAY_SUSPEND: u64 = 1
 pub const HIR_EFF_NO_SUSPEND: u64 = 2
@@ -221,6 +227,7 @@ pub const HIR_PAT_SLICE_PREFIX_MASK: u16 = 16383
 // `HIR_EXPR_MATCH.data3` tags for compiler-desugared matches guaranteed by construction.
 pub const HIR_MATCH_FLAG_DESUGARED_IF_LET: u32 = 1
 pub const HIR_MATCH_FLAG_DESUGARED_SELECT: u32 = 2
+pub const HIR_MATCH_FLAG_OWNS_SOURCE: u32 = 4
 
 // ── Diagnostic Severity ───────────────────────────────────────────────────────
 
@@ -616,6 +623,8 @@ pub fn comparison_declaration(hir: TypedHir, ty: TypeId) -> String {
 }
 
 pub struct HirDiag {
+    pub loan_created: Option[AstSpan] = None,
+    pub loan_reused: Option[AstSpan] = None,
     pub code: String,
     pub severity: u8,
     pub span: AstSpan,
@@ -636,11 +645,17 @@ impl HirDiagnostics {
     }
 
     pub fn error(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag { code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg })
+        self.items.push(HirDiag {
+            code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg,
+            loan_created: None, loan_reused: None,
+        })
     }
 
     pub fn warn(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag { code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg })
+        self.items.push(HirDiag {
+            code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg,
+            loan_created: None, loan_reused: None,
+        })
     }
 
     pub fn error_count(self) -> i64 {
@@ -756,11 +771,41 @@ pub struct HirMetaTemplate {
 pub type HirAstList = DomainVec[AstArena]
 pub type HirStreamList = DomainVec[SyntaxTokenStream]
 
+pub fn hir_slice_child_width(child: HirPattern) -> i64 {
+    return if child.kind == HIR_PAT_BIND && child.data0 > 0 { hir_i64(child.data0) } else { 1 }
+}
+
+// A variant is fully consumed only when every payload slot moves to a
+// binding. Wildcards, borrowed bindings and nested projections leave work.
+pub fn hir_pat_takes_variant(hir: TypedHir, pid: PatId) -> bool {
+    let p = hir.pats.index_get(hir_i64(pid))
+    if p.kind != HIR_PAT_VARIANT || p.flags == 0 { return false }
+    for i in 0..builtin.to[i64](p.flags) {
+        let child = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+        if child == HIR_NONE { return false }
+        let bind = hir.pats.index_get(hir_i64(child))
+        if bind.kind != HIR_PAT_BIND || bind.local_id == HIR_NONE || bind.data1 != 0 { return false }
+    }
+    return true
+}
+
+pub fn hir_pat_is_struct_choice(hir: TypedHir, pid: PatId) -> bool {
+    if pid == HIR_NONE { return false }
+    let p = hir.pats.index_get(hir_i64(pid))
+    if p.kind != HIR_PAT_OR { return p.kind == HIR_PAT_STRUCT }
+    for i in 0..hir_i64(p.data1) {
+        if !hir_pat_is_struct_choice(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i)) { return false }
+    }
+    return p.data1 > 0
+}
+
 pub fn hir_attr_prefix(hir: TypedHir, td: HirTypeDef, member: String) -> String {
     return hir.pool.sym_text(td.pkg_sym) + "." + hir.pool.sym_text(td.name_sym) + "." + member + "@"
 }
 
 pub struct TypedHir {
+    // Scratch owned by the borrow pass, never published with the checked HIR.
+    pub borrow_type_queries: Option[DomainMap[i64, bool]],
     pub attributes: DomainMap[String, String],
     pub meta_templates: DomainVec[HirMetaTemplate],
     pub pool: HirInternPool,
@@ -818,6 +863,7 @@ impl TypedHir {
         let pool = HirInternPool.new()
         let pkg_sym = pool.intern_sym_opt(pkg_name)
         return TypedHir {
+            borrow_type_queries: None,
             attributes: DomainMap[String, String].new(),
             meta_templates: DomainVec[HirMetaTemplate].new(),
             pool: pool,

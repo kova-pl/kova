@@ -11,6 +11,7 @@ import kova_syntax_arena
 import kova_syntax_decl
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
 import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_aspect.{hir_lower_legacy_aspects}
@@ -297,7 +298,7 @@ fn hdrv_index_checked_constructors(hir: TypedHir) {
     }
 }
 
-fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
+pub fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_I8 { return "i8" }
     if row.kind == HIR_TY_I16 { return "i16" }
@@ -2235,6 +2236,7 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
         let count = if variants { td.variant_len } else { td.field_len }
         let mut body = ""
         let mut hidden = false
+        let mut opaque_borrow = false
         for i in 0..hir_i64(count) {
             let mut name = ""
             let mut item = ""
@@ -2253,7 +2255,11 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
                 }
             } else {
                 let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-                if !f.is_pub { hidden = true; continue }
+                if !f.is_pub {
+                    hidden = true
+                    if hir_type_contains_borrowed_slice(hir, f.type_id, 0) { opaque_borrow = true }
+                    continue
+                }
                 name = hir.pool.sym_text(f.name_sym)
                 ty = f.type_id
                 item = "pub " + name + ": " + hdrv_type_spelling(hir, ty)
@@ -2276,6 +2282,19 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
                 if let Some(expr) = hir.attributes.get(prefix + "=expr") { item = item + " = " + expr }
             }
             body = body + item + ",\n"
+        }
+        // A declaration-only private witness carries storage provenance through
+        // ordinary type hydration without exposing provider names or layout.
+        if opaque_borrow {
+            let mut witness = "__kova_borrowed_storage"
+            let mut j: i64 = 0
+            while j < hir_i64(count) {
+                if hir.pool.sym_text(hir.fields.index_get(hir_i64(td.field_start) + j).name_sym) == witness {
+                    witness = witness + "_"
+                    j = 0
+                } else { j += 1 }
+            }
+            body = body + witness + ": []u8,\n"
         }
         let prefix = hir_attr_prefix(hir, td, "")
         if hir.attributes.contains(prefix + "=json_derive") { text = text + "@derive(Json)\n" }

@@ -1,0 +1,39 @@
+package main
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.borrow_views.{
+    CV_CREATE_CURSOR, CV_BORROW_ROW, CV_READ_VIEW, CV_RESET, CV_CLOSE,
+    CV_ADVANCE_NEXT, CV_COPY_SCALAR, CV_EXPLICIT_SNAPSHOT, HirCursorEvent, HirCursorLease, verify_cursor_window_trace,
+}
+
+fn trace(read: i64, action: i64, fresh: bool, generation: i64, hi: i64, live: bool, valid: bool) -> bool {
+    let events = DomainVec[HirCursorEvent].new()
+    defer events.drop()
+    events.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    events.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_hi: 8 })
+    events.push(HirCursorEvent { action: action, cursor_id: 1 })
+    if fresh {
+        events.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 2, range_hi: 8 })
+    }
+    let lease = HirCursorLease {
+        cursor_id: 1, row_generation: generation, accessible_lo: 0, accessible_hi: hi,
+        backing_live: live, valid: valid,
+    }
+    events.push(HirCursorEvent { action: read, parent_view_id: if fresh { 2 } else { 1 },
+        view_id: if read != CV_READ_VIEW { 3 } else if fresh { 2 } else { 1 }, lease: Some(lease) })
+    return verify_cursor_window_trace(events).ok
+}
+
+fn main() -> i64 {
+    for read in [CV_READ_VIEW, CV_COPY_SCALAR, CV_EXPLICIT_SNAPSHOT] {
+        assert(trace(read, CV_RESET, true, 2, 8, true, true))
+        assert(!trace(read, CV_RESET, false, 1, 8, true, true))
+        assert(!trace(read, CV_CLOSE, true, 2, 8, true, true))
+        assert(!trace(read, CV_ADVANCE_NEXT, false, 1, 8, true, true))
+        assert(!trace(read, CV_ADVANCE_NEXT, true, 1, 8, true, true))
+        assert(!trace(read, CV_ADVANCE_NEXT, true, 2, 7, true, true))
+        assert(!trace(read, CV_ADVANCE_NEXT, true, 2, 8, false, true))
+        assert(!trace(read, CV_ADVANCE_NEXT, true, 2, 8, true, false))
+    }
+    return 0
+}
