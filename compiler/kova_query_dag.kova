@@ -193,6 +193,7 @@ struct DagFileOutput {
 }
 
 struct DagPkgInput {
+    verified_std_mem: bool,
     pkg_id: u32,
     pkg_name: String,
     file_start: i64,
@@ -804,7 +805,8 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
     }
 
     // Collect transitive upstream exports for `target_pid` (all ancestors are already finished in the DAG!)
-    let u_merged = PkgExports.new("")
+    let mut u_merged = PkgExports.new("")
+    u_merged.verified_std_mem = u_in.verified_std_mem
     defer u_merged.destroy()
     let u_dep_q = u_in.upstream
     let mut mi = u_dep_q.len()
@@ -925,7 +927,8 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     }
 
     // Assemble thread-local merged `PkgExports` from direct + transitive upstream packages
-    let merged_deps = PkgExports.new("")
+    let mut merged_deps = PkgExports.new("")
+    merged_deps.verified_std_mem = inp.verified_std_mem
     defer merged_deps.destroy()
     let dep_q = inp.upstream
     for dep_pid in dep_q {
@@ -1288,6 +1291,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     }
 
     // Count flat immutable array sizes
+    let manager_pid = db.verified_manager_package()
     let mut total_files: i64 = 0
     let upstream = DomainVec[DomainVec[u32]].with_capacity(n)
     defer {
@@ -1456,6 +1460,10 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
         let upstream_ids = upstream.index_get(i)
         let upstream_len = upstream_ids.len()
+        let mut verified_std_mem = manager_pid != HIR_NONE && rec.pkg_id == manager_pid
+        for dep in upstream_ids {
+            if dep == manager_pid && manager_pid != HIR_NONE { verified_std_mem = true }
+        }
         let (current_identity, current_bodies) = query_current_pkg_identity(db, rec.pkg_id)
         let current_decl_index = current_identity.digest
         let previous_body_hashes = db.pkg_body_hashes.index_get(i)
@@ -1470,6 +1478,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 pkg_name: rec.pkg_name,
                 file_start: f_start,
                 file_len: rec.file_ids.len(),
+                verified_std_mem: verified_std_mem,
                 upstream: upstream_ids,
                 upstream_len: upstream_len,
                 rdep_start: r_start,

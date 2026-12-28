@@ -216,6 +216,42 @@ fn qdb_u32_vecs_equal_ordered(a: DomainVec[u32], b: DomainVec[u32]) -> bool {
 }
 
 impl QueryDb {
+    // Recheck the actual inputs, including cached providers, against the
+    // compiler's SDK. A package name or a configured search root is insufficient.
+    pub fn verified_manager_package(self) -> u32 {
+        let pid = self.pkg_by_name.get("std.mem") ?? HIR_NONE
+        if pid == HIR_NONE { return HIR_NONE }
+        let rec = self.pkgs.index_get(qdb_i64(pid))
+        if rec.file_ids.len() == 0 { return HIR_NONE }
+        let exe = host_root_path(unsafe { keel_rt_host_executable() })
+        let dist = host_executable_distribution(exe)
+        let root = if dist != "" { dist } else { host_source_ancestor(exe) }
+        if root == "" { return HIR_NONE }
+        let reference = host_path_join(root, "std")
+        for fid in rec.file_ids {
+            let file = self.files.index_get(qdb_i64(fid))
+            let path = host_root_path(file.path)
+            let mut verified = false
+            for dir in [reference, host_env_get("KOVA_STD_DIR"), host_path_join(host_source_root(), "std")] {
+                if dir == "" { continue }
+                let base = host_root_path(dir)
+                if base == "" || !starts_with(path, base + "/") { continue }
+                let source = host_path_join(reference, str_slice(path, str_len(base) + 1, str_len(path)))
+                if unsafe { keel_file_exists(source) } != 0 && unsafe { keel_read_file(source) } == file.content {
+                    verified = true
+                    break
+                }
+            }
+            if !verified { return HIR_NONE }
+        }
+        return pid
+    }
+
+    pub fn manager_source_visible(self, pid: u32, upstream: DomainVec[u32]) -> bool {
+        let provider = self.verified_manager_package()
+        return provider != HIR_NONE && (pid == provider || qdb_vec_contains_u32(upstream, provider))
+    }
+
     pub fn new() -> QueryDb {
         return QueryDb.with_config(QueryDbConfig.default_config())
     }
@@ -1339,7 +1375,8 @@ impl QueryDb {
         }
 
         // Merge deepest transitive dependencies first, then direct dependencies (each once)
-        let merged_deps = PkgExports.new("")
+        let mut merged_deps = PkgExports.new("")
+        merged_deps.verified_std_mem = self.manager_source_visible(pkg_id, upstream)
         defer merged_deps.destroy()
         let upstream_hirs = DomainVec[TypedHir].with_capacity(upstream.len())
         defer upstream_hirs.destroy()
@@ -1518,7 +1555,8 @@ impl QueryDb {
 
         let dep_up = self.collect_upstream_packages(target_pid)
         defer dep_up.destroy()
-        let u_merged = PkgExports.new("")
+        let mut u_merged = PkgExports.new("")
+        u_merged.verified_std_mem = self.manager_source_visible(target_pid, dep_up)
         defer u_merged.destroy()
         let mut ui = dep_up.len()
         while ui > 0 {
