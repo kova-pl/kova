@@ -20,7 +20,10 @@ import kova_hir_check
 import kova_hir_perf_lint
 import stage1.hir_facts.function_snapshot.{HirSourceAnchor, HirSourceBlock}
 import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
-import stage1.hir_facts.borrow_views.{HirConditionalViewSources, bv_conditional_sources, bv_resolve_sources}
+import stage1.hir_facts.borrow_views.{
+    HirConditionalViewSources, bv_conditional_sources, bv_resolve_sources,
+    bv_decode_conditional_sources, bv_parse_source_mask,
+}
 import stage1.hir_facts.fact_contract.{FACT_UNK_INDIRECT_OR_DYN, FACT_UNK_RECURSIVE_OR_GENERIC, FACT_UNK_PRECONDITION}
 import stage1.storage.vec.{DomainVec}
 import std.text.{contains, starts_with}
@@ -2002,19 +2005,6 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
     return 0
 }
 
-fn parse_nonneg_i64_b(s: String) -> i64 {
-    if s.len() == 0 || s.len() > 18 { return -1 }
-    let mut acc: i64 = 0
-    let mut i: i64 = 0
-    while i < s.len() {
-        let ch = builtin.to[i64](s[i])
-        if ch < 48 || ch > 57 { return -1 }
-        acc = acc * 10 + (ch - 48)
-        i += 1
-    }
-    return acc
-}
-
 fn fmt_nonneg_i64_b(v: i64) -> String {
     if v <= 0 { return "0" }
     let digits = "0123456789"
@@ -2129,9 +2119,19 @@ fn call_sources_b(hir: TypedHir, e: HirExpr, depth: i64) -> HirConditionalViewSo
     if cfn.param_len != e.data2 || cfn.is_extern { return opaque_sources_b(FACT_UNK_PRECONDITION) }
     if cfn.body_id == HIR_NONE || hir_i64(cfn.body_id) >= hir.bodies.len() {
         if cfn.link_sym != HIR_NONE {
-            let key = "$ret_src_mask$" + hir.pool.sym_text(cfn.link_sym)
-            if let Some(val) = hir.attributes.get(key) {
-                return fixed_sources_b(parse_nonneg_i64_b(val))
+            let symbol = hir.pool.sym_text(cfn.link_sym)
+            if let Some(val) = hir.attributes.get("$ret_src_mask$" + symbol) {
+                let mask = bv_parse_source_mask(val)
+                let arity = hir_i64(cfn.param_len)
+                if arity > 62 || mask < 0 || mask >= (1 << arity) {
+                    return opaque_sources_b(FACT_UNK_PRECONDITION)
+                }
+                if let Some(extra) = hir.attributes.get("$ret_src_cond_v1$" + symbol) {
+                    let src = bv_decode_conditional_sources(extra, arity, mask)
+                    if src.precise && bool_param_b(hir, cfn, src.condition_param) &&
+                       !hir_type_contains_mut_slice(hir, e.type_id) { return src }
+                }
+                return fixed_sources_b(mask)
             }
         }
         return opaque_sources_b(FACT_UNK_PRECONDITION)
@@ -7663,9 +7663,15 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
            pf.ret_type != HIR_NONE &&
            (hir_type_contains_borrowed_slice(hir, pf.ret_type, 0) ||
             hir.pool.type_row(pf.ret_type).kind == HIR_TY_PARAM) {
-            let mask = body_sources_b(hir, pf, 0).union_mask
-            if mask >= 0 {
-                let _ = hir.attributes.insert("$ret_src_mask$" + hir.pool.sym_text(pf.link_sym), fmt_nonneg_i64_b(mask))
+            let src = body_sources_b(hir, pf, 0)
+            if src.precise {
+                let symbol = hir.pool.sym_text(pf.link_sym)
+                let _ = hir.attributes.insert("$ret_src_mask$" + symbol, fmt_nonneg_i64_b(src.union_mask))
+                if src.condition_param >= 0 {
+                    let value = fmt_nonneg_i64_b(src.condition_param) + "/" +
+                        fmt_nonneg_i64_b(src.true_mask) + "/" + fmt_nonneg_i64_b(src.false_mask)
+                    let _ = hir.attributes.insert("$ret_src_cond_v1$" + symbol, value)
+                }
             }
         }
         pfi += 1
