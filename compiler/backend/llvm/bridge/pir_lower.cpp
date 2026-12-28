@@ -1,4 +1,3 @@
-// verify_cmd: python3 -B scripts/check_cpp_loc_guard.py && cmake --build build --target kova_llvm_bridge kova_llvm_bridge_abi_tests && ctest --test-dir build -R '^kova_llvm_bridge_abi_tests$' --output-on-failure
 #include "pir_lower_internal.h"
 
 #include <llvm/ADT/ArrayRef.h>
@@ -1878,13 +1877,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.sp = dwarf_.create_subprogram(fn, logical_name, fn->getName(), fctx.fn_file_id, fn_line, false);
 
     // Entry block
-    llvm::IRBuilderBase::FastMathFlagGuard fmf_guard(builder_);
-    llvm::FastMathFlags fmf;
-    if ((fd.flags & CBPIR_FN_FAST_MATH) != 0u) {
-        fmf.setAllowReassoc(true);
-        fmf.setAllowContract(true);
-    }
-    builder_.setFastMathFlags(fmf);
     fctx.entry_bb = llvm::BasicBlock::Create(ctx_, "entry", fn);
     builder_.SetInsertPoint(fctx.entry_bb);
     dwarf_.set_location(builder_, fctx.sp, fctx.fn_file_id, fn_line, 1u, fctx.fn_file_id);

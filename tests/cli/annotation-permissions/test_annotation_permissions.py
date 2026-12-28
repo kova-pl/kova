@@ -139,7 +139,7 @@ class AnnotationPermissionsTest(unittest.TestCase):
         self.assertTrue(facts["abi"])
         self.assertIn("annotation", facts["required_registry"])
         self.assertIn("derive", facts["frontend"])
-        self.assertIn("fast_math", facts["abi"])
+        self.assertNotIn("fast_math", facts["abi"])
         self.assertIn("codec", facts["required_registry"] | facts["std"])
         for name in facts["runtime_only_without_dispatch"]:
             entry = next(item for item in self.expected["builtin_rule_inventory"] if item["annotation_id"] == name)
@@ -186,15 +186,14 @@ class AnnotationPermissionsTest(unittest.TestCase):
         self.assertEqual(len(fast_records), 3)
         paired = [record for record in fast_records if record["pair_id"] == "fast-math-adjacent-f64-v1"]
         self.assertEqual(len(paired), 2)
-        self.assertEqual({record["fixture_id"] for record in paired}, {"tests/cli/annotation-permissions/fixtures/fast_math_pair.kova"})
         annotated = next(record for record in paired if record["id"] == "fast-math-annotated")
         plain = next(record for record in paired if record["id"] == "fast-math-plain-adjacent")
-        self.assertEqual(annotated["expected"]["ir"]["required"], ["fmul reassoc contract double", "fadd reassoc contract double"])
+        self.assertNotEqual(annotated["fixture_id"], plain["fixture_id"])
+        self.assertEqual(annotated["expected"]["diagnostic_codes"][0]["code"], "E0920")
         self.assertEqual(plain["expected"]["ir"]["forbidden"], ["reassoc", "contract"])
-        self.assertIn("no C++ compiler changes", " ".join(self.expected["uncovered_items"]))
         self.assertIn("KOV-2040", json.dumps(fast_records))
         registry = (ROOT / "scripts/check_annotation_budget.py").read_text(encoding="utf-8")
-        self.assertIn('"fast_math"', registry)
+        self.assertNotIn('"fast_math"', registry)
 
     def test_runner_inventory_report_is_deterministic_and_path_neutral(self):
         with tempfile.TemporaryDirectory(prefix="kov2020-inventory-") as directory:
@@ -274,19 +273,30 @@ class AnnotationPermissionsTest(unittest.TestCase):
             capture_output=True, text=True, timeout=120, check=False,
         )
         self.assertEqual(legacy.returncode, 1)
-        self.assertIn("unmigrated behavioral @aspect", legacy.stdout + legacy.stderr)
+        combined = legacy.stdout + legacy.stderr
+        self.assertIn("W0801", combined)
+        self.assertIn("ComptimeClosure", combined)
+        self.assertIn("unmigrated behavioral @aspect", combined)
+        genuine = subprocess.run(
+            [str(binary), "check", str(CANONICAL_LEGACY_FIXTURE.relative_to(ROOT))],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+        )
+        self.assertEqual(genuine.returncode, 1)
+        self.assertIn("W0801", genuine.stdout + genuine.stderr)
+        rejected = subprocess.run(
+            [str(binary), "check", "tests/cli/annotation-permissions/fixtures/fast_math_pair.kova"],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+        )
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("E0920", rejected.stdout + rejected.stderr)
         ir = subprocess.run(
-            [str(binary), "check", "tests/cli/annotation-permissions/fixtures/fast_math_pair.kova",
+            [str(binary), "check", "tests/cli/annotation-permissions/fixtures/strict_math_plain.kova",
              "--emit-llvm", "--opt=0"],
             cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
         )
         self.assertEqual(ir.returncode, 0, ir.stdout + ir.stderr)
-        fast_block = runner.function_ir(ir.stdout, "annotated_kernel")
         plain_block = runner.function_ir(ir.stdout, "plain_kernel")
-        self.assertIsNotNone(fast_block)
         self.assertIsNotNone(plain_block)
-        self.assertIn("fmul reassoc contract double", fast_block)
-        self.assertIn("fadd reassoc contract double", fast_block)
         self.assertIn("fmul double", plain_block)
         self.assertNotIn("reassoc", plain_block)
         self.assertNotIn("contract", plain_block)
@@ -310,6 +320,8 @@ class AnnotationPermissionsTest(unittest.TestCase):
                 self.assertTrue(report["targets_checked"])
                 for record in report["records"]:
                     self.assertIn(record["verdict"], ("pass", "fail", "not_run", "uncovered"))
+                    if record["permission_class"] == "historical_fast_math":
+                        self.assertEqual(record["verdict"], "pass", record)
 
 
 if __name__ == "__main__":

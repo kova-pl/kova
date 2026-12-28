@@ -1667,6 +1667,27 @@ set_tests_properties(kova_numeric_boundaries_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 120)
 
+add_test(NAME kova_uninit_arith_fastmath
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_uninit_arith_fastmath.py)
+set_tests_properties(kova_uninit_arith_fastmath PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
+add_test(NAME kova_share_generics_numeric
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_share_generics.ShareGenerics.test_shared_generic_fp_is_strict)
+set_tests_properties(kova_share_generics_numeric PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
+add_test(NAME kova_fast_dot_measure
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_fast_dot_measure.py)
+set_tests_properties(kova_fast_dot_measure PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
 add_test(NAME kova_annotation_permissions
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/annotation-permissions/test_annotation_permissions.py)
 set_tests_properties(kova_annotation_permissions PROPERTIES
