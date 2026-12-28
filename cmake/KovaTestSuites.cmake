@@ -1754,6 +1754,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2147_mvs_same_source_snapshot_matrix
         kova_kov2148_call_access
         kova_kov2148_call_access_cli
+        kova_kov2144_copy_cost_o0
+        kova_kov2144_copy_cost_o2
         kova_kov2149_copy_snapshot_o0
         kova_kov2149_copy_snapshot_o2
         kova_kov2149_argument_order_llvm_o0

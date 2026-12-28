@@ -521,6 +521,15 @@ set_tests_properties(kova_kov2148_call_access PROPERTIES
     TIMEOUT 180)
 
 foreach(_opt IN ITEMS 0 2)
+    add_test(NAME kova_kov2144_copy_cost_o${_opt}
+        COMMAND "${_keel_public_exe}" run --backend=llvm --opt=${_opt}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2144_copy_cost.kova")
+    set_tests_properties(kova_kov2144_copy_cost_o${_opt} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+        PASS_REGULAR_EXPRESSION "snapshot=41 before=42 after=99"
+        TIMEOUT 180)
+
     add_test(NAME kova_kov2149_copy_snapshot_o${_opt}
         COMMAND "${_keel_public_exe}" run --opt=${_opt}
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2149_copy_snapshot.kova")
