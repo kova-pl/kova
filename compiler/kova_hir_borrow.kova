@@ -5667,6 +5667,19 @@ fn guard_effect_error(hir: TypedHir, span: AstSpan) {
     hir.diags.error("E0845", span, "match guards cannot mutate, borrow mutably, move or suspend")
 }
 
+fn guard_rejects_argument(hir: TypedHir, bs: BorrowState, call: HirExpr, index: i64,
+                          arg_id: ExprId, consumes: bool) -> bool {
+    if bs.guard_depth == 0 || arg_id == HIR_NONE { return false }
+    let arg = hir.exprs.index_get(hir_i64(arg_id))
+    if (arg.flags & (HIR_EFLAG_MOVE | HIR_EFLAG_MUT_ARG)) != 0 ||
+        call_arg_is_mut_slice(hir, call, index, arg) ||
+        (consumes && !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), arg.type_id)) {
+        guard_effect_error(hir, arg.span)
+        return true
+    }
+    return false
+}
+
 fn guard_forwards_suspension(hir: TypedHir, bs: BorrowState, e: HirExpr) -> bool {
     if (e.flags & HIR_EFLAG_BUILTIN) != 0 { return false }
     let mut mask: u64 = 0
@@ -6159,6 +6172,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
+            if guard_rejects_argument(hir, bs, e, i, ae_id, consume) { return bs }
             let susp_before = bs.suspend_blocks.len()
             bs = borrow_check_expr(hir, bs, ae_id, consume)
             if has_earlier_short_view_arg && bs.suspend_blocks.len() > susp_before {
@@ -6330,6 +6344,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // Check `once fn` consumption vs repeatable `fn` / `mut fn`, and always walk non-local callees.
         if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
             let ce = hir.exprs.index_get(hir_i64(e.data0))
+            if bs.guard_depth > 0 && hir.pool.is_callable(ce.type_id) &&
+                (hir.pool.type_row(ce.type_id).tag_bits & HIR_FN_KIND_MUT_FN) != 0 {
+                guard_effect_error(hir, ce.span)
+                return bs
+            }
             if ce.kind == HIR_EXPR_LOCAL {
                 let is_once = is_once_fn_local(hir, ce.data0)
                 bs = borrow_use_local(hir, bs, ce.data0, e.span, is_once, false)
@@ -6343,6 +6362,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
+            if guard_rejects_argument(hir, bs, e, i, ae_id, consume) { return bs }
             let susp_before = bs.suspend_blocks.len()
             bs = borrow_check_expr(hir, bs, ae_id, consume)
             if has_earlier_short_view_arg && bs.suspend_blocks.len() > susp_before {

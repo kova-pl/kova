@@ -130,3 +130,22 @@ fn probe(move p: Option[Pair]) -> i64 {
         self.check(template.replace("SOURCE", "p").replace("BIND", "x"))
         self.check(template.replace("SOURCE", "p").replace("BIND", "move x"), "E0713")
         self.check(template.replace("SOURCE", "move p").replace("BIND", "x"), "E0713")
+
+    def test_guard_suspension_and_capture(self):
+        self.check("""
+extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+fn probe(r: i64) -> i64 {
+    return match r { _ if unsafe { keel_io_reactor_sleep_ns(r, 1) == 0 } => 1, _ => 0 }
+}
+""", "E0845")
+        self.check("""
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+fn probe(move item: Item) -> bool {
+    return match true {
+        _ if { let cb = move || { item.id == 0 }; true } => true,
+        _ => false,
+    }
+}
+""", "E0845")
