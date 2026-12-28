@@ -4248,6 +4248,33 @@ fn legacy_stage1_vec_read(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
         hir_copy_capability_in_fn(hir, borrow_body_fn_id(hir, bs), tid) == HIR_COPY_PROVEN_NON_COPY
 }
 
+// KOV-2145: stage1 keeps immutable String descriptors in the compilation
+// arena. A slice read or loop binding may snapshot those descriptors, but
+// never an owning container, a Drop type, or an exclusive view.
+fn stage1_descriptor_read(hir: TypedHir, bs: BorrowState, tid: TypeId, depth: i64) -> bool {
+    if !hir.module.stage1_source || tid == HIR_NONE || depth > 16 || hir.pool.is_unique(tid) { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRING { return true }
+    if row.kind != HIR_TY_STRUCT || row.extra_len != 0 { return false }
+    let pkg = hir.pool.sym_text(row.pkg_sym)
+    if pkg != "kova_stage1" && !starts_with(pkg, "stage1.") { return false }
+    let id = hir_base_type_def_id(hir, tid)
+    if id == HIR_NONE || hir_i64(id) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(id))
+    if td.field_len == 0 || hir_type_has_explicit_drop(hir, td.type_id) { return false }
+    let mut has_text = false
+    let mut i: i64 = 0
+    while i < hir_i64(td.field_len) {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if hir_copy_capability_in_fn(hir, borrow_body_fn_id(hir, bs), field.type_id) != HIR_COPY_PROVEN_COPY {
+            if !stage1_descriptor_read(hir, bs, field.type_id, depth + 1) { return false }
+            has_text = true
+        }
+        i += 1
+    }
+    return has_text
+}
+
 fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, expr_id: ExprId, consume_value: bool,
                          skip_self_flags: bool, skip_arg_idx: i64,
                          shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
@@ -5155,7 +5182,8 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         }
     }
 
-    if is_consuming_use && bs.is_borrowed_pat(lid) && borrowed_element_requires_move(hir, bs, loc.type_id) {
+    if is_consuming_use && bs.is_borrowed_pat(lid) && borrowed_element_requires_move(hir, bs, loc.type_id) &&
+       !stage1_descriptor_read(hir, bs, loc.type_id, 0) {
         hir.diags.error("E0713", span,
             "cannot move borrowed binding `" + hir.pool.sym_text(loc.name_sym) +
             "` out of its source")
@@ -6073,7 +6101,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_INDEX {
-        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && borrowed_element_requires_move(hir, bs, e.type_id) {
+        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && borrowed_element_requires_move(hir, bs, e.type_id) &&
+           !stage1_descriptor_read(hir, bs, e.type_id, 0) {
             hir.diags.error("E0713", e.span,
                 "cannot move non-Copy element out of indexed container; access `container[i].field` in place or use a `[]T` / `[]mut T` view via `.as_slice()`; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }

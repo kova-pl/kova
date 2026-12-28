@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from .test_diag_agent_format import Compiler
@@ -100,6 +101,27 @@ fn bad(v: {arg}) {{
     let mut out = Vec[{ty}].new()
     out.push({read})
 }}""", "E0713", "indexed container", 4, package=package)
+
+    def test_stage1_descriptor_reads_preserve_exclusive_ownership(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            (root / "compiler").mkdir()
+            (root / "std").mkdir()
+            compiler = Compiler(BIN, root / "compiler")
+            path = compiler.source("probe.kova", """package kova_stage1
+struct Entry { label: String, id: i64 }
+struct Exclusive { label: String, data: []mut i64 }
+@unique
+struct Unique { label: String }
+fn snapshot(v: []Entry) -> Entry { return v[0] }
+fn exclusive(v: []Exclusive) -> Exclusive { return v[0] }
+fn unique_entry(v: []Unique) -> Unique { return v[0] }
+fn main() {}
+""")
+            with patch.dict(os.environ, KOVA_INSTALLED_ROOT=str(root)):
+                errors = [d for d in compiler.diagnostics(path) if d["severity"] == "error"]
+            self.assertEqual([(d["line"], d["code"]) for d in errors],
+                             [(7, "E0713"), (8, "E0713")], errors)
 
     def test_element_reborrows(self):
         with tempfile.TemporaryDirectory() as work:
