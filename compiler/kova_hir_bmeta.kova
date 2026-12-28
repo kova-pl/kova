@@ -6,7 +6,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_derive.{hdrv_type_spelling}
 import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
-import abi_flags.{CBPIR_FN_NO_SUSPEND}
+import abi_flags.{CBPIR_FN_NO_SUSPEND, CBPIR_FN_MAY_SUSPEND}
 import stage1.build_dag_json.{build_quote, build_i64_text}
 import stage1.hir_facts.fact_contract
 import stage1.hir_facts.fact_wire
@@ -186,9 +186,15 @@ pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout
             // ambiguous exports, but never accept one as a proven loan.
             if proj.return_source_param.is_none() { proj.unknown_flags = FACT_UNK_PROJECTION }
         }
+        let mut function = HirFunctionFacts {}
+        // A dependent callback has no unconditional non-suspension proof.
+        let suspends = (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 ||
+            (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 ||
+            (f.body_id != HIR_NONE && hir.bodies.index_get(hir_i64(f.body_id)).may_suspend)
+        if suspends || f.effects_of_param_mask == 0 { function.effects.may_suspend = Some(suspends) }
         rows = rows + (if rows == "" { "" } else { "," }) + "[\"fn\"," + build_quote(name) + "," +
             build_quote(id.signature_digest_hex) + ",[" + values + "]," +
-            bmeta_encode_v5_function_facts(HirFunctionFacts {}) + "," +
+            bmeta_encode_v5_function_facts(function) + "," +
             bmeta_encode_v5_projection_summary(proj, roles, caps) + "]"
     }
     let section = bmeta_encode_v5_section(pkg, publication_target(target), "[" + rows + "]")
@@ -208,13 +214,22 @@ pub fn hir_import_callables(hir: TypedHir, summary: String, target: HirTargetLay
     let layout = publication_target(target)
     if facts.target != layout { return Err(FACT_WIRE_TARGET_ERROR) }
     let mut count = 0
-    for f in hir.funcs {
+    for fi in 0..hir.funcs.len() {
+        let mut f = hir.funcs.index_get(fi)
         if !published_callable(f) { continue }
         count += 1
         let (_, record) = published_signature(hir, f)
         let name = published_name(hir, f)
         let id = published_identity(pkg, name, record)?
         let proj = bmeta_query_projection_summary(facts, id, layout) ?? { return Err(FACT_WIRE_ID_ERROR) }
+        let function = bmeta_query_function_facts(facts, id) ?? { return Err(FACT_WIRE_ID_ERROR) }
+        if function.effects.may_suspend ?? true {
+            if (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0 { return Err(FACT_WIRE_ID_ERROR) }
+            f.effect_flags = (f.effect_flags & ~HIR_EFF_NO_SUSPEND) | HIR_EFF_MAY_SUSPEND
+            f.cbpir_flags = f.cbpir_flags | CBPIR_FN_MAY_SUSPEND
+            let mut funcs = hir.funcs
+            funcs.index_set(fi, f)
+        }
         if f.effects_of_param_mask != 0 {
             let _ = hir.attributes.insert("$published_effects$" + hir.pool.sym_text(f.link_sym), "1")
         }

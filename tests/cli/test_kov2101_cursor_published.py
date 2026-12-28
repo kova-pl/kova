@@ -151,6 +151,13 @@ fn main() -> i64 {
             with self.subTest(op=op):
                 self.check(self.source("    c.scan(|r: RowView| { let _ = r.tag; " + op + " })\n    return 0"), "E0944")
 
+    def test_inferred_suspend(self):
+        doc = json.loads((self.client / "cursor_api.bmeta").read_text())
+        rows = doc["summary"]["semantic_facts"][3]
+        self.assertIs(next(r[4][2] for r in rows if r[1] == "published_wait"), True)
+        self.check(self.row("    published_wait()\n    return row.header.payload.len()")
+                   .replace("Cursor, RowView", "Cursor, RowView, published_wait"), "E0912")
+
     def test_suspend(self):
         self.check(self.row("""    let _ = select { tick_ns(0) => 0 }
     return row.header.payload.len()"""), "E0912")
