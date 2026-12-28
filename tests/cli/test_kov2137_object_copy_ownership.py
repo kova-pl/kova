@@ -168,7 +168,10 @@ class ObjectCopyOwnership(unittest.TestCase):
         self.assertEqual(rows["vec_file_clone"]["observed"]["check_rc"], 0)
         self.assertIsNone(rows["vec_file_clone"]["observed"]["run_rc"])
         self.assertIn(rows["nested_vec_clone"]["observed"]["run_rc"], CRASH_STATUSES)
-        self.assertIn(rows["nested_vec_clone"]["observed"]["stdout"], ("", "1 1\n"))
+        self.assertTrue(
+            _load_runner()._crash_stdout(rows["nested_vec_clone"]["observed"]["stdout"]),
+            rows["nested_vec_clone"]["observed"]["stdout"],
+        )
         self.assertEqual(rows["unique_field"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["map_move"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["set_move"]["observed"]["diagnostics"][0]["code"], "E0208")

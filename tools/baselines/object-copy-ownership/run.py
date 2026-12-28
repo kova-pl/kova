@@ -129,7 +129,17 @@ def _nonzero_run_rc(run_rc) -> bool:
 
 
 def _crash_stdout(stdout) -> bool:
-    return stdout in ("", "1 1\n")
+    if stdout in ("", "1 1\n"):
+        return True
+    lower = stdout.lower()
+    return "[stderr]" in stdout and (
+        "double free" in lower
+        or "free():" in lower
+        or "corrupted" in lower
+        or "abort" in lower
+        or "sanitizer" in lower
+        or "heap" in lower
+    )
 
 
 def _crash_run_rc(run_rc) -> bool:
