@@ -917,3 +917,36 @@ pub fn h2c_lower_complex_if_let(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u3
     let _ = ctx.pool.push_extra(outer_blk)?
     return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, wstart, 2, 0, span), pb))
 }
+
+// Called through PodBuilder to avoid a stmt -> match -> stmt import cycle.
+// The subject is evaluated inside the loop, including the final failed test.
+pub fn h2c_while_let_dispatch(context: H2cCtx, builder: PodBuilder, st: HirStmt,
+                             subj_id: u32, ok_blk: u32, brk_blk: u32) -> Result[(u32, PodBuilder), String] {
+    let mut ctx = context
+    let mut pb = builder
+    let scrut_hir_ty = ctx.hir.exprs.index_get(hir_i64(st.data0)).type_id
+    let scrut_cb_ty = h2c_map_ty(ctx, scrut_hir_ty)
+    if h2c_pat_is_complex(ctx, st.data2, scrut_cb_ty) {
+        let dispatch = h2c_lower_complex_if_let(mut ctx, pb, subj_id, scrut_hir_ty, scrut_cb_ty,
+                                                st.data2, ok_blk, brk_blk, ctx.void_tid, st.span)?
+        pb = dispatch.1
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = ctx.pool.push_extra(dispatch.0)?
+        return Ok((pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, start, 2, 0, st.span), pb))
+    }
+    let ar0 = h2c_emit_match_arm(mut ctx, pb, st.data2, scrut_hir_ty, ok_blk, st.span)?
+    let arm0 = ar0.0
+    pb = ar0.1
+    let mstart1 = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(0)?
+    let _ = ctx.pool.push_extra(0)?
+    let _ = ctx.pool.push_extra(CBPIR_NONE)?
+    let _ = ctx.pool.push_extra(0)?
+    let arm1 = pb.emit_stmt(CBPIR_OP_MATCH_ARM, 0, ctx.void_tid, brk_blk, CBPIR_PAT_DEFAULT, mstart1, st.span)
+    let arm_start = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(arm0)?
+    let _ = ctx.pool.push_extra(arm1)?
+    let msid = pb.emit_stmt(CBPIR_OP_MATCH, 0, ctx.void_tid, subj_id, arm_start, 2, st.span)
+    return Ok((msid, pb))
+}
