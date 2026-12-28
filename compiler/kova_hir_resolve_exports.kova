@@ -2244,8 +2244,13 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let tname = if inner_node.kind == AST_TYPE_NAMED { arena.str_at(inner_node.data0) } else { "Trait" }
         let lookup_t = ctx.resolve_import_alias(arena.file_id, tname)
         let mut tr_id = ctx.trait_by_name.get(lookup_t) ?? HIR_NONE
-        if tr_id == HIR_NONE {
+        if tr_id == HIR_NONE && hir_last_dot_segment(lookup_t) != "MemManager" {
             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup_t)) ?? HIR_NONE
+        }
+        if hir_last_dot_segment(lookup_t) == "MemManager" {
+            let origin = hir.trait_origin(tr_id)
+            if origin == "" { hir.diags.error("E0223", node.span, "unresolved dynamic manager trait") }
+            else { return hir.pool.intern_dyn(origin + ".MemManager", tr_id) }
         }
         return hir.pool.intern_dyn(lookup_t, tr_id)
     }
@@ -2564,6 +2569,15 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         i += 1
     }
 
+    // Fields precede trait hydration. Reserve the exact IDs used by pass C
+    // so a dyn field never binds to a later same-name import.
+    for ti in 0..imports.traits.len() {
+        let tr = imports.traits.index_get(ti)
+        if tr.name == "MemManager" && tr.pkg_name != "" {
+            let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, hir_u32(hir.traits.len() + ti))
+        }
+    }
+
     // Pass B: Populate fields & variants on imported types
     i = 0
     while i < imports.types.len() {
@@ -2853,6 +2867,9 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         ak += 1
                     }
                     if args_same {
+                        if hir.manager_candidate(trait_id) {
+                            hir.diags.error("E0223", existing.span, "duplicate imported manager provider")
+                        }
                         duplicate = true
                         break
                     }

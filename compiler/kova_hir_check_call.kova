@@ -1361,6 +1361,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
             } else {
                 let tr_name = hir.pool.sym_text(rrow.name_sym)
+                if hir.pool.restricted_dyn(rty) && !hir.pool.manager_accepts(rrow.def_id, rty) {
+                    hir.diags.error("E0223", node.span, "unverified dynamic manager identity")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+                }
                 let tr_id = if rrow.def_id != HIR_NONE { rrow.def_id } else { ctx.trait_by_name.get(tr_name) ?? HIR_NONE }
                 if tr_id != HIR_NONE && hir_i64(tr_id) < hir.traits.len() {
                     let tr = hir.traits.index_get(hir_i64(tr_id))
@@ -2599,6 +2603,9 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
     if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return true }
     let arow = hir.pool.type_row(actual_ty)
 
+    if hir.manager_candidate(trait_id) && arow.kind != HIR_TY_PARAM {
+        return hir.pool.manager_accepts(trait_id, actual_ty)
+    }
     if arow.kind == HIR_TY_PARAM {
         return caller_param_has_trait_bound(hir, ctx, caller_fn_id, arow.first, trait_id)
     }
@@ -3638,7 +3645,8 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(p_exp) && !hir.pool.is_error_or_unknown(aty) &&
            hir.pool.type_row(p_exp).kind != HIR_TY_PARAM && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
+            let ecode = if hir.pool.restricted_dyn(p_exp) { "E0223" }
+                else if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
                 else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
                 else { "E0202" }
             hir.diags.error(ecode, node.span,
@@ -3851,7 +3859,8 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         }
         if p_exp != HIR_NONE && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
+            let ecode = if hir.pool.restricted_dyn(p_exp) { "E0223" }
+                else if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
                 else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
                 else { "E0202" }
             hir.diags.error(ecode, node.span,

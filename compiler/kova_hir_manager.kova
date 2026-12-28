@@ -22,28 +22,56 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
 // Run after derive expansion. Revalidate imported impls against their own
 // defining origin, never against the consumer's access to the trait.
 pub fn check_manager_providers(hir: TypedHir, verified_source: bool) -> void {
-    for im in hir.impls {
-        let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
-        if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() {
-            if im.trait_sym != HIR_NONE && hir_last_dot_segment(hir.pool.sym_text(im.trait_sym)) == "MemManager" {
-                hir.diags.error("E0223", im.span, "missing manager trait identity")
-            }
-            continue
-        }
-        if !hir.manager_candidate(tid) { continue }
-        let owner = hir.pool.type_row(im.target_type_id)
-        let tr = hir.traits.index_get(hir_i64(tid))
-        let origin = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { hir.module.pkg_name }
-        let verified = if im.is_imported {
-            tr.is_imported && (hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? "") == origin &&
-                hir.attributes.contains("#verified." + origin)
-        } else { verified_source && !tr.is_imported }
-        manager_require(hir, im.span, MANAGER_PROVIDER, ManagerEvidence {
-            defining_package: origin, verified: verified,
-            owner_package: hir.pool.sym_text(owner.pkg_sym), owner: hir.pool.sym_text(owner.name_sym),
-            entry: MANAGER_PROVIDER,
-        })
+    for tr in hir.traits {
+        if hir.manager_candidate(tr.def_id) { register_manager_trait(hir, tr.def_id) }
     }
+    for im in hir.impls { check_manager_provider(hir, im, verified_source) }
+}
+
+pub fn register_manager_trait(hir: TypedHir, tid: DefId) -> void {
+    let verified = hir.trait_origin(tid) == "std.mem" && hir.attributes.contains("#verified.std.mem")
+    let _ = hir.pool.manager_traits.insert(hir_i64(tid), verified)
+}
+
+pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bool) -> void {
+    let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+    if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() {
+        if im.trait_sym != HIR_NONE && hir_last_dot_segment(hir.pool.sym_text(im.trait_sym)) == "MemManager" {
+            hir.diags.error("E0223", im.span, "missing manager trait identity")
+        }
+        return
+    }
+    if !hir.manager_candidate(tid) { return }
+    let owner = hir.pool.type_row(im.target_type_id)
+    let tr = hir.traits.index_get(hir_i64(tid))
+    let origin = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { hir.module.pkg_name }
+    let verified = if im.is_imported {
+        tr.is_imported && (hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? "") == origin &&
+            hir.attributes.contains("#verified." + origin)
+    } else { verified_source && !tr.is_imported }
+    let evidence = ManagerEvidence {
+        defining_package: origin, verified: verified && hir.impl_matches_trait(im, tid),
+        owner_package: hir.pool.sym_text(owner.pkg_sym), owner: hir.pool.sym_text(owner.name_sym),
+        entry: MANAGER_PROVIDER,
+    }
+    if manager_authorize(MANAGER_PROVIDER, evidence) != MANAGER_ALLOWED {
+        manager_require(hir, im.span, MANAGER_PROVIDER, evidence)
+        return
+    }
+    // Only the canonical, fully hydrated reset implementation can be erased.
+    let reset = hir.find_trait_impl_method(tid, im.target_type_id, "reset")
+    if reset == HIR_NONE || hir.funcs.index_get(hir_i64(reset)).impl_id != im.def_id ||
+       manager_definition_entry(hir, reset, evidence.owner) != MANAGER_RESET {
+        hir.diags.error("E0223", im.span, "missing or ambiguous manager reset implementation")
+        return
+    }
+    let key = hir_i64(im.target_type_id)
+    if hir.pool.manager_impls.contains(key) {
+        let _ = hir.pool.manager_impls.insert(key, HIR_NONE)
+        hir.diags.error("E0223", im.span, "ambiguous manager provider")
+        return
+    }
+    let _ = hir.pool.manager_impls.insert(key, im.def_id)
 }
 
 pub fn check_manager_slot(hir: TypedHir, local_unsafe: bool, span: AstSpan, slot: u32) -> void {

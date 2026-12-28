@@ -24,6 +24,20 @@ fn clean(m: PoolMgr, address: i64) -> void {
 fn clean_dyn(m: dyn MemManager) -> void { unsafe { m.reset() } }
 fn clean_generic[T: MemManager](m: T) -> void { unsafe { m.reset() } }
 """),
+    "dyn_missing": ("E0223", MEM + """
+struct Fake {}
+fn consume(m: dyn MemManager) -> void {}
+fn bind(m: Fake) -> void { unsafe { consume(m) } }
+"""),
+    "dyn_verified": ("", MEM + """
+fn consume(m: dyn MemManager) -> void { unsafe { m.reset() } }
+fn bind(m: PoolMgr) -> void { consume(m) }
+"""),
+    "dyn_shadow": ("E0223", """import std.mem as storage
+trait MemManager { pub fn reset(self) -> void }
+fn consume(m: dyn storage.MemManager) -> void {}
+fn bind(m: dyn MemManager) -> void { consume(m) }
+"""),
     "alias": ("E0223", """import std.mem as storage
 type Alias = storage.PoolMgr
 fn release(m: Alias) -> void { m.destroy() }
