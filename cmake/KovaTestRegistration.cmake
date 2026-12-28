@@ -538,7 +538,7 @@ foreach(_fixture IN ITEMS
 endforeach()
 
 add_test(NAME kova_offline_package_identity_kov2024
-    COMMAND "${Python3_EXECUTABLE}" -B -m pytest -q -p no:cacheprovider
+    COMMAND "${Python3_EXECUTABLE}" -B
             tests/cli/test_offline_package_identity_kov2024.py)
 set_tests_properties(kova_offline_package_identity_kov2024 PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
