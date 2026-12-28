@@ -415,6 +415,7 @@ fn main() -> i64 {
 
         # Shared and exclusive borrows cannot overlap on the same owner.
         view_reject = FIXTURES / "view_exclusive_mismatch.kova"
+        view_rc, view_diags = _check(kova, directory, view_reject)
         records.append(
             _row(
                 "view_exclusive_mismatch",
@@ -427,24 +428,33 @@ fn main() -> i64 {
                     "drop_sequence": "no_owner_drop_for_view",
                 },
                 _expected(
-                    0,
-                    _nonzero_run_rc,
-                    _contains_all(
-                        "lower CBPIR to LLVM IR",
-                        "Call parameter type does not match function signature",
-                    ),
-                    [],
+                    1,
+                    None,
+                    "",
+                    [
+                        {
+                            "code": "E0203",
+                            "severity": "error",
+                            "line": 8,
+                            "message": "argument 1 requires a mutable place; pass `mut` with a writable binding",
+                        },
+                        {
+                            "code": "E0202",
+                            "severity": "error",
+                            "line": 8,
+                            "message": "argument 1 of `exclusive` expects `[]mut i64`, got `[]i64`",
+                        },
+                    ],
                 ),
                 {
-                    "check_rc": _check(kova, directory, view_reject)[0],
-                    "diagnostics": _check(kova, directory, view_reject)[1],
-                    "run_rc": _run(kova, directory, view_reject)[0],
-                    "stdout": _run(kova, directory, view_reject)[1],
+                    "check_rc": view_rc,
+                    "diagnostics": view_diags,
+                    "run_rc": None,
+                    "stdout": "",
                 },
                 "overlapping shared/exclusive borrows must be rejected before lowering",
-                "check accepts two arr[..] borrows; run fails in CBPIR->LLVM lowering, not in ownership diagnostics",
-                "missing earlier borrow-conflict diagnostic; lowering call signature mismatch"
-                " (message matched without platform-specific LLVM debug ids)",
+                "check rejects passing shared arr[..] view to exclusive([]mut i64) with E0203/E0202 before lowering",
+                "enforced at check time before CBPIR->LLVM lowering",
             )
         )
 

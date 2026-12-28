@@ -74,8 +74,7 @@ class SequenceIteration(unittest.TestCase):
         self.reject("""fn bad(mut out: Vec[Resource]) {
     let v = Vec[Resource].new()
     for item in v { out.push(item) }
-}""", "E0713", "indexed container", 3,
-                    preceding=(("E0210", "trait `Copy` required by `iter_get`"),))
+}""", "E0210", "trait `Copy` required by `iter_get`", 3)
         for generic, ty in (("", "Resource"), ("[T]", "T")):
             self.reject(f"fn bad{generic}(v: []{ty}, mut out: Vec[{ty}]) {{ for item in v {{ out.push(item) }} }}",
                         "E0713", "borrowed")

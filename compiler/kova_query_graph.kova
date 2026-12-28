@@ -64,6 +64,25 @@ fn qdb_manager_declaration(db: QueryDb, operation: String) -> Option[AstSpan] {
     return None
 }
 
+fn qdb_type_declaration(db: QueryDb, pkg_name: String, type_name: String) -> Option[AstSpan] {
+    let pid = db.pkg_by_name.get(pkg_name) ?? HIR_NONE
+    if pid == HIR_NONE { return None }
+    for fid in db.pkgs.index_get(hir_i64(pid)).file_ids {
+        let _ = db.query_file_ast(fid)
+        let arena = db.asts.index_get(hir_i64(fid)).arena
+        if arena.root == AST_NONE { continue }
+        let root = arena.node(arena.root)
+        for i in 0..hir_i64(root.data2) {
+            let decl = arena.node(arena.extra_at(root.data1 + hir_u32(i)))
+            if (decl.kind == AST_STRUCT_DECL || decl.kind == AST_ENUM_DECL || decl.kind == AST_TYPE_ALIAS) &&
+               arena.str_at(decl.data0) == type_name {
+                return Some(decl.span)
+            }
+        }
+    }
+    return None
+}
+
 pub fn qdb_boundary_definition(db: QueryDb, hir: TypedHir, d: HirDiag) -> BoundaryDefinition {
     let definition = if d.code == "E0223" && d.definition.is_none() {
         qdb_manager_declaration(db, d.operation)
@@ -76,7 +95,13 @@ pub fn qdb_boundary_definition(db: QueryDb, hir: TypedHir, d: HirDiag) -> Bounda
     }
     if d.construction_type != HIR_NONE {
         let td = hir.types.index_get(hir_i64(d.construction_type))
-        let td_fid = builtin.to[i64](td.span.file_id)
+        let mut td_span = td.span
+        if td.is_imported || td_span.line == 0 {
+            if let Some(at) = qdb_type_declaration(db, hir.pool.sym_text(td.pkg_sym), hir.pool.sym_text(td.name_sym)) {
+                td_span = at
+            }
+        }
+        let td_fid = builtin.to[i64](td_span.file_id)
         let td_file = if td_fid < db.files.len() { db.files.index_get(td_fid).path } else { "" }
         // Both resident and disk-hydrated providers expose the same coordinates.
         if d.reason == "missing_field" {
@@ -93,7 +118,7 @@ pub fn qdb_boundary_definition(db: QueryDb, hir: TypedHir, d: HirDiag) -> Bounda
                 }
             }
         }
-        return BoundaryDefinition { file: td_file, line: td.span.line, col: td.span.col }
+        return BoundaryDefinition { file: td_file, line: td_span.line, col: td_span.col }
     }
     return BoundaryDefinition { file: "", line: 0, col: 0 }
 }

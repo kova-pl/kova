@@ -178,13 +178,9 @@ class ObjectCopyOwnership(unittest.TestCase):
             "size 32\ndrop2\n",
         )
         view = rows["view_exclusive_mismatch"]["observed"]
-        self.assertEqual(view["check_rc"], 0)
-        self.assertNotEqual(view["run_rc"], 0)
-        self.assertIn("lower CBPIR to LLVM IR", view["stdout"])
-        self.assertIn(
-            "Call parameter type does not match function signature",
-            view["stdout"],
-        )
+        self.assertEqual(view["check_rc"], 1)
+        self.assertIsNone(view["run_rc"])
+        self.assertEqual([d["code"] for d in view["diagnostics"]], ["E0203", "E0202"])
 
     def test_view_lowering_failure_accepts_linux_payload(self):
         runner = _load_runner()
