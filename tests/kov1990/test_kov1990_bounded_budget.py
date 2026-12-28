@@ -108,9 +108,11 @@ def _flat(text: str) -> str:
 def _normalize(text: str) -> str:
     """Collapse whitespace and strip checkout-local absolute paths for portability."""
     flat = _flat(text)
-    for prefix, label in ((str(ROOT), "<repo>"), (str(HERE), "<fixtures>")):
-        flat = flat.replace(prefix + "/", "").replace(prefix, "")
-        flat = flat.replace(prefix + "\\", "").replace(prefix, "")
+    for root in (ROOT, HERE):
+        native = str(root)
+        for prefix in {native, root.as_posix(), native.replace("/", "\\"), native.replace("\\", "/")}:
+            flags = re.IGNORECASE if len(prefix) >= 2 and prefix[1] == ":" else 0
+            flat = re.sub(re.escape(prefix) + r"[/\\]?", "", flat, flags=flags)
     return flat
 
 
