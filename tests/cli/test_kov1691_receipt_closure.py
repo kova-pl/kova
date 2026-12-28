@@ -163,6 +163,18 @@ class TestConsumerMatrix(ClosureCase):
         p.write("constants.kova", dep.replace("= 1", "= 2 - 1"))
         self.assertNotEqual(first["invalidation"]["dependency_digest"],
                             p.replay()["invalidation"]["dependency_digest"])
+    def test_wrapped_invariant_dependency(self):
+        for ty in ("Option[Pos]", "Result[i64, Pos]", "(i64, Pos)", "Box[Pos]", "Choice"):
+            with self.subTest(ty=ty):
+                src = ("package api\n@invariant(self.x >= 0)\nstruct Pos { x: i64 }\n"
+                       "struct Box[T] { value: T }\nenum Choice { Empty, Value(Pos) }\n"
+                       f"@ensures(result)\nfn checked(p: {ty}) -> bool {{ return true }}\n")
+                p = self.project(src)
+                first = p.baseline()
+                p.write("api.kova", src.replace("self.x >= 0", "self.x >= (0)"))
+                self.assertNotEqual(first["invalidation"]["dependency_digest"],
+                                    p.replay()["invalidation"]["dependency_digest"])
+
     def test_missing_dependency(self):
         p = self.project(API.replace("package api", "package api\nimport predicates.{LIMIT}")
                          .replace("x >= 0", "x >= LIMIT"),
