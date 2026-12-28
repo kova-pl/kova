@@ -58,6 +58,19 @@ fn probe(mut n: i64, mut obj: Obj, move item: Item, cb: fn() -> bool) -> bool {
 }
 """, "E0845")
 
+    def test_destructive_guard_intrinsics(self):
+        for op in ("builtin.forget(item)", "builtin.drop_in_place(item)", "drop(item)",
+                   "ptr_store[i64](addr, 0, 1)", "atomic_store_u64(addr, 1, 0)"):
+            with self.subTest(op=op):
+                self.check("""
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+fn probe(move item: Item, addr: i64) -> bool {
+    return match true { _ if unsafe { """ + op + """; false } => true, _ => false }
+}
+""", "E0845")
+
     def test_read_only(self):
         self.check("""
 struct Obj { x: i64 }
