@@ -182,6 +182,20 @@ fn abort() -> Result[i64, Failure] {
 fn main() { assert(abort().is_err()) }
 """, flags, (), (21, 22, 23))
 
+    def test_once_field(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                self.trace(PROBE + """
+@unique
+struct Holder { job: once fn() }
+fn hold(id: i64, extract: bool) {
+    let p = Probe { id: id }
+    let h = Holder { job: move || { entered(p.id); p.drop() } }
+    if extract { let job = move h.job }
+}
+fn main() { hold(24, false); hold(25, true) }
+""", flags, (), (24, 25))
+
     def test_ownership(self):
         for flags in BACKENDS:
             with self.subTest(flags=flags):
