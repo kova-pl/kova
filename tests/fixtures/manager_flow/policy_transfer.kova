@@ -1,0 +1,125 @@
+package policy_transfer
+
+import std.collections.{RingBuf}
+import std.mem.{ByteSize, MemManager, MemPolicy, PolicyMgr, PoolMgr, QuotaArenaMgr, UnsafeCell}
+import std.mem.object_pool.{ObjectPool, PoolHandle}
+
+struct Gate {
+    threshold: i64,
+    pressure: UnsafeCell[i64],
+    attempts: UnsafeCell[i64],
+    failures: UnsafeCell[i64],
+    successes: UnsafeCell[i64],
+}
+
+fn gate(limit: i64) -> Gate {
+    return Gate {
+        threshold: limit, pressure: UnsafeCell[i64].new(0),
+        attempts: UnsafeCell[i64].new(0), failures: UnsafeCell[i64].new(0),
+        successes: UnsafeCell[i64].new(0),
+    }
+}
+
+impl MemPolicy for Gate {
+    pub fn admit(self, size: i64, align: i64) -> bool {
+        self.attempts.set(self.attempts.get() + 1)
+        return self.pressure.get() == 0 && size <= self.threshold
+    }
+
+    pub fn record(self, size: i64, align: i64, success: bool) -> void {
+        if success { self.successes.set(self.successes.get() + 1) }
+        else { self.failures.set(self.failures.get() + 1) }
+    }
+}
+
+fn reset_idle(manager: dyn MemManager) -> void {
+    unsafe { manager.reset() }
+}
+
+fn nested() -> void {
+    let arena = QuotaArenaMgr.create(ByteSize.b(16))
+    assert_eq(arena.alloc_bytes(8, 3), 0)
+    let inner = gate(24)
+    let outer = gate(32)
+    let first = PolicyMgr.new(arena, inner)
+    let both = PolicyMgr.create(first, outer)
+    // All three would either charge bytes or increment the quota miss counter.
+    assert_eq(both.alloc_bytes(33, 8), 0)
+    assert_eq(both.alloc_bytes(25, 8), 0)
+    assert_eq(both.alloc_bytes(8, 3), 0)
+    assert_eq(arena.used_bytes(), 0)
+    assert_eq(arena.quota_exceeded_count(), 0)
+    assert_eq(outer.failures.get(), 3)
+    assert_eq(inner.attempts.get(), 1)
+    let a = both.alloc_bytes(0, 0)
+    let b = both.alloc_bytes(8, 8)
+    assert_eq(a != 0 && b != 0 && b % 8 == 0 && (a < b || a >= b + 8), true)
+    assert_eq(both.used_bytes(), 16)
+    assert_eq(both.alloc_bytes(1, 1), 0)
+    assert_eq(arena.quota_exceeded_count(), 1)
+    assert_eq(inner.successes.get(), 2)
+    assert_eq(outer.successes.get(), 2)
+    assert_eq(inner.failures.get(), 2)
+    assert_eq(outer.failures.get(), 4)
+    assert_eq(outer.attempts.get(), 6)
+    reset_idle(both)
+    assert_eq(arena.used_bytes(), 0)
+    unsafe { arena.destroy() }
+}
+
+fn transfer() -> i64 {
+    let pool = PoolMgr.create(16, 3)
+    let policy = gate(16)
+    let manager = PolicyMgr.new(pool, policy)
+    let mut live = ObjectPool[i64].with_capacity(2)
+    let mut queue = RingBuf[PoolHandle[i64], 1].new()
+    assert_eq(pool.alloc_bytes(8, 3), 0)
+    let a = manager.alloc_bytes(8, 8)
+    let b = manager.alloc_bytes(8, 8)
+    assert_eq(a != 0 && b != 0 && a != b, true)
+    let first = live.insert(a)
+    let second = live.insert(b)
+    assert_eq(queue.push(first).is_ok(), true)
+    // Pressure can change after admission. A rejected transfer returns the
+    // original handle to the sender. No policy callback commits a return.
+    let Err(rejected) = queue.push(second) else { return 10 }
+    let retained = rejected.value
+    assert_eq(retained.to_raw(), second.to_raw())
+    policy.pressure.set(queue.len())
+    assert_eq(manager.alloc_bytes(8, 8), 0)
+    policy.record(8, 8, true)
+    policy.record(8, 8, false)
+    assert_eq(pool.live_slots(), queue.len() + 1)
+    assert_eq(pool.live_slots(), live.len())
+    let Some(old) = queue.pop() else { return 11 }
+    let Some(pointer) = live.remove(old) else { return 12 }
+    assert_eq(pointer, a)
+    assert_eq(unsafe { pool.free_slot(pointer + 1) }, false)
+    assert_eq(pool.live_slots(), 2)
+    assert_eq(unsafe { pool.free_slot(pointer) }, true)
+    assert_eq(unsafe { pool.free_slot(pointer) }, false)
+    assert_eq(pool.live_slots(), 1)
+    policy.pressure.set(queue.len())
+    assert_eq(queue.push(retained).is_ok(), true)
+    let replacement = live.insert(manager.alloc_bytes(8, 8))
+    assert_eq(replacement.slot_index(), old.slot_index())
+    assert_eq(replacement.generation_id() != old.generation_id(), true)
+    assert_eq(live.contains(old), false)
+    assert_eq(live.remove(old).is_none(), true)
+    assert_eq(pool.live_slots(), live.len())
+    let Some(next) = queue.pop() else { return 13 }
+    let Some(p) = live.remove(next) else { return 14 }
+    let Some(q) = live.remove(replacement) else { return 15 }
+    assert_eq(p, b)
+    assert_eq(q, a)
+    assert_eq(unsafe { pool.free_slot(p) }, true)
+    assert_eq(unsafe { pool.free_slot(q) }, true)
+    assert_eq(queue.len() + live.len() + pool.live_slots(), 0)
+    unsafe { pool.destroy() }
+    return 0
+}
+
+fn main() -> i64 {
+    nested()
+    return transfer()
+}

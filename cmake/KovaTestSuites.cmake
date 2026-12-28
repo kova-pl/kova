@@ -1814,6 +1814,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2000_lifetime_flow_witness
         kova_kov2130_manager_authorization
         kova_kov2130_manager_cli
+        kova_kov2131_policy_transfer
         kova_manager_resource_flow
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
