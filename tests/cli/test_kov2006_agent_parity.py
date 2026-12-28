@@ -32,7 +32,7 @@ TASKS = {
 # Both calls must produce a transferable worker, independently of the
 # qualifiers on the outer join callbacks. Keep the bare capture probe separate.
 NEGATIVES = {
-    "non_send_worker": ({"E0729": "send sync"}, """
+    "non_send_worker": ({"E0729": "send sync", "E0713": "closure that borrows"}, """
 type Worker = send sync @no_suspend fn() -> i64
 @thread_bound struct LocalOnly { v: i64 }
 fn bad() {
