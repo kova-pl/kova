@@ -84,6 +84,21 @@ def main(exe, mode):
                 assert result.returncode == 0, log[:2000]
             return result.stdout
 
+        shutil.copytree(HERE / "provider", root / "provider")
+        inner = "Bare" if mode == "reject" else "User"
+        src.write_text(f"""package main
+import std.cmp.{{PartialEq}}
+import provider.{{{inner}}}
+struct Wrapper[T] {{ value: T }}
+impl[T: PartialEq] PartialEq for Wrapper[T] {{
+    pub fn eq(self, other: Wrapper[T]) -> bool {{ return self.value == other.value }}
+}}
+fn same[T: PartialEq](a: T, b: T) -> bool {{ return a == b }}
+fn compare(a: Wrapper[{inner}], b: Wrapper[{inner}]) -> bool {{ return same(a, b) }}
+fn main() {{}}
+""", encoding="utf8")
+        invoke("check", error="PartialEq" if mode == "reject" else None)
+
         if mode == "reject":
             for case, diagnostic in negatives():
                 src.write_text("package main\nimport std.cmp.{PartialEq, PartialOrd, Ordering}\n"
@@ -113,7 +128,6 @@ fn main() {
 }
 """, encoding="utf8")
             invoke("run", "--opt=0")
-            shutil.copytree(HERE / "provider", root / "provider")
             shutil.copyfile(HERE / "operators.kova", src)
             invoke("check", "--emit-cbpir=ops.pir", "--opt=0")
             inspect_pir((root / "ops.pir").read_bytes())

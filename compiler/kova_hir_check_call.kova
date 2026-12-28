@@ -2666,6 +2666,45 @@ fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actu
     return true
 }
 
+// Direct calls and concrete specializations require the same unique proof.
+// Keep ambiguity distinct from absence so intrinsic fallback cannot mask it.
+pub fn resolve_comparison_target(hir: TypedHir, ctx: HirResolveContext, caller: DefId, tid: DefId,
+                                 ty: TypeId, method: String, span: AstSpan, targs: DomainVec[u32]) -> (DefId, bool) {
+    if tid == HIR_NONE { return (HIR_NONE, false) }
+    let capability = if method == "eq" { "PartialEq" } else { "PartialOrd" }
+    let mut fid = HIR_NONE
+    ensure_impls_by_trait_indexed(hir, ctx)
+    ensure_impl_bounds_indexed(hir, ctx)
+    let active = DomainVec[TraitProof].with_capacity(4)
+    defer active.destroy()
+    let args = DomainVec[u32].with_capacity(0)
+    defer args.destroy()
+    let mut candidate = HIR_NONE
+    let mut ii = ctx.impls_by_trait_head.get(hir_i64(tid)) ?? -1
+    while ii >= 0 {
+        let im = hir.impls.index_get(ii)
+        ii = ctx.impls_by_trait_next.index_get(ii)
+        let subst = DomainVec[u32].with_capacity(2)
+        defer subst.destroy()
+        if !assoc_impl_applies(hir, ctx, caller, ty, im, args, subst, active) { continue }
+        if candidate != HIR_NONE {
+            hir.diags.error("E0202", span, "ambiguous " + capability + " implementations for " + hir.pool.canonical_type_key(ty))
+            return (HIR_NONE, true)
+        }
+        candidate = im.def_id
+        for i in 0..hir_i64(im.method_len) {
+            let id = hir.extra_u32.index_get(hir_i64(im.method_start) + i)
+            if hir_i64(id) >= hir.funcs.len() { continue }
+            let f = hir.funcs.index_get(hir_i64(id))
+            if hir.pool.sym_text(f.name_sym) != method { continue }
+            fid = id
+            for j in 0..subst.len() { targs.push(subst.index_get(j)) }
+            break
+        }
+    }
+    return (fid, false)
+}
+
 // Bind already checked operands. HIR_NONE means the caller may use an
 // intrinsic, never that a nominal value can be compared by representation.
 pub fn bind_comparison(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
@@ -2700,36 +2739,10 @@ pub fn bind_comparison(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
             }
         }
     } else if tid != HIR_NONE {
-        ensure_impls_by_trait_indexed(hir, ctx)
-        ensure_impl_bounds_indexed(hir, ctx)
-        let active = DomainVec[TraitProof].with_capacity(4)
-        defer active.destroy()
-        let args = DomainVec[u32].with_capacity(0)
-        defer args.destroy()
-        let mut candidate = HIR_NONE
-        let mut ii = ctx.impls_by_trait_head.get(hir_i64(tid)) ?? -1
-        while ii >= 0 {
-            let im = hir.impls.index_get(ii)
-            ii = ctx.impls_by_trait_next.index_get(ii)
-            let subst = DomainVec[u32].with_capacity(2)
-            defer subst.destroy()
-            if !assoc_impl_applies(hir, ctx, st.fn_def_id, ty, im, args, subst, active) { continue }
-            if candidate != HIR_NONE {
-                hir.diags.error("E0202", span, "ambiguous " + capability + " implementations for " + hir.pool.canonical_type_key(ty))
-                return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
-            }
-            candidate = im.def_id
-            for i in 0..hir_i64(im.method_len) {
-                let id = hir.extra_u32.index_get(hir_i64(im.method_start) + i)
-                if hir_i64(id) >= hir.funcs.len() { continue }
-                let f = hir.funcs.index_get(hir_i64(id))
-                if hir.pool.sym_text(f.name_sym) != method { continue }
-                fid = id
-                for j in 0..subst.len() { targs.push(subst.index_get(j)) }
-                ret = hir_subst_type_list(hir, f.ret_type, targs)
-                break
-            }
-        }
+        let (target, ambiguous) = resolve_comparison_target(hir, ctx, st.fn_def_id, tid, ty, method, span, targs)
+        if ambiguous { return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0) }
+        fid = target
+        if fid != HIR_NONE { ret = hir_subst_type_list(hir, hir.funcs.index_get(hir_i64(fid)).ret_type, targs) }
     }
     if fid == HIR_NONE && tm == HIR_NONE { return HIR_NONE }
     if (ordered && hir.pool.type_row(ret).kind != HIR_TY_OPT) || (!ordered && ret != HIR_TID_BOOL) {

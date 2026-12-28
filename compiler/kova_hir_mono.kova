@@ -1386,6 +1386,7 @@ fn mono_build_spec_name(hir: TypedHir, orig: HirFunc, targs: DomainVec[u32], eff
 }
 
 struct MonoCloneCtx {
+    resolve_ctx: HirResolveContext,
     orig_fn_id: DefId,
     spec_fn_id: DefId,
     targs: DomainVec[u32],
@@ -1590,39 +1591,6 @@ fn mono_comparison_trait(hir: TypedHir, method: String) -> DefId {
         }
     }
     return HIR_NONE
-}
-
-// Bounds have been checked at the instantiation site. Require a single
-// matching head here too, without the ordinary method autoderef fallback.
-fn mono_comparison_target(hir: TypedHir, tid: DefId, ty: TypeId, name: String, span: AstSpan) -> DefId {
-    if tid == HIR_NONE { return HIR_NONE }
-    if hir.pool.type_row(ty).kind == HIR_TY_DYN {
-        hir.diags.error("E0724", span, "comparison requires a concrete Self")
-        return HIR_NONE
-    }
-    let mut found = HIR_NONE
-    let mut seen = false
-    for i in 0..hir.impls.len() {
-        let im = hir.impls.index_get(i)
-        if !hir.impl_matches_trait(im, tid) || im.trait_arg_len != 0 { continue }
-        let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
-        let bindings = DomainMap[i64, TypeId].with_capacity(2)
-        defer bindings.destroy()
-        if !hir_match_impl_head_rec(hir.pool, head, ty, bindings) { continue }
-        if seen {
-            hir.diags.error("E0202", span, "ambiguous comparison implementations for " + hir.pool.canonical_type_key(ty))
-            return HIR_NONE
-        }
-        seen = true
-        for j in 0..hir_i64(im.method_len) {
-            let id = hir.extra_u32.index_get(hir_i64(im.method_start) + j)
-            if hir_i64(id) < hir.funcs.len() && hir.pool.sym_text(hir.funcs.index_get(hir_i64(id)).name_sym) == name {
-                found = id
-                break
-            }
-        }
-    }
-    return found
 }
 
 fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId {
@@ -1893,6 +1861,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     }
                 }
                 let req_trait_args = DomainVec[u32].with_capacity(4)
+                defer req_trait_args.destroy()
                 if !comparison && orig_param_idx != HIR_NONE && mctx.orig_fn_id != HIR_NONE {
                     let bound_idx = hir.find_trait_bound_for_param(mctx.orig_fn_id, orig_param_idx, mname)
                     if bound_idx >= 0 && bound_idx < hir.type_param_bounds.len() {
@@ -1912,9 +1881,17 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     }
                 }
                 let concrete_fid = if comparison {
-                    mono_comparison_target(hir, resolved_trait_id, target_ty, mname, e.span)
+                    if hir.pool.type_row(target_ty).kind == HIR_TY_DYN {
+                        hir.diags.error("E0724", e.span, "comparison requires a concrete Self")
+                        HIR_NONE
+                    } else {
+                        let (target, ambiguous) = resolve_comparison_target(hir, mctx.resolve_ctx, mctx.spec_fn_id,
+                            resolved_trait_id, target_ty, mname, e.span, req_trait_args)
+                        if ambiguous { return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, e.span, 0, 0, 0, 0) }
+                        target
+                    }
                 } else { hir.find_trait_impl_method_with_args(resolved_trait_id, target_ty, mname, req_trait_args) }
-                req_trait_args.destroy()
+
                 if concrete_fid != HIR_NONE {
                     d0 = concrete_fid
                     d3 = 0
@@ -3020,6 +2997,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 })
 
                 let mctx = MonoCloneCtx {
+                    resolve_ctx: ctx,
                     orig_fn_id: gen_fid,
                     spec_fn_id: spec_fid,
                     targs: targs,
