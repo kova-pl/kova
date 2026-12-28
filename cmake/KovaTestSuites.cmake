@@ -1834,6 +1834,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_verify_z3_tests
         kova_verify_v2_tests
         kova_verify_honesty_tests
+        kova_ratchet_e1905_tests
+        kova_kov1691_e5_neg
+        kova_kov1691_consumer_matrix
         kova_verify_trust_replay_tests
         kova_verify_ghost_erasure_kov1871
         kova_kov1903_evidence

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -22,15 +23,16 @@ CONFIG = {"domain": [0, 100], "fault_bound": 3, "invariants": ["valid"]}
 
 
 class Project:
-    def __init__(self, root, source=API, **files):
+    def __init__(self, root, source=API, target="api.kova", **files):
         self.root = Path(root)
         self.compiler = os.environ["KOVA_BIN"]
         self.solver = shutil.which("z3")
         assert self.solver, "KOV-1691 requires real Z3"
         self.env = dict(os.environ, CI="true")
         self.env.pop("KOVA_CI_GOVERNANCE_ACKS", None)
-        self.write("api.kova", source)
-        self.write("api.verify.json", json.dumps(CONFIG))
+        self.target = target
+        self.write(target, source)
+        self.write(Path(target).with_suffix(".verify.json"), json.dumps(CONFIG))
         self.write("contract.lock", "tool = 1\n")
         for name, content in files.items():
             self.write(name, content)
@@ -53,7 +55,7 @@ class Project:
 
     def verify(self, *args, code=0):
         return json.loads(self.run(self.compiler, "verify", "--json", "--solver",
-                                   self.solver, "--fn", "checked", *args, "api.kova", code=code))
+                                   self.solver, "--fn", "checked", *args, self.target, code=code))
 
     def baseline(self):
         report = self.verify("--emit-receipt", "proof.json")
@@ -82,3 +84,21 @@ class Project:
                                 author="Reviewer", reason="Checked predicate change",
                                 expires_epoch=int(time.time()) + 3600,
                                 diff_sha256=hashlib.sha256(diff.encode()).hexdigest())])
+
+    def build_and_prove(self, cache, profile="default"):
+        path = str(self.root / cache)
+        self.env.update(KOVA_CACHE_DIR=path, KOVA_GLOBAL_CACHE_DIR=path)
+        output = self.root / (cache + "-bin")
+        build = subprocess.run([self.compiler, "build", ".", "-o", output, "--timings"],
+                               cwd=self.root, env=self.env, text=True, capture_output=True,
+                               timeout=180)
+        log = build.stdout + build.stderr
+        assert build.returncode == 0, log
+        stats = dict(re.findall(r"(?m)^(recompiled_cgus|lld_link)\s+(\d+)$", log))
+        assert set(stats) == {"recompiled_cgus", "lld_link"}, log
+        print(cache, stats)
+        run = subprocess.run([output], cwd=self.root, capture_output=True, timeout=10)
+        proof = self.verify("--emit-receipt", cache + ".json", "--assertion-profile", profile)
+        assert proof["verdict"] == "PROVED", proof
+        return (run.returncode, run.stdout, run.stderr, proof["verdict"], proof["summary"],
+                proof["invalidation"]), int(stats["recompiled_cgus"])

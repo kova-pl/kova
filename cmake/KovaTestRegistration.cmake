@@ -735,6 +735,17 @@ set_tests_properties(kova_verify_honesty_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_ratchet_e1905_tests
+    COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_ratchet_e1905.py "${_keel_public_exe}" --governance-only)
+add_test(NAME kova_kov1691_e5_neg
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v test_kov1691_receipt_closure.TestE5Neg)
+add_test(NAME kova_kov1691_consumer_matrix
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v test_kov1691_receipt_closure.TestConsumerMatrix)
+set_tests_properties(kova_ratchet_e1905_tests kova_kov1691_e5_neg kova_kov1691_consumer_matrix PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+    TIMEOUT 300)
+
 add_test(NAME kova_verify_trust_replay_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kova_verify_trust_replay.py)
 set_tests_properties(kova_verify_trust_replay_tests PROPERTIES

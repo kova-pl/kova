@@ -1,8 +1,6 @@
 """Transitive governance and proof replay gates."""
 import json
-
 import shutil
-
 import tempfile
 import unittest
 
@@ -202,3 +200,41 @@ class TestConsumerMatrix(ClosureCase):
                 stale = p.replay()
                 self.assertNotEqual(stale["invalidation"]["dependency_digest"],
                                     first["invalidation"]["dependency_digest"])
+
+    def test_warm_cold_parity(self):
+        src = ("package api\nconst STEP: i64 = 1\n" + CHAIN +
+               "@requires(valid(x) && x <= 10)\n@ensures(result == x + STEP)\n"
+               "pub fn checked(x: i64) -> i64 { return x + STEP }\n"
+               "fn unused() -> bool { return false }\n"
+               "pub fn main() -> i32 { return builtin.lossy_to[i32](checked(7)) }\n")
+        target = "src/main.kova"
+        manifest = "src/main.verify.json"
+        cases = [
+            (target, "// presentation\n" + src, True, 8),
+            (target, src.replace("return false", "return true"), True, 8),
+            (target, src.replace("x >= 0", "x >= -1"), False, 8),
+            (target, src.replace("STEP: i64 = 1", "STEP: i64 = 2"), False, 9),
+            (manifest, json.dumps(CONFIG, sort_keys=True, indent=2), True, 8),
+            (manifest, json.dumps(CONFIG | {"domain": [1, 10]}), False, 8),
+            ("contract.lock", "tool = 2", False, 8),
+            ("profile", "strict", False, 8),
+        ]
+        for name, text, fresh, status in cases:
+            with self.subTest(name=name, change=text[:60]):
+                p = self.project(src, target=target, **{
+                    "mod.kova": 'Mod { name: "api", paths: ["src"] }\n'})
+                base, _ = p.build_and_prove("warm")
+                self.assertEqual(base[0], 8)
+                p.replay(True, path="warm.json")
+                profile = "default"
+                if name == "profile":
+                    profile = text
+                else:
+                    p.write(name, text)
+                p.replay(fresh, "--assertion-profile", profile, path="warm.json")
+                warm, _ = p.build_and_prove("warm", profile)
+                self.assertFalse((p.root / "cold").exists())
+                cold, compiled = p.build_and_prove("cold", profile)
+                self.assertGreater(compiled, 0)
+                self.assertEqual(warm, cold)
+                self.assertEqual(cold[0], status)
