@@ -334,13 +334,6 @@ foreach(_case IN ITEMS word-width stdin managers relative-import-root)
     set_tests_properties(kova_stage1_${_case} PROPERTIES TIMEOUT 120)
 endforeach()
 
-keel_source_path(_keel_task_local_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/task_local_test")
-foreach(_opt IN ITEMS 0 3)
-    add_test(NAME kova_task_local_O${_opt}
-        COMMAND "${_keel_public_exe}" test --opt=${_opt} "${_keel_task_local_test}")
-    set_tests_properties(kova_task_local_O${_opt} PROPERTIES TIMEOUT 120)
-endforeach()
-
 add_test(NAME kova_rt_pure_types_ab_parity
     COMMAND "${_keel_public_exe}" test --release
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_pure_types_ab_parity.kova")
@@ -785,6 +778,16 @@ set_tests_properties(kova_kov2131_policy_transfer PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 180)
+
+keel_source_path(_keel_task_local_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/task_local_test")
+foreach(_opt IN ITEMS 0 3)
+    add_test(NAME kova_task_local_O${_opt}
+        COMMAND "${_keel_public_exe}" test --opt=${_opt} "${_keel_task_local_test}")
+    set_tests_properties(kova_task_local_O${_opt} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "${_keel_library_conformance_env}"
+        TIMEOUT 120)
+endforeach()
 
 add_test(NAME kova_kov2132_with_boundary
     COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2132_with_boundary.py "${_keel_public_exe}"

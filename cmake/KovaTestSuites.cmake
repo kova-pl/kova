@@ -1448,7 +1448,7 @@ add_test(NAME kova_kov2107_closure_capture_env
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2107_closure_capture_env.py)
 set_tests_properties(kova_kov2107_closure_capture_env PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 180)
 
 add_test(NAME kova_kov2137_object_copy_ownership
@@ -1827,6 +1827,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2131_policy_boundary
         kova_kov2132_with_trace
         kova_kov2132_with_boundary
+        kova_task_local_O0
+        kova_task_local_O3
+        kova_kov2107_closure_capture_env
         kova_manager_resource_flow
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
