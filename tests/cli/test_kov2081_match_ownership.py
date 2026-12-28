@@ -1,0 +1,51 @@
+"""Ownership and read-only guard checks for KOV-2081."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+if __package__:
+    from .test_diag_agent_format import Compiler
+else:
+    from test_diag_agent_format import Compiler
+
+
+class MatchOwnership(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory(prefix="kov2081-"))
+        self.kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), Path(directory))
+
+    def check(self, text, code=None):
+        source = self.kova.source("probe.kova", text)
+        if code is None:
+            self.kova.run("check", source)
+        else:
+            errors = self.kova.diagnostics(source)
+            self.assertEqual([d["code"] for d in errors if d["code"].startswith("E")], [code])
+
+    def test_guard_effects(self):
+        for guard in ("move flag", "{ n += 1; true }", "{ obj.x = n; true }",
+                      "change(mut n)", "obj.change()", "take(item)", "flag && cb()"):
+            with self.subTest(guard=guard):
+                self.check("""
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+struct Obj { x: i64 }
+impl Obj { fn change(mut self) -> bool { self.x += 1; return true } }
+fn change(mut x: i64) -> bool { x += 1; return true }
+fn take(move v: Item) -> bool { return v.id > 0 }
+fn probe(mut n: i64, mut obj: Obj, move item: Item, cb: fn() -> bool) -> bool {
+    return match true { flag if """ + guard + """ => true, _ => false }
+}
+""", "E0845")
+
+    def test_read_only(self):
+        self.check("""
+struct Obj { x: i64 }
+impl Obj { fn read(self) -> bool { return self.x > 0 } }
+fn probe(obj: Obj, cb: @no_suspend fn() -> bool) -> bool {
+    return match obj { x if x.read() && cb() => true, _ => false }
+}
+""")
