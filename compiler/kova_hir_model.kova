@@ -952,28 +952,48 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
-        return self.find_method_with_arity(type_id, method_name, -1)
+        let (fid, _) = self.method_candidate(type_id, method_name, -1, false, false, HIR_NONE, 0)
+        return fid
     }
 
-    pub fn find_method_with_arity(self, type_id: TypeId, method_name: String, arity: i64) -> DefId {
+    // Both receiver syntax and Type.method(receiver, ...) pass total arity.
+    // Keep a mismatched candidate only for the ordinary argument diagnostic.
+    pub fn method_candidate(self, type_id: TypeId, method_name: String, arity: i64, receiver: bool, associated_only: bool, unary_input: TypeId, literal_kind: u16) -> (DefId, bool) {
         let mut fallback: DefId = HIR_NONE
-        let mut i: i64 = 0
-        while i < self.funcs.len() {
+        let mut best: DefId = HIR_NONE
+        let mut inherent = false
+        let mut ambiguous = false
+        for i in 0..self.funcs.len() {
             let f = self.funcs.index_get(i)
-            if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
-                let mut is_inherent = true
-                if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
-                    if self.impls.index_get(hir_i64(f.impl_id)).trait_sym != HIR_NONE {
-                        is_inherent = false
-                    }
-                }
-                if is_inherent { return f.def_id }
-                if arity >= 0 && hir_i64(f.param_len) == arity { return f.def_id }
-                if fallback == HIR_NONE { fallback = f.def_id }
+            if !f.is_method || f.owner_type_id != type_id || !str_eq(self.pool.sym_text(f.name_sym), method_name) { continue }
+            // Type-qualified calls allow explicit self. Value-qualified calls
+            // search receiver and non-receiver methods separately.
+            if receiver || associated_only {
+                let has_self = f.param_len > 0 && hir_i64(f.param_start) < self.params.len() &&
+                    self.params.index_get(hir_i64(f.param_start)).is_self
+                if receiver != has_self { continue }
             }
-            i += 1
+            let local = f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= self.impls.len() ||
+                self.impls.index_get(hir_i64(f.impl_id)).trait_sym == HIR_NONE
+            if fallback == HIR_NONE || local { fallback = f.def_id }
+            if arity < 0 && local { return (f.def_id, false) }
+            if hir_i64(f.param_len) != arity { continue }
+            if unary_input != HIR_NONE && arity == 1 {
+                let param_ty = self.params.index_get(hir_i64(f.param_start)).type_id
+                let contextual = (literal_kind == AST_EXPR_INT && self.pool.is_int(param_ty)) ||
+                    (literal_kind == AST_EXPR_FLOAT && self.pool.is_float(param_ty))
+                if !contextual && !self.pool.types_compatible(param_ty, unary_input) { continue }
+            }
+            if best == HIR_NONE || (local && !inherent) {
+                best = f.def_id
+                inherent = local
+                ambiguous = false
+            } else if inherent == local && best != f.def_id {
+                ambiguous = true
+            }
         }
-        return fallback
+        if best == HIR_NONE { return (fallback, false) }
+        return (best, ambiguous)
     }
 
     pub fn trait_origin(self, tid: DefId) -> String {
