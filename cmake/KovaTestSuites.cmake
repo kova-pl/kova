@@ -1619,6 +1619,20 @@ set_tests_properties(kova_kov2023_blocking_vs_suspend_protocol PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+foreach(_fwb_suite IN ITEMS
+    assoc_and_query
+    std_api_governance
+    cache_and_lock
+    backend_and_arith
+    noninterference)
+    add_test(NAME kova_final_wave_b_${_fwb_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_final_wave_b_${_fwb_suite}.py)
+    set_tests_properties(kova_final_wave_b_${_fwb_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+        TIMEOUT 300)
+endforeach()
+
 keel_source_path(_kova_call_protocol_classifier_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/call_protocol_classifier_test")
 add_test(NAME kova_call_protocol_classifier_tests
     COMMAND "${_keel_public_exe}" test "${_kova_call_protocol_classifier_test}" --opt=0)
@@ -1677,6 +1691,21 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+foreach(_gfwa_suite IN ITEMS
+    ownership
+    verify_loop
+    domain_modeling
+    obligations_cache
+    signoff_parity)
+    add_test(NAME cli_final_wave_a_${_gfwa_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v
+            tests/cli/test_final_wave_a_${_gfwa_suite}.py)
+    set_tests_properties(cli_final_wave_a_${_gfwa_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli;PYTHONUTF8=1"
+        TIMEOUT 300)
+endforeach()
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_kov1797_1798_check_generics_test_dx
@@ -1697,6 +1726,14 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_uninit_arith_fastmath
         kova_share_generics_numeric
         kova_fast_dot_measure
+        kova_kov1982_contract_boundary
+        kova_kov2001_ownership_verify_boundary
+        kova_kov2005_resource_identity_facts
+        kova_kov2120_cross_pkg_readonly_facts
+        kova_kov2121_ordinary_protocol_rules
+        kova_kov2123_evidence_separation
+        kova_kov2124_2128_framework_verify
+        kova_kov2143_cross_pkg_ownership_invalidation
         kova_stage1_boundary_audit
         kova_p1_pack3_positional_test
         kova_p1_pack3_iteration_test
@@ -1769,6 +1806,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_driver_inspect_tests
         kova_kov1588_implementation_task
         kova_kov2023_blocking_vs_suspend_protocol
+        kova_final_wave_b_assoc_and_query
+        kova_final_wave_b_std_api_governance
+        kova_final_wave_b_cache_and_lock
+        kova_final_wave_b_backend_and_arith
+        kova_final_wave_b_noninterference
         kova_call_protocol_classifier_tests
         kova_lint_batch_arena_reclaim
         kova_llvm_zero_ll_stage23_bootstrap
@@ -1933,6 +1975,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_pack2_openness_patterns
         kova_pack2_text_signoff
         kova_pack2_traits_collections
+        cli_final_wave_a_ownership
+        cli_final_wave_a_verify_loop
+        cli_final_wave_a_domain_modeling
+        cli_final_wave_a_obligations_cache
+        cli_final_wave_a_signoff_parity
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)

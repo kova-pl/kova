@@ -1079,6 +1079,8 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 forged["verdict"] = bad_enum.upper()
                 forged["status"] = bad_enum
                 forged["exit_code"] = 0
+                forged.pop("framework_digest", None)
+                forged.pop("framework_model", None)
                 forged["receipt_digest"] = compute_verify_receipt_digest(forged)
                 fpath = tdir / f"forged_{bad_enum}.receipt.json"
                 fpath.write_text(json.dumps(forged), encoding="utf-8")

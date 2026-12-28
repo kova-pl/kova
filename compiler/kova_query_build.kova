@@ -42,7 +42,9 @@ import kova_hir_resolve_exports.{hir_internal_module, hir_bound_import}
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
-import kova_hir_derive.{hir_run_derive_pass, hir_wire_shape, hir_wire_declarations}
+import kova_hir_derive.{hir_run_derive_pass, hir_wire_shape, hir_wire_declarations, hir_bmeta_ownership_items}
+import build_dag_json.{build_json_text, build_json_raw}
+import stage1.hir_facts.fact_wire.{bmeta_encode_ownership_summary, bmeta_decode_ownership_summary, bmeta_encode_v5_section, FACT_OWNERSHIP_ERROR}
 import kova_hir_pool.{hir_openness, HIR_TY_FNPTR, HIR_TY_REF, HIR_REF_SCOPED_MUT, HIR_NONE, HIR_TID_BOOL, HIR_TY_ENUM, HIR_TY_STRUCT, hir_i64, hir_u32}
 import kova_syntax_arena.{AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE, AstArena, AstSpan, SyntaxTokenStream, lex_syntax_source}
 import kova_syntax_decl.{syn_parse_block}
@@ -837,6 +839,21 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> 
     let st = query_stat_file(path)
     if !st.exists { return Err("file not found: " + path) }
     let raw = copy_string(unsafe { keel_read_file(path) })
+    if ends_with(path, ".bmeta") {
+        let content = build_json_text(raw, "declarations")
+        let summary = build_json_raw(raw, "summary")
+        let ownership = build_json_raw(summary, "ownership")
+        let owner = build_json_text(ownership, "owner")
+        let hdr = scan_package_imports(content)
+        defer hdr.destroy()
+        if owner == "" || hdr.pkg_name != owner { return Err(FACT_OWNERSHIP_ERROR) }
+        let items = bmeta_decode_ownership_summary(ownership, owner)?
+        defer items.destroy()
+        let layers = build_json_raw(summary, "bmeta_layers")
+        if build_json_text(layers, "ownership_binding") != blake3_hex(content + build_json_text(ownership, "layout_fingerprint")) {
+            return Err(FACT_OWNERSHIP_ERROR)
+        }
+    }
     return scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)
 }
 
@@ -4048,6 +4065,10 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
             "],\"return\":" + bmeta_quote(ret) + ",\"effects_of_mask\":" + fmt_u64(f.effects_of_param_mask) +
             ",\"effect_flags\":" + fmt_u64(f.effect_flags) + ",\"scoped_mut_cb_mask\":[" + scoped + "]}"
     }
+    let items = hir_bmeta_ownership_items(hir, pkg)
+    defer items.destroy()
+    let ownership = bmeta_encode_ownership_summary(items, pkg, target)
+    let layout = build_json_text(ownership, "layout_fingerprint")
     let summary = "{\"wire\":" + wire + ",\"package\":" + bmeta_quote(pkg) +
         ",\"local_origin\":" + bmeta_quote(origin) +
         ",\"package_instance\":" + bmeta_quote(query_package_identity(db, rec)) +
@@ -4055,7 +4076,11 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         ",\"dependencies\":[" + dependencies + "],\"definition_locations\":[" + locations + "],\"reexports\":{" + aliases +
         "},\"visibility\":\"public\",\"experimental\":" + (if experimental { "true" } else { "false" }) +
         ",\"required_features\":" + SCAN_HEADER_FEATURES + ",\"fns\":[" + signatures +
-        "],\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(abi) + "}}"
+        "],\"ownership\":" + ownership + ",\"facts_v5\":" + bmeta_encode_v5_section(pkg, target, "[]") +
+        ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(abi) +
+        ",\"ownership_semantic\":" + build_json_raw(ownership, "semantic_fingerprint") +
+        ",\"layout_abi\":" + bmeta_quote(layout) +
+        ",\"ownership_binding\":" + bmeta_quote(blake3_hex(decls + layout)) + "}}"
     let digest = scan_header_digest(decls, summary)?
     return Ok("{\"schema_version\":1,\"declarations\":" + bmeta_quote(decls) +
         ",\"summary\":" + summary + ",\"digest\":" + bmeta_quote(digest) + "}")

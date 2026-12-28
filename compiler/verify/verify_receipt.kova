@@ -6,6 +6,8 @@
 //! introducing a second verifier.
 package stage1.verify.verify_receipt
 
+import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
+import stage1.build_dag_json.{build_canonical_json, build_json_raw, build_json_text}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
@@ -53,6 +55,8 @@ impl CachedAxiomUsage {
 }
 
 pub struct VerifyLiveCounts {
+    pub goals_failed: i64,
+    pub revoked_rules: DomainVec[String],
     pub functions_checked: i64,
     pub goals_total: i64,
     pub goals_unsupported: i64,
@@ -136,6 +140,7 @@ pub struct ParsedVerifyReceipt {
     pub trusted_premise_count: i64,
     pub builtin_assume_count: i64,
     pub used_axioms: DomainVec[CachedAxiomUsage],
+    pub framework_digest_mismatch: bool,
 }
 
 impl ParsedVerifyReceipt {
@@ -178,6 +183,7 @@ impl ParsedVerifyReceipt {
             trusted_premise_count: 0,
             builtin_assume_count: 0,
             used_axioms: DomainVec[CachedAxiomUsage].with_capacity(4),
+            framework_digest_mismatch: false,
         }
     }
 
@@ -1292,11 +1298,12 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
         trusted_premise_count: s.trusted_premise_count,
         builtin_assume_count: s.builtin_assume_count,
         used_axioms: used_axioms,
+        framework_digest_mismatch: false,
     })
 }
 
-pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, String] {
-    let rec = parse_receipt_inner(text) catch {
+fn verify_parse_receipt_json_impl(text: String, strict_framework: bool) -> Result[ParsedVerifyReceipt, String] {
+    let mut rec = parse_receipt_inner(text) catch {
         return Err("malformed verification receipt JSON")
     }
     if rec.schema != VERIFY_RECEIPT_SCHEMA && rec.schema != "kova.verify.v1" {
@@ -1308,7 +1315,29 @@ pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, St
         rec.destroy()
         return Err("incomplete verification receipt: missing `verdict` or `invalidation.invalidation_digest`")
     }
+    if build_json_raw(text, "framework_digest") != "" || build_json_raw(text, "framework_model") != "" {
+        let fields = framework_projection(text) catch {
+            rec.destroy()
+            return Err("malformed framework evidence")
+        }
+        let canonical = build_canonical_json(fields) catch { rec.destroy(); return Err("invalid framework evidence") }
+        if sha256_hex(rec.receipt_digest + canonical) != build_json_text(text, "framework_digest") {
+            if strict_framework {
+                rec.destroy()
+                return Err("framework evidence digest mismatch")
+            }
+            rec.framework_digest_mismatch = true
+        }
+    }
     return Ok(rec)
+}
+
+pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, String] {
+    return verify_parse_receipt_json_impl(text, true)
+}
+
+pub fn verify_parse_receipt_json_for_check(text: String) -> Result[ParsedVerifyReceipt, String] {
+    return verify_parse_receipt_json_impl(text, false)
 }
 
 fn receipt_push_unique_str(dst: DomainVec[String], val: String) -> void {
@@ -1358,6 +1387,13 @@ pub fn verify_check_receipt_freshness(
     reasons: DomainVec[String],
     affected_targets: DomainVec[String],
 ) -> bool {
+    if live.goals_failed > 0 { reasons.push("live counterexample overrides cached verdict") }
+    if cached.framework_digest_mismatch {
+        reasons.push("framework_digest mismatch: receipt framework evidence does not match live receipt_digest")
+    }
+    if verify_is_rule_revoked(cached.verifier_version, live.revoked_rules) {
+        reasons.push("revoked verifier rule: " + cached.verifier_version)
+    }
     verify_check_cached_axioms(cached, axioms_source, reasons, affected_targets)
     // Ensure a tampered receipt cannot strip or forge `tcb.used_axioms` or their target sets.
     let mut lpi: i64 = 0
@@ -1535,4 +1571,137 @@ pub fn verify_check_receipt_freshness(
     }
 
     return reasons.len() == 0
+}
+
+// Rule observations are scoped inputs, never solver certificates. The
+// compiler derives the state and gate. Neither is a writable input field.
+pub struct FrameworkEvidence {
+    pub model: String,
+    pub version: String,
+    pub premises: String,
+    pub definitions: String,
+    pub contradictory: bool,
+    pub rule: String,
+    pub rule_version: String,
+    pub target: String,
+    pub source_digest: String,
+    pub outcome: String,
+    pub signed_level: String,
+    pub checked: i64,
+    pub units: i64,
+    pub hits: i64,
+    pub sites: i64,
+    pub exemptions: String,
+    pub uncovered: String,
+    pub counterexample: String,
+    pub state: String,
+}
+
+pub fn empty_framework_evidence() -> FrameworkEvidence {
+    return FrameworkEvidence { model: "", version: "", premises: "", definitions: "", contradictory: false,
+        rule: "", rule_version: "", target: "", source_digest: "", outcome: "disabled", signed_level: "",
+        checked: 0, units: 0, hits: 0, sites: 0, exemptions: "", uncovered: "", counterexample: "", state: "Disabled" }
+}
+
+pub fn parse_framework_evidence(raw: String) -> Result[FrameworkEvidence, JsonDecodeErr] {
+    let c = JsonCursor.create(raw)
+    c.expect_object_start()?
+    let mut f = empty_framework_evidence()
+    let seen = DomainVec[String].new()
+    defer seen.destroy()
+    while let Some(key) = (c.next_object_key()?) {
+        for prior in seen { if key == prior { return Err(JsonDecodeErr.InvalidSyntax) } }
+        seen.push(key)
+        if key == "model" { f.model = c.read_string()? }
+        else if key == "version" { f.version = c.read_string()? }
+        else if key == "premises" { f.premises = c.read_string()? }
+        else if key == "definitions" { f.definitions = c.read_string()? }
+        else if key == "contradictory" { f.contradictory = c.read_bool()? }
+        else if key == "rule" { f.rule = c.read_string()? }
+        else if key == "rule_version" { f.rule_version = c.read_string()? }
+        else if key == "target" { f.target = c.read_string()? }
+        else if key == "source_digest" { f.source_digest = c.read_string()? }
+        else if key == "outcome" { f.outcome = c.read_string()? }
+        else if key == "signed_level" { f.signed_level = c.read_string()? }
+        else if key == "checked" { f.checked = c.read_i64()? }
+        else if key == "units" { f.units = c.read_i64()? }
+        else if key == "hits" { f.hits = c.read_i64()? }
+        else if key == "sites" { f.sites = c.read_i64()? }
+        else if key == "exemptions" { f.exemptions = c.read_string()? }
+        else if key == "uncovered" { f.uncovered = c.read_string()? }
+        else if key == "counterexample" { f.counterexample = c.read_string()? }
+        else { return Err(JsonDecodeErr.InvalidSyntax) }
+    }
+    c.expect_eof()?
+    if f.checked < 0 || f.checked > f.units || f.hits < 0 || f.hits > f.sites {
+        return Err(JsonDecodeErr.InvalidNumber)
+    }
+    return Ok(f)
+}
+
+pub const FRAMEWORK_BOUNDARY: String = "scoped_rule_check_only; not_universal_proof"
+
+pub fn write_framework_fields(mut b: JsonBuilder, f: FrameworkEvidence) {
+    b.begin_field_object("framework_model")
+    b.field_str("name", f.model)
+    b.field_str("version", f.version)
+    b.field_str("premises", f.premises)
+    b.field_str("definitions", f.definitions)
+    b.field_bool("contradictory", f.contradictory)
+    b.end_object()
+    b.begin_field_object("implementation")
+    b.field_str("rule_path", f.rule)
+    b.field_str("rule_version", f.rule_version)
+    b.field_str("raw_outcome", f.outcome)
+    b.field_i64("checked_units", f.checked)
+    b.field_i64("total_units", f.units)
+    b.field_str("exemptions", f.exemptions)
+    b.end_object()
+    b.begin_field_object("caller_coverage")
+    b.field_str("target_symbol", f.target)
+    b.field_str("source_digest", f.source_digest)
+    b.field_i64("hit_callsites", f.hits)
+    b.field_i64("total_callsites", f.sites)
+    b.field_str("uncovered_spans", f.uncovered)
+    b.end_object()
+    b.field_str("claim_boundary", FRAMEWORK_BOUNDARY)
+    b.field_str("evidence_state", f.state)
+    b.field_bool("framework_gate_passed", f.state == "WithPremises")
+    b.field_str("framework_conflict", if f.state == "ForgedSuccess" || f.state == "ContradictoryPremises" { "RFC0053" } else { "" })
+    b.field_str("counterexample", f.counterexample)
+    b.field_str("rerun_cmd", "kova verify --framework-gate --framework-evidence <observations> <source>")
+}
+
+pub fn format_framework_text(f: FrameworkEvidence) -> String {
+    return "framework_model " + f.model + "@" + f.version + " premises=" + f.premises + " definitions=" + f.definitions +
+        "\nimplementation " + f.rule + "@" + f.rule_version + " " + f.outcome + " " + fmt_i64(f.checked) + "/" +
+        fmt_i64(f.units) + " exemptions=" + f.exemptions + "\ncaller_coverage " + f.target + " " + fmt_i64(f.hits) +
+        "/" + fmt_i64(f.sites) + " uncovered=" + f.uncovered + "\nevidence_state " + f.state + " " +
+        FRAMEWORK_BOUNDARY + "\ncounterexample " + f.counterexample + "\n"
+}
+
+// Bind the presentation to the solver receipt without changing its verdict
+// digest contract. Query reports the recorded scope, never live freshness.
+pub fn framework_digest(f: FrameworkEvidence, receipt_digest: String) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    write_framework_fields(b, f)
+    b.end_object()
+    let canonical = build_canonical_json(b.finish()) catch { return "" }
+    return sha256_hex(receipt_digest + canonical)
+}
+
+pub fn framework_projection(raw: String) -> Result[String, String] {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    for key in ["framework_model", "implementation", "caller_coverage", "claim_boundary", "evidence_state",
+        "framework_gate_passed", "framework_conflict", "counterexample", "rerun_cmd"] {
+        let value = build_json_raw(raw, key)
+        if value == "" { return Err("missing framework field") }
+        b.field_raw(key, value)
+    }
+    b.end_object()
+    return Ok(b.finish())
 }

@@ -15,6 +15,12 @@ import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_aspect.{hir_lower_legacy_aspects}
+import stage1.hir_facts.fact_contract.{
+    HirTypeOwnershipSummary,
+    FACT_CLONE_CONDITIONAL, FACT_CLONE_DERIVED, FACT_CLONE_NONE, FACT_CLONE_UNCONDITIONAL,
+    FACT_COPY_NON_COPY, FACT_COPY_PROVEN, FACT_COPY_UNKNOWN,
+    FACT_PASS_COPY_SNAPSHOT, FACT_PASS_SHARED_BORROW, fact_mvs_passing_mode,
+}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 
@@ -2359,9 +2365,162 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String, slots: DomainMap[u32, S
         let prefix = hir_attr_prefix(hir, td, "")
         if hir.attributes.contains(prefix + "=json_derive") { text = text + "@derive(Json)\n" }
         if hidden { text = text + "@json(unreflected: true)\n" }
+        // Preserve opaque move-only types even when private fields are stripped.
+        if hir_copy_capability(hir, td.type_id) != HIR_COPY_PROVEN_COPY {
+            text = text + "@unique\n"
+        }
         text = text + (if variants { "pub enum " } else { "pub struct " }) + hir.pool.sym_text(td.name_sym) + " {\n" + body + "}\n"
     }
     return Ok(text)
+}
+
+fn hdrv_ownership_digest_text(hir: TypedHir, kind: String, name: String,
+                              defining_pkg: String, defining_sym: String,
+                              sema_flags: u32, tparam_mask: u64, extra: String) -> String {
+    let mut h: u64 = 0x6a09e667f3bcc909
+    h = fnv_mix_u64(h, hir_u64(sema_flags))
+    h = fnv_mix_u64(h, tparam_mask)
+    h = fnv_mix_u64(h, hir_u64(hir_u32(str_len(kind))))
+    let mut i: i64 = 0
+    while i < str_len(kind) {
+        h = fnv_mix_u64(h, hir_u64(hir_u32(str_at(kind, i))))
+        i += 1
+    }
+    i = 0
+    while i < str_len(name) {
+        h = fnv_mix_u64(h, hir_u64(hir_u32(str_at(name, i))))
+        i += 1
+    }
+    i = 0
+    while i < str_len(defining_pkg) {
+        h = fnv_mix_u64(h, hir_u64(hir_u32(str_at(defining_pkg, i))))
+        i += 1
+    }
+    i = 0
+    while i < str_len(defining_sym) {
+        h = fnv_mix_u64(h, hir_u64(hir_u32(str_at(defining_sym, i))))
+        i += 1
+    }
+    i = 0
+    while i < str_len(extra) {
+        h = fnv_mix_u64(h, hir_u64(hir_u32(str_at(extra, i))))
+        i += 1
+    }
+    return fmt_u64(h)
+}
+
+fn hdrv_ownership_layout_text(hir: TypedHir, td: HirTypeDef) -> String {
+    let mut text = "align=" + fmt_u64(hir_u64(td.align)) +
+        ";cbpir=" + fmt_u64(builtin.to[u64](td.cbpir_flags)) +
+        ";fields=" + fmt_u64(hir_u64(td.field_len)) +
+        ";variants=" + fmt_u64(hir_u64(td.variant_len))
+    if td.kind == HIR_TY_STRUCT {
+        let mut i: i64 = 0
+        while i < hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+            text = text + ";f" + i64_text(i) + "=" + hir.pool.canonical_type_key(f.type_id) +
+                ":" + fmt_u64(hir_u64(f.align))
+            i += 1
+        }
+    } else if td.kind == HIR_TY_ENUM {
+        let mut i: i64 = 0
+        while i < hir_i64(td.variant_len) {
+            let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            text = text + ";v" + i64_text(i) + "=" + fmt_u64(hir_u64(v.tag))
+            let mut j: i64 = 0
+            while j < hir_i64(v.payload_len) {
+                text = text + "," + hir.pool.canonical_type_key(
+                    hir.extra_u32.index_get(hir_i64(v.payload_start) + j))
+                j += 1
+            }
+            i += 1
+        }
+    }
+    return text
+}
+
+fn hdrv_ownership_symbol(hir: TypedHir, td: HirTypeDef) -> String {
+    let pkg = hir.module.pkg_name
+    let name = hir.pool.sym_text(td.name_sym)
+    if str_eq(pkg, "") { return name }
+    return pkg + "." + name
+}
+
+fn hdrv_ownership_kind_text(td: HirTypeDef) -> String {
+    if td.kind == HIR_TY_STRUCT { return "struct" }
+    if td.kind == HIR_TY_ENUM { return "enum" }
+    return "alias"
+}
+
+pub fn hir_bmeta_ownership_items(hir: TypedHir, pkg: String) -> DomainVec[HirTypeOwnershipSummary] {
+    let items = DomainVec[HirTypeOwnershipSummary].with_capacity(hir.types.len())
+    let mut i: i64 = 0
+    while i < hir.types.len() {
+        let td = hir.types.index_get(i)
+        i += 1
+        if td.is_imported || !td.is_pub {
+            continue
+        }
+        if td.kind != HIR_TY_STRUCT && td.kind != HIR_TY_ENUM && td.kind != 255 { continue }
+        let mut origin = td
+        if td.kind == 255 {
+            let id = hir.pool.type_row(td.type_id).def_id
+            if id != HIR_NONE && hir_i64(id) < hir.types.len() { origin = hir.types.index_get(hir_i64(id)) }
+        }
+        let defining_pkg = hir.pool.sym_text(origin.pkg_sym)
+        let defining_sym = hir.pool.sym_text(origin.name_sym)
+        let tmask = hir.pool.tparam_value_masks.get(hir_i64(td.type_id)) ?? 0
+        let has_drop = hir_type_has_explicit_drop(hir, td.type_id)
+        let (clone_kind, clone_bounds) = hdrv_clone_kind_and_bounds(hir, td.type_id)
+        let cap = hir_copy_capability(hir, td.type_id)
+        let copy_cap = if cap == HIR_COPY_PROVEN_COPY { FACT_COPY_PROVEN }
+            else if cap == HIR_COPY_PROVEN_NON_COPY { FACT_COPY_NON_COPY }
+            else { FACT_COPY_UNKNOWN }
+        let symbol = hdrv_ownership_symbol(hir, td)
+        let is_unique = (origin.sema_flags & HIR_TSEMA_UNIQUE) != 0
+        let mut hidden_non_copy = false
+        if td.kind == HIR_TY_STRUCT {
+            let mut f: i64 = 0
+            while f < hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + f)
+                if !fd.is_pub && hir_copy_capability(hir, fd.type_id) != HIR_COPY_PROVEN_COPY {
+                    hidden_non_copy = true
+                }
+                f += 1
+            }
+        }
+        let kind_text = hdrv_ownership_kind_text(td)
+        let sema_text = kind_text + i64_text(copy_cap) + "|" + fmt_u64(hir_u64(td.sema_flags)) +
+            "|drop=" + (if has_drop { "1" } else { "0" }) +
+            "|hidden=" + (if hidden_non_copy { "1" } else { "0" }) +
+            "|clone=" + i64_text(clone_kind) + "|" + clone_bounds
+        let semantic_digest = hdrv_ownership_digest_text(hir, kind_text, symbol,
+            defining_pkg, defining_sym, td.sema_flags, tmask,
+            sema_text)
+        let layout_digest = hdrv_ownership_digest_text(hir, "layout", symbol,
+            hir.module.pkg_name, hir.pool.sym_text(td.name_sym), 0, 0,
+            hdrv_ownership_layout_text(hir, td))
+        let mut summary = HirTypeOwnershipSummary {
+            pkg: pkg,
+            symbol: symbol,
+            defining_package: defining_pkg,
+            defining_symbol: defining_sym,
+            copy_cap: copy_cap,
+            is_unique: is_unique,
+            has_top_level_drop: has_drop,
+            has_hidden_non_copy: hidden_non_copy,
+            tparam_value_mask: tmask,
+            clone_kind: clone_kind,
+            clone_bounds: clone_bounds,
+            passing_mode: FACT_PASS_COPY_SNAPSHOT,
+            semantic_digest: semantic_digest,
+            layout_digest: layout_digest,
+            evidence_complete: copy_cap != FACT_COPY_UNKNOWN,
+        }
+        summary.passing_mode = fact_mvs_passing_mode(summary, false, false)
+        items.push(summary)
+    }
+    return items
 }
 
 pub fn hir_wire_kind(hir: TypedHir, td: HirTypeDef) -> String {

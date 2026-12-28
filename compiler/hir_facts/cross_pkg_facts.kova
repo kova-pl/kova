@@ -1,0 +1,136 @@
+// Public rows use summary-local ordinals. Zero means no receiver/result.
+// Re-exports retain the defining package, path and export fingerprint.
+package stage1.hir_facts
+
+import stage1.hir_facts.fact_contract.{FactStatus, check_fact_capability}
+import stage1.hir_facts.function_snapshot.{HirSourceAnchor}
+import stage1.storage.vec.{DomainVec}
+
+pub struct OpaqueSymbolRef {
+    pub pkg_id: String,
+    pub pkg_ver: String,
+    pub canonical_path: String,
+    pub export_digest: String,
+}
+
+pub struct ResolvedCallFact {
+    pub site: HirSourceAnchor,
+    pub callee: OpaqueSymbolRef,
+    pub kind: String,
+    pub receiver: i64,
+    pub args: DomainVec[i64],
+    pub result: i64,
+    pub write_effect: String,
+}
+
+pub struct ResourceIdentityFact {
+    pub origin: HirSourceAnchor,
+    pub generation: i64,
+    pub alias_group: i64,
+    pub invalidated: bool,
+    pub invalidation: HirSourceAnchor,
+}
+
+// One call per block. The block immediately after the last call is the exit.
+pub struct LabeledCfgEdge {
+    pub src: i64,
+    pub dst: i64,
+    pub label: String,
+    pub site: HirSourceAnchor,
+}
+
+pub struct PublicPkgSummary {
+    pub owner: String,
+    pub version: String,
+    pub digest: String,
+    pub calls: DomainVec[ResolvedCallFact],
+    pub resources: DomainVec[ResourceIdentityFact],
+    pub edges: DomainVec[LabeledCfgEdge],
+}
+
+pub struct CrossPkgSummaryView {
+    pub status: FactStatus,
+    pub deny_reason: String,
+    rows: PublicPkgSummary,
+}
+
+impl CrossPkgSummaryView {
+    pub fn resource_count(self) -> i64 { return self.rows.resources.len() }
+    pub fn call_count(self) -> i64 { return self.rows.calls.len() }
+    pub fn edge_count(self) -> i64 { return self.rows.edges.len() }
+    pub fn edge(self, i: i64) -> LabeledCfgEdge { return self.rows.edges.index_get(i) }
+    pub fn resource(self, id: i64) -> ResourceIdentityFact { return self.rows.resources.index_get(id - 1) }
+    pub fn call(self, i: i64) -> ResolvedCallFact {
+        let mut c = self.rows.calls.index_get(i)
+        c.args = c.args.clone()
+        return c
+    }
+}
+
+pub fn same_symbol(a: OpaqueSymbolRef, b: OpaqueSymbolRef) -> bool {
+    return a.pkg_id == b.pkg_id && a.pkg_ver == b.pkg_ver &&
+        a.canonical_path == b.canonical_path && a.export_digest == b.export_digest
+}
+
+fn denied(status: FactStatus, reason: String) -> CrossPkgSummaryView {
+    return CrossPkgSummaryView { status: status, deny_reason: reason, rows: PublicPkgSummary {
+        owner: "", version: "", digest: "", calls: DomainVec[ResolvedCallFact].new(),
+        resources: DomainVec[ResourceIdentityFact].new(), edges: DomainVec[LabeledCfgEdge].new(),
+    } }
+}
+
+fn anchored(a: HirSourceAnchor) -> bool {
+    return a.file != "" && a.line > 0 && a.column > 0
+}
+
+fn invalidate_on_unknown_write(resources: DomainVec[ResourceIdentityFact], site: HirSourceAnchor) {
+    for i in 0..resources.len() {
+        let mut r = resources.index_get(i)
+        r.invalidated = true
+        r.generation += 1
+        r.invalidation = site
+        resources.set(i, r)
+    }
+}
+
+pub fn project_cross_pkg_facts(s: PublicPkgSummary, mask: i64, expected: String) -> CrossPkgSummaryView {
+    let reason = check_fact_capability(mask)
+    if reason != "" { return denied(FactStatus.MissingCapability, reason) }
+    if expected == "" || s.digest != expected { return denied(FactStatus.StaleSummary, "summary digest mismatch") }
+    if s.owner == "" || s.version == "" || s.calls.is_empty() {
+        return denied(FactStatus.Unresolved, "missing public summary")
+    }
+    let rows = PublicPkgSummary { owner: s.owner, version: s.version, digest: s.digest,
+        calls: DomainVec[ResolvedCallFact].new(), resources: s.resources.clone(), edges: s.edges.clone() }
+    let n = rows.resources.len()
+    for r in rows.resources {
+        if !anchored(r.origin) || r.generation <= 0 || r.alias_group <= 0 || (r.invalidated && !anchored(r.invalidation)) {
+            return denied(FactStatus.Unresolved, "invalid resource identity")
+        }
+    }
+    for c in s.calls {
+        let sym = c.callee
+        if !anchored(c.site) || sym.pkg_id == "" || sym.pkg_ver == "" || sym.canonical_path == "" ||
+            sym.export_digest == "" || c.receiver < 0 || c.receiver > n || c.result < 0 || c.result > n {
+            return denied(FactStatus.Unresolved, "unresolved call")
+        }
+        for arg in c.args {
+            if arg <= 0 || arg > n { return denied(FactStatus.Unresolved, "unknown argument") }
+        }
+        let mut copy = c
+        copy.args = c.args.clone()
+        if c.kind == "Indirect" || (c.write_effect != "None" && c.write_effect != "KnownLocal" && c.write_effect != "KnownParam") {
+            copy.write_effect = "Unknown"
+            invalidate_on_unknown_write(rows.resources, c.site)
+        }
+        rows.calls.push(copy)
+    }
+    for e in rows.edges {
+        if !anchored(e.site) || e.src < 0 || e.src >= rows.calls.len() || e.dst < 0 || e.dst > rows.calls.len() ||
+            (e.label != "Normal" && e.label != "Error" && e.label != "Cancel" && e.label != "Cleanup" &&
+             e.label != "LoopBack" && e.label != "LoopExit") {
+            return denied(FactStatus.Unresolved, "invalid public edge")
+        }
+    }
+    return CrossPkgSummaryView { status: FactStatus.Ok, deny_reason: "", rows: rows }
+}
