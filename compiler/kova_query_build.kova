@@ -1212,7 +1212,7 @@ fn qbuild_push_import_diag(diags: DomainVec[QbuildImportDiag], d: QbuildImportDi
 }
 
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
-                         has_locked_deps: bool, locked_dep_roots: DomainVec[LockedDependency], target: String) -> Result[QbuildGraphInfo, String] {
+                         has_locked_deps: bool, locked_dep_roots: DomainVec[LockedDependency], target: String, publishing: bool) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
     defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
@@ -1579,10 +1579,20 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         }
         if external.contains(dp.pkg_name) {
             let consumer = db.files.index_get(qdb_i64(dp.file_ids.index_get(0))).path
+            let managed = scan_find_project_root(consumer) != ""
+            // Loose entry files can expose functions to tooling without
+            // publishing a library. A named package file is importable by name.
+            let declared = scan_declared_package(dp.pkg_name)
+            if dp.pkg_name == entry_pkg_name && !publishing && !managed &&
+               (declared == "main" || scan_path_basename(consumer) != scan_pkg_leaf_name(declared) + ".kova") {
+                bindings = bindings + "#entry=script\n"
+            }
             for j in 0..order.len() {
                 let provider = discovered.index_get(order.index_get(j)).pkg_name
                 if provider == dp.pkg_name { continue }
                 if let Some(name) = experimental.get(provider) {
+                    // Standalone SDK consumers already receive W0113 at import.
+                    if !managed && starts_with(name, "std.") { continue }
                     if !qbuild_experimental_allowed(consumer, roots, name) {
                         // Reserved keys are outside the import grammar. The policy
                         // follows the defining package even through a type alias.
@@ -4529,7 +4539,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots, qbuild_resolve_direct_triple(target_triple)) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata) catch err_msg { return qbuild_err(err_msg) }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
     if metadata || (emit_obj && !export_only) {
@@ -5159,7 +5169,7 @@ pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result
     defer db.destroy()
     let locked_dep_roots = DomainVec[LockedDependency].new()
     defer locked_dep_roots.destroy()
-    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots, "") catch err_msg {
+    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots, "", false) catch err_msg {
         let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
             bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
