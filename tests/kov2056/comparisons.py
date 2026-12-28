@@ -91,6 +91,17 @@ def main(exe, mode):
                 invoke("check", error=diagnostic)
         else:
             assert mode == "dispatch"
+            for op in ("==", "!="):
+                src.write_text(f"""package main
+fn same(a: String, b: String) -> bool {{ return a {op} b }}
+fn main() {{ let _ = same("a", "b") }}
+""", encoding="utf8")
+                invoke("check", "--emit-cbpir=eq.pir", "--opt=0")
+                funcs = _parse_cbpir((root / "eq.pir").read_bytes())["funcs"]
+                body = funcs["same"]["insts"]
+                [call] = [i for i in body if i["opcode"] == CALL_RESOLVED]
+                assert list(funcs)[call["op2"]].endswith("String.eq"), funcs.keys()
+                assert sum(i["opcode"] == NOT for i in body) == (op == "!=")
             src.write_text("""package main
 fn main() {
     let left = "abc"
