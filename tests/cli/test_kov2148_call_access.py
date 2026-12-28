@@ -63,6 +63,15 @@ class CallAccess(unittest.TestCase):
                    "fn outer(mut dst: Vec[i64], n: i64) {}\n"
                    "fn bad(mut v: Vec[i64]) { outer(mut v, { v.push(1); v.len() }) }", "E0944")
 
+    def test_pending_copy_snapshot(self):
+        for fields, error in (("a: i64", None), ("a: i64, b: i64, c: i64", "E0944")):
+            prefix = (f"struct P {{ {fields} }}\n"
+                      "fn change(mut x: P) -> i64 { x.a = 9; return 0 }\n"
+                      "fn observe(before: P, n: i64) -> i64 { return before.a }\n")
+            with self.subTest(fields=fields):
+                self.check(prefix + "fn probe(mut x: P) -> i64 { return observe(x, change(mut x)) }", error)
+                self.check(prefix + "fn ok(x: P, mut y: P) -> i64 { return observe(x, change(mut y)) }")
+
     def test_view_and_capture_outlive_evaluation(self):
         self.check("struct View { xs: []i64 }\n"
                    "fn take(mut dst: View, src: View) {}\n"
