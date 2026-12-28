@@ -1,9 +1,31 @@
 package tests.std_units.core
 
+import std.ffi.{from_cstr_ptr}
 import std.fmt.{fmt_f64}
 import std.text.{parse_bool, parse_f64, parse_i64, parse_u64}
 
 extern "C" fn setlocale(category: i32, locale: *const u8) -> *const u8
+extern "C" fn localeconv() -> *const *const u8
+
+@cfg(target_os: "linux")
+fn lc_numeric() -> i32 {
+    return 1
+}
+
+@cfg(target_os: "macos")
+fn lc_numeric() -> i32 {
+    return 4
+}
+
+@cfg(target_os: "windows")
+fn lc_numeric() -> i32 {
+    return 4
+}
+
+@cfg(target_os: "unknown")
+fn lc_numeric() -> i32 {
+    return 1
+}
 
 fn rt_zero(x: i64) -> f64 {
     return if x == 0 { 0.0 } else { 1.0 }
@@ -54,16 +76,46 @@ fn fmt_f64_non_finite_and_locale() {
     assert_eq(fmt_f64(1.0 / z), "inf")
     assert_eq(fmt_f64(-1.0 / z), "-inf")
 
-    // LC_NUMERIC is 1 on Linux and 4 on macOS/Windows. Try comma-decimal
-    // locales and always restore C locale on exit.
-    let c_loc = "C\0"
-    let de_loc = "de_DE.UTF-8\0"
-    defer {
-        let _ = unsafe { setlocale(1, c_loc.as_bytes().as_ptr()) }
-        let _ = unsafe { setlocale(4, c_loc.as_bytes().as_ptr()) }
+    // Touch only this platform's LC_NUMERIC category and restore its exact
+    // previous value on exit to avoid mutating unrelated locale categories.
+    let cat = lc_numeric()
+    let null_cstr = unsafe { ptr.from_addr[*const u8](0) }
+    let prev_ptr = unsafe { setlocale(cat, null_cstr) }
+    let prev_addr = unsafe { builtin.lossy_to[i64](builtin.addr(prev_ptr)) }
+    let saved_loc = if prev_addr != 0 {
+        from_cstr_ptr(prev_addr) + "\0"
+    } else {
+        "C\0"
     }
-    let _ = unsafe { setlocale(1, de_loc.as_bytes().as_ptr()) }
-    let _ = unsafe { setlocale(4, de_loc.as_bytes().as_ptr()) }
+    defer {
+        let _ = unsafe { setlocale(cat, saved_loc.as_bytes().as_ptr()) }
+    }
+
+    let candidates = [
+        "de_DE.UTF-8\0",
+        "de_DE.utf8\0",
+        "fr_FR.UTF-8\0",
+        "German_Germany.1252\0",
+    ]
+    let mut switched = false
+    let mut idx: i64 = 0
+    while idx < 4 && !switched {
+        let res_ptr = unsafe { setlocale(cat, candidates[idx].as_bytes().as_ptr()) }
+        if unsafe { builtin.addr(res_ptr) } != 0 {
+            switched = true
+        }
+        idx += 1
+    }
+    if switched {
+        let lconv_ptr = unsafe { localeconv() }
+        let lconv_addr = unsafe { builtin.lossy_to[i64](builtin.addr(lconv_ptr)) }
+        assert(lconv_addr != 0)
+        let dp_ptr = unsafe { *lconv_ptr }
+        let dp_addr = unsafe { builtin.lossy_to[i64](builtin.addr(dp_ptr)) }
+        assert(dp_addr != 0)
+        assert(from_cstr_ptr(dp_addr) != ".")
+    }
+
     assert_eq(fmt_f64(1.5), "1.5")
     assert_eq(fmt_f64(-12.5), "-12.5")
     assert_eq(fmt_f64(0.1), "0.10000000000000001")
