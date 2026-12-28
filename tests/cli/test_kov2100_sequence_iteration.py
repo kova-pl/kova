@@ -142,6 +142,27 @@ fn bad(mut src: Vec[i64]) -> i64 {{
     return views[0][0]
 }""", "E0712", "while its slice is borrowed")
 
+    def test_borrowed_outputs(self):
+        self.reject("""fn save(mut out: Vec[[]i64], v: Vec[i64]) {
+    let mut it = iter[i64](v.as_slice())
+    if let Some(x) = it.next() { out.push(x) }
+}
+fn bad() -> Vec[[]i64] {
+    let mut out = Vec[[]i64].new()
+    let mut v = Vec[i64].new()
+    v.push(1)
+    save(out, v)
+    return out
+}""", "E0712", "borrowed container", 3)
+        for ty, place in (("[]mut []i64", "out[0]"), ("Holder", "out.view")):
+            self.reject(f"""struct Holder {{ view: []i64 }}
+fn saved(mut out: {ty}) {{
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let mut it = iter[i64](v.as_slice())
+    if let Some(x) = it.next() {{ {place} = x }}
+}}""", "E0712", "borrowed container", 6)
+
     def test_escape(self):
         self.reject("""fn bad(mut out: Vec[[]i64]) {
     let v = Vec[i64].new()

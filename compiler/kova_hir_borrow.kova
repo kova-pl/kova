@@ -2568,6 +2568,28 @@ fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) ->
     bs.loan_link_owner.push(owner_lid)
 }
 
+// Return-source masks describe results only. Until calls also describe
+// writeback dependencies, a borrowed output cannot retain another owner's view.
+fn check_borrowed_output_store(hir: TypedHir, bs: BorrowState, dest: LocalId,
+                               value: ExprId, span: AstSpan) -> void {
+    if !bs.is_borrowed_param(dest) { return }
+    let owners = DomainVec[LocalId].with_capacity(4)
+    defer owners.destroy()
+    collect_expr_loan_owners(hir, bs, value, false, true, owners, 0)
+    // A slice parameter can be its own origin, without a local loan link.
+    let root = extract_assign_root_local(hir, value)
+    if root != HIR_NONE && bs.is_borrowed_param(root) {
+        push_unique_local_b(owners, root)
+    }
+    for i in 0..owners.len() {
+        if owners.index_get(i) != dest {
+            hir.diags.error("E0712", span,
+                "cannot store a view from another owner in a borrowed container")
+            return
+        }
+    }
+}
+
 fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId) -> void {
     let esc_owners = DomainVec[LocalId].with_capacity(4)
     defer esc_owners.destroy()
@@ -6230,6 +6252,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                     if !any_new {
                                         collect_local_direct_owners(hir, bs, recv_root, prev_owners)
                                     }
+                                    check_borrowed_output_store(hir, bs, recv_root, arg_eid, e.span)
                                     bs_record_escape_links_from_expr(hir, bs, recv_root, arg_eid)
                                     collect_expr_loan_owners(hir, bs, arg_eid, false, true, new_owners, 0)
                                     any_new = true
@@ -6245,14 +6268,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                             let owner = new_owners.index_get(ni)
                             if owner != recv_root {
                                 has_ext = true
-                                // A write through a borrowed container survives this
-                                // call just like a returned collection of views.
-                                if bs.is_borrowed_param(recv_root) &&
-                                   !local_borrow_can_escape_return(hir, bs, owner) {
-                                    hir.diags.error("E0712", e.span,
-                                        "cannot store a local view in a borrowed container")
-                                    break
-                                }
+                                break
                             }
                             ni += 1
                         }
@@ -7113,6 +7129,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         }
                     }
                     if is_borrow_store {
+                        if (lhs.kind == HIR_EXPR_INDEX || lhs.kind == HIR_EXPR_FIELD) &&
+                           hir_type_contains_borrowed_slice(hir, rhs.type_id, 0) {
+                            check_borrowed_output_store(hir, bs, lhs_root, rhs_e, st.span)
+                        }
                         bs_record_escape_links_from_expr(hir, bs, lhs_root, rhs_e)
                     }
                     let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
