@@ -1423,6 +1423,11 @@ add_test(NAME kova_kov2046_length_aware_text_conformance
 set_tests_properties(kova_kov2046_length_aware_text_conformance PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 180)
+add_test(NAME kova_kov2049_text_views
+    COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov2049_text_views.kova")
+set_tests_properties(kova_kov2049_text_views PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 180)
 add_test(NAME kova_kov2050_unicode_iteration
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2050_unicode_iteration.py)
 set_tests_properties(kova_kov2050_unicode_iteration PROPERTIES
@@ -1808,6 +1813,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_mega2b_borrow_views_conformance
         kova_kov2004_2008_borrow_views_cursor
         kova_kov2009_2011_derived_views_suspend
+        kova_kov2049_text_view_borrow
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
         kova_rt_select_budget
@@ -1856,6 +1862,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1699_string_snapshot_vs_borrowed_view
         kova_kov2046_length_aware_text
         kova_kov2046_length_aware_text_conformance
+        kova_kov2049_text_views
         kova_kov2050_unicode_iteration
         kova_std_unicode16_conformance
         kova_contract_ir_wdvc_kov1690
