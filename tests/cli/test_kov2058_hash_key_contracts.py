@@ -87,6 +87,7 @@ import std.hash.{Hash, Hasher}
 @unique
 struct Owner { id: i64 }
 impl PartialEq for Owner {
+    @no_suspend
     fn eq(self, other: Owner) -> bool { return self.id == other.id }
 }
 impl Eq for Owner {}
@@ -100,7 +101,7 @@ fn main() {
 }
 """)
                 diagnostics = self.compiler.diagnostics(source)
-                self.assertTrue(any(d["line"] == 16 and "Copy" in d["message"]
+                self.assertTrue(any(d["line"] == 17 and "Copy" in d["message"]
                                     and "Owner" in d["message"] for d in diagnostics), diagnostics)
 
     def test_decimal_lookup_links_and_runs(self):
