@@ -1,5 +1,9 @@
-import rt.fs.beneath.{DIRECTORY, Root, check_parent, check_parent_fallback, close_fd, info, keel_pal_fs_getpath, keel_pal_fs_open_child, keel_pal_fs_open_root}
-import rt.fs.views.{DENIED, OK, free, load, malloc, memcpy, store}
+import rt.fs.atomic.{keel_pal_fs_chmod, release_temp, temporary}
+import rt.fs.beneath.{DIRECTORY, Root, check_parent, check_parent_fallback, close_fd, info, keel_pal_fs_getpath, keel_pal_fs_open_child, keel_pal_fs_open_root, resolve_dir_componentwise}
+import rt.fs.cache.{discard_staged, materialize}
+import rt.fs.root.{acquire_handle, release_handle}
+import rt.fs.views.{DENIED, OK, c_path, free, load, malloc, memcpy, store}
+import rt.fs.walk.{walk, walk_close}
 import std.bytes.bytesize.{ByteSize}
 import std.fs.{File, OsFs, ScopedTempDir}
 import std.fs.capability.{DirEntry, FileKind, FsErr, OpenOptions, ReadDirBuilder}
@@ -510,9 +514,149 @@ fn check_parent_confinement_platform() -> void {
 }
 
 @cfg(target_os: "windows")
-fn check_parent_confinement_platform() -> void {}
+fn check_parent_confinement_platform() -> void {
+    let base = OsFs.open(".") catch { assert_msg(false, "open ."); return }
+    let tmp = base.temp_dir() catch { base.destroy(); assert_msg(false, "temp_dir"); return }
+    defer {
+        base.remove_all(tmp) catch {}
+        base.destroy()
+    }
+    base.mkdir_all(tmp + "/root/a/b") catch { assert_msg(false, "mkdir root/a/b"); return }
+    base.mkdir_all(tmp + "/outside") catch { assert_msg(false, "mkdir outside"); return }
+
+    let root_path = tmp + "/root"
+    let root_fd = unsafe { keel_pal_fs_open_root(builtin.addr(root_path.as_bytes().as_ptr())) }
+    assert(root_fd >= 0)
+    defer close_fd(root_fd)
+    let root_info = info(root_fd, 0)
+    let root = Root { handle: root_fd, canonical: 0, device: root_info.device }
+
+    let a_name = "a"
+    let b_name = "b"
+    let fd_a = unsafe { keel_pal_fs_open_child(root_fd, builtin.addr(a_name.as_bytes().as_ptr()), DIRECTORY) }
+    assert(fd_a >= 0)
+    defer close_fd(fd_a)
+    let fd_b = unsafe { keel_pal_fs_open_child(fd_a, builtin.addr(b_name.as_bytes().as_ptr()), DIRECTORY) }
+    assert(fd_b >= 0)
+    defer close_fd(fd_b)
+
+    let orig_fwd = "a/b/leaf"
+    let buf_fwd = unsafe { malloc(9) }
+    assert(buf_fwd != 0)
+    defer unsafe { free(buf_fwd) }
+    unsafe { let _ = memcpy(buf_fwd, builtin.addr(orig_fwd.as_bytes().as_ptr()), 8) }
+    store[u8](buf_fwd + 8, 0)
+    let leaf_fwd = buf_fwd + 4
+    let split_fwd = leaf_fwd - 1
+
+    let orig_back = "a\\b\\leaf"
+    let buf_back = unsafe { malloc(9) }
+    assert(buf_back != 0)
+    defer unsafe { free(buf_back) }
+    unsafe { let _ = memcpy(buf_back, builtin.addr(orig_back.as_bytes().as_ptr()), 8) }
+    store[u8](buf_back + 8, 0)
+    let leaf_back = buf_back + 4
+    let split_back = leaf_back - 1
+
+    // 1. Valid nested directory returns OK for both '/' and '\' separators
+    assert_eq(check_parent(root, fd_b, buf_fwd, leaf_fwd), OK)
+    assert_eq(check_parent_fallback(root, fd_b, buf_fwd, split_fwd), OK)
+    assert_eq(check_parent(root, fd_b, buf_back, leaf_back), OK)
+    assert_eq(check_parent_fallback(root, fd_b, buf_back, split_back), OK)
+    for i in 0..8 {
+        assert_eq(load[u8](buf_back + builtin.lossy_to[usize](i)), orig_back.as_bytes()[i])
+    }
+
+    // 2. Rename parent dir out of root -> DENIED
+    base.rename(tmp + "/root/a/b", tmp + "/outside/escaped") catch { assert_msg(false, "rename out"); return }
+    assert_eq(check_parent(root, fd_b, buf_fwd, leaf_fwd), DENIED)
+    assert_eq(check_parent_fallback(root, fd_b, buf_fwd, split_fwd), DENIED)
+    assert_eq(check_parent(root, fd_b, buf_back, leaf_back), DENIED)
+    assert_eq(check_parent_fallback(root, fd_b, buf_back, split_back), DENIED)
+
+    // 3. Recreate root/a/b with a new inode -> still DENIED
+    base.mkdir_all(tmp + "/root/a/b") catch { assert_msg(false, "recreate root/a/b"); return }
+    assert_eq(check_parent(root, fd_b, buf_fwd, leaf_fwd), DENIED)
+    assert_eq(check_parent_fallback(root, fd_b, buf_fwd, split_fwd), DENIED)
+    assert_eq(check_parent(root, fd_b, buf_back, leaf_back), DENIED)
+    assert_eq(check_parent_fallback(root, fd_b, buf_back, split_back), DENIED)
+}
 
 @test
 fn finding2_check_parent_and_linux_fallback_confinement() -> void {
     check_parent_confinement_platform()
+}
+
+@test
+fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
+    let base = OsFs.open(".") catch { assert_msg(false, "open ."); return }
+    let tmp = base.temp_dir() catch { base.destroy(); assert_msg(false, "temp_dir"); return }
+    defer {
+        base.remove_all(tmp) catch {}
+        base.destroy()
+    }
+    base.mkdir_all(tmp + "/src") catch { assert_msg(false, "mkdir src"); return }
+    base.mkdir_all(tmp + "/dst/work/blocked_dir") catch { assert_msg(false, "mkdir dst/work/blocked_dir"); return }
+
+    let src_root = OsFs.open(tmp + "/src") catch { assert_msg(false, "open src"); return }
+    defer src_root.destroy()
+    src_root.write_atomic("payload.txt", "hello-readonly") catch {
+        assert_msg(false, "write payload.txt")
+        return
+    }
+
+    let raw_src = unsafe { keel_fs_os_open(tmp + "/src") }
+    assert(raw_src != 0)
+    defer unsafe { keel_fs_os_destroy(raw_src) }
+    let raw_dst = unsafe { keel_fs_os_open(tmp + "/dst") }
+    assert(raw_dst != 0)
+    defer unsafe { keel_fs_os_destroy(raw_dst) }
+
+    // 1. Failing materialize with read-only mode (0o444 = 292) onto a directory returns -1 and leaves no temp files
+    let src_name = "payload.txt"
+    let bad_dst = "work/blocked_dir"
+    let rc_fail = materialize(
+        raw_src,
+        builtin.addr(src_name.as_bytes().as_ptr()),
+        raw_dst,
+        builtin.addr(bad_dst.as_bytes().as_ptr()),
+        4096,
+        292,
+    )
+    assert_eq(rc_fail, -1 as i64)
+    let listed_after_fail = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
+    assert_eq(listed_after_fail, "blocked_dir\n")
+
+    // 2. discard_staged cleans up a staged temporary file after chmod to read-only (0o444 = 292)
+    let target_fs = acquire_handle(raw_dst)
+    defer release_handle(target_fs)
+    let stage_name = "work/staged.txt"
+    let stage = walk(target_fs, c_path(builtin.addr(stage_name.as_bytes().as_ptr())), false, false) catch {
+        assert_msg(false, "walk work/staged.txt")
+        return
+    }
+    defer walk_close(stage)
+    let temp = temporary(stage, stage.leaf) catch {
+        assert_msg(false, "create staged temp")
+        return
+    }
+    defer release_temp(temp)
+    assert_eq(unsafe { keel_pal_fs_chmod(temp.fd, 292) }, OK)
+    discard_staged(stage, temp)
+    let listed_after_discard = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
+    assert_eq(listed_after_discard, "blocked_dir\n")
+
+    // 3. Successful materialize with read-only mode (0o444 = 292) leaves only target file
+    let ok_dst = "work/out.txt"
+    let rc_ok = materialize(
+        raw_src,
+        builtin.addr(src_name.as_bytes().as_ptr()),
+        raw_dst,
+        builtin.addr(ok_dst.as_bytes().as_ptr()),
+        4096,
+        292,
+    )
+    assert(rc_ok >= 0)
+    let listed_after_ok = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
+    assert_eq(listed_after_ok, "blocked_dir\nout.txt\n")
 }
