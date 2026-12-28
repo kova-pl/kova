@@ -30,6 +30,24 @@ def snapshot():
 
 
 class ReportTests(unittest.TestCase):
+    def test_attribute_changes_do_not_introduce_boundaries(self):
+        old = snapshot()
+        old["reviews"]["adapter"]["apis"][0]["paths"] = [
+            {"via": ["adapter.read"], "kind": "ffi", "native": {"export": "open"},
+             "phase": "call", "external_summary": "unknown"},
+            {"via": ["adapter.read"], "kind": "manager", "slot": "mem", "type": "ArenaMgr"}]
+        new = copy.deepcopy(old)
+        ffi, manager = new["reviews"]["adapter"]["apis"][0]["paths"]
+        ffi["external_summary"] = "reviewed"
+        manager["type"] = "OtherMgr"
+        result = compare(old, new)
+        self.assertIsNone(result["first_introduced"])
+        delta = result["packages"][0]["trust_delta"]
+        self.assertEqual(delta["added"] + delta["removed"], [])
+        changes = {c["new"]["kind"]: c["new"]["detail"] for c in delta["changed"]}
+        self.assertEqual(changes["manager"], {"slot": "mem", "type": "OtherMgr"})
+        self.assertEqual(changes["ffi"]["external_summary"], "reviewed")
+
     def test_matching_receipt_requires_valid_git_identity(self):
         def sources(**fields):
             new = snapshot()

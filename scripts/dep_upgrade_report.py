@@ -114,22 +114,28 @@ def boundaries(name, packages, review):
         if not prefix or not api["api"].startswith(name + "."):
             raise ValueError(f"invalid caller or defining package: {name}")
 
-        def add(kind, via, detail):
+        def add(kind, via, detail, discriminator=None):
             if not via or via[0] != api["api"]:
                 raise ValueError("invalid trust path entry")
             row = {"package": name, "package_path": chain, "kind": kind,
                    "call_path": prefix + via, "detail": detail}
-            result[json.dumps(row, sort_keys=True)] = row
+            key = json.dumps([api["api"], chain, prefix, kind, via, discriminator], sort_keys=True)
+            if key in result and result[key] != row:
+                raise ValueError("conflicting boundary evidence")
+            result[key] = row
 
         if packages[name].get("links_native"):
-            add("native", [api["api"]], packages[name]["links_native"])
+            add("native", [api["api"]], packages[name]["links_native"], packages[name]["links_native"])
         for key, premise in api["manual"].items():
-            add("manual", [api["api"]], {key: premise})
+            add("manual", [api["api"]], {key: premise}, key)
         for path in api["paths"]:
             if path["kind"] == "ffi":
                 add("ffi", path["via"], {"export": path["native"]["export"],
                                          "phase": path["phase"],
-                                         "external_summary": path.get("external_summary", UNKNOWN)})
+                                         "external_summary": path.get("external_summary", UNKNOWN)},
+                    path["native"]["export"])
+            elif path["kind"] == "manager":
+                add("manager", path["via"], {"slot": path["slot"], "type": path["type"]}, path["slot"])
             else:
                 add(path["kind"], path["via"], path.get("premise", path.get("slot", UNKNOWN)))
     return result
@@ -176,7 +182,9 @@ def compare(old, new):
         else:
             added = [curr[k] for k in sorted(curr.keys() - prev.keys())]
             introduced.extend(added)
-            delta = {"added": added, "removed": [prev[k] for k in sorted(prev.keys() - curr.keys())]}
+            changed = [{"old": prev[k], "new": curr[k]} for k in sorted(prev.keys() & curr.keys())
+                       if prev[k] != curr[k]]
+            delta = {"added": added, "changed": changed, "removed": [prev[k] for k in sorted(prev.keys() - curr.keys())]}
         rows.append({
             "defining_package": name, "old_version": a and a["vers"], "new_version": b and b["vers"],
             "source_verification": {"old": source(a, left), "new": source(b, right)},
