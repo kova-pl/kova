@@ -53,6 +53,32 @@ class ClosureViews(unittest.TestCase):
                            "\nsrc.push(2)\nprintln(" + use + ")\n}",
                            "E0712", "view from `src`", "captured by `cb`", "used after invalidation")
 
+    def test_cursor_advance(self):
+        self.check(HEADER + """struct Cursor { buf: Vec[u8], pos: i64 }
+impl Cursor {
+    fn current(self) -> RowView { return RowView { bytes: self.buf.as_slice() } }
+    fn advance(mut self) { self.pos += 1 }
+}
+fn bad(mut cursor: Cursor) {
+    let row = cursor.current()
+    let cb = move || row.bytes.len()
+    cursor.advance()
+    println(cb())
+}""", "E0712", "view from `cursor`", "captured by `cb`", "used after invalidation")
+
+    def test_free_function_writeback(self):
+        self.check(HEADER + """fn save(cb: fn() -> i64, mut out: Box) {
+    let alias = cb
+    out.cb = alias
+}
+fn bad(row: RowView, mut out: Box) { save(move || row.bytes.len(), mut out) }
+""", "E0712", "transfer closure", "from `row`")
+        self.check(HEADER + """fn compare(cb: fn() -> i64, mut out: Box) -> bool {
+    return cb() == (out.cb)()
+}
+fn good(row: RowView, mut out: Box) -> bool { return compare(move || row.bytes.len(), mut out) }
+""")
+
     def test_local_derived_return(self):
         self.check(HEADER + "fn bad() -> fn() -> i64 {\n" + LOCAL +
                    "let part = row.bytes[0..1]\nreturn move || part.len()\n}",

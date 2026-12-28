@@ -3975,8 +3975,23 @@ fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i
     if callback_is_scoped(hir, call, idx) { return }
     let mut retains = hir_type_can_hide_callback(hir, call.type_id)
     if idx > 0 && call.kind == HIR_EXPR_METHOD_CALL && call_receiver_is_mut_self(hir, call) &&
-       method_may_retain_view_arg(hir, call, name, idx) {
+       call_may_retain_view_arg(hir, call, name, idx, 0) {
         retains = true
+    }
+    // A free function can write through any mutable argument, regardless
+    // of the position of the callback in its signature.
+    if call.kind == HIR_EXPR_CALL && (call.flags & HIR_EFLAG_BUILTIN) == 0 {
+        for dest in 0..hir_i64(call.data2) {
+            if dest == idx { continue }
+            let target = hir.extra_u32.index_get(hir_i64(call.data1) + dest)
+            if hir_i64(target) >= hir.exprs.len() { continue }
+            let place = hir.exprs.index_get(hir_i64(target))
+            if (place.flags & HIR_EFLAG_MUT_ARG) != 0 && hir_type_can_hide_callback(hir, place.type_id) &&
+               call_may_retain_view_arg(hir, call, name, idx, dest) {
+                retains = true
+                break
+            }
+        }
     }
     if call.kind == HIR_EXPR_INDIRECT_CALL {
         if hir_i64(call.data0) < hir.exprs.len() {
@@ -5648,6 +5663,10 @@ fn expr_mentions_tainted_view(hir: TypedHir, body: HirBody, tainted: DomainVec[u
     return false
 }
 
+fn may_carry_view_argument(hir: TypedHir, tid: TypeId) -> bool {
+    return hir_type_contains_borrowed_slice(hir, tid, 0) || hir_type_can_hide_callback(hir, tid)
+}
+
 fn expr_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
                                tainted: DomainVec[u8], expr_id: ExprId, depth: i64) -> bool {
     if depth > 12 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
@@ -5685,7 +5704,7 @@ fn expr_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
                 if peel_place_root_local(hir, a_eid) == self_lid { touches_self = true }
                 if a_eid != HIR_NONE && hir_i64(a_eid) < hir.exprs.len() {
                     let ae = hir.exprs.index_get(hir_i64(a_eid))
-                    if hir_type_contains_borrowed_slice(hir, ae.type_id, 0) &&
+                    if may_carry_view_argument(hir, ae.type_id) &&
                        expr_mentions_tainted_view(hir, body, tainted, a_eid, 0) {
                         passes_tainted_view = true
                     }
@@ -5710,7 +5729,7 @@ fn block_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
         if st.kind == HIR_STMT_LET {
             if expr_may_retain_into_self_b(hir, body, self_lid, tainted, st.data1, depth + 1) { return true }
             if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() &&
-               hir_type_contains_borrowed_slice(hir, hir.exprs.index_get(hir_i64(st.data1)).type_id, 0) &&
+               may_carry_view_argument(hir, hir.exprs.index_get(hir_i64(st.data1)).type_id) &&
                expr_mentions_tainted_view(hir, body, tainted, st.data1, 0) {
                 let lids = DomainVec[LocalId].with_capacity(2)
                 if st.data0 != HIR_NONE { collect_pat_locals_b(hir, st.data0, lids, 0) }
@@ -5729,7 +5748,7 @@ fn block_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
             if expr_may_retain_into_self_b(hir, body, self_lid, tainted, st.data2, depth + 1) { return true }
             let lhs_root = peel_place_root_local(hir, st.data1)
             if st.data2 != HIR_NONE && hir_i64(st.data2) < hir.exprs.len() &&
-               hir_type_contains_borrowed_slice(hir, hir.exprs.index_get(hir_i64(st.data2)).type_id, 0) &&
+               may_carry_view_argument(hir, hir.exprs.index_get(hir_i64(st.data2)).type_id) &&
                expr_mentions_tainted_view(hir, body, tainted, st.data2, 0) {
                 if lhs_root == self_lid { return true }
                 let sl = hir_i64(lhs_root) - hir_i64(body.local_start)
@@ -5748,7 +5767,7 @@ fn block_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
     return expr_may_retain_into_self_b(hir, body, self_lid, tainted, blk.tail_expr, depth + 1)
 }
 
-fn method_may_retain_view_arg(hir: TypedHir, e: HirExpr, callee_name: String, arg_idx: i64) -> bool {
+fn call_may_retain_view_arg(hir: TypedHir, e: HirExpr, callee_name: String, arg_idx: i64, dest_idx: i64) -> bool {
     if is_known_container_store_method_name(callee_name) { return true }
     if (e.flags & HIR_EFLAG_BUILTIN) != 0 { return false }
     if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 || e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() {
@@ -5757,15 +5776,15 @@ fn method_may_retain_view_arg(hir: TypedHir, e: HirExpr, callee_name: String, ar
     }
     let cfn = hir.funcs.index_get(hir_i64(e.data0))
     if cfn.body_id == HIR_NONE || hir_i64(cfn.body_id) >= hir.bodies.len() ||
-       arg_idx <= 0 || arg_idx >= hir_i64(cfn.param_len) ||
-       hir_i64(cfn.param_start) + arg_idx >= hir.params.len() {
+       dest_idx >= hir_i64(cfn.param_len) || arg_idx >= hir_i64(cfn.param_len) ||
+       hir_i64(cfn.param_start) + hir_i64(cfn.param_len) > hir.params.len() {
         return !str_eq(callee_name, "read") && !str_eq(callee_name, "write") &&
             !hir_str_ends_with(callee_name, ".read") && !hir_str_ends_with(callee_name, ".write")
     }
     let body = hir.bodies.index_get(hir_i64(cfn.body_id))
     let lcount = hir_i64(body.local_len)
     if lcount <= 0 || lcount > 96 { return true }
-    let self_lid = hir.params.index_get(hir_i64(cfn.param_start)).local_id
+    let self_lid = hir.params.index_get(hir_i64(cfn.param_start) + dest_idx).local_id
     let arg_lid = hir.params.index_get(hir_i64(cfn.param_start) + arg_idx).local_id
     let arg_sl = hir_i64(arg_lid) - hir_i64(body.local_start)
     if arg_sl < 0 || arg_sl >= lcount { return true }
@@ -6586,7 +6605,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                 hir_type_contains_mut_slice(hir, recv_ty) ||
                                 hir_type_contains_any_slice_depth(hir, recv_ty, 0)
                             if arg_has_slice && mut_compat &&
-                               method_may_retain_view_arg(hir, e, callee_name, bi_arg) {
+                               call_may_retain_view_arg(hir, e, callee_name, bi_arg, 0) {
                                 if bs.in_closure && bs_is_closure_captured(bs, recv_root) &&
                                    expr_borrows_from_closure_local_or_param(hir, bs, arg_eid) {
                                     hir.diags.error("E0712", e.span,
