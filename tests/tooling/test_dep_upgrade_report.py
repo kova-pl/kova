@@ -130,6 +130,11 @@ class ReportTests(unittest.TestCase):
                              ("object_format", "sha512"), ("subdir", "../x")]:
             with self.subTest(field=field, value=value):
                 self.assertEqual(sources(**{field: value})["new"]["frozen_provenance"], "unknown")
+        for base in ("git+file:///repo", "git+https://host/repo"):
+            for suffix in ("%00", "%ZZ", "%", "%A", "%0a", "%7F", "\t"):
+                with self.subTest(url=base + suffix):
+                    self.assertEqual(sources(url=base + suffix)["new"]["frozen_provenance"], "unknown")
+            self.assertEqual(sources(url=base + "%20name")["new"]["frozen_provenance"], "verified")
         valid = sources(url="git+https://host/x", rev="a" * 64, object_format="sha256")
         self.assertEqual(valid["new"]["frozen_provenance"], "verified")
         moved = sources(subdir="lib", object_format="sha1")

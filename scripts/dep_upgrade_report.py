@@ -102,6 +102,8 @@ def valid_git_pin(url, rev, digest, pin):
             return False
     if re.search(r"[\\?#\x00-\x1f\x7f]", url):
         return False
+    if re.search(r"%(?![0-9a-fA-F]{2})", url) or re.search(r"[\x00-\x1f\x7f]", unquote(url)):
+        return False
     if url.startswith("git+file:///"):
         path = re.sub(r"^[A-Za-z]:/", "", url[len("git+file:///"):])
         parts = path.split("/")
@@ -114,8 +116,7 @@ def valid_git_pin(url, rev, digest, pin):
             if depth < 0:
                 return False
         return depth > 0 and ":" not in path
-    if (not url.startswith("git+https://") or not re.fullmatch(r"[!-~]+", url)
-            or re.search(r"%(?![0-9a-fA-F]{2})", url) or re.search(r"[\x00-\x1f\x7f]", unquote(url))):
+    if not url.startswith("git+https://") or not re.fullmatch(r"[!-~]+", url):
         return False
     try:
         remote = urlsplit(url)
