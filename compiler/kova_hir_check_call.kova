@@ -2604,6 +2604,24 @@ fn assoc_same_type(hir: TypedHir, a: TypeId, b: TypeId) -> bool {
     return a == b || str_eq(hir.pool.canonical_type_key(a), hir.pool.canonical_type_key(b))
 }
 
+fn assoc_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ty: TypeId,
+                         b: HirTypeParamBound, subst: DomainVec[u32], active: DomainVec[u32]) -> bool {
+    if hir.pool.is_error_or_unknown(ty) { return false }
+    ensure_fn_bounds_indexed(hir, ctx)
+    let nested = DomainVec[String].with_capacity(0)
+    defer nested.destroy()
+    let mut j: i64 = 0
+    while j == 0 || j < hir_i64(b.assoc_len) {
+        let eq = hir_i64(b.assoc_start) + j
+        let sym = if b.assoc_len == 0 { HIR_NONE } else { hir.assoc_eqs.index_get(eq).name_sym }
+        let (count, rhs) = resolve_unique_assoc(hir, ctx, caller, ty, b, sym, subst, active, nested)
+        if count != 1 { return false }
+        if b.assoc_len > 0 && !assoc_same_type(hir, rhs, hir_subst_type_list(hir, hir.assoc_eqs.index_get(eq).rhs, subst)) { return false }
+        j += 1
+    }
+    return true
+}
+
 // Each candidate owns a fresh substitution. Never use recovery success for
 // missing evidence or substitute an impl parameter in the caller's scope.
 fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
@@ -2635,17 +2653,7 @@ fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actu
             let cap = hir_builtin_capability_bound_name(hir, b)
             if cap == "" || !type_satisfies_builtin_capability(hir, ctx, caller, ty, cap, active.len() / 2, active) { return false }
         } else if b.assoc_len > 0 || b.trait_arg_len > 0 {
-            let nested = DomainVec[String].with_capacity(0)
-            defer nested.destroy()
-            let mut j: i64 = 0
-            while j == 0 || j < hir_i64(b.assoc_len) {
-                let eq = hir_i64(b.assoc_start) + j
-                let sym = if b.assoc_len == 0 { HIR_NONE } else { hir.assoc_eqs.index_get(eq).name_sym }
-                let (count, rhs) = resolve_unique_assoc(hir, ctx, caller, ty, b, sym, subst, active, nested)
-                if count != 1 { return false }
-                if b.assoc_len > 0 && !assoc_same_type(hir, rhs, hir_subst_type_list(hir, hir.assoc_eqs.index_get(eq).rhs, subst)) { return false }
-                j += 1
-            }
+            if !assoc_condition_holds(hir, ctx, caller, ty, b, subst, active) { return false }
         } else if !type_satisfies_trait_bound_depth(hir, ctx, caller, ty, b.trait_id, active.len() / 2, active) {
             return false
         }
@@ -2658,7 +2666,7 @@ fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actu
 fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
                         b: HirTypeParamBound, sym: SymId, targs: DomainVec[u32],
                         active: DomainVec[u32], origins: DomainVec[String]) -> (i64, TypeId) {
-    if hir.pool.is_error_or_unknown(actual) { return (-1, HIR_NONE) }
+    if actual == HIR_NONE || hir_type_has_error(hir, actual) { return (-1, HIR_NONE) }
     if hir_i64(b.trait_id) >= hir.traits.len() || active.len() >= 32 { return (-2, HIR_NONE) }
     let mut i: i64 = 0
     while i < active.len() {
@@ -2734,7 +2742,7 @@ fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ac
             origins.push(origin + "." + name + " = " + hir.pool.canonical_type_key(result))
         }
     }
-    if count == 1 && hir.pool.is_error_or_unknown(result) { return (-2, HIR_NONE) }
+    if count == 1 && (result == HIR_NONE || hir_type_has_error(hir, result)) { return (-2, HIR_NONE) }
     return (count, result)
 }
 
@@ -2849,6 +2857,16 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                     while bi >= 0 {
                         let b = hir.impl_type_param_bounds.index_get(bi)
                         let pidx = hir_i64(b.param_idx)
+                        if b.assoc_len > 0 {
+                            if pidx >= impl_targs.len() ||
+                               !assoc_condition_holds(hir, ctx, caller_fn_id, impl_targs.index_get(pidx), b, impl_targs, active) {
+                                im_matches = false
+                                saw_rejected_conditional_impl = true
+                                break
+                            }
+                            bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+                            continue
+                        }
                         if pidx >= 0 && pidx < impl_targs.len() {
                             let sub_ty = impl_targs.index_get(pidx)
                             if sub_ty != HIR_NONE && !hir.pool.is_error_or_unknown(sub_ty) {

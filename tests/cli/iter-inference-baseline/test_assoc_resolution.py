@@ -38,6 +38,22 @@ fn main() {}
         self.check(HEADER.replace('Output = T', 'Unknown = T') + CALL, 'E0883')
         self.check(HEADER.replace('Output = T', 'Output = T, Output = T') + CALL, 'E0883')
 
+    def test_conditional_impl_requires_the_equality(self):
+        source = HEADER + """
+trait Ready { fn ready(self) -> bool }
+struct Box[J] { inner: J }
+impl[J: Job[Output = i64]] Ready for Box[J] {
+    fn ready(self) -> bool { return true }
+}
+fn needs_ready[B: Ready](box: B) -> bool { return true }
+fn main() {
+    let wrap = Wrap[i64] { value: 1 }
+    assert(needs_ready(Box[Wrap[i64]] { inner: wrap }))
+}
+"""
+        self.check(source)
+        self.check(source.replace('Wrap[i64]', 'Wrap[bool]').replace('value: 1', 'value: true'), 'E0210')
+
     def test_repeated_parameter(self):
         self.check(HEADER + """
 struct Pair[A, B] { a: A, b: B }
