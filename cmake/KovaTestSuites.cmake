@@ -1882,6 +1882,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
         kova_kov1923_small_domain_enum
+        kova_comptime_check_extensions
         kova_emit_analysis_closures_and_filter
         kova_fact_wire_find_item
     )
