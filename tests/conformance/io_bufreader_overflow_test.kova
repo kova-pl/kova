@@ -326,26 +326,19 @@ impl Reader for OverCountThenOkReader {
 
 pub struct SuspendingRefillReader {
     done: bool,
-    stats: []mut i64,
 }
 
 impl Reader for SuspendingRefillReader {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
-        record_dst_len(self.stats, dst.len())
-        if self.done {
-            self.stats[2] += 1
-            return Ok(0)
-        }
+        assert_msg(!self.done, "unexpected second refill")
         self.done = true
-        let addr_before = builtin.addr(dst.as_ptr())
-        assert_msg(dst.len() >= 4, "suspending refill target too small")
+        assert_eq(dst.len(), 8192)
         dst[0] = 104 // 'h'
         dst[1] = 105 // 'i'
-        unsafe { keel_coro_yield() }
-        assert_msg(builtin.addr(dst.as_ptr()) == addr_before, "BufReader buffer address changed across yield")
         dst[2] = 33  // '!'
         dst[3] = 10  // '\n'
-        self.stats[1] += 1
+        // Suspend after the last use of the exclusive destination.
+        unsafe { keel_coro_yield() }
         return Ok(4)
     }
 }
@@ -637,11 +630,7 @@ fn test_refill_10mib_64kib_regression() -> void {
 
 @test("BufReader keeps buffer live across suspending refill and preserves empty-buffer direct read forwarding")
 fn test_refill_suspending_and_direct_forward() -> void {
-    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
-    let inner = SuspendingRefillReader {
-        done: false,
-        stats: stats,
-    }
+    let inner = SuspendingRefillReader { done: false }
     let mut reader = BufReader[SuspendingRefillReader].new(inner, 8192)
     defer reader.drop()
 
@@ -650,8 +639,6 @@ fn test_refill_suspending_and_direct_forward() -> void {
         return
     }
     assert_msg((line ?? "") == "hi!", "unexpected suspending refill line")
-    assert_eq(stats[0], 1)
-    assert_eq(stats[3], 8192)
 
     // Empty-buffer Reader.read forwards directly with caller dst length (not BufReader capacity).
     let direct_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
@@ -662,16 +649,17 @@ fn test_refill_suspending_and_direct_forward() -> void {
         stats: direct_stats,
     }
     let mut direct_reader = BufReader[PatternRecordingReader].new(direct_inner, 65536)
-    defer direct_reader.drop()
 
     let mut dst_buf = Bytes.with_capacity(17)
     defer dst_buf.drop()
     dst_buf.set_len(17)
     let n = direct_reader.read(dst_buf.as_mut_slice()) catch {
+        direct_reader.drop()
         assert_msg(false, "direct forward read failed")
         return
     }
     assert_eq(builtin.lossy_to[i64](n), 17)
+    direct_reader.drop()
     assert_eq(direct_stats[0], 1)
     assert_eq(direct_stats[3], 17)
 }

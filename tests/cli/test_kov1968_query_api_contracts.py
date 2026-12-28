@@ -254,7 +254,7 @@ class QueryApiContractsTests(unittest.TestCase):
         self.assertEqual(byte_len["extensions"]["time_complexity"], {"value": None, "evidence_source": "unknown"})
         self.assertEqual(byte_len["extensions"]["length_unit"], {"value": "bytes", "evidence_source": "declared"})
 
-        # R15 text vs Unicode contrast (`char_count` and `graphemes` have unknown allocation/suspension).
+        # Unicode compatibility lookup retains its declared scalar unit.
         char_count = self.query_json("std.text.char_count")["results"][0]["api_contract"]
         self.assert_valid_contract(char_count)
         self.assertEqual(char_count["allocation"], {"value": None, "evidence_source": "unknown"})
@@ -264,7 +264,7 @@ class QueryApiContractsTests(unittest.TestCase):
         graphemes = self.query_json("std.unicode.text.graphemes")["results"][0]["api_contract"]
         self.assert_valid_contract(graphemes)
         self.assertEqual(graphemes["allocation"], {"value": None, "evidence_source": "unknown"})
-        self.assertEqual(graphemes["failure_ownership"], {"value": None, "evidence_source": "unknown"})
+        self.assertEqual(graphemes["failure_ownership"], {"value": "infallible", "evidence_source": "static_fact"})
         self.assertEqual(graphemes["extensions"]["length_unit"], {"value": "grapheme_cluster", "evidence_source": "declared"})
 
         # Method receiver extraction (`HashMap.iter_get` borrows self; `HashMap.new` is static).
@@ -315,12 +315,14 @@ class QueryApiContractsTests(unittest.TestCase):
                         self.assertEqual(migration["evidence_source"], "declared")
                         self.assertIn(primary, migration["guidance"])
 
-        # Ordinary symbol/module queries never emit `.create` aliases or migration blocks.
-        for ordinary in (("HashMap",), ("HashMap.new",), ("HashSet.new",), ("Watch.new",), ("--module", "std.collections")):
+        # Ordinary symbol/module queries omit compatibility aliases and migration blocks.
+        for ordinary in (("HashMap",), ("HashMap.new",), ("HashSet.new",), ("Watch.new",),
+                         ("--module", "std.collections"), ("--module", "std.text")):
             rows = self.query_json(*ordinary)["results"]
             self.assertTrue(rows, ordinary)
             for row in rows:
                 self.assertFalse(row["symbol"].endswith(".create"), row["symbol"])
+                self.assertNotEqual(row["symbol"], "std.text.char_count")
                 if "api_contract" in row:
                     self.assertNotIn("migration", row["api_contract"])
 
@@ -329,7 +331,8 @@ class QueryApiContractsTests(unittest.TestCase):
         self.assertEqual(self.query_json("std.cmp.ordering")["results"], [])
 
         # `--layer=all` must preserve alias, re-export, and manifest fallback contract resolution.
-        for sym in ("std.fmt.BoundedWriter.new", "std.cmp.PartialOrd", "std.collections.HashMap.create"):
+        for sym in ("std.fmt.BoundedWriter.new", "std.cmp.PartialOrd",
+                    "std.collections.HashMap.create", "std.text.char_count"):
             with self.subTest(layer_all_symbol=sym):
                 base = self.query_json(sym)
                 layered = self.query_json(sym, "--layer=all")

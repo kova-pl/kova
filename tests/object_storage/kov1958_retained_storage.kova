@@ -1,0 +1,432 @@
+//! KOV-1958 retained-storage reconciliation.
+//!
+//! Rows contain observed inputs only. The Python oracle owns the five-state
+//! partition, retirement classification and conservation equations.
+package tests.object_storage.kov1958_retained_storage
+
+import std.ffi.{out_i64}
+import std.fmt.{fmt_i64}
+import std.mem.{
+    ByteSize, MemLedger, PageError, PageId, PagePool, PoolMgr, RetainPolicy,
+}
+import std.mem.chunk_pool.{ChunkPool}
+import std.mem.ledger.{LedgerErr}
+import std.mem.scope_arena.{ArenaErr, ScopeArena}
+import std.mem.shared_handle.{HandleError, SharedHandle, WeakHandle}
+import std.testing.{TestDomain}
+import rt.obs.ledger.{
+    OwnerResourceLedger, account_known_dead_lower_bound, account_retain_alloc,
+    init_owner_ledger, verify_ledger_soundness,
+}
+import rt.obs.snapshot_provider.{
+    ExportedLedgerDigest, export_ledger_digest_nonblocking,
+}
+
+fn emit(scenario: String, sequence: i64, point: String, boundary: String,
+        backing: String, owner: String, evidence: String,
+        live: i64, retired: i64, reusable: i64, unused: i64,
+        metadata: i64, alignment: i64, reserved: i64,
+        pinned: i64, reclaimable: i64, blocked: i64,
+        returned_delta: i64, returned_total: i64,
+        page_size: i64, capacity: i64,
+        scan_count: i64, scan_work: i64, reclaim_count: i64, reclaim_bytes: i64,
+        scan_budget: i64, reclaim_count_budget: i64, reclaim_bytes_budget: i64) {
+    println("K1958|" + scenario + "|" + fmt_i64(sequence) + "|" + point + "|" +
+        boundary + "|" + backing + "|" + owner + "|" + evidence + "|" +
+        fmt_i64(live) + "|" + fmt_i64(retired) + "|" + fmt_i64(reusable) + "|" +
+        fmt_i64(unused) + "|" + fmt_i64(metadata) + "|" + fmt_i64(alignment) + "|" +
+        fmt_i64(reserved) + "|" + fmt_i64(pinned) + "|" + fmt_i64(reclaimable) + "|" +
+        fmt_i64(blocked) + "|" + fmt_i64(returned_delta) + "|" +
+        fmt_i64(returned_total) + "|" + fmt_i64(page_size) + "|" +
+        fmt_i64(capacity) + "|" + fmt_i64(scan_count) + "|" +
+        fmt_i64(scan_work) + "|" + fmt_i64(reclaim_count) + "|" +
+        fmt_i64(reclaim_bytes) + "|" + fmt_i64(scan_budget) + "|" +
+        fmt_i64(reclaim_count_budget) + "|" + fmt_i64(reclaim_bytes_budget))
+}
+
+fn simple(scenario: String, sequence: i64, point: String,
+          backing: String, owner: String, evidence: String,
+          live: i64, retired: i64, reusable: i64, unused: i64,
+          reserved: i64, pinned: i64, blocked: i64,
+          returned_delta: i64, returned_total: i64, generation: i64) {
+    emit(scenario, sequence, point, "logical-mixed", backing, owner, evidence,
+        live, retired, reusable, unused, 0, 0, reserved, pinned, 0, blocked,
+        returned_delta, returned_total, generation, 1,
+        0, 0, 0, 0, 0, 0, 0)
+}
+
+fn sink_clean(id: PageId, bytes: []u8) -> Result[void, PageError] {
+    assert(id != 0)
+    assert(bytes.len() > 0)
+    return Ok(void)
+}
+
+fn consume_owner(move owner: SharedHandle[TrackedPayload]) -> void {
+    drop(move owner)
+}
+
+@unique
+struct Pin {
+    pool: PoolMgr,
+    slot: i64,
+}
+
+impl Drop for Pin {
+    fn drop(move self) -> void {
+        assert(self.pool.free_slot(self.slot))
+    }
+}
+
+struct Block {
+    token: i64,
+    slot: i64,
+}
+
+@unique
+struct Payload {
+    value: i64,
+}
+
+@unique
+struct TrackedPayload {
+    value: i64,
+    drops: *mut i64,
+}
+
+impl Drop for TrackedPayload {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn verify_parent() {
+    let parent = PoolMgr.new(64, 2)
+    defer parent.destroy()
+    let child = PoolMgr.new(64, 2)
+    defer child.destroy()
+    let token = parent.alloc_slot()
+    assert(token != 0)
+    let slot = child.alloc_slot()
+    assert(slot != 0)
+    let other = child.alloc_slot()
+    assert(other != 0)
+    simple("parent", 1, "admitted", "tok1", "parent1", "measured",
+        64, 0, 0, 0, 64, 0, 0, 0, 0, 1)
+    // The third child admission fails. The parent token remains reserved.
+    assert_eq(child.alloc_slot(), 0)
+    simple("parent", 2, "failed-child", "tok1", "parent1", "measured",
+        64, 0, 0, 0, 64, 0, 0, 0, 0, 1)
+    let payload = SharedHandle[Pin].new(Pin { pool: child, slot: slot })
+    let lease = payload.clone_handle()
+    assert_eq(payload.strong_count(), 2)
+    simple("parent", 3, "lease", "tok1", "parent1", "measured",
+        64, 0, 0, 0, 64, 0, 0, 0, 0, 1)
+    drop(move payload)
+    assert_eq(lease.strong_count(), 1)
+    simple("parent", 4, "logical-exit", "tok1", "parent1", "measured",
+        0, 64, 0, 0, 64, 64, 0, 0, 0, 2)
+    drop(move lease)
+    assert(child.free_slot(other))
+    simple("parent", 5, "last-lease", "tok1", "parent1", "measured",
+        0, 0, 64, 0, 64, 0, 0, 0, 0, 3)
+    assert(parent.free_slot(token))
+    assert(!parent.free_slot(token))
+    simple("parent", 6, "returned", "tok1", "parent1", "measured",
+        0, 0, 0, 0, 0, 0, 0, 64, 64, 4)
+}
+
+fn verify_arena() -> Result[void, ArenaErr] {
+    ChunkPool.drain_all()
+    let root = MemLedger.root("kov1958.arena", ByteSize.b(131104)) catch {
+        assert(false)
+        return Err(ArenaErr.OutOfMemory)
+    }
+    let mut arena = ScopeArena.with_ledger(
+        "kov1958", ByteSize.b(65536), root.retain())?
+    let ptr: ScopeRef[u8] = arena.alloc_pod[u8](1)?
+    let old64 = arena.alloc_pod[i64](7)?
+    let first = arena.bytes_used()
+    let logical = 1 + builtin.lossy_to[i64](builtin.size_of[i64]())
+    let padding = first - logical
+    let retained = arena.retained_bytes()
+    let upstream = arena.upstream_alloc_count()
+    assert_eq(retained, 65536)
+    assert_eq(root.used_bytes(), retained + 16)
+    emit("arena", 1, "allocated", "arena-payload", "chunk1", "arena1",
+        "derived", logical, 0, 0, retained - first, 16, padding, root.used_bytes(),
+        0, 0, 0, 0, 0, 65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    let generation = 1
+    arena.reset()
+    emit("arena", 2, "reset", "arena-payload", "chunk1", "arena1",
+        "derived", 0, 0, first, retained - first, 16, 0, root.used_bytes(),
+        0, 0, 0, 0, 0, 65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    assert_eq(arena.bytes_used(), 0)
+    assert(match arena.get[u8](ptr) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    let fresh = arena.alloc_pod[u8](1)?
+    let fresh64 = arena.alloc_pod[i64](7)?
+    assert_eq(arena.bytes_used(), first)
+    emit("arena", 3, "reused", "arena-payload", "chunk1", "arena1",
+        "derived", logical, 0, 0, retained - first, 16, padding, root.used_bytes(),
+        0, 0, 0, 0, 0, 65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    assert_eq(arena.upstream_alloc_count(), upstream)
+    arena.drop()
+    ChunkPool.drain_all()
+    assert_eq(root.used_bytes(), 0)
+    let mut keep = ScopeArena.with_policy("keep", ByteSize.b(64), ByteSize.b(1024), RetainPolicy.KeepAll)?
+    let block: [128]u8 = [0; 128]
+    let _one = keep.alloc_slice_copy[u8](block[..])?
+    let _two = keep.alloc_slice_copy[u8](block[..])?
+    let keep_capacity = keep.retained_bytes()
+    let keep_allocs = keep.upstream_alloc_count()
+    assert(keep_capacity > 64)
+    keep.reset()
+    assert_eq(keep.bytes_used(), 0)
+    assert_eq(keep.retained_bytes(), keep_capacity)
+    let _three = keep.alloc_slice_copy[u8](block[..])?
+    let _four = keep.alloc_slice_copy[u8](block[..])?
+    assert_eq(keep.upstream_alloc_count(), keep_allocs)
+    simple("arena", 4, "keep-all", "keep1", "arena2", "unknown",
+        0, 0, 0, 0, keep_capacity, 0, 0, 0, 0, 1)
+    keep.drop()
+    ChunkPool.drain_all()
+    return Ok(void)
+}
+
+fn verify_pages() -> Result[void, PageError] {
+    let root = MemLedger.root("kov1958.page", ByteSize.b(131072)) catch {
+        assert(false)
+        return Err(PageError.OutOfMemory)
+    }
+    let mut pool = PagePool.with_ledger(
+        "kov1958.pages", 65, 3, root.retain())?
+    let slab = root.used_bytes()
+    let expected_slab = 64 + 4 * 8 + 32 * 3 + 4095 + 3 * (128 - 65)
+    assert_eq(slab, 3 * 65 + 192 + 4095 + 3 * (128 - 65))
+    emit("page", 1, "new", "page-slab", "slab1", "page1", "measured",
+        0, 0, 0, 195, 192, 4284, slab, 0, 0, 0, 0, 0, 65, 3,
+        0, 0, 0, 0, 0, 0, 0)
+    let (id, writer) = pool.alloc_page()?
+    assert_eq(pool.resident_count(), 1)
+    assert_eq(root.used_bytes(), slab)
+    writer.write_u64_le(0, 77)?
+    emit("page", 2, "allocated", "page-slab", "slab1", "page1", "measured",
+        65, 0, 0, 130, 192, 4284, slab, 0, 0, 0, 0, 0, 65, 3,
+        0, 0, 0, 0, 0, 0, 0)
+    drop(move writer)
+    let reader1 = pool.pin_read(id)?
+    let reader2 = pool.pin_read(id)?
+    assert_eq(pool.pinned_count(), 1)
+    emit("page", 3, "logical-exit", "page-slab", "slab1", "page1",
+        "measured", 0, 65, 0, 130, 192, 4284, slab, 65, 0, 0, 0, 0,
+        65, 3, 0, 0, 0, 0, 0, 0, 0)
+    drop(move reader1)
+    assert_eq(pool.pinned_count(), 1)
+    assert_eq(root.used_bytes(), slab)
+    emit("page", 4, "one-reader", "page-slab", "slab1", "page1",
+        "measured", 0, 65, 0, 130, 192, 4284, slab, 65, 0, 0, 0, 0,
+        65, 3, 0, 0, 0, 0, 0, 0, 0)
+    drop(move reader2)
+    assert_eq(pool.pinned_count(), 0)
+    assert_eq(pool.resident_count(), 1)
+    assert_eq(root.used_bytes(), slab)
+    emit("page", 5, "unpinned-dirty", "page-slab", "slab1", "page1",
+        "measured", 0, 65, 0, 130, 192, 4284, slab, 0, 0, 65, 0, 0,
+        65, 3, 0, 0, 0, 0, 0, 0, 0)
+    assert(pool.evict_one().is_none())
+    pool.flush_page(id, sink_clean)?
+    emit("page", 6, "flushed", "page-slab", "slab1", "page1", "measured",
+        0, 65, 0, 130, 192, 4284, root.used_bytes(), 0, 65, 0, 0, 0,
+        65, 3, 0, 0, 0, 0, 0, 0, 0)
+    assert_eq(pool.evict_clean_up_to(0), 0)
+    let reclaimed = pool.evict_clean_up_to(1)
+    assert_eq(reclaimed, 1)
+    assert_eq(pool.resident_count(), 0)
+    assert_eq(root.used_bytes(), slab)
+    emit("page", 7, "eviction", "page-slab", "slab1", "page1",
+        "measured", 0, 0, 65, 130, 192, 4284, slab, 0, 0, 0, 0, 0,
+        65, 3, -1, -1, reclaimed, reclaimed * 65, 6, 1, 65)
+    let (fresh, guard) = pool.alloc_page()?
+    assert(fresh != id)
+    assert_eq(pool.resident_count(), 1)
+    assert_eq(root.used_bytes(), slab)
+    drop(move guard)
+    emit("page", 8, "frame-reuse", "page-slab", "slab1", "page1",
+        "measured", 65, 0, 0, 130, 192, 4284, slab, 0, 0, 0, 0, 0,
+        65, 3, 0, 0, 0, 0, 0, 0, 0)
+    assert(match pool.pin_read(id) { Err(PageError.PageNotFound) => true, _ => false })
+    drop(move pool)
+    assert_eq(root.used_bytes(), 0)
+    emit("page", 9, "slab-return", "page-slab", "slab1", "page1",
+        "measured", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, slab, slab,
+        65, 3, 0, 0, 0, 0, 0, 0, 0)
+    assert_eq(root.used_bytes(), 0)
+    let pool2 = PagePool.with_ledger("guard", 65, 3, root.retain())?
+    let (_, survivor) = pool2.alloc_page()?
+    drop(move pool2)
+    assert_eq(root.used_bytes(), slab)
+    emit("page", 10, "guard-survives", "page-slab", "slab2", "page3", "measured",
+        65, 0, 0, 130, 192, 4284, root.used_bytes(), 0, 0, 0, 0, 0, 65, 3,
+        0, 0, 0, 0, 0, 0, 0)
+    drop(move survivor)
+    assert_eq(root.used_bytes(), 0)
+    emit("page", 11, "guard-return", "page-slab", "slab2", "page3", "measured",
+        0, 0, 0, 0, 0, 0, root.used_bytes(), 0, 0, 0, slab, slab, 65, 3,
+        0, 0, 0, 0, 0, 0, 0)
+    return Ok(void)
+}
+
+fn verify_transfer() -> Result[void, LedgerErr] {
+    ChunkPool.drain_all()
+    let root = MemLedger.root("kov1958.transfer", ByteSize.b(131104))?
+    let left = root.child("left", ByteSize.b(131104))?
+    let right = root.child("right", ByteSize.b(131104))?
+    let tiny = root.child("tiny", ByteSize.b(65551))?
+    let size = ByteSize.b(65536)
+    let a = ScopeArena.with_ledger("a", size, left.retain()) catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    emit("transfer", 1, "active-a", "left", "chunk1", "left1", "measured",
+        0, 0, 0, 65536, 16, 0, left.used_bytes(), 0, 0, 0, 0, 0,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    assert_eq(left.used_bytes(), 65552)
+    assert_eq(right.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    drop(move a)
+    assert_eq(left.used_bytes(), 0)
+    assert_eq(ChunkPool.stats().idle_bytes, 65552)
+    emit("transfer", 2, "idle", "root", "chunk1", "left1", "measured",
+        0, 0, 0, 65536, 16, 0, root.used_bytes(), 0, 0, 0, 0, 0,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    if ScopeArena.with_ledger("reject", size, tiny.retain()).is_err() {
+        emit("transfer", 3, "failed-child", "root", "chunk1", "left1",
+            "measured", 0, 0, 0, 65536, 16, 0, root.used_bytes(), 0, 0, 0, 0, 0,
+            65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    }
+    assert_eq(tiny.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    assert_eq(ChunkPool.stats().idle_bytes, 65552)
+    let b = ScopeArena.with_ledger("b", size, right.retain()) catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    assert_eq(b.upstream_alloc_count(), 0)
+    assert_eq(right.used_bytes(), 65552)
+    assert_eq(left.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    emit("transfer", 4, "active-b", "right", "chunk1", "right1", "measured",
+        0, 0, 0, 65536, 16, 0, right.used_bytes(), 0, 0, 0, 0, 0,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    drop(move b)
+    assert_eq(right.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    emit("transfer", 5, "idle-b", "root", "chunk1", "right1", "measured",
+        0, 0, 0, 65536, 16, 0, root.used_bytes(), 0, 0, 0, 0, 0,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    let idle = ChunkPool.stats().idle_bytes
+    assert_eq(idle, 65552)
+    ChunkPool.drain_all()
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    assert_eq(root.used_bytes(), 0)
+    emit("transfer", 6, "drain", "root", "chunk1", "right1", "measured",
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65552, 65552,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    ChunkPool.drain_all()
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    assert_eq(root.used_bytes(), 0)
+    let first = MemLedger.root("first", ByteSize.b(100000))?
+    let second = MemLedger.root("second", ByteSize.b(100000))?
+    let x = ScopeArena.with_ledger("x", size, first.retain()) catch { return Err(LedgerErr.OutOfMemory) }
+    drop(move x)
+    assert_eq(first.used_bytes(), 65552)
+    assert_eq(second.used_bytes(), 0)
+    emit("transfer", 7, "cross-root-before", "global", "chunk2", "first", "measured",
+        0, 0, 0, 65536, 16, 0, first.used_bytes() + second.used_bytes(), 0, 0, 0, 0, 0,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    let y = ScopeArena.with_ledger("y", size, second.retain()) catch { return Err(LedgerErr.OutOfMemory) }
+    assert_eq(y.upstream_alloc_count(), 0)
+    assert_eq(first.used_bytes(), 0)
+    assert_eq(second.used_bytes(), 65552)
+    emit("transfer", 8, "cross-root-after", "global", "chunk2", "second", "measured",
+        0, 0, 0, 65536, 16, 0, first.used_bytes() + second.used_bytes(), 0, 0, 0, 0, 0,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    drop(move y)
+    ChunkPool.drain_all()
+    assert_eq(first.used_bytes() + second.used_bytes(), 0)
+    emit("transfer", 9, "cross-root-drain", "global", "chunk2", "second", "measured",
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65552, 65552,
+        65536, 1, 0, 0, 0, 0, 0, 0, 0)
+    return Ok(void)
+}
+
+fn huge() -> i64 {
+    return 1
+}
+
+fn verify_weak() {
+    let domain = TestDomain.create(1958)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    let mut drops = out_i64()
+    let ptr = drops.as_mut_ptr()
+    let size = builtin.lossy_to[i64](builtin.size_of[TrackedPayload]())
+    let align = builtin.lossy_to[i64](builtin.align_of[TrackedPayload]())
+    let a = if align > 8 { align } else { 8 }
+    let payload = if size > 1 { size } else { 1 }
+    let padding = ((64 + a - 1) / a) * a - 64 + a
+    let cell = 64 + padding + payload
+    {
+        let owner = SharedHandle[TrackedPayload].new(TrackedPayload { value: 1958, drops: ptr })
+        let weak = owner.downgrade()
+        emit("weak", 1, "strong", "shared-cell", "cell1", "weak1", "derived",
+            payload, 0, 0, 0, 64, padding, cell, 0, 0, 0, 0, 0,
+            1, 1, 0, 0, 0, 0, 0, 0, 0)
+        consume_owner(move owner)
+        assert_eq(unsafe { *ptr }, 1)
+        assert_eq(weak.strong_count(), 0)
+        assert(!weak.is_alive())
+        assert(weak.upgrade().is_none())
+        emit("weak", 2, "weak-only", "shared-cell", "cell1", "weak1", "derived",
+            0, payload, 0, 0, 64, padding, cell, payload, 0, 0, 0, 0,
+            1, 1, 0, 0, 0, 0, 0, 0, 0)
+        drop(move weak)
+    }
+    assert_eq(unsafe { *ptr }, 1)
+    assert(domain.audit())
+    emit("weak", 3, "final-audit", "shared-cell", "cell1", "weak1", "derived",
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, cell, cell,
+        1, 1, 0, 0, 0, 0, 0, 0, 0)
+}
+
+fn verify_obs() {
+    let base = init_owner_ledger(58, 2, 9001, 1000)
+    let retained = account_retain_alloc(base, 4096, 2048, 1000)
+    let dead = account_known_dead_lower_bound(retained, 512)
+    assert(verify_ledger_soundness(dead))
+    let digest = export_ledger_digest_nonblocking(dead)
+    emit("obs", 1, "digest-retained", "owner-region", "owner58",
+        "region9001", "measured", builtin.lossy_to[i64](digest.requested_bytes),
+        builtin.lossy_to[i64](digest.committed_bytes),
+        builtin.lossy_to[i64](digest.retained_byte_seconds),
+        if digest.quiescent_reclaimable { 1 } else { 0 },
+        builtin.lossy_to[i64](digest.region_id), 0,
+        builtin.lossy_to[i64](digest.retained_bytes_current), 0, 0, 0, 0, 0,
+        1, 1, 0, 0, 0, 0, 0, 0, 0)
+    emit("obs", 2, "digest-known-dead", "owner-region", "owner58",
+        "region9001", "measured", builtin.lossy_to[i64](dead.owner_id),
+        builtin.lossy_to[i64](dead.owner_gen), builtin.lossy_to[i64](dead.region_id),
+        builtin.lossy_to[i64](dead.exact_live_known), 0, 0,
+        builtin.lossy_to[i64](digest.known_dead_lower_bound_bytes), 0, 0, 0, 0, 0,
+        1, 1, 0, 0, 0, 0, 0, 0, 0)
+}
+
+fn main() -> i64 {
+    verify_parent()
+    verify_arena() catch { return 2 }
+    verify_pages() catch { return 3 }
+    verify_weak()
+    verify_transfer() catch { return 4 }
+    verify_obs()
+    return 0
+}

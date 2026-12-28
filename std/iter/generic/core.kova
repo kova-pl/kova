@@ -22,7 +22,7 @@ pub struct SliceIter[T] {
     index: i64,
 }
 
-impl[T] SliceIter[T] {
+impl[T: Copy] SliceIter[T] {
     @no_alloc
     @no_suspend
     pub fn new(values: []T) -> SliceIter[T] {
@@ -30,14 +30,14 @@ impl[T] SliceIter[T] {
     }
 
     pub fn size_hint(self) -> (i64, Option[i64]) {
-        let remaining = self.values.len() - self.index
+        let remaining = self.len()
         return (remaining, Some(remaining))
     }
 
-    pub fn len(self) -> i64 { return self.values.len() }
+    pub fn len(self) -> i64 { return self.values.len() - self.index }
 }
 
-impl[T] Iterator for SliceIter[T] {
+impl[T: Copy] Iterator for SliceIter[T] {
     type Item = T
 
     @no_alloc
@@ -52,14 +52,83 @@ impl[T] Iterator for SliceIter[T] {
 
 @no_alloc
 @no_suspend
-pub fn from_slice[T](values: []T) -> SliceIter[T] {
+pub fn from_slice[T: Copy](values: []T) -> SliceIter[T] {
     return SliceIter[T].new(values)
 }
 
 @no_alloc
 @no_suspend
-pub fn from_values[T](values: []T) -> SliceIter[T] {
+pub fn from_values[T: Copy](values: []T) -> SliceIter[T] {
     return from_slice[T](values)
+}
+
+/// Read-only one-element views into the unconsumed suffix.
+pub struct SliceViewIter[T] {
+    values: []T,
+    index: i64,
+}
+
+impl[T] SliceViewIter[T] {
+    pub fn len(self) -> i64 { return self.values.len() - self.index }
+
+    pub fn size_hint(self) -> (i64, Option[i64]) {
+        let remaining = self.len()
+        return (remaining, Some(remaining))
+    }
+}
+
+impl[T] Iterator for SliceViewIter[T] {
+    type Item = []T
+
+    @no_alloc
+    @no_suspend
+    pub fn next(mut self) -> Option[[]T] {
+        let index = self.index
+        if index >= self.values.len() { return None }
+        self.index += 1
+        return Some(self.values[index..index + 1])
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn iter[T](values: []T) -> SliceViewIter[T] {
+    return SliceViewIter[T] { values: values, index: 0 }
+}
+
+/// Exclusive one-element views into the unconsumed suffix.
+@unique
+pub struct SliceMutIter[T] {
+    remaining: []mut T,
+}
+
+impl[T] SliceMutIter[T] {
+    pub fn len(self) -> i64 { return self.remaining.len() }
+
+    pub fn size_hint(self) -> (i64, Option[i64]) {
+        let remaining = self.len()
+        return (remaining, Some(remaining))
+    }
+}
+
+impl[T] Iterator for SliceMutIter[T] {
+    type Item = []mut T
+
+    @no_alloc
+    @no_suspend
+    pub fn next(mut self) -> Option[[]mut T] {
+        let n = self.remaining.len()
+        if n == 0 { return None }
+        let item = self.remaining[0..1]
+        self.remaining = self.remaining[1..n]
+        return Some(item)
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn iter_mut[T](values: []mut T) -> SliceMutIter[T] {
+    return SliceMutIter[T] { remaining: values }
 }
 
 /// Owns the moved vector's backing storage behind a checked `[head, tail)`
@@ -92,6 +161,11 @@ impl[T] Iterator for VecIntoIter[T] {
 /// moved or cloned and no second buffer is allocated.
 pub fn from_vec[T](move values: Vec[T]) -> VecIntoIter[T] {
     return VecIntoIter[T] { owner: values.__into_iter_owner() }
+}
+
+/// Consume an owned vector in source order, preserving its allocation domain.
+pub fn into_iter[T](move values: Vec[T]) -> VecIntoIter[T] {
+    return from_vec[T](move values)
 }
 
 // An ascending half-open integer range with a latched exhausted state.
