@@ -137,6 +137,23 @@ fn main() {}
         self.compile_case(source.replace("Result[TextView, TextSliceError]", "[]u8")
                           .replace("t.s.slice(0..2)", "t.other"))
 
+    def test_endpoint_mutation(self):
+        source = """
+fn change(mut s: String) -> i64 {
+    s = ""
+    return 2
+}
+fn main() {
+    let mut s = "abc"
+    let mut other = "abc"
+    let Ok(v) = s.slice(0..change(mut other)) else { return }
+    assert_eq(v.to_owned(), "ab")
+}
+"""
+        self.compile_case(source)
+        for bounds in ("change(mut s)..3", "0..change(mut s)"):
+            self.compile_case(source.replace("0..change(mut other)", bounds), "E0712")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),

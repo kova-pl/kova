@@ -2902,6 +2902,7 @@ struct PlaceStep {
 }
 
 struct LoanedPlace {
+    text_source: bool = false,
     root_id: u32,
     step_start: i64,
     step_len: i64,
@@ -3883,7 +3884,7 @@ fn check_place_conflict_with_shared(hir: TypedHir, bs: BorrowState, span: AstSpa
                         hir.pool.sym_text(hir.locals.index_get(hir_i64(sp.root_id)).name_sym)
                     } else { "value" }
                     let op = if is_move { "move" } else { "mutably borrow" }
-                    hir.diags.error("E0944", span,
+                    hir.diags.error(if sp.text_source { "E0712" } else { "E0944" }, span,
                         "cannot " + op + " `" + lname + "` while it is borrowed as a place argument in the same call")
                     break
                 }
@@ -3911,7 +3912,7 @@ fn check_place_conflict_with_shared(hir: TypedHir, bs: BorrowState, span: AstSpa
                             hir.pool.sym_text(hir.locals.index_get(hir_i64(sp.root_id)).name_sym)
                         } else { "value" }
                         let op = if is_move { "move" } else { "mutably borrow" }
-                        hir.diags.error("E0944", span,
+                        hir.diags.error(if sp.text_source { "E0712" } else { "E0944" }, span,
                             "cannot " + op + " `" + lname + "` while it is borrowed as a place argument in the same call")
                         reported = true
                         break
@@ -4540,7 +4541,24 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
             let is_move_arg = consumes_arg && ((ae.flags & HIR_EFLAG_MOVE) != 0 ||
                 borrow_is_move_or_unknown_copy(hir, bs, ae.type_id) || is_once_fn_expr(hir, ae_id))
             let is_mut_loan = (is_explicit_mut && !consumes_arg) || (!consumes_arg && call_arg_is_mut_slice(hir, e, i, ae))
-            if is_mut_loan {
+            if i == 0 && ae.kind == HIR_EXPR_STRUCT_LIT && ae.data2 == 1 &&
+               (ae.flags & HIR_EFLAG_BORROW_LOAN) != 0 {
+                // String.slice lowers to checked_slice(TextView { data: str_as_bytes(place) }, ...).
+                let bytes_id = hir.extra_u32.index_get(hir_i64(ae.data1))
+                let bytes = hir.exprs.index_get(hir_i64(bytes_id))
+                if bytes.kind == HIR_EXPR_CALL && bytes.data2 == 1 && (bytes.flags & HIR_EFLAG_BUILTIN) != 0 &&
+                   str_eq(hir.pool.sym_text(bytes.data3), "$prim.str_as_bytes") {
+                    let source = hir.extra_u32.index_get(hir_i64(bytes.data1))
+                    let start = steps.len()
+                    let root = extract_place_path(hir, source, steps)
+                    if root != HIR_NONE {
+                        shared.push(LoanedPlace {
+                            root_id: root, step_start: start, step_len: steps.len() - start, text_source: true,
+                        })
+                        shared_args.push(i)
+                    }
+                }
+            } else if is_mut_loan {
                 let step_start = steps.len()
                 let root = extract_slice_place_path(hir, ae_id, steps)
                 if root != HIR_NONE {
