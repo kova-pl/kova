@@ -297,6 +297,22 @@ impl Cursor {
 fn main() {}
 """)
 
+    def test_indirect_receiver_field(self):
+        self.compile_case("""
+struct Span {
+    start: i64,
+    end: i64,
+    source: String,
+}
+impl Span {
+    pub fn as_bytes(self) -> []u8 {
+        let input = self.source.as_bytes()
+        return input[self.start..self.end]
+    }
+}
+fn main() {}
+""")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),
