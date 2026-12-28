@@ -67,6 +67,7 @@ fn read(s: Local, flag: bool) -> i64 {
     def test_nested_domains(self):
         for ty, arms, fallback in (
             ("Option[State]", "Some(State.Ready) => 1, None => 2,", "Some(_)"),
+            ("Result[State, i64]", "Ok(State.Ready) => 1, Err(_) => 2,", "Ok(_)"),
             ("(State, Color)", "(State.Ready, _) => 1,", "(_, _)"),
         ):
             with self.subTest(ty=ty):
@@ -144,3 +145,17 @@ pub fn make_auto() -> Auto { return Auto.default() }
         self.check(prefix + "fn f(p: Hidden) { let Hidden { y, .. } = p }", "E0212", "private")
         self.check(prefix + "fn f() { let _ = Hidden { x: 1, y: 2 } }", "E0212", "private")
         self.check(prefix + "fn f() { let _ = Fixed {} }", "E0202", "missing field")
+
+    def test_deferred_match(self):
+        prefix = """package app
+import seed.{State}
+import std.meta
+fn read[T](s: State, flag: bool) -> i64 {
+    let _ = meta.type_name[T]()
+    return match s { State.Ready => 1,
+"""
+        suffix = "} }\nfn use_it(s: State) -> i64 { return read[i64](s, true) }"
+        for arm in ("", "_ if flag => 2,"):
+            with self.subTest(arm=arm):
+                self.check(prefix + arm + suffix, "E0846", "missing witness")
+        self.check(prefix + "_ => 2," + suffix)
