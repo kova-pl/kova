@@ -22,6 +22,7 @@ import kova_hir_perf_lint
 import stage1.hir_facts.function_snapshot.{HirSourceAnchor, HirSourceBlock}
 import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.text.{contains, starts_with}
 
 const OWN_UNINIT: u8 = 0
@@ -731,8 +732,32 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     }
 }
 
-fn hir_type_contains_mut_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+const BQ_MUT_SLICE: i64 = 0
+const BQ_ARRAY: i64 = 1
+const BQ_ANY_SLICE: i64 = 2
+const BQ_RO_SLICE: i64 = 3
+
+// Return-source analysis revisits the same generic fields at many call sites.
+// A bounded walk can give different answers at different remaining depths.
+fn borrow_type_query(hir: TypedHir, tid: TypeId, depth: i64, kind: i64) -> bool {
     if depth > 4 || tid == HIR_NONE { return false }
+    let key = (hir_i64(tid) << 5) | (depth << 2) | kind
+    if let Some(cache) = hir.borrow_type_queries {
+        if let Some(hit) = cache.get(key) { return hit }
+    }
+    let result = if kind == BQ_MUT_SLICE { hir_type_contains_mut_slice_uncached(hir, tid, depth) }
+        else if kind == BQ_ARRAY { hir_type_contains_array_uncached(hir, tid, depth) }
+        else if kind == BQ_ANY_SLICE { hir_type_contains_any_slice_uncached(hir, tid, depth) }
+        else { hir_type_contains_ro_slice_uncached(hir, tid, depth) }
+    if let Some(cache) = hir.borrow_type_queries { let _ = cache.insert(key, result) }
+    return result
+}
+
+fn hir_type_contains_mut_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    return borrow_type_query(hir, tid, depth, BQ_MUT_SLICE)
+}
+
+fn hir_type_contains_mut_slice_uncached(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_SLICE_MUT { return true }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
@@ -945,7 +970,10 @@ fn expr_loan_owner_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
 }
 
 fn hir_type_contains_array_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
+    return borrow_type_query(hir, tid, depth, BQ_ARRAY)
+}
+
+fn hir_type_contains_array_uncached(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_ARRAY { return true }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT {
@@ -1278,7 +1306,10 @@ fn push_unique_local_b(out: DomainVec[LocalId], lid: LocalId) -> void {
 }
 
 fn hir_type_contains_any_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
+    return borrow_type_query(hir, tid, depth, BQ_ANY_SLICE)
+}
+
+fn hir_type_contains_any_slice_uncached(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT { return true }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
@@ -1367,7 +1398,10 @@ fn hir_type_contains_any_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> 
 }
 
 fn hir_type_contains_ro_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
+    return borrow_type_query(hir, tid, depth, BQ_RO_SLICE)
+}
+
+fn hir_type_contains_ro_slice_uncached(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_SLICE { return true }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
@@ -7743,7 +7777,11 @@ pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
     return hir_run_borrow_pass_for_target(hir, HirTargetLayout.host_default())
 }
 
-fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> TypedHir {
+fn hir_run_borrow_pass_for_target(input: TypedHir, target: HirTargetLayout) -> TypedHir {
+    let queries = DomainMap[i64, bool].new()
+    defer queries.destroy()
+    let mut hir = input
+    hir.borrow_type_queries = Some(queries)
     let mut bi: i64 = 0
     while bi < hir.bodies.len() {
         let mut body = hir.bodies.index_get(bi)
@@ -7819,7 +7857,7 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
         }
         pfi += 1
     }
-    return hir
+    return input
 }
 
 // ── Top-Level Standalone Public Entrypoints (Thread-Safe, Zero Globals!) ──────
