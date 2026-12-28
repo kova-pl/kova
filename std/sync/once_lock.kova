@@ -40,22 +40,22 @@ impl[T] OnceManager[T] {
         let base = __alloc_state(8 + align + builtin.size_of[T]())
         assert_msg(base != 0, "std.sync: out of memory")
         atomic_store_i64(builtin.lossy_to[usize](base), UNINIT, .Relaxed)
-        return OnceManager[T] { base: base, address: (base + 8 + align - 1) & -align }
+        return unsafe { OnceManager[T] { base: base, address: (base + 8 + align - 1) & -align } }
     }
 
-    fn word(self) -> usize { return builtin.lossy_to[usize](self.base) }
+    fn word(self) -> usize { return unsafe { builtin.lossy_to[usize](self.base) } }
 
     fn pointer(self) -> *mut T {
         return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](self.address)) }
     }
 
     fn is_initialized(self) -> bool {
-        return atomic_load_i64(self.word(), .Acquire) == INIT
+        return unsafe { atomic_load_i64(self.word(), .Acquire) } == INIT
     }
 
     // Return UNINIT only to the winner. Waiters never register cleanup.
     fn claim(self, cancellable: bool) -> i64 {
-        let word = self.word()
+        let word = unsafe { self.word() }
         let id = unsafe { keel_carrier_current_owner_id() }
         assert_msg(id > 0 && id <= 9223372036854775807, "OnceLock: invalid task lease")
         let lease = -builtin.lossy_to[i64](id)
@@ -84,29 +84,29 @@ impl[T] OnceManager[T] {
     }
 
     fn rollback(self) {
-        atomic_store_i64(self.word(), UNINIT, .Release)
+        atomic_store_i64(unsafe { self.word() }, UNINIT, .Release)
     }
 
     fn publish(self, move value: T) {
-        let storage = self.pointer()
+        let storage = unsafe { self.pointer() }
         unsafe { *storage = move value }
-        atomic_store_i64(self.word(), INIT, .Release)
+        atomic_store_i64(unsafe { self.word() }, INIT, .Release)
     }
 
     fn read_owned(move self) -> T {
         assert_msg(self.is_initialized(), "OnceLock: read uninitialized slot")
-        atomic_store_i64(self.word(), UNINIT, .Release)
-        defer __free_state(self.base)
-        let storage = self.pointer()
+        atomic_store_i64(unsafe { self.word() }, UNINIT, .Release)
+        defer { unsafe { __free_state(self.base) } }
+        let storage = unsafe { self.pointer() }
         return unsafe { *storage }
     }
 
     fn destroy(move self) {
         let initialized = self.is_initialized()
-        atomic_store_i64(self.word(), UNINIT, .Release)
-        defer __free_state(self.base)
+        atomic_store_i64(unsafe { self.word() }, UNINIT, .Release)
+        defer { unsafe { __free_state(self.base) } }
         if initialized {
-            let storage = self.pointer()
+            let storage = unsafe { self.pointer() }
             unsafe { builtin.drop_in_place[T](*storage) }
         }
     }
@@ -133,30 +133,30 @@ impl[T] OnceLock[T] {
     @effects_of(f)
     pub fn with_get[R: BitwiseCopy](self, f: fn(T) -> R) -> Option[R] {
         if !self.is_initialized() { return None }
-        let storage = self.slot.pointer()
+        let storage = unsafe { self.slot.pointer() }
         return Some(unsafe { f(*storage) })
     }
 
     /// Reentry and already published cells return the value to the caller.
     pub fn set(self, move value: T) -> Result[void, T] {
-        if self.slot.claim(false) != UNINIT { return Err(move value) }
-        self.slot.publish(move value)
+        if unsafe { self.slot.claim(false) } != UNINIT { return Err(move value) }
+        unsafe { self.slot.publish(move value) }
         return Ok(void)
     }
 
     /// Non-cancellable wait. Reentry traps before running a second initializer.
     pub fn with_or_init[R: BitwiseCopy](self, init: fn() -> T, f: fn(T) -> R) -> R {
-        let state = self.slot.claim(false)
+        let state = unsafe { self.slot.claim(false) }
         assert_msg(state != REENTRANT, "OnceLock: reentrant initialization")
         if state == UNINIT {
             let mut node: [4]u64 = [0; 4]
             let key = unsafe { builtin.addr(builtin.stack_addr(node)) }
-            self.slot.arm(key)
+            unsafe { self.slot.arm(key) }
             let value = init()
             unsafe { keel_cleanup_remove(key) }
-            self.slot.publish(move value)
+            unsafe { self.slot.publish(move value) }
         }
-        let storage = self.slot.pointer()
+        let storage = unsafe { self.slot.pointer() }
         return unsafe { f(*storage) }
     }
 
@@ -164,30 +164,30 @@ impl[T] OnceLock[T] {
     /// Published values win over cancellation. Callback errors permit retry,
     /// and a recursive call fails without disturbing the outer attempt.
     pub fn try_get_or_init[R: BitwiseCopy, E](self, init: fn() -> Result[T, E], f: fn(T) -> R) -> Result[R, OnceInitError[E]] {
-        let state = self.slot.claim(true)
+        let state = unsafe { self.slot.claim(true) }
         if state == REENTRANT { return Err(OnceInitError.Reentrant) }
         if state == CANCELED { return Err(OnceInitError.Canceled) }
         if state == UNINIT {
             let mut node: [4]u64 = [0; 4]
             let key = unsafe { builtin.addr(builtin.stack_addr(node)) }
-            self.slot.arm(key)
+            unsafe { self.slot.arm(key) }
             let result = init()
             unsafe { keel_cleanup_remove(key) }
             let value = result catch error {
-                self.slot.rollback()
+                unsafe { self.slot.rollback() }
                 return Err(OnceInitError.Failed(error))
             }
-            self.slot.publish(move value)
+            unsafe { self.slot.publish(move value) }
         }
-        let storage = self.slot.pointer()
+        let storage = unsafe { self.slot.pointer() }
         return Ok(unsafe { f(*storage) })
     }
 
     pub fn into_inner(move self) -> Option[T] {
         if self.is_initialized() {
-            return Some(self.slot.read_owned())
+            return Some(unsafe { self.slot.read_owned() })
         }
-        self.slot.destroy()
+        unsafe { self.slot.destroy() }
         return None
     }
 }
@@ -196,14 +196,14 @@ impl[T: Clone] OnceLock[T] {
     /// Returns a cloned copy of the payload if initialized.
     pub fn get_cloned(self) -> Option[T] {
         if !self.is_initialized() { return None }
-        let storage = self.slot.pointer()
+        let storage = unsafe { self.slot.pointer() }
         return Some(clone_payload[T](unsafe { *storage }))
     }
 }
 
 impl[T] Drop for OnceLock[T] {
     fn drop(move self) {
-        self.slot.destroy()
+        unsafe { self.slot.destroy() }
     }
 }
 

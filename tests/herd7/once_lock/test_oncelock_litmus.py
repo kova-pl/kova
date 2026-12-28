@@ -173,10 +173,10 @@ class OnceLockLitmusTests(unittest.TestCase):
 
         check("publish", "line", "fn publish")
         check("publish", "payloadWriteLine", "*storage = move value")
-        check("publish", "stateStoreLine", "atomic_store_i64(self.word(), INIT, .Release)")
+        check("publish", "stateStoreLine", "atomic_store_i64(unsafe { self.word() }, INIT, .Release)")
         self.assertLess(mapped["publish"]["payloadWriteLine"], mapped["publish"]["stateStoreLine"])
         check("is_initialized", "line", "fn is_initialized")
-        check("is_initialized", "loadLine", "atomic_load_i64(self.word(), .Acquire) == INIT")
+        check("is_initialized", "loadLine", "atomic_load_i64(self.word(), .Acquire) } == INIT")
         check("is_initialized", "pubWrapperLine", "pub fn is_initialized")
         check("readPath", "line", "fn with_get")
         check("readPath", "initializedGuardLine", "if !self.is_initialized() { return None }")

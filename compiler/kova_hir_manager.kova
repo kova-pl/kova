@@ -218,7 +218,9 @@ fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
     if f.is_method {
         if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return empty_manager_evidence() }
         let im = hir.impls.index_get(hir_i64(f.impl_id))
-        if im.is_imported || im.trait_sym != HIR_NONE || im.def_id != f.impl_id ||
+        let once_drop = op == STORAGE_ONCE_DESTROY && pkg == "std.sync.once_lock" && name == "drop" &&
+            im.trait_sym != HIR_NONE && hir.pool.sym_text(im.trait_sym) == "Drop"
+        if im.is_imported || (im.trait_sym != HIR_NONE && !once_drop) || im.def_id != f.impl_id ||
            im.target_type_id != f.owner_type_id { return empty_manager_evidence() }
         let mut member = false
         for i in 0..hir_i64(im.method_len) {
@@ -294,6 +296,15 @@ pub fn check_specialized_storage(hir: TypedHir, span: AstSpan, primitive: String
     }
 }
 
+// Also guard the fields themselves: siblings must not bypass the method
+// grants by rebuilding an atomic word or a payload pointer from an integer.
+pub fn check_once_field(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
+                        span: AstSpan, field: String) -> void {
+    if field == "construct" { require_storage(hir, arena, caller, local_unsafe, span, STORAGE_ONCE_CONSTRUCT, false) }
+    if field == "base" { require_storage(hir, arena, caller, local_unsafe, span, STORAGE_ONCE_BASE, false) }
+    if field == "address" { require_storage(hir, arena, caller, local_unsafe, span, STORAGE_ONCE_ADDRESS, false) }
+}
+
 fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
     if f.owner_type_id == HIR_NONE {
         let pkg = if f.is_imported { hir.generic_providers.get(hir_i64(f.def_id)) ?? "" } else { hir.module.pkg_name }
@@ -304,6 +315,16 @@ fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
     let pkg = hir.pool.sym_text(row.pkg_sym)
     let owner = hir.pool.sym_text(row.name_sym)
     let name = hir.pool.sym_text(f.name_sym)
+    if pkg == "std.sync.once_lock" && owner == "OnceManager" {
+        if name == "word" { return STORAGE_ONCE_WORD }
+        if name == "pointer" { return STORAGE_ONCE_POINTER }
+        if name == "claim" { return STORAGE_ONCE_CLAIM }
+        if name == "arm" { return STORAGE_ONCE_ARM }
+        if name == "rollback" { return STORAGE_ONCE_ROLLBACK }
+        if name == "publish" { return STORAGE_ONCE_PUBLISH }
+        if name == "read_owned" { return STORAGE_ONCE_READ_OWNED }
+        if name == "destroy" { return STORAGE_ONCE_DESTROY }
+    }
     if pkg == "std.bytes" && owner == "Bytes" {
         if name == "__as_uninit_mut_ptr" { return STORAGE_BYTES_PTR }
         if name == "__runtime_handle_uninit" { return STORAGE_HANDLE }
