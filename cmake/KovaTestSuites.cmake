@@ -402,6 +402,15 @@ if(KEEL_NODE_EXECUTABLE)
             set_tests_properties(kova_wasm_trace_recorder_tests PROPERTIES
                 ENVIRONMENT "CLANG=${KEEL_WASM_CLANG}")
         endif()
+        set(_kova_match_targets "")
+        foreach(_arch IN ITEMS wasm32 wasm64)
+            if(KEEL_HAS_RUNTIME_${_arch})
+                list(APPEND _kova_match_targets "${_arch}")
+            endif()
+        endforeach()
+        list(JOIN _kova_match_targets " " _kova_match_archs)
+        set_property(TEST kova_kov2083_match_parity APPEND PROPERTY ENVIRONMENT
+            "KOVA_MATCH_NODE=${KEEL_NODE_EXECUTABLE}" "KOVA_MATCH_WASM=${_kova_match_archs}")
         function(kova_add_wasm_node_test name mode)
             add_test(NAME "${name}" COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_cli.mjs"
@@ -1745,6 +1754,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2081_match_ownership
         kova_kov2081_match_cancel
         kova_kov2081_match_cleanup
+        kova_kov2083_match_parity
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
