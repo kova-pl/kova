@@ -1,0 +1,115 @@
+package kov2102.owners
+
+import std.cmp.{Eq, PartialEq, Ord, Ordering, PartialOrd}
+import std.hash.{Hash, Hasher}
+import std.collections.{HashMap, HashSet, IndexMap, MapEntryView}
+import std.collections.btree.{BTreeMap, BTreeSet, BTreeEntryView}
+import std.iter.generic
+
+@unique
+struct Owner {
+    id: i64,
+    tag: i64,
+    counts: i64,
+}
+
+impl Drop for Owner {
+    fn drop(move self) -> void {
+        let count = unsafe { ptr_load[i64](self.counts, self.tag) }
+        unsafe { ptr_store[i64](self.counts, self.tag, count + 1) }
+    }
+}
+
+impl PartialEq for Owner {
+    @no_suspend
+    fn eq(self, other: Owner) -> bool { return self.id == other.id }
+}
+impl Eq for Owner {}
+impl Hash for Owner {
+    fn hash_into[H: Hasher](self, mut state: H) -> void { state.write_u64(17) }
+}
+impl PartialOrd for Owner {
+    @no_suspend
+    fn partial_cmp(self, other: Owner) -> Option[Ordering] { return Some(self.cmp(other)) }
+}
+impl Ord for Owner {
+    @no_suspend
+    fn cmp(self, other: Owner) -> Ordering { return self.id.cmp(other.id) }
+}
+
+fn owner(id: i64, offset: i64, counts: i64) -> Owner {
+    return Owner { id: id, tag: id + offset, counts: counts }
+}
+
+fn exercise(counts: i64, limit: i64) -> i64 {
+    let mut hash = HashMap[Owner, Owner].new()
+    let mut index = IndexMap[Owner, Owner].new()
+    let mut tree = BTreeMap[Owner, Owner].new()
+    let mut set = HashSet[Owner].new()
+    let mut sorted = BTreeSet[Owner].new()
+    for n in 0..32 {
+        let id = 31 - n
+        let _ = hash.insert(owner(id, 0, counts), owner(id, 32, counts))
+        let _ = index.insert(owner(id, 64, counts), owner(id, 96, counts))
+        let _ = tree.insert(owner(id, 128, counts), owner(id, 160, counts))
+        assert(set.insert(owner(id, 192, counts)))
+        assert(sorted.insert(owner(id, 224, counts)))
+    }
+    for n in 0..32 {
+        let Some(h) = hash.entry_at(n) else { return 1 }
+        let Some(i) = index.entry_at(n) else { return 2 }
+        let Some(s) = set.member_at(n) else { return 3 }
+        assert_eq(h.key[0].id, h.value[0].id)
+        assert_eq(i.key[0].id, 31 - n)
+        assert(s[0].id >= 0 && s[0].id < 32)
+        let slot = tree.key_slot_at(n)
+        let member = sorted.key_slot_at(n)
+        if let Some(key) = slot[0] { assert_eq(key.id, n) } else { return 4 }
+        if let Some(key) = member[0] { assert_eq(key.id, n) } else { return 5 }
+    }
+    for n in 0..32 {
+        let Some(h) = hash.value_at_mut(n) else { return 6 }
+        let Some(i) = index.value_at_mut(n) else { return 7 }
+        let Some(t) = tree.value_at_mut(n) else { return 8 }
+        h[0].id += 1
+        i[0].id += 1
+        t[0].id += 1
+    }
+    let mut a = into_iter[MapEntryView[Owner, Owner]](hash.drain())
+    let mut b = into_iter[MapEntryView[Owner, Owner]](index.drain())
+    let mut c = into_iter[BTreeEntryView[Owner, Owner]](tree.drain())
+    let mut d = into_iter[Owner](set.drain())
+    let mut e = into_iter[Owner](sorted.drain())
+    assert(hash.is_empty() && index.is_empty() && tree.is_empty())
+    assert(set.is_empty() && sorted.is_empty())
+    for tag in 0..256 { assert_eq(unsafe { ptr_load[i64](counts, tag) }, 0) }
+    for n in 0..32 {
+        if n == limit { break }
+        let Some(move h) = a.next() else { return 9 }
+        let Some(move i) = b.next() else { return 10 }
+        let Some(move t) = c.next() else { return 11 }
+        let Some(move s) = d.next() else { return 12 }
+        let Some(move u) = e.next() else { return 13 }
+        assert_eq(h.key.id + 1, h.value.id)
+        assert_eq(i.key.id, 31 - n)
+        assert_eq(i.value.id, 32 - n)
+        assert_eq(t.key.id, n)
+        assert_eq(t.value.id, n + 1)
+        assert(s.id >= 0 && s.id < 32)
+        assert_eq(u.id, n)
+    }
+    let mut consumed = 0
+    for tag in 0..256 { consumed += unsafe { ptr_load[i64](counts, tag) } }
+    assert_eq(consumed, 8 * limit)
+    return 0
+}
+
+pub fn main() -> i64 {
+    for limit in [0, 1, 17, 32] {
+        let mut counts: [256]i64 = [0; 256]
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(counts))) }
+        assert_eq(exercise(address, limit), 0)
+        for tag in 0..256 { assert_eq(counts[tag], 1) }
+    }
+    return 0
+}
