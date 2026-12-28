@@ -1,4 +1,5 @@
 """Publish A, re-export through B and check C with no source dependencies."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -15,9 +16,12 @@ BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build-kov2101/kova")).resolve()
 
 class Kov2101PublishedCursorTests(unittest.TestCase):
     @classmethod
-    def invoke(cls, cwd, *args):
+    def invoke(cls, cwd, *args, cache=False):
         return subprocess.run([BIN, *args], cwd=cwd, text=True, capture_output=True,
-                              env=dict(os.environ, KOVA_STD_DIR=str(ROOT / "std")),
+                              env=dict(os.environ, KOVA_STD_DIR=str(ROOT / "std"),
+                                       KEEL_STD_DIR=str(ROOT / "std"), KOVA_SOURCE_ROOT=str(ROOT),
+                                       KEEL_SOURCE_ROOT=str(ROOT), KOVA_NO_CACHE="0" if cache else "1",
+                                       KEEL_NO_CACHE="0" if cache else "1"),
                               timeout=90)
 
     @classmethod
@@ -37,9 +41,9 @@ class Kov2101PublishedCursorTests(unittest.TestCase):
             (dest / (Path(path).stem + ".bmeta")).write_text(result.stdout)
         shutil.copy(b / "cursor_api.bmeta", cls.client)
 
-    def check(self, source, code=None, *args):
+    def check(self, source, code=None, cache=False):
         (self.client / "main.kova").write_text(source)
-        p = self.invoke(self.client, "check", "main.kova", "--json", *args)
+        p = self.invoke(self.client, "check", "main.kova", "--json", cache=cache)
         self.assertEqual(p.returncode, int(bool(code)), p.stdout + p.stderr)
         errors = [d for d in json.loads(p.stdout)["targets"][0]["diagnostics"]
                   if d["severity"] == "error"]
@@ -57,6 +61,168 @@ class Kov2101PublishedCursorTests(unittest.TestCase):
 
     def test_overwrite_err(self):
         self.fixture("overwrite_err", "E0712")
+
+    def source(self, body):
+        return """package main
+import cursor_api.{Cursor, RowView}
+import cursor_wrap.{payload}
+import std.collections.{Vec}
+
+fn main() -> i64 {
+    let mut c = Cursor.new()
+""" + body + "\n}\n"
+
+    def row(self, body):
+        return self.source("    let Some(row) = c.next() else { return 1 }\n" + body)
+
+    def projection(self, pkg, name):
+        summary = json.loads((self.client / (pkg + ".bmeta")).read_text())["summary"]
+        version, _, _, rows = summary["semantic_facts"]
+        self.assertEqual(version, 5)
+        return next(row[5] for row in rows if row[1] == name)
+
+    def test_published_direct(self):
+        proof = self.projection("cursor_api", "Cursor.next")
+        self.assertEqual(proof[:7], ["cursor_api", "Cursor.next", [3], 2, 0, "header.payload", 15])
+        self.check(self.row("    return row.header.payload.len()"))
+
+    def test_published_wrapper(self):
+        proof = self.projection("cursor_wrap", "payload")
+        self.assertEqual(proof[:7], ["cursor_api", "Cursor.next_result", [3, 1], 2, 0, "header.payload", 15])
+        self.check(self.source("""    let Ok(data) = payload(mut c, false) else { return 1 }
+    c.reset()
+    return data.len()"""), "E0712")
+        self.check(self.row("    let _ = payload(mut c, true)\n    return row.header.payload.len()"), "E0712")
+
+    def test_stale_advance_diagnostic_chain(self):
+        source = self.row("    let _ = c.next()\n    return row.header.payload.len()")
+        error = self.check(source, "E0712")[0]
+        sites = error["related"]
+        self.assertEqual([(x["kind"], x["line"]) for x in sites],
+                         [("created", 8), ("invalidated", 9), ("reused", 10)])
+        self.assertTrue(all(Path(x["file"]).name == "main.kova" and x["col"] > 0 for x in sites))
+        self.assertEqual(error["line"], 9)
+
+    def test_reset_close(self):
+        for op in ("reset", "close"):
+            with self.subTest(op=op):
+                self.check(self.row(f"    c.{op}()\n    return row.header.payload.len()"), "E0712")
+        self.check(self.row("""    let old = row.tag
+    c.reset()
+    let Some(fresh) = c.next() else { return 1 }
+    return fresh.header.payload.len() - old"""))
+
+    def test_overwrite_err_no_new_loan(self):
+        self.check(self.source("""    if let Err(code) = c.next_result(true) {
+        c.reset()
+        return code
+    }
+    return 0"""))
+
+    def test_scan_reentrant(self):
+        for op in ("let _ = c.next()", "c.reset()", "c.close()"):
+            with self.subTest(op=op):
+                self.check(self.source("    c.scan(|r: RowView| { let _ = r.tag; " + op + " })\n    return 0"), "E0944")
+
+    def test_suspend(self):
+        self.check(self.row("""    let _ = select { tick_ns(0) => 0 }
+    return row.header.payload.len()"""), "E0912")
+        self.check(self.row("    let n = row.header.payload.len()\n    return row.header.payload.len() - n"))
+
+    def test_collect(self):
+        for ty, value, use in (("RowView", "row", "out[0].header.payload.len()"),
+                               ("[]u8", "row.header.payload", "out[0].len()"),
+                               ("fn() -> i64", "|| row.header.payload.len()", "out[0]()")):
+            with self.subTest(ty=ty):
+                self.check(self.row(f"""    let mut out = Vec[{ty}].new()
+    out.push({value})
+    c.close()
+    return {use}"""), "E0712")
+
+    def test_independent(self):
+        self.fixture("stable_external")
+        self.check(self.row("""    let mut other = Cursor.new()
+    let _ = other.next()
+    other.close()
+    return row.header.payload.len()"""))
+        self.check(self.row("""    let tag = row.tag
+    let saved = || tag
+    c.close()
+    return saved()"""))
+
+    def test_pinned_generation(self):
+        self.fixture("pinned_reuse", "E0712")
+        p = self.invoke(ROOT, "run", "--opt=0", FIX / "lease_test.kova")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_snapshot(self):
+        self.fixture("owned_snapshot")
+
+    def test_source_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for src in ("provider/cursor_api", "wrapper/cursor_wrap"):
+                shutil.copy(FIX / (src + ".kova"), tmp)
+            for case in ("current_row", "stable_external", "owned_snapshot"):
+                path = shutil.copy(FIX / "clients" / (case + ".kova"), Path(tmp) / "main.kova")
+                p = self.invoke(tmp, "run", "--opt=0", path)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_legacy_metadata_tampered_metadata_cache_refresh(self):
+        path = self.client / "cursor_api.bmeta"
+        raw = path.read_text()
+        source = 'package main\nimport cursor_api.{Cursor}\nfn main() -> i64 {\n' \
+                 '    let mut c = Cursor.new()\n    let Some(r) = c.next() else { return 1 }\n' \
+                 '    return r.header.payload.len()\n}\n'
+        self.check(source, cache=True)
+        original = json.loads(raw)
+        mutations = {}
+        for kind in ("target", "identity", "path", "insufficient", "source", "legacy"):
+            section = copy.deepcopy(original["summary"]["semantic_facts"])
+            proof = next(row[5] for row in section[3] if row[1] == "Cursor.next")
+            if kind == "target":
+                section[1] = "other-target 8 little"
+            elif kind == "legacy":
+                section[0] = 4
+                for row in section[3]:
+                    row.pop()
+            else:
+                index, value = {"identity": (1, "Cursor.other"), "path": (5, "header.tag"),
+                                "insufficient": (6, 7), "source": (4, None)}[kind]
+                proof[index] = value
+            mutations[kind] = section
+
+        # Use the real wire digest implementation to distinguish semantic
+        # rejection from a broken checksum. No Python BLAKE3 dependency.
+        lines = ["package main", "import stage1.hir_facts.fact_wire.{bmeta_fact_digest_version}",
+                 "fn main() -> i64 {"]
+        for version, target, _, rows in mutations.values():
+            encoded = json.dumps(json.dumps(rows, separators=(",", ":")))
+            lines.append(f'    println(bmeta_fact_digest_version({version}, "cursor_api", "{target}", {encoded}))')
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "main.kova"
+            helper.write_text("\n".join(lines + ["    return 0", "}"]))
+            p = self.invoke(tmp, "run", "--opt=0", helper)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            digests = p.stdout.splitlines()
+        self.assertEqual(len(digests), len(mutations))
+        for section, digest in zip(mutations.values(), digests):
+            section[2] = digest
+        mutations["missing"] = None
+        mutations["digest"] = copy.deepcopy(original["summary"]["semantic_facts"])
+        mutations["digest"][2] = "0" * 64
+        try:
+            for kind, section in mutations.items():
+                with self.subTest(kind=kind):
+                    doc = copy.deepcopy(original)
+                    if section is None:
+                        del doc["summary"]["semantic_facts"]
+                    else:
+                        doc["summary"]["semantic_facts"] = section
+                    path.write_text(json.dumps(doc))
+                    self.check(source, "KFCT0003", cache=True)
+        finally:
+            path.write_text(raw)
+        self.check(source, cache=True)
 
 
 if __name__ == "__main__":
