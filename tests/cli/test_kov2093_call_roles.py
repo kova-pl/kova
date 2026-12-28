@@ -112,6 +112,32 @@ class CallRoles(unittest.TestCase):
         self.api.write_text(self.api.read_text().replace("host:", "endpoint:"))
         self.assertEqual(self.rows()["send"][0]["api_contract"]["parameter_name"]["value"], "endpoint")
 
+    def test_captured_string_transfer(self):
+        self.main.write_text("""package main
+fn take(move text: String) {}
+fn main() {
+    let shared = "shared"
+    let owned = "owned"
+    let run = move || {
+        take(shared)
+        take(shared)
+        take(move owned)
+        let local = "local"
+        take(local)
+    }
+    run()
+}
+""")
+        self.cli("check", self.main)
+        rows = self.rows()["take"]
+        self.assertEqual([r["api_contract"]["source_usable_after_call"] for r in rows],
+                         ["yes", "yes", "no", "no"])
+        for i, row in enumerate(rows):
+            contract = row["api_contract"]
+            self.assertEqual(contract["passing_mode"], "move")
+            self.assertEqual("transfer at" in contract["view_invalidation_witness"], i >= 2)
+            self.assertEqual("explicit named function" in str(row["heuristic_advice"]), i >= 2)
+
     def test_large_value_snapshot_is_not_a_source_borrow(self):
         self.main.write_text("""package main
 struct Wide { a: i64, b: i64, c: i64 }

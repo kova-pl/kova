@@ -43,6 +43,36 @@ fn call_origin(db: QueryDb, span: AstSpan) -> String {
     return db.files.index_get(builtin.to[i64](span.file_id)).path + ":" + fmt_i64(hir_i64(span.line))
 }
 
+// Mirror borrow_check_call_slot for implicit String transfers. Only the
+// innermost closure's capture list is active for this particular use.
+fn implicit_string_usable(hir: TypedHir, arg: HirExpr) -> String {
+    if hir_i64(arg.data0) >= hir.locals.len() { return "unknown" }
+    let local = hir.locals.index_get(hir_i64(arg.data0))
+    if local.type_id != HIR_TID_STRING || local.span.file_id != arg.span.file_id { return "unknown" }
+    let mut active = HIR_NONE
+    for ci in hir.closures {
+        if ci.span.file_id != arg.span.file_id || ci.span.tok_start > arg.span.tok_start ||
+           ci.span.tok_end < arg.span.tok_end { continue }
+        if active != HIR_NONE {
+            let prev = hir.closures.index_get(hir_i64(active)).span
+            if prev.tok_start >= ci.span.tok_start && prev.tok_end <= ci.span.tok_end { continue }
+            if ci.span.tok_start < prev.tok_start || ci.span.tok_end > prev.tok_end { return "unknown" }
+        }
+        if hir_i64(ci.closure_id) >= hir.closures.len() { return "unknown" }
+        active = ci.closure_id
+    }
+    if active == HIR_NONE { return "no" }
+    let ci = hir.closures.index_get(hir_i64(active))
+    let start = hir_i64(ci.capture_start)
+    let end = start + hir_i64(ci.capture_len)
+    if end > hir.captures.len() { return "unknown" }
+    for i in start..end {
+        if hir.captures.index_get(i).local_id == arg.data0 { return "yes" }
+    }
+    if local.span.tok_start < ci.span.tok_start || local.span.tok_end > ci.span.tok_end { return "unknown" }
+    return "no"
+}
+
 pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStream,
                         slots: DomainVec[CallSlot]) {
     let entry = db.pkg_hirs.index_get(hir_i64(pid))
@@ -147,6 +177,9 @@ pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStre
             let copy = hir.pool.copy_evidence(arg.type_id)
             let usable = if arg.kind != HIR_EXPR_LOCAL { "unknown" }
                 else if !consumes || copy == HIR_COPY_PROVEN_COPY { "yes" }
+                else if arg.type_id == HIR_TID_STRING && (arg.flags & HIR_EFLAG_MOVE) == 0 {
+                    implicit_string_usable(hir, arg)
+                }
                 else if copy == HIR_COPY_PROVEN_NON_COPY || arg.type_id == HIR_TID_STRING { "no" }
                 else { "unknown" }
             let site = fmt_i64(place) + ".." + fmt_i64(place + len)
