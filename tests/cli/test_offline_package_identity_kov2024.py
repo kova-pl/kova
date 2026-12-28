@@ -72,6 +72,8 @@ def test_reexport_visibility(tmp_path):
 
 @pytest.mark.parametrize("declaration", [
     "pub type Leak = Hidden",
+    "pub trait Leak { fn take(self, x: Hidden) -> i64 }",
+    "pub trait Leak { fn give(self) -> Option[Hidden] }",
     "pub struct Leak { pub field: Option[Hidden] }",
     "pub enum Leak { Item(Hidden) }",
     "pub fn leak(t: (Hidden, i64)) -> i64 { return 0 }",
