@@ -17,7 +17,7 @@ import kinds
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
-import stage1.kova_hir_manager_authorization
+import kova_hir_manager
 import kova_hir_resolve_exports
 import kova_hir_check_closures
 import kova_hir_mono
@@ -1159,7 +1159,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 let tm_idx = hir.find_trait_method_for_param(st.fn_def_id, tp_idx, mname)
                 if tm_idx != HIR_NONE && hir_i64(tm_idx) < hir.trait_methods.len() {
                     let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
-                    check_manager_slot(hir, st, node.span, tm)
+                    check_manager_slot(hir, st.unsafe_mem_level == st.closure_level, node.span, tm_idx)
                     let args_out = DomainVec[u32].with_capacity(a_len)
                     defer args_out.destroy()
                     let mut cur_st = st
@@ -1377,7 +1377,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             if tm_idx != HIR_NONE {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
-                check_manager_slot(hir, cur_st, node.span, tm)
+                check_manager_slot(hir, cur_st.unsafe_mem_level == cur_st.closure_level, node.span, tm_idx)
                 hir_check_trait_access(arena, hir, tm.trait_id, mname, node.span)
                 if rrow.kind == HIR_TY_DYN {
                     let mut dyn_uses_self = hir_type_mentions_self(hir, tm.ret_type, 0)
@@ -3529,90 +3529,6 @@ fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u3
     return hir_call_has_borrowable_arg_from(hir, fid, args_out, 0)
 }
 
-fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence) -> void {
-    let reason = manager_authorize(operation, evidence)
-    if reason == MANAGER_ALLOWED { return }
-    let mut detail = "unverified manager definition"
-    if reason == MANAGER_OUT_OF_SCOPE { detail = "storage provider outside audited impl scope" }
-    if reason == MANAGER_WRONG_OPERATION { detail = "operation not authorized by this entry" }
-    if reason == MANAGER_ESCAPE { detail = "restricted manager function cannot escape as a value" }
-    if reason == MANAGER_NEEDS_UNSAFE { detail = "restricted storage operation requires local unsafe" }
-    hir.diags.error("E0223", span, detail)
-}
-
-// Run after derive expansion. Revalidate imported impls against their own
-// defining origin, never against the consumer's access to the trait.
-pub fn check_manager_providers(hir: TypedHir, verified_source: bool) -> void {
-    for im in hir.impls {
-        let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
-        if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() {
-            if im.trait_sym != HIR_NONE && hir_last_dot_segment(hir.pool.sym_text(im.trait_sym)) == "MemManager" {
-                hir.diags.error("E0223", im.span, "missing manager trait identity")
-            }
-            continue
-        }
-        if !hir.manager_candidate(tid) { continue }
-        let owner = hir.pool.type_row(im.target_type_id)
-        let tr = hir.traits.index_get(hir_i64(tid))
-        let origin = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { hir.module.pkg_name }
-        let verified = if im.is_imported {
-            tr.is_imported && (hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? "") == origin &&
-                hir.attributes.contains("#verified." + origin)
-        } else { verified_source && !tr.is_imported }
-        manager_require(hir, im.span, MANAGER_PROVIDER, ManagerEvidence {
-            defining_package: origin, verified: verified,
-            owner_package: hir.pool.sym_text(owner.pkg_sym), owner: hir.pool.sym_text(owner.name_sym),
-            entry: MANAGER_PROVIDER,
-        })
-    }
-}
-
-fn check_manager_slot(hir: TypedHir, st: FnCheckState, span: AstSpan, tm: HirTraitMethodDef) -> void {
-    if hir.pool.sym_text(tm.name_sym) != "reset" || !hir.manager_candidate(tm.trait_id) { return }
-    let tr = hir.traits.index_get(hir_i64(tm.trait_id))
-    let origin = if tr.is_imported {
-        hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tm.trait_id)) ?? ""
-    } else { hir.module.pkg_name }
-    manager_require(hir, span, MANAGER_RESET, ManagerEvidence {
-        defining_package: origin, verified: hir.attributes.contains("#verified." + origin),
-        owner_package: origin, owner: hir.pool.sym_text(tr.name_sym), entry: MANAGER_RESET,
-        local_unsafe: st.unsafe_mem_level == st.closure_level,
-    })
-}
-
-pub fn check_manager_function(hir: TypedHir, st: FnCheckState, span: AstSpan, fid: DefId, escapes: bool) -> void {
-    let f = hir.funcs.index_get(hir_i64(fid))
-    let name = hir.pool.sym_text(f.name_sym)
-    if name != "reset" && name != "destroy" && name != "free_slot" &&
-       name != "custom_mem_destroy" && name != "custom_mem_alloc" && name != "custom_mem_used" { return }
-    let origin = if f.is_imported { hir.generic_providers.get(hir_i64(fid)) ?? "" } else { hir.module.pkg_name }
-    let mut op: u32 = 0
-    let mut owner = ""
-    let mut pkg = ""
-    if f.owner_type_id != HIR_NONE {
-        let row = hir.pool.type_row(f.owner_type_id)
-        owner = hir.pool.sym_text(row.name_sym)
-        pkg = hir.pool.sym_text(row.pkg_sym)
-        if pkg != "std.mem" && origin != "std.mem" { return }
-        // Other std.mem types (e.g. ScopeArena) have ordinary methods too.
-        if owner == "" { hir.diags.error("E0223", span, "missing storage owner"); return }
-        if name == "reset" && manager_storage_provider(owner) { op = MANAGER_RESET }
-        if name == "free_slot" && owner == "PoolMgr" { op = MANAGER_FREE_SLOT }
-        if name == "destroy" && manager_storage_provider(owner) { op = MANAGER_DESTROY }
-    } else if origin == "std.mem" || origin == "" {
-        // All three adapters dereference or release an opaque raw state.
-        if name == "custom_mem_destroy" { op = MANAGER_BRIDGE_DESTROY }
-        if name == "custom_mem_alloc" { op = MANAGER_BRIDGE_ALLOC }
-        if name == "custom_mem_used" { op = MANAGER_BRIDGE_USED }
-    }
-    if op == 0 { return }
-    manager_require(hir, span, op, ManagerEvidence {
-        defining_package: origin, verified: !f.is_extern && hir.attributes.contains("#verified." + origin),
-        owner_package: pkg, owner: owner, entry: op, escapes: escapes,
-        local_unsafe: st.unsafe_mem_level == st.closure_level,
-    })
-}
-
 fn hir_check_trait_access(arena: AstArena, hir: TypedHir, tid: DefId, name: String, span: AstSpan) -> void {
     if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() { return }
     let tr = hir.traits.index_get(hir_i64(tid))
@@ -3627,7 +3543,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
                               mut targs: DomainVec[u32], a_start: i64, a_len: i64,
                               expected: TypeId) -> (ExprId, FnCheckState) {
     let mf = hir.funcs.index_get(hir_i64(method_fid))
-    check_manager_function(hir, cur_st, node.span, method_fid, false)
+    check_manager_function(hir, cur_st.unsafe_mem_level == cur_st.closure_level, node.span, method_fid, false)
     if mf.is_imported {
         let provider = hir.generic_providers.get(hir_i64(method_fid)) ?? ""
         let owner = hir.pool.sym_text(hir.pool.type_row(mf.owner_type_id).name_sym)
@@ -3838,7 +3754,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
                               direct_name: String, fid: DefId, explicit_targs_ast: u32,
                               a_start: i64, a_len: i64, expected: TypeId) -> (ExprId, FnCheckState) {
     let f = hir.funcs.index_get(hir_i64(fid))
-    check_manager_function(hir, st, node.span, fid, false)
+    check_manager_function(hir, st.unsafe_mem_level == st.closure_level, node.span, fid, false)
     hir_check_function_access(arena, hir, fid, node.span)
     if !st.in_ghost && hir_fn_is_ghost(hir, f) {
         hir.diags.error("E0988", node.span,
