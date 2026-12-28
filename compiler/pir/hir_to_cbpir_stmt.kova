@@ -1487,6 +1487,11 @@ pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
     return false
 }
 
+// Negative keys keep invocation guards independent of local moves and field counts.
+pub fn h2c_capture_guard_key(lid: u32) -> i64 {
+    return -1 - hir_i64(lid)
+}
+
 // A scoped closure owns its moved captures even if argument evaluation
 // exits before invocation. Read the live environment, never the moved locals.
 fn h2c_register_closure_drops(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
@@ -1497,11 +1502,13 @@ fn h2c_register_closure_drops(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     let mut env = CBPIR_NONE
     let drops = DomainVec[u32].with_capacity(hir_i64(ci.capture_len))
     defer drops.drop()
+    let consumed = DomainVec[u32].with_capacity(hir_i64(ci.capture_len))
+    defer consumed.drop()
     let mut i = hir_i64(ci.capture_len)
     while i > 0 {
         i -= 1
         let cap = ctx.hir.captures.index_get(hir_i64(ci.capture_start) + i)
-        if !cap.by_move || cap.is_consumed || !h2c_has_drop_glue(ctx.hir, cap.type_id, 0) { continue }
+        if !cap.by_move || !h2c_has_drop_glue(ctx.hir, cap.type_id, 0) { continue }
         if env == CBPIR_NONE {
             if h2c_closure_may_escape(ctx, expr_id) { return Ok(pb) }
             // Bind the typed allocation once. Both invocation and cleanup
@@ -1519,9 +1526,11 @@ fn h2c_register_closure_drops(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
             env = pb.emit_val(CBPIR_OP_DEREF, 0, h2c_map_ty(ctx, ci.env_struct_type_id), addr, 0, 0, span)
         }
         let field = pb.emit_val(CBPIR_OP_EXTRACT, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i), 0, span)
-        pb = h2c_emit_drop_insts(mut ctx, pb, field, cap.type_id, drops, span, 0)?
+        pb = h2c_emit_drop_insts(mut ctx, pb, field, cap.type_id,
+            if cap.is_consumed { consumed } else { drops }, span, 0)?
     }
-    return h2c_emit_guarded_local_defer(mut ctx, pb, lid, drops, span, stmts, cleanups)
+    pb = h2c_emit_guarded_local_defer(mut ctx, pb, hir_i64(lid), drops, span, stmts, cleanups)?
+    return h2c_emit_guarded_local_defer(mut ctx, pb, h2c_capture_guard_key(lid), consumed, span, stmts, cleanups)
 }
 
 pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
@@ -1552,11 +1561,11 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     }
 
     return h2c_emit_guarded_local_defer(
-        mut ctx, pb, lid, drop_insts, span, stmt_insts, block_cleanups,
+        mut ctx, pb, hir_i64(lid), drop_insts, span, stmt_insts, block_cleanups,
     )
 }
 
-fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
+fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, key: i64,
                                 drop_insts: DomainVec[u32], span: AstSpan,
                                 stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
     if drop_insts.len() == 0 { return Ok(pb) }
@@ -1567,7 +1576,7 @@ fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
     let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, span)
     let df_let = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, df_sym, t_val, ctx.bool_tid, span)
     stmt_insts.push(df_let)
-    pb.drop_flag_syms.insert(hir_i64(lid), df_sym)
+    pb.drop_flag_syms.insert(key, df_sym)
 
     pb.has_defer = true
     let br = h2c_emit_guarded_drop_branch(mut ctx, pb, df_sym, drop_insts, span)?
@@ -3292,7 +3301,7 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                         pb = h2c_emit_container_drop_insts(mut ctx, pb, self_val, pm0.type_id, self_drops, blk.span, 0)?
                         if self_drops.len() > 0 {
                             pb = h2c_emit_guarded_local_defer(
-                                mut ctx, pb, pm0.local_id, self_drops, blk.span, stmt_insts, block_cleanups,
+                                mut ctx, pb, hir_i64(pm0.local_id), self_drops, blk.span, stmt_insts, block_cleanups,
                             )?
                         }
                     }
