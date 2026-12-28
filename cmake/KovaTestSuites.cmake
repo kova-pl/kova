@@ -1340,14 +1340,14 @@ add_test(NAME kova_kov2081_match_ownership
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2081_match_ownership.py)
 set_tests_properties(kova_kov2081_match_ownership PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 180)
 
 add_test(NAME kova_kov2081_match_cancel
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2081_match_cancel.py)
 set_tests_properties(kova_kov2081_match_cancel PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 260)
 
 add_test(NAME kova_kov2083_match_cancel
@@ -1362,7 +1362,7 @@ add_test(NAME kova_kov2081_match_cleanup
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov2081_match_cleanup_test.kova")
 set_tests_properties(kova_kov2081_match_cleanup PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 180)
 
 add_test(NAME kova_kov1791_borrowed_match_drop
@@ -1660,7 +1660,7 @@ add_test(NAME kova_kov1913_worktree_handoff
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov1913_worktree_handoff.py)
 set_tests_properties(kova_kov1913_worktree_handoff PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1;${_keel_library_conformance_env}"
     TIMEOUT 300)
 
 add_test(NAME kova_kov2023_blocking_vs_suspend_protocol
