@@ -154,6 +154,31 @@ fn main() -> i64 {
         raise AssertionError(output)
 
 
+def shared_dispatch(compiler):
+    run_packages(compiler, {"reader": """
+pub trait Probe {
+    pub fn first(self) -> i64
+    pub fn read(self) -> i64
+}
+pub fn sample[T](item: dyn Probe, value: T) -> T {
+    assert_eq(item.read(), 17)
+    return value
+}
+"""}, """
+import reader.{Probe, sample}
+struct Item { value: i64 }
+impl Probe for Item {
+    pub fn first(self) -> i64 { return 0 }
+    pub fn read(self) -> i64 { return self.value }
+}
+fn main() -> i64 {
+    let item = Item { value: 17 }
+    assert_eq(sample[i64](item, 42), 42)
+    return 0
+}
+""")
+
+
 def manager_bounds(compiler):
     run_packages(compiler, {"gates": POLICY}, """
 import gates.{Gate}
@@ -178,6 +203,7 @@ def main(compiler):
     same_names(compiler)
     imported_policy(compiler)
     shared_record(compiler)
+    shared_dispatch(compiler)
     manager_bounds(compiler)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
