@@ -154,6 +154,27 @@ fn main() {
         for bounds in ("change(mut s)..3", "0..change(mut s)"):
             self.compile_case(source.replace("0..change(mut other)", bounds), "E0712")
 
+    def test_arena_lifetime(self):
+        for manager, release in (("ArenaMgr", "arena.destroy()"),
+                                 ("BudgetArenaMgr", "unsafe { arena.reset() }")):
+            source = f"""
+import std.mem.{{{manager}, ByteSize, MemManager}}
+import std.text.{{repeat}}
+fn main() {{
+    let arena = {manager}.new(ByteSize.b(4096))
+    let s = with (mem: arena) {{ repeat("x", 80) }}
+    let Ok(v) = s.slice(0..2) else {{ return }}
+    let keep = v.to_owned()
+    {release}
+    assert_eq(keep.len(), 2)
+}}
+"""
+            self.compile_case(source)
+            for loan in ("v", "v.bytes()", "s.bytes()"):
+                with self.subTest(manager=manager, loan=loan):
+                    case = source.replace("v.to_owned()", loan)
+                    self.compile_case(case.replace("let keep = s.bytes()", "let keep = s.bytes()[0..2]"), "E0712")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),

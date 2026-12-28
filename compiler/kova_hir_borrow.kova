@@ -60,6 +60,7 @@ struct BorrowState {
     diverged: bool,
     // Arena loop growth lint (W0952) state
     mem_with_depth: i64,
+    active_mem: LocalId = HIR_NONE,
     arena_loop_mem_depth: i64,
     arena_loop_has_alloc: bool,
     arena_loop_has_guard: bool,
@@ -2387,6 +2388,8 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
         head += 1
         if cur == BORROW_TEMP_OWNER { return false }
         if cur == HIR_NONE || hir_i64(cur) >= hir.locals.len() { continue }
+        // A backing arena never extends the lifetime of inline String storage.
+        if hir.pool.type_row(hir.locals.index_get(hir_i64(cur)).type_id).kind == HIR_TY_STRING { return false }
         let parents = DomainVec[LocalId].with_capacity(4)
         collect_local_direct_owners(hir, bs, cur, parents)
         if parents.len() > 0 {
@@ -6124,7 +6127,16 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if i + 1 < a_len && !has_earlier_short_view_arg && expr_is_short_view_for_call_arg(hir, bs, ae_id) {
                 has_earlier_short_view_arg = true
             }
+            // Arena destruction/reset can take shared self despite invalidating storage.
             let mut mutates_arg = (i == 0 && (mut_self || builtin_mut_recv))
+            if i == 0 && e.kind == HIR_EXPR_METHOD_CALL && ae_id != HIR_NONE &&
+               (str_eq(callee_name, "reset") || hir_str_ends_with(callee_name, ".reset") ||
+                str_eq(callee_name, "destroy") || hir_str_ends_with(callee_name, ".destroy")) {
+                let receiver = hir.pool.type_row(hir.exprs.index_get(hir_i64(ae_id)).type_id)
+                if receiver.kind == HIR_TY_STRUCT && hir_str_ends_with(hir.pool.sym_text(receiver.name_sym), "ArenaMgr") {
+                    mutates_arg = true
+                }
+            }
             if !mutates_arg && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                hir_type_contains_mut_slice(hir, e.type_id) &&
                call_arg_is_borrowable_b(hir, e, i, ae_id) {
@@ -6380,9 +6392,12 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 }
             }
             bs = bs_note_arena_guard(bs)
+            let outer_mem = bs.active_mem
+            bs.active_mem = peel_place_root_local(hir, e.data2)
             bs.mem_with_depth += 1
             bs = borrow_check_block(hir, bs, e.data0)
             bs.mem_with_depth -= 1
+            bs.active_mem = outer_mem
             return bs
         }
         return borrow_check_block(hir, bs, e.data0)
@@ -6642,6 +6657,24 @@ fn bs_record_local_closures_from_expr(hir: TypedHir, bs: BorrowState, lid: Local
             let mut uc = bs.local_unknown_callable
             uc.index_set(sl, 1)
         }
+    }
+}
+
+// Keep backing links separate from an active loan: only a subsequent
+// projection issues a CFG loan. A snapshot allocates in the current domain.
+fn record_string_backing(hir: TypedHir, bs: BorrowState, holder: LocalId, source: ExprId) -> void {
+    if source == HIR_NONE || hir_i64(source) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(source))
+    if e.type_id == HIR_NONE || hir.pool.type_row(e.type_id).kind != HIR_TY_STRING { return }
+    if e.kind == HIR_EXPR_WITH && e.data1 != 0 {
+        bs_add_loan_link(bs, holder, peel_place_root_local(hir, e.data2))
+    } else if e.kind == HIR_EXPR_LOCAL {
+        let backing = DomainVec[LocalId].with_capacity(2)
+        defer backing.destroy()
+        collect_local_direct_owners(hir, bs, e.data0, backing)
+        for owner in backing { bs_add_loan_link(bs, holder, owner) }
+    } else if e.kind != HIR_EXPR_STR {
+        bs_add_loan_link(bs, holder, bs.active_mem)
     }
 }
 
@@ -6939,6 +6972,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     } else { init_e }
                     let mut ie_mut = bs.local_init_expr
                     ie_mut.index_set(sl, src_e)
+                    record_string_backing(hir, bs, blid, src_e)
                     declared.push(blid)
                     bs.active_locals.push(blid)
                     let loc = hir.locals.index_get(hir_i64(blid))
@@ -7012,6 +7046,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     "` inside callback")
             }
             if lhs_root != HIR_NONE {
+                record_string_backing(hir, bs, lhs_root, rhs_e)
                 bs_record_local_closures_from_expr(hir, bs, lhs_root, rhs_e)
                 if lhs.kind == HIR_EXPR_LOCAL ||
                    type_contains_borrow(hir, lhs.type_id, 0) ||
