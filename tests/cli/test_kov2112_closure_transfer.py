@@ -62,6 +62,16 @@ fn main()""").replace("assert(scope.spawn(move f).is_ok())", "submit(scope, move
             program += f"    let mut j{i}: send mut fn() -> i64 = move j{i-1}\n"
         self.trace(program + "    assert_eq(j127(), 41)\n}\n", ["drop 41"])
 
+    def test_rejected_direct_capture(self):
+        program = source("cancel").split("    let ready")[0].replace("isolated(2, 4)", "local(1)")
+        self.trace(program + """
+    let permit = mgr.try_spawn_permit[Ticket]() catch { assert(false); return }
+    let t = Ticket { id: 40 }
+    let result = mgr.spawn(move || { println(f"exec {t.id}") })
+    assert(result == Err(SpawnErr.Overloaded))
+}
+""", ["drop 40"])
+
     def test_admission_cleanup(self):
         for setup, target, expected in (
             ("let permit = mgr.try_spawn_permit[Ticket]() catch { assert(false); return }",

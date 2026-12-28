@@ -309,12 +309,6 @@ pub fn h2c_enter_exclusive(mut ctx: H2cCtx, mut pb: PodBuilder, env: u32,
     return Ok((dbid, pb))
 }
 
-fn h2c_pending_task_owner(ctx: H2cCtx, ty: u32) -> bool {
-    let row = ctx.hir.pool.type_row(ty)
-    return (row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE) &&
-        (row.tag_bits & HIR_FN_KIND_MUT_FN) != 0
-}
-
 // Evaluate admission exactly once. On Err (or unwinding before the call
 // returns), ordinary scope cleanup still owns the staged environments.
 pub fn h2c_finish_admission(mut ctx: H2cCtx, mut pb: PodBuilder, cid: u32,
@@ -324,7 +318,7 @@ pub fn h2c_finish_admission(mut ctx: H2cCtx, mut pb: PodBuilder, cid: u32,
     defer clears.drop()
     for i in 0..hir_i64(ci.capture_len) {
         let cap = ctx.hir.captures.index_get(hir_i64(ci.capture_start) + i)
-        if cap.by_move && h2c_pending_task_owner(ctx, cap.type_id) {
+        if cap.by_move {
             pb = h2c_clear_move_flags(mut ctx, pb, cap.local_id, span, clears)?
         }
     }
@@ -390,8 +384,8 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
             pb = sr.1
             if !cap.by_move {
                 cv = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, h2c_map_ty(ctx, cap.env_type_id), sr.0, 0, 0, e.span)
-            } else if env_only && h2c_pending_task_owner(ctx, cap.type_id) {
-                // Copy the descriptor into staging storage. The source guard
+            } else if env_only {
+                // Stage the capture without consuming its drop flags. The source guard
                 // remains armed until the native helper accepts the job.
                 cv = pb.local_place(cap.local_id, sr.0, c_cb_ty, e.span)
             } else if cap.copy_capability == HIR_COPY_PROVEN_COPY && !cap.is_unique {
