@@ -27,6 +27,17 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 FIXTURES = {
+    "borrowed_guard": """package demo.kov2133_borrow
+@unique
+struct Guard { value: i64 }
+impl Drop for Guard { fn drop(move self) {} }
+fn read(g: Guard) -> i64 { return g.value }
+fn consume(move g: Guard) -> i64 { return read(g) }
+pub fn forward() -> i64 {
+    let guard = Guard { value: 42 }
+    return consume(move guard)
+}
+""",
     "partial": """package demo.kov2002_partial
 @unique
 struct Item { id: i64 }
@@ -146,7 +157,6 @@ class HirPirCleanupObligationsE2E(unittest.TestCase):
             "KEEL_STD_DIR": str(ROOT / "std"),
             "KOVA_NO_CACHE": "1",
             "KEEL_NO_CACHE": "1",
-            "KOVA_CGU_JOBS": "1",
             "KOVA_QUERY_JOBS": "1",
             "KOVA_CLEANUP_VERIFY": "1",
         }
@@ -170,7 +180,7 @@ class HirPirCleanupObligationsE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kov2002-e2e-") as tmp:
             for name, source in FIXTURES.items():
                 src = Path(tmp) / f"{name}.kova"
-                src.write_text(source, encoding="utf8", newline="\n")
+                src.write_text(source, encoding="utf8")
                 for opt in ("--opt=0", "--opt=2"):
                     with self.subTest(fixture=name, opt=opt):
                         proc = self._check(src, opt)
@@ -190,7 +200,7 @@ class HirPirCleanupObligationsE2E(unittest.TestCase):
     def test_verified_cache_namespace(self):
         with tempfile.TemporaryDirectory(prefix="kov2002-cache-") as tmp:
             src = Path(tmp) / "main.kova"
-            src.write_text(FIXTURES["reassign"], encoding="utf8", newline="\n")
+            src.write_text(FIXTURES["reassign"], encoding="utf8")
             env = self._cache_env(tmp)
             for gate, trace in (("0", "recomputed=1"), ("0", "recomputed=0"),
                                 ("1", "recomputed=1"), ("1", "recomputed=0")):
@@ -205,7 +215,7 @@ class HirPirCleanupObligationsE2E(unittest.TestCase):
         source = FIXTURES["partial"].replace("fn drop(move self) {}", "fn drop(move self) { yield() }")
         with tempfile.TemporaryDirectory(prefix="kov2002-gate-") as tmp:
             src = Path(tmp) / "bad.kova"
-            src.write_text(source, encoding="utf8", newline="\n")
+            src.write_text(source, encoding="utf8")
             env = self._cache_env(tmp)
             disabled = {**env, "KOVA_CLEANUP_VERIFY": "0"}
             for trace in ("recomputed=1", "recomputed=0"):
