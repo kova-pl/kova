@@ -41,6 +41,8 @@ struct LoopContext {
     continue_own: DomainVec[u8],
     has_break: bool,
     break_own: DomainVec[u8],
+    break_links: DomainVec[LocalId],
+    continue_links: DomainVec[LocalId],
 }
 
 struct BorrowState {
@@ -77,6 +79,8 @@ struct BorrowState {
     cfg_events: DomainVec[HirLifetimeEvent],
     cfg_loans: DomainVec[HirLoan],
     cfg_mut_loans: DomainVec[HirLoan],
+    // Pairs of (handle, possible storage owner), scoped to the current path.
+    manager_links: DomainVec[LocalId],
     loan_link_holder: DomainVec[LocalId],
     loan_link_owner: DomainVec[LocalId],
     local_init_expr: DomainVec[ExprId],
@@ -194,6 +198,7 @@ impl BorrowState {
             cfg_events: events,
             cfg_loans: loans,
             cfg_mut_loans: mut_loans,
+            manager_links: DomainVec[LocalId].with_capacity(0),
             loan_link_holder: DomainVec[LocalId].with_capacity(8),
             loan_link_owner: DomainVec[LocalId].with_capacity(8),
             local_init_expr: init_exprs,
@@ -229,6 +234,7 @@ impl BorrowState {
         self.cfg_loans.destroy()
         self.cfg_mut_loans.destroy()
         self.invocation_loans.destroy()
+        self.manager_links.destroy()
         self.loan_link_holder.destroy()
         self.loan_link_owner.destroy()
         self.local_init_expr.destroy()
@@ -1453,6 +1459,11 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
 
 fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out: DomainVec[LocalId]) -> void {
     if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return }
+    for j in 0..(bs.manager_links.len() / 2) {
+        if bs.manager_links.index_get(j * 2) == lid {
+            push_unique_local_b(out, bs.manager_links.index_get(j * 2 + 1))
+        }
+    }
     let lo = hir.locals.index_get(hir_i64(lid)).loan_owner_local
     if lo != HIR_NONE && lo != lid {
         push_unique_local_b(out, lo)
@@ -1888,9 +1899,34 @@ fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) ->
     bs.loan_link_owner.push(owner_lid)
 }
 
-// A copied handle shares storage without borrowing the handle variable.
-// Reuse the directed owner links (including may-aliases at joins), but
-// issue CFG loans only for references allocated through the handle.
+fn add_manager_link(links: DomainVec[LocalId], holder: LocalId, owner: LocalId) -> void {
+    if holder == owner || owner == HIR_NONE { return }
+    for i in 0..(links.len() / 2) {
+        if links.index_get(i * 2) == holder && links.index_get(i * 2 + 1) == owner { return }
+    }
+    links.push(holder)
+    links.push(owner)
+}
+
+fn join_manager_links(dst: DomainVec[LocalId], src: DomainVec[LocalId]) -> void {
+    for i in 0..(src.len() / 2) {
+        add_manager_link(dst, src.index_get(i * 2), src.index_get(i * 2 + 1))
+    }
+}
+
+fn restore_manager_links(dst: DomainVec[LocalId], src: DomainVec[LocalId]) -> void {
+    dst.clear()
+    for i in 0..src.len() { dst.push(src.index_get(i)) }
+}
+
+fn clone_manager_links(src: DomainVec[LocalId]) -> DomainVec[LocalId] {
+    let dst = DomainVec[LocalId].with_capacity(src.len())
+    restore_manager_links(dst, src)
+    return dst
+}
+
+// A copy shares storage without borrowing the handle variable. Resolve
+// the RHS before overwriting the destination, including self-assignment.
 fn record_manager_copy(hir: TypedHir, bs: BorrowState, lid: LocalId, ty: TypeId, src: ExprId) -> void {
     if !manager_handle_type(hir, ty) { return }
     let roots = DomainVec[LocalId].with_capacity(2)
@@ -1901,11 +1937,40 @@ fn record_manager_copy(hir: TypedHir, bs: BorrowState, lid: LocalId, ty: TypeId,
         if src != HIR_NONE && hir_i64(src) < hir.exprs.len() {
             let name = hir_resolved_callee_name(hir, hir.exprs.index_get(hir_i64(src)))
             if name == "ArenaMgr.create" || name == "QuotaArenaMgr.create" ||
-               name == "BudgetArenaMgr.create" || name == "PoolMgr.create" { return }
+               name == "BudgetArenaMgr.create" || name == "PoolMgr.create" {
+                roots.clear()
+            } else {
+                collect_active_managers(hir, bs, roots)
+            }
+        } else {
+            collect_active_managers(hir, bs, roots)
         }
-        collect_active_managers(hir, bs, roots)
     }
-    for i in 0..roots.len() { bs_add_loan_link(bs, lid, roots.index_get(i)) }
+    let links = bs.manager_links
+    let next = DomainVec[LocalId].with_capacity(roots.len() * 2)
+    defer next.destroy()
+    for i in 0..roots.len() {
+        let root = roots.index_get(i)
+        let mut copied = false
+        for j in 0..(links.len() / 2) {
+            if links.index_get(j * 2) == root {
+                add_manager_link(next, lid, links.index_get(j * 2 + 1))
+                copied = true
+            }
+        }
+        if !copied { add_manager_link(next, lid, root) }
+    }
+    let mut write: i64 = 0
+    let mut edges = links
+    for i in 0..(links.len() / 2) {
+        if links.index_get(i * 2) != lid {
+            edges.index_set(write, links.index_get(i * 2))
+            edges.index_set(write + 1, links.index_get(i * 2 + 1))
+            write += 2
+        }
+    }
+    while links.len() > write { let _ = links.pop() }
+    join_manager_links(links, next)
 }
 
 fn invalidate_manager_storage(hir: TypedHir, mut bs: BorrowState, recv: ExprId) -> BorrowState {
@@ -2097,9 +2162,11 @@ fn bs_record_loop_break(bs: BorrowState) -> void {
     }
     if !ctx.has_break {
         restore_own_states(ctx.break_own, bs.own_states)
+        restore_manager_links(ctx.break_links, bs.manager_links)
         ctx.has_break = true
     } else {
         join_own_states(ctx.break_own, bs.own_states)
+        join_manager_links(ctx.break_links, bs.manager_links)
     }
     let mut stack = bs.loop_stack
     stack.index_set(top, ctx)
@@ -2114,9 +2181,11 @@ fn bs_record_loop_continue(bs: BorrowState) -> void {
     }
     if !ctx.has_continue {
         restore_own_states(ctx.continue_own, bs.own_states)
+        restore_manager_links(ctx.continue_links, bs.manager_links)
         ctx.has_continue = true
     } else {
         join_own_states(ctx.continue_own, bs.own_states)
+        join_manager_links(ctx.continue_links, bs.manager_links)
     }
     let mut stack = bs.loop_stack
     stack.index_set(top, ctx)
@@ -4481,14 +4550,18 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         if op == TOK_ANDAND || op == TOK_OROR {
             let lhs_blk = bs.cur_cfg_block
             let before = clone_own_states(bs.own_states)
+            let before_links = clone_manager_links(bs.manager_links)
+            defer before_links.destroy()
             let prev_div = bs.diverged
             bs.diverged = false
             bs = borrow_check_expr(hir, bs, e.data2, false)
             if bs.diverged {
                 restore_own_states(bs.own_states, before)
+                restore_manager_links(bs.manager_links, before_links)
                 bs.cur_cfg_block = lhs_blk
             } else {
                 join_own_states(bs.own_states, before)
+                join_manager_links(bs.manager_links, before_links)
                 let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
                 if lhs_blk >= 0 { bs.add_cfg_edge(lhs_blk, join_blk) }
                 if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
@@ -4522,6 +4595,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         if e.data1 != HIR_NONE {
             let ok_blk = bs.cur_cfg_block
             let before = clone_own_states(bs.own_states)
+            let before_links = clone_manager_links(bs.manager_links)
+            defer before_links.destroy()
             defer before.destroy()
             let prev_div = bs.diverged
             bs.diverged = false
@@ -4535,9 +4610,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if bs.diverged {
                 // Catch/orelse handler diverged (return/break); restore happy-path ownership!
                 restore_own_states(bs.own_states, before)
+                restore_manager_links(bs.manager_links, before_links)
                 bs.cur_cfg_block = ok_blk
             } else {
                 join_own_states(bs.own_states, before)
+                join_manager_links(bs.manager_links, before_links)
                 let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
                 if ok_blk >= 0 { bs.add_cfg_edge(ok_blk, join_blk) }
                 if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
@@ -5048,6 +5125,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         }
         let cond_blk = bs.cur_cfg_block
         let before = clone_own_states(bs.own_states)
+        let before_links = clone_manager_links(bs.manager_links)
+        defer before_links.destroy()
         defer before.destroy()
         let prev_div = bs.diverged
         bs.diverged = false
@@ -5065,8 +5144,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let then_div = bs.diverged
         let then_end = bs.cur_cfg_block
         let after_then = clone_own_states(bs.own_states)
+        let after_then_links = clone_manager_links(bs.manager_links)
+        defer after_then_links.destroy()
         defer after_then.destroy()
         restore_own_states(bs.own_states, before)
+        restore_manager_links(bs.manager_links, before_links)
         bs.cur_cfg_block = cond_blk
         bs.diverged = false
         let mut else_div = false
@@ -5083,10 +5165,12 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             bs.diverged = prev_div
         } else if !then_div && else_div {
             restore_own_states(bs.own_states, after_then)
+            restore_manager_links(bs.manager_links, after_then_links)
             bs.cur_cfg_block = then_end
             bs.diverged = prev_div
         } else {
             join_own_states(bs.own_states, after_then)
+            join_manager_links(bs.manager_links, after_then_links)
             let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             if then_end >= 0 { bs.add_cfg_edge(then_end, join_blk) }
             if else_end >= 0 { bs.add_cfg_edge(else_end, join_blk) }
@@ -5111,14 +5195,19 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let scrut_blk = bs.cur_cfg_block
             let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             let before = clone_own_states(bs.own_states)
+            let before_links = clone_manager_links(bs.manager_links)
+            defer before_links.destroy()
             defer before.destroy()
             let acc = clone_own_states(bs.own_states)
+            let acc_links = clone_manager_links(bs.manager_links)
+            defer acc_links.destroy()
             defer acc.destroy()
             let prev_div = bs.diverged
             let mut live_arms: i64 = 0
             let mut i: i64 = 0
             while i < a_len {
                 restore_own_states(bs.own_states, before)
+                restore_manager_links(bs.manager_links, before_links)
                 bs.cur_cfg_block = scrut_blk
                 bs.diverged = false
                 let pat_id = hir.extra_u32.index_get(a_start + i * 3)
@@ -5150,8 +5239,10 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     }
                     if live_arms == 0 {
                         restore_own_states(acc, bs.own_states)
+                        restore_manager_links(acc_links, bs.manager_links)
                     } else {
                         join_own_states(acc, bs.own_states)
+                        join_manager_links(acc_links, bs.manager_links)
                     }
                     live_arms += 1
                 }
@@ -5162,6 +5253,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs.cur_cfg_block = -1
             } else {
                 restore_own_states(bs.own_states, acc)
+                restore_manager_links(bs.manager_links, acc_links)
                 bs.cur_cfg_block = join_blk
                 bs.diverged = prev_div
             }
@@ -5521,11 +5613,14 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             if st.data3 != HIR_NONE {
                 let ok_blk = bs.cur_cfg_block
                 let before_else = clone_own_states(bs.own_states)
+                let before_else_links = clone_manager_links(bs.manager_links)
+                defer before_else_links.destroy()
                 defer before_else.destroy()
                 let prev_div = bs.diverged
                 bs.diverged = false
                 bs = borrow_check_block(hir, bs, st.data3)
                 restore_own_states(bs.own_states, before_else)
+                restore_manager_links(bs.manager_links, before_else_links)
                 bs.cur_cfg_block = ok_blk
                 bs.diverged = prev_div
             }
@@ -5799,6 +5894,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
             let cond_end = bs.cur_cfg_block
             let after_header = clone_own_states(bs.own_states)
+            let after_header_links = clone_manager_links(bs.manager_links)
+            defer after_header_links.destroy()
             defer after_header.destroy()
 
             // Zero-trip / condition-false exit edge from loop header/condition to loop exit.
@@ -5869,18 +5966,24 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 continue_own: clone_own_states(after_header),
                 has_break: false,
                 break_own: clone_own_states(after_header),
+                break_links: DomainVec[LocalId].with_capacity(0),
+                continue_links: DomainVec[LocalId].with_capacity(0),
             })
 
             bs = borrow_check_block(hir, bs, st.data1)
             let body_div = bs.diverged
             let body_end = bs.cur_cfg_block
             let body_end_own = clone_own_states(bs.own_states)
+            let body_end_own_links = clone_manager_links(bs.manager_links)
+            defer body_end_own_links.destroy()
             defer body_end_own.destroy()
 
             let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
             let _ = bs.loop_stack.pop()
             defer ctx.continue_own.destroy()
             defer ctx.break_own.destroy()
+            defer ctx.break_links.destroy()
+            defer ctx.continue_links.destroy()
 
             // Normal backedge from body end to loop header when body does not diverge.
             if !body_div && body_end >= 0 {
@@ -5923,14 +6026,18 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             // Join loop exit ownership across reachable exits: entry/zero-trip (`after_header`),
             // normal body completion, continue-to-header exit, and explicit `break`.
             restore_own_states(bs.own_states, after_header)
+            restore_manager_links(bs.manager_links, after_header_links)
             if !body_div {
                 join_own_states(bs.own_states, body_end_own)
+                join_manager_links(bs.manager_links, body_end_own_links)
             }
             if ctx.has_continue {
                 join_own_states(bs.own_states, ctx.continue_own)
+                join_manager_links(bs.manager_links, ctx.continue_links)
             }
             if ctx.has_break {
                 join_own_states(bs.own_states, ctx.break_own)
+                join_manager_links(bs.manager_links, ctx.break_links)
             }
 
             bs.cur_cfg_block = exit_blk
@@ -5972,8 +6079,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         let defer_e = block_defers.index_get(di)
         if block_defer_is_err.index_get(di) {
             let before_errdefer = clone_own_states(bs.own_states)
+            let before_errdefer_links = clone_manager_links(bs.manager_links)
+            defer before_errdefer_links.destroy()
             bs = borrow_check_expr(hir, bs, defer_e, false)
             join_own_states(bs.own_states, before_errdefer)
+            join_manager_links(bs.manager_links, before_errdefer_links)
             before_errdefer.destroy()
         } else {
             bs = borrow_check_expr(hir, bs, defer_e, false)

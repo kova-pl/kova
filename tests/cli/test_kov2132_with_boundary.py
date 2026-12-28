@@ -81,6 +81,24 @@ fn consumer(flag: bool) {
 }}
 """, "fn consumer", "E0712")
 
+    probe(compiler, root, "reassigned", pair + """
+    let mut other = a
+    other = b
+    let item = new(a) Item { value: 42 }
+    other.destroy()
+    assert_eq(item.value, 42)
+}
+""")
+    for owner in ("a", "b"):
+        probe(compiler, root, "conditional_" + owner, pair + f"""
+    let mut other = a
+    if flag {{ other = b }}
+    let item = new({owner}) Item {{ value: 42 }}
+    other.destroy()
+    assert_eq(item.value, 42)
+}}
+""", "fn consumer", "E0712")
+
     reset_copy = header + """
 fn consumer() {
     let arena = QuotaArenaMgr.create(ByteSize.b(4096))
