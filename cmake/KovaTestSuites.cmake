@@ -1837,6 +1837,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_obs_export_lifecycle_and_redaction
         kova_m23_task_arena_tests
         kova_cross_manager_transfer_cancel
+        kova_kov2041_numeric
         kova_verify_z3_tests
         kova_verify_v2_tests
         kova_verify_honesty_tests
