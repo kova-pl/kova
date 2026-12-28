@@ -47,13 +47,19 @@ def compare_numeric_modes(rows):
             or be.get('target_probe', {}).get('status') != 'executed'
             or ao.get('kind') not in ('value', 'trap') or bo.get('kind') not in ('value', 'trap')):
         return {'status': 'gap', 'reason': 'mode unavailable or no observed outcome'}
+    def normalize_trap_message(value):
+        return ' '.join(value.strip().lower().split()) if isinstance(value, str) and value.strip() else None
+
     def outcome(value):
         if value['kind'] == 'value':
             return {'kind': 'value', 'value': value.get('value'), 'ty': value.get('ty')}
-        return {'kind': 'trap', 'trap_kind': value.get('trap_kind')}
+        return {'kind': 'trap', 'trap_kind': value.get('trap_kind'),
+                'trap_message': normalize_trap_message(value.get('trap_message'))}
     left, right = outcome(ao), outcome(bo)
-    if (left['kind'] == 'trap' and not left['trap_kind']) or (right['kind'] == 'trap' and not right['trap_kind']):
+    if any(value['kind'] == 'trap' and value['trap_kind'] is None for value in (left, right)):
         return {'status': 'gap', 'reason': 'trap kind was not observed'}
+    if any(value['kind'] == 'trap' and value['trap_message'] is None for value in (left, right)):
+        return {'status': 'gap', 'reason': 'trap message was not observed'}
     return {'status': 'same_observed_outcome' if left == right else 'different_observed_outcome',
             'consumers': ['llvm', 'llvm-rel'], 'outcomes': [left, right],
             'scope': 'numeric fixture, same input; path equivalence not established'}

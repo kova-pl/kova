@@ -96,6 +96,10 @@ class TestDifferenceClassification(unittest.TestCase):
             return {'consumer': 'numeric', 'backend': backend, 'width': 'i64',
                     'evidence': copy.deepcopy(evidence),
                     'observed': {'kind': 'value', 'value': value, 'ty': 'i64'}}
+        def trap(backend, kind, message):
+            return {'consumer': 'numeric', 'backend': backend, 'width': 'i64',
+                    'evidence': copy.deepcopy(evidence),
+                    'observed': {'kind': 'trap', 'trap_kind': kind, 'trap_message': message}}
         self.assertEqual(run_diff.compare_numeric_modes([row('llvm', '0'), row('llvm-rel', '0')])['status'], 'same_observed_outcome')
         self.assertEqual(run_diff.compare_numeric_modes([row('llvm', '0'), row('llvm-rel', '1')])['status'], 'different_observed_outcome')
         fallback = row('llvm-rel', '0')
@@ -104,6 +108,16 @@ class TestDifferenceClassification(unittest.TestCase):
         wrong = row('llvm-rel', '0')
         wrong['evidence']['inputs']['a'] = '2'
         self.assertEqual(run_diff.compare_numeric_modes([row('llvm', '0'), wrong])['status'], 'invalid_evidence')
+        shift = trap('llvm', 0, 'shift count out of bounds')
+        shift_release = trap('llvm-rel', 0, '  SHIFT   COUNT OUT OF BOUNDS ')
+        self.assertEqual(run_diff.compare_numeric_modes([shift, shift_release])['status'], 'same_observed_outcome')
+        arithmetic = trap('llvm', 3, 'arithmetic overflow')
+        division = trap('llvm-rel', 3, 'signed division overflow')
+        self.assertEqual(run_diff.compare_numeric_modes([arithmetic, division])['status'], 'different_observed_outcome')
+        missing_message = trap('llvm-rel', 3, None)
+        self.assertEqual(run_diff.compare_numeric_modes([arithmetic, missing_message])['status'], 'gap')
+        self.assertEqual(run_diff.compare_numeric_modes([trap('llvm', None, 'shift count out of bounds'),
+                                                         trap('llvm-rel', None, 'shift count out of bounds')])['status'], 'gap')
 
     def test_draft_isolated_from_runtime(self):
         case = {'id': 'i64.min_rem_neg_one'}
