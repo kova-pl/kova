@@ -2351,6 +2351,19 @@ fn match_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr,
     return mask
 }
 
+fn parse_nonneg_i64_b(s: String) -> i64 {
+    if s.len() == 0 || s.len() > 18 { return -1 }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < s.len() {
+        let ch = builtin.to[i64](s[i])
+        if ch < 48 || ch > 57 { return -1 }
+        acc = acc * 10 + (ch - 48)
+        i += 1
+    }
+    return acc
+}
+
 fn fmt_nonneg_i64_b(v: i64) -> String {
     if v <= 0 { return "0" }
     let digits = "0123456789"
@@ -2518,7 +2531,6 @@ struct LoanOwnerQuery {
     destination: ExprId,
 }
 
-fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, out: LoanOwnerQuery,
 fn match_guard_is_false(hir: TypedHir, guard: ExprId) -> bool {
     if guard == HIR_NONE || hir_i64(guard) >= hir.exprs.len() { return false }
     let g = hir.exprs.index_get(hir_i64(guard))
@@ -2931,10 +2943,10 @@ fn collect_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
             push_unique_local_b(out.owners, e.data0)
         }
         if bs.is_borrowed_pat(e.data0) && hir.pool.type_row(e.type_id).kind == HIR_TY_PARAM {
-            collect_pattern_value_owners(hir, bs, e.data0, out)
+            collect_pattern_value_owners(hir, bs, e.data0, out.owners)
             return
         }
-        collect_local_direct_owners(hir, bs, e.data0, out)
+        collect_local_direct_owners(hir, bs, e.data0, out.owners)
         return
     }
     if e.kind == HIR_EXPR_FIELD && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
@@ -2944,7 +2956,7 @@ fn collect_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         let base_e = hir.exprs.index_get(hir_i64(e.data0))
         if base_e.kind == HIR_EXPR_LOCAL && bs.is_borrowed_pat(base_e.data0) &&
            hir.pool.type_row(e.type_id).kind == HIR_TY_PARAM && !hir.pool.is_unique(e.type_id) {
-            collect_pattern_value_owners(hir, bs, base_e.data0, out)
+            collect_pattern_value_owners(hir, bs, base_e.data0, out.owners)
             return
         }
         if hir.pool.type_row(base_e.type_id).kind == HIR_TY_TUPLE && base_e.kind == HIR_EXPR_LOCAL &&
@@ -2993,10 +3005,10 @@ fn collect_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cap_i)
             if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() &&
                (hir_type_contains_borrowed_slice(hir, cap.type_id, 0) || hir_type_contains_callback(hir, cap.type_id)) {
-                let prev_len = out.len()
-                collect_local_direct_owners(hir, bs, cap.local_id, out)
-                if out.len() == prev_len && hir_type_contains_mut_slice(hir, cap.type_id) {
-                    push_unique_local_b(out, cap.local_id)
+                let prev_len = out.owners.len()
+                collect_local_direct_owners(hir, bs, cap.local_id, out.owners)
+                if out.owners.len() == prev_len && hir_type_contains_mut_slice(hir, cap.type_id) {
+                    push_unique_local_b(out.owners, cap.local_id)
                 }
             }
             cap_i += 1
@@ -3035,10 +3047,9 @@ fn collect_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         let mut mi: i64 = 0
         while mi < a_len {
             let body_idx = a_start + mi * 3 + 2
-            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
             if body_idx >= 1 && body_idx < hir.extra_u32.len() &&
                 !match_guard_is_false(hir, hir.extra_u32.index_get(body_idx - 1)) {
-                collect_expr_loan_owners(hir, bs, hir.extra_u32.index_get(body_idx),
+                collect_loan_owners(hir, bs, hir.extra_u32.index_get(body_idx),
                     include_direct_mut_local, follow_wrapper_calls, out, depth + 1)
             }
             mi += 1
@@ -5932,7 +5943,7 @@ fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id
             return bs
         }
         let slot = bs.slot(root.data0)
-        let mut states = bs.own_states
+        let mut states = bs.own_states.slots
         for i in 0..builtin.to[i64](p.flags) {
             let at = hir_i64(p.data0) + i * 2
             if !pat_has_explicit_move_unique_bind(hir, bs, hir.extra_u32.index_get(at + 1)) { continue }
@@ -6724,7 +6735,7 @@ fn check_assignment_access(hir: TypedHir, bs: BorrowState, id: ExprId, moving: b
         if root == HIR_NONE || dest == HIR_NONE {
             let owners = DomainVec[u32].with_capacity(2)
             defer owners.destroy()
-            collect_expr_borrow_owners(hir, if root == HIR_NONE { id } else { lhs }, owners, false, true, 0)
+            collect_expr_borrow_owners(hir, bs, if root == HIR_NONE { id } else { lhs }, owners, false, true, 0)
             for j in 0..owners.len() {
                 if roots_alias_via_loans(hir, bs, owners.index_get(j), if root == HIR_NONE { dest } else { root }) {
                     conflict = true
@@ -8190,10 +8201,11 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
         }
         if hir_type_may_hold_borrow(hir, rhs.type_id, 0) {
             let owners = DomainVec[LocalId].with_capacity(4)
+            remember_loop_view_b(hir, bs, lid, rhs_e, def_blk)
             let query = LoanOwnerQuery { owners: owners, destination: lhs_e }
             collect_loan_owners(hir, bs, rhs_e, true, false, query, 0)
             if owners.len() > 0 {
-                bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk,
+                bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk, rhs_e,
                     expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
             }
             bs_record_escape_links_from_expr(hir, bs, lid, rhs_e)
@@ -8257,10 +8269,10 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
             if has_new_owners {
                 if prev_owners.len() > 0 {
                     let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
-                    bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk,
+                    bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk, HIR_NONE,
                         hir_type_is_mut_slice_view_depth(hir, lhs_root_ty, 0))
                 }
-                bs_record_loans_for_holder_list(hir, bs, lhs_root, new_owners, assign_blk,
+                bs_record_loans_for_holder_list(hir, bs, lhs_root, new_owners, assign_blk, rhs_e,
                     expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
             }
         }
@@ -8440,142 +8452,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     bs.set_own(lhs_adv.data0, OWN_ALIVE)
                 }
             } else {
-            bs = borrow_check_expr(hir, bs, rhs_e, true)
-            let lhs = hir.exprs.index_get(hir_i64(lhs_e))
-            let rhs = hir.exprs.index_get(hir_i64(rhs_e))
-            // TLS address escape via global or struct field assignment!
-            if (rhs.flags & HIR_EFLAG_TLS_ADDR) != 0 && (lhs.kind == HIR_EXPR_GLOBAL || lhs.kind == HIR_EXPR_FIELD) {
-                hir.diags.error("E0981", st.span, "thread-local address cannot escape into global or struct field")
-            }
-            let lhs_root = peel_place_root_local(hir, lhs_e)
-            if bs.in_closure && lhs_root != HIR_NONE && bs_is_closure_captured(bs, lhs_root) &&
-               expr_borrows_from_closure_local_or_param(hir, bs, rhs_e) {
-                hir.diags.error("E0712", st.span,
-                    "cannot store borrowed view into captured outer variable `" +
-                    hir.pool.sym_text(hir.locals.index_get(hir_i64(lhs_root)).name_sym) +
-                    "` inside callback")
-            }
-            if lhs_root != HIR_NONE {
-                bs_record_local_closures_from_expr(hir, bs, lhs_root, rhs_e)
-                if lhs.kind == HIR_EXPR_LOCAL ||
-                   type_contains_borrow(hir, lhs.type_id, 0) ||
-                   type_contains_borrow(hir, rhs.type_id, 0) ||
-                   (rhs.flags & HIR_EFLAG_BORROW_LOAN) != 0 {
-                    bs_record_local_loans_from_expr(hir, bs, lhs_root, rhs_e)
-                }
-            }
-            if lhs.kind == HIR_EXPR_LOCAL {
-                let lid = lhs.data0
-                let mut di_clr: i64 = 0
-                while di_clr < bs.disjoint_left.len() {
-                    if bs.disjoint_left.index_get(di_clr) == lid || bs.disjoint_right.index_get(di_clr) == lid {
-                        let mut dl_ref = bs.disjoint_left
-                        let mut dr_ref = bs.disjoint_right
-                        dl_ref.index_set(di_clr, HIR_NONE)
-                        dr_ref.index_set(di_clr, HIR_NONE)
-                    }
-                    di_clr += 1
-                }
-                if rhs.kind == HIR_EXPR_LOCAL && hir_type_contains_mut_slice(hir, rhs.type_id) &&
-                   rhs.data0 != lid && bs.slot(rhs.data0) >= 0 {
-                    let _b = bs.emit_cfg_event(HirLifetimeEvent {
-                        line: st.span.line, col: st.span.col,
-                        binding: hir_i64(rhs.data0),
-                        defines: false,
-                        reads: false,
-                        invalidates: true,
-                        projection: 0, owner_field: 0, field_root: -1,
-                    })
-                }
-                let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
-                    line: st.span.line, col: st.span.col,
-                    binding: hir_i64(lid),
-                    defines: true,
-                    reads: false,
-                    invalidates: true,
-                    projection: 0, owner_field: 0, field_root: -1,
-                })
-                let lsl = bs.slot(lid)
-                if lsl >= 0 {
-                    let mut ie_mut = bs.local_init_expr
-                    ie_mut.index_set(lsl, rhs_e)
-                }
-                if hir_type_may_hold_borrow(hir, rhs.type_id, 0) {
-                    remember_loop_view_b(hir, bs, lid, rhs_e, def_blk)
-                    let owners = DomainVec[LocalId].with_capacity(4)
-                    collect_expr_loan_owners(hir, bs, rhs_e, true, false, owners, 0)
-                    if owners.len() > 0 {
-                        bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk, rhs_e,
-                            expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
-                    }
-                    bs_record_escape_links_from_expr(hir, bs, lid, rhs_e)
-                    owners.destroy()
-                }
-                // Plain `=` reinitializes a moved `mut` local!
-                if hir_i64(st.data0) == TOK_EQ {
-                    bs.set_own(lid, OWN_ALIVE)
-                }
-            } else {
-                if lhs.kind == HIR_EXPR_FIELD && hir_i64(st.data0) == TOK_EQ {
-                    let base = hir.exprs.index_get(hir_i64(lhs.data0))
-                    let slot = if base.kind == HIR_EXPR_LOCAL { bs.slot(base.data0) } else { -1 }
-                    if slot >= 0 && bs.get_own(base.data0) == OWN_ALIVE {
-                        for fi in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
-                            if bs.field_names.index_get(fi) == lhs.data1 {
-                                let mut states = bs.own_states
-                                states.index_set(hir_i64(bs.local_len) + fi, OWN_ALIVE)
-                            }
-                        }
-                    }
-                }
-                bs = borrow_check_expr(hir, bs, lhs_e, false)
-                let lhs_root = extract_assign_root_local(hir, lhs_e)
-                if lhs_root != HIR_NONE && bs.slot(lhs_root) >= 0 {
-                    let is_borrow_store = hir_type_may_hold_borrow(hir, rhs.type_id, 0)
-                    let is_slice_mut_elem_store = lhs.kind == HIR_EXPR_INDEX &&
-                        lhs.data0 != HIR_NONE && hir_i64(lhs.data0) < hir.exprs.len() &&
-                        hir.pool.type_row(hir.exprs.index_get(hir_i64(lhs.data0)).type_id).kind == HIR_TY_SLICE_MUT
-                    let record_cfg_store = is_borrow_store &&
-                        !(is_slice_mut_elem_store && hir_type_contains_mut_slice(hir, rhs.type_id))
-                    let mut has_new_owners = false
-                    let new_owners = DomainVec[LocalId].with_capacity(4)
-                    defer new_owners.destroy()
-                    let prev_owners = DomainVec[LocalId].with_capacity(4)
-                    defer prev_owners.destroy()
-                    if record_cfg_store {
-                        collect_local_direct_owners(hir, bs, lhs_root, prev_owners)
-                        collect_expr_loan_owners(hir, bs, rhs_e, true, false, new_owners, 0)
-                        let mut ni: i64 = 0
-                        while ni < new_owners.len() {
-                            if new_owners.index_get(ni) != lhs_root {
-                                has_new_owners = true
-                                break
-                            }
-                            ni += 1
-                        }
-                    }
-                    if is_borrow_store {
-                        bs_record_escape_links_from_expr(hir, bs, lhs_root, rhs_e)
-                    }
-                    let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
-                        line: st.span.line, col: st.span.col,
-                        binding: hir_i64(lhs_root), projection: match_place_projection(hir, lhs_e),
-                        defines: has_new_owners,
-                        reads: false,
-                        invalidates: true,
-                        owner_field: 0, field_root: -1,
-                    })
-                    if has_new_owners {
-                        if prev_owners.len() > 0 {
-                            let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
-                            bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk, HIR_NONE,
-                                hir_type_is_mut_slice_view_depth(hir, lhs_root_ty, 0))
-                        }
-                        bs_record_loans_for_holder_list(hir, bs, lhs_root, new_owners, assign_blk, rhs_e,
-                            expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
-                    }
-                }
-            }
+                bs = check_assignment_inputs(hir, bs, st)
+                if bs.diverged { returned = true; break }
+                bs = commit_assign_ownership(hir, bs, st)
             }
         } else if st.kind == HIR_STMT_EXPR {
             bs = borrow_check_expr(hir, bs, st.data0, false)
