@@ -40,6 +40,19 @@ fn main() {
 }
 """, ["42", "8"])
 
+    def test_generic_shared_owner(self):
+        self.trace(PROBE + """
+fn use[T](arg: T) {
+    let p = Probe { id: 13 }
+    let cb: fn() -> i64 = move || p.id
+    assert_eq(cb(), 13)
+}
+fn main() {
+    use[i64](1)
+    println("returned")
+}
+""", ["drop 13", "returned"])
+
     def test_one_slot_three_targets(self):
         self.trace(PROBE + """
 fn main() {
