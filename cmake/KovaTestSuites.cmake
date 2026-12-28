@@ -1485,6 +1485,13 @@ set_tests_properties(kova_kov2113_callable_permissions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 360)
 
+add_test(NAME kova_kov2114_manager_permissions
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2114_manager.Permissions)
+set_tests_properties(kova_kov2114_manager_permissions PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 360)
+
 add_test(NAME kova_kov2113_callable_bmeta
     COMMAND "${_keel_public_exe}" run --opt=0
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2113_callable_bmeta.kova")
@@ -1498,7 +1505,8 @@ set_property(TEST kova_kov1896_closure_capture_escape kova_kov2107_closure_captu
     kova_kov2109_callable_permissions kova_kov2110_closure_views kova_kov2111_once_runtime kova_kov2111_once_diagnostics
     kova_kov2112_closure_worker
     kova_kov2112_closure_permissions kova_kov2113_callable_lifecycle
-    kova_kov2113_callable_permissions kova_kov2113_callable_bmeta APPEND PROPERTY LABELS closure_capture)
+    kova_kov2113_callable_permissions kova_kov2113_callable_bmeta
+    kova_kov2114_manager_protocol kova_kov2114_manager_permissions APPEND PROPERTY LABELS closure_capture)
 
 add_test(NAME kova_kov2137_object_copy_ownership
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2137_object_copy_ownership.py)
@@ -1834,6 +1842,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2113_callable_lifecycle
         kova_kov2113_callable_permissions
         kova_kov2113_callable_bmeta
+        kova_kov2114_manager_protocol
+        kova_kov2114_manager_permissions
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
         kova_kov2022_executor_boundary

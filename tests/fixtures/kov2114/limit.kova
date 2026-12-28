@@ -1,0 +1,50 @@
+import std.task.{TaskMgr, TaskScope, LimitMgr, SpawnErr}
+import std.time.{Deadline}
+
+@unique
+struct Probe { id: i64 }
+impl Drop for Probe {
+    fn drop(move self) { println(f"env-destroy {self.id}") }
+}
+
+fn main() {
+    let inner = TaskMgr.local(1)
+    let lim = LimitMgr.new(inner, 1)
+    assert(inner.spawn(|| {}).is_ok())
+    println("submit 1")
+    let refused = Probe { id: 1 }
+    assert(lim.spawn(move || { println("start 1"); refused.drop() }) == Err(SpawnErr.Overloaded))
+    assert_eq(lim.active_count(), 0)
+    assert_eq(lim.admitted_count(), 0)
+    println("reject 1")
+    assert(lim.join_all(Deadline.none()))
+    println("drain 1")
+
+    println("submit 2")
+    let accepted = Probe { id: 2 }
+    assert(lim.spawn(move || { println("start 2"); accepted.drop() }).is_ok())
+    assert_eq(lim.active_count(), 1)
+    assert_eq(lim.admitted_count(), 1)
+    println("admit 2")
+    assert(lim.join_all(Deadline.none()))
+    assert_eq(lim.active_count(), 0)
+    println("drain 2")
+    lim.destroy()
+
+    let parent = TaskMgr.isolated(1, 1)
+    defer parent.destroy()
+    let children = TaskScope.new(parent, Deadline.none())
+    defer children.destroy()
+    assert(children.spawn(move || {
+        let queue = LimitMgr.new(TaskMgr.local(1), 2)
+        println("submit 3")
+        let pending = Probe { id: 3 }
+        assert(queue.spawn(move || { println("start 3"); pending.drop() }).is_ok())
+        assert_eq(queue.active_count(), 1)
+        println("admit 3")
+        let local = queue.inner()
+        local.destroy()
+        println("drain 3")
+    }).is_ok())
+    let _ = children.join()
+}
