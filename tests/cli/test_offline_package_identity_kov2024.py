@@ -289,3 +289,24 @@ pub struct Aligned {
         "package app\nimport library\nfn main() -> i64 { return "
         "builtin.size_of[library.Packed]() - 9 + builtin.align_of[library.Aligned]() - 32 }\n")
     cli(tmp_path, "run", "main.kova")
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_offline_capabilities(tmp_path, hidden):
+    source = "@unique\n@thread_bound\n"
+    if hidden:
+        source += "struct Inner { value: i64 }\npub struct Token { inner: Inner }\n"
+    else:
+        source += "pub struct Token { pub value: i64 }\n"
+    decls = offline_header(tmp_path, source)
+    assert "@unique" in decls and "@thread_bound" in decls and "Inner" not in decls
+    main = tmp_path / "main.kova"
+    main.write_text("""package app
+import library
+fn consume(move x: library.Token) -> void {}
+fn duplicate(move t: library.Token) -> void {
+    consume(move t)
+    consume(move t)
+}
+""")
+    assert "moved" in cli(tmp_path, "check", main.name, ok=False)
