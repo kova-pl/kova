@@ -201,6 +201,15 @@ fn guarded(a: View, b: View, flag: bool) -> View {{
     return a
 }}""")
 
+    def test_loop_overwrite_kills_previous_loan(self):
+        self.check("""let mut v = a
+for i in 0..3 {
+    v = b
+    left[0] = 9
+    let x = v.bytes[0]
+}
+return 0""")
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {

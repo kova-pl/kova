@@ -2843,7 +2843,7 @@ fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: 
 }
 
 fn remember_loop_view_b(hir: TypedHir, bs: BorrowState, holder: LocalId, rhs: ExprId, issued: i64) -> void {
-    if bs.loop_depth == 0 && bs.loop_stack.len() == 0 { return }
+    if bs.loop_depth == 0 { return }
     let ty = hir.locals.index_get(hir_i64(holder)).type_id
     if !hir_type_is_pure_ro_view_carrier(hir, ty) && hir.pool.type_row(ty).kind != HIR_TY_SLICE { return }
     bs.loop_views.push(LoopViewDef { holder: holder, rhs: rhs, issued: issued,
@@ -2874,8 +2874,12 @@ fn close_loop_views_b(hir: TypedHir, state: BorrowState, start: i64, loan_start:
     // the additional loan just like a first-iteration loan.
     for i in start..bs.loop_views.len() {
         let d = bs.loop_views.index_get(i)
+        // The RHS can now see every iteration. Do not reintroduce the
+        // holder's own initial owner at a definition that overwrites it.
+        bs.condition = d.condition
+        bs.evidence = d.evidence
         owners.clear()
-        collect_local_direct_owners(hir, bs, d.holder, owners)
+        collect_expr_loan_owners(hir, bs, d.rhs, false, false, owners, 0)
         let mut j: i64 = 0
         while j < owners.len() {
             let owner = owners.index_get(j)
@@ -7490,6 +7494,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             let entry_own = clone_own_states(bs.own_states)
             defer entry_own.destroy()
 
+            bs.loop_depth += 1
             let view_start = bs.loop_views.len()
             let loan_start = bs.cfg_loans.len()
             let header_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
@@ -7539,7 +7544,6 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs.arena_loop_has_alloc = false
                 bs.arena_loop_has_guard = false
             }
-            bs.loop_depth += 1
 
             // Bind loop-local induction / pattern variable at the loop's depth so it is not treated as outer.
             if !is_while && st.data3 != HIR_NONE {
