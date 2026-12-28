@@ -8,12 +8,26 @@ import std.bytes.bytesize.{ByteSize}
 
 pub enum EpochErr { BudgetExceeded, OutOfMemory, VersionOverflow }
 
+pub struct ReclaimReport {
+    pub reclaimed: i64,
+    pub scanned: i64,
+    pub remaining: i64,
+}
+
+pub struct DomainPressure {
+    pub pending_reclaim: i64,
+    pub soft_limit: i64,
+    pub hard_limit: i64,
+    pub progress_seq: u64,
+}
+
 @unique
 pub struct EpochDomain[T] {
     pub name: String,
     control: i64,
     pending: i64,
     limit: i64,
+    cursor: i64,
 }
 
 @unique
@@ -124,7 +138,7 @@ impl[T] EpochDomain[T] {
             epoch_release[T](node)
             return Err(EpochErr.OutOfMemory)
         }
-        return Ok(EpochDomain[T] { name: name, control: ctrl, pending: 0, limit: limit })
+        return Ok(EpochDomain[T] { name: name, control: ctrl, pending: 0, limit: limit, cursor: 0 })
     }
 
     pub fn reader(self) -> EpochReader[T] {
@@ -135,6 +149,15 @@ impl[T] EpochDomain[T] {
     pub fn read(self) -> EpochLease[T] { return epoch_pin[T](self.control) }
     pub fn epoch(self) -> u64 { return unsafe { ptr_load[u64](epoch_current(self.control), 1) } }
     pub fn pending_reclaim(self) -> i64 { return self.pending }
+
+    pub fn pressure_snapshot(self) -> DomainPressure {
+        return DomainPressure {
+            pending_reclaim: self.pending,
+            soft_limit: self.limit - (self.limit / 4),
+            hard_limit: self.limit,
+            progress_seq: unsafe { ptr_load[u64](self.control + 16, 0) },
+        }
+    }
 
     pub fn publish(mut self, move next: T) -> Result[u64, EpochErr] {
         if self.pending + 1 >= self.limit {
@@ -155,23 +178,45 @@ impl[T] EpochDomain[T] {
     }
 
     pub fn try_reclaim(mut self) -> i64 {
-        if atomic_load_u64(epoch_address(self.control + 8), .SeqCst) != 0 { return 0 }
-        let mut link = self.control + 24
-        let mut count = 0
-        let mut node = unsafe { ptr_load[i64](link, 0) }
-        while node != 0 {
+        self.cursor = 0
+        let mut reclaimed: i64 = 0
+        while self.pending > 0 {
+            let report = self.try_reclaim_bounded(self.pending + 1)
+            reclaimed += report.reclaimed
+            if report.reclaimed == 0 { break }
+        }
+        return reclaimed
+    }
+
+    pub fn try_reclaim_bounded(mut self, max_steps: i64) -> ReclaimReport {
+        if max_steps <= 0 {
+            return ReclaimReport { reclaimed: 0, scanned: 0, remaining: self.pending }
+        }
+        let mut scanned: i64 = 0
+        let mut reclaimed: i64 = 0
+        let mut cursor = self.cursor
+        let mut previous: i64 = 0
+        let mut node = unsafe { ptr_load[i64](self.control + 24, 0) }
+        while node != 0 && cursor < max_steps {
             let next = unsafe { ptr_load[i64](node, 2) }
             if atomic_load_u64(epoch_address(node), .Acquire) == 1 {
-                unsafe { ptr_store[i64](link, 0, next) }
+                if previous == 0 {
+                    unsafe { ptr_store[i64](self.control + 24, 0, next) }
+                } else {
+                    unsafe { ptr_store[i64](previous + 16, 0, next) }
+                }
                 self.pending -= 1
-                count += 1
+                reclaimed += 1
                 epoch_release[T](node)
             } else {
-                link = node + 16
+                previous = node
             }
             node = next
+            cursor += 1
+            scanned += 1
         }
-        return count
+        self.cursor = if scanned < max_steps { 0 } else { previous }
+        return ReclaimReport { reclaimed: reclaimed, scanned: scanned, remaining: self.pending }
     }
 }
 
