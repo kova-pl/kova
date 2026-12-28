@@ -397,10 +397,13 @@ def apply_seed_key_adapters(destination):
     with maps.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(source)
 
-    # Pre-KOV-2057 0.5.0 compilers loop monomorphizing Option/Result PartialOrd in std.cmp.relations.
-    cmp_relations = destination / "std/cmp/relations.kova"
-    if cmp_relations.is_file():
-        cmp_relations.unlink()
+    # Pre-KOV-2057 0.5.0 compilers loop monomorphizing Option/Result PartialOrd in
+    # std.cmp.relations and fail conditional supertrait checks (E0723) on Vec/Hash
+    # in std.collections.relations / std.hash.relations during Stage-0 staging.
+    for rel in ("std/cmp/relations.kova", "std/collections/relations.kova", "std/hash/relations.kova"):
+        rel_path = destination / rel
+        if rel_path.is_file():
+            rel_path.unlink()
 
     # The pinned seed predates `send @no_suspend once fn(...)` qualifier order in std.task.
     tasks = destination / "std/task/task.kova"
