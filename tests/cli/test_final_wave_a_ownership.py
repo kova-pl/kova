@@ -82,7 +82,8 @@ fn set_requires_hash_key() -> i64 {
         )
         assert_diag_code(proc, "E0210")
         combined = proc.stdout + proc.stderr
-        self.assertIn("HashKey", combined)
+        self.assertIn("std.cmp.Eq", combined)
+        self.assertIn("std.hash.Hash", combined)
         self.assertNotIn("E0507", combined)
 
     def test_escape_borrow_from_local_collection_rejected(self) -> None:
