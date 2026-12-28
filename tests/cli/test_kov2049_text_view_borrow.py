@@ -108,6 +108,19 @@ fn main() {
         self.compile_case(source.replace("v.to_owned()", "v").replace(
             'assert_eq(snapshot, "bcd")', "assert_eq(snapshot.len(), 3)"), "E0712")
 
+    def test_deep_local_projection(self):
+        for count in (5, 12):
+            expr = "s"
+            for _ in range(count - 1):
+                expr = f"({expr}.slice(0..2)?)"
+            self.compile_case(f"""
+fn bad() -> Result[TextView, TextSliceError] {{
+    let s = "abc"
+    return {expr}.slice(0..1)
+}}
+fn main() {{}}
+""", "E0712")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),
