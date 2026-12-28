@@ -58,19 +58,13 @@ fn api_row_i64_field(row_json: String, name: String) -> i64 {
 
 fn api_row_raw_field(row_json: String, name: String) -> String {
     let cursor = JsonCursor.create(row_json)
-    let start = cursor.expect_object_start() catch { return "" }
-    let _start = start
+    cursor.expect_object_start() catch { return "" }
     let mut found = ""
-    let mut running = 0
-    while running >= 0 {
+    while true {
         let key = cursor.next_object_field() catch { return found }
         let Some(key_text) = key else { return found }
         if key_text == name {
-            let value_start = cursor.position()
-            cursor.skip_value() catch { return found }
-            let value_end = cursor.position()
-            found = str_slice(row_json, value_start, value_end)
-            return found
+            return cursor.read_raw_value() catch { return found }
         }
         cursor.skip_value() catch { return found }
     }
@@ -117,19 +111,11 @@ fn api_top_level_array(json: String, name: String) -> DomainVec[String] {
             cursor.skip_value() catch { return out }
             continue
         }
-        let start = cursor.position()
-        cursor.skip_value() catch { return out }
-        let end = cursor.position()
-        let array_text = str_slice(json, start, end)
+        let array_text = cursor.read_raw_value() catch { return out }
         let inner = JsonCursor.create(array_text)
         inner.expect_array_start() catch { return out }
-        while true {
-            let has = inner.has_array_item() catch { return out }
-            if !has { break }
-            let item_start = inner.position()
-            inner.skip_value() catch { return out }
-            let item_end = inner.position()
-            out.push(str_slice(array_text, item_start, item_end))
+        while inner.next_array_elem() catch { return out } {
+            out.push(inner.read_raw_value() catch { return out })
         }
         return out
     }
@@ -202,8 +188,8 @@ pub fn api_diff_rows(old_types: DomainVec[ApiTypeRow], new_types: DomainVec[ApiT
             i += 1
             continue
         }
-        let new = new_types.index_get(index)
-        if old.openness == "open" && new.openness == "sealed" {
+        let current = new_types.index_get(index)
+        if old.openness == "open" && current.openness == "sealed" {
             findings.push(ApiDiffFinding {
                 code: "E2084",
                 type_name: old.qualified_name,
@@ -211,7 +197,7 @@ pub fn api_diff_rows(old_types: DomainVec[ApiTypeRow], new_types: DomainVec[ApiT
                 message: "public openness narrowed from open to sealed",
             })
         }
-        if old.kind != new.kind {
+        if old.kind != current.kind {
             findings.push(ApiDiffFinding {
                 code: "E2084",
                 type_name: old.qualified_name,
@@ -221,7 +207,7 @@ pub fn api_diff_rows(old_types: DomainVec[ApiTypeRow], new_types: DomainVec[ApiT
         }
         let mut m = 0
         while m < old.members.len() {
-            if api_member_index(new.members, old.members.index_get(m)) < 0 {
+            if api_member_index(current.members, old.members.index_get(m)) < 0 {
                 findings.push(ApiDiffFinding {
                     code: "E2084",
                     type_name: old.qualified_name,
@@ -231,15 +217,15 @@ pub fn api_diff_rows(old_types: DomainVec[ApiTypeRow], new_types: DomainVec[ApiT
             }
             m += 1
         }
-        if new.openness == "sealed" {
+        if current.openness == "sealed" {
             let mut added = 0
-            while added < new.members.len() {
-                if api_member_index(old.members, new.members.index_get(added)) < 0 {
+            while added < current.members.len() {
+                if api_member_index(old.members, current.members.index_get(added)) < 0 {
                     findings.push(ApiDiffFinding {
                         code: "E2084",
                         type_name: old.qualified_name,
-                        member: new.members.index_get(added),
-                        message: "sealed public " + new.kind + " gained a member",
+                        member: current.members.index_get(added),
+                        message: "sealed public " + current.kind + " gained a member",
                     })
                 }
                 added += 1
