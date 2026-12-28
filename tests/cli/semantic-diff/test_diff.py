@@ -1,0 +1,138 @@
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[3]
+TOOL = ROOT / 'tools/baselines/semantic-diff'
+sys.path.insert(0, str(TOOL))
+import compare
+import run_diff
+
+
+def observation(**changes):
+    fields = dict(key=compare.CaseKey('test', 'aarch64', 'i64', ('ffffffffffffffff',), 'rhs'),
+                  consumer='a', status='ok', value_bits='0000000000000000', first_failure=None,
+                  reachability={'reached': True}, events=('drop', 'defer'),
+                  support={'executed': True}, evidence={})
+    fields.update(changes)
+    return compare.Observation(**fields)
+
+
+def classification(*rows, confirmed=True):
+    return compare.compare_case({'id': 'test', 'rule_confirmed': confirmed}, list(rows))['classification']
+
+
+class TestCaseIdentity(unittest.TestCase):
+    def test_identity(self):
+        a = observation()
+        self.assertEqual(classification(a, observation(consumer='b')), 'MATCH')
+        for key in (compare.CaseKey('test', 'aarch64', 'i32', ('ffffffff',), 'rhs'),
+                    compare.CaseKey('test', 'aarch64', 'i64', ('0000000000000000',), 'rhs'),
+                    compare.CaseKey('test', 'aarch64', 'i64', ('ffffffffffffffff',), 'other'),
+                    compare.CaseKey('test', 'wasm32', 'i64', ('ffffffffffffffff',), 'rhs')):
+            self.assertEqual(classification(a, observation(key=key)), 'INVALID_EVIDENCE')
+
+
+class TestNumericNormalization(unittest.TestCase):
+    def test_twos_complement_and_bits(self):
+        self.assertEqual(compare.normalize_bits('-1', 64), compare.normalize_bits('0xffffffffffffffff', 64))
+        self.assertNotEqual(compare.normalize_bits('0', 64), compare.normalize_bits('0x8000000000000000', 64))
+        self.assertNotEqual(compare.normalize_bits('0x3ff0000000000000', 64), compare.normalize_bits('0x3ff0000000000001', 64))
+        with self.assertRaises(ValueError):
+            compare.normalize_bits('256', 8)
+
+
+class TestProofReachability(unittest.TestCase):
+    def test_unknown_and_unreached(self):
+        a = observation()
+        for reach in ({}, {'reached': False}, {'reached': None}):
+            self.assertEqual(classification(a, observation(reachability=reach)), 'BACKEND_GAP')
+        self.assertEqual(classification(a, observation(status='unknown')), 'BACKEND_GAP')
+
+
+class TestTraceComparison(unittest.TestCase):
+    def test_swapped_deleted_repeated(self):
+        expect = ('drop', 'defer', 'unlock')
+        self.assertIsNone(compare.first_event_diff(expect, expect))
+        self.assertEqual(compare.first_event_diff(expect, ('defer', 'drop', 'unlock'))['index'], 0)
+        self.assertEqual(compare.first_event_diff(expect, ('drop', 'unlock'))['index'], 1)
+        self.assertEqual(compare.first_event_diff(expect, ('drop', 'defer', 'defer', 'unlock'))['index'], 2)
+
+
+class TestDifferenceClassification(unittest.TestCase):
+    def test_failures_and_capability_gaps(self):
+        a = observation()
+        for status in ('unknown', 'unsupported', 'skipped_env', 'timeout', 'error'):
+            self.assertEqual(classification(a, observation(status=status)), 'BACKEND_GAP')
+        self.assertEqual(classification(a, observation(support={'executed': True, 'fallback': True})), 'BACKEND_GAP')
+        self.assertEqual(classification(a, observation(value_bits='0000000000000001')), 'IMPLEMENTATION_ERROR')
+        self.assertEqual(classification(a, observation(status='trap', first_failure={'kind': 'div_zero'})), 'IMPLEMENTATION_ERROR')
+        self.assertEqual(classification(a, observation(value_bits='1'), confirmed=False), 'UNRESOLVED')
+
+    def test_draft_isolated_from_runtime(self):
+        case = {'id': 'i64.min_rem_neg_one'}
+        proof = {'consumer': 'g1', 'goals': [{'status': 'failed', 'counterexample': [
+            {'name': 'a', 'value': '-9223372036854775808'}, {'name': 'd', 'value': '-1'}]}]}
+        self.assertEqual(run_diff.classify(case, [proof])['classification'], 'DRAFT_DIFFERENCE')
+        self.assertEqual(run_diff.classify(case, [])['classification'], 'BACKEND_GAP')
+        proof['goals'][0]['counterexample'].pop()
+        self.assertEqual(run_diff.classify(case, [proof])['classification'], 'UNRESOLVED')
+
+
+class TestReportReplay(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='semantic-diff-test-')
+        cls.output = Path(cls.tmp.name)
+        cls.kova = os.environ.get('KOVA_BIN')
+        if not cls.kova:
+            raise unittest.SkipTest('KOVA_BIN not set: live collection unavailable')
+        cls.command = [sys.executable, '-B', str(TOOL / 'run_diff.py'), '--kova', cls.kova,
+                       '--case', 'i64.min_rem_neg_one', '--output-dir', str(cls.output)]
+        proc = subprocess.run(cls.command, cwd=ROOT, capture_output=True, text=True, timeout=240)
+        if proc.returncode:
+            raise AssertionError(f'collection failed: {proc.returncode} {proc.stdout} {proc.stderr}')
+        cls.report = json.loads((cls.output / 'semantic-diff.v1.json').read_text())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_four_way_isolation_and_live_replay(self):
+        observations = self.report['observations']
+        consumers = {r['consumer'] for r in observations}
+        self.assertTrue({'g1', 'numeric', 'e1.reference_oracle', 'e1.z3_qfbv_wdvc', 'e1.smir_tlc'} <= consumers)
+        self.assertTrue(any(r.get('backend') == 'llvm' for r in observations))
+        result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'),
+                                 '--input-dir', str(self.output), '--validate-only'],
+                                cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_corrupt_and_duplicate_rejected(self):
+        report = copy.deepcopy(self.report)
+        report['cases'].append(report['cases'][0])
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        report = copy.deepcopy(self.report)
+        report['provenance']['compiler'].pop('sha256')
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        report = copy.deepcopy(self.report)
+        report['summary']['cases'] = 999
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        (self.output / 'broken').mkdir(exist_ok=True)
+        (self.output / 'broken' / 'semantic-diff.v1.json').write_text('{')
+        result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'), '--input-dir',
+                                 str(self.output / 'broken'), '--validate-only'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
