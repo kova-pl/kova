@@ -1334,6 +1334,13 @@ set_tests_properties(kova_kov2081_match_ownership PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2081_match_cancel
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2081_match_cancel.py)
+set_tests_properties(kova_kov2081_match_cancel PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 260)
+
 add_test(NAME kova_kov2081_match_cleanup
     COMMAND "${_keel_public_exe}" test --sanitize=mem
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov2081_match_cleanup_test.kova")
