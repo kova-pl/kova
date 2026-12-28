@@ -90,3 +90,28 @@ fn probe(move p: Pair, ok: bool) -> i64 {
         self.check(normal.replace("FIELD", "a"), "E0208")
         self.check(template.replace("BODY", "return x.id").replace("FIELD", "a"))
         self.check(normal.replace("FIELD", "b") + "impl Drop for Pair { fn drop(move self) {} }", "E0713")
+
+    def test_return_view_owner(self):
+        template = """
+import std.collections.{Vec}
+fn view(PARAM) -> []i64 {
+    INIT
+    return match SOURCE { Some(xs) if xs.len() > 0 => xs.as_slice(), _ => [] }
+}
+"""
+        param = "p: Option[Vec[i64]]"
+        self.check(template.replace("PARAM", param).replace("INIT", "").replace("SOURCE", "p"))
+        owned = template.replace("PARAM", "").replace("INIT", "let " + param + " = Some(Vec[i64].new())")
+        self.check(owned.replace("SOURCE", "move p"), "E0712")
+        self.check(owned.replace("SOURCE", "p"), "E0712")
+
+    def test_guard_false_does_not_move(self):
+        self.check("""
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+fn probe(move p: Option[Item]) -> i64 {
+    match p { Some(move x) if false => drop(move x), _ => {} }
+    return match p { Some(y) => y.id, None => 0 }
+}
+""")

@@ -1931,6 +1931,12 @@ fn callee_return_source_param_mask(hir: TypedHir, e: HirExpr, depth: i64) -> i64
     return fn_body_return_source_param_mask(hir, cfn, depth)
 }
 
+fn match_guard_is_false(hir: TypedHir, guard: ExprId) -> bool {
+    if guard == HIR_NONE || hir_i64(guard) >= hir.exprs.len() { return false }
+    let g = hir.exprs.index_get(hir_i64(guard))
+    return g.kind == HIR_EXPR_BOOL && g.data0 == 0
+}
+
 fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, out: DomainVec[LocalId],
                              mark_temp: bool, follow_wrapper_calls: bool, depth: i64) -> void {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
@@ -2079,7 +2085,8 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
         let mut mi: i64 = 0
         while mi < a_len {
             let body_idx = a_start + mi * 3 + 2
-            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+            if body_idx >= 1 && body_idx < hir.extra_u32.len() &&
+                !match_guard_is_false(hir, hir.extra_u32.index_get(body_idx - 1)) {
                 collect_expr_borrow_roots(hir, bs, hir.extra_u32.index_get(body_idx), out, mark_temp, follow_wrapper_calls, depth + 1)
             }
             mi += 1
@@ -2338,7 +2345,8 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         let mut mi: i64 = 0
         while mi < a_len {
             let body_idx = a_start + mi * 3 + 2
-            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+            if body_idx >= 1 && body_idx < hir.extra_u32.len() &&
+                !match_guard_is_false(hir, hir.extra_u32.index_get(body_idx - 1)) {
                 collect_expr_loan_owners(hir, bs, hir.extra_u32.index_get(body_idx),
                     include_direct_mut_local, follow_wrapper_calls, out, depth + 1)
             }
@@ -5142,7 +5150,7 @@ fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id
 }
 
 fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
-                           borrowed: bool, allow_moves: bool) -> void {
+                           borrowed: bool, allow_moves: bool, owner: LocalId) -> void {
     if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
     let p = hir.pats.index_get(hir_i64(pat_id))
     if p.kind == HIR_PAT_BIND {
@@ -5151,6 +5159,11 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
             if !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), p.type_id) {
                 let read_only = borrowed && !(allow_moves && (p.flags & AST_FLAG_MOVE) != 0)
                 bs.set_borrowed_pat(p.local_id, read_only)
+                // A view produced by a borrowed payload inherits the source's
+                // lifetime. An owning binding must remain a local root.
+                if read_only && owner != HIR_NONE && hir.pool.is_unique(p.type_id) {
+                    bs_add_loan_link(bs, p.local_id, owner)
+                }
                 let mut pm = p
                 pm.data1 = if read_only { HIR_PAT_BIND_BORROWED } else { 0 }
                 let mut pats = hir.pats
@@ -5163,7 +5176,7 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
         let sub_len = builtin.to[i64](p.flags)
         let mut si: i64 = 0
         while si < sub_len {
-            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(hir_i64(p.data1) + si), borrowed, allow_moves)
+            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(hir_i64(p.data1) + si), borrowed, allow_moves, owner)
             si += 1
         }
         return
@@ -5173,7 +5186,7 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
         let len = hir_i64(p.data1)
         let mut i: i64 = 0
         while i < len {
-            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(start + i), borrowed, allow_moves)
+            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(start + i), borrowed, allow_moves, owner)
             i += 1
         }
         return
@@ -5183,7 +5196,7 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
         let pair_cnt = builtin.to[i64](p.flags)
         let mut fi: i64 = 0
         while fi < pair_cnt {
-            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(pstart + fi * 2 + 1), borrowed, allow_moves)
+            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(pstart + fi * 2 + 1), borrowed, allow_moves, owner)
             fi += 1
         }
         return
@@ -6463,7 +6476,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if move_on_success {
                 bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
             }
-            mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee, false)
+            mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee, false, HIR_NONE)
             bs_record_pat_bindings_from_expr(hir, bs, e.data3, e.data0, 0)
         }
         if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len() {
@@ -6549,7 +6562,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs_record_pat_bindings_from_expr(hir, bs, pat_id, e.data0, 0)
                 if guard_e != HIR_NONE {
                     // A failed guard must leave the payload available for later arms.
-                    mark_match_pat_bindings(hir, bs, pat_id, true, false)
+                    mark_match_pat_bindings(hir, bs, pat_id, true, false, HIR_NONE)
                     let guard_entry = clone_own_states(bs.own_states)
                     defer guard_entry.destroy()
                     bs.guard_depth += 1
@@ -6577,9 +6590,10 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 } else if arm_moves {
                     bs = commit_match_moves(hir, bs, e.data0, pat_id)
                 }
-                mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee, pat_moves)
+                mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee, pat_moves,
+                    peel_place_root_local(hir, e.data0))
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
-                if !bs.diverged {
+                if !bs.diverged && !match_guard_is_false(hir, guard_e) {
                     if bs.cur_cfg_block >= 0 {
                         bs.add_cfg_edge(bs.cur_cfg_block, join_blk)
                     }
@@ -7331,7 +7345,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     if move_on_success {
                         bs = borrow_check_expr_mode(hir, bs, st.data0, true, HIR_EFLAG_ARM_MOVE)
                     }
-                    mark_match_pat_bindings(hir, bs, st.data2, !let_owns_scrutinee, false)
+                    mark_match_pat_bindings(hir, bs, st.data2, !let_owns_scrutinee, false, HIR_NONE)
                 }
                 bs = bs_bind_pat_locals_from_expr(hir, bs, st.data2, st.data0)
                 bs_record_pat_bindings_from_expr(hir, bs, st.data2, st.data0, 0)
