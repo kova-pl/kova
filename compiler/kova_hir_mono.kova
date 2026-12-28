@@ -2726,7 +2726,18 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             targs.destroy()
             continue
         }
-        let key = mono_build_key(gen_fid, targs, has_eff, eff_susp_mask)
+        // Only a generated method forwarding to a standard recipe may build
+        // its own receiver. Keep that specialization out of ordinary calls.
+        let mut derive_target = HIR_NONE
+        if caller_fid != HIR_NONE && targs.len() > 0 && (hir.generic_providers.get(hir_i64(gen_fid)) ?? "") == "std.derive" {
+            let caller = hir.funcs.index_get(hir_i64(caller_fid))
+            if caller.is_method && hir_is_synthetic_span(caller.span) && !caller.is_imported &&
+               hir_base_type_def_id(hir, caller.owner_type_id) == hir_base_type_def_id(hir, targs.index_get(0)) {
+                derive_target = targs.index_get(0)
+            }
+        }
+        let suffix = if derive_target != HIR_NONE { "$derive" } else { "" }
+        let key = mono_build_key(gen_fid, targs, has_eff, eff_susp_mask) + suffix
         let mut spec_fid: DefId = HIR_NONE
         if let Some(existing) = mono_cache.get(key) {
             spec_fid = existing
@@ -2845,7 +2856,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 pi += 1
             }
 
-            let spec_name = mono_build_spec_name(hir, orig_f, targs, eff_susp_mask)
+            let spec_name = mono_build_spec_name(hir, orig_f, targs, eff_susp_mask) + suffix
             let provider = if orig_f.is_imported {
                 hir.generic_providers.get(hir_i64(gen_fid)) ?? ""
             } else { hir.module.pkg_name }
@@ -3010,6 +3021,9 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                     let mut templates = hir.meta_templates
                     if let Some(src) = upstream_by_link.get(link) {
                         templates = upstream_hirs.index_get(src >> 32).meta_templates
+                    }
+                    if derive_target != HIR_NONE {
+                        let _ = hir.attributes.insert("#derive_target." + hir_fmt_u32(spec_fid), hir_fmt_u32(derive_target))
                     }
                     let first_site = hir.mono_sites.len()
                     let mo_pkg = hir.module.pkg_name + "$"

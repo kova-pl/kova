@@ -159,3 +159,17 @@ fn read[T](s: State, flag: bool) -> i64 {
             with self.subTest(arm=arm):
                 self.check(prefix + arm + suffix, "E0846", "missing witness")
         self.check(prefix + "_ => 2," + suffix)
+
+    def test_builder_uses_template_package(self):
+        (self.work / "helper.kova").write_text("""package helper
+import std.meta
+pub fn build[T]() -> T {
+    let mut b = meta.builder[T]()
+    return b.finish()
+}
+""")
+        self.check("""package owner
+import helper.{build}
+@open pub struct Token { secret: i64 = 7 }
+fn make() -> Token { return build[Token]() }
+""", "E0212", "@open")
