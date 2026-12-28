@@ -90,6 +90,11 @@ fn bind() {
     for method, action in (("push", 'let _ = rid.__push("other")'), ("pop", "rid.__pop(0)")):
         probe(compiler, root, "manual_" + method, slots.replace("ACTION", action), action, "E0925")
 
+    for label in ("misspelled", "ordinary"):
+        binding = f'with ({label}: "request") {{}}'
+        probe(compiler, root, "unsupported_" + label,
+              'fn bind() { let ordinary = 1\n    ' + binding + '\n}', binding, "E0202")
+
     task = """import std.task.{TaskMgr, TaskScope, deadline}
 import std.time.{Deadline}
 import std.mem.{ArenaMgr, PoolMgr}
