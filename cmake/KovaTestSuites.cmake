@@ -1186,6 +1186,13 @@ set_tests_properties(kova_kov2130_manager_cli PROPERTIES
   ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
   TIMEOUT 180)
 
+add_test(NAME kova_kov2131_policy_boundary
+  COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2131_policy_boundary.py "${_keel_public_exe}"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_kov2131_policy_boundary PROPERTIES
+  ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+  TIMEOUT 180)
+
 add_test(NAME kova_manager_resource_flow
   COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_manager_resource_flow.py "${_keel_public_exe}"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1815,6 +1822,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2130_manager_authorization
         kova_kov2130_manager_cli
         kova_kov2131_policy_transfer
+        kova_kov2131_policy_boundary
         kova_manager_resource_flow
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
