@@ -152,7 +152,7 @@ fn mix_byte(state: u64, byte: u8) -> u64 {
 
 fn mix_word(mut state: u64, mut word: u64) -> u64 {
     for i in 0..8 {
-        state = mix_byte(state, builtin.to[u8](word & 255))
+        state = mix_byte(state, builtin.truncate[u8](word & 255))
         word = word >> 8
     }
     return state
@@ -169,11 +169,11 @@ fn hash_into[T](mut state: u64, val: T) -> u64 {
         comptime if k.type_name == "char" {
             return hash_into[u32](state, builtin.bitcast[u32](val))
         } else comptime if k.is_string {
-            return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_bytes())
+            return mix_bytes(mix_word(state, builtin.lossy_to[u64](val.len())), val.as_bytes())
         } else comptime if meta.kind[T]() == TypeKind.Bytes {
-            return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_slice())
+            return mix_bytes(mix_word(state, builtin.lossy_to[u64](val.len())), val.as_slice())
         } else comptime if meta.kind[T]() == TypeKind.Vec {
-            state = mix_word(state, builtin.to[u64](val.len()))
+            state = mix_word(state, builtin.lossy_to[u64](val.len()))
             for i in 0..val.len() { state = hash_into(state, val.index_get(i)) }
         } else comptime if k.is_optional {
             if let Some(x) = val { return hash_into(mix_byte(state, 1), x) }
@@ -185,7 +185,7 @@ fn hash_into[T](mut state: u64, val: T) -> u64 {
             }
         } else comptime if k.is_enum {
             return meta.match_variant(val, |v, payloads| {
-                let mut acc = mix_word(state, builtin.to[u64](v.index))
+                let mut acc = mix_word(state, builtin.lossy_to[u64](v.index))
                 comptime for p in payloads { acc = hash_into[p.Type](acc, p.value) }
                 acc
             })
@@ -197,13 +197,13 @@ fn hash_into[T](mut state: u64, val: T) -> u64 {
             if val { return mix_byte(state, 1) }
             return mix_byte(state, 0)
         } else comptime if k.type_name == "i128" || k.type_name == "u128" {
-            let low = builtin.to[u64](val)
-            return mix_word(mix_word(state, low), builtin.to[u64](val >> 64))
+            let low = builtin.lossy_to[u64](val)
+            return mix_word(mix_word(state, low), builtin.lossy_to[u64](val >> 64))
         } else comptime if k.is_float {
             if val == 0.0 { return mix_word(state, 0) }
             return mix_word(state, builtin.bitcast[u64](builtin.to[f64](val)))
         } else {
-            return mix_word(state, builtin.to[u64](val))
+            return mix_word(state, builtin.lossy_to[u64](val))
         }
     }
     return state
@@ -259,7 +259,7 @@ fn wide_text[T](val: T) -> String {
     let mut n = val
     let mut text = ""
     while true {
-        let digit = builtin.to[i64](n % 10)
+        let digit = builtin.lossy_to[i64](n % 10)
         let abs_digit = if digit < 0 { -digit } else { digit }
         text = f"{abs_digit}" + text
         n = n / 10
@@ -336,7 +336,7 @@ pub fn derive_display[T](val: T) -> String { return format_value[T](val, false) 
 pub fn derive_default[T]() -> T {
     comptime for k in meta.fields[TypeOf[T]]() {
         comptime if k.type_name == "char" {
-            return builtin.bitcast[char](builtin.to[u32](0))
+            return builtin.bitcast[char](0 as u32)
         } else comptime if k.is_string { return "" }
         else comptime if k.is_bool { return false }
         else comptime if k.is_int { return 0 }
@@ -525,8 +525,8 @@ fn read_wide[T](raw: String, signed: bool) -> Result[T, String] {
         if n > (limit - digit) / 10 { return Err("integer out of range") }
         n = n * 10 + digit
     }
-    if negative && n != 0 { return Ok(builtin.to[T](-builtin.to[i128](n - 1) - 1)) }
-    return Ok(builtin.to[T](n))
+    if negative && n != 0 { return Ok(builtin.lossy_to[T](-builtin.lossy_to[i128](n - 1) - 1)) }
+    return Ok(builtin.lossy_to[T](n))
 }
 
 fn read_json[T](cur: JsonCursor) -> Result[T, String] {
@@ -539,18 +539,18 @@ fn read_json[T](cur: JsonCursor) -> Result[T, String] {
             return Ok(cur.read_bool() catch { return Err("expected bool") })
         } else comptime if k.is_float {
             let number = cur.read_f64() catch { return Err("expected float") }
-            return Ok(builtin.to[T](number))
+            return Ok(builtin.lossy_to[T](number))
         } else comptime if k.is_int {
             comptime if k.type_name == "u128" || k.type_name == "i128" {
                 let raw = cur.read_raw_value() catch { return Err("expected integer") }
                 return read_wide[T](raw, k.type_name == "i128")
             } else comptime if k.type_name == "u64" || k.type_name == "usize" {
                 let number = cur.read_u64() catch { return Err("expected unsigned integer") }
-                return Ok(builtin.to[T](number))
+                return Ok(builtin.lossy_to[T](number))
             } else {
                 let number = cur.read_i64() catch { return Err("expected integer") }
-                let n = builtin.to[T](number)
-                if builtin.to[i64](n) != number { return Err("integer out of range") }
+                let n = builtin.lossy_to[T](number)
+                if builtin.lossy_to[i64](n) != number { return Err("integer out of range") }
                 return Ok(n)
             }
         } else comptime if k.is_result {
@@ -659,7 +659,7 @@ fn check_variant_tags[T]() {
 
 fn put_word(mut out: Vec[u8], mut n: u64) {
     for i in 0..8 {
-        out.push(builtin.to[u8](n & 255))
+        out.push(builtin.truncate[u8](n & 255))
         n = n >> 8
     }
 }
@@ -670,7 +670,7 @@ fn put_data(mut out: Vec[u8], data: []u8) {
 
 fn put_frame[T](mut out: Vec[u8], val: T) {
     let payload = derive_encode_bytes[T](val)
-    put_word(mut out, builtin.to[u64](payload.len()))
+    put_word(mut out, builtin.lossy_to[u64](payload.len()))
     put_data(mut out, payload.as_slice())
 }
 
@@ -699,19 +699,19 @@ pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
             return meta.match_variant(val, |v, payloads| {
                 let mut bytes = Vec[u8].new()
                 let rule = v.attr[codec]() ?? NO_CODEC
-                put_word(mut bytes, builtin.to[u64](rule.tag ?? v.index))
+                put_word(mut bytes, builtin.lossy_to[u64](rule.tag ?? v.index))
                 comptime for p in payloads { put_frame[p.Type](mut bytes, p.value) }
                 bytes
             })
         } else comptime if k.is_struct {
             check_field_tags[T]()
             let policy = meta.attr[T, codec]() ?? NO_CODEC
-            if let Some(prefix) = policy.tag { put_word(mut out, builtin.to[u64](prefix)) }
+            if let Some(prefix) = policy.tag { put_word(mut out, builtin.lossy_to[u64](prefix)) }
             comptime for f in meta.fields[T]() {
                 let rule = f.attr[codec]() ?? NO_CODEC
                 if !rule.skip {
                     let tag = rule.tag ?? (f.index + 1)
-                    put_word(mut out, builtin.to[u64](tag))
+                    put_word(mut out, builtin.lossy_to[u64](tag))
                     put_frame[f.Type](mut out, meta.field_get(val, f))
                 }
             }
@@ -720,9 +720,9 @@ pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
         } else comptime if k.is_float {
             put_word(mut out, builtin.bitcast[u64](builtin.to[f64](val)))
         } else {
-            put_word(mut out, builtin.to[u64](val))
+            put_word(mut out, builtin.lossy_to[u64](val))
             comptime if k.type_name == "u128" || k.type_name == "i128" {
-                put_word(mut out, builtin.to[u64](val >> 64))
+                put_word(mut out, builtin.lossy_to[u64](val >> 64))
             }
         }
     }
@@ -738,8 +738,8 @@ fn get_word(raw: []u8, pos: i64) -> Result[u64, String] {
 
 fn frame_end(raw: []u8, pos: i64) -> Result[i64, String] {
     let size = get_word(raw, pos)?
-    if size > builtin.to[u64](raw.len() - pos - 8) { return Err("truncated payload") }
-    return Ok(pos + 8 + builtin.to[i64](size))
+    if size > builtin.lossy_to[u64](raw.len() - pos - 8) { return Err("truncated payload") }
+    return Ok(pos + 8 + builtin.lossy_to[i64](size))
 }
 
 fn decode_record[T](raw: []u8) -> Result[T, String] {
@@ -747,7 +747,7 @@ fn decode_record[T](raw: []u8) -> Result[T, String] {
     let policy = meta.attr[T, codec]() ?? NO_CODEC
     let mut start: i64 = 0
     if let Some(prefix) = policy.tag {
-        if get_word(raw, 0)? != builtin.to[u64](prefix) { return Err("wrong record tag") }
+        if get_word(raw, 0)? != builtin.lossy_to[u64](prefix) { return Err("wrong record tag") }
         start = 8
     }
     // Nonempty records validate every frame during the field scans below.
@@ -767,7 +767,7 @@ fn decode_record[T](raw: []u8) -> Result[T, String] {
         while pos < raw.len() {
             let key = get_word(raw, pos)?
             pos += 8
-            if !rule.skip && key == builtin.to[u64](tag) {
+            if !rule.skip && key == builtin.lossy_to[u64](tag) {
                 if found >= 0 { return Err("duplicate field " + f.name) }
                 found = pos
             }
@@ -821,7 +821,7 @@ pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
             let tag = get_word(raw, 0)?
             comptime for v in meta.variants[T]() {
                 let rule = v.attr[codec]() ?? NO_CODEC
-                if tag == builtin.to[u64](rule.tag ?? v.index) {
+                if tag == builtin.lossy_to[u64](rule.tag ?? v.index) {
                     let mut pos: i64 = 8
                     let value = meta.construct_variant[T](v, |p| {
                         let end = frame_end(raw, pos)?
@@ -842,14 +842,14 @@ pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
             if raw.len() != 16 { return Err("invalid wide integer") }
             let lo = builtin.to[u128](get_word(raw, 0)?)
             let hi = builtin.to[u128](get_word(raw, 8)?)
-            return Ok(builtin.to[T]((hi << 64) | lo))
+            return Ok(builtin.lossy_to[T]((hi << 64) | lo))
         } else {
             if raw.len() != 8 { return Err("invalid scalar") }
             let n = get_word(raw, 0)?
-            comptime if k.is_float { return Ok(builtin.to[T](builtin.bitcast[f64](n))) }
+            comptime if k.is_float { return Ok(builtin.lossy_to[T](builtin.bitcast[f64](n))) }
             else {
-                let value = builtin.to[T](n)
-                if builtin.to[u64](value) != n { return Err("integer out of range") }
+                let value = builtin.lossy_to[T](n)
+                if builtin.lossy_to[u64](value) != n { return Err("integer out of range") }
                 return Ok(value)
             }
         }

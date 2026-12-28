@@ -1724,6 +1724,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_btree_ord_migration_unit
         kova_kov1794_const_match
         kova_kov2035_numeric_typing
+        kova_kov2036_numeric_conversions
         kova_kov2039_strict_numeric
         kova_kov1796_sync_hof_recursion
         kova_direct_aarch64_macos_e2e
