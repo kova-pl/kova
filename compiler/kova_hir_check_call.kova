@@ -1355,15 +1355,16 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             if tm_idx != HIR_NONE {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
-                if !tm.has_self {
+                let binding = hir.trait_binding(tm_idx, recv_e)
+                if binding.bound_fields.receiver == HIR_NONE {
                     hir.diags.error("E0202", node.span, "trait method `" + mname + "` cannot take a receiver")
                     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
                 }
                 if rrow.kind == HIR_TY_DYN {
                     let mut dyn_uses_self = hir_type_mentions_self(hir, tm.ret_type, 0)
-                    let mut dpi: i64 = if tm.has_self { 1 } else { 0 }
-                    while !dyn_uses_self && dpi < hir_i64(tm.param_len) {
-                        let dpty = hir.params.index_get(hir_i64(tm.param_start) + dpi).type_id
+                    let mut dpi: i64 = 0
+                    while !dyn_uses_self && dpi < hir_i64(binding.remaining_len) {
+                        let dpty = hir.params.index_get(hir_i64(binding.remaining_start) + dpi).type_id
                         if hir_type_mentions_self(hir, dpty, 0) { dyn_uses_self = true }
                         dpi += 1
                     }
@@ -1381,36 +1382,36 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
                 let args_out = DomainVec[u32].with_capacity(a_len + 1)
                 defer args_out.destroy()
-                if tm.has_self { args_out.push(recv_e) }
-                let p_off: i64 = if tm.has_self { 1 } else { 0 }
+                args_out.push(binding.bound_fields.receiver)
                 let label = "trait method `" + mname + "`"
-                let _ = check_call_arity(hir, node.span, label, hir_i64(tm.param_len) - p_off, a_len)
-                if tm.has_self && tm.is_mut_self && !hir.params.index_get(hir_i64(tm.param_start)).is_move {
-                    check_mut_receiver(hir, cur_st, recv_e, mname, node.span)
+                let _ = check_call_arity(hir, node.span, label, hir_i64(binding.remaining_len), a_len)
+                if tm.is_mut_self && !hir.params.index_get(hir_i64(binding.remaining_start) - 1).is_move {
+                    check_mut_receiver(hir, cur_st, binding.bound_fields.receiver, mname, node.span)
                 }
                 let mut tm_cb_susp_mask: u64 = 0
                 let mut tm_cb_susp_names = ""
                 let mut ai: i64 = 0
                 while ai < a_len {
                     let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
-                    let p_idx = p_off + ai
-                    let raw_p_exp = if p_idx < hir_i64(tm.param_len) {
-                        hir.params.index_get(hir_i64(tm.param_start) + p_idx).type_id
+                    let p_idx = args_out.len()
+                    let slot = hir_i64(binding.remaining_start) + ai
+                    let raw_p_exp = if ai < hir_i64(binding.remaining_len) {
+                        hir.params.index_get(slot).type_id
                     } else { HIR_NONE }
                     let p_exp = if rrow.kind == HIR_TY_PARAM && raw_p_exp != HIR_NONE {
                         hir_subst_self_type(hir, hir_subst_type_list(hir, raw_p_exp, bound_args), rty, 0)
                     } else { raw_p_exp }
                     let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                     cur_st = next_st
-                    if p_idx < hir_i64(tm.param_len) {
-                        let _mode = bind_declared_slot(hir, cur_st, ae, ai, hir_i64(tm.param_start) + p_idx, is_mut_arg)
+                    if ai < hir_i64(binding.remaining_len) {
+                        let _mode = bind_declared_slot(hir, cur_st, ae, ai, slot, is_mut_arg)
                         let _ok = check_slot_type(hir, ae, ai, label, p_exp, p_exp)
                     }
                     if p_idx < 64 && (tm.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
                         if expr_may_suspend_as_callback(hir, cur_st, ae) {
                             tm_cb_susp_mask = tm_cb_susp_mask | (1 << builtin.bitcast[u64](p_idx))
-                            if p_idx < hir_i64(tm.param_len) && (hir_i64(tm.param_start) + p_idx) < hir.params.len() {
-                                let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(tm.param_start) + p_idx).name_sym)
+                            if ai < hir_i64(binding.remaining_len) && slot < hir.params.len() {
+                                let spn = hir.pool.sym_text(hir.params.index_get(slot).name_sym)
                                 if !str_eq(spn, "") {
                                     tm_cb_susp_names = if str_eq(tm_cb_susp_names, "") { spn } else { tm_cb_susp_names + ", " + spn }
                                 }
@@ -1439,7 +1440,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     hir_trait_call_has_borrowable_arg(hir, tm_idx, args_out)) {
                     tfl = tfl | HIR_EFLAG_BORROW_LOAN
                 }
-                let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, tfl, tm_ret_ty, node.span, HIR_NONE, as_, hir_u32(args_out.len()), tm_idx)
+                let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, tfl, tm_ret_ty, node.span, HIR_NONE, as_, hir_u32(args_out.len()), binding.target)
                 return (eid, cur_st)
             }
         }

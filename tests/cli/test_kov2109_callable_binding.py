@@ -184,3 +184,10 @@ fn main() {
     g()
 }
 """)
+
+    def test_trait_and_dyn_receiver_slots(self):
+        for signature in ("[T: Edit](e: T)", "(e: dyn Edit)"):
+            source = ("trait Edit { fn set(self, value: i64, mut n: i64) }\n"
+                      "fn apply" + signature + " { let mut n: i64 = 0; e.set(1, mut n) }")
+            self.check(source)
+            self.check(source.replace("1, mut n", "1, n"), "E0203")
