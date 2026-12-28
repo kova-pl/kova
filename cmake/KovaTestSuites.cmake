@@ -1686,6 +1686,21 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+foreach(_gfwa_suite IN ITEMS
+    ownership
+    verify_loop
+    domain_modeling
+    obligations_cache
+    signoff_parity)
+    add_test(NAME cli_final_wave_a_${_gfwa_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v
+            tests/cli/test_final_wave_a_${_gfwa_suite}.py)
+    set_tests_properties(cli_final_wave_a_${_gfwa_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli;PYTHONUTF8=1"
+        TIMEOUT 300)
+endforeach()
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
@@ -1876,6 +1891,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_emit_analysis_closures_and_filter
         kova_fact_wire_find_item
         kova_verify_g1_enum_termination_ghost
+        cli_final_wave_a_ownership
+        cli_final_wave_a_verify_loop
+        cli_final_wave_a_domain_modeling
+        cli_final_wave_a_obligations_cache
+        cli_final_wave_a_signoff_parity
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
