@@ -2176,12 +2176,43 @@ fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out
     }
 }
 
+// A map lookup returns a slice into the receiver, never into the probe key.
+// Track the receiver even when Option wraps the slice and the general
+// method-call heuristic excludes get_mut.
+fn map_lookup_receiver(hir: TypedHir, e: HirExpr) -> ExprId {
+    if e.kind != HIR_EXPR_METHOD_CALL || e.data1 == HIR_NONE || e.data2 != 2 ||
+       e.type_id == HIR_NONE { return HIR_NONE }
+    let result_ty = hir.pool.type_row(e.type_id)
+    if result_ty.kind != HIR_TY_OPT || result_ty.first == HIR_NONE { return HIR_NONE }
+    let kind = hir.pool.type_row(result_ty.first).kind
+    if kind != HIR_TY_SLICE && kind != HIR_TY_SLICE_MUT { return HIR_NONE }
+    let receiver = hir.extra_u32.index_get(hir_i64(e.data1))
+    if receiver == HIR_NONE || hir_i64(receiver) >= hir.exprs.len() { return HIR_NONE }
+    let def = hir_base_type_def_id(hir, hir.exprs.index_get(hir_i64(receiver)).type_id)
+    if def == HIR_NONE || hir_i64(def) >= hir.types.len() { return HIR_NONE }
+    let td = hir.types.index_get(hir_i64(def))
+    let pkg = hir.pool.sym_text(td.pkg_sym)
+    let name = hir.pool.sym_text(td.name_sym)
+    if (pkg == "std.collections" && (name == "HashMap" || name == "Map" || name == "IndexMap")) ||
+       (pkg == "std.collections.btree" && name == "BTreeMap") {
+        let method = hir_resolved_callee_name(hir, e)
+        if hir_str_ends_with(method, ".get") || hir_str_ends_with(method, ".get_mut") ||
+           contains(method, ".get$m$") || contains(method, ".get_mut$m$") { return receiver }
+    }
+    return HIR_NONE
+}
+
 fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                             include_direct_mut_local: bool, follow_wrapper_calls: bool,
                             out: DomainVec[LocalId], depth: i64) -> void {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if !hir_type_may_hold_borrow(hir, e.type_id, 0) { return }
+    let receiver = map_lookup_receiver(hir, e)
+    if receiver != HIR_NONE {
+        collect_expr_borrow_roots(hir, bs, receiver, out, true, follow_wrapper_calls, depth + 1)
+        return
+    }
     if expr_is_slice_borrow_loan(hir, e) {
         collect_expr_borrow_roots(hir, bs, expr_id, out, true, follow_wrapper_calls, depth + 1)
         return

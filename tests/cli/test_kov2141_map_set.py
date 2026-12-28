@@ -68,6 +68,19 @@ class MapSetCapabilities(unittest.TestCase):
                 self.reject(f"let s = {s}[Resource].new()\nlet _ = s.{op}(s)",
                             "E0210", "trait `Clone`")
 
+    def test_lookup_does_not_survive_mutation(self):
+        constructors = [f"{m}[i64, i64].new()" for m in MAPS]
+        constructors.append("Map[i64, i64, XxHash3Builder].new(XxHash3Builder.new())")
+        for ctor in constructors:
+            for method in ("get", "get_mut"):
+                self.reject(f"""
+let mut m = {ctor}
+let _ = m.insert(0, 1)
+let Some(view) = m.{method}(0) else {{ return }}
+let _ = m.insert(1, 2)
+assert(view[0] == 1)
+""", "E0712", "borrowed")
+
     def test_set_keys_have_no_mutable_lookup(self):
         for s in SETS:
             self.reject(f"let mut s = {s}[i64].new()\nlet _ = s.get_mut(0)",
