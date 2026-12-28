@@ -659,6 +659,7 @@ static void test_alignment_and_growth_bounds(void) {
             check(!keel_island_root_fits_budget(INT64_MAX, SIZE_MAX, 4096), "root_fits_budget rejects huge size");
             check(!keel_island_root_fits_budget(INT64_MAX, 0, SIZE_MAX), "root_fits_budget rejects overflowing padding");
             check(!keel_island_root_fits_budget(INT64_MAX, 64, 48), "root_fits_budget rejects non-power-of-two align");
+            check(!keel_island_root_fits_budget(INT64_MAX, 64, 0), "root_fits_budget rejects zero align");
         }
 
         /* Manager remains healthy for subsequent valid allocations. */
@@ -877,6 +878,70 @@ static void test_oversized_cross_page_validation_and_borrows(void) {
           "island cleanup restores checked_out baseline");
 }
 
+typedef struct {
+    uintptr_t chunk;
+    int64_t used_bytes;
+} test_chunk_mark_t;
+
+extern test_chunk_mark_t keel_chunk_mgr_mark(keel_chunk_mgr_t* mgr);
+extern bool keel_chunk_mgr_rewind(keel_chunk_mgr_t* mgr, test_chunk_mark_t saved);
+
+static void test_rewind_reclaims_live_objects(void) {
+    keel_mem_set_obs_mode(KEEL_MEM_OBS_OFF);
+    keel_chunk_pool_reclaim_idle();
+
+    /* Case A: saved.used_bytes == START (mark at empty start of chunk). */
+    {
+        keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(16 * KEEL_CHUNK_SIZE);
+        check(mgr != NULL, "create manager for rewind live_objects START test");
+        const test_chunk_mark_t mark = keel_chunk_mgr_mark(mgr);
+        const int64_t baseline_live = keel_chunk_mgr_stats(mgr).live_objects;
+        check(baseline_live == 0, "fresh manager starts with zero live_objects");
+
+        for (int round = 0; round < 16; ++round) {
+            for (int i = 0; i < 200; ++i) {
+                keel_managed_ref_t ref = keel_chunk_mgr_alloc(mgr, 512);
+                check(ref.ptr != NULL, "cross-chunk allocation succeeds in START rewind loop");
+            }
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live + 200,
+                  "live_objects reflects 200 allocations before START rewind");
+            check(keel_chunk_mgr_rewind(mgr, mark), "START rewind succeeds");
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live,
+                  "START rewind restores exact live_objects baseline across chunks");
+        }
+        keel_chunk_mgr_dispose(mgr);
+    }
+
+    /* Case B: saved.used_bytes > START (mark near end of initial chunk so tail chunks hold loop allocs). */
+    {
+        keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(16 * KEEL_CHUNK_SIZE);
+        check(mgr != NULL, "create manager for rewind live_objects >START test");
+        /* Fill chunk 0 so fewer than 512 bytes remain (START=64, 127*512=65024, used=65088, rem=448). */
+        for (int i = 0; i < 127; ++i) {
+            keel_managed_ref_t ref = keel_chunk_mgr_alloc(mgr, 512);
+            check(ref.ptr != NULL, "seed allocation succeeds before >START mark");
+        }
+        const test_chunk_mark_t mark = keel_chunk_mgr_mark(mgr);
+        const int64_t baseline_live = keel_chunk_mgr_stats(mgr).live_objects;
+        check(baseline_live == 127, "baseline live_objects equals seed allocation count");
+
+        for (int round = 0; round < 16; ++round) {
+            for (int i = 0; i < 200; ++i) {
+                keel_managed_ref_t ref = keel_chunk_mgr_alloc(mgr, 512);
+                check(ref.ptr != NULL, "cross-chunk allocation succeeds in >START rewind loop");
+            }
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live + 200,
+                  "live_objects reflects 200 tail-chunk allocations before >START rewind");
+            check(keel_chunk_mgr_rewind(mgr, mark), ">START rewind succeeds");
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live,
+                  ">START rewind restores exact live_objects baseline without drift");
+        }
+        keel_chunk_mgr_dispose(mgr);
+    }
+
+    keel_chunk_pool_reclaim_idle();
+}
+
 int main(void) {
     test_reclaim_levels();
     test_cancel_and_cleanup();
@@ -885,6 +950,7 @@ int main(void) {
     test_budget();
     test_alignment_and_growth_bounds();
     test_oversized_cross_page_validation_and_borrows();
+    test_rewind_reclaims_live_objects();
 
     const int64_t budget = 192 * KEEL_CHUNK_SIZE;
     keel_chunk_mgr_t* baseline = keel_chunk_mgr_create(budget);
