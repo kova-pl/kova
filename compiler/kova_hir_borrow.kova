@@ -3033,6 +3033,10 @@ fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, ind
     let caller = borrow_body_fn_id(hir, bs)
     let capability = hir_copy_capability_in_fn(hir, caller, loc.type_id)
     if capability == HIR_COPY_PROVEN_COPY { return bs }
+    // The base ABI passes ordinary non-owning values by value. Keep its
+    // borrowed-parameter rules for resolved slots without a drop obligation.
+    if capability != HIR_COPY_UNKNOWN && !hir_type_needs_drop_in_fn(hir, caller, loc.type_id) { return bs }
+    if capability == HIR_COPY_UNKNOWN && borrow_is_trusted_std_fn(hir, caller) { return bs }
     if bs.is_borrowed_param(arg.data0) || bs.is_borrowed_pat(arg.data0) {
         hir.diags.error("E0713", arg.span, "cannot transfer borrowed non-Copy value `" + hir.pool.sym_text(loc.name_sym) + "`")
     }
@@ -4139,6 +4143,10 @@ fn call_arg_access(hir: TypedHir, bs: BorrowState, call: HirExpr, index: i64,
                      call_arg_is_mut_slice(hir, call, index, arg)) {
         return CALL_EXCLUSIVE
     }
+    // A String field is read as an immutable descriptor. Freeze that
+    // descriptor before evaluating a sibling that may update the owner.
+    if !consumes && arg.kind == HIR_EXPR_FIELD && hir.pool.type_row(arg.type_id).kind == HIR_TY_STRING &&
+       !projects_through_view(hir, bs, eid) { return CALL_SHORT_READ }
     if !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), arg.type_id) || is_once_fn_expr(hir, eid) {
         return if consumes { CALL_TRANSFER } else { CALL_SHARED }
     }
@@ -4831,6 +4839,10 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
     defer steps.destroy()
 
     let mut_self = call_receiver_is_mut_self(hir, e)
+    let reserved = DomainVec[LoanedPlace].with_capacity(2)
+    defer reserved.destroy()
+    let reserved_args = DomainVec[i64].with_capacity(2)
+    defer reserved_args.destroy()
     let mut i: i64 = 0
     while i < a_len {
         let ae_id = hir.extra_u32.index_get(a_start + i)
@@ -4839,13 +4851,14 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
             let access = call_arg_access(hir, bs, e, i, ae_id, ae, mut_self)
             // Only earlier arguments have reserved their places. Direct slots
             // are compared below at activation, so scan just nested effects.
-            if loaned.len() > 0 {
+            if reserved.len() > 0 {
                 scan_sibling_arg_expr(hir, bs, e.span, ae_id, access == CALL_TRANSFER, true, i,
-                                      loaned, loaned_args, steps, 0)
+                                      reserved, reserved_args, steps, 0)
             }
             if access == CALL_SHORT_READ {
                 if (e.flags & HIR_EFLAG_BUILTIN) == 0 { mark_copy_snapshot(hir, ae_id, ae, i + 1 < a_len) }
             } else if access == CALL_EXCLUSIVE {
+                let first_loan = loaned.len()
                 let step_start = steps.len()
                 let root = extract_slice_place_path(hir, ae_id, steps)
                 if root != HIR_NONE {
@@ -4860,6 +4873,12 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
                         let _ = steps.pop()
                     }
                     collect_mut_slice_places(hir, ae_id, i, loaned, loaned_args, steps, 0)
+                }
+                if (ae.flags & HIR_EFLAG_DEFERRED_MUT_ARG) == 0 {
+                    for li in first_loan..loaned.len() {
+                        reserved.push(loaned.index_get(li))
+                        reserved_args.push(i)
+                    }
                 }
             } else if access == CALL_TRANSFER {
                 let step_start = steps.len()
