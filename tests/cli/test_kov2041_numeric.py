@@ -90,7 +90,7 @@ class Numeric(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             rows = verify(ROOT / "tests/verify/kov2041_numeric.kova", "--emit-smt2", tmp)
             for name in ("unreachable_rhs", "guarded", "optional", "payload", "same_width", "low_bits",
-                         "early", "fallback"):
+                         "early", "fallback", "measure_or", "measure_and"):
                 self.assertEqual({r["status"] for r in rows if r["function"] == name}, {"proved"}, name)
             bad, = [r for r in rows if r["function"] == "stale_payload"]
             self.assertEqual(bad["status"], "failed")
