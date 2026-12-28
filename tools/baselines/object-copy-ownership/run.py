@@ -383,7 +383,7 @@ fn main() -> i64 {
     let s = shared_owner.as_slice()
     let mut exclusive_owner = Vec[i64].new()
     exclusive_owner.push(20)
-    let m = exclusive_owner.as_mut_slice()
+    let mut m = exclusive_owner.as_mut_slice()
     println(f"{shared(s)} {exclusive(mut m)}")
     return 0
 }

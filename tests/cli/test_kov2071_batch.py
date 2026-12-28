@@ -38,8 +38,10 @@ fn main() -> i64 { return 0 }
 """, encoding="utf8")
         result = invoke(compiler, "check", path)
         errors = result.stdout + result.stderr
-        assert result.returncode == 1 and errors.count("[E0210]") == 4, errors
+        assert result.returncode == 1 and errors.count("[E0210]") == 6, errors
         for method in ("extend_from_slice", "filled", "get", "iter_get"):
+            assert any("Copy" in line and f"`{method}`" in line for line in errors.splitlines()), errors
+        for method in ("extend_from_slice", "filled"):
             assert any("BitwiseCopy" in line and f"`{method}`" in line for line in errors.splitlines()), errors
 
     run = invoke(compiler, "run", "--opt=2", "tests/stage1_conformance/kov2071_batch_test.kova")

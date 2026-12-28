@@ -4154,7 +4154,9 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
         let pkg = hir.pool.sym_text(owner.pkg_sym)
         if owner.kind == HIR_TY_STRUCT && (name == "Vec" || name == "HashMap") &&
            (pkg == "std.collections" || pkg == "std.collections.vec") &&
-           (ae.type_id == HIR_TID_STRING || (hir.module.sdk_origin == HIR_SOURCE_STD &&
+           ae.kind != HIR_EXPR_INDEX &&
+           ((hir.module.sdk_origin != HIR_SOURCE_USER && ae.type_id == HIR_TID_STRING) ||
+            (hir.module.sdk_origin == HIR_SOURCE_STD &&
             !hir.pool.is_unique(ae.type_id) && !hir.pool.is_callable(ae.type_id) &&
             !hir_type_has_explicit_drop(hir, ae.type_id))) { return false }
     }
@@ -4200,7 +4202,7 @@ fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, ind
        (hir.module.sdk_origin == HIR_SOURCE_STD && bs.is_borrowed_param(arg.data0) && (arg.flags & HIR_EFLAG_MOVE) == 0)) { return bs }
     // Match capture analysis: implicit String arguments share immutable data.
     if loc.type_id == HIR_TID_STRING && (arg.flags & HIR_EFLAG_MOVE) == 0 && bs_is_closure_captured(bs, arg.data0) { return bs }
-    if bs.is_borrowed_param(arg.data0) || bs.is_borrowed_pat(arg.data0) {
+    if bs.is_borrowed_param(arg.data0) && !bs.is_borrowed_pat(arg.data0) {
         hir.diags.error("E0713", arg.span, "cannot transfer borrowed non-Copy value `" + hir.pool.sym_text(loc.name_sym) + "`")
     }
     bs.set_own(arg.data0, OWN_MOVED)
@@ -9378,6 +9380,7 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
             let owners = DomainVec[LocalId].with_capacity(4)
             let query = LoanOwnerQuery { owners: owners, destination: lhs_e }
             collect_loan_owners(hir, bs, rhs_e, true, false, query, 0)
+            check_temporary_view_owner(hir, rhs.type_id, owners, st.span)
             if owners.len() > 0 {
                 bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk,
                     expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
@@ -9438,7 +9441,9 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
                 }
             }
             if is_borrow_store {
-                bs_record_escape_links_from_expr(hir, bs, lhs_root, rhs_e)
+                let projected = (lhs.kind == HIR_EXPR_INDEX || lhs.kind == HIR_EXPR_FIELD) &&
+                    hir_type_contains_borrowed_slice(hir, rhs.type_id, 0)
+                record_escape_links(hir, bs, lhs_root, rhs_e, projected, st.span)
             }
             let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
                 binding: hir_i64(lhs_root),
