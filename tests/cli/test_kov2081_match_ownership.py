@@ -149,3 +149,53 @@ fn probe(move item: Item) -> bool {
     }
 }
 """, "E0845")
+
+    def test_copy_requires_proof(self):
+        template = """
+fn probe[T](p: Option[T], fallback: T) -> T {
+    return match p { Some(x) => x, _ => fallback }
+}
+"""
+        self.check(template, "E0713")
+        self.check(template.replace("probe[T]", "probe[T: Copy]"))
+        mixed = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+enum Mixed { Number(i64), Unique(Item) }
+fn take(move m: Mixed) {}
+fn probe(n: i64) -> i64 {
+    let m = Mixed.Number(n)
+    let result = match m {
+        Mixed.Number(move value) => value + value,
+        Mixed.Unique(obj) => obj.id,
+    }
+    take(move m)
+    return result
+}
+"""
+        self.check(mixed)
+        self.check(mixed.replace("return result", "take(move m); return result"), "E0208")
+
+    def test_temporary_payload_view(self):
+        self.check("""
+import std.collections.{Vec}
+fn make() -> Option[Vec[i64]] { return Some(Vec[i64].new()) }
+fn bad() -> []i64 {
+    return match make() { Some(v) => v.as_slice(), _ => [] }
+}
+""", "E0712")
+
+    def test_borrowed_field_and_nested_move(self):
+        template = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+struct Holder { pair: Option[Option[Item]] }
+fn probe(p: Holder) -> i64 {
+    return match SOURCE { Some(Some(BIND)) => x.id, _ => 0 }
+}
+"""
+        self.check(template.replace("SOURCE", "p.pair").replace("BIND", "x"))
+        self.check(template.replace("SOURCE", "move p.pair").replace("BIND", "x"), "E0713")
+        self.check(template.replace("SOURCE", "p.pair").replace("BIND", "move x"), "E0713")
