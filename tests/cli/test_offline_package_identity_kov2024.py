@@ -40,3 +40,19 @@ def test_order_and_aliases(tmp_path, reverse):
         + "\nfn main() -> i64 {\n    let v: first.Token = second.make()\n"
         "    let w: second.Token = v\n    return first.read(w) - second.read(v)\n}\n")
     cli(tmp_path, "check", "main.kova")
+
+
+def assert_origin(work):
+    record = json.loads(cli(work, "query", EXPECTED["symbol"], "--file", "main.kova", "--json"))
+    assert record["reexport_of"] == record["canonical_symbol"] == EXPECTED["canonical_symbol"]
+    assert record["defining_package"] == "identity"
+    assert record["definition"]["col"] > 0
+    assert EXPECTED["definition"].items() <= record["definition"].items()
+    direct = json.loads(cli(work, "query", "identity.Token", "--file", "main.kova", "--json"))
+    assert record["defining_package_id"] == direct["defining_package_id"]
+    return record["defining_package_id"]
+
+
+def test_query_and_diagnostic_origin(tmp_path):
+    stage(tmp_path, "origin_a", "forward_b", "consumer_c")
+    assert assert_origin(tmp_path)
