@@ -129,6 +129,18 @@ fn main() -> i64 {
                    "impl Other for S { fn from(x: bool) -> S { return S {} } }\n"
                    "fn bad() { let _ = S.from(1) }", "E0202", "ambiguous")
 
+    def test_trait_modes_beyond_mask(self):
+        params = "".join(f"p{i}: i64, " for i in range(1, 64))
+        trait = "pub trait Wide { fn apply(self, " + params + "mut n: i64, move s: String) }\n"
+        for remote in (False, True):
+            prefix = ("import api.{Wide}\n" if remote else trait) + (
+                'fn test[T: Wide](x: T) { let mut n: i64 = 0; let s = "s"; x.apply(' + "1, " * 63)
+            for tail, code in [("mut n, s) }", None), ("n, s) }", "E0203"),
+                               ("mut n, s); let _ = s }", "E0208")]:
+                with self.subTest(remote=remote, tail=tail):
+                    self.check(prefix + tail, code, "argument 64" if code == "E0203" else "",
+                               trait if remote else None)
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API
