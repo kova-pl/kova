@@ -39,7 +39,6 @@ import kova_hir_pool.{
     hir_i64, hir_u32,
 }
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
-import kova_query_cache.{query_upstream_packages}
 import kova_query_dag.{DagExecOptions, execute_dag_incremental}
 import kova_query_model.{QueryDb, QueryDbConfig, qdb_i64}
 import kova_query_scan.{
@@ -818,21 +817,9 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         for file in db.files {
             upstream_streams.push(lex_syntax_source(file.content, file.path, 0))
         }
-        // Match the DAG worker's reverse upstream order: global IDs are
-        // positions in this package's hydration table, not the entry table.
-        for pkg in db.pkgs {
-            let entry = db.pkg_hirs.index_get(qdb_i64(pkg.pkg_id))
+        for entry in db.pkg_hirs {
             if !entry.has_hir { continue }
-            let ids = query_upstream_packages(db, pkg.pkg_id)
-            let imports = PkgExports.new("")
-            defer { imports.destroy(); ids.destroy() }
-            let mut idx = ids.len()
-            while idx > 0 {
-                idx -= 1
-                let dep = db.pkg_exports.index_get(qdb_i64(ids.index_get(idx)))
-                if dep.has_exports { imports.merge_from(dep.exports) }
-            }
-            proof_collect(graph, entry.hir, entry.hir.contracts, upstream_streams, imports, loop_owners)
+            proof_collect(graph, entry.hir, entry.hir.contracts, upstream_streams, loop_owners)
         }
     }
 
@@ -945,7 +932,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         }
     }
 
-    proof_collect(graph, hir, contracts, streams, merged_exports, loop_owners)
+    proof_collect(graph, hir, contracts, streams, loop_owners)
     let selected = report.target_functions.len()
     report = verify_run_hir(hir, contracts, graph, file_paths, opts, |path: String, text: String| -> Result[void, String] {
         return driver_tool_write(path, text)
