@@ -65,11 +65,11 @@ class Consumer(unittest.TestCase):
             self.assertEqual(result.returncode, 0, text)
         return text
 
-    def workspace(self, name, transitive=False, unsafe=False):
+    def workspace(self, name, transitive=False, unsafe=False, rule=RULE):
         app = self.root / name
         pkg = app / "rules"
         pkg.mkdir(parents=True)
-        src = RULE.replace("FINDING", "finding-" + name)
+        src = rule.replace("FINDING", "finding-" + name)
         if unsafe:
             src = src.replace("let items =", "let _ = unsafe { 7 }\n    let items =")
         (pkg / "rules.kova").write_text(src)
@@ -93,7 +93,9 @@ class Consumer(unittest.TestCase):
         pin = next(p for p in entries if p["name"] == "rules")
         discovery = self.cli(app, "check", "main.kova", "--format=json")
         rows = json.loads(discovery)["targets"][0]["comptime_checks"]
-        self.assertEqual([(r["id"], r["status"]) for r in rows], [("vendor.audit", "NOT_CHECKED")])
+        self.assertTrue(all(r["status"] == "NOT_CHECKED" for r in rows), rows)
+        rows = [r for r in rows if r["id"] == "vendor.audit"]
+        self.assertEqual(len(rows), 1)
         instance = re.search(r"ki_[0-9a-f]{64}\.rules$", rows[0]["reason"])
         self.assertIsNotNone(instance, rows)
         return app, dict(package=pin["name"], instance=instance.group(),
@@ -124,6 +126,23 @@ class LockedRules(Consumer):
         for header in ("[[ checks . rules ]]", "[checks..rules]", "[checks.rules"):
             config.write_text(original.replace("[checks.rules]", header))
             self.cli(app, "check", "main.kova", error="malformed checks table")
+
+    def test_disabled_entrypoint(self):
+        rule = RULE.replace("let items =", "blocked(ctx)\n    let items =") + """
+@comptime_check(id: "vendor.blocked", on: ["passive"])
+@pure
+@no_io
+pub fn blocked(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("*").len()
+}
+"""
+        app, pin = self.workspace("blocked", rule=rule)
+        self.configure(app, pin)
+        config = app / "kova.toml"
+        line = config.read_text().splitlines()[1]
+        with config.open("a") as out:
+            out.write(line.replace("vendor.audit", "vendor.blocked").replace("required", "disabled") + "\n")
+        self.check(app, "SANDBOX_VIOLATION", "direct call to @comptime_check")
 
     def test_identity_and_policy(self):
         a, first = self.workspace("alpha")

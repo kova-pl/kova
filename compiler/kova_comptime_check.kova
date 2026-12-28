@@ -2593,7 +2593,15 @@ fn cc_push_imported_pkg_fns(
     return found_any
 }
 
-fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id: i64) -> String {
+fn cc_is_checker_entry(mut idx: CcIndex, pkg_id: i64, fn_id: i64) -> bool {
+    for i in 0..idx.checkers.len() {
+        let desc = idx.checkers.index_get(i)
+        if desc.pkg_id == pkg_id && desc.fn_def_id == fn_id { return true }
+    }
+    return false
+}
+
+fn cc_static_sandbox_audit_body(db: QueryDb, mut idx: CcIndex, entry_pkg_id: i64, entry_fn_def_id: i64) -> String {
     if entry_pkg_id < 0 || entry_pkg_id >= db.pkg_hirs.len() { return "" }
     let mut work_pkgs = Vec[i64].new()
     let mut work_fns = Vec[i64].new()
@@ -2691,6 +2699,9 @@ fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id:
                     }
                     if e.data0 != HIR_NONE && cc_i64(e.data0) < hir.funcs.len() {
                         let callee_idx = cc_i64(e.data0)
+                        if cc_is_checker_entry(mut idx, cur_pkg_id, callee_idx) {
+                            return "direct call to @comptime_check entrypoint is forbidden"
+                        }
                         let cf = hir.funcs.index_get(callee_idx)
                         cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(cf.name_sym)))
                         clink = hir.pool.sym_text(cf.link_sym)
@@ -3417,6 +3428,11 @@ fn cc_vm_eval_expr(
         let mut target_fn_id: i64 = -1
         if e.data0 != HIR_NONE && cc_i64(e.data0) < hir.funcs.len() {
             target_fn_id = cc_i64(e.data0)
+            if cc_is_checker_entry(mut idx, vm.checker_pkg_id, target_fn_id) {
+                vm.aborted = true
+                vm.abort_reason = "direct call to @comptime_check entrypoint is forbidden"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
             cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(hir.funcs.index_get(target_fn_id).name_sym)))
         } else if e.data3 != HIR_NONE {
             cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(e.data3)))
@@ -3905,7 +3921,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
         }
 
         if f.body_id != HIR_NONE && cc_i64(f.body_id) < he.hir.bodies.len() {
-            let audit_err = cc_static_sandbox_audit_body(db, desc.pkg_id, desc.fn_def_id)
+            let audit_err = cc_static_sandbox_audit_body(db, mut idx, desc.pkg_id, desc.fn_def_id)
             if audit_err != "" {
                 cc_record_status(mut report, desc.checker_id, "SANDBOX_VIOLATION", audit_err, false)
                 let d = CcDiag {
