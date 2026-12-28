@@ -1168,6 +1168,13 @@ set_tests_properties(kova_http_outbound PROPERTIES
     ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
     TIMEOUT 180)
 
+add_test(NAME kova_kov1969_http_deadline_retry
+    COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/tests/http/kov1969_deadline_retry_budget_test.kova" --opt=0)
+set_tests_properties(kova_kov1969_http_deadline_retry PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_FRONTEND_CACHE=0"
+    TIMEOUT 180)
+
 add_test(NAME kova_m22_zero_kir_build
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_m22_zero_kir_build.py)
 set_tests_properties(kova_m22_zero_kir_build PROPERTIES
@@ -1591,6 +1598,13 @@ set_tests_properties(kova_kov1984_domain_query kova_kov1979_const_parity kova_ko
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_kov1971_first_party_pilot
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1971_first_party_pilot.py)
+set_tests_properties(kova_kov1971_first_party_pilot PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 add_test(NAME kova_workspace_api_index_recipes_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_workspace_api_index_recipes.py)
 set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
@@ -1690,6 +1704,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
         kova_http_outbound
+        kova_kov1969_http_deadline_retry
         kova_m22_zero_kir_build
         kova_herd7_aarch64_env_lock
         kova_ui_nightly_regressions
@@ -1739,6 +1754,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1984_domain_query
         kova_kov1979_const_parity
         kova_kov1979_const_diagnostics
+        kova_kov1971_first_party_pilot
         kova_workspace_api_index_recipes_tests
         kova_substitutability_semantic_diff_tests
         kova_driver_inspect_tests

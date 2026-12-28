@@ -7,8 +7,10 @@ import std.collections.{Deque}
 import std.net
 import std.net.address.{Ipv6Addr}
 import std.tls
+import std.time.{Deadline, Duration}
 import std.fmt
 import std.text
+import std.sync.{Mutex}
 import std.internal.rt
 import types
 import octets
@@ -127,17 +129,26 @@ pub fn format_http_host(host: String, port: u16, is_tls: bool) -> Result[String,
 @unique
 pub struct HttpClientConn {
     socket: HttpSocket,
+    base: Mutex[HttpTimeouts],
     port: u16,
 }
 
 impl HttpClientConn {
     fn open(stream: TcpStream, tls: i64, host: String, port: u16) -> Result[HttpClientConn, HttpErr] {
         let socket = HttpSocket.try_open(stream, tls, host)?
-        return Ok(HttpClientConn { socket: socket, port: port })
+        let base = Mutex[HttpTimeouts].new(HttpTimeouts { read_header_ns: 0, idle_ns: 0 })
+        return Ok(HttpClientConn { socket: socket, base: base, port: port })
     }
 
     pub fn connect(host: String, port: u16) -> Result[HttpClientConn, HttpErr] {
         return HttpClientConn.connect_addr(host, host, port)
+    }
+
+    /// Connect while checking an explicit single-operation total `Deadline` before and after
+    /// dialing. Note: without a runtime ABI change, an in-flight kernel TCP connect/DNS wait
+    /// inside `keel_tcp_connect_addr` is only interruptible by an enclosing `TaskScope`.
+    pub fn connect_with_deadline(host: String, port: u16, deadline: Deadline) -> Result[HttpClientConn, HttpErr] {
+        return HttpClientConn.connect_addr_with_deadline(host, host, port, deadline)
     }
 
     // For IP pinning, pass a vetted numeric address from dns_resolve_all as connect_host.
@@ -147,6 +158,23 @@ impl HttpClientConn {
         let authority = format_http_host(normalized, port, false)?
         let destination = if starts_with(connect_host, "[") { normalize_client_host(connect_host)? } else { connect_host }
         let mut stream = TcpStream.connect(destination, port) catch error { return Err(http_net_error(error)) }
+        return HttpClientConn.open(stream, 0, authority, port)
+    }
+
+    pub fn connect_addr_with_deadline(connect_host: String, host_header: String, port: u16, deadline: Deadline) -> Result[HttpClientConn, HttpErr] {
+        let budget = HttpOperationBudget.until(deadline)
+        let _ = budget.check()?
+        let normalized = normalize_client_host(host_header)?
+        let authority = format_http_host(normalized, port, false)?
+        let destination = if starts_with(connect_host, "[") { normalize_client_host(connect_host)? } else { connect_host }
+        let mut stream = TcpStream.connect(destination, port) catch error {
+            let _ = budget.check()?
+            return Err(http_net_error(error))
+        }
+        let _ = budget.check() catch error {
+            stream.close()
+            return Err(error)
+        }
         return HttpClientConn.open(stream, 0, authority, port)
     }
 
@@ -160,6 +188,10 @@ impl HttpClientConn {
     // host is the TCP destination and the HTTP Host header.
     pub fn connect_tls(host: String, port: u16, config: TlsClientConfig) -> Result[HttpClientConn, HttpErr] {
         return HttpClientConn.connect_tls_addr(host, host, port, config)
+    }
+
+    pub fn connect_tls_with_deadline(host: String, port: u16, config: TlsClientConfig, deadline: Deadline) -> Result[HttpClientConn, HttpErr] {
+        return HttpClientConn.connect_tls_addr_with_deadline(host, host, port, config, deadline)
     }
 
     // For IP pinning, pass a vetted numeric address from dns_resolve_all as connect_host.
@@ -184,21 +216,71 @@ impl HttpClientConn {
         return HttpClientConn.open(stream, tls.runtime_handle(), authority, port)
     }
 
+    pub fn connect_tls_addr_with_deadline(connect_host: String, host_header: String, port: u16, config: TlsClientConfig, deadline: Deadline) -> Result[HttpClientConn, HttpErr] {
+        let budget = HttpOperationBudget.until(deadline)
+        let _ = budget.check()?
+        if port == 0 { return Err(HttpErr.InvalidPort) }
+        let normalized = normalize_client_host(host_header)?
+        let tls_host = if config.hostname == "" { normalized } else { normalize_client_host(config.hostname)? }
+        let authority = format_http_host(normalized, port, true)?
+        let destination = if starts_with(connect_host, "[") { normalize_client_host(connect_host)? } else { connect_host }
+        let mut stream = TcpStream.connect(destination, port) catch error {
+            let _ = budget.check()?
+            return Err(http_net_error(error))
+        }
+        let effective_tls_deadline = budget.tls_deadline(config.deadline_ns) catch error {
+            stream.close()
+            return Err(error)
+        }
+        let tls_config = TlsClientConfig {
+            hostname: tls_host,
+            ca_file: config.ca_file,
+            deadline_ns: effective_tls_deadline,
+        }
+        let tls = TlsStream.connect(stream, tls_config) catch error {
+            stream.close()
+            return Err(http_tls_error(error))
+        }
+        let _ = budget.check() catch error {
+            tls.abort()
+            return Err(error)
+        }
+        return HttpClientConn.open(stream, tls.runtime_handle(), authority, port)
+    }
+
     pub fn set_timeouts(self, timeouts: HttpTimeouts) -> void {
+        self.base.with_lock[void](|mut stored| {
+            stored.read_header_ns = timeouts.read_header_ns
+            stored.idle_ns = timeouts.idle_ns
+        })
         self.socket.set_timeouts(timeouts)
     }
 
-    pub fn with_limits(move self, limits: HttpLimits) -> HttpClientConn {
-        let HttpClientConn { socket: s, port: port } = move self
-        let mut next = s
-        next.limits = limits
-        return HttpClientConn { socket: next, port: port }
+    fn base_timeouts(self) -> HttpTimeouts {
+        return self.base.with_lock[HttpTimeouts](|mut stored| {
+            return HttpTimeouts { read_header_ns: stored.read_header_ns, idle_ns: stored.idle_ns }
+        })
     }
 
-    fn read_response_head(self, method: HttpMethod) -> Result[HttpIncomingResponse, HttpErr] {
+    pub fn with_timeouts(move self, timeouts: HttpTimeouts) -> HttpClientConn {
+        let HttpClientConn { socket: s, base: base, port: port } = move self
+        let next = HttpClientConn { socket: s, base: base, port: port }
+        next.set_timeouts(timeouts)
+        return next
+    }
+
+    pub fn with_limits(move self, limits: HttpLimits) -> HttpClientConn {
+        let HttpClientConn { socket: s, base: base, port: port } = move self
+        let mut next = s
+        next.limits = limits
+        return HttpClientConn { socket: next, base: base, port: port }
+    }
+
+    fn read_response_head_on(socket: HttpSocket, method: HttpMethod) -> Result[HttpIncomingResponse, HttpErr] {
         let mut interim_count: i64 = 0
         while true {
-            let Some(head) = self.socket.receive_head(false)? else { return Err(HttpErr.Incomplete) }
+            socket.prepare_op_wire()?
+            let Some(head) = socket.receive_head(false)? else { return Err(HttpErr.Incomplete) }
             let status = status_from_line(head.line)?
             let length = response_length(status, head.fields)?
             if status >= 200 || status == 101 {
@@ -206,7 +288,7 @@ impl HttpClientConn {
                 let chunked = with_body && head.fields.chunked
                 let close_delimited = with_body && !chunked && length < 0
                 if close_delimited && !head.fields.close_connection { return Err(HttpErr.Incomplete) }
-                let body = HttpBodyReader.open(self.socket, if with_body && length >= 0 { length } else { 0 },
+                let body = HttpBodyReader.open(socket, if with_body && length >= 0 { length } else { 0 },
                     chunked, close_delimited, head.fields.close_connection || status == 101)?
                 let headers = additional_response_headers(head)?
                 return Ok(HttpIncomingResponse {
@@ -220,6 +302,21 @@ impl HttpClientConn {
             }
         }
         return Err(HttpErr.Incomplete)
+    }
+
+    fn read_response_head(self, method: HttpMethod) -> Result[HttpIncomingResponse, HttpErr] {
+        return HttpClientConn.read_response_head_on(self.socket, method)
+    }
+
+    fn receive_on(socket: HttpSocket, method: HttpMethod) -> Result[HttpResponse, HttpErr] {
+        let mut incoming = HttpClientConn.read_response_head_on(socket, method) catch error {
+            socket.disconnect()
+            return Err(error)
+        }
+        let body = incoming.body.collect(None)?
+        return Ok(HttpResponse {
+            status: incoming.status, content_type: incoming.content_type, headers: incoming.headers, body: move body,
+        })
     }
 
     // Call after sending a request and finish the body before reusing the connection.
@@ -282,15 +379,26 @@ impl HttpClientConn {
         return HttpClientConn.prepare_wire(self.socket.limits.body_bytes, method, path, headers, move body, keep_alive)
     }
 
-    fn send_prepared(self, move request: PreparedRequest) -> Result[void, HttpErr] {
-        self.socket.check()?
+    fn send_prepared_on(socket: HttpSocket, move request: PreparedRequest) -> Result[void, HttpErr] {
+        socket.check()?
         if request.chunked {
-            self.socket.send_text(request.head)?
-            let mut writer = self.chunk_writer()
-            writer.write_chunk(request.body.as_slice())?
-            return writer.finish()
+            socket.send_text(request.head)?
+            let mut writer = HttpBodyWriter.open(socket, true, false, 0)
+            writer.write_chunk(request.body.as_slice()) catch error {
+                socket.disconnect()
+                return Err(error)
+            }
+            writer.finish() catch error {
+                socket.disconnect()
+                return Err(error)
+            }
+            return Ok(void)
         }
-        return self.socket.send_spans(request.head, http_bytes_address(request.body.as_slice()), request.body.len())
+        return socket.send_spans(request.head, http_bytes_address(request.body.as_slice()), request.body.len())
+    }
+
+    fn send_prepared(self, move request: PreparedRequest) -> Result[void, HttpErr] {
+        return HttpClientConn.send_prepared_on(self.socket, move request)
     }
 
     fn send_request(self, method: HttpMethod, path: String, headers: String, move body: Bytes,
@@ -322,15 +430,53 @@ impl HttpClientConn {
         return self.prepare_request(method, path, self.request_headers(extra_headers, content_type)?, move bytes, true)
     }
 
-    pub fn execute(self, path: HttpRequestPath, request: HttpOutboundRequest) -> Result[HttpResponse, HttpErr] {
+    fn prepare_outbound(self, path: HttpRequestPath, request: HttpOutboundRequest, keep_alive: bool) -> Result[PreparedRequest, HttpErr] {
         let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
-        let wire = request.prepare(host, path, true, self.socket.limits.body_bytes)?
+        return request.prepare(host, path, keep_alive, self.socket.limits.body_bytes)
+    }
+
+    pub fn execute(self, path: HttpRequestPath, request: HttpOutboundRequest) -> Result[HttpResponse, HttpErr] {
+        let wire = self.prepare_outbound(path, request, true)?
         return self.exchange(request.method, move wire)
+    }
+
+    /// Execute one exchange on this connection under an explicit single-operation total `Deadline`.
+    /// Restores the connection's base per-phase timeouts (configured via `with_timeouts`) on return.
+    pub fn execute_until(self, path: HttpRequestPath, request: HttpOutboundRequest, deadline: Deadline) -> Result[HttpResponse, HttpErr] {
+        let budget = HttpOperationBudget.until(deadline).with_limits(self.socket.limits)
+        return self.execute_with_budget(path, request, budget)
+    }
+
+    /// Convert `timeout` once into an absolute monotonic `Deadline` and execute.
+    pub fn execute_for(self, path: HttpRequestPath, request: HttpOutboundRequest, timeout: Duration) -> Result[HttpResponse, HttpErr] {
+        return self.execute_until(path, request, Deadline.after(timeout))
+    }
+
+    pub fn execute_with_budget(self, path: HttpRequestPath, request: HttpOutboundRequest, budget: HttpOperationBudget) -> Result[HttpResponse, HttpErr] {
+        let _ = budget.check()?
+        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
+        let wire = request.prepare(host, path, true, max_body_bytes())?
+        return self.exchange_budget(request.method, move wire, budget)
     }
 
     fn exchange(self, method: HttpMethod, move request: PreparedRequest) -> Result[HttpResponse, HttpErr] {
         self.send_prepared(move request)?
         return self.receive(method)
+    }
+
+    fn exchange_budget(self, method: HttpMethod, move request: PreparedRequest, budget: HttpOperationBudget) -> Result[HttpResponse, HttpErr] {
+        let _ = budget.check()?
+        let base = self.base_timeouts()
+        let stage = budget.stage_timeouts
+        let effective = HttpTimeouts {
+            read_header_ns: if stage.read_header_ns != 0 { stage.read_header_ns } else { base.read_header_ns },
+            idle_ns: if stage.idle_ns != 0 { stage.idle_ns } else { base.idle_ns },
+        }
+        let scoped = self.socket.with_op_budget(effective, budget.deadline, budget.limits)
+        defer self.socket.restore_base_timeouts(base)
+        let outbound = scoped.with_limits(HttpLimits { body_bytes: max_body_bytes() })
+        HttpClientConn.send_prepared_on(outbound, move request)?
+        return HttpClientConn.receive_on(scoped, method)
     }
 
     pub fn request_with_headers(self, method: HttpMethod, path: String, extra_headers: String,
@@ -385,11 +531,21 @@ impl HttpClientConn {
     pub fn close(self) -> void {
         self.socket.close()
     }
+
+    /// Close the connection with the runtime's graceful TLS shutdown bounded by
+    /// the same absolute deadline that bounds the operation.
+    @no_suspend
+    pub fn close_until(self, deadline: Deadline) -> void {
+        self.socket.set_close_deadline(deadline.as_ns())
+        self.socket.close()
+    }
+
 }
 
 impl Drop for HttpClientConn {
     fn drop(move self) -> void {
         self.socket.close()
+        self.base.destroy()
     }
 }
 
@@ -575,8 +731,62 @@ impl HttpClient {
         return conn.exchange(request.method, move wire)
     }
 
+    fn attempt_url_budget(target: HttpUrl, request: HttpOutboundRequest, budget: HttpOperationBudget) -> Result[HttpResponse, HttpErr] {
+        let _ = budget.check()?
+        let wire = request.prepare_target(target)?
+        if target.secure {
+            let conn = HttpClientConn.connect_tls_with_deadline(target.host, target.port, TlsClientConfig.new(target.host), budget.deadline)?
+                .with_limits(budget.limits)
+                .with_timeouts(budget.stage_timeouts)
+            // One-shot TLS close uses the operation deadline as its graceful
+            // shutdown bound, so a peer that withholds close_notify cannot outlive
+            // the budget. Pooled evictions close outside the state mutex.
+            defer conn.close_until(budget.deadline)
+            return conn.exchange_budget(request.method, move wire, budget)
+        }
+        let conn = HttpClientConn.connect_with_deadline(target.host, target.port, budget.deadline)?
+            .with_limits(budget.limits)
+            .with_timeouts(budget.stage_timeouts)
+        defer conn.close_until(budget.deadline)
+        return conn.exchange_budget(request.method, move wire, budget)
+    }
+
     pub fn execute(url: HttpTargetUrl, request: HttpOutboundRequest) -> Result[HttpResponse, HttpErr] {
         return HttpClient.execute_url(url, request, false, 0)
+    }
+
+    /// Execute one HTTP client operation under an explicit total `Deadline` (no automatic retries).
+    pub fn execute_until(url: HttpTargetUrl, request: HttpOutboundRequest, deadline: Deadline) -> Result[HttpResponse, HttpErr] {
+        return HttpClient.execute_with_budget(url, request, HttpOperationBudget.until(deadline))
+    }
+
+    /// Convert `timeout` once into an absolute monotonic `Deadline` and execute.
+    pub fn execute_for(url: HttpTargetUrl, request: HttpOutboundRequest, timeout: Duration) -> Result[HttpResponse, HttpErr] {
+        return HttpClient.execute_until(url, request, Deadline.after(timeout))
+    }
+
+    /// Execute one HTTP client operation under an explicit `HttpOperationBudget` (total deadline,
+    /// safe-method retry budget, per-phase timeouts, and response body limit).
+    pub fn execute_with_budget(url: HttpTargetUrl, request: HttpOutboundRequest, budget: HttpOperationBudget) -> Result[HttpResponse, HttpErr] {
+        let _ = budget.check()?
+        let target = parse_http_url(url.value)?
+        let mut retries = 0
+        while true {
+            let result = HttpClient.attempt_url_budget(target, request, budget)
+            match move result {
+                Ok(response) => { return Ok(move response) },
+                Err(error) => {
+                    match budget.plan_retry(request.method, retries, error) {
+                        HttpRetryDecision.RetryAfter(delay) => {
+                            budget.retry.pause_budget(delay, budget.deadline)?
+                            retries += 1
+                        },
+                        HttpRetryDecision.Stop(final_error) => { return Err(final_error) },
+                    }
+                },
+            }
+        }
+        return Err(HttpErr.Timeout)
     }
 
     pub fn get_url(url: String) -> Result[HttpResponse, HttpErr] {
@@ -588,6 +798,9 @@ impl HttpClient {
         return HttpClient.execute(HttpTargetUrl { value: url }, request)
     }
 
+    /// Per-phase wire timeout compatibility entry (`read_header_ns = idle_ns = timeout_ns`).
+    /// `idle_ns` resets on read/write progress; use `execute_until` / `execute_for` for a
+    /// non-resetting single-operation total deadline.
     pub fn post_url_with_timeout(url: String, content_type: String, body: String, timeout_ns: u64) -> Result[HttpResponse, HttpErr] {
         let request = HttpOutboundRequest.create(HttpMethod.Post).with_content_type(content_type).with_body(body)
         return HttpClient.execute_url(HttpTargetUrl { value: url }, request, true, timeout_ns)

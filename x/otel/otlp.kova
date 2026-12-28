@@ -12,9 +12,22 @@ package x.otel
 import rt.obs.task_context.{TaskEnvelope64}
 import std.collections.{Vec}
 import std.fmt.{fmt_u64}
-import std.http.{HttpClient}
+import std.http.{
+    HttpClient,
+    header_value,
+    HttpErr,
+    HttpLimits,
+    HttpMethod,
+    HttpOperationBudget,
+    HttpOutboundRequest,
+    HttpTargetUrl,
+}
 import std.json.{JsonBuilder}
-import std.text.{byte_len}
+import std.task.{is_canceled}
+import std.text.{byte_at, byte_len}
+import std.time.{Deadline, Duration, Instant}
+import std.io.{IoErr, Reactor}
+import std.sync.atomic.atomic.{SyncAtomicI64}
 
 /// Granularity classification enforced by the dual-track anti-explosion guard.
 pub enum SpanGranularity {
@@ -47,9 +60,113 @@ pub enum OtlpExportErr {
     BatchFull,
     EmptyBatch,
     TransportFailed,
+    ResponseTooLarge,
+    PayloadTooLarge,
+    ConcurrencyLimitExceeded,
+    RetryLimitExceeded,
+    TimedOut,
+    Canceled,
+    InvalidBounds,
 }
 
-const OTLP_HTTP_TIMEOUT_NS: u64 = 5_000_000_000
+/// Default bounded resource limits for first-party OTLP/HTTP JSON export (KOV-1971 pilot).
+pub const OTLP_DEFAULT_MAX_RESPONSE_BYTES: i64 = 65536
+pub const OTLP_DEFAULT_MAX_QUEUE_SPANS: i64 = 64
+pub const OTLP_DEFAULT_MAX_CONCURRENT_EXPORTS: i64 = 4
+pub const OTLP_DEFAULT_MAX_RETRIES: i64 = 1
+pub const OTLP_DEFAULT_TOTAL_TIMEOUT_MS: i64 = 5000
+
+/// Bounded resource policy for `OtlpBatchExporter` with explicit validated relaxation paths.
+pub struct OtlpExportBounds {
+    pub max_response_bytes: i64,
+    pub max_queue_spans: i64,
+    pub max_concurrent_exports: i64,
+    pub max_retries: i64,
+    pub total_timeout_ms: i64,
+}
+
+impl OtlpExportBounds {
+    pub fn defaults() -> OtlpExportBounds {
+        return OtlpExportBounds {
+            max_response_bytes: OTLP_DEFAULT_MAX_RESPONSE_BYTES,
+            max_queue_spans: OTLP_DEFAULT_MAX_QUEUE_SPANS,
+            max_concurrent_exports: OTLP_DEFAULT_MAX_CONCURRENT_EXPORTS,
+            max_retries: OTLP_DEFAULT_MAX_RETRIES,
+            total_timeout_ms: OTLP_DEFAULT_TOTAL_TIMEOUT_MS,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, OtlpExportErr] {
+        if self.max_response_bytes <= 0 ||
+            self.max_queue_spans <= 0 ||
+            self.max_concurrent_exports <= 0 ||
+            self.max_retries < 0 ||
+            self.total_timeout_ms <= 0 {
+            return Err(OtlpExportErr.InvalidBounds)
+        }
+        return Ok(void)
+    }
+
+    pub fn with_max_response_bytes(self, max_bytes: i64) -> Result[OtlpExportBounds, OtlpExportErr] {
+        let next = OtlpExportBounds {
+            max_response_bytes: max_bytes,
+            max_queue_spans: self.max_queue_spans,
+            max_concurrent_exports: self.max_concurrent_exports,
+            max_retries: self.max_retries,
+            total_timeout_ms: self.total_timeout_ms,
+        }
+        next.validate()?
+        return Ok(next)
+    }
+
+    pub fn with_max_queue_spans(self, max_spans: i64) -> Result[OtlpExportBounds, OtlpExportErr] {
+        let next = OtlpExportBounds {
+            max_response_bytes: self.max_response_bytes,
+            max_queue_spans: max_spans,
+            max_concurrent_exports: self.max_concurrent_exports,
+            max_retries: self.max_retries,
+            total_timeout_ms: self.total_timeout_ms,
+        }
+        next.validate()?
+        return Ok(next)
+    }
+
+    pub fn with_max_concurrent_exports(self, max_inflight: i64) -> Result[OtlpExportBounds, OtlpExportErr] {
+        let next = OtlpExportBounds {
+            max_response_bytes: self.max_response_bytes,
+            max_queue_spans: self.max_queue_spans,
+            max_concurrent_exports: max_inflight,
+            max_retries: self.max_retries,
+            total_timeout_ms: self.total_timeout_ms,
+        }
+        next.validate()?
+        return Ok(next)
+    }
+
+    pub fn with_max_retries(self, max_retries: i64) -> Result[OtlpExportBounds, OtlpExportErr] {
+        let next = OtlpExportBounds {
+            max_response_bytes: self.max_response_bytes,
+            max_queue_spans: self.max_queue_spans,
+            max_concurrent_exports: self.max_concurrent_exports,
+            max_retries: max_retries,
+            total_timeout_ms: self.total_timeout_ms,
+        }
+        next.validate()?
+        return Ok(next)
+    }
+
+    pub fn with_total_timeout_ms(self, timeout_ms: i64) -> Result[OtlpExportBounds, OtlpExportErr] {
+        let next = OtlpExportBounds {
+            max_response_bytes: self.max_response_bytes,
+            max_queue_spans: self.max_queue_spans,
+            max_concurrent_exports: self.max_concurrent_exports,
+            max_retries: self.max_retries,
+            total_timeout_ms: timeout_ms,
+        }
+        next.validate()?
+        return Ok(next)
+    }
+}
 
 pub struct OtlpAttribute {
     pub key: String,
@@ -195,10 +312,62 @@ pub struct OtlpBatchExporter {
     pub service_version: String,
     pub deployment_env: String,
     pub max_batch_size: i64,
+    pub bounds: OtlpExportBounds,
+    gate: OtlpConcurrencyGate,
+    pub inflight_exports: i64,
     pub dropped_fine_grained: i64,
     pub dropped_overflow: i64,
+    pub rejected_concurrency: i64,
+    pub rejected_response_too_large: i64,
+    pub retry_attempts: i64,
     pub exported_spans: i64,
     pending: Vec[OtlpSpan],
+}
+
+/// Cross-exporter admission gate. The atomic cell is retained by all exporter
+/// clones, so real concurrent exports share one fixed process/queue limit.
+pub struct OtlpConcurrencyGate {
+    inflight: SyncAtomicI64,
+    limit: i64,
+}
+
+impl OtlpConcurrencyGate {
+    fn create(limit: i64) -> OtlpConcurrencyGate {
+        return OtlpConcurrencyGate { inflight: SyncAtomicI64.new(0), limit: limit }
+    }
+
+    fn try_begin(self) -> Result[void, OtlpExportErr] {
+        while true {
+            let current = self.inflight.load(.Acquire) catch { return Err(OtlpExportErr.ConcurrencyLimitExceeded) }
+            if current >= self.limit { return Err(OtlpExportErr.ConcurrencyLimitExceeded) }
+            let (_, changed) = self.inflight.compare_exchange(current, current + 1, .AcqRel, .Acquire) catch {
+                return Err(OtlpExportErr.ConcurrencyLimitExceeded)
+            }
+            if changed { return Ok(void) }
+        }
+    }
+
+    pub fn end(self) -> void {
+        while true {
+            let current = self.inflight.load(.Acquire) catch { return }
+            if current <= 0 { return }
+            let (_, changed) = self.inflight.compare_exchange(current, current - 1, .AcqRel, .Acquire) catch { return }
+            if changed { return }
+        }
+    }
+
+    fn snapshot(self) -> i64 {
+        return self.inflight.load(.Acquire) catch { 0 }
+    }
+
+    pub fn share(self) -> OtlpConcurrencyGate {
+        return OtlpConcurrencyGate { inflight: self.inflight.retain(), limit: self.limit }
+    }
+
+    /// Start a flush from this gate without cloning the whole exporter.
+    pub fn begin(self) -> Result[void, OtlpExportErr] {
+        return self.try_begin()
+    }
 }
 
 impl OtlpBatchExporter {
@@ -208,21 +377,131 @@ impl OtlpBatchExporter {
         deployment_env: String,
         max_batch_size: i64,
     ) -> OtlpBatchExporter {
-        let cap = if max_batch_size > 0 { max_batch_size } else { 64 }
+        let cap = if max_batch_size > 0 { max_batch_size } else { OTLP_DEFAULT_MAX_QUEUE_SPANS }
+        let defaults = OtlpExportBounds.defaults()
+        let bounds = OtlpExportBounds {
+            max_response_bytes: defaults.max_response_bytes,
+            max_queue_spans: cap,
+            max_concurrent_exports: defaults.max_concurrent_exports,
+            max_retries: defaults.max_retries,
+            total_timeout_ms: defaults.total_timeout_ms,
+        }
+        let gate = OtlpConcurrencyGate.create(bounds.max_concurrent_exports)
         return OtlpBatchExporter {
             service_name: service_name,
             service_version: service_version,
             deployment_env: deployment_env,
             max_batch_size: cap,
+            bounds: bounds,
+            gate: gate,
+            inflight_exports: 0,
             dropped_fine_grained: 0,
             dropped_overflow: 0,
+            rejected_concurrency: 0,
+            rejected_response_too_large: 0,
+            retry_attempts: 0,
             exported_spans: 0,
             pending: Vec[OtlpSpan].new(),
         }
     }
 
+    /// Construct an exporter with explicit validated `OtlpExportBounds`
+    /// (response body cap, queue cap, concurrency cap, retry cap, and total timeout).
+    pub fn with_bounds(
+        service_name: String,
+        service_version: String,
+        deployment_env: String,
+        bounds: OtlpExportBounds,
+    ) -> Result[OtlpBatchExporter, OtlpExportErr] {
+        bounds.validate()?
+        let gate = OtlpConcurrencyGate.create(bounds.max_concurrent_exports)
+        return Ok(OtlpBatchExporter {
+            service_name: service_name,
+            service_version: service_version,
+            deployment_env: deployment_env,
+            max_batch_size: bounds.max_queue_spans,
+            bounds: bounds,
+            gate: gate,
+            inflight_exports: 0,
+            dropped_fine_grained: 0,
+            dropped_overflow: 0,
+            rejected_concurrency: 0,
+            rejected_response_too_large: 0,
+            retry_attempts: 0,
+            exported_spans: 0,
+            pending: Vec[OtlpSpan].new(),
+        })
+    }
+
     pub fn pending_len(self) -> i64 {
         return self.pending.len()
+    }
+
+    /// Return a retained handle to this exporter's shared concurrency gate.
+    pub fn shared_gate(self) -> OtlpConcurrencyGate {
+        return self.gate.share()
+    }
+
+    /// Install a retained shared concurrency gate (for exporters that must
+    /// enforce one process/queue-wide OTLP concurrency budget).
+    pub fn with_shared_gate(move self, move gate: OtlpConcurrencyGate) -> OtlpBatchExporter {
+        let OtlpBatchExporter {
+            service_name: service_name,
+            service_version: service_version,
+            deployment_env: deployment_env,
+            max_batch_size: max_batch_size,
+            bounds: bounds,
+            inflight_exports: inflight_exports,
+            dropped_fine_grained: dropped_fine_grained,
+            dropped_overflow: dropped_overflow,
+            rejected_concurrency: rejected_concurrency,
+            rejected_response_too_large: rejected_response_too_large,
+            retry_attempts: retry_attempts,
+            exported_spans: exported_spans,
+            pending: move pending,
+            ..
+        } = move self
+        let shared_bounds = OtlpExportBounds {
+            max_response_bytes: bounds.max_response_bytes,
+            max_queue_spans: bounds.max_queue_spans,
+            max_concurrent_exports: gate.limit,
+            max_retries: bounds.max_retries,
+            total_timeout_ms: bounds.total_timeout_ms,
+        }
+        return OtlpBatchExporter {
+            service_name: service_name,
+            service_version: service_version,
+            deployment_env: deployment_env,
+            max_batch_size: max_batch_size,
+            bounds: shared_bounds,
+            gate: gate,
+            inflight_exports: inflight_exports,
+            dropped_fine_grained: dropped_fine_grained,
+            dropped_overflow: dropped_overflow,
+            rejected_concurrency: rejected_concurrency,
+            rejected_response_too_large: rejected_response_too_large,
+            retry_attempts: retry_attempts,
+            exported_spans: exported_spans,
+            pending: move pending,
+        }
+    }
+
+    /// Acquire one in-flight export slot bounded by `bounds.max_concurrent_exports`.
+    pub fn try_begin_export(mut self) -> Result[void, OtlpExportErr] {
+        self.gate.try_begin() catch error {
+            self.rejected_concurrency += 1
+            return Err(error)
+        }
+        self.inflight_exports += 1
+        return Ok(void)
+    }
+
+    /// Release one previously acquired in-flight export slot.
+    pub fn end_export(mut self) -> void {
+        if self.inflight_exports > 0 {
+            self.inflight_exports -= 1
+            self.gate.end()
+        }
     }
 
     /// Record a coarse-grained span into the bounded batch.
@@ -240,7 +519,12 @@ impl OtlpBatchExporter {
         if span.span_id == 0 {
             return Err(OtlpExportErr.InvalidSpanId)
         }
-        if self.pending.len() >= self.max_batch_size {
+        let queue_cap = if self.max_batch_size > 0 && self.max_batch_size < self.bounds.max_queue_spans {
+            self.max_batch_size
+        } else {
+            self.bounds.max_queue_spans
+        }
+        if self.pending.len() >= queue_cap {
             self.dropped_overflow += 1
             return Err(OtlpExportErr.BatchFull)
         }
@@ -279,7 +563,7 @@ impl OtlpBatchExporter {
         let count = self.pending.len()
         let mut i = 0
         while i < count {
-            encode_single_span(b, self.pending.index_get(i))
+            encode_single_span(b, self.pending.iter_get(i))
             i += 1
         }
 
@@ -303,19 +587,151 @@ impl OtlpBatchExporter {
     }
 
     /// Flush the current batch over OTLP/HTTP JSON to an endpoint URL (e.g.
-    /// `http://127.0.0.1:4318/v1/traces`). Returns the HTTP status code on success.
+    /// `http://127.0.0.1:4318/v1/traces`) under the exporter's `bounds`.
+    /// Enforces response body cap, concurrency cap, bounded at-least-once retries
+    /// (429/502/503/504 and transient transport errors), and single-operation total timeout.
     @io
     pub fn flush_http_url(mut self, endpoint_url: String) -> Result[i64, OtlpExportErr] {
-        let payload = self.encode_batch_json()?
-        let resp = HttpClient.post_url_with_timeout(endpoint_url, "application/json", payload,
-            OTLP_HTTP_TIMEOUT_NS) catch {
-            return Err(OtlpExportErr.TransportFailed)
-        }
-        if resp.status < 200 || resp.status >= 300 {
-            return Err(OtlpExportErr.TransportFailed)
-        }
-        self.exported_spans += self.pending.len()
-        self.pending.clear()
-        return Ok(resp.status)
+        let deadline = Deadline.after(Duration.from_ms(self.bounds.total_timeout_ms))
+        return self.flush_http_until(endpoint_url, deadline)
     }
+
+    /// Flush the current batch over OTLP/HTTP JSON bounded by an explicit total `Deadline`.
+    @io
+    pub fn flush_http_until(mut self, endpoint_url: String, deadline: Deadline) -> Result[i64, OtlpExportErr] {
+        let payload = self.encode_batch_json()?
+        if builtin.to[i64](byte_len(payload)) > HttpLimits.defaults().body_bytes {
+            return Err(OtlpExportErr.PayloadTooLarge)
+        }
+        self.try_begin_export()?
+        defer self.end_export()
+
+        let request = HttpOutboundRequest.create(HttpMethod.Post)
+            .with_content_type("application/json")
+            .with_body(payload)
+        let budget = HttpOperationBudget.until(deadline)
+            .with_limits(HttpLimits { body_bytes: self.bounds.max_response_bytes })
+
+        let mut retries: i64 = 0
+        while true {
+            if is_canceled() { return Err(OtlpExportErr.Canceled) }
+            if deadline.expired() { return Err(OtlpExportErr.TimedOut) }
+            let result = HttpClient.execute_with_budget(HttpTargetUrl { value: endpoint_url }, request, budget)
+            match move result {
+                Ok(resp) => {
+                    if resp.body.len() > self.bounds.max_response_bytes {
+                        self.rejected_response_too_large += 1
+                        return Err(OtlpExportErr.ResponseTooLarge)
+                    }
+                    if resp.status >= 200 && resp.status < 300 {
+                        self.exported_spans += self.pending.len()
+                        self.pending.clear()
+                        return Ok(resp.status)
+                    }
+                    let retryable = resp.status == 429 || resp.status == 502 || resp.status == 503 || resp.status == 504
+                    if !retryable {
+                        return Err(OtlpExportErr.TransportFailed)
+                    }
+                    if retries >= self.bounds.max_retries {
+                        return Err(OtlpExportErr.RetryLimitExceeded)
+                    }
+                    let wait = otlp_retry_after_ns(resp.headers) ?? otlp_backoff_ns(retries)
+                    if !otlp_retry_fits(deadline, wait) { return Err(OtlpExportErr.TimedOut) }
+                    otlp_sleep_ns(wait)?
+                    retries += 1
+                    self.retry_attempts += 1
+                },
+                Err(HttpErr.MessageTooLarge) => {
+                    self.rejected_response_too_large += 1
+                    return Err(OtlpExportErr.ResponseTooLarge)
+                },
+                Err(HttpErr.Timeout) => {
+                    return Err(OtlpExportErr.TimedOut)
+                },
+                Err(HttpErr.Canceled) => {
+                    return Err(OtlpExportErr.Canceled)
+                },
+                Err(HttpErr.Network(_)) => {
+                    if retries >= self.bounds.max_retries {
+                        return Err(OtlpExportErr.RetryLimitExceeded)
+                    }
+                    let wait = otlp_backoff_ns(retries)
+                    if !otlp_retry_fits(deadline, wait) { return Err(OtlpExportErr.TimedOut) }
+                    otlp_sleep_ns(wait)?
+                    retries += 1
+                    self.retry_attempts += 1
+                },
+                Err(HttpErr.Incomplete) => {
+                    if retries >= self.bounds.max_retries {
+                        return Err(OtlpExportErr.RetryLimitExceeded)
+                    }
+                    let wait = otlp_backoff_ns(retries)
+                    if !otlp_retry_fits(deadline, wait) { return Err(OtlpExportErr.TimedOut) }
+                    otlp_sleep_ns(wait)?
+                    retries += 1
+                    self.retry_attempts += 1
+                },
+                Err(_) => {
+                    return Err(OtlpExportErr.TransportFailed)
+                },
+            }
+        }
+        return Err(OtlpExportErr.RetryLimitExceeded)
+    }
+}
+
+fn otlp_backoff_ns(retry_index: i64) -> i64 {
+    let base = 25000000
+    let mut delay = base
+    let mut i = 0
+    while i < retry_index && delay < 1000000000 {
+        delay *= 2
+        i += 1
+    }
+    return if delay > 1000000000 { 1000000000 } else { delay }
+}
+
+fn otlp_retry_after_ns(headers: String) -> Option[i64] {
+    let Some(raw) = header_value(headers, "Retry-After") else { return None }
+    if byte_len(raw) == 0 { return None }
+    let Some(secs) = otlp_decimal_i64(raw) else { return None }
+    if secs > 9223372036 { return Some(9223372036854775807) }
+    return Some(secs * 1000000000)
+}
+
+fn otlp_decimal_i64(raw: String) -> Option[i64] {
+    let mut index: i64 = 0
+    let mut value: i64 = 0
+    let len = byte_len(raw)
+    while index < len {
+        let ch = byte_at(raw, index)
+        if ch < 48 || ch > 57 { return None }
+        let digit = builtin.to[i64](ch - 48)
+        if value > 922337203685477580 { return None }
+        value = value * 10 + digit
+        index += 1
+    }
+    return Some(value)
+}
+
+fn otlp_retry_fits(deadline: Deadline, wait_ns: i64) -> bool {
+    if wait_ns <= 0 { return !deadline.expired() }
+    let now = Instant.now().as_ns()
+    let dl = deadline.as_ns()
+    if dl == 0 { return true }
+    return now < dl && wait_ns < dl - now
+}
+
+fn otlp_sleep_ns(wait_ns: i64) -> Result[void, OtlpExportErr] {
+    if wait_ns <= 0 { return Ok(void) }
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    reactor.sleep(Duration.from_ns(wait_ns)) catch error {
+        return Err(match error {
+            IoErr.Canceled => OtlpExportErr.Canceled,
+            IoErr.TimedOut => OtlpExportErr.TimedOut,
+            _ => OtlpExportErr.TransportFailed,
+        })
+    }
+    return Ok(void)
 }
