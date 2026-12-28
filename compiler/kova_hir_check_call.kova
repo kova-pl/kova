@@ -2802,6 +2802,17 @@ pub fn resolve_comparison_target(hir: TypedHir, ctx: HirResolveContext, caller: 
     return (fid, false)
 }
 
+pub fn ct_getter(hir: TypedHir, ctx: HirResolveContext, f: HirFunc) -> u32 {
+    let name = hir.pool.sym_text(f.name_sym)
+    let prefix = "__kova_const_"
+    if !f.is_imported && str_starts_with(name, prefix) {
+        if let Some(id) = ctx.global_by_name.get(str_slice(name, str_len(prefix), str_len(name))) {
+            if hir.globals.index_get(hir_i64(id)).is_const { return id }
+        }
+    }
+    return HIR_NONE
+}
+
 // Use ordinary let bindings so borrow checking, effect inference and PIR
 // all see the same owner. Each cleanup is armed after its initializer.
 fn comparison_temp(hir: TypedHir, value: ExprId, stmts: DomainVec[u32]) -> ExprId {
@@ -2884,15 +2895,26 @@ pub fn bind_comparison(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
     }
     // Keep the const evaluator's binary representation. Decide before
     // allocating a call: const validation scans even unreachable HIR rows.
-    if fid != HIR_NONE && (hir.pool.is_numeric(ty) || row.kind == HIR_TY_CHAR ||
-                          (!ordered && (row.kind == HIR_TY_BOOL || row.kind == HIR_TY_STRING))) {
-        let compile_time = st.descriptors.len() > 0 || st.template_pkg.is_some() ||
-            st.fn_def_id == HIR_NONE || (hir_i64(st.fn_def_id) < hir.funcs.len() &&
-            (hir.funcs.index_get(hir_i64(st.fn_def_id)).is_const_fn || hir.funcs.index_get(hir_i64(st.fn_def_id)).is_comptime))
+    if fid != HIR_NONE {
+        let mut compile_time = st.descriptors.len() > 0 || st.template_pkg.is_some() || st.fn_def_id == HIR_NONE
+        let mut getter = false
+        if hir_i64(st.fn_def_id) < hir.funcs.len() {
+            let caller = hir.funcs.index_get(hir_i64(st.fn_def_id))
+            getter = ct_getter(hir, ctx, caller) != HIR_NONE
+            compile_time = compile_time || getter || caller.is_const_fn || caller.is_comptime
+        }
         let f = hir.funcs.index_get(hir_i64(fid))
-        if compile_time && f.is_imported && !f.is_generic && !f.is_extern &&
+        let scalar = hir.pool.is_numeric(ty) || row.kind == HIR_TY_CHAR ||
+                     (!ordered && (row.kind == HIR_TY_BOOL || row.kind == HIR_TY_STRING))
+        if compile_time && scalar && f.is_imported && !f.is_generic && !f.is_extern &&
            hir.pool.sym_text(f.link_sym) == hir_mangle_fn_link("std.cmp", hir.pool.canonical_type_key(ty) + "." + method, false, true, false) {
             return HIR_NONE
+        }
+        // Synthetic getters allow runtime-backed constants and skip const fn
+        // purity checks. Do not defer a non-const operator to runtime.
+        if getter && !f.is_const_fn && !f.is_comptime {
+            hir.diags.error("E0202", span, "const initializer cannot call non-const " + capability + "." + method)
+            return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
         }
     }
     let stmts = DomainVec[u32].with_capacity(0)
