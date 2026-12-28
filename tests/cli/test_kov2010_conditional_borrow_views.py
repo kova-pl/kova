@@ -1,0 +1,144 @@
+"""Exercise conditional read-only view provenance through the public compiler."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova"))
+LIB = """\
+pub struct View { pub bytes: []u8 }
+pub fn choose(a: View, b: View, flag: bool) -> View {
+    let x = a
+    let y = b
+    if flag { return x }
+    return y
+}
+pub fn select_view(a: View, b: View, flag: bool) -> View {
+    return if flag { a } else { b }
+}
+pub fn rebind(a: View, b: View, flag: bool) -> View {
+    let mut result = a
+    if flag { result = a } else { result = b }
+    return result
+}
+pub fn tail(a: View, b: View, flag: bool) -> View {
+    if flag { a } else { b }
+}
+pub fn forward(a: View, b: View, flag: bool) -> View {
+    return choose(b, a, flag)
+}
+"""
+SETUP = """\
+    let mut left: [2]u8 = [1, 2]
+    let mut right: [2]u8 = [3, 4]
+    let a = View { bytes: left[..] }
+    let b = View { bytes: right[..] }
+"""
+READ = "return v.bytes[0]"
+
+
+class ConditionalViews(unittest.TestCase):
+    def check(self, body, reject=False, *, extra="", remote=False, reason=None, args="flag: bool"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (root / "mod.kova").write_text('Mod { name: "view_test", paths: ["src"] }\n')
+            definitions = LIB
+            if remote:
+                (src / "views").mkdir()
+                (src / "views/views.kova").write_text("package views\n" + LIB)
+                definitions = "import views.{View, choose, select_view, rebind, tail, forward}\n"
+            main = src / "main.kova"
+            main.write_text(
+                f"package main\n{definitions}\n{extra}\nfn probe({args}) -> u8 {{\n"
+                f"{SETUP}{body}\n}}\nfn main() -> i64 {{ return 0 }}\n"
+            )
+            result = subprocess.run(
+                [str(KOVA), "check", str(main)], cwd=root, text=True, capture_output=True,
+                timeout=90, env={**os.environ, "KOVA_SOURCE_ROOT": str(ROOT),
+                                 "KOVA_STD_DIR": str(ROOT / "std"), "KOVA_NO_CACHE": "1"},
+            )
+            log = result.stdout + result.stderr
+            if reject:
+                self.assertGreater(result.returncode, 0, log)
+                self.assertIn("E0712", log)
+                if reason:
+                    self.assertIn(reason, log)
+            else:
+                self.assertEqual(result.returncode, 0, log)
+
+    def test_selection(self):
+        for remote in (False, True):
+            for callee in ("choose", "select_view", "rebind", "tail", "forward"):
+                for flag in ("true", "false", "flag"):
+                    for owner in ("left", "right"):
+                        with self.subTest(remote=remote, callee=callee, flag=flag, owner=owner):
+                            selected_left = (flag == "true") != (callee == "forward")
+                            reject = flag == "flag" or selected_left == (owner == "left")
+                            self.check(f"let v = {callee}(a, b, {flag})\n{owner}[0] = 9\n{READ}",
+                                       reject, remote=remote)
+
+    def test_live_ranges(self):
+        self.check(f"let v = choose(a, b, flag)\n{READ}")
+        self.check(f"let v = choose(a, a, flag)\nright[0] = 9\n{READ}")
+        self.check(f"let v = choose(a, a, flag)\nif flag {{ left[0] = 9 }}\n{READ}", True)
+        self.check("let v = choose(a, b, flag)\nlet x = v.bytes[0]\nleft[0] = 9\nreturn x")
+        self.check("let mut v = a\nv = choose(a, b, false)\nleft[0] = 9\nreturn v.bytes[0]")
+        for owner in ("left", "right"):
+            self.check(f"let x = choose(a, b, flag)\nlet v = x\n{owner}[0] = 9\n{READ}", True)
+            self.check(f"let v = Box {{ view: choose(a, b, flag) }}\n{owner}[0] = 9\nreturn v.view.bytes[0]",
+                       True, extra="struct Box { view: View }")
+
+    def test_branch_evidence(self):
+        self.check("if flag { let v = choose(a, b, flag)\nright[0] = 9\nreturn v.bytes[0] }\nreturn 0")
+        before = "let x = choose(a, b, flag)\nlet v = x\n"
+        self.check(before + "if flag { right[0] = 9 } else { left[0] = 9 }\n" + READ)
+        self.check(before + "if flag { left[0] = 9 }\n" + READ, True)
+        self.check(before + "if other { right[0] = 9 }\n" + READ, True, args="flag: bool, other: bool")
+        self.check("let mut f = flag\nlet v = choose(a, b, f)\nf = true\nif f { right[0] = 9 }\n" + READ, True)
+        self.check("if flag { let _ = a }\nlet v = choose(a, b, flag)\nright[0] = 9\n" + READ, True)
+
+    def test_escape(self):
+        for origin in ("p[..]", "local[..]"):
+            self.check("return 0", True, extra=f"""
+fn bad(a: View, p: [2]u8, flag: bool) -> View {{
+    let local: [2]u8 = [3, 4]
+    return if flag {{ a }} else {{ View {{ bytes: {origin} }} }}
+}}""")
+
+        for result, reject in (("if flag { return v }\nreturn a", False), ("return v", True)):
+            self.check("return 0", reject, extra=f"""
+fn project(a: View, flag: bool) -> View {{
+    let local: [2]u8 = [3, 4]
+    let v = choose(a, View {{ bytes: local[..] }}, flag)
+    {result}
+}}""")
+
+    def test_initializer_exit(self):
+        self.check("let v = nested(a, b, flag)\nright[0] = 9\n" + READ, True,
+                   extra="""fn nested(a: View, b: View, flag: bool) -> View {
+    let unused = if flag { return b } else { a }
+    return a
+}""")
+
+    def test_opaque(self):
+        self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
+                   extra="""fn recur(a: View, b: View, flag: bool) -> View {
+    if flag { return a }
+    return recur(b, a, true)
+}""")
+        self.check("let v = picker.pick(a, b, true)\nright[0] = 9\n" + READ, True,
+                   reason="dynamic dispatch", args="flag: bool, picker: dyn Picker",
+                   extra="trait Picker { fn pick(self, a: View, b: View, flag: bool) -> View }")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        KOVA = Path(sys.argv.pop(1)).resolve()
+    unittest.main()
