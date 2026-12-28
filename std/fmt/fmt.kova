@@ -165,14 +165,67 @@ pub fn fmt_debug_str(s: String) -> String {
 }
 
 extern "C" fn keel_json_format_f64(value: f64, output: i64) -> String
+@pure
+@no_suspend
+extern "C" fn keel_json_decimal_point() -> String
 
 /// Round-trip binary64 formatting using the runtime's decimal converter.
 pub fn fmt_f64(value: f64) -> String {
-    // Sign, seventeen digits, decimal point, exponent and terminator.
-    let mut scratch: [32]u8 = [0; 32]
-    let bytes = scratch[0..32]
-    let address = unsafe { builtin.addr(bytes.as_ptr()) }
-    return unsafe { keel_json_format_f64(value, builtin.lossy_to[i64](address)) } + ""
+    let raw = builtin.bitcast[u64](value)
+    let bits = raw & 0x7fffffffffffffff
+    if bits > 0x7ff0000000000000 { return "nan" }
+    if bits == 0x7ff0000000000000 {
+        return if (raw >> 63) != 0 { "-inf" } else { "inf" }
+    }
+    let decimal = unsafe { keel_json_decimal_point() }
+    if decimal == "." {
+        // Sign, seventeen digits, decimal point, exponent and terminator.
+        let mut scratch: [32]u8 = [0; 32]
+        let bytes = scratch[0..32]
+        let address = unsafe { builtin.addr(bytes.as_ptr()) }
+        return unsafe { keel_json_format_f64(value, builtin.lossy_to[i64](address)) } + ""
+    }
+    let decimal_size = unsafe { keel_str_byte_len(decimal) }
+    assert_msg(decimal_size > 0, "cannot read decimal point")
+    let mut stack_buf: [64]u8 = [0; 64]
+    let mut heap_scratch: i64 = 0
+    let address = if decimal_size <= 16 {
+        unsafe { builtin.lossy_to[i64](builtin.addr(stack_buf[0..64].as_mut_ptr())) }
+    } else {
+        heap_scratch = unsafe { keel_buf_new() }
+        assert_msg(heap_scratch != 0, "cannot allocate float format scratch space")
+        unsafe {
+            keel_buf_push_str(heap_scratch, decimal)
+            keel_buf_push_str(heap_scratch, "                                ")
+            keel_buf_data_address(heap_scratch)
+        }
+    }
+    defer {
+        if heap_scratch != 0 {
+            unsafe { keel_buf_free(heap_scratch) }
+        }
+    }
+    let formatted = unsafe { keel_json_format_f64(value, address) }
+    let formatted_len = unsafe { keel_str_byte_len(formatted) }
+    let out = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(out) } }
+    let mut pos: i64 = 0
+    while pos < formatted_len {
+        let ch = unsafe { keel_str_byte_at(formatted, pos) }
+        if (ch >= 48 && ch <= 57) || ch == 43 || ch == 45 || ch == 101 || ch == 69 {
+            unsafe { keel_buf_push_byte(out, ch) }
+            pos += 1
+        } else {
+            pos += decimal_size
+            if pos < formatted_len {
+                let next_ch = unsafe { keel_str_byte_at(formatted, pos) }
+                if next_ch >= 48 && next_ch <= 57 {
+                    unsafe { keel_buf_push_byte(out, 46) }
+                }
+            }
+        }
+    }
+    return fmt_writer_snapshot(out)
 }
 
 @pure
