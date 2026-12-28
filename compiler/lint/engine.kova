@@ -2,10 +2,12 @@ package kova_stage1
 
 import doc_tags.{doc_tags_analyze_file, doc_tags_collect_pkg_symbols}
 import driver_cli
+import driver_query_calls
+import kova_query_graph.{QueryDb}
 import driver_check
 import driver_tool_inputs
 import host_platform
-import kova_query_scan.{scan_list_dir_names}
+import kova_query_scan.{scan_list_dir_names, scan_normalize_path}
 import runtime_abi
 import session_config.{compile_session_config_from_env}
 import lint.model
@@ -573,6 +575,33 @@ fn driver_lint_relative(path: String, root: String) -> String {
     if root != "" && starts_with(path, root + "/") { return str_slice(path, str_len(root) + 1, str_len(path)) }
     let cwd = hps_real(".")
     if starts_with(path, cwd + "/") { return str_slice(path, str_len(cwd) + 1, str_len(path)) }; return path
+}
+
+fn driver_lint_calls(items: DriverFindingIndex, path: String, source: String, tokens: DomainVec[DriverLintToken]) {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let slots = DomainVec[CallSlot].new()
+    defer slots.destroy()
+    let target = scan_normalize_path(hps_real(path))
+    let _fid = load_call_slots(db, path, unsafe { keel_rt_host_executable() }, |file: String| {
+        if file == target { return Ok(source) }
+        return driver_tool_read(file)
+    }, slots) catch { return }
+    for i in 0..slots.len() {
+        let risk = call_risk(slots, i, source)
+        if risk == "" { continue }
+        let s = slots.index_get(i)
+        let mut lo = 0
+        let mut hi = tokens.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if tokens.index_get(mid).offset < s.start { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < tokens.len() && tokens.index_get(lo).offset == s.start {
+            driver_lint_emit(items, path, source, "W1109", s.callee + " #" + i64_text(s.slot) +
+                " " + s.name + call_advice(risk), tokens.index_get(lo))
+        }
+    }
 }
 
 fn driver_lint_emit(items: DriverFindingIndex, file: String, source: String, code: String, message: String, token: DriverLintToken) {
@@ -1706,6 +1735,9 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
                         DriverLintFileTask.Check(check) => {
                             stage_mem_mark(trace, "lint_file_check")
                             driver_lint_progressive(check, path, loaded, tokens, symbols, findings)
+                            if driver_lint_rule_active("W1109", policy) {
+                                driver_lint_calls(findings, path, loaded, tokens)
+                            }
                         },
                     }
                     for i in first..items.len() { orders.push((work.order, i - first)) }

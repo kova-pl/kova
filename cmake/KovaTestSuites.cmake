@@ -1791,6 +1791,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_effects_hof_trait_ffi_xpkg
         kova_kov2091_positional_calls
         kova_kov2091_positional_calls_cli
+        kova_kov2093_call_roles
         kova_kov2109_callable_evaluation
         kova_kov2109_callable_permissions
         kova_kov1994_scoped_cb_contract

@@ -4,6 +4,7 @@
 package kova_stage1
 
 import driver_fmt
+import driver_query_calls
 import driver_lsp_query
 import driver_lsp_query_nav
 import fmt_layout
@@ -755,7 +756,7 @@ fn lsp_workspace_symbols(query_arena: ArenaMgr, engine: LspQueryEngine,
     return "[" + lsp_join_vec(items, ",") + "]"
 }
 
-fn lsp_inlay_hints(snap: LspQuerySnapshot, path: String, source: String, params: String) -> String {
+fn lsp_inlay_hints(engine: LspQueryEngine, snap: LspQuerySnapshot, path: String, source: String, params: String) -> String {
     let start = lsp_item_offset(source, params, "range.start")
     let end = lsp_item_offset(source, params, "range.end")
     if start < 0 || end < start { return "[]" }
@@ -770,6 +771,29 @@ fn lsp_inlay_hints(snap: LspQuerySnapshot, path: String, source: String, params:
         if next >= byte_len(source) || byte_at(source, next) != 61 { continue }
         output.push("{\"position\":" + lsp_position_json(lsp_line_index_position(line_idx, source, at)) +
             ",\"label\":" + lsp_quote(": " + sym.ty) + ",\"kind\":1}")
+    }
+    // The snapshot already warmed this file. Keep projection and rendering
+    // in request scratch, with no retained references in the persistent engine.
+    if lsp_item_text(params, "kovaParameterHints") != "off" {
+        if let Some(fid) = engine.db.file_by_path.get(path) {
+            let idx = qdb_i64(fid)
+            let pid = engine.file_metas.index_get(idx).pkg_id
+            let cached = engine.file_streams.index_get(idx)
+            if cached.has_stream && qdb_i64(pid) < engine.db.pkg_hirs.len() {
+                let slots = DomainVec[CallSlot].new()
+                defer slots.destroy()
+                query_call_slots(engine.db, pid, fid, cached.stream, slots)
+                for i in 0..slots.len() {
+                    let s = slots.index_get(i)
+                    if s.start < start || s.start >= end { continue }
+                    let label = "#" + fmt_i64(s.slot) + " " + s.name
+                    let detail = call_slot_text(s) + call_advice(call_risk(slots, i, source))
+                    output.push("{\"position\":" + lsp_position_json(lsp_line_index_position(line_idx, source, s.start)) +
+                        ",\"label\":" + lsp_quote(label) + ",\"kind\":2,\"paddingRight\":true,\"tooltip\":" +
+                        lsp_quote(detail) + "}")
+                }
+            }
+        }
     }
     return "[" + lsp_join_vec(output, ",") + "]"
 }
@@ -1015,7 +1039,7 @@ fn lsp_semantic_dispatch_engine(query_arena: ArenaMgr, engine: LspQueryEngine, m
     defer snap.destroy()
     if method == "textDocument/documentSymbol" { return Ok(lsp_outline_from_snapshot(snap, path, source)) }
     if method == "textDocument/codeAction" { return Ok("[]") }
-    if method == "textDocument/inlayHint" { return Ok(lsp_inlay_hints(snap, path, source, params)) }
+    if method == "textDocument/inlayHint" { return Ok(lsp_inlay_hints(engine, snap, path, source, params)) }
     if method == "textDocument/semanticTokens/full" { return Ok(lsp_semantic_tokens(snap, path, source)) }
 
     let at = lsp_item_offset(source, params, "position")

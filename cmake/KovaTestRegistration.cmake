@@ -536,6 +536,13 @@ set_tests_properties(kova_kov2091_positional_calls_cli PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
 
+add_test(NAME kova_kov2093_call_roles
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2093_call_roles)
+set_tests_properties(kova_kov2093_call_roles PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 foreach(_fixture IN ITEMS
     rt_atomic_nosuspend
     rt_atomic_adapters
