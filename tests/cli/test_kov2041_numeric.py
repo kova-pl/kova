@@ -91,7 +91,7 @@ class Numeric(unittest.TestCase):
             rows = verify(ROOT / "tests/verify/kov2041_numeric.kova", "--emit-smt2", tmp)
             for name in ("unreachable_rhs", "guarded", "optional", "payload", "same_width", "low_bits",
                          "early", "fallback", "measure_or", "measure_and",
-                         "wrap_add", "wrap_sub", "wrap_mul"):
+                         "wrap_add", "wrap_sub", "wrap_mul", "contract_none", "contract_safe"):
                 self.assertEqual({r["status"] for r in rows if r["function"] == name}, {"proved"}, name)
             bad, = [r for r in rows if r["function"] == "stale_payload"]
             self.assertEqual(bad["status"], "failed")
@@ -99,7 +99,8 @@ class Numeric(unittest.TestCase):
                                 ("div_trap", "div_by_zero"), ("after_trap", "narrow"),
                                 ("guarded_narrow", None), ("live_narrow", "narrow"),
                                 ("and_safe", None), ("or_safe", None),
-                                ("and_bad", "narrow"), ("or_bad", "narrow")):
+                                ("and_bad", "narrow"), ("or_bad", "narrow"),
+                                ("contract_bad", "wd_narrow")):
                 goals = [r for r in rows if r["function"] == fn]
                 self.assertTrue(goals, fn)
                 self.assertEqual([r["goal"] for r in goals if r["status"] != "proved"],
