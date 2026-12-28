@@ -229,6 +229,23 @@ class TestConsumerMatrix(ClosureCase):
                 p.replay(True)
                 p.write("api.kova", src.replace('(true, "A")', '(x == x, "A")'))
                 p.replay()
+    def test_loop_contract_statement_owner(self):
+        # The loop follows one let, so its statement ID can alias
+        # the second function. Only the enclosing function depends on it.
+        loop = ("@requires(n >= 0 && n <= 10)\n@ensures(result == n)\n"
+                "fn counter(n: i64) -> i64 {\n    let mut i: i64 = 0\n"
+                "    @loop_invariant(i >= 0 && i <= n)\n"
+                "    while i < n { i += 1 }\n    return i\n}\n")
+        for selected in (False, True):
+            with self.subTest(selected=selected):
+                src = ("package api\n" + loop + "fn spare() {}\n"
+                       "@ensures(result)\nfn identity() -> bool { return true }\n")
+                src = src.replace("counter" if selected else "identity", "checked")
+                p = self.project(src)
+                p.baseline()
+                p.write("api.kova", src.replace("i >= 0", "0 <= i"))
+                p.replay(not selected)
+
     def test_runtime_profile(self):
         p = self.project()
         p.baseline()

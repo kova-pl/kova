@@ -507,7 +507,7 @@ fn verify_walk_hir_block(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTok
 
 fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                   file_paths: DomainVec[String], hir: TypedHir,
-                                  ctx: HirResolveContext, loop_contracts: DomainVec[HirContract],
+                                  ctx: HirResolveContext, loop_contracts: DomainVec[HirContract], loop_owners: DomainMap[i64, u32],
                                   errors: DomainVec[String]) -> void {
     let while_map = DomainMap[i64, u32].with_capacity(8)
     defer while_map.drop()
@@ -549,10 +549,16 @@ fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[
             }
             pi += 1
         }
+        let first_contract = loop_contracts.len()
         let done_st = verify_walk_hir_block(
             asts, streams, file_paths, hir, ctx, st, body.root_block, while_map, loop_contracts, errors, 0,
         )
         done_st.destroy()
+        // Loop contracts retain statement IDs for SMT lookup.
+        for i in first_contract..loop_contracts.len() {
+            let stmt = loop_contracts.index_get(i).owner_id
+            let _ = loop_owners.insert(hir_i64(stmt), f.def_id)
+        }
     }
 }
 
@@ -590,6 +596,8 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
     report.target_files.push(norm)
+    let loop_owners = DomainMap[i64, u32].new()
+    defer loop_owners.destroy()
     let graph = SemanticGraph.new()
     defer graph.destroy()
 
@@ -823,7 +831,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 let dep = db.pkg_exports.index_get(qdb_i64(ids.index_get(idx)))
                 if dep.has_exports { imports.merge_from(dep.exports) }
             }
-            proof_collect(graph, entry.hir, entry.hir.contracts, upstream_streams, imports)
+            proof_collect(graph, entry.hir, entry.hir.contracts, upstream_streams, imports, loop_owners)
         }
     }
 
@@ -883,7 +891,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     defer loop_contracts.destroy()
     let contract_errors = DomainVec[String].with_capacity(4)
     defer contract_errors.destroy()
-    verify_extract_loop_invariants(asts, streams, file_paths, hir, ctx, loop_contracts, contract_errors)
+    verify_extract_loop_invariants(asts, streams, file_paths, hir, ctx, loop_contracts, loop_owners, contract_errors)
     ctx.destroy()
 
     hir = hir_run_borrow_pass_for_target(hir, target)
@@ -936,7 +944,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         }
     }
 
-    proof_collect(graph, hir, contracts, streams, merged_exports)
+    proof_collect(graph, hir, contracts, streams, merged_exports, loop_owners)
     let selected = report.target_functions.len()
     report = verify_run_hir(hir, contracts, graph, file_paths, opts, |path: String, text: String| -> Result[void, String] {
         return driver_tool_write(path, text)
