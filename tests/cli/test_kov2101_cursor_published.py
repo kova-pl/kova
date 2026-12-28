@@ -94,6 +94,24 @@ fn main() -> i64 {
         self.assertEqual(proof[:7], ["cursor_api", "Cursor.next", [3], 2, 0, "header.payload", 15])
         self.check(self.row("    return row.header.payload.len()"))
 
+    def test_private_storage(self):
+        path = self.client / "cursor_api.bmeta"
+        raw = path.read_text()
+        doc = json.loads(raw)
+        self.assertNotIn("private_bytes", doc["declarations"])
+        src = self.source("""    let Some(row) = c.opaque() else { return 1 }
+    c.reset()
+    let _ = row.read_byte()
+    return 0""").replace("import cursor_wrap.{payload}", "")
+        self.check(src.replace("    c.reset()", ""))
+        self.check(src, "E0712")
+        try:
+            doc["declarations"] = doc["declarations"].replace("__kova_borrowed_storage: []u8,", "")
+            path.write_text(json.dumps(doc))
+            self.check(src, "KFCT0003")
+        finally:
+            path.write_text(raw)
+
     def test_published_wrapper(self):
         proof = self.projection("cursor_wrap", "payload")
         self.assertEqual(proof[:7], ["cursor_api", "Cursor.next_result", [3, 1], 2, 0, "header.payload", 15])
