@@ -1,0 +1,48 @@
+package provider
+import std.mem.{MemManager, MemPolicy, PolicyMgr, PoolMgr}
+
+struct Gate { limit: i64 }
+impl MemPolicy for Gate {
+    pub fn admit(self, size: i64, align: i64) -> bool { return size <= self.limit }
+    pub fn record(self, size: i64, align: i64, success: bool) -> void {}
+}
+
+@unique
+struct Lease { home: PoolMgr, address: i64 }
+impl Drop for Lease {
+    fn drop(move self) {
+        assert_eq(unsafe { self.home.free_slot(self.address) }, true)
+    }
+}
+
+@inline(always)
+fn forward[T](lease: Lease, callback: fn(T) -> i64, value: T) -> i64 {
+    assert_eq(lease.home.live_slots(), 1)
+    return callback(value)
+}
+fn allocate(manager: dyn MemManager) -> i64 { return manager.alloc_bytes(8, 8) }
+fn scope(home: PoolMgr, value: i64) -> i64 {
+    let manager = PolicyMgr.new(home, Gate { limit: 8 })
+    let addr = allocate(manager)
+    assert_eq(addr != 0, true)
+    let lease = Lease { home: home, address: addr }
+    let offset = home.live_slots()
+    let result = forward[i64](lease, |x: i64| { return x + offset }, value)
+    assert_eq(home.live_slots(), 1)
+    return result
+}
+pub fn safe(value: i64) -> i64 {
+    let home = PoolMgr.create(16, 2)
+    let other = PoolMgr.create(16, 2)
+    let keep = allocate(other)
+    assert_eq(keep != 0, true)
+    let result = scope(home, value)
+    assert_eq(home.live_slots(), 0)
+    assert_eq(other.live_slots(), 1)
+    unsafe {
+        assert_eq(other.free_slot(keep), true)
+        other.destroy()
+        home.destroy()
+    }
+    return result
+}

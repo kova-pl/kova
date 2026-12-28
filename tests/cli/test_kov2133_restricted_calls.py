@@ -1,0 +1,176 @@
+"""Cross-check checked and built CBPIR. Only execute the known safe fixtures."""
+import copy
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+FIX = ROOT / "tests/fixtures/manager_flow/restricted"
+KOVA = Path(sys.argv[1]).resolve() if __name__ == "__main__" else None
+ENV = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+           KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std"),
+           KOVA_CLEANUP_VERIFY="1", KOVA_NO_CACHE="1")
+DENIED = (
+    """import std.mem.{MemPolicy}
+struct Wrong {}
+impl MemPolicy for Wrong {
+    pub fn admit(self, size: i64, align: i64) -> bool { return true }
+    pub fn record(self, size: i64, align: i64, success: i64) -> void {}
+}""",
+    "import std.mem.{MemManager}\nfn bad(m: dyn MemManager) { m.reset() }",
+    "import std.mem as mem\ntype Alias = mem.PoolMgr\nfn bad(m: Alias) { m.destroy() }",
+    "import std.mem.{custom_mem_alloc}\nfn bad() { unsafe { let f = custom_mem_alloc } }",
+    "fn bad(x: MaybeUninit[i64]) -> i64 { return unsafe { x.assume_init() } }",
+    "fn bad[T](s: []T) -> *const T { return s.as_ptr() }\n"
+    "fn use_slot(s: []MaybeUninit[i64]) { let _ = bad[MaybeUninit[i64]](s) }",
+)
+
+
+def invoke(root, *args, error=None):
+    proc = subprocess.run(args, cwd=root, env=ENV, timeout=150, text=True, capture_output=True)
+    log = proc.stdout + proc.stderr
+    ok = proc.returncode == 0 if error is None else proc.returncode > 0 and error in log
+    if not ok:
+        raise AssertionError((root.name, args, error, proc.returncode, log[-3000:]))
+    return proc.stdout
+
+
+def parity(root, backend, opt, *libs):
+    flags = [f"--backend={backend}", f"--opt={opt}"]
+    exe = root / "client.exe"
+    exe.unlink(missing_ok=True)
+    invoke(root, KOVA, "check", "main.kova", *flags, "--emit-cbpir=check.cb")
+    invoke(root, KOVA, "build", "main.kova", *flags, "--emit-cbpir=build.cb", *libs, "-o", exe)
+    a, b = [(root / name).read_bytes() for name in ("check.cb", "build.cb")]
+    if not a.startswith(b"CBPR") or a != b:
+        pos = next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
+        raise AssertionError((root.name, flags, libs, "first CBPIR mismatch", pos,
+                              a[pos:pos+24].hex(), b[pos:pos+24].hex()))
+    assert invoke(root, exe).strip() == "42"
+    return a
+
+
+def publish(root, name, backend, opt):
+    src = root / (name + ".kova")
+    raw = invoke(root, KOVA, "check", src, "--emit-bmeta")
+    summary = json.loads(raw)["summary"]
+    [fn] = summary["fns"]
+    row = fn["restricted_call"]
+    assert row["instance"] == summary["package_instance"]
+    assert row["callback"] == "unknown" and row["cleanup"] == "original_domain"
+    assert row["projection_v5"] == [name, fn["name"], [0], 0, None, None, None, None,
+                                    None, None, None, 159]
+    assert "Lease" not in raw and "Gate" not in raw
+    invoke(root, KOVA, "build", src, "--emit-obj", f"--backend={backend}", f"--opt={opt}",
+           f"--emit-cbpir={name}.cb", "-o", name + ".o")
+    ir = (root / (name + ".cb")).read_bytes()
+    assert row["target"].encode() in ir
+    if name == "provider":
+        assert b"Lease.drop" in ir and b"PoolMgr.free_slot" in ir
+    src.unlink()
+    (root / (name + ".bmeta")).write_text(raw)
+    return row
+
+
+def reject(root, reason, backend):
+    exe = root / "illegal.exe"
+    for mode in ("check", "build"):
+        flags = ["-o", exe] if mode == "build" else []
+        invoke(root, KOVA, mode, "main.kova", f"--backend={backend}", *flags, error=reason)
+        assert not exe.exists()
+
+
+def corrupt(root, backend):
+    path = root / "provider.bmeta"
+    raw = path.read_text()
+    original = json.loads(raw)
+    path.write_text(json.dumps({"schema_version": 1, "declarations": original["declarations"]}))
+    reject(root, "rebuild", backend)
+    docs = [original]
+    for key, value in (("target", "other"), ("instance", "0" * 64), ("callback", "zero_cost"),
+                       ("cleanup", "early_release"), ("entry", "direct"), ("missing", None),
+                       ("movable", True), ("migratable", True), (6, 0), (8, 0), (10, 0)):
+        doc = copy.deepcopy(original)
+        fn = doc["summary"]["fns"][0]
+        if key == "missing":
+            del fn["restricted_call"]
+        elif isinstance(key, int):
+            fn["restricted_call"]["projection_v5"][key] = value
+        else:
+            fn["restricted_call"][key] = value
+        docs.append(doc)
+    # Recompute the envelope using Kova's own BLAKE3 so each negative
+    # reaches the independent consumer contract check. No candidate is run.
+    helper = root / "digest"
+    helper.mkdir()
+    (helper / "mod.kova").write_text(
+        'Mod { name: "digest", paths: ["."], allow_experimental: ["std.crypto"] }\n')
+    body = ['package digest', 'import std.crypto.{blake3_hex}', 'fn main() -> i64 {']
+    for doc in docs:
+        summary = json.dumps(doc["summary"], sort_keys=True, separators=(",", ":"))
+        body.append('println(blake3_hex("kova.public.v1\\n" + blake3_hex(' +
+                    json.dumps(doc["declarations"]) + ') + "\\n" + ' + json.dumps(summary) + '))')
+    (helper / "main.kova").write_text("\n".join(body + ["return 0", "}"]))
+    hashes = invoke(helper, KOVA, "run", "--opt=0", "main.kova").splitlines()
+    assert len(hashes) == len(docs) and hashes[0] == original["digest"]
+    for doc, digest in zip(docs[1:], hashes[1:]):
+        doc["digest"] = digest
+        path.write_text(json.dumps(doc))
+        reject(root, "restricted call contract mismatch", backend)
+    path.write_text(raw)
+
+
+def exercise(root, backend, opt):
+    shutil.copytree(FIX, root)
+    sync = ROOT / "tests/stage1_conformance/kov2133_function_value_test.kova"
+    invoke(root, KOVA, "build", sync, f"--backend={backend}", f"--opt={opt}", "-o", "sync.exe")
+    invoke(root, root / "sync.exe")
+    parity(root, backend, opt)
+    provider = publish(root, "provider", backend, opt)
+    link = "--link-lib=provider.o"
+    mixed = parity(root, backend, opt, link)
+    assert provider["entry"] == "resumable" and (provider["target"] + "$sl_init").encode() in mixed
+    relay = publish(root, "relay", backend, opt)
+    client = parity(root, backend, opt, "--link-lib=relay.o", link)
+    assert relay["target"].encode() in client
+    if opt == 0:
+        corrupt(root, backend)
+        # A different valid producer has identical declarations but different code.
+        other = root / "other"
+        other.mkdir()
+        (other / "provider.kova").write_text((FIX / "provider.kova").read_text().replace(
+            "return x + offset", "return x + offset + 1"))
+        publish(other, "provider", backend, opt)
+        invoke(root, KOVA, "build", "main.kova", f"--backend={backend}", "--link-lib=relay.o",
+               "--link-lib=other/provider.o", "-o", "wrong.exe", error=provider["target"])
+        assert not (root / "wrong.exe").exists()
+        shutil.copy(other / "provider.bmeta", root)
+        reject(root, "identity mismatch", backend)
+
+
+def main():
+    cases = [("llvm", 0), ("llvm", 2)]
+    if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):
+        cases.append(("direct-strict", 0))
+    with tempfile.TemporaryDirectory(prefix="kov2133-") as tmp:
+        for backend, opt in cases:
+            root = Path(tmp).resolve() / (backend + str(opt))
+            print(root.name, flush=True)
+            exercise(root, backend, opt)
+            if opt == 0:
+                probe = root / "negative"
+                probe.mkdir()
+                for source in DENIED:
+                    (probe / "main.kova").write_text("package main\n" + source +
+                                                     "\nfn main() -> i64 { return 0 }\n")
+                    reject(probe, "E0223", backend)
+
+
+if __name__ == "__main__":
+    main()
