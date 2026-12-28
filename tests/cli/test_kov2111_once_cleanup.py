@@ -215,3 +215,8 @@ fn main() {
     ignore(move job)
 }
 """, "E0709", "capture `d`")
+
+    def test_linear_closure_exits(self):
+        for body in ("if d.id == 15 { return }; d.settle()", "println(d.id)"):
+            self.reject(DEBT + "    let job: once fn() = move || { " + body +
+                        " }\n    job()\n}\n", "E0709", "resource `d`")
