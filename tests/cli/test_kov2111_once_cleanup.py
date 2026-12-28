@@ -1,0 +1,204 @@
+"""Count body entries and per-owner drops across once closure handoffs."""
+
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+PROBE = """
+@unique
+struct Probe { id: i64 }
+impl Drop for Probe {
+    fn drop(move self) { println(f"drop {self.id}") }
+}
+fn entered(id: i64) { println(f"body {id}") }
+"""
+CASES = """
+enum Failure { Stop }
+struct Pair { left: Probe, right: Probe }
+
+fn submit(move job: once fn(), run: i64) {
+    if run == 0 { return }
+    job()
+}
+
+fn transferred(id: i64, run: i64) {
+    let p = Probe { id: id }
+    let job: once fn() = move || { entered(p.id); p.drop() }
+    submit(move job, run)
+}
+
+fn unused() {
+    let a = Probe { id: 1 }
+    let b = Probe { id: 2 }
+    let job = move || { entered(a.id); a.drop(); b.drop() }
+}
+
+fn fail() -> Result[i64, Failure] { return Err(Failure.Stop) }
+
+fn abort() -> Result[i64, Failure] {
+    let a = Probe { id: 5 }
+    let b = Probe { id: 6 }
+    submit(move || { entered(a.id); a.drop(); b.drop() }, fail()?)
+    return Ok(0)
+}
+
+fn partial() {
+    let pair = Pair { left: Probe { id: 7 }, right: Probe { id: 8 } }
+    let job = move || -> Probe { entered(pair.left.id); return move pair.left }
+    let out = job()
+    println(f"received {out.id}")
+}
+
+fn error_exit() {
+    let a = Probe { id: 9 }
+    let b = Probe { id: 10 }
+    let job = move || -> Result[i64, Failure] {
+        entered(a.id)
+        a.drop()
+        let n = fail()?
+        b.drop()
+        return Ok(n)
+    }
+    assert(job().is_err())
+}
+
+fn returned() -> once fn() {
+    let p = Probe { id: 11 }
+    return move || { entered(p.id); p.drop() }
+}
+
+fn main() {
+    unused()
+    transferred(3, 0)
+    transferred(4, 1)
+    assert(abort().is_err())
+    partial()
+    error_exit()
+    let unused_return = returned()
+}
+"""
+TASK_IMPORTS = """
+import std.task.{TaskMgr, TaskScope, SpawnErr}
+import std.sync.{Channel}
+import std.time.{Deadline}
+"""
+CANCEL = """
+fn main() {
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let ready = Channel[i64].new(1)
+    defer ready.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let p = Probe { id: 12 }
+    let queued = Probe { id: 13 }
+    let job: once fn() = move || { entered(queued.id); queued.drop() }
+    assert(scope.spawn(move || {
+        entered(p.id)
+        ready.send(1) catch { assert(false) }
+        if gate.recv().is_err() { return }
+        job()
+        p.drop()
+    }).is_ok())
+    assert((ready.recv() catch { 0 }) == 1)
+    scope.cancel()
+    assert(scope.join() == Err(SpawnErr.Canceled))
+}
+"""
+BACKENDS = (("--backend=llvm", "--opt=0", "--verify-llvm"),
+            ("--backend=llvm", "--opt=2", "--verify-llvm"),
+            ("--backend=direct-strict", "--opt=0"))
+
+
+def invoke(source, command, flags):
+    with tempfile.TemporaryDirectory(prefix="kov2111-") as directory:
+        path = Path(directory) / "main.kova"
+        path.write_text(source, encoding="utf8")
+        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                   KOVA_CLEANUP_VERIFY="1")
+        return subprocess.run([BIN, command, *flags, path], cwd=directory, env=env,
+                              capture_output=True, text=True, timeout=180)
+
+
+class Cleanup(unittest.TestCase):
+    def trace(self, source, flags, bodies, owners, extra=()):
+        result = invoke(source, "run", flags)
+        if "--backend=direct-strict" in flags and result.returncode:
+            if ("direct-strict requires Debug (-O0), non-shared, supported direct target" in result.stderr
+                    or (source.startswith(TASK_IMPORTS) and
+                        "direct_aarch64_fallback: length-aware text primitive keel_buf_as_str" in result.stderr)):
+                self.skipTest(result.stderr.strip())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        # Count by identity so a duplicate cannot compensate for a missing drop.
+        executions = Counter("body %d" % i for i in bodies)
+        drops = Counter("drop %d" % i for i in owners)
+        self.assertEqual(Counter(lines), executions + drops + Counter(extra))
+        return lines
+
+    def test_ownership(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                lines = self.trace(PROBE + CASES, flags, (4, 7, 9), range(1, 12), ("received 7",))
+                self.assertLess(lines.index("drop 8"), lines.index("received 7"))
+                self.assertLess(lines.index("received 7"), lines.index("drop 7"))
+
+    def test_cancel_after_submission(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                self.trace(TASK_IMPORTS + PROBE + CANCEL, flags, (12,), (12, 13))
+
+
+class Diagnostics(unittest.TestCase):
+    def reject(self, source, code, message):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags, code=code):
+                result = invoke(source, "check", (*flags, "--format=json"))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                issues = json.loads(result.stdout)["targets"][0]["diagnostics"]
+                errors = [d for d in issues if d["severity"] == "error"]
+                self.assertEqual([d["code"] for d in errors], [code], errors)
+                self.assertIn(message, errors[0]["message"])
+
+    def test_second_call(self):
+        self.reject(PROBE + """
+fn main() {
+    let p = Probe { id: 14 }
+    let job: once fn() = move || { entered(p.id); p.drop() }
+    job()
+    job()
+}
+""", "E0941", "once")
+
+    def test_second_transfer(self):
+        self.reject(PROBE + """
+fn submit(move job: once fn()) {}
+fn main() {
+    let p = Probe { id: 14 }
+    let job: once fn() = move || { entered(p.id); p.drop() }
+    submit(move job)
+    submit(move job)
+}
+""", "E0941", "once")
+
+    def test_unsettled_linear_owner(self):
+        debt = """
+@unique
+@must_use("settle")
+struct Debt { id: i64 }
+impl Debt { fn settle(move self) { let Debt { id: id } = move self } }
+fn main() {
+    let d = Debt { id: 15 }
+"""
+        self.reject(debt + "}\n", "E0709", "resource `d`")
+        self.reject(debt + "    let job: once fn() = move || { d.settle() }\n}\n",
+                    "E0709", "capture `d`")
