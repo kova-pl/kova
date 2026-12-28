@@ -60,7 +60,7 @@ pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bo
     let evidence = ManagerEvidence {
         defining_package: origin, verified: verified && hir.impl_matches_trait(im, tid),
         owner_package: hir.pool.sym_text(owner.pkg_sym), owner: hir.pool.sym_text(owner.name_sym),
-        entry: MANAGER_PROVIDER,
+        caller: "", entry: MANAGER_PROVIDER, escapes: false, local_unsafe: false,
     }
     if manager_authorize(MANAGER_PROVIDER, evidence) != MANAGER_ALLOWED {
         manager_require(hir, im.span, MANAGER_PROVIDER, evidence)
@@ -115,7 +115,7 @@ pub fn check_manager_slot(hir: TypedHir, local_unsafe: bool, span: AstSpan, slot
     manager_require(hir, span, MANAGER_RESET, ManagerEvidence {
         defining_package: origin, verified: hir.attributes.contains("#verified." + origin),
         owner_package: origin, owner: hir_last_dot_segment(hir.pool.sym_text(tr.name_sym)),
-        entry: if in_table { MANAGER_RESET } else { 0 },
+        caller: "", escapes: false, entry: if in_table { MANAGER_RESET } else { 0 },
         local_unsafe: local_unsafe,
     })
 }
@@ -190,41 +190,48 @@ pub fn check_manager_function(hir: TypedHir, local_unsafe: bool, span: AstSpan, 
     if op == 0 { return }
     manager_require(hir, span, op, ManagerEvidence {
         defining_package: origin, verified: !f.is_extern && hir.attributes.contains("#verified." + origin),
-        owner_package: pkg, owner: owner, entry: manager_definition_entry(hir, fid, owner), escapes: escapes,
+        owner_package: pkg, owner: owner, caller: "", entry: manager_definition_entry(hir, fid, owner), escapes: escapes,
         local_unsafe: local_unsafe,
     })
+}
+
+fn empty_manager_evidence() -> ManagerEvidence {
+    return ManagerEvidence {
+        defining_package: "", owner_package: "", verified: false, owner: "",
+        caller: "", entry: 0, escapes: false, local_unsafe: false,
+    }
 }
 
 // Storage authority is local to the body being checked. Imported templates
 // are checked at their definition. Never borrow the consumer's identity.
 fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
                     local_unsafe: bool, escapes: bool) -> ManagerEvidence {
-    if caller == HIR_NONE || hir_i64(caller) >= hir.funcs.len() { return ManagerEvidence {} }
+    if caller == HIR_NONE || hir_i64(caller) >= hir.funcs.len() { return empty_manager_evidence() }
     let f = hir.funcs.index_get(hir_i64(caller))
     if f.def_id != caller || f.is_imported || f.is_extern ||
-       hir_bound_import(arena.resolved_imports, "#source") != "verified" { return ManagerEvidence {} }
+       hir_bound_import(arena.resolved_imports, "#source") != "verified" { return empty_manager_evidence() }
     let pkg = hir.module.pkg_name
     let name = hir.pool.sym_text(f.name_sym)
     let mut owner = ""
     let mut owner_pkg = ""
     let mut key = name
     if f.is_method {
-        if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return ManagerEvidence {} }
+        if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return empty_manager_evidence() }
         let im = hir.impls.index_get(hir_i64(f.impl_id))
         if im.is_imported || im.trait_sym != HIR_NONE || im.def_id != f.impl_id ||
-           im.target_type_id != f.owner_type_id { return ManagerEvidence {} }
+           im.target_type_id != f.owner_type_id { return empty_manager_evidence() }
         let mut member = false
         for i in 0..hir_i64(im.method_len) {
             let idx = hir_i64(im.method_start) + i
             if idx < hir.extra_u32.len() && hir.extra_u32.index_get(idx) == caller { member = true }
         }
-        if !member { return ManagerEvidence {} }
+        if !member { return empty_manager_evidence() }
         let row = hir.pool.type_row(f.owner_type_id)
         owner = hir.pool.sym_text(row.name_sym)
         owner_pkg = hir.pool.sym_text(row.pkg_sym)
-        if owner == "" { return ManagerEvidence {} }
+        if owner == "" { return empty_manager_evidence() }
         key = owner + "." + name
-    } else if f.impl_id != HIR_NONE || f.owner_type_id != HIR_NONE { return ManagerEvidence {} }
+    } else if f.impl_id != HIR_NONE || f.owner_type_id != HIR_NONE { return empty_manager_evidence() }
     return ManagerEvidence {
         defining_package: pkg, owner_package: owner_pkg, owner: owner, caller: name, entry: op,
         verified: hir.pool.sym_text(f.link_sym) == hir_mangle_fn_link(pkg, key, false, f.is_method, f.is_generic),
@@ -272,7 +279,7 @@ pub fn check_specialized_storage(hir: TypedHir, span: AstSpan, primitive: String
                                  original: TypeId, concrete: TypeId) -> void {
     let op = storage_primitive(hir, primitive, concrete)
     if op != 0 && op != storage_primitive(hir, primitive, original) {
-        manager_require(hir, span, op, ManagerEvidence {})
+        manager_require(hir, span, op, empty_manager_evidence())
     }
 }
 
