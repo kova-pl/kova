@@ -95,6 +95,12 @@ fn main() -> i64 {
         self.assertEqual(proof[:7], ["cursor_api", "Cursor.next", [3], 2, 0, "header.payload", 15])
         self.check(self.row("    return row.header.payload.len()"))
 
+    def test_deep_private_storage(self):
+        doc = json.loads((self.client / "cursor_api.bmeta").read_text())
+        fields = doc["declarations"].split("pub struct DeepOpaque {", 1)[1].split("}", 1)[0]
+        self.assertIn("__kova_borrowed_storage: []u8,", fields)
+        self.assertNotIn("Layer5", fields)
+
     def test_private_storage(self):
         path = self.client / "cursor_api.bmeta"
         raw = path.read_text()
