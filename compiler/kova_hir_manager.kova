@@ -65,20 +65,44 @@ pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bo
         manager_require(hir, im.span, MANAGER_PROVIDER, evidence)
         return
     }
-    // Only the canonical, fully hydrated reset implementation can be erased.
-    let reset = hir.find_trait_impl_method(tid, im.target_type_id, "reset")
-    if reset == HIR_NONE || hir.funcs.index_get(hir_i64(reset)).impl_id != im.def_id ||
-       manager_definition_entry(hir, reset, evidence.owner) != MANAGER_RESET {
-        hir.diags.error("E0223", im.span, "missing or ambiguous manager reset implementation")
-        return
-    }
-    let key = hir_i64(im.target_type_id)
+    let key = hir.pool.manager_impl_key(tid, im.target_type_id)
     if hir.pool.manager_impls.contains(key) {
         let _ = hir.pool.manager_impls.insert(key, HIR_NONE)
         hir.diags.error("E0223", im.span, "ambiguous manager provider")
         return
     }
+    // Check every vtable slot, including the non-restricted operations.
+    // A valid reset alone cannot attest to the other method definitions.
+    if !manager_dispatch_complete(hir, im, tr, evidence.owner) {
+        hir.diags.error("E0223", im.span, "incomplete or ambiguous manager implementation")
+        return
+    }
     let _ = hir.pool.manager_impls.insert(key, im.def_id)
+}
+
+fn manager_dispatch_complete(hir: TypedHir, im: HirImplDef, tr: HirTraitDef, owner: String) -> bool {
+    if im.method_len != tr.method_len || tr.method_len != 3 { return false }
+    let mut seen: u32 = 0
+    for i in 0..hir_i64(tr.method_len) {
+        let idx = hir_i64(tr.method_start) + i
+        if idx >= hir.trait_methods.len() { return false }
+        let tm = hir.trait_methods.index_get(idx)
+        if tm.trait_id != tr.def_id || !tm.has_self { return false }
+        let name = hir.pool.sym_text(tm.name_sym)
+        let fid = hir.find_trait_impl_method(tr.def_id, im.target_type_id, name)
+        if fid == HIR_NONE || hir_i64(fid) >= hir.funcs.len() { return false }
+        let f = hir.funcs.index_get(hir_i64(fid))
+        if f.def_id != fid || f.impl_id != im.def_id || f.owner_type_id != im.target_type_id ||
+           !f.is_method || f.is_extern || f.is_imported != im.is_imported ||
+           (f.is_imported && (hir.generic_providers.get(hir_i64(fid)) ?? "") != "std.mem") ||
+           hir.pool.sym_text(f.link_sym) != hir_mangle_fn_link("std.mem", owner + "." + name, false, true, false) {
+            return false
+        }
+        if name == "reset" && manager_definition_entry(hir, fid, owner) == MANAGER_RESET { seen = seen | 1 }
+        if name == "alloc_bytes" { seen = seen | 2 }
+        if name == "used_bytes" { seen = seen | 4 }
+    }
+    return seen == 7
 }
 
 pub fn check_manager_slot(hir: TypedHir, local_unsafe: bool, span: AstSpan, slot: u32) -> void {
