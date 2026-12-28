@@ -126,3 +126,14 @@ fn f(move x: Item) {
     let _ = x.s
 }
 """, "E0960")
+
+    def test_specialized_scalar_capture_requires_mut(self):
+        source = """fn assign[T](mut x: T, v: T) { x = v }
+fn update[T: Copy](mut x: T, v: T) {
+    let mut f = mut || assign(x, v)
+    f()
+}
+fn main() { let mut n: i64 = 1; update[i64](mut n, 2); assert(n == 2) }
+"""
+        self.check(source, "E0203")
+        self.check(source.replace("assign(x", "assign(mut x"))
