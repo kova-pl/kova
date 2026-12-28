@@ -22,6 +22,8 @@ class Openness(unittest.TestCase):
 
     def cli(self, *args, strict=False, ok=True, fast=False):
         env = dict(os.environ, KOVA_REQUIRE_TYPE_OPENNESS="1" if strict else "0")
+        env.update(KOVA_CACHE_DIR=str(self.work / "cache"), KOVA_NO_CACHE="0",
+                   KOVA_NOOP_FASTPATH="1", KOVA_FRONTEND_CACHE="1")
         env["KOVA_QUERY_CHECK"] = "1" if fast else "0"
         result = subprocess.run([env["KOVA_BIN"], *args], cwd=self.work, env=env,
                                 text=True, capture_output=True, timeout=90)

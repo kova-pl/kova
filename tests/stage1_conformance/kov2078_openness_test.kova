@@ -7,6 +7,8 @@ import stage1.kova_hir_resolve.{hir_run_resolve_passes}
 import stage1.kova_hir_resolve_exports.{HirResolveContext}
 import stage1.kova_syntax_arena.{AstArena, SyntaxTokenStream}
 import stage1.kova_syntax_decl.{parse_source}
+import stage1.kova_query_cache.{encode_pkg_exports_sidecar, decode_pkg_exports_sidecar}
+import stage1.kova_query_model.{CguObjectHandle}
 import stage1.kova_query_scan.{scan_openness_bindings}
 import stage1.storage.vec.{DomainVec}
 
@@ -98,6 +100,22 @@ fn test_consumer() {
     assert_eq(seed.error_count(), 0)
     assert(seed.exports.types.len() > 1)
     assert_eq(hir_openness(seed.exports.types.index_get(1).sema_flags), "private_closed")
+    let cgus = DomainVec[CguObjectHandle].new()
+    defer cgus.destroy()
+    let encoded = encode_pkg_exports_sidecar(seed.exports, 1, 2, 3, cgus) catch msg {
+        assert_msg(false, msg)
+        return
+    }
+    defer encoded.drop()
+    let cached = decode_pkg_exports_sidecar(encoded) catch msg {
+        assert_msg(false, msg)
+        return
+    }
+    defer cached.destroy()
+    let app = lower_source_to_hir("package app\nimport seed\nfn main() { let _ = seed.add(1) }\n",
+        "app.kova", 0, cached.exports, target)
+    defer app.destroy()
+    assert_eq(app.error_count(), 0)
     let consumer = lower_source_to_hir("package app\nimport seed.{State}\n" + body,
         "app.kova", 0, seed.exports, target)
     defer consumer.destroy()
