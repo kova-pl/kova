@@ -6,7 +6,7 @@ import stage1.kova_hir_model.{
     TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT,
     HIR_EXPR_GLOBAL, HIR_EXPR_LOCAL, HIR_PAT_BIND, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
 }
-import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.kova_hir_pool.{HIR_NONE, PkgExports, hir_i64}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream, lex_syntax_source}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -86,7 +86,7 @@ fn proof_type_edge(types: DomainMap[i64, String], tid: u32, edges: DomainVec[Str
 }
 
 pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[HirContract],
-    streams: DomainVec[SyntaxTokenStream]) {
+    streams: DomainVec[SyntaxTokenStream], imports: Option[PkgExports]) {
     let names = DomainMap[i64, String].new()
     defer names.destroy()
     proof_bindings(hir, streams, names)
@@ -107,6 +107,45 @@ pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[H
                 }
             }
         }
+    }
+    // Include field types only when their owning type is consumed. Recursive
+    // types are handled by the same component traversal as call cycles.
+    for t in hir.types {
+        if t.is_imported { continue }
+        let key = definitions.get(hir_i64(t.def_id)) ?? { continue }
+        let node = graph.nodes.get(key) ?? { continue }
+        for i in 0..hir_i64(t.field_len) {
+            proof_type_edge(types, hir.fields.index_get(hir_i64(t.field_start) + i).type_id, node.edges)
+        }
+    }
+    let globals = DomainMap[i64, String].new()
+    defer globals.destroy()
+    for g in hir.globals {
+        let name = hir.pool.sym_text(g.name_sym)
+        let gid = hir_i64(g.def_id)
+        if g.is_imported {
+            // hir_hydrate_pkg_exports installs constants in export order.
+            // Retain their qualified origin even for equal folded values.
+            if let Some(exports) = imports {
+                if gid < exports.consts.len() {
+                    let item = exports.consts.index_get(gid)
+                    if item.name == name {
+                        let _ = globals.insert(gid, "global:" + semantic_field(item.pkg_name) + name)
+                    }
+                }
+            }
+            continue
+        }
+        let key = "global:" + semantic_field(hir.module.pkg_name) + name
+        let _ = globals.insert(gid, key)
+        let file = builtin.to[i64](g.span.file_id)
+        if file >= streams.len() { continue }
+        let stream = streams.index_get(file)
+        let start = hir_i64(g.span.tok_start)
+        let end = hir_i64(g.span.tok_end)
+        if start >= end || end > stream.len() { continue }
+        let _ = graph.add(key, stream.file, proof_tokens(stream, start, end, file, names))
+        proof_interval(g.span, owners, key)
     }
     for f in hir.funcs {
         let key = proof_symbol(hir, f)
@@ -166,6 +205,7 @@ pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[H
         proof_type_edge(types, expr.type_id, node.edges)
         if expr.kind == HIR_EXPR_GLOBAL && hir_i64(expr.data0) < hir.globals.len() {
             let g = hir.globals.index_get(hir_i64(expr.data0))
+            if let Some(origin) = globals.get(hir_i64(expr.data0)) { node.edges.push(origin) }
             let value = if g.const_str_sym == HIR_NONE { "" } else { hir.pool.sym_text(g.const_str_sym) }
             let identity = semantic_field(hir.pool.sym_text(g.name_sym)) + semantic_field(hir.pool.canonical_type_key(g.type_id))
             let _ = graph.add(key, "", "global:" + identity + f"{g.const_int}:{g.wide_mag}:" + value)
