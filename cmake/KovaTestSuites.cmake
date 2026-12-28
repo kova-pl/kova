@@ -1584,6 +1584,13 @@ set_tests_properties(kova_kov1968_query_api_contracts_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_kov1985_percentage_replay
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov1985_percentage_migration.py")
+set_tests_properties(kova_kov1985_percentage_replay PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONUTF8=1"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1984_domain_query
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov1984_domain_query)
 add_test(NAME kova_kov1979_const_parity
@@ -1751,6 +1758,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_obs_profile_cli_tests
         kova_obs_profile_unit_tests
         kova_kov1968_query_api_contracts_tests
+        kova_kov1985_percentage_migration
+        kova_kov1985_percentage_replay
         kova_kov1984_domain_query
         kova_kov1979_const_parity
         kova_kov1979_const_diagnostics

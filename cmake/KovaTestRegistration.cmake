@@ -232,6 +232,14 @@ add_test(NAME kova_effects_hof_trait_ffi_xpkg
             "${_keel_public_exe}")
 set_tests_properties(kova_effects_hof_trait_ffi_xpkg PROPERTIES TIMEOUT 360)
 
+add_test(NAME kova_kov1985_percentage_migration
+    COMMAND "${_keel_public_exe}" run --opt=0
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/percentage-migration/migration.kova")
+set_tests_properties(kova_kov1985_percentage_migration PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONUTF8=1"
+    TIMEOUT 180)
+
 add_test(NAME kova_kov1994_scoped_cb_contract
     COMMAND "${_keel_public_exe}" run --opt=0
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov1994_scoped_cb_contract_test.kova")
