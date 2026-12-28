@@ -2706,6 +2706,42 @@ pub fn resolve_comparison_target(hir: TypedHir, ctx: HirResolveContext, caller: 
     return (fid, false)
 }
 
+// Use ordinary let bindings so borrow checking, effect inference and PIR
+// all see the same owner. Each cleanup is armed after its initializer.
+fn comparison_temp(hir: TypedHir, value: ExprId, stmts: DomainVec[u32]) -> ExprId {
+    let e = hir.exprs.index_get(hir_i64(value))
+    let lid = hir_u32(hir.locals.len())
+    hir.locals.push(HirLocal {
+        local_id: lid, name_sym: hir.pool.intern_sym("$cmp"), type_id: e.type_id,
+        is_mut: false, is_param: false, is_unique: hir.pool.is_unique(e.type_id),
+        is_tls_ref: false, is_effects_of_cb: false, closure_id: HIR_NONE,
+        field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: e.span,
+    })
+    let pat = hir.alloc_pat(HIR_PAT_BIND, 0, e.type_id, lid, e.span, 0, 0)
+    stmts.push(hir.alloc_stmt(HIR_STMT_LET, 0, e.type_id, e.span, pat, value, lid, HIR_NONE))
+    return hir.alloc_expr(HIR_EXPR_LOCAL, 0, e.type_id, e.span, lid, 0, 0, 0)
+}
+
+// Preserve places. Evaluate a computed index or pointer before moving on
+// to the next operand, and own a temporary base rather than its field.
+fn comparison_operand(hir: TypedHir, value: ExprId, stmts: DomainVec[u32]) -> ExprId {
+    let e = hir.exprs.index_get(hir_i64(value))
+    if (e.flags & HIR_EFLAG_MOVE) != 0 { return comparison_temp(hir, value, stmts) }
+    if e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_STR ||
+       e.kind == HIR_EXPR_FIELD_OP { return value }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+        let base = comparison_operand(hir, e.data0, stmts)
+        let index = if e.kind == HIR_EXPR_INDEX { comparison_temp(hir, e.data1, stmts) } else { e.data1 }
+        if base == e.data0 && index == e.data1 { return value }
+        return hir.alloc_expr(e.kind, e.flags, e.type_id, e.span, base, index, e.data2, e.data3)
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+        let ptr = comparison_temp(hir, e.data1, stmts)
+        return hir.alloc_expr(e.kind, e.flags, e.type_id, e.span, e.data0, ptr, e.data2, e.data3)
+    }
+    return comparison_temp(hir, value, stmts)
+}
+
 // Bind already checked operands. HIR_NONE means the caller may use an
 // intrinsic, never that a nominal value can be compared by representation.
 pub fn bind_comparison(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
@@ -2763,15 +2799,30 @@ pub fn bind_comparison(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
             return HIR_NONE
         }
     }
+    let stmts = DomainVec[u32].with_capacity(0)
+    defer stmts.destroy()
+    let mut left = lhs
+    let mut right = rhs
+    if hir_copy_capability_in_fn(hir, st.fn_def_id, ty) != HIR_COPY_PROVEN_COPY ||
+       ((row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && hir_type_needs_drop_in_fn(hir, st.fn_def_id, ty)) {
+        left = comparison_operand(hir, lhs, stmts)
+        right = comparison_operand(hir, rhs, stmts)
+    }
     let start = hir_u32(hir.extra_u32.len())
-    hir.extra_u32.push(lhs)
-    hir.extra_u32.push(rhs)
+    hir.extra_u32.push(left)
+    hir.extra_u32.push(right)
     let call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, flags, ret, span, fid, start, 2, if tm == HIR_NONE { 0 } else { tm })
     if fid != HIR_NONE {
         hir_record_call_edge_in_state(hir, st, fid, span)
         finalize_generic_call_mono(hir, st, call, fid, method, true, targs, 0, false, span)
     }
-    return call
+    if stmts.len() == 0 { return call }
+    let block = hir_u32(hir.blocks.len())
+    hir.blocks.push(HirBlock {
+        block_id: block, stmt_start: hir.push_extra_vec(stmts), stmt_len: hir_u32(stmts.len()),
+        tail_expr: call, scope_depth: hir_u32(st.scope_depth + 1), span: span,
+    })
+    return hir.alloc_expr(HIR_EXPR_BLOCK, 0, ret, span, block, 0, 0, 0)
 }
 
 // Walk the callee's pattern before substitution. A populated slot may

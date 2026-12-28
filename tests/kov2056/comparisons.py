@@ -137,6 +137,10 @@ fn main() {
 }
 """, encoding="utf8")
             invoke("run", "--opt=0")
+            shutil.copyfile(HERE / "drop.kova", src)
+            trace = invoke("run", "--opt=0").split()
+            assert trace == ("make make eq right left after make fail early "
+                             "make make eq temp kept done kept").split(), trace
             shutil.copyfile(HERE / "operators.kova", src)
             invoke("check", "--emit-cbpir=ops.pir", "--opt=0")
             inspect_pir((root / "ops.pir").read_bytes())
