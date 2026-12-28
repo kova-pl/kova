@@ -78,6 +78,18 @@ fn request(pool: PoolMgr, gate: Gate) -> i64 {
         probe(compiler, root, name + "_denied", body, operation)
         probe(compiler, root, name + "_explicit", body.replace(operation, "unsafe { " + operation + " }"))
 
+    slots = """import std.task.{request_id}
+fn bind() {
+    let rid = request_id()
+    with (rid: "request") {
+        ACTION
+    }
+}
+"""
+    probe(compiler, root, "generated", slots.replace("ACTION", 'assert_eq(rid.get_or(""), "request")'))
+    for method, action in (("push", 'let _ = rid.__push("other")'), ("pop", "rid.__pop(0)")):
+        probe(compiler, root, "manual_" + method, slots.replace("ACTION", action), action, "E0925")
+
     task = """import std.task.{TaskMgr, TaskScope, deadline}
 import std.time.{Deadline}
 import std.mem.{ArenaMgr, PoolMgr}
