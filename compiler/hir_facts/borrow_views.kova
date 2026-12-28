@@ -118,6 +118,15 @@ pub struct HirViewDescriptor {
     pub field_path: String = "",
 }
 
+fn bv_empty_view() -> HirViewDescriptor {
+    return HirViewDescriptor {
+        view_id: -1, source_id: -1, source_kind: BV_SRC_NONE, perm: BV_PERM_NONE,
+        range_lo: 0, range_hi: 0, generation: 0, invalidation_mask: 0,
+        is_self_ref: false, abi_by_ptr: false, str_repr: BV_STR_REPR_NONE,
+        defining_pkg: "", defining_sym: "", field_path: "",
+    }
+}
+
 pub struct HirViewCheckResult {
     pub ok: bool = false,
     pub error_code: i64 = BV_OK,
@@ -129,7 +138,9 @@ pub struct HirViewCheckResult {
 }
 
 fn bv_ok_result() -> HirViewCheckResult {
-    return HirViewCheckResult { ok: true, error_code: BV_OK }
+    return HirViewCheckResult { ok: true, error_code: BV_OK,
+        diag_code: "", creation_witness: -1, invalidation_witness: -1, reuse_witness: -1, reason: "",
+    }
 }
 
 fn bv_err_result(code: i64, diag: String, reason: String) -> HirViewCheckResult {
@@ -138,6 +149,7 @@ fn bv_err_result(code: i64, diag: String, reason: String) -> HirViewCheckResult 
         error_code: code,
         diag_code: diag,
         reason: reason,
+        creation_witness: -1, invalidation_witness: -1, reuse_witness: -1,
     }
 }
 
@@ -151,6 +163,8 @@ pub fn bv_independent_snapshot(view_id: i64, range_hi: i64) -> HirViewDescriptor
         range_hi: range_hi,
         generation: 0,
         invalidation_mask: 0,
+        is_self_ref: false, abi_by_ptr: false, str_repr: BV_STR_REPR_NONE, defining_pkg: "",
+        defining_sym: "", field_path: "",
     }
 }
 
@@ -159,22 +173,22 @@ pub fn bv_independent_snapshot(view_id: i64, range_hi: i64) -> HirViewDescriptor
 // Exclusive (`mut`) Views are non-copyable (`Unique`).
 pub fn bv_copy_view_descriptor(src: HirViewDescriptor, new_view_id: i64) -> (HirViewCheckResult, HirViewDescriptor) {
     if new_view_id < 0 {
-        return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007", "invalid view id"), HirViewDescriptor {})
+        return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007", "invalid view id"), bv_empty_view())
     }
     if src.is_self_ref {
         return (bv_err_result(BV_ERR_SELF_REF_FORBIDDEN, "E0712",
-            "self-referential borrowed view aggregate is forbidden"), HirViewDescriptor {})
+            "self-referential borrowed view aggregate is forbidden"), bv_empty_view())
     }
     if src.source_kind == BV_SRC_NONE {
         return (bv_ok_result(), bv_independent_snapshot(new_view_id, src.range_hi))
     }
     if src.perm == BV_PERM_EXCLUSIVE_MUT {
         return (bv_err_result(BV_ERR_EXCLUSIVE_VIEW_COPY, "E0713",
-            "exclusive mutable View is non-copyable (Unique)"), HirViewDescriptor {})
+            "exclusive mutable View is non-copyable (Unique)"), bv_empty_view())
     }
     if src.perm != BV_PERM_SHARED || src.source_id < 0 || src.generation < 1 {
         return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007",
-            "shared View copy requires valid source, generation, and shared permission"), HirViewDescriptor {})
+            "shared View copy requires valid source, generation, and shared permission"), bv_empty_view())
     }
     let copied = HirViewDescriptor {
         view_id: new_view_id,
@@ -449,7 +463,11 @@ fn cv_check_source_read(views: DomainVec[CursorViewState], cursors: DomainVec[Cu
 }
 
 pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCursorResult {
-    let mut res = HirCursorResult {}
+    let mut res = HirCursorResult {
+        ok: false, error_code: BV_OK, diag_code: "", error_event: -1, creation_witness: -1,
+        invalidation_witness: -1, reuse_witness: -1, rows_processed: 0, batches_processed: 0,
+        snapshots_taken: 0, scalars_copied: 0, reason: "",
+    }
     let cursors = DomainVec[CursorSlotState].with_capacity(4)
     let views = DomainVec[CursorViewState].with_capacity(16)
     defer cursors.drop()
@@ -464,7 +482,9 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 return cv_fail(res, BV_ERR_INVALID_INPUT, "KFCT0007", idx, -1, -1, -1,
                     "invalid or duplicate cursor creation")
             }
-            cursors.push(CursorSlotState { cursor_id: ev.cursor_id, generation: 1 })
+            cursors.push(CursorSlotState { cursor_id: ev.cursor_id, generation: 1,
+                last_invalidation_event: -1, closed: false, in_scan_depth: 0, in_batch: false,
+            })
             continue
         }
 
@@ -565,6 +585,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 scan_depth: c.in_scan_depth,
                 range_lo: ev.range_lo,
                 range_hi: ev.range_hi,
+                is_snapshot: false, ended: false, invalidated_by_cb_exit: false, cb_exit_event: -1,
             })
             res.rows_processed += 1
             continue
@@ -600,6 +621,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                     range_lo: if act == CV_PASS_ROW_BY_VALUE { parent.range_lo } else { parent.range_lo + ev.range_lo },
                     range_hi: if act == CV_PASS_ROW_BY_VALUE { parent.range_hi } else { parent.range_lo + ev.range_hi },
                     is_snapshot: true,
+                    scan_depth: 0, ended: false, invalidated_by_cb_exit: false, cb_exit_event: -1,
                 })
                 continue
             }
@@ -629,6 +651,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 scan_depth: parent.scan_depth,
                 range_lo: child_lo,
                 range_hi: child_hi,
+                is_snapshot: false, ended: false, invalidated_by_cb_exit: false, cb_exit_event: -1,
             })
             continue
         }
@@ -660,6 +683,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 range_lo: 0,
                 range_hi: parent.range_hi - parent.range_lo,
                 is_snapshot: true,
+                scan_depth: 0, ended: false, invalidated_by_cb_exit: false, cb_exit_event: -1,
             })
             res.snapshots_taken += 1
             continue
@@ -724,20 +748,20 @@ pub fn bv_project_subrange(parent: HirViewDescriptor, field_suffix: String,
                            rel_lo: i64, rel_hi: i64, new_view_id: i64) -> (HirViewCheckResult, HirViewDescriptor) {
     if new_view_id < 0 || rel_lo < 0 || rel_hi < rel_lo {
         return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
-            "derived subrange has negative or reversed offsets"), HirViewDescriptor {})
+            "derived subrange has negative or reversed offsets"), bv_empty_view())
     }
     if field_suffix != "" && !bmeta_fact_public_path(field_suffix) {
         return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0003",
-            "derived projection field path must be a valid public identifier path"), HirViewDescriptor {})
+            "derived projection field path must be a valid public identifier path"), bv_empty_view())
     }
     if parent.range_lo < 0 || parent.range_hi < parent.range_lo {
         return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
-            "parent view has invalid bounds"), HirViewDescriptor {})
+            "parent view has invalid bounds"), bv_empty_view())
     }
     let parent_span = parent.range_hi - parent.range_lo
     if rel_lo > parent_span || rel_hi > parent_span {
         return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
-            "derived subrange exceeds parent view span"), HirViewDescriptor {})
+            "derived subrange exceeds parent view span"), bv_empty_view())
     }
     if parent.source_kind == BV_SRC_NONE {
         return (bv_ok_result(), bv_independent_snapshot(new_view_id, rel_hi - rel_lo))
@@ -779,12 +803,12 @@ pub fn bv_destructure_pattern_view(wrapped: HirViewDescriptor, active_variant: i
                                    new_view_id: i64) -> (HirViewCheckResult, HirViewDescriptor) {
     if active_variant != matched_variant {
         return (bv_err_result(BV_ERR_VARIANT_MISMATCH, "E0202",
-            "match arm does not match active Option/Result variant"), HirViewDescriptor {})
+            "match arm does not match active Option/Result variant"), bv_empty_view())
     }
     if matched_variant == BV_VARIANT_NONE || matched_variant == BV_VARIANT_ERR {
         if branch_fabricates_borrow {
             return (bv_err_result(BV_ERR_ERR_BRANCH_FABRICATED_BORROW, "E0712",
-                "pure Err/None branch must not fabricate a borrow of the input source"), HirViewDescriptor {})
+                "pure Err/None branch must not fabricate a borrow of the input source"), bv_empty_view())
         }
         return (bv_ok_result(), bv_independent_snapshot(new_view_id, 0))
     }
@@ -796,7 +820,7 @@ pub fn bv_destructure_pattern_view(wrapped: HirViewDescriptor, active_variant: i
         out.view_id = new_view_id
         return (bv_ok_result(), out)
     }
-    return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007", "invalid variant tag"), HirViewDescriptor {})
+    return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007", "invalid variant tag"), bv_empty_view())
 }
 
 // Explicit caller-supplied precondition proofs passed to `bmeta_check_cross_pkg_call`.
@@ -833,23 +857,23 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
         FACT_UNK_INDIRECT_OR_DYN | FACT_UNK_RECURSIVE_OR_GENERIC | FACT_UNK_TARGET_MISMATCH
     if !call_check.allowed || call_check.is_unknown || (call_check.unknown_flags & blocking) != 0 {
         return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
-            "cross-package view call rejected: " + call_check.reason), HirViewDescriptor {})
+            "cross-package view call rejected: " + call_check.reason), bv_empty_view())
     }
     let Some(summary) = bmeta_query_projection_summary(facts, identity, expected_target) else {
         return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
-            "missing v5 cross-package projection summary"), HirViewDescriptor {})
+            "missing v5 cross-package projection summary"), bv_empty_view())
     }
     if !fact_projection_preserves_defining_origin(summary, expected_defining_pkg, expected_defining_sym) {
         return (bv_err_result(BV_ERR_DEFINING_IDENTITY_LOST, "KFCT0003",
-            "wrapper summary failed to preserve defining package/symbol identity"), HirViewDescriptor {})
+            "wrapper summary failed to preserve defining package/symbol identity"), bv_empty_view())
     }
     if !bmeta_fact_public_path(summary.return_public_path) {
         return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0003",
-            "invalid or private projection path in cross-package summary"), HirViewDescriptor {})
+            "invalid or private projection path in cross-package summary"), bv_empty_view())
     }
     if active_variant != matched_variant {
         return (bv_err_result(BV_ERR_VARIANT_MISMATCH, "E0202",
-            "match arm does not match active Option/Result variant"), HirViewDescriptor {})
+            "match arm does not match active Option/Result variant"), bv_empty_view())
     }
     // Pure Err/None arm fabricates no borrow and does not depend on owner liveness after destructure.
     if matched_variant == BV_VARIANT_ERR || matched_variant == BV_VARIANT_NONE {
@@ -858,44 +882,44 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
     if summary.return_origin_kind == FACT_RET_ORIGIN_INDEPENDENT_OWNED {
         if !call_check.return_independent_owned {
             return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
-                "summary cannot claim independent ownership with unknown flags"), HirViewDescriptor {})
+                "summary cannot claim independent ownership with unknown flags"), bv_empty_view())
         }
         if rel_lo < 0 || rel_hi < rel_lo {
             return (bv_err_result(BV_ERR_RANGE_OUT_OF_PARENT, "E0712",
-                "independent owned return has invalid subrange"), HirViewDescriptor {})
+                "independent owned return has invalid subrange"), bv_empty_view())
         }
         return (bv_ok_result(), bv_independent_snapshot(new_view_id, rel_hi - rel_lo))
     }
     if summary.return_origin_kind != FACT_RET_ORIGIN_PARAM_BORROW &&
         summary.return_origin_kind != FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD {
         return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
-            "unrecognized cross-package return projection origin"), HirViewDescriptor {})
+            "unrecognized cross-package return projection origin"), bv_empty_view())
     }
     let src_param = summary.return_source_param ?? {
         return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
-            "cross-package borrowed return lacks source parameter ordinal"), HirViewDescriptor {})
+            "cross-package borrowed return lacks source parameter ordinal"), bv_empty_view())
     }
     let role = bmeta_query_param_role(facts, identity, src_param) ?? { FACT_PARAM_ROLE_COPY_VALUE }
     if role == FACT_PARAM_ROLE_COPY_VALUE {
         return (bv_err_result(BV_ERR_COPY_PARAM_INLINE_ESCAPE, "E0712",
-            "cross-package summary cannot borrow local storage of Copy parameter"), HirViewDescriptor {})
+            "cross-package summary cannot borrow local storage of Copy parameter"), bv_empty_view())
     }
     if summary.return_origin_kind == FACT_RET_ORIGIN_PARAM_BORROW &&
         role != FACT_PARAM_ROLE_BORROW_SHARED && role != FACT_PARAM_ROLE_BORROW_EXCLUSIVE {
         return (bv_err_result(BV_ERR_UNVERIFIED_EXTERNAL_FORWARD, "E0712",
-            "cross-package param borrow requires borrowed parameter role"), HirViewDescriptor {})
+            "cross-package param borrow requires borrowed parameter role"), bv_empty_view())
     }
     if summary.return_origin_kind == FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD &&
         role != FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER &&
         role != FACT_PARAM_ROLE_BORROW_SHARED && role != FACT_PARAM_ROLE_BORROW_EXCLUSIVE {
         return (bv_err_result(BV_ERR_UNVERIFIED_EXTERNAL_FORWARD, "E0712",
-            "cross-package external view forward requires external carrier or borrow role"), HirViewDescriptor {})
+            "cross-package external view forward requires external carrier or borrow role"), bv_empty_view())
     }
     let summary_inv = summary.return_invalidation_mask ?? { 0 }
     let required = arg_view.invalidation_mask & FACT_INV_ON_CURSOR_ADVANCE
     if summary_inv <= 0 || (summary_inv & required) != required {
         return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
-            "cross-package borrowed projection lacks invalidation mask"), HirViewDescriptor {})
+            "cross-package borrowed projection lacks invalidation mask"), bv_empty_view())
     }
     // Establish a real backing-storage loan if borrowing from an owned snapshot (BV_SRC_NONE),
     // and reject forwarding an external view from an owned snapshot that holds no external view.
@@ -903,12 +927,12 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
     if base_view.source_kind == BV_SRC_NONE {
         if summary.return_origin_kind == FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD {
             return (bv_err_result(BV_ERR_UNVERIFIED_EXTERNAL_FORWARD, "E0712",
-                "cannot forward external view from owned snapshot without external provenance"), HirViewDescriptor {})
+                "cannot forward external view from owned snapshot without external provenance"), bv_empty_view())
         }
         let backing_id = if base_view.source_id >= 0 { base_view.source_id } else { base_view.view_id }
         if backing_id < 0 {
             return (bv_err_result(BV_ERR_INVALID_INPUT, "KFCT0007",
-                "borrowed v5 return on owned snapshot requires valid backing storage id"), HirViewDescriptor {})
+                "borrowed v5 return on owned snapshot requires valid backing storage id"), bv_empty_view())
         }
         base_view.source_id = backing_id
         base_view.source_kind = BV_SRC_LOCAL_STACK
@@ -918,7 +942,7 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
     }
     // Propagate subrange + pattern destructure + defining identity + invalidation mask!
     let (proj_res, mut derived) = bv_project_subrange(base_view, summary.return_public_path, rel_lo, rel_hi, new_view_id)
-    if !proj_res.ok { return (proj_res, HirViewDescriptor {}) }
+    if !proj_res.ok { return (proj_res, bv_empty_view()) }
     derived.invalidation_mask = derived.invalidation_mask | summary_inv
     derived.defining_pkg = summary.defining_package
     derived.defining_sym = summary.defining_symbol
@@ -926,14 +950,14 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
         derived.perm = BV_PERM_EXCLUSIVE_MUT
     }
     let (pat_res, unpacked) = bv_destructure_pattern_view(derived, active_variant, matched_variant, false, new_view_id)
-    if !pat_res.ok { return (pat_res, HirViewDescriptor {}) }
+    if !pat_res.ok { return (pat_res, bv_empty_view()) }
     if into_escaping_container && unpacked.source_kind != BV_SRC_NONE {
         return (bv_err_result(BV_ERR_CONTAINER_STORAGE_ESCAPE, "E0906",
-            "cannot store derived cross-package borrowed view into escaping container"), HirViewDescriptor {})
+            "cannot store derived cross-package borrowed view into escaping container"), bv_empty_view())
     }
     let use_res = bv_check_view_use(unpacked, owner_live, owner_moved, false, owner_reallocated,
         owner_gen, base_view.range_hi, false)
-    if !use_res.ok { return (use_res, HirViewDescriptor {}) }
+    if !use_res.ok { return (use_res, bv_empty_view()) }
     return (bv_ok_result(), unpacked)
 }
 
@@ -1044,6 +1068,7 @@ pub fn verify_suspend_view_case(c: HirSuspendMatrixCase) -> HirSuspendMatrixResu
             migration_send_ok: !c.captures_non_send,
             resume_valid: true,
             cleanup_order_ok: true,
+            diag_code: "", reason: "",
         }
     }
 
@@ -1065,6 +1090,7 @@ pub fn verify_suspend_view_case(c: HirSuspendMatrixCase) -> HirSuspendMatrixResu
             migration_send_ok: false,
             resume_valid: true,
             cleanup_order_ok: true,
+            diag_code: "", reason: "",
         }
     }
 
@@ -1106,6 +1132,7 @@ pub fn verify_suspend_view_case(c: HirSuspendMatrixCase) -> HirSuspendMatrixResu
             migration_send_ok: !c.captures_non_send,
             resume_valid: true,
             cleanup_order_ok: true,
+            diag_code: "", reason: "",
         }
     }
 
@@ -1153,6 +1180,7 @@ pub fn verify_suspend_view_case(c: HirSuspendMatrixCase) -> HirSuspendMatrixResu
             migration_send_ok: !c.captures_non_send,
             resume_valid: true,
             cleanup_order_ok: true,
+            diag_code: "", reason: "",
         }
     }
 
@@ -1181,6 +1209,7 @@ pub fn verify_suspend_view_case(c: HirSuspendMatrixCase) -> HirSuspendMatrixResu
             migration_send_ok: c.lease_send,
             resume_valid: true,
             cleanup_order_ok: true,
+            diag_code: "", reason: "",
         }
     }
 
@@ -1203,6 +1232,7 @@ pub fn verify_suspend_view_case(c: HirSuspendMatrixCase) -> HirSuspendMatrixResu
             migration_send_ok: !c.captures_non_send,
             resume_valid: true,
             cleanup_order_ok: true,
+            diag_code: "", reason: "",
         }
     }
 
