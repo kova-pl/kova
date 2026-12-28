@@ -1822,6 +1822,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                     let ba_len = hir_u32(b_args.len())
                     b_args.destroy()
                     hir.impl_type_param_bounds.push(HirTypeParamBound {
+                        assoc_start: 0, assoc_len: 0,
                         owner_fn_id: impl_id,
                         param_idx: param_idx,
                         trait_id: b_trait_id,
@@ -1836,6 +1837,26 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         imp_targs.destroy()
         method_ids.destroy()
         i += 1
+    }
+}
+
+// Declarations may follow their uses. Validate names after collecting all traits.
+fn hir_validate_bound_members(hir: TypedHir, bounds: DomainVec[HirTypeParamBound]) -> void {
+    for i in 0..bounds.len() {
+        let b = bounds.index_get(i)
+        if b.assoc_len == 0 { continue }
+        let names = DomainVec[String].with_capacity(4)
+        defer names.destroy()
+        hir_parse_csv_names(hir.attributes.get("$tr_assocs$" + hir_fmt_u32(b.trait_id)) ?? "", names)
+        for j in 0..hir_i64(b.assoc_len) {
+            let eq = hir.assoc_eqs.index_get(hir_i64(b.assoc_start) + j)
+            let name = hir.pool.sym_text(eq.name_sym)
+            let mut found = false
+            for k in 0..names.len() {
+                if str_eq(names.index_get(k), name) { found = true }
+            }
+            if !found { hir.diags.error("E0883", eq.span, "unknown associated type `" + name + "`") }
+        }
     }
 }
 
@@ -1866,16 +1887,18 @@ pub fn hir_record_impl_type_param_bounds(arena: AstArena, stream_opt: Option[Syn
                             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
                         }
                         let b_args = DomainVec[u32].with_capacity(hir_i64(bnode.data2))
+                        let eq_start = hir_u32(hir.assoc_eqs.len())
                         let mut ai: i64 = 0
                         while ai < hir_i64(bnode.data2) {
                             let arg_node = arena.extra_at(hir_u32(hir_i64(bnode.data1) + ai))
-                            b_args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, arg_node))
+                            hir_collect_bound_arg(arena, stream_opt, hir, ctx, tmap, self_ty, arg_node, eq_start, b_args)
                             ai += 1
                         }
                         let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
                         let ba_len = hir_u32(b_args.len())
                         b_args.destroy()
                         hir.impl_type_param_bounds.push(HirTypeParamBound {
+                            assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                             owner_fn_id: impl_id,
                             param_idx: tp_idx,
                             trait_id: tr_id,
@@ -3290,6 +3313,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 hir_parse_csv_names(tr.parents, parents)
                 let mut parent_index: i64 = 0
                 while parent_index < parents.len() {
+                    bound.assoc_len = 0
+                    bound.trait_arg_len = 0
                     bound.trait_id = hir_resolve_trait_id(ctx, parents.index_get(parent_index))
                     let mut existing: i64 = 0
                     while existing < hir.type_param_bounds.len() {
@@ -3307,6 +3332,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         bound_index += 1
     }
 
+    hir_validate_bound_members(hir, hir.type_param_bounds)
+    hir_validate_bound_members(hir, hir.impl_type_param_bounds)
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0
     while tci < pending_trait_impl_checks.len() {

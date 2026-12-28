@@ -2281,6 +2281,29 @@ pub fn hir_parse_bound_trait_and_args(hir: TypedHir, ctx: HirResolveContext, tra
     return (base_raw, trait_id)
 }
 
+pub fn hir_collect_bound_arg(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+                             ctx: HirResolveContext, tmap: DomainMap[String, u32], self_ty: TypeId,
+                             arg: u32, start: u32, positional: DomainVec[u32]) -> void {
+    let node = arena.node(arg)
+    if node.kind != AST_TYPE_ASSOC_BIND {
+        positional.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, arg))
+        return
+    }
+    let name = hir.pool.intern_sym(arena.str_at(node.data0))
+    for i in hir_i64(start)..hir.assoc_eqs.len() {
+        if hir.assoc_eqs.index_get(i).name_sym == name {
+            hir.diags.error("E0883", node.span, "duplicate associated type `" + arena.str_at(node.data0) + "`")
+            return
+        }
+    }
+    let rhs = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, node.data1)
+    if hir.pool.is_error_or_unknown(rhs) || (hir_type_has_param(hir, rhs) && hir.pool.type_row(rhs).kind != HIR_TY_PARAM) {
+        hir.diags.error("E0883", node.span, "expected a type parameter or concrete associated type")
+        return
+    }
+    hir.assoc_eqs.push(HirAssocEq { name_sym: name, rhs: rhs, span: node.span })
+}
+
 pub fn hir_record_type_param_bounds(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
                                     tparams_node: u32, owner_fn_id: DefId, index_offset: u32,
                                     tmap: DomainMap[String, u32], self_ty: TypeId) -> void {
@@ -2308,16 +2331,18 @@ pub fn hir_record_type_param_bounds(arena: AstArena, stream_opt: Option[SyntaxTo
                             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
                         }
                         let b_args = DomainVec[u32].with_capacity(hir_i64(bnode.data2))
+                        let eq_start = hir_u32(hir.assoc_eqs.len())
                         let mut ai: i64 = 0
                         while ai < hir_i64(bnode.data2) {
                             let arg_node = arena.extra_at(hir_u32(hir_i64(bnode.data1) + ai))
-                            b_args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, arg_node))
+                            hir_collect_bound_arg(arena, stream_opt, hir, ctx, tmap, self_ty, arg_node, eq_start, b_args)
                             ai += 1
                         }
                         let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
                         let ba_len = hir_u32(b_args.len())
                         b_args.destroy()
                         hir.type_param_bounds.push(HirTypeParamBound {
+                            assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                             owner_fn_id: owner_fn_id,
                             param_idx: tp_idx,
                             trait_id: tr_id,
@@ -2782,6 +2807,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         let ba_len = hir_u32(b_args.len())
                         b_args.destroy()
                         hir.impl_type_param_bounds.push(HirTypeParamBound {
+                            assoc_start: 0, assoc_len: 0,
                             owner_fn_id: impl_id,
                             param_idx: param_idx,
                             trait_id: b_trait_id,
@@ -2963,6 +2989,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 let ba_len = hir_u32(b_args.len())
                 b_args.destroy()
                 hir.type_param_bounds.push(HirTypeParamBound {
+                    assoc_start: 0, assoc_len: 0,
                     owner_fn_id: def_id,
                     param_idx: param_idx,
                     trait_id: trait_id,
