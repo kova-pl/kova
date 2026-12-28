@@ -97,7 +97,8 @@ fn main() {
             src = pkg / "src"
             src.mkdir()
             (src / "types.kova").write_text(
-                """pub enum RemoteStatus {
+                """package types
+pub enum RemoteStatus {
     Ok
     Pending(i64)
     Pair(i64, i64)
