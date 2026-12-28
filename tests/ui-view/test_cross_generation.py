@@ -40,12 +40,14 @@ def expected(row, timing):
 
     if timing == "detached":
         stale(1)
-    if row != "callback_close":
+    if row not in ("callback_close", "slot_reuse"):
         events.append("drop:11")
     mount = "mount:2" if row == "reparent" else "mount:1"
     events.extend([mount, "publish:0", "complete:26", "publish:4", "drop:26"])
     if timing == "remounted":
         stale(2)
+    if row == "slot_reuse":
+        events.append("drop:11")
     if row == "reparent":
         events.append("route:2")
     events.extend(["callback:21", "drop:21"])
