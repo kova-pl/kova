@@ -154,12 +154,38 @@ fn main() -> i64 {
         raise AssertionError(output)
 
 
+def manager_bounds(compiler):
+    run_packages(compiler, {"gates": POLICY}, """
+import gates.{Gate}
+import std.mem.{ByteSize, MemManager, MemPolicy, PolicyMgr, QuotaArenaMgr}
+fn usage[T: MemManager](manager: T) -> i64 { return manager.used_bytes() }
+fn erased(manager: dyn MemManager) -> i64 { return usage(manager) }
+fn main() -> i64 {
+    let arena = QuotaArenaMgr.create(ByteSize.b(1024))
+    let gate = Gate { limit: 32 }
+    let inner = PolicyMgr.new(arena, gate)
+    let outer = PolicyMgr.new(inner, gate)
+    assert_eq(usage(inner), 0)
+    assert_eq(usage(outer), 0)
+    assert_eq(erased(outer), 0)
+    unsafe { arena.destroy() }
+    return 0
+}
+""")
+
+
 def main(compiler):
     same_names(compiler)
     imported_policy(compiler)
     shared_record(compiler)
+    manager_bounds(compiler)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
+        probe(compiler, root, "untrusted_policy", """
+trait MemPolicy { pub fn observe(self) -> void }
+fn require_plain[T: NoDrop](value: T) -> void {}
+fn reject(policy: dyn MemPolicy) -> void { require_plain(policy) }
+""", "require_plain(policy)", "E0210")
         probe(compiler, root, "std.mem.extension", FORGERY, "package ", "E0925")
         probe(compiler, root, "std_mem_extension", FORGERY, "impl MemManager")
         for site in ("ADMISSION", "METER"):
