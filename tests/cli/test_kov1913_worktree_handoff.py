@@ -217,6 +217,27 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
         self.assertEqual(result.status, 'published')
         self.assertEqual(self.co.result(lease.key)['version'], version + 1)
 
+    def test_baseline_refresh_rejects_call_count_change(self):
+        a = self.capture(self.a)
+        lease = self.co.claim(a, 'a', 'a', 0)
+        self.change(self.a)
+        published = self.capture(self.a)
+        self.assertEqual(self.publish(lease, a, published, 'publish').status, 'published')
+        version = self.co.result(lease.key)['version']
+
+        changed = copy.deepcopy(published)
+        declaration = next(d for d in changed.api_surface['symbols'] if d['canonical_symbol'] == 'quota.compute_allowed')
+        declaration['aspect'] = {'call_count': 2}
+        self.assertEqual(changed.task['target'], published.task['target'])
+        report = h.classifier.classify_pair(published.api_surface, changed.api_surface)
+        self.assertEqual(report['counts']['breaking'], 1)
+        self.assertIn('aspect call_count changed', [r for d in report['declarations'] for r in d['reasons']])
+
+        result = self.co.refresh_baseline(lease, changed, 'b', 'call-count', 2, version)
+        self.assertEqual(result.status, 'rejected')
+        self.assertEqual(result.reasons, ('public_contract_changed',))
+        self.assertEqual(self.co.result(lease.key)['version'], version)
+
     def test_acceptance_only_reported_separately(self):
         a = self.capture(self.a, acceptance='one,two,one')
         b = self.capture(self.b)

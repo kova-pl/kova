@@ -180,7 +180,6 @@ def public_declaration(declaration):
     aspect = public.get('aspect')
     if isinstance(aspect, dict):
         aspect.pop('derived_fact', None)
-        aspect.pop('call_count', None)
     semantics = public.get('semantics')
     if isinstance(semantics, dict):
         semantics.pop('derived_fact', None)
