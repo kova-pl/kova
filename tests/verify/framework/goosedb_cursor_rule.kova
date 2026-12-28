@@ -1,0 +1,32 @@
+package goosedb_cursor_rule
+
+pub enum CommitOutcome { Committed, Aborted, Unknown }
+pub struct CursorState {
+    pub epoch: i64,
+    pub pinned: bool,
+    pub tx_id: i64,
+    pub commit_state: CommitOutcome,
+}
+pub struct CursorRuleVerdict {
+    pub ok: bool,
+    pub diag_code: i64,
+    pub requires_reconcile: bool,
+}
+
+pub fn check_cursor_rule(state: CursorState, tx_active: bool) -> CursorRuleVerdict {
+    let pending = state.commit_state == CommitOutcome.Unknown
+    let mut code = 0
+    if !state.pinned { code = 4101 }
+    else if pending { code = 4102 }
+    else if !tx_active || state.tx_id <= 0 || state.epoch <= 0 || state.commit_state == CommitOutcome.Aborted {
+        code = 4103
+    }
+    return CursorRuleVerdict { ok: code == 0, diag_code: code, requires_reconcile: pending }
+}
+
+// The probe must read the transaction's durable outcome. It cannot pin a
+// cursor, change the epoch, or retry the commit.
+pub fn reconcile_commit_unknown(mut state: CursorState, mut probe: mut fn() -> CommitOutcome) -> CursorRuleVerdict {
+    if state.commit_state == CommitOutcome.Unknown { state.commit_state = probe() }
+    return check_cursor_rule(state, true)
+}
