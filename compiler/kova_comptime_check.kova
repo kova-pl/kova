@@ -648,6 +648,7 @@ fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
 struct CcRulePin {
     id: String,
     package_name: String,
+    instance: String,
     version: String,
     source: String,
     digest: String,
@@ -668,7 +669,7 @@ fn cc_parse_pin(line: String) -> Result[CcRulePin, String] {
         return Err("invalid rule table for " + id)
     }
     let mut pin = CcRulePin {
-        id: id, package_name: "", version: "", source: "", digest: "", revision: "",
+        id: id, package_name: "", instance: "", version: "", source: "", digest: "", revision: "",
         subdir: "", facts: "", scope: "", budget: 0, policy: "",
     }
     let fields = cc_split_top_level(str_slice(rhs, 1, rhs.len() - 1), ",")
@@ -690,6 +691,7 @@ fn cc_parse_pin(line: String) -> Result[CcRulePin, String] {
         let value = cc_strip_quotes(raw)
         if raw != "\"" + value + "\"" || contains(value, "\"") { return Err("expected quoted " + key) }
         if key == "package" { pin.package_name = value }
+        else if key == "instance" { pin.instance = value }
         else if key == "version" { pin.version = value }
         else if key == "source" { pin.source = value }
         else if key == "digest" { pin.digest = value }
@@ -705,7 +707,7 @@ fn cc_parse_pin(line: String) -> Result[CcRulePin, String] {
     }
     if pin.scope != "project" || pin.facts != "v1" { return Err("unsupported scope or fact version for " + id) }
     if pin.budget <= 0 || pin.budget > 200000 { return Err("invalid rule budget for " + id) }
-    if pin.package_name == "" || pin.version == "" || pin.source == "" || pin.digest == "" {
+    if pin.package_name == "" || pin.instance == "" || pin.version == "" || pin.source == "" || pin.digest == "" {
         return Err("incomplete package pin for " + id)
     }
     return Ok(pin)
@@ -740,7 +742,8 @@ fn cc_load_pins(project: String, mut pins: Vec[CcRulePin]) -> String {
 fn cc_pin_matches(db: QueryDb, desc: CcCheckerDesc, deps: DomainVec[LockedDependency], pin: CcRulePin) -> bool {
     if desc.checker_id != pin.id { return false }
     let Some(dep) = scan_owner(desc.span.file, deps) else { return false }
-    return db.pkgs.index_get(desc.pkg_id).pkg_name == "ki_" + dep.instance + "." + pin.package_name &&
+    return db.pkgs.index_get(desc.pkg_id).pkg_name == pin.instance &&
+        pin.instance == "ki_" + dep.instance + "." + pin.package_name &&
         dep.package == pin.package_name && dep.version == pin.version && dep.source == pin.source &&
         dep.digest == pin.digest && dep.revision == pin.revision && dep.subdir == pin.subdir
 }
@@ -3838,7 +3841,8 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
             }
             if !granted {
                 if !configured {
-                    cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "third-party rule requires a project pin", true)
+                    let instance = db.pkgs.index_get(desc.pkg_id).pkg_name
+                    cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "third-party rule requires a project pin for " + instance, true)
                 }
                 continue
             }

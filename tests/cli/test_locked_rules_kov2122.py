@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -90,7 +91,13 @@ class Consumer(unittest.TestCase):
         self.cli(app, "fetch", "--offline")
         entries = json.loads((app / "kova.lock").read_text())["packages"]
         pin = next(p for p in entries if p["name"] == "rules")
-        return app, dict(package=pin["name"], source=pin["url"], version=pin["vers"],
+        discovery = self.cli(app, "check", "main.kova", "--format=json")
+        rows = json.loads(discovery)["targets"][0]["comptime_checks"]
+        self.assertEqual([(r["id"], r["status"]) for r in rows], [("vendor.audit", "NOT_CHECKED")])
+        instance = re.search(r"ki_[0-9a-f]{64}\.rules$", rows[0]["reason"])
+        self.assertIsNotNone(instance, rows)
+        return app, dict(package=pin["name"], instance=instance.group(),
+                         source=pin["url"], version=pin["vers"],
                          digest=pin["hash"], scope="project", facts="v1", budget=5000, policy="required")
 
     def configure(self, app, pin, **changes):
@@ -127,6 +134,7 @@ class LockedRules(Consumer):
     def test_rejected_pins_and_tamper(self):
         app, pin = self.workspace("reject")
         for field, value, reason in [
+            ("instance", "ki_" + "0" * 64 + ".rules", "identity mismatch"),
             ("source", "path:other", "identity mismatch"),
             ("version", "2.0.0", "identity mismatch"),
             ("digest", "0" * 64, "identity mismatch"),
