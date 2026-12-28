@@ -126,6 +126,22 @@ fn bad(mut src: Vec[i64]) -> i64 {{
     return x[0]
 }}""", "E0712", "temporary", 8)
 
+    def test_collect_retains_backing_storage(self):
+        self.reject("""fn bad() -> Vec[[]i64] {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let it = iter[i64](v.as_slice())
+    return collect[[]i64, SliceViewIter[i64]](it)
+}""", "E0712", "cannot return a borrowed", 5)
+        self.reject("""fn bad() -> i64 {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let it = iter[i64](v.as_slice())
+    let views = collect[[]i64, SliceViewIter[i64]](it)
+    v.reserve(1000)
+    return views[0][0]
+}""", "E0712", "while its slice is borrowed")
+
     def test_escape(self):
         self.reject("""fn bad(mut out: Vec[[]i64]) {
     let v = Vec[i64].new()
