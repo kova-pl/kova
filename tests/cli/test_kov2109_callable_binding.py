@@ -95,3 +95,23 @@ class Permissions(unittest.TestCase):
 
     def test_method_reference_is_not_a_field(self):
         self.reject("let f = t.read", "E0204", "read")
+
+
+class BindingChecks(unittest.TestCase):
+    def check(self, source, code=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "main.kova"
+            path.write_text(source)
+            result = invoke(path, "check", "--format=json")
+            self.assertEqual(result.returncode, int(code is not None),
+                             (source, result.stdout, result.stderr))
+            if code:
+                diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+                self.assertIn(code, [d["code"] for d in diagnostics if d["severity"] == "error"])
+
+    def test_package_name_grants_no_call_permissions(self):
+        for arg in ("x", "1"):
+            self.check("package std\nfn set(mut n: i64) { n = 2 }\n"
+                       "fn main() { let x: i64 = 1; set(" + arg + ") }", "E0203")
+        self.check("package std\nfn take[T](move t: T) {}\n"
+                   "fn twice[T](move t: T) { take(t); take(t) }", "E0208")
