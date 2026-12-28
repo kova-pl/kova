@@ -18,7 +18,7 @@ pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
 // Version 7 adds ExportedField.cbpir_flags (preserving @ghost field erasure across packages).
 pub const KQEX_VERSION: u16 = 8
 // Epoch 27 adds ExportedField.cbpir_flags.
-const KQEX_EPOCH: u16 = 27
+const KQEX_EPOCH: u16 = 28
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -198,6 +198,7 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
     kqc_put_u16(out, KQEX_EPOCH)?
     kqc_put_u64(out, input_digest)?
     kqc_put_u64(out, exports.exports_digest)?
+    kqc_put_u64(out, exports.ownership_digest)?
     kqc_put_u64(out, hir_digest)?
     kqc_put_u64(out, cbpir_digest)?
     kqc_put_str(out, exports.pkg_name)?
@@ -232,6 +233,10 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_u32(out, t.variant_len)?
         kqc_put_u32(out, t.checked_head_start)?
         kqc_put_u32(out, t.checked_head_len)?
+        kqc_put_u64(out, t.tparam_value_mask)?
+        kqc_put_u64(out, t.ownership_digest)?
+        kqc_put_str(out, t.defining_pkg)?
+        kqc_put_str(out, t.defining_sym)?
         i += 1
     }
 
@@ -406,6 +411,7 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
     if epoch != KQEX_EPOCH { return Err("cache: incompatible sidecar epoch") }
     let (input_digest, r4) = kqc_read_u64(r)?; r = r4
     let (exports_digest, r5) = kqc_read_u64(r)?; r = r5
+    let (ownership_digest, r5b) = kqc_read_u64(r)?; r = r5b
     let (hir_digest, r6) = kqc_read_u64(r)?; r = r6
     let (cbpir_digest, r7) = kqc_read_u64(r)?; r = r7
     let (pkg_name, r8) = kqc_read_str(r)?; r = r8
@@ -438,8 +444,9 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
                 body_hashes.destroy()
                 return Err("cache: trailing bytes in sidecar")
             }
+            exports.ownership_digest = exports.compute_ownership_digest()
             let recomputed = exports.compute_digest()
-            if recomputed != exports_digest {
+            if recomputed != exports_digest || exports.ownership_digest != ownership_digest {
                 exports.destroy()
                 cgus.destroy()
                 body_hashes.destroy()
@@ -495,11 +502,17 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (vl, rk) = kqc_read_u32(r)?; r = rk
         let (cs, rl) = kqc_read_u32(r)?; r = rl
         let (cl, rm) = kqc_read_u32(r)?; r = rm
+        let (tv, rn) = kqc_read_u64(r)?; r = rn
+        let (od, ro) = kqc_read_u64(r)?; r = ro
+        let (dp, rp) = kqc_read_str(r)?; r = rp
+        let (ds, rs) = kqc_read_str(r)?; r = rs
         exports.types.push(ExportedType {
             pkg_name: pn, name: nm, kind: kd, cbpir_flags: cf,
             align: al, sema_flags: sf, type_param_count: tp,
             field_start: fs, field_len: fl, variant_start: vs, variant_len: vl,
             checked_head_start: cs, checked_head_len: cl,
+            tparam_value_mask: tv, ownership_digest: od,
+            defining_pkg: dp, defining_sym: ds,
         })
         i += 1
     }

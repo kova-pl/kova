@@ -1688,6 +1688,7 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov2143_cross_pkg_ownership_invalidation
         kova_stage1_boundary_audit
         kova_http_outbound
         kova_m22_zero_kir_build
