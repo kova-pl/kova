@@ -430,9 +430,9 @@ fn main() {
 
 POSIX_BUDGET_ZERO_ALLOC_SOURCE = """\
 import std.collections.{Vec}
-import std.contracts.sim_caps.{active_clock, active_obs, active_rng, obs_record_active}
 import std.core.slice.{view_at}
 import std.rand.{next_u64}
+import std.testing.sim.scoped.{active_clock, active_obs, active_rng, obs_record_active}
 import std.time.{now_mono, now_mono_ns}
 
 struct NonCopyBucket {
@@ -723,8 +723,7 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
 
     def test_panic_inside_with_scope_traps_cleanly(self) -> None:
         panic_source = """\
-import std.contracts.sim_caps.{active_clock}
-import std.testing.sim.scoped.{SimWorld, clock_cap_slot, obs_cap_slot, rng_cap_slot}
+import std.testing.sim.scoped.{SimWorld, active_clock, clock_cap_slot, obs_cap_slot, rng_cap_slot}
 import std.time.{now_mono_ns}
 
 @test("panic inside unified with")

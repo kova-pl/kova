@@ -18,7 +18,6 @@ struct ValidationBudget {
 }
 
 struct ValidationContext {
-    registry: RegistryView,
     instance: JsonDocument,
     errors: Vec[Diagnostic],
     active: Vec[ActiveFrame],
@@ -38,17 +37,21 @@ fn rollback_errors(mut ctx: ValidationContext, checkpoint: i64) -> void {
     }
 }
 
-fn schema_pointer(mut ctx: ValidationContext, doc_index: i64, node: i64) -> String {
-    return ctx.registry.docs[doc_index].pointers.index_get(node)
+fn schema_pointer(registry: RegistryView, doc_index: i64, node: i64) -> String {
+    return registry.docs[doc_index].pointers.index_get(node)
 }
 
-fn fail_keyword(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, keyword: String,
+fn fail_keyword(mut ctx: ValidationContext,
+    registry: RegistryView,
+    doc_index: i64,
+    schema_node: i64,
+    keyword: String,
     instance_path: String, message: String,
 ) -> void {
     if ctx.errors.len() >= ctx.limits.max_errors {
         return
     }
-    let schema_path = pointer_child(schema_pointer(mut ctx, doc_index, schema_node), keyword)
+    let schema_path = pointer_child(schema_pointer(registry, doc_index, schema_node), keyword)
     ctx.errors.push(Diagnostic {
         keyword: keyword,
         instance_path: instance_path,
@@ -57,13 +60,16 @@ fn fail_keyword(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, ke
     })
 }
 
-fn fail_false_schema(mut ctx: ValidationContext, doc_index: i64, schema_node: i64,
+fn fail_false_schema(mut ctx: ValidationContext,
+    registry: RegistryView,
+    doc_index: i64,
+    schema_node: i64,
     instance_path: String,
 ) -> void {
     if ctx.errors.len() >= ctx.limits.max_errors {
         return
     }
-    let path = schema_pointer(mut ctx, doc_index, schema_node)
+    let path = schema_pointer(registry, doc_index, schema_node)
     ctx.errors.push(Diagnostic {
         keyword: "false",
         instance_path: instance_path,
@@ -164,12 +170,15 @@ fn resolve_pointer(document: JsonView, start: i64, pointer: String) -> Option[i6
     return None
 }
 
-fn resolve_reference(mut ctx: ValidationContext, base: String, reference: String,
+fn resolve_reference(mut ctx: ValidationContext,
+    registry: RegistryView,
+    base: String,
+    reference: String,
     dynamic: bool,
 ) -> Result[SchemaLocation, SchemaError] {
     let full = uri_resolve(base, reference)
     let resource_uri = uri_strip_fragment(full)
-    let Some(resource) = ctx.registry.find_resource(resource_uri) else {
+    let Some(resource) = registry.find_resource(resource_uri) else {
         return Err(SchemaError.UnresolvedRef(full))
     }
     let raw_fragment = uri_fragment(full)
@@ -179,7 +188,7 @@ fn resolve_reference(mut ctx: ValidationContext, base: String, reference: String
     }
     if byte_at(fragment, 0) == 47 {
         let Some(node) = resolve_pointer(
-            ctx.registry.docs[resource.doc].doc.view(),
+            registry.docs[resource.doc].doc.view(),
             resource.node,
             fragment,
         ) else {
@@ -188,18 +197,18 @@ fn resolve_reference(mut ctx: ValidationContext, base: String, reference: String
         return Ok(SchemaLocation {
             doc: resource.doc,
             node: node,
-            pointer: ctx.registry.docs[resource.doc].pointers.index_get(node),
-            base: ctx.registry.docs[resource.doc].bases.index_get(node),
+            pointer: registry.docs[resource.doc].pointers.index_get(node),
+            base: registry.docs[resource.doc].bases.index_get(node),
         })
     }
     let name = check_anchor_name(fragment, raw_fragment)?
     if dynamic {
-        let initial = ctx.registry.find_dynamic_anchor(resource_uri, name)
+        let initial = registry.find_dynamic_anchor(resource_uri, name)
         if initial != None {
             let mut index = 0
             while index < ctx.dynamic_scope.len() {
                 let scope_uri = ctx.dynamic_scope[index]
-                let candidate = ctx.registry.find_dynamic_anchor(scope_uri, name)
+                let candidate = registry.find_dynamic_anchor(scope_uri, name)
                 if candidate != None {
                     return match candidate {
                         Some(value) => Ok(value),
@@ -214,13 +223,16 @@ fn resolve_reference(mut ctx: ValidationContext, base: String, reference: String
             }
         }
     }
-    let Some(anchor) = ctx.registry.find_anchor(resource_uri, name) else {
+    let Some(anchor) = registry.find_anchor(resource_uri, name) else {
         return Err(SchemaError.UnresolvedRef(full))
     }
     return Ok(anchor)
 }
 
-fn validate_ref_target(mut ctx: ValidationContext, location: SchemaLocation, instance: i64,
+fn validate_ref_target(mut ctx: ValidationContext,
+    registry: RegistryView,
+    location: SchemaLocation,
+    instance: i64,
     instance_path: String,
 ) -> Result[EvalResult, SchemaError] {
     ctx.ref_depth += 1
@@ -228,26 +240,30 @@ fn validate_ref_target(mut ctx: ValidationContext, location: SchemaLocation, ins
     if ctx.ref_depth > ctx.limits.max_ref_depth {
         return Err(SchemaError.LimitExceeded)
     }
-    return visit(mut ctx, location.doc, location.node, instance, instance_path)
+    return visit(mut ctx, registry, location.doc, location.node, instance, instance_path)
 }
 
-fn visit_ignored(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, instance: i64,
+fn visit_ignored(mut ctx: ValidationContext,
+    registry: RegistryView,
+    doc_index: i64,
+    schema_node: i64,
+    instance: i64,
     instance_path: String,
 ) -> Result[bool, SchemaError] {
-    let mut evaluated = visit(mut ctx, doc_index, schema_node, instance, instance_path)?
+    let mut evaluated = visit(mut ctx, registry, doc_index, schema_node, instance, instance_path)?
     let valid = evaluated.valid
     eval_destroy(move evaluated)
     return Ok(valid)
 }
 
-fn visit(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, instance: i64,
-    instance_path: String,
+fn visit(mut ctx: ValidationContext, registry: RegistryView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String,
 ) -> Result[EvalResult, SchemaError] {
-    if doc_index < 0 || doc_index >= ctx.registry.docs.len() {
+    if doc_index < 0 || doc_index >= registry.docs.len() {
         return Err(SchemaError.InvalidSchema("schema document is unavailable"))
     }
-    let schema = ctx.registry.docs[doc_index].doc.view()
-    let base = ctx.registry.docs[doc_index].bases.index_get(schema_node)
+    let schema = registry.docs[doc_index].doc.view()
+    let base = registry.docs[doc_index].bases.index_get(schema_node)
     enter_schema(mut ctx, doc_index, schema_node, instance)?
     defer leave_schema(mut ctx)
 
@@ -267,7 +283,7 @@ fn visit(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, instance:
         let mut scalar = eval_create(true)
         if !schema.flag_at(schema_node) {
             scalar.valid = false
-            fail_false_schema(mut ctx, doc_index, schema_node, instance_path)
+            fail_false_schema(mut ctx, registry, doc_index, schema_node, instance_path)
         }
         return Ok(move scalar)
     }
@@ -278,6 +294,7 @@ fn visit(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, instance:
     let mut result = eval_create(true)
     apply_keywords(
         mut ctx,
+        registry,
         schema,
         doc_index,
         schema_node,
@@ -291,44 +308,56 @@ fn visit(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, instance:
     return Ok(move result)
 }
 
-fn apply_keywords(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_keywords(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
-    apply_ref_keywords(mut ctx, schema, doc_index, schema_node, instance,
+    apply_ref_keywords(mut ctx, registry, schema, doc_index, schema_node, instance,
         instance_path, mut result,
     )?
-    apply_assertions(mut ctx, schema, doc_index, schema_node, instance,
+    apply_assertions(mut ctx, registry, schema, doc_index, schema_node, instance,
         instance_path, mut result,
     )?
-    apply_composition(mut ctx, schema, doc_index, schema_node, instance,
+    apply_composition(mut ctx, registry, schema, doc_index, schema_node, instance,
         instance_path, mut result,
     )?
-    apply_object_applicators(mut ctx, schema, doc_index, schema_node, instance,
+    apply_object_applicators(mut ctx, registry, schema, doc_index, schema_node, instance,
         instance_path, mut result,
     )?
-    apply_array_applicators(mut ctx, schema, doc_index, schema_node, instance,
+    apply_array_applicators(mut ctx, registry, schema, doc_index, schema_node, instance,
         instance_path, mut result,
     )?
-    apply_unevaluated(mut ctx, schema, doc_index, schema_node, instance,
+    apply_unevaluated(mut ctx, registry, schema, doc_index, schema_node, instance,
         instance_path, mut result,
     )?
     return Ok(void)
 }
 
-fn apply_ref_keywords(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_ref_keywords(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
-    if doc_index < 0 || doc_index >= ctx.registry.docs.len() {
+    if doc_index < 0 || doc_index >= registry.docs.len() {
         return Err(SchemaError.InvalidSchema("schema document is unavailable"))
     }
-    let base = ctx.registry.docs[doc_index].bases.index_get(schema_node)
+    let base = registry.docs[doc_index].bases.index_get(schema_node)
     let reference = schema.object_member(schema_node, "$ref")
     if let Some(reference_node) = reference {
         if !schema.is_string(reference_node) {
             return Err(SchemaError.InvalidSchema("$ref must be a string"))
         }
-        let target = resolve_reference(mut ctx, base, schema.text_at(reference_node), false)?
-        let mut evaluated = validate_ref_target(mut ctx, target, instance, instance_path)?
+        let target = resolve_reference(
+            mut ctx,
+            registry,
+            base,
+            schema.text_at(reference_node),
+            false,
+        )?
+        let mut evaluated = validate_ref_target(mut ctx, registry, target, instance, instance_path)?
         if !evaluated.valid {
             result.valid = false
         }
@@ -340,8 +369,14 @@ fn apply_ref_keywords(mut ctx: ValidationContext, schema: JsonView, doc_index: i
         if !schema.is_string(reference_node) {
             return Err(SchemaError.InvalidSchema("$dynamicRef must be a string"))
         }
-        let target = resolve_reference(mut ctx, base, schema.text_at(reference_node), true)?
-        let mut evaluated = validate_ref_target(mut ctx, target, instance, instance_path)?
+        let target = resolve_reference(
+            mut ctx,
+            registry,
+            base,
+            schema.text_at(reference_node),
+            true,
+        )?
+        let mut evaluated = validate_ref_target(mut ctx, registry, target, instance, instance_path)?
         if !evaluated.valid {
             result.valid = false
         }
@@ -429,14 +464,17 @@ fn nonnegative_integer_keyword(schema: JsonView, schema_node: i64, keyword: Stri
     return Err(SchemaError.InvalidSchema(keyword + " must be a nonnegative integer"))
 }
 
-fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_assertions(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
     let type_node = schema.object_member(schema_node, "type")
     if let Some(type_node) = type_node {
         if !type_matches(schema, type_node, ctx.instance.view(), instance)? {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "type", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "type", instance_path,
                 "instance does not match the declared type",
             )
         }
@@ -446,7 +484,7 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
     if let Some(const_node) = const_node {
         if !json_equal(schema, const_node, ctx.instance.view(), instance, 0, None)? {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "const", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "const", instance_path,
                 "instance does not equal the const value",
             )
         }
@@ -469,7 +507,7 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
         }
         if !found {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "enum", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "enum", instance_path,
                 "instance is not one of the enum values",
             )
         }
@@ -488,27 +526,39 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
             }
             if !decimal_is_multiple(ctx.budget, value, divisor)? {
                 result.valid = false
-                fail_keyword(mut ctx, doc_index, schema_node, "multipleOf", instance_path,
+                fail_keyword(mut ctx, registry, doc_index, schema_node, "multipleOf", instance_path,
                     "number is not a multiple of the declared divisor",
                 )
             }
         }
-        if !numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path, "maximum",
+        if !numeric_bound(mut ctx,
+            registry,
+            schema,
+            doc_index,
+            schema_node,
+            instance_path,
+            "maximum",
             value, false,
         )? {
             result.valid = false
         }
-        if !numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path,
+        if !numeric_bound(mut ctx, registry, schema, doc_index, schema_node, instance_path,
             "exclusiveMaximum", value, true,
         )? {
             result.valid = false
         }
-        if !numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path, "minimum",
+        if !numeric_bound(mut ctx,
+            registry,
+            schema,
+            doc_index,
+            schema_node,
+            instance_path,
+            "minimum",
             value, false,
         )? {
             result.valid = false
         }
-        if !numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path,
+        if !numeric_bound(mut ctx, registry, schema, doc_index, schema_node, instance_path,
             "exclusiveMinimum", value, true,
         )? {
             result.valid = false
@@ -521,14 +571,14 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
         let min_length = nonnegative_integer_keyword(schema, schema_node, "minLength")?
         if min_length >= 0 && length < min_length {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "minLength", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "minLength", instance_path,
                 "string is shorter than minLength",
             )
         }
         let max_length = nonnegative_integer_keyword(schema, schema_node, "maxLength")?
         if max_length >= 0 && length > max_length {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "maxLength", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "maxLength", instance_path,
                 "string is longer than maxLength",
             )
         }
@@ -540,7 +590,7 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
             let pattern = schema.text_at(pattern_node)
             if !json_pattern_matches(pattern, value)? {
                 result.valid = false
-                fail_keyword(mut ctx, doc_index, schema_node, "pattern", instance_path,
+                fail_keyword(mut ctx, registry, doc_index, schema_node, "pattern", instance_path,
                     "string does not match the declared pattern",
                 )
             }
@@ -552,14 +602,14 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
         let min_items = nonnegative_integer_keyword(schema, schema_node, "minItems")?
         if min_items >= 0 && length < min_items {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "minItems", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "minItems", instance_path,
                 "array has fewer than minItems elements",
             )
         }
         let max_items = nonnegative_integer_keyword(schema, schema_node, "maxItems")?
         if max_items >= 0 && length > max_items {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "maxItems", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "maxItems", instance_path,
                 "array has more than maxItems elements",
             )
         }
@@ -568,9 +618,15 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
             if schema.kind_at(unique_node) != 1 {
                 return Err(SchemaError.InvalidSchema("uniqueItems must be a boolean"))
             }
-            if schema.flag_at(unique_node) && (array_has_duplicates(mut ctx, instance)?) {
+            if schema.flag_at(unique_node) &&
+            (array_has_duplicates(ctx.instance.view(), instance, ctx.budget)?) {
                 result.valid = false
-                fail_keyword(mut ctx, doc_index, schema_node, "uniqueItems", instance_path,
+                fail_keyword(mut ctx,
+                    registry,
+                    doc_index,
+                    schema_node,
+                    "uniqueItems",
+                    instance_path,
                     "array items are not unique",
                 )
             }
@@ -582,21 +638,29 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
         let min_properties = nonnegative_integer_keyword(schema, schema_node, "minProperties")?
         if min_properties >= 0 && length < min_properties {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "minProperties", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "minProperties", instance_path,
                 "object has fewer than minProperties members",
             )
         }
         let max_properties = nonnegative_integer_keyword(schema, schema_node, "maxProperties")?
         if max_properties >= 0 && length > max_properties {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "maxProperties", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "maxProperties", instance_path,
                 "object has more than maxProperties members",
             )
         }
-        if !check_required(mut ctx, schema, doc_index, schema_node, instance, instance_path)? {
+        if !check_required(
+            mut ctx,
+            registry,
+            schema,
+            doc_index,
+            schema_node,
+            instance,
+            instance_path,
+        )? {
             result.valid = false
         }
-        if !check_dependent_required(mut ctx, schema, doc_index, schema_node, instance,
+        if !check_dependent_required(mut ctx, registry, schema, doc_index, schema_node, instance,
             instance_path,
         )? {
             result.valid = false
@@ -605,7 +669,10 @@ fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64
     return Ok(void)
 }
 
-fn numeric_bound(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn numeric_bound(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance_path: String, keyword: String, value: ExactNumber,
     exclusive: bool,
 ) -> Result[bool, SchemaError] {
@@ -621,7 +688,7 @@ fn numeric_bound(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
         if exclusive { ordering <= 0 } else { ordering < 0 }
     }
     if failed {
-        fail_keyword(mut ctx, doc_index, schema_node, keyword, instance_path,
+        fail_keyword(mut ctx, registry, doc_index, schema_node, keyword, instance_path,
             "number violates the declared bound",
         )
         return Ok(false)
@@ -629,8 +696,9 @@ fn numeric_bound(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
     return Ok(true)
 }
 
-fn array_has_duplicates(mut ctx: ValidationContext, instance: i64) -> Result[bool, SchemaError] {
-    let document = ctx.instance.view()
+fn array_has_duplicates(document: JsonView, instance: i64,
+    budget: ValidationBudget,
+) -> Result[bool, SchemaError] {
     let length = document.array_len(instance)
     let mut left = 0
     while left < length {
@@ -638,7 +706,7 @@ fn array_has_duplicates(mut ctx: ValidationContext, instance: i64) -> Result[boo
         let mut right = left + 1
         while right < length {
             let Some(right_node) = document.array_at(instance, right) else { return Ok(false) }
-            if json_equal(document, left_node, document, right_node, 0, Some(ctx.budget))? {
+            if json_equal(document, left_node, document, right_node, 0, Some(budget))? {
                 return Ok(true)
             }
             right += 1
@@ -648,7 +716,10 @@ fn array_has_duplicates(mut ctx: ValidationContext, instance: i64) -> Result[boo
     return Ok(false)
 }
 
-fn check_required(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn check_required(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String,
 ) -> Result[bool, SchemaError] {
     let Some(required) = schema.object_member(schema_node, "required") else { return Ok(true) }
@@ -665,7 +736,7 @@ fn check_required(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
         let name = schema.text_at(name_node)
         if ctx.instance.view().object_member(instance, name) == None {
             valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "required", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "required", instance_path,
                 "required property is missing: " + name,
             )
         }
@@ -674,7 +745,10 @@ fn check_required(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
     return Ok(valid)
 }
 
-fn check_dependent_required(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn check_dependent_required(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String,
 ) -> Result[bool, SchemaError] {
     let Some(dependencies) = schema.object_member(schema_node, "dependentRequired") else {
@@ -702,7 +776,7 @@ fn check_dependent_required(mut ctx: ValidationContext, schema: JsonView, doc_in
                 let name = schema.text_at(name_node)
                 if ctx.instance.view().object_member(instance, name) == None {
                     valid = false
-                    fail_keyword(mut ctx,
+                    fail_keyword(mut ctx, registry,
                         doc_index,
                         schema_node,
                         "dependentRequired",
@@ -718,7 +792,10 @@ fn check_dependent_required(mut ctx: ValidationContext, schema: JsonView, doc_in
     return Ok(valid)
 }
 
-fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_composition(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
     let all_of = schema.object_member(schema_node, "allOf")
@@ -731,7 +808,7 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
             let Some(child) = schema.array_at(all_of, index) else {
                 return Err(SchemaError.InvalidSchema("allOf contains an invalid schema"))
             }
-            let mut evaluated = visit(mut ctx, doc_index, child, instance, instance_path)?
+            let mut evaluated = visit(mut ctx, registry, doc_index, child, instance, instance_path)?
             if !evaluated.valid {
                 result.valid = false
             }
@@ -754,7 +831,7 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
                 return Err(SchemaError.InvalidSchema("anyOf contains an invalid schema"))
             }
             let branch_checkpoint = error_checkpoint(mut ctx)
-            let mut evaluated = visit(mut ctx, doc_index, child, instance, instance_path)?
+            let mut evaluated = visit(mut ctx, registry, doc_index, child, instance, instance_path)?
             if evaluated.valid {
                 matched = true
                 eval_merge(mut result, mut evaluated)
@@ -767,7 +844,7 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
         if !matched {
             rollback_errors(mut ctx, start)
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "anyOf", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "anyOf", instance_path,
                 "instance does not match any anyOf branch",
             )
         }
@@ -786,7 +863,7 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
                 return Err(SchemaError.InvalidSchema("oneOf contains an invalid schema"))
             }
             let branch_checkpoint = error_checkpoint(mut ctx)
-            let mut evaluated = visit(mut ctx, doc_index, child, instance, instance_path)?
+            let mut evaluated = visit(mut ctx, registry, doc_index, child, instance, instance_path)?
             if evaluated.valid {
                 matches += 1
                 eval_merge(mut result, mut evaluated)
@@ -799,7 +876,7 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
         if matches != 1 {
             rollback_errors(mut ctx, start)
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "oneOf", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "oneOf", instance_path,
                 "instance must match exactly one oneOf branch",
             )
         }
@@ -808,11 +885,18 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
     let not_schema = schema.object_member(schema_node, "not")
     if let Some(not_schema) = not_schema {
         let start = error_checkpoint(mut ctx)
-        let valid = visit_ignored(mut ctx, doc_index, not_schema, instance, instance_path)?
+        let valid = visit_ignored(
+            mut ctx,
+            registry,
+            doc_index,
+            not_schema,
+            instance,
+            instance_path,
+        )?
         rollback_errors(mut ctx, start)
         if valid {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "not", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "not", instance_path,
                 "instance matches the forbidden not schema",
             )
         }
@@ -821,7 +905,7 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
     let if_schema = schema.object_member(schema_node, "if")
     if let Some(if_schema) = if_schema {
         let start = error_checkpoint(mut ctx)
-        let mut evaluated = visit(mut ctx, doc_index, if_schema, instance, instance_path)?
+        let mut evaluated = visit(mut ctx, registry, doc_index, if_schema, instance, instance_path)?
         let condition = evaluated.valid
         if condition {
             eval_merge(mut result, mut evaluated)
@@ -834,6 +918,7 @@ fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
         if let Some(branch) = branch {
             let mut branch_evaluated = visit(
                 mut ctx,
+                registry,
                 doc_index,
                 branch,
                 instance,
@@ -869,7 +954,10 @@ fn pattern_property_match(schema: JsonView, schema_node: i64, name: String,
     return Ok(false)
 }
 
-fn apply_pattern_properties(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_pattern_properties(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
     let Some(patterns) = schema.object_member(schema_node, "patternProperties") else {
@@ -896,7 +984,14 @@ fn apply_pattern_properties(mut ctx: ValidationContext, schema: JsonView, doc_in
             if matched {
                 eval_mark_prop(mut result, name)
                 let child_path = pointer_child(instance_path, name)
-                let valid = visit_ignored(mut ctx, doc_index, child_schema, value, child_path)?
+                let valid = visit_ignored(
+                    mut ctx,
+                    registry,
+                    doc_index,
+                    child_schema,
+                    value,
+                    child_path,
+                )?
                 if !valid {
                     result.valid = false
                 }
@@ -908,7 +1003,10 @@ fn apply_pattern_properties(mut ctx: ValidationContext, schema: JsonView, doc_in
     return Ok(void)
 }
 
-fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_object_applicators(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
     if !ctx.instance.view().is_object(instance) {
@@ -934,7 +1032,14 @@ fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_in
             if let Some(child_schema) = child_schema {
                 eval_mark_prop(mut result, name)
                 let child_path = pointer_child(instance_path, name)
-                let valid = visit_ignored(mut ctx, doc_index, child_schema, value, child_path)?
+                let valid = visit_ignored(
+                    mut ctx,
+                    registry,
+                    doc_index,
+                    child_schema,
+                    value,
+                    child_path,
+                )?
                 if !valid {
                     result.valid = false
                 }
@@ -943,7 +1048,7 @@ fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_in
         }
     }
 
-    apply_pattern_properties(mut ctx,
+    apply_pattern_properties(mut ctx, registry,
         schema,
         doc_index,
         schema_node,
@@ -972,7 +1077,14 @@ fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_in
             if !explicit && !patterned {
                 eval_mark_prop(mut result, name)
                 let child_path = pointer_child(instance_path, name)
-                let valid = visit_ignored(mut ctx, doc_index, additional, value, child_path)?
+                let valid = visit_ignored(
+                    mut ctx,
+                    registry,
+                    doc_index,
+                    additional,
+                    value,
+                    child_path,
+                )?
                 if !valid {
                     result.valid = false
                 }
@@ -991,7 +1103,14 @@ fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_in
             ) else { break }
             let name_node = ctx.instance.add_string(name)
             let child_path = pointer_child(instance_path, name)
-            let valid = visit_ignored(mut ctx, doc_index, property_names, name_node, child_path)?
+            let valid = visit_ignored(
+                mut ctx,
+                registry,
+                doc_index,
+                property_names,
+                name_node,
+                child_path,
+            )?
             if !valid {
                 result.valid = false
             }
@@ -1011,6 +1130,7 @@ fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_in
             if ctx.instance.view().object_member(instance, trigger) != None {
                 let mut evaluated = visit(
                     mut ctx,
+                    registry,
                     doc_index,
                     child_schema,
                     instance,
@@ -1028,7 +1148,10 @@ fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_in
     return Ok(void)
 }
 
-fn apply_array_applicators(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_array_applicators(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
     if !ctx.instance.view().is_array(instance) {
@@ -1049,7 +1172,14 @@ fn apply_array_applicators(mut ctx: ValidationContext, schema: JsonView, doc_ind
             let Some(child) = ctx.instance.view().array_at(instance, index) else { break }
             eval_mark_item(mut result, index)
             let child_path = pointer_index(instance_path, index)
-            let valid = visit_ignored(mut ctx, doc_index, child_schema, child, child_path)?
+            let valid = visit_ignored(
+                mut ctx,
+                registry,
+                doc_index,
+                child_schema,
+                child,
+                child_path,
+            )?
             if !valid {
                 result.valid = false
             }
@@ -1068,7 +1198,7 @@ fn apply_array_applicators(mut ctx: ValidationContext, schema: JsonView, doc_ind
             let Some(child) = ctx.instance.view().array_at(instance, index) else { break }
             eval_mark_item(mut result, index)
             let child_path = pointer_index(instance_path, index)
-            let valid = visit_ignored(mut ctx, doc_index, items, child, child_path)?
+            let valid = visit_ignored(mut ctx, registry, doc_index, items, child, child_path)?
             if !valid {
                 result.valid = false
             }
@@ -1093,7 +1223,7 @@ fn apply_array_applicators(mut ctx: ValidationContext, schema: JsonView, doc_ind
             let Some(child) = ctx.instance.view().array_at(instance, index) else { break }
             let child_path = pointer_index(instance_path, index)
             let start = error_checkpoint(mut ctx)
-            let valid = visit_ignored(mut ctx, doc_index, contains, child, child_path)?
+            let valid = visit_ignored(mut ctx, registry, doc_index, contains, child, child_path)?
             if valid {
                 matches += 1
                 eval_mark_item(mut result, index)
@@ -1104,7 +1234,7 @@ fn apply_array_applicators(mut ctx: ValidationContext, schema: JsonView, doc_ind
         }
         if matches < min_contains || (max_contains >= 0 && matches > max_contains) {
             result.valid = false
-            fail_keyword(mut ctx, doc_index, schema_node, "contains", instance_path,
+            fail_keyword(mut ctx, registry, doc_index, schema_node, "contains", instance_path,
                 "array does not contain the required number of matching items",
             )
         }
@@ -1112,7 +1242,10 @@ fn apply_array_applicators(mut ctx: ValidationContext, schema: JsonView, doc_ind
     return Ok(void)
 }
 
-fn apply_unevaluated(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+fn apply_unevaluated(mut ctx: ValidationContext,
+    registry: RegistryView,
+    schema: JsonView,
+    doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
     if ctx.instance.view().is_object(instance) {
@@ -1130,6 +1263,7 @@ fn apply_unevaluated(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
                     let child_path = pointer_child(instance_path, name)
                     let valid = visit_ignored(
                         mut ctx,
+                        registry,
                         doc_index,
                         unevaluated,
                         value,
@@ -1154,6 +1288,7 @@ fn apply_unevaluated(mut ctx: ValidationContext, schema: JsonView, doc_index: i6
                     let child_path = pointer_index(instance_path, index)
                     let valid = visit_ignored(
                         mut ctx,
+                        registry,
                         doc_index,
                         unevaluated,
                         value,
@@ -1186,7 +1321,6 @@ fn validate_instance_with_limits(registry: RegistryView, schema_uri: String,
     let instance = parse_json(instance_json)?
     let root = instance.root
     let mut ctx = ValidationContext {
-        registry: registry,
         instance: move instance,
         errors: Vec[Diagnostic].new(),
         active: Vec[ActiveFrame].new(),
@@ -1195,7 +1329,7 @@ fn validate_instance_with_limits(registry: RegistryView, schema_uri: String,
         budget: ValidationBudget { steps: [0], max_steps: limits.max_steps },
         ref_depth: 0,
     }
-    validate_root(mut ctx, schema_uri, root) catch error {
+    validate_root(mut ctx, registry, schema_uri, root) catch error {
         finish_context(move ctx).drop()
         return Err(error)
     }
@@ -1204,11 +1338,12 @@ fn validate_instance_with_limits(registry: RegistryView, schema_uri: String,
 
 fn validate_root(
     mut ctx: ValidationContext,
+    registry: RegistryView,
     schema_uri: String,
     root: i64,
 ) -> Result[void, SchemaError] {
-    let start = resolve_reference(mut ctx, "", schema_uri, false)?
-    let mut evaluated = visit(mut ctx, start.doc, start.node, root, "")?
+    let start = resolve_reference(mut ctx, registry, "", schema_uri, false)?
+    let mut evaluated = visit(mut ctx, registry, start.doc, start.node, root, "")?
     let valid = evaluated.valid
     eval_destroy(move evaluated)
     if !valid && ctx.errors.len() == 0 {
