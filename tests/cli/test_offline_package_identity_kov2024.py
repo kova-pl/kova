@@ -364,6 +364,38 @@ def test_locked_query_excludes_unscoped_cache(tmp_path):
     assert "symbol_not_found" in result.stdout or (result.returncode and "stray" in result.stderr)
 
 
+def test_workspace_lock_uses_workspace_root_not_first_entry(tmp_path):
+    ws, inner, dep = tmp_path / "ws", tmp_path / "ws" / "a_inner", tmp_path / "dep"
+    inner.mkdir(parents=True)
+    dep.mkdir()
+    (dep / "mod.kova").write_text('Mod { name: "dep", version: "0.1.0" }\n')
+    (dep / "dep.kova").write_text("package dep\npub struct Valid {}\n")
+    (ws / "mod.kova").write_text(
+        'Mod {\n'
+        '    name: "ws_root",\n'
+        '    version: "0.1.0",\n'
+        '    deps: { dep: { path: "../dep" } },\n'
+        '}\n'
+        'Workspace { members: ["a_inner"] }\n')
+    (ws / "root.kova").write_text(
+        "package ws_root\nimport dep\npub fn use_dep(x: dep.Valid) -> void {}\n")
+    (inner / "mod.kova").write_text(
+        'Mod { name: "inner", version: "0.1.0" }\nWorkspace { members: [] }\n')
+    (inner / "lib.kova").write_text(
+        "package inner\nimport stray\npub type Leaked = stray.Cached\n")
+    cli(ws, "fetch")
+    assert (ws / "kova.lock").exists()
+    cache = ws / ".kova-cache" / "stray"
+    cache.mkdir(parents=True)
+    (cache / "stray.kova").write_text("package stray\npub struct Cached {}\n")
+    leaked = json.loads(cli(ws, "query", "inner.Leaked", "--workspace", "--json"))["results"][0]
+    assert "<error>" in leaked["signature"]
+    assert leaked.get("reexport_of") is None
+    use_dep = json.loads(cli(ws, "query", "ws_root.use_dep", "--workspace", "--json"))["results"][0]
+    assert "<error>" not in use_dep["signature"]
+    assert "Valid" in use_dep["signature"]
+
+
 def test_transitive_republication_invalidates_pin(tmp_path):
     origin = tmp_path / "origin"
     origin.mkdir()
