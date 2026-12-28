@@ -30,6 +30,11 @@ counterexample. The snapshots are declarative, not inferred from compiled code.
   producers, replay consumers and derived projections. Reject new 95 input.
   Retain historical 95 for legacy replay and manual review. Never substitute
   90, skip the record or publish a partially migrated stream.
+* Under RFC-0056 R3, invalidate stale proof receipts that depend on the v1
+  bound. Re-verify affected proofs under the tightened constraint `<= 90`.
+  Before cutover, check that every required receipt is present and valid
+  for that constraint. Block cutover if any receipt is missing, stale or
+  invalid. This fixture does not generate proof receipts.
 * Write conversions to a separate projection keyed by source ID. Reconcile
   counts and round trips before cutover. Block cutover on unresolved errors.
 * To roll back, pause writers, save the v2 tail and offsets, switch readers
