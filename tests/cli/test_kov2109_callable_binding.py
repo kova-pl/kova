@@ -110,13 +110,14 @@ class Permissions(unittest.TestCase):
                                     for d in diagnostics), (source, diagnostics))
 
     def test_package_name_grants_no_call_permissions(self):
+        self.check("package std\nfn main() {}", "E0925")
         for arg in ("x", "1"):
-            self.check("package std\nfn set(mut n: i64) { n = 2 }\n"
+            self.check("package app\nfn set(mut n: i64) { n = 2 }\n"
                        "fn main() { let x: i64 = 1; set(" + arg + ") }", "E0203")
-        self.check("package std\nfn take[T](move t: T) {}\n"
+        self.check("package app\nfn take[T](move t: T) {}\n"
                    "fn twice[T](move t: T) { take(t); take(t) }", "E0208")
 
-        self.check("package std\nfn take[T](move t: T) {}\n"
+        self.check("package app\nfn take[T](move t: T) {}\n"
                    "fn forward[T](t: T) { take(t) }", "E0713")
         self.check("import std.collections\nfn count(xs: Vec[i64]) -> i64 { return xs.len() }")
 
