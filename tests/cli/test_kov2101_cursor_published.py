@@ -115,7 +115,10 @@ fn main() -> i64 {
         try:
             doc["declarations"] = doc["declarations"].replace("__kova_borrowed_storage: []u8,", "")
             path.write_text(json.dumps(doc))
-            self.check(src, "KFCT0003")
+            (self.client / "main.kova").write_text(src)
+            p = self.invoke(self.client, "check", "main.kova", "--json")
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("KFCT0005", p.stderr + p.stdout)
         finally:
             path.write_text(raw)
 

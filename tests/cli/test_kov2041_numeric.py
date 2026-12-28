@@ -149,7 +149,7 @@ class Numeric(unittest.TestCase):
                          "early", "fallback", "measure_or", "measure_and",
                          "wrap_add", "wrap_sub", "wrap_mul", "contract_none", "contract_safe"):
                 self.assertEqual({r["status"] for r in rows if r["function"] == name}, {"proved"}, name)
-            bad, = [r for r in rows if r["function"] == "stale_payload"]
+            bad, = [r for r in rows if r["function"] == "stale_payload" and r["goal"] != "premise_consistency"]
             self.assertEqual((bad["goal"], bad["status"]), ("ensures_1", "failed"))
             self.assertEqual({b["name"]: int(b["value"]) for b in bad["counterexample"]},
                              {"x": 256, "result": 7})

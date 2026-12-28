@@ -54,7 +54,7 @@ def negatives():
     bare = "struct Bare { id: i64 }\n"
     enum = "enum State { A, B }\n"
     yield enum + "fn bad(a: State, b: State) -> bool { return a == b }", "PartialEq"
-    custom = enum + "impl PartialEq for State { pub fn eq(self, other: State) -> bool { return true } }\n"
+    custom = enum + "impl PartialEq for State { @no_suspend pub fn eq(self, other: State) -> bool { return true } }\n"
     for ty in ("Option[State]", "(State, i64)", "[2]State", "Result[i64, State]", "Option[[2]State]"):
         yield custom + f"fn bad(a: {ty}, b: {ty}) -> bool {{ return a != b }}", "PartialEq"
     for op in ("==", "!=", "<", "<=", ">", ">="):
@@ -69,7 +69,7 @@ fn bad(a: Bare, b: Bare) -> bool { return a == b }""", "PartialEq"
     yield "fn bad(a: dyn PartialOrd, b: dyn PartialOrd) -> bool { return a >= b }", "E0724"
     for rhs in ("u32", "i64", "f64"):
         yield f"fn bad(a: i32, b: {rhs}) -> bool {{ return a == b }}", "E0202"
-    impl = "impl PartialEq for Bare { pub fn eq(self, other: Bare) -> bool { return true } }\n"
+    impl = "impl PartialEq for Bare { @no_suspend pub fn eq(self, other: Bare) -> bool { return true } }\n"
     yield bare + impl * 2 + "fn bad(a: Bare, b: Bare) -> bool { return a != b }", "E0721"
 
 

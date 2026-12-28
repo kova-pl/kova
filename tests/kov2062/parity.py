@@ -133,9 +133,11 @@ def main(exe, mode):
 import std.cmp.{PartialEq, PartialOrd, Ordering}
 struct Rank { id: i64 }
 impl PartialEq for Rank {
+    @no_suspend
     pub const fn eq(self, other: Rank) -> bool { return self.id == other.id }
 }
 impl PartialOrd for Rank {
+    @no_suspend
     pub const fn partial_cmp(self, other: Rank) -> Option[Ordering] {
         return Some(Ordering.Less)
     }
