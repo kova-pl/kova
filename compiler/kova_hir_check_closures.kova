@@ -1882,7 +1882,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                         if pm.is_mut && !pm.is_move {
                             param_is_mut_borrow = true
                         }
-                        if pm.is_move || hir_is_once_fn_type(hir, pm.type_id) {
+                        if pm.is_move || hir_is_once_fn_type(hir, ae.type_id) {
                             param_is_move = true
                         }
                     }
@@ -1905,7 +1905,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                         if e.kind == HIR_EXPR_METHOD_CALL && i == 0 && pm.is_self && pm.is_mut && !pm.is_move {
                             is_mut_self = true
                         }
-                        if pm.is_move || hir_is_once_fn_type(hir, pm.type_id) {
+                        if pm.is_move || hir_is_once_fn_type(hir, ae.type_id) {
                             param_is_move = true
                         }
                     }
@@ -1967,14 +1967,9 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                     let _ = capture_access(hir, frame, ae_id, true, false)
                 }
                 let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
-                let mut param_is_once = false
-                if callee_is_callable && i < hir_i64(crow.extra_len) {
-                    let pty = hir.pool.extra_at(crow.extra_start + hir_u32(i))
-                    if hir_is_once_fn_type(hir, pty) || hir.closure_slot_moves(callee_ty, i) {
-                        param_is_once = true
-                    }
-                }
-                frame = analyze_closure_body_expr(hir, frame, ae_id, !is_mut && (is_explicit_move || param_is_once))
+                let transfers = callee_is_callable && i < hir_i64(crow.extra_len) &&
+                    (hir_is_once_fn_type(hir, ae.type_id) || hir.closure_slot_moves(callee_ty, i))
+                frame = analyze_closure_body_expr(hir, frame, ae_id, !is_mut && (is_explicit_move || transfers))
             }
             i += 1
         }
@@ -2427,9 +2422,8 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     let cap_mode: u8 = if frame.is_move { HIR_CAP_MOVE }
         else if frame.has_mut_capture { HIR_CAP_BORROW_MUT }
         else { HIR_CAP_BORROW }
-    // 2. Invocation mode:
-    //    `move` closure capturing `@unique` is REPEATABLE (`SHARED`) unless its body
-    //    actually consumes/moves an owned `@unique` capture (or expected type is `once fn`)!
+    // Owning a linear field prevents copying the environment, even for
+    // a shared invocation that only reads it.
     let mut has_owned_unique = false
     let mut is_send = cap_mode != HIR_CAP_BORROW_MUT
     let mut is_sync = cap_mode != HIR_CAP_BORROW_MUT
@@ -2465,11 +2459,11 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         }
         ci += 1
     }
-    let exp_is_once = (exp_fn_kind & HIR_FN_KIND_ONCE_FN) != 0
-    let exp_is_mut = (exp_fn_kind & HIR_FN_KIND_MUT_FN) != 0
-    let invoke_mode: u8 = if exp_is_once || frame.consumes_unique {
+    // The declared slot type restricts the caller via callable subtyping.
+    // Only the body's own permission determines how the lifted target takes $env.
+    let invoke_mode: u8 = if frame.consumes_unique {
         HIR_INVOKE_ONCE
-    } else if frame.has_mut_capture || frame.is_mut_kw || exp_is_mut {
+    } else if frame.has_mut_capture || frame.is_mut_kw {
         HIR_INVOKE_EXCLUSIVE
     } else {
         HIR_INVOKE_SHARED
