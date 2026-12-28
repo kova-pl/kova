@@ -1,0 +1,95 @@
+package kov2104.ownership
+
+import std.collections.{BoundedVec, Vec}
+import std.iter.generic.{CollectErr, VecIntoIter, from_vec, try_collect_into}
+
+@unique
+struct Token {
+    id: i64,
+    drops: []mut i64,
+}
+
+impl Drop for Token {
+    fn drop(move self) {
+        self.drops[self.id] += 1
+    }
+}
+
+enum Fault {
+    OutputFull,
+}
+
+fn drain(mut source: VecIntoIter[Result[Token, Fault]], mut out: BoundedVec[Token]) -> Result[usize, CollectErr[Fault]] {
+    return try_collect_into[Token, Fault, VecIntoIter[Result[Token, Fault]]](source, out)
+}
+
+fn exercise(drops: []mut i64) {
+    let mut events = Vec[Result[Token, Fault]].new()
+    events.push(Err(Fault.OutputFull))
+    events.push(Ok(Token { id: 0, drops: drops }))
+    events.push(Err(Fault.OutputFull))
+    events.push(Ok(Token { id: 1, drops: drops }))
+    events.push(Ok(Token { id: 2, drops: drops }))
+    let mut source = from_vec[Result[Token, Fault]](move events)
+    let mut out = BoundedVec[Token].new(1)
+    for index in 0..2 {
+        assert(match drain(source, out) {
+            Err(CollectErr.Source(Fault.OutputFull)) => true,
+            _ => false,
+        })
+        assert_eq(out.len(), index)
+        assert_eq(drops[0], 0)
+        assert_eq(drops[1], 0)
+        assert_eq(drops[2], 0)
+    }
+    assert(match drain(source, out) {
+        Err(CollectErr.OutputFull) => true,
+        _ => false,
+    })
+    assert_eq(out.len(), 1)
+    assert_eq(drops[0], 0)
+    assert_eq(drops[1], 1)
+    assert_eq(drops[2], 0)
+    let mut tail = BoundedVec[Token].new(1)
+    assert_eq(drain(source, tail) catch { 99 }, 1)
+    assert_eq(drain(source, tail) catch { 99 }, 0)
+    let Some(move first) = out.pop() else { assert(false); return }
+    let Some(move last) = tail.pop() else { assert(false); return }
+    assert_eq(first.id, 0)
+    assert_eq(last.id, 2)
+}
+
+@test("unique events advance once and only the rejected token drops early")
+fn ownership() {
+    let drops: []mut i64 = [0, 0, 0]
+    exercise(drops)
+    for count in drops { assert_eq(count, 1) }
+}
+
+// Leave both a written prefix and an unread suffix to their respective owners.
+fn stop_early(drops: []mut i64, capacity: i64) {
+    let mut events = Vec[Result[Token, Fault]].new()
+    events.push(Ok(Token { id: 0, drops: drops }))
+    events.push(Err(Fault.OutputFull))
+    events.push(Ok(Token { id: 1, drops: drops }))
+    let mut source = from_vec[Result[Token, Fault]](move events)
+    let mut out = BoundedVec[Token].new(capacity)
+    match drain(source, out) {
+        Err(CollectErr.OutputFull) => assert_eq(capacity, 0),
+        Err(CollectErr.Source(Fault.OutputFull)) => assert_eq(capacity, 2),
+        _ => assert(false),
+    }
+    assert_eq(out.len(), if capacity == 0 { 0 } else { 1 })
+    assert_eq(drops[0], if capacity == 0 { 1 } else { 0 })
+    assert_eq(drops[1], 0)
+}
+
+@test("abandoning a failed collection drops the prefix and unread suffix once")
+fn abandon() {
+    for capacity in [0, 2] {
+        let drops: []mut i64 = [0, 0]
+        stop_early(drops, capacity)
+        assert_eq(drops[0], 1)
+        assert_eq(drops[1], 1)
+    }
+}
