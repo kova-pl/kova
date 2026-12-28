@@ -373,6 +373,7 @@ def apply_seed_key_adapters(destination):
     # The pinned seed cannot validate bounded marker impls against their
     # supertraits. The compiler itself uses neither of these adapters.
     # Stage-1 checks the real implementations in the installed std.
+    source = re.sub(r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[.*?^\}\n", "", source)
     for name in ("StableKey", "PairKey"):
         source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
         if count != 1:

@@ -257,6 +257,13 @@ set_tests_properties(kova_kov2022_executor_boundary PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
 
+add_test(NAME kova_comptime_check_extensions
+    COMMAND "${Python3_EXECUTABLE}" -m unittest -v tests.cli.test_comptime_check_extensions
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_comptime_check_extensions PROPERTIES
+    TIMEOUT 240
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}")
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
     set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
@@ -793,6 +800,11 @@ add_test(NAME kova_sim_bounded_conc_cancel_unit COMMAND "${_keel_public_exe}" te
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/sim/bounded_conc_cancel_test.kova"
     --sanitize=mem)
 set_tests_properties(kova_sim_bounded_conc_cancel_unit PROPERTIES TIMEOUT 180
+    ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
+
+add_test(NAME kova_btree_ord_migration_unit COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/collections/btree_ord_migration_test.kova")
+set_tests_properties(kova_btree_ord_migration_unit PROPERTIES TIMEOUT 180
     ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
 
 add_test(NAME kova_prod_profile_to_sim_kov1890

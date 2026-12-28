@@ -57,18 +57,38 @@ def verify(kova):
     if len(inputs) != len(expectations):
         raise AssertionError(f"{len(inputs)} input rows but {len(expectations)} expected rows")
     rows = list(zip(inputs, expectations))
+    # Independent R23 credit ledger: each refund is individually <= payment,
+    # but the second exceeds the remaining credit.
+    r23 = [(raw, expected) for raw, expected in rows if raw[0] == "r23"]
+    assert [raw[4:] for raw, _ in r23] == [
+        ["Pay", "100", "USD"], ["Refund", "60", "USD"], ["Refund", "60", "USD"]
+    ]
+    paid, credit, version = 100, 100, 1
+    for raw, expected in r23[1:]:
+        amount = int(raw[5])
+        assert amount <= paid
+        result = "Refunded" if amount <= credit else "OverRefund"
+        if result == "Refunded":
+            credit -= amount
+            version += 1
+        assert expected[1:] == [result, "Paid", str(paid - credit), str(version)]
     rows.extend(enumerate_traces())
-    program = [(HERE / "order.kova").read_text(), (HERE / "ledger.kova.in").read_text(),
+    model = (HERE / "order.kova").read_text().replace(
+        "package order_refund", "package order_refund\nimport std.validate.{ValidationErrors, is_valid_email}\nimport std.text.{contains}", 1)
+    program = [model, (HERE / "dto.kova.in").read_text(), (HERE / "ledger.kova.in").read_text(),
                """@io
 pub fn main() -> i64 {
+    dto_checks()
     let total = money(3, Currency.USD) catch { return 1 }
     let initial = open_order(OrderId { value: 11 }, UserId { value: 22 }, total)
+    let r23_total = money(100, Currency.USD) catch { return 1 }
+    let r23_initial = open_order(OrderId { value: 11 }, UserId { value: 22 }, r23_total)
     let mut order = initial"""]
     previous = None
     for (case, oid, uid, version, action, units, currency), expected in rows:
         assert case == expected[0] and action in ("Pay", "Ship", "Cancel", "Refund")
         if case != previous:
-            program.append("    order = initial")
+            program.append("    order = r23_initial" if case == "r23" else "    order = initial")
             previous = case
         program.append(f'    order = step(order, {oid}, {uid}, {version}, "{action}", '
                        f'{units or 0}, Currency.{currency or "USD"})')
