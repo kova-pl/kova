@@ -189,6 +189,20 @@ fn submit(m: TaskMgr) {
                 self.assertTrue(any(d["code"] == "E0713" and "environment destructor" in d["message"]
                                     for d in errors), errors)
 
+    def test_aggregate_drop_erasure(self):
+        head = source("cancel").split("fn main")[0] + """
+struct Box { job: send mut fn() }
+fn main() {
+    let mut t = Ticket { id: 40 }
+    let mut cb: send mut fn() = move mut || { t.id += 1 }
+"""
+        for value in ("Box { job: move cb }", "(move cb, 1)", "Some(move cb)",
+                      "[move cb]", "[move cb; 1]"):
+            with self.subTest(value=value):
+                errors = self.reject(head + "    let wrapped = " + value + "\n}\n", "E0713")
+                self.assertTrue(any(d["code"] == "E0713" and "environment destructor" in d["message"]
+                                    for d in errors), errors)
+
     def test_original_owner_invalidated(self):
         self.reject(source("worker").replace("assert(scope.join", "f()\n    assert(scope.join"),
                     "E0208")
