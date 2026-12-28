@@ -1,0 +1,116 @@
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{byte_slice, char_count, repeat}
+import std.unicode.text.{
+    grapheme_count, graphemes, scalars, utf16, UnicodeTextError,
+    nfc, nfd, stream_safe_nfc_limits,
+}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn main() -> i64 {
+    let family = "👨‍👩‍👧‍👦"
+    let mixed = "你好👨‍👩‍👧‍👦"
+    let long_cluster = "é́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́́"
+    let before = unsafe { keel_rt_audit_alloc_total() }
+
+    assert_eq(family.len(), 25)
+    assert_eq(scalars(family).count(), 7)
+    assert_eq(graphemes(family).count(), 1)
+    assert_eq(utf16(family).count(), 11)
+    assert_eq(mixed.len(), 31)
+    assert_eq(scalars(mixed).count(), 9)
+    assert_eq(graphemes(mixed).count(), 3)
+    assert_eq(utf16(mixed).count(), 13)
+    assert_eq(char_count(mixed), 9)
+
+    let scalar = scalars("a\0😀")
+    assert_eq(scalar.count(), 3)
+    assert_eq(scalar.nth(1) ?? -1, 0)
+    assert_eq(scalar.nth(2) ?? -1, 128512)
+    assert(scalar.nth(-1).is_none())
+    assert(scalar.nth(3).is_none())
+    let first = scalar.next() orelse { return 1 }
+    assert_eq(first.value, 97)
+    assert_eq(first.rest.count(), 2)
+
+    let units = utf16("😀a")
+    let high = units.next() orelse { return 2 }
+    let low = high.rest.next() orelse { return 3 }
+    assert_eq(builtin.to[i64](high.value), 55357)
+    assert_eq(builtin.to[i64](low.value), 56832)
+    assert_eq(high.rest.count(), 2)
+    assert_eq(builtin.to[i64](units.nth(2) ?? 0), 97)
+    assert(units.nth(-1).is_none())
+    assert(units.nth(3).is_none())
+    assert_eq(utf16("").count(), 0)
+    assert_eq(scalars("").count(), 0)
+    assert_eq(graphemes("").count(), 0)
+
+    let crlf = graphemes("\r\n🇭🇰🇨é")
+    assert_eq(crlf.count(), 4)
+    assert(crlf.nth(-1).is_none())
+    assert(crlf.nth(4).is_none())
+    let newline = crlf.nth(0) orelse { return 4 }
+    let flag = crlf.nth(1) orelse { return 5 }
+    let accent = crlf.nth(3) orelse { return 6 }
+    assert_eq(newline.end, 2)
+    assert_eq(flag.start, 2)
+    assert_eq(flag.end, 10)
+    assert_eq(accent.start, 14)
+    assert_eq(accent.end, 17)
+    let cluster = graphemes(mixed).nth(2) orelse { return 7 }
+    assert_eq(cluster.start, 6)
+    assert_eq(cluster.end, 31)
+    let bytes = cluster.as_bytes()
+    assert_eq(bytes.len(), 25)
+    assert_eq(builtin.to[i64](bytes[0]), 240)
+    assert_eq(builtin.to[i64](bytes[24]), 166)
+    let inline = graphemes("é").nth(0) orelse { return 8 }
+    let inline_bytes = inline.as_bytes()
+    assert_eq(inline_bytes.len(), 3)
+    assert_eq(builtin.to[i64](inline_bytes[0]), 101)
+    assert_eq(builtin.to[i64](inline_bytes[2]), 129)
+
+    let long = graphemes(long_cluster)
+    assert_eq(long.count(), 1)
+    let Err(limit) = long.next_bounded(30) else { return 9 }
+    assert(limit == UnicodeTextError.LimitExceeded)
+    let full = (long.next_bounded(scalars(long_cluster).count()) catch { return 9 }) orelse { return 10 }
+    assert_eq(full.cluster.end, long_cluster.len())
+    assert_eq(unsafe { keel_rt_audit_alloc_total() } - before, 0)
+
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
+    with (mem: scratch) {
+        let source = repeat(mixed, 2)
+        assert(scratch.used() > 0)
+        let used = scratch.used()
+        assert_eq(scalars(source).count(), 18)
+        assert_eq(graphemes(source).count(), 6)
+        assert_eq(utf16(source).count(), 26)
+        let part = graphemes(source).nth(2) orelse { return 11 }
+        let source_bytes = part.as_bytes()
+        assert_eq(source_bytes.len(), 25)
+        assert_eq(builtin.to[i64](source_bytes[0]), 240)
+        assert_eq(builtin.to[i64](source_bytes[24]), 166)
+        assert_eq(scratch.used(), used)
+    }
+    scratch.destroy()
+
+    let limits = stream_safe_nfc_limits(256, 128)
+    let Err(nfc_error) = nfc(long_cluster, limits) else { return 12 }
+    let Err(nfd_error) = nfd(long_cluster, limits) else { return 13 }
+    assert(nfc_error == UnicodeTextError.LimitExceeded)
+    assert(nfd_error == UnicodeTextError.LimitExceeded)
+    let invalid = byte_slice("aé", 0, 2)
+    assert_eq(scalars(invalid).count(), -1)
+    assert_eq(char_count(invalid), -1)
+    assert_eq(utf16(invalid).count(), -1)
+    assert_eq(graphemes(invalid).count(), -1)
+    assert_eq((grapheme_count(invalid) catch |err| {
+        assert(err == UnicodeTextError.InvalidUtf8)
+        -1
+    }), -1)
+    assert_eq(scalars(invalid).nth(0) ?? -1, 97)
+    assert_eq(builtin.to[i64](utf16(invalid).nth(0) ?? 0), 97)
+    return 0
+}

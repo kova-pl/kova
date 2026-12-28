@@ -1,9 +1,7 @@
-// verify_cmd: build/kova check compiler/kova_s1.kova && build/kova test tests/mut_aggregate_param_test.kova && KOVA_BIN="$PWD/build/kova" uv run --no-project --with pytest python -B -m pytest -q tests/cli/test_c4_scoped_mut_fn.py -k implicit_aggregate && git diff --check
 //! HIR Call, Method, Builtin, and Generic Resolution Checking.
 //! Split from `kova_hir_check_expr.kova` to keep compiler modules under 1,500 LOC.
 //! Pass 3 expression, call, method-call, and generic/`$poly` witness checking
 //! for `kova_hir`. Imports `kova_hir_check_closures` (no cycle back to `kova_hir_check`).
-// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import stage1.abi_flags.{CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG}
@@ -328,7 +326,7 @@ fn builtin_bitcast_scalar_bits(ctx: HirResolveContext, kind: u8) -> i64 {
     return 0
 }
 
-fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpan, src_ty: TypeId, dst_ty: TypeId) {
+pub fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpan, src_ty: TypeId, dst_ty: TypeId) {
     if hir.pool.is_error_or_unknown(src_ty) || hir.pool.is_error_or_unknown(dst_ty) { return }
     if hir_type_contains_scoped_fn(hir, src_ty, 0) && !hir_type_contains_scoped_fn(hir, dst_ty, 0) {
         hir.diags.error("E0933", span,
@@ -354,6 +352,62 @@ fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpan, s
     }
     if s_bits != d_bits {
         hir.diags.error("E0202", span, "builtin.bitcast requires source and destination types with equal bit width (" + i64_text(s_bits) + "-bit source vs " + i64_text(d_bits) + "-bit destination)")
+    }
+}
+
+pub fn check_builtin_numeric_conv(hir: TypedHir, ctx: HirResolveContext, span: AstSpan,
+                                  bname: String, src_ty: TypeId, dst_ty: TypeId) {
+    if hir.pool.is_error_or_unknown(src_ty) || hir.pool.is_error_or_unknown(dst_ty) { return }
+    let srow = hir.pool.type_row(src_ty)
+    let drow = hir.pool.type_row(dst_ty)
+    if srow.kind == HIR_TY_PARAM || drow.kind == HIR_TY_PARAM ||
+       srow.kind == HIR_TY_INFER || drow.kind == HIR_TY_INFER { return }
+    let s_ptr = builtin_bitcast_is_ptr(srow.kind)
+    let d_ptr = builtin_bitcast_is_ptr(drow.kind)
+    if str_eq(bname, "builtin.to") {
+        if s_ptr || d_ptr {
+            hir.diags.error("E0202", span, "builtin.to does not support pointer conversions; use builtin.addr or ptr.from_addr")
+            return
+        }
+        if !hir_is_lossless_numeric_conv(srow.kind, drow.kind, ctx.target.ptr_size) {
+            hir.diags.error("E0202", span,
+                "conversion from `" + hir.pool.canonical_type_key(src_ty) + "` to `" +
+                hir.pool.canonical_type_key(dst_ty) + "` is not lossless; use `builtin.try_to` or `builtin.lossy_to`")
+        }
+        return
+    }
+    if str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") {
+        if s_ptr || d_ptr {
+            hir.diags.error("E0202", span, bname + " does not support pointer conversions; use builtin.addr or ptr.from_addr")
+            return
+        }
+        if !hir_is_numeric_kind(srow.kind) || !hir_is_numeric_kind(drow.kind) {
+            hir.diags.error("E0202", span, bname + " requires numeric source and target types")
+        }
+        return
+    }
+    if str_eq(bname, "builtin.lossy_to") {
+        if d_ptr {
+            hir.diags.error("E0202", span, "builtin.lossy_to does not support pointer conversions; use ptr.from_addr")
+            return
+        }
+        if s_ptr {
+            if !hir_is_int_kind(drow.kind) {
+                hir.diags.error("E0202", span, "builtin.lossy_to pointer source requires an integer target type")
+            }
+            return
+        }
+        let s_ok = hir_is_numeric_kind(srow.kind) || srow.kind == HIR_TY_BOOL || srow.kind == HIR_TY_CHAR
+        let d_ok = hir_is_numeric_kind(drow.kind) || drow.kind == HIR_TY_BOOL || drow.kind == HIR_TY_CHAR
+        if !s_ok || !d_ok {
+            hir.diags.error("E0202", span, "builtin.lossy_to requires numeric source and target types")
+        }
+        return
+    }
+    if str_eq(bname, "builtin.truncate") {
+        if !hir_is_int_kind(srow.kind) || !hir_is_int_kind(drow.kind) {
+            hir.diags.error("E0202", span, "builtin.truncate requires integer source and integer target types")
+        }
     }
 }
 
@@ -667,15 +721,32 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         ret_ty = HIR_TID_U32
     } else if is_simd {
         ret_ty = simd_result
-    } else if str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") {
-        if args_out.len() >= 1 {
-            let a0_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
-            if hir_type_contains_scoped_fn(hir, a0_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
+    } else if str_eq(bname, "builtin.try_to") {
+        if targs.len() != 1 || args_out.len() != 1 {
+            hir.diags.error("E0202", node.span, "builtin.try_to requires one target type argument and one value argument")
+        } else {
+            let src_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if hir_type_contains_scoped_fn(hir, src_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
                 hir.diags.error("E0933", node.span,
                     "cannot convert `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(targ0) + "` via `" + bname + "`")
             }
+            check_builtin_numeric_conv(hir, ctx, node.span, bname, src_ty, targ0)
         }
         ret_ty = hir.pool.intern_opt(targ0)
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "builtin.narrow") || str_eq(bname, "builtin.to") ||
+              str_eq(bname, "builtin.lossy_to") || str_eq(bname, "builtin.truncate") {
+        if targs.len() != 1 || args_out.len() != 1 {
+            hir.diags.error("E0202", node.span, bname + " requires one target type argument and one value argument")
+        } else {
+            let src_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            if hir_type_contains_scoped_fn(hir, src_ty, 0) && !hir_type_contains_scoped_fn(hir, targ0, 0) {
+                hir.diags.error("E0933", node.span,
+                    "cannot convert `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(targ0) + "` via `" + bname + "`")
+            }
+            check_builtin_numeric_conv(hir, ctx, node.span, bname, src_ty, targ0)
+        }
+        ret_ty = targ0
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "builtin.checked_add") || str_eq(bname, "builtin.checked_sub") || str_eq(bname, "builtin.checked_mul") {
         let a0_ty = if args_out.len() > 0 { hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id } else { HIR_TID_I64 }
@@ -1317,30 +1388,47 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
         }
 
-        // Primitive scalar conversion methods: `x.to[T]()`, `x.lossy_to[T]()`, `x.truncate[T]()`, `x.bitcast[T]()`
-        if meth_targs_ast != AST_NONE && a_len == 0 &&
-           (str_eq(mname, "to") || str_eq(mname, "lossy_to") || str_eq(mname, "truncate") || str_eq(mname, "bitcast")) &&
+        // Primitive scalar conversion methods: `x.to[T]()`, `x.try_to[T]()`, `x.narrow[T]()`, `x.lossy_to[T]()`, `x.truncate[T]()`, `x.bitcast[T]()`
+        let is_conv_meth = str_eq(mname, "to") || str_eq(mname, "try_to") || str_eq(mname, "narrow") ||
+            str_eq(mname, "lossy_to") || str_eq(mname, "truncate") || str_eq(mname, "bitcast")
+        if is_conv_meth &&
            (hir.pool.is_int(rty) || hir.pool.is_float(rty) || rty == HIR_TID_BOOL || rty == HIR_TID_CHAR ||
             rrow.kind == HIR_TY_PTR || rrow.kind == HIR_TY_PTR_MUT) {
+            let bname_m = "builtin." + mname
             let ta_vec = DomainVec[u32].with_capacity(2)
             defer ta_vec.destroy()
-            hir_collect_expr_type_args(arena, stream_opt, hir, ctx, cur_st, meth_targs_ast, ta_vec)
-            if ta_vec.len() > 0 {
-                let dst_ty = ta_vec.index_get(0)
-                if str_eq(mname, "bitcast") {
-                    check_builtin_bitcast(hir, ctx, node.span, rty, dst_ty)
-                } else if hir_type_contains_scoped_fn(hir, rty, 0) && !hir_type_contains_scoped_fn(hir, dst_ty, 0) {
+            if meth_targs_ast != AST_NONE {
+                hir_collect_expr_type_args(arena, stream_opt, hir, ctx, cur_st, meth_targs_ast, ta_vec)
+            }
+            if ta_vec.len() != 1 {
+                hir.diags.error("E0202", node.span, bname_m + " requires one target type argument")
+                let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_BUILTIN, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+                return (eid, cur_st)
+            }
+            if a_len != 0 {
+                hir.diags.error("E0202", node.span, bname_m + " method form requires one source value and no extra arguments")
+                let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_BUILTIN, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+                return (eid, cur_st)
+            }
+            let dst_ty = ta_vec.index_get(0)
+            if str_eq(mname, "bitcast") {
+                check_builtin_bitcast(hir, ctx, node.span, rty, dst_ty)
+            } else {
+                if hir_type_contains_scoped_fn(hir, rty, 0) && !hir_type_contains_scoped_fn(hir, dst_ty, 0) {
                     hir.diags.error("E0933", node.span,
                         "cannot convert `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(dst_ty) + "` via `." + mname + "`")
                 }
-                let args_out = DomainVec[u32].with_capacity(1)
-                defer args_out.destroy()
-                args_out.push(recv_e)
-                let as_ = hir.push_extra_vec(args_out)
-                let bsym = hir.pool.intern_sym("builtin." + mname)
-                let eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, dst_ty, node.span, HIR_NONE, as_, 1, bsym)
-                return (eid, cur_st)
+                check_builtin_numeric_conv(hir, ctx, node.span, bname_m, rty, dst_ty)
             }
+            let args_out = DomainVec[u32].with_capacity(2)
+            defer args_out.destroy()
+            args_out.push(recv_e)
+            args_out.push(dst_ty)
+            let as_ = hir.push_extra_vec(args_out)
+            let bsym = hir.pool.intern_sym(bname_m)
+            let ret_ty = if str_eq(mname, "try_to") { hir.pool.intern_opt(dst_ty) } else { dst_ty }
+            let eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN | HIR_EFLAG_BUILTIN_HAS_TARG, ret_ty, node.span, HIR_NONE, as_, 1, bsym)
+            return (eid, cur_st)
         }
 
         // Trait method call on generic `HIR_TY_PARAM` (e.g. `op.step(x)` for `T: Step0`) or `dyn Trait`!
@@ -2049,6 +2137,14 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Fallback runtime/builtin calls (`println`, `print`, `eprintln`, `trap`, `assert`, `assert_eq`, `assert_msg`, `todo`, `unimplemented`)
         if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len, expected) {
             return res
+        }
+        // Unqualified numeric conversion prelude fallback (`to[T](x)`, `try_to[T](x)`, `narrow[T](x)`, `lossy_to[T](x)`, `truncate[T](x)`, `bitcast[T](x)`)
+        if explicit_targs_ast != AST_NONE &&
+           (str_eq(direct_name, "to") || str_eq(direct_name, "try_to") || str_eq(direct_name, "narrow") ||
+            str_eq(direct_name, "lossy_to") || str_eq(direct_name, "truncate") || str_eq(direct_name, "bitcast")) {
+            if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, "builtin." + direct_name, explicit_targs_ast, a_start, a_len, expected) {
+                return res
+            }
         }
         // Compiler-known `freeze(move island)` -> `FrozenIsland[Root]` (only for `MutIsland`)
         if str_eq(direct_name, "freeze") && a_len == 1 && explicit_targs_ast == AST_NONE &&
@@ -3795,6 +3891,60 @@ fn hir_ret_type_is_borrowed_slice(hir: TypedHir, tid: TypeId) -> bool {
     return hir_ret_type_is_borrowed_slice_depth(hir, tid, 0)
 }
 
+fn hir_type_contains_array_call(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_ARRAY { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_array_call(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_array_call(hir, r.first, depth + 1) ||
+            hir_type_contains_array_call(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_array_call(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_array_call(hir, fty, depth + 1) { return true }
+                fi += 1
+            }
+        }
+    }
+    return false
+}
+
+fn hir_type_owns_borrowable_storage_call(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
+    if hir.pool.is_unique(tid) { return true }
+    let rk = hir.pool.type_row(tid).kind
+    if rk == HIR_TY_BYTES || rk == HIR_TY_ARRAY { return true }
+    return hir_type_contains_mut_slice_call(hir, tid, 0) || hir_type_contains_array_call(hir, tid, 0)
+}
+
 fn hir_trait_call_has_borrowable_arg(hir: TypedHir, tm_idx: u32, args_out: DomainVec[u32]) -> bool {
     let has_tm = tm_idx != HIR_NONE && hir_i64(tm_idx) < hir.trait_methods.len()
     let mut ai: i64 = 0
@@ -3807,13 +3957,18 @@ fn hir_trait_call_has_borrowable_arg(hir: TypedHir, tm_idx: u32, args_out: Domai
             if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
                tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
             if hir_ret_type_is_borrowed_slice(hir, ae.type_id) { return true }
+            let mut param_is_move = false
             if has_tm {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
                 if ai == 0 && tm.has_self { return true }
                 if ai < hir_i64(tm.param_len) && hir_i64(tm.param_start) + ai < hir.params.len() {
                     let pm = hir.params.index_get(hir_i64(tm.param_start) + ai)
+                    param_is_move = pm.is_move
                     if pm.is_mut || pm.is_self { return true }
                 }
+            }
+            if !param_is_move && hir_type_owns_borrowable_storage_call(hir, ae.type_id) {
+                return true
             }
         }
         ai += 1
@@ -3833,12 +3988,17 @@ fn hir_call_has_borrowable_arg_from(hir: TypedHir, fid: DefId, args_out: DomainV
             if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
                tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
             if hir_ret_type_is_borrowed_slice(hir, ae.type_id) { return true }
+            let mut param_is_move = false
             if has_fn {
                 let f = hir.funcs.index_get(hir_i64(fid))
                 if ai < hir_i64(f.param_len) && hir_i64(f.param_start) + ai < hir.params.len() {
                     let pm = hir.params.index_get(hir_i64(f.param_start) + ai)
+                    param_is_move = pm.is_move
                     if pm.is_mut || pm.is_self { return true }
                 }
+            }
+            if !param_is_move && hir_type_owns_borrowable_storage_call(hir, ae.type_id) {
+                return true
             }
         }
         ai += 1
@@ -4091,17 +4251,27 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let is_vec_index_get = str_eq(mname, "index_get") || str_starts_with(mname, "index_get$m$") ||
         str_eq(mname, "get_mut") || str_starts_with(mname, "get_mut$m$")
     let ret_is_direct_view = hir_type_is_direct_slice_view_depth(hir, ret_ty, 0)
+    let ret_is_non_unique_view = !hir.pool.is_unique(ret_ty) &&
+        hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
+        !hir_type_contains_mut_slice_call(hir, ret_ty, 0)
+    let recv_is_borrowable = recv_ty != HIR_NONE &&
+        (hir_type_owns_borrowable_storage_call(hir, recv_ty) ||
+         hir.pool.type_row(recv_ty).kind == HIR_TY_SLICE_MUT ||
+         hir.pool.type_row(recv_ty).kind == HIR_TY_PARAM ||
+         hir.pool.type_row(recv_ty).kind == HIR_TY_DYN)
     if !is_vec_index_get && ((has_self && ((ret_is_direct_view && (hir_type_contains_mut_slice_call(hir, ret_ty, 0) ||
         (ret_kind == HIR_TY_SLICE && (str_eq(mname, "as_slice") || str_eq(mname, "as_bytes"))) ||
         (hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-         (hir_type_contains_mut_slice_call(hir, recv_ty, 0) ||
+         (recv_is_borrowable ||
           (args_out.len() > 1 && hir_call_has_borrowable_arg_from(hir, method_fid, args_out, 1)))))) ||
         (!ret_is_direct_view && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-         (hir_call_has_direct_borrowable_arg_from(hir, args_out, 0) ||
+         ((ret_is_non_unique_view && (recv_is_borrowable ||
+           (args_out.len() > 1 && hir_call_has_borrowable_arg_from(hir, method_fid, args_out, 1)))) ||
+          hir_call_has_direct_borrowable_arg_from(hir, args_out, 0) ||
           (hir_type_contains_mut_slice_call(hir, ret_ty, 0) &&
            hir_call_has_mut_arg_or_param_from(hir, method_fid, args_out, 0)))))) ||
        (!has_self && args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-        (if ret_is_direct_view { hir_call_has_borrowable_arg(hir, method_fid, args_out) }
+        (if ret_is_direct_view || ret_is_non_unique_view { hir_call_has_borrowable_arg(hir, method_fid, args_out) }
          else { hir_call_has_direct_borrowable_arg_from(hir, args_out, 0) ||
                 (hir_type_contains_mut_slice_call(hir, ret_ty, 0) &&
                  hir_call_has_mut_arg_or_param_from(hir, method_fid, args_out, 0)) }))) {
@@ -4312,7 +4482,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if f.is_generic { cflags = cflags | HIR_EFLAG_POLY_WITNESS }
     if any_callback_loan { cflags = cflags | HIR_EFLAG_CALLBACK_LOAN }
     if args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-       (if hir_type_is_direct_slice_view_depth(hir, ret_ty, 0) &&
+       (if (hir_type_is_direct_slice_view_depth(hir, ret_ty, 0) || !hir.pool.is_unique(ret_ty)) &&
            !hir_type_contains_mut_slice_call(hir, ret_ty, 0) {
             hir_call_has_borrowable_arg(hir, fid, args_out)
         } else {

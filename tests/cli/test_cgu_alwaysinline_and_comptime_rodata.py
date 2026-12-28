@@ -137,7 +137,7 @@ def _build_multi_cgu_inline_src() -> str:
         "",
         "@inline(never)",
         "pub fn hot_sink(v: u64) {",
-        "    print_i64(builtin.to[i64](v & 0x7FFFFFFFFFFFFFFF))",
+        "    print_i64(builtin.lossy_to[i64](v & 0x7FFFFFFFFFFFFFFF))",
         "}",
         "",
     ]
