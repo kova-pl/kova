@@ -17,6 +17,7 @@ CASES = {
     'f64': (('zero', '-zero', 'nan', '1.0', '-1.0'), ('PartialEq', 'PartialOrd')),
     'ConstantHash': (IDS, HASHED),
     'InconsistentHash': (IDS, HASHED),
+    'PartialCycle': (IDS[:3], ('PartialEq', 'PartialOrd')),
     'CyclicOrder': (IDS[:3], TOTAL),
     'Asymmetric': (IDS, ('PartialEq',)),
     'Near': (IDS, ('PartialEq',)),

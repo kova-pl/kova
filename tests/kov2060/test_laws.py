@@ -22,6 +22,7 @@ class LawTests(unittest.TestCase):
         cases = {
             'Eq.reflexivity': (aa._replace(eq=False),),
             'PartialOrd.reversal': (aa, ab),
+            'PartialOrd.transitivity': (ba, ab, ba, ab),
             'PartialOrd.agreement': (ab._replace(partial=0), ba),
             'Ord.totality': (ab._replace(partial=2), ba),
             'Ord.antisymmetry': (ab, ab),
@@ -50,9 +51,13 @@ class LawTests(unittest.TestCase):
         self.assertEqual(evidence['ConstantHash', 'Eq+Hash.same_seed'], 'sampled_pass')
         self.assertEqual(evidence['i64', 'Ord.transitivity'], 'sampled_pass')
         failures = [r for r in rows if r['evidence'] == 'counterexample_found']
-        self.assertEqual(len(failures), 4)
+        self.assertEqual(len(failures), 6)
+        self.assertEqual(evidence['PartialCycle', 'Ord.transitivity'], 'unsupported')
+        self.assertEqual(evidence['PartialCycle', 'PartialOrd.transitivity'], 'counterexample_found')
         for row in failures:
-            with self.subTest(case=row['case']):
+            with self.subTest(case=row['case'], law=row['law']):
+                if row['case'] == 'PartialCycle':
+                    self.assertEqual(row['witness'], [0, 1, 2])
                 self.assertNotEqual(row['initial'], row['witness'])
                 result = json.loads(subprocess.check_output(shlex.split(row['replay']), text=True))
                 self.assertEqual(result['checked'], 1)

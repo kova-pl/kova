@@ -23,6 +23,9 @@ LAWS = {
     'PartialEq.transitivity': (3, lambda ab, ba, bc, ac: not (ab.eq and bc.eq) or ac.eq),
     'Eq.reflexivity': (1, lambda aa: aa.eq),
     'PartialOrd.reversal': (2, lambda ab, ba: reversal(ab.partial, ba.partial)),
+    'PartialOrd.transitivity': (3, lambda ab, ba, bc, ac:
+                                ab.partial not in (-1, 1) or ab.partial != bc.partial
+                                or ac.partial == ab.partial),
     'PartialOrd.agreement': (2, lambda ab, ba: (ab.partial == 0) == ab.eq),
     'Ord.totality': (2, lambda ab, ba: ab.order in (-1, 0, 1)
                      and ab.partial == ab.order and (ab.order == 0) == ab.eq),
@@ -34,10 +37,12 @@ LAWS = {
 }
 
 EXPECTED = {
-    'InconsistentHash': ('Eq+Hash.same_seed', (0, 2)),
-    'CyclicOrder': ('Ord.transitivity', (0, 1, 2)),
-    'Asymmetric': ('PartialEq.symmetry', (0, 1)),
-    'Near': ('PartialEq.transitivity', (0, 1, 2)),
+    ('InconsistentHash', 'Eq+Hash.same_seed'): (0, 2),
+    ('CyclicOrder', 'Ord.transitivity'): (0, 1, 2),
+    ('CyclicOrder', 'PartialOrd.transitivity'): (0, 1, 2),
+    ('PartialCycle', 'PartialOrd.transitivity'): (0, 1, 2),
+    ('Asymmetric', 'PartialEq.symmetry'): (0, 1),
+    ('Near', 'PartialEq.transitivity'): (0, 1, 2),
 }
 
 
@@ -113,9 +118,8 @@ def main():
             print(json.dumps(result))
             if result['evidence'] == 'counterexample_found':
                 found[name, law] = tuple(result['witness'])
-    expected = {(k, law): values for k, (law, values) in EXPECTED.items()}
-    if not tables or found != expected:
-        print(f'expected {expected}, got {found}', file=sys.stderr)
+    if not tables or found != EXPECTED:
+        print(f'expected {EXPECTED}, got {found}', file=sys.stderr)
         return 1
     return 0
 
