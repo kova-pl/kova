@@ -40,7 +40,7 @@ pub fn runtime(index: i32, left: f64, right: f64) -> bool {
     src += '@export("folded")\npub fn folded(index: i32) -> bool {\n'
     for i in range(12):
         src += f"    if index == {i} {{ return C{i} }}\n"
-    src += "    return AGGREGATE && ALIASES\n}\n"
+    src += "    return AGGREGATE && ALIASES && WIDE_SIGNED && WIDE_UNSIGNED\n}\n"
     return src, TRACES + flags + flags + [1]
 
 
