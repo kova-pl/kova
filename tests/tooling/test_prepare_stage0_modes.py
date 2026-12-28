@@ -31,7 +31,10 @@ class BootstrapSourceModesTest(unittest.TestCase):
         self.assertIn("pub fn hash_with", (staged / "std/hash/hash.kova").read_text(encoding="utf-8"))
         keys = (staged / "std/collections/key.kova").read_text(encoding="utf-8")
         map_source = (staged / "std/collections/map.kova").read_text(encoding="utf-8")
-        self.assertNotIn("impl[T: StableEqKey] Eq for StableKey[T]", keys)
+        self.assertIn("impl[T] Eq for StableKey[T]", keys)
+        self.assertNotIn(" Ord for StableKey[T]", keys)
+        self.assertNotIn(" Ord for PairKey[A, B]", keys)
+        self.assertNotIn(" PartialOrd for PairKey[A, B]", keys)
         self.assertNotIn("impl[A: Eq, B: Eq] Eq for PairKey[A, B]", keys)
         self.assertNotIn("@no_suspend scoped fn(i64, i64, i64)", map_source)
         for name, guard, call, comparison in (
@@ -63,7 +66,7 @@ class BootstrapSourceModesTest(unittest.TestCase):
             staged = Path(tmp) / "stage0-key-adapters"
             subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
                             "mem.kova", "--seed-key-adapters"], check=True)
-            self.assert_seed_0_5_0_staging(staged, operator_equality=True)
+            self.assert_seed_0_5_0_staging(staged, operator_equality=False)
 
     def test_staging_modes(self):
         with tempfile.TemporaryDirectory() as tmp:

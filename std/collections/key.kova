@@ -2,6 +2,7 @@
 
 package std.collections
 
+import std.meta
 import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
 import std.hash.{BuildHasher, Hash, Hasher, hash_with}
 import std.contracts.collections.{
@@ -93,11 +94,7 @@ pub trait StableHashKey {
     @no_alloc
     @no_suspend
     fn stable_hash(self) -> i64
-}
 
-/// Shared equality for hashed and ordered adapters. Equal keys must hash
-/// alike and compare equal whenever both operations are provided.
-pub trait StableEqKey {
     @pure
     @no_alloc
     @no_suspend
@@ -147,16 +144,38 @@ impl[T: Copy] StableKey[T] {
     pub fn value(self) -> T { return self.item }
 }
 
-impl[T: StableEqKey] PartialEq for StableKey[T] {
+// Dual-contract keys share a single equality witness. Require the appropriate
+// effect-checked trait even when an unrelated method has the same spelling.
+@pure
+@no_alloc
+@no_suspend
+fn stable_hash_equal[T: StableHashKey](a: T, b: T) -> bool {
+    return a.stable_equal(b)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn stable_order_equal[T: StableOrdKey](a: T, b: T) -> bool {
+    return a.stable_cmp(b).is_eq()
+}
+
+impl[T] PartialEq for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
     fn eq(self, other: StableKey[T]) -> bool {
-        return self.item.stable_equal(other.item)
+        comptime if meta.has_method[T]("stable_equal") {
+            return stable_hash_equal[T](self.item, other.item)
+        } else {
+            return stable_order_equal[T](self.item, other.item)
+        }
     }
 }
 
-impl[T: StableOrdKey + StableEqKey] PartialOrd for StableKey[T] {
+impl[T] Eq for StableKey[T] {}
+
+impl[T: StableOrdKey] PartialOrd for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -165,7 +184,7 @@ impl[T: StableOrdKey + StableEqKey] PartialOrd for StableKey[T] {
     }
 }
 
-impl[T: StableOrdKey + StableEqKey] Ord for StableKey[T] {
+impl[T: StableOrdKey] Ord for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -173,8 +192,6 @@ impl[T: StableOrdKey + StableEqKey] Ord for StableKey[T] {
         return self.item.stable_cmp(other.item)
     }
 }
-
-impl[T: StableEqKey] Eq for StableKey[T] {}
 
 impl[T: StableHashKey] Hash for StableKey[T] {
     fn hash_into[H: Hasher](self, mut state: H) -> void {
@@ -196,6 +213,7 @@ pub struct ByteKey {
 }
 
 impl PartialEq for ByteKey {
+    @pure
     @no_suspend
     @no_alloc
     fn eq(self, other: ByteKey) -> bool {
@@ -204,20 +222,6 @@ impl PartialEq for ByteKey {
             if self.bytes[index] != other.bytes[index] { return false }
         }
         return true
-    }
-}
-
-impl Eq for ByteKey {}
-
-impl Hash for ByteKey {
-    fn hash_into[H: Hasher](self, mut state: H) -> void {
-        state.write(self.bytes)
-    }
-}
-
-impl BorrowKey[String] for ByteKey {
-    fn equivalent(self, key: String) -> bool {
-        return self.eq(ByteKey { bytes: key.as_bytes() })
     }
 }
 
@@ -243,6 +247,20 @@ impl Ord for ByteKey {
             if left[index] > right[index] { return Ordering.Greater }
         }
         return left.len().cmp(right.len())
+    }
+}
+
+impl Eq for ByteKey {}
+
+impl Hash for ByteKey {
+    fn hash_into[H: Hasher](self, mut state: H) -> void {
+        state.write(self.bytes)
+    }
+}
+
+impl BorrowKey[String] for ByteKey {
+    fn equivalent(self, key: String) -> bool {
+        return self.eq(ByteKey { bytes: key.as_bytes() })
     }
 }
 

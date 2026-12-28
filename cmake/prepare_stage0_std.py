@@ -331,7 +331,7 @@ def seed_compiler_source(name, text):
         text = text.replace(".as_slice()", "")
     if name == "obs_mtls.kova":
         text = text.replace(".as_slice()", "")
-        text = text.replace("wire.try_reserve(length)", "wire.reserve(length)")
+        text = text.replace("wire.try_reserve(builtin.lossy_to[usize](length))", "wire.reserve(length)")
     if name == "engine.kova":
         text = text.replace("item.value[0]", "item.value")
         text = text.replace("driver_lint_policy_rules(rules: []String,", "driver_lint_policy_rules(rules: Vec[String],")
@@ -373,17 +373,14 @@ def apply_seed_key_adapters(destination):
     # The pinned seed cannot validate bounded marker impls against their
     # supertraits. The compiler itself uses neither of these adapters.
     # Stage-1 checks the real implementations in the installed std.
-    for name in ("StableKey", "PairKey"):
-        source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
+    for name, trait in (("StableKey", "Ord"), ("PairKey", "PartialOrd"), ("PairKey", "Ord")):
+        pattern = rf"(?ms)^impl\[[^\n]+\] {trait} for {name}\[.*?^\}}\n"
+        source, count = re.subn(pattern, "", source)
         if count != 1:
-            raise ValueError(f"expected one conditional Eq implementation for {name}")
-    # Ordered adapters also depend on bounded supertrait proofs. The
-    # bootstrap compiler only needs the hash adapters in Tier 0.
-    source, count = re.subn(
-        r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[[^\n]+\] \{.*?^\}\n",
-        "", source)
-    if count != 4:
-        raise ValueError("expected four conditional ordered key implementations")
+            raise ValueError(f"expected one {trait} implementation for {name}")
+    source, count = re.subn(r"(?m)^impl\[[^\n]+\] Eq for PairKey\[[^\n]+\] \{\}\n", "", source)
+    if count != 1:
+        raise ValueError("expected one conditional Eq implementation for PairKey")
     keys.write_text(source, encoding="utf-8", newline="\n")
 
     # The seed also predates the scoped callable spelling used by sort.
@@ -391,8 +388,8 @@ def apply_seed_key_adapters(destination):
     source = maps.read_text(encoding="utf-8")
     source, count = re.subn(r"@no_suspend scoped fn\(i64, i64, i64\)",
                             "@no_suspend fn(i64, i64, i64)", source)
-    if count not in (0, 2) or source.count("@no_suspend fn(i64, i64, i64)") < 2:
-        raise ValueError("expected two @no_suspend fn(i64, i64, i64) sort callbacks in std.collections.map")
+    if count != 2:
+        raise ValueError("expected two scoped sort callbacks in std.collections.map")
     maps.write_text(source, encoding="utf-8", newline="\n")
 
     # The seed dispatches the inherited eq method only with an explicit
@@ -412,8 +409,6 @@ def rewrite_seed_0_5_0_probe_equality(destination):
     ):
         path = destination / name
         source = path.read_text(encoding="utf-8")
-        if source.count(comparison) == 1 and source.count(call) == 0:
-            continue
         if source.count(call) != 1:
             raise ValueError(f"expected one probe equality call in {name}")
         path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
@@ -449,7 +444,6 @@ def main():
     if args.seed_key_adapters:
         shutil.copytree(args.source / "std", args.destination / "std")
         stage_seed_distribution(args.source, args.destination)
-        rewrite_seed_0_5_0_probe_equality(args.destination)
         return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
