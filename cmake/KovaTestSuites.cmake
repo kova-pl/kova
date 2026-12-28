@@ -1458,7 +1458,7 @@ set_tests_properties(kova_kov2109_callable_permissions PROPERTIES
 
 set_property(TEST kova_kov1896_closure_capture_escape kova_kov2107_closure_capture_env
     kova_kov2108_closure_capture_auth kova_kov2109_callable_evaluation
-    kova_kov2109_callable_permissions APPEND PROPERTY LABELS closure_capture)
+    kova_kov2109_callable_permissions kova_kov2110_closure_views APPEND PROPERTY LABELS closure_capture)
 
 add_test(NAME kova_kov2137_object_copy_ownership
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2137_object_copy_ownership.py)
@@ -1785,6 +1785,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2091_positional_calls_cli
         kova_kov2109_callable_evaluation
         kova_kov2109_callable_permissions
+        kova_kov2110_closure_views
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
         kova_kov2022_executor_boundary

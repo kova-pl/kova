@@ -1,0 +1,115 @@
+"""View loans survive Copy, environment construction and dynamic dispatch."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+HEADER = """import std.collections.{Vec}
+struct RowView { bytes: []u8 }
+struct Box { cb: fn() -> i64 }
+trait Read { fn read(self) -> i64 }
+impl Read for Box { fn read(self) -> i64 { return (self.cb)() } }
+"""
+LOCAL = """let mut src = Vec[u8].new()
+src.push(1)
+let row = RowView { bytes: src.as_slice() }
+"""
+
+
+class ClosureViews(unittest.TestCase):
+    def check(self, source, *expected, library=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root
+            if library:
+                (root / "mod.kova").write_text('Mod { name: "callbacks", paths: ["src"] }\n')
+                folder = root / "src"
+                (folder / "adapter").mkdir(parents=True)
+                (folder / "adapter/adapter.kova").write_text(library)
+            path = folder / "main.kova"
+            path.write_text(source + "\nfn main() {}\n")
+            result = subprocess.run(
+                [BIN, "check", path], cwd=root, capture_output=True, text=True,
+                timeout=180, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                                      KOVA_STD_DIR=str(ROOT / "std")))
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, int(bool(expected)), output)
+            for part in expected:
+                self.assertIn(part, output)
+
+    def test_owner_generation(self):
+        for definition, use in (
+            ("let cb = move || row.bytes.len()", "cb()"),
+            ("let inner = move || row.bytes.len(); let cb = move || inner()", "cb()"),
+            ("let cb: dyn Read = Box { cb: move || row.bytes.len() }", "cb.read()"),
+        ):
+            with self.subTest(definition=definition):
+                self.check(HEADER + "fn bad() {\n" + LOCAL + definition +
+                           "\nsrc.push(2)\nprintln(" + use + ")\n}",
+                           "E0712", "view from `src`", "captured by `cb`", "used after invalidation")
+
+    def test_local_derived_return(self):
+        self.check(HEADER + "fn bad() -> fn() -> i64 {\n" + LOCAL +
+                   "let part = row.bytes[0..1]\nreturn move || part.len()\n}",
+                   "E0712", "return closure", "from `part`")
+
+    def test_copy_parameter_escape(self):
+        for case in (
+            "fn bad(row: RowView) -> fn() -> i64 { return move || row.bytes.len() }",
+            "fn bad(row: RowView, mut out: Box) { out.cb = move || row.bytes.len() }",
+            "fn bad(row: RowView, mut out: Vec[fn() -> i64]) { out.push(move || row.bytes.len()) }",
+            "fn bad(row: RowView) -> dyn Read { let b: dyn Read = Box { cb: move || row.bytes.len() }; return b }",
+            "fn bad(row: RowView) { spawn(move || { let _ = row.bytes.len() }) }",
+            "fn bad(row: RowView) -> fn() -> i64 { let cb = move || row.bytes.len(); return move || cb() }",
+        ):
+            with self.subTest(case=case):
+                self.check(HEADER + case, "E0712", "captures", "from `row`", "source lifetime")
+
+    def test_suspend(self):
+        self.check(HEADER + """extern "C" fn keel_coro_yield()
+fn bad(row: RowView) {
+    let cb = move || row.bytes.len()
+    unsafe { keel_coro_yield() }
+    println(cb())
+}""", "E0912", "view from `row`", "captured by `cb`", "used afterwards")
+
+    def test_scoped_and_snapshot(self):
+        self.check(HEADER + """fn apply(cb: scoped fn() -> i64) -> i64 { return cb() }
+fn good() -> fn() -> u8 {
+""" + LOCAL + """let byte = row.bytes[0]
+    let lease = move || row.bytes.len()
+    assert(apply(lease) == 1)
+    src.push(2)
+    return move || byte
+}""")
+
+    def test_owned_clone(self):
+        self.check(HEADER + """fn good() {
+    let mut src = Vec[u8].new()
+    src.push(1)
+    let owned = src.clone()
+    let cb = move || owned.len()
+    src.push(2)
+    assert(cb() == 1)
+}""")
+
+    def test_cross_package_lazy_adapter(self):
+        library = """package adapter
+pub struct Lazy { pub cb: fn() -> i64 }
+pub fn later(cb: fn() -> i64) -> Lazy { return Lazy { cb: cb } }
+pub fn now(cb: scoped fn() -> i64) -> i64 { return cb() }
+"""
+        header = "import adapter.{Lazy, later, now}\n" + HEADER
+        self.check(header + "fn bad(row: RowView) -> Lazy { return later(move || row.bytes.len()) }",
+                   "E0712", "closure", "from `row`", library=library)
+        self.check(header + "fn good(row: RowView) -> i64 { return now(move || row.bytes.len()) }",
+                   library=library)
+
+
+if __name__ == "__main__":
+    unittest.main()
