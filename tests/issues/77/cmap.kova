@@ -1,7 +1,9 @@
 package issue_77_cmap
 
+import std.cmp.{Eq, PartialEq}
+import std.hash.{Hash, Hasher}
 import std.time.{Deadline}
-import std.collections.{HashKey}
+import std.collections.{HashSeed}
 import std.collections.cmap.{ComputeError, ConcurrentMap}
 import std.mem.{__alloc_state, __free_state}
 import std.process.{exit}
@@ -13,7 +15,6 @@ extern "C" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
 extern "C" fn keel_atomic_i64_store(address: usize, value: i64, order: i32) -> void
 @no_suspend
 extern "C" fn keel_atomic_i64_fetch_add(address: usize, value: i64, order: i32) -> i64
-extern "C" fn keel_collection_mix_hash(hash: i64) -> i64
 
 const SEQ_CST: i32 = 4
 const TIMEOUT_NS: i64 = 10000000000
@@ -213,54 +214,76 @@ fn delete_and_reinsert_of_an_equal_value_invalidates_the_snapshot() -> void {
 
 @test("only writes to the observed shard cause a conflict")
 fn only_writes_to_the_observed_shard_cause_a_conflict() -> void {
-    let write_other = |map: ConcurrentMap[i64, i64]| -> void { assert(map.insert(1, 30).is_none()) }
-    // Shard routing uses the low bit of the mixed hash with two shards.
-    assert_eq(unsafe { keel_collection_mix_hash(0) } & 1, 0)
-    assert_eq(unsafe { keel_collection_mix_hash(1) } & 1, 1)
+    // Choose a distinct shard using the same seeded byte stream as ConcurrentMap.
+    let seed = HashSeed.from_bits(0)
+    let first = seed.hash_key[i64](0) & 1
+    let mut candidate: i64 = 1
+    while candidate < 64 && (seed.hash_key(candidate) & 1) == first { candidate += 1 }
+    assert(candidate < 64)
+    let other = candidate
+    let write_other = move |map: ConcurrentMap[i64, i64]| -> void { assert(map.insert(other, 30).is_none()) }
     check_interference(1, write_other, true)
     check_interference(2, write_other, false)
 }
 
 pub struct ReentrantKey {
-    on_equal: Option[fn() -> void],
+    on_equal: Option[@no_suspend fn() -> void],
 }
 
-impl HashKey for ReentrantKey {
-    pub fn hash(self) -> i64 { return 0 }
+impl Hash for ReentrantKey {
+    pub fn hash_into[H: Hasher](self, mut state: H) -> void { state.write_u64((0) as u64) }
+}
 
-    @io
-    pub fn equal(self, other: ReentrantKey) -> bool {
+impl PartialEq for ReentrantKey {
+    @no_suspend
+    pub fn eq(self, other: ReentrantKey) -> bool {
         if let Some(on_equal) = other.on_equal { on_equal() }
         return true
     }
 }
 
-@test("same-key reentry during lookup can read and write without locking the callback")
-fn same_key_reentry_during_lookup_can_read_and_write_without_locking_the_callback() -> void {
+impl Eq for ReentrantKey {}
+
+@test("same-key reads and writes proceed during equality")
+fn same_key_reads_and_writes_proceed_during_equality() -> void {
     let map = ConcurrentMap[ReentrantKey, i64].with_shards(1)
     defer map.destroy()
     let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
     let key = ReentrantKey { on_equal: None }
     let _ = map.insert(key, 10)
+    // Equality cannot suspend. Synchronize with the caller so the competing
+    // map operations must finish while the comparison is still in progress.
+    let observed = Counter.create()
+    defer observed.destroy()
+    let resume = Counter.create()
+    defer resume.destroy()
+    let deadline = monotonic_now_ns() + TIMEOUT_NS
     let spawned = tasks.spawn(move || {
         let reading = ReentrantKey { on_equal: Some(move || {
-            assert_eq(map.get_cloned(key) ?? -1, 10)
+            observed.bump()
+            resume.wait_for(1, deadline)
         }) }
         let read = map.compute[i64](reading, |old| { return Ok(old) })
         assert(match read { Ok(Some(value)) => value == 10, _ => false })
 
         let writing = ReentrantKey { on_equal: Some(move || {
-            assert_eq(map.insert(key, 20) ?? -1, 10)
+            observed.bump()
+            resume.wait_for(2, deadline)
         }) }
         let stale = map.compute[i64](writing, |old| {
             assert_eq(old ?? -1, 10)
             return Ok(Some(30))
         })
         assert(match stale { Err(ComputeError.Conflict) => true, _ => false })
-        assert_eq(map.get_cloned(key) ?? -1, 20)
     })
     assert(match spawned { Ok(_) => true, Err(_) => false })
+    observed.wait_for(1, deadline)
+    assert_eq(map.get_cloned(key) ?? -1, 10)
+    resume.bump()
+    observed.wait_for(2, deadline)
+    assert_eq(map.insert(key, 20) ?? -1, 10)
+    resume.bump()
     join_before(tasks, monotonic_now_ns() + TIMEOUT_NS)
     assert_eq(map.get_cloned(key) ?? -1, 20)
 }

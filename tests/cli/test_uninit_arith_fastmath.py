@@ -1,6 +1,8 @@
 """Pillar 4 CLI/LLVM IR coverage for MaybeUninit, WriteBuf, std.math arith, and @fast_math."""
 
+import json
 import os
+import platform
 import re
 import subprocess
 import tempfile
@@ -12,15 +14,52 @@ ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 
 
-def extract_llvm_fn(ir: str, name_fragment: str) -> str:
-    pattern = re.compile(
-        rf"^define\b[^\n]*@[^\s(]*{re.escape(name_fragment)}[^\s(]*\([^\n]*\n.*?\n\}}",
-        re.MULTILINE | re.DOTALL,
+LLVM_DEFINITION = re.compile(
+    r"^define\b[^\n]*@[^\s(]*(?P<name>[^\s(]+)\([^\n]*\n.*?\n\}",
+    re.MULTILINE | re.DOTALL,
+)
+PROHIBITED_FP_FLAGS = re.compile(r"\b(?:fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b")
+FUSED_FP = re.compile(r"llvm\.(?:fmuladd|fma)\.")
+
+
+def format_ir_definitions(ir: str) -> str:
+    return "\n".join(
+        f"{match.group(0).split('(', 1)[0].rsplit('@', 1)[-1]}: " + " | ".join(
+            line.strip() for line in match.group(0).splitlines()
+            if any(op in line for op in (" fmul", " fadd", " call "))
+        )
+        for match in LLVM_DEFINITION.finditer(ir)
     )
-    match = pattern.search(ir)
-    if match is None:
+
+
+def llvm_definitions(ir: str, name_fragment: str) -> list[str]:
+    return [
+        match.group(0) for match in LLVM_DEFINITION.finditer(ir)
+        if name_fragment in match.group(0).split("(", 1)[0].rsplit("@", 1)[-1]
+    ]
+
+
+DIRECT_EMIT = re.compile(r"^kova cgu emit pkg=(?P<pkg>\S+) backend=(?P<backend>[\w-]+)", re.M)
+DIRECT_STRICT_HOSTS = {
+    ("Darwin", "arm64"), ("Darwin", "aarch64"),
+    ("Linux", "aarch64"), ("Linux", "arm64"),
+    ("Windows", "AMD64"), ("Windows", "x86_64"), ("Windows", "amd64"),
+}
+
+
+def direct_emissions(trace: str) -> dict[str, str]:
+    return {match.group("pkg"): match.group("backend") for match in DIRECT_EMIT.finditer(trace)}
+
+
+def direct_strict_supported() -> bool:
+    return (platform.system(), platform.machine()) in DIRECT_STRICT_HOSTS
+
+
+def extract_llvm_fn(ir: str, name_fragment: str) -> str:
+    definitions = llvm_definitions(ir, name_fragment)
+    if not definitions:
         raise AssertionError(f"LLVM function matching {name_fragment!r} not found in IR")
-    return match.group(0)
+    return definitions[0]
 
 
 class UninitArithFastMathTests(unittest.TestCase):
@@ -434,59 +473,13 @@ fn main() -> i64 {
                 self.assertNotIn(f"{llvm_op} nsw", fn_ir, f"unexpected nsw on {op_name}:\n{fn_ir}")
                 self.assertNotIn(f"{llvm_op} nuw", fn_ir, f"unexpected nuw on {op_name}:\n{fn_ir}")
 
-    def test_fast_math_reassoc_contract_scoped_strictly_to_annotated_fn(self):
-        source = r'''
-fn strict_before(a: f64, b: f64, c: f64) -> f64 {
-    return a * b + c
-}
-
-@fast_math
-fn fast_kernel(a: f64, b: f64, c: f64) -> f64 {
-    return a * b + c
-}
-
-fn strict_after(a: f64, b: f64, c: f64) -> f64 {
-    return a * b + c
-}
-
-fn main() -> i64 {
-    let x = strict_before(2.0, 3.0, 4.0)
-    let y = fast_kernel(2.0, 3.0, 4.0)
-    let z = strict_after(2.0, 3.0, 4.0)
-    assert(x == 10.0 && y == 10.0 && z == 10.0)
-    return 0
-}
-'''
-        with tempfile.TemporaryDirectory(prefix="kova-p4-fastmath-") as directory:
-            work = Path(directory)
-            entry = work / "main.kova"
-            entry.write_text(source, encoding="utf-8")
-            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
-
-            fast_ir = extract_llvm_fn(ir, "fast_kernel")
-            self.assertIn("fmul reassoc contract", fast_ir)
-            self.assertIn("fadd reassoc contract", fast_ir)
-
-            before_ir = extract_llvm_fn(ir, "strict_before")
-            self.assertIn("fmul double", before_ir)
-            self.assertIn("fadd double", before_ir)
-            self.assertNotIn("reassoc", before_ir)
-            self.assertNotIn("contract", before_ir)
-
-            after_ir = extract_llvm_fn(ir, "strict_after")
-            self.assertIn("fmul double", after_ir)
-            self.assertIn("fadd double", after_ir)
-            self.assertNotIn("reassoc", after_ir)
-            self.assertNotIn("contract", after_ir)
-
-    def test_fast_math_impl_methods_and_fsub_fdiv_f32(self):
+    def test_strict_fp_neighbors_and_methods(self):
         source = r'''
 struct VecMath {
     bias: f32,
 }
 
 impl VecMath {
-    @fast_math
     fn fast_mix_f32(self, a: f32, b: f32, c: f32) -> f32 {
         return (a * b - c) / (self.bias + 1.0)
     }
@@ -496,7 +489,6 @@ impl VecMath {
     }
 }
 
-@fast_math
 fn fast_sub_div_f64(a: f64, b: f64, c: f64) -> f64 {
     return (a - b) / c
 }
@@ -524,10 +516,10 @@ fn main() -> i64 {
             ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
 
             fast_f32_ir = extract_llvm_fn(ir, "fast_mix_f32")
-            self.assertIn("fmul reassoc contract float", fast_f32_ir)
-            self.assertIn("fsub reassoc contract float", fast_f32_ir)
-            self.assertIn("fadd reassoc contract float", fast_f32_ir)
-            self.assertIn("fdiv reassoc contract float", fast_f32_ir)
+            self.assertIn("fmul float", fast_f32_ir)
+            self.assertIn("fsub float", fast_f32_ir)
+            self.assertIn("fadd float", fast_f32_ir)
+            self.assertIn("fdiv float", fast_f32_ir)
 
             strict_f32_ir = extract_llvm_fn(ir, "strict_mix_f32")
             self.assertIn("fmul float", strict_f32_ir)
@@ -538,14 +530,42 @@ fn main() -> i64 {
             self.assertNotIn("contract", strict_f32_ir)
 
             fast_f64_ir = extract_llvm_fn(ir, "fast_sub_div_f64")
-            self.assertIn("fsub reassoc contract double", fast_f64_ir)
-            self.assertIn("fdiv reassoc contract double", fast_f64_ir)
+            self.assertIn("fsub double", fast_f64_ir)
+            self.assertIn("fdiv double", fast_f64_ir)
 
             strict_f64_ir = extract_llvm_fn(ir, "strict_sub_div_f64")
             self.assertIn("fsub double", strict_f64_ir)
             self.assertIn("fdiv double", strict_f64_ir)
             self.assertNotIn("reassoc", strict_f64_ir)
             self.assertNotIn("contract", strict_f64_ir)
+
+    def test_removed_fast_math_diagnostic(self):
+        cases = (
+            "@fast_math\nfn f() -> i64 { return 0 }",
+            "@fast_math(1)\nfn f() -> i64 { return 0 }",
+            "@inline(never)\n@fast_math\nfn f[T](x: T) -> T { return x }",
+            "struct S { x: i64 }\nimpl S { @fast_math fn f(self) -> i64 { return self.x } }",
+            "trait T { @fast_math fn f(self) -> i64 }",
+        )
+        for source in cases:
+            with self.subTest(source=source), tempfile.TemporaryDirectory(prefix="kov2040-retired-") as directory:
+                entry = Path(directory) / "main.kova"
+                entry.write_text(source + "\nfn main() -> i64 { return 0 }\n", encoding="utf-8")
+                result = self.run_kova(directory, "check", entry, status=None)
+                combined = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("E0920", combined)
+                self.assertIn("@fast_math", combined)
+                self.assertIn("std.math.fast.dot", combined)
+                self.assertNotIn("W0801", combined)
+                structured = self.run_kova(directory, "check", "--format=json", entry, status=None)
+                diagnostics = json.loads(structured.stdout)["targets"][0]["diagnostics"]
+                retired = [item for item in diagnostics if item["code"] == "E0920"]
+                self.assertEqual(len(retired), 1, diagnostics)
+                prefix = source[:source.index("@fast_math")]
+                self.assertEqual(retired[0]["line"], prefix.count("\n") + 1)
+                self.assertEqual(retired[0]["col"], len(prefix.rsplit("\n", 1)[-1]) + 1)
+                self.assertFalse({item["code"] for item in diagnostics} & {"E0201", "E0801", "W0801"})
 
     def test_fast_math_rejected_on_non_function_items(self):
         cases = {
@@ -568,7 +588,198 @@ fn main() -> i64 {
                     result = self.run_kova(work, "check", entry, status=None)
                     self.assertNotEqual(result.returncode, 0, f"@fast_math on {name} should be rejected")
                     combined = result.stdout + result.stderr
-                    self.assertIn("E0201", combined, f"expected E0201 for @fast_math on {name}:\n{combined}")
+                    self.assertIn("E0920", combined, f"expected E0920 for @fast_math on {name}:\n{combined}")
+                    self.assertIn("std.math.fast.dot", combined)
+                    self.assertNotIn("W0801", combined)
+
+    def test_unrelated_annotations_unchanged(self):
+        valid_prefix = "@inline(never)\n@hot\n@no_alloc\n@no_suspend\n"
+        declared = "@annotation(targets: [.fn])\nstruct audit_tag { pub note: String = \"\" }\n"
+        cases = (
+            ("built-ins", "", valid_prefix, False),
+            ("declared custom", declared, "@audit_tag(note: \"ok\")\n", False),
+            ("qualified custom", "import provider.{audit_tag}\n", "@provider.audit_tag(note: \"ok\")\n", False),
+            ("unknown custom control", "", "@audit_tag(note: \"ok\")\n", True),
+            ("unknown name control", "", "@fast_math_helper\n", True),
+            ("qualified control", "", "@custom.fast_math\n", True),
+        )
+        for name, declarations, annotation, unknown in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="kov2040-other-ann-") as directory:
+                if name == "qualified custom":
+                    provider = Path(directory) / "provider"
+                    provider.mkdir()
+                    (provider / "lib.kova").write_text(
+                        "package provider\n"
+                        "@annotation(targets: [.fn])\n"
+                        "pub struct audit_tag { pub note: String = \"\" }\n"
+                        "pub fn identity() -> i64 { return 1 }\n", encoding="utf-8")
+                entry = Path(directory) / "main.kova"
+                entry.write_text(
+                    declarations + valid_prefix + annotation + "fn f() -> i64 { return 1 }\n"
+                    "fn main() -> i64 { return f() - 1 }\n", encoding="utf-8")
+                result = self.run_kova(directory, "check", "--format=json", entry, status=None)
+                diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+                codes = {item["code"] for item in diagnostics}
+                errors = [item for item in diagnostics if item["severity"] == "error"]
+                self.assertNotIn("E0920", codes, diagnostics)
+                self.assertEqual("W0801" in codes, unknown, diagnostics)
+                self.assertEqual(result.returncode, 0, diagnostics)
+                self.assertEqual(errors, [], diagnostics)
+
+    def test_inlined_dot_caller_is_strict(self):
+        source = r"""
+import std.math.fast.{dot}
+@inline(always)
+fn dot_wrapper(xs: []f64, ys: []f64) -> f64 { return dot(xs, ys) }
+@inline(never)
+pub fn neighbor(x: f64, y: f64) -> f64 { return x * y }
+@export("kov2040_caller")
+pub fn caller(x: f64, y: f64) -> f64 {
+    let xs: [4]f64 = [x, y, x, y]
+    let ys: [4]f64 = [y, x, y, x]
+    return dot_wrapper(xs[0..4], ys[0..4])
+}
+fn main() -> i64 {
+    assert(caller(2.0, 3.0) == 24.0)
+    assert(neighbor(2.0, 3.0) == 6.0)
+    return 0
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="kov2040-inline-") as directory:
+            entry = Path(directory) / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            for opt in ("--opt=0", "--opt=2", "--opt=3", "--release"):
+                with self.subTest(opt=opt):
+                    ir_dir = Path(directory) / ("ir" + opt.removeprefix("--"))
+                    result = subprocess.run(
+                        [str(KOVA), "check", opt, "--emit-llvm", str(entry)],
+                        cwd=directory, capture_output=True, text=True, timeout=300,
+                        env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                                 KOVA_EMIT_LLVM_DIR=str(ir_dir)),
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    package_ir = "\n".join(
+                        path.read_text(encoding="utf-8") for path in sorted(ir_dir.glob("*.ll")))
+                    ir = result.stdout + "\n" + package_ir
+                    dot_definitions = llvm_definitions(ir, "std_math_fast__dot")
+                    if opt == "--opt=0":
+                        self.assertEqual(len(dot_definitions), 1, ir)
+                        self.assertIn("fmul", dot_definitions[0])
+                        self.assertIn("fadd", dot_definitions[0])
+                        self.assertNotRegex(dot_definitions[0], PROHIBITED_FP_FLAGS)
+                        self.assertNotRegex(dot_definitions[0], FUSED_FP)
+                    elif dot_definitions:
+                        self.assertTrue(all("fmul" in definition and "fadd" in definition
+                                            for definition in dot_definitions), dot_definitions)
+                        for definition in dot_definitions:
+                            self.assertNotRegex(definition, PROHIBITED_FP_FLAGS)
+                            self.assertNotRegex(definition, FUSED_FP)
+                    try:
+                        caller_ir = extract_llvm_fn(ir, "caller")
+                    except AssertionError as error:
+                        self.fail(f"{error}\n{format_ir_definitions(ir)}")
+                    neighbor_ir = llvm_definitions(ir, "neighbor")
+                    self.assertEqual(len(neighbor_ir), 1, ir)
+                    self.assertRegex(neighbor_ir[0], r"fmul")
+                    self.assertNotIn("fadd", neighbor_ir[0])
+                    self.assertNotRegex(neighbor_ir[0], PROHIBITED_FP_FLAGS)
+                    self.assertNotRegex(neighbor_ir[0], FUSED_FP)
+                    caller_has_arith = re.search(r"\b(?:fmul|fadd|fsub|fdiv)\b", caller_ir)
+                    wrapper_ir = llvm_definitions(ir, "dot_wrapper")
+                    if caller_has_arith:
+                        self.assertRegex(caller_ir, r"fmul")
+                        self.assertRegex(caller_ir, r"fadd")
+                    elif re.search(r"call[^\n]*std_math_fast__dot", caller_ir):
+                        self.assertEqual(len(dot_definitions), 1, ir)
+                        self.assertRegex(dot_definitions[0], r"fmul")
+                        self.assertRegex(dot_definitions[0], r"fadd")
+                        self.assertNotRegex(dot_definitions[0], PROHIBITED_FP_FLAGS)
+                        self.assertNotRegex(dot_definitions[0], FUSED_FP)
+                    elif re.search(r"call[^\n]*dot_wrapper", caller_ir):
+                        self.assertEqual(len(wrapper_ir), 1, ir)
+                        self.assertRegex(wrapper_ir[0], r"call[^\n]*std_math_fast__dot")
+                        self.assertNotRegex(wrapper_ir[0], r"\b(?:fmul|fadd|fsub|fdiv)\b")
+                        self.assertEqual(len(dot_definitions), 1, ir)
+                        self.assertRegex(dot_definitions[0], r"fmul")
+                        self.assertRegex(dot_definitions[0], r"fadd")
+                        self.assertNotRegex(dot_definitions[0], PROHIBITED_FP_FLAGS)
+                        self.assertNotRegex(dot_definitions[0], FUSED_FP)
+                    else:
+                        self.fail(f"caller neither contains dot arithmetic nor calls dot:\n{caller_ir}")
+                    self.assertNotRegex(caller_ir, PROHIBITED_FP_FLAGS)
+                    self.assertNotRegex(caller_ir, FUSED_FP)
+                    self.assertNotRegex(caller_ir, r"call[^\n]*\bdot_wrapper\b")
+
+    def test_fast_dot_length_mismatch(self):
+        for left, right in ((0, 1), (1, 0), (1, 2), (2, 1)):
+            with self.subTest(left=left, right=right), tempfile.TemporaryDirectory(prefix="kov2040-length-") as directory:
+                entry = Path(directory) / "main.kova"
+                entry.write_text(
+                    "import std.math.fast.{dot}\n"
+                    "fn main() -> i64 {\n"
+                    "    let xs: [2]f64 = [1.0; 2]\n"
+                    f"    let _ = dot(xs[0..{left}], xs[0..{right}])\n"
+                    "    return 0\n}\n", encoding="utf-8")
+                result = self.run_kova(directory, "run", entry, status=None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("std.math.fast.dot requires equal-length slices", result.stdout + result.stderr)
+
+    def test_fast_dot_backend_parity(self):
+        fixture = ROOT / "tests/cli/fast_dot_backend_parity.kova"
+        modes = [("llvm", "--opt=0"), ("llvm", "--opt=2"), ("llvm", "--release"),
+                 ("direct", "--opt=0"), ("direct", "--opt=2"), ("direct", "--release"),
+                 ("direct-strict", "--opt=0")]
+        with tempfile.TemporaryDirectory(prefix="kov2040-backend-") as directory:
+            for backend, opt in modes:
+                with self.subTest(backend=backend, opt=opt):
+                    exe = Path(directory) / (backend + opt.replace("=", "-"))
+                    env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                               KOVA_DIRECT_TRACE="1", KOVA_CGU_TIMINGS="1", KOVA_NO_CACHE="1")
+                    build = subprocess.run(
+                        [str(KOVA), "build", str(fixture), f"--backend={backend}", opt, "-o", str(exe)],
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
+                    )
+                    trace = build.stdout + build.stderr
+                    if backend == "direct-strict" and not direct_strict_supported():
+                        reasons = ("CBPIR body lowering pending on target host",
+                                   "direct-strict requires Debug (-O0), non-shared, supported direct target")
+                        reason = next((item for item in reasons if item in trace), None)
+                        self.assertIsNotNone(reason, trace)
+                        self.assertNotEqual(build.returncode, 0, trace)
+                        continue
+                    self.assertEqual(build.returncode, 0, trace)
+                    attributed = direct_emissions(trace)
+                    self.assertTrue(attributed, trace)
+                    kernels = {pkg: kind for pkg, kind in attributed.items() if pkg == "std.math.fast"}
+                    self.assertEqual(kernels, {"std.math.fast": attributed["std.math.fast"]}, trace)
+                    if backend == "llvm":
+                        self.assertEqual(set(attributed.values()), {"llvm"}, trace)
+                    elif backend == "direct":
+                        native = ("direct-aarch64", "direct-x86_64")
+                        if any(kind in native for kind in attributed.values()):
+                            self.assertIn(kernels["std.math.fast"], native, trace)
+                        else:
+                            self.assertTrue(set(attributed.values()) <= {"llvm"}, trace)
+                    elif backend == "direct-strict":
+                        self.assertIn(
+                            kernels["std.math.fast"], {"direct-aarch64", "direct-x86_64"}, trace)
+                    run = subprocess.run([str(exe)], cwd=directory, env=env,
+                                         capture_output=True, text=True, timeout=300)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(run.stdout.split(), ["0", "0", "1"])
+
+    def test_direct_emission_attribution(self):
+        native = {"direct-aarch64", "direct-x86_64"}
+        for trace, expected in (
+            ("kova cgu emit pkg=main backend=llvm lower_us=1 opt_us=2 obj_us=3", {"main": "llvm"}),
+            ("kova cgu emit pkg=std.math.fast backend=direct-aarch64 total_us=4", {"std.math.fast": "direct-aarch64"}),
+            ("kova cgu emit pkg=left backend=direct-x86_64 total_us=5\nkova cgu emit pkg=right backend=llvm lower_us=6", {"left": "direct-x86_64", "right": "llvm"}),
+        ):
+            with self.subTest(trace=trace):
+                attributed = direct_emissions(trace)
+                self.assertEqual(attributed, expected)
+                if "std.math.fast" in expected:
+                    self.assertIn(attributed["std.math.fast"], native)
 
     def test_conformance_suites(self):
         for rel in (

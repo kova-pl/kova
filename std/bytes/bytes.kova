@@ -8,11 +8,11 @@ import std.mem.buffer
 @pure
 @no_alloc
 @no_suspend
-extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
+extern "C" fn memset(address: *mut u8, byte: i32, bytes: usize) -> *mut u8
 @pure
 @no_alloc
 @no_suspend
-extern "C" fn memmove(dst: i64, src: i64, bytes: i64) -> i64
+extern "C" fn memmove(dst: *mut u8, src: *const u8, bytes: usize) -> *mut u8
 @pure
 @no_alloc
 @no_suspend
@@ -21,6 +21,17 @@ extern "C" fn memcmp(a: i64, b: i64, n: usize) -> i32
 @no_alloc
 extern "C" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
 
+@inline
+@no_alloc
+@no_suspend
+fn bytes_native(value: i64) -> usize {
+    let Some(word) = builtin.try_to[usize](value) else {
+        assert_msg(false, "invalid Bytes address or extent")
+        return 0
+    }
+    return word
+}
+
 @repr(.c)
 struct BytesTextSnapshot {
     words: [3]u64,
@@ -28,8 +39,11 @@ struct BytesTextSnapshot {
 }
 
 @pure
-extern "C" fn keel_bytes_snapshot_text(handle: i64) -> BytesTextSnapshot
-
+@no_suspend
+extern "C" fn keel_utf8_validate(address: usize, length: usize) -> bool
+@pure
+@no_suspend
+extern "C" fn keel_str_copy_snapshot(data: *const u8, size: usize, oom: i64) -> BytesTextSnapshot
 pub enum BytesErr {
     InvalidCapacity,
     OutOfBounds,
@@ -82,9 +96,7 @@ pub fn copy_slice(dst: []mut u8, src: []u8) -> i64 {
     let sl = src.len()
     let n = if dl < sl { dl } else { sl }
     if n > 0 {
-        let d_addr = unsafe { builtin.lossy_to[i64](builtin.addr(dst.as_ptr())) }
-        let s_addr = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
-        unsafe { let _ = memmove(d_addr, s_addr, n) }
+        unsafe { let _ = memmove(dst.as_mut_ptr(), src.as_ptr(), bytes_native(n)) }
     }
     return n
 }
@@ -210,7 +222,7 @@ impl Bytes {
         let start = if initialized > self.count { initialized } else { self.count }
         if end > start {
             unsafe {
-                let _ = memset(self.data + start, 0, end - start)
+                let _ = memset(ptr.from_addr[*mut u8](bytes_native(self.data + start)), 0, bytes_native(end - start))
                 ptr_store[i64](self.data - 8, 0, end)
             }
         }
@@ -284,7 +296,7 @@ impl Bytes {
     pub fn resize(mut self, length: i64) -> Result[void, BytesErr] {
         self.grow(length) catch kind { return Err(kind) }
         if length > self.count {
-            unsafe { let _ = memset(self.data + self.count, 0, length - self.count) }
+            unsafe { let _ = memset(ptr.from_addr[*mut u8](bytes_native(self.data + self.count)), 0, bytes_native(length - self.count)) }
         }
         self.publish_len(length)
         return Ok(void)
@@ -292,24 +304,24 @@ impl Bytes {
 
     pub fn clear(mut self) -> void { self.set_len(0) }
 
-    pub fn reserve(mut self, additional: usize) -> void {
+    pub fn reserve(mut self, additional: i64) -> void {
         self.try_reserve(additional) catch { assert_msg(false, "Bytes reserve failed") }
     }
 
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.try_reserve_total(capacity) catch { assert_msg(false, "Bytes reserve_total failed") }
     }
 
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, BytesErr] {
-        if builtin.to[u64](additional) > builtin.bitcast[u64](CUSTOM_MEM_BIT - 1 - self.count) {
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, BytesErr] {
+        if additional < 0 { return Err(BytesErr.InvalidCapacity) }
+        if additional > CUSTOM_MEM_BIT - 1 - self.count {
             return Err(BytesErr.CapacityExceeded)
         }
-        return self.grow(self.count + builtin.lossy_to[i64](additional))
+        return self.grow(self.count + additional)
     }
 
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, BytesErr] {
-        if builtin.to[u64](capacity) > 4611686018427387903 { return Err(BytesErr.CapacityExceeded) }
-        return self.grow(builtin.lossy_to[i64](capacity))
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, BytesErr] {
+        return self.grow(capacity)
     }
 
     // One allocation and O(initialized length) work. No owner state changes on error.
@@ -368,7 +380,11 @@ impl Bytes {
         let n = src_end - src_start
         if dest > self.count - n { return Err(BytesErr.OutOfBounds) }
         if n > 0 && dest != src_start {
-            unsafe { let _ = memmove(self.data + dest, self.data + src_start, n) }
+            unsafe {
+                let dst = ptr.from_addr[*mut u8](bytes_native(self.data + dest))
+                let src = ptr.from_addr[*const u8](bytes_native(self.data + src_start))
+                let _ = memmove(dst, src, bytes_native(n))
+            }
         }
         return Ok(void)
     }
@@ -411,7 +427,7 @@ impl Bytes {
         let mut src = unsafe { builtin.lossy_to[i64](builtin.addr(source.as_ptr())) }
         if size > self.capacity() - self.count {
             let offset = src - self.data
-            self.try_reserve(builtin.lossy_to[usize](size)) catch kind { return Err(kind) }
+            self.try_reserve(size) catch kind { return Err(kind) }
             if offset >= 0 && offset < self.count { src = self.data + offset }
         }
         buffer_copy(self.data + self.count, src, size)
@@ -485,17 +501,25 @@ impl Bytes {
 
     pub fn to_string(self) -> Result[String, BytesErr] { return self.to_str() }
 
+    @pure
+    @no_suspend
     pub fn to_str(self) -> Result[String, BytesErr] {
-        if self.count == 0 { return Ok("") }
-        let snapshot = unsafe { keel_bytes_snapshot_text(self.header()) }
-        if snapshot.status == 0 {
-            let words = snapshot.words[0..3]
-            let address = unsafe { builtin.addr(words.as_ptr()) }
-            return Ok(unsafe { *ptr.from_addr[*const String](address) })
-        }
-        if snapshot.status == 1 { return Err(BytesErr.InvalidText) }
-        return Err(BytesErr.OutOfMemory)
+        return from_utf8(self.as_slice())
     }
+}
+
+@pure
+@no_suspend
+pub fn from_utf8(bytes: []u8) -> Result[String, BytesErr] {
+    if bytes.len() == 0 { return Ok("") }
+    let data = bytes.as_ptr()
+    let valid = unsafe { keel_utf8_validate(builtin.addr(data), bytes.len() as usize) }
+    if !valid { return Err(BytesErr.InvalidText) }
+    let snapshot = unsafe { keel_str_copy_snapshot(data, bytes.len() as usize, 2) }
+    if snapshot.status != 0 { return Err(BytesErr.OutOfMemory) }
+    let words = snapshot.words[0..3]
+    let address = unsafe { builtin.addr(words.as_ptr()) }
+    return Ok(unsafe { *ptr.from_addr[*const String](address) })
 }
 
 impl Drop for Bytes {

@@ -125,6 +125,7 @@ SEED_MANIFEST_NAMES = {
     "DomainDocument": "ModKovaManifest",
     "DomainLint": "ManifestLint",
     "domain_manifest_new": "manifest_new",
+    "domain_manifest_cpu": "manifest_cpu",
     "domain_dependency_release": "manifest_dependency_destroy",
     "domain_manifest_release": "build_manifest_destroy",
     "domain_workspace_release": "workspace_manifest_destroy",
@@ -263,8 +264,12 @@ def seed_compiler_source(name, text):
         constructor = {
             "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
             "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
+            "doc_tags.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
             "host_debug_format.kova": 'Bytes.create() catch { return Err("cannot write " + path) }',
             "obs_server.kova": "Bytes.create() catch { return None }",
+            "kpgo_export.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
+            "kpgo_ir.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
+            "sema_json.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
             "table_derive_json.kova": "Bytes.create() catch error { return Err(JsonTableError.Storage(error)) }",
             "wasm32_direct_emitter.kova": "try Bytes.create()",
             "lkp_to_pir.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
@@ -276,6 +281,7 @@ def seed_compiler_source(name, text):
             'host_hotpatch_uds.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'dev_hotpatch_diff.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'kova_obs_sidecar.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'kova_query_build.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'kova_query_dag.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
             'kova_query_graph.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
         }[name]
@@ -325,7 +331,7 @@ def seed_compiler_source(name, text):
         text = text.replace(".as_slice()", "")
     if name == "obs_mtls.kova":
         text = text.replace(".as_slice()", "")
-        text = text.replace("wire.try_reserve(builtin.lossy_to[usize](length))", "wire.reserve(length)")
+        text = text.replace("wire.try_reserve(length)", "wire.reserve(length)")
     if name == "engine.kova":
         text = text.replace("item.value[0]", "item.value")
         text = text.replace("driver_lint_policy_rules(rules: []String,", "driver_lint_policy_rules(rules: Vec[String],")
@@ -334,20 +340,117 @@ def seed_compiler_source(name, text):
     return text
 
 
+SEED_KEY_ADAPTER_STD_FILES = (
+    "std/collections/map.kova",
+    "std/collections/index_map.kova",
+)
+
+SEED_KEY_ADAPTER_COMPILER_FILES = (
+    "compiler/storage/map.kova",
+    "compiler/llvm_ir_analysis_types.kova",
+)
+
+
+def rewrite_seed_key_adapters(path):
+    source = path.read_text(encoding="utf-8")
+    source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
+    source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+
+def apply_seed_manifest_default(destination):
+    workspace = destination / "std/sys/workspace/workspace.kova"
+    source = workspace.read_text(encoding="utf-8")
+    ctor = "return BuildManifest {"
+    if source.count(ctor) != 1:
+        raise ValueError("expected one BuildManifest constructor in Tier 0")
+    workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
+
+
+def apply_seed_key_adapters(destination):
+    keys = destination / "std/collections/key.kova"
+    source = keys.read_text(encoding="utf-8")
+    # The pinned seed cannot validate bounded marker impls against their
+    # supertraits. The compiler itself uses neither of these adapters.
+    # Stage-1 checks the real implementations in the installed std.
+    for name in ("StableKey", "PairKey"):
+        source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
+        if count != 1:
+            raise ValueError(f"expected one conditional Eq implementation for {name}")
+    # Ordered adapters also depend on bounded supertrait proofs. The
+    # bootstrap compiler only needs the hash adapters in Tier 0.
+    source, count = re.subn(
+        r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[[^\n]+\] \{.*?^\}\n",
+        "", source)
+    if count != 4:
+        raise ValueError("expected four conditional ordered key implementations")
+    keys.write_text(source, encoding="utf-8", newline="\n")
+
+    # The seed also predates the scoped callable spelling used by sort.
+    maps = destination / "std/collections/map.kova"
+    source = maps.read_text(encoding="utf-8")
+    source, count = re.subn(r"@no_suspend scoped fn\(i64, i64, i64\)",
+                            "@no_suspend fn(i64, i64, i64)", source)
+    if count not in (0, 2) or source.count("@no_suspend fn(i64, i64, i64)") < 2:
+        raise ValueError("expected two @no_suspend fn(i64, i64, i64) sort callbacks in std.collections.map")
+    maps.write_text(source, encoding="utf-8", newline="\n")
+
+    # The seed dispatches the inherited eq method only with an explicit
+    # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
+    for name in SEED_KEY_ADAPTER_STD_FILES + SEED_KEY_ADAPTER_COMPILER_FILES:
+        rewrite_seed_key_adapters(destination / name)
+
+
+def rewrite_seed_0_5_0_probe_equality(destination):
+    # The 0.5.0 seed type-checks PartialEq.eq but emits a pointer-valued
+    # $unresolved_call for primitive keys in both generic probe methods.
+    # Use the equality operator (also the body of their PartialEq impls)
+    # inside the existing short circuit so hash misses never compare keys.
+    for name, call, comparison in (
+        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key"),
+        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key"),
+    ):
+        path = destination / name
+        source = path.read_text(encoding="utf-8")
+        if source.count(comparison) == 1 and source.count(call) == 0:
+            continue
+        if source.count(call) != 1:
+            raise ValueError(f"expected one probe equality call in {name}")
+        path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
+
+
+def stage_seed_distribution(source, destination):
+    for name in ("compiler", "runtime"):
+        shutil.copytree(source / name, destination / name)
+    apply_seed_manifest_default(destination)
+    apply_seed_key_adapters(destination)
+    # The seed resolves stage1 and rt relative to the selected std root.
+    link_source((destination / "compiler").resolve(), destination / "stage1")
+    link_source((destination / "runtime").resolve(), destination / "rt")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--seed-0-5-0", action="store_true",
-                      help="stage Tier 0 with explicit defaults for the 0.5.0 bitcode seed")
-    mode.add_argument("--portable-seed", action="store_true",
-                      help="apply compatibility transformations for the portable seed")
+    parser.add_argument("--seed-0-5-0", action="store_true",
+                        help="stage Tier 0 for the 0.5.0 bitcode seed")
+    parser.add_argument("--portable-seed", action="store_true",
+                        help="apply compatibility transformations for the portable seed")
+    parser.add_argument("--seed-key-adapters", action="store_true",
+                        help="apply the KOV-2058 key-adapter transforms to the staged sources")
     args = parser.parse_args()
+    if args.portable_seed and (args.seed_0_5_0 or args.seed_key_adapters):
+        parser.error("--portable-seed cannot be combined with 0.5.0 seed modes")
     mem = Path("mem") / args.mem_source
     if args.destination.exists():
         shutil.rmtree(args.destination)
+    if args.seed_key_adapters:
+        shutil.copytree(args.source / "std", args.destination / "std")
+        stage_seed_distribution(args.source, args.destination)
+        rewrite_seed_0_5_0_probe_equality(args.destination)
+        return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
         source = args.source / entry
@@ -357,7 +460,7 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if args.seed_0_5_0:
+            if args.seed_0_5_0 or args.seed_key_adapters:
                 shutil.copy2(path, destination)
             elif args.portable_seed:
                 stage_std_source(path, destination)
@@ -371,17 +474,8 @@ def main():
             else:
                 shutil.copy2(path, destination)
     if args.seed_0_5_0:
-        # This seed leaves an absent operand for omitted Option defaults.
-        workspace = args.destination / "std/sys/workspace/workspace.kova"
-        source = workspace.read_text(encoding="utf-8")
-        ctor = "return BuildManifest {"
-        if source.count(ctor) != 1:
-            raise ValueError("expected one BuildManifest constructor in Tier 0")
-        workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
-        # The seed resolves stage1 and rt relative to the selected std root.
-        for name in ("compiler", "runtime"):
-            shutil.copytree(args.source / name, args.destination / name)
-        link_source(args.destination / "runtime", args.destination / "rt")
+        stage_seed_distribution(args.source, args.destination)
+        rewrite_seed_0_5_0_probe_equality(args.destination)
         return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map

@@ -1,8 +1,11 @@
 //! Bounded least-recently-used cache with explicit ownership handoff.
+//! Keys are Copy because each live key also has a copy in the lookup index.
 package std.collections.lru
 
+import std.cmp.{Eq}
+import std.hash.{Hash}
 import std.bytes.{Bytes}
-import std.collections.{HashMap, HashKey, Vec, CollectionErrorKind, checked_usize_to_i64}
+import std.collections.{HashMap, Vec, CollectionErrorKind}
 
 pub struct LruEntry[K, V] {
     pub key: K,
@@ -26,7 +29,7 @@ pub struct LruCache[K, V] {
     limit: i64,
 }
 
-impl[K: HashKey, V] LruCache[K, V] {
+impl[K: Eq + Hash + Copy, V] LruCache[K, V] {
     pub fn new() -> LruCache[K, V] {
         return LruCache[K, V] {
             index: HashMap[K, i64].new(), nodes: Vec[LruLink[K]].new(), values: Vec[V].new(),
@@ -37,38 +40,43 @@ impl[K: HashKey, V] LruCache[K, V] {
     pub fn with_capacity(capacity: i64) -> LruCache[K, V] {
         let mut cache = LruCache[K, V].new()
         assert(capacity >= 0)
-        cache.reserve_total(builtin.lossy_to[usize](capacity))
+        cache.reserve_total(capacity)
         return cache
     }
 
     pub fn try_with_capacity(capacity: i64) -> Result[LruCache[K, V], CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
-        let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
         let mut out = LruCache[K, V].new()
-        out.try_reserve_total(total)?
+        out.try_reserve_total(capacity)?
         return Ok(out)
     }
 
-    pub fn reserve(mut self, additional: usize) -> void {
+    pub fn reserve(mut self, additional: i64) -> void {
         self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
     }
 
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
     }
 
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
-        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
-        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.try_reserve_total(count + additional)
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        if additional < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        let Some(target) = self.len().checked_add(additional) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        return self.try_reserve_total(target)
     }
 
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
-        let target = checked_usize_to_i64(capacity)?
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
+        if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        let target = capacity
         if target <= self.limit { return Ok(void) }
-        self.index.try_reserve_total(capacity)?
-        self.nodes.try_reserve_total(capacity)?
-        self.values.try_reserve_total(capacity)?
+        let _ = self.index.checked_buckets(target)?
+        let links = self.nodes.next_growth_capacity(target)?
+        let entries = self.values.next_growth_capacity(target)?
+        let mut nodes = Vec[LruLink[K]].try_with_capacity(links)?
+        let mut values = Vec[V].try_with_capacity(entries)?
+        self.index.try_reserve_total(target)?
+        self.nodes.commit_growth(mut nodes)
+        self.values.commit_growth(mut values)
         self.limit = target
         return Ok(void)
     }
@@ -81,7 +89,7 @@ impl[K: HashKey, V] LruCache[K, V] {
 
     @doc(hidden)
     pub fn reserve_index_for_test(mut self, additional: i64) -> void {
-        self.index.reserve(builtin.lossy_to[usize](additional))
+        self.index.reserve(additional)
     }
 
     @doc(hidden)
@@ -310,7 +318,7 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 }
 
-impl[K: HashKey, V] Drop for LruCache[K, V] {
+impl[K: Eq + Hash + Copy, V] Drop for LruCache[K, V] {
     fn drop(move self) -> void {
         let LruCache { index: move index, nodes: move nodes, values: move values, .. } = move self
     }
@@ -406,7 +414,7 @@ impl[T: Evacuable] Evacuable for Vec[T] {
     }
 }
 
-impl[K: HashKey, V: Evacuable] LruCache[K, V] {
+impl[K: Eq + Hash + Copy, V: Evacuable] LruCache[K, V] {
     // The key contract already requires a stable value key. The value is
     // explicitly deep-copied into the cache's active destination scope before
     // admission, so a destroyed scratch source cannot leave a dangling entry.

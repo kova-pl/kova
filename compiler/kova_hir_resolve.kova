@@ -17,7 +17,7 @@ import stage1.abi_flags.{
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT,
     CBPIR_TYF_THREAD_BOUND,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_EXTERN, CBPIR_FN_BORROW_MUT_SELF,
-    CBPIR_FN_NO_SUSPEND, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_FAST_MATH,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI,
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -29,12 +29,6 @@ fn hir_e0204_watch(sname: String) -> bool {
 fn hir_e0204_trace(message: String) -> void {
     if unsafe { keel_env_get("KOVA_DEBUG_E0204") } == "1" {
         let _ = stage1_stderr(message + "\n")
-    }
-}
-
-fn hir_reject_fast_math(hir: TypedHir, cbpir_fn_flags: u32, span: AstSpan) -> void {
-    if (cbpir_fn_flags & CBPIR_FN_FAST_MATH) != 0 {
-        hir.diags.error("E0201", span, "@fast_math is only valid on functions")
     }
 }
 
@@ -1183,11 +1177,12 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     while parent_index < parents.len() {
         let name = parents.index_get(parent_index)
         let parent_id = hir_resolve_trait_id(ctx, name)
-        if !type_satisfies_trait_bound(hir, ctx, im.def_id, chk.target_tid, parent_id) {
+        if !type_satisfies_trait_bound_for_impl(hir, ctx, im.def_id, chk.target_tid, parent_id) {
             hir.diags.error("E0723", chk.span, "missing supertrait " + name + " for " + target_desc)
         }
         parent_index += 1
     }
+    parents.destroy()
     let trait_tp_len = trait_tp_lens.get(hir_i64(chk.trait_id)) ?? hir_u32(0)
 
     let trait_args = DomainVec[u32].with_capacity(chk.trait_arg_len)
@@ -1934,6 +1929,40 @@ fn hir_rebind_imported_private_bounds(hir: TypedHir) {
     }
 }
 
+fn hir_expand_supertrait_bounds(hir: TypedHir, ctx: HirResolveContext, bounds: DomainVec[HirTypeParamBound]) {
+    let mut bound_index: i64 = 0
+    while bound_index < bounds.len() {
+        let mut bound = bounds.index_get(bound_index)
+        let mut trait_index: i64 = 0
+        while trait_index < hir.traits.len() {
+            let tr = hir.traits.index_get(trait_index)
+            if tr.def_id == bound.trait_id {
+                let parents = DomainVec[String].with_capacity(4)
+                hir_parse_csv_names(tr.parents, parents)
+                let mut parent_index: i64 = 0
+                while parent_index < parents.len() {
+                    let parent_id = hir_resolve_trait_id(ctx, parents.index_get(parent_index))
+                    if parent_id != HIR_NONE {
+                        bound.trait_id = parent_id
+                        let mut existing: i64 = 0
+                        while existing < bounds.len() {
+                            let candidate = bounds.index_get(existing)
+                            if candidate.owner_fn_id == bound.owner_fn_id && candidate.param_idx == bound.param_idx && candidate.trait_id == bound.trait_id { break }
+                            existing += 1
+                        }
+                        if existing == bounds.len() { bounds.push(bound) }
+                    }
+                    parent_index += 1
+                }
+                parents.destroy()
+                break
+            }
+            trait_index += 1
+        }
+        bound_index += 1
+    }
+}
+
 fn hir_disambiguate_colliding_method_links(hir: TypedHir) {
     let counts = DomainMap[String, i64].with_capacity(64)
     defer counts.destroy()
@@ -2076,7 +2105,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     hir.exports.pkg_name = pname
                 }
                 let pann = hir_parse_annotations(arena, stream_opt, decl.data1, hir)
-                hir_reject_fast_math(hir, pann.cbpir_fn_flags, decl.span)
+
                 total_stripped += pann.stripped_count
                 total_abi += pann.abi_count
                 pann.destroy()
@@ -2102,7 +2131,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let mut sema = ann.sema_flags
@@ -2179,7 +2208,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let mut sema = ann.sema_flags
@@ -2243,7 +2272,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let trait_eff = ann.effect_flags
@@ -2318,7 +2347,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let tparams_node = arena.extra_at(hir_u32(hdr + 1))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
                 hir_validate_decl_annotations(arena, ctx, ann_list, hir, HIR_ANN_TGT_TYPE)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 ann.destroy()
@@ -2358,7 +2387,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let gname = if pat.kind == AST_PAT_BIND { arena.str_at(pat.data0) } else { "" }
                 let ann = hir_parse_annotations(arena, stream_opt, decl.data3, hir)
                 hir_validate_decl_annotations(arena, ctx, decl.data3, hir, HIR_ANN_TGT_CONST)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let mut gty = if decl.data1 != AST_NONE {
@@ -2475,7 +2504,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let fname = arena.str_at(fn_ast.data0)
                     let fann = hir_parse_annotations(arena, stream_opt, fn_ast.data3, hir)
                     hir_validate_decl_annotations(arena, ctx, fn_ast.data3, hir, HIR_ANN_TGT_FIELD)
-                    hir_reject_fast_math(hir, fann.cbpir_fn_flags, fn_ast.span)
+
                     total_stripped += fann.stripped_count
                     total_abi += fann.abi_count
                     let fty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, fn_ast.data1)
@@ -2625,7 +2654,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let vname = arena.str_at(vn.data0)
                     let vann = hir_parse_annotations(arena, stream_opt, vn.data3, hir)
                     hir_validate_decl_annotations(arena, ctx, vn.data3, hir, HIR_ANN_TGT_VARIANT)
-                    hir_reject_fast_math(hir, vann.cbpir_fn_flags, vn.span)
+
                     total_stripped += vann.stripped_count
                     total_abi += vann.abi_count
                     vann.destroy()
@@ -2976,7 +3005,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let m_start = hir_i64(arena.extra_at(hir_u32(hdr + 4)))
                 let m_len = hir_i64(arena.extra_at(hir_u32(hdr + 5)))
                 let iann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, iann.cbpir_fn_flags, decl.span)
+
                 total_stripped += iann.stripped_count
                 total_abi += iann.abi_count
                 let impl_cfg_off = iann.cfg_disabled
@@ -3286,33 +3315,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     // after all local trait and function declarations are available.
     hir_hydrate_imported_impls(hir, ctx, imports, true)
     hir_rebind_imported_private_bounds(hir)
-    let mut bound_index: i64 = 0
-    while bound_index < hir.type_param_bounds.len() {
-        let mut bound = hir.type_param_bounds.index_get(bound_index)
-        let mut trait_index: i64 = 0
-        while trait_index < hir.traits.len() {
-            let tr = hir.traits.index_get(trait_index)
-            if tr.def_id == bound.trait_id {
-                let parents = DomainVec[String].with_capacity(4)
-                hir_parse_csv_names(tr.parents, parents)
-                let mut parent_index: i64 = 0
-                while parent_index < parents.len() {
-                    bound.trait_id = hir_resolve_trait_id(ctx, parents.index_get(parent_index))
-                    let mut existing: i64 = 0
-                    while existing < hir.type_param_bounds.len() {
-                        let candidate = hir.type_param_bounds.index_get(existing)
-                        if candidate.owner_fn_id == bound.owner_fn_id && candidate.param_idx == bound.param_idx && candidate.trait_id == bound.trait_id { break }
-                        existing += 1
-                    }
-                    if existing == hir.type_param_bounds.len() { hir.type_param_bounds.push(bound) }
-                    parent_index += 1
-                }
-                break
-            }
-            trait_index += 1
-        }
-        bound_index += 1
-    }
+    hir_expand_supertrait_bounds(hir, ctx, hir.type_param_bounds)
+    hir_expand_supertrait_bounds(hir, ctx, hir.impl_type_param_bounds)
 
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0

@@ -1,3 +1,6 @@
+import std.fmt.{fmt_i64}
+import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpServer}
+import std.text.{starts_with}
 import std.bytes.bytesize.{ByteSize}
 import std.time.{Deadline}
 import std.bytes.{Bytes, BytesErr}
@@ -107,6 +110,34 @@ fn dial_tls(mut tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr]
 }
 
 @io
+fn reply_http(move server: HttpServer, expected_host: String) -> Result[void, HttpErr] {
+    let mut owned_server = server
+    defer owned_server.close()
+    let conn = owned_server.accept_conn()?
+    defer conn.close()
+    let Some(request) = (conn.next_request()?) else { return Err(HttpErr.Incomplete) }
+    require(starts_with(request.headers, "Host: " + expected_host + "\r\n"), "HTTP Host authority")
+    return conn.respond(HttpResponse.ok(request.path), false)
+}
+
+pub fn test_http(bind_host: String, connect_host: String, authority_host: String) -> Result[void, HttpErr] {
+    let server = HttpServer.bind(bind_host, 0)?
+    let client = HttpClientConn.connect(connect_host, server.port())?
+    defer client.close()
+    let expected_host = authority_host + ":" + fmt_i64(builtin.to[i64](server.port()))
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 8000000000))
+    defer scope.destroy()
+    scope.spawn(move || {
+        reply_http(server, expected_host) catch { require(false, "HTTP server exchange") }
+    }) catch { require(false, "spawn HTTP server") }
+    let response = client.get("/public")?
+    require(response.status == 200 && (response.body_text() catch { "" }) == "/public", "HTTP client response")
+    assert_msg(scope.join().is_ok(), "join scope")
+    return Ok(void)
+}
+
 pub fn test_tls() -> void {
     let client_config = TlsClientConfig.create("localhost")
     let wrap = TcpStream.__from_fd()

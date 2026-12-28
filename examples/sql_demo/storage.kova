@@ -12,15 +12,14 @@ import std.text.{byte_at}
 fn sql_oom() -> SqlErr { return sql_error("out of memory") }
 
 fn sql_vector[T](capacity: i64) -> Result[Vec[T], SqlErr] {
-    let Some(items) = Vec[T].try_owned_with_capacity(capacity) else { return Err(sql_oom()) }
+    let items = Vec[T].try_with_capacity(capacity) catch { return Err(sql_oom()) }
     return Ok(items)
 }
 
-fn sql_reserve[T](items: Vec[T], extra: i64) -> Result[void, SqlErr] {
+fn sql_reserve[T](mut items: Vec[T], extra: i64) -> Result[void, SqlErr] {
+    if extra < 0 { return Err(sql_oom()) }
     let Some(needed) = items.len().checked_add(extra) else { return Err(sql_oom()) }
-    if needed <= items.capacity() { return Ok(void) }
-    let grown = items.capacity().checked_mul(2) ?? needed
-    if !items.try_reserve(if grown > needed { grown } else { needed }) { return Err(sql_oom()) }
+    items.try_reserve_total(needed) catch { return Err(sql_oom()) }
     return Ok(void)
 }
 
@@ -284,12 +283,12 @@ impl SqlSnapshot {
         return None
     }
 
-    fn create_table(self, plan: SqlPlan) -> Result[i64, SqlErr] {
+    fn create_table(mut self, plan: SqlPlan) -> Result[i64, SqlErr] {
         if let Some(_) = self.table(plan.table) {
             if plan.if_not_exists { return Ok(0) }
             return Err(sql_error("table already exists"))
         }
-        sql_reserve(self.tables, 1)?
+        sql_reserve(mut self.tables, 1)?
         let table = SqlTable.create(SqlText.from_string(plan.table)?, plan.fields.len(), 0)?
         let mut i = 0
         while i < plan.fields.len() {
@@ -386,9 +385,9 @@ fn sql_matches(table: SqlTable, start: i64, filters: Vec[SqlResolved]) -> bool {
     return true
 }
 
-fn sql_insert(table: SqlTable, fields: Vec[SqlResolved]) -> Result[i64, SqlErr] {
+fn sql_insert(mut table: SqlTable, fields: Vec[SqlResolved]) -> Result[i64, SqlErr] {
     let width = table.columns.len()
-    sql_reserve(table.cells, width)?
+    sql_reserve(mut table.cells, width)?
     let start = table.cells.len()
     let mut i = 0
     while i < width {
@@ -445,9 +444,9 @@ fn sql_delete(table: SqlTable, filters: Vec[SqlResolved]) -> i64 {
     return (length - kept) / width
 }
 
-fn sql_mutate(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlErr] {
+fn sql_mutate(mut snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlErr] {
     if plan.command == SqlCommand.Create { return snapshot.create_table(plan) }
-    let Some(table) = snapshot.table(plan.table) else { return Err(sql_error("unknown table")) }
+    let Some(mut table) = snapshot.table(plan.table) else { return Err(sql_error("unknown table")) }
     if plan.command == SqlCommand.Insert && plan.fields[0].name == "" && plan.fields.len() != table.columns.len() {
         return Err(sql_error("INSERT needs one value per column"))
     }
@@ -456,7 +455,7 @@ fn sql_mutate(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValu
     let filters = sql_resolve_parts(table, plan.filters, bindings, false)?
     defer sql_release_parts(filters)
     return match plan.command {
-        SqlCommand.Insert => sql_insert(table, fields),
+        SqlCommand.Insert => sql_insert(mut table, fields),
         SqlCommand.Update => Ok(sql_update(table, fields, filters)),
         SqlCommand.Delete => Ok(sql_delete(table, filters)),
         _ => Err(sql_error("unsupported SQL mutation")),
@@ -497,12 +496,12 @@ fn sql_select(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValu
     }
     let filters = sql_resolve_parts(table, plan.filters, bindings, false)?
     defer sql_release_parts(filters)
-    let matches = sql_vector[SqlMatch](0)?
+    let mut matches = sql_vector[SqlMatch](0)?
     defer matches.drop()
     let mut start = 0
     while plan.limit != 0 && start < table.cells.len() {
         if sql_matches(table, start, filters) {
-            sql_reserve(matches, 1)?
+            sql_reserve(mut matches, 1)?
             let key = if order < 0 { SqlValue.Null } else { table.cells[start + order] }
             matches.push(SqlMatch { start: start, key: key, descending: plan.descending })
             if order < 0 && matches.len() == plan.limit { break }

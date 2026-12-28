@@ -1,0 +1,147 @@
+//! Pure-Kova package architecture boundary & effect-forbid checker (`std.check.layer`, E0298).
+//! Enforces package-level `@layer` dependency hierarchy and `@forbid_effect(io, alloc)`
+//! strictly via the read-only `std.meta.analysis` v1 facade.
+@experimental(reason: "Comptime check libraries may evolve")
+package std.check.layer
+
+import std.collections.vec.{Vec}
+import std.meta.analysis.{AnalysisCtx, AttrArg, FnEffects, ImportEdge, ItemInfo, SccGroup}
+
+/// Declares the architectural layer of a package (e.g. `@layer("domain")`, `@layer("infra")`).
+@annotation(targets: [.package])
+pub struct layer {
+    pub name: String,
+}
+
+/// Forbids specified effects (`io`, `alloc`, `suspend`) on a package or function.
+@annotation(targets: [.package, .fn])
+pub struct forbid_effect {
+    pub effects: String,
+}
+
+@pure
+fn layer_rank(layer_name: String) -> i64 {
+    if layer_name == "core" || layer_name == "domain" { return 1 }
+    if layer_name == "service" || layer_name == "application" || layer_name == "app" { return 2 }
+    if layer_name == "infra" || layer_name == "adapter" || layer_name == "adapters" || layer_name == "data" { return 3 }
+    if layer_name == "api" || layer_name == "http" || layer_name == "ui" || layer_name == "presentation" || layer_name == "edge" { return 4 }
+    return 0
+}
+
+@pure
+fn find_pkg_layer(pkgs: Vec[String], layers: Vec[String], pkg: String) -> String {
+    let mut i: i64 = 0
+    while i < pkgs.len() {
+        if pkgs.index_get(i) == pkg {
+            return layers.index_get(i)
+        }
+        i += 1
+    }
+    return ""
+}
+
+@pure
+fn check_fn_forbidden_effects(ctx: AnalysisCtx, item: ItemInfo, eff: FnEffects, forbidden_args: Vec[AttrArg]) -> void {
+    let mut ai: i64 = 0
+    while ai < forbidden_args.len() {
+        let target_eff = forbidden_args.index_get(ai).value
+        if target_eff == "io" && eff.has_io {
+            let mut notes = Vec[String].new()
+            notes.push("function `" + eff.fn_name + "` performs I/O in package `" + item.package_name + "`")
+            ctx.report_error(
+                item.span,
+                "E0298",
+                "forbidden effect `io` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
+                notes
+            )
+        }
+        if target_eff == "alloc" && eff.has_alloc {
+            let mut notes = Vec[String].new()
+            notes.push("function `" + eff.fn_name + "` may allocate in package `" + item.package_name + "`")
+            ctx.report_error(
+                item.span,
+                "E0298",
+                "forbidden effect `alloc` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
+                notes
+            )
+        }
+        if target_eff == "suspend" && eff.may_suspend {
+            let mut notes = Vec[String].new()
+            notes.push("function `" + eff.fn_name + "` may suspend in package `" + item.package_name + "`")
+            ctx.report_error(
+                item.span,
+                "E0298",
+                "forbidden effect `suspend` in `" + eff.fn_name + "` (disallowed by @forbid_effect)",
+                notes
+            )
+        }
+        ai += 1
+    }
+}
+
+@comptime_check(id: "std.check.layer", on: ["layer", "forbid_effect"])
+@pure
+@no_io
+pub fn check_layer(ctx: AnalysisCtx) -> void {
+    // 1. Package-level @layer import boundary enforcement.
+    let layer_items = ctx.items_with_attr("layer")
+    let mut pkg_names = Vec[String].new()
+    let mut pkg_layers = Vec[String].new()
+    let mut i: i64 = 0
+    while i < layer_items.len() {
+        let item = layer_items.index_get(i)
+        let args = ctx.attr_args(item.id, "layer")
+        if args.len() > 0 {
+            pkg_names.push(item.package_name)
+            pkg_layers.push(args.index_get(0).value)
+        }
+        i += 1
+    }
+
+    let imports = ctx.package_imports()
+    i = 0
+    while i < imports.len() {
+        let edge = imports.index_get(i)
+        let from_layer = find_pkg_layer(pkg_names, pkg_layers, edge.from_package)
+        let to_layer = find_pkg_layer(pkg_names, pkg_layers, edge.to_package)
+        if from_layer != "" && to_layer != "" {
+            let from_rank = layer_rank(from_layer)
+            let to_rank = layer_rank(to_layer)
+            if from_rank > 0 && to_rank > 0 && from_rank < to_rank {
+                let mut notes = Vec[String].new()
+                notes.push("import edge: `" + edge.from_package + "` (@layer(\"" + from_layer + "\")) -> `" + edge.to_package + "` (@layer(\"" + to_layer + "\"))")
+                ctx.report_error(
+                    edge.span,
+                    "E0298",
+                    "illegal layer import: `" + edge.from_package + "` (@layer(\"" + from_layer + "\")) cannot import `" + edge.to_package + "` (@layer(\"" + to_layer + "\"))",
+                    notes
+                )
+            }
+        }
+        i += 1
+    }
+
+    // 2. @forbid_effect(io, alloc) enforcement on functions and packages.
+    let forbid_items = ctx.items_with_attr("forbid_effect")
+    let all_items = ctx.items_with_attr("*")
+    i = 0
+    while i < forbid_items.len() {
+        let item = forbid_items.index_get(i)
+        let args = ctx.attr_args(item.id, "forbid_effect")
+        if item.kind == "fn" {
+            let eff = ctx.fn_effects(item.id)
+            check_fn_forbidden_effects(ctx, item, eff, args)
+        } else if item.kind == "package" {
+            let mut fi: i64 = 0
+            while fi < all_items.len() {
+                let candidate = all_items.index_get(fi)
+                if candidate.kind == "fn" && candidate.package_name == item.package_name {
+                    let eff = ctx.fn_effects(candidate.id)
+                    check_fn_forbidden_effects(ctx, candidate, eff, args)
+                }
+                fi += 1
+            }
+        }
+        i += 1
+    }
+}

@@ -853,6 +853,106 @@ add_test(NAME kova_sim_bounded_conc_cancel_unit COMMAND "${_keel_public_exe}" te
 set_tests_properties(kova_sim_bounded_conc_cancel_unit PROPERTIES TIMEOUT 180
     ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
 
+add_test(NAME kova_comptime_check_extensions
+    COMMAND "${Python3_EXECUTABLE}" -m unittest -v tests.cli.test_comptime_check_extensions
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_comptime_check_extensions PROPERTIES
+    TIMEOUT 240
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}")
+
+add_test(NAME kova_btree_ord_migration_unit COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/collections/btree_ord_migration_test.kova")
+set_tests_properties(kova_btree_ord_migration_unit PROPERTIES TIMEOUT 180
+    ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
+
+add_test(NAME kova_btree_ord_migration COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_SOURCE_DIR}/tests/kov2059/btree_ord_negative.py" "${_keel_public_exe}")
+set_tests_properties(kova_btree_ord_migration PROPERTIES TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
+
+add_test(NAME kova_kov1969_http_deadline_retry
+    COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/tests/http/kov1969_deadline_retry_budget_test.kova" --opt=0)
+set_tests_properties(kova_kov1969_http_deadline_retry PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_FRONTEND_CACHE=0;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_noncopy_slice_views
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_noncopy_slice_views.py)
+set_tests_properties(kova_noncopy_slice_views PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov2037_std_counts
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2037_std_counts.py)
+set_tests_properties(kova_kov2037_std_counts PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov2047_utf8_boundaries
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2047_utf8_boundaries.py)
+set_tests_properties(kova_kov2047_utf8_boundaries PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov2058_eq_hash_collections
+    COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/collections/kov2058_eq_hash_test.kova")
+add_test(NAME kova_kov2058_hash_key_contracts
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2058_hash_key_contracts.py)
+set(_kov2058_legacy_compiler "")
+if(KEEL_BOOTSTRAP_FROM_SEED AND _keel_bootstrap_needs_key_adapters)
+    set(_kov2058_legacy_compiler "${_keel_seed_exe}")
+elseif(KOVA_BOOTSTRAP AND _keel_bootstrap_needs_key_adapters)
+    set(_kov2058_legacy_compiler "${KOVA_BOOTSTRAP}")
+endif()
+add_test(NAME kova_kov2058_bootstrap_key_probe
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DCURRENT_COMPILER=${_keel_public_exe}" "-DLEGACY_COMPILER=${_kov2058_legacy_compiler}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/check_bootstrap_key_probe.cmake")
+set_tests_properties(kova_kov2058_bootstrap_key_probe PROPERTIES TIMEOUT 75
+    ENVIRONMENT "${_keel_library_conformance_env}")
+set_tests_properties(kova_kov2058_eq_hash_collections kova_kov2058_hash_key_contracts PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov2048_string
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2048_string.py)
+set_tests_properties(kova_kov2048_string PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 240)
+
+add_test(NAME kova_kov1971_first_party_pilot
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1971_first_party_pilot.py)
+set_tests_properties(kova_kov1971_first_party_pilot PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_uninit_arith_fastmath
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_uninit_arith_fastmath.py)
+set_tests_properties(kova_uninit_arith_fastmath PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_share_generics_numeric
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_share_generics.ShareGenerics.test_shared_generic_fp_is_strict)
+set_tests_properties(kova_share_generics_numeric PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_fast_dot_measure
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_fast_dot_measure.py)
+set_tests_properties(kova_fast_dot_measure PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 add_test(NAME kova_prod_profile_to_sim_kov1890
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_prod_profile_to_sim_kov1890.py)
 set_tests_properties(kova_prod_profile_to_sim_kov1890 PROPERTIES

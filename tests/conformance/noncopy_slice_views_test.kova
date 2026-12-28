@@ -1,0 +1,248 @@
+//! KOV-1822 conformance test suite: NonCopy slice & Vec in-place views (`view_at` / `view_mut_at`).
+//!
+//! Covers:
+//! - In-place read and mutation of `@unique` / `NonCopy` elements across `Vec[T]`, `[]T`, `[]mut T`,
+//!   `std.core.slice.{view_at, view_mut_at}`, `std.core.{view_at, view_mut_at}`, and `Vec.{view_at, view_mut_at}`.
+//! - Address-identity and drop-counter proof of zero copies.
+//! - `std.mem.audit.audit_snapshot()` proof of zero heap allocations across 1,000,000 accesses.
+//! - Nested read-only views, `split_at_mut` disjoint mutable views, sequential NLL growth after view,
+//!   named callbacks, and out-of-bounds safety (`-1`, `len`, `i64::MIN`, `i64::MAX`, empty).
+
+import std.collections.{Vec}
+import std.core.{MutSlice, Slice, split_at_mut, view_at as core_view_at, view_mut_at as core_view_mut_at}
+import std.core.slice.{view_at, view_mut_at}
+import std.mem.audit.{audit_snapshot}
+
+@unique
+struct TrackedRecord {
+    pub id: i64,
+    pub total: i64,
+    pub pad0: i64,
+    pub pad1: i64,
+    pub items: Vec[i64],
+    pub drop_counter_addr: usize,
+}
+
+impl Drop for TrackedRecord {
+    fn drop(move self) -> void {
+        let addr = self.drop_counter_addr
+        if addr != 0 {
+            unsafe {
+                let p = ptr.from_addr[*mut i64](addr)
+                *p = *p + 1
+            }
+        }
+        let TrackedRecord { items: move items, .. } = move self
+        let _ = move items
+    }
+}
+
+fn make_record(id: i64, total: i64, item_count: i64, drop_counter_addr: usize) -> TrackedRecord {
+    let mut items = Vec[i64].with_capacity(item_count)
+    for j in 0..item_count {
+        items.push(id * 100 + j)
+    }
+    return TrackedRecord {
+        id: id,
+        total: total,
+        pad0: id + 1000,
+        pad1: id + 2000,
+        items: move items,
+        drop_counter_addr: drop_counter_addr,
+    }
+}
+
+fn named_read_total(rec: TrackedRecord) -> i64 {
+    return rec.total + rec.items.len()
+}
+
+fn named_bump_total(mut rec: TrackedRecord) -> i64 {
+    rec.total += 7
+    return rec.total
+}
+
+@test("Vec, Slice, and MutSlice view_at / view_mut_at mutate NonCopy elements in place with zero copies")
+fn test_noncopy_inplace_views_and_address_identity() -> void {
+    let mut drop_count: i64 = 0
+    let drop_addr: usize = unsafe { builtin.addr(&drop_count) }
+
+    {
+        let mut records = Vec[TrackedRecord].with_capacity(4)
+        for k in 0..4 {
+            records.push(make_record(k, k * 10, 4, drop_addr))
+        }
+
+        let base_addr = unsafe { builtin.addr(records.as_slice().as_ptr()) }
+        let stride = builtin.lossy_to[usize](builtin.size_of[TrackedRecord]())
+
+        // 1. std.core.slice.{view_at, view_mut_at} on []T and []mut T
+        for k in 0..4 {
+            let expected_addr = base_addr + builtin.lossy_to[usize](k) * stride
+            let expected_items_ptr = view_at(records.as_slice(), k, |rec| {
+                unsafe { builtin.addr(rec.items.as_slice().as_ptr()) }
+            }) ?? 0
+            assert(expected_items_ptr != 0)
+
+            let read_items_ptr = view_at(records.as_slice(), k, |rec| {
+                assert_eq(rec.id, k)
+                assert_eq(rec.total, k * 10)
+                assert_eq(rec.items.len(), 4)
+                return unsafe { builtin.addr(rec.items.as_slice().as_ptr()) }
+            }) ?? 0
+            assert_eq(read_items_ptr, expected_items_ptr)
+
+            let mut_addr = view_mut_at(records.as_mut_slice(), k, |mut rec| {
+                rec.total += 5
+                rec.pad0 += 1
+                let inner_ptr = unsafe { builtin.addr(rec.items.as_slice().as_ptr()) }
+                assert_eq(inner_ptr, expected_items_ptr)
+                return unsafe { builtin.addr(&rec) }
+            }) ?? 0
+            assert_eq(mut_addr, expected_addr)
+        }
+
+        // 2. std.core.{view_at, view_mut_at} on Slice[T] and MutSlice[T]
+        let ro_slice: Slice[TrackedRecord] = records.as_slice()
+        let v0 = core_view_at(ro_slice, 1, |rec| rec.total) ?? -1
+        assert_eq(v0, 15)
+        let rw_slice: MutSlice[TrackedRecord] = records.as_mut_slice()
+        let v1 = core_view_mut_at(rw_slice, 1, |mut rec| {
+            rec.total += 10
+            return rec.total
+        }) ?? -1
+        assert_eq(v1, 25)
+        // Coercing MutSlice[T] into Slice[T] for core_view_at works without copy.
+        let v2 = core_view_at(rw_slice, 1, |rec| rec.total) ?? -1
+        assert_eq(v2, 25)
+
+        // 3. Vec.{view_at, view_mut_at} methods directly on Vec[NonCopy]
+        let v3 = records.view_at(2, |rec| rec.total + rec.items.index_get(3)) ?? -1
+        assert_eq(v3, 25 + 203)
+        let v4 = records.view_mut_at(2, |mut rec| {
+            rec.total += 100
+            let _ = rec.items.set(0, 999)
+            return rec.total
+        }) ?? -1
+        assert_eq(v4, 125)
+        assert_eq(records.view_at(2, |rec| rec.items.index_get(0)) ?? -1, 999)
+
+        // 4. Named callbacks (non-suspending)
+        assert_eq(view_at(records.as_slice(), 0, named_read_total) ?? -1, 9)
+        assert_eq(view_mut_at(records.as_mut_slice(), 0, named_bump_total) ?? -1, 12)
+        assert_eq(records.view_at(0, named_read_total) ?? -1, 16)
+        assert_eq(records.view_mut_at(0, named_bump_total) ?? -1, 19)
+
+        // 5. Nested read-only views on the same slice are allowed
+        let s = records.as_slice()
+        let pair_sum = view_at(s, 0, |a| {
+            let b_val = view_at(s, 3, |b| b.total) ?? 0
+            return a.total + b_val
+        }) ?? -1
+        assert_eq(pair_sum, 19 + 35)
+
+        // 6. Disjoint split_at_mut allows independent view_mut_at on each half
+        let (left, right) = split_at_mut(records.as_mut_slice(), 2)
+        let l_res = view_mut_at(left, 0, |mut a| { a.total += 1; return a.total }) ?? -1
+        let r_res = view_mut_at(right, 1, |mut b| { b.total += 2; return b.total }) ?? -1
+        assert_eq(l_res, 20)
+        assert_eq(r_res, 37)
+
+        // Zero temporary copies were dropped during all in-place accesses.
+        assert_eq(drop_count, 0)
+
+        // 7. Sequential growth after view ends (NLL) is allowed
+        records.push(make_record(4, 40, 2, drop_addr))
+        assert_eq(records.view_at(4, |rec| rec.total) ?? -1, 40)
+        assert_eq(drop_count, 0)
+    }
+
+    // All 5 owned records dropped exactly once on scope exit.
+    assert_eq(drop_count, 5)
+}
+
+@test("out-of-bounds indices return None without invoking callback")
+fn test_noncopy_view_bounds_safety() -> void {
+    let mut records = Vec[TrackedRecord].with_capacity(2)
+    records.push(make_record(0, 10, 1, 0))
+    records.push(make_record(1, 20, 1, 0))
+
+    let min_i64: i64 = -9223372036854775807 - 1
+    let max_i64: i64 = 9223372036854775807
+
+    assert(view_at(records.as_slice(), -1, |r| { assert_msg(false, "oob -1"); return r.id }).is_none())
+    assert(view_at(records.as_slice(), 2, |r| { assert_msg(false, "oob len"); return r.id }).is_none())
+    assert(view_at(records.as_slice(), min_i64, |r| { assert_msg(false, "oob min"); return r.id }).is_none())
+    assert(view_at(records.as_slice(), max_i64, |r| { assert_msg(false, "oob max"); return r.id }).is_none())
+
+    assert(view_mut_at(records.as_mut_slice(), -1, |mut r| { assert_msg(false, "oob mut -1"); r.total = 0; return 0 }).is_none())
+    assert(view_mut_at(records.as_mut_slice(), 2, |mut r| { assert_msg(false, "oob mut len"); r.total = 0; return 0 }).is_none())
+    assert(view_mut_at(records.as_mut_slice(), min_i64, |mut r| { assert_msg(false, "oob mut min"); r.total = 0; return 0 }).is_none())
+    assert(view_mut_at(records.as_mut_slice(), max_i64, |mut r| { assert_msg(false, "oob mut max"); r.total = 0; return 0 }).is_none())
+
+    assert(records.view_at(-1, |r| { assert_msg(false, "vec oob -1"); return r.id }).is_none())
+    assert(records.view_at(2, |r| { assert_msg(false, "vec oob len"); return r.id }).is_none())
+    assert(records.view_mut_at(-1, |mut r| { assert_msg(false, "vec mut oob -1"); r.total = 0; return 0 }).is_none())
+    assert(records.view_mut_at(2, |mut r| { assert_msg(false, "vec mut oob len"); r.total = 0; return 0 }).is_none())
+
+    let mut empty = Vec[TrackedRecord].new()
+    assert(empty.view_at(0, |r| { assert_msg(false, "empty vec view_at"); return r.id }).is_none())
+    assert(empty.view_mut_at(0, |mut r| { assert_msg(false, "empty vec view_mut_at"); r.total = 0; return 0 }).is_none())
+    assert(core_view_at(empty.as_slice(), 0, |r| { assert_msg(false, "empty core view_at"); return r.id }).is_none())
+    assert(core_view_mut_at(empty.as_mut_slice(), 0, |mut r| { assert_msg(false, "empty core view_mut_at"); r.total = 0; return 0 }).is_none())
+}
+
+@test("1,000,000 NonCopy accesses via view_at and view_mut_at incur 0 allocations and 0 copies")
+fn test_one_million_noncopy_accesses_zero_alloc_zero_copy() -> void {
+    let mut drop_count: i64 = 0
+    let drop_addr: usize = unsafe { builtin.addr(&drop_count) }
+
+    {
+        let mut records = Vec[TrackedRecord].with_capacity(4)
+        for k in 0..4 {
+            records.push(make_record(k, k * 100, 8, drop_addr))
+        }
+
+        let base_addr = unsafe { builtin.addr(records.as_slice().as_ptr()) }
+        let stride = builtin.lossy_to[usize](builtin.size_of[TrackedRecord]())
+        let expected_items_ptrs: [4]usize = [
+            records.view_at(0, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+            records.view_at(1, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+            records.view_at(2, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+            records.view_at(3, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+        ]
+
+        let before = audit_snapshot()
+        let mut read_sum: i64 = 0
+        let mut addr_mismatches: i64 = 0
+        let mut i: i64 = 0
+        while i < 1000000 {
+            let idx = i & 3
+            let expected = base_addr + builtin.lossy_to[usize](idx) * stride
+            let (val, r_items_ptr) = records.view_at(idx, |rec| {
+                (rec.total + rec.items.len(), unsafe { builtin.addr(rec.items.as_slice().as_ptr()) })
+            }) ?? (0, 0)
+            read_sum += val
+            if r_items_ptr != expected_items_ptrs[idx] { addr_mismatches += 1 }
+
+            let m_addr = records.view_mut_at(idx, |mut rec| {
+                rec.total += 1
+                return unsafe { builtin.addr(&rec) }
+            }) ?? 0
+            if m_addr != expected { addr_mismatches += 1 }
+            i += 1
+        }
+        let after = audit_snapshot()
+
+        assert_eq(after.alloc_count, before.alloc_count)
+        assert_eq(after.live_bytes, before.live_bytes)
+        assert_eq(addr_mismatches, 0)
+        assert_eq(drop_count, 0)
+        assert_eq(records.view_at(0, |r| r.total) ?? -1, 250000)
+        assert_eq(records.view_at(1, |r| r.total) ?? -1, 250100)
+        assert_eq(records.view_at(2, |r| r.total) ?? -1, 250200)
+        assert_eq(records.view_at(3, |r| r.total) ?? -1, 250300)
+        assert(read_sum > 0)
+    }
+
+    assert_eq(drop_count, 4)
+}

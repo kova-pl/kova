@@ -106,3 +106,57 @@ class OutboundTest(unittest.TestCase):
             self.assertIn(f'Host: {host}:{port}\r\n'.encode(), headers)
             self.assertIn(b'Content-Type: text/plain\r\n', headers)
         self.assertIn(b'X-Test: separate\r\n', server.requests[-1][1])
+
+    def test_r1_review_contract_regressions(self):
+        client = (ROOT / "std/http/client.kova").read_text(encoding="utf-8")
+        wire = (ROOT / "std/http/wire.kova").read_text(encoding="utf-8")
+        pool = (ROOT / "std/http/client_pool.kova").read_text(encoding="utf-8")
+        runtime_send = (ROOT / "runtime/http/send.kova").read_text(encoding="utf-8")
+        runtime_wire = (ROOT / "runtime/http/wire.kova").read_text(encoding="utf-8")
+
+        self.assertIn("HTTP_FLAG_SEND_DEADLINE", wire)
+        self.assertIn("fn set_absolute_send_deadline", wire)
+        self.assertIn("SEND_ABSOLUTE_FLAG", runtime_send)
+        self.assertIn("if !absolute", runtime_send)
+
+        self.assertIn("base: Mutex[HttpTimeouts]", client)
+        self.assertIn("stored.read_header_ns = timeouts.read_header_ns", client)
+        self.assertIn("stored.idle_ns = timeouts.idle_ns", client)
+        self.assertIn("fn restore_base_timeouts(self, timeouts: HttpTimeouts)", wire)
+
+        self.assertIn("with_limits(HttpLimits { body_bytes: max_body_bytes() })", client)
+        self.assertGreaterEqual(client.count("let _ = budget.check()?"), 2)
+        self.assertIn("conn.close_until(budget.deadline)", client)
+        self.assertIn("HTTP_FLAG_CLOSE_DEADLINE", wire)
+        self.assertIn("WIRE_FLAG_CLOSE_DEADLINE", runtime_wire)
+
+        self.assertIn("fn finish(move self) -> Result[Option[IdleConn], PoolErr]", pool)
+        self.assertIn("let idle = reserved.finish()", pool)
+        reserve_body = pool.split("fn reserve(", 1)[1].split("fn finish(", 1)[0]
+        self.assertNotIn(".drop()", reserve_body)
+
+    def test_r1_otel_review_contracts(self):
+        otlp = (ROOT / "x/otel/otlp.kova").read_text(encoding="utf-8")
+        manifest = (ROOT / "contracts/x_otel_pilot_manifest.json").read_text(encoding="utf-8")
+
+        # Distinct oversized-request error, kept out of the response-rejection counter.
+        self.assertIn("PayloadTooLarge", otlp)
+        self.assertIn("if builtin.to[i64](byte_len(payload)) > HttpLimits.defaults().body_bytes", otlp)
+        self.assertIn("if resp.body.len() > self.bounds.max_response_bytes", otlp)
+        self.assertIn("self.rejected_response_too_large += 1", otlp)
+
+        # Authored Retry-After/backoff that fits the remaining deadline.
+        self.assertIn("otlp_retry_after_ns(resp.headers) ?? otlp_backoff_ns(retries)", otlp)
+        self.assertGreaterEqual(otlp.count("if !otlp_retry_fits(deadline, wait) { return Err(OtlpExportErr.TimedOut) }"), 3)
+        self.assertIn("otlp_sleep_ns(wait)?", otlp)
+
+        # Real shared concurrency gate (cross-exporter admission), not a per-exporter counter.
+        self.assertIn("struct OtlpConcurrencyGate", otlp)
+        self.assertIn("fn try_begin(self) -> Result[void, OtlpExportErr]", otlp)
+        self.assertIn("with_shared_gate", otlp)
+
+        # One authoritative queue limit honoring a mutated max_batch_size.
+        self.assertIn("let queue_cap = if self.max_batch_size > 0 && self.max_batch_size < self.bounds.max_queue_spans", otlp)
+
+        # Manifest entrypoint matches the actual consumed std API.
+        self.assertIn("std.collections.Vec.iter_get", manifest)
