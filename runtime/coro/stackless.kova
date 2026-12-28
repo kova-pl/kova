@@ -41,6 +41,11 @@ const S_DRAINING: usize = 106
 const S_READY_STREAK: usize = 108
 const S_OWNER: usize = 112
 const S_BYTES: usize = 120
+// Private scheduler tail. The native header ends at S_BYTES (+120); allocate
+// one 8-byte cell beyond it for hard-cap rejections.
+const S_REJECTED_CAP: usize = 128
+const S_SCHED_BYTES: usize = 136
+const SL_MAINT_CADENCE: usize = 16
 
 // The intrusive timer node is first so the timer pop returns the task address.
 const T_SLAB: usize = 40
@@ -89,6 +94,17 @@ struct SlStats {
     frame_bytes_live: i64,
     frame_bytes_peak: i64,
     stackful_fallbacks: i64,
+}
+
+@repr(.c)
+pub struct SlPressureSnapshot {
+    pub active: i64,
+    pub limit: i64,
+    pub ready_depth: i64,
+    pub parked_depth: i64,
+    pub destroying_depth: i64,
+    pub frame_bytes_live: i64,
+    pub rejected_hard_cap: i64,
 }
 
 type SlWorker = extern "C" fn(usize)
@@ -286,6 +302,16 @@ fn sl_ready_push(sched: usize, task: usize) {
     sl_write[usize](sched, S_READY_TAIL, task)
 }
 
+fn sl_list_len(head: usize, offset: usize) -> i64 {
+    let mut count: i64 = 0
+    let mut node = head
+    while node != 0 && count < 9223372036854775807 {
+        count += 1
+        node = sl_read[usize](node, offset)
+    }
+    return count
+}
+
 // TLS addresses identify the worker for its whole lifetime. Pin the task,
 // not only the leaf frame, so its caller, pending cleanup and nested frames
 // cannot resume on another carrier. No task is pinned before its first poll.
@@ -302,7 +328,7 @@ fn sl_pin_current() {
 // Called under the scheduler lock. Never remove or requeue a peer's task.
 fn sl_ready_pop(sched: usize) -> usize {
     let streak = sl_read[usize](sched, S_READY_STREAK)
-    if streak >= 16 {
+    if streak >= SL_MAINT_CADENCE {
         sl_write[usize](sched, S_READY_STREAK, 0)
         let mut previous: usize = 0
         let mut cleanup = sl_read[usize](sched, S_READY_HEAD)
@@ -950,7 +976,7 @@ fn sl_destroy(sched: usize) {
 @export("keel_sl_sched_create")
 fn sl_create(num_workers: usize, max_tasks: usize) -> usize {
     let count: usize = if num_workers == 0 { 2 } else { num_workers }
-    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_BYTES, count) }
+    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, count) }
     if sched == 0 { return 0 }
     sl_write[usize](sched, S_LIMIT, max_tasks)
     let workers = sl_read[usize](sched, S_WORKERS)
@@ -974,7 +1000,7 @@ fn sl_create_local(max_tasks: usize) -> usize {
 
 @export("kova_sl_create_for_owner")
 fn sl_create_for_owner(max_tasks: usize, owner: u64) -> usize {
-    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_BYTES, 0) }
+    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, 0) }
     if sched != 0 {
         sl_write[bool](sched, S_LOCAL, true)
         sl_write[u64](sched, S_OWNER, owner)
@@ -990,6 +1016,9 @@ fn sl_enqueue_task(sched: usize, task: usize) -> i32 {
     let failure = if sl_read[bool](sched, S_SHUTDOWN) { SPAWN_SHUTTING_DOWN }
         else if limit != 0 && active >= limit { SPAWN_OVERLOADED } else { 0 }
     if failure != 0 {
+        if failure == SPAWN_OVERLOADED {
+            sl_write[usize](sched, S_REJECTED_CAP, sl_read[usize](sched, S_REJECTED_CAP).wrapping_add(1))
+        }
         sl_unlock(sched)
         unsafe { sl_ffi_kova_sl_task_free(task) }
         return failure
@@ -1134,6 +1163,36 @@ fn sl_read_stats(sched: usize, out: usize, global: bool) {
     }
     sl_write[SlStats](out, 0, stats)
     if global || sched != 0 { unsafe { keel_async_slab_read_stats(out) } }
+}
+
+@export("kova_sl_pressure_snapshot")
+fn sl_pressure_snapshot(sched: usize, out: usize) {
+    let mut snapshot = SlPressureSnapshot {
+        active: 0, limit: 0, ready_depth: 0, parked_depth: 0,
+        destroying_depth: 0, frame_bytes_live: 0, rejected_hard_cap: 0,
+    }
+    if sched != 0 {
+        sl_lock(sched)
+        snapshot.active = builtin.lossy_to[i64](sl_read[usize](sched, S_ACTIVE))
+        snapshot.limit = builtin.lossy_to[i64](sl_read[usize](sched, S_LIMIT))
+        snapshot.ready_depth = sl_list_len(sl_read[usize](sched, S_READY_HEAD), T_NEXT_READY)
+        let parked_head = sl_read[usize](sched, S_WAIT_HEAD)
+        snapshot.parked_depth = sl_list_len(parked_head, T_NEXT_WAIT)
+        let mut cleanup = sl_read[usize](sched, S_READY_HEAD)
+        while cleanup != 0 {
+            if sl_read[bool](cleanup, T_DESTROYING) {
+                snapshot.destroying_depth += 1
+            }
+            cleanup = sl_read[usize](cleanup, T_NEXT_READY)
+        }
+        snapshot.rejected_hard_cap = builtin.lossy_to[i64](sl_read[usize](sched, S_REJECTED_CAP))
+        sl_unlock(sched)
+        let mut stats = SlStats { spawned: 0, completed: 0, active: 0, suspends: 0,
+            frame_bytes_live: 0, frame_bytes_peak: 0, stackful_fallbacks: 0 }
+        unsafe { keel_async_slab_read_stats(builtin.addr(builtin.stack_addr(stats))) }
+        snapshot.frame_bytes_live = stats.frame_bytes_live
+    }
+    sl_write[SlPressureSnapshot](out, 0, snapshot)
 }
 
 @export("keel_sl_record_stackful_fallback")
