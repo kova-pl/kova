@@ -30,7 +30,7 @@ import stage1.pir.hir_to_cbpir_agg.{
     H2cCtx, PodBuilder,
     h2c_canonical_fn_name, h2c_commit_pod, h2c_emit_types_and_traits,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
-    h2c_is_affine_cbpir_ty, h2c_is_ghost_type_id, h2c_local_sym, h2c_map_ty, h2c_trait_method_is_no_suspend, h2c_u32,
+    h2c_is_affine_cbpir_ty, h2c_is_ghost_type_id, h2c_local_sym, h2c_map_ty, h2c_trait_method_is_no_suspend, h2c_u32, h2c_vtable_key,
 }
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
@@ -44,8 +44,14 @@ import stage1.pir.multiversion.{pir_multiversion_pool}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
+import std.encoding.{ByteString, hex_encode_bytes}
 import std.fmt.{fmt_i64}
 import std.text.{byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
+
+// Hex keeps package separators and type punctuation injective through assembly.
+fn h2c_link_component(key: String) -> String {
+    return hex_encode_bytes(ByteString.from_slice(key.as_bytes()))
+}
 
 fn h2c_inline_import(f: HirFunc) -> bool {
     return f.is_imported && !f.is_extern && f.body_id != HIR_NONE &&
@@ -465,7 +471,13 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
 
         let concrete_cb_tid = h2c_map_ty(ctx, im.target_type_id)
         let concrete_name = ctx.hir.pool.sym_text(ctx.hir.pool.type_row(im.target_type_id).name_sym)
-        let vtable_name = "$vtable$" + trait_name + "$" + concrete_name
+        let origin = ctx.hir.trait_origin(trait_def.def_id)
+        let impl_pkg = if im.is_imported { ctx.hir.pool.sym_text(im.defining_pkg_sym) } else { ctx.hir.module.pkg_name }
+        if origin == "" || impl_pkg == "" { return Err("hir_to_cbpir: missing vtable package identity") }
+        let vtable_name = "$vtable$" + h2c_link_component(origin) + "$" +
+            h2c_link_component(ctx.hir.pool.sym_text(trait_def.name_sym)) + "$" +
+            h2c_link_component(ctx.hir.pool.canonical_type_key(im.target_type_id)) + "$" +
+            h2c_link_component(impl_pkg)
         let vtable_sym = ctx.pool.intern_sym(vtable_name)?
         let target_sym = ctx.pool.intern_sym(trait_name)?
 
@@ -650,7 +662,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
             context_id: 0,
         }) catch { return Err("hir_to_cbpir: oom vtable global") }
 
-        let vkey = hir_fmt_u32(trait_cb_tid) + "$" + hir_fmt_u32(concrete_cb_tid)
+        let vkey = h2c_vtable_key(trait_cb_tid, concrete_cb_tid)
         let _ = ctx.vtable_by_key.insert(vkey, gid)
 
         i += 1

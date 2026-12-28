@@ -63,7 +63,44 @@ def probe(compiler, root, name, body, denied=None, code="E0223"):
         raise AssertionError((name, expected, result.stdout, result.stderr))
 
 
+def run_packages(compiler, packages, consumer):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / "mod.kova").write_text('Mod { name: "boundary", paths: ["src"] }\n')
+        for name, body in packages.items():
+            folder = root / "src" / name
+            folder.mkdir(parents=True)
+            (folder / f"{name}.kova").write_text(f"package {name}\n{body}")
+        path = root / "src" / "main.kova"
+        path.write_text("package main\n" + consumer)
+        subprocess.run([compiler, "run", "--opt=0", path], cwd=root, check=True, timeout=90)
+
+
+def same_names(compiler):
+    packages = {}
+    for name, value in (("first", 11), ("second", 22)):
+        packages[name] = f"""
+pub trait Probe {{ pub fn read(self) -> i64 }}
+pub struct Item {{ pub value: i64 }}
+impl Probe for Item {{
+    pub fn read(self) -> i64 {{ return self.value + {value} }}
+}}
+fn dispatch(item: dyn Probe) -> i64 {{ return item.read() }}
+pub fn read_{name}() -> i64 {{ return dispatch(Item {{ value: 1 }}) }}
+"""
+    run_packages(compiler, packages, """
+import first.{read_first}
+import second.{read_second}
+fn main() -> i64 {
+    assert_eq(read_first(), 12)
+    assert_eq(read_second(), 23)
+    return 0
+}
+""")
+
+
 def main(compiler):
+    same_names(compiler)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         probe(compiler, root, "std.mem.extension", FORGERY, "package ", "E0925")
