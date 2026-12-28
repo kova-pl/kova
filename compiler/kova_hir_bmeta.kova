@@ -11,7 +11,7 @@ import stage1.build_dag_json.{build_quote, build_i64_text}
 import stage1.hir_facts.fact_contract
 import stage1.hir_facts.fact_wire
 import stage1.storage.vec.{DomainVec}
-import std.text.{contains}
+import std.text.{contains, copy_string}
 
 fn publication_target(target: HirTargetLayout) -> String {
     return target.triple + " " + build_i64_text(hir_i64(target.ptr_size)) + " little"
@@ -177,6 +177,11 @@ pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout
                 proj.return_invalidation_mask = Some(required_invalidation(roles.index_get(i)))
                 proj.precondition_mask = Some(FACT_PRECOND_LIVE_INPUT)
             }
+            if let Some(origin) = hir.attributes.get("$forward_view$" + link) {
+                proj.defining_package = hir.attributes.get("$view_pkg$" + origin) ?? { return Err(FACT_WIRE_ID_ERROR) }
+                proj.defining_symbol = hir.attributes.get("$view_sym$" + origin) ?? { return Err(FACT_WIRE_ID_ERROR) }
+                proj.return_public_path = hir.attributes.get("$view_path$" + origin) ?? { return Err(FACT_WIRE_ID_ERROR) }
+            }
             if proj.return_source_param.is_none() { return Err("cannot prove published view source for " + name) }
         }
         rows = rows + (if rows == "" { "" } else { "," }) + "[\"fn\"," + build_quote(name) + "," +
@@ -217,13 +222,31 @@ pub fn hir_import_callables(hir: TypedHir, summary: String, target: HirTargetLay
         let src = proj.return_source_param ?? { return Err(FACT_WIRE_ID_ERROR) }
         if facts.wire_version != FACT_WIRE_VERSION || src < 0 || src >= hir_i64(f.param_len) || src >= 62 ||
            proj.return_origin_kind != FACT_RET_ORIGIN_PARAM_BORROW ||
-           proj.defining_package != pkg || proj.defining_symbol != name ||
-           proj.return_public_path != projection_path(hir, f.ret_type, 0) { return Err(FACT_WIRE_ID_ERROR) }
+           proj.precondition_mask != Some(FACT_PRECOND_LIVE_INPUT) ||
+           (proj.unknown_flags & (FACT_UNK_PROJECTION | FACT_UNK_INVALIDATION | FACT_UNK_INDIRECT_OR_DYN |
+                                  FACT_UNK_RECURSIVE_OR_GENERIC | FACT_UNK_TARGET_MISMATCH)) != 0 {
+            return Err(FACT_WIRE_ID_ERROR)
+        }
+        if proj.defining_package == pkg {
+            if proj.defining_symbol != name || proj.return_public_path != projection_path(hir, f.ret_type, 0) {
+                return Err(FACT_WIRE_ID_ERROR)
+            }
+        } else {
+            let origin = hir_mangle_fn_link(proj.defining_package, proj.defining_symbol, false, true, false)
+            if hir.attributes.get("$view_pkg$" + origin) != Some(proj.defining_package) ||
+               hir.attributes.get("$view_sym$" + origin) != Some(proj.defining_symbol) ||
+               hir.attributes.get("$view_path$" + origin) != Some(proj.return_public_path) {
+                return Err(FACT_WIRE_ID_ERROR)
+            }
+        }
         let role = published_role(hir, hir.params.index_get(hir_i64(f.param_start) + src))
         let required = required_invalidation(role)
         if bmeta_query_param_role(facts, id, src) != Some(role) ||
            ((proj.return_invalidation_mask ?? 0) & required) != required { return Err(FACT_WIRE_ID_ERROR) }
         let link = hir.pool.sym_text(f.link_sym)
+        let _ = hir.attributes.insert("$view_pkg$" + link, copy_string(proj.defining_package))
+        let _ = hir.attributes.insert("$view_sym$" + link, copy_string(proj.defining_symbol))
+        let _ = hir.attributes.insert("$view_path$" + link, copy_string(proj.return_public_path))
         let _ = hir.attributes.insert("$ret_src_mask$" + link, build_i64_text(1 << src))
     }
     if count != facts.items.len() { return Err(FACT_WIRE_ID_ERROR) }

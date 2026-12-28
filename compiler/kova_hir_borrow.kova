@@ -808,8 +808,20 @@ fn hir_name_is_slice_borrow(name: String) -> bool {
         contains(name, ".as_mut_slice$m$") || contains(name, ".as_bytes$m$")
 }
 
+fn published_call_mask(hir: TypedHir, e: HirExpr) -> i64 {
+    if (e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL) ||
+       (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 ||
+       e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return -1 }
+    let f = hir.funcs.index_get(hir_i64(e.data0))
+    if !f.is_imported || f.link_sym == HIR_NONE { return -1 }
+    let link = hir.pool.sym_text(f.link_sym)
+    if !hir.attributes.contains("$view_pkg$" + link) { return -1 }
+    let mask = hir.attributes.get("$ret_src_mask$" + link) ?? { return -1 }
+    return parse_nonneg_i64_b(mask)
+}
+
 fn expr_is_slice_borrow_loan(hir: TypedHir, e: HirExpr) -> bool {
-    if (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 { return true }
+    if (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 || published_call_mask(hir, e) > 0 { return true }
     if (e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_CALL) &&
        e.data1 != HIR_NONE && e.data2 > 0 && e.type_id != HIR_NONE {
         let rk = hir.pool.type_row(e.type_id).kind
@@ -1516,7 +1528,12 @@ fn hir_type_is_scalar_non_borrow_b(hir: TypedHir, tid: TypeId) -> bool {
     return k == HIR_TY_VOID || k == HIR_TY_BOOL || (k >= HIR_TY_I8 && k <= HIR_TY_CHAR)
 }
 
+// Bits 0..61 identify parameters. The remaining non-sign bit follows a
+// verified imported projection through the same joins as its parameter.
+const IMPORTED_PROJECTION: i64 = 4611686018427387904
+
 struct ReturnParamSources {
+    imported_links: DomainVec[String],
     body: HirBody,
     local_masks: DomainVec[i64],
     call_depth: i64,
@@ -1662,6 +1679,13 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         // Only descending into a callee spends the call-depth budget.
         let sub_mask = callee_return_source_param_mask(hir, e, sources.call_depth + 1)
         let mut mask: i64 = 0
+        if published_call_mask(hir, e) > 0 {
+            let link = hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).link_sym)
+            if sources.imported_links.len() == 0 || sources.imported_links.index_get(0) != link {
+                sources.imported_links.push(link)
+            }
+            mask = IMPORTED_PROJECTION
+        }
         let mut ai: i64 = 0
         while ai < hir_i64(e.data2) {
             if sub_mask >= 0 {
@@ -1881,8 +1905,16 @@ fn fn_body_return_source_param_mask(hir: TypedHir, cfn: HirFunc, depth: i64) -> 
         }
         pi += 1
     }
-    let sources = ReturnParamSources { body: body, local_masks: local_masks, call_depth: depth }
-    return block_param_source_mask_b(hir, sources, body.root_block, true, 0)
+    let links = DomainVec[String].new()
+    defer links.destroy()
+    let sources = ReturnParamSources { body: body, local_masks: local_masks, call_depth: depth, imported_links: links }
+    let result = block_param_source_mask_b(hir, sources, body.root_block, true, 0)
+    if result < 0 || (result & IMPORTED_PROJECTION) == 0 { return result }
+    if links.len() != 1 { return -1 }
+    if depth == 0 && cfn.is_pub {
+        let _ = hir.attributes.insert("$forward_view$" + hir.pool.sym_text(cfn.link_sym), links.index_get(0))
+    }
+    return result & (IMPORTED_PROJECTION - 1)
 }
 
 // Compute exact parameter-index bitmask of arguments that can flow into a direct
@@ -1896,6 +1928,8 @@ fn callee_return_source_param_mask(hir: TypedHir, e: HirExpr, depth: i64) -> i64
        (e.flags & HIR_EFLAG_BUILTIN) != 0 || (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
         return -1
     }
+    let verified = published_call_mask(hir, e)
+    if verified > 0 { return verified }
     if e.data1 == HIR_NONE || e.data2 < 2 { return -1 }
     if e.type_id == HIR_NONE ||
        (!hir_type_contains_borrowed_slice(hir, e.type_id, 0) &&
@@ -1998,7 +2032,7 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
                     continue
                 }
                 let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
-                if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
+                if src_mask > 0 || call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
                     let arg_ty = hir.exprs.index_get(hir_i64(arg_eid)).type_id
                     if hir_type_is_pure_ro_view_carrier(hir, arg_ty) {
                         collect_expr_loan_owners(hir, bs, arg_eid, false, follow_wrapper_calls, out, depth + 1)
@@ -6081,6 +6115,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 has_earlier_short_view_arg = true
             }
             let mut mutates_arg = (i == 0 && (mut_self || builtin_mut_recv))
+            // A free wrapper can overwrite its exclusive source even on Err.
+            if !mutates_arg && ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() &&
+               (hir.exprs.index_get(hir_i64(ae_id)).flags & HIR_EFLAG_MUT_ARG) != 0 {
+                mutates_arg = true
+            }
             if !mutates_arg && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                hir_type_contains_mut_slice(hir, e.type_id) &&
                call_arg_is_borrowable_b(hir, e, i, ae_id) {
