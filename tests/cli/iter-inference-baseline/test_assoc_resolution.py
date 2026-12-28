@@ -77,3 +77,21 @@ fn main() {
     assert(sink.apply(Wrap[i64] { value: 1 }, |x| { return x > 0 }))
 }
 """)
+
+    def test_nested_positional_condition(self):
+        source = HEADER + """
+trait Tag[A] { fn tag(self) -> bool }
+struct Key { n: i64 }
+impl Tag[i64] for Key { fn tag(self) -> bool { return true } }
+trait Ready { fn ready(self) -> bool }
+struct Box[X] { inner: X }
+impl[X: Tag[i64]] Ready for Box[X] { fn ready(self) -> bool { return true } }
+struct Task[B] { box: B }
+impl[B: Ready] Job for Task[B] { type Output = i64 }
+fn main() {
+    let box = Box[Key] { inner: Key { n: 1 } }
+    assert(accept(Task[Box[Key]] { box: box }))
+}
+"""
+        self.check(source)
+        self.check(source.replace('impl Tag[i64]', 'impl Tag[bool]'), 'E0210')
