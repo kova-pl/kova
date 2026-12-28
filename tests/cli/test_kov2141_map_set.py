@@ -28,6 +28,7 @@ impl BTreeKey for Resource {
     @no_suspend
     fn compare(self, other: Resource) -> i64 { return self.id - other.id }
 }
+fn id(x: Option[[]mut i64]) -> Option[[]mut i64] { return x }
 fn require_copy[T: Copy](x: T) -> void {}
 """
 MAPS = ("HashMap", "IndexMap", "BTreeMap")
@@ -89,6 +90,16 @@ let mut m = {ctor}
 let _ = m.insert(0, 1)
 let Some(view) = m.{method}(0) else {{ return }}
 let _ = m.insert(1, 2)
+assert(view[0] == 1)
+""", "E0712", "borrowed")
+
+    def test_nested_mut_lookup_does_not_survive_mutation(self):
+        self.reject("""
+let mut m = HashMap[i64, i64].new()
+let _ = m.insert(0, 1)
+let v = id(m.get_mut(0))
+let _ = m.insert(1, 2)
+let Some(view) = v else { return }
 assert(view[0] == 1)
 """, "E0712", "borrowed")
 
