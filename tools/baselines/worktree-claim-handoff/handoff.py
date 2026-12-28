@@ -94,10 +94,25 @@ def validate_task(task, root):
         return (fnmatch.fnmatchcase(key.path, pathpart) and
                 (not sep or fnmatch.fnmatchcase(key.qualified_symbol, symbol or '*')) and
                 scope in ('', 'body', 'all'))
+    def exact_body_grant(pattern):
+        if not isinstance(pattern, str) or not pattern:
+            return False
+        pathpart, sep, symbolpart = pattern.partition('#')
+        symbol, colon, scope = symbolpart.partition(':')
+        patpath = Path(pathpart)
+        if patpath.is_absolute():
+            try:
+                pathpart = patpath.resolve().relative_to(Path(root).resolve()).as_posix()
+            except ValueError:
+                return False
+        return (sep == '#' and not colon and symbol == key.qualified_symbol and
+                pathpart == key.path)
     if (lease['scope'] != 'body_only' or not isinstance(lease.get('write_set'), list) or not lease['write_set'] or
             not any(covers(p) for p in task['scope']['allowed_write']) or
             any(covers(p) for p in task['scope']['protected'])):
         raise ValueError('missing write permission or protected target')
+    if any(not exact_body_grant(grant) for grant in lease['write_set']):
+        raise ValueError('write_set exceeds body-only grant')
     for field in ('expected_body_hash', 'expected_contract_hash'):
         v = target[field]
         if not isinstance(v, str) or len(v) != 64 or any(c not in '0123456789abcdef' for c in v) or lease[field] != v:
