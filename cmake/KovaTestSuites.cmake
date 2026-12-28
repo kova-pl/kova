@@ -1694,8 +1694,17 @@ add_test(NAME kova_comparison_lint_evidence
 set_tests_properties(kova_comparison_lint_evidence PROPERTIES
     TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
 
+add_test(NAME kova_kov2062_comparison_run
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2062/parity.py"
+            "${_keel_public_exe}" run)
+set_tests_properties(kova_kov2062_comparison_run PROPERTIES
+    ENVIRONMENT "${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov2062_comparison_check
+        kova_kov2062_comparison_run
         kova_comparison_query_evidence
         kova_comparison_lint_evidence
         kova_comparison_reject

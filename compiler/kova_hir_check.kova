@@ -20,7 +20,7 @@ import kova_hir_check_expr
 import kova_hir_contracts.{check_bodyless_fn_contracts, check_contract_purity, check_contracts_post_effects, check_fn_contracts, check_struct_invariants}
 import kova_hir_budget.{hir_budget_prepare, hir_run_budget_pass}
 import kova_hir_state_machine.{hir_run_state_machine_pass}
-import kova_hir_check_call.{check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
+import kova_hir_check_call.{ct_getter, check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
 import std.text.{parse_f32, parse_f64}
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_CORO,
@@ -4624,17 +4624,6 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
 
 // Synthetic constant accessors are reads of a global, including forward
 // references whose initializer has not been checked yet.
-fn ct_getter(hir: TypedHir, ctx: HirResolveContext, f: HirFunc) -> u32 {
-    let name = hir.pool.sym_text(f.name_sym)
-    let prefix = "__kova_const_"
-    if !f.is_imported && str_starts_with(name, prefix) {
-        if let Some(id) = ctx.global_by_name.get(str_slice(name, str_len(prefix), str_len(name))) {
-            if hir.globals.index_get(hir_i64(id)).is_const { return id }
-        }
-    }
-    return HIR_NONE
-}
-
 fn ct_conversion(hir: TypedHir, e: HirExpr) -> bool {
     if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 != 1 { return false }
     let name = hir.pool.sym_text(e.data3)
@@ -5067,12 +5056,42 @@ fn ct_convert(c: CtFrame, bname: String, src_ty: TypeId, dst_ty: TypeId, arg: i6
 
 fn ct_binary(c: CtFrame, t: TypeId, op: i64, a: i64, b: i64) -> Result[i64, String] {
     if ct_is_float(t) { return ct_float_binary(t, op, a, b) }
+    // Aggregate cells contain indices, not values. HIR has already
+    // resolved trait calls separately. Only descend into intrinsic shapes.
+    if op == TOK_EQEQ || op == TOK_NE {
+        let row = c.hir.pool.type_row(t)
+        let different: i64 = if op == TOK_NE { 1 } else { 0 }
+        if row.kind == HIR_TY_OPT {
+            if a < 4 || b < 4 || a > c.cells.len() - 2 || b > c.cells.len() - 2 {
+                return Err("invalid const option")
+            }
+            let tag = c.cells.index_get(a)
+            if tag != c.cells.index_get(b) { return Ok(different) }
+            if tag == 0 { return Ok(1 - different) }
+            return ct_binary(c, row.first, op, c.cells.index_get(a + 1), c.cells.index_get(b + 1))
+        }
+        if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_RES {
+            return Err("unsupported equality in const evaluation")
+        }
+        if row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE {
+            // Scalar literals include i128 and u128 even though ct_width returns zero.
+            return Ok(if a == b { 1 - different } else { different })
+        }
+        let n = ct_count(c, t)
+        if a < 4 || b < 4 || a > c.cells.len() - n || b > c.cells.len() - n {
+            return Err("invalid const aggregate")
+        }
+        ct_charge(c, n)?
+        for i in 0..n {
+            let equal = ct_binary(c, ct_member(c, t, i), TOK_EQEQ, c.cells.index_get(a + i), c.cells.index_get(b + i))?
+            if equal == 0 { return Ok(different) }
+        }
+        return Ok(1 - different)
+    }
     let ua = builtin.bitcast[u64](a)
     let ub = builtin.bitcast[u64](b)
     let uns = ct_unsigned(t)
     let lt = if uns { ua < ub } else { a < b }
-    if op == TOK_EQEQ { return Ok(if a == b { 1 } else { 0 }) }
-    if op == TOK_NE { return Ok(if a != b { 1 } else { 0 }) }
     if op == 60 { return Ok(if lt { 1 } else { 0 }) }
     if op == 62 { return Ok(if !lt && a != b { 1 } else { 0 }) }
     if op == TOK_LE { return Ok(if lt || a == b { 1 } else { 0 }) }

@@ -548,6 +548,13 @@ add_test(NAME kova_comparison_query_evidence
 set_tests_properties(kova_comparison_query_evidence PROPERTIES
     TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
 
+add_test(NAME kova_kov2062_comparison_check
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2062/parity.py"
+            "${_keel_public_exe}" check)
+set_tests_properties(kova_kov2062_comparison_check PROPERTIES
+    ENVIRONMENT "${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 # Resolve rt.obs imports from the source tree in out-of-tree builds.
 set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
