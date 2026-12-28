@@ -1808,6 +1808,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_mega2b_borrow_views_conformance
         kova_kov2004_2008_borrow_views_cursor
         kova_kov2009_2011_derived_views_suspend
+        kova_kov2010_conditional_borrow_views
+        kova_kov2010_conditional_borrow_views_conformance
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
         kova_rt_select_budget

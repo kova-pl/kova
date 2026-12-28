@@ -118,6 +118,72 @@ pub struct HirViewDescriptor {
     pub field_path: String = "",
 }
 
+// A summary selects existing descriptors. It never owns storage or changes
+// their range, projection, generation or invalidation witnesses.
+pub struct HirConditionalViewSources {
+    pub condition_param: i64 = -1,
+    pub true_mask: i64 = -1,
+    pub false_mask: i64 = -1,
+    pub union_mask: i64 = -1,
+    pub precise: bool = false,
+    pub unknown_reason: i64 = FACT_UNK_PRECONDITION,
+}
+
+pub fn bv_conditional_sources(param: i64, yes: i64, no: i64) -> HirConditionalViewSources {
+    if param < 0 || param >= 62 || yes < 0 || no < 0 ||
+       (yes | no) >= (1 << 62) || ((yes | no) & (1 << param)) != 0 {
+        return HirConditionalViewSources { precise: false, union_mask: -1 }
+    }
+    return HirConditionalViewSources {
+        condition_param: param, true_mask: yes, false_mask: no,
+        union_mask: yes | no, precise: true, unknown_reason: 0,
+    }
+}
+
+// Only canonical boolean values constitute evidence. Zero is a valid
+// dependency-free result, distinct from an unavailable summary.
+pub fn bv_resolve_sources(src: HirConditionalViewSources, evidence: i64) -> i64 {
+    if !src.precise { return -1 }
+    if evidence == 1 { return src.true_mask }
+    if evidence == 0 { return src.false_mask }
+    return src.union_mask
+}
+
+pub fn bv_parse_source_mask(s: String) -> i64 {
+    if s.len() == 0 || s.len() > 19 { return -1 }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < s.len() {
+        let ch = builtin.to[i64](s[i])
+        if ch < 48 || ch > 57 { return -1 }
+        if acc > 461168601842738790 || (acc == 461168601842738790 && ch > 51) { return -1 }
+        acc = acc * 10 + (ch - 48)
+        i += 1
+    }
+    return acc
+}
+
+// Optional HIR attribute v1: decimal condition/true/false. Never trust it
+// independently of the old union. The HIR reader also checks the formal type.
+pub fn bv_decode_conditional_sources(value: String, arity: i64, mask: i64) -> HirConditionalViewSources {
+    let unknown = HirConditionalViewSources { precise: false, union_mask: -1 }
+    if arity < 2 || arity > 62 || mask < 0 || mask >= (1 << arity) || value.len() > 42 { return unknown }
+    let mut first: i64 = -1
+    let mut second: i64 = -1
+    for i in 0..value.len() {
+        if builtin.to[i64](value[i]) == 47 {
+            if first < 0 { first = i } else if second < 0 { second = i } else { return unknown }
+        }
+    }
+    if first <= 0 || second <= first + 1 || second + 1 >= value.len() { return unknown }
+    let param = bv_parse_source_mask(value[0..first])
+    if param < 0 || param >= arity { return unknown }
+    let src = bv_conditional_sources(param, bv_parse_source_mask(value[first + 1..second]),
+        bv_parse_source_mask(value[second + 1..value.len()]))
+    if !src.precise || src.union_mask != mask { return unknown }
+    return src
+}
+
 pub struct HirViewCheckResult {
     pub ok: bool = false,
     pub error_code: i64 = BV_OK,
