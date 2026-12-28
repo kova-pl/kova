@@ -1333,7 +1333,11 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let cur_is_trusted = owner.is_none() && qbuild_is_trusted_source(cur_path, content, reference, trusted_dirs, std_env_dirs)
         if !cur_is_trusted {
             let _ = external.insert(pname, true)
-            if starts_with(declared, "std.") || declared == "std" || starts_with(declared, "core.") {
+            let mut forbidden_import = false
+            for spec in hdr.imports {
+                if hir_internal_module(spec.path) { forbidden_import = true; break }
+            }
+            if !forbidden_import && (starts_with(declared, "std.") || declared == "std" || starts_with(declared, "core.")) {
                 qbuild_push_import_diag(import_diags, QbuildImportDiag {
                     code: "E0925", is_error: true, file: cur_path, line: 1, col: 1, package: declared,
                     message: "unverified source for reserved package `" + declared + "`",
@@ -1400,8 +1404,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 }
             }
             if !resolved && resolved_files.len() == 0 {
-                let header = scan_path_join(cur_dir, imp + ".bmeta")
-                if scan_file_exists(header) { resolved_files.push(header) }
+                scan_find_header(cur_dir, imp, resolved_files)
             }
             if resolved || resolved_files.len() > 0 {
                 if !file_allows_exp && resolved_files.len() > 0 {
@@ -1581,6 +1584,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         dep_pids.destroy()
         i += 1
     }
+    scan_validate_headers(db) catch err { user_pkg_ids.destroy(); return Err(err) }
     db.rebuild_reverse_deps()
 
     let topo = qbuild_compute_topo_order(db) catch err_msg { user_pkg_ids.destroy(); return Err(err_msg) }
@@ -3842,10 +3846,15 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         if qbuild_file_has_package_experimental(file.path) { experimental = true }
     }
     if experimental { prefix = "@experimental(reason: \"published package\")\n" + prefix }
+    let mut dependencies = ""
     for dep in rec.dep_pkg_ids {
-        let name = db.pkgs.index_get(qdb_i64(dep)).pkg_name
+        let owner = db.pkgs.index_get(qdb_i64(dep))
+        let name = owner.pkg_name
         if starts_with(name, "ki_") { return Err("cannot publish unresolved instance import " + name) }
         prefix = prefix + "import " + name + "\n"
+        if dependencies != "" { dependencies = dependencies + "," }
+        dependencies = dependencies + "{\"package\":" + bmeta_quote(name) +
+            ",\"instance\":" + bmeta_quote(query_package_identity(db, owner)) + "}"
     }
     decls = prefix + str_slice(decls, str_len("package " + pkg + "\n"), str_len(decls))
     let mut locations = ""
@@ -3920,7 +3929,7 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
     let summary = "{\"wire\":" + wire + ",\"package\":" + bmeta_quote(pkg) +
         ",\"package_instance\":" + bmeta_quote(query_package_identity(db, rec)) +
         ",\"target\":" + bmeta_quote(target) + ",\"abi_digest\":" + bmeta_quote(abi) +
-        ",\"definition_locations\":[" + locations + "],\"reexports\":{" + aliases +
+        ",\"dependencies\":[" + dependencies + "],\"definition_locations\":[" + locations + "],\"reexports\":{" + aliases +
         "},\"visibility\":\"public\",\"experimental\":" + (if experimental { "true" } else { "false" }) +
         ",\"required_features\":" + SCAN_HEADER_FEATURES + ",\"fns\":[" + signatures +
         "],\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(abi) + "}}"

@@ -2819,6 +2819,13 @@ fn qscan_vec_str_or(items: Vec[String], idx: i64, fallback: String) -> String {
     return fallback
 }
 
+pub fn scan_find_header(dir: String, imp: String, files: DomainVec[String]) -> void {
+    let flat = scan_path_join(dir, imp + ".bmeta")
+    let nested = scan_path_join(dir, scan_dots_to_slashes(imp) + ".bmeta")
+    if scan_file_exists(flat) { files.push(flat) }
+    else if nested != flat && scan_file_exists(nested) { files.push(nested) }
+}
+
 pub const SCAN_HEADER_FEATURES: String = "[\"package_identity_v1\",\"scoped_mut_callbacks_v2\"]"
 
 pub fn scan_header_digest(decls: String, summary: String) -> Result[String, String] {
@@ -2848,10 +2855,12 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let instance = build_json_text(summary, "package_instance")
     let pkg = build_json_text(summary, "package")
     let features = build_json_raw(summary, "required_features")
+    let dependencies = build_json_raw(summary, "dependencies")
     let hdr = scan_package_imports(decls)
     defer hdr.destroy()
     let invalid = "invalid or incompatible package metadata, rebuild " + path
     if build_json_raw(raw, "schema_version") != "1" || pkg == "" || hdr.pkg_name != pkg ||
+       dependencies == "" || build_json_text(summary, "target") == "" ||
        !scan_header_hex(abi) || !scan_header_hex(instance) ||
        build_json_text(summary, "visibility") != "public" ||
        build_json_text(build_json_raw(summary, "bmeta_layers"), "l3_entry_abi") != abi ||
@@ -2880,6 +2889,7 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let mut file = files.index_get(qdb_i64(fid))
     file.resolved_imports = bindings
     file.published_instance = instance
+    file.published_dependencies = dependencies
     file.content_hash = query_hash_fnv64(digest)
     files.index_set(qdb_i64(fid), file)
     return Ok((fid, decls))
@@ -2897,6 +2907,30 @@ pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
     let mut material = "kova.package.v1\n" + rec.pkg_name
     for row in rows { material = material + "\n" + row }
     return query_hash_blake3_hex(material)
+}
+
+// The forwarding package pins its upstream declaration owners. Check
+// after every file has been registered so traversal order cannot select A.
+pub fn scan_validate_headers(db: QueryDb) -> Result[void, String] {
+    for rec in db.pkgs {
+        for fid in rec.file_ids {
+            let file = db.files.index_get(qdb_i64(fid))
+            if file.published_instance == "" { continue }
+            if rec.file_ids.len() != 1 { return Err("ambiguous package metadata for " + rec.pkg_name) }
+            let pins = build_json_array(file.published_dependencies)?
+            defer pins.drop()
+            for pin in pins {
+                let name = build_json_text(pin, "package")
+                let expected = build_json_text(pin, "instance")
+                let Some(pid) = db.pkg_by_name.get(name) else { return Err("missing metadata dependency " + name) }
+                if !vec_contains_u32(rec.dep_pkg_ids, pid) ||
+                   query_package_identity(db, db.pkgs.index_get(qdb_i64(pid))) != expected {
+                    return Err("metadata dependency identity mismatch for " + name)
+                }
+            }
+        }
+    }
+    return Ok(void)
 }
 
 pub fn scan_owner(path: String, deps: DomainVec[LockedDependency]) -> Option[LockedDependency] {
@@ -3117,8 +3151,7 @@ pub fn scan_load_package_graph_into_db(
                 ri += 1
             }
             if !resolved && resolved_files.len() == 0 {
-                let header = scan_path_join(cur_dir, imp + ".bmeta")
-                if scan_file_exists(header) { resolved_files.push(header) }
+                scan_find_header(cur_dir, imp, resolved_files)
             }
             if resolved || resolved_files.len() > 0 {
                 if same_pkg && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
@@ -3269,6 +3302,7 @@ pub fn scan_load_package_graph_into_db(
     empty_deps.destroy()
     std_demand.destroy()
     roots.destroy()
+    scan_validate_headers(db)?
     db.rebuild_reverse_deps()
 
     let Some(entry_pid) = db.pkg_by_name.get(entry_pkg_name) else {
@@ -3436,8 +3470,7 @@ pub fn scan_load_workspace_packages_into_db(
                 ri += 1
             }
             if !resolved && resolved_files.len() == 0 {
-                let header = scan_path_join(cur_dir, imp + ".bmeta")
-                if scan_file_exists(header) { resolved_files.push(header) }
+                scan_find_header(cur_dir, imp, resolved_files)
             }
             if resolved || resolved_files.len() > 0 {
                 if same_pkg && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
@@ -3592,6 +3625,7 @@ pub fn scan_load_workspace_packages_into_db(
     empty_deps.destroy()
     std_demand.destroy()
     roots.destroy()
+    scan_validate_headers(db)?
     db.rebuild_reverse_deps()
     return Ok(move ws_pids)
 }

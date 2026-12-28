@@ -155,6 +155,7 @@ def test_offline_metadata_object(tmp_path):
     stage(other, "origin_other")
     alternate = publish(other, other, "identity")
     assert alternate["package_instance"] != source_id
+    alternate_header = (other / "identity.bmeta").read_bytes()
     shutil.copy(other / "identity.o", consumer / "wrong.o")
     shutil.rmtree(other)
     shutil.rmtree(producer)
@@ -180,7 +181,9 @@ def test_offline_metadata_object(tmp_path):
     cli(consumer, "run", main.name, "--link-lib=identity.o", ok=False)
     metadata = consumer / "identity.bmeta"
     original = json.loads(metadata.read_text())
-    for key in ("package_instance", "required_features", "abi_digest", "definition_locations"):
+    metadata.write_bytes(alternate_header)
+    assert "identity mismatch" in cli(consumer, "check", main.name, ok=False)
+    for key in ("package_instance", "required_features", "abi_digest", "definition_locations", "dependencies"):
         broken = dict(original, summary=dict(original["summary"]))
         del broken["summary"][key]
         metadata.write_text(json.dumps(broken))
