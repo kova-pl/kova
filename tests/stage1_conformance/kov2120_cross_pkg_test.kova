@@ -1,0 +1,44 @@
+package kov2120_cross_pkg_test
+
+import stage1.hir_facts.cross_pkg_facts
+import stage1.hir_facts.fact_wire.{encode_cross_pkg_wire, decode_cross_pkg_wire}
+import stage1.hir_facts.function_snapshot.{HirSourceAnchor, snapshot_wire_delta}
+import stage1.hir_facts.fact_contract.{FactStatus}
+import stage1.storage.vec.{DomainVec}
+
+fn main() -> i64 {
+    let a = HirSourceAnchor { file: "client.kova", line: 5, column: 4 }
+    let sym = OpaqueSymbolRef { pkg_id: "lib", pkg_ver: "1", canonical_path: "read", export_digest: "abc" }
+    let mut other = sym
+    other.pkg_id = "other"
+    if same_symbol(sym, other) { return 1 }
+    let s = PublicPkgSummary { owner: "client", version: "2", digest: "xyz", calls: DomainVec[ResolvedCallFact].new(),
+        resources: DomainVec[ResourceIdentityFact].new(), edges: DomainVec[LabeledCfgEdge].new() }
+    let r = ResourceIdentityFact { origin: a, generation: 1, alias_group: 7, invalidated: false, invalidation: a }
+    s.resources.push(r)
+    s.resources.push(r)
+    let mut call = ResolvedCallFact { site: a, callee: sym, kind: "ReExported", receiver: 1,
+        args: DomainVec[i64].new(), result: 2, write_effect: "None" }
+    call.args.push(2)
+    s.calls.push(call)
+    for label in ["Normal", "Error", "Cancel", "Cleanup", "LoopBack", "LoopExit"] {
+        s.edges.push(LabeledCfgEdge { src: 0, dst: 1, label: label, site: a })
+    }
+    let raw = encode_cross_pkg_wire(s)
+    let decoded = decode_cross_pkg_wire(raw) catch { return 2 }
+    if encode_cross_pkg_wire(decoded) != raw || snapshot_wire_delta(0, raw.len()) <= 0 { return 3 }
+    let v = project_cross_pkg_facts(decoded, 7, "xyz")
+    if v.status != FactStatus.Ok || v.edge_count() != 6 || !same_symbol(v.call(0).callee, sym) { return 4 }
+    v.call(0).args.clear()
+    if v.call(0).args.index_get(0) != 2 || v.edge(2).label != "Cancel" { return 5 }
+    let denied = project_cross_pkg_facts(s, 3, "xyz")
+    if denied.status != FactStatus.MissingCapability || denied.deny_reason == "" || denied.call_count() != 0 { return 6 }
+    if project_cross_pkg_facts(s, 7, "old").status != FactStatus.StaleSummary { return 7 }
+    call.kind = "Indirect"
+    s.calls.set(0, call)
+    let dirty = project_cross_pkg_facts(s, 7, "xyz")
+    if !dirty.resource(1).invalidated || dirty.resource(2).generation != 2 || dirty.resource(1).invalidation.line != 5 { return 8 }
+    if v.resource(1).invalidated || s.resources.index_get(0).generation != 1 { return 9 }
+    println("KOV-2120 PASS")
+    return 0
+}
