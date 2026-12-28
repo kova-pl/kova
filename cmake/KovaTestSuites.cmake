@@ -1336,35 +1336,6 @@ set_tests_properties(kova_kov2080_pattern_coverage_unit_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 120)
 
-add_test(NAME kova_kov2081_match_ownership
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2081_match_ownership.py)
-set_tests_properties(kova_kov2081_match_ownership PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 180)
-
-add_test(NAME kova_kov2081_match_cancel
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2081_match_cancel.py)
-set_tests_properties(kova_kov2081_match_cancel PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 260)
-
-add_test(NAME kova_kov2083_match_cancel
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2083_match_cancel.py)
-set_tests_properties(kova_kov2083_match_cancel PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 260)
-
-add_test(NAME kova_kov2081_match_cleanup
-    COMMAND "${_keel_public_exe}" test --sanitize=mem
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov2081_match_cleanup_test.kova")
-set_tests_properties(kova_kov2081_match_cleanup PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 180)
-
 add_test(NAME kova_kov1791_borrowed_match_drop
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1791_borrowed_match_drop.py)
 set_tests_properties(kova_kov1791_borrowed_match_drop PROPERTIES
@@ -1659,13 +1630,6 @@ set_tests_properties(kova_kov1588_implementation_task PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
-add_test(NAME kova_kov1913_worktree_handoff
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov1913_worktree_handoff.py)
-set_tests_properties(kova_kov1913_worktree_handoff PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1;${_keel_library_conformance_env}"
-    TIMEOUT 300)
-
 add_test(NAME kova_kov2023_blocking_vs_suspend_protocol
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2023_blocking_vs_suspend_protocol.py)
 set_tests_properties(kova_kov2023_blocking_vs_suspend_protocol PROPERTIES
@@ -1730,31 +1694,6 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
-
-add_test(NAME kova_comparison_dispatch
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2056/comparisons.py"
-            "${_keel_public_exe}" dispatch)
-set_tests_properties(kova_comparison_dispatch PROPERTIES TIMEOUT 240 ENVIRONMENT "${_keel_library_conformance_env}")
-
-add_test(NAME kova_comparison_lint_evidence
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2061/evidence.py"
-            "${_keel_public_exe}" lint)
-set_tests_properties(kova_comparison_lint_evidence PROPERTIES
-    TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
-
-add_test(NAME kova_kov2062_comparison_run
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2062/parity.py"
-            "${_keel_public_exe}" run)
-set_tests_properties(kova_kov2062_comparison_run PROPERTIES
-    ENVIRONMENT "${_keel_library_conformance_env}"
-    TIMEOUT 300)
-
-add_test(NAME kova_kov2144_copy_cost_cli
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/kov2144_copy_cost.py" "${_keel_public_exe}")
-set_tests_properties(kova_kov2144_copy_cost_cli PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 300)
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
