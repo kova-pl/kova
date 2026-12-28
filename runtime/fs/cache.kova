@@ -142,6 +142,25 @@ fn copy_file(source: i64, output: i64, size: u64) -> i32 {
     return OK
 }
 
+pub fn materialize_into(input: i64, size: u64, stage: Walk, target: Walk, mode: i64) -> i64 {
+    let mut cloned = true
+    let temp = temporary_clone(stage, input) catch status {
+        if status != UNSUPPORTED { return -1 }
+        cloned = false
+        temporary(stage, stage.leaf) catch { return -1 }
+    }
+    defer release_temp(temp)
+    let mut status = OK
+    if !cloned { status = copy_file(input, temp.fd, size) }
+    if status == OK { status = unsafe { keel_pal_fs_chmod(temp.fd, builtin.lossy_to[i32](mode)) } }
+    if status == OK { status = publish(stage, temp, target, true) }
+    if status != OK {
+        discard_staged(stage, temp)
+        return -1
+    }
+    return if cloned { 1 } else { 0 }
+}
+
 pub fn materialize(from: i64, source: usize, to: i64, path: usize, limit: i64, mode: i64) -> i64 {
     if source == 0 || path == 0 || limit < 0 || mode < 0 || mode > 511 ||
         !unsafe { keel_cap_require(FS_WRITE) } { return -1 }
@@ -158,22 +177,7 @@ pub fn materialize(from: i64, source: usize, to: i64, path: usize, limit: i64, m
     defer walk_close(target)
     let dest_kind = kind(target)
     if dest_kind != 1 && dest_kind != -MISSING { return -1 }
-    let mut cloned = true
-    let temp = temporary_clone(target, input) catch status {
-        if status != UNSUPPORTED { return -1 }
-        cloned = false
-        temporary(target, target.leaf) catch { return -1 }
-    }
-    defer release_temp(temp)
-    let mut status = OK
-    if !cloned { status = copy_file(input, temp.fd, details.size) }
-    if status == OK { status = unsafe { keel_pal_fs_chmod(temp.fd, builtin.lossy_to[i32](mode)) } }
-    if status == OK { status = publish(target, temp, target, true) }
-    if status != OK {
-        discard_staged(target, temp)
-        return -1
-    }
-    return if cloned { 1 } else { 0 }
+    return materialize_into(input, details.size, target, target, mode)
 }
 
 @cfg(target_os: "macos")

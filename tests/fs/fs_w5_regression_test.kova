@@ -1,6 +1,7 @@
 import rt.fs.atomic.{keel_pal_fs_chmod, release_temp, temporary}
 import rt.fs.beneath.{DIRECTORY, Root, check_parent, check_parent_fallback, close_fd, info, keel_pal_fs_getpath, keel_pal_fs_open_child, keel_pal_fs_open_root, resolve_dir_componentwise}
-import rt.fs.cache.{discard_staged, materialize}
+import rt.fs.cache.{cache_lock, discard_staged, materialize, materialize_into}
+import rt.fs.file.{open_read}
 import rt.fs.root.{acquire_handle, release_handle}
 import rt.fs.views.{DENIED, OK, c_path, free, load, malloc, memcpy, store}
 import rt.fs.walk.{walk, walk_close}
@@ -522,7 +523,7 @@ fn check_parent_confinement_platform() -> void {
         base.destroy()
     }
     base.mkdir_all(tmp + "/root/a/b") catch { assert_msg(false, "mkdir root/a/b"); return }
-    base.mkdir_all(tmp + "/outside") catch { assert_msg(false, "mkdir outside"); return }
+    base.mkdir_all(tmp + "/outside/escaped") catch { assert_msg(false, "mkdir outside/escaped"); return }
 
     let root_path = tmp + "/root"
     let root_fd = unsafe { keel_pal_fs_open_root(builtin.addr(root_path.as_bytes().as_ptr())) }
@@ -539,6 +540,11 @@ fn check_parent_confinement_platform() -> void {
     let fd_b = unsafe { keel_pal_fs_open_child(fd_a, builtin.addr(b_name.as_bytes().as_ptr()), DIRECTORY) }
     assert(fd_b >= 0)
     defer close_fd(fd_b)
+
+    let outside_path = tmp + "/outside/escaped"
+    let outside_fd = unsafe { keel_pal_fs_open_root(builtin.addr(outside_path.as_bytes().as_ptr())) }
+    assert(outside_fd >= 0)
+    defer close_fd(outside_fd)
 
     let orig_fwd = "a/b/leaf"
     let buf_fwd = unsafe { malloc(9) }
@@ -558,6 +564,24 @@ fn check_parent_confinement_platform() -> void {
     let leaf_back = buf_back + 4
     let split_back = leaf_back - 1
 
+    let orig_miss_fwd = "a/missing/leaf"
+    let buf_miss_fwd = unsafe { malloc(15) }
+    assert(buf_miss_fwd != 0)
+    defer unsafe { free(buf_miss_fwd) }
+    unsafe { let _ = memcpy(buf_miss_fwd, builtin.addr(orig_miss_fwd.as_bytes().as_ptr()), 14) }
+    store[u8](buf_miss_fwd + 14, 0)
+    let leaf_miss_fwd = buf_miss_fwd + 10
+    let split_miss_fwd = leaf_miss_fwd - 1
+
+    let orig_miss_back = "a\\missing\\leaf"
+    let buf_miss_back = unsafe { malloc(15) }
+    assert(buf_miss_back != 0)
+    defer unsafe { free(buf_miss_back) }
+    unsafe { let _ = memcpy(buf_miss_back, builtin.addr(orig_miss_back.as_bytes().as_ptr()), 14) }
+    store[u8](buf_miss_back + 14, 0)
+    let leaf_miss_back = buf_miss_back + 10
+    let split_miss_back = leaf_miss_back - 1
+
     // 1. Valid nested directory returns OK for both '/' and '\' separators
     assert_eq(check_parent(root, fd_b, buf_fwd, leaf_fwd), OK)
     assert_eq(check_parent_fallback(root, fd_b, buf_fwd, split_fwd), OK)
@@ -567,25 +591,63 @@ fn check_parent_confinement_platform() -> void {
         assert_eq(load[u8](buf_back + builtin.lossy_to[usize](i)), orig_back.as_bytes()[i])
     }
 
-    // 2. Rename parent dir out of root -> DENIED
-    base.rename(tmp + "/root/a/b", tmp + "/outside/escaped") catch { assert_msg(false, "rename out"); return }
-    assert_eq(check_parent(root, fd_b, buf_fwd, leaf_fwd), DENIED)
-    assert_eq(check_parent_fallback(root, fd_b, buf_fwd, split_fwd), DENIED)
-    assert_eq(check_parent(root, fd_b, buf_back, leaf_back), DENIED)
-    assert_eq(check_parent_fallback(root, fd_b, buf_back, split_back), DENIED)
+    // 2. Directory handle outside root -> DENIED for both '/' and '\' separators
+    //    (Windows holds traversed directory handles without FILE_SHARE_DELETE, so test
+    //    confinement with an out-of-root directory handle rather than renaming an open dir.)
+    assert_eq(check_parent(root, outside_fd, buf_fwd, leaf_fwd), DENIED)
+    assert_eq(check_parent_fallback(root, outside_fd, buf_fwd, split_fwd), DENIED)
+    assert_eq(check_parent(root, outside_fd, buf_back, leaf_back), DENIED)
+    assert_eq(check_parent_fallback(root, outside_fd, buf_back, split_back), DENIED)
 
-    // 3. Recreate root/a/b with a new inode -> still DENIED
-    base.mkdir_all(tmp + "/root/a/b") catch { assert_msg(false, "recreate root/a/b"); return }
-    assert_eq(check_parent(root, fd_b, buf_fwd, leaf_fwd), DENIED)
-    assert_eq(check_parent_fallback(root, fd_b, buf_fwd, split_fwd), DENIED)
-    assert_eq(check_parent(root, fd_b, buf_back, leaf_back), DENIED)
-    assert_eq(check_parent_fallback(root, fd_b, buf_back, split_back), DENIED)
+    // 3. Mismatched directory handle inside root (fd_a != root/a/b) -> DENIED
+    assert_eq(check_parent(root, fd_a, buf_fwd, leaf_fwd), DENIED)
+    assert_eq(check_parent_fallback(root, fd_a, buf_back, split_back), DENIED)
+
+    // 4. Missing intermediate directory -> DENIED for both '/' and '\' separators
+    assert_eq(check_parent(root, fd_b, buf_miss_fwd, leaf_miss_fwd), DENIED)
+    assert_eq(check_parent_fallback(root, fd_b, buf_miss_fwd, split_miss_fwd), DENIED)
+    assert_eq(check_parent(root, fd_b, buf_miss_back, leaf_miss_back), DENIED)
+    assert_eq(check_parent_fallback(root, fd_b, buf_miss_back, split_miss_back), DENIED)
+
+    // 5. Invalid split <= relative boundary -> DENIED
+    assert_eq(check_parent_fallback(root, fd_b, buf_fwd, buf_fwd), DENIED)
+    assert_eq(resolve_dir_componentwise(root, fd_b, buf_back, buf_back), DENIED)
 }
 
 @test
 fn finding2_check_parent_and_linux_fallback_confinement() -> void {
     check_parent_confinement_platform()
 }
+
+@cfg(target_os: "windows")
+fn check_materialize_locked_target_platform(raw_src: i64, raw_dst: i64) -> void {
+    // Hold a lock handle (opened without FILE_SHARE_DELETE) on the destination file so
+    // materialize passes dest_kind == 1, stages + chmods(0o444) the temp file, fails at
+    // publish with a sharing violation, and cleans up the read-only temp via discard_staged.
+    let lock_path = "work_lock/locked.txt"
+    let lock_fd = cache_lock(raw_dst, builtin.addr(lock_path.as_bytes().as_ptr()), true)
+    assert(lock_fd != 0)
+    defer close_fd(lock_fd)
+
+    let src_name = "payload.txt"
+    let rc_locked = materialize(
+        raw_src,
+        builtin.addr(src_name.as_bytes().as_ptr()),
+        raw_dst,
+        builtin.addr(lock_path.as_bytes().as_ptr()),
+        4096,
+        292,
+    )
+    assert_eq(rc_locked, -1 as i64)
+    let listed_lock = unsafe { keel_fs_os_read_dir(raw_dst, "work_lock") }
+    assert_eq(listed_lock, "locked.txt\n")
+}
+
+@cfg(target_os: "linux")
+fn check_materialize_locked_target_platform(_raw_src: i64, _raw_dst: i64) -> void {}
+
+@cfg(target_os: "macos")
+fn check_materialize_locked_target_platform(_raw_src: i64, _raw_dst: i64) -> void {}
 
 @test
 fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
@@ -597,6 +659,7 @@ fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
     }
     base.mkdir_all(tmp + "/src") catch { assert_msg(false, "mkdir src"); return }
     base.mkdir_all(tmp + "/dst/work/blocked_dir") catch { assert_msg(false, "mkdir dst/work/blocked_dir"); return }
+    base.mkdir_all(tmp + "/dst/work_lock") catch { assert_msg(false, "mkdir dst/work_lock"); return }
 
     let src_root = OsFs.open(tmp + "/src") catch { assert_msg(false, "open src"); return }
     defer src_root.destroy()
@@ -612,7 +675,7 @@ fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
     assert(raw_dst != 0)
     defer unsafe { keel_fs_os_destroy(raw_dst) }
 
-    // 1. Failing materialize with read-only mode (0o444 = 292) onto a directory returns -1 and leaves no temp files
+    // 1. Failing materialize onto a directory returns -1 early and leaves no temp files
     let src_name = "payload.txt"
     let bad_dst = "work/blocked_dir"
     let rc_fail = materialize(
@@ -627,7 +690,17 @@ fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
     let listed_after_fail = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
     assert_eq(listed_after_fail, "blocked_dir\n")
 
-    // 2. discard_staged cleans up a staged temporary file after chmod to read-only (0o444 = 292)
+    // 2. Real materialize_into publish failure after temp creation + copy + chmod(0o444):
+    //    staging in work/ and publishing onto existing directory work/blocked_dir fails publish
+    //    and must execute discard_staged so no read-only temp file leaks.
+    let source_fs = acquire_handle(raw_src)
+    let input_fd = open_read(source_fs, c_path(builtin.addr(src_name.as_bytes().as_ptr())))
+    release_handle(source_fs)
+    assert(input_fd >= 0)
+    defer close_fd(input_fd)
+    let input_info = info(input_fd, 0)
+    assert_eq(input_info.kind, 1)
+
     let target_fs = acquire_handle(raw_dst)
     defer release_handle(target_fs)
     let stage_name = "work/staged.txt"
@@ -636,6 +709,20 @@ fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
         return
     }
     defer walk_close(stage)
+    let bad_target = walk(target_fs, c_path(builtin.addr(bad_dst.as_bytes().as_ptr())), false, false) catch {
+        assert_msg(false, "walk work/blocked_dir")
+        return
+    }
+    defer walk_close(bad_target)
+    let rc_publish_fail = materialize_into(input_fd, input_info.size, stage, bad_target, 292)
+    assert_eq(rc_publish_fail, -1 as i64)
+    let listed_after_publish_fail = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
+    assert_eq(listed_after_publish_fail, "blocked_dir\n")
+
+    // 3. Windows E2E materialize failure via locked regular file target
+    check_materialize_locked_target_platform(raw_src, raw_dst)
+
+    // 4. Direct discard_staged unit check on a read-only (0o444 = 292) staged temporary
     let temp = temporary(stage, stage.leaf) catch {
         assert_msg(false, "create staged temp")
         return
@@ -646,7 +733,7 @@ fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
     let listed_after_discard = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
     assert_eq(listed_after_discard, "blocked_dir\n")
 
-    // 3. Successful materialize with read-only mode (0o444 = 292) leaves only target file
+    // 5. Successful materialize with read-only mode (0o444 = 292) leaves only target file
     let ok_dst = "work/out.txt"
     let rc_ok = materialize(
         raw_src,
