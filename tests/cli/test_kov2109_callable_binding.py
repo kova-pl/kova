@@ -96,8 +96,6 @@ class Permissions(unittest.TestCase):
     def test_method_reference_is_not_a_field(self):
         self.reject("let f = t.read", "E0204", "read")
 
-
-class BindingChecks(unittest.TestCase):
     def check(self, source, code=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "main.kova"
