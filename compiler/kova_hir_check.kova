@@ -1219,6 +1219,37 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let (body_blk, _bt, mut st_b) = check_block(arena, stream_opt, hir, ctx, cur_st, sn.data2, HIR_TID_VOID)
         if while_had_builders { builders_restore(st_b.builders, while_before_builders) }
         st_b.pop_scope()
+        // Keep the subject inside the loop, including its final failed test.
+        // Only simple, non-owning tags and bindings can use the flat loop arm.
+        if is_let && while_pat_id != HIR_NONE {
+            let kind = hir.pats.index_get(hir_i64(while_pat_id)).kind
+            if hir_let_needs_match(hir, while_pat_id) ||
+               (kind != HIR_PAT_VARIANT && kind != HIR_PAT_BIND && kind != HIR_PAT_WILDCARD) {
+                let depth = hir_u32(st_b.scope_depth + 1)
+                let exit_stmt = hir.alloc_stmt(HIR_STMT_BREAK, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0)
+                let exit_start = hir_u32(hir.extra_u32.len())
+                hir.extra_u32.push(exit_stmt)
+                let exit_blk = hir_u32(hir.blocks.len())
+                hir.blocks.push(HirBlock {
+                    block_id: exit_blk, stmt_start: exit_start, stmt_len: 1,
+                    tail_expr: HIR_NONE, scope_depth: depth, span: sn.span,
+                })
+                let yes = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, sn.span, body_blk, 0, 0, 0)
+                let no = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, sn.span, exit_blk, 0, 0, 0)
+                let dispatch = hir_let_match(hir, sn.span, cond_e, while_pat_id, yes, no, HIR_TID_VOID)
+                let step = hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, sn.span, dispatch, 0, 0, 0)
+                let start = hir_u32(hir.extra_u32.len())
+                hir.extra_u32.push(step)
+                let loop_blk = hir_u32(hir.blocks.len())
+                hir.blocks.push(HirBlock {
+                    block_id: loop_blk, stmt_start: start, stmt_len: 1,
+                    tail_expr: HIR_NONE, scope_depth: depth, span: sn.span,
+                })
+                let always = hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, sn.span, 1, 0, 0, 0)
+                let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags & ~AST_FLAG_LET_FORM, HIR_TID_VOID, sn.span, always, loop_blk, HIR_NONE, 0)
+                return (sid, HIR_TID_VOID, st_b)
+            }
+        }
         let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, while_pat_id, 0)
         return (sid, HIR_TID_VOID, st_b)
     }

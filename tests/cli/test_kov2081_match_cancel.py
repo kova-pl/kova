@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class MatchCancellation(unittest.TestCase):
+    optimization = "--opt=0"
+
     def test_selected_arm_survives_parking(self):
         harness = (ROOT / "tests/v051_carriers/owned_cleanup.kova").read_text()
         # Keep the real four-wait cancellation handshake in the caller.
@@ -70,7 +72,7 @@ fn outer(ready: i64, reactor: i64, cancel: bool, failure: bool, early: bool, mov
             env = dict(os.environ, KOVA_TEST_CAPTURE="1",
                        KOVA_TEST_LOCAL="1")
             subprocess.run([Path(os.environ["KOVA_BIN"]).resolve(), "build", path,
-                            "--verify-llvm", "--coro-mode=stackless", "--opt=0", "-o", exe],
+                            "--verify-llvm", "--coro-mode=stackless", self.optimization, "-o", exe],
                            cwd=tmp, check=True, timeout=180)
             for mode, expected in {
                 "normal": [42, 7, 8, 9],
