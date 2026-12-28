@@ -83,3 +83,63 @@ fn test_same_tag() {
     }
     assert_eq(unsafe { *ptr }, 21)
 }
+
+fn check_exit(fail: bool) -> Result[bool, i64] {
+    if fail { return Err(17) }
+    return Ok(true)
+}
+
+fn exit_arm(trace: *mut i64, mode: i64) -> Result[i64, i64] {
+    let p = Payload.A(ticket(1, trace), ticket(2, trace))
+    match move p {
+        Payload.A(move x, _) if {
+            if mode == 4 { return Err(19) }
+            check_exit(mode == 3)?
+        } => {
+            assert_eq(unsafe { *trace }, 0)
+            if mode == 1 { return Ok(x.id) }
+            let ok = check_exit(mode == 2)?
+            assert(ok)
+            assert_eq(x.id, 1)
+        },
+        _ => assert(false),
+    }
+    assert_eq(unsafe { *trace }, 12)
+    return Ok(0)
+}
+
+@test("guard exits drop the intact payload and arm exits drop binding then residual")
+fn test_match_exit_order() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    for mode in 0..5 {
+        unsafe { *ptr = 0 }
+        match exit_arm(ptr, mode) {
+            Ok(value) => { assert(mode < 2); assert_eq(value, mode) },
+            Err(code) => { assert(mode >= 2); assert_eq(code, if mode == 4 { 19 } else { 17 }) },
+        }
+        assert_eq(unsafe { *ptr }, if mode >= 3 { 21 } else { 12 })
+    }
+}
+
+struct TaggedPair { tag: bool, a: Ticket, b: Ticket }
+
+fn choose_field(trace: *mut i64, tag: bool) {
+    let p = TaggedPair { tag: tag, a: ticket(1, trace), b: ticket(2, trace) }
+    match p {
+        TaggedPair { tag: true, a: move x, .. } |
+        TaggedPair { tag: false, b: move x, .. } => assert_eq(x.id, if tag { 1 } else { 2 }),
+    }
+    assert_eq(unsafe { *trace }, if tag { 1 } else { 2 })
+}
+
+@test("struct OR leaves the unselected field alive until scope exit")
+fn test_struct_choice() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    choose_field(ptr, true)
+    assert_eq(unsafe { *ptr }, 12)
+    unsafe { *ptr = 0 }
+    choose_field(ptr, false)
+    assert_eq(unsafe { *ptr }, 21)
+}
