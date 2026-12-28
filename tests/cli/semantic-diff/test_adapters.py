@@ -105,5 +105,30 @@ class E1AdapterTests(unittest.TestCase):
         self.assertEqual(runner.call_args.kwargs['case_ids'], ('wd_i64_div_by_zero',))
 
 
+class SharedAdapterTests(unittest.TestCase):
+    def test_solver_unavailable_proof_retains_fixture_hash(self):
+        with tempfile.TemporaryDirectory(prefix='semantic-shared-test-') as tmp:
+            root = Path(tmp)
+            fixture = root / 'tests/cli/semantic-diff/fixtures/arithmetic.kova'
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text('package fixture\n', encoding='utf-8')
+            original = adapters.run
+            def fake_run(argv, cwd, env, timeout=90):
+                return {'argv': [str(x) for x in argv], 'exit_code': 0,
+                        'stdout': '', 'stderr': '', 'timeout': False}
+            adapters.run = fake_run
+            try:
+                rows = adapters.collect_shared_rem(
+                    root, root / 'kova', None, {},
+                    [{'id': 'i64.min_rem_neg_one', 'sources': []}])
+            finally:
+                adapters.run = original
+            proof = next(row for row in rows if row['consumer'] == 'shared.g1')
+            self.assertEqual(proof['status'], 'skipped_env')
+            self.assertEqual(proof['source_sha256'], adapters.sha(fixture))
+            for row in rows:
+                self.assertIn('source_sha256', row)
+
+
 if __name__ == '__main__':
     unittest.main()

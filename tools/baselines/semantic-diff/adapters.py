@@ -222,6 +222,7 @@ def collect_shared_rem(root, kova, z3, env, cases):
         return []
     source = root / 'tests/cli/semantic-diff/fixtures/arithmetic.kova'
     content = source.read_text(encoding='utf-8')
+    source_sha256 = sha(source)
     rows = []
     with tempfile.TemporaryDirectory(prefix='semantic-shared-') as tmp:
         temp = Path(tmp)
@@ -240,7 +241,7 @@ def collect_shared_rem(root, kova, z3, env, cases):
                           'value_zero' if execution and execution['exit_code'] == 0 else
                           'nonzero_or_trap' if execution and execution['exit_code'] is not None else 'error')
                 rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.' + path,
-                             'mode': mode, 'status': status, 'source_sha256': sha(source),
+                             'mode': mode, 'status': status, 'source_sha256': source_sha256,
                              'wrapper_sha256': hashlib.sha256(wrapper.encode()).hexdigest(),
                              'input': {'a': '-9223372036854775808', 'd': '-1'},
                              'build': build, 'raw': execution})
@@ -250,12 +251,14 @@ def collect_shared_rem(root, kova, z3, env, cases):
                 payload = json.loads(proof['stdout'])
                 goals = parse_verify_result('semantic_rem', payload, proof['exit_code'])
                 rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.g1',
-                             'status': payload['status'], 'source_sha256': sha(source),
+                             'status': payload['status'], 'source_sha256': source_sha256,
                              'goals': goals, 'raw': proof})
             except (ValueError, KeyError, TypeError) as exc:
                 rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.g1',
-                             'status': 'error', 'reason': str(exc), 'raw': proof})
+                             'status': 'error', 'reason': str(exc), 'source_sha256': source_sha256,
+                             'raw': proof})
         else:
             rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.g1',
-                         'status': 'skipped_env', 'reason': 'solver missing'})
+                         'status': 'skipped_env', 'reason': 'solver missing',
+                         'source_sha256': source_sha256})
     return rows

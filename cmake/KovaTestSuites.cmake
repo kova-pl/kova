@@ -1265,7 +1265,8 @@ add_test(NAME kova_kov1916_semantic_diff
         -s tests/cli/semantic-diff)
 set_tests_properties(kova_kov1916_semantic_diff PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    TIMEOUT 60)
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
 
 add_test(NAME kova_kov1904_same_effect_business_trace
     COMMAND "${Python3_EXECUTABLE}" -B

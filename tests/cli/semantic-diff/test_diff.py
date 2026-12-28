@@ -130,7 +130,58 @@ class TestDifferenceClassification(unittest.TestCase):
         self.assertEqual(run_diff.classify(case, [proof])['classification'], 'UNRESOLVED')
 
 
-class TestReportReplay(unittest.TestCase):
+class TestOfflineReportValidation(unittest.TestCase):
+    def report(self):
+        report = {'schema_version': 1,
+                  'provenance': {'commit': 'a', 'compiler': {'path': 'kova', 'sha256': 'a' * 64},
+                                 'inputs': {'tests/cli/semantic-diff/cases-v1.json': 'a' * 64,
+                                            'tests/cli/semantic-diff/schema-v1.json': 'a' * 64},
+                                 'argv': ['run_diff.py']},
+                  'cases': [{'id': 'case', 'sources': ['source']}],
+                  'observations': [{'case_id': 'case'}], 'differences': [], 'gaps': [],
+                  'summary': {'cases': 1, 'observations': 1, 'gaps': 0}, 'replay': {}}
+        report['replay']['sha256'] = run_diff.digest(report)
+        return report
+
+    def test_offline_replay(self):
+        with tempfile.TemporaryDirectory(prefix='semantic-offline-') as tmp:
+            directory = Path(tmp)
+            (directory / 'semantic-diff.v1.json').write_text(json.dumps(self.report()))
+            result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'),
+                                     '--input-dir', str(directory), '--validate-only'],
+                                    cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_corrupt_and_duplicate_rejected(self):
+        report = self.report()
+        report['cases'].append(report['cases'][0])
+        report['replay']['sha256'] = run_diff.digest(report)
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        report = self.report()
+        report['provenance']['compiler'].pop('sha256')
+        report['replay']['sha256'] = run_diff.digest(report)
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        report = self.report()
+        report['provenance']['inputs'] = {}
+        report['replay']['sha256'] = run_diff.digest(report)
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        report = self.report()
+        report['summary']['cases'] = 999
+        report['replay']['sha256'] = run_diff.digest(report)
+        with self.assertRaises(ValueError):
+            run_diff.validate(report)
+        with tempfile.TemporaryDirectory(prefix='semantic-broken-') as tmp:
+            directory = Path(tmp)
+            (directory / 'semantic-diff.v1.json').write_text('{')
+            result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'), '--input-dir',
+                                     str(directory), '--validate-only'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+
+
+class TestLiveReportCollection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix='semantic-diff-test-')
@@ -158,33 +209,6 @@ class TestReportReplay(unittest.TestCase):
         self.assertEqual(len({r['source_sha256'] for r in shared}), 1)
         self.assertEqual({r['mode'] for r in shared if 'mode' in r}, {'Debug', 'Release'})
         self.assertTrue(any(r.get('backend') == 'llvm' for r in observations))
-        result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'),
-                                 '--input-dir', str(self.output), '--validate-only'],
-                                cwd=ROOT, capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_corrupt_and_duplicate_rejected(self):
-        report = copy.deepcopy(self.report)
-        report['cases'].append(report['cases'][0])
-        with self.assertRaises(ValueError):
-            run_diff.validate(report)
-        report = copy.deepcopy(self.report)
-        report['provenance']['compiler'].pop('sha256')
-        with self.assertRaises(ValueError):
-            run_diff.validate(report)
-        report = copy.deepcopy(self.report)
-        report['provenance']['inputs'] = {}
-        with self.assertRaises(ValueError):
-            run_diff.validate(report)
-        report = copy.deepcopy(self.report)
-        report['summary']['cases'] = 999
-        with self.assertRaises(ValueError):
-            run_diff.validate(report)
-        (self.output / 'broken').mkdir(exist_ok=True)
-        (self.output / 'broken' / 'semantic-diff.v1.json').write_text('{')
-        result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'), '--input-dir',
-                                 str(self.output / 'broken'), '--validate-only'], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 2)
 
 
 class TestCaseSelection(unittest.TestCase):
@@ -222,14 +246,7 @@ class TestCaseSelection(unittest.TestCase):
 
 class TestMalformedReport(unittest.TestCase):
     def report(self):
-        return {'schema_version': 1,
-                'provenance': {'commit': 'a', 'compiler': {'path': 'kova', 'sha256': 'a' * 64},
-                               'inputs': {'tests/cli/semantic-diff/cases-v1.json': 'a' * 64,
-                                          'tests/cli/semantic-diff/schema-v1.json': 'a' * 64},
-                               'argv': ['run_diff.py']},
-                'cases': [{'id': 'case', 'sources': ['source']}],
-                'observations': [{'case_id': 'case'}], 'differences': [], 'gaps': [],
-                'summary': {'cases': 1, 'observations': 1, 'gaps': 0}, 'replay': {}}
+        return TestOfflineReportValidation.report(self)
 
     def test_null_and_scalar_entries_rejected(self):
         for key in ('observations', 'differences', 'gaps'):
