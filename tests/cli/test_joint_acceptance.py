@@ -335,7 +335,7 @@ class Joint(Acceptance):
                 self.assertEqual(Path(error["file"]), path)
                 self.assertEqual(card["loc"], "{file}:{line}:{col}".format(**error))
                 self.assertIn("debit", card["msg"])
-                self.assertIn(path.stem + ": [E0209]", text)
+                self.assertIn(path.name + ":8:5: error[E0209]:", text)
                 self.assertIn("debit -> println", error["message"])
                 self.assertIn(error["message"], text)
             else:

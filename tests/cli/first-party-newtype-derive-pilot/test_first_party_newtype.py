@@ -221,6 +221,7 @@ class FirstPartyNewtypeDerivePilot(unittest.TestCase):
         self.assertEqual(rejected, [{
             "code": "E0208", "severity": "error", "file": "noncopy_use_after_move.kova",
             "line": 33, "col": 35, "package": "app.newtype_pilot_noncopy_negative",
+            "end_line": 33, "end_col": 35,
             "message": "use of moved `@unique` value `job`",
         }])
 
