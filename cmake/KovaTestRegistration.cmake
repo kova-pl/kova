@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B -m unittest discover -s tests/cli/semantic-diff && python3 -B -m unittest -v tests.cli.test_kov2041_numeric && git diff --check
 # Several test fixtures use the native SDK's C++ compiler.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
     return()
