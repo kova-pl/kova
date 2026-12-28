@@ -164,6 +164,24 @@ fn abort() -> Result[i64, Failure] {
 fn main() { assert(abort().is_err()) }
 """, flags, (), (20,))
 
+    def test_mixed_abort(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                self.trace(PROBE + """
+enum Failure { Stop }
+fn fail() -> Result[i64, Failure] { return Err(Failure.Stop) }
+fn take(move cb: once fn(), move p: Probe, other: Probe, n: i64) { cb() }
+fn abort() -> Result[i64, Failure] {
+    let a = Probe { id: 21 }
+    let b = Probe { id: 22 }
+    let c = Probe { id: 23 }
+    let job: once fn() = move || { entered(a.id); a.drop() }
+    take(move job, move b, c, fail()?)
+    return Ok(0)
+}
+fn main() { assert(abort().is_err()) }
+""", flags, (), (21, 22, 23))
+
     def test_ownership(self):
         for flags in BACKENDS:
             with self.subTest(flags=flags):
