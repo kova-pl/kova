@@ -129,6 +129,21 @@ fn main() -> i64 {
                    "impl Other for S { fn from(x: bool) -> S { return S {} } }\n"
                    "fn bad() { let _ = S.from(1) }", "E0202", "ambiguous")
 
+    def test_from_ignores_same_named_blanket_impl(self):
+        provider = """pub trait From[A] { fn from(x: A) -> Self }
+pub struct S {}
+impl From[i64] for S { fn from(x: i64) -> S { return S {} } }
+impl From[bool] for S { fn from(x: bool) -> S { return S {} } }
+"""
+        # T is not S during owner lookup, but its blanket head matches S on rescan.
+        prefix = """import api.{S}
+trait From[A] { fn from(x: A) -> Self }
+impl[T] From[String] for T { fn from(x: String) -> T { while true {} } }
+"""
+        self.check(prefix + "fn ok() -> S { return S.from(true) }", provider=provider)
+        self.check(prefix + 'fn bad() { let _ = S.from("foreign") }',
+                   "E0202", "ambiguous", provider)
+
     def test_trait_modes_beyond_mask(self):
         params = "".join(f"p{i}: i64, " for i in range(1, 64))
         trait = "pub trait Wide { fn apply(self, " + params + "mut n: i64, move s: String) }\n"
