@@ -1,4 +1,5 @@
 """Compare stage1 VCs with KOV-1925 and exhaustive two's-complement arithmetic."""
+from concurrent.futures import ThreadPoolExecutor
 import itertools
 import json
 import os
@@ -36,6 +37,8 @@ def expected(x, y, width, signed):
         yield value % modulus if low <= value <= high else 0
         yield value % modulus
         yield min(high, max(low, value)) % modulus
+        yield low <= value <= high  # checked Option tag
+        yield value % modulus if low <= value <= high else 0  # payload or fallback
     # Python // floors negatives. Compute the magnitude first for truncation.
     q = abs(x) // abs(y) if y else 0
     if (x < 0) != (y < 0):
@@ -47,12 +50,15 @@ def expected(x, y, width, signed):
     yield (x - q * y) % modulus if y else 0
 
 
-def probes():
+def probes(ty):
     for name, op in zip(("add", "sub", "mul", "div", "rem"), "+-*/%"):
         yield name, f"x {op} y"
         if op in "+-*":
             for mode in ("wrapping", "saturating"):
                 yield mode + name, f"x.{mode}_{name}(y)"
+            checked = f"x.checked_{name}(y)"
+            yield "tag" + name, f"if {checked}.is_some() {{ 1{ty} }} else {{ 0{ty} }}"
+            yield "payload" + name, f"{checked} ?? 0{ty}"
 
 
 def packed_terms(folder, ty):
@@ -61,14 +67,19 @@ def packed_terms(folder, ty):
     bindings = dict(x=Binding("p_x_1", ty), y=Binding("p_y_2", ty))
     width = int(ty[1:])
     terms = []
-    for name, _ in probes():
+    for name, _ in probes(ty):
         files = list(folder.glob(f"*__{name}__*.smt2"))
         goals = [BoundedGoal(p.read_text(), bindings) for p in files]
         # Stage1 emits one assertion per line. Only extract straight-line SSA
         # definitions here. The solver evaluates the complete BV expressions.
         assertions = [re.findall(r"^\(assert (.*)\)$", g.prefix, re.M) for g in goals]
-        definition, = [g[0] for g in assertions if len(g) == 2]
+        definitions, = [g[:-1] for g in assertions if len(g) >= 2]
+        definition = definitions.pop()
         value = re.fullmatch(r"\(= result_\d+ (.*)\)", definition).group(1)
+        # Option tests may merge the two branches through SSA phi bindings.
+        for assignment in reversed(definitions):
+            symbol, expr = re.fullmatch(r"\(= (phi_\d+) (.*)\)", assignment).groups()
+            value = f"(let (({symbol} {expr})) {value})"
         if name in ("add", "sub", "mul", "div", "rem"):
             failure, = [g[0] for g in assertions if len(g) == 1]
             terms.append(f"(ite {failure} (_ bv0 {width}) (_ bv1 {width}))")
@@ -82,9 +93,19 @@ def packed_terms(folder, ty):
 
 def evaluate_pairs(packed, domain, width):
     values = {v: f"(_ bv{v % (1 << width)} {width})" for v in domain}
-    commands = "".join(f"(simplify (packed {x} {y}))\n"
-                       for x, y in itertools.product(values.values(), repeat=2))
-    results = run_smt2(packed + commands)
+    def batch(xs):
+        commands = "".join(f"(simplify (packed {x} {y}))\n"
+                           for x, y in itertools.product(xs, values.values()))
+        return run_smt2(packed + commands)
+
+    xs = list(values.values())
+    if width == 8:
+        # Independent ordered batches bound each solver's memory usage.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            chunks = (xs[i:i + 64] for i in range(0, len(xs), 64))
+            results = list(itertools.chain.from_iterable(pool.map(batch, chunks)))
+    else:
+        results = batch(xs)
     if len(results) != len(values) ** 2:
         raise AssertionError("incomplete exhaustive batch")
     for result in results:
@@ -144,6 +165,28 @@ class Numeric(unittest.TestCase):
                 self.assertEqual(witness["step"], 1)
                 self.assertEqual(run_smt2(witness["smt2"])[0], "sat")
 
+    def test_runtime_replay(self):
+        fixture = ROOT / "tests/verify/kov2041_numeric.kova"
+        for fn, goal, trap in (("successor", "overflow_add", "arithmetic overflow"),
+                               ("checked_cast", "narrow", "numeric narrow out of range")):
+            rows = verify(fixture, "--replay-counterexamples", "--fn", fn)
+            row, = [r for r in rows if r["status"] == "failed"]
+            self.assertEqual((row["kind"], row["goal"]), ("safety", goal))
+            self.assertEqual(row["replay"]["status"], "confirmed")
+            self.assertFalse(row["replay"]["model_divergence"])
+            # Replay reports a generic trap. Execute the exact one-line function
+            # at the reported source location to check the diagnostic as well.
+            source = fixture.read_text().splitlines()[row["line"] - 1]
+            self.assertTrue(source.startswith(f"pub fn {fn}("))
+            x, = [b["value"] for b in row["counterexample"] if b["name"] == "x"]
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / "replay.kova"
+                src.write_text(f"package main\n{source}\npub fn main() {{ let _ = {fn}({x}) }}\n")
+                run = subprocess.run([os.environ["KOVA_BIN"], "run", str(src)],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("runtime trap: " + trap, run.stderr + run.stdout)
+
     def test_conversion_domains(self):
         for width, sign in itertools.product((8, 16, 32, 64), "iu"):
             ty = sign + str(width)
@@ -184,8 +227,18 @@ pub fn fits(x: {ty}) -> bool {{ return builtin.try_to[{dst}](x).is_some() }}
                 src = folder / "domain.kova"
                 src.write_text("package domain\n" + "".join(
                     f"@ensures(r => r == x)\npub fn {name}(x: {ty}, y: {ty}) -> {ty} "
-                    f"{{ return {expr} }}\n" for name, expr in probes()))
+                    f"{{ return {expr} }}\n" for name, expr in probes(ty)))
                 verify(src, "--emit-only", "--emit-smt2", tmp)
+                if width == 8:
+                    # Bind by state key, in reverse declaration order. Subtraction
+                    # distinguishes swapped operands as well as signedness.
+                    safety, = folder.glob("*__sub__overflow_sub_*.smt2")
+                    vc = BoundedGoal(safety.read_text(), {
+                        "rhs": Binding("p_y_2", ty), "lhs": Binding("p_x_1", ty)})
+                    low = -128 if sign == "i" else 0
+                    for x, y in ((low, 1), (1, low), (3, 2), (0, 1)):
+                        violation = vc.check({"lhs": x, "rhs": y})
+                        self.assertEqual(violation is None, low <= x - y <= low + 255)
                 packed = packed_terms(folder, ty)
                 lo = -(1 << (width - 1)) if sign == "i" else 0
                 hi = lo + (1 << width) - 1
