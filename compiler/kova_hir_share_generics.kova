@@ -875,6 +875,38 @@ fn sg_decode_expr_list(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mu
     return Ok(r)
 }
 
+// Tag 3 also represents trait bounds on type parameters. Only a dyn receiver
+// has a concrete vtable here, so resolve its slot after decoding the arguments.
+fn sg_trait_call_slot(hir: TypedHir, kind: u16, args: DomainVec[u32], method: HirTraitMethodDef) -> Result[u32, String] {
+    if kind == HIR_EXPR_METHOD_CALL && args.len() > 0 {
+        let recv = args.index_get(0)
+        if hir_i64(recv) >= hir.exprs.len() { return Err("sg: missing trait receiver") }
+        let row = hir.pool.type_row(hir.exprs.index_get(hir_i64(recv)).type_id)
+        if row.kind == HIR_TY_DYN {
+            let tid = row.def_id
+            if hir_i64(tid) >= hir.traits.len() || hir.manager_candidate(tid) || hir.verified_mem_policy(tid) {
+                return Err("sg: invalid dynamic trait for tag 3")
+            }
+            let tr = hir.traits.index_get(hir_i64(tid))
+            let mut slot = hir_i64(tr.method_start)
+            let end = slot + hir_i64(tr.method_len)
+            if end > hir.trait_methods.len() { return Err("sg: invalid dynamic trait slots") }
+            while slot < end {
+                let tm = hir.trait_methods.index_get(slot)
+                if tm.trait_id == tid && tm.name_sym == method.name_sym && tm.has_self &&
+                   hir_i64(tm.param_len) == args.len() && tm.ret_type == method.ret_type {
+                    return Ok(hir_u32(slot))
+                }
+                slot += 1
+            }
+            return Err("sg: missing dynamic trait method")
+        }
+    }
+    let idx = hir_u32(hir.trait_methods.len())
+    hir.trait_methods.push(method)
+    return Ok(idx)
+}
+
 fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader) -> Result[(ExprId, SgReader), String] {
     let (present, r0) = sg_read_u8(r)?; r = r0
     if present == 0 { return Ok((HIR_NONE, r)) }
@@ -982,6 +1014,7 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
         d0 = ce; d1 = hir.push_extra_vec(items); d2 = hir_u32(items.len()); d3 = sg_abs_local(dctx, rel_loc)
     } else if ekind == HIR_EXPR_CALL || ekind == HIR_EXPR_METHOD_CALL {
         let (ctag, r_tag) = sg_read_u8(r)?; r = r_tag
+        let args = DomainVec[u32].with_capacity(4); defer args.destroy()
         let mut btarg_ty: TypeId = HIR_NONE
         if ctag == 2 {
             let (bname, rb1) = sg_read_str(r)?
@@ -1020,8 +1053,8 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
             let (mname, rm1) = sg_read_str(r)?
             let (mret_k, rm2) = sg_read_str(rm1)?
             let (mno_s, rm3) = sg_read_u8(rm2)?; r = rm3
-            let tm_idx = hir_u32(hir.trait_methods.len())
-            hir.trait_methods.push(HirTraitMethodDef {
+            r = sg_decode_expr_list(hir, ctx, dctx, r, args)?
+            d3 = sg_trait_call_slot(hir, ekind, args, HirTraitMethodDef {
                 trait_id: HIR_NONE,
                 name_sym: hir.pool.intern_sym(mname),
                 param_start: 0,
@@ -1032,15 +1065,13 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
                 is_no_suspend: mno_s != 0,
                 effects_of_param_mask: 0,
                 span: zspan,
-            })
+            })?
             d0 = HIR_NONE
-            d3 = tm_idx
         } else {
             let (cfid, rc1) = sg_decode_callee_ref(hir, ctx, r)?; r = rc1
             d0 = cfid
         }
-        let args = DomainVec[u32].with_capacity(4); defer args.destroy()
-        r = sg_decode_expr_list(hir, ctx, dctx, r, args)?
+        if ctag != 3 { r = sg_decode_expr_list(hir, ctx, dctx, r, args)? }
         let arg_count = hir_u32(args.len())
         if (ctag == 4 || ctag == 5) && arg_count != hir.trait_methods.index_get(hir_i64(d3)).param_len {
             return Err("sg: std.mem call arity mismatch")
