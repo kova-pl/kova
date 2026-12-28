@@ -465,6 +465,10 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
             ctx.hir.pool.manager_impl(resolved, im.target_type_id) != im.def_id) {
             return Err("hir_to_cbpir: unverified manager vtable")
         }
+        let policy = ctx.hir.verified_mem_policy(trait_def.def_id)
+        if policy && resolved != trait_def.def_id {
+            return Err("hir_to_cbpir: unresolved policy vtable")
+        }
         let trait_def_name = "#" + hir_fmt_u32(trait_def.def_id)
         let mut trait_cb_tid = CBPIR_NONE
         if let Some(found_tr_tid) = ctx.trait_type_map.get(trait_def_name) {
@@ -543,6 +547,18 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                 return Err("hir_to_cbpir: missing method `" + tm_name + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
             }
             let mf = ctx.hir.funcs.index_get(hir_i64(m_hir_fid))
+            // The vtable is assembled from impl members, independently of
+            // HIR overload lookup. Require the same checked defining target.
+            if (policy || ctx.hir.manager_candidate(resolved)) &&
+               (tm.trait_id != resolved || mf.impl_id != im.def_id || mf.owner_type_id != im.target_type_id ||
+                mf.def_id != m_hir_fid || mf.ret_type != tm.ret_type ||
+                ctx.hir.find_trait_impl_method(resolved, im.target_type_id, tm_name) != m_hir_fid) {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: restricted call target mismatch at " + origin + "." +
+                    trait_name + "." + tm_name + " for " + impl_pkg + "." + concrete_name)
+            }
             if mf.param_len != tm.param_len {
                 seen_trait_methods.drop()
                 vt_slots.drop()
