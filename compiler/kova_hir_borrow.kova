@@ -2042,6 +2042,22 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
         return
     }
     if expr_is_slice_borrow_loan(hir, e) {
+        // A direct byte projection has the same evaluation window as a
+        // checked descriptor. Literal byte constants retain their existing
+        // local use rules, but may still never escape the frame.
+        if e.kind == HIR_EXPR_CALL && e.data2 == 1 && (e.flags & HIR_EFLAG_BUILTIN) != 0 &&
+           str_eq(hir.pool.sym_text(e.data3), "$prim.str_as_bytes") {
+            let src = hir.extra_u32.index_get(hir_i64(e.data1))
+            if src != HIR_NONE && hir_i64(src) < hir.exprs.len() {
+                let source = hir.exprs.index_get(hir_i64(src))
+                if source.kind == HIR_EXPR_CALL || source.kind == HIR_EXPR_METHOD_CALL ||
+                   source.kind == HIR_EXPR_INDIRECT_CALL || source.kind == HIR_EXPR_BINARY ||
+                   source.kind == HIR_EXPR_TEMPLATE {
+                    push_unique_local_b(out, UNBOUND_TEXT_OWNER)
+                    return
+                }
+            }
+        }
         // The compiler-created descriptor is temporary, its backing place
         // may not be. Follow the byte projection with the same escape check.
         if e.kind == HIR_EXPR_STRUCT_LIT && e.data2 == 1 {
@@ -5311,7 +5327,7 @@ fn expr_borrows_from_closure_local_or_param(hir: TypedHir, bs: BorrowState, expr
     let mut i: i64 = 0
     while i < owners.len() {
         let ow = owners.index_get(i)
-        if ow == BORROW_TEMP_OWNER || !bs_is_closure_captured(bs, ow) {
+        if ow == UNBOUND_TEXT_OWNER || ow == BORROW_TEMP_OWNER || !bs_is_closure_captured(bs, ow) {
             return true
         }
         i += 1
@@ -5747,7 +5763,7 @@ fn expr_is_short_view_for_call_arg(hir: TypedHir, bs: BorrowState, expr_id: Expr
     collect_expr_loan_owners(hir, bs, expr_id, true, true, owners, 0)
     for i in 0..owners.len() {
         let ow = owners.index_get(i)
-        if ow == BORROW_TEMP_OWNER { return true }
+        if ow == UNBOUND_TEXT_OWNER || ow == BORROW_TEMP_OWNER { return true }
         if hir_i64(ow) < hir.locals.len() {
             let oloc = hir.locals.index_get(hir_i64(ow))
             if !oloc.is_param || oloc.is_mut || hir_type_contains_mut_slice(hir, oloc.type_id) {

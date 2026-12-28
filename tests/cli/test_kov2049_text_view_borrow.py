@@ -275,6 +275,18 @@ fn main() {
 }
 """, "E0712")
 
+    def test_temporary_bytes(self):
+        source = """
+fn make() -> String { return "abc" }
+fn main() {
+    let bytes = make().bytes()
+    assert_eq(bytes.len(), 3)
+}
+"""
+        self.compile_case(source, "E0712")
+        self.compile_case(source.replace("let bytes = make().bytes()",
+                                         "let s = make()\n    let bytes = s.bytes()"))
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),
