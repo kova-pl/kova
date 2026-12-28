@@ -391,8 +391,8 @@ def apply_seed_key_adapters(destination):
     source = maps.read_text(encoding="utf-8")
     source, count = re.subn(r"@no_suspend scoped fn\(i64, i64, i64\)",
                             "@no_suspend fn(i64, i64, i64)", source)
-    if count != 2:
-        raise ValueError("expected two scoped sort callbacks in std.collections.map")
+    if count not in (0, 2) or source.count("@no_suspend fn(i64, i64, i64)") < 2:
+        raise ValueError("expected two @no_suspend fn(i64, i64, i64) sort callbacks in std.collections.map")
     maps.write_text(source, encoding="utf-8", newline="\n")
 
     # The seed dispatches the inherited eq method only with an explicit
