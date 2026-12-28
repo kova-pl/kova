@@ -667,6 +667,14 @@ set_tests_properties(kova_kov2012_goosedb_view PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 240)
 
+add_test(NAME kova_kov2013_goosedb_scan
+    COMMAND "${Python3_EXECUTABLE}" -B
+        tests/goosedb-view/test_scan.py)
+set_tests_properties(kova_kov2013_goosedb_scan PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov2025_dev_ci_release_matrix
     COMMAND "${Python3_EXECUTABLE}" -B
         tests/dev-ci-release/test_matrix.py)
