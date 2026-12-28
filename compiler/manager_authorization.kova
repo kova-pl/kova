@@ -1,0 +1,55 @@
+//! Closed operation set. No operation represents ambient memory, scheduling
+//! or thread privileges. Ordinary policy callbacks never enter this gate.
+package stage1.manager_authorization
+
+pub const MANAGER_PROVIDER: u32 = 1
+pub const MANAGER_RESET: u32 = 2
+pub const MANAGER_DESTROY: u32 = 3
+pub const MANAGER_FREE_SLOT: u32 = 4
+pub const MANAGER_BRIDGE_DESTROY: u32 = 5
+
+pub const MANAGER_ALLOWED: u32 = 0
+pub const MANAGER_UNVERIFIED: u32 = 1
+pub const MANAGER_OUT_OF_SCOPE: u32 = 2
+pub const MANAGER_WRONG_OPERATION: u32 = 3
+pub const MANAGER_ESCAPE: u32 = 4
+pub const MANAGER_NEEDS_UNSAFE: u32 = 5
+
+// Compiler-internal evidence, reconstructed from resolved definitions at each
+// use. Never deserialize an authorization decision from provider metadata.
+pub struct ManagerEvidence {
+    pub defining_package: String = "",
+    pub owner_package: String = "",
+    pub verified: bool = false,
+    pub owner: String = "",
+    pub entry: u32 = 0,
+    pub escapes: bool = false,
+    pub local_unsafe: bool = false,
+}
+
+pub fn manager_authorize(op: u32, evidence: ManagerEvidence) -> u32 {
+    if evidence.defining_package != "std.mem" || !evidence.verified { return MANAGER_UNVERIFIED }
+    if op != evidence.entry { return MANAGER_WRONG_OPERATION }
+    let owner = evidence.owner
+    if owner != "" && evidence.owner_package != "std.mem" { return MANAGER_OUT_OF_SCOPE }
+    let arena = owner == "QuotaArenaMgr" || owner == "BudgetArenaMgr"
+    let pool = owner == "PoolMgr" || owner == "GenPool64Mgr"
+    let provider = arena || pool || owner == "PolicyMgr"
+    let mut allowed = false
+    if op == MANAGER_PROVIDER {
+        allowed = provider
+    } else if op == MANAGER_RESET {
+        // Erased and bounded dispatch use the sealed trait slot.
+        allowed = provider || owner == "MemManager"
+    } else if op == MANAGER_DESTROY {
+        allowed = arena || pool
+    } else if op == MANAGER_FREE_SLOT {
+        allowed = owner == "PoolMgr"
+    } else if op == MANAGER_BRIDGE_DESTROY {
+        allowed = owner == ""
+    } else { return MANAGER_WRONG_OPERATION }
+    if !allowed { return MANAGER_OUT_OF_SCOPE }
+    if evidence.escapes { return MANAGER_ESCAPE }
+    if op != MANAGER_PROVIDER && !evidence.local_unsafe { return MANAGER_NEEDS_UNSAFE }
+    return MANAGER_ALLOWED
+}
