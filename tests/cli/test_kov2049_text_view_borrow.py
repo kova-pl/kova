@@ -199,6 +199,59 @@ fn main() {
 }
 """, "E0712")
 
+    def test_mut_output_escape(self):
+        bad = """
+pub fn leak(mut out: Result[TextView, TextSliceError]) {
+    let s = "abc"
+    out = s.slice(0..2)
+}
+"""
+        self.compile_case(bad + "fn main() {}", "E0712")
+        self.compile_case("""
+import std.collections.{Vec}
+fn leak(mut out: Vec[TextView]) {
+    let s = "abc"
+    if let Ok(v) = s.slice(0..2) { out.push(v) }
+}
+fn main() {}
+""", "E0712")
+        with (self.root / "src/parts/parts.kova").open("a") as parts:
+            parts.write(bad)
+        self.compile_case("""
+import parts.{leak}
+fn main() {
+    let s = "abc"
+    let mut out = s.slice(0..1)
+    leak(mut out)
+    assert(out.is_ok())
+}
+""", "E0712")
+
+    def test_output_sources(self):
+        helper = """
+pub fn save(mut out: Result[TextView, TextSliceError], v: TextView, unused: TextView) {
+    out = v.slice(0..2)
+}
+"""
+        with (self.root / "src/parts/parts.kova").open("a") as parts:
+            parts.write(helper)
+        for decl in (helper, "import parts.{save}"):
+            source = decl + """
+fn main() {
+    let mut s = "abc"
+    let mut other = "def"
+    let seed = "ghi"
+    let mut out = seed.slice(0..1)
+    let Ok(v) = s.slice(0..3) else { return }
+    let Ok(w) = other.slice(0..3) else { return }
+    save(mut out, v, w)
+    other = "replaced"
+    if let Ok(saved) = out { assert_eq(saved.len(), 2) }
+}
+"""
+            self.compile_case(source)
+            self.compile_case(source.replace('other = "replaced"', 's = "replaced"'), "E0712")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),

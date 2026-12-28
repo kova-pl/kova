@@ -1773,6 +1773,27 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return 0 }
     if depth > 12 { return -1 }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    // A call can retain inputs in any mutable argument. Union possible
+    // inputs into that local, including through forwarding wrappers and push.
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+        for oi in 0..hir_i64(e.data2) {
+            let dst = hir.extra_u32.index_get(hir_i64(e.data1) + oi)
+            if dst == HIR_NONE || hir_i64(dst) >= hir.exprs.len() { continue }
+            let de = hir.exprs.index_get(hir_i64(dst))
+            if (de.flags & HIR_EFLAG_MUT_ARG) == 0 && !(oi == 0 && call_receiver_is_mut_self(hir, e)) { continue }
+            let slot = hir_i64(peel_place_root_local(hir, dst)) - hir_i64(sources.body.local_start)
+            if slot < 0 || slot >= sources.local_masks.len() { continue }
+            for ai in 0..hir_i64(e.data2) {
+                if ai == oi { continue }
+                let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+                let mask = expr_param_source_mask_b(hir, sources, arg, depth + 1)
+                if mask < 0 { return -1 }
+                let mut lm = sources.local_masks
+                lm.index_set(slot, lm.index_get(slot) | mask)
+            }
+        }
+        return 0
+    }
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH {
         return block_param_source_mask_b(hir, sources, e.data0, true, depth + 1)
     }
@@ -1864,6 +1885,10 @@ fn fmt_nonneg_i64_b(v: i64) -> String {
 }
 
 fn fn_body_return_source_param_mask(hir: TypedHir, cfn: HirFunc, depth: i64) -> i64 {
+    return fn_body_source_mask(hir, cfn, depth, -1)
+}
+
+fn fn_body_source_mask(hir: TypedHir, cfn: HirFunc, depth: i64, output: i64) -> i64 {
     if depth > 2 || cfn.is_extern || cfn.body_id == HIR_NONE || hir_i64(cfn.body_id) >= hir.bodies.len() {
         return -1
     }
@@ -1886,7 +1911,13 @@ fn fn_body_return_source_param_mask(hir: TypedHir, cfn: HirFunc, depth: i64) -> 
         pi += 1
     }
     let sources = ReturnParamSources { body: body, local_masks: local_masks, call_depth: depth }
-    return block_param_source_mask_b(hir, sources, body.root_block, true, 0)
+    let result = block_param_source_mask_b(hir, sources, body.root_block, true, 0)
+    if output < 0 || result < 0 { return result }
+    if output >= p_len { return -1 }
+    let target = hir.params.index_get(hir_i64(cfn.param_start) + output).local_id
+    let slot = hir_i64(target) - hir_i64(body.local_start)
+    if slot < 0 || slot >= lcount { return -1 }
+    return local_masks.index_get(slot) ^ (1 << output)
 }
 
 // Compute exact parameter-index bitmask of arguments that can flow into a direct
@@ -1932,6 +1963,23 @@ fn callee_return_source_param_mask(hir: TypedHir, e: HirExpr, depth: i64) -> i64
         return -1
     }
     return fn_body_return_source_param_mask(hir, cfn, depth)
+}
+
+fn output_source_key(hir: TypedHir, f: HirFunc, output: i64) -> String {
+    return "$out_src_mask$" + fmt_nonneg_i64_b(output) + "$" + hir.pool.sym_text(f.link_sym)
+}
+
+fn output_source_mask(hir: TypedHir, e: HirExpr, output: i64) -> i64 {
+    if (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 ||
+       e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return -1 }
+    let f = hir.funcs.index_get(hir_i64(e.data0))
+    if f.body_id != HIR_NONE && !f.is_imported { return fn_body_source_mask(hir, f, 0, output) }
+    if f.link_sym != HIR_NONE {
+        if let Some(value) = hir.attributes.get(output_source_key(hir, f, output)) {
+            return parse_nonneg_i64_b(value)
+        }
+    }
+    return -1
 }
 
 fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, out: DomainVec[LocalId],
@@ -2597,7 +2645,12 @@ fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: 
     while ei < esc_owners.len() {
         let owner = esc_owners.index_get(ei)
         let origin = bs.slot(owner)
-        if owner == UNBOUND_TEXT_OWNER {
+        if target >= 0 && hir.locals.index_get(hir_i64(holder_lid)).is_param &&
+           hir.locals.index_get(hir_i64(holder_lid)).is_mut && owner != holder_lid &&
+           !local_borrow_can_escape_return(hir, bs, owner) {
+            hir.diags.error("E0712", hir.exprs.index_get(hir_i64(expr_id)).span,
+                "cannot write a local borrow to a mutable output parameter")
+        } else if owner == UNBOUND_TEXT_OWNER {
             hir.diags.error("E0712", hir.exprs.index_get(hir_i64(expr_id)).span,
                 "bind the temporary String before retaining its view")
         } else if bs.loop_depth > 0 && target >= 0 && origin >= 0 &&
@@ -6237,6 +6290,37 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 ci_k += 1
             }
         }
+        // Explicit mut outputs can retain views just like a container receiver.
+        // Unknown summaries conservatively include every view input.
+        if a_len >= 2 && (e.flags & HIR_EFLAG_BUILTIN) == 0 {
+            for oi in 0..a_len {
+                if oi == 0 && e.kind == HIR_EXPR_METHOD_CALL && mut_self { continue }
+                let dst = hir.extra_u32.index_get(a_start + oi)
+                if dst == HIR_NONE || hir_i64(dst) >= hir.exprs.len() { continue }
+                let de = hir.exprs.index_get(hir_i64(dst))
+                if (de.flags & HIR_EFLAG_MUT_ARG) == 0 || !hir_type_contains_borrowed_slice(hir, de.type_id, 0) { continue }
+                let target = extract_assign_root_local(hir, dst)
+                if bs.slot(target) < 0 { continue }
+                let mask = output_source_mask(hir, e, oi)
+                let owners = DomainVec[LocalId].with_capacity(4)
+                defer owners.destroy()
+                for ai in 0..a_len {
+                    if ai == oi || (mask >= 0 && ai < 62 && (mask & (1 << ai)) == 0) { continue }
+                    let arg = hir.extra_u32.index_get(a_start + ai)
+                    if arg == HIR_NONE || hir_i64(arg) >= hir.exprs.len() ||
+                       !hir_type_contains_borrowed_slice(hir, hir.exprs.index_get(hir_i64(arg)).type_id, 0) { continue }
+                    bs_record_escape_links_from_expr(hir, bs, target, arg)
+                    collect_expr_loan_owners(hir, bs, arg, false, true, owners, 0)
+                }
+                if owners.len() > 0 {
+                    collect_local_direct_owners(hir, bs, target, owners)
+                    let issued = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(target), defines: true, reads: false, invalidates: true,
+                    })
+                    bs_record_loans_for_holder_list(hir, bs, target, owners, issued, false)
+                }
+            }
+        }
         // Container mutation / callback writeback loan propagation (`out.push(view)` etc.).
         if e.kind == HIR_EXPR_METHOD_CALL && a_len >= 2 && (mut_self || builtin_mut_recv) &&
            !str_eq(callee_name, "read") && !str_eq(callee_name, "write") &&
@@ -7525,6 +7609,17 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
             let mask = fn_body_return_source_param_mask(hir, pf, 0)
             if mask >= 0 {
                 let _ = hir.attributes.insert("$ret_src_mask$" + hir.pool.sym_text(pf.link_sym), fmt_nonneg_i64_b(mask))
+            }
+        }
+        if pf.is_pub && !pf.is_imported && !pf.is_extern && pf.link_sym != HIR_NONE &&
+           pf.param_len >= 2 && pf.param_len <= 62 {
+            for oi in 0..hir_i64(pf.param_len) {
+                let param = hir.params.index_get(hir_i64(pf.param_start) + oi)
+                if !param.is_mut || param.is_self || !hir_type_contains_borrowed_slice(hir, param.type_id, 0) { continue }
+                let mask = fn_body_source_mask(hir, pf, 0, oi)
+                if mask >= 0 {
+                    let _ = hir.attributes.insert(output_source_key(hir, pf, oi), fmt_nonneg_i64_b(mask))
+                }
             }
         }
         pfi += 1
