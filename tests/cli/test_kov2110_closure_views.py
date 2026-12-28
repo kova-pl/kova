@@ -103,6 +103,13 @@ fn invoke(row: RowView, mut out: Box) {
     f(move || row.bytes.len(), mut out)
 }""", "E0712", "transfer closure", "from `row`")
 
+    def test_for_writeback(self):
+        self.check(HEADER + """fn save(cb: fn() -> i64, mut out: Box) {
+    for _ in 0..1 { out.cb = cb }
+}
+fn bad(row: RowView, mut out: Box) { save(move || row.bytes.len(), mut out) }
+""", "E0712", "transfer closure", "from `row`")
+
     def test_local_derived_return(self):
         self.check(HEADER + "fn bad() -> fn() -> i64 {\n" + LOCAL +
                    "let part = row.bytes[0..1]\nreturn move || part.len()\n}",
