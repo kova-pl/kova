@@ -1243,39 +1243,6 @@ fn qbuild_push_import_diag(diags: DomainVec[QbuildImportDiag], d: QbuildImportDi
     diags.push(d)
 }
 
-fn qbuild_owner(path: String, deps: DomainVec[LockedDependency]) -> Option[LockedDependency] {
-    let mut owner: Option[LockedDependency] = None
-    let mut longest: i64 = 0
-    for dep in deps {
-        if str_len(dep.root) > longest && qbuild_path_within(dep.root, path) {
-            owner = Some(dep)
-            longest = str_len(dep.root)
-        }
-    }
-    return owner
-}
-
-// Resolve a locked edge against its selected source only. A missing file
-// must not fall through to an unrelated checkout or another dependency.
-fn qbuild_locked_import(deps: DomainVec[LockedDependency], importer: String, imp: String,
-                        tests: bool, files: DomainVec[String]) -> Result[bool, String] {
-    let mut selected: Option[LockedDependency] = None
-    for dep in deps {
-        if dep.importer != importer || (dep.alias != imp && dep.package != imp) { continue }
-        if let Some(prev) = selected {
-            if prev.instance != dep.instance { return Err("ambiguous locked import `" + imp + "`") }
-        }
-        selected = Some(dep)
-    }
-    let Some(dep) = selected else { return Ok(false) }
-    for base in [scan_path_join(dep.root, "src"), dep.root] {
-        if scan_try_resolve_under_base_exact(base, dep.package, scan_dots_to_slashes(dep.package),
-                scan_pkg_leaf_name(dep.package), tests, files) ||
-           scan_collect_dir_kova_files(base, dep.package, tests, files) { return Ok(true) }
-    }
-    return Err("missing locked package `" + dep.package + "`")
-}
-
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
                          has_locked_deps: bool, locked_dep_roots: DomainVec[LockedDependency]) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
@@ -1347,12 +1314,12 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         q_head += 1
         let (fid, content) = qbuild_register_file_from_disk(db, cur_path)?
         let hdr = scan_package_imports_detailed(content)
-        let owner = qbuild_owner(cur_path, locked_dep_roots)
+        let owner = scan_owner(cur_path, locked_dep_roots)
         let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
         let declared = if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path }
         let pname = match owner {
             Some(dep) => "ki_" + dep.instance + "." + declared,
-            None => copy_string(declared),
+            None => scan_local_instance(roots, cur_path, declared),
         }
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
@@ -1431,7 +1398,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
             let same_package = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
-            let locked = !same_package && (qbuild_locked_import(locked_dep_roots, importer, imp, include_tests, resolved_files)?)
+            let locked = !same_package && (scan_locked_import(locked_dep_roots, importer, imp, include_tests, resolved_files)?)
             let resolved = same_package || locked || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
@@ -1635,16 +1602,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) { dep_pids.push(dep_pid) }
             }
         }
-        if bindings != "" || starts_with(dp.pkg_name, "ki_") {
-            let mut files = db.files
-            for fid in dp.file_ids {
-                let mut file = files.index_get(qdb_i64(fid))
-                file.resolved_package = dp.pkg_name
-                file.resolved_imports = bindings
-                file.content_hash = qdb_fnv_mix_str(file.content_hash, dp.pkg_name + "\n" + bindings)
-                files.index_set(qdb_i64(fid), file)
-            }
-        }
+        scan_bind_files(db, dp.file_ids, dp.pkg_name, bindings)
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(dp.pkg_name, dp.file_ids, dep_pids)
         dep_pids.destroy()

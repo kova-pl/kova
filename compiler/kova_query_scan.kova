@@ -3,6 +3,7 @@
 package kova_stage1
 
 import runtime_abi
+import host_project_build.{LockedDependency, host_load_locked_dependency_instances}
 import session_config.{compile_session_config_from_env}
 import kova_query_model
 import kova_query_graph
@@ -2808,6 +2809,66 @@ fn qscan_vec_str_or(items: Vec[String], idx: i64, fallback: String) -> String {
 }
 
 // return the entry package's `pkg_id`.
+pub fn scan_owner(path: String, deps: DomainVec[LockedDependency]) -> Option[LockedDependency] {
+    let mut owner: Option[LockedDependency] = None
+    let mut longest: i64 = 0
+    for dep in deps {
+        if str_len(dep.root) > longest && scan_starts_with(path, scan_normalize_path(dep.root) + "/") {
+            owner = Some(dep)
+            longest = str_len(dep.root)
+        }
+    }
+    return owner
+}
+
+// Resolve a locked edge against its selected source only. A missing file
+// must not fall through to an unrelated checkout or another dependency.
+pub fn scan_locked_import(deps: DomainVec[LockedDependency], importer: String, imp: String,
+                        tests: bool, files: DomainVec[String]) -> Result[bool, String] {
+    let mut selected: Option[LockedDependency] = None
+    for dep in deps {
+        if dep.importer != importer || (dep.alias != imp && dep.package != imp) { continue }
+        if let Some(prev) = selected {
+            if prev.instance != dep.instance { return Err("ambiguous locked import `" + imp + "`") }
+        }
+        selected = Some(dep)
+    }
+    let Some(dep) = selected else { return Ok(false) }
+    for base in [scan_path_join(dep.root, "src"), dep.root] {
+        if scan_try_resolve_under_base_exact(base, dep.package, scan_dots_to_slashes(dep.package),
+                scan_pkg_leaf_name(dep.package), tests, files) ||
+           scan_collect_dir_kova_files(base, dep.package, tests, files) { return Ok(true) }
+    }
+    return Err("missing locked package `" + dep.package + "`")
+}
+
+// A local short package name under two different module directories
+// denotes two origins. Never bake the absolute checkout path into the key.
+pub fn scan_local_instance(roots: QuerySearchRoots, path: String, declared: String) -> String {
+    let base = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
+    let dir = scan_path_dirname(path)
+    if base != "" && dir != roots.entry_dir && scan_starts_with(dir, base + "/") &&
+       declared == scan_pkg_leaf_name(declared) && declared != path && declared != "kova_stage1" &&
+       (roots.compiler_dir == "" || !scan_starts_with(path, roots.compiler_dir + "/")) {
+        let rel = str_slice(dir, str_len(base) + 1, str_len(dir))
+        return "ki_" + query_hash_blake3_hex("kova.local.v1\n" + rel + "\n" + declared) + "." + declared
+    }
+    return copy_string(declared)
+}
+
+pub fn scan_bind_files(db: QueryDb, fids: DomainVec[u32], pkg: String, bindings: String) -> void {
+    if bindings != "" || scan_starts_with(pkg, "ki_") {
+        let mut files = db.files
+        for fid in fids {
+            let mut file = files.index_get(qdb_i64(fid))
+            file.resolved_package = pkg
+            file.resolved_imports = bindings
+            file.content_hash = qdb_fnv_mix_str(file.content_hash, pkg + "\n" + bindings)
+            files.index_set(qdb_i64(fid), file)
+        }
+    }
+}
+
 pub fn scan_load_package_graph_into_db(
     db: QueryDb,
     target_input: String,
@@ -2822,6 +2883,11 @@ pub fn scan_load_package_graph_into_db(
         return Err("cannot locate entry .kova file for '" + target + "'")
     }
     let include_tests = scan_ends_with(entry_abs, "_test.kova")
+    let (_, locked_deps) = host_load_locked_dependency_instances(roots.project_root) catch err {
+        roots.destroy()
+        return Err(err)
+    }
+    defer locked_deps.destroy()
     let std_prune_enabled = !str_eq(roots.std_dir, "")
     let std_demand = StdDemandState.new(roots.std_dir, include_tests)
 
@@ -2852,7 +2918,13 @@ pub fn scan_load_package_graph_into_db(
         }
         let fid = db.register_file(cur_path, content, 0, -1)
         let hdr = scan_package_imports_detailed(content)
-        let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if q_head == 1 { "main" } else { cur_path })
+        let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if q_head == 1 { "main" } else { cur_path })
+        let owner = scan_owner(cur_path, locked_deps)
+        let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
+        let pname = match owner {
+            Some(dep) => "ki_" + dep.instance + "." + declared,
+            None => scan_local_instance(roots, cur_path, declared),
+        }
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
 
@@ -2880,7 +2952,7 @@ pub fn scan_load_package_graph_into_db(
                 if !scanned_pkg_dirs.contains(dir_key) {
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
                     let sibs = DomainVec[String].with_capacity(8)
-                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    scan_collect_pkg_siblings(cur_path, declared, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
                         let spath = scan_normalize_path(sibs.index_get(si))
@@ -2920,8 +2992,15 @@ pub fn scan_load_package_graph_into_db(
             let imp_key = copy_string(pname + "\n" + imp)
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
-            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
-            let resolved = same_pkg || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
+            let locked = if same_pkg { false } else { scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
+                resolved_files.destroy()
+                hdr.destroy()
+                std_demand.destroy()
+                roots.destroy()
+                return Err(err)
+            } }
+            let resolved = same_pkg || locked || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
@@ -3041,6 +3120,7 @@ pub fn scan_load_package_graph_into_db(
         }
         qscan_sort_u32_vec(fids)
         let dep_pids = DomainVec[u32].with_capacity(8)
+        let mut bindings = ""
         let mut ki: i64 = 0
         while ki < pkg_imp_owners.len() {
             if pkg_imp_owners.get_or(ki, -1) == pi {
@@ -3050,6 +3130,9 @@ pub fn scan_load_package_graph_into_db(
                 if let Some(fpath) = scan_qload_get_str(import_file_map, imp_key) {
                     if let Some(target_pname) = scan_qload_get_str(file_pkg_map, fpath) {
                         dep_opt = db.pkg_by_name.get(target_pname)
+                        if scan_starts_with(target_pname, "ki_") {
+                            bindings = bindings + imp + "=" + target_pname + "\n"
+                        }
                     }
                 }
                 if dep_opt.is_none() {
@@ -3063,6 +3146,7 @@ pub fn scan_load_package_graph_into_db(
             }
             ki += 1
         }
+        scan_bind_files(db, fids, pname, bindings)
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
         fids.destroy()
@@ -3104,6 +3188,11 @@ pub fn scan_load_workspace_packages_into_db(
         edi += 1
     }
     let include_tests = false
+    let (_, locked_deps) = host_load_locked_dependency_instances(roots.project_root) catch err {
+        roots.destroy()
+        return Err(err)
+    }
+    defer locked_deps.destroy()
     let std_prune_enabled = !str_eq(roots.std_dir, "")
     let std_demand = StdDemandState.new(roots.std_dir, include_tests)
 
@@ -3144,7 +3233,13 @@ pub fn scan_load_workspace_packages_into_db(
         }
         let fid = db.register_file(cur_path, content, 0, -1)
         let hdr = scan_package_imports_detailed(content)
-        let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if entry_set.contains(cur_path) { "main" } else { cur_path })
+        let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if entry_set.contains(cur_path) { "main" } else { cur_path })
+        let owner = scan_owner(cur_path, locked_deps)
+        let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
+        let pname = match owner {
+            Some(dep) => "ki_" + dep.instance + "." + declared,
+            None => scan_local_instance(roots, cur_path, declared),
+        }
         if entry_set.contains(cur_path) {
             let _ = workspace_pkgs.insert(pname, true)
         }
@@ -3170,7 +3265,7 @@ pub fn scan_load_workspace_packages_into_db(
                 if !scanned_pkg_dirs.contains(dir_key) {
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
                     let sibs = DomainVec[String].with_capacity(8)
-                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    scan_collect_pkg_siblings(cur_path, declared, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
                         let spath = scan_normalize_path(sibs.index_get(si))
@@ -3210,8 +3305,15 @@ pub fn scan_load_workspace_packages_into_db(
             let imp_key = copy_string(pname + "\n" + imp)
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
-            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
-            let resolved = same_pkg || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
+            let locked = if same_pkg { false } else { scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
+                resolved_files.destroy()
+                hdr.destroy()
+                std_demand.destroy()
+                roots.destroy()
+                return Err(err)
+            } }
+            let resolved = same_pkg || locked || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
@@ -3332,6 +3434,7 @@ pub fn scan_load_workspace_packages_into_db(
         }
         qscan_sort_u32_vec(fids)
         let dep_pids = DomainVec[u32].with_capacity(8)
+        let mut bindings = ""
         let mut ki: i64 = 0
         while ki < pkg_imp_owners.len() {
             if pkg_imp_owners.get_or(ki, -1) == pi {
@@ -3341,6 +3444,9 @@ pub fn scan_load_workspace_packages_into_db(
                 if let Some(fpath) = scan_qload_get_str(import_file_map, imp_key) {
                     if let Some(target_pname) = scan_qload_get_str(file_pkg_map, fpath) {
                         dep_opt = db.pkg_by_name.get(target_pname)
+                        if scan_starts_with(target_pname, "ki_") {
+                            bindings = bindings + imp + "=" + target_pname + "\n"
+                        }
                     }
                 }
                 if dep_opt.is_none() {
@@ -3354,6 +3460,7 @@ pub fn scan_load_workspace_packages_into_db(
             }
             ki += 1
         }
+        scan_bind_files(db, fids, pname, bindings)
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
         if workspace_pkgs.contains(pname) {

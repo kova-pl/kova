@@ -85,3 +85,18 @@ def test_private_representation(tmp_path, declaration):
     cli(tmp_path, "check", source.name)
     source.write_text(opaque + declaration + "\n")
     assert "E0986" in cli(tmp_path, "check", source.name, ok=False)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_distinct_origins(tmp_path, reverse):
+    for name, group in [("left", "origin_a"), ("right", EXPECTED["distinct_origin"])]:
+        (tmp_path / name).mkdir()
+        stage(tmp_path / name, group)
+    imports = ["import left.identity as a", "import right.identity as b"]
+    header = "package app\n" + "\n".join(imports[::-1] if reverse else imports)
+    src = tmp_path / "main.kova"
+    for expr, ok in [("a.read(a.make()) + b.read(b.make())", True),
+                     ("a.read(b.make())", False), ("b.read(a.make())", False),
+                     ("read(a.make())", False)]:
+        src.write_text(header + f"\nfn main() -> i64 {{ return {expr} }}\n")
+        cli(tmp_path, "check", "--format=json", src.name, ok=ok)

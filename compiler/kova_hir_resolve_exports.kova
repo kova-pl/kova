@@ -2392,7 +2392,21 @@ pub fn collect_type_params_into_map(arena: AstArena, hir: TypedHir, tparams_node
 
 // ── Hydrate Cross-Package `PkgExports` ────────────────────────────────────────
 
+fn hir_note_instance(owners: DomainMap[String, String], pkg: String) -> void {
+    let short = hir_last_dot_segment(pkg)
+    if let Some(other) = owners.get(short) {
+        if other != pkg && (str_starts_with(other, "ki_") || str_starts_with(pkg, "ki_")) {
+            let _ = owners.insert(short, "")
+        }
+    } else { let _ = owners.insert(short, pkg) }
+}
+
 pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
+    // A short spelling cannot select between distinct package instances.
+    let owners = DomainMap[String, String].with_capacity(16)
+    defer owners.destroy()
+    for t in imports.types { hir_note_instance(owners, t.pkg_name) }
+    for f in imports.funcs { hir_note_instance(owners, f.pkg_name) }
     // Pass A: Register imported types first so fields/funcs can refer to them
     let imported_def_ids = DomainVec[u32].with_capacity(imports.types.len() + 1)
     defer imported_def_ids.destroy()
@@ -2438,7 +2452,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let _ = ctx.alias_by_name.remove(qname)
             let _ = last_nom_idx.insert(qname, i)
         }
-        if is_pub_t {
+        if is_pub_t && (owners.get(hir_last_dot_segment(et.pkg_name)) ?? "") != "" {
             let _old1 = ctx.type_by_name.insert(et.name, def_id)
             let _ = ctx.alias_by_name.remove(et.name)
             let _ = last_nom_idx.insert(et.name, i)
@@ -2472,7 +2486,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         let _ = ctx.type_by_name.remove(qname)
                     }
                 }
-                if is_pub_a {
+                if is_pub_a && (owners.get(hir_last_dot_segment(et.pkg_name)) ?? "") != "" {
                     let nom_idx = last_nom_idx.get(et.name) ?? -1
                     if i > nom_idx {
                         let _oa1 = ctx.alias_by_name.insert(et.name, aty)
@@ -2981,11 +2995,12 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             bound_i += 1
         }
         if str_eq(ef.owner_type, "") {
-            let _old = ctx.func_by_name.insert(ef.name, def_id)
+            let unique = (owners.get(hir_last_dot_segment(ef.pkg_name)) ?? "") != ""
+            if unique { let _old = ctx.func_by_name.insert(ef.name, def_id) }
             if !str_eq(ef.pkg_name, "") {
                 let _old2 = ctx.func_by_name.insert(ef.pkg_name + "." + ef.name, def_id)
                 let short_pkg = hir_last_dot_segment(ef.pkg_name)
-                if !str_eq(short_pkg, ef.pkg_name) {
+                if unique && !str_eq(short_pkg, ef.pkg_name) {
                     let _old3 = ctx.func_by_name.insert(short_pkg + "." + ef.name, def_id)
                 }
             }
