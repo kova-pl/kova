@@ -1403,7 +1403,7 @@ add_test(NAME kova_kov2037_std_counts
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2037_std_counts.py)
 set_tests_properties(kova_kov2037_std_counts PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
     TIMEOUT 180)
 
 add_test(NAME kova_kov1896_closure_capture_escape
@@ -1692,6 +1692,7 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov2037_std_counts
         kova_stage1_boundary_audit
         kova_http_outbound
         kova_m22_zero_kir_build
