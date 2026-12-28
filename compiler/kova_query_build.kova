@@ -3056,6 +3056,12 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     return result
 }
 
+fn qbuild_loan_site(kind: String, file: String, span: AstSpan) -> String {
+    return "{\"kind\":" + bmeta_quote(kind) + ",\"file\":" + bmeta_quote(file) +
+        ",\"line\":" + fmt_u64(builtin.to[u64](span.line)) +
+        ",\"col\":" + fmt_u64(builtin.to[u64](span.col)) + "}"
+}
+
 fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
@@ -3076,13 +3082,20 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
             } else { input }
             let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
             let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
+            let mut related = ""
+            if let Some(created) = d.loan_created {
+                if let Some(reused) = d.loan_reused {
+                    related = ",\"related\":[" + qbuild_loan_site("created", dfile, created) + "," +
+                        qbuild_loan_site("invalidated", dfile, d.span) + "," + qbuild_loan_site("reused", dfile, reused) + "]"
+                }
+            }
             let dhint = diagnostic_recipe_hint(d.code)
             buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
                 ",\"file\":" + bmeta_quote(dfile) +
                 ",\"line\":" + fmt_u64(builtin.bitcast[u64](dline)) +
                 ",\"col\":" + fmt_u64(builtin.bitcast[u64](dcol)) +
                 ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
-                ",\"message\":" + bmeta_quote(d.msg) +
+                ",\"message\":" + bmeta_quote(d.msg) + related +
                 (if dhint != "" { ",\"hint\":" + bmeta_quote(dhint) } else { "" }) + "}")
         }
     }
@@ -3988,7 +4001,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     host_set_build_timing_metric(timings, 13, if !no_cache && rep.recomputed_pkgs > 0 && rep.green_skipped_pkgs > 0 { 1 } else { 0 })
     host_set_build_timing_metric(timings, 14, rep.total_pkgs)
     host_set_build_timing_metric(timings, 15, if no_cache { 1 } else { 0 })
-    let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
+    let check_json = plan.command == "check" && (driver_option(plan, "--format") == Some("json") || driver_has_option(plan, "--json"))
     if rep.total_errors > 0 {
         if driver_has_option(plan, "--emit-sema-json") { qbuild_sema_json(db, graph, input); return 1 }
         if check_json { qbuild_check_json(db, rep, input); return 1 }

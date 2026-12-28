@@ -672,6 +672,12 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
     }
 }
 
+fn loan_site(mut span: AstSpan, event: HirLifetimeEvent) -> AstSpan {
+    span.line = event.line
+    span.col = event.col
+    return span
+}
+
 fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     if bs.cfg_loans.len() == 0 && bs.cfg_mut_loans.len() == 0 &&
        (bs.entry_mut_view_params.len() == 0 || bs.suspend_blocks.len() == 0) { return }
@@ -684,6 +690,19 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
         // A completed analysis has no conflict. Omitted negative defaults
         // can read as zero across packages, which is the synthetic entry.
         if !lt_res.complete && lt_res.conflict > 0 {
+            if lt_res.issued >= 0 && lt_res.witness >= 0 {
+                let created = loan_site(span, bs.cfg_events.index_get(lt_res.issued))
+                let changed = loan_site(span, bs.cfg_events.index_get(lt_res.conflict))
+                let reused = loan_site(span, bs.cfg_events.index_get(lt_res.witness))
+                if created.line > 0 && changed.line > 0 && reused.line > 0 {
+                    hir.diags.items.push(HirDiag {
+                        code: "E0712", severity: HIR_DIAG_ERROR, span: changed,
+                        msg: "cannot move or modify an owner while its slice is borrowed",
+                        loan_created: Some(created), loan_reused: Some(reused),
+                    })
+                    return
+                }
+            }
             conflict = true
         }
     }
@@ -2714,7 +2733,11 @@ fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32,
                 bs.set_own(p_lid, OWN_ALIVE)
                 let mut ld = bs.decl_loop_depth
                 ld.index_set(psl, bs.loop_depth)
+                let site = if scrut_e != HIR_NONE && hir_i64(scrut_e) < hir.exprs.len() {
+                    hir.exprs.index_get(hir_i64(scrut_e)).span
+                } else { hir.locals.index_get(hir_i64(p_lid)).span }
                 let db = bs.emit_cfg_event(HirLifetimeEvent {
+                    line: site.line, col: site.col,
                     binding: hir_i64(p_lid),
                     defines: true,
                     reads: false,
@@ -4950,6 +4973,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     // Record CFG read/invalidation event for lifetime_flow!
     if is_mut_invalidation || is_consuming_use {
         let _b = bs.emit_cfg_event(HirLifetimeEvent {
+            line: span.line, col: span.col,
             binding: hir_i64(lid),
             defines: false,
             reads: false,
@@ -4957,6 +4981,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         })
     } else {
         let _b = bs.emit_cfg_event(HirLifetimeEvent {
+            line: span.line, col: span.col,
             binding: hir_i64(lid),
             defines: false,
             reads: true,
@@ -5830,6 +5855,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         }
                     }
                     let _ = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: e.span.line, col: e.span.col,
                         binding: hir_i64(base.data0), defines: false, reads: !is_field_move,
                         invalidates: is_field_move,
                     })
@@ -5853,6 +5879,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let base_root = extract_assign_root_local(hir, e.data0)
                 if base_root != HIR_NONE && bs.slot(base_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: e.span.line, col: e.span.col,
                         binding: hir_i64(base_root),
                         defines: false,
                         reads: false,
@@ -6031,6 +6058,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         bs = borrow_check_expr(hir, bs, root_e, false)
         if is_mut_op && root_row.kind == HIR_EXPR_LOCAL {
             let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                line: e.span.line, col: e.span.col,
                 binding: hir_i64(root_row.data0),
                 defines: false,
                 reads: false,
@@ -6157,6 +6185,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: e.span.line, col: e.span.col,
                         binding: hir_i64(arg_root),
                         defines: false,
                         reads: false,
@@ -6248,6 +6277,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         }
                         if has_ext {
                             let cblk = bs.emit_cfg_event(HirLifetimeEvent {
+                                line: e.span.line, col: e.span.col,
                                 binding: hir_i64(recv_root),
                                 defines: true,
                                 reads: false,
@@ -6326,6 +6356,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: e.span.line, col: e.span.col,
                         binding: hir_i64(arg_root),
                         defines: false,
                         reads: false,
@@ -6879,6 +6910,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if init_row.kind == HIR_EXPR_LOCAL && hir_type_contains_mut_slice(hir, init_row.type_id) &&
                    bs.slot(init_row.data0) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: st.span.line, col: st.span.col,
                         binding: hir_i64(init_row.data0),
                         defines: false,
                         reads: false,
@@ -6937,7 +6969,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     declared.push(blid)
                     bs.active_locals.push(blid)
                     let loc = hir.locals.index_get(hir_i64(blid))
+                    let site = if src_e != HIR_NONE && hir_i64(src_e) < hir.exprs.len() {
+                        hir.exprs.index_get(hir_i64(src_e)).span
+                    } else { st.span }
                     let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: site.line, col: site.col,
                         binding: hir_i64(blid),
                         defines: true,
                         reads: false,
@@ -7030,6 +7066,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if rhs.kind == HIR_EXPR_LOCAL && hir_type_contains_mut_slice(hir, rhs.type_id) &&
                    rhs.data0 != lid && bs.slot(rhs.data0) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: st.span.line, col: st.span.col,
                         binding: hir_i64(rhs.data0),
                         defines: false,
                         reads: false,
@@ -7037,6 +7074,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     })
                 }
                 let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
+                    line: st.span.line, col: st.span.col,
                     binding: hir_i64(lid),
                     defines: true,
                     reads: false,
@@ -7104,6 +7142,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         bs_record_escape_links_from_expr(hir, bs, lhs_root, rhs_e)
                     }
                     let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: st.span.line, col: st.span.col,
                         binding: hir_i64(lhs_root),
                         defines: has_new_owners,
                         reads: false,
@@ -7223,6 +7262,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     let mut ld = bs.decl_loop_depth
                     ld.index_set(bsl, bs.loop_depth)
                     let db = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: st.span.line, col: st.span.col,
                         binding: hir_i64(st.data3),
                         defines: true,
                         reads: false,
@@ -7416,6 +7456,7 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
                 }
                 if !pm.is_move && hir_type_contains_mut_slice(hir, loc.type_id) {
                     let pblk = bs.emit_cfg_event(HirLifetimeEvent {
+                        line: f.span.line, col: f.span.col,
                         binding: hir_i64(pm.local_id),
                         defines: true,
                         reads: false,
