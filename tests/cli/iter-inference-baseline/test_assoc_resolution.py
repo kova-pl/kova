@@ -123,3 +123,15 @@ fn main() { assert(accepts(Key { n: 1 })) }
 """
         self.check(source)
         self.check(source.replace('T: Convert[i64]', 'T: Convert[bool]'), 'E0210')
+
+    def test_defer_nested_argument_until_later_input(self):
+        source = """
+trait Lookup[A] { type Output }
+struct Box[X] { value: X }
+struct Key { n: i64 }
+impl[X] Lookup[Box[X]] for Key { type Output = X }
+fn lookup[T, U, K: Lookup[Box[T], Output = U]](key: K, value: T) -> bool { return true }
+fn main() { assert(lookup(Key { n: 1 }, true)) }
+"""
+        self.check(source)
+        self.check(source.replace('assert(lookup(', 'assert(lookup[bool, i64, Key]('), 'E0202')

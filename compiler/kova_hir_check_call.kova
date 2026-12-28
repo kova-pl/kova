@@ -2666,6 +2666,39 @@ fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actu
     return true
 }
 
+// Walk the callee's pattern before substitution. A populated slot may
+// itself be a caller parameter whose index has no meaning in this scope.
+fn assoc_arg_pending(hir: TypedHir, raw: TypeId, slots: DomainVec[u32]) -> bool {
+    if hir.pool.is_error_or_unknown(raw) { return true }
+    let r = hir.pool.type_row(raw)
+    let k = r.kind
+    if k == HIR_TY_PARAM {
+        let name = hir.pool.sym_text(r.name_sym)
+        if str_starts_with(name, "$const$") || str_starts_with(name, "$cexpr$") { return false }
+        let idx = hir_i64(r.first)
+        return idx >= slots.len() || hir.pool.is_error_or_unknown(slots.index_get(idx))
+    }
+    if k == HIR_TY_ARRAY && (r.second & 3221225472) == 2147483648 {
+        let idx = hir_i64(r.second & 2147483647)
+        if idx >= slots.len() || hir.pool.is_error_or_unknown(slots.index_get(idx)) { return true }
+    }
+    if k == HIR_TY_OPT || k == HIR_TY_SLICE || k == HIR_TY_SLICE_MUT || k == HIR_TY_ARRAY ||
+       k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF || k == HIR_TY_MAYBE_UNINIT {
+        return assoc_arg_pending(hir, r.first, slots)
+    }
+    if k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ {
+        return assoc_arg_pending(hir, r.first, slots) || assoc_arg_pending(hir, r.second, slots)
+    }
+    let callable = k == HIR_TY_FNPTR || k == HIR_TY_CLOSURE
+    if callable && assoc_arg_pending(hir, r.first, slots) { return true }
+    if callable || k == HIR_TY_STRUCT || k == HIR_TY_ENUM || k == HIR_TY_TUPLE || k == HIR_TY_ERRUNION {
+        for i in 0..hir_i64(r.extra_len) {
+            if assoc_arg_pending(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), slots) { return true }
+        }
+    }
+    return false
+}
+
 // Return the number of applicable declarations, -1 for deferred inputs,
 // -2 for invalid evidence. Equal outputs never collapse distinct impls.
 fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
@@ -2677,10 +2710,7 @@ fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ac
     defer args.destroy()
     for k in 0..hir_i64(b.trait_arg_len) {
         let raw = hir.extra_u32.index_get(hir_i64(b.trait_arg_start) + k)
-        let row = hir.pool.type_row(raw)
-        if row.kind == HIR_TY_PARAM && (hir_i64(row.first) >= targs.len() || hir.pool.is_error_or_unknown(targs.index_get(hir_i64(row.first)))) {
-            return (-1, HIR_NONE)
-        }
+        if assoc_arg_pending(hir, raw, targs) { return (-1, HIR_NONE) }
         let arg = hir_subst_type_list(hir, raw, targs)
         if hir.pool.is_error_or_unknown(arg) { return (-1, HIR_NONE) }
         args.push(arg)
