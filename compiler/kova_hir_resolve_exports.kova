@@ -4,6 +4,7 @@
 package kova_stage1
 
 import runtime_abi
+import std.text.{contains}
 import kinds
 import kova_syntax_arena
 import kova_hir_pool
@@ -2331,6 +2332,9 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         if tr_id == HIR_NONE && hir_last_dot_segment(lookup_t) != "MemManager" {
             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup_t)) ?? HIR_NONE
         }
+        if hir.verified_mem_policy(tr_id) {
+            return hir.pool.intern_dyn("std.mem.MemPolicy", tr_id)
+        }
         if hir_last_dot_segment(lookup_t) == "MemManager" {
             let origin = hir.trait_origin(tr_id)
             if origin == "" { hir.diags.error("E0223", node.span, "unresolved dynamic manager trait") }
@@ -2642,7 +2646,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     // so a dyn field never binds to a later same-name import.
     for ti in 0..imports.traits.len() {
         let tr = imports.traits.index_get(ti)
-        if tr.name == "MemManager" && tr.pkg_name != "" {
+        if (tr.name == "MemManager" || tr.name == "MemPolicy") && tr.pkg_name != "" {
             let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, hir_u32(hir.traits.len() + ti))
         }
     }
@@ -3274,7 +3278,13 @@ fn hir_type_needs_drop_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
     if kind == HIR_TY_INFER || kind == HIR_TY_UNKNOWN || kind == HIR_TY_ERROR || kind == HIR_TY_INVALID {
         return true
     }
-    if kind == HIR_TY_DYN { return true }
+    if kind == HIR_TY_DYN {
+        // These two verified interfaces borrow their targets. Keep ordinary
+        // dyn values conservative and let aggregates recurse through all fields.
+        if !hir.pool.manager_accepts(row.def_id, tid) && !hir.verified_mem_policy(row.def_id) { return true }
+        let tr = hir.traits.index_get(hir_i64(row.def_id))
+        return !contains("," + tr.parents + ",", ",NoDrop,")
+    }
     if kind == HIR_TY_MAYBE_UNINIT { return false }
     if kind == HIR_TY_OPT || kind == HIR_TY_ARRAY {
         return hir_type_needs_drop_depth(hir, fn_id, row.first, depth + 1, visited)
