@@ -151,14 +151,45 @@ pub fn bmeta_query_effects_of_mask(facts: BmetaSemanticFacts, identity: StableIt
     return Some(item.effects_of_mask)
 }
 
-pub fn bmeta_query_projection_summary(facts: BmetaSemanticFacts, identity: StableItemIdentity,
-                                      expected_target: String) -> Option[HirItemProjectionSummary] {
-    let item = facts.find_item(identity) ?? { return None }
+// v5 exposes one origin for a returned view. A closure or lazy adapter
+// cannot erase an additional source, or weaken a captured generation window.
+fn checked_environment_projection(facts: BmetaSemanticFacts, item: BmetaFactItem,
+                                  expected_target: String) -> HirItemProjectionSummary {
     let mut summary = item.projection
     if expected_target == "" || facts.target != expected_target {
         summary.unknown_flags = summary.unknown_flags | FACT_UNK_TARGET_MISMATCH
     }
-    return Some(summary)
+    if !summary.captures_known {
+        summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+        return summary
+    }
+    for i in 0..item.capture_count {
+        let caps = facts.captures ?? {
+            summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+            return summary
+        }
+        let cap = caps.index_get(item.first_capture + i)
+        if !cap.field_known || cap.call_perm == FACT_CALL_PERM_UNKNOWN ||
+           cap.release_owner == FACT_RELEASE_OWNER_UNKNOWN {
+            summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+        }
+        if cap.origin_kind == FACT_RET_ORIGIN_INDEPENDENT_OWNED { continue }
+        let source = cap.source_param ?? { -1 }
+        let inv = cap.invalidation_mask ?? { 0 }
+        if source < 0 || source != (summary.return_source_param ?? { -1 }) ||
+           cap.origin_kind != summary.return_origin_kind || inv <= 0 {
+            summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+            continue
+        }
+        summary.return_invalidation_mask = Some((summary.return_invalidation_mask ?? { 0 }) | inv)
+    }
+    return summary
+}
+
+pub fn bmeta_query_projection_summary(facts: BmetaSemanticFacts, identity: StableItemIdentity,
+                                      expected_target: String) -> Option[HirItemProjectionSummary] {
+    let item = facts.find_item(identity) ?? { return None }
+    return Some(checked_environment_projection(facts, item, expected_target))
 }
 
 pub fn bmeta_query_param_role(facts: BmetaSemanticFacts, identity: StableItemIdentity,
@@ -200,14 +231,12 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
         }
     }
     let target_ok = expected_target != "" && facts.target == expected_target
-    let mut proj = item.projection
-    if !target_ok {
-        proj.unknown_flags = proj.unknown_flags | FACT_UNK_TARGET_MISMATCH
-    }
+    let proj = checked_environment_projection(facts, item, expected_target)
     let ret_val = facts.values.index_get(item.first_value)
     let independent = fact_projection_allows_independent_owned(proj)
     let copyable = fact_projection_allows_copy(ret_val)
     let blocking_unknown = FACT_UNK_PROJECTION | FACT_UNK_OLD_FORMAT_V4 |
+        FACT_UNK_CAPTURE_ENV | FACT_UNK_INVALIDATION | FACT_UNK_TARGET_MISMATCH |
         FACT_UNK_PRECONDITION | FACT_UNK_INDIRECT_OR_DYN | FACT_UNK_RECURSIVE_OR_GENERIC
     let has_blocking_unknown = (proj.unknown_flags & blocking_unknown) != 0
     let mut check = HirCrossPkgCallCheck {
@@ -237,6 +266,10 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
     }
     if (proj.unknown_flags & FACT_UNK_RECURSIVE_OR_GENERIC) != 0 {
         check.reason = "recursive or unconstrained generic projection is conservative Unknown"
+        return check
+    }
+    if (proj.unknown_flags & (FACT_UNK_CAPTURE_ENV | FACT_UNK_INVALIDATION | FACT_UNK_TARGET_MISMATCH)) != 0 {
+        check.reason = "missing or stale capture source or invalidation window; cannot use escaping environment"
         return check
     }
     if has_blocking_unknown {
