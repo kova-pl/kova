@@ -2979,6 +2979,11 @@ fn bs_record_loop_continue(bs: BorrowState) -> void {
     stack.index_set(top, ctx)
 }
 
+fn is_exclusive_callable(hir: TypedHir, tid: TypeId) -> bool {
+    return tid != HIR_NONE && hir.pool.is_callable(tid) &&
+        (hir.pool.type_row(tid).tag_bits & HIR_FN_KIND_MUT_FN) != 0
+}
+
 fn is_once_fn_type(hir: TypedHir, tid: TypeId) -> bool {
     if tid == HIR_NONE { return false }
     let tr = hir.pool.type_row(tid)
@@ -5024,8 +5029,9 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     }
     let is_once = is_once_fn_local(hir, lid)
 
+    let linear = loc.is_unique || is_exclusive_callable(hir, loc.type_id)
     let bkind = bs.borrowed_param_kind.index_get(s)
-    if is_consuming_use && loc.is_unique && bkind != BORROW_PARAM_NONE {
+    if is_consuming_use && linear && bkind != BORROW_PARAM_NONE {
         let pname = hir.pool.sym_text(loc.name_sym)
         if bkind == BORROW_PARAM_MUT_SELF {
             hir.diags.error("E0713", span,
@@ -5039,7 +5045,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         }
     }
 
-    if is_consuming_use && loc.is_unique && bs.is_borrowed_pat(lid) {
+    if is_consuming_use && linear && bs.is_borrowed_pat(lid) {
         hir.diags.error("E0713", span,
             "cannot move borrowed match binding `" + hir.pool.sym_text(loc.name_sym) +
             "` out of borrowed scrutinee")
@@ -5078,7 +5084,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         })
     }
 
-    if is_consuming_use && (loc.is_unique || is_unknown_copy || is_once) {
+    if is_consuming_use && (linear || is_unknown_copy || is_once) {
         bs.set_own(lid, OWN_MOVED)
     }
     return bs
@@ -6372,7 +6378,8 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 }
             }
             if cap.by_move {
-                bs = borrow_use_local(hir, bs, cap.local_id, e.span, cap.is_unique || cap.copy_capability == HIR_COPY_UNKNOWN, false)
+                bs = borrow_use_local(hir, bs, cap.local_id, e.span, cap.is_unique ||
+                    is_exclusive_callable(hir, cap.type_id) || cap.copy_capability == HIR_COPY_UNKNOWN, false)
             } else {
                 bs = borrow_use_local(hir, bs, cap.local_id, e.span, false, cap.by_mut)
                 if bs.is_borrowed_param(cap.local_id) {

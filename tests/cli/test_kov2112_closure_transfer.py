@@ -65,6 +65,15 @@ class Permissions(unittest.TestCase):
         self.assertIn(code, {d["code"] for d in diagnostics if d["severity"] == "error"},
                       (program, diagnostics))
 
+    def test_parameter_double_spawn(self):
+        self.reject("""import std.task.{TaskMgr}
+fn submit(m: TaskMgr, move job: send mut fn()) {
+    let _ = m.spawn(move job)
+    let _ = m.spawn(move job)
+}
+fn main() {}
+""", "E0208")
+
     def test_original_owner_invalidated(self):
         self.reject(source("worker").replace("assert(scope.join", "f()\n    assert(scope.join"),
                     "E0208")
