@@ -121,7 +121,7 @@ void r14_inject_free(void *ptr) {
 KOVA_OOM_HARNESS = r"""
 package main
 
-import std.collections.{PriorityItem, PriorityQueue, Vec}
+import std.collections.{PriorityItem, PriorityQueue, SlotMap, Vec}
 import std.err.{isolate}
 
 extern "C" fn r14_oom_arm(fail_after: i64) -> void
@@ -132,7 +132,7 @@ extern "C" fn r14_oom_alloc_count() -> i64
 extern "C" fn r14_oom_reset_count() -> void
 extern "C" fn r14_oom_live_blocks() -> i64
 
-fn make_queue(is_max: bool, cap: usize) -> PriorityQueue[i64] {
+fn make_queue(is_max: bool, cap: i64) -> PriorityQueue[i64] {
     let mut pq = if is_max { PriorityQueue[i64].create_max() } else { PriorityQueue[i64].new() }
     if cap > 0 {
         pq.reserve_total(cap)
@@ -202,10 +202,10 @@ fn test_full_capacity_oom(is_max: bool, fail_after: i64) -> void {
         assert_eq(pq.capacity(), 4)
         assert_peek_matches(pq, ref_pq)
 
-        // Recovery push must only allocate the remaining un-grown Vecs (3 - fail_after).
+        // All three allocations were rolled back.
         unsafe { r14_oom_reset_count() }
         pq.push(20, 1005)
-        assert_eq(unsafe { r14_oom_alloc_count() }, 3 - fail_after)
+        assert_eq(unsafe { r14_oom_alloc_count() }, 3)
         ref_pq.push(20, 1005)
         assert_eq(pq.len(), 5)
         assert_eq(pq.capacity(), 8)
@@ -313,7 +313,32 @@ fn test_non_growing_push_zero_alloc() -> void {
     assert_eq(unsafe { r14_oom_live_blocks() }, live_before)
 }
 
+fn rollback() {
+    let mut q = PriorityQueue[i64].with_capacity(1)
+    q.push(2, 17)
+    for n in 0..3 {
+        unsafe { r14_oom_arm(n) }
+        let failed = q.try_reserve_total(8).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && q.capacity() == 1 && q.len() == 1)
+    }
+    q.reserve(1)
+    let Some(item) = q.pop() else { assert(false); return }
+    assert(item.value == 17)
+    let mut slots = SlotMap[i64].with_capacity(1)
+    let key = slots.insert(23)
+    for n in 0..5 {
+        unsafe { r14_oom_arm(n) }
+        let failed = slots.try_reserve_total(8).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && slots.capacity() == 1 && slots.len() == 1)
+    }
+    slots.reserve(1)
+    assert(slots.remove(key) == Some(23))
+}
+
 fn main() -> void {
+    rollback()
     for fail_after in 0..3 {
         test_full_capacity_oom(false, fail_after)
         test_full_capacity_oom(true, fail_after)
@@ -354,6 +379,8 @@ class PriorityQueueOomTests(unittest.TestCase):
         objcopy = find_objcopy()
         cc = shutil.which("clang") or shutil.which("cc")
         build_dir = COMPILER.parent
+        if build_dir.name == "stage1-bin":
+            build_dir = build_dir.parent
         libraries = [build_dir / lib for lib in ("libkova_rt.a", "libkova_rt_core.a")]
         if not COMPILER.exists() or not objcopy or not cc or not all(p.exists() for p in libraries):
             self.skipTest("requires kova compiler, objcopy, C compiler, and native runtime archives")

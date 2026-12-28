@@ -130,7 +130,8 @@ impl[T] Vec[T] {
     // Both paths use the same checked growth policy. Zero means no allocation.
     @no_alloc
     @no_suspend
-    fn next_growth_capacity(self, capacity: i64) -> Result[i64, CollectionErrorKind] {
+    @internal
+    pub fn next_growth_capacity(self, capacity: i64) -> Result[i64, CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
         let cap = self.capacity()
         if capacity <= cap { return Ok(0) }
@@ -138,6 +139,25 @@ impl[T] Vec[T] {
         if capacity > limit { return Err(CollectionErrorKind.CapacityExceeded) }
         let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
         return Ok(next)
+    }
+
+    // Composite owners stage only empty global buffers. Swap allocations
+    // after the last fallible operation. The temporary frees the old bytes
+    // with a zero initialized count, so only self owns the moved prefix.
+    @internal
+    @no_alloc
+    @no_suspend
+    pub fn commit_growth(mut self, mut staged: Vec[T]) -> void {
+        if staged.capacity() == 0 { return }
+        assert(staged.count == 0 && staged.capacity() >= self.count)
+        assert(!self.is_arena_backed() && !staged.is_arena_backed())
+        buffer_copy(staged.data, self.data, self.count * contiguous_stride[T]())
+        let data = self.data
+        let tagged = self.tagged
+        self.data = staged.data
+        self.tagged = staged.tagged
+        staged.data = data
+        staged.tagged = tagged
     }
 
     // Only move the initialized prefix after the new allocation succeeds.
