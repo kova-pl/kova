@@ -1100,6 +1100,7 @@ fn scan_read_quoted_value(src: String, n: i64, start: i64) -> (String, i64) {
 }
 
 pub struct ScannedModManifest {
+    pub explicit_dirs: i64,
     pub name: String,
     pub root_dir: String,
     pub entry_file: String,
@@ -1316,6 +1317,7 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
             source_dirs.push(resolved)
         }
     }
+    let explicit_dirs = source_dirs.len()
     if source_dirs.len() == 0 && !str_eq(root_dir, "") {
         let default_src = scan_path_join(root_dir, "src")
         if scan_dir_exists(default_src) {
@@ -1327,6 +1329,7 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
     }
 
     return ScannedModManifest {
+        explicit_dirs: explicit_dirs,
         name: name,
         root_dir: root_dir,
         entry_file: entry_file,
@@ -1361,6 +1364,7 @@ pub fn scan_find_project_root(start: String) -> String {
 }
 
 pub struct QuerySearchRoots {
+    pub explicit_dirs: i64,
     pub project_root: String,
     pub entry_file: String,
     pub entry_dir: String,
@@ -1462,6 +1466,7 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     let source_dirs = DomainVec[String].with_capacity(8)
     let allow_experimental = DomainVec[String].with_capacity(4)
     let mut mod_name = ""
+    let mut explicit_dirs: i64 = 0
     let mut manifest_entry = ""
     let mut has_allow_unsafe = false
     let mut allow_unsafe_ffi = false
@@ -1473,6 +1478,7 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
             let mod_src = unsafe { keel_read_file(mod_path) }
             let man = scan_parse_mod_kova(mod_src, project_root)
             mod_name = man.name
+            explicit_dirs = man.explicit_dirs
             manifest_entry = man.entry_file
             has_allow_unsafe = man.has_allow_unsafe
             allow_unsafe_ffi = man.allow_unsafe_ffi
@@ -1654,6 +1660,7 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     let x_dir = if x_dirs.len() > 0 { x_dirs.index_get(0) } else { "" }
 
     return QuerySearchRoots {
+        explicit_dirs: explicit_dirs,
         project_root: scan_normalize_path(project_root),
         entry_file: scan_normalize_path(entry_file),
         entry_dir: scan_normalize_path(entry_dir),
@@ -2947,7 +2954,7 @@ pub fn scan_owner(path: String, deps: DomainVec[LockedDependency]) -> Option[Loc
 
 // Resolve a locked edge against its selected source only. A missing file
 // must not fall through to an unrelated checkout or another dependency.
-pub fn scan_locked_import(deps: DomainVec[LockedDependency], importer: String, imp: String,
+pub fn scan_bound_import(roots: QuerySearchRoots, deps: DomainVec[LockedDependency], importer: String, imp: String,
                         tests: bool, files: DomainVec[String]) -> Result[bool, String] {
     let mut selected: Option[LockedDependency] = None
     let mut matched: i64 = 0
@@ -2967,7 +2974,36 @@ pub fn scan_locked_import(deps: DomainVec[LockedDependency], importer: String, i
         }
     }
     if ambiguous { return Err("ambiguous locked import `" + imp + "`") }
-    let Some(dep) = selected else { return Ok(false) }
+    let Some(dep) = selected else {
+        // Explicit manifest roots have equal priority. Resolve exact paths
+        // before short-name fallbacks, coalescing symlinks to the same file.
+        if roots.explicit_dirs < 2 || scan_starts_with(imp, "std.") ||
+           scan_starts_with(imp, "rt.") || scan_starts_with(imp, "stage1.") ||
+           scan_starts_with(imp, "x.") { return Ok(false) }
+        let rel = scan_dots_to_slashes(imp)
+        let leaf = scan_pkg_leaf_name(imp)
+        let mut first = ""
+        let mut i: i64 = 0
+        while i < roots.explicit_dirs {
+            let candidates = DomainVec[String].with_capacity(4)
+            if scan_try_resolve_under_base_exact(roots.source_dirs.index_get(i), imp, rel, leaf, tests, candidates) {
+                let path = candidates.index_get(0)
+                let real = unsafe { keel_rt_host_realpath(path) }
+                let key = if real == "" { path } else { real }
+                if first != "" && key != first {
+                    candidates.destroy()
+                    return Err("ambiguous project import `" + imp + "`")
+                }
+                if first == "" {
+                    first = copy_string(key)
+                    for candidate in candidates { files.push(copy_string(candidate)) }
+                }
+            }
+            candidates.destroy()
+            i += 1
+        }
+        return Ok(first != "")
+    }
     let suffix = str_slice(imp, matched, str_len(imp))
     let expected = dep.package + suffix
     let leaf = scan_pkg_leaf_name(expected)
@@ -3135,8 +3171,8 @@ pub fn scan_load_package_graph_into_db(
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
             let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
-            let locked = if same_pkg { false } else {
-                scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
+            let bound = if same_pkg { false } else {
+                scan_bound_import(roots, locked_deps, importer, imp, include_tests, resolved_files) catch err {
                     resolved_files.destroy()
                     hdr.destroy()
                     std_demand.destroy()
@@ -3144,7 +3180,7 @@ pub fn scan_load_package_graph_into_db(
                     return Err(err)
                 }
             }
-            let resolved = same_pkg || locked || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let resolved = same_pkg || bound || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
@@ -3454,8 +3490,8 @@ pub fn scan_load_workspace_packages_into_db(
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
             let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
-            let locked = if same_pkg { false } else {
-                scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
+            let bound = if same_pkg { false } else {
+                scan_bound_import(roots, locked_deps, importer, imp, include_tests, resolved_files) catch err {
                     resolved_files.destroy()
                     hdr.destroy()
                     std_demand.destroy()
@@ -3463,7 +3499,7 @@ pub fn scan_load_workspace_packages_into_db(
                     return Err(err)
                 }
             }
-            let resolved = same_pkg || locked || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let resolved = same_pkg || bound || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))

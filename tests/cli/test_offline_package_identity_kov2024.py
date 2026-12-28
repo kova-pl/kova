@@ -102,6 +102,18 @@ def test_distinct_origins(tmp_path, reverse):
         cli(tmp_path, "check", "--format=json", src.name, ok=ok)
 
 
+@pytest.mark.parametrize("paths", [["left", "right"], ["right", "left"]])
+def test_ambiguous_project_import(tmp_path, paths):
+    for name, group in [("left", "origin_a"), ("right", EXPECTED["distinct_origin"])]:
+        (tmp_path / name).mkdir()
+        stage(tmp_path / name, group)
+    (tmp_path / "mod.kova").write_text(
+        f'Mod {{ name: "app", version: "0.1.0", paths: {json.dumps(paths)} }}\n')
+    (tmp_path / "main.kova").write_text(
+        "package app\nimport identity\nfn main() -> i64 { return 0 }\n")
+    assert "ambiguous project import" in cli(tmp_path, "check", "main.kova", ok=False)
+
+
 @pytest.mark.parametrize("selection", ["labs", "labs.sibling", "labs.preview"])
 def test_exact_experimental_opt_in(tmp_path, selection):
     (tmp_path / "labs").mkdir()
