@@ -29,6 +29,86 @@ pub trait Default {
     fn default() -> Self
 }
 
+impl Default for i8 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for i16 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for i32 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for i64 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for i128 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for isize {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for u8 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for u16 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for u32 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for u64 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for u128 {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for usize {
+    fn default() -> Self { return 0 }
+}
+
+impl Default for f32 {
+    fn default() -> Self { return 0.0 }
+}
+
+impl Default for f64 {
+    fn default() -> Self { return 0.0 }
+}
+
+impl Default for bool {
+    fn default() -> Self { return false }
+}
+
+impl Default for char {
+    fn default() -> Self { return builtin.bitcast[char](builtin.to[u32](0)) }
+}
+
+impl Default for String {
+    fn default() -> Self { return "" }
+}
+
+impl[T] Default for Option[T] {
+    fn default() -> Self { return None }
+}
+
+impl[T] Default for Vec[T] {
+    fn default() -> Self { return Vec[T].new() }
+}
+
+impl Default for Bytes {
+    fn default() -> Self { return Bytes.new() }
+}
+
 pub trait Codec {
     fn encode_json(self) -> String
     fn decode_json(raw: String) -> Result[Self, String]
@@ -339,37 +419,8 @@ pub fn derive_debug[T](val: T) -> String { return format_value[T](val, true) }
 @comptime_derive
 pub fn derive_display[T](val: T) -> String { return format_value[T](val, false) }
 
-@comptime_derive
-pub fn derive_default[T]() -> T {
-    comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.type_name == "char" {
-            return builtin.bitcast[char](builtin.to[u32](0))
-        } else comptime if k.is_string { return "" }
-        else comptime if k.is_bool { return false }
-        else comptime if k.is_int { return 0 }
-        else comptime if k.is_float { return 0.0 }
-        else comptime if k.is_optional { return None }
-        else comptime if meta.kind[T]() == TypeKind.Vec { return Vec[k.Element].new() }
-        else comptime if meta.kind[T]() == TypeKind.Bytes { return Bytes.new() }
-        else comptime if k.is_result {
-            let hint: Option[T] = None
-            return default_result(hint)
-        } else comptime if k.is_enum {
-            return meta.construct_variant[T](0, |p| derive_default[p.Type]())
-        } else comptime if k.is_struct {
-            let mut out = meta.builder[T]()
-            comptime for f in meta.fields[T]() {
-                comptime if f.has_default {
-                    out.set(f, f.default_value)
-                } else {
-                    out.set(f, derive_default[f.Type]())
-                }
-            }
-            return out.finish()
-        } else {
-            return T.default()
-        }
-    }
+pub fn derive_default[T: Default]() -> T {
+    return T.default()
 }
 
 // JSON records use the directional shape so rename and skip rules can differ
@@ -477,6 +528,23 @@ fn alias_matches(aliases: String, key: String) -> bool {
     return false
 }
 
+fn record_member_matches[T](key: String) -> i64 {
+    let mut matches: i64 = 0
+    comptime for f in meta.deserialize_shape[T]() {
+        comptime if !f.skipped {
+            comptime if f.flatten {
+                matches += record_member_matches[f.Type](key)
+            } else {
+                let alias = f.attr_str("json", "alias") ?? ""
+                if key == f.wire_name || (alias != "" && key == alias) || alias_matches(f.aliases_json, key) {
+                    matches += 1
+                }
+            }
+        }
+    }
+    return matches
+}
+
 fn read_record[T](fields: Vec[Member]) -> Result[T, String] {
     let mut out = meta.builder[T]()
     comptime for f in meta.deserialize_shape[T]() {
@@ -503,9 +571,10 @@ fn read_record[T](fields: Vec[Member]) -> Result[T, String] {
             } else {
                 comptime if f.has_default { out.set(f, f.default_value) }
                 else comptime if f.skipped || !f.required { out.set(f, derive_default[f.Type]()) }
-                else {
-                    if !f.attr_bool("json", "default") { return Err("missing field " + f.wire_name) }
+                else comptime if f.attr_bool("json", "default") {
                     out.set(f, derive_default[f.Type]())
+                } else {
+                    return Err("missing field " + f.wire_name)
                 }
             }
         }
@@ -587,6 +656,9 @@ fn read_json[T](cur: JsonCursor) -> Result[T, String] {
         } else {
             let raw = cur.read_raw_value() catch { return Err("expected record") }
             let fields = read_members(raw)?
+            for i in 0..fields.len() {
+                if record_member_matches[T](fields.index_get(i).key) != 1 { return Err("unknown or ambiguous field") }
+            }
             return read_record[T](fields)
         }
     }
@@ -601,7 +673,7 @@ pub fn derive_decode_json[T](raw: String) -> Result[T, String] {
 }
 
 // Records are a sequence of (tag, length, payload) frames. Tags and lengths
-// are little-endian 64-bit words. Unknown tags can be skipped without decoding.
+// are little-endian 64-bit words. Unknown tags are rejected.
 @annotation(targets: [.field, .variant, .struct, .enum])
 pub struct codec { tag: Option[i64] = None, skip: bool = false }
 
@@ -757,13 +829,17 @@ fn decode_record[T](raw: []u8) -> Result[T, String] {
         if get_word(raw, 0)? != builtin.to[u64](prefix) { return Err("wrong record tag") }
         start = 8
     }
-    // Nonempty records validate every frame during the field scans below.
-    comptime if meta.field_count[T]() == 0 {
-        let mut pos = start
-        while pos < raw.len() {
-            let _ = get_word(raw, pos)?
-            pos = frame_end(raw, pos + 8)?
+    let mut scan = start
+    while scan < raw.len() {
+        let key = get_word(raw, scan)?
+        let mut known = false
+        comptime for f in meta.fields[T]() {
+            let rule = f.attr[codec]() ?? NO_CODEC
+            let tag = rule.tag ?? (f.index + 1)
+            if !rule.skip && key == builtin.to[u64](tag) { known = true }
         }
+        if !known { return Err("unknown record tag") }
+        scan = frame_end(raw, scan + 8)?
     }
     let mut out = meta.builder[T]()
     comptime for f in meta.fields[T]() {
@@ -785,9 +861,10 @@ fn decode_record[T](raw: []u8) -> Result[T, String] {
             out.set(f, derive_decode_bytes[f.Type](raw[found + 8..end])?)
         } else {
             comptime if f.has_default { out.set(f, f.default_value) }
-            else {
-                if !rule.skip && f.required { return Err("missing field " + f.name) }
+            else comptime if (f.attr[codec]() ?? NO_CODEC).skip || !f.required {
                 out.set(f, derive_default[f.Type]())
+            } else {
+                return Err("missing field " + f.name)
             }
         }
     }
@@ -897,12 +974,6 @@ fn read_payload[T](items: JsonCursor) -> Result[T, String] {
     let more = items.next_array_elem() catch { return Err("invalid payload") }
     if !more { return Err("missing payload") }
     return read_json[T](items)
-}
-
-// The absent witness lets inference recover both parameters of Result
-// without constructing a value of either payload type.
-fn default_result[A, E](hint: Option[Result[A, E]]) -> Result[A, E] {
-    return Ok(derive_default[A]())
 }
 
 fn read_result[A, E](hint: Option[Result[A, E]], raw: String) -> Result[Result[A, E], String] {

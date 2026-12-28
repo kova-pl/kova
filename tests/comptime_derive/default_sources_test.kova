@@ -1,0 +1,279 @@
+import std.derive.{Codec, Default, derive_default}
+import std.collections.{Vec}
+
+@derive(Default, Codec)
+struct Config {
+    pub count: i64 = 42,
+    pub value: Option[i64] = Some(7),
+}
+
+@derive(Codec)
+struct Required { pub value: i64 }
+
+@derive(Codec)
+struct Empty {}
+
+@derive(Json)
+struct JsonInner { pub inner: i64 }
+
+@derive(Json)
+struct JsonOuter {
+    @json(rename: "identifier", alias: "old_id")
+    pub id: i64,
+    @json(flatten: true)
+    pub nested: JsonInner,
+}
+
+@derive(Codec)
+struct CodecOuter {
+    @json(rename: "identifier", alias: "old_id")
+    pub id: i64,
+    @json(flatten: true)
+    pub nested: JsonInner,
+}
+
+@test("declared defaults supply absent fields")
+fn declared_defaults() {
+    let value = Config.default()
+    assert(value.count == 42 && value.value == Some(7))
+    let decoded = Config.decode_json("{}") catch { assert(false); return }
+    assert(decoded.count == 42 && decoded.value == Some(7))
+    let null_value = Config.decode_json("{\"value\":null}") catch { assert(false); return }
+    assert(null_value.value.is_none())
+    let empty = "".as_bytes()
+    let binary = Config.decode_bytes(empty) catch { assert(false); return }
+    assert(binary.count == 42 && binary.value == Some(7))
+}
+
+@test("required and unknown record fields are rejected")
+fn required_and_unknown() {
+    assert(Required.decode_json("{}").is_err())
+    assert(Required.decode_json("{\"value\":null}").is_err())
+    assert(Required.decode_json("{\"value\":3,\"unknown\":1}").is_err())
+    assert(Required.decode_bytes("".as_bytes()).is_err())
+    let raw = Required { value: 3 }.encode_bytes()
+    assert(Required.decode_bytes(raw.as_slice()).is_ok())
+    assert(Empty.decode_bytes(raw.as_slice()).is_err())
+}
+
+@test("typed JSON validates names across flattened records")
+fn typed_json_keys() {
+    assert(JsonOuter.from_json_typed("{\"old_id\":1,\"inner\":2}").is_ok())
+    assert(JsonOuter.from_json_typed("{\"identifier\":1,\"inner\":2,\"unknown\":3}").is_err())
+    assert(JsonOuter.from_json_typed("{\"identifier\":1,\"old_id\":2,\"inner\":3}").is_err())
+    assert(CodecOuter.decode_json("{\"old_id\":1,\"inner\":2}").is_ok())
+    assert(CodecOuter.decode_json("{\"identifier\":1,\"inner\":2,\"unknown\":3}").is_err())
+    assert(CodecOuter.decode_json("{\"identifier\":1,\"old_id\":2,\"inner\":3}").is_err())
+}
+
+struct NoDefault { n: i64 }
+
+struct Positive { n: i64 }
+
+impl Positive {
+    fn try_new(n: i64) -> Result[Positive, String] {
+        if n <= 0 { return Err("positive value required") }
+        return Ok(Positive { n: n })
+    }
+}
+
+impl Default for Positive {
+    fn default() -> Self {
+        return Positive.try_new(37) catch { assert(false); return Positive { n: 1 } }
+    }
+}
+
+@derive(Default)
+struct Pair[A, B] { first: A, second: B }
+
+@derive(Default)
+struct Containers[T] { optional: Option[T], values: Vec[T] }
+
+struct Wrapper[T] { value: T }
+impl[T: Default] Default for Wrapper[T] {
+    fn default() -> Self { return Wrapper[T] { value: T.default() } }
+}
+
+@derive(Default)
+struct Wrapped[T] { item: Wrapper[T] }
+
+@derive(Default)
+struct StructuralDefaults {
+    unit: Option[()],
+    single: Option[(i64,)],
+    pair: Option[(i64, i64)],
+    fixed: Option[[i64; 2]],
+    nested: Option[([i64; 2], (i64, i64))],
+    values: Vec[(i64, String)],
+}
+
+@test("array literals resolve as explicit type arguments")
+fn array_type_argument() {
+    assert(derive_default[Option[[i64; 2]]]().is_none())
+}
+
+struct Outcome { value: Result[i64, String] }
+impl Default for Outcome {
+    fn default() -> Self { return Outcome { value: Err("unset") } }
+}
+
+@derive(Default)
+struct Nested {
+    pair: Pair[Positive, Positive],
+    outcome: Outcome,
+    containers: Containers[NoDefault],
+}
+
+@test("nested explicit implementations and empty containers")
+fn nested_defaults() {
+    let wrapped = derive_default[Wrapped[Positive]]()
+    assert(wrapped.item.value.n == 37)
+    let value = derive_default[Nested]()
+    assert(value.pair.first.n == 37 && value.pair.second.n == 37)
+    assert(value.outcome.value.is_err())
+    assert(value.containers.optional.is_none())
+    assert(value.containers.values.len() == 0)
+    assert(derive_default[Option[NoDefault]]().is_none())
+    assert(derive_default[Vec[NoDefault]]().len() == 0)
+    let structural = StructuralDefaults.default()
+    assert(structural.unit.is_none() && structural.single.is_none())
+    assert(structural.pair.is_none() && structural.fixed.is_none())
+    assert(structural.nested.is_none())
+    assert(structural.values.len() == 0)
+}
+
+@derive(Default, Codec)
+enum Role { Admin, @default Guest }
+
+@derive(Default, Json)
+enum Reordered { @default Guest, Admin }
+
+@derive(Default, Codec)
+enum Packet { Data(i64), @default Empty }
+
+@derive(Default)
+enum Maybe[T] { Present(T), @default Missing }
+
+@test("enum defaults are independent of order and wire tags")
+fn explicit_variant() {
+    assert(derive_default[Role]() == Role.Guest)
+    assert(Reordered.default() == Reordered.Guest)
+    assert(Packet.default() == Packet.Empty)
+    match derive_default[Maybe[NoDefault]]() {
+        Maybe.Missing => {},
+        Maybe.Present(_) => assert(false),
+    }
+    assert(Role.decode_json("\"Unknown\"").is_err())
+    assert(Reordered.from_json_typed("\"Unknown\"").is_err())
+    assert(Packet.decode_json("{\"Unknown\":[1]}").is_err())
+    let packet = Packet.Data(19)
+    let data = packet.encode_bytes()
+    let decoded = Packet.decode_bytes(data.as_slice()) catch { assert(false); return }
+    match decoded {
+        Packet.Data(n) => assert(n == 19),
+        Packet.Empty => assert(false),
+    }
+    let known = Role.decode_json("\"Admin\"") catch { assert(false); return }
+    assert(known == Role.Admin)
+    let bytes = known.encode_bytes()
+    let restored = Role.decode_bytes(bytes.as_slice()) catch { assert(false); return }
+    assert(restored == Role.Admin)
+    assert(Role.decode_bytes("xxxxxxxx".as_bytes()).is_err())
+}
+
+@derive(Json)
+struct TypedConfig {
+    pub count: i64 = 42,
+    pub value: Option[i64] = Some(7),
+}
+
+@derive(Json)
+struct TypedRequired { pub value: i64 }
+
+@derive(Json)
+struct TypedChild { pub child: TypedRequired }
+
+@derive(Codec)
+struct RequiredChild { pub child: Required }
+
+@test("required fields do not need Default and null is present")
+fn missing_and_null() {
+    let absent = TypedConfig.from_json_typed("{}") catch { assert(false); return }
+    assert(absent.count == 42 && absent.value == Some(7))
+    let present = TypedConfig.from_json_typed("{\"count\":1,\"value\":null}") catch { assert(false); return }
+    assert(present.count == 1 && present.value.is_none())
+    assert(TypedConfig.from_json_typed("{\"count\":null}").is_err())
+    assert(TypedConfig.from_json_typed("{\"value\":false}").is_err())
+    assert(Config.decode_json("{\"count\":null}").is_err())
+    assert(Config.decode_json("{\"value\":false}").is_err())
+    assert(TypedChild.from_json_typed("{}").is_err())
+    assert(TypedChild.from_json_typed("{\"child\":{\"value\":3}}").is_ok())
+    assert(RequiredChild.decode_json("{}").is_err())
+    assert(RequiredChild.decode_json("{\"child\":{\"value\":3}}").is_ok())
+    let raw = Required { value: 7 }.encode_bytes()
+    assert(Required.decode_bytes(raw.as_slice()[0..9]).is_err())
+    let mut duplicate = Required { value: 8 }.encode_bytes()
+    for byte in raw { duplicate.push(byte) }
+    assert(Required.decode_bytes(duplicate.as_slice()).is_err())
+}
+
+struct Limit { count: i64 = 42 }
+impl Default for Limit {
+    fn default() -> Self { return Limit { count: 7 } }
+}
+
+@derive(Default)
+struct Limits { explicit: Limit = Limit {}, implicit: Limit }
+
+@test("field constant precedes the type's Default implementation")
+fn constant_precedence() {
+    let limits = Limits.default()
+    assert(limits.explicit.count == 42)
+    assert(limits.implicit.count == 7)
+}
+
+@derive(Json)
+struct JsonSkippedKeys {
+    @json(skip_deserializing: true)
+    pub ignored: i64 = 9,
+    @json(skip_deserializing: true, rename: "shared")
+    pub hidden: i64 = 8,
+    @json(alias: "shared")
+    pub active: i64,
+}
+
+@derive(Codec)
+struct CodecSkippedKeys {
+    @json(skip_deserializing: true)
+    pub ignored: i64 = 9,
+    @json(skip_deserializing: true, rename: "shared")
+    pub hidden: i64 = 8,
+    @json(alias: "shared")
+    pub active: i64,
+}
+
+@derive(Json)
+struct JsonSkippedFlatten {
+    @json(flatten: true, skip_deserializing: true)
+    pub nested: JsonInner = JsonInner { inner: 5 },
+    pub active: i64,
+}
+
+@derive(Codec)
+struct CodecSkippedFlatten {
+    @json(flatten: true, skip_deserializing: true)
+    pub nested: JsonInner = JsonInner { inner: 5 },
+    pub active: i64,
+}
+
+@test("skipped fields do not claim JSON keys")
+fn skipped_json_keys() {
+    assert(JsonSkippedKeys.from_json_typed("{\"active\":1,\"ignored\":2}").is_err())
+    assert(CodecSkippedKeys.decode_json("{\"active\":1,\"ignored\":2}").is_err())
+    let typed = JsonSkippedKeys.from_json_typed("{\"shared\":3}") catch { assert(false); return }
+    assert(typed.active == 3 && typed.hidden == 8)
+    let codec = CodecSkippedKeys.decode_json("{\"shared\":4}") catch { assert(false); return }
+    assert(codec.active == 4 && codec.hidden == 8)
+    assert(JsonSkippedFlatten.from_json_typed("{\"active\":1,\"inner\":2}").is_err())
+    assert(CodecSkippedFlatten.decode_json("{\"active\":1,\"inner\":2}").is_err())
+}
