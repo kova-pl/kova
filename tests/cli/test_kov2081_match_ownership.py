@@ -24,6 +24,23 @@ class MatchOwnership(unittest.TestCase):
             errors = self.kova.diagnostics(source)
             self.assertEqual([d["code"] for d in errors if d["code"].startswith("E")], [code])
 
+    def test_indexed_bindings(self):
+        template = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+fn probe(move items: [2]Item) -> i64 {
+    return match SOURCE { PAT => x.id }
+}
+"""
+        for source in ("items", "move items"):
+            self.check(template.replace("SOURCE", source).replace("PAT", "[move x, _]"), "E0713")
+        self.check(template.replace("SOURCE", "items").replace("PAT", "[x, _]"))
+        self.check(template.replace("SOURCE", "items").replace("PAT", "[_, move x]")
+                   .replace("[2]Item", "[2]i64").replace("x.id", "x"))
+        self.check(template.replace("SOURCE", "items").replace("PAT", "[.., move x]")
+                   .replace("move items: [2]", "items: []").replace("x.id }", "x.id, _ => 0 }"), "E0713")
+
     def test_guard_effects(self):
         for guard in ("move flag", "{ n += 1; true }", "{ obj.x = n; true }",
                       "change(mut n)", "obj.change()", "take(item)", "flag && cb()"):
