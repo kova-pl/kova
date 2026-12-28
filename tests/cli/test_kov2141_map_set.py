@@ -15,6 +15,9 @@ import std.hash.{XxHash3Builder}
 
 @unique
 struct Resource { id: i64 }
+impl Drop for Resource {
+    fn drop(move self) -> void {}
+}
 impl HashKey for Resource {
     @no_suspend
     fn hash(self) -> i64 { return self.id }
@@ -67,6 +70,14 @@ class MapSetCapabilities(unittest.TestCase):
             for op in ("union", "intersection", "difference"):
                 self.reject(f"let s = {s}[Resource].new()\nlet _ = s.{op}(s)",
                             "E0210", "trait `Clone`")
+
+    def test_by_value_projection_cannot_drop_a_live_entry(self):
+        for m in MAPS:
+            self.reject(f"let m = {m}[i64, Resource].new()\nlet _ = m.iter_get(0)",
+                        "E0210", "trait `NoDrop`")
+        for s in SETS:
+            self.reject(f"let s = {s}[Resource].new()\nlet _ = s.iter_get(0)",
+                        "E0210", "trait `NoDrop`")
 
     def test_lookup_does_not_survive_mutation(self):
         constructors = [f"{m}[i64, i64].new()" for m in MAPS]

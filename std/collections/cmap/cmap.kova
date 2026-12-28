@@ -274,11 +274,11 @@ impl[K: HashKey, V] MapShard[K, V] {
         defer self.gate.unlock()
         return self.buckets.read[Vec[MapRecord[K, V]]](|table| {
             let mut result = Vec[MapRecord[K, V]].with_capacity(table.len())
-            let mut i = 0
-            while i < table.len() {
-                let bucket = table.iter_get(i).value
-                result.push(bucket.first)
-                if let Some(collisions) = bucket.collisions {
+            let hashes = table.keys()
+            for hash in hashes.as_slice() {
+                let Some(bucket) = table.get(hash) else { continue }
+                result.push(bucket[0].first)
+                if let Some(collisions) = bucket[0].collisions {
                     let copy = collisions.read[Vec[MapRecord[K, V]]](|items| { return items.clone() })
                     defer copy.drop()
                     let count = copy.len()
@@ -288,23 +288,18 @@ impl[K: HashKey, V] MapShard[K, V] {
                         j += 1
                     }
                 }
-                i += 1
             }
             return result
         })
     }
 
     fn destroy(self) -> void {
-        self.buckets.read[void](|table| {
-            let mut i = 0
-            while i < table.len() {
-                if let Some(collisions) = table.iter_get(i).value.collisions {
-                    destroy_vector[MapRecord[K, V]](collisions)
-                }
-                i += 1
+        let mut table = self.buckets.replace(HashMap[i64, MapBucket[K, V]].new())
+        while let Some(move entry) = table.pop_entry() {
+            if let Some(collisions) = entry.value.collisions {
+                destroy_vector[MapRecord[K, V]](collisions)
             }
-        })
-        let table = self.buckets.replace(HashMap[i64, MapBucket[K, V]].new())
+        }
         table.drop()
         self.buckets.destroy()
         self.sequence.destroy()
