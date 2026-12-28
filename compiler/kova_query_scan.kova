@@ -2944,24 +2944,25 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
 pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
     let memo = DomainMap[u32, String].with_capacity(16)
     defer memo.destroy()
-    return scan_package_identity(db, rec, memo)
+    return scan_package_identity(db.files, db.pkgs, rec, memo)
 }
 
 // Graph construction may still contain a cycle before diagnostics run.
 // Memoize completed subgraphs and bound recursion on an active edge.
-fn scan_package_identity(db: QueryDb, rec: PkgRecord, memo: DomainMap[u32, String]) -> String {
+fn scan_package_identity(files: DomainVec[FileTextEntry], pkgs: DomainVec[PkgRecord],
+                         rec: PkgRecord, memo: DomainMap[u32, String]) -> String {
     if let Some(id) = memo.get(rec.pkg_id) { return id }
     let _ = memo.insert(rec.pkg_id, query_hash_blake3_hex("cycle:" + rec.pkg_name))
     let rows = DomainVec[String].new()
     defer rows.drop()
     for fid in rec.file_ids {
-        let file = db.files.index_get(qdb_i64(fid))
+        let file = files.index_get(qdb_i64(fid))
         if file.published_instance != "" { return file.published_instance }
         rows.push(scan_path_basename(file.path) + "=" + file.blake3_hex)
     }
     for dep in rec.dep_pkg_ids {
-        let upstream = db.pkgs.index_get(qdb_i64(dep))
-        rows.push("dependency:" + scan_package_identity(db, upstream, memo))
+        let upstream = pkgs.index_get(qdb_i64(dep))
+        rows.push("dependency:" + scan_package_identity(files, pkgs, upstream, memo))
     }
     scan_sort_str_vec(rows)
     let mut material = "kova.package.v2\n" + rec.pkg_name
@@ -2974,9 +2975,16 @@ fn scan_package_identity(db: QueryDb, rec: PkgRecord, memo: DomainMap[u32, Strin
 // The forwarding package pins its upstream declaration owners. Check
 // after every file has been registered so traversal order cannot select A.
 pub fn scan_validate_headers(db: QueryDb) -> Result[void, String] {
-    for rec in db.pkgs {
+    return scan_validate_header_graph(db.files, db.pkgs, db.pkg_by_name)
+}
+
+// Accept a read-only graph so the daemon can validate proposed edges without
+// installing them in the persistent incremental query database.
+pub fn scan_validate_header_graph(files: DomainVec[FileTextEntry], pkgs: DomainVec[PkgRecord],
+                                  by_name: DomainMap[String, u32]) -> Result[void, String] {
+    for rec in pkgs {
         for fid in rec.file_ids {
-            let file = db.files.index_get(qdb_i64(fid))
+            let file = files.index_get(qdb_i64(fid))
             if file.published_instance == "" { continue }
             if rec.file_ids.len() != 1 { return Err("ambiguous package metadata for " + rec.pkg_name) }
             let pins = build_json_array(file.published_dependencies)?
@@ -2985,9 +2993,11 @@ pub fn scan_validate_headers(db: QueryDb) -> Result[void, String] {
                 let name = build_json_text(pin, "package")
                 let expected = build_json_text(pin, "instance")
                 let key = build_json_text(pin, "key")
-                let Some(pid) = db.pkg_by_name.get(key) else { return Err("missing metadata dependency " + name) }
+                let Some(pid) = by_name.get(key) else { return Err("missing metadata dependency " + name) }
+                let memo = DomainMap[u32, String].with_capacity(16)
+                defer memo.destroy()
                 if !vec_contains_u32(rec.dep_pkg_ids, pid) ||
-                   query_package_identity(db, db.pkgs.index_get(qdb_i64(pid))) != expected {
+                   scan_package_identity(files, pkgs, pkgs.index_get(qdb_i64(pid)), memo) != expected {
                     return Err("metadata dependency identity mismatch for " + name)
                 }
             }
