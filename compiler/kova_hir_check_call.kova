@@ -1501,7 +1501,13 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                     cur_st = next_st
                     if ai < hir_i64(binding.remaining_len) {
-                        let _mode = bind_declared_slot(hir, cur_st, ae, ai, slot, is_mut_arg)
+                        // SDK dyn calls may lend a writable unique local to a
+                        // shared slot. This grants no write access to the method.
+                        let pm = hir.params.index_get(slot)
+                        let shared_loan = is_mut_arg && hir.module.sdk_origin == HIR_SOURCE_STD &&
+                            rrow.kind == HIR_TY_DYN && !pm.is_move && !pm.is_mut &&
+                            hir.pool.is_unique(p_exp) && receiver_expr_is_mutable(hir, cur_st, ae)
+                        let _mode = bind_declared_slot(hir, cur_st, ae, ai, slot, is_mut_arg && !shared_loan)
                         let _ok = check_slot_type(hir, ae, ai, label, p_exp, p_exp)
                     }
                     if p_idx < 64 && (tm.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
@@ -2205,6 +2211,8 @@ fn bind_slot_mode(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
         if kind == HIR_TY_SLICE_MUT || hir_is_proven_copy_in_fn(hir, st.fn_def_id, arg.type_id) {
             return false
         }
+        if hir.module.sdk_origin == HIR_SOURCE_STD && kind == HIR_TY_STRUCT &&
+           sdk_record_snapshot(hir, arg.type_id, 0) { return false }
         // A freshly returned SDK record has no caller binding to write back.
         if hir.module.sdk_origin == HIR_SOURCE_STD && kind == HIR_TY_STRUCT &&
            (arg.kind == HIR_EXPR_CALL || arg.kind == HIR_EXPR_METHOD_CALL) &&

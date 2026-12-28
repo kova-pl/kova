@@ -3536,3 +3536,35 @@ pub fn hir_is_copy_unknown_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bo
     return hir_copy_capability_in_fn(hir, fn_id, tid) == HIR_COPY_UNKNOWN
 }
 
+// SDK metadata records contain immutable strings and plain values.
+// This is a call snapshot only, never evidence for a generic Copy bound.
+pub fn sdk_record_snapshot(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 16 { return false }
+    if tid == HIR_TID_STRING { return true }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_ARRAY && !hir.pool.is_unique(tid) {
+        return sdk_record_snapshot(hir, row.first, depth + 1)
+    }
+    if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM {
+        return depth > 0 && hir.pool.copy_evidence(tid) == HIR_COPY_PROVEN_COPY
+    }
+    if row.def_id == HIR_NONE || hir_i64(row.def_id) >= hir.types.len() || hir.pool.is_unique(tid) { return false }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    if td.type_param_len != 0 || hir_type_has_explicit_drop(hir, tid) { return false }
+    if row.kind == HIR_TY_ENUM {
+        for i in 0..hir_i64(td.variant_len) {
+            let variant = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            for j in 0..hir_i64(variant.payload_len) {
+                let payload = hir.extra_u32.index_get(hir_i64(variant.payload_start) + j)
+                if !sdk_record_snapshot(hir, payload, depth + 1) { return false }
+            }
+        }
+        return td.variant_len > 0
+    }
+    if td.field_len == 0 { return false }
+    for i in 0..hir_i64(td.field_len) {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if !sdk_record_snapshot(hir, field.type_id, depth + 1) { return false }
+    }
+    return true
+}
