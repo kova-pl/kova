@@ -1869,6 +1869,12 @@ fn qv3_factory_origin(hir: TypedHir, td: HirTypeDef, f: HirFunc) -> String {
     return ""
 }
 
+fn qv3_default_digest(mut b: JsonBuilder, hir: TypedHir, td: HirTypeDef, name: String) -> void {
+    let key = hir_attr_prefix(hir, td, name)
+    let raw = hir.attributes.get(key + "=default") ?? (hir.attributes.get(key + "=expr") ?? "")
+    b.field_str("default_digest", query_hash_blake3_hex(raw))
+}
+
 fn qv3_site_fields(mut b: JsonBuilder, db: QueryDb, hir: TypedHir, td: HirTypeDef,
                    uses: TypedHir, site: HirLiteralSite, factory: String, external: bool,
                    recommended: String) -> String {
@@ -1907,11 +1913,7 @@ fn qv3_site_fields(mut b: JsonBuilder, db: QueryDb, hir: TypedHir, td: HirTypeDe
         b.field_str("construction_origin", origin)
         if !hidden {
             qv3_emit_construction_location(mut b, db, "", Some(field.span))
-            if origin == "field_default" {
-                let key = hir_attr_prefix(hir, td, name)
-                let raw = hir.attributes.get(key + "=default") ?? (hir.attributes.get(key + "=expr") ?? "")
-                b.field_str("default_digest", query_hash_blake3_hex(raw))
-            }
+            if origin == "field_default" { qv3_default_digest(mut b, hir, td, name) }
         }
         text = text + "\n    " + name + " = " + origin
         if !hidden { text = text + " declared " + qv3_span_file(db, field.span) + ":" + hir_fmt_u32(field.span.line) }
@@ -2099,6 +2101,28 @@ fn qv3_emit_type_construction(
     b.field_bool("requires_checked_constructor", checked_required)
     let rejected = if include_private && entry != HIR_NONE { qv3_rejections(mut b, db, hir, td.span) } else { "" }
     let summary = qv3_emit_uses(mut b, db, hir, td, entry, !include_private, recommended)
+    // Workspace entries retain declarations only. Never persist consumer
+    // expressions, private field names or private default digests.
+    let mut declarations = ""
+    b.begin_field_array("public_fields")
+    if td.kind == HIR_TY_STRUCT {
+        for i in 0..hir_i64(td.field_len) {
+            let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if !field.is_pub { continue }
+            let name = hir.pool.sym_text(field.name_sym)
+            b.begin_object()
+            b.field_str("field", name)
+            b.field_bool("has_default", field.has_default)
+            if field.has_default { qv3_default_digest(mut b, hir, td, name) }
+            qv3_emit_construction_location(mut b, db, root, hir.resolve_synthetic_origin(field.span))
+            b.end_object()
+            if entry != HIR_NONE && summary == "" {
+                declarations = declarations + "\n  " + name + (if field.has_default { " field_default" } else { " required" }) +
+                    " declared " + qv3_span_file(db, field.span) + ":" + hir_fmt_u32(field.span.line)
+            }
+        }
+    }
+    b.end_array()
     b.begin_field_array("defaults")
     let mut has_private_default = false
     if td.kind == HIR_TY_STRUCT {
@@ -2130,7 +2154,7 @@ fn qv3_emit_type_construction(
     if recommended == "unknown" { b.elem_str("public_constructor") }
     b.end_array()
     b.end_object()
-    return (if checked_required { "\n  checked_constructor_required" } else { "" }) + rejected + summary
+    return (if checked_required { "\n  checked_constructor_required" } else { "" }) + rejected + declarations + summary
 }
 
 fn qv3_build_type_match(
