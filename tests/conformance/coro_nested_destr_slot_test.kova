@@ -1,0 +1,119 @@
+//! Regression test: stackless coroutine frame builder must not alias distinct
+//! `$destr_*` temporaries of the same type onto the same frame slot.
+
+package tests.conformance.coro_nested_destr_slot
+
+import std.task.{TaskMgr}
+import std.time.{Deadline, Duration, sleep}
+
+extern "C" fn malloc(size: i64) -> i64
+extern "C" fn free(address: i64)
+
+@unique
+struct TrackedOwned {
+    id: i64,
+    counts_addr: i64,
+    buf_addr: i64,
+}
+
+impl Drop for TrackedOwned {
+    fn drop(move self) {
+        if self.counts_addr != 0 && self.id >= 0 && self.id < 8 {
+            let prev = unsafe { ptr_load[i64](self.counts_addr, self.id) }
+            unsafe { ptr_store[i64](self.counts_addr, self.id, prev + 1) }
+        }
+        if self.buf_addr != 0 {
+            unsafe { free(self.buf_addr) }
+        }
+    }
+}
+
+fn make_owned(id: i64, counts_addr: i64) -> TrackedOwned {
+    let p = unsafe { malloc(16) }
+    assert(p != 0)
+    unsafe { ptr_store[i64](p, 0, id * 10 + 1) }
+    unsafe { ptr_store[i64](p, 1, id * 10 + 2) }
+    return TrackedOwned { id: id, counts_addr: counts_addr, buf_addr: p }
+}
+
+fn coro_nested_tuple_destr(counts_addr: i64) -> i64 {
+    let ((a, _), (b, _)) = (
+        (make_owned(0, counts_addr), make_owned(1, counts_addr)),
+        (make_owned(2, counts_addr), make_owned(3, counts_addr)),
+    )
+    sleep(Duration.zero())
+    let v0 = unsafe { ptr_load[i64](a.buf_addr, 0) }
+    let v1 = unsafe { ptr_load[i64](b.buf_addr, 0) }
+    return a.id + b.id + v0 + v1
+}
+
+struct OwnedPair {
+    keep: TrackedOwned,
+    discard: TrackedOwned,
+}
+
+fn coro_nested_struct_destr(counts_addr: i64) -> i64 {
+    let OwnedPair { keep: a, discard: _ } = OwnedPair {
+        keep: make_owned(4, counts_addr),
+        discard: make_owned(5, counts_addr),
+    }
+    let OwnedPair { keep: b, discard: _ } = OwnedPair {
+        keep: make_owned(6, counts_addr),
+        discard: make_owned(7, counts_addr),
+    }
+    sleep(Duration.zero())
+    let v0 = unsafe { ptr_load[i64](a.buf_addr, 1) }
+    let v1 = unsafe { ptr_load[i64](b.buf_addr, 1) }
+    return a.id + b.id + v0 + v1
+}
+
+fn alloc_counts() -> i64 {
+    let addr = unsafe { malloc(64) }
+    assert(addr != 0)
+    for i in 0..8 {
+        unsafe { ptr_store[i64](addr, i, 0) }
+    }
+    return addr
+}
+
+@test("nested tuple destructuring in may_suspend coroutine drops each owned value once")
+fn test_coro_nested_tuple_destr_no_double_drop() {
+    let addr = alloc_counts()
+    defer unsafe { free(addr) }
+
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let res = coro_nested_tuple_destr(addr)
+        assert_eq(res, 0 + 2 + 1 + 21)
+    }) catch {
+        assert_msg(false, "spawn tuple destr task failed")
+    }
+    assert(mgr.join(Deadline.none()))
+
+    assert_eq(unsafe { ptr_load[i64](addr, 0) }, 1)
+    assert_eq(unsafe { ptr_load[i64](addr, 1) }, 1)
+    assert_eq(unsafe { ptr_load[i64](addr, 2) }, 1)
+    assert_eq(unsafe { ptr_load[i64](addr, 3) }, 1)
+}
+
+@test("nested struct destructuring with discarded fields in may_suspend coroutine drops each owned value once")
+fn test_coro_nested_struct_destr_no_double_drop() {
+    let addr = alloc_counts()
+    defer unsafe { free(addr) }
+
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let res = coro_nested_struct_destr(addr)
+        assert_eq(res, 4 + 6 + 42 + 62)
+    }) catch {
+        assert_msg(false, "spawn struct destr task failed")
+    }
+    assert(mgr.join(Deadline.none()))
+
+    assert_eq(unsafe { ptr_load[i64](addr, 4) }, 1)
+    assert_eq(unsafe { ptr_load[i64](addr, 5) }, 1)
+    assert_eq(unsafe { ptr_load[i64](addr, 6) }, 1)
+    assert_eq(unsafe { ptr_load[i64](addr, 7) }, 1)
+}
