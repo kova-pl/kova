@@ -61,7 +61,7 @@ pub fn normal_exit() -> i64 {
 struct Item { id: i64 }
 impl Drop for Item { fn drop(move self) {} }
 enum Choice { A(Item), B(Item), Empty }
-pub fn match_move(move c: Choice) -> i64 {
+fn match_move(move c: Choice) -> i64 {
     let r = match move c {
         Choice.A(move it) => it.id,
         Choice.B(move it) => it.id,
