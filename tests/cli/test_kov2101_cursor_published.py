@@ -150,6 +150,18 @@ fn main() -> i64 {
     c.close()
     return saved()"""))
 
+    def test_independent_fields_and_batches(self):
+        source = self.source("""    let mut pair = Pair { left: Cursor.new(), right: Cursor.new() }
+    let Some(row) = pair.left.next() else { return 1 }
+    let Some(batch) = pair.right.next_batch() else { return 2 }
+    return row.header.payload.len() + batch.rows.len()""")
+        source = source.replace("fn main()", "struct Pair { left: Cursor, right: Cursor }\nfn main()")
+        self.check(source)
+        self.check(source.replace("pair.right.next_batch()", "pair.left.next_batch()"), "E0712")
+        self.check(self.source("""    let Some(batch) = c.next_batch() else { return 1 }
+    let _ = c.next()
+    return batch.rows.len()"""), "E0712")
+
     def test_pinned_generation(self):
         self.fixture("pinned_reuse", "E0712")
         p = self.invoke(ROOT, "run", "--opt=0", FIX / "lease_test.kova")

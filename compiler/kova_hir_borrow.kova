@@ -839,6 +839,28 @@ fn published_call_mask(hir: TypedHir, e: HirExpr) -> i64 {
     return parse_nonneg_i64_b(mask)
 }
 
+fn immediate_owner_field(hir: TypedHir, eid: ExprId) -> (i64, i64) {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return (-1, 0) }
+    let field = hir.exprs.index_get(hir_i64(eid))
+    if field.kind != HIR_EXPR_FIELD || field.data0 == HIR_NONE || field.data1 == HIR_NONE { return (-1, 0) }
+    let root = hir.exprs.index_get(hir_i64(field.data0))
+    if root.kind != HIR_EXPR_LOCAL { return (-1, 0) }
+    return (hir_i64(root.data0), hir_i64(field.data1) + 1)
+}
+
+fn published_owner_field(hir: TypedHir, eid: ExprId) -> (i64, i64) {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return (-1, 0) }
+    let call = hir.exprs.index_get(hir_i64(eid))
+    let mask = published_call_mask(hir, call)
+    if mask <= 0 || call.data1 == HIR_NONE { return (-1, 0) }
+    for i in 0..hir_i64(call.data2) {
+        if i < 62 && mask == (1 << i) {
+            return immediate_owner_field(hir, hir.extra_u32.index_get(hir_i64(call.data1) + i))
+        }
+    }
+    return (-1, 0)
+}
+
 fn expr_is_slice_borrow_loan(hir: TypedHir, e: HirExpr) -> bool {
     if (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 || published_call_mask(hir, e) > 0 { return true }
     if (e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_CALL) &&
@@ -2740,7 +2762,9 @@ fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32,
                 let site = if scrut_e != HIR_NONE && hir_i64(scrut_e) < hir.exprs.len() {
                     hir.exprs.index_get(hir_i64(scrut_e)).span
                 } else { hir.locals.index_get(hir_i64(p_lid)).span }
+                let (root, field) = published_owner_field(hir, scrut_e)
                 let db = bs.emit_cfg_event(HirLifetimeEvent {
+                    field_root: root, owner_field: field,
                     line: site.line, col: site.col,
                     binding: hir_i64(p_lid),
                     defines: true,
@@ -6188,7 +6212,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if mutates_arg {
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
+                    let (_, field) = immediate_owner_field(hir, ae_id)
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        owner_field: field,
                         line: e.span.line, col: e.span.col,
                         binding: hir_i64(arg_root),
                         defines: false,
@@ -6372,7 +6398,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if mutates_arg {
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
+                    let (_, field) = immediate_owner_field(hir, ae_id)
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        owner_field: field,
                         line: e.span.line, col: e.span.col,
                         binding: hir_i64(arg_root),
                         defines: false,
@@ -6989,7 +7017,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     let site = if src_e != HIR_NONE && hir_i64(src_e) < hir.exprs.len() {
                         hir.exprs.index_get(hir_i64(src_e)).span
                     } else { st.span }
+                    let (root, field) = published_owner_field(hir, src_e)
                     let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
+                        field_root: root, owner_field: field,
                         line: site.line, col: site.col,
                         binding: hir_i64(blid),
                         defines: true,
