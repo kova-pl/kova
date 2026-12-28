@@ -53,6 +53,7 @@ typedef char check_report_size[sizeof(kova_arena_attribution_report_t) == 176 ? 
 typedef struct {
     uint64_t chunk;
     int64_t used_bytes;
+    int64_t live_objects;
 } test_chunk_mark_t;
 
 extern test_chunk_mark_t keel_chunk_mgr_mark(keel_chunk_mgr_t* mgr);

@@ -881,6 +881,7 @@ static void test_oversized_cross_page_validation_and_borrows(void) {
 typedef struct {
     uintptr_t chunk;
     int64_t used_bytes;
+    int64_t live_objects;
 } test_chunk_mark_t;
 
 extern test_chunk_mark_t keel_chunk_mgr_mark(keel_chunk_mgr_t* mgr);
@@ -936,6 +937,62 @@ static void test_rewind_reclaims_live_objects(void) {
             check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live,
                   ">START rewind restores exact live_objects baseline without drift");
         }
+        keel_chunk_mgr_dispose(mgr);
+    }
+
+    /* Case C: saved.used_bytes > START with ample free space in mark_hdr (same-chunk + cross-chunk). */
+    {
+        keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(16 * KEEL_CHUNK_SIZE);
+        check(mgr != NULL, "create manager for mid-chunk rewind live_objects test");
+        keel_managed_ref_t persistent = keel_chunk_mgr_alloc(mgr, 64);
+        check(persistent.ptr != NULL, "persistent prefix allocation succeeds");
+
+        const test_chunk_mark_t mark = keel_chunk_mgr_mark(mgr);
+        const int64_t baseline_live = keel_chunk_mgr_stats(mgr).live_objects;
+        const int64_t baseline_used = keel_chunk_mgr_stats(mgr).used_bytes;
+        check(baseline_live == 1, "mid-chunk baseline live_objects is 1");
+        check(mark.used_bytes > (int64_t)chunk_start, "mid-chunk mark has used_bytes > START");
+        check(mark.live_objects == 1, "mid-chunk mark captures live_objects == 1");
+
+        /* C1: pure same-chunk allocations + rewind loop (all allocs land inside mark_hdr). */
+        for (int round = 0; round < 16; ++round) {
+            for (int i = 0; i < 20; ++i) {
+                keel_managed_ref_t ref = keel_chunk_mgr_alloc(mgr, 64);
+                check(ref.ptr != NULL, "same-chunk scratch allocation succeeds");
+            }
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live + 20,
+                  "live_objects reflects 20 same-chunk allocations before rewind");
+            check(keel_chunk_mgr_rewind(mgr, mark), "same-chunk mid-chunk rewind succeeds");
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live,
+                  "same-chunk mid-chunk rewind restores exact live_objects without drift");
+            check(keel_chunk_mgr_stats(mgr).used_bytes == baseline_used,
+                  "same-chunk mid-chunk rewind restores exact used_bytes");
+        }
+
+        /* C2: mixed same-chunk + tail-chunk allocations + rewind loop. */
+        for (int round = 0; round < 16; ++round) {
+            for (int i = 0; i < 200; ++i) {
+                keel_managed_ref_t ref = keel_chunk_mgr_alloc(mgr, 512);
+                check(ref.ptr != NULL, "mixed mark+tail allocation succeeds");
+            }
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live + 200,
+                  "live_objects reflects 200 mixed mark+tail allocations before rewind");
+            check(keel_chunk_mgr_rewind(mgr, mark), "mixed mark+tail rewind succeeds");
+            check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live,
+                  "mixed mark+tail rewind restores exact live_objects without drift");
+        }
+
+        /* C3: negative validation rejects tampered live_objects bounds. */
+        test_chunk_mark_t bad_neg = mark;
+        bad_neg.live_objects = -1;
+        check(!keel_chunk_mgr_rewind(mgr, bad_neg), "rewind rejects negative saved.live_objects");
+
+        test_chunk_mark_t bad_over = mark;
+        bad_over.live_objects = baseline_live + 1;
+        check(!keel_chunk_mgr_rewind(mgr, bad_over), "rewind rejects saved.live_objects > old_live");
+        check(keel_chunk_mgr_stats(mgr).live_objects == baseline_live,
+              "rejected rewinds preserve live_objects");
+
         keel_chunk_mgr_dispose(mgr);
     }
 

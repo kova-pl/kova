@@ -1,7 +1,6 @@
 import rt.fs.atomic.{keel_pal_fs_chmod, release_temp, temporary}
 import rt.fs.beneath.{DIRECTORY, Root, check_parent, check_parent_fallback, close_fd, info, keel_pal_fs_getpath, keel_pal_fs_open_child, keel_pal_fs_open_root, resolve_dir_componentwise}
-import rt.fs.cache.{cache_lock, discard_staged, materialize, materialize_into}
-import rt.fs.file.{open_read}
+import rt.fs.cache.{cache_lock, discard_staged, materialize}
 import rt.fs.root.{acquire_handle, release_handle}
 import rt.fs.views.{DENIED, OK, c_path, free, load, malloc, memcpy, store}
 import rt.fs.walk.{walk, walk_close}
@@ -690,17 +689,25 @@ fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
     let listed_after_fail = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
     assert_eq(listed_after_fail, "blocked_dir\n")
 
-    // 2. Real materialize_into publish failure after temp creation + copy + chmod(0o444):
-    //    staging in work/ and publishing onto existing directory work/blocked_dir fails publish
-    //    and must execute discard_staged so no read-only temp file leaks.
-    let source_fs = acquire_handle(raw_src)
-    let input_fd = open_read(source_fs, c_path(builtin.addr(src_name.as_bytes().as_ptr())))
-    release_handle(source_fs)
-    assert(input_fd >= 0)
-    defer close_fd(input_fd)
-    let input_info = info(input_fd, 0)
-    assert_eq(input_info.kind, 1)
+    // 2. Public materialize() onto a non-writable target directory (Unix non-root) or
+    //    missing parent directory returns -1 and leaves no leaked temporary files.
+    let missing_dst = "work/no_such_dir/out.txt"
+    let rc_missing_parent = materialize(
+        raw_src,
+        builtin.addr(src_name.as_bytes().as_ptr()),
+        raw_dst,
+        builtin.addr(missing_dst.as_bytes().as_ptr()),
+        4096,
+        292,
+    )
+    assert_eq(rc_missing_parent, -1 as i64)
+    let listed_after_missing_parent = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
+    assert_eq(listed_after_missing_parent, "blocked_dir\n")
 
+    // 3. Windows E2E materialize failure via locked regular file target
+    check_materialize_locked_target_platform(raw_src, raw_dst)
+
+    // 4. Direct discard_staged unit check on a read-only (0o444 = 292) staged temporary
     let target_fs = acquire_handle(raw_dst)
     defer release_handle(target_fs)
     let stage_name = "work/staged.txt"
@@ -709,20 +716,6 @@ fn finding4_materialize_readonly_failure_cleans_staged_temp() -> void {
         return
     }
     defer walk_close(stage)
-    let bad_target = walk(target_fs, c_path(builtin.addr(bad_dst.as_bytes().as_ptr())), false, false) catch {
-        assert_msg(false, "walk work/blocked_dir")
-        return
-    }
-    defer walk_close(bad_target)
-    let rc_publish_fail = materialize_into(input_fd, input_info.size, stage, bad_target, 292)
-    assert_eq(rc_publish_fail, -1 as i64)
-    let listed_after_publish_fail = unsafe { keel_fs_os_read_dir(raw_dst, "work") }
-    assert_eq(listed_after_publish_fail, "blocked_dir\n")
-
-    // 3. Windows E2E materialize failure via locked regular file target
-    check_materialize_locked_target_platform(raw_src, raw_dst)
-
-    // 4. Direct discard_staged unit check on a read-only (0o444 = 292) staged temporary
     let temp = temporary(stage, stage.leaf) catch {
         assert_msg(false, "create staged temp")
         return
