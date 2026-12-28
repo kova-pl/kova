@@ -153,21 +153,35 @@ class Imported(Project):
 
     def test_imported_default_invalidation(self):
         self.source.write_text(MAIN.split("    let _ = Item { z:")[0] + "}\n")
+
+        def workspace():
+            data = json.loads(self.invoke("query", "Item", "--workspace", "--semantic", "--json"))
+            self.assertNotIn("hidden", json.dumps(data["construction"]))
+            fields = data["construction"]["public_fields"]
+            self.assertEqual([f["field"] for f in fields], ["z", "a", "b"])
+            self.assertEqual(fields[-1]["location"]["file"], "src/domain/lib.kova")
+            return fields[-1]
+
         def snapshot(cold):
             site, = self.query("Item", cold=cold)["construction"]["sites"]
             return site, self.check(cold=cold)
+
         def stable():
             warm = snapshot(False)
             self.assertEqual(warm, snapshot(False))
             self.assertEqual(warm, snapshot(True))
             return warm
+
         initial, before = stable()
+        self.assertEqual(workspace()["default_digest"], initial["fields"][-1]["default_digest"])
         self.provider.write_text(DOMAIN.replace("= 17", "= 19"))
         changed, after = stable()
+        self.assertEqual(workspace()["default_digest"], changed["fields"][-1]["default_digest"])
         self.assertNotEqual(initial["fields"][-1]["default_digest"], changed["fields"][-1]["default_digest"])
         self.assertEqual(before, after)
         self.provider.write_text(DOMAIN.replace(" = 17", "").replace("a: n }", "a: n, b: n }"))
         removed, errors = stable()
+        self.assertNotIn("default_digest", workspace())
         self.assertEqual(removed["missing_fields"], ["z", "a", "b"])
         self.assertEqual([d["operation"] for d in errors if d["reason"] == "missing_field"], ["z", "a", "b"])
         self.provider.write_text(DOMAIN)
