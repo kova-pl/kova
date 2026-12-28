@@ -5136,6 +5136,10 @@ fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id
             for fi in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
                 if bs.field_names.index_get(fi) == hir.extra_u32.index_get(at) {
                     states.index_set(hir_i64(bs.local_len) + fi, OWN_MOVED)
+                    let _ = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(root.data0), invalidates: true,
+                        projection: hir_i64(bs.field_names.index_get(fi)) + 1,
+                    })
                 }
             }
         }
@@ -5143,14 +5147,26 @@ fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id
         moved.flags = moved.flags | HIR_EFLAG_ARM_MOVE
         let mut exprs = hir.exprs
         exprs.index_set(hir_i64(source), moved)
-        let _ = bs.emit_cfg_event(HirLifetimeEvent { binding: hir_i64(root.data0), invalidates: true })
         return bs
     }
     return borrow_check_expr_mode(hir, bs, source, true, HIR_EFLAG_ARM_MOVE)
 }
 
+fn match_place_projection(hir: TypedHir, id: ExprId) -> i64 {
+    let mut cur = id
+    while cur != HIR_NONE {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind != HIR_EXPR_FIELD && e.kind != HIR_EXPR_INDEX { break }
+        if e.kind == HIR_EXPR_FIELD && hir.exprs.index_get(hir_i64(e.data0)).kind == HIR_EXPR_LOCAL {
+            return hir_i64(e.data1) + 1
+        }
+        cur = e.data0
+    }
+    return 0
+}
+
 fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
-                           borrowed: bool, allow_moves: bool, owner: LocalId) -> bool {
+                           borrowed: bool, allow_moves: bool, owner: LocalId, projection: i64) -> bool {
     if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
     let p = hir.pats.index_get(hir_i64(pat_id))
     if p.kind == HIR_PAT_BIND {
@@ -5161,7 +5177,13 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
                 bs.set_borrowed_pat(p.local_id, read_only)
                 // A view produced by a borrowed payload inherits the source's
                 // lifetime. An owning binding must remain a local root.
-                if read_only && owner != HIR_NONE && hir.pool.is_unique(p.type_id) {
+                if read_only && owner != HIR_NONE && bs.slot(owner) >= 0 && bs.cur_cfg_block >= 0 {
+                    // Issue after the selected arm's transfers. OR alternatives
+                    // may contribute several possible sources for one holder.
+                    bs.cfg_loans.push(HirLoan {
+                        owner: hir_i64(owner), holder: hir_i64(p.local_id),
+                        issued: bs.cur_cfg_block, projection: projection,
+                    })
                     bs_add_loan_link(bs, p.local_id, owner)
                 }
                 let mut pm = p
@@ -5184,7 +5206,11 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
     for i in 0..count {
         let at = if fields { start + i * 2 + 1 } else { start + i }
         let child = hir.extra_u32.index_get(at)
-        if mark_match_pat_bindings(hir, bs, child, borrowed, allow_moves, owner) { transfers = true }
+        let field = if fields && projection == 0 && owner != HIR_NONE &&
+            hir.locals.index_get(hir_i64(owner)).type_id == p.type_id {
+            hir_i64(hir.extra_u32.index_get(at - 1)) + 1
+        } else { projection }
+        if mark_match_pat_bindings(hir, bs, child, borrowed, allow_moves, owner, field) { transfers = true }
     }
     if transfers && p.kind == HIR_PAT_SLICE {
         hir.diags.error("E0713", p.span, "cannot move non-Copy elements out of an array or slice pattern")
@@ -5879,7 +5905,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     }
                     let _ = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(base.data0), defines: false, reads: !is_field_move,
-                        invalidates: is_field_move,
+                        invalidates: is_field_move, projection: hir_i64(e.data1) + 1,
                     })
                     return bs
                 }
@@ -5901,7 +5927,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let base_root = extract_assign_root_local(hir, e.data0)
                 if base_root != HIR_NONE && bs.slot(base_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
-                        binding: hir_i64(base_root),
+                        binding: hir_i64(base_root), projection: match_place_projection(hir, e.data0),
                         defines: false,
                         reads: false,
                         invalidates: true,
@@ -6223,7 +6249,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
-                        binding: hir_i64(arg_root),
+                        binding: hir_i64(arg_root), projection: match_place_projection(hir, ae_id),
                         defines: false,
                         reads: false,
                         invalidates: true,
@@ -6402,7 +6428,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
-                        binding: hir_i64(arg_root),
+                        binding: hir_i64(arg_root), projection: match_place_projection(hir, ae_id),
                         defines: false,
                         reads: false,
                         invalidates: true,
@@ -6489,7 +6515,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if move_on_success {
                 bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
             }
-            let _ = mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee, false, HIR_NONE)
+            let _ = mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee, false, HIR_NONE, 0)
             bs_record_pat_bindings_from_expr(hir, bs, e.data3, e.data0, 0)
         }
         if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len() {
@@ -6576,7 +6602,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs_record_pat_bindings_from_expr(hir, bs, pat_id, e.data0, 0)
                 if guard_e != HIR_NONE {
                     // A failed guard must leave the payload available for later arms.
-                    let _ = mark_match_pat_bindings(hir, bs, pat_id, true, false, HIR_NONE)
+                    let _ = mark_match_pat_bindings(hir, bs, pat_id, true, false, HIR_NONE, 0)
                     let guard_entry = clone_own_states(bs.own_states)
                     defer guard_entry.destroy()
                     bs.guard_depth += 1
@@ -6597,7 +6623,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     bs = commit_match_moves(hir, bs, e.data0, pat_id)
                 }
                 let _ = mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee, arm_moves,
-                    peel_place_root_local(hir, e.data0))
+                    peel_place_root_local(hir, e.data0), match_place_projection(hir, e.data0))
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
                 if !bs.diverged && !match_guard_is_false(hir, guard_e) {
                     if bs.cur_cfg_block >= 0 {
@@ -7203,7 +7229,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         bs_record_escape_links_from_expr(hir, bs, lhs_root, rhs_e)
                     }
                     let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
-                        binding: hir_i64(lhs_root),
+                        binding: hir_i64(lhs_root), projection: match_place_projection(hir, lhs_e),
                         defines: has_new_owners,
                         reads: false,
                         invalidates: true,
@@ -7351,7 +7377,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     if move_on_success {
                         bs = borrow_check_expr_mode(hir, bs, st.data0, true, HIR_EFLAG_ARM_MOVE)
                     }
-                    let _ = mark_match_pat_bindings(hir, bs, st.data2, !let_owns_scrutinee, false, HIR_NONE)
+                    let _ = mark_match_pat_bindings(hir, bs, st.data2, !let_owns_scrutinee, false, HIR_NONE, 0)
                 }
                 bs = bs_bind_pat_locals_from_expr(hir, bs, st.data2, st.data0)
                 bs_record_pat_bindings_from_expr(hir, bs, st.data2, st.data0, 0)

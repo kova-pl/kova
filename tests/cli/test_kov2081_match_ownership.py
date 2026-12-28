@@ -91,6 +91,24 @@ fn probe(p: Pair) -> i64 {
 }
 """, "E0713")
 
+    def test_projected_loan(self):
+        template = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+struct Pair { a: Item, b: Item }
+fn probe(move p: Pair) -> i64 {
+    return match p { Pair { a: move x, b: y } => { BODY } }
+}
+"""
+        self.check(template.replace("BODY", "drop(move p.b); y.id"), "E0712")
+        self.check(template.replace("BODY", "let n = y.id; drop(move p.b); n"))
+        self.check(template.replace("a: move x, b: y", "b: y, ..")
+                   .replace("BODY", "drop(move p.a); y.id"))
+        self.check(template.replace("move p: Pair", "mut p: Pair")
+                   .replace("a: move x, b: y", "b: y, ..")
+                   .replace("BODY", "p.b.id = 2; y.id"), "E0712")
+
     def test_field_join(self):
         template = """
 @unique
