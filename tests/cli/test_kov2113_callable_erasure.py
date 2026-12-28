@@ -58,6 +58,19 @@ fn main() {
 }
 """, ["drop 13", "returned"])
 
+    def test_adapted_owner_forwards_arguments_and_drop(self):
+        self.trace(PROBE + """
+fn main() {
+    let a = Probe { id: 2 }
+    let mut slot: @no_suspend fn(i64) -> i64 = move |x: i64| a.id + x
+    let b = Probe { id: 6 }
+    slot = move |x: i64| b.id * x
+    let adapted: fn(i64) -> i64 = move slot
+    let other: fn(i64) -> i64 = |x: i64| { yield(); return x }
+    println(adapted(other(7)))
+}
+""", ["drop 2", "42", "drop 6"])
+
     def test_one_slot_three_targets(self):
         self.trace(PROBE + """
 fn main() {

@@ -1215,7 +1215,9 @@ fn h2c_adapt_sync_pair(mut ctx: H2cCtx, pb: PodBuilder, src: u32, ty: u32,
         decl.params_len = 1
         decl.ret_type = ctx.void_tid
         decl.flags = CBPIR_FN_NO_SUSPEND
-        let mut cleanup = PodBuilder.create(h2c_u32(ctx.pool.funcs.len()))
+        let destructor = h2c_u32(ctx.pool.funcs.len())
+        let _ = ctx.fn_by_name.insert(name + "$drop_env", destructor)
+        let mut cleanup = PodBuilder.create(destructor)
         defer cleanup.destroy()
         ctx.pool.funcs.push(decl)
         let entry = cleanup.reserve_block(CBPIR_BLKF_ENTRY)
@@ -1233,8 +1235,10 @@ fn h2c_adapt_sync_pair(mut ctx: H2cCtx, pb: PodBuilder, src: u32, ty: u32,
         h2c_commit_pod(mut ctx, cleanup, span)?
     }
     let thunk = ctx.pool.funcs.index_get(h2c_i64(invoke))
-    let drop_sym = ctx.pool.funcs.index_get(h2c_i64(invoke) + 1).name_sym
-    let addr = pb.emit_val(CBPIR_OP_FN_ADDR, 0, h2c_env_drop_sig(mut ctx)?, invoke + 1, drop_sym, 0, span)
+    let destructor = ctx.fn_by_name.get(name + "$drop_env") ?? { CBPIR_NONE }
+    if destructor == CBPIR_NONE { return Err("missing sync pair destructor") }
+    let drop_sym = ctx.pool.funcs.index_get(h2c_i64(destructor)).name_sym
+    let addr = pb.emit_val(CBPIR_OP_FN_ADDR, 0, h2c_env_drop_sig(mut ctx)?, destructor, drop_sym, 0, span)
     let init = ctx.pool.push_extra(pb.emit_val(CBPIR_OP_CAST, 0, ctx.u64_tid, addr, 0, 0, span))?
     let _ = ctx.pool.push_extra(src)?
     let ptr_ty = ctx.pool.fields.index_get(h2c_i64(thunk.params_start)).type_id
@@ -1271,12 +1275,12 @@ pub fn h2c_lower_expr_with_expected(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id
         }
         if e.kind == HIR_EXPR_LOCAL && hir_i64(e.data0) < ctx.hir.locals.len() {
             let loc = ctx.hir.locals.index_get(hir_i64(e.data0))
-            if (ctx.hir.pool.type_row(loc.type_id).tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 &&
-               ctx.hir.pool.is_callable(loc.type_id) {
+            if ctx.hir.pool.is_callable(loc.type_id) &&
+               (ctx.hir.pool.type_row(loc.type_id).tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == HIR_FN_KIND_NO_SUSPEND {
                 let r0 = pb.invoke_lower_expr(mut ctx, expr_id)?
                 let src_val = r0.0
                 pb = r0.1
-                if loc.is_mut || loc.closure_id == HIR_NONE {
+                if loc.is_mut || loc.closure_id == HIR_NONE || hir_i64(loc.closure_id) >= ctx.hir.closures.len() {
                     let adapted = h2c_adapt_sync_pair(mut ctx, pb, src_val, h2c_map_ty(ctx, loc.type_id),
                         h2c_map_ty(ctx, dst_hir_ty), e.span)?
                     return Ok((adapted, pb))
