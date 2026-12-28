@@ -30,6 +30,22 @@ def snapshot():
 
 
 class ReportTests(unittest.TestCase):
+    def test_invalid_containers(self):
+        for field in ("apis", "targets", "surface"):
+            new = snapshot()
+            new["reviews"]["adapter"][field] = [] if field == "surface" else {}
+            with self.assertRaisesRegex(ValueError, field):
+                compare(snapshot(), new)
+        with self.assertRaisesRegex(ValueError, "reviews"):
+            compare(snapshot(), dict(snapshot(), reviews=[]))
+
+    def test_evidence_order_is_irrelevant(self):
+        old = snapshot()
+        old["reviews"]["adapter"]["apis"][0]["unknown"] = [{"reason": "z"}, {"reason": "a"}]
+        shuffled = copy.deepcopy(old)
+        shuffled["reviews"]["adapter"]["apis"][0]["unknown"].reverse()
+        self.assertEqual(compare(old, old), compare(shuffled, shuffled))
+
     def test_diamond_aliases_require_importer_specific_resolution(self):
         old = snapshot()
         old["lock"]["packages"][1]["deps"] = {"sh_a": "1.0.0"}

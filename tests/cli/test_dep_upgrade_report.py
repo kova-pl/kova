@@ -112,6 +112,18 @@ class OfflineUpgrade(unittest.TestCase):
         }
         return {"lock": pins, "reviews": reviews}, app, cached
 
+    def test_invalid_input_uses_cli_error(self):
+        path = self.root / "bad.json"
+        for document in ({"reviews": [], "lock": {"lock_version": 1, "packages": []}},
+                         {"reviews": {}, "lock": []}, []):
+            path.write_text(json.dumps(document))
+            result = subprocess.run([sys.executable, "-B", report.__file__, path, path],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("error:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(result.stdout)
+
     def test_upgrade(self):
         old, _, _ = self.snapshot("1.0.0", OLD, None, ["macos-arm64", "linux-x86_64"])
         new, app, cached = self.snapshot("2.0.0", NEW, "sqlite3", ["macos-arm64"])

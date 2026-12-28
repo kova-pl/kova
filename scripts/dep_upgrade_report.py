@@ -11,27 +11,70 @@ semantic = runpy.run_path(str(ROOT / "tools/baselines/substitutability-semantic-
 UNKNOWN = "unknown"
 
 
+def mapping(value, field):
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} must be an object")
+    return value
+
+
+def array(value, field, item_type=None):
+    if not isinstance(value, list) or (item_type and not all(isinstance(x, item_type) for x in value)):
+        raise ValueError(f"invalid {field} array")
+    return value
+
+
+def validate_review(review):
+    mapping(review, "review")
+    if review.get("targets") is not None:
+        array(review["targets"], "targets", str)
+    if review.get("surface") is not None:
+        mapping(review["surface"], "surface")
+    for api in array(review.get("apis", []), "apis", dict):
+        if not isinstance(api["api"], str):
+            raise ValueError("invalid api")
+        array(api["package_path"], "package_path", str)
+        array(api["callers"], "callers", str)
+        mapping(api["manual"], "manual")
+        array(api.get("unknown", []), "unknown")
+        for path in array(api["paths"], "paths", dict):
+            array(path["via"], "via", str)
+            if not isinstance(path["kind"], str):
+                raise ValueError("invalid boundary kind")
+            if path["kind"] == "ffi":
+                mapping(path["native"], "native")
+
+
 def inventory(snapshot):
+    mapping(snapshot, "snapshot")
+    for review in mapping(snapshot["reviews"], "reviews").values():
+        validate_review(review)
+    mapping(snapshot["lock"], "lock")
     lock = snapshot["lock"]
     if lock["lock_version"] != 1:
         raise ValueError("unsupported lock version")
     packages = {}
-    for pin in lock["packages"]:
+    for pin in array(lock["packages"], "packages", dict):
+        mapping(pin["deps"], "deps")
+        if pin.get("capabilities") is not None:
+            array(pin["capabilities"], "capabilities", str)
         name = pin["name"]
-        if name in packages or not pin["vers"]:
+        if (not isinstance(name, str) or not name or name in packages
+                or not isinstance(pin["vers"], str) or not pin["vers"]):
             raise ValueError(f"ambiguous package identity: {name}")
         packages[name] = pin
-    resolutions = snapshot.get("resolutions", {})
+    resolutions = mapping(snapshot.get("resolutions", {}), "resolutions")
     edges = {name: set() for name in packages}
     unresolved = []
     if resolutions.keys() - packages.keys():
         raise ValueError("unknown importer")
     for name, pin in packages.items():
-        aliases = resolutions.get(name, {})
+        aliases = mapping(resolutions.get(name, {}), "aliases")
         if aliases.keys() - pin["deps"].keys():
             raise ValueError("unknown dependency alias")
         for alias, version in sorted(pin["deps"].items()):
             target = aliases.get(alias, alias)
+            if not isinstance(target, str) or not isinstance(version, str):
+                raise ValueError("invalid dependency resolution")
             if packages.get(target, {}).get("vers") == version:
                 edges[name].add(target)
             elif alias in aliases:
@@ -104,7 +147,7 @@ def source(pin, review):
     known = isinstance(caps, list) and (caps or review.get("capabilities_declared") is True)
     return {"url": url, "revision": rev, "digest": digest,
             "subdir": pin.get("subdir"), "object_format": pin.get("object_format"),
-            "locked_capabilities": caps if isinstance(caps, list) else UNKNOWN,
+            "locked_capabilities": sorted(caps) if isinstance(caps, list) else UNKNOWN,
             "capabilities": sorted(caps) if known else UNKNOWN,
             "offline_cache_hit": flag("offline_cache_hit"),
             "frozen_provenance": frozen,
@@ -160,24 +203,26 @@ def boundaries(name, packages, review, edges, unresolved):
     return result, uncertain
 
 
-def behavior(name, old, new):
-    for surface in (old, new):
-        if surface is None or surface.get("declarations") is None:
-            continue
-        declarations = surface["declarations"]
-        if not isinstance(declarations, list) or not all(isinstance(d, dict) for d in declarations):
-            raise ValueError("expected declaration objects")
-        if any(d.get(field, name) != name for d in declarations for field in ("package", "package_name")):
-            raise ValueError(f"wrong defining package: {name}")
-        records = semantic["normalize_snapshot"](surface)["declarations"]
-        keys = [r["key"] for r in records]
-        if len(set(keys)) != len(keys) or not all(keys):
-            raise ValueError(f"missing or ambiguous declaration in {name}")
-        if any(not r["symbol"].startswith(name + ".") for r in records):
-            raise ValueError(f"wrong defining package: {name}")
-    if any(surface is None or surface.get("declarations") is None for surface in (old, new)):
-        return UNKNOWN
-    return semantic["classify_pair"](old, new)
+def declared_symbols(name, surface):
+    if surface is None or surface.get("declarations") is None:
+        return None
+    declarations = surface["declarations"]
+    if not isinstance(declarations, list) or not all(isinstance(d, dict) for d in declarations):
+        raise ValueError("expected declaration objects")
+    if any(d.get(field, name) != name for d in declarations for field in ("package", "package_name")):
+        raise ValueError(f"wrong defining package: {name}")
+    records = semantic["normalize_snapshot"](surface)["declarations"]
+    keys = [r["key"] for r in records]
+    if len(set(keys)) != len(keys) or not all(keys):
+        raise ValueError(f"missing or ambiguous declaration in {name}")
+    if any(not r["symbol"].startswith(name + ".") for r in records):
+        raise ValueError(f"wrong defining package: {name}")
+    return {r["symbol"] for r in records}
+
+
+def unknowns(review):
+    entries = [u for api in review.get("apis", []) for u in api.get("unknown", [])]
+    return sorted(entries, key=lambda u: json.dumps(u, sort_keys=True))
 
 
 def target_delta(old, new):
@@ -198,18 +243,16 @@ def compare(old, new):
         curr, new_missing = boundaries(name, after, right, new_edges, new_unknown)
         coverage = [{api["api"] for api in review.get("apis", [])} for review in (left, right)]
         missing = old_missing | new_missing
+        surfaces = (left.get("surface"), right.get("surface"))
+        old_symbols, new_symbols = (declared_symbols(name, surface) for surface in surfaces)
+        guarantees = UNKNOWN
+        unmatched = coverage[0] ^ coverage[1]
+        if old_symbols is not None and new_symbols is not None:
+            guarantees = semantic["classify_pair"](*surfaces)
+            unmatched -= (old_symbols - new_symbols) & coverage[0]
+            unmatched -= (new_symbols - old_symbols) & coverage[1]
         if a and b:
-            for side, review in enumerate((left, right)):
-                surface = review.get("surface") or {}
-                declarations = surface.get("declarations")
-                here = ({r["symbol"] for r in semantic["normalize_snapshot"](surface)["declarations"]}
-                        if declarations is not None else None)
-                other = (right, left)[side].get("surface") or {}
-                there = ({r["symbol"] for r in semantic["normalize_snapshot"](other)["declarations"]}
-                         if other.get("declarations") is not None else set())
-                for symbol in coverage[1 - side] - coverage[side]:
-                    if here is None or symbol in here or symbol not in there:
-                        missing.add(symbol)
+            missing.update(unmatched)
         absent = any(pin and not apis for pin, apis in zip((a, b), coverage))
         if missing or absent:
             incomplete.append(name)
@@ -225,10 +268,10 @@ def compare(old, new):
             "defining_package": name, "old_version": a and a["vers"], "new_version": b and b["vers"],
             "source_verification": {"old": source(a, left), "new": source(b, right)},
             "links_native": {"old": a and a.get("links_native"), "new": b and b.get("links_native")},
-            "behavioral_guarantees": behavior(name, left.get("surface"), right.get("surface")),
+            "behavioral_guarantees": guarantees,
             "target_support": target_delta(left.get("targets"), right.get("targets")),
             "trust_delta": delta,
-            "unknowns": {side: [u for api in review.get("apis", []) for u in api.get("unknown", [])]
+            "unknowns": {side: unknowns(review)
                          for side, review in (("old", left), ("new", right))},
         })
     # First observed frontier, independent of lock order or package spelling.
@@ -251,7 +294,7 @@ def main():
     args = parser.parse_args()
     try:
         report = compare(*(json.loads(p.read_text(encoding="utf-8")) for p in (args.old, args.new)))
-    except (OSError, KeyError, TypeError, ValueError, semantic["ClassifierError"]) as error:
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, semantic["ClassifierError"]) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, sort_keys=True))
 
