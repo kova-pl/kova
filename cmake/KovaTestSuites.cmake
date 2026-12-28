@@ -1463,6 +1463,13 @@ set_tests_properties(kova_kov2137_object_copy_ownership PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
 
+add_test(NAME kova_kov2048_string
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2048_string.py)
+set_tests_properties(kova_kov2048_string PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov2138_copy_capability
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2138_copy_capability.py)
 set_tests_properties(kova_kov2138_copy_capability PROPERTIES
@@ -1719,6 +1726,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2079_kov2080_pattern_matching
         kova_kov2080_pattern_coverage_unit_tests
         kova_kov1791_borrowed_match_drop
+        kova_kov2048_string
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
         kova_kov1956_shared_handle_page_guard
