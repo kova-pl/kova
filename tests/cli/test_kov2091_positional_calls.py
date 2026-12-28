@@ -109,6 +109,16 @@ fn main() -> i64 {
         self.check("trait Make { fn make() -> i64 }\nfn bad[T: Make](x: T) { let _ = x.make() }",
                    "E0202", "receiver")
 
+    def test_instantiated_bounds(self):
+        trait = "trait Sink[A] { fn put(self, value: A) }\n"
+        prefix = trait + "fn test[T: Sink[i64]](x: T) { x.put("
+        self.check(prefix + "1) }")
+        self.check(prefix + "false) }", "E0202", "argument 1")
+        self.check(trait + "fn bad[T: Sink[i64] + Sink[bool]](x: T) { x.put(1) }",
+                   "E0202", "ambiguous")
+        self.check("trait Factory[A] { fn make(x: A) -> Self }\n"
+                   "fn bad[T: Factory[i64]]() -> T { return T.make(false) }", "E0202", "argument 1")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API

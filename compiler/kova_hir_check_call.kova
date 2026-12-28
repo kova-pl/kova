@@ -1160,12 +1160,15 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             // Static trait method on generic type parameter (`T.decode_local(value)` for `T: LocalValue`)
             if method_fid == HIR_NONE && hir.pool.type_row(static_owner_tid).kind == HIR_TY_PARAM {
                 let tp_idx = hir.pool.type_row(static_owner_tid).first
-                let (tm_idx, tm_ambiguous) = hir.find_trait_method_for_param(st.fn_def_id, tp_idx, mname)
+                let (tm_idx, bound_idx, tm_ambiguous) = hir.find_trait_method_for_param(st.fn_def_id, tp_idx, mname)
                 if tm_ambiguous {
                     hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
                     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                 }
                 if tm_idx != HIR_NONE && hir_i64(tm_idx) < hir.trait_methods.len() {
+                    let bound_args = DomainVec[u32].with_capacity(2)
+                    defer bound_args.destroy()
+                    hir.append_bound_args(bound_idx, bound_args)
                     let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
                     let label = "trait method `" + mname + "`"
                     if tm.has_self {
@@ -1181,7 +1184,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
                         let pi = hir_i64(tm.param_start) + ai
                         let p_exp = if ai < hir_i64(tm.param_len) {
-                            hir_subst_self_type(hir, hir.params.index_get(pi).type_id, static_owner_tid, 0)
+                            hir_subst_self_type(hir, hir_subst_type_list(hir, hir.params.index_get(pi).type_id, bound_args), static_owner_tid, 0)
                         } else { HIR_NONE }
                         let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                         cur_st = next_st
@@ -1192,7 +1195,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         args_out.push(ae)
                         ai += 1
                     }
-                    let mut ret_ty = tm.ret_type
+                    let mut ret_ty = hir_subst_self_type(hir, hir_subst_type_list(hir, tm.ret_type, bound_args), static_owner_tid, 0)
                     let rtr = hir.pool.type_row(ret_ty)
                     if rtr.kind == HIR_TY_UNKNOWN || (rtr.kind == HIR_TY_PARAM && str_eq(hir.pool.sym_text(rtr.name_sym), "Self")) {
                         ret_ty = static_owner_tid
@@ -1337,12 +1340,15 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Trait method call on generic `HIR_TY_PARAM` (e.g. `op.step(x)` for `T: Step0`) or `dyn Trait`!
         if rrow.kind == HIR_TY_PARAM || rrow.kind == HIR_TY_DYN {
             let mut tm_idx: u32 = HIR_NONE
+            let bound_args = DomainVec[u32].with_capacity(2)
+            defer bound_args.destroy()
             if rrow.kind == HIR_TY_PARAM {
-                let (bound_method, ambiguous) = hir.find_trait_method_for_param(cur_st.fn_def_id, rrow.first, mname)
+                let (bound_method, bound_idx, ambiguous) = hir.find_trait_method_for_param(cur_st.fn_def_id, rrow.first, mname)
                 if ambiguous {
                     hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
                     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
                 }
+                hir.append_bound_args(bound_idx, bound_args)
                 tm_idx = bound_method
                 if tm_idx == HIR_NONE && str_eq(mname, "clone") && a_len == 0 &&
                    hir_type_param_has_builtin_bound(hir, cur_st.fn_def_id, rrow.first, "Clone") {
@@ -1415,7 +1421,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         hir.params.index_get(hir_i64(tm.param_start) + p_idx).type_id
                     } else { HIR_NONE }
                     let p_exp = if rrow.kind == HIR_TY_PARAM && raw_p_exp != HIR_NONE {
-                        hir_subst_self_type(hir, raw_p_exp, rty, 0)
+                        hir_subst_self_type(hir, hir_subst_type_list(hir, raw_p_exp, bound_args), rty, 0)
                     } else { raw_p_exp }
                     let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                     cur_st = next_st
@@ -1443,7 +1449,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
                 let as_ = hir.push_extra_vec(args_out)
                 let tm_ret_ty = if rrow.kind == HIR_TY_PARAM {
-                    hir_subst_self_type(hir, tm.ret_type, rty, 0)
+                    hir_subst_self_type(hir, hir_subst_type_list(hir, tm.ret_type, bound_args), rty, 0)
                 } else { tm.ret_type }
                 let tm_ret_kind = hir.pool.type_row(tm_ret_ty).kind
                 let dyn_sync_ok = tm.is_no_suspend || (tm.effects_of_param_mask != 0 && tm_cb_susp_mask == 0)

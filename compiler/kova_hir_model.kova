@@ -1283,32 +1283,16 @@ impl TypedHir {
         return self.params.index_get(start + index).is_move
     }
 
-    pub fn find_trait_bound_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> i64 {
-        let mut bi: i64 = 0
-        while bi < self.type_param_bounds.len() {
-            let b = self.type_param_bounds.index_get(bi)
-            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id != HIR_NONE {
-                let tidx = hir_i64(b.trait_id)
-                if tidx >= 0 && tidx < self.traits.len() {
-                    let tr = self.traits.index_get(tidx)
-                    let mut mi: i64 = 0
-                    while mi < hir_i64(tr.method_len) {
-                        let tm_idx = tr.method_start + hir_u32(mi)
-                        if hir_i64(tm_idx) >= self.trait_methods.len() { break }
-                        let tm = self.trait_methods.index_get(hir_i64(tm_idx))
-                        if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            return bi
-                        }
-                        mi += 1
-                    }
-                }
-            }
-            bi += 1
+    pub fn append_bound_args(self, index: i64, args: DomainVec[u32]) {
+        if index < 0 { return }
+        let b = self.type_param_bounds.index_get(index)
+        for i in 0..hir_i64(b.trait_arg_len) {
+            args.push(self.extra_u32.index_get(hir_i64(b.trait_arg_start) + i))
         }
-        return -1
     }
 
-    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> (u32, bool) {
+    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> (u32, i64, bool) {
+        let mut bound: i64 = -1
         let mut found = HIR_NONE
         let mut bi: i64 = 0
         while bi < self.type_param_bounds.len() {
@@ -1323,7 +1307,15 @@ impl TypedHir {
                         if hir_i64(tm_idx) >= self.trait_methods.len() { break }
                         let tm = self.trait_methods.index_get(hir_i64(tm_idx))
                         if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            if found != HIR_NONE && found != tm_idx { return (found, true) }
+                            if bound >= 0 {
+                                let prev = self.type_param_bounds.index_get(bound)
+                                if found != tm_idx || prev.trait_arg_len != b.trait_arg_len { return (HIR_NONE, -1, true) }
+                                for k in 0..hir_i64(b.trait_arg_len) {
+                                    if self.extra_u32.index_get(hir_i64(prev.trait_arg_start) + k) !=
+                                       self.extra_u32.index_get(hir_i64(b.trait_arg_start) + k) { return (HIR_NONE, -1, true) }
+                                }
+                            }
+                            bound = bi
                             found = tm_idx
                         }
                         mi += 1
@@ -1332,7 +1324,7 @@ impl TypedHir {
             }
             bi += 1
         }
-        return (found, false)
+        return (found, bound, false)
     }
 
     pub fn fn_has_trait_bounds(self, fn_id: DefId) -> bool {
