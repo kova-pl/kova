@@ -737,6 +737,14 @@ set_tests_properties(kova_kov2002_hir_pir_cleanup_obligations PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
+add_test(NAME kova_kov2082_open_access
+    COMMAND "${_keel_public_exe}" test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2082_open_access_test.kova" --opt=0)
+set_tests_properties(kova_kov2082_open_access PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env};${_keel_native_test_runtime_env}"
+    TIMEOUT 180)
+
 add_test(NAME kova_verify_z3_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kova_verify_z3.py)
 set_tests_properties(kova_verify_z3_tests PROPERTIES
