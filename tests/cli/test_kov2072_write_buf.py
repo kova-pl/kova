@@ -21,18 +21,35 @@ def main():
             "unsafe { self.advance(1) }",
             "unsafe { self.set_init(1) }",
             "return unsafe { self.unfilled_ptr() }",
+            "unsafe { let _ = WriteBuf.fill_pinned(buffer, 0, 0, false) }",
             "self.filled = 1",
             "self.initialized = 1",
             "unsafe { let _ = self.data }",
             "let _ = WriteBuf { backing: None, slots: None, data: 1, cap: 4, filled: 4, initialized: 4 }",
         ):
             result = " -> *mut u8" if body.startswith("return") else ""
-            probe = "impl WriteBuf { fn unrelated(mut self)" + result + " { " + body + " } }"
+            probe = "impl WriteBuf { fn unrelated(mut self, buffer: ArenaDmaBuffer)" + result + " { " + body + " } }"
             path.write_text(original + "\n" + probe + "\n", encoding="utf8")
             try:
                 check(compiler, root, path, ["E0223"])
             except AssertionError as error:
                 raise AssertionError(body) from error
+
+        for probe in (
+            "impl PinnedRead { fn unrelated(mut self) { self.progress = Ok(16384) } }",
+            "impl PinnedBytes { fn unrelated(mut self) { self.count = 16384 } }",
+        ):
+            path.write_text(original + "\n" + probe + "\n", encoding="utf8")
+            check(compiler, root, path, ["E0223"])
+
+        path.write_text(original, encoding="utf8")
+        outside = root / "escape.kova"
+        outside.write_text("""package escape
+import std.io.{PinnedBytes}
+fn bad(move p: PinnedBytes) -> []u8 { return p.filled() }
+fn main() -> i64 { return 0 }
+""", encoding="utf8")
+        check(compiler, root, outside, ["E0201"])
 
 
 if __name__ == "__main__":

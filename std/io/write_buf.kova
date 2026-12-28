@@ -268,3 +268,92 @@ impl WriteBuf {
         }
     }
 }
+
+// The runtime returns the actual count, zero at EOF, or a negative error.
+// No caller-supplied count or slice over the DMA tail crosses this boundary.
+extern "C" fn keel_osfs_read_fd(fd: i64, offset: i64, data: usize, size: usize) -> i64
+
+impl WriteBuf {
+    fn fill_pinned(buffer: ArenaDmaBuffer, fd: i64, offset: i64, prezero: bool) -> Result[usize, IoErr] {
+        if offset < 0 { return Err(IoErr.InvalidInput) }
+        // This local cursor must not outlive the borrowed pin.
+        let mut cursor = WriteBuf {
+            backing: None, slots: None, data: buffer.address(), cap: buffer.len(),
+            filled: 0, initialized: 0,
+        }
+        if prezero { let _ = cursor.unfilled_mut() }
+        let room = cursor.remaining()
+        let dst = unsafe { builtin.addr(cursor.unfilled_ptr()) }
+        let result = unsafe { keel_osfs_read_fd(fd, offset, dst, room) }
+        if result < 0 { return Err(IoErr.Other) }
+        let n = builtin.lossy_to[usize](result)
+        if n > room { return Err(IoErr.InvalidInput) }
+        unsafe { cursor.advance(n) }
+        return Ok(cursor.filled_len())
+    }
+}
+
+/// A synchronous positional read with deferred delivery. The transfer owns
+/// the pin until the matching final notification, including after cancellation.
+@unique
+pub struct PinnedRead {
+    transfer: DmaTransfer,
+    progress: Result[usize, IoErr],
+}
+
+@unique
+pub struct PinnedBytes {
+    buffer: ArenaDmaBuffer,
+    count: usize,
+}
+
+impl PinnedBytes {
+    // Keep the slice local. The arena may be reset as soon as this pin
+    // drops, so a detached slice must never outlive the owner.
+    @inline
+    pub fn len(self) -> i64 { return self.filled().len() }
+
+    @inline
+    pub fn byte_at(self, index: i64) -> u8 { return self.filled()[index] }
+
+    @inline
+    fn filled(self) -> []u8 {
+        return write_buf_slice(self.buffer.address(), self.count)
+    }
+}
+
+impl PinnedRead {
+    /// Adapter entry for an already admitted, readable OS descriptor.
+    @internal
+    pub fn start(move buffer: ArenaDmaBuffer, fd: i64, offset: i64, prezero: bool) -> PinnedRead {
+        let progress = unsafe { WriteBuf.fill_pinned(buffer, fd, offset, prezero) }
+        return PinnedRead { transfer: (move buffer).submit(), progress: progress }
+    }
+
+    pub fn operation_id(self) -> u64 { return self.transfer.operation_id() }
+
+    pub fn cancel(mut self) -> void {
+        let _ = self.transfer.cancel(IoErr.Canceled)
+    }
+
+    /// A stale notification returns the pending owner. A matching one
+    /// either transfers the pin with the confirmed prefix or releases it.
+    pub fn complete(move self, final_event: DmaCompletion) -> Result[Result[PinnedBytes, IoErr], PinnedRead] {
+        let PinnedRead { transfer: move transfer, progress } = move self
+        match (move transfer).complete(final_event) {
+            Err(move pending) => {
+                return Err(PinnedRead { transfer: move pending, progress: progress })
+            },
+            Ok(None) => { return Ok(Err(IoErr.Canceled)) },
+            Ok(Some(move buffer)) => {
+                match progress {
+                    Err(error) => {
+                        (move buffer).drop()
+                        return Ok(Err(error))
+                    },
+                    Ok(n) => { return Ok(Ok(PinnedBytes { buffer: move buffer, count: n })) },
+                }
+            },
+        }
+    }
+}
