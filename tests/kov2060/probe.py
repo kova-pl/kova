@@ -62,15 +62,15 @@ def domain_loop(name, values, caps):
 
 
 def collect(binary, seed, timeout=120):
-    source = (HERE / 'probe.kova.in').read_text()
-    keys = (ROOT / 'tests/conformance/col_10_keys.kova').read_text()
+    source = (HERE / 'probe.kova.in').read_text(encoding='utf-8')
+    keys = (ROOT / 'tests/conformance/col_10_keys.kova').read_text(encoding='utf-8')
     fixtures = keys[keys.index('pub struct InconsistentHash'):keys.index('fn key(')]
     loops = ''.join(domain_loop(k, *case) for k, case in CASES.items())
     source = (source.replace('// COL_10_FIXTURES', fixtures)
               .replace('SEED_LITERAL', f'{seed}u64').replace('// DOMAIN_LOOPS', loops))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / 'laws.kova'
-        path.write_text(source)
+        path.write_text(source, encoding='utf-8')
         env = os.environ.copy()
         env.setdefault('KOVA_SOURCE_ROOT', str(ROOT))
         env.setdefault('KOVA_STD_DIR', str(ROOT / 'std'))
