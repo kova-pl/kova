@@ -58,8 +58,9 @@ class AssociativeIteration(unittest.TestCase):
 
     def test_no_implicit_snapshot(self):
         for name in PROJECTIONS:
-            code = "E0713" if name.startswith("BTree") else "E0210"
-            self.reject(name, "Owner", "let _ = m.iter_get(0)", code, "Copy")
+            self.reject(name, "Owner", "let _ = m.iter_get(0)", "E0210", "Copy")
+            if name.startswith("BTree"):
+                self.reject(name, "Owner", "let _ = m.next()", "E0210", "Copy")
         self.reject("HashMap", "Owner", "let Some(v) = m.entry_at(0) else { return }\n"
                     "let _ = v.key[0].clone()", "E0201", "clone")
 
