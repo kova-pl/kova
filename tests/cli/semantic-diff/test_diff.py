@@ -272,7 +272,7 @@ class TestMalformedReport(unittest.TestCase):
 
 class TestCTestRegistration(unittest.TestCase):
     def test_live_compiler_and_timeout_are_registered(self):
-        text = (ROOT / 'cmake/KovaTestSuites.cmake').read_text(encoding='utf-8')
+        text = (ROOT / 'cmake/KovaTestRegistration.cmake').read_text(encoding='utf-8')
         start = text.index('add_test(NAME kova_kov1916_semantic_diff')
         end = text.index('\nadd_test(', start + 1)
         block = text[start:end]
