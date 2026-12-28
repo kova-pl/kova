@@ -234,6 +234,18 @@ pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
     c.close()
     return saved()"""))
 
+    def test_derived_fields(self):
+        for bind, use in (("row.header.payload", "saved.len()"),
+                          ("|| row.header.payload.len()", "saved()")):
+            with self.subTest(bind=bind):
+                src = self.source(f"""    let mut pair = Pair {{ left: Cursor.new(), right: Cursor.new() }}
+    let Some(row) = pair.left.next() else {{ return 1 }}
+    let saved = {bind}
+    pair.right.reset()
+    return {use}""").replace("fn main()", "struct Pair { left: Cursor, right: Cursor }\nfn main()")
+                self.check(src)
+                self.check(src.replace("right.reset()", "left.reset()"), "E0712")
+
     def test_indirect_field_mutation(self):
         src = """package main
 import cursor_api.{Cursor}

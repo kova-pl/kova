@@ -2660,8 +2660,60 @@ fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: 
     }
 }
 
+// Only inherit a projection from a holder actually used by this value.
+// Multiple reaching origins conservatively lose field precision. The current
+// definition still controls liveness, including after a container write.
+fn merge_loan_origin(left: i64, right: i64) -> i64 {
+    if left == 0 { return right }
+    if right == 0 || left == right { return left }
+    return -1
+}
+
+fn holder_origin(bs: BorrowState, holder: LocalId, owner: LocalId, before: i64) -> i64 {
+    let mut found = 0
+    for loan in bs.cfg_loans {
+        if loan.issued >= before || loan.holder != hir_i64(holder) || loan.owner != hir_i64(owner) { continue }
+        found = merge_loan_origin(found, if loan.origin > 0 { loan.origin } else { loan.issued })
+    }
+    return found
+}
+
+fn inherited_origin(hir: TypedHir, bs: BorrowState, eid: ExprId, owner: LocalId,
+                    before: i64, depth: i64) -> i64 {
+    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return 0 }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_LOCAL { return holder_origin(bs, e.data0, owner, before) }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CAST ||
+       e.kind == HIR_EXPR_TRY {
+        return inherited_origin(hir, bs, e.data0, owner, before, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH {
+        return inherited_origin(hir, bs, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, owner, before, depth + 1)
+    }
+    let mut found = 0
+    if e.kind == HIR_EXPR_CLOSURE && e.data0 != HIR_NONE {
+        let ci = hir.closures.index_get(hir_i64(e.data0))
+        for i in 0..hir_i64(ci.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+            found = merge_loan_origin(found, holder_origin(bs, cap.local_id, owner, before))
+        }
+    } else if e.kind == HIR_EXPR_ENUM_CTOR && e.data2 <= 1 {
+        if e.data1 != HIR_NONE && (e.data2 > 0 || e.data1 != 0) {
+            return inherited_origin(hir, bs, e.data1, owner, before, depth + 1)
+        }
+    } else if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_ENUM_CTOR ||
+              e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_CALL {
+        if published_call_mask(hir, e) > 0 { return 0 }
+        for i in 0..hir_i64(e.data2) {
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+            found = merge_loan_origin(found, inherited_origin(hir, bs, arg, owner, before, depth + 1))
+        }
+    }
+    return found
+}
+
 fn bs_record_loans_for_holder_list(hir: TypedHir, bs: BorrowState, holder_lid: LocalId,
-                                   direct_owners: DomainVec[LocalId], def_blk: i64, is_mut_loan: bool) -> void {
+                                   direct_owners: DomainVec[LocalId], def_blk: i64, source: ExprId, is_mut_loan: bool) -> void {
     if direct_owners.len() == 0 { return }
     let queue = DomainVec[LocalId].with_capacity(direct_owners.len() + 4)
     let visited = DomainVec[LocalId].with_capacity(direct_owners.len() + 4)
@@ -2691,7 +2743,11 @@ fn bs_record_loans_for_holder_list(hir: TypedHir, bs: BorrowState, holder_lid: L
         let anc = queue.index_get(head)
         head += 1
         if anc != holder_lid && bs.slot(anc) >= 0 {
+            let origin = if source == HIR_NONE {
+                holder_origin(bs, holder_lid, anc, def_blk)
+            } else { inherited_origin(hir, bs, source, anc, def_blk, 0) }
             bs.cfg_loans.push(HirLoan {
+                origin: if origin > 0 { origin } else { 0 },
                 owner: hir_i64(anc),
                 holder: hir_i64(holder_lid),
                 issued: def_blk,
@@ -2810,7 +2866,7 @@ fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32,
                         locs_ref.index_set(hir_i64(p_lid), upd_ploc)
                     }
                     if powners.len() > 0 {
-                        bs_record_loans_for_holder_list(hir, bs, p_lid, powners, db,
+                        bs_record_loans_for_holder_list(hir, bs, p_lid, powners, db, scrut_e,
                             hir_type_is_mut_slice_view_depth(hir, ploc.type_id, 0))
                     }
                     bs_record_escape_links_from_expr(hir, bs, p_lid, scrut_e)
@@ -6317,9 +6373,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                 invalidates: true,
                             })
                             if prev_owners.len() > 0 {
-                                bs_record_loans_for_holder_list(hir, bs, recv_root, prev_owners, cblk, false)
+                                bs_record_loans_for_holder_list(hir, bs, recv_root, prev_owners, cblk, HIR_NONE, false)
                             }
-                            bs_record_loans_for_holder_list(hir, bs, recv_root, new_owners, cblk, false)
+                            bs_record_loans_for_holder_list(hir, bs, recv_root, new_owners, cblk, expr_id, false)
                         }
                     }
                 }
@@ -6995,7 +7051,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                             locs_ref.index_set(hir_i64(blid), upd_loc)
                         }
                         if owners.len() > 0 {
-                            bs_record_loans_for_holder_list(hir, bs, blid, owners, def_blk,
+                            bs_record_loans_for_holder_list(hir, bs, blid, owners, def_blk, src_e,
                                 expr_creates_mut_slice_loan(hir, src_e, loc.type_id))
                         }
                         bs_record_escape_links_from_expr(hir, bs, blid, src_e)
@@ -7090,7 +7146,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     let owners = DomainVec[LocalId].with_capacity(4)
                     collect_expr_loan_owners(hir, bs, rhs_e, true, false, owners, 0)
                     if owners.len() > 0 {
-                        bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk,
+                        bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk, rhs_e,
                             expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
                     }
                     bs_record_escape_links_from_expr(hir, bs, lid, rhs_e)
@@ -7152,10 +7208,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     if has_new_owners {
                         if prev_owners.len() > 0 {
                             let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
-                            bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk,
+                            bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk, HIR_NONE,
                                 hir_type_is_mut_slice_view_depth(hir, lhs_root_ty, 0))
                         }
-                        bs_record_loans_for_holder_list(hir, bs, lhs_root, new_owners, assign_blk,
+                        bs_record_loans_for_holder_list(hir, bs, lhs_root, new_owners, assign_blk, rhs_e,
                             expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
                     }
                 }
@@ -7278,7 +7334,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                             }
                             collect_expr_loan_owners(hir, bs, st.data0, true, false, fowners, 0)
                             if fowners.len() > 0 {
-                                bs_record_loans_for_holder_list(hir, bs, st.data3, fowners, db,
+                                bs_record_loans_for_holder_list(hir, bs, st.data3, fowners, db, st.data0,
                                     hir_type_is_mut_slice_view_depth(hir, fl_loc.type_id, 0))
                             }
                             bs_record_escape_links_from_expr(hir, bs, st.data3, st.data0)
