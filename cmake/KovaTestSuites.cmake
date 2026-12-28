@@ -1715,6 +1715,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
         kova_official_offline_pkg_discovery_kov1826
+        kova_offline_package_identity_kov2024
         kova_kov1956_shared_handle_page_guard
         kova_kov1958_retained_storage
         kova_kov2138_copy_capability

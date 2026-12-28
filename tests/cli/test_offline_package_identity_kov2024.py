@@ -223,3 +223,23 @@ impl Secret for Visible {
 """)
     (tmp_path / "main.kova").write_text("package app\n" + entry + "\n")
     assert "E0925" in cli(tmp_path, "check", "--format=json", "main.kova", ok=False)
+
+
+def test_file_local_alias(tmp_path):
+    stage(tmp_path, "origin_a")
+    (tmp_path / "main.kova").write_text(
+        "package app\nimport identity as first\nfn main() -> i64 { return first.read(first.make()) }\n")
+    cli(tmp_path, "check", "main.kova")
+    (tmp_path / "sibling.kova").write_text(
+        "package app\nfn bad() -> i64 { return first.read(first.make()) }\n")
+    diagnostics = json.loads(cli(tmp_path, "check", "--format=json", "main.kova", ok=False))
+    assert any(d["file"].endswith("sibling.kova") and d["line"] == 2 and "first" in d["message"]
+               for d in diagnostics["targets"][0]["diagnostics"])
+
+
+def test_import_location(tmp_path):
+    (tmp_path / "main.kova").write_text(
+        "// import std.internal.rt\npackage app\n    import std.internal.rt\n")
+    report = json.loads(cli(tmp_path, "check", "--format=json", "main.kova", ok=False))
+    [diag] = report["targets"][0]["diagnostics"]
+    assert (diag["code"], diag["line"], diag["col"]) == ("E0925", 3, 5)

@@ -209,6 +209,14 @@ set_tests_properties(kova_official_offline_pkg_discovery_kov1826 PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
     TIMEOUT 300)
 
+add_test(NAME kova_offline_package_identity_kov2024
+    COMMAND "${Python3_EXECUTABLE}" -B -m pytest -q -p no:cacheprovider
+            tests/cli/test_offline_package_identity_kov2024.py)
+set_tests_properties(kova_offline_package_identity_kov2024 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 300)
+
 add_test(NAME kova_diagnostic_registry
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diagnostic_registry.py"
             --compiler "${_keel_public_exe}")
