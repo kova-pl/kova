@@ -807,11 +807,11 @@ fn append_with_slot(a: AstArena, stmts: DomainVec[u32], binding: AstNode) {
     let span = binding.span
     let slot = a.alloc_node(AST_EXPR_IDENT, 0, span, binding.data0, 0, 0, 0)
     let push = a.alloc_node(AST_EXPR_FIELD, 0, span, slot, a.intern_str("__push"), 0, 0)
-    let init = a.alloc_node(AST_EXPR_CALL, 0, span, push, a.push_extra(binding.data1), 1, 0)
+    let init = a.alloc_node(AST_EXPR_CALL, AST_FLAG_WITH_SLOT, span, push, a.push_extra(binding.data1), 1, 0)
     let name = a.intern_str("$with" + hir_fmt_u32(hir_u32(stmts.len())))
     let token = synthetic_local(a, span, stmts, name, init)
     let pop = a.alloc_node(AST_EXPR_FIELD, 0, span, slot, a.intern_str("__pop"), 0, 0)
-    let cleanup = a.alloc_node(AST_EXPR_CALL, 0, span, pop, a.push_extra(token), 1, 0)
+    let cleanup = a.alloc_node(AST_EXPR_CALL, AST_FLAG_WITH_SLOT, span, pop, a.push_extra(token), 1, 0)
     stmts.push(a.alloc_node(AST_STMT_DEFER, 0, span, cleanup, 0, 0, 0))
 }
 
@@ -2597,8 +2597,20 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
 
     if node.kind == AST_EXPR_NEW {
         let mut cur_st = st
+        let mut owner = st.ambient_mem
         if node.data0 != AST_NONE {
-            let (_pl, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, node.data0, HIR_NONE)
+            let (placement, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, node.data0, HIR_NONE)
+            // Native NEW accepts an arena handle, not arbitrary provider state.
+            if placement != HIR_NONE {
+                let ty = hir.exprs.index_get(hir_i64(placement)).type_id
+                let row = hir.pool.type_row(ty)
+                if !hir.pool.is_error_or_unknown(ty) &&
+                   (hir.pool.sym_text(row.pkg_sym) != "std.mem" || hir.pool.sym_text(row.name_sym) != "ArenaMgr") {
+                    hir.diags.error("E0223", node.span, "explicit new placement requires std.mem.ArenaMgr")
+                } else {
+                    owner = placement
+                }
+            }
             cur_st = next_st
         }
         let (inner, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, node.data1, HIR_NONE)
@@ -2611,7 +2623,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             HIR_REF_SHARED
         }
         let rty = hir.pool.intern_ref(ity, new_ref_kind)
-        let eid = hir.alloc_expr(HIR_EXPR_NEW, HIR_EFLAG_NONE, rty, node.span, inner, 0, 0, 0)
+        let eid = hir.alloc_expr(HIR_EXPR_NEW, HIR_EFLAG_NONE, rty, node.span, inner, owner, if node.data0 != AST_NONE { 1 } else { 0 }, 0)
         return (eid, st2)
     }
 
@@ -3174,6 +3186,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     hir.diags.error("E0202", bn.span,
                         "ambient `with (task: ...)` is retired; pass TaskMgr, TaskScope, or LimitMgr explicitly")
                 }
+            } else {
+                hir.diags.error("E0202", bn.span, "unsupported with binding, expected mem or a task-local slot")
             }
             bi += 1
         }
@@ -3185,7 +3199,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             body = arena.alloc_node(AST_BLOCK, block.flags, block.span, arena.push_extra_vec(prefix), hir_u32(prefix.len()), 0, 0)
         }
-        let (blk_id, blk_ty, st1) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, body, expected)
+        if is_mem_with != 0 { cur_st.ambient_mem = mem_expr_id }
+        let (blk_id, blk_ty, mut st1) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, body, expected)
+        st1.ambient_mem = st.ambient_mem
         let eid = hir.alloc_expr(HIR_EXPR_WITH, HIR_EFLAG_NONE, blk_ty, node.span, blk_id, is_mem_with, mem_expr_id, 0)
         return (eid, st1)
     }

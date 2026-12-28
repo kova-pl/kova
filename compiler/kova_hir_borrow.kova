@@ -41,6 +41,8 @@ struct LoopContext {
     continue_own: DomainVec[u8],
     has_break: bool,
     break_own: DomainVec[u8],
+    break_links: DomainVec[LocalId],
+    continue_links: DomainVec[LocalId],
 }
 
 struct BorrowState {
@@ -60,6 +62,9 @@ struct BorrowState {
     diverged: bool,
     // Arena loop growth lint (W0952) state
     mem_with_depth: i64,
+    invocation_mem: ExprId,
+    // Pairs of (call, manager expression) survive a with-block tail.
+    invocation_loans: DomainVec[ExprId],
     arena_loop_mem_depth: i64,
     arena_loop_has_alloc: bool,
     arena_loop_has_guard: bool,
@@ -74,6 +79,8 @@ struct BorrowState {
     cfg_events: DomainVec[HirLifetimeEvent],
     cfg_loans: DomainVec[HirLoan],
     cfg_mut_loans: DomainVec[HirLoan],
+    // Pairs of (handle, possible storage owner), scoped to the current path.
+    manager_links: DomainVec[LocalId],
     loan_link_holder: DomainVec[LocalId],
     loan_link_owner: DomainVec[LocalId],
     local_init_expr: DomainVec[ExprId],
@@ -180,7 +187,7 @@ impl BorrowState {
         let loans = DomainVec[HirLoan].with_capacity(8)
         let mut_loans = DomainVec[HirLoan].with_capacity(8)
         // Entry CFG block 0
-        events.push(HirLifetimeEvent { binding: -1 })
+        events.push(HirLifetimeEvent { binding: -1, defines: false, reads: false, invalidates: false })
         return BorrowState {
             target: target,
             body_id: body.body_id,
@@ -194,6 +201,8 @@ impl BorrowState {
             loop_depth: 0,
             diverged: false,
             mem_with_depth: 0,
+            invocation_mem: HIR_NONE,
+            invocation_loans: DomainVec[ExprId].with_capacity(0),
             arena_loop_mem_depth: 0,
             arena_loop_has_alloc: false,
             arena_loop_has_guard: false,
@@ -207,6 +216,7 @@ impl BorrowState {
             cfg_events: events,
             cfg_loans: loans,
             cfg_mut_loans: mut_loans,
+            manager_links: DomainVec[LocalId].with_capacity(0),
             loan_link_holder: DomainVec[LocalId].with_capacity(8),
             loan_link_owner: DomainVec[LocalId].with_capacity(8),
             local_init_expr: init_exprs,
@@ -252,6 +262,8 @@ impl BorrowState {
         self.cfg_events.destroy()
         self.cfg_loans.destroy()
         self.cfg_mut_loans.destroy()
+        self.invocation_loans.destroy()
+        self.manager_links.destroy()
         self.loan_link_holder.destroy()
         self.loan_link_owner.destroy()
         self.local_init_expr.destroy()
@@ -2160,6 +2172,11 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
 
 fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out: DomainVec[LocalId]) -> void {
     if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return }
+    for j in 0..(bs.manager_links.len() / 2) {
+        if bs.manager_links.index_get(j * 2) == lid {
+            push_unique_local_b(out, bs.manager_links.index_get(j * 2 + 1))
+        }
+    }
     let lo = hir.locals.index_get(hir_i64(lid)).loan_owner_local
     if lo != HIR_NONE && lo != lid {
         push_unique_local_b(out, lo)
@@ -2176,18 +2193,99 @@ fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out
     }
 }
 
+fn manager_handle_type(hir: TypedHir, ty: TypeId) -> bool {
+    if ty == HIR_NONE { return false }
+    let row = hir.pool.type_row(ty)
+    return (hir.pool.sym_text(row.pkg_sym) == "std.mem" && hir.pool.sym_text(row.name_sym) != "ByteSize") ||
+        (row.kind == HIR_TY_DYN && hir.manager_candidate(row.def_id))
+}
+
+fn collect_active_managers(hir: TypedHir, bs: BorrowState, out: DomainVec[LocalId]) -> void {
+    for i in 0..bs.active_locals.len() {
+        let lid = bs.active_locals.index_get(i)
+        if manager_handle_type(hir, hir.locals.index_get(hir_i64(lid)).type_id) {
+            push_unique_local_b(out, lid)
+        }
+    }
+}
+
+// Placement is a value, not necessarily a place. Keep all branch roots
+// and report incomplete provenance even if another branch resolved.
+fn collect_placement_roots(hir: TypedHir, id: ExprId, out: DomainVec[LocalId], depth: i64) -> bool {
+    if depth > 32 || id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(id))
+    if e.kind == HIR_EXPR_LOCAL {
+        push_unique_local_b(out, e.data0)
+        return e.data0 != HIR_NONE
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+        if e.data1 == HIR_NONE { return false }
+        let mut found = false
+        let mut resolved = true
+        for i in 0..hir_i64(e.data2) {
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+            if arg == HIR_NONE || hir_i64(arg) >= hir.exprs.len() { resolved = false; continue }
+            if !manager_handle_type(hir, hir.exprs.index_get(hir_i64(arg)).type_id) { continue }
+            found = true
+            if !collect_placement_roots(hir, arg, out, depth + 1) { resolved = false }
+        }
+        return found && resolved
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+        return collect_placement_roots(hir, e.data0, out, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+        return collect_placement_roots(hir, e.data1, out, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_IF {
+        let block = if e.kind == HIR_EXPR_IF { e.data1 } else { e.data0 }
+        if block == HIR_NONE || hir_i64(block) >= hir.blocks.len() { return false }
+        let resolved = collect_placement_roots(hir, hir.blocks.index_get(hir_i64(block)).tail_expr, out, depth + 1)
+        if e.kind == HIR_EXPR_IF {
+            return collect_placement_roots(hir, e.data2, out, depth + 1) && resolved
+        }
+        return resolved
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let mut resolved = e.data2 > 0
+        for i in 0..hir_i64(e.data2) {
+            let body = hir.extra_u32.index_get(hir_i64(e.data1) + i * 3 + 2)
+            if !collect_placement_roots(hir, body, out, depth + 1) { resolved = false }
+        }
+        return resolved
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        let resolved = collect_placement_roots(hir, e.data0, out, depth + 1)
+        return collect_placement_roots(hir, e.data1, out, depth + 1) && resolved
+    }
+    return false
+}
+
 fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                             include_direct_mut_local: bool, follow_wrapper_calls: bool,
                             out: DomainVec[LocalId], depth: i64) -> void {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if !hir_type_may_hold_borrow(hir, e.type_id, 0) { return }
+    // NEW.data1 records placement at allocation, before a nested with pops.
+    if e.kind == HIR_EXPR_NEW && e.data1 != HIR_NONE {
+        let _ = collect_placement_roots(hir, e.data1, out, 0)
+        return
+    }
     if expr_is_slice_borrow_loan(hir, e) {
         collect_expr_borrow_roots(hir, bs, expr_id, out, true, follow_wrapper_calls, depth + 1)
         return
     }
     if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
        e.data1 != HIR_NONE && e.data2 > 0 && type_contains_borrow(hir, e.type_id, 0) {
+        let mut li: i64 = 0
+        while li < bs.invocation_loans.len() {
+            if bs.invocation_loans.index_get(li) == expr_id {
+                let _ = collect_placement_roots(hir, bs.invocation_loans.index_get(li + 1), out, 0)
+                break
+            }
+            li += 2
+        }
         let allow_cfg_wrapper = !hir.pool.is_unique(e.type_id) &&
             hir_type_contains_mut_slice(hir, e.type_id)
         if follow_wrapper_calls || allow_cfg_wrapper {
@@ -2546,6 +2644,103 @@ fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) ->
     bs.loan_link_owner.push(owner_lid)
 }
 
+fn add_manager_link(links: DomainVec[LocalId], holder: LocalId, owner: LocalId) -> void {
+    if holder == owner || owner == HIR_NONE { return }
+    for i in 0..(links.len() / 2) {
+        if links.index_get(i * 2) == holder && links.index_get(i * 2 + 1) == owner { return }
+    }
+    links.push(holder)
+    links.push(owner)
+}
+
+fn join_manager_links(dst: DomainVec[LocalId], src: DomainVec[LocalId]) -> void {
+    for i in 0..(src.len() / 2) {
+        add_manager_link(dst, src.index_get(i * 2), src.index_get(i * 2 + 1))
+    }
+}
+
+fn restore_manager_links(dst: DomainVec[LocalId], src: DomainVec[LocalId]) -> void {
+    dst.clear()
+    for i in 0..src.len() { dst.push(src.index_get(i)) }
+}
+
+fn clone_manager_links(src: DomainVec[LocalId]) -> DomainVec[LocalId] {
+    let dst = DomainVec[LocalId].with_capacity(src.len())
+    restore_manager_links(dst, src)
+    return dst
+}
+
+// Only a bound constructor result has a stable identity. A diverging
+// error handler cannot supply an alternative manager on the success path.
+fn fresh_manager_init(hir: TypedHir, src: ExprId) -> bool {
+    if src == HIR_NONE || hir_i64(src) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(src))
+    let call = if e.kind == HIR_EXPR_TRY || (e.kind == HIR_EXPR_CATCH && hir_expr_diverges(hir, e.data1)) {
+        e.data0
+    } else { src }
+    if call == HIR_NONE || hir_i64(call) >= hir.exprs.len() { return false }
+    let name = hir_resolved_callee_name(hir, hir.exprs.index_get(hir_i64(call)))
+    return name == "ArenaMgr.create" || name == "QuotaArenaMgr.create" ||
+        name == "BudgetArenaMgr.create" || name == "PoolMgr.create" ||
+        name == "ScopeArena.named" || name == "ScopeArena.new"
+}
+
+// A copy shares storage without borrowing the handle variable. Resolve
+// the RHS before overwriting the destination, including self-assignment.
+fn record_manager_copy(hir: TypedHir, bs: BorrowState, lid: LocalId, ty: TypeId, src: ExprId) -> void {
+    if !manager_handle_type(hir, ty) { return }
+    let roots = DomainVec[LocalId].with_capacity(2)
+    defer roots.destroy()
+    if !fresh_manager_init(hir, src) && !collect_placement_roots(hir, src, roots, 0) {
+        collect_active_managers(hir, bs, roots)
+    }
+    let links = bs.manager_links
+    let next = DomainVec[LocalId].with_capacity(roots.len() * 2)
+    defer next.destroy()
+    for i in 0..roots.len() {
+        let root = roots.index_get(i)
+        let mut copied = false
+        for j in 0..(links.len() / 2) {
+            if links.index_get(j * 2) == root {
+                add_manager_link(next, lid, links.index_get(j * 2 + 1))
+                copied = true
+            }
+        }
+        if !copied { add_manager_link(next, lid, root) }
+    }
+    let mut write: i64 = 0
+    let mut edges = links
+    for i in 0..(links.len() / 2) {
+        if links.index_get(i * 2) != lid {
+            edges.index_set(write, links.index_get(i * 2))
+            edges.index_set(write + 1, links.index_get(i * 2 + 1))
+            write += 2
+        }
+    }
+    while links.len() > write { let _ = links.pop() }
+    join_manager_links(links, next)
+}
+
+fn invalidate_manager_storage(hir: TypedHir, mut bs: BorrowState, recv: ExprId) -> BorrowState {
+    let owners = DomainVec[LocalId].with_capacity(2)
+    defer owners.destroy()
+    if !collect_placement_roots(hir, recv, owners, 0) {
+        collect_active_managers(hir, bs, owners)
+    }
+    let mut i: i64 = 0
+    while i < owners.len() {
+        let owner = owners.index_get(i)
+        if bs.slot(owner) >= 0 {
+            let _ = bs.emit_cfg_event(HirLifetimeEvent {
+                binding: hir_i64(owner), defines: false, reads: false, invalidates: true,
+            })
+        }
+        collect_local_direct_owners(hir, bs, owner, owners)
+        i += 1
+    }
+    return bs
+}
+
 fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId) -> void {
     let esc_owners = DomainVec[LocalId].with_capacity(4)
     defer esc_owners.destroy()
@@ -2723,9 +2918,11 @@ fn bs_record_loop_break(bs: BorrowState) -> void {
     }
     if !ctx.has_break {
         restore_own_states(ctx.break_own, bs.own_states)
+        restore_manager_links(ctx.break_links, bs.manager_links)
         ctx.has_break = true
     } else {
         join_own_states(ctx.break_own, bs.own_states)
+        join_manager_links(ctx.break_links, bs.manager_links)
     }
     let mut stack = bs.loop_stack
     stack.index_set(top, ctx)
@@ -2740,9 +2937,11 @@ fn bs_record_loop_continue(bs: BorrowState) -> void {
     }
     if !ctx.has_continue {
         restore_own_states(ctx.continue_own, bs.own_states)
+        restore_manager_links(ctx.continue_links, bs.manager_links)
         ctx.has_continue = true
     } else {
         join_own_states(ctx.continue_own, bs.own_states)
+        join_manager_links(ctx.continue_links, bs.manager_links)
     }
     let mut stack = bs.loop_stack
     stack.index_set(top, ctx)
@@ -5629,6 +5828,28 @@ fn expr_is_short_view_for_call_arg(hir: TypedHir, bs: BorrowState, expr_id: Expr
     return false
 }
 
+fn call_lends_arena(hir: TypedHir, e: HirExpr, name: String) -> bool {
+    if e.data1 == HIR_NONE || e.data2 == 0 { return false }
+    if starts_with(name, "TaskMgr.offload_cpu") { return true }
+    for i in 0..hir_i64(e.data2) {
+        let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+        if arg == HIR_NONE || hir_i64(arg) >= hir.exprs.len() { continue }
+        let cb = hir.exprs.index_get(hir_i64(arg))
+        // An indirect callable can have multiple reaching definitions.
+        // Without a single lifted body, assume it can allocate on invocation.
+        if cb.kind != HIR_EXPR_CLOSURE && cb.type_id != HIR_NONE {
+            let kind = hir.pool.type_row(cb.type_id).kind
+            if kind == HIR_TY_CLOSURE || kind == HIR_TY_FNPTR { return true }
+        }
+        if cb.kind == HIR_EXPR_CLOSURE && hir_i64(cb.data0) < hir.closures.len() {
+            let fid = hir.closures.index_get(hir_i64(cb.data0)).lifted_fn_id
+            if hir_i64(fid) < hir.funcs.len() &&
+               (hir.funcs.index_get(hir_i64(fid)).effect_flags & HIR_EFF_MAY_ALLOC) != 0 { return true }
+        }
+    }
+    return false
+}
+
 fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consume_value: bool) -> BorrowState {
     return borrow_check_expr_mode(hir, bs, expr_id, consume_value, HIR_EFLAG_MOVE)
 }
@@ -5666,14 +5887,18 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         if op == TOK_ANDAND || op == TOK_OROR {
             let lhs_blk = bs.cur_cfg_block
             let before = clone_own_states(bs.own_states)
+            let before_links = clone_manager_links(bs.manager_links)
+            defer before_links.destroy()
             let prev_div = bs.diverged
             bs.diverged = false
             bs = borrow_check_expr(hir, bs, e.data2, false)
             if bs.diverged {
                 restore_own_states(bs.own_states, before)
+                restore_manager_links(bs.manager_links, before_links)
                 bs.cur_cfg_block = lhs_blk
             } else {
                 join_own_states(bs.own_states, before)
+                join_manager_links(bs.manager_links, before_links)
                 let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
                 if lhs_blk >= 0 { bs.add_cfg_edge(lhs_blk, join_blk) }
                 if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
@@ -5707,6 +5932,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         if e.data1 != HIR_NONE {
             let ok_blk = bs.cur_cfg_block
             let before = clone_own_states(bs.own_states)
+            let before_links = clone_manager_links(bs.manager_links)
+            defer before_links.destroy()
             defer before.destroy()
             let prev_div = bs.diverged
             bs.diverged = false
@@ -5720,9 +5947,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if bs.diverged {
                 // Catch/orelse handler diverged (return/break); restore happy-path ownership!
                 restore_own_states(bs.own_states, before)
+                restore_manager_links(bs.manager_links, before_links)
                 bs.cur_cfg_block = ok_blk
             } else {
                 join_own_states(bs.own_states, before)
+                join_manager_links(bs.manager_links, before_links)
                 let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
                 if ok_blk >= 0 { bs.add_cfg_edge(ok_blk, join_blk) }
                 if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
@@ -5749,7 +5978,17 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
-        if e.kind == HIR_EXPR_NEW { bs = bs_note_arena_alloc(bs) }
+        if e.kind == HIR_EXPR_NEW {
+            if e.data2 != 0 { bs = borrow_check_expr(hir, bs, e.data1, false) }
+            if e.data1 != HIR_NONE {
+                let roots = DomainVec[LocalId].with_capacity(2)
+                if !collect_placement_roots(hir, e.data1, roots, 0) {
+                    hir.diags.error("E0712", e.span, "allocation requires a stable manager owner on every path")
+                }
+                roots.destroy()
+            }
+            bs = bs_note_arena_alloc(bs)
+        }
         return borrow_check_expr(hir, bs, e.data0, consume_value)
     }
 
@@ -6056,7 +6295,30 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             }
         }
         check_call_exclusive_loans(hir, bs, e, a_start, a_len)
-        let mut_self = call_receiver_is_mut_self(hir, e)
+        // Offload lends the invocation arena even for an opaque callback.
+        // Use the lifted allocation effect when the callback is a literal.
+        if bs.invocation_mem != HIR_NONE && type_contains_borrow(hir, e.type_id, 0) &&
+           call_lends_arena(hir, e, callee_name) {
+            bs.invocation_loans.push(expr_id)
+            bs.invocation_loans.push(bs.invocation_mem)
+            let roots = DomainVec[LocalId].with_capacity(2)
+            if !collect_placement_roots(hir, bs.invocation_mem, roots, 0) {
+                hir.diags.error("E0712", e.span, "callback allocation requires a stable invocation arena")
+            }
+            roots.destroy()
+        }
+        // Handle-based providers can reclaim storage through shared self.
+        let mut reclaim = false
+        if a_len > 0 && (hir_str_ends_with(callee_name, ".destroy") ||
+            hir_str_ends_with(callee_name, ".reset") || callee_name == "reset") {
+            let recv = hir.extra_u32.index_get(a_start)
+            if recv != HIR_NONE && hir_i64(recv) < hir.exprs.len() {
+                let row = hir.pool.type_row(hir.exprs.index_get(hir_i64(recv)).type_id)
+                reclaim = hir.pool.sym_text(row.pkg_sym) == "std.mem" ||
+                    (row.kind == HIR_TY_DYN && hir.manager_candidate(row.def_id))
+            }
+        }
+        let mut_self = call_receiver_is_mut_self(hir, e) || reclaim
         let mut builtin_mut_recv = false
         if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
             let bn = hir.pool.sym_text(e.data3)
@@ -6113,7 +6375,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     if !p_is_ro_slice { mutates_arg = true }
                 }
             }
-            if mutates_arg {
+            if i == 0 && reclaim {
+                bs = invalidate_manager_storage(hir, bs, ae_id)
+            } else if mutates_arg {
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
@@ -6335,9 +6599,12 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 }
             }
             bs = bs_note_arena_guard(bs)
+            let previous = bs.invocation_mem
+            bs.invocation_mem = e.data2
             bs.mem_with_depth += 1
             bs = borrow_check_block(hir, bs, e.data0)
             bs.mem_with_depth -= 1
+            bs.invocation_mem = previous
             return bs
         }
         return borrow_check_block(hir, bs, e.data0)
@@ -6366,6 +6633,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         }
         let cond_blk = bs.cur_cfg_block
         let before = clone_own_states(bs.own_states)
+        let before_links = clone_manager_links(bs.manager_links)
+        defer before_links.destroy()
         defer before.destroy()
         let prev_div = bs.diverged
         bs.diverged = false
@@ -6383,8 +6652,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let then_div = bs.diverged
         let then_end = bs.cur_cfg_block
         let after_then = clone_own_states(bs.own_states)
+        let after_then_links = clone_manager_links(bs.manager_links)
+        defer after_then_links.destroy()
         defer after_then.destroy()
         restore_own_states(bs.own_states, before)
+        restore_manager_links(bs.manager_links, before_links)
         bs.cur_cfg_block = cond_blk
         bs.diverged = false
         let mut else_div = false
@@ -6401,10 +6673,12 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             bs.diverged = prev_div
         } else if !then_div && else_div {
             restore_own_states(bs.own_states, after_then)
+            restore_manager_links(bs.manager_links, after_then_links)
             bs.cur_cfg_block = then_end
             bs.diverged = prev_div
         } else {
             join_own_states(bs.own_states, after_then)
+            join_manager_links(bs.manager_links, after_then_links)
             let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             if then_end >= 0 { bs.add_cfg_edge(then_end, join_blk) }
             if else_end >= 0 { bs.add_cfg_edge(else_end, join_blk) }
@@ -6429,14 +6703,19 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let scrut_blk = bs.cur_cfg_block
             let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             let before = clone_own_states(bs.own_states)
+            let before_links = clone_manager_links(bs.manager_links)
+            defer before_links.destroy()
             defer before.destroy()
             let acc = clone_own_states(bs.own_states)
+            let acc_links = clone_manager_links(bs.manager_links)
+            defer acc_links.destroy()
             defer acc.destroy()
             let prev_div = bs.diverged
             let mut live_arms: i64 = 0
             let mut i: i64 = 0
             while i < a_len {
                 restore_own_states(bs.own_states, before)
+                restore_manager_links(bs.manager_links, before_links)
                 bs.cur_cfg_block = scrut_blk
                 bs.diverged = false
                 let pat_id = hir.extra_u32.index_get(a_start + i * 3)
@@ -6468,8 +6747,10 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     }
                     if live_arms == 0 {
                         restore_own_states(acc, bs.own_states)
+                        restore_manager_links(acc_links, bs.manager_links)
                     } else {
                         join_own_states(acc, bs.own_states)
+                        join_manager_links(acc_links, bs.manager_links)
                     }
                     live_arms += 1
                 }
@@ -6480,6 +6761,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs.cur_cfg_block = -1
             } else {
                 restore_own_states(bs.own_states, acc)
+                restore_manager_links(bs.manager_links, acc_links)
                 bs.cur_cfg_block = join_blk
                 bs.diverged = prev_div
             }
@@ -6849,11 +7131,14 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             if st.data3 != HIR_NONE {
                 let ok_blk = bs.cur_cfg_block
                 let before_else = clone_own_states(bs.own_states)
+                let before_else_links = clone_manager_links(bs.manager_links)
+                defer before_else_links.destroy()
                 defer before_else.destroy()
                 let prev_div = bs.diverged
                 bs.diverged = false
                 bs = borrow_check_block(hir, bs, st.data3)
                 restore_own_states(bs.own_states, before_else)
+                restore_manager_links(bs.manager_links, before_else_links)
                 bs.cur_cfg_block = ok_blk
                 bs.diverged = prev_div
             }
@@ -6897,6 +7182,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     declared.push(blid)
                     bs.active_locals.push(blid)
                     let loc = hir.locals.index_get(hir_i64(blid))
+                    record_manager_copy(hir, bs, blid, loc.type_id, src_e)
                     let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(blid),
                         defines: true,
@@ -7002,6 +7288,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     reads: false,
                     invalidates: true,
                 })
+                record_manager_copy(hir, bs, lid, lhs.type_id, rhs_e)
                 let lsl = bs.slot(lid)
                 if lsl >= 0 {
                     let mut ie_mut = bs.local_init_expr
@@ -7156,6 +7443,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
             let cond_end = bs.cur_cfg_block
             let after_header = clone_own_states(bs.own_states)
+            let after_header_links = clone_manager_links(bs.manager_links)
+            defer after_header_links.destroy()
             defer after_header.destroy()
 
             // Zero-trip / condition-false exit edge from loop header/condition to loop exit.
@@ -7226,18 +7515,24 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 continue_own: clone_own_states(after_header),
                 has_break: false,
                 break_own: clone_own_states(after_header),
+                break_links: DomainVec[LocalId].with_capacity(0),
+                continue_links: DomainVec[LocalId].with_capacity(0),
             })
 
             bs = borrow_check_block(hir, bs, st.data1)
             let body_div = bs.diverged
             let body_end = bs.cur_cfg_block
             let body_end_own = clone_own_states(bs.own_states)
+            let body_end_own_links = clone_manager_links(bs.manager_links)
+            defer body_end_own_links.destroy()
             defer body_end_own.destroy()
 
             let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
             let _ = bs.loop_stack.pop()
             defer ctx.continue_own.destroy()
             defer ctx.break_own.destroy()
+            defer ctx.break_links.destroy()
+            defer ctx.continue_links.destroy()
 
             // Normal backedge from body end to loop header when body does not diverge.
             if !body_div && body_end >= 0 {
@@ -7280,14 +7575,18 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             // Join loop exit ownership across reachable exits: entry/zero-trip (`after_header`),
             // normal body completion, continue-to-header exit, and explicit `break`.
             restore_own_states(bs.own_states, after_header)
+            restore_manager_links(bs.manager_links, after_header_links)
             if !body_div {
                 join_own_states(bs.own_states, body_end_own)
+                join_manager_links(bs.manager_links, body_end_own_links)
             }
             if ctx.has_continue {
                 join_own_states(bs.own_states, ctx.continue_own)
+                join_manager_links(bs.manager_links, ctx.continue_links)
             }
             if ctx.has_break {
                 join_own_states(bs.own_states, ctx.break_own)
+                join_manager_links(bs.manager_links, ctx.break_links)
             }
 
             bs.cur_cfg_block = exit_blk
@@ -7329,8 +7628,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         let defer_e = block_defers.index_get(di)
         if block_defer_is_err.index_get(di) {
             let before_errdefer = clone_own_states(bs.own_states)
+            let before_errdefer_links = clone_manager_links(bs.manager_links)
+            defer before_errdefer_links.destroy()
             bs = borrow_check_expr(hir, bs, defer_e, false)
             join_own_states(bs.own_states, before_errdefer)
+            join_manager_links(bs.manager_links, before_errdefer_links)
             before_errdefer.destroy()
         } else {
             bs = borrow_check_expr(hir, bs, defer_e, false)
