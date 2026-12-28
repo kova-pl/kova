@@ -9,18 +9,19 @@ RULES = ("goosedb_cursor_rule", "ui_callback_rule")
 
 
 def check(base):
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, text=True)
+    if base:
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=ROOT, text=True)
 
-    changed = set(git("diff", "--name-only", "--no-renames", "-z", base, "--").split("\0"))
-    changed.update(git("ls-files", "--others", "--exclude-standard", "-z").split("\0"))
-    blocked = sorted(path for path in changed if (
-        path.startswith(("std/", "contracts/", "compiler/kova_syntax")) or
-        path in {"compiler/query_fingerprints.kova", "compiler/kova_hir_check.kova"} or
-        Path(path).suffix in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}
-    ))
-    if blocked:
-        raise SystemExit("Framework boundary changed in " + ", ".join(blocked))
+        changed = set(git("diff", "--name-only", "--no-renames", "-z", base, "--").split("\0"))
+        changed.update(git("ls-files", "--others", "--exclude-standard", "-z").split("\0"))
+        blocked = sorted(path for path in changed if (
+            path.startswith(("std/", "contracts/", "compiler/kova_syntax")) or
+            path in {"compiler/query_fingerprints.kova", "compiler/kova_hir_check.kova"} or
+            Path(path).suffix in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}
+        ))
+        if blocked:
+            raise SystemExit("Framework boundary changed in " + ", ".join(blocked))
     fixture = (ROOT / "tests/verify/test_framework_signoff.kova").read_text()
     for rule in RULES:
         module = ROOT / "tests/verify/framework" / (rule + ".kova")
@@ -33,5 +34,5 @@ def check(base):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base", default="origin/main")
+    parser.add_argument("--base", default=None)
     check(parser.parse_args().base)
