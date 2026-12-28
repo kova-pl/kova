@@ -1,5 +1,6 @@
 """KOV-1915 single-order loopback fixture. Only the server owns payout evidence."""
 
+from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
