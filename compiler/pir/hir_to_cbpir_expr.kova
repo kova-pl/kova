@@ -1711,18 +1711,20 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let recv_row = ctx.hir.pool.type_row(ctx.hir.exprs.index_get(hir_i64(recv_e)).type_id)
             let trait_name = ctx.hir.pool.sym_text(recv_row.name_sym)
             let trait_sym = ctx.pool.intern_sym(trait_name)?
-            let mut method_slot: u64 = 0
-            let mut is_dyn_sync = (e.flags & HIR_EFLAG_DYN_SYNC) != 0
-            if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 && hir_i64(e.data3) < ctx.hir.trait_methods.len() {
-                let tm = ctx.hir.trait_methods.index_get(hir_i64(e.data3))
-                if tm.is_no_suspend { is_dyn_sync = true }
-                if hir_i64(tm.trait_id) < ctx.hir.traits.len() {
-                    let tr_def = ctx.hir.traits.index_get(hir_i64(tm.trait_id))
-                    if e.data3 >= tr_def.method_start {
-                        method_slot = builtin.to[u64](e.data3 - tr_def.method_start) * 2
-                    }
-                }
+            if (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 || hir_i64(e.data3) >= ctx.hir.trait_methods.len() {
+                return Err("hir_to_cbpir: missing dynamic method slot")
             }
+            let tm = ctx.hir.trait_methods.index_get(hir_i64(e.data3))
+            if tm.trait_id != recv_row.def_id || hir_i64(tm.trait_id) >= ctx.hir.traits.len() ||
+               !tm.has_self || hir_i64(tm.param_len) != alen {
+                return Err("hir_to_cbpir: invalid dynamic method identity or arity")
+            }
+            let tr_def = ctx.hir.traits.index_get(hir_i64(tm.trait_id))
+            if e.data3 < tr_def.method_start || e.data3 - tr_def.method_start >= tr_def.method_len {
+                return Err("hir_to_cbpir: dynamic method outside trait slots")
+            }
+            let method_slot = builtin.to[u64](e.data3 - tr_def.method_start) * 2
+            let mut is_dyn_sync = tm.is_no_suspend || (e.flags & HIR_EFLAG_DYN_SYNC) != 0
             if (ctx.pool.funcs.index_get(h2c_i64(pb.fn_id)).flags & CBPIR_FN_NO_SUSPEND) != 0 {
                 is_dyn_sync = true
             }

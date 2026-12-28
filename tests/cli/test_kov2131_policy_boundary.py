@@ -73,7 +73,8 @@ def run_packages(compiler, packages, consumer):
             (folder / f"{name}.kova").write_text(f"package {name}\n{body}")
         path = root / "src" / "main.kova"
         path.write_text("package main\n" + consumer)
-        subprocess.run([compiler, "run", "--opt=0", path], cwd=root, check=True, timeout=90)
+        return subprocess.run([compiler, "run", "--opt=0", path], cwd=root, check=True,
+                              stdout=subprocess.PIPE, text=True, timeout=90).stdout
 
 
 def same_names(compiler):
@@ -126,9 +127,37 @@ fn main() -> i64 {
 """)
 
 
+def shared_record(compiler):
+    output = run_packages(compiler, {"meter": """
+import std.mem.{MemPolicy}
+pub fn observe[T](policy: dyn MemPolicy, value: T) -> T {
+    policy.record(17, 8, true)
+    return value
+}
+"""}, """
+import meter.{observe}
+import std.mem.{MemPolicy}
+struct Meter { expected: i64 }
+impl MemPolicy for Meter {
+    pub fn admit(self, size: i64, align: i64) -> bool { return false }
+    pub fn record(self, size: i64, align: i64, success: bool) -> void {
+        if size == self.expected && align == 8 && success { println("recorded") }
+    }
+}
+fn main() -> i64 {
+    let meter = Meter { expected: 17 }
+    assert_eq(observe[i64](meter, 42), 42)
+    return 0
+}
+""")
+    if output.splitlines().count("recorded") != 1:
+        raise AssertionError(output)
+
+
 def main(compiler):
     same_names(compiler)
     imported_policy(compiler)
+    shared_record(compiler)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         probe(compiler, root, "std.mem.extension", FORGERY, "package ", "E0925")

@@ -376,6 +376,34 @@ fn sg_encode_expr_list(hir: TypedHir, ectx: SgEncCtx, start: i64, count: i64, bu
     return Ok(void)
 }
 
+// Tags 4 and 5 identify fixed std.mem contracts. Validate both ends of
+// the wire against the same signature, including the non-receiver arguments.
+fn sg_mem_signature(hir: TypedHir, tm: HirTraitMethodDef, policy: bool, ordinal: u32) -> bool {
+    if !tm.has_self || tm.is_mut_self || hir_i64(tm.param_start) + hir_i64(tm.param_len) > hir.params.len() {
+        return false
+    }
+    let name = hir.pool.sym_text(tm.name_sym)
+    if policy {
+        if ordinal == 0 {
+            if name != "admit" || tm.param_len != 3 || tm.ret_type != HIR_TID_BOOL { return false }
+        } else if ordinal != 1 || name != "record" || tm.param_len != 4 || tm.ret_type != HIR_TID_VOID {
+            return false
+        }
+    } else if ordinal == 0 {
+        if name != "alloc_bytes" || tm.param_len != 3 || tm.ret_type != HIR_TID_I64 { return false }
+    } else if ordinal == 1 {
+        if name != "reset" || tm.param_len != 1 || tm.ret_type != HIR_TID_VOID { return false }
+    } else if ordinal != 2 || name != "used_bytes" || tm.param_len != 1 || tm.ret_type != HIR_TID_I64 {
+        return false
+    }
+    for i in 0..hir_i64(tm.param_len) {
+        let param = hir.params.index_get(hir_i64(tm.param_start) + i)
+        if param.is_self != (i == 0) || param.is_move || param.is_mut { return false }
+        if i > 0 && param.type_id != (if i == 3 { HIR_TID_BOOL } else { HIR_TID_I64 }) { return false }
+    }
+    return true
+}
+
 fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainBytes) -> Result[void, String] {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() {
         sg_put_u8(buf, 0)?
@@ -476,12 +504,16 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
             }
         } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 && hir_i64(e.data3) < hir.trait_methods.len() {
             let tm = hir.trait_methods.index_get(hir_i64(e.data3))
-            if hir.manager_candidate(tm.trait_id) {
+            let policy = hir.verified_mem_policy(tm.trait_id)
+            if policy || hir.manager_candidate(tm.trait_id) {
                 // A name-only synthetic method cannot be reauthorized by mono.
                 let tr = hir.traits.index_get(hir_i64(tm.trait_id))
                 if hir.trait_origin(tm.trait_id) != "std.mem" || e.data3 < tr.method_start ||
-                   e.data3 >= tr.method_start + tr.method_len { return Err("sg: invalid manager slot") }
-                sg_put_u8(buf, 4)? // std.mem.MemManager, never an authorization decision
+                   e.data3 >= tr.method_start + tr.method_len ||
+                   !sg_mem_signature(hir, tm, policy, e.data3 - tr.method_start) {
+                    return Err("sg: invalid std.mem slot")
+                }
+                sg_put_u8(buf, if policy { 5 } else { 4 })?
                 sg_put_u32(buf, e.data3 - tr.method_start)?
             } else { sg_put_u8(buf, 3)? }
             sg_put_str(buf, hir.pool.sym_text(tm.name_sym))?
@@ -960,21 +992,29 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
                 let (btk, rb3) = sg_read_str(r)?; r = rb3
                 btarg_ty = hir_resolve_type_key_str(hir, ctx, btk)
             }
-        } else if ctag == 4 {
+        } else if ctag == 4 || ctag == 5 {
             let (ordinal, ro) = sg_read_u32(r)?
             let (name, rn) = sg_read_str(ro)?
-            let (_, rk) = sg_read_str(rn)?
-            let (_, rs) = sg_read_u8(rk)?; r = rs
-            let tid = ctx.trait_by_name.get("std.mem.MemManager") ?? HIR_NONE
-            if !hir.manager_candidate(tid) || hir.trait_origin(tid) != "std.mem" ||
-               !hir.attributes.contains("#verified.std.mem") { return Err("sg: missing manager identity") }
+            let (ret_key, rk) = sg_read_str(rn)?
+            let (no_suspend, rs) = sg_read_u8(rk)?; r = rs
+            let policy = ctag == 5
+            let identity = if policy { "std.mem.MemPolicy" } else { "std.mem.MemManager" }
+            let tid = ctx.trait_by_name.get(identity) ?? HIR_NONE
+            if hir.trait_origin(tid) != "std.mem" || !hir.attributes.contains("#verified.std.mem") ||
+               (policy && !hir.verified_mem_policy(tid)) || (!policy && !hir.manager_candidate(tid)) {
+                return Err("sg: missing std.mem trait identity")
+            }
             let tr = hir.traits.index_get(hir_i64(tid))
-            if ordinal >= tr.method_len { return Err("sg: invalid manager ordinal") }
+            if ordinal >= tr.method_len || hir_i64(tr.method_start) + hir_i64(ordinal) >= hir.trait_methods.len() {
+                return Err("sg: invalid std.mem ordinal")
+            }
             d0 = HIR_NONE
             d3 = tr.method_start + ordinal
             let tm = hir.trait_methods.index_get(hir_i64(d3))
-            if tm.trait_id != tid || !tm.has_self || hir.pool.sym_text(tm.name_sym) != name {
-                return Err("sg: manager slot mismatch")
+            if tm.trait_id != tid || hir.pool.sym_text(tm.name_sym) != name ||
+               hir.pool.canonical_type_key(tm.ret_type) != ret_key || no_suspend > 1 ||
+               tm.is_no_suspend != (no_suspend != 0) || !sg_mem_signature(hir, tm, policy, ordinal) {
+                return Err("sg: std.mem slot signature mismatch")
             }
         } else if ctag == 3 {
             let (mname, rm1) = sg_read_str(r)?
@@ -1002,6 +1042,9 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
         let args = DomainVec[u32].with_capacity(4); defer args.destroy()
         r = sg_decode_expr_list(hir, ctx, dctx, r, args)?
         let arg_count = hir_u32(args.len())
+        if (ctag == 4 || ctag == 5) && arg_count != hir.trait_methods.index_get(hir_i64(d3)).param_len {
+            return Err("sg: std.mem call arity mismatch")
+        }
         if btarg_ty != HIR_NONE { args.push(btarg_ty) }
         d1 = hir.push_extra_vec(args)
         d2 = arg_count
