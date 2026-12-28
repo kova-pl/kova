@@ -12,7 +12,7 @@ import kova_query_graph
 import kova_query_model
 import kova_syntax_arena
 import stage1.storage.vec.{DomainVec}
-import std.text.{byte_len}
+import std.text.{byte_len, byte_slice, ends_with}
 import std.fmt.{fmt_i64}
 
 pub struct CallSlot {
@@ -155,4 +155,49 @@ pub fn call_slot_text(s: CallSlot) -> String {
         ") " + s.name + " " + s.mode + " " + s.ty + " @ " + s.origin +
         " snapshot=" + s.snapshot + " writeback=" + s.writeback + " usable_after=" + s.usable +
         " view_witness=" + s.witness
+}
+
+// Language facts above are independent of these deliberately conservative hints.
+fn call_dimension(label: String) -> String {
+    for suffix in ["_ms", "_ns", "_us", "_sec", "_s", "_bytes", "_kb", "_px", "_mm"] {
+        if ends_with(label, suffix) { return suffix }
+    }
+    if label == "width" || label == "height" || label == "bytes" { return label }
+    return ""
+}
+
+fn call_pair_risk(a: CallSlot, b: CallSlot, source: String) -> String {
+    if a.call != b.call || a.slot + 1 != b.slot || a.ty != b.ty ||
+       a.name == "unknown" || b.name == "unknown" { return "" }
+    if a.ty == "bool" { return "consecutive boolean flags" }
+    if a.mode != "value" || b.mode != "value" { return "" }
+    let left = byte_slice(source, a.start, a.end)
+    let right = byte_slice(source, b.start, b.end)
+    if left == b.name && right == a.name { return "possible swapped roles" }
+    let x = call_dimension(a.name)
+    let y = call_dimension(b.name)
+    if x != "" && y != "" && x != y { return "different units or dimensions" }
+    if byte_len(a.name) < 2 || byte_len(b.name) < 2 { return "" }
+    if byte_slice(a.name, 0, 2) == byte_slice(b.name, 0, 2) { return "similar parameter names" }
+    if left != a.name || right != b.name { return "same type with distinct roles" }
+    return ""
+}
+
+pub fn call_risk(slots: DomainVec[CallSlot], i: i64, source: String) -> String {
+    let s = slots.index_get(i)
+    if s.name == "unknown" { return "" }
+    let unit = call_dimension(s.name)
+    let actual = call_dimension(byte_slice(source, s.start, s.end))
+    if unit != "" && actual != "" && unit != actual { return "possible unit or dimension mismatch" }
+    if i > 0 {
+        let risk = call_pair_risk(slots.index_get(i - 1), s, source)
+        if risk != "" { return risk }
+    }
+    if i + 1 < slots.len() { return call_pair_risk(s, slots.index_get(i + 1), source) }
+    return ""
+}
+
+pub fn call_advice(risk: String) -> String {
+    if risk == "" { return "" }
+    return " heuristic: " + risk + ". Verify argument order and units. For special copies use an explicit named function."
 }
