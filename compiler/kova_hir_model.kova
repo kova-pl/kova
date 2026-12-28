@@ -954,12 +954,14 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
-        let (fid, _) = self.lookup_method_target(type_id, method_name)
+        let (fid, _, _) = self.lookup_method_target(type_id, method_name)
         return fid
     }
 
     // Resolve by name and owner before inspecting any user argument.
-    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool) {
+    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, bool) {
+        let mut conversions = str_eq(method_name, "from")
+        let mut conversion_trait = HIR_NONE
         let mut inherent = HIR_NONE
         let mut ambiguous = false
         let mut fallback: DefId = HIR_NONE
@@ -969,12 +971,22 @@ impl TypedHir {
             if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
                 let mut is_inherent = true
                 if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
-                    if self.impls.index_get(hir_i64(f.impl_id)).trait_sym != HIR_NONE {
+                    let im = self.impls.index_get(hir_i64(f.impl_id))
+                    if im.trait_sym != HIR_NONE {
                         is_inherent = false
+                        if conversions {
+                            let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
+                            let name = self.pool.sym_text(im.trait_sym)
+                            if (!str_eq(name, "From") && !str_eq(name, "std.prelude.From")) ||
+                               (fallback != HIR_NONE && conversion_trait != tid) ||
+                               im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
+                               self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
+                            conversion_trait = tid
+                        }
                     }
                 }
                 if is_inherent {
-                    if inherent != HIR_NONE { return (inherent, true) }
+                    if inherent != HIR_NONE { return (inherent, true, false) }
                     inherent = f.def_id
                 } else if fallback == HIR_NONE {
                     fallback = f.def_id
@@ -984,8 +996,36 @@ impl TypedHir {
             }
             i += 1
         }
-        if inherent != HIR_NONE { return (inherent, false) }
-        return (fallback, ambiguous)
+        if inherent != HIR_NONE { return (inherent, false, false) }
+        return (fallback, ambiguous, conversions && ambiguous)
+    }
+
+    // Only for a family already resolved to From. Match the impl head and
+    // trait argument together, never the compatibility of a method parameter.
+    pub fn unique_from_impl(self, target: TypeId, source: TypeId) -> DefId {
+        let args = DomainVec[u32].with_capacity(1)
+        defer args.destroy()
+        args.push(source)
+        let mut result = HIR_NONE
+        for i in 0..self.impls.len() {
+            let im = self.impls.index_get(i)
+            if im.trait_sym == HIR_NONE { continue }
+            let name = self.pool.sym_text(im.trait_sym)
+            if !str_eq(name, "From") && !str_eq(name, "std.prelude.From") { continue }
+            let head = self.impl_head_types.get(i) ?? im.target_type_id
+            let bindings = DomainMap[i64, TypeId].with_capacity(4)
+            let matches = (head == target || hir_match_impl_head_rec(self.pool, head, target, bindings)) &&
+                self.impl_matches_trait_args_with_bindings(im, args, bindings)
+            bindings.destroy()
+            if !matches { continue }
+            for j in 0..hir_i64(im.method_len) {
+                let fid = self.extra_u32.index_get(hir_i64(im.method_start) + j)
+                if !str_eq(self.pool.sym_text(self.funcs.index_get(hir_i64(fid)).name_sym), "from") { continue }
+                if result != HIR_NONE { return HIR_NONE }
+                result = fid
+            }
+        }
+        return result
     }
 
     pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {

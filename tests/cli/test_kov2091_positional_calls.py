@@ -119,6 +119,16 @@ fn main() -> i64 {
         self.check("trait Factory[A] { fn make(x: A) -> Self }\n"
                    "fn bad[T: Factory[i64]]() -> T { return T.make(false) }", "E0202", "argument 1")
 
+    def test_from_requires_trait_evidence(self):
+        prefix = "struct S {}\ntrait From[A] { fn from(x: A) -> Self }\n"
+        impl = "impl From[i64] for S { fn from(x: i64) -> S { return S {} } }\n"
+        other = "impl From[bool] for S { fn from(x: bool) -> S { return S {} } }\n"
+        for pair in (impl + other, other + impl):
+            self.check(prefix + pair + "fn ok() { let _ = S.from(true); let _ = S.from(1) }")
+        self.check(prefix + impl + "trait Other { fn from(x: bool) -> Self }\n"
+                   "impl Other for S { fn from(x: bool) -> S { return S {} } }\n"
+                   "fn bad() { let _ = S.from(1) }", "E0202", "ambiguous")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API

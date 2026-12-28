@@ -1117,44 +1117,20 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if arena.node(field_node.data0).kind == AST_EXPR_INDEX {
                 validate_explicit_call_targs(arena, hir, field_node.data0, recv_targs, 0, node.span)
             }
-            let (mut method_fid, ambiguous) = hir.lookup_method_target(static_owner_tid, mname)
-            if ambiguous && !(str_eq(mname, "from") && a_len == 1) {
-                hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
-                return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
-            }
-            // Disambiguate multiple `impl From[Inner] for T` methods on `T.from(arg)`.
-            if method_fid != HIR_NONE && str_eq(mname, "from") && a_len == 1 {
-                let mut from_candidates: i64 = 0
-                for fi in 0..hir.funcs.len() {
-                    let cf = hir.funcs.index_get(fi)
-                    if cf.is_method && cf.owner_type_id == static_owner_tid &&
-                       str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
-                        from_candidates += 1
-                    }
+            let (mut method_fid, ambiguous, conversions) = hir.lookup_method_target(static_owner_tid, mname)
+            let mut first_arg = HIR_NONE
+            if ambiguous {
+                method_fid = HIR_NONE
+                if conversions && a_len == 1 {
+                    let (arg_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+                    let (arg, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, HIR_NONE)
+                    st = next
+                    first_arg = arg
+                    method_fid = hir.unique_from_impl(static_inst_tid, hir.exprs.index_get(hir_i64(arg)).type_id)
                 }
-                if from_candidates >= 2 {
-                    let (a0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
-                    let err_mark = hir.error_count()
-                    let diag_mark = hir.diags.items.len()
-                    let (probe_e, probe_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0_ast, HIR_NONE)
-                    if hir.error_count() > err_mark {
-                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), probe_st)
-                    }
-                    while hir.diags.items.len() > diag_mark {
-                        let _ = hir.diags.items.pop()
-                    }
-                    let probe_ty = hir.exprs.index_get(hir_i64(probe_e)).type_id
-                    for fi in 0..hir.funcs.len() {
-                        let cf = hir.funcs.index_get(fi)
-                        if cf.is_method && cf.owner_type_id == static_owner_tid &&
-                           str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
-                            let pty = hir.params.index_get(hir_i64(cf.param_start)).type_id
-                            if hir.pool.types_compatible(pty, probe_ty) {
-                                method_fid = cf.def_id
-                                break
-                            }
-                        }
-                    }
+                if method_fid == HIR_NONE {
+                    hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                 }
             }
             // Static trait method on generic type parameter (`T.decode_local(value)` for `T: LocalValue`)
@@ -1271,7 +1247,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 validate_explicit_call_targs(arena, hir, meth_targs_ast, recv_targs, mt_start, node.span)
             }
             if method_fid != HIR_NONE {
-                return check_resolved_method_call(arena, stream_opt, hir, ctx, st, node, mname, method_fid, HIR_NONE, false, recv_targs, a_start, a_len, expected)
+                return check_resolved_method_call(arena, stream_opt, hir, ctx, st, node, mname, method_fid, HIR_NONE, false, first_arg, recv_targs, a_start, a_len, expected)
             }
             let args_out = DomainVec[u32].with_capacity(a_len)
             defer args_out.destroy()
@@ -1470,7 +1446,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let (method_fid, ambiguous) = hir.lookup_method_target(owner_tid, mname)
+        let (method_fid, ambiguous, _) = hir.lookup_method_target(owner_tid, mname)
         if ambiguous {
             hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
             return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
@@ -1525,7 +1501,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         }
 
         if method_fid != HIR_NONE {
-            return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, m_targs, a_start, a_len, expected)
+            return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, HIR_NONE, m_targs, a_start, a_len, expected)
         }
         // Compiler-known MutIsland[Root] activation & frozen-import methods
         if base_rrow.kind == HIR_TY_STRUCT && str_eq(hir.pool.sym_text(base_rrow.name_sym), "MutIsland") {
@@ -3806,7 +3782,7 @@ fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u3
 
 fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                               ctx: HirResolveContext, mut cur_st: FnCheckState, node: AstNode,
-                              mname: String, method_fid: DefId, recv_e: ExprId, allow_self: bool,
+                              mname: String, method_fid: DefId, recv_e: ExprId, allow_self: bool, first_arg: ExprId,
                               mut targs: DomainVec[u32], a_start: i64, a_len: i64,
                               expected: TypeId) -> (ExprId, FnCheckState) {
     let mf = hir.funcs.index_get(hir_i64(method_fid))
@@ -3879,8 +3855,12 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         let mut p_exp = if p_raw != HIR_NONE {
             hir_subst_type_list(hir, p_raw, targs)
         } else { HIR_NONE }
-        let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
-        cur_st = next_st
+        let mut ae = first_arg
+        if ai != 0 || ae == HIR_NONE {
+            let (checked, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
+            cur_st = next_st
+            ae = checked
+        }
         let aty = hir.exprs.index_get(hir_i64(ae)).type_id
         if hir.pool.is_error_or_unknown(aty) {
             had_arg_error = true
