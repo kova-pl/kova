@@ -178,6 +178,33 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
         self.assertIn('stale_dependency', result.reasons)
         self.assertTrue(result.semantic_diff['dependencies']['policy']['declarations'])
 
+    def test_fenced_baseline_refresh_recovers_published_input_change(self):
+        a = self.capture(self.a, acceptance='check-old', dep=True)
+        lease = self.co.claim(a, 'a', 'a', 0)
+        self.change(self.a)
+        published = self.capture(self.a, acceptance='check-old', dep=True)
+        self.assertEqual(self.publish(lease, a, published, 'publish').status, 'published')
+        version = self.co.result(lease.key)['version']
+
+        self.change(self.a, 'policy', 'pub fn', '@pure\npub fn')
+        refreshed = self.capture(self.a, acceptance='check-new', dep=True)
+        blocked = self.co.reclaim(lease, refreshed, 'b', 'ordinary', 2)
+        self.assertEqual(blocked.status, 'fenced')
+
+        stale = self.co.refresh_baseline(lease, a, 'stale', 'stale-refresh', 2, version)
+        self.assertEqual(stale.status, 'rejected')
+        self.assertEqual(stale.reasons, ('stale_body',))
+
+        fresh = self.co.refresh_baseline(lease, refreshed, 'b', 'refresh', 2, version)
+        self.assertEqual(fresh.generation, lease.generation + 1)
+        self.assertEqual(self.co.result(lease.key)['version'], version)
+
+        self.change(self.a, old='x + 2', new='x + 3')
+        next_candidate = self.capture(self.a, acceptance='check-new', dep=True)
+        result = self.publish(fresh, refreshed, next_candidate, 'next', 3)
+        self.assertEqual(result.status, 'published')
+        self.assertEqual(self.co.result(lease.key)['version'], version + 1)
+
     def test_acceptance_only_reported_separately(self):
         a = self.capture(self.a, acceptance='one,two,one')
         b = self.capture(self.b)

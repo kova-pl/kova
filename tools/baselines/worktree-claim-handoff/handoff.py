@@ -266,13 +266,15 @@ class LocalCoordinator:
         finally:
             db.close()
 
-    def claim(self, snapshot, owner, request_id, now, previous=None):
+    def claim(self, snapshot, owner, request_id, now, previous=None, refresh_version=None):
         try:
             key = validate_snapshot(snapshot)
             if not owner or not request_id or self.ttl <= 0:
                 raise ValueError('invalid request')
+            if refresh_version is not None and (type(refresh_version) is not int or refresh_version <= 0):
+                raise ValueError('invalid refresh version')
             keystr, inp = encode(asdict(key)), input_digest(snapshot)
-            fp = digest([keystr, owner, inp, asdict(previous) if previous else None])
+            fp = digest([keystr, owner, inp, asdict(previous) if previous else None, refresh_version])
         except (KeyError, TypeError, ValueError, AttributeError, classifier.ClassifierError) as exc:
             return Decision('invalid_snapshot', (str(exc),))
         with self.connect() as db:
@@ -283,16 +285,28 @@ class LocalCoordinator:
                     return Decision('request_mismatch')
                 return self._lease(json.loads(req['lease']))
             row = db.execute('SELECT * FROM leases WHERE key=?', (keystr,)).fetchone()
-            if row and now < row['expires']:
+            refresh = refresh_version is not None
+            if row and now < row['expires'] and not refresh:
                 return Decision('conflict')
-            if previous and (not row or previous.key != key or previous.owner != row['owner'] or previous.generation != row['generation'] or previous.input_digest != row['input_digest'] or previous.expires_at != row['expires']):
+            if previous and (not row or previous.key != key or previous.owner != row['owner'] or previous.generation != row['generation'] or
+                             (not refresh and (previous.input_digest != row['input_digest'] or previous.expires_at != row['expires']))):
                 return Decision('fenced')
             result = db.execute('SELECT * FROM results WHERE key=?', (keystr,)).fetchone()
             if result:
                 authority = Snapshot(**json.loads(result['candidate']))
-                check = compare_inputs(authority, snapshot)
-                if check.status != 'ok':
-                    return check
+                if not refresh:
+                    check = compare_inputs(authority, snapshot)
+                    if check.status != 'ok':
+                        return check
+                else:
+                    if (refresh_version != result['version'] or previous is None or
+                            row['result_version'] != result['version'] or previous.generation != result['generation']):
+                        return Decision('stale_result')
+                    if authority.task['target']['expected_body_hash'] != snapshot.task['target']['expected_body_hash']:
+                        return Decision('rejected', ('stale_body',))
+                    check = compare_body_scope(authority, snapshot)
+                    if check.status != 'ok':
+                        return check
             generation = row['generation'] + 1 if row else 1
             lease = Lease(key, owner, generation, inp, now + self.ttl)
             version = row['result_version'] if row else 0
@@ -303,6 +317,13 @@ class LocalCoordinator:
 
     def reclaim(self, previous, fresh, owner, request_id, now):
         return self.claim(fresh, owner, request_id, now, previous)
+
+    def refresh_baseline(self, previous, fresh, owner, request_id, now, expected_result_version):
+        if previous is None:
+            return Decision('invalid_request')
+        if not isinstance(expected_result_version, int) or isinstance(expected_result_version, bool) or expected_result_version <= 0:
+            return Decision('invalid_snapshot', ('invalid refresh version',))
+        return self.claim(fresh, owner, request_id, now, previous, refresh_version=expected_result_version)
 
     @staticmethod
     def _lease(data):
