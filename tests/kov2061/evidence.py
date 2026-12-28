@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "tests/cli"))
 from test_r35_wrapping_builtin import _parse_cbpir
 
 MIXED = (HERE / "mixed.kova").read_text(encoding="utf8")
-DERIVED = MIXED.split("impl PartialEq")[0].replace("@derive(Hash", "@derive(PartialEq, Hash") + """
+DERIVED = MIXED.split("impl PartialEq")[0].replace("@derive(Hash", "@derive(Eq, Hash") + """
 fn main() {
     let a = User { id: 1, label: 2 }
     let b = User { id: 1, label: 3 }
