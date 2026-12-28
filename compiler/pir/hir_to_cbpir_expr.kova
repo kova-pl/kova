@@ -81,7 +81,7 @@ import stage1.pir.hir_to_cbpir_stmt.{
     h2c_capture_guard_key, h2c_clear_move_flags, h2c_emit_drop_insts, h2c_emit_ensures_and_return, h2c_emit_guarded_drop_branch, h2c_emit_match_arm, h2c_emit_move_var,
     h2c_emit_set_bool_sym, h2c_field_idx_in_def, h2c_find_drop_fn, h2c_drop_field_key, h2c_has_drop_glue,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_closure_impl, h2c_lower_expr_as_block,
-    h2c_mut_arg_ptr_type, h2c_lower_expr_with_expected, h2c_lower_pat_arm_block, h2c_register_local_drop,
+    h2c_mut_arg_ptr_type, h2c_lower_expr_with_expected, h2c_lower_pat_arm_block, h2c_register_closure_drops, h2c_register_local_drop,
 }
 
 import stage1.pir.hir_to_cbpir_match.{h2c_emit_int128_const, h2c_lower_int_literal, h2c_lower_complex_if_let, h2c_lower_complex_match, h2c_pat_is_complex}
@@ -1642,7 +1642,10 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let alen = hir_i64(e.data2)
             let arg_vals = DomainVec[u32].with_capacity(alen + 1)
             defer arg_vals.drop()
-            let guarded = capture_guard != CBPIR_NONE || (alen > 1 && h2c_call_needs_guard(ctx, e, astart, alen))
+            let temporary = callee.kind == HIR_EXPR_CLOSURE &&
+                ctx.hir.closures.index_get(hir_i64(callee.data0)).capture_len > 0
+            let guarded = temporary || capture_guard != CBPIR_NONE ||
+                (alen > 1 && h2c_call_needs_guard(ctx, e, astart, alen))
             let scope = if guarded { pb.reserve_block(0) } else { CBPIR_NONE }
             let staged = DomainVec[u32].with_capacity(if guarded { alen * 4 } else { 0 })
             let cleanups = DomainVec[u32].with_capacity(if guarded { alen } else { 0 })
@@ -1651,6 +1654,13 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             defer cleanups.drop()
             defer guards.drop()
             if guarded {
+                // A literal has no enclosing let to own its environment.
+                if temporary {
+                    let registered = h2c_register_closure_drops(mut ctx, pb, e.data0, HIR_NONE, callee_val,
+                        callee.span, staged, cleanups)?
+                    capture_guard = registered.0
+                    pb = registered.1
+                }
                 // Commit consuming captures together with moved arguments at invocation.
                 if capture_guard != CBPIR_NONE { guards.push(capture_guard) }
                 let slot = h2c_stage_call_arg(mut ctx, pb, scope, -1, callee_val, callee_hir_ty,
