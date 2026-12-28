@@ -108,13 +108,13 @@ fn export_analytics(s: String) -> void {
     let _ = s.len()
 }
 
-pub fn leak_email(c: Customer) -> void {
+fn leak_email(c: Customer) -> void {
     let addr = c.email
     export_analytics(addr)
 }
 
 @allow("app.gdpr_pii")
-pub fn audited_email(c: Customer) -> void {
+fn audited_email(c: Customer) -> void {
     export_analytics(c.email)
 }
 
@@ -361,7 +361,7 @@ fn exec_sql(q: String) -> void {
     let _ = q.len()
 }
 
-pub fn bad_handler(c: Creds) -> void {
+fn bad_handler(c: Creds) -> void {
     let k = c.api_key
     println(k)
     let q = read_user_query()
@@ -422,7 +422,7 @@ fn exec_sql(q: String) -> void {
     let _ = q.len()
 }
 
-pub fn good_handler(c: Creds) -> void {
+fn good_handler(c: Creds) -> void {
     let safe1 = mask_secret(c.api_key)
     println(safe1)
     let safe2 = extract_prefix(c.api_key)
@@ -525,7 +525,7 @@ fn take_cache(cache: CacheLock) -> i64 {
     return cache.lock()
 }
 
-pub fn ordered(db: DbLock, cache: CacheLock) -> i64 {
+fn ordered(db: DbLock, cache: CacheLock) -> i64 {
     let a = db.lock()
     let b = take_cache(cache)
     return a + b
@@ -610,7 +610,7 @@ struct Ledger {
 }
 
 @allow("std.check.sec_flow")
-pub fn show(l: Ledger) -> i64 {
+fn show(l: Ledger) -> i64 {
     println(l.token)
     return l.token.len()
 }
@@ -635,7 +635,7 @@ struct Ledger {
 }
 
 // @allow removed (preserve line numbers for debug .debug_line determinism)
-pub fn show(l: Ledger) -> i64 {
+fn show(l: Ledger) -> i64 {
     println(l.token)
     return l.token.len()
 }
@@ -910,11 +910,11 @@ struct Creds {
 }
 
 @allow("std.check.sec_flow")
-pub fn audited_short(c: Creds) -> void {
+fn audited_short(c: Creds) -> void {
     println(c.api_key)
 }
 
-pub fn adjacent_unannotated_leak(c: Creds) -> void {
+fn adjacent_unannotated_leak(c: Creds) -> void {
     println(c.api_key)
 }
 
@@ -948,7 +948,7 @@ struct Creds {{
 }}
 
 @allow("std.check.sec_flow")
-pub fn audited_long(c: Creds) -> i64 {{
+fn audited_long(c: Creds) -> i64 {{
 {padding}
     println(c.api_key)
     return v64
@@ -1043,7 +1043,7 @@ impl CacheLock {
     pub fn lock(self) -> i64 { return self.id }
 }
 
-pub fn bad_order(d: DbLock, c: CacheLock) -> i64 {
+fn bad_order(d: DbLock, c: CacheLock) -> i64 {
     let a = c.lock()
     let b = d.lock()
     return a + b
@@ -1084,7 +1084,7 @@ impl CacheLock {
     pub fn lock(self) -> i64 { return self.id }
 }
 
-pub fn good_order(d: DbLock, c: CacheLock) -> i64 {
+fn good_order(d: DbLock, c: CacheLock) -> i64 {
     let a = d.lock()
     let b = c.lock()
     return a + b
@@ -1150,7 +1150,7 @@ fn log(v: u64) -> void {
     let _ = v
 }
 
-pub fn leak_via_cast(v: Vault) -> void {
+fn leak_via_cast(v: Vault) -> void {
     log(v.pin as u64)
 }
 
@@ -1199,7 +1199,7 @@ fn take_db_opt(db: DbLock) -> Option[i64] {
     return Some(db.lock())
 }
 
-pub fn bad_orelse(cache: CacheLock, db: DbLock) -> i64 {
+fn bad_orelse(cache: CacheLock, db: DbLock) -> i64 {
     let a = cache.lock()
     let b = take_db_opt(db) orelse 0
     return a + b
@@ -1241,7 +1241,7 @@ fn take_db(db: DbLock) -> i64 {
     return db.lock()
 }
 
-pub fn bad_match(cache: CacheLock, db: DbLock, flag: i64) -> i64 {
+fn bad_match(cache: CacheLock, db: DbLock, flag: i64) -> i64 {
     let a = cache.lock()
     let b = match flag {
         0 => take_db(db),
@@ -1286,7 +1286,7 @@ fn take_db(db: DbLock) -> i64 {
     return db.lock()
 }
 
-pub fn bad_array(cache: CacheLock, db: DbLock) -> i64 {
+fn bad_array(cache: CacheLock, db: DbLock) -> i64 {
     let a = cache.lock()
     let arr = [take_db(db), 0]
     return a + arr[0]
@@ -1569,7 +1569,7 @@ struct Vault {
     token: String,
 }
 
-pub fn leak_variants(v: Vault, flag: i64) -> void {
+fn leak_variants(v: Vault, flag: i64) -> void {
     let picked = match flag {
         0 => v.token,
         _ => "safe",
@@ -1869,12 +1869,12 @@ struct Vault {
     token: String,
 }
 
-pub fn leak_closure(v: Vault) -> void {
+fn leak_closure(v: Vault) -> void {
     let f = || { println(v.token) }
     f()
 }
 
-pub fn leak_for(v: Vault) -> void {
+fn leak_for(v: Vault) -> void {
     let arr = [v.token]
     for s in arr {
         println(s)
@@ -1908,7 +1908,7 @@ struct CacheLock { id: i64 }
 impl DbLock { pub fn lock(self) -> i64 { return self.id } }
 impl CacheLock { pub fn lock(self) -> i64 { return self.id } }
 
-pub fn bad_for(c: CacheLock, d: DbLock) -> i64 {
+fn bad_for(c: CacheLock, d: DbLock) -> i64 {
     let a = c.lock()
     for i in 0..d.lock() {
         let _ = i
