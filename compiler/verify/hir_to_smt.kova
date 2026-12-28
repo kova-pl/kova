@@ -403,6 +403,7 @@ struct VerifyCtx {
     self_override_local: u32,
     self_override_val: SymVal,
     has_self_override: bool,
+    defer_update_inv_lid: u32,
 }
 
 fn push_unique_axiom(dst: DomainVec[UsedAxiomRecord], rec: UsedAxiomRecord) -> void {
@@ -4488,9 +4489,45 @@ fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, s: HirStmt) -> (SymState,
     return (cur_st, ctx)
 }
 
+fn place_root_local(hir: TypedHir, id: u32) -> u32 {
+    if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return HIR_NONE }
+    let mut place = hir.exprs.index_get(hir_i64(id))
+    while place.kind == HIR_EXPR_FIELD {
+        if place.data0 == HIR_NONE || hir_i64(place.data0) >= hir.exprs.len() { return HIR_NONE }
+        place = hir.exprs.index_get(hir_i64(place.data0))
+    }
+    return if place.kind == HIR_EXPR_LOCAL { place.data0 } else { HIR_NONE }
+}
+
+fn stmt_assigns_field_of_local(hir: TypedHir, sid: u32, root_lid: u32) -> bool {
+    if root_lid == HIR_NONE || sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { return false }
+    let s = hir.stmts.index_get(hir_i64(sid))
+    if s.kind == HIR_STMT_ASSIGN {
+        if s.data1 == HIR_NONE || hir_i64(s.data1) >= hir.exprs.len() { return false }
+        let lhs = hir.exprs.index_get(hir_i64(s.data1))
+        return lhs.kind == HIR_EXPR_FIELD && place_root_local(hir, lhs.data0) == root_lid
+    }
+    if s.kind == HIR_STMT_EXPR && s.data0 != HIR_NONE && hir_i64(s.data0) < hir.exprs.len() {
+        let e = hir.exprs.index_get(hir_i64(s.data0))
+        if (e.kind == HIR_EXPR_GHOST || e.kind == HIR_EXPR_BLOCK) &&
+           e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            let blk = hir.blocks.index_get(hir_i64(e.data0))
+            let mut i: i64 = 0
+            while i < hir_i64(blk.stmt_len) {
+                if stmt_assigns_field_of_local(hir, hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i), root_lid) {
+                    return true
+                }
+                i += 1
+            }
+        }
+    }
+    return false
+}
+
 // Exclusive callers cannot observe intermediate states. Check these roots at
 // the existing mut-parameter exit obligation, after the final write.
 fn is_mut_parameter_place(ctx: VerifyCtx, id: u32) -> bool {
+    if ctx.inline_depth != 0 { return false }
     let mut place = ctx.hir.exprs.index_get(hir_i64(id))
     while place.kind == HIR_EXPR_FIELD {
         place = ctx.hir.exprs.index_get(hir_i64(place.data0))
@@ -4651,7 +4688,9 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             let fname = ctx.hir.pool.sym_text(lhs_e.data1)
             let fk = field_key(base_v.prefix, fname)
             ctx = assign_sym_val_guarded(ctx, mut st, fk, new_val, fname)
+            let rl = place_root_local(ctx.hir, lhs_e.data0)
             if !ctx.in_contract_eval && !is_mut_parameter_place(ctx, lhs_e.data0) &&
+                (rl == HIR_NONE || rl != ctx.defer_update_inv_lid) &&
                 type_has_any_invariant(ctx.hir, ctx.contracts, base_v.hir_tid, 0) {
                 ctx = emit_nested_struct_invariant_vcs(ctx, mut st, base_v.hir_tid, base_v,
                     "update_edge_invariant", "field update ", s.span, st.active(), 0)
@@ -4701,7 +4740,7 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             let (rv, nc) = eval_expr(ctx, mut st, s.data0)
             ctx = nc
             if ctx.unsupported != "" { return (st, ctx) }
-            if !ctx.in_contract_eval {
+            if !ctx.in_contract_eval && ctx.inline_depth == 0 {
                 let ret_tid = ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id)).ret_type
                 ctx = emit_nested_struct_invariant_vcs(ctx, mut st, ret_tid, rv,
                     "return_edge_invariant", "return edge ", s.span, active, 0)
@@ -4757,9 +4796,24 @@ fn eval_block(mut ctx: VerifyCtx, mut st: SymState, blk_id: u32) -> (SymVal, Sym
     let mut si: i64 = 0
     while si < hir_i64(blk.stmt_len) {
         let sid = ctx.hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
+        let saved_defer = ctx.defer_update_inv_lid
+        if si + 1 < hir_i64(blk.stmt_len) {
+            let st_row = ctx.hir.stmts.index_get(hir_i64(sid))
+            if st_row.kind == HIR_STMT_ASSIGN && st_row.data1 != HIR_NONE && hir_i64(st_row.data1) < ctx.hir.exprs.len() {
+                let lhs = ctx.hir.exprs.index_get(hir_i64(st_row.data1))
+                if lhs.kind == HIR_EXPR_FIELD {
+                    let rl = place_root_local(ctx.hir, lhs.data0)
+                    if rl != HIR_NONE &&
+                       stmt_assigns_field_of_local(ctx.hir, ctx.hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si + 1), rl) {
+                        ctx.defer_update_inv_lid = rl
+                    }
+                }
+            }
+        }
         let (nst, nc) = eval_stmt(ctx, st, sid)
         st = nst
         ctx = nc
+        ctx.defer_update_inv_lid = saved_defer
         if ctx.unsupported != "" { return (sym_void(), st, ctx) }
         si += 1
     }
@@ -5795,6 +5849,7 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
         self_override_local: HIR_NONE,
         self_override_val: sym_void(),
         has_self_override: false,
+        defer_update_inv_lid: HIR_NONE,
     }
     ctx.call_stack.push(fn_id)
 
@@ -6128,6 +6183,28 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
             if ctx.unsupported != "" {
                 return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
             }
+        }
+    }
+
+    // Keep real body/postcondition goals first while preserving frozen entry premise checks.
+    if ctx.vcs.len() > 1 {
+        let mut p_idx: i64 = -1
+        let mut scan_i: i64 = 0
+        while scan_i < ctx.vcs.len() {
+            if ctx.vcs.index_get(scan_i).kind == "premise_consistency" {
+                p_idx = scan_i
+                break
+            }
+            scan_i += 1
+        }
+        if p_idx >= 0 && p_idx + 1 < ctx.vcs.len() {
+            let pg = ctx.vcs.index_get(p_idx)
+            let mut sh = p_idx
+            while sh + 1 < ctx.vcs.len() {
+                ctx.vcs.index_set(sh, ctx.vcs.index_get(sh + 1))
+                sh += 1
+            }
+            ctx.vcs.index_set(ctx.vcs.len() - 1, pg)
         }
     }
 

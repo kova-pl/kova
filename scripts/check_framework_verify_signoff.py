@@ -22,13 +22,13 @@ def check(base):
         ))
         if blocked:
             raise SystemExit("Framework boundary changed in " + ", ".join(blocked))
-    fixture = (ROOT / "tests/verify/test_framework_signoff.kova").read_text()
+    fixture = (ROOT / "tests/verify/test_framework_signoff.kova").read_text(encoding="utf-8")
     for rule in RULES:
         module = ROOT / "tests/verify/framework" / (rule + ".kova")
         if not module.is_file() or "import framework." + rule not in fixture:
             raise SystemExit("Missing external fixture for " + rule)
         for path in (ROOT / "compiler").rglob("*.kova"):
-            if rule in path.read_text():
+            if rule in path.read_text(encoding="utf-8"):
                 raise SystemExit(f"External rule {rule} referenced in {path}")
 
 

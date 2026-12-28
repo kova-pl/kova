@@ -140,6 +140,7 @@ pub struct ParsedVerifyReceipt {
     pub trusted_premise_count: i64,
     pub builtin_assume_count: i64,
     pub used_axioms: DomainVec[CachedAxiomUsage],
+    pub framework_digest_mismatch: bool,
 }
 
 impl ParsedVerifyReceipt {
@@ -182,6 +183,7 @@ impl ParsedVerifyReceipt {
             trusted_premise_count: 0,
             builtin_assume_count: 0,
             used_axioms: DomainVec[CachedAxiomUsage].with_capacity(4),
+            framework_digest_mismatch: false,
         }
     }
 
@@ -1296,11 +1298,12 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
         trusted_premise_count: s.trusted_premise_count,
         builtin_assume_count: s.builtin_assume_count,
         used_axioms: used_axioms,
+        framework_digest_mismatch: false,
     })
 }
 
-pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, String] {
-    let rec = parse_receipt_inner(text) catch {
+fn verify_parse_receipt_json_impl(text: String, strict_framework: bool) -> Result[ParsedVerifyReceipt, String] {
+    let mut rec = parse_receipt_inner(text) catch {
         return Err("malformed verification receipt JSON")
     }
     if rec.schema != VERIFY_RECEIPT_SCHEMA && rec.schema != "kova.verify.v1" {
@@ -1319,11 +1322,22 @@ pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, St
         }
         let canonical = build_canonical_json(fields) catch { rec.destroy(); return Err("invalid framework evidence") }
         if sha256_hex(rec.receipt_digest + canonical) != build_json_text(text, "framework_digest") {
-            rec.destroy()
-            return Err("framework evidence digest mismatch")
+            if strict_framework {
+                rec.destroy()
+                return Err("framework evidence digest mismatch")
+            }
+            rec.framework_digest_mismatch = true
         }
     }
     return Ok(rec)
+}
+
+pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, String] {
+    return verify_parse_receipt_json_impl(text, true)
+}
+
+pub fn verify_parse_receipt_json_for_check(text: String) -> Result[ParsedVerifyReceipt, String] {
+    return verify_parse_receipt_json_impl(text, false)
 }
 
 fn receipt_push_unique_str(dst: DomainVec[String], val: String) -> void {
@@ -1374,6 +1388,9 @@ pub fn verify_check_receipt_freshness(
     affected_targets: DomainVec[String],
 ) -> bool {
     if live.goals_failed > 0 { reasons.push("live counterexample overrides cached verdict") }
+    if cached.framework_digest_mismatch {
+        reasons.push("framework_digest mismatch: receipt framework evidence does not match live receipt_digest")
+    }
     if verify_is_rule_revoked(cached.verifier_version, live.revoked_rules) {
         reasons.push("revoked verifier rule: " + cached.verifier_version)
     }
