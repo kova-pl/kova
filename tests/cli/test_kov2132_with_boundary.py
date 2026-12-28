@@ -79,6 +79,20 @@ fn consumer(flag: bool) {
 }}
 """, "fn consumer", "E0712")
 
+    reset_copy = header + """
+fn consumer() {
+    let arena = QuotaArenaMgr.create(ByteSize.b(4096))
+    let other = arena
+    let item = with (mem: arena) { new Item { value: 42 } }
+    RELEASE
+    assert_eq(item.value, 42)
+}
+"""
+    probe(compiler, root, "copy_reset", reset_copy.replace("RELEASE", "unsafe { other.reset() }"),
+          "fn consumer", "E0712")
+    probe(compiler, root, "copy_idle", reset_copy.replace("RELEASE", "").replace(
+        "assert_eq(item.value, 42)", "assert_eq(item.value, 42)\n    unsafe { other.reset() }"))
+
     probe(compiler, root, "lent", "import std.task.{TaskMgr}\n" + header + """
 fn consumer(mgr: TaskMgr) {
     let arena = ArenaMgr.create(ByteSize.b(65536))
