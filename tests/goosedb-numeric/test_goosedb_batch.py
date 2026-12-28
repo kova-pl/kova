@@ -77,7 +77,7 @@ def execute(command, env):
     return result.stdout
 
 
-def measure(binary, name, env, temp):
+def measure(binary, name, env, temp, expected_result):
     times, peaks = [], []
     for run in range(4):
         # wait4 gives this process's high-water mark, excluding the compiler.
@@ -94,6 +94,9 @@ def measure(binary, name, env, temp):
                     peaks.append(usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
         else:
             text = execute([binary], env)
+        result = text.rstrip().split("\n")[-1]
+        if result != str(expected_result):
+            raise ValueError(f"{name} run {run}: expected {expected_result}, got {result!r}")
         row, = (r for r in _parse_bench_lines(text) if r["name"] == name)
         if row["iterations"] != 64 or row["total_ns"] <= 0:
             raise ValueError(row)
@@ -111,6 +114,11 @@ class BatchReplay(unittest.TestCase):
         env.pop("KOV2043_TRACE", None)
         env.update(KOV_BENCH_BATCH_ROWS=str(ROWS), KOV_BENCH_SELECTION="all",
                    KOV_BENCH_NULLS="none")
+        # With all rows valid and selected, both signed kernels count positives.
+        # The unsigned kernel counts every nonzero bit pattern.
+        signed = sum(value > 0 for value in dataset())
+        unsigned = sum(value != 0 for value in dataset())
+        checksums = {BATCH: signed, KERNEL: 2 * signed + unsigned}
         report = {"host": platform.platform(), "seed": SEED, "rows": ROWS,
                   "opt": 2, "warmup": 1, "runs": 3, "parity": {}}
         with tempfile.TemporaryDirectory(prefix="kov2043-") as directory:
@@ -127,7 +135,8 @@ class BatchReplay(unittest.TestCase):
                 ms = round((time.monotonic() - start) * 1000, 1)
                 if source != probe:
                     series = "compare" if source == KERNEL else "batch"
-                    metrics = measure(binary, f"goosedb.{series}.i64", env, temp)
+                    metrics = measure(binary, f"goosedb.{series}.i64", env, temp,
+                                      checksums[source])
                     report[series] = dict(metrics, compile_ms=ms)
 
             for selection, nulls in itertools.product(
