@@ -126,7 +126,11 @@ class FastLanes(CompilerCase):
         loop = body(ir, symbol) if level == "-O0" or loop_sites else ""
         create = main + run
         heap = create.count("call ptr @keel_arena_alloc(")
-        stack = len(re.findall(r'alloca %"struct\.\$closure_env_', create))
+        stack = sum(
+            1 for line in create.splitlines()
+            if 'alloca %"struct.$closure_env_' in line
+            and not line.lstrip().startswith("%agg.tmp")
+        )
         indirect = [len(re.findall(r"call i64 %", f)) for f in (run, loop)]
         self.assertNotIn("@keel_arena_alloc(", loop)
         if level == "-O0":
