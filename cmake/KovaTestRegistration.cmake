@@ -534,6 +534,14 @@ endforeach()
 # compiler for every invocation, especially in emulated Debug builds.
 set(_keel_library_conformance_env "KEEL_FRONTEND_CACHE=0;KEEL_CGU_CACHE=0")
 list(APPEND _keel_library_conformance_env ${_keel_native_test_runtime_env})
+
+add_test(NAME kova_kov2122_locked_rules
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_locked_rules_kov2122.py" LockedRules)
+set_tests_properties(kova_kov2122_locked_rules PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 300)
+
 foreach(_fixture IN ITEMS
     rt_atomic_nosuspend
     rt_atomic_adapters
