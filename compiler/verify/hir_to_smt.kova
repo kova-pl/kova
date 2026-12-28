@@ -3449,7 +3449,13 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
             }
             fi += 1
         }
-        return (SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ty, hir_tid: tid }, ctx)
+        let value = SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ty, hir_tid: tid }
+        // The invariant is an obligation only after all initializer expressions ran.
+        if !ctx.in_contract_eval && type_has_any_invariant(ctx.hir, ctx.contracts, tid, 0) {
+            ctx = emit_nested_struct_invariant_vcs(ctx, mut st, tid, value,
+                "ctor_invariant", "construction ", e.span, st.active(), 0)
+        }
+        return (value, ctx)
     }
     if e.kind == HIR_EXPR_TUPLE_LIT {
         let fstart = hir_i64(e.data0)
@@ -4482,6 +4488,22 @@ fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, s: HirStmt) -> (SymState,
     return (cur_st, ctx)
 }
 
+// Exclusive callers cannot observe intermediate states. Check these roots at
+// the existing mut-parameter exit obligation, after the final write.
+fn is_mut_parameter_place(ctx: VerifyCtx, id: u32) -> bool {
+    let mut place = ctx.hir.exprs.index_get(hir_i64(id))
+    while place.kind == HIR_EXPR_FIELD {
+        place = ctx.hir.exprs.index_get(hir_i64(place.data0))
+    }
+    if place.kind != HIR_EXPR_LOCAL { return false }
+    let f = ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id))
+    for i in 0..hir_i64(f.param_len) {
+        let pm = ctx.hir.params.index_get(hir_i64(f.param_start) + i)
+        if pm.local_id == place.data0 { return pm.is_mut }
+    }
+    return false
+}
+
 fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, VerifyCtx) {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= ctx.hir.stmts.len() {
         return (st, ctx)
@@ -4629,6 +4651,11 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             let fname = ctx.hir.pool.sym_text(lhs_e.data1)
             let fk = field_key(base_v.prefix, fname)
             ctx = assign_sym_val_guarded(ctx, mut st, fk, new_val, fname)
+            if !ctx.in_contract_eval && !is_mut_parameter_place(ctx, lhs_e.data0) &&
+                type_has_any_invariant(ctx.hir, ctx.contracts, base_v.hir_tid, 0) {
+                ctx = emit_nested_struct_invariant_vcs(ctx, mut st, base_v.hir_tid, base_v,
+                    "update_edge_invariant", "field update ", s.span, st.active(), 0)
+            }
             return (st, ctx)
         }
         if lhs_e.kind == HIR_EXPR_INDEX {
@@ -4674,6 +4701,12 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             let (rv, nc) = eval_expr(ctx, mut st, s.data0)
             ctx = nc
             if ctx.unsupported != "" { return (st, ctx) }
+            if !ctx.in_contract_eval {
+                let ret_tid = ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id)).ret_type
+                ctx = emit_nested_struct_invariant_vcs(ctx, mut st, ret_tid, rv,
+                    "return_edge_invariant", "return edge ", s.span, active, 0)
+                if ctx.unsupported != "" { return (st, ctx) }
+            }
             if !st.has_ret {
                 st.has_ret = true
                 if rv.prefix != "" {
@@ -5370,7 +5403,7 @@ fn assume_nested_struct_invariants(mut ctx: VerifyCtx, mut st: SymState, raw_tid
 
 fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_tid: TypeId,
                                     val: SymVal, vc_prefix: String, label_prefix: String,
-                                    path_guard: String, depth: i64) -> VerifyCtx {
+                                    site: AstSpan, path_guard: String, depth: i64) -> VerifyCtx {
     if depth > 6 || raw_tid == HIR_NONE || ctx.unsupported != "" { return ctx }
     let tid = smt_unwrap_ref(ctx.hir, raw_tid)
     if tid == HIR_NONE || hir_i64(tid) >= ctx.hir.pool.types.len() { return ctx }
@@ -5411,7 +5444,7 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                     cname,
                     "struct_invariant",
                     label_prefix + "@invariant(" + cl.source_text + ")",
-                    cl.span,
+                    site,
                     smt_implies(base_guard, iv.expr),
                 )
                 inv_st.path_cond = smt_and(inv_st.path_cond, iv.expr)
@@ -5432,7 +5465,7 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                     ctx = emit_nested_struct_invariant_vcs(
                         ctx, mut st, fd.type_id, fv,
                         vc_prefix + "_" + fname, label_prefix + "." + fname + " ",
-                        path_guard, depth + 1,
+                        site, path_guard, depth + 1,
                     )
                     if ctx.unsupported != "" { return ctx }
                 }
@@ -5449,7 +5482,7 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                 ctx = emit_nested_struct_invariant_vcs(
                     ctx, mut st, etid, ev,
                     vc_prefix + "_" + fmt_i64(ti), label_prefix + "." + fmt_i64(ti) + " ",
-                    path_guard, depth + 1,
+                    site, path_guard, depth + 1,
                 )
                 if ctx.unsupported != "" { return ctx }
             }
@@ -5464,7 +5497,7 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                 ctx = emit_nested_struct_invariant_vcs(
                     ctx, mut st, row.first, ov,
                     vc_prefix + "_val", label_prefix + ".val ",
-                    smt_and(path_guard, tag_v.expr), depth + 1,
+                    site, smt_and(path_guard, tag_v.expr), depth + 1,
                 )
                 if ctx.unsupported != "" { return ctx }
             }
@@ -5474,7 +5507,7 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                 ctx = emit_nested_struct_invariant_vcs(
                     ctx, mut st, row.second, ev,
                     vc_prefix + "_err", label_prefix + ".err ",
-                    smt_and(path_guard, smt_not(tag_v.expr)), depth + 1,
+                    site, smt_and(path_guard, smt_not(tag_v.expr)), depth + 1,
                 )
                 if ctx.unsupported != "" { return ctx }
             }
@@ -5497,7 +5530,7 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                         ctx, mut st, pty, pv,
                         vc_prefix + "_" + vname + "_" + fmt_i64(pi),
                         label_prefix + "." + vname + "." + fmt_i64(pi) + " ",
-                        vguard, depth + 1,
+                        site, vguard, depth + 1,
                     )
                     if ctx.unsupported != "" { return ctx }
                 }
@@ -5866,6 +5899,13 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
         }
     }
 
+    // Freeze the entry assertion prefix before old(), body or postcondition facts.
+    // The ordinary renderer negates the goal, so false adds no constraint here.
+    if ctx.script.asserts.len() > 0 {
+        ctx.add_vc("premise_consistency", "premise_consistency",
+            "entry assumptions must be satisfiable", f.span, "false")
+    }
+
     // 2b. Pre-evaluate `@ensures` `old(...)` subexpressions at function entry (right after `@requires`,
     // mirroring CBPIR entry snapshotting 1:1 so entry WD-VCs never inherit post-body assertions).
     ci = 0
@@ -5990,6 +6030,7 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
 
     // Reset control-flow exit flags before evaluating post-body contracts (`@ensures` / return `@invariant`)
     // so pure helper calls inside contracts execute with `end_st.active() == "true"`.
+    let fallthrough_guard = end_st.active()
     let fn_aborted = end_st.aborted
     end_st.path_cond = "true"
     end_st.returned = "false"
@@ -6062,7 +6103,10 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
 
     // 5. Emit return-type struct `@invariant` VCs (including nested structs/tuples/Option/Result).
     truncate_used_axioms(ctx.used_axioms, body_axiom_count)
-    ctx = emit_nested_struct_invariant_vcs(ctx, mut end_st, f.ret_type, final_ret, "struct_invariant", "", "true", 0)
+    if fallthrough_guard != "false" {
+        ctx = emit_nested_struct_invariant_vcs(ctx, mut end_st, f.ret_type, final_ret,
+            "struct_invariant", "", f.span, fallthrough_guard, 0)
+    }
     if ctx.unsupported != "" {
         return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
     }
@@ -6078,7 +6122,7 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
             let pname = hir.pool.sym_text(pm.name_sym)
             ctx = emit_nested_struct_invariant_vcs(
                 ctx, mut end_st, pm.type_id, pval,
-                "mut_" + pname + "_invariant", "mut `" + pname + "` ",
+                "mut_" + pname + "_invariant", "mut `" + pname + "` ", f.span,
                 "true", 0,
             )
             if ctx.unsupported != "" {

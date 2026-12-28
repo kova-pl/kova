@@ -1732,6 +1732,14 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_uninit_arith_fastmath
         kova_share_generics_numeric
         kova_fast_dot_measure
+        kova_kov1982_contract_boundary
+        kova_kov2001_ownership_verify_boundary
+        kova_kov2005_resource_identity_facts
+        kova_kov2120_cross_pkg_readonly_facts
+        kova_kov2121_ordinary_protocol_rules
+        kova_kov2123_evidence_separation
+        kova_kov2124_2128_framework_verify
+        kova_kov2143_cross_pkg_ownership_invalidation
         kova_stage1_boundary_audit
         kova_p1_pack3_positional_test
         kova_p1_pack3_iteration_test

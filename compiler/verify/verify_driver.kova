@@ -32,6 +32,7 @@ import stage1.verify.hir_to_smt.{
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
+    FrameworkEvidence, empty_framework_evidence, write_framework_fields, framework_digest, format_framework_text,
     ParsedVerifyReceipt, VERIFY_RECEIPT_SCHEMA, VERIFY_VERIFIER_VERSION,
     VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
     verify_axiom_definition_digest, verify_check_cached_axioms,
@@ -135,6 +136,7 @@ pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
 }
 
 pub struct VerifyOptions {
+    pub revoked_rules: DomainVec[String],
     pub json_output: bool,
     pub output_format: String,
     pub emit_smt2_dir: String,
@@ -304,6 +306,7 @@ impl VerifyGoalReport {
 }
 
 pub struct VerifyReport {
+    pub framework: FrameworkEvidence,
     pub exit_code: i64,
     pub solver_resolved: String,
     pub solver_version: String,
@@ -359,6 +362,7 @@ pub struct VerifyReport {
 impl VerifyReport {
     pub fn new() -> VerifyReport {
         return VerifyReport {
+            framework: empty_framework_evidence(),
             exit_code: VERIFY_EXIT_OK,
             solver_resolved: "",
             solver_version: "none",
@@ -960,12 +964,17 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             }
 
             let zres = z3_run_smt2(report.solver_resolved, g.smt2, g.value_smt2, g.params, timeout_ms)
-            let ce_copy = clone_ce(zres.counterexample)
-            let st_code = zres.status
+            // A satisfying entry model witnesses consistency, never a counterexample.
+            let premise = g.kind == "premise_consistency"
+            let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample) }
+            let contradictory = premise && zres.status == VERIFY_STATUS_PROVED
+            let st_code = if contradictory { VERIFY_STATUS_FAILED }
+                else if premise && zres.status == VERIFY_STATUS_FAILED { VERIFY_STATUS_PROVED }
+                else { zres.status }
             let raw_v = zres.raw_verdict
             let raw_out = zres.raw_output
             let el_ms = zres.elapsed_ms
-            let emsg = zres.error_msg
+            let emsg = if contradictory { "contradictory_premise: vacuous proof rejected" } else { zres.error_msg }
             zres.destroy()
 
             let mut g_verdict = "unknown"
@@ -1153,6 +1162,7 @@ pub fn verify_finalize_report(
                     cached.destroy()
                 } else {
                     let live = VerifyLiveCounts {
+                        goals_failed: report.goals_failed, revoked_rules: opts.revoked_rules,
                         functions_checked: report.functions_checked,
                         goals_total: report.goals_total,
                         goals_unsupported: report.goals_unsupported,
@@ -1227,6 +1237,10 @@ fn verify_trust_mode_and_classification(report: VerifyReport, verdict: i64) -> (
 }
 
 pub fn verify_format_human(report: VerifyReport) -> String {
+    return verify_solver_text(report) + format_framework_text(report.framework)
+}
+
+fn verify_solver_text(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
     let vname = verify_verdict_name(verdict)
     if report.error_message != "" {
@@ -1804,6 +1818,8 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", "kova.verify.v1")
+    write_framework_fields(jb, report.framework)
+    jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)
     jb.field_str("solver", report.solver_resolved)
     jb.field_str("solver_version", report.solver_version)
@@ -2149,6 +2165,8 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", VERIFY_RECEIPT_SCHEMA)
+    write_framework_fields(jb, report.framework)
+    jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)
     jb.field_str("solver", report.solver_resolved)
     jb.field_str("solver_version", report.solver_version)

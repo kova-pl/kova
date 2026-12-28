@@ -139,6 +139,7 @@ pub const HIR_TSEMA_ANNOTATION: u32 = 256
 pub const HIR_TSEMA_GHOST: u32 = 512
 pub const HIR_TSEMA_OPEN_REMAINDER: u32 = 1024
 pub const HIR_TSEMA_CHECKED_CONSTRUCTION: u32 = 2048
+pub const HIR_TSEMA_OWNERSHIP_UNPROVEN: u32 = 4096
 
 // Custom `@annotation(targets: [...])` target bitmask packed into `sema_flags` (bits 16..26)
 pub const HIR_ANN_TGT_FN: u32 = 65536
@@ -321,7 +322,7 @@ pub struct HirInternPool {
     type_index: DomainMap[String, u32],
     pub extra_u32: DomainVec[u32],
     infer_counter: DomainVec[u32],
-    tparam_value_masks: DomainMap[i64, u64],
+    pub tparam_value_masks: DomainMap[i64, u64],
 }
 
 pub fn prim_row(kind: u8, sema: u32, name_sym: SymId, align: u32) -> HirTypeRow {
@@ -1950,6 +1951,12 @@ pub struct ExportedType {
     pub variant_len: u32,
     pub checked_head_start: u32,
     pub checked_head_len: u32,
+    // Constructed only by the export builder; omitted here so the 0.5.0 seed
+    // parser can still compile every other `ExportedType` consumer.
+    pub tparam_value_mask: u64 = 0,
+    pub ownership_digest: u64 = 0,
+    pub defining_pkg: String = "",
+    pub defining_sym: String = "",
 }
 
 pub struct ExportedField {
@@ -2026,6 +2033,7 @@ pub struct ExportedConst {
 pub struct PkgExports {
     pub pkg_name: String,
     pub exports_digest: u64,
+    pub ownership_digest: u64 = 0,
     pub types: DomainVec[ExportedType],
     pub fields: DomainVec[ExportedField],
     pub variants: DomainVec[ExportedVariant],
@@ -2066,6 +2074,7 @@ impl PkgExports {
         return PkgExports {
             pkg_name: pkg_name,
             exports_digest: 0,
+            ownership_digest: 0,
             types: DomainVec[ExportedType].with_capacity(8),
             fields: DomainVec[ExportedField].with_capacity(16),
             variants: DomainVec[ExportedVariant].with_capacity(8),
@@ -2094,7 +2103,8 @@ impl PkgExports {
 
     pub fn compute_digest(self) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325
-        h = fnv_mix_str(h, "KOVA_PKG_EXPORTS_V2")
+        h = fnv_mix_str(h, "KOVA_PKG_EXPORTS_V3")
+        h = fnv_mix_u64(h, self.ownership_digest)
         h = fnv_mix_str(h, self.pkg_name)
         // Hash exported types + their ABI flags + fields + variants
         h = fnv_mix_u64(h, builtin.bitcast[u64](self.types.len()))
@@ -2236,6 +2246,26 @@ impl PkgExports {
         return h
     }
 
+    pub fn compute_ownership_digest(self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325
+        h = fnv_mix_str(h, "KOVA_PKG_OWNERSHIP_V1")
+        h = fnv_mix_str(h, self.pkg_name)
+        h = fnv_mix_u64(h, builtin.bitcast[u64](self.types.len()))
+        let mut i: i64 = 0
+        while i < self.types.len() {
+            let t = self.types.index_get(i)
+            h = fnv_mix_str(h, "T:" + t.pkg_name + "." + t.name)
+            let sema: u32 = t.sema_flags & (HIR_TSEMA_UNIQUE | HIR_TSEMA_COPY |
+                HIR_TSEMA_USES_TPARAM | HIR_TSEMA_OWNERSHIP_UNPROVEN)
+            h = fnv_mix_u64(h, builtin.to[u64](sema))
+            h = fnv_mix_u64(h, t.tparam_value_mask)
+            h = fnv_mix_u64(h, t.ownership_digest)
+            h = fnv_mix_str(h, t.defining_pkg + "." + t.defining_sym)
+            i += 1
+        }
+        return h
+    }
+
     pub fn merge_from(self, other: PkgExports) -> void {
         let mut i: i64 = 0
         while i < other.types.len() {
@@ -2284,6 +2314,10 @@ impl PkgExports {
                 variant_len: t.variant_len,
                 checked_head_start: checked_head_start,
                 checked_head_len: t.checked_head_len,
+                tparam_value_mask: t.tparam_value_mask,
+                ownership_digest: t.ownership_digest,
+                defining_pkg: t.defining_pkg,
+                defining_sym: t.defining_sym,
             })
             i += 1
         }
