@@ -84,6 +84,20 @@ def exercise(exe, root, mode):
         assert trace.split() == ["eq"] * 2 + ["partial_cmp"] * 4, trace
         return selected, trace
 
+    for declaration, trait in (("", "missing.PartialEq"), ("trait PartialEq {}", "PartialEq")):
+        source.write_text(f"""package main
+import std.derive.{{Ord}}
+{declaration}
+@derive(Hash, Ord)
+pub struct User {{ pub id: i64, pub label: i64 }}
+impl {trait} for User {{}}
+fn main() {{}}
+""", encoding="utf8")
+        if mode == "query":
+            assert set(query()) == {"Hash", "Ord"}
+        else:
+            assert not lint()
+
     source.write_text(MIXED, encoding="utf8")
     if mode == "lint":
         warnings = lint()
