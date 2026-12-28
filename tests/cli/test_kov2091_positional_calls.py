@@ -110,8 +110,11 @@ fn main() -> i64 {
 
     def test_receiver_role(self):
         prefix = API + "fn make_item() -> Item { return Item { value: 1 } }\n"
+        # KOV-2103 accepts explicit self and associated calls through values.
         for call in ("Item.sum(x, 2, None)", "make_item().build(x, 2)"):
-            self.check(prefix + "fn bad(x: Item) { let _ = " + call + " }", "E0202", "receiver")
+            self.check(prefix + "fn ok(x: Item) { let _ = " + call + " }")
+            self.check(prefix + "fn bad(x: Item) { let _ = " + call.replace("2", "false") + " }",
+                       "E0202", "expects")
         self.check("trait Make { fn make() -> i64 }\nfn bad[T: Make](x: T) { let _ = x.make() }",
                    "E0202", "receiver")
 
