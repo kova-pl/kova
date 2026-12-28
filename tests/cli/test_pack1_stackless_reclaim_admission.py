@@ -26,6 +26,7 @@ def _test_env() -> dict[str, str]:
     env["KEEL_SOURCE_ROOT"] = str(ROOT)
     env["KOVA_STD_DIR"] = str(ROOT / "std")
     env["KEEL_STD_DIR"] = str(ROOT / "std")
+    env["KOVA_NO_CACHE"] = "1"
     return env
 
 
