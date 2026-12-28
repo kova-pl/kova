@@ -3,7 +3,7 @@
 package stage1.pir.hir_to_cbpir_stmt
 
 import stage1.kova_hir_model.{
-    hir_pat_is_struct_choice,
+    hir_pat_is_struct_choice, hir_pat_takes_variant,
     HirBlock, HirExpr, HirFunc, HirStmt, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND,
@@ -1746,6 +1746,8 @@ fn h2c_emit_remaining_drops(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hi
             return Ok(pb)
         }
         if pat.kind == HIR_PAT_BIND && pat.data1 == 0 && pat.local_id != HIR_NONE { return Ok(pb) }
+        if pat.kind == HIR_PAT_VARIANT && ctx.hir.pool.type_row(hir_ty).kind == HIR_TY_ENUM &&
+            hir_pat_takes_variant(ctx.hir, pat_id) { return Ok(pb) }
     }
     if depth > 16 || hir_ty == HIR_NONE ||
        (!ctx.hir.pool.is_unique(hir_ty) && !h2c_has_drop_glue(ctx.hir, hir_ty, depth)) { return Ok(pb) }
@@ -1963,6 +1965,15 @@ fn h2c_emit_remaining_drops(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hi
         }
         return Ok(pb)
     }
+    return h2c_emit_enum_payload_drops(mut ctx, pb, val_id, hir_ty, out_insts, span, depth, pat_id)
+}
+
+// Drop.drop already owns the destructor call. Its receiver only owes
+// cleanup of the payload that the body did not move out.
+fn h2c_emit_enum_payload_drops(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
+                               out_insts: DomainVec[u32], span: AstSpan, depth: i64,
+                               pat_id: u32) -> Result[PodBuilder, String] {
+    let trow = ctx.hir.pool.type_row(hir_ty)
     if trow.kind == HIR_TY_ENUM && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
         let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
         let cb_enum_ty = h2c_map_ty(ctx, hir_ty)
@@ -2045,9 +2056,20 @@ fn h2c_emit_remaining_drops(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hi
 }
 
 
-fn h2c_emit_container_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
-                                 out_insts: DomainVec[u32], span: AstSpan, depth: i64) -> Result[PodBuilder, String] {
-    return h2c_emit_drop_insts(mut ctx, pb, val_id, hir_ty, out_insts, span, depth)
+pub fn h2c_emit_match_drops(mut ctx: H2cCtx, mut pb: PodBuilder, value: u32, scrut_id: u32,
+                            drops: DomainVec[u32], span: AstSpan, pat_id: u32,
+                            partial: bool) -> Result[PodBuilder, String] {
+    let subject = ctx.hir.exprs.index_get(hir_i64(scrut_id))
+    if subject.kind == HIR_EXPR_LOCAL && ctx.hir.pool.type_row(subject.type_id).kind == HIR_TY_ENUM {
+        let fi = h2c_find_hir_func_for_cb(ctx, pb.fn_id)
+        if h2c_is_drop_method_func(ctx.hir, fi) {
+            let f = ctx.hir.funcs.index_get(fi)
+            if ctx.hir.params.index_get(hir_i64(f.param_start)).local_id == subject.data0 {
+                return h2c_emit_enum_payload_drops(mut ctx, pb, value, subject.type_id, drops, span, 0, pat_id)
+            }
+        }
+    }
+    return h2c_emit_remaining_drops(mut ctx, pb, value, subject.type_id, drops, span, 0, pat_id, partial)
 }
 
 fn h2c_find_hir_func_for_cb(ctx: H2cCtx, cb_fn_id: u32) -> i64 {
@@ -3337,7 +3359,11 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                         let self_val = pb.emit_val(CBPIR_OP_VAR, 0, self_cb_ty, self_sym, 0, 0, blk.span)
                         let self_drops = DomainVec[u32].with_capacity(4)
                         defer self_drops.drop()
-                        pb = h2c_emit_container_drop_insts(mut ctx, pb, self_val, pm0.type_id, self_drops, blk.span, 0)?
+                        if srow.kind == HIR_TY_ENUM {
+                            pb = h2c_emit_enum_payload_drops(mut ctx, pb, self_val, pm0.type_id, self_drops, blk.span, 0, HIR_NONE)?
+                        } else {
+                            pb = h2c_emit_drop_insts(mut ctx, pb, self_val, pm0.type_id, self_drops, blk.span, 0)?
+                        }
                         if self_drops.len() > 0 {
                             pb = h2c_emit_guarded_local_defer(
                                 mut ctx, pb, pm0.local_id, self_drops, blk.span, stmt_insts, block_cleanups,
@@ -3745,7 +3771,7 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
         let value = pb.emit_val(CBPIR_OP_VAR, 0, h2c_map_ty(ctx, subject.type_id), scrut_sym, 0, 0, span)
         let drops = DomainVec[u32].new()
         defer drops.drop()
-        pb = h2c_emit_remaining_drops(mut ctx, pb, value, subject.type_id, drops, span, 0, pat_id, partial)?
+        pb = h2c_emit_match_drops(mut ctx, pb, value, scrut_id, drops, span, pat_id, partial)?
         if drops.len() > 0 {
             pb.has_defer = true
             let dbid = pb.reserve_block(CBPIR_BLKF_DEFERRED)
