@@ -87,6 +87,7 @@ import std.hash.{Hash, Hasher}
 @unique
 struct Owner { id: i64 }
 impl PartialEq for Owner {
+    @no_suspend
     fn eq(self, other: Owner) -> bool { return self.id == other.id }
 }
 impl Eq for Owner {}
