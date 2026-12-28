@@ -3563,7 +3563,68 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 " field_len=" + i64_text(hir_i64(s.field_len)))
         }
     }
+    hir_validate_public_surface(hir)
     return hir_refresh_pkg_exports(hir)
+}
+
+// Walk type arguments, never the hidden layout behind a nominal boundary.
+// The declaration pass visits public fields and variant payloads separately.
+fn hir_public_type(hir: TypedHir, tid: TypeId, span: AstSpan, seen: DomainMap[u32, bool]) -> void {
+    if tid == HIR_NONE || seen.contains(tid) { return }
+    let _ = seen.insert(tid, true)
+    let r = hir.pool.type_row(tid)
+    let k = r.kind
+    if k == HIR_TY_STRUCT || k == HIR_TY_ENUM {
+        if let Some(td) = hir.find_type_def(r.def_id) {
+            if !td.is_pub {
+                hir.diags.error("E0986", span, "public interface exposes private type `" +
+                    hir.pool.canonical_type_key(tid) + "`")
+            }
+        }
+    }
+    if k == HIR_TY_STRUCT || k == HIR_TY_ENUM || k == HIR_TY_TRAIT || k == HIR_TY_TUPLE || k == HIR_TY_FNPTR {
+        for i in 0..hir_i64(r.extra_len) {
+            hir_public_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), span, seen)
+        }
+    }
+    if k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ {
+        hir_public_type(hir, r.second, span, seen)
+    }
+    if k == HIR_TY_FNPTR || k == HIR_TY_OPT || k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ ||
+       k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF || k == HIR_TY_SLICE ||
+       k == HIR_TY_SLICE_MUT || k == HIR_TY_ARRAY || k == HIR_TY_MAYBE_UNINIT {
+        hir_public_type(hir, r.first, span, seen)
+    }
+}
+
+fn hir_validate_public_surface(hir: TypedHir) -> void {
+    let seen = DomainMap[u32, bool].with_capacity(32)
+    defer seen.destroy()
+    for td in hir.types {
+        if td.is_imported || !td.is_pub { continue }
+        if td.kind == 255 { hir_public_type(hir, td.type_id, td.span, seen); continue }
+        for i in 0..hir_i64(td.field_len) {
+            let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if field.is_pub { hir_public_type(hir, field.type_id, field.span, seen) }
+        }
+        for i in 0..hir_i64(td.variant_len) {
+            let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            for j in 0..hir_i64(v.payload_len) {
+                hir_public_type(hir, hir.extra_u32.index_get(hir_i64(v.payload_start) + j), v.span, seen)
+            }
+        }
+    }
+    for f in hir.funcs {
+        if f.is_imported || !f.is_pub { continue }
+        if f.is_method {
+            let owner = hir.pool.type_row(f.owner_type_id)
+            if let Some(td) = hir.find_type_def(owner.def_id) { if !td.is_pub { continue } }
+        }
+        hir_public_type(hir, f.ret_type, f.span, seen)
+        for j in 0..hir_i64(f.param_len) {
+            hir_public_type(hir, hir.params.index_get(hir_i64(f.param_start) + j).type_id, f.span, seen)
+        }
+    }
 }
 
 // ── Extract `PkgExports` & Compute Red-Green `exports_digest: u64` ────────────

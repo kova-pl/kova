@@ -56,3 +56,32 @@ def assert_origin(work):
 def test_query_and_diagnostic_origin(tmp_path):
     stage(tmp_path, "origin_a", "forward_b", "consumer_c")
     assert assert_origin(tmp_path)
+
+
+def test_reexport_visibility(tmp_path):
+    stage(tmp_path, "origin_a", "forward_b", "consumer_c")
+    cli(tmp_path, "check", "main.kova")
+    for name, expression in [("main", "forward.issue()"), ("forward", "identity.make()")]:
+        src = tmp_path / f"{name}.kova"
+        original = src.read_text()
+        src.write_text(original + f"fn breach() -> i64 {{ return {expression}.secret }}\n")
+        err = cli(tmp_path, "check", "--format=json", src.name, ok=False)
+        assert "private" in err and "identity.kova:3" in err
+        src.write_text(original)
+
+
+@pytest.mark.parametrize("declaration", [
+    "pub type Leak = Hidden",
+    "pub struct Leak { pub field: Option[Hidden] }",
+    "pub enum Leak { Item(Hidden) }",
+    "pub fn leak(t: (Hidden, i64)) -> i64 { return 0 }",
+    "pub fn leak(t: fn(Hidden) -> i64) -> i64 { return 0 }",
+    "pub fn leak() -> Hidden { return Hidden {} }",
+])
+def test_private_representation(tmp_path, declaration):
+    source = tmp_path / "library.kova"
+    opaque = "package library\nstruct Hidden {}\npub struct Opaque { hidden: Hidden }\n"
+    source.write_text(opaque)
+    cli(tmp_path, "check", source.name)
+    source.write_text(opaque + declaration + "\n")
+    assert "E0986" in cli(tmp_path, "check", source.name, ok=False)
