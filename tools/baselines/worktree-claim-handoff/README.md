@@ -61,9 +61,9 @@ above independently and review these limitations before treating this as a
 handoff input. Linear rechecked on 2026-12-28: KOV-1913 blocks KOV-1920; both are Ready.
 KOV-1920 also has other blockers; this replay does not resolve them.
 
-Local verification: the 20-test unittest suite passed three consecutive runs;
+Local verification: the 21-test unittest suite passed three consecutive runs;
 the CTest 85/83/86 group passed, as did three consecutive 86 CTest runs.
-The C++ LOC guard passed at 15,371 / 15,466, both boundary audits passed,
+The C++ LOC guard passed at 15,371 / 15,466 in this worktree; both boundary audits passed,
 and all four changed files had CR=0. CTest was configured in a temporary
 directory, with its public compiler path symlinked to the prebuilt binary.
 The CTest whitelist explicitly includes this suite so it runs by default.
