@@ -1,0 +1,151 @@
+"""Cross-package sequence traversal. Compile each rejection in its own package."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+if __package__:
+    from .test_diag_agent_format import Compiler
+else:
+    from test_diag_agent_format import Compiler
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+PRELUDE = """package client
+import std.collections.{Vec}
+import std.iter.generic
+import std.fs.{File}
+@unique
+struct Resource { id: i64 }
+"""
+
+
+class SequenceIteration(unittest.TestCase):
+    def test_runtime(self):
+        with tempfile.TemporaryDirectory() as work:
+            compiler = Compiler(BIN, Path(work))
+            (Path(work) / "input").write_bytes(b"ABCD")
+            for client in sorted((ROOT / "tests/kov2100").glob("*.kova")):
+                with self.subTest(client=client.name):
+                    compiler.run("run", client)
+            compiler.run("run", ROOT / "tests/dwu/004/disposal_test.kova", "--sanitize=mem")
+
+    def reject(self, source, code, reason, line=1):
+        with self.subTest(source=source), tempfile.TemporaryDirectory() as work:
+            compiler = Compiler(BIN, Path(work))
+            path = compiler.source("invalid.kova", PRELUDE + source + "\n")
+            errors = [d for d in compiler.diagnostics(path) if d["severity"] == "error"]
+            self.assertEqual([d["code"] for d in errors], [code], errors)
+            error = errors[0]
+            self.assertEqual(Path(error["file"]).resolve(), (Path(work) / path).resolve())
+            self.assertEqual(error["line"], len(PRELUDE.splitlines()) + line, error)
+            self.assertIn(reason, error["message"])
+
+    def test_snapshot_capability(self):
+        for name in ("from_slice[File]", "from_values[File]", "SliceIter[File].new"):
+            self.reject(f"fn bad(v: []File) {{ let _ = {name}(v) }}", "E0210", "Copy")
+        self.reject("fn bad(mut it: SliceIter[File]) { let _ = it.next() }", "E0210", "Copy")
+        self.reject("fn bad[T](v: []T) { let _ = from_slice[T](v) }", "E0913", "Copy")
+        for element in ("File", "i64"):
+            self.reject(f"fn bad(v: Vec[{element}]) -> Vec[{element}] {{ return v }}",
+                        "E0713", "borrowed non-Copy parameter")
+
+    def test_indexed_transfers(self):
+        for kind in ("[]Resource", "[]mut Resource", "Vec[Resource]"):
+            self.reject(f"fn bad(v: {kind}) -> Resource {{ return v[0] }}", "E0713", "indexed container")
+        for value in ("v[0]", "v.index_get(0)", "v.iter_get(0)"):
+            self.reject(f"fn bad(v: Vec[Resource], mut out: Vec[Resource]) {{ out.push({value}) }}",
+                        "E0713", "indexed container")
+        self.reject("fn bad[T](v: []T) -> T { return v[0] }", "E0713", "indexed container")
+        self.reject("""fn bad(mut out: Vec[Resource]) {
+    let v = Vec[Resource].new()
+    for item in v { out.push(item) }
+}""", "E0713", "indexed container", 3)
+        for generic, ty in (("", "Resource"), ("[T]", "T")):
+            self.reject(f"fn bad{generic}(v: []{ty}, mut out: Vec[{ty}]) {{ for item in v {{ out.push(item) }} }}",
+                        "E0713", "borrowed")
+
+    def test_loans(self):
+        for constructor, projection in (("iter", "as_slice"), ("iter_mut", "as_mut_slice")):
+            for change in ("v.push(1)", "let _ = v.remove(0)", "v.reserve(10)", "v.clear()",
+                           "v.reverse()", "let _ = into_iter[i64](move v)"):
+                self.reject(f"""fn bad() {{
+    let mut v = Vec[i64].new()
+    v.push(7)
+    let mut cursor = {constructor}[i64](v.{projection}())
+    let Some(item) = cursor.next() else {{ return }}
+    {change}
+    assert_eq(item[0], 7)
+}}""", "E0712", "while its slice is borrowed")
+        self.reject("""fn bad(mut v: Vec[i64]) {
+    let mut it = iter[i64](v.as_slice())
+    v.clear()
+    let _ = it.next()
+}""", "E0712", "while its slice is borrowed")
+        self.reject("""fn bad(v: []mut i64) {
+    let mut a = iter_mut[i64](v)
+    let mut b = iter_mut[i64](v)
+    let _ = a.next()
+    let _ = b.next()
+}""", "E0712", "while its slice is borrowed")
+        self.reject("fn bad(c: SliceMutIter[i64]) -> SliceMutIter[i64] { return c }",
+                    "E0713", "borrowed non-Copy parameter")
+        self.reject("""fn bad(v: []i64) {
+    let mut it = iter[i64](v)
+    if let Some(x) = it.next() { x[0] = 5 }
+}""", "E0203", "read-only slice", 3)
+
+        self.reject("""fn bad(v: []mut i64) {
+    let mut a = iter_mut[i64](v)
+    let mut b = a
+    let _ = a.next()
+    let _ = b.next()
+}""", "E0208", "moved", 4)
+
+    def test_escape(self):
+        self.reject("""fn bad() -> fn() -> i64 {
+    let v = Vec[i64].new()
+    let mut it = iter[i64](v.as_slice())
+    let Some(item) = it.next() else { return || { return 0 } }
+    return || { return item[0] }
+}""", "E0712", "cannot return a borrowed", 5)
+        self.reject("""fn bad() -> SliceMutIter[i64] {
+    let mut v = Vec[i64].new()
+    return iter_mut[i64](v.as_mut_slice())
+}""", "E0712", "cannot return a borrowed", 3)
+        self.reject("""fn bad() -> SliceViewIter[i64] {
+    return iter[i64](Vec[i64].new().as_slice())
+}""", "E0712", "temporary", 2)
+        self.reject("""fn bad() -> Option[[]i64] {
+    let v = Vec[i64].new()
+    let mut it = iter[i64](v.as_slice())
+    return it.next()
+}""", "E0712", "cannot return a borrowed", 4)
+        self.reject("""fn bad() -> Vec[[]i64] {
+    let mut out = Vec[[]i64].new()
+    let v = Vec[i64].new()
+    let mut it = iter[i64](v.as_slice())
+    if let Some(x) = it.next() { out.push(x) }
+    return out
+}""", "E0712", "cannot return a borrowed", 6)
+
+    def test_source_requirements(self):
+        self.reject("fn bad(v: Vec[i64]) { let _ = into_iter[i64](move v) }", "E0713", "borrowed")
+        self.reject("""fn bad(move v: Vec[i64]) -> i64 {
+    let _ = into_iter[i64](move v)
+    return v.len()
+}""", "E0208", "moved", 3)
+        self.reject("fn bad(v: []i64) { let _ = into_iter[i64](v) }", "E0202", "Vec")
+        self.reject("fn bad(v: []i64) { let _ = iter_mut[i64](v) }", "E0202", "[]mut")
+        self.reject("""fn bad() -> i64 {
+    return filter[i64, SliceIter[i64]](from_slice[i64]([1]), |n| { return n > 0 }).len()
+}""", "E0201", "no method `len`", 2)
+        self.reject("""fn bad() -> i64 {
+    return filter_map[i64, i64, SliceIter[i64]](from_slice[i64]([1]), |n| { return Some(n) }).len()
+}""", "E0201", "no method `len`", 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
