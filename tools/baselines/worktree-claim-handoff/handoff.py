@@ -304,9 +304,11 @@ class LocalCoordinator:
             if row and now < row['expires'] and not refresh:
                 return Decision('conflict')
             if previous and (not row or previous.key != key or previous.owner != row['owner'] or previous.generation != row['generation'] or
-                             (not refresh and (previous.input_digest != row['input_digest'] or previous.expires_at != row['expires']))):
+                             previous.input_digest != row['input_digest'] or (not refresh and previous.expires_at != row['expires'])):
                 return Decision('fenced')
             result = db.execute('SELECT * FROM results WHERE key=?', (keystr,)).fetchone()
+            if refresh and result is None:
+                return Decision('stale_result')
             if result:
                 authority = Snapshot(**json.loads(result['candidate']))
                 if not refresh:
@@ -314,8 +316,7 @@ class LocalCoordinator:
                     if check.status != 'ok':
                         return check
                 else:
-                    if (refresh_version != result['version'] or previous is None or
-                            row['result_version'] != result['version'] or previous.generation != result['generation']):
+                    if refresh_version != result['version'] or previous is None or row['result_version'] != result['version']:
                         return Decision('stale_result')
                     if authority.task['target']['expected_body_hash'] != snapshot.task['target']['expected_body_hash']:
                         return Decision('rejected', ('stale_body',))

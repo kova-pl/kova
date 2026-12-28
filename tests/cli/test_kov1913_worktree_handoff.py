@@ -181,6 +181,7 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
     def test_fenced_baseline_refresh_recovers_published_input_change(self):
         a = self.capture(self.a, acceptance='check-old', dep=True)
         lease = self.co.claim(a, 'a', 'a', 0)
+        self.assertEqual(self.co.refresh_baseline(lease, a, 'pre', 'pre-refresh', 1, 1).status, 'stale_result')
         self.change(self.a)
         published = self.capture(self.a, acceptance='check-old', dep=True)
         self.assertEqual(self.publish(lease, a, published, 'publish').status, 'published')
@@ -190,6 +191,7 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
         refreshed = self.capture(self.a, acceptance='check-new', dep=True)
         blocked = self.co.reclaim(lease, refreshed, 'b', 'ordinary', 2)
         self.assertEqual(blocked.status, 'fenced')
+        self.assertEqual(self.co.refresh_baseline(lease, refreshed, 'wrong', 'wrong-version', 2, version + 1).status, 'stale_result')
 
         stale = self.co.refresh_baseline(lease, a, 'stale', 'stale-refresh', 2, version)
         self.assertEqual(stale.status, 'rejected')
@@ -199,9 +201,13 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
         self.assertEqual(fresh.generation, lease.generation + 1)
         self.assertEqual(self.co.result(lease.key)['version'], version)
 
+        refreshed_again = self.capture(self.a, acceptance='check-newer', dep=True)
+        fresh = self.co.refresh_baseline(fresh, refreshed_again, 'c', 'refresh-again', 2, version)
+        self.assertEqual(fresh.generation, 3)
+
         self.change(self.a, old='x + 2', new='x + 3')
-        next_candidate = self.capture(self.a, acceptance='check-new', dep=True)
-        result = self.publish(fresh, refreshed, next_candidate, 'next', 3)
+        next_candidate = self.capture(self.a, acceptance='check-newer', dep=True)
+        result = self.publish(fresh, refreshed_again, next_candidate, 'next', 3)
         self.assertEqual(result.status, 'published')
         self.assertEqual(self.co.result(lease.key)['version'], version + 1)
 
