@@ -1806,6 +1806,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2013_goosedb_scan
         kova_kov2014_ui_cross_generation
         kova_kov2006_agent_parity
+        kova_kov2116_fastlanes
+        kova_kov2116_closure_evidence
         kova_kov2025_dev_ci_release_matrix
         kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness

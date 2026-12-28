@@ -697,6 +697,22 @@ set_tests_properties(kova_kov2006_agent_parity PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
     TIMEOUT 600)
 
+add_test(NAME kova_kov2116_closure_evidence
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/goosedb-numeric/test_fastlanes.py" Evidence)
+set_tests_properties(kova_kov2116_closure_evidence PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    LABELS closure_capture
+    TIMEOUT 360)
+
+add_test(NAME kova_kov2116_fastlanes
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/goosedb-numeric/test_fastlanes.py" FastLanes)
+set_tests_properties(kova_kov2116_fastlanes PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    LABELS closure_capture
+    TIMEOUT 360)
+
 add_test(NAME kova_kov2025_dev_ci_release_matrix
     COMMAND "${Python3_EXECUTABLE}" -B
         tests/dev-ci-release/test_matrix.py)
