@@ -169,3 +169,11 @@ def test_portable_seed_reuses_storage_seals_without_exposing_buffer_addresses():
         assert "import stage1.storage.bytes" not in adapted
         assert "import std.collections.compiler_seal.{" in adapted
         assert "import std.bytes.{Bytes}" in adapted
+
+
+def test_portable_seed_mtls_uses_legacy_bytes_reserve():
+    lower = runpy.run_path(str(SCRIPT))["seed_compiler_source"]
+    source = SCRIPT.parents[1] / "compiler/obs_mtls.kova"
+    adapted = lower(source.name, source.read_text())
+    assert "wire.reserve(length) catch" in adapted
+    assert "wire.try_reserve(" not in adapted
