@@ -71,6 +71,27 @@ def test_query():
     assert owners and not any(r["subject"] in ("take", "moved", "moved_mut", "Vec.push") for r in owners)
 
 
+def test_wrappers(root):
+    path = root / "wrappers.kova"
+    path.write_text("""package wrappers
+
+fn consume(value: Option[[1048576]u8]) -> void {}
+fn copies(a: Option[[1048576]u8], b: Result[[1048576]u8, u8], c: MaybeUninit[[1048576]u8]) {
+    let x = a
+    let y = b
+    let z = c
+    consume(x)
+}
+""")
+    rows = query(source=path)["sites"]
+    assert [(r["site"], r["logical_bytes"]) for r in rows] == [
+        ("binding", MIB + 1), ("binding", MIB + 2), ("binding", MIB), ("argument", MIB + 1)]
+    assert all(r["code"] == "W1207" and r["passing"] == "unknown" for r in rows)
+    assert rows[-1]["backend_materialization"] != "pass_by_address_candidate"
+    report = json.loads(invoke("lint", path, "--perf-hints", "--no-baseline", "--format=json"))
+    assert sum(w["code"] == "W1207" for w in report["warnings"]) == 4
+
+
 def test_suppression(root):
     path = root / "allowed.kova"
     path.write_text(SOURCE.read_text().replace(
@@ -131,6 +152,7 @@ def test_backend(root):
 if __name__ == "__main__":
     test_query()
     with tempfile.TemporaryDirectory() as tmp:
+        test_wrappers(Path(tmp))
         test_suppression(Path(tmp))
         test_backend(Path(tmp))
         test_policy(Path(tmp))
