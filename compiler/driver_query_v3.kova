@@ -28,6 +28,7 @@ import driver_lsp_query_nav.{lsp_format_hir_type, lspq_format_func_signature, ls
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_resolve_exports.{hir_bound_import, hir_parse_int_literal}
 import kova_query_model
 import kova_query_graph
 import kova_query_scan
@@ -1676,6 +1677,22 @@ fn qv3_build_func_match(
     b.begin_object()
     b.field_str("schema", QUERY_V3_SCHEMA_ID)
     b.field_str("symbol", full_sym)
+    b.field_str("defining_package", pkg)
+    b.field_str("defining_package_id", query_package_identity(db, db.pkgs.index_get(qdb_i64(pkg_id))))
+    if file != "" && line > 0 {
+        let bindings = db.files.index_get(builtin.to[i64](f.span.file_id)).resolved_imports
+        b.begin_field_object("definition")
+        if f.is_header {
+            b.field_str("file", hir_bound_import(bindings, "#file." + fname))
+            b.field_i64("line", hir_parse_int_literal(hir_bound_import(bindings, "#line." + fname)) ?? 0)
+            b.field_i64("col", hir_parse_int_literal(hir_bound_import(bindings, "#col." + fname)) ?? 0)
+        } else {
+            b.field_str("file", scan_path_basename(file))
+            b.field_i64("line", line)
+            b.field_i64("col", builtin.to[i64](f.span.col))
+        }
+        b.end_object()
+    } else { b.field_null("definition") }
     b.field_str("kind", kind)
     b.field_str("signature", sig)
     b.field_str("file", file)
@@ -2549,7 +2566,7 @@ fn qv3_search_pkg_hir(
         let f = hir.funcs.index_get(fi)
         fi += 1
         if hir.mono_origin_fn.contains(f_idx) { continue }
-        if f.is_imported { continue }
+        if f.is_imported && !f.is_header { continue }
         if !include_private && !f.is_pub && qv3_find_impl_trait_name(hir, f) == "" { continue }
         let fname = hir.pool.sym_text(f.name_sym)
         if starts_with(fname, "$") || contains(fname, "$m$") { continue }
@@ -3609,7 +3626,7 @@ pub fn driver_query_v3_extract_pkg_surface(
         let f = hir.funcs.index_get(fi)
         fi += 1
         if hir.mono_origin_fn.contains(f_idx) { continue }
-        if f.is_imported || f.is_extern { continue }
+        if (f.is_imported && !f.is_header) || f.is_extern { continue }
         let fname = hir.pool.sym_text(f.name_sym)
         if starts_with(fname, "$") || contains(fname, "$m$") || starts_with(fname, "_") { continue }
         let impl_trait = qv3_find_impl_trait_name(hir, f)

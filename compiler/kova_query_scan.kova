@@ -2085,6 +2085,8 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
 // ── Selective Import Scanner & Demand-Driven `std.*` Sibling Loader ──────────
 
 pub struct ScannedImportSpec {
+    pub line: i64 = 1,
+    pub col: i64 = 1,
     pub path: String,
     pub is_selective: bool,
     pub symbols: DomainVec[String],
@@ -2118,6 +2120,9 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
     let mut pkg_name = ""
     let mut depth: i64 = 0
     let mut i: i64 = 0
+    let mut cursor: i64 = 0
+    let mut line: i64 = 1
+    let mut line_start: i64 = 0
     while i < n {
         i = scan_skip_ws_and_comments(src, n, i)
         if i >= n { break }
@@ -2229,7 +2234,12 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                     }
                 }
                 if !str_eq(imp, "") {
+                    while cursor < start {
+                        if str_at(src, cursor) == 10 { line += 1; line_start = cursor + 1 }
+                        cursor += 1
+                    }
                     imports.push(ScannedImportSpec {
+                        line: line, col: start - line_start + 1,
                         path: imp,
                         is_selective: is_sel,
                         symbols: syms,
@@ -2809,7 +2819,6 @@ fn qscan_vec_str_or(items: Vec[String], idx: i64, fallback: String) -> String {
     return fallback
 }
 
-// return the entry package's `pkg_id`.
 pub const SCAN_HEADER_FEATURES: String = "[\"package_identity_v1\",\"scoped_mut_callbacks_v2\"]"
 
 pub fn scan_header_digest(decls: String, summary: String) -> Result[String, String] {
@@ -2882,7 +2891,7 @@ pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
     for fid in rec.file_ids {
         let file = db.files.index_get(qdb_i64(fid))
         if file.published_instance != "" { return file.published_instance }
-        rows.push(scan_path_basename(file.path) + "=" + query_hash_blake3_hex(file.content))
+        rows.push(scan_path_basename(file.path) + "=" + file.blake3_hex)
     }
     scan_sort_str_vec(rows)
     let mut material = "kova.package.v1\n" + rec.pkg_name
@@ -2907,20 +2916,34 @@ pub fn scan_owner(path: String, deps: DomainVec[LockedDependency]) -> Option[Loc
 pub fn scan_locked_import(deps: DomainVec[LockedDependency], importer: String, imp: String,
                         tests: bool, files: DomainVec[String]) -> Result[bool, String] {
     let mut selected: Option[LockedDependency] = None
+    let mut matched: i64 = 0
+    let mut ambiguous = false
     for dep in deps {
-        if dep.importer != importer || (dep.alias != imp && dep.package != imp) { continue }
-        if let Some(prev) = selected {
-            if prev.instance != dep.instance { return Err("ambiguous locked import `" + imp + "`") }
+        if dep.importer != importer { continue }
+        for spelling in [dep.alias, dep.package] {
+            if spelling == "" || (spelling != imp && !scan_starts_with(imp, spelling + ".")) { continue }
+            let n = str_len(spelling)
+            if n > matched {
+                selected = Some(dep)
+                matched = n
+                ambiguous = false
+            } else if n == matched {
+                if let Some(prev) = selected { if prev.instance != dep.instance { ambiguous = true } }
+            }
         }
-        selected = Some(dep)
     }
+    if ambiguous { return Err("ambiguous locked import `" + imp + "`") }
     let Some(dep) = selected else { return Ok(false) }
+    let suffix = str_slice(imp, matched, str_len(imp))
+    let expected = dep.package + suffix
+    let leaf = scan_pkg_leaf_name(expected)
     for base in [scan_path_join(dep.root, "src"), dep.root] {
-        if scan_try_resolve_under_base_exact(base, dep.package, scan_dots_to_slashes(dep.package),
-                scan_pkg_leaf_name(dep.package), tests, files) ||
-           scan_collect_dir_kova_files(base, dep.package, tests, files) { return Ok(true) }
+        if scan_try_resolve_under_base_exact(base, expected, scan_dots_to_slashes(expected), leaf, tests, files) ||
+           (suffix != "" && scan_try_resolve_under_base_exact(base, expected,
+                scan_dots_to_slashes(str_slice(suffix, 1, str_len(suffix))), leaf, tests, files)) ||
+           scan_collect_dir_kova_files(base, expected, tests, files) { return Ok(true) }
     }
-    return Err("missing locked package `" + dep.package + "`")
+    return Err("missing locked package `" + expected + "`")
 }
 
 // A local short package name under two different module directories
@@ -3078,13 +3101,15 @@ pub fn scan_load_package_graph_into_db(
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
             let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
-            let locked = if same_pkg { false } else { scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
-                resolved_files.destroy()
-                hdr.destroy()
-                std_demand.destroy()
-                roots.destroy()
-                return Err(err)
-            } }
+            let locked = if same_pkg { false } else {
+                scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
+                    resolved_files.destroy()
+                    hdr.destroy()
+                    std_demand.destroy()
+                    roots.destroy()
+                    return Err(err)
+                }
+            }
             let resolved = same_pkg || locked || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
@@ -3395,13 +3420,15 @@ pub fn scan_load_workspace_packages_into_db(
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
             let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
-            let locked = if same_pkg { false } else { scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
-                resolved_files.destroy()
-                hdr.destroy()
-                std_demand.destroy()
-                roots.destroy()
-                return Err(err)
-            } }
+            let locked = if same_pkg { false } else {
+                scan_locked_import(locked_deps, importer, imp, include_tests, resolved_files) catch err {
+                    resolved_files.destroy()
+                    hdr.destroy()
+                    std_demand.destroy()
+                    roots.destroy()
+                    return Err(err)
+                }
+            }
             let resolved = same_pkg || locked || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {

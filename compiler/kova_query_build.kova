@@ -1034,18 +1034,6 @@ fn qbuild_experimental_allowed(path: String, roots: QuerySearchRoots, defining: 
     return vec_contains_str(manifest.allow_experimental, defining)
 }
 
-fn qbuild_find_import_line(content: String, imp: String) -> i64 {
-    let needle = "import " + imp
-    let lines = domain_split(content, "\n")
-    defer lines.drop()
-    let mut i: i64 = 0
-    while i < lines.len() {
-        if contains(lines.index_get(i), needle) { return i + 1 }
-        i += 1
-    }
-    return 1
-}
-
 fn qbuild_is_ws(ch: i64) -> bool {
     return ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 12 || ch == 11
 }
@@ -1228,21 +1216,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     let target_input = if str_eq(input, "") { "." } else { input }
     let roots = scan_discover_search_roots_locked(target_input, compiler_exe, has_locked_deps)
     defer roots.destroy()
-    if has_locked_deps {
-        let mut li: i64 = 0
-        while li < locked_dep_roots.len() {
-            let dep_root = scan_normalize_path(locked_dep_roots.index_get(li).root)
-            li += 1
-            if str_eq(dep_root, "") { continue }
-            let dep_src = scan_normalize_path(scan_path_join(dep_root, "src"))
-            if scan_dir_exists(dep_src) && !vec_contains_str(roots.source_dirs, dep_src) {
-                roots.source_dirs.push(dep_src)
-            }
-            if !vec_contains_str(roots.source_dirs, dep_root) {
-                roots.source_dirs.push(dep_root)
-            }
-        }
-    }
+    // Locked roots are scoped to importer edges, never global search paths.
     let trusted_dirs = DomainVec[String].with_capacity(8)
     defer trusted_dirs.destroy()
     let std_env_dirs = DomainVec[String].with_capacity(4)
@@ -1376,13 +1350,13 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             let imp = copy_string(spec.path)
             ii += 1
             if !cur_is_trusted && hir_internal_module(imp) {
-                let imp_line = qbuild_find_import_line(content, imp)
+                let imp_line = spec.line
                 qbuild_push_import_diag(import_diags, QbuildImportDiag {
                     code: "E0925",
                     is_error: true,
                     file: cur_path,
                     line: imp_line,
-                    col: 1,
+                    col: spec.col,
                     package: pname,
                     message: "cannot import internal module `" + imp + "`",
                 })
@@ -1437,7 +1411,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                         if !qbuild_experimental_allowed(cur_path, roots, defining) {
                             qbuild_push_import_diag(import_diags, QbuildImportDiag {
                                 code: "W0113", is_error: false, file: cur_path,
-                                line: qbuild_find_import_line(content, imp), col: 1, package: pname,
+                                line: spec.line, col: spec.col, package: pname,
                                 message: "importing experimental module `" + defining +
                                     "`; opt in via allow_experimental = [\"" + defining + "\"] in mod.kova",
                             })
@@ -1503,7 +1477,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     }
                 }
             } else if (starts_with(imp, "std.") && !scan_is_compiler_virtual_std_module(imp)) || starts_with(imp, "x.") {
-                let imp_line = qbuild_find_import_line(content, imp)
+                let imp_line = spec.line
                 let redirect = qbuild_import_redirect(imp)
                 let msg = if !str_eq(redirect, "") {
                     "cannot resolve imported module `" + imp + "`. Use '" + redirect + "'"
@@ -1517,7 +1491,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     is_error: true,
                     file: cur_path,
                     line: imp_line,
-                    col: 1,
+                    col: spec.col,
                     package: pname,
                     message: msg,
                 })
@@ -3896,6 +3870,10 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         let name = hir.pool.sym_text(f.name_sym)
         if name == "main" || f.export_sym != HIR_NONE { continue }
         if hir.attributes.contains("#internal." + pkg + "." + name) { decls = decls + "@internal\n" }
+        let file = scan_path_basename(db.files.index_get(builtin.to[i64](f.span.file_id)).path)
+        if locations != "" { locations = locations + "," }
+        locations = locations + "{\"name\":" + bmeta_quote(name) + ",\"file\":" + bmeta_quote(file) +
+            ",\"line\":" + i64_text(hir_i64(f.span.line)) + ",\"col\":" + i64_text(builtin.to[i64](f.span.col)) + "}"
         let mut params = ""
         let mut args = ""
         let mut effects = ""
