@@ -1925,26 +1925,29 @@ fn clone_manager_links(src: DomainVec[LocalId]) -> DomainVec[LocalId] {
     return dst
 }
 
+// Only a bound constructor result has a stable identity. A diverging
+// error handler cannot supply an alternative manager on the success path.
+fn fresh_manager_init(hir: TypedHir, src: ExprId) -> bool {
+    if src == HIR_NONE || hir_i64(src) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(src))
+    let call = if e.kind == HIR_EXPR_TRY || (e.kind == HIR_EXPR_CATCH && hir_expr_diverges(hir, e.data1)) {
+        e.data0
+    } else { src }
+    if call == HIR_NONE || hir_i64(call) >= hir.exprs.len() { return false }
+    let name = hir_resolved_callee_name(hir, hir.exprs.index_get(hir_i64(call)))
+    return name == "ArenaMgr.create" || name == "QuotaArenaMgr.create" ||
+        name == "BudgetArenaMgr.create" || name == "PoolMgr.create" ||
+        name == "ScopeArena.named" || name == "ScopeArena.new"
+}
+
 // A copy shares storage without borrowing the handle variable. Resolve
 // the RHS before overwriting the destination, including self-assignment.
 fn record_manager_copy(hir: TypedHir, bs: BorrowState, lid: LocalId, ty: TypeId, src: ExprId) -> void {
     if !manager_handle_type(hir, ty) { return }
     let roots = DomainVec[LocalId].with_capacity(2)
     defer roots.destroy()
-    if !collect_placement_roots(hir, src, roots, 0) {
-        // A named fresh allocation has its own identity. A temporary still
-        // fails placement validation because it has no stable local.
-        if src != HIR_NONE && hir_i64(src) < hir.exprs.len() {
-            let name = hir_resolved_callee_name(hir, hir.exprs.index_get(hir_i64(src)))
-            if name == "ArenaMgr.create" || name == "QuotaArenaMgr.create" ||
-               name == "BudgetArenaMgr.create" || name == "PoolMgr.create" {
-                roots.clear()
-            } else {
-                collect_active_managers(hir, bs, roots)
-            }
-        } else {
-            collect_active_managers(hir, bs, roots)
-        }
+    if !fresh_manager_init(hir, src) && !collect_placement_roots(hir, src, roots, 0) {
+        collect_active_managers(hir, bs, roots)
     }
     let links = bs.manager_links
     let next = DomainVec[LocalId].with_capacity(roots.len() * 2)

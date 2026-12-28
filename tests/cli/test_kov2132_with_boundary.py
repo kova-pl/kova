@@ -81,6 +81,18 @@ fn consumer(flag: bool) {
 }}
 """, "fn consumer", "E0712")
 
+    probe(compiler, root, "opaque_return", header + """
+struct Boxed { handle: ArenaMgr }
+fn unwrap(boxed: Boxed) -> ArenaMgr { return boxed.handle }
+fn consumer() {
+    let a = ArenaMgr.create(ByteSize.b(4096))
+    let other = unwrap(Boxed { handle: a })
+    let item = new(a) Item { value: 42 }
+    other.destroy()
+    assert_eq(item.value, 42)
+}
+""", "fn consumer", "E0712")
+
     probe(compiler, root, "reassigned", pair + """
     let mut other = a
     other = b
