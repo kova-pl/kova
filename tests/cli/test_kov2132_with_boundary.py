@@ -37,6 +37,12 @@ fn consumer() {{
         probe(compiler, root, name + "_live", start + release + read + end,
               "fn consumer", "E0712")
 
+    probe(compiler, root, "wrong_placement", header + """
+fn consumer() {
+    let _ = new(42) Item { value: 1 }
+}
+""", "new(42)", "E0223")
+
     pair = header + """
 fn consumer(flag: bool) {
     let a = ArenaMgr.create(ByteSize.b(4096))
