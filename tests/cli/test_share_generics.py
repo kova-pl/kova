@@ -105,7 +105,7 @@ class ShareGenerics(unittest.TestCase):
             return total
 
         expected = [str(evaluate(1) + evaluate(2))]
-        pattern = r" [TtWw] _?kova_fn_\w+__mix\d+\$m\$bool$"
+        pattern = r" [TtWw] _?kova_fn_\w+__(?:provider\$)?mix\d+\$m\$bool$"
         for flags in MODES:
             with self.subTest(flags=flags):
                 self.write("main.kova", main)
@@ -233,7 +233,7 @@ fn main() {
 }
 """)
         source = """package provider
-pub struct Pair { a: i64, b: i64 }
+pub struct Pair { pub a: i64, pub b: i64 }
 pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
 """
         self.write("provider/lib.kova", source)
@@ -241,16 +241,16 @@ pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
         self.build(flags, ["22"])
         first = self.objects()
         self.assertEqual(len(first), 1)
-        sidecar, = (self.cache / "m22-qdb").glob("provider-*.exports")
+        sidecar, = (self.cache / "m22-qdb-rel").glob("provider-*.exports")
         data = sidecar.read_bytes()
-        self.assertEqual(data[:6], b"KQEX\x02\x00")
-        self.assertIn(b"KGTM", data)
+        self.assertEqual(data[:6], b"KQEX\x08\x00")
+        self.assertIn(b"KGT2", data)
         main = (self.root / "main.kova").read_text()
         self.write("main.kova", main.replace("b: 22", "b: 33"))
         trace = self.build(flags, ["33"])
         self.assertIn("recomputed=1 green=1", trace)
         seen = self.objects()
-        self.write("provider/lib.kova", source.replace("a: i64, b: i64", "b: i64, a: i64"))
+        self.write("provider/lib.kova", source.replace("pub a: i64, pub b: i64", "pub b: i64, pub a: i64"))
         self.build(flags, ["33"])
         self.assertEqual(len(self.objects() - seen), 1)
 
