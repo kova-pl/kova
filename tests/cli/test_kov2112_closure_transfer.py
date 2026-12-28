@@ -55,6 +55,29 @@ class Worker(unittest.TestCase):
             program += f"    let mut j{i}: send mut fn() -> i64 = move j{i-1}\n"
         self.trace(program + "    assert_eq(j127(), 41)\n}\n", ["drop 41"])
 
+    def test_admission_cleanup(self):
+        for setup, target, expected in (
+            ("let permit = mgr.try_spawn_permit[Ticket]() catch { assert(false); return }",
+             "mgr", "Overloaded"),
+            ("scope.cancel()", "scope", "Canceled"),
+            ("", "scope", None),
+        ):
+            with self.subTest(target=target, expected=expected):
+                program = source("cancel").split("    let ready")[0]
+                if target == "mgr":
+                    program = program.replace("isolated(2, 4)", "local(1)")
+                program += setup + """
+    let mut t = Ticket { id: 40 }
+    let mut job = move mut || { t.id += 1; println("exec") }
+    let result = """ + target + """.spawn(move job)
+"""
+                if expected:
+                    program += f"    assert(result == Err(SpawnErr.{expected}))\n}}\n"
+                    self.trace(program, ["drop 40"])
+                else:
+                    self.trace(program + "    assert(result.is_ok()); assert(scope.join().is_ok())\n}\n",
+                               ["exec", "drop 41"])
+
     def test_dynamic_reentry(self):
         for level in ("-O0", "-O2"):
             with self.subTest(level=level):

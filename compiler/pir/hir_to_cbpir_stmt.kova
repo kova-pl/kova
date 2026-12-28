@@ -309,6 +309,59 @@ pub fn h2c_enter_exclusive(mut ctx: H2cCtx, mut pb: PodBuilder, env: u32,
     return Ok((dbid, pb))
 }
 
+fn h2c_pending_task_owner(ctx: H2cCtx, ty: u32) -> bool {
+    let row = ctx.hir.pool.type_row(ty)
+    return (row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE) &&
+        (row.tag_bits & HIR_FN_KIND_MUT_FN) != 0
+}
+
+// Evaluate admission exactly once. On Err (or unwinding before the call
+// returns), ordinary scope cleanup still owns the staged environments.
+pub fn h2c_finish_admission(mut ctx: H2cCtx, mut pb: PodBuilder, cid: u32,
+                            call: u32, ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let ci = ctx.hir.closures.index_get(hir_i64(cid))
+    let clears = DomainVec[u32].with_capacity(2)
+    defer clears.drop()
+    for i in 0..hir_i64(ci.capture_len) {
+        let cap = ctx.hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        if cap.by_move && h2c_pending_task_owner(ctx, cap.type_id) {
+            pb = h2c_clear_move_flags(mut ctx, pb, cap.local_id, span, clears)?
+        }
+    }
+    if clears.len() == 0 { return Ok((call, pb)) }
+    let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$admission_")?
+    pb = tmp.1
+    let save = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp.0, call, ty, span)
+    let result = pb.emit_val(CBPIR_OP_VAR, 0, ty, tmp.0, 0, 0, span)
+    let accepted = pb.reserve_block(0)
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    for i in 0..clears.len() { let _ = ctx.pool.push_extra(clears.index_get(i))? }
+    pb.patch_block(accepted, CbpirBlock {
+        insts_start: start, insts_len: h2c_u32(clears.len()), tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    let empty = DomainVec[u32].new()
+    defer empty.drop()
+    let ok = h2c_emit_drop_match_arm(mut ctx, pb, CBPIR_PAT_OK, 1, accepted, empty, empty, span)?
+    pb = ok.1
+    let rejected = pb.reserve_block(0)
+    let other = h2c_emit_drop_match_arm(mut ctx, pb, CBPIR_PAT_DEFAULT, 0, rejected, empty, empty, span)?
+    pb = other.1
+    let arms = ctx.pool.push_extra(ok.0)?
+    let _ = ctx.pool.push_extra(other.0)?
+    let commit = pb.emit_stmt(CBPIR_OP_MATCH, 0, ctx.void_tid, result, arms, 2, span)
+    let block = pb.reserve_block(0)
+    let stmts = ctx.pool.push_extra(save)?
+    let _ = ctx.pool.push_extra(commit)?
+    pb.patch_block(block, CbpirBlock {
+        insts_start: stmts, insts_len: 2, tail_inst: result,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    let extra = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = ctx.pool.push_extra(block)?
+    return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ty, extra, 2, 0, span), pb))
+}
+
 pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
                               force_suspend_abi: bool, env_only: bool) -> Result[(u32, PodBuilder), String] {
     let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
@@ -337,6 +390,10 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
             pb = sr.1
             if !cap.by_move {
                 cv = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, h2c_map_ty(ctx, cap.env_type_id), sr.0, 0, 0, e.span)
+            } else if env_only && h2c_pending_task_owner(ctx, cap.type_id) {
+                // Copy the descriptor into staging storage. The source guard
+                // remains armed until the native helper accepts the job.
+                cv = pb.local_place(cap.local_id, sr.0, c_cb_ty, e.span)
             } else if cap.copy_capability == HIR_COPY_PROVEN_COPY && !cap.is_unique {
                 cv = pb.emit_val(CBPIR_OP_VAR, 0, c_cb_ty, sr.0, 0, 0, e.span)
             } else {
