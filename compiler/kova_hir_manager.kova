@@ -27,6 +27,48 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
     hir.diags.error("E0223", span, detail)
 }
 
+// Tags 4 and 5 identify fixed std.mem contracts. Validate both ends of
+// the wire against the same signature, including the non-receiver arguments.
+pub fn manager_slot_signature(hir: TypedHir, tm: HirTraitMethodDef, policy: bool, ordinal: u32) -> bool {
+    if !tm.has_self || tm.is_mut_self || hir_i64(tm.param_start) + hir_i64(tm.param_len) > hir.params.len() {
+        return false
+    }
+    let name = hir.pool.sym_text(tm.name_sym)
+    if policy {
+        if ordinal == 0 {
+            if name != "admit" || tm.param_len != 3 || tm.ret_type != HIR_TID_BOOL { return false }
+        } else if ordinal != 1 || name != "record" || tm.param_len != 4 || tm.ret_type != HIR_TID_VOID {
+            return false
+        }
+    } else if ordinal == 0 {
+        if name != "alloc_bytes" || tm.param_len != 3 || tm.ret_type != HIR_TID_I64 { return false }
+    } else if ordinal == 1 {
+        if name != "reset" || tm.param_len != 1 || tm.ret_type != HIR_TID_VOID { return false }
+    } else if ordinal != 2 || name != "used_bytes" || tm.param_len != 1 || tm.ret_type != HIR_TID_I64 {
+        return false
+    }
+    for i in 0..hir_i64(tm.param_len) {
+        let param = hir.params.index_get(hir_i64(tm.param_start) + i)
+        if param.is_self != (i == 0) || param.is_move || param.is_mut { return false }
+        if i > 0 && param.type_id != (if i == 3 { HIR_TID_BOOL } else { HIR_TID_I64 }) { return false }
+    }
+    return true
+}
+
+// A sealed slot and its concrete target must agree before erasure.
+fn manager_target_matches(hir: TypedHir, tm: HirTraitMethodDef, f: HirFunc) -> bool {
+    if f.name_sym != tm.name_sym || f.param_len != tm.param_len || f.ret_type != tm.ret_type ||
+       f.is_generic || f.is_extern || f.effects_of_param_mask != tm.effects_of_param_mask ||
+       hir_i64(f.param_start) + hir_i64(f.param_len) > hir.params.len() { return false }
+    for i in 0..hir_i64(f.param_len) {
+        let actual = hir.params.index_get(hir_i64(f.param_start) + i)
+        let formal = hir.params.index_get(hir_i64(tm.param_start) + i)
+        if actual.is_mut != formal.is_mut || actual.is_move != formal.is_move ||
+           actual.is_self != formal.is_self || (i != 0 && actual.type_id != formal.type_id) { return false }
+    }
+    return true
+}
+
 // Run after derive expansion. Revalidate imported impls against their own
 // defining origin, never against the consumer's access to the trait.
 pub fn check_manager_providers(hir: TypedHir, verified_source: bool) -> void {
@@ -49,9 +91,16 @@ pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bo
         }
         return
     }
-    if !hir.manager_candidate(tid) { return }
+    let policy = hir.verified_mem_policy(tid)
+    if !policy && !hir.manager_candidate(tid) { return }
     let owner = hir.pool.type_row(im.target_type_id)
     let tr = hir.traits.index_get(hir_i64(tid))
+    if policy {
+        if !manager_dispatch_complete(hir, im, tr, hir.pool.sym_text(owner.name_sym), true) {
+            hir.diags.error("E0223", im.span, "incompatible MemPolicy callback target")
+        }
+        return
+    }
     let origin = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { hir.module.pkg_name }
     let verified = if im.is_imported {
         tr.is_imported && (hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? "") == origin &&
@@ -74,28 +123,29 @@ pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bo
     }
     // Check every vtable slot, including the non-restricted operations.
     // A valid reset alone cannot attest to the other method definitions.
-    if !manager_dispatch_complete(hir, im, tr, evidence.owner) {
+    if !manager_dispatch_complete(hir, im, tr, evidence.owner, false) {
         hir.diags.error("E0223", im.span, "incomplete or ambiguous manager implementation")
         return
     }
     let _ = hir.pool.manager_impls.insert(key, im.def_id)
 }
 
-fn manager_dispatch_complete(hir: TypedHir, im: HirImplDef, tr: HirTraitDef, owner: String) -> bool {
-    if im.method_len != tr.method_len || tr.method_len != 3 { return false }
+fn manager_dispatch_complete(hir: TypedHir, im: HirImplDef, tr: HirTraitDef, owner: String, policy: bool) -> bool {
+    if im.method_len != tr.method_len || tr.method_len != (if policy { 2 } else { 3 }) { return false }
     let mut seen: u32 = 0
     for i in 0..hir_i64(tr.method_len) {
         let idx = hir_i64(tr.method_start) + i
         if idx >= hir.trait_methods.len() { return false }
         let tm = hir.trait_methods.index_get(idx)
-        if tm.trait_id != tr.def_id || !tm.has_self { return false }
+        if tm.trait_id != tr.def_id || !manager_slot_signature(hir, tm, policy, hir_u32(i)) { return false }
         let name = hir.pool.sym_text(tm.name_sym)
         let fid = hir.find_trait_impl_method(tr.def_id, im.target_type_id, name)
         if fid == HIR_NONE || hir_i64(fid) >= hir.funcs.len() { return false }
         let f = hir.funcs.index_get(hir_i64(fid))
         if f.def_id != fid || f.impl_id != im.def_id || f.owner_type_id != im.target_type_id ||
-           !f.is_method || f.is_extern || f.is_imported != im.is_imported ||
-           (f.is_imported && (hir.generic_providers.get(hir_i64(fid)) ?? "") != "std.mem") ||
+           !f.is_method || !manager_target_matches(hir, tm, f) || f.is_imported != im.is_imported { return false }
+        if policy { continue }
+        if (f.is_imported && (hir.generic_providers.get(hir_i64(fid)) ?? "") != "std.mem") ||
            hir.pool.sym_text(f.link_sym) != hir_mangle_fn_link("std.mem", owner + "." + name, false, true, false) {
             return false
         }
@@ -103,7 +153,7 @@ fn manager_dispatch_complete(hir: TypedHir, im: HirImplDef, tr: HirTraitDef, own
         if name == "alloc_bytes" { seen = seen | 2 }
         if name == "used_bytes" { seen = seen | 4 }
     }
-    return seen == 7
+    return policy || seen == 7
 }
 
 pub fn check_manager_slot(hir: TypedHir, local_unsafe: bool, span: AstSpan, slot: u32) -> void {

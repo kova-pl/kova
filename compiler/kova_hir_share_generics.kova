@@ -12,6 +12,7 @@ import runtime_abi
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_manager.{manager_slot_signature}
 import kova_hir_resolve_exports
 import stage1.abi_flags.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
@@ -376,34 +377,6 @@ fn sg_encode_expr_list(hir: TypedHir, ectx: SgEncCtx, start: i64, count: i64, bu
     return Ok(void)
 }
 
-// Tags 4 and 5 identify fixed std.mem contracts. Validate both ends of
-// the wire against the same signature, including the non-receiver arguments.
-fn sg_mem_signature(hir: TypedHir, tm: HirTraitMethodDef, policy: bool, ordinal: u32) -> bool {
-    if !tm.has_self || tm.is_mut_self || hir_i64(tm.param_start) + hir_i64(tm.param_len) > hir.params.len() {
-        return false
-    }
-    let name = hir.pool.sym_text(tm.name_sym)
-    if policy {
-        if ordinal == 0 {
-            if name != "admit" || tm.param_len != 3 || tm.ret_type != HIR_TID_BOOL { return false }
-        } else if ordinal != 1 || name != "record" || tm.param_len != 4 || tm.ret_type != HIR_TID_VOID {
-            return false
-        }
-    } else if ordinal == 0 {
-        if name != "alloc_bytes" || tm.param_len != 3 || tm.ret_type != HIR_TID_I64 { return false }
-    } else if ordinal == 1 {
-        if name != "reset" || tm.param_len != 1 || tm.ret_type != HIR_TID_VOID { return false }
-    } else if ordinal != 2 || name != "used_bytes" || tm.param_len != 1 || tm.ret_type != HIR_TID_I64 {
-        return false
-    }
-    for i in 0..hir_i64(tm.param_len) {
-        let param = hir.params.index_get(hir_i64(tm.param_start) + i)
-        if param.is_self != (i == 0) || param.is_move || param.is_mut { return false }
-        if i > 0 && param.type_id != (if i == 3 { HIR_TID_BOOL } else { HIR_TID_I64 }) { return false }
-    }
-    return true
-}
-
 fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainBytes) -> Result[void, String] {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() {
         sg_put_u8(buf, 0)?
@@ -510,7 +483,7 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
                 let tr = hir.traits.index_get(hir_i64(tm.trait_id))
                 if hir.trait_origin(tm.trait_id) != "std.mem" || e.data3 < tr.method_start ||
                    e.data3 >= tr.method_start + tr.method_len ||
-                   !sg_mem_signature(hir, tm, policy, e.data3 - tr.method_start) {
+                   !manager_slot_signature(hir, tm, policy, e.data3 - tr.method_start) {
                     return Err("sg: invalid std.mem slot")
                 }
                 sg_put_u8(buf, if policy { 5 } else { 4 })?
@@ -1046,7 +1019,7 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
             let tm = hir.trait_methods.index_get(hir_i64(d3))
             if tm.trait_id != tid || hir.pool.sym_text(tm.name_sym) != name ||
                hir.pool.canonical_type_key(tm.ret_type) != ret_key || no_suspend > 1 ||
-               tm.is_no_suspend != (no_suspend != 0) || !sg_mem_signature(hir, tm, policy, ordinal) {
+               tm.is_no_suspend != (no_suspend != 0) || !manager_slot_signature(hir, tm, policy, ordinal) {
                 return Err("sg: std.mem slot signature mismatch")
             }
         } else if ctag == 3 {
