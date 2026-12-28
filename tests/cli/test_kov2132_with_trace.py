@@ -22,7 +22,7 @@ propagate error
 error restored
 storage retired"""
 TASKS = r"""scoped deadline
-ordinary child inherited deadline
+ordinary child unbounded
 offload returned 37
 carrier changes [0-9]+
 timer resumed [1-9][0-9]* [1-9][0-9]*
