@@ -340,3 +340,25 @@ def test_restricted_function_value(tmp_path, code):
         out = cli(tmp_path, "check", "main.kova", ok=not restricted)
         if restricted:
             assert code in out
+
+
+def test_locked_query_excludes_unscoped_cache(tmp_path):
+    app, dep = tmp_path / "app", tmp_path / "dep"
+    cache = app / ".kova-cache" / "stray"
+    cache.mkdir(parents=True)
+    dep.mkdir()
+    (dep / "mod.kova").write_text('Mod { name: "dep", version: "0.1.0" }\n')
+    (dep / "dep.kova").write_text("package dep\npub struct Valid {}\n")
+    (app / "mod.kova").write_text(
+        'Mod { name: "app", version: "0.1.0", deps: { dep: { path: "../dep" } } }\n')
+    (cache / "stray.kova").write_text("package stray\npub struct Cached {}\n")
+    (app / "main.kova").write_text("package app\nimport stray\nfn take(x: stray.Cached) -> void {}\n")
+    args = ["query", "stray.Cached", "--file", "main.kova", "--json"]
+    assert json.loads(cli(app, *args))["defining_package"] == "stray"
+    cli(app, "fetch")
+    assert (app / "kova.lock").exists()
+    cli(app, "check", "main.kova", ok=False)
+    result = subprocess.run([os.environ["KOVA_BIN"], *args], cwd=app, capture_output=True,
+                            text=True, timeout=120)
+    assert result.returncode >= 0
+    assert "symbol_not_found" in result.stdout or (result.returncode and "stray" in result.stderr)
