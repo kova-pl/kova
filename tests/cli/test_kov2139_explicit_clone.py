@@ -131,7 +131,6 @@ class Kov2139ExplicitCloneTests(unittest.TestCase):
 package main
 import std.derive.{Clone, derive_clone}
 import std.sync.arc.{Arc}
-import std.mem.{__alloc_state, __free_state}
 import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered}
 
 // Custom Clone type with observable side effect & independent generation id.
@@ -191,9 +190,8 @@ fn dup_twice[T: Clone](x: T) -> T {
 
 @test
 fn test_clone_semantics_and_no_implicit_hook() -> void {
-    let raw = __alloc_state(8)
-    defer __free_state(raw)
-    let counter_addr = builtin.lossy_to[usize](raw)
+    let mut counter: i64 = 0
+    let counter_addr = unsafe { builtin.addr(builtin.stack_addr(counter)) }
     atomic_store_i64(counter_addr, 0, .SeqCst)
 
     let orig = Tracked { counter_addr: counter_addr, value: 10, gen: 0 }
@@ -908,7 +906,6 @@ fn main() -> void {}
 package main
 import std.derive.{Clone, derive_clone}
 import std.sync.arc.{Arc}
-import std.mem.{__alloc_state, __free_state}
 import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered}
 
 struct TrackedItem {
@@ -937,9 +934,8 @@ struct FixedBatch {
 
 @test
 fn test_fixed_array_element_clone_runs_per_element() -> void {
-    let raw = __alloc_state(8)
-    defer __free_state(raw)
-    let counter_addr = builtin.lossy_to[usize](raw)
+    let mut counter: i64 = 0
+    let counter_addr = unsafe { builtin.addr(builtin.stack_addr(counter)) }
     atomic_store_i64(counter_addr, 0, .SeqCst)
 
     let batch = FixedBatch {
@@ -1027,7 +1023,6 @@ fn main() -> void {
         unconditional_runtime_src = """\
 package main
 import std.derive.{Clone, derive_clone}
-import std.mem.{__alloc_state, __free_state}
 import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered}
 
 @unique
@@ -1054,9 +1049,8 @@ struct Holder {
 
 @test
 fn test_unconditional_generic_impl_clone_in_derive() -> void {
-    let raw = __alloc_state(8)
-    defer __free_state(raw)
-    let counter_addr = builtin.lossy_to[usize](raw)
+    let mut counter: i64 = 0
+    let counter_addr = unsafe { builtin.addr(builtin.stack_addr(counter)) }
     atomic_store_i64(counter_addr, 0, .SeqCst)
 
     let h = Holder {
