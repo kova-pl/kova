@@ -2080,20 +2080,24 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
             }
         }
-        let mut sname = ""
-        let mut targs_node_id: u32 = AST_NONE
-        if target_node.kind == AST_EXPR_IDENT {
-            sname = arena.str_at(target_node.data0)
-        } else if target_node.kind == AST_EXPR_INDEX {
-            targs_node_id = node.data0
-            let base = arena.node(target_node.data0)
-            if base.kind == AST_EXPR_IDENT { sname = arena.str_at(base.data0) }
+        // Keep the package qualifier on a literal receiver. An empty
+        // lookup silently produced an error type and skipped method access.
+        let indexed = target_node.kind == AST_EXPR_INDEX
+        let targs_node_id = if indexed { node.data0 } else { AST_NONE }
+        let base = if indexed { target_node.data0 } else { node.data0 }
+        let (valid, root, tail) = hir_flatten_field_path(arena, base)
+        if !valid || root == "" || (tail != "" && st.lookup_local(root).is_some()) {
+            hir.diags.error("E0201", node.span, "invalid struct literal target")
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
         }
+        let sname = if tail == "" { root } else { root + "." + tail }
         let mut stid: TypeId = HIR_TID_ERROR
         let mut def_id: DefId = HIR_NONE
         let lookup_sname = ctx.resolve_import_alias(arena.file_id, sname)
         let struct_def = if let Some(did) = ctx.type_by_name.get(lookup_sname) {
             Some(did)
+        } else if tail != "" {
+            None
         } else if let Some(did2) = ctx.type_by_name.get(sname) {
             Some(did2)
         } else {
@@ -2103,6 +2107,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             def_id = did
             let s_td = hir.types.index_get(hir_i64(did))
             stid = s_td.type_id
+            if tail != "" { hir_check_type_origin(arena, hir, stid, node.span) }
         } else if !str_eq(sname, "") {
             hir.diags.error("E0201", node.span, "unknown struct `" + sname + "`")
         }
