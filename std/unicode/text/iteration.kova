@@ -1,0 +1,133 @@
+//! Streaming Unicode scalar values and UTF-16 code units.
+
+package std.unicode.text
+
+import utf8
+import std.internal.utf8.{count_utf8_scalars}
+
+pub struct ScalarIter {
+    view: Utf8View,
+    position: i64,
+}
+
+pub struct ScalarPart {
+    pub value: i64,
+    pub rest: ScalarIter,
+}
+
+pub struct Utf16Iter {
+    source: ScalarIter,
+    pending_low: i64,
+}
+
+pub struct Utf16Part {
+    pub value: u16,
+    pub rest: Utf16Iter,
+}
+
+/// Start a cursor in O(1) without decoding the input.
+@no_alloc
+pub fn scalars(text: String) -> ScalarIter {
+    return ScalarIter { view: utf8_view(text), position: 0 }
+}
+
+/// Start a cursor of UTF-16 code units, with no BOM.
+@no_alloc
+pub fn utf16(text: String) -> Utf16Iter {
+    return Utf16Iter { source: scalars(text), pending_low: -1 }
+}
+
+impl ScalarIter {
+    /// Return the next Unicode scalar value and the remaining cursor.
+    @no_alloc
+    pub fn next(self) -> Option[ScalarPart] {
+        if self.position >= self.view.size {
+            return None
+        }
+        let scalar = self.view.scalar_at(self.position)
+        if scalar.code < 0 {
+            return None
+        }
+        return Some(ScalarPart {
+            value: scalar.code,
+            rest: ScalarIter { view: self.view, position: self.position + scalar.width },
+        })
+    }
+
+    /// Count remaining scalars in one pass, or return -1 on malformed UTF-8.
+    @no_alloc
+    pub fn count(self) -> i64 {
+        return count_utf8_scalars(self.view.input.as_bytes(), self.position)
+    }
+
+    /// Look up a zero-based scalar relative to this cursor.
+    @no_alloc
+    pub fn nth(self, index: i64) -> Option[i64] {
+        let mut cursor = self
+        let mut remaining = index
+        while remaining >= 0 {
+            let part = cursor.next() orelse { return None }
+            if remaining == 0 {
+                return Some(part.value)
+            }
+            remaining -= 1
+            cursor = part.rest
+        }
+        return None
+    }
+}
+
+impl Utf16Iter {
+    /// Return one code unit by value. Supplementary scalars emit high then low.
+    @no_alloc
+    pub fn next(self) -> Option[Utf16Part] {
+        if self.pending_low >= 0 {
+            return Some(Utf16Part {
+                value: builtin.lossy_to[u16](self.pending_low),
+                rest: Utf16Iter { source: self.source, pending_low: -1 },
+            })
+        }
+        let part = self.source.next() orelse { return None }
+        let code = part.value
+        if code < 65536 {
+            return Some(Utf16Part {
+                value: builtin.lossy_to[u16](code),
+                rest: Utf16Iter { source: part.rest, pending_low: -1 },
+            })
+        }
+        let supplementary = code - 65536
+        return Some(Utf16Part {
+            value: builtin.lossy_to[u16](55296 + supplementary / 1024),
+            rest: Utf16Iter { source: part.rest, pending_low: 56320 + supplementary % 1024 },
+        })
+    }
+
+    /// Count remaining code units in one pass, or return -1 on malformed UTF-8.
+    @no_alloc
+    pub fn count(self) -> i64 {
+        let mut cursor = self.source
+        let mut total = if self.pending_low >= 0 { 1 } else { 0 }
+        while cursor.position < cursor.view.size {
+            let part = cursor.next() orelse { return -1 }
+            total += if part.value < 65536 { 1 } else { 2 }
+            cursor = part.rest
+        }
+        return total
+    }
+
+    /// Look up a zero-based UTF-16 code unit relative to this cursor.
+    @no_alloc
+    pub fn nth(self, index: i64) -> Option[u16] {
+        let mut cursor = self
+        let mut remaining = index
+        while remaining >= 0 {
+            let part = cursor.next() orelse { return None }
+            if remaining == 0 {
+                return Some(part.value)
+            }
+            remaining -= 1
+            cursor = part.rest
+        }
+        return None
+    }
+}
