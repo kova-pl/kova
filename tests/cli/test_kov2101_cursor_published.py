@@ -58,6 +58,14 @@ class Kov2101PublishedCursorTests(unittest.TestCase):
 
     def test_capture_manager(self):
         self.fixture("stale_capture", "E0712")
+        managed = self.source("""    let arena = ArenaMgr.create(ByteSize.b(4096))
+    defer arena.destroy()
+    let Some(row) = c.next() else { return 1 }
+    let data = with (mem: arena) { row.header.payload }
+    c.reset()
+    return data.len()""").replace("fn main()", "import std.mem.{ArenaMgr, ByteSize}\nfn main()")
+        self.check(managed.replace("    c.reset()", ""), None)
+        self.check(managed, "E0712")
 
     def test_overwrite_err(self):
         self.fixture("overwrite_err", "E0712")
@@ -100,7 +108,8 @@ fn main() -> i64 {
         sites = error["related"]
         self.assertEqual([(x["kind"], x["line"]) for x in sites],
                          [("created", 8), ("invalidated", 9), ("reused", 10)])
-        self.assertTrue(all(Path(x["file"]).name == "main.kova" and x["col"] > 0 for x in sites))
+        self.assertEqual([x["col"] for x in sites], [21, 13, 12])
+        self.assertTrue(all(Path(x["file"]).name == "main.kova" for x in sites))
         self.assertEqual(error["line"], 9)
 
     def test_reset_close(self):
@@ -140,6 +149,7 @@ fn main() -> i64 {
     return {use}"""), "E0712")
 
     def test_independent(self):
+        self.assertEqual(self.projection("cursor_api", "Cursor.external")[4], 1)
         self.fixture("stable_external")
         self.check(self.row("""    let mut other = Cursor.new()
     let _ = other.next()
@@ -187,7 +197,7 @@ fn main() -> i64 {
                  '    return r.header.payload.len()\n}\n'
         self.check(source, cache=True)
         original = json.loads(raw)
-        mutations = {}
+        mutations = {"control": copy.deepcopy(original["summary"]["semantic_facts"])}
         for kind in ("target", "identity", "path", "insufficient", "source", "legacy"):
             section = copy.deepcopy(original["summary"]["semantic_facts"])
             proof = next(row[5] for row in section[3] if row[1] == "Cursor.next")
@@ -219,6 +229,7 @@ fn main() -> i64 {
         self.assertEqual(len(digests), len(mutations))
         for section, digest in zip(mutations.values(), digests):
             section[2] = digest
+        self.assertEqual(mutations["control"][2], original["summary"]["semantic_facts"][2])
         mutations["missing"] = None
         mutations["digest"] = copy.deepcopy(original["summary"]["semantic_facts"])
         mutations["digest"][2] = "0" * 64
@@ -231,7 +242,7 @@ fn main() -> i64 {
                     else:
                         doc["summary"]["semantic_facts"] = section
                     path.write_text(json.dumps(doc))
-                    self.check(source, "KFCT0003", cache=True)
+                    self.check(source, None if kind == "control" else "KFCT0003", cache=True)
         finally:
             path.write_text(raw)
         self.check(source, cache=True)
