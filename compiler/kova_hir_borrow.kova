@@ -1689,6 +1689,10 @@ fn then_returns_b(hir: TypedHir, e: HirExpr) -> bool {
 
 fn if_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr,
                       statement: bool, depth: i64) -> i64 {
+    // if-let scrutinees are evaluated when binding the pattern.
+    if (e.flags & AST_FLAG_LET_FORM) == 0 {
+        if stmt_expr_returns_param_mask_b(hir, sources, e.data0, depth + 1) < 0 { return -1 }
+    } else if e.data3 == HIR_NONE { return -1 }
     let known = branch_evidence_b(hir, sources, e)
     if known == 1 {
         return block_param_source_mask_b(hir, sources, e.data1, depth + 1)
@@ -1767,36 +1771,7 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         if (e.flags & AST_FLAG_LET_FORM) != 0 { return -1 }
         return if_param_sources_b(hir, sources, e, false, depth)
     }
-    if e.kind == HIR_EXPR_MATCH {
-        let sm = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
-        if sm < 0 { return -1 }
-        let a_start = hir_i64(e.data1)
-        let a_len = hir_i64(e.data2)
-        let mut mask: i64 = 0
-        let mut arm = sources
-        arm.weak_updates = true
-        let mut mi: i64 = 0
-        while mi < a_len {
-            let pat_id = hir.extra_u32.index_get(a_start + mi * 3)
-            let plids = DomainVec[LocalId].with_capacity(4)
-            collect_pat_locals_b(hir, pat_id, plids, 0)
-            let mut pi: i64 = 0
-            while pi < plids.len() {
-                let psl = hir_i64(plids.index_get(pi)) - hir_i64(sources.body.local_start)
-                if psl >= 0 && psl < sources.local_masks.len() {
-                    let mut lm = sources.local_masks
-                    lm.index_set(psl, sources.local_masks.index_get(psl) | sm)
-                }
-                pi += 1
-            }
-            plids.destroy()
-            let bm = expr_param_source_mask_b(hir, arm, hir.extra_u32.index_get(a_start + mi * 3 + 2), depth + 1)
-            if bm < 0 { return -1 }
-            mask = mask | bm
-            mi += 1
-        }
-        return mask
-    }
+    if e.kind == HIR_EXPR_MATCH { return match_param_sources_b(hir, sources, e, false, depth) }
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
         let m0 = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
         if m0 < 0 { return -1 }
@@ -1971,6 +1946,19 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
     if depth > 12 { return -1 }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind == HIR_EXPR_TRY { return try_param_sources_b(hir, sources, e, depth) }
+    if e.kind == HIR_EXPR_BINARY {
+        if stmt_expr_returns_param_mask_b(hir, sources, e.data1, depth + 1) < 0 { return -1 }
+        let mut right = sources
+        if hir_i64(e.data0) == TOK_ANDAND || hir_i64(e.data0) == TOK_OROR { right.weak_updates = true }
+        return stmt_expr_returns_param_mask_b(hir, right, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_FIELD_OP {
+        return stmt_expr_returns_param_mask_b(hir, sources, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
+        return stmt_expr_returns_param_mask_b(hir, sources, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_INDIRECT_CALL { return -1 }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         for ai in 0..hir_i64(e.data2) {
             let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
@@ -2000,37 +1988,44 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
         }
         return if_param_sources_b(hir, sources, e, true, depth)
     }
-    if e.kind == HIR_EXPR_MATCH {
-        let sm = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
-        if sm < 0 { return -1 }
-        let a_start = hir_i64(e.data1)
-        let a_len = hir_i64(e.data2)
-        let mut mask: i64 = 0
-        let mut arm = sources
-        arm.weak_updates = true
-        let mut mi: i64 = 0
-        while mi < a_len {
-            let pat_id = hir.extra_u32.index_get(a_start + mi * 3)
-            let plids = DomainVec[LocalId].with_capacity(4)
-            collect_pat_locals_b(hir, pat_id, plids, 0)
-            let mut pi: i64 = 0
-            while pi < plids.len() {
-                let psl = hir_i64(plids.index_get(pi)) - hir_i64(sources.body.local_start)
-                if psl >= 0 && psl < sources.local_masks.len() {
-                    let mut lm = sources.local_masks
-                    lm.index_set(psl, sources.local_masks.index_get(psl) | sm)
-                }
-                pi += 1
-            }
-            plids.destroy()
-            let bm = stmt_expr_returns_param_mask_b(hir, arm, hir.extra_u32.index_get(a_start + mi * 3 + 2), depth + 1)
-            if bm < 0 { return -1 }
-            mask = mask | bm
-            mi += 1
-        }
-        return mask
-    }
+    if e.kind == HIR_EXPR_MATCH { return match_param_sources_b(hir, sources, e, true, depth) }
     return 0
+}
+
+fn match_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr,
+                         statement: bool, depth: i64) -> i64 {
+    let sm = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
+    if sm < 0 { return -1 }
+    let a_start = hir_i64(e.data1)
+    let a_len = hir_i64(e.data2)
+    let mut mask: i64 = 0
+    let mut arm = sources
+    arm.weak_updates = true
+    let mut mi: i64 = 0
+    while mi < a_len {
+        let pat_id = hir.extra_u32.index_get(a_start + mi * 3)
+        let plids = DomainVec[LocalId].with_capacity(4)
+        collect_pat_locals_b(hir, pat_id, plids, 0)
+        let mut pi: i64 = 0
+        while pi < plids.len() {
+            let psl = hir_i64(plids.index_get(pi)) - hir_i64(sources.body.local_start)
+            if psl >= 0 && psl < sources.local_masks.len() {
+                let mut lm = sources.local_masks
+                lm.index_set(psl, sources.local_masks.index_get(psl) | sm)
+            }
+            pi += 1
+        }
+        plids.destroy()
+        let guard = hir.extra_u32.index_get(a_start + mi * 3 + 1)
+        if stmt_expr_returns_param_mask_b(hir, arm, guard, depth + 1) < 0 { return -1 }
+        let body = hir.extra_u32.index_get(a_start + mi * 3 + 2)
+        let bm = if statement { stmt_expr_returns_param_mask_b(hir, arm, body, depth + 1) }
+                 else { expr_param_source_mask_b(hir, arm, body, depth + 1) }
+        if bm < 0 { return -1 }
+        mask = mask | bm
+        mi += 1
+    }
+    return mask
 }
 
 fn fmt_nonneg_i64_b(v: i64) -> String {

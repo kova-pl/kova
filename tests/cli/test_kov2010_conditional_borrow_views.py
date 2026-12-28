@@ -146,6 +146,17 @@ return match v { Ok(x) => x.bytes[0], Err(y) => y.bytes[0] }""", True,
     return Ok(v)
 }""")
 
+    def test_condition_and_guard_exits(self):
+        guard = "(if flag { return b } else { false })"
+        for body in (
+            f"if {guard} {{ return a }}\nreturn a",
+            f"return match flag {{ true if {guard} => a, _ => a }}",
+            f"match flag {{ true if {guard} => {{ return a }}, _ => {{}} }}\nreturn a",
+        ):
+            with self.subTest(body=body):
+                self.check("let v = guarded(a, b, true)\nright[0] = 9\n" + READ, True,
+                           extra="fn guarded(a: View, b: View, flag: bool) -> View {\n" + body + "\n}")
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {
