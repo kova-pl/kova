@@ -87,9 +87,12 @@ Core operations:
 - Non-Copy `@unique` keys and values are supported across `insert`, `upsert`,
   `replace`, `insert_observed`, `get`, `get_mut`, `contains`, `remove`,
   `remove_entry`, `clear`, `validate`, and automatic RAII `Drop`.
-- By-value snapshot projections (`entries`, `keys`, `values`, `range`, `first`,
-  `last`, etc.) are copy-only and reject `@unique` payloads at compile time
-  (`E0713`).
+- Key snapshots (`keys`, `rev_keys`, `first_key`, `last_key`) require `K: Copy`.
+  Entry snapshots, ranges, and `values` require both `K: Copy` and `V: Copy`.
+  Missing bounds produce `E0210`. Set snapshots require `T: Copy`.
+- For non-Copy keys, borrow `let slot = tree.key_slot_at(rank)` and inspect
+  `if let Some(key) = slot[0]` in place. Use `value_at` or `value_at_mut` for
+  values, or `drain` to transfer ownership of all items in ascending order.
 - Even if a custom `Ord` implementation violates totality, antisymmetry, or
   transitivity (for example, a cyclic order), structural operations maintain
   node-slot bounds and 1-to-1 bijection with value slots without out-of-bounds
@@ -97,7 +100,7 @@ Core operations:
 
 `clear_with`, `clear_with_keyed`, `clear_keys_with`, `destroy_with`,
 `destroy_with_keyed`, and `destroy_keys_with` run explicit cleanup callbacks in
-ascending key order for Copy handles when manual finalization is desired.
+ascending key order with borrowed keys or values before clearing the tree.
 
 ## BTreeSet
 
