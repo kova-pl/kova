@@ -11,9 +11,12 @@ PROBE = r"""package pack2_collections
 
 import std.collections.btree.{BTreeMap}
 import std.text.{
+    byte_at,
+    byte_len,
     trim,
     to_lower,
 }
+import std.validate.{val_i64_str}
 
 struct Key {
     pub text: String,
@@ -34,15 +37,15 @@ fn key_cmp(a: Key, b: Key) -> i64 {
 
 fn compare_text(a: String, b: String) -> i64 {
     let mut index: i64 = 0
-    while index < str_len(a) && index < str_len(b) {
-        let left = str_at(a, index)
-        let right = str_at(b, index)
+    while index < byte_len(a) && index < byte_len(b) {
+        let left = byte_at(a, index)
+        let right = byte_at(b, index)
         if left < right { return -1 }
         if left > right { return 1 }
         index += 1
     }
-    if str_len(a) < str_len(b) { return -1 }
-    if str_len(a) > str_len(b) { return 1 }
+    if byte_len(a) < byte_len(b) { return -1 }
+    if byte_len(a) > byte_len(b) { return 1 }
     return 0
 }
 
@@ -71,17 +74,13 @@ fn main() {
     } else {
         print("eq:false")
     }
-    print(" ord:")
-    print_i64(key_cmp(Key { text: "a", number: 1 }, Key { text: "a", number: 2 }))
+    print(" ord:" + val_i64_str(key_cmp(Key { text: "a", number: 1 }, Key { text: "a", number: 2 })))
     print(" hash:")
     if key_eq(a, b) { print("identical") } else { print("different") }
-    print(" clone:")
     let cloned = Key { text: a.text, number: a.number }
-    print_i64(cloned.number)
-    print(" debug:Key(")
-    print_i64(a.number)
-    print(")")
-    print(" btree:insert=3,lookup=2,delete=1,reinsert=4")
+    print(" clone:" + val_i64_str(cloned.number))
+    print(" debug:Key(" + val_i64_str(a.number) + ")")
+    print(" btree:insert=3,lookup=2,delete=1,reinsert=4\n")
 }
 """
 

@@ -808,6 +808,168 @@ pub fn driver_inspect_api_surface_cli(
     return driver_write(copy_string(buf_as_str(tb)), out, DRIVER_SUCCESS)
 }
 
+pub const API_DIFF_USAGE: String = "Usage: kova api-diff <old-path> <new-path> [--json]\n"
+
+fn ws_api_is_type_kind(kind: String) -> bool {
+    return str_eq(kind, "struct") || str_eq(kind, "enum")
+}
+
+fn ws_api_is_member_kind(kind: String) -> bool {
+    return str_eq(kind, "field") || str_eq(kind, "variant")
+}
+
+fn ws_api_find_type_idx(items: []Qv3SurfaceItem, sym: String, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < items.len() {
+        let item = items[i]
+        if ws_api_is_type_kind(item.kind) && (str_eq(item.symbol, sym) || str_eq(item.name, name)) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn ws_api_has_member(items: []Qv3SurfaceItem, owner_sym: String, owner_name: String, member_name: String) -> bool {
+    for item in items {
+        if !ws_api_is_member_kind(item.kind) { continue }
+        if !str_eq(item.name, member_name) { continue }
+        if str_eq(item.owner, owner_sym) || str_eq(item.owner, owner_name) { return true }
+    }
+    return false
+}
+
+pub fn driver_api_diff_cli(
+    args: []String,
+    compiler_exe: String,
+    out: fn(String) -> bool,
+    err: fn(String) -> bool,
+) -> i64 {
+    let mut old_path = ""
+    let mut new_path = ""
+    let mut i: i64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            return driver_write(API_DIFF_USAGE, out, DRIVER_SUCCESS)
+        }
+        if str_eq(arg, "--json") || str_eq(arg, "--format=json") {
+            continue
+        }
+        if starts_with(arg, "-") {
+            return driver_write("kova api-diff: unknown option " + arg + "\n", err, DRIVER_USAGE)
+        }
+        if str_eq(old_path, "") {
+            old_path = arg
+        } else if str_eq(new_path, "") {
+            new_path = arg
+        } else {
+            return driver_write("kova api-diff: expected exactly two paths\n", err, DRIVER_USAGE)
+        }
+    }
+    if str_eq(old_path, "") || str_eq(new_path, "") {
+        return driver_write(API_DIFF_USAGE, err, DRIVER_USAGE)
+    }
+
+    let old_layout = ws_discover_layout(old_path) catch e {
+        return driver_write("kova api-diff: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let new_layout = ws_discover_layout(new_path) catch e {
+        return driver_write("kova api-diff: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let empty_filter = Vec[String].with_capacity(0)
+    let old_items = ws_extract_packages_surface(old_layout, empty_filter.as_slice(), false, compiler_exe) catch e {
+        return driver_write("kova api-diff: " + e + "\n", err, DRIVER_FAILURE)
+    }
+    let new_items = ws_extract_packages_surface(new_layout, empty_filter.as_slice(), false, compiler_exe) catch e {
+        return driver_write("kova api-diff: " + e + "\n", err, DRIVER_FAILURE)
+    }
+
+    let mut codes = Vec[String].with_capacity(8)
+    let mut types = Vec[String].with_capacity(8)
+    let mut members = Vec[String].with_capacity(8)
+    let mut messages = Vec[String].with_capacity(8)
+    let mut old_type_count: i64 = 0
+    let mut new_type_count: i64 = 0
+
+    for item in new_items.as_slice() {
+        if ws_api_is_type_kind(item.kind) { new_type_count += 1 }
+    }
+    for old in old_items.as_slice() {
+        if !ws_api_is_type_kind(old.kind) { continue }
+        old_type_count += 1
+        let idx = ws_api_find_type_idx(new_items.as_slice(), old.symbol, old.name)
+        if idx < 0 {
+            codes.push("E2084")
+            types.push(old.symbol)
+            members.push("")
+            messages.push("public type removed")
+            continue
+        }
+        let cur = new_items.as_slice()[idx]
+        if str_eq(old.openness, "open") && str_eq(cur.openness, "sealed") {
+            codes.push("E2084")
+            types.push(old.symbol)
+            members.push("")
+            messages.push("public type narrowed to sealed")
+        }
+        if !str_eq(old.kind, cur.kind) {
+            codes.push("E2084")
+            types.push(old.symbol)
+            members.push("")
+            messages.push("public type kind changed")
+        }
+        for om in old_items.as_slice() {
+            if !ws_api_is_member_kind(om.kind) { continue }
+            if !str_eq(om.owner, old.symbol) && !str_eq(om.owner, old.name) { continue }
+            if !ws_api_has_member(new_items.as_slice(), cur.symbol, cur.name, om.name) {
+                codes.push("E2084")
+                types.push(old.symbol)
+                members.push(om.name)
+                messages.push("public " + old.kind + " member removed")
+            }
+        }
+        if str_eq(cur.openness, "sealed") {
+            for nm in new_items.as_slice() {
+                if !ws_api_is_member_kind(nm.kind) { continue }
+                if !str_eq(nm.owner, cur.symbol) && !str_eq(nm.owner, cur.name) { continue }
+                if !ws_api_has_member(old_items.as_slice(), old.symbol, old.name, nm.name) {
+                    codes.push("E2084")
+                    types.push(cur.symbol)
+                    members.push(nm.name)
+                    messages.push("sealed public " + cur.kind + " gained a member")
+                }
+            }
+        }
+    }
+
+    let compatible = codes.len() == 0
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_i64("schema_version", 1)
+    b.field_str("command", "api-diff")
+    b.field_bool("compatible", compatible)
+    b.field_i64("old_public_types", old_type_count)
+    b.field_i64("new_public_types", new_type_count)
+    b.begin_field_array("findings")
+    let mut fi: i64 = 0
+    while fi < codes.len() {
+        b.begin_object()
+        b.field_str("code", codes.as_slice()[fi])
+        b.field_str("type", types.as_slice()[fi])
+        b.field_str("member", members.as_slice()[fi])
+        b.field_str("message", messages.as_slice()[fi])
+        b.end_object()
+        fi += 1
+    }
+    b.end_array()
+    b.end_object()
+    let status = if compatible { DRIVER_SUCCESS } else { DRIVER_FAILURE }
+    return driver_write(b.finish() + "\n", out, status)
+}
+
 // ── Workspace Overlay Index Codec (`target/.kova/workspace_query.index`) ──────
 
 pub struct WsIndexHandle {

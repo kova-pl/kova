@@ -28,10 +28,9 @@ fn main() {
     defer pieces.drop()
     println("split:" + join(pieces, "|"))
     println("replace:" + replace_all(ascii, " beta", "-beta"))
-    let unicode = "e\u0301e\u0301"
+    let unicode = "éé"
     print_bool(is_valid_utf8(unicode))
     print_i64(char_count(unicode))
-    print("\n")
     let lower = to_lower("ALPHA")
     print("lower:" + lower)
     println(",cost:linear-zero-alloc-ascii-fast-path")

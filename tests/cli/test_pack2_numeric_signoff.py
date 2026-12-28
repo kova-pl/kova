@@ -57,9 +57,9 @@ fn main() {
     }
     print_i64(-7 / 2)
     print_i64(-7 % 2)
-    let nan = parse_f64("NaN") ?? { 0.0 }
-    let inf = parse_f64("Inf") ?? { 0.0 }
-    let neg_zero = parse_f64("-0.0") ?? { 0.0 }
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let neg_zero = -0.0
     print_i64(total_cmp_f64(nan, nan))
     print_i64(total_cmp_f64(inf, 1.0))
     print_i64(total_cmp_f64(neg_zero, 0.0))
@@ -89,6 +89,9 @@ class NumericSignoffTests(Pack2TestCase):
             0,
             42,
             -3,
+            -1,
+            0,
+            1,
             -1,
         ]
         self.assertEqual(values, expected)

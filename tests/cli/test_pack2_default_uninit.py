@@ -10,6 +10,7 @@ from _pack2_harness import Pack2TestCase, assert_seed_compat, load_baseline
 PROBE = r"""package pack2_uninit
 
 import std.mem.maybe_uninit.{assume_init, init, uninit, write}
+import std.validate.{val_i64_str}
 
 struct Pair {
     pub first: i64,
@@ -27,16 +28,13 @@ fn fill(mut value: Pair, index: i64) {
 
 fn main() {
     let pair = Pair { first: 7, second: 11 }
-    print("explicit:")
-    print_i64(pair.first)
-    print(":")
-    print_i64(pair.second)
+    print("explicit:" + val_i64_str(pair.first) + ":" + val_i64_str(pair.second))
     let mut reusable = Reusable { slot: Pair { first: 0, second: 0 } }
     print(" reuse:")
     let mut i: i64 = 0
     while i < 4 {
         fill(mut reusable.slot, i)
-        print_i64(reusable.slot.first)
+        print(val_i64_str(reusable.slot.first))
         if i < 3 { print(":") }
         i += 1
     }
