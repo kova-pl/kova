@@ -91,7 +91,7 @@ class OpennessPatternTests(Pack2TestCase):
         document = report.json()
         self.assertEqual(document["compatible"], False)
         codes = [finding["code"] for finding in document["findings"]]
-        self.assertIn("E2084", codes)
+        self.assertIn("API_DIFF_OPENNESS_BREAK", codes)
         self.assertEqual(document["findings"][0]["message"], "public type narrowed to sealed")
 
     def test_open_match_without_wildcard_has_structured_hint(self) -> None:
