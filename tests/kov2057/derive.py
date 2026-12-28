@@ -133,3 +133,11 @@ struct Outer[T: Copy] { inner: Inner[T] }
 """
 accept(conditional)
 reject(conditional.replace("Outer[T: Copy]", "Outer[T]"), detail="Inner")
+
+# Expanding Eq must supply the standard parent even with a local namesake.
+accept("""import std.cmp.{Eq}
+import std.cmp.PartialEq as StdPartialEq
+trait PartialEq {}
+fn needs_parent[T: StdPartialEq](x: T) {}
+fn forwards[T: Eq](x: T) { needs_parent(x) }
+""")
