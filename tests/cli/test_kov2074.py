@@ -41,7 +41,7 @@ class Project(unittest.TestCase):
         self.source = self.root / "src/main.kova"
         self.source.write_text(MAIN)
 
-    def invoke(self, *args, status=0, cold=False, hints=True):
+    def invoke(self, *args, status=0, cold=False, hints=True, redact=False):
         result = subprocess.run(
             [BIN, *args], cwd=self.root, text=True, capture_output=True, timeout=120,
             env=dict(os.environ, KOVA_NO_CACHE="1" if cold else "0",
@@ -49,6 +49,8 @@ class Project(unittest.TestCase):
         )
         self.assertEqual(result.returncode, status, result.stderr + result.stdout)
         self.assertNotIn("634192", result.stdout + result.stderr)
+        if redact:
+            self.assertNotIn("hidden", result.stdout + result.stderr)
         return result.stdout
 
     def query(self, name, **opts):
@@ -152,6 +154,17 @@ class Imported(Project):
                          [d["definition"] for d in expected])
         self.assertEqual([d["definition"]["location"]["line"] for d in actual
                           if d["reason"] == "missing_field"], [3, 5])
+
+    def test_implicit_private_spread_is_redacted(self):
+        self.source.write_text("""package app.main
+import domain.{Item}
+fn probe() { let _ = Item { z: 4, ..Item.new(1) } }
+""")
+        error, = self.check(redact=True)
+        self.assertEqual(error["reason"], "inaccessible_field")
+        self.invoke("check", self.source, status=1, redact=True)
+        rejection, = self.query("probe", redact=True)["construction_rejections"]
+        self.assertEqual(rejection["operation"], "spread")
 
     def test_visibility_and_order(self):
         row = self.query("Item")

@@ -391,7 +391,7 @@ CROSS_PKG_CASES = {
         'let inv = Invoice { total: 60 }',
         1,
         'E0202',
-        'missing field discount',
+        'missing private field',
     ),
     'private_explicit_init': (
         'let inv = Invoice { total: 60, discount: 4 }',
@@ -409,7 +409,7 @@ CROSS_PKG_CASES = {
         'let base = make_invoice(50)\n    let inv = Invoice { total: 60, ..base }',
         1,
         'E0212',
-        'private field `discount`',
+        'with a private field',
     ),
     'private_default_explicit_init': (
         'let d = WithDefault { open_val: 1, hidden_flag: 9 }',
