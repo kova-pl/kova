@@ -71,6 +71,17 @@ def test_query():
     assert owners and not any(r["subject"] in ("take", "moved", "moved_mut", "Vec.push") for r in owners)
 
 
+def test_suppression(root):
+    path = root / "allowed.kova"
+    path.write_text(SOURCE.read_text().replace(
+        "fn repeated(", '@allow(W1207, reason: "deliberate snapshot")\nfn repeated('))
+    rows = query(source=path)["sites"]
+    assert [(r["site"], r["suppressed"], r.get("code")) for r in rows if r["large"]] == [
+        ("binding", True, None), ("binding", True, None), ("argument", False, "W1207")]
+    report = json.loads(invoke("lint", path, "--perf-hints", "--no-baseline", "--format=json"))
+    assert len([w for w in report["warnings"] if w["code"] == "W1207"]) == 1
+
+
 def test_policy(root):
     original = SOURCE.read_bytes()
     reference = None
@@ -109,7 +120,7 @@ def test_backend(root):
         path = root / ("folded%d.ll" % level)
         invoke("build", SOURCE, "--backend=llvm", "--opt=" + str(level), "--emit-llvm", "-o", path)
         ir = path.read_text()
-        match = re.search(r"^define .*?@kova_fn_kov2144_copy_cost__folded\(ptr[^\n]*\{\n(.*?)^\}",
+        match = re.search(r"^define [^\n]*@kova_fn_kov2144_copy_cost__folded\(ptr[^\n]*\{\n(.*?)^\}",
                           ir, re.M | re.S)
         assert match, "expected pass-by-address parameter"
         bodies.append(match.group(1))
@@ -120,5 +131,6 @@ def test_backend(root):
 if __name__ == "__main__":
     test_query()
     with tempfile.TemporaryDirectory() as tmp:
+        test_suppression(Path(tmp))
         test_backend(Path(tmp))
         test_policy(Path(tmp))
