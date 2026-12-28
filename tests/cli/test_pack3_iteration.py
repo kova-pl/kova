@@ -36,9 +36,9 @@ class IterationContractTests(Pack3TestCase):
 
     def test_nominal_struct_is_unclassified(self):
         path = self.harness.write("main.kova", SOURCE)
-        report = self.harness.run_json(["inspect-iteration", path, "--ty=Cursor", "--json"])
-        self.assertEqual(report["contract_kind"], "")
-        self.assertFalse(report["stateful_closure_safe"])
+        result = self.harness.run(["inspect-iteration", path, "--ty=Cursor", "--json"], check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cursor", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
