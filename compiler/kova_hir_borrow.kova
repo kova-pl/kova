@@ -5150,8 +5150,8 @@ fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id
 }
 
 fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
-                           borrowed: bool, allow_moves: bool, owner: LocalId) -> void {
-    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+                           borrowed: bool, allow_moves: bool, owner: LocalId) -> bool {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
     let p = hir.pats.index_get(hir_i64(pat_id))
     if p.kind == HIR_PAT_BIND {
         if p.local_id != HIR_NONE {
@@ -5168,39 +5168,29 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
                 pm.data1 = if read_only { HIR_PAT_BIND_BORROWED } else { 0 }
                 let mut pats = hir.pats
                 pats.index_set(hir_i64(pat_id), pm)
+                return !read_only
             }
         }
-        return
+        return false
     }
-    if p.kind == HIR_PAT_VARIANT {
-        let sub_len = builtin.to[i64](p.flags)
-        let mut si: i64 = 0
-        while si < sub_len {
-            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(hir_i64(p.data1) + si), borrowed, allow_moves, owner)
-            si += 1
-        }
-        return
+    let variant = p.kind == HIR_PAT_VARIANT
+    let fields = p.kind == HIR_PAT_STRUCT
+    if !variant && !fields && p.kind != HIR_PAT_TUPLE && p.kind != HIR_PAT_SLICE && p.kind != HIR_PAT_OR {
+        return false
     }
-    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE || p.kind == HIR_PAT_OR {
-        let start = hir_i64(p.data0)
-        let len = hir_i64(p.data1)
-        let mut i: i64 = 0
-        while i < len {
-            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(start + i), borrowed, allow_moves, owner)
-            i += 1
-        }
-        return
+    let start = if variant { hir_i64(p.data1) } else { hir_i64(p.data0) }
+    let count = if variant || fields { builtin.to[i64](p.flags) } else { hir_i64(p.data1) }
+    let mut transfers = false
+    for i in 0..count {
+        let at = if fields { start + i * 2 + 1 } else { start + i }
+        let child = hir.extra_u32.index_get(at)
+        if mark_match_pat_bindings(hir, bs, child, borrowed, allow_moves, owner) { transfers = true }
     }
-    if p.kind == HIR_PAT_STRUCT {
-        let pstart = hir_i64(p.data0)
-        let pair_cnt = builtin.to[i64](p.flags)
-        let mut fi: i64 = 0
-        while fi < pair_cnt {
-            mark_match_pat_bindings(hir, bs, hir.extra_u32.index_get(pstart + fi * 2 + 1), borrowed, allow_moves, owner)
-            fi += 1
-        }
-        return
+    if transfers && (fields || (variant && hir.pool.type_row(p.type_id).kind == HIR_TY_ENUM)) &&
+        hir_type_has_explicit_drop(hir, p.type_id) {
+        hir.diags.error("E0713", p.span, "cannot partially move a value with an explicit Drop implementation")
     }
+    return transfers
 }
 
 fn bs_is_closure_captured(bs: BorrowState, lid: LocalId) -> bool {
@@ -6476,7 +6466,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if move_on_success {
                 bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
             }
-            mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee, false, HIR_NONE)
+            let _ = mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee, false, HIR_NONE)
             bs_record_pat_bindings_from_expr(hir, bs, e.data3, e.data0, 0)
         }
         if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len() {
@@ -6525,6 +6515,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), hir.exprs.index_get(hir_i64(e.data0)).type_id)
         if is_borrowed_root && has_exp_move && scrut_unique {
             hir.diags.error("E0713", e.span, "cannot move out of borrowed match scrutinee")
+            return bs
         }
         let match_owns_scrutinee = !is_place || (!is_borrowed_root && has_exp_move)
         if match_owns_scrutinee && scrut_unique {
@@ -6562,7 +6553,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs_record_pat_bindings_from_expr(hir, bs, pat_id, e.data0, 0)
                 if guard_e != HIR_NONE {
                     // A failed guard must leave the payload available for later arms.
-                    mark_match_pat_bindings(hir, bs, pat_id, true, false, HIR_NONE)
+                    let _ = mark_match_pat_bindings(hir, bs, pat_id, true, false, HIR_NONE)
                     let guard_entry = clone_own_states(bs.own_states)
                     defer guard_entry.destroy()
                     bs.guard_depth += 1
@@ -6576,21 +6567,13 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     bs.add_cfg_edge(bs.cur_cfg_block, next)
                     dispatch = next
                 }
-                let partial_drop = pat_id != HIR_NONE &&
-                    hir.pats.index_get(hir_i64(pat_id)).kind == HIR_PAT_STRUCT &&
-                    (pat_moves || match_owns_scrutinee) && hir_type_has_explicit_drop(hir, hir.exprs.index_get(hir_i64(e.data0)).type_id) &&
-                    pat_has_explicit_move_unique_bind(hir, bs, pat_id)
-                if partial_drop {
-                    hir.diags.error("E0713", hir.pats.index_get(hir_i64(pat_id)).span,
-                        "cannot partially move a value with an explicit Drop implementation")
-                }
-                let arm_moves = pat_moves && !is_borrowed_root && !partial_drop
+                let arm_moves = pat_moves && !is_borrowed_root
                 if arm_moves && bs.guard_depth > 0 {
                     guard_effect_error(hir, hir.pats.index_get(hir_i64(pat_id)).span)
                 } else if arm_moves {
                     bs = commit_match_moves(hir, bs, e.data0, pat_id)
                 }
-                mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee, pat_moves,
+                let _ = mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee, pat_moves,
                     peel_place_root_local(hir, e.data0))
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
                 if !bs.diverged && !match_guard_is_false(hir, guard_e) {
@@ -7345,7 +7328,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     if move_on_success {
                         bs = borrow_check_expr_mode(hir, bs, st.data0, true, HIR_EFLAG_ARM_MOVE)
                     }
-                    mark_match_pat_bindings(hir, bs, st.data2, !let_owns_scrutinee, false, HIR_NONE)
+                    let _ = mark_match_pat_bindings(hir, bs, st.data2, !let_owns_scrutinee, false, HIR_NONE)
                 }
                 bs = bs_bind_pat_locals_from_expr(hir, bs, st.data2, st.data0)
                 bs_record_pat_bindings_from_expr(hir, bs, st.data2, st.data0, 0)

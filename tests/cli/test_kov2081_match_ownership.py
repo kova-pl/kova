@@ -115,3 +115,18 @@ fn probe(move p: Option[Item]) -> i64 {
     return match p { Some(y) => y.id, None => 0 }
 }
 """)
+
+    def test_nested_drop_contract(self):
+        template = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+struct Pair { a: Item, b: Item }
+impl Drop for Pair { fn drop(move self) {} }
+fn probe(move p: Option[Pair]) -> i64 {
+    return match SOURCE { Some(Pair { a: BIND, .. }) => x.id, _ => 0 }
+}
+"""
+        self.check(template.replace("SOURCE", "p").replace("BIND", "x"))
+        self.check(template.replace("SOURCE", "p").replace("BIND", "move x"), "E0713")
+        self.check(template.replace("SOURCE", "move p").replace("BIND", "x"), "E0713")
