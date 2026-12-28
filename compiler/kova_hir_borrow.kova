@@ -7092,14 +7092,23 @@ fn bs_record_pat_bindings_from_expr(hir: TypedHir, bs: BorrowState, pat_id: PatI
 fn emit_local_exit(hir: TypedHir, bs: BorrowState, lid: LocalId, span: AstSpan, is_err: bool) -> void {
     let loc = hir.locals.index_get(hir_i64(lid))
     let st = bs.get_own(lid)
-    if is_once_fn_local(hir, lid) {
-        if st == OWN_ALIVE || st == OWN_MAYBE_MOVED {
-            hir.diags.error("E0942", loc.span,
-                "`once fn` closure `" + hir.pool.sym_text(loc.name_sym) +
-                "` dropped without being invoked")
+    if st != OWN_ALIVE && st != OWN_MAYBE_MOVED { return }
+    // Invocation is affine. Only an explicit linear obligation prevents
+    // implicit destruction, including when carried by an owned capture.
+    let once = is_once_fn_local(hir, lid)
+    if loc.is_unique && (hir.pool.type_row(loc.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
+        hir.diags.error("E0709", loc.span, "unconsumed linear resource `" + hir.pool.sym_text(loc.name_sym) + "`")
+    }
+    if once && loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
+        let cl = hir.closures.index_get(hir_i64(loc.closure_id))
+        for i in 0..hir_i64(cl.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(cl.capture_start) + i)
+            if cap.by_move && (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
+                hir.diags.error("E0709", loc.span, "unconsumed linear capture `" + hir.pool.sym_text(cap.name_sym) + "`")
+            }
         }
     }
-    if loc.is_unique && (st == OWN_ALIVE || st == OWN_MAYBE_MOVED) {
+    if loc.is_unique || once {
         hir.drops.push(HirDropSite {
             body_id: bs.body_id,
             local_id: lid,
@@ -7913,7 +7922,7 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
 
         bs = borrow_check_block(hir, bs, body.root_block)
 
-        // Check parameter linearity (`once fn` params dropped without invocation) & param `@unique` drops
+        // Record live parameter drops
         // only on non-diverging fallthrough; explicit `return` already ran `emit_scope_drops_from`.
         if !bs.diverged {
             emit_block_drops(hir, bs, param_locals, f.span)

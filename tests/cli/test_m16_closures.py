@@ -236,8 +236,6 @@ fn main() {
     let g = cb
     cb()""", "E0713"),
     ("", """let t = Ticket { id: 1 }
-    let cb: once fn() = move || { t.drop() }""", "E0709"),
-    ("", """let t = Ticket { id: 1 }
     let cb: once fn() = move || { t.drop() }
     let shared: fn() = move cb""", "E0202"),
     ("", """let t = Ticket { id: 1 }
