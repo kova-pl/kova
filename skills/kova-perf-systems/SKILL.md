@@ -29,23 +29,19 @@ kova test --sanitize=mem <file|package>
 
 When a tight numeric, parsing, or hashing loop lags C/Rust, apply these four levers in order:
 
-### Piece 1: Arithmetic (`wrapping_*` + `@fast_math`)
-Kova checks integer overflow by default; overflow trap branches inside loops prevent LLVM from auto-vectorizing.
-- Use `.wrapping_add`, `.wrapping_sub`, and `.wrapping_mul` for counters, hash mixers, and modular accumulators.
-- Mark pure floating-point kernel functions with `@fast_math` when IEEE strict NaN/reassociation semantics are not required, enabling FMA contraction and SIMD reduction.
+### Piece 1: Arithmetic (`wrapping_*` and explicit reductions)
+Kova checks integer overflow by default; overflow trap branches inside loops can prevent LLVM from auto-vectorizing.
+- Use `.wrapping_add`, `.wrapping_sub`, and `.wrapping_mul` for counters, hash mixers, and modular accumulators when modular arithmetic is intended.
+- For equal-length `[]f64` dot products, opt in to `std.math.fast.dot`. It uses four grouped accumulators with separately rounded multiplication and addition; its result can differ from a sequential reduction. Mismatched lengths trap.
+- Ordinary floating-point expressions remain strict. Use explicit SIMD or FMA operations only when their numerical behavior is appropriate for the application.
 
 ```kova
-@hot
-@fast_math
+import std.math.fast.{dot}
+
 @no_alloc
 @no_suspend
-pub fn dot_f64(a: []f64, b: []f64) -> f64 {
-    let n = if a.len() < b.len() { a.len() } else { b.len() }
-    let mut acc: f64 = 0.0
-    for i in 0..n {
-        acc = acc + a[i] * b[i]
-    }
-    return acc
+pub fn energy(xs: []f64) -> f64 {
+    return dot(xs, xs)
 }
 ```
 
@@ -124,7 +120,7 @@ pub fn dot_f32x8(a: []f32, b: []f32) -> f32 {
 | --- | --- | --- |
 | Overflow panic calls / trap branches in loop body | Checked `+`, `-`, `*` on indices or accumulators | Switch hot-loop integer ops to `.wrapping_add` / `.wrapping_sub` / `.wrapping_mul` |
 | `memset` / zeroing loop in function prologue | Large zero-initialized local array | Use `uninit_array` + `WriteBuf.uninit` or `slice_assume_init_mut` |
-| Scalar FP instructions instead of vector FMA | Strict IEEE FP semantics or generic target CPU | Add `@fast_math`, use `std.simd` (`fma_f32x8`/`fma_f64x4`), build/bench with `--cpu native` or `@multiversion` |
+| Scalar FP instructions instead of vector FMA | Strict IEEE FP semantics or generic target CPU | Use an explicit grouped kernel when its rounding contract fits, or use `std.simd` (`fma_f32x8`/`fma_f64x4`) when fused arithmetic is intended; benchmark with `--cpu native` or `@multiversion` |
 | Unexpected native heap allocs in `--track-alloc=native` | Per-element `Bytes`/temp `Vec` or growing container | Preallocate (`with_capacity`/`reserve`), use `SmallVec`, `Le64`, or `ScopeArena.scoped` |
 | High branch-miss rate in `--pmu` | Cold error path interleaved in hot loop | Outline with `@cold` + `if @unlikely(...)`, or branchless bit ops (`std.bits`) |
 | Cross-core cache-line bouncing in `std.par` | Adjacent mutable counters sharing a cache line | Wrap per-worker slots in `std.sync.cache_padded.CachePadded[T]` |

@@ -1,13 +1,10 @@
+import std.cmp.{Eq, PartialEq}
+import std.hash.{Hash, Hasher}
 import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes, BytesErr}
-import std.collections.{HashKey, HashMap, Vec}
-import std.fmt.{fmt_i64}
-import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpServer}
-import eco_streams.{payload, require, test_tcp, test_tls}
+import std.collections.{HashMap, Vec}
+import eco_streams.{payload, require, test_http, test_tcp, test_tls}
 import std.net.{NetErr, UdpSocket, dns_resolve, dns_resolve_all}
-import std.time.{Deadline}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
-import std.text.{starts_with}
 
 struct Order {
     id: i64,
@@ -18,12 +15,16 @@ pub struct CollisionKey {
     value: i64,
 }
 
-impl HashKey for CollisionKey {
-    @no_suspend
-    pub fn hash(self) -> i64 { return 7 }
-    @no_suspend
-    pub fn equal(self, other: CollisionKey) -> bool { return self.value == other.value }
+impl Hash for CollisionKey {
+    pub fn hash_into[H: Hasher](self, mut state: H) -> void { state.write_u64((7) as u64) }
 }
+
+impl PartialEq for CollisionKey {
+    @no_suspend
+    pub fn eq(self, other: CollisionKey) -> bool { return self.value == other.value }
+}
+
+impl Eq for CollisionKey {}
 
 fn fixture_body(text: String) -> Bytes {
     return Bytes.from_str(text) catch {
@@ -37,10 +38,7 @@ fn test_bytes() -> Result[void, BytesErr] {
     defer data.drop()
     assert_eq(data.len(), 8)
     require(data.capacity() >= 8 && data.at(0) == Some(0.truncate[u8]()), "binary byte buffer")
-    match data.to_str() {
-        Ok(_) => { require(false, "accepted embedded NUL") },
-        Err(err) => { require(err == BytesErr.InvalidText, "wrong embedded NUL error") },
-    }
+    require(data.to_str()? == "\0\x01\0KEEL\0", "preserve embedded NUL bytes")
 
     let mut text = data.slice_copy(3, 7)?
     defer text.drop()
@@ -151,33 +149,6 @@ fn test_udp_and_dns() -> Result[void, NetErr] {
     let received = receiver.recv_from(ByteSize.b(8))?
     defer received.drop()
     require(received.eq(bytes.as_slice()), "UDP payload")
-    return Ok(void)
-}
-
-fn reply_http(server: HttpServer, expected_host: String) -> Result[void, HttpErr] {
-    let conn = server.accept_conn()?
-    defer conn.close()
-    let Some(request) = (conn.next_request()?) else { return Err(HttpErr.Incomplete) }
-    require(starts_with(request.headers, "Host: " + expected_host + "\r\n"), "HTTP Host authority")
-    return conn.respond(HttpResponse.ok(request.path), false)
-}
-
-fn test_http(bind_host: String, connect_host: String, authority_host: String) -> Result[void, HttpErr] {
-    let mut server = HttpServer.bind(bind_host, 0)?
-    defer server.close()
-    let client = HttpClientConn.connect(connect_host, server.port())?
-    defer client.close()
-    let expected_host = authority_host + ":" + fmt_i64(builtin.to[i64](server.port()))
-    let manager = TaskMgr.isolated(1, 2)
-    defer manager.destroy()
-    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 8000000000))
-    defer scope.destroy()
-    scope.spawn(move || {
-        reply_http(server, expected_host) catch { require(false, "HTTP server exchange") }
-    }) catch { require(false, "spawn HTTP server") }
-    let response = client.get("/public")?
-    require(response.status == 200 && (response.body_text() catch { "" }) == "/public", "HTTP client response")
-    assert_msg(scope.join().is_ok(), "join scope")
     return Ok(void)
 }
 

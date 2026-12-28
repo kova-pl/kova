@@ -585,6 +585,30 @@ pub fn syn_pos_after(src: String, len: i64, start: i64, end: i64, line: i64, col
     return SynLexPos { line: cur_line, col: cur_col }
 }
 
+pub fn syn_escape_hex(byte: i64) -> bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
+}
+
+pub fn syn_valid_string_escape(src: String, end: i64, offset: i64, escape: i64) -> bool {
+    return syn_char_escape(escape) >= 0 || (escape == 120 && offset + 3 < end && syn_escape_hex(syn_scan_at(src, end, offset + 2)) && syn_escape_hex(syn_scan_at(src, end, offset + 3)))
+}
+
+pub fn syn_check_string_escapes(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, end: i64, line: i64, col: i64) {
+    let mut offset = start + 1
+    while offset < end {
+        if syn_scan_at(src, end, offset) == 92 {
+            let escape = syn_scan_at(src, end, offset + 1)
+            if !syn_valid_string_escape(src, end, offset, escape) {
+                let pos = syn_pos_after(src, len, start, offset, line, col)
+                stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(pos.line) + ":" + i64_text(pos.col), pos.line, pos.col, offset, 2)
+                return
+            }
+            offset += 1
+        }
+        offset += 1
+    }
+}
+
 pub fn syn_quoted_end(src: String, len: i64, start: i64) -> i64 {
     let mut i = start + 1
     while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
@@ -891,6 +915,9 @@ fn syn_lex_template_step(
                 scan_work: scan_work,
             }
         } else if byte == BYTE_BACKSLASH && next >= 0 && !syn_is_newline(next) {
+            if !syn_valid_string_escape(src, len, i, next) {
+                stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(cur_line) + ":" + i64_text(cur_col), cur_line, cur_col, i, 2)
+            }
             buf_push_byte(part, byte)
             buf_push_byte(part, next)
             i += 2
@@ -1013,6 +1040,7 @@ fn syn_lex_token_step(
                 let stop = -end
                 return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }
             }
+            syn_check_string_escapes(stream, file_id, src, len, start, end, line, col)
             stream.push_with_len(TOK_STR, str_slice(src, start + 3, end), line, col, start, end + 3 - start)
             let stop = end + 3
             let pos = syn_pos_after(src, len, start, stop, line, col)
@@ -1024,6 +1052,7 @@ fn syn_lex_token_step(
             let stop = -end
             return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }
         }
+        syn_check_string_escapes(stream, file_id, src, len, start, end, line, col)
         stream.push_with_len(TOK_STR, str_slice(src, start + 1, end), line, col, start, end + 1 - start)
         let stop = end + 1
         return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }

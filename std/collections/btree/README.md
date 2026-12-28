@@ -8,89 +8,106 @@ collapse preserve ordered traversal and uniform leaf depth.
 ## Import
 
 ```kova
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
 import std.collections.btree.{BTreeMap, BTreeSet}
 ```
 
-Keys implement `BTreeKey.compare`:
+Keys implement the canonical total-order trait `std.cmp.Ord` (`Eq + PartialOrd`)
+with `@no_suspend` non-consuming comparisons returning `std.cmp.Ordering`:
 
 ```kova
-pub trait BTreeKey {
+pub trait Ord: Eq + PartialOrd {
     @no_suspend
-    fn compare(self, other: Self) -> i64
+    fn cmp(self, other: Self) -> Ordering
 }
 ```
 
-Implementations return a negative number, zero, or a positive number for
-less-than, equal, and greater-than respectively. The package provides
-implementations for `i64`, `i32`, `u32`, `u64`, `usize`, `isize`, `bool`, and
-`String`.
+`std.cmp` provides implementations for `i8`, `i16`, `i32`, `i64`, `i128`,
+`isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `bool`, `char`, and
+`String`. `std.collections` provides `Ord` for `ByteKey`, `PairKey[A, B]`, and
+effect-checked `StableKey[T]` (via `StableOrdKey.stable_cmp`).
+
+Types that implement only `PartialOrd` (such as `f32` and `f64`, where `NaN`
+breaks totality and reflexivity) are rejected at compile time.
 
 ## BTreeMap
 
 Core operations:
 
-- `insert(key, value) -> Option[V]` returns the previous value.
-- `get(key) -> Option[V]`, `contains(key)`, `index_get(key)`.
+- `insert(move key, move value) -> Option[V]` returns the previous value. On
+  duplicate-key replacement, the originally stored key stays in the tree and
+  the incoming duplicate key is dropped.
+- `upsert(move key, move value) -> Option[UpsertReplaced[K, V]]` returns both
+  the unadopted incoming key and the replaced value on duplicate keys.
+- `replace(move key, move value)` replaces an existing entry or returns the
+  unconsumed key and value in `ReplaceRejected`.
+- `get(key) -> Option[[]V]`, `get_mut(key) -> Option[[]mut V]`,
+  `contains(key)`, `index_get(key)`.
 - `remove(key) -> Option[V]`, `remove_entry(key) -> Option[BTreeEntryView[K, V]]`.
 - `len`, `is_empty`, `clear`.
 - `first_key`, `last_key`, `min`, `max`.
-- `first_ge`, `first_gt`, `last_le`, `last_lt`.
-- `range(start, end)` is half-open; `range_inclusive(start, end)` is closed.
-- `entries`, `keys`, and `values` return ascending snapshots.
+- `first_ge` / `lower_bound`, `first_gt` / `upper_bound`, `last_le`, `last_lt`.
+- `range(start, end)` is half-open `[start, end)`; `range_inclusive(start, end)`
+  is closed `[start, end]`. Both prune subtrees outside the requested bounds in
+  `O(log n + k)` comparisons.
+- `entries`, `rev_entries`, `keys`, `rev_keys`, and `values` return ordered
+  snapshots (ascending or descending).
 - `iter_get(index)` selects an entry by its zero-based ascending rank.
 - `validate` checks key ordering, separator bounds, node occupancy, child
-  counts, subtree lengths, and uniform leaf depth.
+  counts, subtree lengths, and uniform leaf depth without copying keys.
+- `btree_get_bytes(mut tree, bytes)` probes a `BTreeMap[String, V]` with
+  borrowed UTF-8 bytes (`ByteKey`) in `O(log n)` with zero allocations.
 
-Lookup and rank selection take O(log n). Destroy snapshot vectors after their
-last use. Each native `for entry in map` loop uses an independent,
-allocation-free cursor and checks the shared version before fetching the next
-entry. Inserting a new key, removing an existing key, or clearing a nonempty
-map invalidates active cursors, including cursors on aliases. Replacing a
-value preserves active cursors. For manual traversal, call `next()` on a
-mutable copy of the map. Use `len()` for the entry count.
+## Projection Invalidation and Key Immutability (R20)
 
-## Ownership
+- `get_mut(key)` returns `Option[[]mut V]`, granting exclusive mutable access
+  to the value only. Stored keys are never exposed mutably, so in-place value
+  mutation cannot alter key ordering.
+- Borrowed value projections (`[]V`, `[]mut V`) remain valid only until the
+  next structural mutation (`insert`, `remove`, `clear`, `drop` — including
+  operations that trigger node splits, sibling borrows, or merges) and must not
+  be retained across structural updates.
+- Explicit cursors (`next()`) check `state.version` on every step. Inserting a
+  new key, removing an existing key, or clearing a non-empty map (including all
+  splits and merges) increments the version and invalidates active cursors.
+  Replacing an existing value preserves the version.
 
-Stored keys and values are ordinary Kova value copies. A map copy shares the
-node and state vectors with every other copy. Mutations through one copy
-are visible through the others, so callers must serialize use.
+## Ownership and Non-Copy Keys/Values (R25)
 
-Call exactly one of these after the last use of every map copy:
+`BTreeMap[K, V]` and `BTreeSet[T]` are `@unique` owning containers. Satisfying
+`Ord` does not grant `Copy` or `Clone`:
 
-- `dispose()` destroys structural storage without invoking cleanup callbacks.
-- `dispose_with(on_value)` runs a callback for every live value first.
-- `dispose_with_keyed(on_key, on_value)` cleans up both keys and values.
-- `dispose_keys_with(on_key)` cleans up keys only.
+- Keys move uniquely between node slots during splits, sibling borrows, merges,
+  and predecessor/successor rotations without allocating or cloning extra key
+  objects.
+- Values live exclusively in the internal `SlotMap[V]`; tree nodes store only
+  generation-checked `SlotKey` handles so rebalancing never copies `V`.
+- Non-Copy `@unique` keys and values are supported across `insert`, `upsert`,
+  `replace`, `insert_observed`, `get`, `get_mut`, `contains`, `remove`,
+  `remove_entry`, `clear`, `validate`, and automatic RAII `Drop`.
+- By-value snapshot projections (`entries`, `keys`, `values`, `range`, `first`,
+  `last`, etc.) are copy-only and reject `@unique` payloads at compile time
+  (`E0713`).
+- Even if a custom `Ord` implementation violates totality, antisymmetry, or
+  transitivity (for example, a cyclic order), structural operations maintain
+  node-slot bounds and 1-to-1 bijection with value slots without out-of-bounds
+  access, use-after-free, double-free, or infinite loops.
 
-`clear` retains recyclable node capacity. `clear_with`, `clear_with_keyed`, and
-`clear_keys_with` add explicit cleanup callbacks before clearing.
-
-The map's vectors use its creation allocator for all nodes, including nodes
-added during a split. `is_arena_backed()` reports whether that storage belongs
-to an arena. Keep the map and its aliases within that arena's lifetime.
-Stored keys and values must remain valid for as long as the map uses them.
-For evacuable maps, `arena.evacuate(map)` copies the structure and live entries
-to the destination scope. A split reserves space before changing the tree,
-so a caught allocation trap preserves the map.
+`clear_with`, `clear_with_keyed`, `clear_keys_with`, `destroy_with`,
+`destroy_with_keyed`, and `destroy_keys_with` run explicit cleanup callbacks in
+ascending key order for Copy handles when manual finalization is desired.
 
 ## BTreeSet
 
-`BTreeSet[T]` wraps `BTreeMap[T, bool]` and preserves the same ordered
-iteration, range, query, validation, and cleanup behavior. `insert` and
-`remove` return whether membership changed.
+`BTreeSet[T]` wraps `BTreeMap[T, bool]` and preserves the same `Ord`-based
+ordered iteration, range pruning, bulk set operations (`union`, `intersection`,
+`difference`), validation, and unique ownership semantics. `insert` returns
+whether membership changed; `insert_or_return` returns an unconsumed duplicate
+member as `Some(value)`.
 
 ## Tests
 
-Run `tests/dwu/043/run_tests.sh`. The runner resolves the compiler in this
-order:
-
-1. executable named by `KOVA`
-2. `$ROOT/build/kova`
-3. `kova` on `PATH`
-
-Fixtures cover a 6,000-operation differential model, split/merge/rebalance
-invariants, ordered queries and ranges, string keys, set behavior, ownership
-callbacks, allocator scope, evacuation, allocation failure, and iterator
-invalidation. The runner removes temporary compiler state on exit.
+Run `tests/dwu/043/run_tests.sh`, `tests/std_units/collections/btree_ord_migration_test.kova`,
+and `tests/kov2059/btree_ord_negative.py`.
 
 See `btree_contract.kova` for the reference-only Kova surface.

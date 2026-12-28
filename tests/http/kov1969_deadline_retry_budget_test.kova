@@ -1,0 +1,588 @@
+//! Regression and deterministic controllable-clock tests for KOV-1969
+//! (RFC 0043 R5 / R27: HTTP single-operation total Deadline & retry budget).
+
+package tests.http.kov1969_deadline_retry_budget_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.http.{
+    HttpClient,
+    HttpClientConn,
+    HttpClientPool,
+    HttpErr,
+    HttpLimits,
+    HttpMethod,
+    HttpOperationBudget,
+    HttpOutboundRequest,
+    HttpRequestPath,
+    HttpResponse,
+    HttpRetryDecision,
+    HttpTargetUrl,
+    HttpTimeouts,
+    PoolConfig,
+    PoolErr,
+    RetryPolicy,
+}
+import std.io.{Reactor, write_all}
+import std.net.{NetErr, TcpListener, TcpStream}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, scope, with_cancel_shield}
+import std.time.{Deadline, Duration, now_mono_ns}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+const MS: i64 = 1000000
+
+fn is_pool_timeout(move res: Result[HttpResponse, PoolErr]) -> bool {
+    return match move res {
+        Err(PoolErr.Http(error)) => error == HttpErr.Timeout,
+        _ => false,
+    }
+}
+
+fn is_pool_incomplete(move res: Result[HttpResponse, PoolErr]) -> bool {
+    return match move res {
+        Err(PoolErr.Http(error)) => error == HttpErr.Incomplete,
+        _ => false,
+    }
+}
+
+fn sleep_ms(ms: i64) -> void {
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    let _ = reactor.sleep(Duration.from_ms(ms)).is_ok()
+}
+
+struct VirtualClock {
+    now_ns: i64,
+    cancel_at_ns: i64,
+    has_cancel: bool,
+}
+
+impl VirtualClock {
+    fn new(start_ns: i64) -> VirtualClock {
+        return VirtualClock { now_ns: start_ns, cancel_at_ns: 0, has_cancel: false }
+    }
+
+    fn with_cancel_at(start_ns: i64, cancel_at_ns: i64) -> VirtualClock {
+        return VirtualClock { now_ns: start_ns, cancel_at_ns: cancel_at_ns, has_cancel: true }
+    }
+
+    fn is_canceled(self) -> bool {
+        return self.has_cancel && self.now_ns >= self.cancel_at_ns
+    }
+
+    fn advance_ns(mut self, delta_ns: i64) -> void {
+        self.now_ns += delta_ns
+    }
+}
+
+struct VirtualOutcome {
+    ok: bool,
+    err: HttpErr,
+    attempts: i64,
+    stages_started: i64,
+    final_now_ns: i64,
+}
+
+// Simulate one multi-phase HTTP attempt driven by `HttpOperationBudget`:
+// connect -> tls -> write -> read_chunk_1 -> read_chunk_2 -> read_chunk_3.
+fn run_virtual_phases(
+    mut clock: VirtualClock,
+    budget: HttpOperationBudget,
+    connect_ms: i64,
+    tls_ms: i64,
+    write_ms: i64,
+    chunk_ms: i64,
+    chunks: i64,
+) -> VirtualOutcome {
+    let mut started: i64 = 0
+
+    // Stage 1: pre-connect check
+    let _ = budget.check_at(clock.now_ns, clock.is_canceled()) catch error {
+        return VirtualOutcome { ok: false, err: error, attempts: 1, stages_started: started, final_now_ns: clock.now_ns }
+    }
+    started += 1
+    clock.advance_ns(connect_ms * MS)
+
+    // Stage 2: TLS handshake clamped to remaining total deadline
+    let _ = budget.tls_deadline_at(0, clock.now_ns, clock.is_canceled()) catch error {
+        return VirtualOutcome { ok: false, err: error, attempts: 1, stages_started: started, final_now_ns: clock.now_ns }
+    }
+    started += 1
+    clock.advance_ns(tls_ms * MS)
+
+    // Stage 3: request write bounded by effective remaining timeout
+    let _ = budget.effective_timeouts_at(clock.now_ns, clock.is_canceled()) catch error {
+        return VirtualOutcome { ok: false, err: error, attempts: 1, stages_started: started, final_now_ns: clock.now_ns }
+    }
+    started += 1
+    clock.advance_ns(write_ms * MS)
+
+    // Stage 4: slow-drip response body chunks (each chunk checks remaining total deadline!)
+    let mut c: i64 = 0
+    while c < chunks {
+        let eff = budget.effective_timeouts_at(clock.now_ns, clock.is_canceled()) catch error {
+            return VirtualOutcome { ok: false, err: error, attempts: 1, stages_started: started, final_now_ns: clock.now_ns }
+        }
+        started += 1
+        let step_ns = chunk_ms * MS
+        let rem_cap = builtin.try_to[i64](eff.idle_ns) ?? 0
+        if rem_cap > 0 && step_ns >= rem_cap {
+            clock.advance_ns(rem_cap)
+            let final_err = if clock.is_canceled() { HttpErr.Canceled } else { HttpErr.Timeout }
+            return VirtualOutcome { ok: false, err: final_err, attempts: 1, stages_started: started, final_now_ns: clock.now_ns }
+        }
+        clock.advance_ns(step_ns)
+        c += 1
+    }
+
+    let _ = budget.check_at(clock.now_ns, clock.is_canceled()) catch error {
+        return VirtualOutcome { ok: false, err: error, attempts: 1, stages_started: started, final_now_ns: clock.now_ns }
+    }
+    return VirtualOutcome { ok: true, err: HttpErr.Timeout, attempts: 1, stages_started: started, final_now_ns: clock.now_ns }
+}
+
+// Simulate a retry loop driven strictly by `HttpOperationBudget.plan_retry_at`.
+fn run_virtual_retry(
+    mut clock: VirtualClock,
+    method: HttpMethod,
+    budget: HttpOperationBudget,
+    attempt_cost_ms: i64,
+    fail_count: i64,
+    failure: HttpErr,
+) -> VirtualOutcome {
+    let mut retries: i64 = 0
+    let mut attempts: i64 = 0
+    while true {
+        let _ = budget.check_at(clock.now_ns, clock.is_canceled()) catch error {
+            return VirtualOutcome { ok: false, err: error, attempts: attempts, stages_started: attempts, final_now_ns: clock.now_ns }
+        }
+        attempts += 1
+        clock.advance_ns(attempt_cost_ms * MS)
+        if attempts > fail_count {
+            let _ = budget.check_at(clock.now_ns, clock.is_canceled()) catch error {
+                return VirtualOutcome { ok: false, err: error, attempts: attempts, stages_started: attempts, final_now_ns: clock.now_ns }
+            }
+            return VirtualOutcome { ok: true, err: HttpErr.Timeout, attempts: attempts, stages_started: attempts, final_now_ns: clock.now_ns }
+        }
+        match budget.plan_retry_at(method, retries, failure, clock.now_ns, clock.is_canceled()) {
+            HttpRetryDecision.RetryAfter(delay) => {
+                clock.advance_ns(delay.as_ns())
+                retries += 1
+            },
+            HttpRetryDecision.Stop(final_error) => {
+                return VirtualOutcome { ok: false, err: final_error, attempts: attempts, stages_started: attempts, final_now_ns: clock.now_ns }
+            },
+        }
+    }
+    return VirtualOutcome { ok: false, err: HttpErr.Timeout, attempts: attempts, stages_started: attempts, final_now_ns: clock.now_ns }
+}
+
+@test("controllable clock: total deadline expires across phases while per-phase timeout succeeds")
+fn test_clock_total_deadline_across_phases() -> void {
+    let start: i64 = 1000 * MS
+    let stage_50ms = HttpTimeouts { read_header_ns: 50000000, idle_ns: 50000000 }
+
+    // 1. Per-phase 50ms timeout with Deadline.none(): 40 + 30 + 20 + 3*25 = 165ms succeeds
+    //    because no individual phase reaches 50ms.
+    let phase_only = HttpOperationBudget.until(Deadline.none()).with_stage_timeouts(stage_50ms)
+    let mut c_phase = VirtualClock.new(start)
+    let r_phase = run_virtual_phases(mut c_phase, phase_only, 40, 30, 20, 25, 3)
+    assert(r_phase.ok)
+    assert_eq(r_phase.stages_started, 6)
+    assert_eq(r_phase.final_now_ns, start + 165 * MS)
+
+    // 2. Same stages with explicit 100ms total Deadline:
+    //    connect(40) + tls(30) + write(20) = 90ms -> only 10ms remains for chunk 1 (25ms),
+    //    so effective_timeouts_at clamps idle_ns to 10ms and expires at exact t=100ms!
+    let total_100ms = HttpOperationBudget.until(Deadline.at_ns(start + 100 * MS)).with_stage_timeouts(stage_50ms)
+    let eff_at_0 = total_100ms.effective_timeouts_at(start, false) catch { assert(false); return }
+    assert_eq(eff_at_0.read_header_ns, 50000000)
+    assert_eq(eff_at_0.idle_ns, 50000000)
+    let eff_at_70 = total_100ms.effective_timeouts_at(start + 70 * MS, false) catch { assert(false); return }
+    assert_eq(eff_at_70.read_header_ns, 30000000)
+    assert_eq(eff_at_70.idle_ns, 30000000)
+    let tls_dl = total_100ms.tls_deadline_at(start + 500 * MS, start + 40 * MS, false) catch { assert(false); return }
+    assert_eq(tls_dl, start + 100 * MS)
+
+    let mut c_total = VirtualClock.new(start)
+    let r_total = run_virtual_phases(mut c_total, total_100ms, 40, 30, 20, 25, 3)
+    assert(!r_total.ok)
+    assert(r_total.err == HttpErr.Timeout)
+    assert_eq(r_total.stages_started, 4)
+    assert_eq(r_total.final_now_ns, start + 100 * MS)
+
+    // 3. Already-expired total deadline skips connect completely (0 stages started).
+    let expired = HttpOperationBudget.until(Deadline.at_ns(start))
+    let mut c_exp = VirtualClock.new(start)
+    let r_exp = run_virtual_phases(mut c_exp, expired, 40, 30, 20, 25, 3)
+    assert(!r_exp.ok)
+    assert(r_exp.err == HttpErr.Timeout)
+    assert_eq(r_exp.stages_started, 0)
+}
+
+@test("controllable clock: parent cancellation stops before connect and during backoff")
+fn test_clock_parent_cancellation() -> void {
+    let start: i64 = 5000 * MS
+    let budget = HttpOperationBudget.until(Deadline.at_ns(start + 200 * MS))
+        .with_retry(RetryPolicy { max_retries: 3, initial_delay_ms: 20, max_delay_ms: 80 })
+
+    // 1. Parent already canceled at t=start -> skips connect (0 stages started).
+    let mut c0 = VirtualClock.with_cancel_at(start, start)
+    let r0 = run_virtual_phases(mut c0, budget, 10, 10, 10, 10, 1)
+    assert(!r0.ok)
+    assert(r0.err == HttpErr.Canceled)
+    assert_eq(r0.stages_started, 0)
+
+    // 2. Parent cancels between connect (40ms) and TLS (at t=start+35ms) -> stops before TLS.
+    let mut c1 = VirtualClock.with_cancel_at(start, start + 35 * MS)
+    let r1 = run_virtual_phases(mut c1, budget, 40, 30, 20, 25, 2)
+    assert(!r1.ok)
+    assert(r1.err == HttpErr.Canceled)
+    assert_eq(r1.stages_started, 1)
+
+    // 3. Parent cancels during retry loop before backoff -> stops with Canceled, no retry.
+    let mut c2 = VirtualClock.with_cancel_at(start, start + 15 * MS)
+    let r2 = run_virtual_retry(mut c2, HttpMethod.Get, budget, 20, 2, HttpErr.Incomplete)
+    assert(!r2.ok)
+    assert(r2.err == HttpErr.Canceled)
+    assert_eq(r2.attempts, 1)
+}
+
+@test("controllable clock: safe GET retries within remaining budget and stops when exhausted")
+fn test_clock_safe_get_retry_budget() -> void {
+    let start: i64 = 2000 * MS
+    let retry = RetryPolicy { max_retries: 3, initial_delay_ms: 20, max_delay_ms: 80 }
+
+    // 1. 2 transient failures + 3rd succeeds within 100ms total budget:
+    //    attempt 1 (15ms) -> backoff 20ms (t=35) -> attempt 2 (15ms, t=50) -> backoff 40ms (t=90) -> attempt 3 (5ms? here 15ms -> use 120ms budget)
+    let ok_budget = HttpOperationBudget.until(Deadline.at_ns(start + 120 * MS)).with_retry(retry)
+    let mut c_ok = VirtualClock.new(start)
+    let r_ok = run_virtual_retry(mut c_ok, HttpMethod.Get, ok_budget, 15, 2, HttpErr.Incomplete)
+    assert(r_ok.ok)
+    assert_eq(r_ok.attempts, 3)
+    assert_eq(r_ok.final_now_ns, start + 105 * MS)
+
+    // 2. Tighter 85ms total budget: after attempt 2 (t=50ms), 40ms backoff would reach 90ms >= 85ms,
+    //    so plan_retry_at refuses to sleep past deadline and stops at 2 attempts with Timeout!
+    let tight_budget = HttpOperationBudget.until(Deadline.at_ns(start + 85 * MS)).with_retry(retry)
+    let mut c_tight = VirtualClock.new(start)
+    let r_tight = run_virtual_retry(mut c_tight, HttpMethod.Get, tight_budget, 15, 3, HttpErr.Incomplete)
+    assert(!r_tight.ok)
+    assert(r_tight.err == HttpErr.Timeout)
+    assert_eq(r_tight.attempts, 2)
+    assert_eq(r_tight.final_now_ns, start + 50 * MS)
+
+    // 3. Abundant time budget, retry cap (max_retries=1) exhausted -> stops at 2 attempts with original error.
+    let cap_budget = HttpOperationBudget.until(Deadline.at_ns(start + 5000 * MS))
+        .with_retry(RetryPolicy { max_retries: 1, initial_delay_ms: 10, max_delay_ms: 20 })
+    let mut c_cap = VirtualClock.new(start)
+    let r_cap = run_virtual_retry(mut c_cap, HttpMethod.Get, cap_budget, 10, 5, HttpErr.Incomplete)
+    assert(!r_cap.ok)
+    assert(r_cap.err == HttpErr.Incomplete)
+    assert_eq(r_cap.attempts, 2)
+
+    // 4. Non-retryable protocol error (Malformed) on GET never retries.
+    let mut c_mal = VirtualClock.new(start)
+    let r_mal = run_virtual_retry(mut c_mal, HttpMethod.Get, ok_budget, 5, 3, HttpErr.Malformed)
+    assert(!r_mal.ok)
+    assert(r_mal.err == HttpErr.Malformed)
+    assert_eq(r_mal.attempts, 1)
+}
+
+@test("controllable clock: commit-unknown POST is never blindly replayed")
+fn test_clock_post_never_blindly_replayed() -> void {
+    let start: i64 = 3000 * MS
+    let generous = HttpOperationBudget.until(Deadline.at_ns(start + 10000 * MS))
+        .with_retry(RetryPolicy { max_retries: 4, initial_delay_ms: 5, max_delay_ms: 20 })
+
+    // Post-commit reply timeout: MUST NOT replay POST.
+    let mut c_to = VirtualClock.new(start)
+    let r_to = run_virtual_retry(mut c_to, HttpMethod.Post, generous, 10, 1, HttpErr.Timeout)
+    assert(!r_to.ok)
+    assert(r_to.err == HttpErr.Timeout)
+    assert_eq(r_to.attempts, 1)
+
+    // Post-commit disconnect (Incomplete): MUST NOT replay POST.
+    let mut c_inc = VirtualClock.new(start)
+    let r_inc = run_virtual_retry(mut c_inc, HttpMethod.Post, generous, 10, 1, HttpErr.Incomplete)
+    assert(!r_inc.ok)
+    assert(r_inc.err == HttpErr.Incomplete)
+    assert_eq(r_inc.attempts, 1)
+
+    // Post-commit network failure: MUST NOT replay POST.
+    let mut c_net = VirtualClock.new(start)
+    let r_net = run_virtual_retry(mut c_net, HttpMethod.Post, generous, 10, 1, HttpErr.Network(NetErr.IoFailed))
+    assert(!r_net.ok)
+    assert(match r_net.err { HttpErr.Network(_) => true, _ => false })
+    assert_eq(r_net.attempts, 1)
+
+    // Non-safe PUT / DELETE / PATCH also never auto-retry.
+    let mut c_put = VirtualClock.new(start)
+    assert_eq(run_virtual_retry(mut c_put, HttpMethod.Put, generous, 10, 1, HttpErr.Timeout).attempts, 1)
+    let mut c_del = VirtualClock.new(start)
+    assert_eq(run_virtual_retry(mut c_del, HttpMethod.Delete, generous, 10, 1, HttpErr.Incomplete).attempts, 1)
+    let mut c_pat = VirtualClock.new(start)
+    assert_eq(run_virtual_retry(mut c_pat, HttpMethod.Patch, generous, 10, 1, HttpErr.Timeout).attempts, 1)
+}
+
+fn send_slow_drip_response(mut peer: TcpStream, byte_count: i64, delay_ms: i64) -> void {
+    let _ = peer.recv_bounded(ByteSize.b(4096)) catch { return }
+    let head = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: " + fmt_i64(byte_count) + "\r\nConnection: close\r\n\r\n") catch { return }
+    defer head.drop()
+    write_all(mut peer, head.as_slice()) catch { return }
+    let one = Bytes.from_str("x") catch { return }
+    defer one.drop()
+    let mut i: i64 = 0
+    while i < byte_count {
+        sleep_ms(delay_ms)
+        write_all(mut peer, one.as_slice()) catch { return }
+        i += 1
+    }
+}
+
+fn check_slow_drip_total_deadline_vs_per_phase() -> Result[void, HttpErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+
+    assert(mgr.spawn(move mut || {
+        defer listener.close()
+        // Connection 1: serves legacy post_url_with_timeout (per-phase idle_ns = 180ms).
+        // 8 bytes * 50ms = 400ms total, each gap 50ms < 180ms -> MUST SUCCEED.
+        let mut p1 = listener.accept() catch { return }
+        defer p1.close()
+        send_slow_drip_response(mut p1, 8, 50)
+
+        // Connection 2: serves execute_for with 180ms total Deadline.
+        // Same 8 bytes * 50ms = 400ms total -> MUST TIMEOUT despite steady progress!
+        let mut p2 = listener.accept() catch { return }
+        defer p2.close()
+        send_slow_drip_response(mut p2, 8, 50)
+    }).is_ok())
+
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/drip"
+
+    // 1. Legacy post_url_with_timeout preserves per-phase semantics (idle_ns resets on progress).
+    let legacy = HttpClient.post_url_with_timeout(url, "text/plain", "ok", 180000000)?
+    assert_eq(legacy.status, 200)
+    assert_eq(legacy.body_text()?, "xxxxxxxx")
+
+    // 2. Single-operation total Deadline (180ms) enforces real remaining budget across reads.
+    let req = HttpOutboundRequest.create(HttpMethod.Post).with_content_type("text/plain").with_body("ok")
+    let total_res = HttpClient.execute_for(HttpTargetUrl { value: url }, req, Duration.from_ms(180))
+    assert_msg(match total_res {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "slow-drip body must hit total operation Deadline with HttpErr.Timeout")
+
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    return Ok(void)
+}
+
+@test("live loopback: total Deadline defeats idle_ns reset while post_url_with_timeout keeps per-phase semantics")
+fn test_loopback_slow_drip_total_vs_per_phase() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert_msg(check_slow_drip_total_deadline_vs_per_phase().is_ok(), "slow drip total vs per-phase")
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn check_loopback_get_retry_and_post_no_replay() -> Result[void, HttpErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
+    let port = listener.port
+    let counts = Channel[i64].new(4)
+    defer counts.destroy()
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+
+    let out_counts = counts
+    assert(mgr.spawn(move mut || {
+        defer listener.close()
+        let mut get_count: i64 = 0
+        let mut tight_count: i64 = 0
+        let mut post_count: i64 = 0
+
+        // 1. GET attempt 1: drop connection after partial headers -> Incomplete.
+        let mut g1 = listener.accept() catch { return }
+        let _ = g1.recv_bounded(ByteSize.b(4096)) catch { "" }
+        get_count += 1
+        g1.close()
+
+        // 2. GET attempt 2 (retry within budget): return 200 OK.
+        let mut g2 = listener.accept() catch { return }
+        let _ = g2.recv_bounded(ByteSize.b(4096)) catch { "" }
+        get_count += 1
+        let ok = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nretried") catch { g2.close(); return }
+        defer ok.drop()
+        write_all(mut g2, ok.as_slice()) catch {}
+        g2.close()
+
+        // 3. GET with tight 80ms budget: stall 180ms so budget expires -> must NOT launch attempt 2.
+        let mut g3 = listener.accept() catch { return }
+        let _ = g3.recv_bounded(ByteSize.b(4096)) catch { "" }
+        tight_count += 1
+        sleep_ms(180)
+        g3.close()
+
+        // 4. POST commit-unknown (disconnect): receive body, record commit, drop connection without replying.
+        let mut p1 = listener.accept() catch { return }
+        let _ = p1.recv_bounded(ByteSize.b(4096)) catch { "" }
+        post_count += 1
+        p1.close()
+
+        // 5. POST commit-unknown (post-commit timeout): receive body, record commit, then stall past deadline.
+        let mut p2 = listener.accept() catch { return }
+        let _ = p2.recv_bounded(ByteSize.b(4096)) catch { "" }
+        post_count += 1
+        sleep_ms(180)
+        p2.close()
+
+        let _ = out_counts.send(get_count)
+        let _ = out_counts.send(tight_count)
+        let _ = out_counts.send(post_count)
+    }).is_ok())
+
+    let base_url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port))
+    let mut cfg = PoolConfig.defaults()
+    cfg.retry = RetryPolicy { max_retries: 3, initial_delay_ms: 15, max_delay_ms: 40 }
+    cfg.timeouts = HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 }
+    let pool = HttpClientPool.new(cfg)
+
+    // 1. Safe GET retries within remaining budget and succeeds on attempt 2.
+    let get_req = HttpOutboundRequest.create(HttpMethod.Get)
+    let get_ok = pool.execute_for(HttpTargetUrl { value: base_url + "/safe" }, get_req, Duration.from_ms(2000))
+    match move get_ok {
+        Ok(resp) => {
+            assert_eq(resp.status, 200)
+            assert_eq(resp.body_text()?, "retried")
+        },
+        Err(_) => assert_msg(false, "GET retry within budget should succeed"),
+    }
+
+    // 2. Safe GET stops when total budget is exhausted on attempt 1 (no 2nd attempt!).
+    let tight_res = pool.execute_for(HttpTargetUrl { value: base_url + "/slow" }, get_req, Duration.from_ms(80))
+    assert_msg(is_pool_timeout(move tight_res), "exhausted GET budget must return Timeout")
+
+    // 3. Commit-unknown POST (disconnect) MUST NOT be replayed even with max_retries=3 and 2s budget!
+    let post_req = HttpOutboundRequest.create(HttpMethod.Post).with_content_type("text/plain").with_body("charge=100")
+    let post_res = pool.execute_for(HttpTargetUrl { value: base_url + "/commit-drop" }, post_req, Duration.from_ms(2000))
+    assert_msg(is_pool_incomplete(move post_res), "commit-unknown POST disconnect must fail with Incomplete")
+
+    // 4. Commit-unknown POST (post-commit timeout) MUST NOT be replayed even with max_retries=3!
+    let post_to_res = pool.execute_for(HttpTargetUrl { value: base_url + "/commit-timeout" }, post_req, Duration.from_ms(80))
+    assert_msg(is_pool_timeout(move post_to_res), "commit-unknown POST timeout must fail with Timeout")
+
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    assert_eq(counts.recv() catch { -1 }, 2)
+    assert_eq(counts.recv() catch { -1 }, 1)
+    assert_eq(counts.recv() catch { -1 }, 2)
+    return Ok(void)
+}
+
+@test("live loopback: GET retries within budget, stops when exhausted, and POST never blindly replays")
+fn test_loopback_get_retry_and_post_no_replay() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert_msg(check_loopback_get_retry_and_post_no_replay().is_ok(), "loopback retry & post safety")
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn check_expired_deadline_parent_cancel_and_pool_restore() -> Result[void, HttpErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
+    let port = listener.port
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/reuse"
+
+    let mut cfg = PoolConfig.defaults()
+    cfg.timeouts = HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 }
+    let pool = HttpClientPool.new(cfg)
+
+    // 1. Already-expired deadline skips dialing completely.
+    let expired = Deadline.at_ns(now_mono_ns() - 1)
+    let get_req = HttpOutboundRequest.create(HttpMethod.Get)
+    assert(match HttpClient.execute_until(HttpTargetUrl { value: url }, get_req, expired) {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    })
+    assert(is_pool_timeout(pool.execute_until(HttpTargetUrl { value: url }, get_req, expired)))
+    assert_eq(pool.stats().opened, 0)
+
+    // 2. Parent TaskScope cancellation returns HttpErr.Canceled without dialing.
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let cancel_result = Channel[i64].new(1)
+    defer cancel_result.destroy()
+    let ready = Channel[i64].new(1)
+    defer ready.destroy()
+    let release_gate = Channel[i64].new(1)
+    defer release_gate.destroy()
+
+    let _ = scope[void](mgr, Deadline.at_ns(monotonic_now_ns() + 5000000000), |children: TaskScope| {
+        let out_ch = cancel_result
+        let rdy = ready
+        let gate = release_gate
+        let target_url = url
+        assert(children.spawn(move || {
+            let _ = rdy.send(1)
+            let _ = gate.recv()
+            let req = HttpOutboundRequest.create(HttpMethod.Get)
+            let res = HttpClient.execute_for(HttpTargetUrl { value: target_url }, req, Duration.from_ms(2000))
+            let code: i64 = match res {
+                Err(HttpErr.Canceled) => 1,
+                _ => 0,
+            }
+            with_cancel_shield(Duration.from_ms(500), || {
+                let _ = out_ch.send(code)
+            })
+        }).is_ok())
+        let _ = ready.recv()
+        children.cancel()
+        let _ = release_gate.send(1)
+    })
+    assert_eq(cancel_result.recv() catch { 0 }, 1)
+
+    // 3. Pooled connection timeout restoration: tight 120ms deadline on request 1 must not
+    //    poison request 2 (which waits 200ms) on the same reused keep-alive connection.
+    let server_mgr = TaskMgr.isolated(1, 4)
+    defer server_mgr.destroy()
+    assert(server_mgr.spawn(move mut || {
+        defer listener.close()
+        let mut peer = listener.accept() catch { return }
+        defer peer.close()
+        let _ = peer.recv_bounded(ByteSize.b(4096)) catch { return }
+        let r1 = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfast") catch { return }
+        defer r1.drop()
+        write_all(mut peer, r1.as_slice()) catch { return }
+
+        let _ = peer.recv_bounded(ByteSize.b(4096)) catch { return }
+        sleep_ms(200)
+        let r2 = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow") catch { return }
+        defer r2.drop()
+        write_all(mut peer, r2.as_slice()) catch { return }
+    }).is_ok())
+
+    let first = pool.execute_for(HttpTargetUrl { value: url }, get_req, Duration.from_ms(120))
+    match move first {
+        Ok(resp) => { assert_eq(resp.body_text()?, "fast") },
+        Err(_) => assert_msg(false, "fast pooled request under 120ms deadline must succeed"),
+    }
+    assert_eq(pool.stats().idle, 1)
+
+    let second = pool.get(url)
+    match move second {
+        Ok(resp) => { assert_eq(resp.body_text()?, "slow") },
+        Err(_) => assert_msg(false, "reused pooled connection must restore pool config timeouts"),
+    }
+    assert_eq(pool.stats().reused, 1)
+
+    assert(server_mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    return Ok(void)
+}
+
+@test("live loopback: expired deadline skips connect, parent cancel stops call, and pool restores timeouts")
+fn test_loopback_expired_cancel_and_pool_restore() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert_msg(check_expired_deadline_parent_cancel_and_pool_restore().is_ok(), "expired/cancel/restore")
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}

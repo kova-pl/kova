@@ -95,44 +95,29 @@ impl[T] SlotMap[T] {
 
     pub fn try_with_capacity(capacity: i64) -> Result[SlotMap[T], CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
-        let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
         let mut out = SlotMap[T].new()
-        out.try_reserve_total(total)?
+        out.try_reserve_total(capacity)?
         return Ok(out)
     }
 
     @no_suspend
-    pub fn reserve(mut self, additional: usize) -> void {
+    pub fn reserve(mut self, additional: i64) -> void {
         self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
     }
 
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
     }
 
     @no_suspend
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
-        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
-        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.try_reserve_total(count + additional)
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        let target = checked_reserve_target(self.len(), additional, 9223372036854775807)?
+        return self.try_reserve_total(target)
     }
 
     @no_suspend
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
-        let target = checked_usize_to_i64(capacity)?
-        if target <= self.len() { return Ok(void) }
-        let fresh = target - self.len() - self.free.len()
-        if fresh > 4294967296 - self.generations.len() { return Err(CollectionErrorKind.CapacityExceeded) }
-        if fresh > 0 {
-            let Some(slots) = builtin.try_to[usize](self.generations.len() + fresh) else {
-                return Err(CollectionErrorKind.CapacityExceeded)
-            }
-            self.generations.try_reserve_total(slots)?
-            self.occupied.try_reserve_total(slots)?
-            self.free.try_reserve_total(slots)?
-        }
-        self.owners.try_reserve_total(capacity)?
-        return self.values.try_reserve_total(capacity)
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
+        return self.reserve_total_observed(capacity, CollectionObserver.disabled())
     }
 
     @no_suspend
@@ -148,14 +133,8 @@ impl[T] SlotMap[T] {
             observer.reject(CollectionResourceOp.CapacityRejected)
             return Err(CollectionErrorKind.CapacityExceeded)
         }
-        if fresh > 0 {
-            let slots = self.generations.len() + fresh
-            self.generations.reserve_total_observed(slots, observer)?
-            self.occupied.reserve_total_observed(slots, observer)?
-            self.free.reserve_total_observed(slots, observer)?
-        }
-        self.owners.reserve_total_observed(capacity, observer)?
-        return self.values.reserve_total_observed(capacity, observer)
+        let slots = if fresh > 0 { self.generations.len() + fresh } else { 0 }
+        return self.reserve_backings(slots, capacity, observer)
     }
 
     @no_suspend
@@ -228,7 +207,7 @@ impl[T] SlotMap[T] {
                 })
             }
             let target = if index == 0 && self.values.capacity() == 0 { 8 } else { index + 1 }
-            self.reserve_fresh_observed(target, observer) catch kind {
+            self.reserve_backings(target, target, observer) catch kind {
                 return Err(CapacityRejected[T] { kind: kind, value: move value })
             }
         }
@@ -236,16 +215,32 @@ impl[T] SlotMap[T] {
     }
 
     @no_suspend
-    fn reserve_fresh_observed(
+    fn reserve_backings(
         mut self,
+        slots: i64,
         target: i64,
         observer: CollectionObserver,
     ) -> Result[void, CollectionErrorKind] {
-        self.free.reserve_total_observed(target, observer)?
-        self.owners.reserve_total_observed(target, observer)?
-        self.values.reserve_total_observed(target, observer)?
-        self.generations.reserve_total_observed(target, observer)?
-        self.occupied.reserve_total_observed(target, observer)?
+        let generations_cap = self.generations.next_growth_capacity_observed(slots, observer)?
+        let occupied_cap = self.occupied.next_growth_capacity_observed(slots, observer)?
+        let free_cap = self.free.next_growth_capacity_observed(slots, observer)?
+        let owners_cap = self.owners.next_growth_capacity_observed(target, observer)?
+        let values_cap = self.values.next_growth_capacity_observed(target, observer)?
+        let mut generations = Vec[u32].new()
+        let mut occupied = Vec[i64].new()
+        let mut free = Vec[i64].new()
+        let mut owners = Vec[i64].new()
+        let mut values = Vec[T].new()
+        generations.reserve_total_observed(generations_cap, observer)?
+        occupied.reserve_total_observed(occupied_cap, observer)?
+        free.reserve_total_observed(free_cap, observer)?
+        owners.reserve_total_observed(owners_cap, observer)?
+        values.reserve_total_observed(values_cap, observer)?
+        self.generations.commit_growth(mut generations)
+        self.occupied.commit_growth(mut occupied)
+        self.free.commit_growth(mut free)
+        self.owners.commit_growth(mut owners)
+        self.values.commit_growth(mut values)
         return Ok(void)
     }
 
@@ -424,7 +419,7 @@ impl[T] SlotMap[T] {
 
     pub fn clear(mut self) -> void {
         let count = self.generations.len()
-        self.free.reserve_total(builtin.lossy_to[usize](count))
+        self.free.reserve_total(count)
         self.free.clear()
         let mut index = 0
         while index < count {
@@ -528,30 +523,28 @@ impl[Tag, T] TaggedSlotMap[Tag, T] {
     pub fn capacity(self) -> i64 { return self.slots.capacity() }
     pub fn try_with_capacity(capacity: i64) -> Result[TaggedSlotMap[Tag, T], CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
-        let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
         let mut out = TaggedSlotMap[Tag, T].new()
-        out.try_reserve_total(total)?
+        out.try_reserve_total(capacity)?
         return Ok(out)
     }
 
     @no_suspend
-    pub fn reserve(mut self, additional: usize) -> void {
+    pub fn reserve(mut self, additional: i64) -> void {
         self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
     }
 
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
     }
 
     @no_suspend
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
-        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
-        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.try_reserve_total(count + additional)
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        let target = checked_reserve_target(self.len(), additional, 9223372036854775807)?
+        return self.try_reserve_total(target)
     }
 
     @no_suspend
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
         return self.slots.try_reserve_total(capacity)
     }
 

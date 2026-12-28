@@ -844,6 +844,17 @@ pub fn mono_x_expr_list(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, star
     return dst.push_extra_vec(items)
 }
 
+// Method names alone cannot identify a trait contract across packages.
+fn mono_x_same_trait(dst: TypedHir, dst_id: DefId, src: TypedHir, src_id: DefId) -> bool {
+    if dst_id == HIR_NONE || src_id == HIR_NONE { return false }
+    let dt = dst.traits.index_get(hir_i64(dst_id))
+    let st = src.traits.index_get(hir_i64(src_id))
+    if !str_eq(dst.pool.sym_text(dt.name_sym), src.pool.sym_text(st.name_sym)) { return false }
+    let dp = dst.attributes.get("$tr_pkg$" + hir_fmt_i64(hir_i64(dst_id))) ?? dst.module.pkg_name
+    let sp = src.attributes.get("$tr_pkg$" + hir_fmt_i64(hir_i64(src_id))) ?? src.module.pkg_name
+    return str_eq(dp, sp)
+}
+
 pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: ExprId) -> ExprId {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= src.exprs.len() { return HIR_NONE }
     let e = src.exprs.index_get(hir_i64(expr_id))
@@ -1009,6 +1020,37 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
                                dst.pool.sym_text(candidate.name_sym) == src.pool.sym_text(stm.name_sym) {
                                 d3 = dt.method_start + ordinal
                             }
+                        }
+                    }
+                }
+                if d3 == HIR_NONE {
+                    let mname = src.pool.sym_text(stm.name_sym)
+                    let mut tmi: i64 = 0
+                    while tmi < dst.trait_methods.len() {
+                        let dtm = dst.trait_methods.index_get(tmi)
+                        if str_eq(dst.pool.sym_text(dtm.name_sym), mname) &&
+                           mono_x_same_trait(dst, dtm.trait_id, src, stm.trait_id) {
+                            d3 = hir_u32(tmi)
+                            break
+                        }
+                        tmi += 1
+                    }
+                    if d3 == HIR_NONE && stm.trait_id == HIR_NONE {
+                        d3 = hir_u32(dst.trait_methods.len())
+                        dst.trait_methods.push(HirTraitMethodDef {
+                            trait_id: HIR_NONE,
+                            name_sym: dst.pool.intern_sym(mname),
+                            param_start: 0,
+                            param_len: 0,
+                            ret_type: mono_x_type(dst, src, xctx, stm.ret_type),
+                            has_self: stm.has_self,
+                            is_mut_self: stm.is_mut_self,
+                            is_no_suspend: stm.is_no_suspend,
+                            effects_of_param_mask: stm.effects_of_param_mask,
+                            span: stm.span,
+                        })
+                        if let Some(meta) = src.attributes.get("$trm_meta$" + hir_fmt_i64(hir_i64(e.data3))) {
+                            let _ = dst.attributes.insert("$trm_meta$" + hir_fmt_i64(hir_i64(d3)), meta)
                         }
                     }
                 }

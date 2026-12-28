@@ -1682,7 +1682,27 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1797_1798_check_generics_test_dx
         kova_eq_cmp_hash_laws
         kova_eq_cmp_hash_law_replay
+        kova_comptime_check_extensions
+        kova_btree_ord_migration_unit
+        kova_btree_ord_migration
+        kova_kov1969_http_deadline_retry
+        kova_noncopy_slice_views
+        kova_kov2037_std_counts
+        kova_kov2047_utf8_boundaries
+        kova_kov2058_eq_hash_collections
+        kova_kov2058_hash_key_contracts
+        kova_kov2058_bootstrap_key_probe
+        kova_kov2048_string
+        kova_kov1971_first_party_pilot
+        kova_uninit_arith_fastmath
+        kova_share_generics_numeric
+        kova_fast_dot_measure
         kova_stage1_boundary_audit
+        kova_p1_pack3_positional_test
+        kova_p1_pack3_iteration_test
+        kova_p1_pack3_closures_test
+        kova_p1_pack3_manager_test
+        kova_p1_pack3_mvs_test
         kova_http_outbound
         kova_m22_zero_kir_build
         kova_herd7_aarch64_env_lock
@@ -1908,6 +1928,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_emit_analysis_closures_and_filter
         kova_fact_wire_find_item
         kova_verify_g1_enum_termination_ghost
+        kova_pack2_default_uninit
+        kova_pack2_numeric_signoff
+        kova_pack2_openness_patterns
+        kova_pack2_text_signoff
+        kova_pack2_traits_collections
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)

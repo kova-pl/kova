@@ -16,6 +16,10 @@ extern "C" fn kova_pal_http_sendv(fd: i64, head: usize, head_len: i32, body: usi
 extern "C" fn kova_http_send_state_cell() -> usize
 
 const MAX_SPAN: i64 = 2147483647
+// `flags` bit: interpret `idle_ns` as an absolute send Deadline and never
+// reset it on progress. The bit is internal; legacy connections keep reset
+// semantics because this bit is absent.
+const SEND_ABSOLUTE_FLAG: i64 = 8
 // Keep each blocking TLS write below one record so writable socket state does
 // not trap a call in record framing retries until the idle deadline expires.
 const TLS_SPAN: i64 = 8192
@@ -168,7 +172,8 @@ fn send_state_store(handle: i64, sent: i64, deadline: u64) -> bool {
 }
 
 fn send_tls_span(state: Wire, bytes: usize, length: i64) -> i64 {
-    let mut deadline = deadline_after(state.idle_ns)
+    let absolute = (state.flags & SEND_ABSOLUTE_FLAG) != 0
+    let mut deadline = if absolute && state.idle_ns != 0 { state.idle_ns } else { deadline_after(state.idle_ns) }
     let mut sent: i64 = 0
     while sent < length {
         let remaining = length - sent
@@ -176,7 +181,7 @@ fn send_tls_span(state: Wire, bytes: usize, length: i64) -> i64 {
         let count = tls_status(unsafe { keel_tls_write(state.tls, bytes + builtin.lossy_to[usize](sent), request, deadline) })
         if count <= 0 { return if count == 0 { HTTP_IO_FAILED as i64 } else { count } }
         sent += count
-        if sent < length {
+        if sent < length && !absolute {
             deadline = deadline_after(state.idle_ns)
         }
     }
@@ -201,7 +206,8 @@ pub fn wire_send_parts(handle: i64, head: usize, head_size: i64, body: usize, bo
 
     let cancel = unsafe { keel_cancel_current() }
     let total = head_size + body_size
-    let mut deadline = deadline_after(state.idle_ns)
+    let absolute = (state.flags & SEND_ABSOLUTE_FLAG) != 0
+    let mut deadline = if absolute && state.idle_ns != 0 { state.idle_ns } else { deadline_after(state.idle_ns) }
     let mut sent: i64 = 0
     while sent < total {
         if unsafe { keel_cancel_is_canceled(cancel) } { return cancellation_error() as i64 }
@@ -218,7 +224,7 @@ pub fn wire_send_parts(handle: i64, head: usize, head_size: i64, body: usize, bo
             body + builtin.lossy_to[usize](second), builtin.lossy_to[i32](body_part)) }
         if count > 0 {
             sent += count
-            deadline = deadline_after(state.idle_ns)
+            if !absolute { deadline = deadline_after(state.idle_ns) }
             continue
         }
         if count == SOCKET_INTERRUPTED { continue }
@@ -257,12 +263,13 @@ pub fn http_step_send_parts(handle: i64, head: usize, head_size: i64, body: usiz
         return HTTP_IO_FAILED as i64
     }
     let mut deadline: u64 = 0
+    let absolute = (state.flags & SEND_ABSOLUTE_FLAG) != 0
     if state.idle_ns == 0 {
         send_state_clear(handle)
     } else {
         deadline = send_state_lookup(handle, sent)
         if deadline == 0 {
-            deadline = deadline_after(state.idle_ns)
+            deadline = if absolute { state.idle_ns } else { deadline_after(state.idle_ns) }
         }
     }
 
@@ -274,7 +281,7 @@ pub fn http_step_send_parts(handle: i64, head: usize, head_size: i64, body: usiz
             let raw = unsafe { keel_tls_write_step(state.tls, ptr, len, deadline) }
             if raw > 0 {
                 sent += raw
-                if sent < total {
+                if sent < total && !absolute {
                     deadline = deadline_after(state.idle_ns)
                 }
                 continue
@@ -325,7 +332,7 @@ pub fn http_step_send_parts(handle: i64, head: usize, head_size: i64, body: usiz
             body + builtin.lossy_to[usize](second), builtin.lossy_to[i32](body_part)) }
         if count > 0 {
             sent += count
-            if sent < total {
+            if sent < total && !absolute {
                 deadline = deadline_after(state.idle_ns)
             }
             continue

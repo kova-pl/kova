@@ -2,7 +2,8 @@
 
 package x.decimal
 
-import std.collections.{HashKey}
+import std.cmp.{Eq, PartialEq}
+import std.hash.{Hash, Hasher}
 
 const MAX_SCALE: i64 = 28
 const SIGN: u32 = 0x80000000
@@ -382,16 +383,17 @@ impl Decimal {
     @pure
     @no_alloc
     pub fn from_str(text: String) -> Result[Decimal, DecimalErr] {
-        let length = text.len()
+        let bytes = text.as_bytes()
+        let length = bytes.len()
         if length == 0 { return Err(DecimalErr.InvalidSyntax) }
-        let first = text[0]
+        let first = bytes[0]
         let negative = first == 45
         let mut i = if negative || first == 43 { 1 } else { 0 }
         let start = i
         let mut fraction = -1
         let mut value: u128 = 0
         while i < length {
-            let ch = text[i]
+            let ch = bytes[i]
             if ch == 46 && fraction < 0 && i > start {
                 fraction = i + 1
             } else {
@@ -453,11 +455,8 @@ impl Decimal {
     }
 }
 
-impl HashKey for Decimal {
-    @pure
-    @no_alloc
-    @no_suspend
-    pub fn hash(self) -> i64 {
+impl Hash for Decimal {
+    pub fn hash_into[H: Hasher](self, mut state: H) -> void {
         let mut coefficient = self.coefficient()
         let mut scale = if coefficient == 0 { 0 } else { self.scale() }
         while scale > 0 && coefficient % 10 == 0 {
@@ -465,22 +464,15 @@ impl HashKey for Decimal {
             scale -= 1
         }
         let canonical = pack(coefficient, self.is_negative(), scale)
-
-        // Hash the canonical coefficient and flags with FNV-1a.
-        let mut bits = coefficient | (builtin.to[u128](canonical.flags) << 96)
-        let mut hash: u64 = 0xcbf29ce484222325
-        let mut bytes = 16
-        while bytes > 0 {
-            let byte = builtin.truncate[u8](bits)
-            hash = (hash ^ builtin.to[u64](byte)).wrapping_mul(0x100000001b3)
-            bits >>= 8
-            bytes -= 1
-        }
-        return builtin.bitcast[i64](hash)
+        state.write_u64(builtin.truncate[u64](coefficient))
+        state.write_u64(builtin.truncate[u64](coefficient >> 64))
+        state.write_u64(builtin.to[u64](canonical.flags))
     }
-
-    @pure
-    @no_alloc
-    @no_suspend
-    pub fn equal(self, other: Decimal) -> bool { return self.eq(other) }
 }
+
+impl PartialEq for Decimal {
+    @no_suspend
+    pub fn eq(self, other: Decimal) -> bool { return self.cmp(other) == 0 }
+}
+
+impl Eq for Decimal {}

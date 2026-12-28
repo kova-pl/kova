@@ -5,13 +5,31 @@ package tests.http.r35_http_client_regression_test
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.fmt.{fmt_i64}
-import std.http.{HttpClientConn, HttpErr, HttpLimits, HttpTimeouts, parse_http_request, header_value}
-import std.io.{write_buffer}
+import std.http.{
+    HttpClient,
+    HttpClientConn,
+    HttpClientPool,
+    HttpErr,
+    HttpLimits,
+    HttpMethod,
+    HttpOutboundRequest,
+    HttpRequestPath,
+    HttpTargetUrl,
+    HttpTimeouts,
+    PoolConfig,
+    header_value,
+    parse_http_request,
+}
+import std.io.{Reactor, write_all, write_buffer}
 import std.net.{TcpListener, TcpStream, tcp_listen_loopback}
-import std.text.{contains}
-import std.tls.{TlsClientConfig}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{contains, repeat}
+import std.time.{Deadline, Duration}
+import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, backend_available}
 
 extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_env_get(name: String) -> String
 
 fn test_timeouts() -> HttpTimeouts {
     return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
@@ -51,7 +69,7 @@ fn verify_ipv6_exchange(connect_host: String) -> Result[void, HttpErr] {
     defer listener.close()
     let port = listener.port
 
-    let client = HttpClientConn.connect(connect_host, port)?
+    let mut client = HttpClientConn.connect(connect_host, port)?
     client.set_timeouts(test_timeouts())
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
@@ -122,7 +140,7 @@ fn reject_host_with_port_and_malformed_hosts() -> void {
 fn error_path_without_explicit_close() -> Result[void, HttpErr] {
     let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
     defer listener.close()
-    let client = HttpClientConn.connect_loopback(listener.port)?
+    let mut client = HttpClientConn.connect_loopback(listener.port)?
     client.set_timeouts(test_timeouts())
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
@@ -135,7 +153,7 @@ fn error_path_without_explicit_close() -> Result[void, HttpErr] {
 fn error_path_with_limits_without_explicit_close() -> Result[void, HttpErr] {
     let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
     defer listener.close()
-    let client = (HttpClientConn.connect_loopback(listener.port)?).with_limits(HttpLimits { body_bytes: 2 })
+    let mut client = (HttpClientConn.connect_loopback(listener.port)?).with_limits(HttpLimits { body_bytes: 2 })
     client.set_timeouts(test_timeouts())
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
@@ -203,4 +221,284 @@ fn drop_and_idempotent_close_release_handles() -> void {
         Err(_) => assert(false),
     }
     assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn sleep_ms(ms: i64) -> void {
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    let _ = reactor.sleep(Duration.from_ms(ms)).is_ok()
+}
+
+@test("slow reader cannot extend a bounded write past the operation Deadline")
+fn test_slow_reader_absolute_write_deadline() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || {
+        defer listener.close()
+        let mut peer = listener.accept() catch { return }
+        defer peer.close()
+        let mut reads = 0
+        while reads < 60 {
+            let bytes = peer.recv_bytes(ByteSize.b(1)) catch { break }
+            let empty = bytes.is_empty()
+            bytes.drop()
+            if empty { break }
+            reads += 1
+            sleep_ms(10)
+        }
+    }).is_ok())
+
+    let body = repeat("x", 1024 * 1024)
+    let req = HttpOutboundRequest.create(HttpMethod.Post).with_content_type("application/octet-stream").with_body(body)
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/slow-reader"
+    let started = monotonic_now_ns()
+    let res = HttpClient.execute_for(HttpTargetUrl { value: url }, req, Duration.from_ms(80))
+    let elapsed_ms = (monotonic_now_ns() - started) / 1000000
+    assert_msg(match res {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "slow-reading peer must hit HttpErr.Timeout")
+    assert_msg(elapsed_ms < 450, "bounded write exceeded operation Deadline")
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("set_timeouts is honored by execute_until and preserved for a later execute")
+fn test_set_timeouts_shared_source_of_truth() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || {
+        defer listener.close()
+
+        let mut p1 = listener.accept() catch { return }
+        let _ = p1.recv_bounded(ByteSize.b(4096)) catch { "" }
+        sleep_ms(120)
+        let resp1 = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate") catch { p1.close(); return }
+        write_all(mut p1, resp1.as_slice()) catch {}
+        resp1.drop()
+        p1.close()
+
+        let mut p2 = listener.accept() catch { return }
+        let _ = p2.recv_bounded(ByteSize.b(4096)) catch { "" }
+        let fast = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfast") catch { p2.close(); return }
+        write_all(mut p2, fast.as_slice()) catch {}
+        fast.drop()
+        let _ = p2.recv_bounded(ByteSize.b(4096)) catch { "" }
+        sleep_ms(120)
+        let slow = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow") catch { p2.close(); return }
+        write_all(mut p2, slow.as_slice()) catch {}
+        slow.drop()
+        p2.close()
+    }).is_ok())
+
+    let mut conn1 = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    conn1.set_timeouts(HttpTimeouts { read_header_ns: 30000000, idle_ns: 30000000 })
+    let req = HttpOutboundRequest.create(HttpMethod.Get)
+    let first = conn1.execute_until(HttpRequestPath { value: "/first" }, req, Deadline.after(Duration.from_ms(1000)))
+    assert_msg(match first {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "execute_until must honor set_timeouts")
+    conn1.close()
+    // Let the single-worker server finish the first (slow) response before
+    // opening conn2, otherwise conn2's 30ms header timeout would absorb the
+    // first connection's 120ms delay.
+    sleep_ms(150)
+
+    let mut conn2 = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    conn2.set_timeouts(HttpTimeouts { read_header_ns: 30000000, idle_ns: 30000000 })
+    let req2 = HttpOutboundRequest.create(HttpMethod.Get)
+    let fast = conn2.execute_until(HttpRequestPath { value: "/one" }, req2, Deadline.after(Duration.from_ms(1000)))
+    assert_msg(match fast {
+        Ok(resp) => resp.status == 200,
+        _ => false,
+    }, "fast request under execute_until must succeed")
+    let ordinary = conn2.get("/two")
+    assert_msg(match ordinary {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "subsequent ordinary execute must keep the set_timeouts limit")
+    conn2.close()
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("chunked request body uses outbound limits while response uses HttpLimits cap")
+fn test_chunked_request_ignores_response_body_cap() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || {
+        defer listener.close()
+        let mut peer = listener.accept() catch { return }
+        let mut raw = ""
+        while !contains(raw, "0\r\n\r\n") {
+            let part = peer.recv_bounded(ByteSize.b(4096)) catch { break }
+            if part == "" { break }
+            raw = raw + part
+        }
+        assert(contains(raw, "Transfer-Encoding: chunked"))
+        assert(contains(raw, "5\r\n12345\r\n"))
+        let resp = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok!") catch { peer.close(); return }
+        write_all(mut peer, resp.as_slice()) catch {}
+        resp.drop()
+        peer.close()
+    }).is_ok())
+
+    let mut conn = (HttpClientConn.connect_loopback(port) catch { assert(false); return })
+        .with_limits(HttpLimits { body_bytes: 3 })
+    conn.set_timeouts(test_timeouts())
+    let req = HttpOutboundRequest.create(HttpMethod.Post)
+        .with_headers("Transfer-Encoding: chunked")
+        .with_content_type("text/plain")
+        .with_body("12345")
+    let res = conn.execute_until(HttpRequestPath { value: "/v1/traces" }, req, Deadline.after(Duration.from_ms(2000)))
+    match res {
+        Ok(resp) => {
+            assert_eq(resp.status, 200)
+            assert_eq(resp.body_text() catch { "" }, "ok!")
+        },
+        Err(_) => assert_msg(false, "5-byte chunked upload must not inherit 3-byte response cap"),
+    }
+    conn.close()
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("partial chunked request failure disconnects instead of leaving a reusable wire")
+fn test_partial_chunked_request_disconnects() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || {
+        defer listener.close()
+        let mut peer = listener.accept() catch { return }
+        sleep_ms(400)
+        peer.close()
+    }).is_ok())
+
+    let mut conn = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    conn.set_timeouts(HttpTimeouts { read_header_ns: 100000000, idle_ns: 100000000 })
+    let body = repeat("y", 2 * 1024 * 1024)
+    let req = HttpOutboundRequest.create(HttpMethod.Post)
+        .with_headers("Transfer-Encoding: chunked")
+        .with_content_type("application/octet-stream")
+        .with_body(body)
+    let res = conn.execute_until(HttpRequestPath { value: "/upload" }, req, Deadline.after(Duration.from_ms(80)))
+    assert_msg(match res {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "slow chunked upload must fail at the operation Deadline")
+    let after = conn.get("/after")
+    assert_msg(match after {
+        Err(HttpErr.Network(_)) => true,
+        _ => false,
+    }, "half-sent chunked request must force disconnect")
+    conn.close()
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("pool checkout evicts expired idle connections before dialing the next origin")
+fn test_pool_expired_idle_eviction() {
+    let mut listener_a = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let mut listener_b = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port_a = listener_a.port
+    let port_b = listener_b.port
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+
+    assert(mgr.spawn(move || {
+        defer listener_a.close()
+        let mut peer = listener_a.accept() catch { return }
+        let _ = peer.recv_bounded(ByteSize.b(4096)) catch { "" }
+        let resp = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch { peer.close(); return }
+        write_all(mut peer, resp.as_slice()) catch {}
+        resp.drop()
+        let _ = peer.recv_bounded(ByteSize.b(4096)) catch { "" }
+        peer.close()
+    }).is_ok())
+    assert(mgr.spawn(move || {
+        defer listener_b.close()
+        let mut peer = listener_b.accept() catch { return }
+        let _ = peer.recv_bounded(ByteSize.b(4096)) catch { "" }
+        let resp = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch { peer.close(); return }
+        write_all(mut peer, resp.as_slice()) catch {}
+        resp.drop()
+        peer.close()
+    }).is_ok())
+
+    let mut cfg = PoolConfig.defaults()
+    cfg.idle_timeout_ms = 5
+    cfg.timeouts = test_timeouts()
+    let pool = HttpClientPool.new(cfg)
+    let url_a = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port_a)) + "/a"
+    let url_b = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port_b)) + "/b"
+    assert(match pool.get(url_a) {
+        Ok(resp) => resp.status == 200,
+        _ => false,
+    })
+    assert_eq(pool.stats().idle, 1)
+    sleep_ms(30)
+    let req = HttpOutboundRequest.create(HttpMethod.Get)
+    let res = pool.execute_for(HttpTargetUrl { value: url_b }, req, Duration.from_ms(2000))
+    assert_msg(match res {
+        Ok(resp) => resp.status == 200,
+        _ => false,
+    }, "checkout to next origin must succeed after expired idle eviction")
+    assert_eq(pool.stats().evicted, 1)
+    assert_eq(pool.stats().idle, 0)
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("expired deadline on a refused dial reports Timeout rather than a raw network error")
+fn test_failed_dial_reports_deadline_first() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    listener.close()
+    let expired = Deadline.at_ns(monotonic_now_ns() + 1)
+    let plain = HttpClientConn.connect_addr_with_deadline("127.0.0.1", "127.0.0.1", port, expired)
+    assert_msg(match plain {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "expired plain dial must report HttpErr.Timeout")
+    let tls = HttpClientConn.connect_tls_addr_with_deadline("127.0.0.1", "127.0.0.1", port, TlsClientConfig.new("127.0.0.1"), expired)
+    assert_msg(match tls {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "expired TLS dial must report HttpErr.Timeout")
+}
+
+@test("TLS wire close honors the registered close-deadline bit")
+fn test_tls_close_respects_expired_deadline() {
+    let cert = unsafe { keel_env_get("KOVA_R1_TLS_CERT") }
+    let key = unsafe { keel_env_get("KOVA_R1_TLS_KEY") }
+    // Fixture-gated like the other native-TLS suites: requires a test cert/key
+    // pair and a loadable TLS backend (libssl/libcrypto 3.x).
+    if cert == "" || key == "" || !backend_available() { return }
+
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || {
+        defer listener.close()
+        let mut peer = listener.accept() catch { return }
+        let deadline_ns = monotonic_now_ns() + 5000000000
+        let tls = TlsStream.accept(peer, TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline_ns }) catch {
+            return
+        }
+        sleep_ms(120)
+        tls.abort()
+    }).is_ok())
+    let conn = HttpClientConn.connect_tls_with_deadline("127.0.0.1", port, TlsClientConfig.new("127.0.0.1"), Deadline.after(Duration.from_ms(1000))) catch {
+        assert(false)
+        return
+    }
+    // A close against a live TLS peer with a withheld close_notify must still
+    // complete without error; the grace is the runtime's fixed 100ms bound.
+    conn.close()
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
 }

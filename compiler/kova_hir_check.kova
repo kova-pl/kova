@@ -20,7 +20,7 @@ import kova_hir_check_expr
 import kova_hir_contracts.{check_bodyless_fn_contracts, check_contract_purity, check_contracts_post_effects, check_fn_contracts, check_struct_invariants}
 import kova_hir_budget.{hir_budget_prepare, hir_run_budget_pass}
 import kova_hir_state_machine.{hir_run_state_machine_pass}
-import kova_hir_check_call.{check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
+import kova_hir_check_call.{check_call_trait_bounds, check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
 import std.text.{parse_f32, parse_f64}
 import kova_hir_manager
 import stage1.abi_flags.{
@@ -1314,6 +1314,14 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         if end_ast == AST_NONE && struct_len_fid != HIR_NONE && struct_get_fid != HIR_NONE {
             let len_fid = struct_len_fid
             let get_fid = struct_get_fid
+            let len_f = hir.funcs.index_get(hir_i64(len_fid))
+            let get_f = hir.funcs.index_get(hir_i64(get_fid))
+            let span = arena.node(iter_ast).span
+            let len_ok = !len_f.is_generic || check_call_trait_bounds(
+                hir, ctx, st4.fn_def_id, len_fid, hir.pool.sym_text(len_f.name_sym), iter_targs, span)
+            let get_ok = !get_f.is_generic || check_call_trait_bounds(
+                hir, ctx, st4.fn_def_id, get_fid, hir.pool.sym_text(get_f.name_sym), iter_targs, span)
+            if !len_ok || !get_ok { return (HIR_NONE, HIR_TID_VOID, st4) }
             let iter_lid = hir_u32(hir.locals.len())
             hir.locals.push(HirLocal {
                 local_id: iter_lid,
@@ -1350,7 +1358,6 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             defer len_args.destroy()
             len_args.push(iter_ref1)
             let len_as = hir.push_extra_vec(len_args)
-            let len_f = hir.funcs.index_get(hir_i64(len_fid))
             let len_pf: u16 = if len_f.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
             let len_call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, len_pf, HIR_TID_I64, sn.span, len_fid, len_as, 1, 0)
             if iter_targs.len() > 0 {
@@ -1364,7 +1371,6 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             get_args.push(iter_ref2)
             get_args.push(idx_ref)
             let get_as = hir.push_extra_vec(get_args)
-            let get_f = hir.funcs.index_get(hir_i64(get_fid))
             let get_pf: u16 = if get_f.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
             let elem_call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, get_pf, bind_ty, sn.span, get_fid, get_as, 2, 0)
             if iter_targs.len() > 0 {
@@ -1713,7 +1719,8 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
         } else {
             let (sid, _sty, next_st) = check_stmt(arena, stream_opt, hir, ctx, cur_st, s_ast_id)
             cur_st = next_st
-            stmt_ids.push(sid)
+            // A rejected iterator bound produces a diagnostic without a statement.
+            if sid != HIR_NONE { stmt_ids.push(sid) }
         }
         i += 1
     }
