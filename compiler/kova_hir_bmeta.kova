@@ -1,0 +1,231 @@
+// Declaration-only publication. The parser sees signatures, never provider bodies.
+// Both sides derive the fact key and parameter roles from resolved HIR.
+package kova_stage1
+
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_derive.{hdrv_type_spelling}
+import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
+import abi_flags.{CBPIR_FN_NO_SUSPEND}
+import stage1.build_dag_json.{build_quote, build_i64_text}
+import stage1.hir_facts.fact_contract
+import stage1.hir_facts.fact_wire
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
+
+fn publication_target(target: HirTargetLayout) -> String {
+    return target.triple + " " + build_i64_text(hir_i64(target.ptr_size)) + " little"
+}
+
+fn published_name(hir: TypedHir, f: HirFunc) -> String {
+    let name = hir.pool.sym_text(f.name_sym)
+    if !f.is_method { return name }
+    return hdrv_type_spelling(hir, f.owner_type_id) + "." + name
+}
+
+fn published_type(hir: TypedHir, tid: TypeId) -> String {
+    if tid == HIR_NONE { return "void" }
+    let r = hir.pool.type_row(tid)
+    if r.kind != HIR_TY_FNPTR { return hdrv_type_spelling(hir, tid) }
+    let s = hir.pool.canonical_type_key(tid)
+    // Nominal types in callback signatures use the local spelling.
+    let prefix = hir.module.pkg_name + "."
+    let mut text = ""
+    let mut start = 0
+    for i in 0..s.len() {
+        if i >= start && i + prefix.len() <= s.len() && s[i..i + prefix.len()] == prefix {
+            text = text + s[start..i]
+            start = i + prefix.len()
+        }
+    }
+    return text + s[start..s.len()]
+}
+
+fn published_role(hir: TypedHir, p: HirParam) -> i64 {
+    if p.is_move { return FACT_PARAM_ROLE_MOVE_HANDOFF }
+    if p.is_mut { return FACT_PARAM_ROLE_BORROW_EXCLUSIVE }
+    if p.is_self || hir_type_contains_borrowed_slice(hir, p.type_id, 0) || hir.pool.is_unique(p.type_id) {
+        return FACT_PARAM_ROLE_BORROW_SHARED
+    }
+    return FACT_PARAM_ROLE_COPY_VALUE
+}
+
+fn published_signature(hir: TypedHir, f: HirFunc) -> (String, String) {
+    let mut args = ""
+    let mut types = ""
+    let mut names = ""
+    let mut effects = ""
+    let mut effect_names = ""
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let name = hir.pool.sym_text(p.name_sym)
+        let ty = published_type(hir, p.type_id)
+        let mode = if p.is_move { "move " } else if p.is_mut { "mut " } else { "" }
+        let sep = if i == 0 { "" } else { "," }
+        args = args + sep + mode + name + (if p.is_self { "" } else { ": " + ty })
+        names = names + sep + build_quote(name)
+        types = types + sep + build_quote(mode + ty)
+        if i < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](i))) != 0 {
+            let comma = if effects == "" { "" } else { "," }
+            effects = effects + comma + build_quote(name)
+            effect_names = effect_names + comma + name
+        }
+    }
+    let ret = published_type(hir, f.ret_type)
+    let no_suspend = (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0
+    let mut decl = if no_suspend { "@no_suspend\n" } else { "" }
+    if effects != "" { decl = decl + "@effects_of(" + effect_names + ")\n" }
+    decl = decl + "pub fn " + hir.pool.sym_text(f.name_sym) + "(" + args + ") -> " + ret + "\n"
+    if f.is_method { decl = "impl " + published_type(hir, f.owner_type_id) + " {\n" + decl + "}\n" }
+    let record = "{\"name\":" + build_quote(published_name(hir, f)) + ",\"params\":[" + types +
+        "],\"param_names\":[" + names + "],\"ret\":" + build_quote(ret) +
+        (if effects == "" { "" } else { ",\"effects_of\":[" + effects + "]" }) +
+        ",\"no_suspend\":" + (if no_suspend { "true" } else { "false" }) +
+        ",\"l3_entry_abi\":" + build_quote(if no_suspend && effects == "" { "direct" } else { "resumable_l1_anchored" }) + "}"
+    return (decl, record)
+}
+
+fn published_callable(f: HirFunc) -> bool {
+    return f.is_pub && !f.is_imported && !f.is_generic && !f.is_extern && !f.is_poly_witness
+}
+
+fn projection_path(hir: TypedHir, tid: TypeId, depth: i64) -> String {
+    if tid == HIR_NONE || depth > 5 { return "" }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_RES { return projection_path(hir, r.first, depth + 1) }
+    if r.kind != HIR_TY_STRUCT || r.def_id == HIR_NONE || hir_i64(r.def_id) >= hir.types.len() { return "" }
+    let td = hir.types.index_get(hir_i64(r.def_id))
+    let mut path = ""
+    for i in 0..hir_i64(td.field_len) {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if !field.is_pub || !hir_type_contains_borrowed_slice(hir, field.type_id, 0) { continue }
+        if path != "" { return "" } // Multiple fields borrow the aggregate.
+        let sub = projection_path(hir, field.type_id, depth + 1)
+        path = hir.pool.sym_text(field.name_sym) + (if sub == "" { "" } else { "." + sub })
+    }
+    return path
+}
+
+fn required_invalidation(role: i64) -> i64 {
+    let owner = FACT_INV_ON_OWNER_MOVE | FACT_INV_ON_OWNER_WRITE | FACT_INV_ON_OWNER_DROP
+    return if role == FACT_PARAM_ROLE_BORROW_EXCLUSIVE { owner | FACT_INV_ON_CURSOR_ADVANCE } else { owner }
+}
+
+fn published_identity(pkg: String, name: String, record: String) -> Result[StableItemIdentity, String] {
+    let key = bmeta_fact_decl_key(record, "fn")?
+    return Ok(StableItemIdentity { package_path: pkg, item_kind: "fn", canonical_name: name,
+        signature_digest_hex: key[key.len() - 64..key.len()], ir_schema_version: hir_u32(FACT_WIRE_VERSION) })
+}
+
+pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout) -> Result[(String, String), String] {
+    let mut decls = ""
+    let mut imports = ""
+    let mut methods = ""
+    let mut funcs = ""
+    let sorted = DomainVec[i64].new()
+    defer sorted.drop()
+    let mut order = sorted
+    for i in 0..hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if !published_callable(f) { continue }
+        let mut j = sorted.len()
+        sorted.push(i)
+        while j > 0 && bmeta_fact_before(published_name(hir, f), published_name(hir, hir.funcs.index_get(j - 1))) {
+            order.index_set(j, sorted.index_get(j - 1))
+            j -= 1
+        }
+        order.index_set(j, i)
+    }
+    let mut rows = ""
+    let vf = bmeta_encode_v5_value_facts(HirValueFacts {})
+    let caps = DomainVec[HirCaptureEnvFact].new()
+    defer caps.drop()
+    for idx in sorted {
+        let f = hir.funcs.index_get(idx)
+        let (decl, record) = published_signature(hir, f)
+        let name = published_name(hir, f)
+        let id = published_identity(pkg, name, record)?
+        decls = decls + decl
+        if f.is_method { methods = methods + (if methods == "" { "" } else { "," }) + record }
+        else { funcs = funcs + (if funcs == "" { "" } else { "," }) + record }
+        let roles = DomainVec[i64].new()
+        defer roles.drop()
+        let mut values = vf
+        let mut proj = HirItemProjectionSummary { defining_package: pkg, defining_symbol: name,
+            return_origin_kind: FACT_RET_ORIGIN_UNKNOWN, return_source_param: None,
+            return_invalidation_mask: None, captures_known: false, precondition_mask: None,
+            handoff_mask: None, exit_drop_mask: None }
+        for i in 0..hir_i64(f.param_len) {
+            let p = hir.params.index_get(hir_i64(f.param_start) + i)
+            let ty = hir.pool.type_row(p.type_id)
+            if ty.kind == HIR_TY_STRUCT || ty.kind == HIR_TY_ENUM {
+                let dep = hir.pool.sym_text(ty.pkg_sym)
+                let line = "import " + dep + ".{" + hir.pool.sym_text(ty.name_sym) + "}\n"
+                if dep != "" && dep != pkg && !contains(imports, line) { imports = imports + line }
+            }
+            roles.push(published_role(hir, p))
+            values = values + "," + vf
+        }
+        if hir_type_contains_borrowed_slice(hir, f.ret_type, 0) {
+            let link = hir.pool.sym_text(f.link_sym)
+            let mask = hir.attributes.get("$ret_src_mask$" + link) ?? { "" }
+            for i in 0..roles.len() {
+                if i >= 62 || mask != build_i64_text(1 << i) { continue }
+                proj.return_origin_kind = FACT_RET_ORIGIN_PARAM_BORROW
+                proj.return_source_param = Some(i)
+                proj.return_public_path = projection_path(hir, f.ret_type, 0)
+                proj.return_invalidation_mask = Some(required_invalidation(roles.index_get(i)))
+                proj.precondition_mask = Some(FACT_PRECOND_LIVE_INPUT)
+            }
+            if proj.return_source_param.is_none() { return Err("cannot prove published view source for " + name) }
+        }
+        rows = rows + (if rows == "" { "" } else { "," }) + "[\"fn\"," + build_quote(name) + "," +
+            build_quote(id.signature_digest_hex) + ",[" + values + "]," +
+            bmeta_encode_v5_function_facts(HirFunctionFacts {}) + "," +
+            bmeta_encode_v5_projection_summary(proj, roles, caps) + "]"
+    }
+    let section = bmeta_encode_v5_section(pkg, publication_target(target), "[" + rows + "]")
+    return Ok((imports + decls, "\"package\":" + build_quote(pkg) + ",\"fns\":[" + funcs +
+        "],\"methods\":[" + methods + "],\"structs\":[],\"enums\":[],\"semantic_facts\":" + section))
+}
+
+// Only copied attributes survive the decoder. Recompute each key from the
+// declaration the consumer actually resolved, including receiver mutability.
+pub fn hir_import_callables(hir: TypedHir, summary: String, target: HirTargetLayout) -> Result[void, String] {
+    let pkg = hir.module.pkg_name
+    let decoded = bmeta_decode_fact_section(summary, pkg, false)?
+    let Some(move facts) = move decoded else {
+        for f in hir.funcs {
+            if published_callable(f) && hir_type_contains_borrowed_slice(hir, f.ret_type, 0) {
+                return Err(FACT_WIRE_ID_ERROR)
+            }
+        }
+        return Ok(void)
+    }
+    defer bmeta_close_facts(move facts)
+    let layout = publication_target(target)
+    if facts.target != layout { return Err(FACT_WIRE_TARGET_ERROR) }
+    let mut count = 0
+    for f in hir.funcs {
+        if !published_callable(f) { continue }
+        count += 1
+        let (_, record) = published_signature(hir, f)
+        let name = published_name(hir, f)
+        let id = published_identity(pkg, name, record)?
+        let proj = bmeta_query_projection_summary(facts, id, layout) ?? { return Err(FACT_WIRE_ID_ERROR) }
+        if !hir_type_contains_borrowed_slice(hir, f.ret_type, 0) { continue }
+        let src = proj.return_source_param ?? { return Err(FACT_WIRE_ID_ERROR) }
+        if facts.wire_version != FACT_WIRE_VERSION || src < 0 || src >= hir_i64(f.param_len) || src >= 62 ||
+           proj.return_origin_kind != FACT_RET_ORIGIN_PARAM_BORROW ||
+           proj.defining_package != pkg || proj.defining_symbol != name ||
+           proj.return_public_path != projection_path(hir, f.ret_type, 0) { return Err(FACT_WIRE_ID_ERROR) }
+        let role = published_role(hir, hir.params.index_get(hir_i64(f.param_start) + src))
+        let required = required_invalidation(role)
+        if bmeta_query_param_role(facts, id, src) != Some(role) ||
+           ((proj.return_invalidation_mask ?? 0) & required) != required { return Err(FACT_WIRE_ID_ERROR) }
+        let link = hir.pool.sym_text(f.link_sym)
+        let _ = hir.attributes.insert("$ret_src_mask$" + link, build_i64_text(1 << src))
+    }
+    if count != facts.items.len() { return Err(FACT_WIRE_ID_ERROR) }
+    return Ok(void)
+}

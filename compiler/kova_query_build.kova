@@ -33,12 +33,12 @@ import kova_hir_borrow.{hir_run_borrow_pass_for_target, hir_validate_unsafe_poli
 import kova_hir_check.{hir_run_check_pass_with_templates}
 import kova_hir_check_closures.{FnCheckState}
 import kova_hir_check_expr.{check_expr}
+import kova_hir_bmeta.{hir_publish_callables}
 import kova_hir_model
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
 import kova_hir_derive.{hir_run_derive_pass, hir_wire_shape, hir_wire_declarations}
-import build_dag_json.{build_json_text}
 import kova_hir_pool.{HIR_NONE, HIR_TID_BOOL, HIR_TY_ENUM, HIR_TY_STRUCT, hir_i64, hir_u32}
 import kova_syntax_arena.{AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE, AstArena, AstSpan, SyntaxTokenStream, lex_syntax_source}
 import kova_syntax_decl.{syn_parse_block}
@@ -808,8 +808,7 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, Str
     let st = query_stat_file(path)
     if !st.exists { return Err("file not found: " + path) }
     let raw = copy_string(unsafe { keel_read_file(path) })
-    let content = if ends_with(path, ".bmeta") { build_json_text(raw, "declarations") } else { raw }
-    if ends_with(path, ".bmeta") && content == "" { return Err("invalid metadata: " + path) }
+    let content = query_source_text(path, raw)?
     let fid = db.register_file(copy_string(path), content, st.mtime_ns, st.size)
     return Ok((fid, content))
 }
@@ -4169,11 +4168,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let pkg = db.pkgs.index_get(pid).pkg_name
             let wire = qbuild_wire_json(he.hir, pkg)
             if metadata {
-                let decls = hir_wire_declarations(he.hir, pkg)
+                let (calls, fields) = hir_publish_callables(he.hir, pkg, db.config().target) catch err { return qbuild_err(err) }
+                let header = "package " + pkg + "\n"
+                let types = hir_wire_declarations(he.hir, pkg)
+                let decls = header + calls + types[header.len()..types.len()]
                 let exp_digest = db.pkg_exports.index_get(pid).meta.value_digest
-                let digest = blake3_hex("kova.bmeta.l3.v1\n" + decls + "\n" + wire + "\n" + fmt_u64(exp_digest))
-                println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{\"wire\":" + wire +
-                    ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) + "}}}")
+                let digest = blake3_hex("kova.bmeta.l3.v1\n" + decls + "\n" + wire + "\n" + fields + "\n" + fmt_u64(exp_digest))
+                println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{" + fields + ",\"wire\":" + wire +
+                    ",\"bmeta_layers\":{\"abi\":\"l3_abi_v3\",\"l3_entry_abi\":" + bmeta_quote(digest) + "}}}")
             } else { println(wire) }
         }
         qbuild_emit_trace("check", "", rep, 0, 0, sess.zero_kir_trace)
