@@ -417,14 +417,16 @@ int keel_pal_fs_sync(int64_t fd, int kind) {
 int keel_pal_fs_append_mode(int64_t fd, bool append) { (void)fd; (void)append; return 0; }
 int64_t keel_pal_fs_transfer(int64_t fd, int64_t offset, void *data, size_t size, int kind) {
     HANDLE file = HANDLE_OF(fd);
-    LARGE_INTEGER pos;
-    pos.QuadPart = offset;
-    if (kind != 2 && !SetFilePointerEx(file, pos, NULL, FILE_BEGIN)) return -keel_pal_fs_errno();
-    OVERLAPPED tail = {0};
-    tail.Offset = tail.OffsetHigh = MAXDWORD;
+    // Synchronous handles still advance the shared file pointer. Supply the
+    // offset in each request so no transfer depends on a preceding seek.
+    if (kind != 2 && offset < 0) return -KEEL_IO_OTHER;
+    uint64_t position = kind == 2 ? UINT64_MAX : (uint64_t)offset;
+    OVERLAPPED ov = {0};
+    ov.Offset = (DWORD)(position & UINT32_MAX);
+    ov.OffsetHigh = (DWORD)(position >> 32);
     DWORD n;
-    BOOL ok = kind == 0 ? ReadFile(file, data, (DWORD)size, &n, NULL)
-        : WriteFile(file, data, (DWORD)size, &n, kind == 2 ? &tail : NULL);
+    BOOL ok = kind == 0 ? ReadFile(file, data, (DWORD)size, &n, &ov)
+        : WriteFile(file, data, (DWORD)size, &n, &ov);
     if (!ok) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -keel_pal_fs_errno();
     return n;
 }

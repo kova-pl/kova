@@ -1,6 +1,7 @@
 package kov2072_page_test
 
 import std.io.{ArenaDmaBuffer, IoErr, PinnedBytes, PinnedRead, Reader, WriteBuf, kova_arena_dma_final_completion}
+import std.task.native.{WorkerScope, native_workers, work_next}
 import std.mem.{ArenaMgr, ByteSize, __arena_handle}
 
 @repr(.c)
@@ -78,6 +79,34 @@ fn write_page(file: i64, data: []u8) {
     assert_eq(unsafe { fflush(file) }, 0)
 }
 
+// One ticket per worker. Both pages pass publish(), so check the exact
+// contents too. Only the file handle is shared across workers.
+fn read_distinct_page(fd: i64, index: i64) {
+    let a = ArenaMgr.new(ByteSize.b(1048576))
+    defer a.destroy()
+    let marker = builtin.to[u8](17 + index)
+    for round in 0..32 {
+        let r = begin(a, fd, index * 16384) catch { assert(false); return }
+        let page = finish(move r, a, 16384) catch { assert(false); return }
+        assert_eq(page.owner.byte_at(4), marker)
+        for i in 5..16383 { assert_eq(page.owner.byte_at(i), 0) }
+        assert_eq(page.owner.byte_at(16383), marker)
+    }
+    assert_eq(pins(a), 0)
+}
+
+fn concurrent_reads(fd: i64) {
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+        let next = work_next()
+        let index = unsafe { next(scope.queue) }
+        assert(index == 0 || index == 1)
+        read_distinct_page(scope.context, index)
+    }
+    let run = native_workers()
+    assert(unsafe { run(2, 2, fd, entry) })
+}
+
 struct InspectReader {}
 impl Reader for InspectReader {
     fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
@@ -139,15 +168,25 @@ fn main() -> i64 {
     assert(cancel == IoErr.Canceled)
     assert_eq(pins(a), 0)
 
+    data[4] = 18
+    data[16383] = 18
+    write_page(file, data)
+    data[4] = 17
+    data[16383] = 17
+
     for i in 0..4 {
         let old = data[i]
         data[i] = 0
         write_page(file, data)
-        reject(a, fd, (i + 1) * 16384, 16384, IoErr.InvalidInput)
+        reject(a, fd, (i + 2) * 16384, 16384, IoErr.InvalidInput)
         data[i] = old
     }
     data[16383] = 18
     write_page(file, data)
-    reject(a, fd, 81920, 16384, IoErr.InvalidInput)
+    reject(a, fd, 6 * 16384, 16384, IoErr.InvalidInput)
+
+    // The last synchronous Windows read can leave the file pointer at
+    // either page boundary. Finish all sequential writes before racing.
+    concurrent_reads(fd)
     return 0
 }
