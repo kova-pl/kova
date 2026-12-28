@@ -1618,6 +1618,13 @@ set_tests_properties(kova_kov1588_implementation_task PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_kov1913_worktree_handoff
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov1913_worktree_handoff.py)
+set_tests_properties(kova_kov1913_worktree_handoff PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 add_test(NAME kova_kov2023_blocking_vs_suspend_protocol
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2023_blocking_vs_suspend_protocol.py)
 set_tests_properties(kova_kov2023_blocking_vs_suspend_protocol PROPERTIES
@@ -1685,6 +1692,7 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov1913_worktree_handoff
         kova_stage1_boundary_audit
         kova_http_outbound
         kova_m22_zero_kir_build
