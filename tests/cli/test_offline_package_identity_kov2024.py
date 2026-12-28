@@ -101,6 +101,14 @@ class OfflinePackageIdentity(unittest.TestCase):
             assert "private" in err and "identity.kova:3" in err
             src.write_text(original)
 
+    def test_program_surface_is_checked_when_published(self):
+        work = self.workspace()
+        source = work / "example.kova"
+        source.write_text("package example\nstruct Hidden {}\n"
+                          "pub fn make() -> Hidden { return Hidden {} }\nfn main() {}\n")
+        cli(work, "check", source.name)
+        self.assertIn("E0986", cli(work, "check", "--emit-bmeta", source.name, ok=False))
+
     def test_private_representation(self):
         for declaration in [
             "pub type Leak = Hidden",
