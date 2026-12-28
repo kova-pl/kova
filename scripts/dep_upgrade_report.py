@@ -100,12 +100,13 @@ def source(pin, review):
 
 def boundaries(name, packages, review):
     """Join reviewed caller prefixes to KOV-1905 paths. Ignore line-number churn."""
-    if name not in packages:
-        return {}
-    if not review.get("apis"):
-        return None
     result = {}
-    for api in review["apis"]:
+    native = packages.get(name, {}).get("links_native")
+    if native:
+        result[json.dumps([None, native])] = {
+            "package": name, "package_path": UNKNOWN, "kind": "native",
+            "call_path": UNKNOWN, "detail": native}
+    for api in review.get("apis", []):
         chain = api["package_path"]
         if not chain or chain[-1] != name or any(
                 b not in packages[a]["deps"] for a, b in zip(chain, chain[1:])):
@@ -117,15 +118,13 @@ def boundaries(name, packages, review):
         def add(kind, via, detail, discriminator=None):
             if not via or via[0] != api["api"]:
                 raise ValueError("invalid trust path entry")
-            row = {"package": name, "package_path": chain, "kind": kind,
+            row = {"package": name, "api": api["api"], "package_path": chain, "kind": kind,
                    "call_path": prefix + via, "detail": detail}
             key = json.dumps([api["api"], chain, prefix, kind, via, discriminator], sort_keys=True)
             if key in result and result[key] != row:
                 raise ValueError("conflicting boundary evidence")
             result[key] = row
 
-        if packages[name].get("links_native"):
-            add("native", [api["api"]], packages[name]["links_native"], packages[name]["links_native"])
         for key, premise in api["manual"].items():
             add("manual", [api["api"]], {key: premise}, key)
         for path in api["paths"]:
@@ -176,15 +175,31 @@ def compare(old, new):
         left, right = (s["reviews"].get(name, {}) for s in (old, new))
         prev = boundaries(name, before, left)
         curr = boundaries(name, after, right)
-        delta = UNKNOWN
-        if prev is None or curr is None:
+        coverage = [{api["api"] for api in review.get("apis", [])} for review in (left, right)]
+        missing = set()
+        if a and b:
+            for side, review in enumerate((left, right)):
+                surface = review.get("surface") or {}
+                declarations = surface.get("declarations")
+                here = ({r["symbol"] for r in semantic["normalize_snapshot"](surface)["declarations"]}
+                        if declarations is not None else None)
+                other = (right, left)[side].get("surface") or {}
+                there = ({r["symbol"] for r in semantic["normalize_snapshot"](other)["declarations"]}
+                         if other.get("declarations") is not None else set())
+                for symbol in coverage[1 - side] - coverage[side]:
+                    if here is None or symbol in here or symbol not in there:
+                        missing.add(symbol)
+        absent = any(pin and not apis for pin, apis in zip((a, b), coverage))
+        if missing or absent:
             incomplete.append(name)
-        else:
-            added = [curr[k] for k in sorted(curr.keys() - prev.keys())]
-            introduced.extend(added)
-            changed = [{"old": prev[k], "new": curr[k]} for k in sorted(prev.keys() & curr.keys())
-                       if prev[k] != curr[k]]
-            delta = {"added": added, "changed": changed, "removed": [prev[k] for k in sorted(prev.keys() - curr.keys())]}
+        added = [curr[k] for k in sorted(curr.keys() - prev.keys()) if curr[k].get("api") not in missing]
+        removed = [prev[k] for k in sorted(prev.keys() - curr.keys()) if prev[k].get("api") not in missing]
+        changed = [{"old": prev[k], "new": curr[k]} for k in sorted(prev.keys() & curr.keys())
+                   if prev[k] != curr[k]]
+        introduced.extend(added)
+        delta = {"added": added, "removed": removed, "changed": changed, "unknown": sorted(missing)}
+        if absent and not (added or removed or changed):
+            delta = UNKNOWN
         rows.append({
             "defining_package": name, "old_version": a and a["vers"], "new_version": b and b["vers"],
             "source_verification": {"old": source(a, left), "new": source(b, right)},
@@ -196,7 +211,7 @@ def compare(old, new):
                          for side, review in (("old", left), ("new", right))},
         })
     # First observed frontier, independent of lock order or package spelling.
-    introduced.sort(key=lambda r: (len(r["package_path"]), len(r["call_path"]),
+    introduced.sort(key=lambda r: (r["call_path"] == UNKNOWN, len(r["package_path"]), len(r["call_path"]),
                                    r["call_path"], r["kind"]))
     first = introduced[0] if introduced else None
     by_kind = {}

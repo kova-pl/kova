@@ -30,6 +30,32 @@ def snapshot():
 
 
 class ReportTests(unittest.TestCase):
+    def test_partial_review_does_not_remove_unsafe(self):
+        old = snapshot()
+        old["reviews"]["adapter"]["apis"][0]["paths"] = [{"kind": "unsafe", "via": ["adapter.read"]}]
+        new = copy.deepcopy(old)
+        new["reviews"]["adapter"]["apis"][0].update(api="adapter.other", paths=[])
+        result = compare(old, new)
+        self.assertEqual(result["missing_reviews"], ["adapter"])
+        delta = result["packages"][0]["trust_delta"]
+        self.assertIn("adapter.read", delta["unknown"])
+        self.assertEqual(delta["removed"], [])
+        new["reviews"]["adapter"]["surface"]["declarations"] = []
+        self.assertEqual(compare(old, new)["packages"][0]["trust_delta"]["removed"][0]["kind"], "unsafe")
+
+    def test_native_is_independent_of_api_coverage(self):
+        old = snapshot()
+        apis = old["reviews"]["adapter"]["apis"]
+        apis.append(dict(apis[0], api="adapter.version", callers=["app.info"]))
+        new = copy.deepcopy(old)
+        new["lock"]["packages"][0]["links_native"] = "sqlite3"
+        for _ in range(2):
+            result = compare(old, new)
+            native, = result["packages"][0]["trust_delta"]["added"]
+            self.assertEqual(native["call_path"], "unknown")
+            self.assertEqual(result["first_by_kind"]["native"]["package"], "adapter")
+            new["reviews"].pop("adapter", None)
+
     def test_attribute_changes_do_not_introduce_boundaries(self):
         old = snapshot()
         old["reviews"]["adapter"]["apis"][0]["paths"] = [

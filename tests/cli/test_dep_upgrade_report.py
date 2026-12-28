@@ -136,6 +136,7 @@ class OfflineUpgrade(unittest.TestCase):
         self.assertIn(first["call_path"] + ["std.sync.Semaphore.new", "std.sync.keel_sync_sem_create"],
                       [a["call_path"] for a in added])
         by_kind = {a["kind"]: a for a in added}
+        self.assertEqual(by_kind["native"]["call_path"], "unknown")
         self.assertEqual(by_kind["native"]["detail"], "sqlite3")
         self.assertEqual(by_kind["unsafe"]["call_path"], first["call_path"] + ["leaf.sqlite3_libversion_number"])
         self.assertEqual(by_kind["trusted"]["detail"], "Reviewed SQLite ABI")
