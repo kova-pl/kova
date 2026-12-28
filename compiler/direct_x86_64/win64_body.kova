@@ -26,7 +26,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_CONST_UNDEF, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
     CBPIR_IF_SCOPED, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE,
-    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT,
+    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT,
     CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
     CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT,
     CBPIR_MEM_PREFETCH_READ, CBPIR_MEM_PREFETCH_WRITE, CBPIR_OP_MEM_OP, CBPIR_OP_ASSERT,
@@ -444,45 +444,6 @@ fn wrap(b: Win64Body, dst: Win64Slot, kind: u32, v: Win64Slot) -> Result[void, D
     return Ok(void)
 }
 
-fn initialize_niche_defaults(b: Win64Body, dst: Win64Slot) -> Result[void, DirectError] {
-    let t = b.cur.type_row(dst.tid)?
-    if b.cur.niche_opt(dst.tid) {
-        wrap(b, dst, CBPIR_WRAP_NONE, Win64Slot { off: 0, tid: dst.tid, size: 0, signed: false })?
-        return Ok(void)
-    }
-    if t.kind == CBPIR_TY_ARRAY {
-        let el = b.cur.type_layout(t.first)?
-        let stride = align_up(el.size, el.align)
-        if stride > 0 {
-            for i in 0..(dst.size / stride) {
-                initialize_niche_defaults(b, Win64Slot { off: dst.off + i * stride, tid: t.first,
-                    size: el.size, signed: false })?
-            }
-        }
-        return Ok(void)
-    }
-    if t.kind != CBPIR_TY_STRUCT { return Ok(void) }
-    let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
-    defer fields.drop()
-    let _ = b.cur.struct_fields_for_abi(dst.tid, DirectAbi.Win64, fields)?
-    for i in 0..fields.len() {
-        let field = fields.index_get(i)
-        if field.is_trap_message {
-            return Err(DirectError.Fallback("native trap C string field access"))
-        }
-        let child = Win64Slot { off: dst.off + field.offset, tid: field.type_id, size: field.size, signed: false }
-        if b.cur.niche_opt(field.type_id) {
-            wrap(b, child, CBPIR_WRAP_NONE, Win64Slot { off: 0, tid: field.type_id, size: 0, signed: false })?
-        } else {
-            let ft = b.cur.type_row(field.type_id)?
-            if ft.kind == CBPIR_TY_STRUCT || ft.kind == CBPIR_TY_ARRAY {
-                initialize_niche_defaults(b, child)?
-            }
-        }
-    }
-    return Ok(void)
-}
-
 fn win64_emit_return(b: Win64Body, v: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let sp = reg_rsp()
@@ -769,44 +730,26 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             }
             binary(b, update, x, y, x)?
         }
-    } else if op == CBPIR_OP_AGGREGATE {
+    } else if op == CBPIR_OP_AGGREGATE || op == CBPIR_OP_STRUCT_SPREAD {
         let t = cur.type_row(dst.tid)?
-        let tagged = (ins.flags & CBPIR_IF_AUX_A) != 0
-        let args = DomainVec[TaggedArg].new()
-        defer args.drop()
-        if tagged { cur.parse_tagged_args(ins.op0, ins.op1, args)? }
-        zero_bytes(c, sp, dst.off, dst.size)
-        initialize_niche_defaults(b, dst)?
         let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
         defer fields.drop()
         let _ = cur.struct_fields_for_abi(dst.tid, DirectAbi.Win64, fields)?
-        let mut by_decl = DomainVec[i64].with_capacity(if tagged { 0 } else { fields.len() })
-        defer by_decl.drop()
-        if !tagged {
-            for _ in 0..fields.len() { by_decl.push(-1) }
-            for pi in 0..fields.len() {
-                let di = fields.index_get(pi).decl_idx
-                if di >= 0 && di < by_decl.len() { by_decl.index_set(di, pi) }
-            }
+        let indices = DomainVec[i64].with_capacity(fields.len())
+        let ids = DomainVec[u32].with_capacity(fields.len())
+        defer indices.drop()
+        defer ids.drop()
+        let base_id = cur.aggregate_operands(ins, fields, indices, ids)?
+        if base_id != CBPIR_NONE {
+            let base = value(b, base_id)?
+            if base.tid != dst.tid { return Err(DirectError.InvalidCbpir("spread base type")) }
+            copy_bytes(c, sp, dst.off, sp, base.off, dst.size)
         }
-        let count = if tagged { (args.len() - 1) / 2 } else { u32_to_i64(ins.op1) }
-        for i in 0..count {
-            let mut pi: i64 = -1
-            if tagged {
-                let key_sym = args.index_get(1 + i * 2).payload
-                for k in 0..fields.len() {
-                    if cur.sym_eq_key_opt_eq(fields.index_get(k).name_sym, key_sym)? {
-                        pi = k
-                        break
-                    }
-                }
-            } else if i >= 0 && i < by_decl.len() {
-                pi = by_decl.index_get(i)
-            }
-            if pi < 0 { return Err(DirectError.InvalidCbpir("struct field not found")) }
-            let f = fields.index_get(pi)
+        for i in 0..ids.len() {
+            let f = fields.index_get(indices.index_get(i))
             if f.is_trap_message { return Err(DirectError.Fallback("native trap C string field access")) }
-            let id = if tagged { args.index_get(2 + i * 2).payload } else { cur.extra_at(u32_to_i64(ins.op0) + i)? }
+            let id = ids.index_get(i)
+            if id == CBPIR_NONE { continue }
             let v = value(b, id)?
             if v.size != f.size { return Err(DirectError.Fallback("struct field conversion")) }
             copy_bytes(c, sp, dst.off + f.offset, sp, v.off, v.size)

@@ -163,7 +163,7 @@ class AnnotationPermissionsTest(unittest.TestCase):
         unhooked = next(record for record in pair if record["id"] == "legacy-aspect-explicit-unhooked")
         migration = next(record for record in pair if record["id"] == "legacy-aspect-explicit-migration")
         self.assertEqual(hooked["expected"]["value"], 42)
-        self.assertEqual(hooked["expected"]["check_exit"], 1)
+        self.assertEqual(hooked["expected"]["check_exit"], 0)
         self.assertEqual(unhooked["expected"]["value"], 38)
         self.assertEqual(migration["expected"]["call_order"], ["add_offset", "bump_inner"])
         unhooked_source = (ROOT / unhooked["fixture_id"]).read_text(encoding="utf-8")
@@ -256,7 +256,8 @@ class AnnotationPermissionsTest(unittest.TestCase):
         migration = next(record for record in self.expected["records"] if record["id"] == "legacy-aspect-explicit-migration")
         hooked = next(record for record in self.expected["records"] if record["id"] == "legacy-aspect-hooked")
         env = compiler_env()
-        for fixture in (unhooked["fixture_id"], migration["fixture_id"]):
+        for fixture in (unhooked["fixture_id"], migration["fixture_id"], hooked["fixture_id"],
+                        str(CANONICAL_LEGACY_FIXTURE.relative_to(ROOT))):
             check = subprocess.run(
                 [str(binary), "check", fixture], cwd=ROOT, env=env,
                 capture_output=True, text=True, timeout=120, check=False,
@@ -268,19 +269,12 @@ class AnnotationPermissionsTest(unittest.TestCase):
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         legacy = subprocess.run(
-            [str(binary), "check", hooked["fixture_id"]], cwd=ROOT, env=env,
+            [str(binary), "check", hooked["fixture_id"]], cwd=ROOT,
+            env={**env, "KOVA_ASPECT_MODE": "strict"},
             capture_output=True, text=True, timeout=120, check=False,
         )
         self.assertEqual(legacy.returncode, 1)
-        combined = legacy.stdout + legacy.stderr
-        self.assertIn("W0801", combined)
-        self.assertIn("ComptimeClosure", combined)
-        genuine = subprocess.run(
-            [str(binary), "check", str(CANONICAL_LEGACY_FIXTURE.relative_to(ROOT))],
-            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
-        )
-        self.assertEqual(genuine.returncode, 1)
-        self.assertIn("W0801", genuine.stdout + genuine.stderr)
+        self.assertIn("unmigrated behavioral @aspect", legacy.stdout + legacy.stderr)
         ir = subprocess.run(
             [str(binary), "check", "tests/cli/annotation-permissions/fixtures/fast_math_pair.kova",
              "--emit-llvm", "--opt=0"],

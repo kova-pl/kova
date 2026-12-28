@@ -1070,6 +1070,14 @@ keel_enable_warnings(kova_m23_task_arena_tests)
 add_test(NAME kova_m23_task_arena_tests COMMAND kova_m23_task_arena_tests)
 set_tests_properties(kova_m23_task_arena_tests PROPERTIES TIMEOUT 60)
 
+add_executable(kova_kov2022_executor_probe tests/rt_c99/test_kov2022_executor_boundary.c)
+set_target_properties(kova_kov2022_executor_probe PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+kova_link_test_runtime(kova_kov2022_executor_probe)
+keel_apply_rpath(kova_kov2022_executor_probe)
+keel_enable_warnings(kova_kov2022_executor_probe)
+add_test(NAME kova_kov2022_executor_runtime COMMAND kova_kov2022_executor_probe --self-test)
+set_tests_properties(kova_kov2022_executor_runtime PROPERTIES TIMEOUT 120)
+
 add_executable(kova_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(kova_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
 kova_link_test_runtime(kova_stackless_coro_tests)
@@ -1347,6 +1355,15 @@ set_tests_properties(kova_kov2099_iter_adapter_trace PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
+if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME kov2070_aggregate_construction
+        COMMAND "${Python3_EXECUTABLE}" -B tests/object_storage/test_kov2070.py)
+    set_tests_properties(kov2070_aggregate_construction PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+        TIMEOUT 300)
+endif()
+
 add_test(NAME kova_kov1959_dma_inflight_cancel
     COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1959_dma_transfer.py")
@@ -1406,6 +1423,18 @@ add_test(NAME kova_kov2046_length_aware_text_conformance
 set_tests_properties(kova_kov2046_length_aware_text_conformance PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 180)
+add_test(NAME kova_kov2050_unicode_iteration
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2050_unicode_iteration.py)
+set_tests_properties(kova_kov2050_unicode_iteration PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 360)
+add_test(NAME kova_std_unicode16_conformance
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_std_unicode16_uax29.py)
+set_tests_properties(kova_std_unicode16_conformance PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 900)
 add_test(NAME kova_kov1901_dyn_frame_liveness
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1901_dyn_frame_liveness.py)
 set_tests_properties(kova_kov1901_dyn_frame_liveness PROPERTIES
@@ -1481,6 +1510,14 @@ set_tests_properties(kova_kov1981_first_party_newtype_derive_pilot PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
+add_test(NAME kova_rfc0033_derive_aspect_codec
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_rfc0033.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_rfc0033_derive_aspect_codec PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov1791_1792_borrow_drop_runtime
     COMMAND "${_keel_public_exe}" test --sanitize=mem
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov1791_1792_borrow_drop_runtime_test.kova")
@@ -1533,6 +1570,20 @@ set_tests_properties(kova_inspect_profile_tests PROPERTIES
 add_test(NAME kova_kov1968_query_api_contracts_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1968_query_api_contracts.py)
 set_tests_properties(kova_kov1968_query_api_contracts_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov1984_domain_query
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov1984_domain_query)
+add_test(NAME kova_kov1979_const_parity
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        tests.cli.test_kov1979_const_parity.ConstParity.test_constant_and_dynamic_results_match_at_both_optimization_levels)
+add_test(NAME kova_kov1979_const_diagnostics
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        tests.cli.test_kov1979_const_parity.ConstParity.test_only_explicitly_required_invalid_value_is_rejected
+        tests.cli.test_kov1979_const_parity.ConstParity.test_evaluation_budget_diagnostic_is_distinct_from_invalid_input)
+set_tests_properties(kova_kov1984_domain_query kova_kov1979_const_parity kova_kov1979_const_diagnostics PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
@@ -1647,11 +1698,13 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2098_vec_into_iter_o1
         kova_kov2098_vec_into_iter_o1_sanitize
         kova_kov2099_iter_adapter_trace
+        kov2070_aggregate_construction
         kova_kov1959_dma_inflight_cancel
         kova_kov1959_dma_transfer_adapter
         kova_sim_bounded_conc_cancel_unit
         kova_kov1794_const_match
         kova_kov2035_numeric_typing
+        kova_kov2039_strict_numeric
         kova_kov1796_sync_hof_recursion
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
@@ -1661,10 +1714,13 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
+        kova_kov1956_shared_handle_page_guard
+        kova_kov1958_retained_storage
         kova_kov2138_copy_capability
         kova_kov2139_explicit_clone
         kova_kov1990_bounded_comptime_budget
         kova_kov1981_first_party_newtype_derive_pilot
+        kova_rfc0033_derive_aspect_codec
         kova_kov1791_1792_borrow_drop_runtime
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
@@ -1675,6 +1731,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_obs_profile_cli_tests
         kova_obs_profile_unit_tests
         kova_kov1968_query_api_contracts_tests
+        kova_kov1984_domain_query
+        kova_kov1979_const_parity
+        kova_kov1979_const_diagnostics
         kova_workspace_api_index_recipes_tests
         kova_substitutability_semantic_diff_tests
         kova_driver_inspect_tests
@@ -1695,6 +1754,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_public_effect_compat
         kova_inferred_vs_public_effect_promises
         kova_effects_hof_trait_ffi_xpkg
+        kova_kov1994_scoped_cb_contract
+        kova_kov1994_ordinary_pkg_par_callbacks
+        kova_kov2022_executor_boundary
+        kova_kov2022_executor_runtime
         kova_effects_core_5d_scc
         kova_kov1904_same_effect_business_trace
         kova_std_http_wire_demo
@@ -1736,9 +1799,14 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_pal_io_fswatch_tests
         kova_rt_http_tls_tests
         kova_rt_select_cancel
+        kova_kov1997_goosedb_numeric_perf
+        kova_kov2025_dev_ci_release_matrix
+        kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
+        kova_kov2002_cleanup_obligations
+        kova_kov2002_hir_pir_cleanup_obligations
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
@@ -1785,6 +1853,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1699_string_snapshot_vs_borrowed_view
         kova_kov2046_length_aware_text
         kova_kov2046_length_aware_text_conformance
+        kova_kov2050_unicode_iteration
+        kova_std_unicode16_conformance
         kova_contract_ir_wdvc_kov1690
         kova_prod_profile_to_sim_kov1890
         kova_manager_lifecycle_witness
@@ -1818,6 +1888,20 @@ endforeach()
 
 add_test(NAME kova_kov1953_object_storage
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_events.py")
+add_test(NAME kova_kov1956_shared_handle_page_guard
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1956_shared_handle_page_guard.py")
+set_tests_properties(kova_kov1956_shared_handle_page_guard PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+add_test(NAME kova_kov1958_retained_storage
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_kov1958_retained_storage.py")
+set_tests_properties(kova_kov1958_retained_storage PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    PROCESSORS 2 TIMEOUT 300)
 add_test(NAME pir_drop_storage_contract
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/object_storage/test_pir_storage.py"
             "${_keel_public_exe}")

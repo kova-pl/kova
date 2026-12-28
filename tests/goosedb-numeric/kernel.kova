@@ -1,0 +1,206 @@
+// KOV-1997: GooseDB numeric comparison kernel benchmark.
+//
+// Fixture-only. Compiled standalone by the harness; never imported into
+// compiler/, std/, or runtime/. This mirrors the hottest shape in GooseDB
+// batch evaluation (see `x/goose/exec/eval.kova` on the GooseDB side, if
+// checked out; this repo only carries the Kova-side kernel):
+//
+//     for row in [0, batch_rows):
+//         if selection[row] and not nulls[row]:
+//             hits += cmp(values[row], bound)
+//
+// Batch rows, the selection vector and the null distribution are read from
+// the environment (KOV_BENCH_BATCH_ROWS / KOV_BENCH_SELECTION /
+// KOV_BENCH_NULLS) so a single fixture can be replayed with an explicit
+// parameter object; defaults are fixed and recorded in baseline-v1.json.
+// The comparison site lives inside the loop: it is recorded as `in_loop`
+// (KOV-284 owns the FastLanes conversion hot loop; this harness does not
+// benchmark it).
+package goosedb.numeric
+
+import std.collections.{Vec}
+import std.io.{stdout, write_all}
+import std.process.{env_get}
+import std.testing.{bench, black_box_i64}
+
+// Signed i64 magnitude comparison. `i64.MIN` and `i64.MAX` are loaded through
+// exact literals so the signed boundary pair cannot be confused with the u64
+// maximum. Each leaf is stated separately so the monomorphization map stays
+// inspectable via `--emit-analysis` in the harness.
+fn kgt_i64(a: i64, b: i64) -> bool { return a > b }
+fn kgt_u64(a: u64, b: u64) -> bool { return a > b }
+fn kgt_i32(a: i32, b: i32) -> bool { return a > b }
+
+// Bounded dispatch table: one closed impl per width, resolved by the
+// compiler's existing trait dispatch. Its methods are `cmp_*` so a
+// downstream caller can treat `compare_trait_*` as the dispatch arm.
+pub trait CompareKernel {
+    fn cmp(self, other: Self) -> bool
+}
+impl CompareKernel for i32 { fn cmp(self, other: Self) -> bool { return self > other } }
+impl CompareKernel for u32 { fn cmp(self, other: Self) -> bool { return self > other } }
+impl CompareKernel for i64 { fn cmp(self, other: Self) -> bool { return self > other } }
+impl CompareKernel for u64 { fn cmp(self, other: Self) -> bool { return self > other } }
+
+enum Selection { All, None, Sparse }
+
+// xorshift: deterministic batch from the seed alone.
+fn next(mut state: i64) -> i64 {
+    let x = state ^ (state << 13)
+    let y = x ^ (x >> 7)
+    return y ^ (y << 17)
+}
+
+fn build_i64(seed: i64, rows: i64) -> Vec[i64] {
+    let mut state = if seed == 0 { 1 } else { seed }
+    let mut values = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < rows {
+        state = next(state)
+        values.push(state)
+        i += 1
+    }
+    return values
+}
+
+fn build_u64(seed: i64, rows: i64) -> Vec[u64] {
+    let mut state = if seed == 0 { 1 } else { seed }
+    let mut values = Vec[u64].new()
+    let mut i: i64 = 0
+    while i < rows {
+        state = next(state)
+        values.push(builtin.lossy_to[u64](state))
+        i += 1
+    }
+    return values
+}
+
+// True for rows selected by the selection vector. Sparsity is 1 in 8.
+fn row_selected(selection: Selection, row: i64) -> bool {
+    return match selection {
+        Selection.All => true,
+        Selection.None => false,
+        Selection.Sparse => row % 8 == 0,
+    }
+}
+
+// The null distribution only removes value rows: null slots are not values.
+// `None` means there is no null bitmap; the other modes change which rows
+// reach the comparison site.
+fn row_not_null(nulls: String, row: i64) -> bool {
+    if nulls == "none" { return true }
+    if nulls == "all_null" { return false }
+    if nulls == "sparse" { return row % 16 != 0 }
+    if nulls == "dense" { return row % 2 == 0 }
+    return true
+}
+
+// Same kernel shape for all four widths, each with its own monomorphic leaf.
+fn compare_i64(values: []i64, bound: i64, selection: Selection, nulls: String) -> i64 {
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < values.len() {
+        if row_selected(selection, i) && row_not_null(nulls, i) {
+            if kgt_i64(values[i], bound) { hits += 1 }
+        }
+        i += 1
+    }
+    return hits
+}
+
+fn compare_u64(values: []u64, bound: u64, selection: Selection, nulls: String) -> i64 {
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < values.len() {
+        if row_selected(selection, i) && row_not_null(nulls, i) {
+            if kgt_u64(values[i], bound) { hits += 1 }
+        }
+        i += 1
+    }
+    return hits
+}
+
+fn compare_i32(values: []i32, bound: i32, selection: Selection, nulls: String) -> i64 {
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < values.len() {
+        if row_selected(selection, i) && row_not_null(nulls, i) {
+            if kgt_i32(values[i], bound) { hits += 1 }
+        }
+        i += 1
+    }
+    return hits
+}
+
+fn compare_trait_i64(values: []i64, bound: i64) -> i64 {
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < values.len() {
+        if values[i].cmp(bound) { hits += 1 }
+        i += 1
+    }
+    return hits
+}
+
+fn compare_trait_u64(values: []u64, bound: u64) -> i64 {
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < values.len() {
+        if values[i].cmp(bound) { hits += 1 }
+        i += 1
+    }
+    return hits
+}
+
+fn env_i64(key: String, default: i64) -> i64 {
+    return match env_get(key) { Some(text) => parse_i64(text) ?? { default }, None => default }
+}
+
+fn env_selection() -> Selection {
+    return match env_get("KOV_BENCH_SELECTION") {
+        Some(text) => match text { "all" => Selection.All, "none" => Selection.None, "sparse" => Selection.Sparse, _ => Selection.All },
+        None => Selection.All,
+    }
+}
+
+fn main() -> i64 {
+    let rows = env_i64("KOV_BENCH_BATCH_ROWS", 4096)
+    let selection = env_selection()
+    let nulls = env_get("KOV_BENCH_NULLS") ?? { "none" }
+    let mut i64v = build_i64(0x5eed_1234, rows)
+    let mut u64v = build_u64(0x5eed_1234, rows)
+
+    // Signed min/max boundaries are exercised by the corpus; the kernel
+    // measures a zero bound so the branch taken is approximately balanced.
+    let h_i64 = compare_i64(i64v.as_slice(), 0, selection, nulls)
+    let h_u64 = compare_u64(u64v.as_slice(), 0, selection, nulls)
+    let h_trait = compare_trait_i64(i64v.as_slice(), 0)
+
+    // `kova bench` parses the `bench <name>: ... ns/op` line the std.testing
+    // formatter emits, so each kernel prints its own named series.
+    let i64_series = bench("goosedb.compare.i64", 64, || {
+        let _ = black_box_i64(compare_i64(i64v.as_slice(), 0, selection, nulls))
+    })
+    print_line(i64_series.format())
+    let u64_series = bench("goosedb.compare.u64", 64, || {
+        let _ = black_box_i64(compare_u64(u64v.as_slice(), 0, selection, nulls))
+    })
+    print_line(u64_series.format())
+    let trait_series = bench("goosedb.compare.trait.i64", 64, || {
+        let _ = black_box_i64(compare_trait_i64(i64v.as_slice(), 0))
+    })
+    print_line(trait_series.format())
+
+    // Canonical rows: consume the counters so they cannot be optimised away.
+    print_i64(h_i64 + h_u64 + h_trait)
+    return 0
+}
+
+// Emit one `bench <name>: ... ns/op` line to stdout. `kova bench` parses these
+// named series, so this is the fixture-visible protocol; the harness reads the
+// same line directly when running the binary.
+fn print_line(text: String) {
+    let line = text + "\n"
+    let mut out = stdout()
+    let _ = write_all(out, line.as_bytes())
+}

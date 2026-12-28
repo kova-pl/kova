@@ -13,8 +13,11 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_resolve
+import kova_hir_aspect.{hir_lower_legacy_aspects}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
+
+const HDRV_STD_ALIAS: String = "__kova_derive_std"
 
 // ── Lightweight Helpers ───────────────────────────────────────────────────────
 
@@ -236,6 +239,64 @@ fn hdrv_has_method(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
     return false
 }
 
+fn hdrv_nominal_requires_checked_construction(td: HirTypeDef) -> bool {
+    return (td.sema_flags & (HIR_TSEMA_CHECKED_CONSTRUCTION | HIR_TSEMA_HAS_INVARIANT)) != 0
+}
+
+pub fn hir_requires_checked_construction(hir: TypedHir, td: HirTypeDef, target: TypeId) -> bool {
+    if hdrv_nominal_requires_checked_construction(td) { return true }
+    for head in hir.checked_construction_heads {
+        if head == target { return true }
+        if hir.pool.type_row(head).def_id != td.def_id { continue }
+        let bindings = DomainMap[i64, TypeId].with_capacity(4)
+        defer bindings.destroy()
+        if hir_match_impl_head_rec(hir.pool, head, target, bindings) { return true }
+    }
+    return false
+}
+
+fn hdrv_checked_head_is_blanket(hir: TypedHir, td: HirTypeDef, head: TypeId, impl_id: DefId) -> bool {
+    if td.type_param_len == 0 { return true }
+    let row = hir.pool.type_row(head)
+    if row.extra_len != td.type_param_len { return false }
+    for bound in hir.impl_type_param_bounds {
+        if bound.owner_fn_id == impl_id { return false }
+    }
+    let params = DomainSet[u32].new()
+    defer params.destroy()
+    for i in 0..hir_i64(row.extra_len) {
+        let arg = hir.pool.extra_at(row.extra_start + hir_u32(i))
+        let param = hir.pool.type_row(arg)
+        if param.kind != HIR_TY_PARAM || !hir_type_contains_param(hir.pool, arg) || params.contains(param.first) { return false }
+        let _ = params.insert(param.first)
+    }
+    return true
+}
+
+fn hdrv_index_checked_constructors(hir: TypedHir) {
+    for f in hir.funcs {
+        if f.is_imported || f.owner_type_id == HIR_NONE || f.impl_id == HIR_NONE ||
+           hir.pool.sym_text(f.name_sym) != "try_new" || hir.impls.index_get(hir_i64(f.impl_id)).trait_sym != HIR_NONE {
+            continue
+        }
+        if f.param_len > 0 && hir.pool.sym_text(hir.params.index_get(hir_i64(f.param_start)).name_sym) == "self" { continue }
+        let result = hir.pool.type_row(f.ret_type)
+        let head = hir.impl_head_types.get(hir_i64(f.impl_id)) ?? f.owner_type_id
+        let owner = hir.pool.type_row(head)
+        if result.kind != HIR_TY_RES || owner.def_id == HIR_NONE ||
+           !str_eq(hir.pool.canonical_type_key(result.first), hir.pool.canonical_type_key(head)) { continue }
+        let mut types = hir.types
+        let mut td = types.index_get(hir_i64(owner.def_id))
+        if td.is_imported { continue }
+        if !hdrv_checked_head_is_blanket(hir, td, head, f.impl_id) {
+            hir.checked_construction_heads.push(head)
+            continue
+        }
+        td.sema_flags = td.sema_flags | HIR_TSEMA_CHECKED_CONSTRUCTION
+        types.index_set(hir_i64(owner.def_id), td)
+    }
+}
+
 fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_I8 { return "i8" }
@@ -452,13 +513,23 @@ fn hdrv_emit_json_standalone_str(hir: TypedHir, td: HirTypeDef, out: i64) {
 }
 
 fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
-    if !ctx.func_by_name.contains("derive_json_to_string") {
+    let checked = hdrv_nominal_requires_checked_construction(td)
+    let has_decoder = hdrv_has_method(hir, td.type_id, "decode_json")
+    if checked && !has_decoder {
+        hir.diags.error("E0827", td.span, "@derive(Json) requires a checked decoder `decode_json(JsonCursor)` for `" +
+            hir.pool.sym_text(td.name_sym) + "`; decode the input and call the checked constructor")
+        return
+    }
+    let local_recipe = hir.module.pkg_name == "std.derive"
+    let recipe_key = if local_recipe { "" } else { "std.derive." }
+    if !ctx.func_by_name.contains(recipe_key + "derive_json_to_string") {
         // Fallback only for cycle-blocked bootstrap packages (e.g. `package std.json`) where `std.derive` cannot be auto-imported.
         if td.type_param_len == 0 && !hdrv_has_method(hir, td.type_id, "to_json") {
             hdrv_emit_json_standalone_str(hir, td, out)
         }
         return
     }
+    let recipe = if local_recipe { "" } else { HDRV_STD_ALIAS + "." }
     let has_builder = ctx.type_by_name.contains("JsonBuilder")
     let has_cursor = ctx.type_by_name.contains("JsonCursor")
     let has_err = ctx.type_by_name.contains("JsonDecodeErr")
@@ -467,19 +538,31 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
     let (bounds, target) = hdrv_impl_types_unbounded(arena, params, hir.pool.sym_text(td.name_sym))
     let body = buf_new()
     if has_builder && !hdrv_has_method(hir, td.type_id, "encode_json") {
-        buf_push_str(body, "    pub fn encode_json(self, mut builder: JsonBuilder) -> void { derive_json_encode[" + target + "](self, mut builder) }\n")
+        buf_push_str(body, "    pub fn encode_json(self, mut builder: JsonBuilder) -> void { " + recipe + "derive_json_encode[" + target + "](self, mut builder) }\n")
     }
     if !hdrv_has_method(hir, td.type_id, "to_json") {
-        buf_push_str(body, "    pub fn to_json(self) -> String { return derive_json_to_string[" + target + "](self) }\n")
+        buf_push_str(body, "    pub fn to_json(self) -> String { return " + recipe + "derive_json_to_string[" + target + "](self) }\n")
     }
-    if has_cursor && has_err && !hdrv_has_method(hir, td.type_id, "decode_json") {
-        buf_push_str(body, "    pub fn decode_json(cursor: JsonCursor) -> Result[" + target + ", JsonDecodeErr] { return derive_json_decode[" + target + "](cursor) }\n")
+    if has_cursor && has_err && !has_decoder {
+        buf_push_str(body, "    pub fn decode_json(cursor: JsonCursor) -> Result[" + target + ", JsonDecodeErr] { return " + recipe + "derive_json_decode[" + target + "](cursor) }\n")
     }
     if has_cursor && has_err && !hdrv_has_method(hir, td.type_id, "from_json_typed") {
-        buf_push_str(body, "    pub fn from_json_typed(raw: String) -> Result[" + target + ", JsonDecodeErr] { return derive_json_from_typed[" + target + "](raw) }\n")
+        buf_push_str(body, "    pub fn from_json_typed(raw: String) -> Result[" + target + ", JsonDecodeErr] { ")
+        if checked {
+            buf_push_str(body, "let cursor = JsonCursor.create(raw); let value = " + target +
+                ".decode_json(cursor)?; cursor.expect_eof()?; return Ok(move value) }\n")
+        } else {
+            buf_push_str(body, "return " + recipe + "derive_json_from_typed[" + target + "](raw) }\n")
+        }
     }
     if has_cursor && has_err && !hdrv_has_method(hir, td.type_id, "from_json") {
-        buf_push_str(body, "    pub fn from_json(raw: String) -> Result[" + target + ", String] { return derive_json_from_string[" + target + "](raw) }\n")
+        buf_push_str(body, "    pub fn from_json(raw: String) -> Result[" + target + ", String] { ")
+        if checked {
+            buf_push_str(body, "let value = " + target + ".from_json_typed(raw) catch { return Err(" +
+                hdrv_quote(hir.pool.sym_text(td.name_sym) + ": JSON decode error") + ") }; return Ok(move value) }\n")
+        } else {
+            buf_push_str(body, "return " + recipe + "derive_json_from_string[" + target + "](raw) }\n")
+        }
     }
     let methods = buf_as_str(body)
     if methods != "" {
@@ -494,7 +577,9 @@ fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolve
         return
     }
     if td.type_param_len > 0 { return }
-    if !ctx.func_by_name.contains("derive_error_code") {
+    let local_recipe = hir.module.pkg_name == "std.derive"
+    let recipe_key = if local_recipe { "" } else { "std.derive." }
+    if !ctx.func_by_name.contains(recipe_key + "derive_error_code") {
         // Lightweight std-free LSP sessions do not load `std.derive`; keep basic struct shape check on `td.span`.
         if td.kind == HIR_TY_STRUCT {
             let mut has_msg = false
@@ -509,14 +594,15 @@ fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolve
         }
         return
     }
+    let recipe = if local_recipe { "" } else { HDRV_STD_ALIAS + "." }
     let tname = hir.pool.sym_text(td.name_sym)
     let impl_head = if ctx.trait_by_name.contains("ErrorDisplay") { "impl ErrorDisplay for " + tname } else { "impl " + tname }
     buf_push_str(out, impl_head + " {\n")
     if !hdrv_has_method(hir, td.type_id, "error_code") {
-        buf_push_str(out, "    pub fn error_code(self) -> String { return derive_error_code[" + tname + "](self) }\n")
+        buf_push_str(out, "    pub fn error_code(self) -> String { return " + recipe + "derive_error_code[" + tname + "](self) }\n")
     }
     if !hdrv_has_method(hir, td.type_id, "error_message") {
-        buf_push_str(out, "    pub fn error_message(self) -> String { return derive_error_message[" + tname + "](self) }\n")
+        buf_push_str(out, "    pub fn error_message(self) -> String { return " + recipe + "derive_error_message[" + tname + "](self) }\n")
     }
     buf_push_str(out, "}\n")
 
@@ -538,7 +624,7 @@ fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolve
             }
         }
         if has_valid_status && !hdrv_has_method(hir, td.type_id, "error_status") {
-            buf_push_str(out, "impl std.err.ErrorStatusProvider for " + tname + " {\n    pub fn error_status(self) -> std.err.ErrorStatus { return derive_error_status[" + tname + ", std.err.ErrorStatus](self) }\n}\n")
+            buf_push_str(out, "impl std.err.ErrorStatusProvider for " + tname + " {\n    pub fn error_status(self) -> std.err.ErrorStatus { return " + recipe + "derive_error_status[" + tname + ", std.err.ErrorStatus](self) }\n}\n")
         }
         return
     }
@@ -566,17 +652,24 @@ fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolve
 }
 
 fn hdrv_emit_sql_row(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
+    if hdrv_nominal_requires_checked_construction(td) {
+        hir.diags.error("E0827", td.span, "@derive(SqlRow) has no checked decoder adapter; implement the row mapping through the checked constructor")
+        return
+    }
     if td.kind != HIR_TY_STRUCT || td.type_param_len > 0 { return }
-    if !ctx.trait_by_name.contains("SqlRowModel") || !ctx.func_by_name.contains("derive_sql_fields") { return }
+    let local_recipe = hir.module.pkg_name == "std.derive"
+    let recipe_key = if local_recipe { "" } else { "std.derive." }
+    if !ctx.trait_by_name.contains("SqlRowModel") || !ctx.func_by_name.contains(recipe_key + "derive_sql_fields") { return }
+    let recipe = if local_recipe { "" } else { HDRV_STD_ALIAS + "." }
     let tname = hir.pool.sym_text(td.name_sym)
     buf_push_str(out, "impl SqlRowModel for " + tname + " {\n")
-    buf_push_str(out, "    pub fn sql_fields(mut fields: Vec[SqlRowField]) -> void { derive_sql_fields[" + tname + ", SqlRowField](mut fields) }\n")
+    buf_push_str(out, "    pub fn sql_fields(mut fields: Vec[SqlRowField]) -> void { " + recipe + "derive_sql_fields[" + tname + ", SqlRowField](mut fields) }\n")
     buf_push_str(out, "    @io\n")
-    buf_push_str(out, "    pub fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[" + tname + ", ScanErr] { return derive_sql_decode[" + tname + ", SqlValue, ScanErr](columns, read) }\n")
+    buf_push_str(out, "    pub fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[" + tname + ", ScanErr] { return " + recipe + "derive_sql_decode[" + tname + ", SqlValue, ScanErr](columns, read) }\n")
     buf_push_str(out, "}\n")
     if ctx.trait_by_name.contains("SqlRow") && !hdrv_has_method(hir, td.type_id, "from_row") {
         let row_ty = if ctx.type_by_name.contains("SqlRowView") { "SqlRowView[R]" } else { "R" }
-        buf_push_str(out, "impl " + tname + " {\n    @io\n    pub fn from_row[R: SqlRow](row: " + row_ty + ") -> Result[" + tname + ", ScanErr] { return derive_sql_from_row[" + tname + ", " + row_ty + ", SqlValue, ScanErr](row) }\n}\n")
+        buf_push_str(out, "impl " + tname + " {\n    @io\n    pub fn from_row[R: SqlRow](row: " + row_ty + ") -> Result[" + tname + ", ScanErr] { return " + recipe + "derive_sql_from_row[" + tname + ", " + row_ty + ", SqlValue, ScanErr](row) }\n}\n")
     }
 }
 
@@ -1012,74 +1105,108 @@ fn hdrv_parse_ct_int(s: String) -> Option[i64] {
     return hir_parse_int_literal(t)
 }
 
-fn hdrv_eval_ct_eq(lhs_raw: String, rhs_raw: String) -> bool {
+fn hdrv_eval_ct_eq(lhs_raw: String, rhs_raw: String, depth: i64) -> Option[bool] {
     let lhs = hdrv_strip_parens(lhs_raw)
     let rhs = hdrv_strip_parens(rhs_raw)
     if let Some(li) = hdrv_parse_ct_int(lhs) {
         if let Some(ri) = hdrv_parse_ct_int(rhs) {
-            return li == ri
+            return Some(li == ri)
         }
     }
     let l_str = str_len(lhs) > 0 && str_at(lhs, 0) == 34
     let r_str = str_len(rhs) > 0 && str_at(rhs, 0) == 34
-    if !l_str && !r_str {
-        return hdrv_eval_ct_cond(lhs) == hdrv_eval_ct_cond(rhs)
+    if l_str && r_str && str_at(lhs, str_len(lhs) - 1) == 34 && str_at(rhs, str_len(rhs) - 1) == 34 {
+        return Some(str_eq(lhs, rhs))
     }
-    return str_eq(lhs, rhs)
+    if let Some(l) = hdrv_eval_ct_cond(lhs, depth) {
+        if let Some(r) = hdrv_eval_ct_cond(rhs, depth) {
+            return Some(l == r)
+        }
+    }
+    return None
 }
 
-fn hdrv_eval_ct_cond(cond_text: String) -> bool {
+fn hdrv_eval_ct_cond(cond_text: String, depth: i64) -> Option[bool] {
+    if depth >= 64 || str_len(cond_text) > 4096 { return None }
     let t = hdrv_strip_parens(cond_text)
-    if str_eq(t, "true") { return true }
-    if str_eq(t, "false") { return false }
+    if str_eq(t, "true") { return Some(true) }
+    if str_eq(t, "false") { return Some(false) }
     let len = str_len(t)
     let or_pos = hdrv_find_top_level_op(t, 124, 124)
     if or_pos >= 0 {
-        return hdrv_eval_ct_cond(str_slice(t, 0, or_pos)) || hdrv_eval_ct_cond(str_slice(t, or_pos + 2, len))
+        if let Some(left) = hdrv_eval_ct_cond(str_slice(t, 0, or_pos), depth + 1) {
+            if let Some(right) = hdrv_eval_ct_cond(str_slice(t, or_pos + 2, len), depth + 1) {
+                return Some(left || right)
+            }
+        }
+        return None
     }
     let and_pos = hdrv_find_top_level_op(t, 38, 38)
     if and_pos >= 0 {
-        return hdrv_eval_ct_cond(str_slice(t, 0, and_pos)) && hdrv_eval_ct_cond(str_slice(t, and_pos + 2, len))
+        if let Some(left) = hdrv_eval_ct_cond(str_slice(t, 0, and_pos), depth + 1) {
+            if let Some(right) = hdrv_eval_ct_cond(str_slice(t, and_pos + 2, len), depth + 1) {
+                return Some(left && right)
+            }
+        }
+        return None
     }
     let eq_pos = hdrv_find_top_level_op(t, 61, 61)
     if eq_pos >= 0 {
-        return hdrv_eval_ct_eq(str_slice(t, 0, eq_pos), str_slice(t, eq_pos + 2, len))
+        return hdrv_eval_ct_eq(str_slice(t, 0, eq_pos), str_slice(t, eq_pos + 2, len), depth + 1)
     }
     let ne_pos = hdrv_find_top_level_op(t, 33, 61)
     if ne_pos >= 0 {
-        return !hdrv_eval_ct_eq(str_slice(t, 0, ne_pos), str_slice(t, ne_pos + 2, len))
+        if let Some(eq) = hdrv_eval_ct_eq(str_slice(t, 0, ne_pos), str_slice(t, ne_pos + 2, len), depth + 1) {
+            return Some(!eq)
+        }
+        return None
     }
     let ge_pos = hdrv_find_top_level_op(t, 62, 61)
     if ge_pos >= 0 {
-        let l = hdrv_parse_ct_int(str_slice(t, 0, ge_pos)) ?? 0
-        let r = hdrv_parse_ct_int(str_slice(t, ge_pos + 2, len)) ?? 0
-        return l >= r
+        if let Some(l) = hdrv_parse_ct_int(str_slice(t, 0, ge_pos)) {
+            if let Some(r) = hdrv_parse_ct_int(str_slice(t, ge_pos + 2, len)) {
+                return Some(l >= r)
+            }
+        }
+        return None
     }
     let le_pos = hdrv_find_top_level_op(t, 60, 61)
     if le_pos >= 0 {
-        let l = hdrv_parse_ct_int(str_slice(t, 0, le_pos)) ?? 0
-        let r = hdrv_parse_ct_int(str_slice(t, le_pos + 2, len)) ?? 0
-        return l <= r
+        if let Some(l) = hdrv_parse_ct_int(str_slice(t, 0, le_pos)) {
+            if let Some(r) = hdrv_parse_ct_int(str_slice(t, le_pos + 2, len)) {
+                return Some(l <= r)
+            }
+        }
+        return None
     }
     let gt_pos = hdrv_find_top_level_op(t, 62, 0)
     if gt_pos >= 0 {
-        let l = hdrv_parse_ct_int(str_slice(t, 0, gt_pos)) ?? 0
-        let r = hdrv_parse_ct_int(str_slice(t, gt_pos + 1, len)) ?? 0
-        return l > r
+        if let Some(l) = hdrv_parse_ct_int(str_slice(t, 0, gt_pos)) {
+            if let Some(r) = hdrv_parse_ct_int(str_slice(t, gt_pos + 1, len)) {
+                return Some(l > r)
+            }
+        }
+        return None
     }
     let lt_pos = hdrv_find_top_level_op(t, 60, 0)
     if lt_pos >= 0 {
-        let l = hdrv_parse_ct_int(str_slice(t, 0, lt_pos)) ?? 0
-        let r = hdrv_parse_ct_int(str_slice(t, lt_pos + 1, len)) ?? 0
-        return l < r
+        if let Some(l) = hdrv_parse_ct_int(str_slice(t, 0, lt_pos)) {
+            if let Some(r) = hdrv_parse_ct_int(str_slice(t, lt_pos + 1, len)) {
+                return Some(l < r)
+            }
+        }
+        return None
     }
     if len > 1 && str_at(t, 0) == 33 {
-        return !hdrv_eval_ct_cond(str_slice(t, 1, len))
+        if let Some(value) = hdrv_eval_ct_cond(str_slice(t, 1, len), depth + 1) {
+            return Some(!value)
+        }
+        return None
     }
-    return false
+    return None
 }
 
-fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirTypeDef, tname: String, idx_var: String, field_var: String, fidx: i64, fname: String, fty_name: String, frow_kind: u8, is_vec: bool, out: i64) {
+fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirTypeDef, tname: String, idx_var: String, field_var: String, fidx: i64, fname: String, fty_name: String, frow_kind: u8, is_vec: bool, out: i64, fuel: DomainVec[i64]) {
     let field_count = if td.kind == HIR_TY_STRUCT { hir_i64(td.field_len) } else { 0 }
     let variant_count = if td.kind == HIR_TY_ENUM { hir_i64(td.variant_len) } else { 0 }
     let bn = tr_arena.node(blk_id)
@@ -1091,6 +1218,15 @@ fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirType
     let s_len = hir_i64(bn.data1)
     let mut si: i64 = 0
     while si < s_len {
+        let left = fuel.index_get(0)
+        if left <= 0 {
+            if left == 0 { hir.diags.error("E0813", td.span, "derive declaration expansion exceeded its comptime budget") }
+            let mut remaining = fuel
+            remaining.index_set(0, -1)
+            return
+        }
+        let mut remaining = fuel
+        remaining.index_set(0, left - 1)
         let sid = tr_arena.extra_at(hir_u32(s_start + si))
         let sn = tr_arena.node(sid)
         if sn.kind == AST_STMT_COMPTIME {
@@ -1099,6 +1235,29 @@ fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirType
                 let fhdr = hir_i64(inner.data0)
                 let pat_id = tr_arena.extra_at(hir_u32(fhdr))
                 let body_id = tr_arena.extra_at(hir_u32(fhdr + 3))
+                let iterable = tr_arena.node(tr_arena.extra_at(hir_u32(fhdr + 1)))
+                if iterable.kind != AST_EXPR_CALL || iterable.data2 != 0 || tr_arena.extra_at(hir_u32(fhdr + 2)) != AST_NONE {
+                    hir.diags.error("E0811", sn.span, "derive comptime iteration can only read declared field or variant metadata")
+                    return
+                }
+                let indexed = tr_arena.node(iterable.data0)
+                if indexed.kind != AST_EXPR_INDEX || indexed.data2 != 1 {
+                    hir.diags.error("E0811", sn.span, "derive comptime iteration can only read declared field or variant metadata")
+                    return
+                }
+                let member = tr_arena.node(indexed.data0)
+                let owner = tr_arena.node(tr_arena.extra_at(indexed.data1))
+                if member.kind != AST_EXPR_FIELD || !hdrv_is_meta_ns_node(tr_arena, member.data0) ||
+                    tr_arena.str_at(owner.data0) != "Self" {
+                    hir.diags.error("E0811", sn.span, "derive comptime iteration can only read declared field or variant metadata")
+                    return
+                }
+                let collection = tr_arena.str_at(member.data1)
+                if collection != "fields" && collection != "variants" {
+                    hir.diags.error("E0811", sn.span, "derive comptime iteration can only read declared field or variant metadata")
+                    return
+                }
+                let count = if collection == "fields" { field_count } else { variant_count }
                 let pat = tr_arena.node(pat_id)
                 let mut next_idx_var = ""
                 let mut next_field_var = ""
@@ -1111,11 +1270,11 @@ fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirType
                     if p1.kind == AST_PAT_BIND { next_field_var = tr_arena.str_at(p1.data0) }
                 }
                 let mut fi: i64 = 0
-                while fi < field_count + variant_count {
+                while fi < count && fuel.index_get(0) >= 0 {
                     if td.kind == HIR_TY_ENUM {
                         let v = hir.variants.index_get(hir_i64(td.variant_start) + fi)
                         hdrv_unfold_block(tr_arena, body_id, hir, td, tname, next_idx_var, next_field_var, fi,
-                            hir.pool.sym_text(v.name_sym), tname, HIR_TY_ENUM, false, out)
+                            hir.pool.sym_text(v.name_sym), tname, HIR_TY_ENUM, false, out, fuel)
                         fi += 1
                         continue
                     }
@@ -1124,7 +1283,7 @@ fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirType
                     let fsp = hdrv_type_spelling(hir, f.type_id)
                     let fk = hir.pool.type_row(f.type_id).kind
                     let fv = hdrv_vec_elem(hir, f.type_id) != HIR_NONE
-                    hdrv_unfold_block(tr_arena, body_id, hir, td, tname, next_idx_var, next_field_var, fi, fnm, fsp, fk, fv, out)
+                    hdrv_unfold_block(tr_arena, body_id, hir, td, tname, next_idx_var, next_field_var, fi, fnm, fsp, fk, fv, out, fuel)
                     fi += 1
                 }
                 si += 1
@@ -1134,10 +1293,14 @@ fn hdrv_unfold_block(tr_arena: AstArena, blk_id: u32, hir: TypedHir, td: HirType
             if maybe_if.kind == AST_EXPR_IF {
                 let cbuf = buf_new()
                 hdrv_emit_ast_expr(tr_arena, maybe_if.data0, tname, idx_var, field_var, fidx, fname, fty_name, frow_kind, is_vec, field_count, variant_count, cbuf)
-                if hdrv_eval_ct_cond(buf_as_str(cbuf)) {
-                    hdrv_unfold_block(tr_arena, maybe_if.data2, hir, td, tname, idx_var, field_var, fidx, fname, fty_name, frow_kind, is_vec, out)
+                let Some(selected) = hdrv_eval_ct_cond(buf_as_str(cbuf), 0) else {
+                    hir.diags.error("E0811", sn.span, "derive comptime condition must read only declared metadata and constants")
+                    return
+                }
+                if selected {
+                    hdrv_unfold_block(tr_arena, maybe_if.data2, hir, td, tname, idx_var, field_var, fidx, fname, fty_name, frow_kind, is_vec, out, fuel)
                 } else if maybe_if.data3 != AST_NONE {
-                    hdrv_unfold_block(tr_arena, maybe_if.data3, hir, td, tname, idx_var, field_var, fidx, fname, fty_name, frow_kind, is_vec, out)
+                    hdrv_unfold_block(tr_arena, maybe_if.data3, hir, td, tname, idx_var, field_var, fidx, fname, fty_name, frow_kind, is_vec, out, fuel)
                 }
                 si += 1
                 continue
@@ -1225,22 +1388,33 @@ fn hdrv_std_trait(name: String) -> bool {
         name == "Debug" || name == "Display" || name == "Default" || name == "Codec"
 }
 
-fn hdrv_companion(hir: TypedHir, ctx: HirResolveContext, tr: String, method: String, single: bool) -> String {
+fn hdrv_companion(hir: TypedHir, ctx: HirResolveContext, tr: String, method: String, single: bool, std_recipe: bool) -> String {
     let recipe = hdrv_recipe(hir, ctx.trait_by_name, tr)
     let base = "derive_" + derive_snake_case(tr)
     let mut candidate = if single { base } else { base + "_" + method }
+    let mut explicit_recipe = false
     if single {
         if let Some(raw) = recipe {
-            if raw != "" && ctx.func_by_name.contains(raw) { candidate = raw }
+            if raw != "" && ctx.func_by_name.contains(raw) { candidate = raw; explicit_recipe = true }
         }
     }
-    if !ctx.func_by_name.contains(candidate) { candidate = "derive_" + method }
+    let fallback = "derive_" + method
+    if std_recipe {
+        let local_recipe = hir.module.pkg_name == "std.derive"
+        let prefix = if local_recipe { "" } else { "std.derive." }
+        let bound = if local_recipe { "" } else { HDRV_STD_ALIAS + "." }
+        if ctx.func_by_name.contains(prefix + candidate) { return bound + candidate }
+        if ctx.func_by_name.contains(prefix + fallback) { return bound + fallback }
+        return ""
+    }
+    if !ctx.func_by_name.contains(candidate) { candidate = fallback }
     let Some(id) = ctx.func_by_name.get(candidate) else { return "" }
+    // A local Clone trait can supply its own method body. The prelude companion
+    // is only implicit for the structural recipe.
+    if tr == "Clone" && !explicit_recipe && (ctx.func_by_name.get("std.derive.derive_clone") ?? HIR_NONE) == id { return "" }
     let f = hir.funcs.index_get(hir_i64(id))
     if f.type_param_len != 1 || f.is_method { return "" }
-    if recipe.is_some() || hdrv_recipe(hir, ctx.func_by_name, candidate).is_some() { return candidate }
-    if hdrv_std_trait(tr) && (hir.module.pkg_name == "std.derive" ||
-        (ctx.func_by_name.get("std.derive." + candidate) ?? HIR_NONE) == id) { return candidate }
+    if hdrv_recipe(hir, ctx.func_by_name, candidate).is_some() { return candidate }
     return ""
 }
 
@@ -1586,7 +1760,8 @@ fn hdrv_type_clone_cap(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, clone
         }
         // Local `@derive(Clone)` placeholder on child: verify child itself is valid!
         if has_placeholder && !child.is_imported {
-            if hir.attributes.contains(hir_attr_prefix(hir, child, "") + "unique") ||
+            if hdrv_nominal_requires_checked_construction(child) ||
+               hir.attributes.contains(hir_attr_prefix(hir, child, "") + "unique") ||
                hir_type_has_explicit_drop(hir, child.type_id) {
                 return (false, false)
             }
@@ -1840,24 +2015,55 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
     let lookup = ctx.resolve_import_alias(arena.file_id, tr_name)
     let name = hir_last_dot_segment(lookup)
     let td_name = hir.pool.sym_text(td.name_sym)
+    let trait_id = ctx.trait_by_name.get(lookup) ?? (ctx.trait_by_name.get(name) ?? HIR_NONE)
+    let std_recipe = hdrv_std_trait(name) && (trait_id == HIR_NONE || hir.module.pkg_name == "std.derive" ||
+        (ctx.trait_by_name.get("std.derive." + name) ?? HIR_NONE) == trait_id ||
+        (ctx.trait_by_name.get("std.cmp." + name) ?? HIR_NONE) == trait_id ||
+        (ctx.trait_by_name.get("std.hash." + name) ?? HIR_NONE) == trait_id)
     if name == "Copy" {
-        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+        // The builtin derive checks structural capability. A user-defined
+        // trait named Copy cannot establish that capability.
+        if trait_id != HIR_NONE {
+            hir.diags.error("E0827", td.span, "@derive(Copy) cannot grant Copy; layout and clone methods do not establish ownership")
+        } else if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
             hir.diags.error("E0827", td.span,
                 "cannot derive `Copy` for `@unique` type `" + td_name + "`")
-            hdrv_invalidate_placeholder_impl(hir, td.type_id, "Copy")
-            return
-        }
-        if hir_copy_capability(hir, td.type_id) == HIR_COPY_PROVEN_NON_COPY {
+        } else if hir_copy_capability(hir, td.type_id) == HIR_COPY_PROVEN_NON_COPY {
             hir.diags.error("E0827", td.span,
                 "cannot derive `Copy` for non-Copy type `" + td_name + "`")
-            hdrv_invalidate_placeholder_impl(hir, td.type_id, "Copy")
+        } else {
             return
         }
+        hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+        return
+    }
+    if name == "Clone" && std_recipe && hdrv_nominal_requires_checked_construction(td) {
+        hir.diags.error("E0827", td.span,
+            "cannot derive `Clone` for type `" + hir.pool.sym_text(td.name_sym) + "` with checked construction")
+        hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+        return
+    }
+    if hdrv_nominal_requires_checked_construction(td) && name == "Default" && !hdrv_has_method(hir, td.type_id, "default") {
+        hir.diags.error("E0827", td.span, "cannot prove a valid default for `" + hir.pool.sym_text(td.name_sym) +
+            "`; implement Default using the checked constructor")
+        hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+        return
+    }
+    if hdrv_nominal_requires_checked_construction(td) && name == "Codec" {
+        hir.diags.error("E0827", td.span, "@derive(Codec) has no checked decoder adapter; implement Codec through the checked constructor")
+        hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
         return
     }
     if derive_builtin_recipe(name) { return }
-    let trait_id = ctx.trait_by_name.get(lookup) ?? (ctx.trait_by_name.get(name) ?? HIR_NONE)
-    if name == "Clone" {
+    let no_args = DomainVec[u32].with_capacity(0)
+    defer no_args.destroy()
+    if hir_derive_impl_conflicts(hir, ctx, lookup, td.type_id, td.type_id, no_args) {
+        hir.diags.error("E0721", td.span, "duplicate implementation of trait `" + name + "` for type `" +
+            hir.pool.sym_text(td.name_sym) + "`")
+        hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+        return
+    }
+    if name == "Clone" && std_recipe {
         if hdrv_has_inherent_method(hir, td.type_id, "clone") {
             hir.diags.error("E0827", td.span,
                 "cannot derive `Clone` for `" + td_name + "`: conflicting inherent `clone` method already exists")
@@ -1882,13 +2088,13 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
             return
         }
         let (cbounds, ctarget) = hdrv_impl_types(arena, params, td_name, name)
-        let callee = hdrv_companion(hir, ctx, name, "clone", true)
+        let callee = hdrv_companion(hir, ctx, name, "clone", true, std_recipe)
         if needs_field_synth || callee == "" {
             let cbody = buf_new()
             hdrv_emit_field_by_field_clone(hir, ctx, td, ctarget, trait_id, cbody)
             let cmethods = buf_as_str(cbody)
             if cmethods != "" {
-                buf_push_str(out, "impl" + cbounds + " " + name + " for " + ctarget + " {\n" + cmethods + "}\n")
+                buf_push_str(out, "impl" + cbounds + " " + lookup + " for " + ctarget + " {\n" + cmethods + "}\n")
             }
             return
         }
@@ -1903,7 +2109,7 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
             let tm = hir.trait_methods.index_get(hir_i64(tr.method_start) + i)
             let method = hir.pool.sym_text(tm.name_sym)
             if hdrv_has_method(hir, td.type_id, method) { continue }
-            let callee = hdrv_companion(hir, ctx, name, method, tr.method_len == 1)
+            let callee = hdrv_companion(hir, ctx, name, method, tr.method_len == 1, std_recipe)
             if callee == "" { continue }
             hdrv_forward(hir, target, method, callee, tm.param_start, tm.param_len, tm.ret_type, tm.has_self, body)
             let _ = forwarded.insert(method, true)
@@ -1913,16 +2119,19 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         // companion supplies the signature, with its type parameter as Self.
         let method = if name == "Debug" { "debug_str" } else if name == "Display" { "to_string" }
             else if name == "Ord" { "cmp" } else { derive_snake_case(name) }
-        let callee = hdrv_companion(hir, ctx, name, method, true)
+        let callee = hdrv_companion(hir, ctx, name, method, true, true)
         if callee == "" || hdrv_has_method(hir, td.type_id, method) { return }
-        let Some(id) = ctx.func_by_name.get(callee) else { return }
+        let key = ctx.resolve_import_alias(HIR_SYNTHETIC_FILE_ID, callee)
+        let Some(id) = ctx.func_by_name.get(key) else { return }
         let f = hir.funcs.index_get(hir_i64(id))
         hdrv_forward(hir, target, method, callee, f.param_start, f.param_len, f.ret_type, f.param_len > 0, body)
     }
-    hdrv_emit_defaults(asts, hir, td, name, target, forwarded, body)
+    if trait_id != HIR_NONE && !hir.traits.index_get(hir_i64(trait_id)).is_imported {
+        hdrv_emit_defaults(asts, hir, td, name, target, forwarded, body)
+    }
     let methods = buf_as_str(body)
     if methods != "" {
-        buf_push_str(out, "impl" + bounds + " " + name + " for " + target + " {\n" + methods + "}\n")
+        buf_push_str(out, "impl" + bounds + " " + lookup + " for " + target + " {\n" + methods + "}\n")
     }
 }
 
@@ -1975,7 +2184,10 @@ fn hdrv_emit_defaults(asts: DomainVec[AstArena], hir: TypedHir, td: HirTypeDef, 
                                 hdrv_emit_ast_type(tr_arena, ret_node, tname, body_buf)
                             }
                             buf_push_str(body_buf, " {\n")
-                            hdrv_unfold_block(tr_arena, body_node, hir, td, tname, "", "", 0, "", "", 0, false, body_buf)
+                            let fuel = DomainVec[i64].with_capacity(1)
+                            defer fuel.destroy()
+                            fuel.push(HIR_CONST_EVAL_MAX_STEPS)
+                            hdrv_unfold_block(tr_arena, body_node, hir, td, tname, "", "", 0, "", "", 0, false, body_buf, fuel)
                             buf_push_str(body_buf, "    }\n")
                         }
                     }
@@ -2239,7 +2451,10 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     defer pending.destroy()
     let inline_params = DomainMap[u32, bool].with_capacity(8)
     defer inline_params.destroy()
+    ctx.insert_import_alias(HIR_SYNTHETIC_FILE_ID, HDRV_STD_ALIAS, "std.derive")
+    hir_lower_legacy_aspects(asts, hir, ctx)
     hdrv_index_recipes(asts, hir)
+    hdrv_index_checked_constructors(hir)
     let synth = buf_new()
     let test_names = DomainVec[String].new()
     let budgets = DomainSet[String].new()
@@ -2474,6 +2689,14 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     // Emit each native recipe once in stable order, even across repeated annotations.
                     let source = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
                     let dnames = hdrv_collect_derive_names(arena, source, ann_list)
+                    if dnames.len() > 0 {
+                        let recorded = buf_new()
+                        for j in 0..dnames.len() {
+                            if j > 0 { buf_push_str(recorded, ",") }
+                            buf_push_str(recorded, ctx.resolve_import_alias(arena.file_id, dnames.index_get(j)))
+                        }
+                        let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=derive_recipes", buf_as_str(recorded))
+                    }
                     if dnames.len() > 0 && hdrv_cycle_def(hir, td, pending, inline_params) {
                         hir.diags.error("E0826", td.span, "cannot derive for `" + name + "`: recursive value layout requires indirection")
                         dnames.destroy()
@@ -2646,6 +2869,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     let syn_file_id: u16 = HIR_SYNTHETIC_FILE_ID
     let syn_stream = lex_syntax_source(source, "<hir-derived>", syn_file_id)
     let syn_arena = parse_syntax_tokens(syn_stream, 0, syn_file_id)
+    for d in syn_arena.diagnostics { hir.diags.error(d.code, d.span, d.msg) }
     if syn_arena.root == AST_NONE {
         return (hir, Some(syn_arena), Some(syn_stream))
     }
@@ -2655,6 +2879,8 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     let sd_start = hir_i64(syn_root.data1)
     let sd_len = hir_i64(syn_root.data2)
     let syn_stream_opt: Option[SyntaxTokenStream] = Some(syn_stream)
+    let derived_impls = DomainVec[u32].with_capacity(8)
+    defer derived_impls.destroy()
     let mut si: i64 = 0
     while si < sd_len {
         let decl_id = syn_arena.extra_at(hir_u32(sd_start + si))
@@ -2667,9 +2893,15 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             let m_start = hir_i64(syn_arena.extra_at(hir_u32(hdr + 4)))
             let m_len = hir_i64(syn_arena.extra_at(hir_u32(hdr + 5)))
             let itmap = DomainMap[String, u32].with_capacity(4)
-            let (_itp_s, itp_l) = collect_type_params_into_map(syn_arena, hir, tparams_node, itmap)
+            defer itmap.destroy()
+            let (_, param_count) = collect_type_params_into_map(syn_arena, hir, tparams_node, itmap)
             let target_tid = hir_resolve_ast_type(syn_arena, syn_stream_opt, hir, ctx, itmap, HIR_NONE, target_ty_node)
             let target_row = hir.pool.type_row(target_tid)
+            if target_row.def_id == HIR_NONE || hir.types.index_get(hir_i64(target_row.def_id)).is_imported {
+                hir.diags.error("E0827", decl.span, "derive can only add declarations to its local nominal target")
+                si += 1
+                continue
+            }
             let owner_tid = if target_row.def_id != HIR_NONE {
                 let origin_td = hir.types.index_get(hir_i64(target_row.def_id))
                 if !origin_td.is_imported && !hir_is_synthetic_span(origin_td.span) {
@@ -2682,12 +2914,9 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             let trait_name = if trait_ty_node != AST_NONE && syn_arena.node(trait_ty_node).kind == AST_TYPE_NAMED {
                 syn_arena.str_at(syn_arena.node(trait_ty_node).data0)
             } else { "" }
-            let mut syn_trait_id = if !str_eq(trait_name, "") { ctx.trait_by_name.get(trait_name) ?? HIR_NONE } else { HIR_NONE }
-            if syn_trait_id == HIR_NONE && !str_eq(trait_name, "") {
-                syn_trait_id = ctx.trait_by_name.get(hir_last_dot_segment(trait_name)) ?? HIR_NONE
-            }
             let mut trait_arg_tid: TypeId = HIR_NONE
             let trait_args = DomainVec[u32].with_capacity(2)
+            defer trait_args.destroy()
             if trait_ty_node != AST_NONE && syn_arena.node(trait_ty_node).kind == AST_TYPE_NAMED {
                 let tn = syn_arena.node(trait_ty_node)
                 let mut tai: i64 = 0
@@ -2699,10 +2928,15 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     tai += 1
                 }
             }
+            if trait_name != "" && hir_derive_impl_conflicts(hir, ctx, trait_name, owner_tid, target_tid, trait_args) {
+                hir.diags.error("E0721", decl.span, "duplicate implementation of trait `" + trait_name + "` for type `" +
+                    hir.pool.canonical_type_key(target_tid) + "`")
+                si += 1
+                continue
+            }
             let ta_start = if trait_args.len() > 0 { hir.push_extra_vec(trait_args) } else { hir_u32(0) }
             let ta_len = hir_u32(trait_args.len())
-            trait_args.destroy()
-            let impl_id = hir_u32(hir.impls.len())
+            let impl_id = hir_derive_impl_slot(hir, ctx, owner_tid, trait_name)
             let method_ids = DomainVec[u32].with_capacity(m_len)
             let mut j: i64 = 0
             while j < m_len {
@@ -2715,10 +2949,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 j += 1
             }
             let ms = hir.push_extra_vec(method_ids)
-            if !str_eq(trait_name, "") {
-                hdrv_invalidate_placeholder_impl(hir, owner_tid, hir_last_dot_segment(trait_name))
-            }
-            hir.impls.push(HirImplDef {
+            let im = HirImplDef {
                 def_id: impl_id,
                 trait_sym: hir.pool.intern_sym_opt(trait_name),
                 trait_arg_type_id: trait_arg_tid,
@@ -2730,26 +2961,44 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 method_start: ms,
                 method_len: hir_u32(method_ids.len()),
                 span: decl.span,
-            })
-            let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
-            if syn_trait_id != HIR_NONE {
-                let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), syn_trait_id)
             }
-            if itp_l > 0 {
-                let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), itp_l)
+            if hir_i64(impl_id) == hir.impls.len() {
+                hir.impls.push(im)
+            } else {
+                let mut impls = hir.impls
+                impls.index_set(hir_i64(impl_id), im)
+            }
+            derived_impls.push(impl_id)
+            let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
+            let trait_id = hir_resolve_trait_id(ctx, trait_name)
+            if trait_id != HIR_NONE { let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), trait_id) }
+            if param_count > 0 {
+                let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), param_count)
                 hir_record_impl_type_param_bounds(syn_arena, syn_stream_opt, hir, ctx, tparams_node, impl_id, itmap, target_tid)
             }
             method_ids.destroy()
-            itmap.destroy()
-        } else if decl.kind == AST_FN_DECL {
+        } else if decl.kind == AST_FN_DECL && test_names.len() > 0 {
+            let name = syn_arena.str_at(decl.data0)
+            if name != "main" && name != "__kova_test_matches_at" && name != "__kova_test_selected" &&
+                name != "keel_env_get" && name != "keel_argc" && name != "keel_argv" &&
+                name != "keel_bench_native_start" && name != "keel_bench_thread_native_calls" {
+                hir.diags.error("E0827", decl.span, "derive emitted an unexpected top-level function")
+                si += 1
+                continue
+            }
             if test_names.len() == 1 {
                 if let Some(t_origin) = first_test_span {
                     hir.record_synthetic_span_origin(decl.span, t_origin)
                 }
             }
             let _fid = register_fn_decl(syn_arena, syn_stream_opt, mut hir, mut ctx, syn_file_idx, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
+        } else {
+            hir.diags.error("E0827", decl.span, "derive can only add checked impl declarations")
         }
         si += 1
+    }
+    for id in derived_impls {
+        hir_validate_derived_impl(asts, streams, hir, ctx, hir.impls.index_get(hir_i64(id)))
     }
 
     hir = hir_refresh_pkg_exports(hir)
