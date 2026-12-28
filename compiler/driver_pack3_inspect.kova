@@ -10,6 +10,7 @@ import std.json.{JsonBuilder}
 import std.text.{contains, find_byte_offset, starts_with, str_at, str_len, str_slice, trim}
 import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
+import kova_query_scan.{scan_file_exists}
 
 struct P3Arg {
     value: String,
@@ -413,6 +414,37 @@ fn p3_emit_permissions(path: String, snapshot: String) -> String {
     return b.finish()
 }
 
+fn p3_snapshot_has_error(snapshot: String) -> bool {
+    let marker = "\"severity\":\"error\""
+    let mut cursor: i64 = 0
+    while true {
+        let found = find_byte_offset(snapshot, marker, cursor) ?? { return false }
+        let after = found + str_len(marker)
+        if after < str_len(snapshot) && str_at(snapshot, after) == 44 {
+            return true
+        }
+        cursor = after
+    }
+}
+
+fn p3_emit_error(path: String, message: String) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", "kova.pack3.command-error.v1")
+    b.field_str("path", path)
+    b.field_str("error", message)
+    b.end_object()
+    return b.finish()
+}
+
+fn p3_require_target(path: String, out: fn(String) -> bool, err: fn(String) -> bool) -> bool {
+    if scan_file_exists(path) { return true }
+    let _ignored = out(p3_emit_error(path, "cannot locate entry .kova file") + "\n")
+    if err("kova: error: cannot locate entry .kova file for '" + path + "'\n") { return false }
+    return false
+}
+
 pub fn driver_pack3_inspect_cli(plan: DriverCommandPlan, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     if plan.command == "inspect-public-api" {
         let old_usage = "usage: kova inspect-public-api --old <old.kova> --new <new.kova> --json"
@@ -468,24 +500,25 @@ pub fn driver_pack3_inspect_cli(plan: DriverCommandPlan, out: fn(String) -> bool
     if plan.command == "inspect-permissions" {
         let usage = "usage: kova inspect-permissions <file.kova> --json"
         let path = p3_path(plan.program_args, usage, out, err) ?? { return DRIVER_USAGE }
+        if !p3_require_target(path, out, err) { return DRIVER_FAILURE }
         let snapshot = stage1_inspect_analysis(path, "") catch e { return p3_error(e, out, err) }
-        let _ignored = out(p3_emit_permissions(path, snapshot) + "\n")
+        let report = p3_emit_permissions(path, snapshot)
+        if p3_snapshot_has_error(snapshot) {
+            let _ignored = out(report + "\n")
+            return DRIVER_FAILURE
+        }
+        let _ignored = out(report + "\n")
         return DRIVER_SUCCESS
     }
     if plan.command == "inspect-captures" {
         let usage = "usage: kova inspect-captures <file.kova> --json"
         let path = p3_path(plan.program_args, usage, out, err) ?? { return DRIVER_USAGE }
+        if !p3_require_target(path, out, err) { return DRIVER_FAILURE }
         let snapshot = stage1_inspect_analysis(path, "") catch e { return p3_error(e, out, err) }
-        let mut b = JsonBuilder.create()
-        defer b.close()
-        b.begin_object()
-        b.field_str("schema", "kova.pack3.capture-facts.v1")
-        b.field_str("path", path)
-        b.begin_field_array("captures")
-        b.end_array()
-        b.field_raw("diagnostics", "[]")
-        b.end_object()
-        let _ignored = out(b.finish() + "\n")
+        let source = p3_source(path) catch _e { "" }
+        let report = p3_emit_captures(path, source, "", "")
+        let _ignored = out(report + "\n")
+        if p3_snapshot_has_error(snapshot) { return DRIVER_FAILURE }
         return DRIVER_SUCCESS
     }
     return DRIVER_USAGE

@@ -39,6 +39,10 @@ class PositionalParamDiffTests(Pack3TestCase):
         self.assertTrue(report["changes"])
         self.assertEqual(report["changes"][0]["kind"], "param_rename")
 
+    def test_identical_signatures_have_no_changes(self):
+        report = self.api_diff(OLD_API, OLD_API.replace("src - dst", "src + dst"))
+        self.assertEqual(report["changes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

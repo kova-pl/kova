@@ -8,8 +8,9 @@ from _pack3_harness import Pack3TestCase
 
 
 SOURCE = """\
-pub struct MoveOnly { ptr: i64 }
-pub fn consume(value: MoveOnly) -> i64 { return value.ptr }
+import std.collections.{Vec}
+pub struct MoveOnly { values: Vec[i64] }
+pub fn consume(value: MoveOnly) -> i64 { return value.values.len() }
 """
 
 
@@ -17,19 +18,22 @@ class CopyMoveTests(Pack3TestCase):
     def test_move_only_container_implicit_copy_is_rejected(self):
         path = self.harness.write("main.kova", SOURCE + """\
 fn main() -> i64 {
-    let a = MoveOnly { ptr: 7 }
+    let mut a = MoveOnly { values: Vec[i64].new() }
+    a.values.push(7)
     let b = a
     let c = a
-    return b.ptr + c.ptr
+    return b.values.len() + c.values.len()
 }
 """)
         result = self.harness.run(["check", path, "--format=agent"], check=False)
         self.assertNotEqual(result.returncode, 0)
         combined = result.stdout + result.stderr
-        self.assertTrue("E" in combined)
+        self.assertIn("E0208", combined)
 
     def test_explicit_clone_compiles(self):
         path = self.harness.write("clone.kova", """\
+import std.derive.{Clone, derive_clone}
+@derive(Clone)
 struct CopyValue { value: i64 }
 fn main() -> i64 {
     let a = CopyValue { value: 7 }

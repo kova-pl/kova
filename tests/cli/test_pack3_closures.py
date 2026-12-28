@@ -37,6 +37,17 @@ class ClosureCaptureTests(Pack3TestCase):
         self.assertIn("E0961", result.stdout + result.stderr)
         self.assertIn("mut", result.stdout + result.stderr)
 
+    def test_mut_closure_is_accepted(self):
+        path = self.harness.write("good.kova", """\
+fn main() -> i64 {
+    let mut total = 0
+    let mut add = || { total += 1 }
+    add()
+    return total
+}
+""")
+        self.harness.run(["check", path])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,12 @@ class IterationContractTests(Pack3TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("contract", result.stdout + result.stderr)
 
+    def test_nominal_struct_is_unclassified(self):
+        path = self.harness.write("main.kova", SOURCE)
+        report = self.harness.run_json(["inspect-iteration", path, "--ty=Cursor", "--json"])
+        self.assertEqual(report["contract_kind"], "")
+        self.assertFalse(report["stateful_closure_safe"])
+
 
 if __name__ == "__main__":
     unittest.main()

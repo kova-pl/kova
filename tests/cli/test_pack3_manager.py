@@ -27,7 +27,23 @@ class PermissionBasisTests(Pack3TestCase):
             ["inspect-permissions", "missing.kova", "--json"], check=False
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("error", (result.stdout + result.stderr).lower())
+        report = self.harness.run_json(
+            ["inspect-permissions", "missing.kova", "--json"], check=False
+        )
+        self.assertEqual(report["error"], "unknown permission-basis target")
+
+    def test_manager_transfer_keeps_permission_basis(self):
+        path = self.harness.write("main.kova", """\
+struct Manager { scope: i64 }
+fn handoff(manager: Manager) -> i64 { return manager.scope }
+fn main() -> i64 {
+    let manager = Manager { scope: 9 }
+    return handoff(manager)
+}
+""")
+        report = self.harness.run_json(["inspect-permissions", path, "--json"])
+        self.assertIn("fn_sym", report)
+        self.assertIn("transitive_callees", report)
 
 
 if __name__ == "__main__":
