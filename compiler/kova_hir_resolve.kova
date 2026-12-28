@@ -1999,6 +1999,23 @@ fn hir_disambiguate_colliding_method_links(hir: TypedHir) {
     }
 }
 
+// The scanner emits only dotted identifiers here. Bindings belong to the
+// importing file, never to the exported declaration.
+fn hir_bound_import(bindings: String, path: String) -> String {
+    let n = str_len(bindings)
+    let mut start: i64 = 0
+    while start < n {
+        let mut end = start
+        while end < n && str_at(bindings, end) != 10 { end += 1 }
+        let eq = start + str_len(path)
+        if eq < end && str_at(bindings, eq) == 61 && str_slice(bindings, start, eq) == path {
+            return str_slice(bindings, eq + 1, end)
+        }
+        start = end + 1
+    }
+    return path
+}
+
 pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                               mut hir: TypedHir, mut ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
     hir.module.file_count = hir_u32(asts.len())
@@ -2069,7 +2086,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             let decl_id = arena.extra_at(hir_u32(d_start + i))
             let decl = arena.node(decl_id)
             if decl.kind == AST_PACKAGE_DECL {
-                let pname = arena.str_at(decl.data0)
+                let pname = if arena.resolved_package != "" { arena.resolved_package } else { arena.str_at(decl.data0) }
                 if !str_eq(pname, "") {
                     hir.module.pkg_name = pname
                     hir.module.pkg_sym = hir.pool.intern_sym(pname)
@@ -2081,7 +2098,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 total_abi += pann.abi_count
                 pann.destroy()
             } else if decl.kind == AST_IMPORT_DECL {
-                let ipath = arena.str_at(decl.data0)
+                let spelling = arena.str_at(decl.data0)
+                let ipath = hir_bound_import(arena.resolved_imports, spelling)
                 let alias = arena.str_at(decl.data1)
                 let item_start = hir_i64(decl.data2)
                 let item_len = hir_i64(decl.data3)
@@ -2096,6 +2114,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     }
                 } else if !str_eq(alias, "") {
                     ctx.insert_import_alias(arena.file_id, alias, ipath)
+                } else if ipath != spelling {
+                    ctx.insert_import_alias(arena.file_id, hir_last_dot_segment(spelling), ipath)
                 }
             } else if decl.kind == AST_STRUCT_DECL {
                 let sname = arena.str_at(decl.data0)
