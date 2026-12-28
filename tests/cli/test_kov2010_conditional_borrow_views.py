@@ -135,6 +135,18 @@ fn project(a: View, flag: bool) -> View {{
             self.check("let v = nested(a, b, true)\nright[0] = 9\n" + READ, True,
                        extra="fn nested(a: View, b: View, flag: bool) -> View {\n" + body + "\n}")
 
+    def test_unselected_argument_assignment_target_exit(self):
+        for op in ("=", "+="):
+            with self.subTest(op=op):
+                self.check("let v = nested(a, b, true)\nright[0] = 9\n" + READ, True,
+                           extra=f"""fn nested(a: View, b: View, flag: bool) -> View {{
+    let mut arr: [2]u8 = [0, 0]
+    return choose(a, {{
+        arr[if flag {{ return b }} else {{ 0 }}] {op} 1
+        a
+    }}, true)
+}}""")
+
     def test_try_error_survives_reassignment(self):
         self.check("""let r: Result[View, View] = Err(b)
 let v = propagate(a, r, true)
