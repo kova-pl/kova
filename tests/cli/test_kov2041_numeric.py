@@ -124,6 +124,9 @@ class Numeric(unittest.TestCase):
                                 ("contract_bad", "wd_narrow")):
                 goals = [r for r in rows if r["function"] == fn]
                 self.assertTrue(goals, fn)
+                for row in goals:
+                    if row["kind"] == "safety" and row["status"] == "failed":
+                        self.assertNotIn("result", [b["kind"] for b in row["counterexample"]])
                 self.assertEqual([r["goal"] for r in goals if r["status"] != "proved"],
                                  [failure] if failure else [], fn)
             fp, = [r for r in rows if r["function"] == "unsupported_fp"]
