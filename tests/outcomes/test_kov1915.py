@@ -119,6 +119,21 @@ class Loopback(unittest.TestCase):
                     client.service.audit()
                 self.assert_pending(client, CommitError.REJECTED)
 
+    def test_inconsistent_ledger_blocks_payout_and_duplicate(self):
+        for change, request in [("UPDATE ledger SET delta = -90", "rest"),
+                                ("DELETE FROM ledger", "a")]:
+            with self.subTest(change=change):
+                client = self.new_client()
+                service = client.service
+                self.assertEqual(client.submit(INPUTS["a"]), Ok("Committed"))
+                with service.db as db:
+                    db.execute(change + " WHERE version = 2")
+                before = list(db.iterdump())
+                self.assertEqual(client.submit(INPUTS[request]), Err("LedgerMismatch"))
+                self.assertEqual(list(db.iterdump()), before)
+                self.assertNotIn("tx-c", service.traces)
+                self.assertEqual(len(service.traces["tx-a"]), 2)
+
     def test_schedules(self):
         for case in PACK["cases"]:
             with self.subTest(case=case["id"]), tempfile.TemporaryDirectory() as tmp:

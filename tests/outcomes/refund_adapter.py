@@ -112,7 +112,7 @@ class Ledger(Service):
 
     def _audit_snapshot(self):
         events = self.events()
-        rows = self.domain.replay(events)
+        rows = self.domain.replay(events) if events else []
         entries = list(self.db.execute("SELECT key, version, delta FROM ledger ORDER BY version"))
         if len(entries) != len(events):
             raise ValueError("LedgerLength")
@@ -134,7 +134,10 @@ class Ledger(Service):
             return error
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            prefix = self.events()
+            try:
+                prefix, _ = self.audited_prefix()
+            except ValueError:
+                return "LedgerMismatch"
             for prior in prefix:
                 if prior["key"] == item["key"]:
                     return "Duplicate" if prior == item else "KeyConflict"
