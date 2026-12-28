@@ -797,15 +797,31 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
     if s.retirement_pending {
         missing.push("retirement_pending_writer_not_quiescent")
     }
+    let term_name = terminal_reason_name(s.terminal_reason)
+    let is_breaker_open = term_name == "breaker_open"
+    let is_failed = term_name == "failed" || s.pred_rejected_count > 0
+    if term_name == "failed" {
+        missing.push("session_failed")
+    }
+    if s.pred_rejected_count > 0 {
+        missing.push("predicate_plan_rejected")
+    }
+    if is_breaker_open {
+        missing.push("breaker_open")
+    }
 
     let has_dropped = s.dropped_ranges.len() > 0
-    let has_shortfall = terminal_reason_name(s.terminal_reason) == "budget_exhausted" ||
+    let has_shortfall = term_name == "budget_exhausted" ||
         armed_cnt < s.worker_count ||
         has_dropped ||
         !s.collector_connected
 
     let empty_reason = if s.records.len() > 0 {
         "has_captures"
+    } else if is_breaker_open {
+        "zero_captures_due_to_breaker_open"
+    } else if is_failed {
+        "zero_captures_due_to_session_failure"
     } else if has_shortfall {
         "zero_captures_due_to_budget_or_partial_coverage"
     } else {
@@ -814,6 +830,10 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
 
     let coverage_verdict = if s.records.len() > 0 {
         "has_captures"
+    } else if is_breaker_open {
+        "breaker_open"
+    } else if is_failed {
+        "session_failed"
     } else if has_shortfall {
         "budget_or_coverage_shortfall"
     } else {
@@ -822,10 +842,12 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
 
     let status = if session_state_name(s.state) == "Rejected" {
         ResultStatus.Denied
-    } else if !s.collector_connected {
+    } else if !s.collector_connected || is_breaker_open {
         ResultStatus.Unavailable
+    } else if is_failed {
+        ResultStatus.Error
     } else if armed_cnt < s.worker_count ||
-    terminal_reason_name(s.terminal_reason) == "budget_exhausted" ||
+    term_name == "budget_exhausted" ||
     s.retirement_pending ||
     has_dropped {
         ResultStatus.Partial

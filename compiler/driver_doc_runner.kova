@@ -300,9 +300,9 @@ pub fn driver_test_doc_paths(inputs: DomainVec[String], compiler: String) -> Dri
 }
 
 fn driver_doc_make_output_dir(path: String) -> Result[void, String] {
-    if unsafe { keel_path_realpath(path) } != "" && canonical_file(path) == "" { return Ok(void) }
+    if host_root_path(path) != "" && canonical_file(path) == "" { return Ok(void) }
     let mut ancestor = host_path_dirname(path)
-    while unsafe { keel_path_realpath(ancestor) } == "" {
+    while host_root_path(ancestor) == "" {
         let next = host_path_dirname(ancestor)
         if next == ancestor { return Err("cannot open parent of `" + path + "`") }
         ancestor = next
@@ -321,10 +321,10 @@ fn driver_doc_write(path: String, contents: String) -> Result[void, String] {
 }
 
 fn driver_doc_write_site(site: DriverDocSite, output: String, format: String) -> Result[void, String] {
-    let path = driver_graph_path(unsafe { keel_path_realpath(".") }, output)
+    let path = driver_graph_path(host_root_path("."), output)
     let base = host_path_basename(path)
-    let directory = ends_with(output, "/") || path_stem(base) == base ||
-        (unsafe { keel_path_realpath(path) } != "" && canonical_file(path) == "")
+    let directory = ends_with(output, "/") || ends_with(output, "\\") || path_stem(base) == base ||
+        (host_root_path(path) != "" && canonical_file(path) == "")
     if format == "json" {
         return driver_doc_write(if directory { host_path_join(path, "doc.json") } else { path }, driver_doc_bdoc(site))
     }
@@ -357,7 +357,8 @@ fn driver_doc_command(argv: DomainVec[String], analyze: fn(String) -> Result[Str
     let mut input = ""
     let mut output = ""
     let mut format = "markdown"
-    let mut html = false
+    let mut seen_html_flag = false
+    let mut seen_json_flag = false
     let mut after_separator = false
     let mut at = 2
     while at < argv.len() {
@@ -372,13 +373,13 @@ fn driver_doc_command(argv: DomainVec[String], analyze: fn(String) -> Result[Str
         if arg == "-h" || arg == "--help" {
             return driver_doc_emit(out, "Usage: kova doc [file|dir] [--html|--format <html|markdown|json>] [-o|--out <path|dir>]\n", 0)
         }
-        if arg == "--html" { html = true }
-        else if arg == "--json" { format = "json" }
+        if arg == "--html" { format = "html"; seen_html_flag = true }
+        else if arg == "--json" { format = "json"; seen_json_flag = true }
         else if arg == "--format" || starts_with(arg, "--format=") {
             if arg == "--format" && at == argv.len() { return driver_doc_emit(err, "error: --format requires a value\n", 2) }
             let value = to_lower(if arg == "--format" { argv.index_get(at) } else { str_slice(arg, 9, str_len(arg)) })
             if arg == "--format" { at += 1 }
-            if value == "html" { html = true }
+            if value == "html" { format = "html" }
             else if value == "json" { format = "json" }
             else if value == "markdown" || value == "md" { format = "markdown" }
             else { return driver_doc_emit(err, "error: unsupported documentation format `" + value + "`\n", 2) }
@@ -396,9 +397,8 @@ fn driver_doc_command(argv: DomainVec[String], analyze: fn(String) -> Result[Str
             input = arg
         }
     }
-    if html && format == "json" { return driver_doc_emit(err, "error: --html and --json cannot be combined\n", 2) }
-    if html && output == "" { return driver_doc_emit(err, "error: --html requires -o <dir>\n", 2) }
-    if html { format = "html" }
+    if seen_html_flag && seen_json_flag { return driver_doc_emit(err, "error: --html and --json cannot be combined\n", 2) }
+    if format == "html" && output == "" { return driver_doc_emit(err, "error: --html requires -o <dir>\n", 2) }
     let pages = DomainVec[DriverDocPage].new()
     defer driver_doc_pages_destroy(pages)
     let site = driver_doc_load_site(if input == "" { "." } else { input }, pages, analyze) catch error {

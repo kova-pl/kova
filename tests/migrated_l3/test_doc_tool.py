@@ -711,6 +711,23 @@ class DocToolTests(unittest.TestCase):
         docs = self.run_doc(Path("doc"))
         self.assert_status(docs, 0)
 
+    def test_format_flag_precedence(self):
+        md_override = self.run_doc(self.library, "--format", "html", "--format", "markdown")
+        self.assert_status(md_override, 0)
+        self.assert_contains(md_override.stdout, "## Point")
+
+        json_override = self.run_doc(self.library, "--html", "--format=json")
+        self.assert_status(json_override, 0)
+        self.assertEqual(json.loads(json_override.stdout)["kind"], "bdoc")
+
+        conflict = self.run_doc(self.library, "--html", "--json")
+        self.assert_status(conflict, 2)
+        self.assertEqual(conflict.stderr, "error: --html and --json cannot be combined\n")
+
+        missing_out = self.run_doc(self.library, "--format=html")
+        self.assert_status(missing_out, 2)
+        self.assertEqual(missing_out.stderr, "error: --html requires -o <dir>\n")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

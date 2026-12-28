@@ -6,10 +6,12 @@ import stage1.obs_capture_session.{
     CaptureSessionController, CaptureSessionLimits, OpenSessionPlan, begin_arming,
     close_or_cancel_session,
     complete_in_flight_writers, confirm_worker_armed, finalize_arming_window,
-    mark_collector_disconnected, on_candidate_event, open_capture_session, poll_session_envelope,
-    session_state_name, terminal_reason_name, underlying_lease_state_name,
+    TerminalReason, mark_collector_disconnected, on_candidate_event, on_worker_native_event,
+    open_capture_session, poll_session_envelope, session_state_name, terminal_reason_name,
+    underlying_lease_state_name,
 }
 import stage1.obs_runtime_contract.{result_status_name}
+import std.text.{byte_at, byte_len}
 
 fn base_plan(key: String) -> OpenSessionPlan {
     return OpenSessionPlan {
@@ -391,4 +393,90 @@ fn test_multiple_in_flight_writers_drain_by_reference_count_and_defer_reopen_ret
     assert_msg(!forced.retirement_pending, "final forced-expiry completion clears retirement pending")
     assert_msg(underlying_lease_state_name(forced.lease_state) == "reclaimed", "final forced-expiry completion reclaims lease")
     forced.destroy()
+}
+
+fn json_has(haystack: String, needle: String) -> bool {
+    let hlen = byte_len(haystack)
+    let nlen = byte_len(needle)
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let mut i = 0
+    while i + nlen <= hlen {
+        let mut j = 0
+        while j < nlen && byte_at(haystack, i + j) == byte_at(needle, j) {
+            j += 1
+        }
+        if j == nlen { return true }
+        i += 1
+    }
+    return false
+}
+
+fn open_fully_armed_session(key: String) -> CaptureSessionController {
+    let mut s = open_armed_budget_session(key, 4, 16384)
+    s = confirm_worker_armed(s, 2)
+    s = confirm_worker_armed(s, 3)
+    return s
+}
+
+@test("poll_session_envelope surfaces Failed, BreakerOpen, and predicate rejection without Ok masquerade")
+fn test_poll_session_envelope_surfaces_failure_breaker_and_pred_rejection() {
+    // Case 1: Full workers armed + runtime TerminalReason.Failed with zero captures
+    let mut s_fail = open_fully_armed_session("inv-fail-empty")
+    s_fail = on_candidate_event(s_fail, 0, 1, 1010, true, -1, 1, 1, false)
+    assert_msg(terminal_reason_name(s_fail.terminal_reason) == "failed", "negative payload transitions to Failed")
+    let p_fail = poll_session_envelope(s_fail)
+    assert_msg(result_status_name(p_fail.status) == "error", "Failed session must report error status")
+    assert_msg(
+        p_fail.empty_disambiguation == "zero_captures_due_to_session_failure",
+        "Failed empty session disambiguates session failure",
+    )
+    assert_msg(p_fail.coverage_verdict == "session_failed", "Failed empty session reports session_failed verdict")
+    assert_msg(json_has(p_fail.envelope_json, "\"missing\":[\"session_failed\"]"), "envelope_json includes session_failed")
+    p_fail.session.destroy()
+
+    // Case 2: Full workers armed + rejected native predicate plan with zero captures
+    let mut s_pred = open_fully_armed_session("inv-pred-reject")
+    s_pred = on_worker_native_event(s_pred, 0, 1, 1010, 0, 0, 0, 0, [0, 0, 0], 64, false)
+    assert_eq(s_pred.pred_rejected_count, 1)
+    let p_pred = poll_session_envelope(s_pred)
+    assert_msg(result_status_name(p_pred.status) == "error", "pred_rejected_count > 0 must report error status")
+    assert_msg(
+        p_pred.empty_disambiguation == "zero_captures_due_to_session_failure",
+        "predicate rejection empty session disambiguates session failure",
+    )
+    assert_msg(p_pred.coverage_verdict == "session_failed", "predicate rejection reports session_failed verdict")
+    assert_msg(
+        json_has(p_pred.envelope_json, "\"missing\":[\"predicate_plan_rejected\"]"),
+        "envelope_json includes predicate_plan_rejected",
+    )
+    p_pred.session.destroy()
+
+    // Case 3: Full workers armed + TerminalReason.BreakerOpen with zero captures
+    let mut s_brk = open_fully_armed_session("inv-breaker-open")
+    s_brk.terminal_reason = TerminalReason.BreakerOpen
+    let p_brk = poll_session_envelope(s_brk)
+    assert_msg(result_status_name(p_brk.status) == "unavailable", "BreakerOpen must report unavailable status")
+    assert_msg(
+        p_brk.empty_disambiguation == "zero_captures_due_to_breaker_open",
+        "BreakerOpen empty session disambiguates breaker_open",
+    )
+    assert_msg(p_brk.coverage_verdict == "breaker_open", "BreakerOpen reports breaker_open verdict")
+    assert_msg(json_has(p_brk.envelope_json, "\"missing\":[\"breaker_open\"]"), "envelope_json includes breaker_open")
+    p_brk.session.destroy()
+
+    // Case 4: Non-empty records followed by TerminalReason.Failed still reports error status and session_failed gap
+    let mut s_nonempty = open_fully_armed_session("inv-fail-nonempty")
+    s_nonempty = on_candidate_event(s_nonempty, 0, 1, 1010, true, 64, 1, 1, false)
+    s_nonempty = on_candidate_event(s_nonempty, 1, 1, 1020, true, -1, 2, 2, false)
+    assert_eq(s_nonempty.records.len(), 1)
+    let p_nonempty = poll_session_envelope(s_nonempty)
+    assert_msg(result_status_name(p_nonempty.status) == "error", "Failed session with records still reports error")
+    assert_msg(p_nonempty.empty_disambiguation == "has_captures", "non-empty session keeps has_captures")
+    assert_msg(p_nonempty.coverage_verdict == "has_captures", "non-empty session keeps has_captures verdict")
+    assert_msg(
+        json_has(p_nonempty.envelope_json, "\"missing\":[\"session_failed\"]"),
+        "non-empty Failed session still surfaces session_failed",
+    )
+    p_nonempty.session.destroy()
 }

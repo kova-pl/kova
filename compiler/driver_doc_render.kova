@@ -13,14 +13,30 @@ import std.text.{lines as text_lines}
 import std.process.{Cmd, env_get}
 import std.internal.rt.{keel_buf_free}
 
+fn driver_doc_code_span_end(text: String, start: i64, ticks: i64) -> i64 {
+    let len = str_len(text)
+    let mut j = start + ticks
+    while j < len {
+        if str_at(text, j) == 96 {
+            let mut m = 0
+            while j + m < len && str_at(text, j + m) == 96 { m += 1 }
+            if m == ticks { return j }
+            j += m
+        } else {
+            j += 1
+        }
+    }
+    return -1
+}
+
 // Escape before applying the small, deliberately non-HTML Markdown subset.
 fn driver_doc_inline(text: String, doc_render: Option[DriverDocRender]) -> String {
     let output = buf_new()
     defer { unsafe { keel_buf_free(output) } }
-    let mut code = false
+    let len = str_len(text)
     let mut i = 0
-    while i < str_len(text) {
-        if !code && str_slice(text, i, i + 2) == "[`" {
+    while i < len {
+        if i + 2 <= len && str_slice(text, i, i + 2) == "[`" {
             if let Some(render) = doc_render {
                 let end = find_byte_offset(text, "`]", i + 2) ?? { -1 }
                 if end >= 0 && str_at(text, end + 2) != 40 {
@@ -36,8 +52,20 @@ fn driver_doc_inline(text: String, doc_render: Option[DriverDocRender]) -> Strin
             }
         }
         let ch = str_at(text, i)
-        if ch == 96 { buf_push_str(output, if code { "</code>" } else { "<code>" }); code = !code }
-        else if ch == 38 { buf_push_str(output, "&amp;") }
+        if ch == 96 {
+            let mut ticks = 0
+            while i + ticks < len && str_at(text, i + ticks) == 96 { ticks += 1 }
+            let close = driver_doc_code_span_end(text, i, ticks)
+            if close >= 0 {
+                buf_push_str(output, "<code>" + driver_doc_escape(str_slice(text, i + ticks, close)) + "</code>")
+                i = close + ticks
+            } else {
+                buf_push_str(output, str_slice(text, i, i + ticks))
+                i += ticks
+            }
+            continue
+        }
+        if ch == 38 { buf_push_str(output, "&amp;") }
         else if ch == 60 { buf_push_str(output, "&lt;") }
         else if ch == 62 { buf_push_str(output, "&gt;") }
         else if ch == 34 { buf_push_str(output, "&quot;") }
@@ -45,7 +73,6 @@ fn driver_doc_inline(text: String, doc_render: Option[DriverDocRender]) -> Strin
         else { buf_push_byte(output, ch) }
         i += 1
     }
-    if code { buf_push_str(output, "</code>") }
     return copy_string(buf_as_str(output))
 }
 
@@ -71,23 +98,33 @@ fn driver_doc_paragraph(lines: DomainVec[String], doc_render: Option[DriverDocRe
     return output + (if list { "</ul>\n" } else { "</p>\n" })
 }
 
+fn driver_doc_is_heading(text: String) -> bool {
+    return starts_with(text, "### ") || starts_with(text, "## ") || starts_with(text, "# ")
+}
+
 fn driver_doc_html(doc: String, doc_render: Option[DriverDocRender]) -> String {
     let lines = domain_split(doc, "\n"); defer lines.drop()
     let paragraph = DomainVec[String].new(); defer paragraph.drop()
-    let mut output = ""; let mut ticks = 0; let mut first = true; let mut i = 0
+    let mut output = ""; let mut open_marker = 0; let mut open_count = 0; let mut first = true; let mut i = 0
     while i < lines.len() { let line = lines.index_get(i); i += 1
-        let text = trim(line); let count = driver_doc_ticks(text)
-        if ticks > 0 {
-            if count == ticks && trim(str_slice(text, count, str_len(text))) == "" {
-                output = output + "</code></pre>\n"; ticks = 0
+        let text = trim(line)
+        let fence = driver_doc_parse_fence(line)
+        if open_count > 0 {
+            if fence.marker == open_marker && fence.count >= open_count && trim(fence.rest) == "" {
+                output = output + "</code></pre>\n"; open_marker = 0; open_count = 0
             } else { if !first { output = output + "\n" }; first = false; output = output + driver_doc_escape(line) }
-        } else if count >= 3 {
+        } else if fence.count >= 3 && !(fence.marker == 96 && contains(fence.rest, "`")) {
             output = output + driver_doc_paragraph(paragraph, doc_render) + "<pre class=\"doc-code\"><code>"
-            paragraph.clear(); ticks = count; first = true
+            paragraph.clear(); open_marker = fence.marker; open_count = fence.count; first = true
         } else if text == "" { output = output + driver_doc_paragraph(paragraph, doc_render); paragraph.clear() }
+        else if driver_doc_is_heading(text) {
+            output = output + driver_doc_paragraph(paragraph, doc_render); paragraph.clear()
+            paragraph.push(line)
+            output = output + driver_doc_paragraph(paragraph, doc_render); paragraph.clear()
+        }
         else { paragraph.push(line) }
     }
-    if ticks > 0 { return output + "</code></pre>\n" }
+    if open_count > 0 { return output + "</code></pre>\n" }
     return output + driver_doc_paragraph(paragraph, doc_render)
 }
 
@@ -450,34 +487,52 @@ fn driver_doc_markdown_text(render: DriverDocRender, doc: String) -> String {
     let lines = domain_split(doc, "\n")
     defer lines.drop()
     let mut output = ""
-    let mut fence = 0
+    let mut open_marker = 0
+    let mut open_count = 0
     let mut first = true
     for line in lines {
         if !first { output = output + "\n" }
         first = false
-        let ticks = driver_doc_ticks(trim(line))
-        if ticks >= 3 || fence > 0 {
-            if fence == 0 { fence = ticks }
-            else if ticks == fence && trim(str_slice(trim(line), ticks, str_len(trim(line)))) == "" { fence = 0 }
+        let fence = driver_doc_parse_fence(line)
+        if open_count > 0 {
+            if fence.marker == open_marker && fence.count >= open_count && trim(fence.rest) == "" {
+                open_marker = 0; open_count = 0
+            }
             output = output + line
             continue
         }
+        if fence.count >= 3 && !(fence.marker == 96 && contains(fence.rest, "`")) {
+            open_marker = fence.marker; open_count = fence.count
+            output = output + line
+            continue
+        }
+        let len = str_len(line)
         let mut begin = 0
         let mut at = 0
-        while at < str_len(line) {
-            let start = find_byte_offset(line, "[`", at) ?? { -1 }
-            if start < 0 { break }
-            let end = find_byte_offset(line, "`]", start + 2) ?? { -1 }
-            if end < 0 { break }
-            at = end + 2
-            if str_at(line, at) == 40 { continue }
-            let name = str_slice(line, start + 2, end)
-            let href = driver_doc_link(render, name, false)
-            if href == "" { continue }
-            output = output + str_slice(line, begin, at) + "(" + href + ")"
-            begin = at
+        while at < len {
+            if str_at(line, at) == 96 {
+                let mut ticks = 0
+                while at + ticks < len && str_at(line, at + ticks) == 96 { ticks += 1 }
+                let close = driver_doc_code_span_end(line, at, ticks)
+                if close >= 0 { at = close + ticks } else { at += ticks }
+                continue
+            }
+            if at + 2 <= len && str_slice(line, at, at + 2) == "[`" {
+                let end = find_byte_offset(line, "`]", at + 2) ?? { -1 }
+                if end >= 0 && str_at(line, end + 2) != 40 {
+                    let name = str_slice(line, at + 2, end)
+                    let href = driver_doc_link(render, name, false)
+                    if href != "" {
+                        output = output + str_slice(line, begin, end + 2) + "(" + href + ")"
+                        begin = end + 2
+                        at = end + 2
+                        continue
+                    }
+                }
+            }
+            at += 1
         }
-        output = output + str_slice(line, begin, str_len(line))
+        output = output + str_slice(line, begin, len)
     }
     return output
 }
