@@ -3093,7 +3093,21 @@ fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, ind
     if copy == HIR_COPY_PROVEN_COPY { return bs }
     // Captures defer unknown Copy evidence to specialization. SDK collection
     // helpers also check element constraints internally (e.g. Vec.resize).
-    // Only implicit forwarding of borrowed parameters can use that contract.
+    // An explicit move to a shared generic slot still invalidates the local,
+    // but the callee does not acquire ownership of the caller's parameter.
+    if copy == HIR_COPY_UNKNOWN && hir.module.sdk_origin == HIR_SOURCE_STD &&
+       bs.is_borrowed_param(arg.data0) && (arg.flags & HIR_EFLAG_MOVE) != 0 &&
+       call.kind == HIR_EXPR_CALL && (call.flags & HIR_EFLAG_TRAIT_METHOD) == 0 &&
+       call.data0 != HIR_NONE && hir_i64(call.data0) < hir.funcs.len() {
+        let callee = hir.funcs.index_get(hir_i64(call.data0))
+        if index < hir_i64(callee.param_len) {
+            let param = hir.params.index_get(hir_i64(callee.param_start) + index)
+            if !param.is_move && !param.is_mut && hir.pool.type_row(param.type_id).kind == HIR_TY_PARAM {
+                bs.set_own(arg.data0, OWN_MOVED)
+                return bs
+            }
+        }
+    }
     if copy == HIR_COPY_UNKNOWN && (bs_is_closure_captured(bs, arg.data0) ||
        (hir.module.sdk_origin == HIR_SOURCE_STD && bs.is_borrowed_param(arg.data0) && (arg.flags & HIR_EFLAG_MOVE) == 0)) { return bs }
     // Match capture analysis: implicit String arguments share immutable data.
