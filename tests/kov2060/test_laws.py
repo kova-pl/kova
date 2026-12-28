@@ -67,21 +67,48 @@ class LawTests(unittest.TestCase):
         self.assertEqual(len(failures), 6)
         self.assertEqual(evidence['PartialCycle', 'Ord.transitivity'], 'unsupported')
         self.assertEqual(evidence['PartialCycle', 'PartialOrd.transitivity'], 'counterexample_found')
+        version = subprocess.check_output([os.environ['KOVA_BIN'], '--version'], text=True).strip()
+        self.assertTrue(version)
         standalone = os.environ.copy()
         for key in laws.REPLAY_ENV:
             standalone.pop(key, None)
         for row in failures:
             with self.subTest(case=row['case'], law=row['law']):
+                self.assertEqual(row['compiler_version'], version)
+                obs = row['observations']
+                if row['case'] == 'InconsistentHash':
+                    self.assertTrue(obs['ab']['eq'])
+                    self.assertFalse(obs['ab']['same_hash'])
+                    self.assertNotEqual(obs['ab']['hash_a'], obs['ab']['hash_b'])
                 if row['case'] == 'PartialCycle':
+                    self.assertEqual([obs[k]['partial'] for k in ('ab', 'bc', 'ac')], [-1, -1, 1])
+                    self.assertNotIn('order', obs['ab'])
                     self.assertEqual(row['witness'], [0, 1, 2])
                 self.assertNotEqual(row['initial'], row['witness'])
+                rank = 0
+                for value in row['witness']:
+                    rank = rank * len(row['domain']) + row['domain'].index(value)
+                self.assertEqual(row['shrink'], {'steps': 1, 'candidates_tried': rank + 1})
                 args = shlex.split(row['replay'])
                 if 'KOVA_RT_LIB' in os.environ:
                     self.assertIn('KOVA_RT_LIB=' + os.environ['KOVA_RT_LIB'], args)
                 result = json.loads(subprocess.check_output(args, env=standalone, text=True))
                 self.assertEqual(result['checked'], 1)
-                for key in ('case', 'law', 'seed', 'domain', 'witness', 'evidence'):
-                    self.assertEqual(result[key], row[key])
+                self.assertEqual(result, dict(row, checked=1))
+
+    def test_reject_mismatched_evidence(self):
+        command = [sys.executable, '-B', HERE / 'laws.py', os.environ['KOVA_BIN']]
+        rows = subprocess.check_output(command, text=True).splitlines()
+        row = next(r for r in map(json.loads, rows) if r['evidence'] == 'counterexample_found')
+        args = shlex.split(row['replay'])
+        index = args.index('--verify') + 1
+        original = json.loads(args[index])
+        for key in ('observations', 'compiler_version', 'shrink'):
+            with self.subTest(key=key):
+                args[index] = json.dumps({**original, key: None})
+                result = subprocess.run(args, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('counterexample evidence mismatch', result.stderr)
 
 
 if __name__ == '__main__':
