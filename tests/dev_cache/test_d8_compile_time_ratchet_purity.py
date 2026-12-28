@@ -30,6 +30,8 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
+            env["KEEL_GLOBAL_CACHE_DIR"] = str(pkg_dir / ".kova-cache")
+            env["KOVA_NO_CACHE"] = "1"
             for mod in ("wire_canonical.kova", "ratchet_enforcer.kova"):
                 (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
             test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.kova"
