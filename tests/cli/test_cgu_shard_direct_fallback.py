@@ -118,6 +118,8 @@ fn build_multi_fn_fallback_cbpir() -> Result[stage1.storage.bytes.DomainBytes, S
     return pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)
 }
 
+extern "C" fn keel_argc() -> i64
+
 fn main() -> i64 {
     let argc = unsafe { keel_argc() }
     if argc > 1 { return 1 }
