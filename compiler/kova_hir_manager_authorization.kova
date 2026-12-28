@@ -24,6 +24,7 @@ pub struct ManagerEvidence {
     pub owner_package: String = "",
     pub verified: bool = false,
     pub owner: String = "",
+    pub caller: String = "",
     pub entry: u32 = 0,
     pub escapes: bool = false,
     pub local_unsafe: bool = false,
@@ -54,6 +55,15 @@ pub fn manager_entry(link: String, owner: String, trait_slot: bool) -> u32 {
 }
 
 pub fn manager_authorize(op: u32, evidence: ManagerEvidence) -> u32 {
+    if op >= STORAGE_CREATE && op <= STORAGE_SLOT_ADDRESS {
+        if !evidence.verified { return MANAGER_UNVERIFIED }
+        if op != evidence.entry { return MANAGER_WRONG_OPERATION }
+        if evidence.owner != "" && evidence.owner_package != evidence.defining_package { return MANAGER_OUT_OF_SCOPE }
+        if !storage_admitted(op, evidence.defining_package, evidence.owner, evidence.caller) { return MANAGER_OUT_OF_SCOPE }
+        if evidence.escapes { return MANAGER_ESCAPE }
+        if !evidence.local_unsafe { return MANAGER_NEEDS_UNSAFE }
+        return MANAGER_ALLOWED
+    }
     if evidence.defining_package != "std.mem" || !evidence.verified { return MANAGER_UNVERIFIED }
     if op != evidence.entry { return MANAGER_WRONG_OPERATION }
     let owner = evidence.owner
@@ -76,4 +86,65 @@ pub fn manager_authorize(op: u32, evidence: ManagerEvidence) -> u32 {
     if evidence.escapes { return MANAGER_ESCAPE }
     if op != MANAGER_PROVIDER && !evidence.local_unsafe { return MANAGER_NEEDS_UNSAFE }
     return MANAGER_ALLOWED
+}
+
+// Storage grants belong to the enclosing definition, never to its callers.
+// The raw adapter surface itself has no admitted external consumer.
+pub const STORAGE_CREATE: u32 = 8
+pub const STORAGE_WRITE: u32 = 9
+pub const STORAGE_ASSUME: u32 = 10
+pub const STORAGE_SLOT_PTR: u32 = 11
+pub const STORAGE_SLICE_PTR: u32 = 12
+pub const STORAGE_BYTES_PTR: u32 = 13
+pub const STORAGE_HANDLE: u32 = 14
+pub const STORAGE_COMMIT: u32 = 15
+pub const STORAGE_PUBLISH: u32 = 16
+pub const STORAGE_RAW_ADAPTER: u32 = 17
+pub const STORAGE_CURSOR_PTR: u32 = 18
+pub const STORAGE_CURSOR_ADVANCE: u32 = 19
+pub const STORAGE_LOAD_SLOTS: u32 = 20
+pub const STORAGE_TYPED_POINTER: u32 = 21
+pub const STORAGE_SLOT_CAST: u32 = 22
+pub const STORAGE_SLOT_ADDRESS: u32 = 23
+
+fn storage_admitted(op: u32, pkg: String, owner: String, name: String) -> bool {
+    if pkg == "std.mem.maybe_uninit" && owner == "" {
+        if op == STORAGE_CREATE { return name == "uninit" || name == "uninit_array" || name == "init" }
+        if op == STORAGE_WRITE { return name == "init" || name == "write" }
+        if op == STORAGE_ASSUME { return name == "assume_init" }
+        if op == STORAGE_SLOT_PTR { return name == "as_ptr" || name == "as_mut_ptr" }
+        if op == STORAGE_SLOT_CAST { return name == "slice_as_ptr" || name == "slice_as_mut_ptr" }
+        if op == STORAGE_SLOT_ADDRESS {
+            return name == "array_as_mut_slice" || name == "slice_assume_init" || name == "slice_assume_init_mut"
+        }
+        if op == STORAGE_SLICE_PTR {
+            return name == "slice_as_ptr" || name == "slice_as_mut_ptr" || name == "array_as_mut_slice" ||
+                name == "slice_assume_init" || name == "slice_assume_init_mut"
+        }
+    }
+    if pkg == "std.collections" {
+        if owner == "" && name == "inline_address" { return op == STORAGE_SLICE_PTR || op == STORAGE_SLOT_ADDRESS }
+        return (owner == "ArrayVec" || owner == "RingBuf") && name == "new" && op == STORAGE_LOAD_SLOTS
+    }
+    if pkg == "std.io" {
+        if owner == "WriteBuf" && name == "uninit" { return op == STORAGE_SLICE_PTR || op == STORAGE_SLOT_ADDRESS }
+        return owner == "" && (name == "write_buffer" || name == "io_buffered_drain") && op == STORAGE_BYTES_PTR
+    }
+    if pkg == "std.bytes" && owner == "Bytes" {
+        return op == STORAGE_PUBLISH && (name == "from_slice" || name == "resize" || name == "set_len" ||
+            name == "__assume_init_set_len" || name == "push_byte" || name == "append")
+    }
+    let tcp = pkg == "std.net" && owner == "TcpStream"
+    let tls = pkg == "std.tls" && owner == "TlsStream"
+    if tcp || tls {
+        if name == "send_bytes" { return op == STORAGE_HANDLE }
+        if name == "recv_into_buffer" { return op == STORAGE_HANDLE || op == STORAGE_COMMIT }
+    }
+    if (tcp && name == "recv_frame") || (tls && name == "selected_alpn") ||
+       (pkg == "std.net" && owner == "UdpSocket" && name == "recv_from") ||
+       (pkg == "std.tls.sansio" && owner == "SansIoTlsSession" &&
+        (name == "drain_ciphertext_max" || name == "read_plaintext" || name == "selected_alpn")) {
+        return op == STORAGE_BYTES_PTR || op == STORAGE_COMMIT
+    }
+    return false
 }

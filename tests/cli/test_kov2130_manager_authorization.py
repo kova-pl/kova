@@ -84,7 +84,7 @@ fn allocate(state: i64) -> i64 { return custom_mem_alloc(state, 8, 8) }
     "unsafe_bridge": ("", """import std.mem.{custom_mem_used}
 fn inspect(state: i64) -> i64 { return unsafe { custom_mem_used(state) } }
 """),
-    "policy": ("E0224", """import std.mem.{MemPolicy}
+    "policy": ("E0223 E0224 E0223", """import std.mem.{MemPolicy}
 import std.mem.maybe_uninit.{uninit}
 struct Gate {}
 impl MemPolicy for Gate {
@@ -123,7 +123,7 @@ def main():
         for name, (expected, source) in CASES.items():
             rc, codes = check(compiler, directory, name, source)
             actual = rc, [code for code in codes if code.startswith("E")]
-            assert actual == (int(bool(expected)), [expected] if expected else []), (name, actual)
+            assert actual == (int(bool(expected)), expected.split()), (name, actual)
 
         # Suppress both HIR lint rules on the very function under test.
         # W0961 witnesses the pass running in the positive control.

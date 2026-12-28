@@ -15,9 +15,10 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
     if reason == MANAGER_OUT_OF_SCOPE { detail = "storage provider outside audited impl scope" }
     if reason == MANAGER_WRONG_OPERATION { detail = "operation not authorized by this entry" }
     if reason == MANAGER_ESCAPE { detail = "restricted manager function cannot escape as a value" }
+    if operation >= STORAGE_CREATE { detail = "uninitialized storage operation requires an audited caller" }
     if reason == MANAGER_NEEDS_UNSAFE { detail = "restricted storage operation requires local unsafe" }
     // A template and its specializations can reject the same source call.
-    if reason == MANAGER_NEEDS_UNSAFE {
+    if reason == MANAGER_NEEDS_UNSAFE || operation >= STORAGE_CREATE {
         for d in hir.diags.items {
             if d.code == "E0223" && d.msg == detail && d.span.file_id == span.file_id &&
                d.span.tok_start == span.tok_start && d.span.tok_end == span.tok_end { return }
@@ -59,7 +60,7 @@ pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bo
     let evidence = ManagerEvidence {
         defining_package: origin, verified: verified && hir.impl_matches_trait(im, tid),
         owner_package: hir.pool.sym_text(owner.pkg_sym), owner: hir.pool.sym_text(owner.name_sym),
-        entry: MANAGER_PROVIDER,
+        caller: "", entry: MANAGER_PROVIDER, escapes: false, local_unsafe: false,
     }
     if manager_authorize(MANAGER_PROVIDER, evidence) != MANAGER_ALLOWED {
         manager_require(hir, im.span, MANAGER_PROVIDER, evidence)
@@ -114,7 +115,7 @@ pub fn check_manager_slot(hir: TypedHir, local_unsafe: bool, span: AstSpan, slot
     manager_require(hir, span, MANAGER_RESET, ManagerEvidence {
         defining_package: origin, verified: hir.attributes.contains("#verified." + origin),
         owner_package: origin, owner: hir_last_dot_segment(hir.pool.sym_text(tr.name_sym)),
-        entry: if in_table { MANAGER_RESET } else { 0 },
+        caller: "", escapes: false, entry: if in_table { MANAGER_RESET } else { 0 },
         local_unsafe: local_unsafe,
     })
 }
@@ -189,7 +190,138 @@ pub fn check_manager_function(hir: TypedHir, local_unsafe: bool, span: AstSpan, 
     if op == 0 { return }
     manager_require(hir, span, op, ManagerEvidence {
         defining_package: origin, verified: !f.is_extern && hir.attributes.contains("#verified." + origin),
-        owner_package: pkg, owner: owner, entry: manager_definition_entry(hir, fid, owner), escapes: escapes,
+        owner_package: pkg, owner: owner, caller: "", entry: manager_definition_entry(hir, fid, owner), escapes: escapes,
         local_unsafe: local_unsafe,
     })
+}
+
+fn empty_manager_evidence() -> ManagerEvidence {
+    return ManagerEvidence {
+        defining_package: "", owner_package: "", verified: false, owner: "",
+        caller: "", entry: 0, escapes: false, local_unsafe: false,
+    }
+}
+
+// Storage authority is local to the body being checked. Imported templates
+// are checked at their definition. Never borrow the consumer's identity.
+fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
+                    local_unsafe: bool, escapes: bool) -> ManagerEvidence {
+    if caller == HIR_NONE || hir_i64(caller) >= hir.funcs.len() { return empty_manager_evidence() }
+    let f = hir.funcs.index_get(hir_i64(caller))
+    if f.def_id != caller || f.is_imported || f.is_extern ||
+       hir_bound_import(arena.resolved_imports, "#source") != "verified" { return empty_manager_evidence() }
+    let pkg = hir.module.pkg_name
+    let name = hir.pool.sym_text(f.name_sym)
+    let mut owner = ""
+    let mut owner_pkg = ""
+    let mut key = name
+    if f.is_method {
+        if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return empty_manager_evidence() }
+        let im = hir.impls.index_get(hir_i64(f.impl_id))
+        if im.is_imported || im.trait_sym != HIR_NONE || im.def_id != f.impl_id ||
+           im.target_type_id != f.owner_type_id { return empty_manager_evidence() }
+        let mut member = false
+        for i in 0..hir_i64(im.method_len) {
+            let idx = hir_i64(im.method_start) + i
+            if idx < hir.extra_u32.len() && hir.extra_u32.index_get(idx) == caller { member = true }
+        }
+        if !member { return empty_manager_evidence() }
+        let row = hir.pool.type_row(f.owner_type_id)
+        owner = hir.pool.sym_text(row.name_sym)
+        owner_pkg = hir.pool.sym_text(row.pkg_sym)
+        if owner == "" { return empty_manager_evidence() }
+        key = owner + "." + name
+    } else if f.impl_id != HIR_NONE || f.owner_type_id != HIR_NONE { return empty_manager_evidence() }
+    return ManagerEvidence {
+        defining_package: pkg, owner_package: owner_pkg, owner: owner, caller: name, entry: op,
+        verified: hir.pool.sym_text(f.link_sym) == hir_mangle_fn_link(pkg, key, false, f.is_method, f.is_generic),
+        local_unsafe: local_unsafe, escapes: escapes,
+    }
+}
+
+fn require_storage(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
+                   span: AstSpan, op: u32, escapes: bool) -> void {
+    let evidence = storage_evidence(hir, arena, caller, op, local_unsafe, escapes)
+    manager_require(hir, span, op, evidence)
+}
+
+pub fn check_storage_primitive(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
+                              span: AstSpan, primitive: String, result: TypeId, arg: ExprId) -> void {
+    let op = storage_primitive(hir, primitive, result, arg)
+    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false) }
+}
+
+fn storage_primitive(hir: TypedHir, primitive: String, result: TypeId, arg: ExprId) -> u32 {
+    if primitive == "builtin.uninit" { return STORAGE_CREATE }
+    if primitive == "$prim.maybe_uninit_write" { return STORAGE_WRITE }
+    if primitive == "$prim.maybe_uninit_assume_init" { return STORAGE_ASSUME }
+    if primitive == "$prim.maybe_uninit_as_ptr" || primitive == "$prim.maybe_uninit_as_mut_ptr" {
+        return STORAGE_SLOT_PTR
+    }
+    // Erasing the slot type via an integer address also permits a later
+    // ptr.from_addr to manufacture an initialized pointer.
+    if arg != HIR_NONE && hir_i64(arg) < hir.exprs.len() &&
+       (primitive == "builtin.ptr_cast" || primitive == "builtin.bitcast" || primitive == "builtin.addr" ||
+        primitive == "builtin.to" || primitive == "builtin.lossy_to" || primitive == "builtin.truncate") {
+        let src = hir.pool.type_row(hir.exprs.index_get(hir_i64(arg)).type_id)
+        if (src.kind == HIR_TY_PTR || src.kind == HIR_TY_PTR_MUT) && storage_slots(hir, src.first) {
+            if primitive == "builtin.addr" { return STORAGE_SLOT_ADDRESS }
+            return STORAGE_SLOT_CAST
+        }
+    }
+    let row = hir.pool.type_row(result)
+    if primitive == "ptr_load" && storage_slots(hir, result) { return STORAGE_LOAD_SLOTS }
+    if (row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT) && storage_slots(hir, row.first) {
+        if primitive == "$prim.slice_as_ptr" || primitive == "$prim.slice_as_mut_ptr" { return STORAGE_SLICE_PTR }
+        return STORAGE_TYPED_POINTER
+    }
+    return 0
+}
+
+fn storage_slots(hir: TypedHir, tid: TypeId) -> bool {
+    let mut elem = hir.pool.type_row(tid)
+    while elem.kind == HIR_TY_ARRAY { elem = hir.pool.type_row(elem.first) }
+    return elem.kind == HIR_TY_MAYBE_UNINIT
+}
+
+// Newly exposed operations have no grant in the checked template. Never
+// synthesize one from the specializing consumer or its unsafe context.
+pub fn check_specialized_storage(hir: TypedHir, span: AstSpan, primitive: String,
+                                 original: TypeId, concrete: TypeId, original_arg: ExprId, concrete_arg: ExprId) -> void {
+    let op = storage_primitive(hir, primitive, concrete, concrete_arg)
+    if op != 0 && op != storage_primitive(hir, primitive, original, original_arg) {
+        manager_require(hir, span, op, empty_manager_evidence())
+    }
+}
+
+fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
+    if f.owner_type_id == HIR_NONE {
+        let pkg = if f.is_imported { hir.generic_providers.get(hir_i64(f.def_id)) ?? "" } else { hir.module.pkg_name }
+        if pkg == "std.mem.maybe_uninit" { return STORAGE_RAW_ADAPTER }
+        return 0
+    }
+    let row = hir.pool.type_row(f.owner_type_id)
+    let pkg = hir.pool.sym_text(row.pkg_sym)
+    let owner = hir.pool.sym_text(row.name_sym)
+    let name = hir.pool.sym_text(f.name_sym)
+    if pkg == "std.bytes" && owner == "Bytes" {
+        if name == "__as_uninit_mut_ptr" { return STORAGE_BYTES_PTR }
+        if name == "__runtime_handle_uninit" { return STORAGE_HANDLE }
+        if name == "__assume_init_set_len" { return STORAGE_COMMIT }
+        if name == "publish_len" { return STORAGE_PUBLISH }
+        // set_len calls initialize_to before publishing the new length.
+    }
+    if pkg == "std.io" && owner == "WriteBuf" {
+        if name == "unfilled_ptr" { return STORAGE_CURSOR_PTR }
+        if name == "set_init" || name == "advance" || name == "advance_written" || name == "set_len" {
+            return STORAGE_CURSOR_ADVANCE
+        }
+    }
+    return 0
+}
+
+pub fn check_storage_call(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
+                          span: AstSpan, fid: DefId, escapes: bool) -> void {
+    let op = storage_target(hir, hir.funcs.index_get(hir_i64(fid)))
+    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, escapes) }
 }
