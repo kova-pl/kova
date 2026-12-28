@@ -33,17 +33,27 @@ class SequenceIteration(unittest.TestCase):
                     compiler.run("run", client)
             compiler.run("run", ROOT / "tests/dwu/004/disposal_test.kova", "--sanitize=mem")
 
-    def reject(self, source, code, reason, line=1, package="client"):
+    def reject(self, source, code, reason, line=1, package="client", *, preceding=()):
         with self.subTest(package=package, source=source), tempfile.TemporaryDirectory() as work:
             compiler = Compiler(BIN, Path(work))
             prelude = PRELUDE.replace("package client", f"package {package}")
             path = compiler.source("invalid.kova", prelude + source + "\n")
             errors = [d for d in compiler.diagnostics(path) if d["severity"] == "error"]
-            self.assertEqual([d["code"] for d in errors], [code], errors)
-            error = errors[0]
-            self.assertEqual(Path(error["file"]).resolve(), (Path(work) / path).resolve())
-            self.assertEqual(error["line"], len(PRELUDE.splitlines()) + line, error)
-            self.assertIn(reason, error["message"])
+            expected = [*preceding, (code, reason)]
+            self.assertEqual([d["code"] for d in errors], [c for c, _ in expected], errors)
+            for error, (_, message) in zip(errors, expected):
+                self.assertEqual(Path(error["file"]).resolve(), (Path(work) / path).resolve())
+                self.assertEqual(error["line"], len(PRELUDE.splitlines()) + line, error)
+                self.assertIn(message, error["message"])
+
+    def reject_indexed_read(self, source, read, line=1, package="client"):
+        # Vec's explicit accessors require Copy during type checking, before
+        # borrow checking can diagnose a consuming index expression.
+        if read == "v[0]":
+            self.reject(source, "E0713", "indexed container", line, package)
+        else:
+            method = read.split(".")[1].split("(")[0]
+            self.reject(source, "E0210", f"trait `Copy` required by `{method}`", line, package)
 
     def test_snapshot_capability(self):
         for name in ("from_slice[File]", "from_values[File]", "SliceIter[File].new"):
@@ -58,13 +68,14 @@ class SequenceIteration(unittest.TestCase):
         for kind in ("[]Resource", "[]mut Resource", "Vec[Resource]"):
             self.reject(f"fn bad(v: {kind}) -> Resource {{ return v[0] }}", "E0713", "indexed container")
         for value in ("v[0]", "v.index_get(0)", "v.iter_get(0)"):
-            self.reject(f"fn bad(v: Vec[Resource], mut out: Vec[Resource]) {{ out.push({value}) }}",
-                        "E0713", "indexed container")
+            self.reject_indexed_read(
+                f"fn bad(v: Vec[Resource], mut out: Vec[Resource]) {{ out.push({value}) }}", value)
         self.reject("fn bad[T](v: []T) -> T { return v[0] }", "E0713", "indexed container")
         self.reject("""fn bad(mut out: Vec[Resource]) {
     let v = Vec[Resource].new()
     for item in v { out.push(item) }
-}""", "E0713", "indexed container", 3)
+}""", "E0713", "indexed container", 3,
+                    preceding=(("E0210", "trait `Copy` required by `iter_get`"),))
         for generic, ty in (("", "Resource"), ("[T]", "T")):
             self.reject(f"fn bad{generic}(v: []{ty}, mut out: Vec[{ty}]) {{ for item in v {{ out.push(item) }} }}",
                         "E0713", "borrowed")
@@ -79,10 +90,10 @@ class SequenceIteration(unittest.TestCase):
     y[0] = 9
 }""", "E0713", "indexed container", 4)
         for value in ("v.index_get(0)", "v.iter_get(0)"):
-            self.reject(f"""fn bad(v: Vec[[]mut i64]) {{
+            self.reject_indexed_read(f"""fn bad(v: Vec[[]mut i64]) {{
     let mut out = Vec[[]mut i64].new()
     out.push({value})
-}}""", "E0713", "indexed container", 3)
+}}""", value, 3)
         self.reject("""fn bad(v: [][]mut i64) {
     let mut out = Vec[[]mut i64].new()
     for item in v { out.push(item) }
@@ -96,11 +107,11 @@ class SequenceIteration(unittest.TestCase):
                     (f"Vec[{ty}]", "v.index_get(0)"),
                     (f"Vec[{ty}]", "v.iter_get(0)"),
                 ):
-                    self.reject(f"""struct Record {{ text: String }}
+                    self.reject_indexed_read(f"""struct Record {{ text: String }}
 fn bad(v: {arg}) {{
     let mut out = Vec[{ty}].new()
     out.push({read})
-}}""", "E0713", "indexed container", 4, package=package)
+}}""", read, 4, package=package)
 
     def test_stage1_descriptor_reads_preserve_exclusive_ownership(self):
         with tempfile.TemporaryDirectory() as work:
