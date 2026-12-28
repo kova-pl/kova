@@ -1,0 +1,102 @@
+package fast_dot_measure
+
+import std.math.fast.{dot}
+import std.time.{Instant}
+
+fn grouped(xs: []f64, ys: []f64) -> f64 {
+    let mut lanes: [4]f64 = [0.0; 4]
+    for i in 0..xs.len() {
+        let lane = i % 4
+        lanes[lane] = lanes[lane] + xs[i] * ys[i]
+    }
+    return (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+fn sequential(xs: []f64, ys: []f64) -> f64 {
+    let mut sum: f64 = 0.0
+    for i in 0..xs.len() { sum = sum + xs[i] * ys[i] }
+    return sum
+}
+
+fn bits(value: f64) -> i64 {
+    return builtin.bitcast[i64](value)
+}
+
+fn timed(xs: []f64, ys: []f64, n: i64, iterations: i64, use_dot: bool) -> (i64, f64) {
+    let start = Instant.now()
+    let mut checksum: f64 = 0.0
+    let mut j: i64 = 0
+    while j < iterations {
+        let offset = j % 2
+        if use_dot {
+            checksum = checksum + dot(xs[offset..offset + n], ys[offset..offset + n])
+        } else {
+            checksum = checksum + sequential(xs[offset..offset + n], ys[offset..offset + n])
+        }
+        j += 1
+    }
+    return (start.elapsed_ns(), checksum)
+}
+
+fn main() -> i64 {
+    let mut xs: [65537]f64 = [0.0; 65537]
+    let mut ys: [65537]f64 = [0.0; 65537]
+    let lengths: [7]i64 = [3, 4, 7, 64, 1024, 4096, 65536]
+    let mut dataset: i64 = 0
+    while dataset < 2 {
+        let mut state: i64 = 2040
+        let mut i: i64 = 0
+        while i < 65537 {
+            state = (state * 48271) % 2147483647
+            let value = builtin.lossy_to[f64]((state % 2001) - 1000) / 128.0
+            if dataset == 0 {
+                xs[i] = value
+            } else {
+                xs[i] = if i % 4 == 0 { 10000000000000000.0 } else if i % 4 == 2 { -10000000000000000.0 } else { value }
+            }
+            state = (state * 48271) % 2147483647
+            ys[i] = if dataset == 0 { builtin.lossy_to[f64]((state % 2001) - 1000) / 128.0 } else { 1.0 }
+            i += 1
+        }
+        for k in 0..lengths.len() {
+            let n = lengths[k]
+            let iterations = if n < 64 { 10000 } else if n < 1024 { 2000 } else if n < 65536 { 100 } else { 10 }
+            let _ = timed(xs[0..65537], ys[0..65537], n, 2, true)
+            let _ = timed(xs[0..65537], ys[0..65537], n, 2, false)
+            let actual = dot(xs[0..n], ys[0..n])
+            let reference = grouped(xs[0..n], ys[0..n])
+            let baseline = sequential(xs[0..n], ys[0..n])
+            assert(bits(actual) == bits(reference))
+            assert(bits(dot(xs[1..n + 1], ys[1..n + 1])) == bits(grouped(xs[1..n + 1], ys[1..n + 1])))
+            let mut sample: i64 = 0
+            while sample < 7 {
+                let mut dot_ns: i64 = 0
+                let mut seq_ns: i64 = 0
+                let mut dot_checksum: f64 = 0.0
+                let mut seq_checksum: f64 = 0.0
+                if sample % 2 == 0 {
+                    let (dt, dc) = timed(xs[0..65537], ys[0..65537], n, iterations, true)
+                    let (st, sc) = timed(xs[0..65537], ys[0..65537], n, iterations, false)
+                    dot_ns = dt; dot_checksum = dc; seq_ns = st; seq_checksum = sc
+                } else {
+                    let (st, sc) = timed(xs[0..65537], ys[0..65537], n, iterations, false)
+                    let (dt, dc) = timed(xs[0..65537], ys[0..65537], n, iterations, true)
+                    dot_ns = dt; dot_checksum = dc; seq_ns = st; seq_checksum = sc
+                }
+                print_i64(dataset)
+                print_i64(n)
+                print_i64(iterations)
+                print_i64(dot_ns)
+                print_i64(seq_ns)
+                print_i64(bits(dot_checksum))
+                print_i64(bits(seq_checksum))
+                print_i64(bits(reference))
+                print_i64(bits(actual))
+                print_i64(bits(baseline))
+                sample += 1
+            }
+        }
+        dataset += 1
+    }
+    return 0
+}

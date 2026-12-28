@@ -1,54 +1,70 @@
 package tests.conformance.fast_math_test
 
-fn strict_before(a: f64, b: f64, c: f64) -> f64 {
-    return (a + b) - c
-}
+import std.math.fast.{dot}
 
-@fast_math
-fn fast_dot_f64(xs: []f64, ys: []f64) -> f64 {
-    let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
-    let mut acc: f64 = 0.0
-    for i in 0..n {
-        acc = acc + xs[i] * ys[i]
+fn grouped_reference(xs: []f64, ys: []f64) -> f64 {
+    let mut lanes: [4]f64 = [0.0; 4]
+    for i in 0..xs.len() {
+        let lane = i % 4
+        lanes[lane] = lanes[lane] + xs[i] * ys[i]
     }
-    return acc
+    return (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
 }
 
-@fast_math
-fn fast_fma_f32(a: f32, b: f32, c: f32) -> f32 {
-    return a * b + c
+fn sequential_reference(xs: []f64, ys: []f64) -> f64 {
+    let mut sum: f64 = 0.0
+    for i in 0..xs.len() { sum = sum + xs[i] * ys[i] }
+    return sum
 }
 
-@fast_math
-fn fast_poly_f64(x: f64, c0: f64, c1: f64, c2: f64) -> f64 {
-    return c0 + x * (c1 + x * c2)
+fn strict_before(a: f64, b: f64, c: f64) -> f64 { return (a + b) - c }
+fn strict_after(a: f64, b: f64, c: f64) -> f64 { return a * b + c }
+
+@test("grouped dot agrees with independent scalar reference")
+fn grouped_dot() {
+    let xs: [33]f64 = [1.5; 33]
+    let ys: [33]f64 = [-2.0; 33]
+    let mut n: i64 = 0
+    while n <= 33 {
+        let actual = dot(xs[0..n], ys[0..n])
+        let expected = grouped_reference(xs[0..n], ys[0..n])
+        assert(builtin.bitcast[u64](actual) == builtin.bitcast[u64](expected))
+        n += 1
+    }
+    let a: [4]f64 = [1.5, 2.0, -3.5, 4.0]
+    let b: [4]f64 = [2.0, 3.0, 2.0, 0.5]
+    assert(dot(a[0..4], b[0..4]) == 4.0)
+    assert(dot(a[0..4], a[0..4]) == grouped_reference(a[0..4], a[0..4]))
+    assert(dot(a[0..3], a[1..4]) == grouped_reference(a[0..3], a[1..4]))
+    let cancellation: [4]f64 = [10000000000000000.0, 1.0, -10000000000000000.0, 1.0]
+    let ones: [4]f64 = [1.0; 4]
+    assert(dot(cancellation[0..4], ones[0..4]) == 0.0)
+    assert(sequential_reference(cancellation[0..4], ones[0..4]) == 1.0)
 }
 
-fn strict_after(a: f64, b: f64, c: f64) -> f64 {
-    return (a + b) - c
-}
-
-@test("@fast_math computes accurate f64 and f32 reductions and FMA expressions")
-fn test_fast_math_numerics() {
-    let xs: [4]f64 = [1.5, 2.0, -3.5, 4.0]
-    let ys: [4]f64 = [2.0, 3.0, 2.0, 0.5]
-    // 1.5*2.0 + 2.0*3.0 + (-3.5)*2.0 + 4.0*0.5 = 3.0 + 6.0 - 7.0 + 2.0 = 4.0
-    let dot = fast_dot_f64(xs[0..4], ys[0..4])
-    assert_msg(dot > 3.999999 && dot < 4.000001, "fast_dot_f64 mismatch")
-
-    let fma32 = fast_fma_f32(2.5, 4.0, 1.25)
-    assert_msg(fma32 > 11.249 && fma32 < 11.251, "fast_fma_f32 mismatch")
-
-    // 1.0 + 3.0 * (2.0 + 3.0 * 4.0) = 1.0 + 3.0 * 14.0 = 43.0
-    let poly = fast_poly_f64(3.0, 1.0, 2.0, 4.0)
-    assert_msg(poly > 42.999999 && poly < 43.000001, "fast_poly_f64 mismatch")
-}
-
-@test("non-@fast_math functions preserve strict IEEE-754 association before and after @fast_math")
-fn test_strict_ieee_isolation() {
-    // In IEEE-754 f64, 1e16 + 1.0 rounds to 1e16, so (1e16 + 1.0) - 1e16 == 0.0.
-    // Reassociation would turn it into 1.0 + (1e16 - 1e16) == 1.0.
-    let big: f64 = 10000000000000000.0
-    assert(strict_before(big, 1.0, big) == 0.0)
-    assert(strict_after(big, 1.0, big) == 0.0)
+@test("grouped dot preserves separate rounding and IEEE values")
+fn strict_values() {
+    let a: [5]f64 = [-1.0, 0.0, 0.0, 0.0, 1.0000000000000002]
+    let b: [5]f64 = [1.0, 1.0, 1.0, 1.0, 0.9999999999999998]
+    assert(builtin.bitcast[u64](dot(a[0..5], b[0..5])) == 0)
+    let sub: f64 = builtin.bitcast[f64](1 as u64)
+    let xs: [2]f64 = [sub, -0.0]
+    let ys: [2]f64 = [1.0, 1.0]
+    assert(builtin.bitcast[u64](dot(xs[0..1], ys[0..1])) == 1)
+    assert(builtin.bitcast[u64](dot(xs[1..2], ys[1..2])) == builtin.bitcast[u64](grouped_reference(xs[1..2], ys[1..2])))
+    let inf: f64 = 1.0 / 0.0
+    let nan: f64 = 0.0 / 0.0
+    let special: [2]f64 = [inf, nan]
+    let zero: [2]f64 = [0.0, 1.0]
+    assert(dot(special[0..1], ys[0..1]) == inf)
+    let inf_zero = dot(special[0..1], zero[0..1])
+    assert(inf_zero != inf_zero)
+    let nan_result = dot(special[1..2], ys[1..2])
+    assert(nan_result != nan_result)
+    assert(strict_before(10000000000000000.0, 1.0, 10000000000000000.0) == 0.0)
+    assert(builtin.bitcast[u64](strict_after(1.0000000000000002, 0.9999999999999998, -1.0)) == 0)
+    let a32: f32 = 1.0000001192092896
+    let b32: f32 = 0.9999998807907104
+    let c32: f32 = -1.0
+    assert(builtin.bitcast[u32](a32 * b32 + c32) == 0)
 }

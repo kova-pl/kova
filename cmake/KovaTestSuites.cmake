@@ -1286,6 +1286,13 @@ set_tests_properties(kova_fixed_int_semantics PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 600)
 
+add_test(NAME kova_noncopy_slice_views
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_noncopy_slice_views.py)
+set_tests_properties(kova_noncopy_slice_views PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 300)
+
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_test(NAME kova_direct_aarch64_macos_e2e
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
@@ -1423,6 +1430,13 @@ set_tests_properties(kova_kov1896_closure_capture_escape PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2047_utf8_boundaries
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2047_utf8_boundaries.py)
+set_tests_properties(kova_kov2047_utf8_boundaries PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov2045_text_baseline
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2045_text_baseline.py)
 set_tests_properties(kova_kov2045_text_baseline PROPERTIES
@@ -1491,6 +1505,13 @@ set_tests_properties(kova_kov2137_object_copy_ownership PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
+
+add_test(NAME kova_kov2048_string
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2048_string.py)
+set_tests_properties(kova_kov2048_string PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
 
 add_test(NAME kova_kov2138_copy_capability
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2138_copy_capability.py)
@@ -1689,6 +1710,27 @@ set_tests_properties(kova_numeric_boundaries_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 120)
 
+add_test(NAME kova_uninit_arith_fastmath
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_uninit_arith_fastmath.py)
+set_tests_properties(kova_uninit_arith_fastmath PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
+add_test(NAME kova_share_generics_numeric
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_share_generics.ShareGenerics.test_shared_generic_fp_is_strict)
+set_tests_properties(kova_share_generics_numeric PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
+add_test(NAME kova_fast_dot_measure
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_fast_dot_measure.py)
+set_tests_properties(kova_fast_dot_measure PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 300)
+
 add_test(NAME kova_annotation_permissions
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/annotation-permissions/test_annotation_permissions.py)
 set_tests_properties(kova_annotation_permissions PROPERTIES
@@ -1754,12 +1796,14 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2036_numeric_conversions
         kova_kov2039_strict_numeric
         kova_kov1796_sync_hof_recursion
+        kova_noncopy_slice_views
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
         kova_kov2077_match_evolution
         kova_kov2079_kov2080_pattern_matching
         kova_kov2080_pattern_coverage_unit_tests
         kova_kov1791_borrowed_match_drop
+        kova_kov2048_string
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
         kova_official_offline_pkg_discovery_kov1826

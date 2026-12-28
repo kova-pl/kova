@@ -69,7 +69,7 @@ pub fn main() -> i64 {
     let untyped = total(p)
     let paired = pair(1, 2)
     let text = "héllo😀"
-    let part = text[0..2]
+    let part = text.as_bytes()[0..2]
     let offset = builtin.size_of[Point]() as i64
     let bump = move |v: i64| -> i64 { v + 1 }
     let counts = 1
