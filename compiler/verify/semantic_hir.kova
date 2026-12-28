@@ -4,13 +4,14 @@ package stage1.verify.semantic_hir
 
 import stage1.kova_hir_model.{
     TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT,
-    HIR_EXPR_GLOBAL, HIR_EXPR_LOCAL, HIR_PAT_BIND, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
+    HIR_EXPR_STR, HIR_EXPR_GLOBAL, HIR_EXPR_LOCAL, HIR_PAT_BIND, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
 }
 import stage1.kova_hir_pool.{HIR_NONE, PkgExports, hir_i64, hir_u32,
     HIR_TY_ARRAY, HIR_TY_OPT, HIR_TY_RES, HIR_TY_REF, HIR_TY_SLICE, HIR_TY_SLICE_MUT,
     HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_MAYBE_UNINIT, HIR_TY_FNPTR, HIR_TY_CLOSURE,
     HIR_TY_STRUCT, HIR_TY_ENUM, HIR_TY_TRAIT, HIR_TY_TUPLE, HIR_TY_ERRUNION, HIR_TY_FIELD_PROJ,
 }
+import stage1.kinds.{TOK_STR}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream, lex_syntax_source}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
@@ -56,6 +57,24 @@ fn proof_bindings(hir: TypedHir, streams: DomainVec[SyntaxTokenStream], names: D
     }
     for e in hir.exprs {
         if e.kind == HIR_EXPR_LOCAL { proof_binding(hir, streams, ordinals, names, e.span, e.data0) }
+        // Only a literal message is presentation. Preserve computed arguments,
+        // the condition, and calls to user functions with the same spelling.
+        if e.kind != HIR_EXPR_CALL || (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 != 2 { continue }
+        let builtin_name = hir.pool.sym_text(e.data3)
+        if builtin_name != "assert_msg" && builtin_name != "builtin.assert_msg" { continue }
+        let arg = hir_i64(e.data1) + 1
+        if arg >= hir.extra_u32.len() { continue }
+        let id = hir_i64(hir.extra_u32.index_get(arg))
+        if id >= hir.exprs.len() { continue }
+        let msg = hir.exprs.index_get(id)
+        let file = builtin.to[i64](msg.span.file_id)
+        let pos = hir_i64(msg.span.tok_start)
+        if msg.kind != HIR_EXPR_STR || file >= streams.len() || msg.span.file_id != e.span.file_id ||
+            pos < hir_i64(e.span.tok_start) || pos >= hir_i64(e.span.tok_end) || hir_i64(msg.span.tok_end) != pos + 1 { continue }
+        let stream = streams.index_get(file)
+        if pos < stream.len() && stream.kinds.index_get(pos) == TOK_STR {
+            let _ = names.insert(file * 4294967296 + pos, "$diagnostic")
+        }
     }
 }
 

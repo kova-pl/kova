@@ -219,6 +219,16 @@ class TestConsumerMatrix(ClosureCase):
         p.write("api.kova", API.replace("result == x", "result >= x") + unused)
         p.replay()
 
+    def test_selected_assertion_message_and_condition(self):
+        for name in ("assert_msg", "builtin.assert_msg"):
+            with self.subTest(name=name):
+                src = API.replace("return x }", f'{name}(true, "A"); return x }}')
+                p = self.project(src)
+                p.baseline()
+                p.write("api.kova", src.replace('"A"', '"B"'))
+                p.replay(True)
+                p.write("api.kova", src.replace('(true, "A")', '(x == x, "A")'))
+                p.replay()
     def test_runtime_profile(self):
         p = self.project()
         p.baseline()
