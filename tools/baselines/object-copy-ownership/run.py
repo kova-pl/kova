@@ -396,7 +396,7 @@ fn main() -> i64 {
     let s = shared_owner.as_slice()
     let mut exclusive_owner = Vec[i64].new()
     exclusive_owner.push(20)
-    let m = exclusive_owner.as_mut_slice()
+    let mut m = exclusive_owner.as_mut_slice()
     println(f"{shared(s)} {exclusive(mut m)}")
     return 0
 }
@@ -440,13 +440,9 @@ fn main() -> i64 {
                     "drop_sequence": "no_owner_drop_for_view",
                 },
                 _expected(
-                    0,
-                    _nonzero_run_rc,
-                    _contains_all(
-                        "lower CBPIR to LLVM IR",
-                        "Call parameter type does not match function signature",
-                    ),
-                    [],
+                    1, 1, _contains_all("error[E0202]", "expects `[]mut i64`, got `[]i64`"),
+                    [{"code": "E0202", "severity": "error", "line": 8,
+                      "message": "argument 1 of `exclusive` expects `[]mut i64`, got `[]i64`"}],
                 ),
                 {
                     "check_rc": _check(kova, directory, view_reject)[0],
@@ -455,9 +451,8 @@ fn main() -> i64 {
                     "stdout": _run(kova, directory, view_reject)[1],
                 },
                 "overlapping shared/exclusive borrows must be rejected before lowering",
-                "check accepts two arr[..] borrows; run fails in CBPIR->LLVM lowering, not in ownership diagnostics",
-                "missing earlier borrow-conflict diagnostic; lowering call signature mismatch"
-                " (message matched without platform-specific LLVM debug ids)",
+                "type checking rejects a shared slice passed as an exclusive view",
+                "slice type mismatch prevents testing overlapping borrows independently",
             )
         )
 
