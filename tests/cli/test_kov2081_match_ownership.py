@@ -71,6 +71,18 @@ fn probe(move item: Item, addr: i64) -> bool {
 }
 """, "E0845")
 
+    def test_guard_subslice(self):
+        source = """
+fn probe(xs: []mut i64) -> bool {
+    return match true {
+        _ if { let view = xs[..]; view.len() > 0 } => true,
+        _ => false,
+    }
+}
+"""
+        self.check(source, "E0845")
+        self.check(source.replace("[]mut", "[]"))
+
     def test_read_only(self):
         self.check("""
 struct Obj { x: i64 }
