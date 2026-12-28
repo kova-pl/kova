@@ -68,6 +68,25 @@ class R40TraitResolverTests(unittest.TestCase):
             diags.extend(entry.get("diagnostics", []))
         return diags
 
+    def test_imported_compare_effect_does_not_leak_to_partial_eq(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.kova").write_text("""\
+import std.cmp.{Eq}
+import std.collections.btree.{BTreeKey}
+
+@no_suspend
+fn ordered[K: BTreeKey](a: K, b: K) -> bool { return a.compare(b) < 0 }
+@no_suspend
+fn equal[K: Eq](a: K, b: K) -> bool { return a.eq(b) }
+fn main() {}
+""", encoding="utf-8")
+            res = self._run(root, "check", "main.kova", expected_status=None)
+            output = res.stdout + res.stderr
+            self.assertIn("[E0971]", output)
+            self.assertIn("equal -> trait call `eq`", output)
+            self.assertNotIn("ordered ->", output)
+
     def test_cross_package_default_method_unavailable_emits_e0723(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

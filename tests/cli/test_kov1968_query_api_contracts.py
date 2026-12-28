@@ -341,7 +341,7 @@ class QueryApiContractsTests(unittest.TestCase):
 
         # Legacy keys remain resolvable on exact lookup with migration metadata,
         # while excluded from intent recommendations.
-        hk = self.query_json("std.collections.HashKey")["results"][0]["api_contract"]
+        hk = self.query_json("std.collections.StableHashKey")["results"][0]["api_contract"]
         self.assert_valid_contract(hk)
         self.assertEqual(hk["role"], "legacy_key")
         self.assertTrue(hk["migration"]["hidden_from_recommendations"])

@@ -1,7 +1,8 @@
 package issue_077_cmap
 
+import std.cmp.{Eq, PartialEq}
+import std.hash.{Hash, Hasher}
 import std.time.{Deadline}
-import std.collections.{HashKey}
 import std.collections.cmap.{ConcurrentMap}
 import std.sync.{Completion}
 import std.task.{TaskMgr, monotonic_now_ns}
@@ -11,15 +12,19 @@ pub struct CollisionKey {
     on_match: Option[fn() -> void],
 }
 
-impl HashKey for CollisionKey {
-    pub fn hash(self) -> i64 { return 0 }
+impl Hash for CollisionKey {
+    pub fn hash_into[H: Hasher](self, mut state: H) -> void { state.write_u64((0) as u64) }
+}
 
-    pub fn equal(self, other: CollisionKey) -> bool {
+impl PartialEq for CollisionKey {
+    pub fn eq(self, other: CollisionKey) -> bool {
         if self.id != other.id { return false }
         if let Some(on_match) = other.on_match { on_match() }
         return true
     }
 }
+
+impl Eq for CollisionKey {}
 
 @test("upsert follows a record moved by reentrant equality")
 fn upsert_follows_a_record_moved_by_reentrant_equality() -> void {
@@ -31,12 +36,13 @@ fn upsert_follows_a_record_moved_by_reentrant_equality() -> void {
     let _ = map.insert(head, 10)
     let _ = map.insert(target, 20)
 
+    let callback_map = map
     let probe = CollisionKey { id: 2, on_match: Some(move || {
         // Removing the head promotes the target. The new neighbor fills
         // the target's former slot in the collision list.
-        let removed = map.remove(head)
+        let removed = callback_map.remove(head)
         assert_msg((removed ?? -1) == 10, "equality ran again after moving the target")
-        let _ = map.insert(neighbor, 30)
+        let _ = callback_map.insert(neighbor, 30)
     }) }
     let updated = map.upsert_with(probe, |old: Option[i64]| -> i64 {
         assert_eq(old ?? -1, 20)
@@ -94,9 +100,10 @@ fn retain_preserves_a_reinserted_record_and_copy_out_values_survive_destruction(
         defer map.destroy()
         let _ = map.insert(1, Payload { first: 10, second: 20 })
         let read = map.get_cloned(1)
+        let callback_map = map
         map.retain(move |key: i64, value: Payload| -> bool {
-            assert(!map.remove(key).is_none())
-            assert(map.insert(key, value).is_none())
+            assert(!callback_map.remove(key).is_none())
+            assert(callback_map.insert(key, value).is_none())
             return false
         })
         let live = map.get_cloned(1) ?? Payload { first: -1, second: -1 }

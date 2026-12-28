@@ -1430,6 +1430,25 @@ add_test(NAME kova_kov2046_length_aware_text_conformance
 set_tests_properties(kova_kov2046_length_aware_text_conformance PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 180)
+add_test(NAME kova_kov2058_eq_hash_collections
+    COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/collections/kov2058_eq_hash_test.kova")
+add_test(NAME kova_kov2058_hash_key_contracts
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2058_hash_key_contracts.py)
+set(_kov2058_legacy_compiler "")
+if(KEEL_BOOTSTRAP_FROM_SEED AND _keel_bootstrap_needs_key_adapters)
+    set(_kov2058_legacy_compiler "${_keel_seed_exe}")
+elseif(KOVA_BOOTSTRAP AND _keel_bootstrap_needs_key_adapters)
+    set(_kov2058_legacy_compiler "${KOVA_BOOTSTRAP}")
+endif()
+add_test(NAME kova_kov2058_bootstrap_key_probe
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DCURRENT_COMPILER=${_keel_public_exe}" "-DLEGACY_COMPILER=${_kov2058_legacy_compiler}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/check_bootstrap_key_probe.cmake")
+set_tests_properties(kova_kov2058_bootstrap_key_probe PROPERTIES TIMEOUT 75)
+set_tests_properties(kova_kov2058_eq_hash_collections kova_kov2058_hash_key_contracts PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
 add_test(NAME kova_kov2050_unicode_iteration
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kov2050_unicode_iteration.py)
 set_tests_properties(kova_kov2050_unicode_iteration PROPERTIES
@@ -1866,6 +1885,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1699_string_snapshot_vs_borrowed_view
         kova_kov2046_length_aware_text
         kova_kov2046_length_aware_text_conformance
+        kova_kov2058_eq_hash_collections
+        kova_kov2058_hash_key_contracts
+        kova_kov2058_bootstrap_key_probe
         kova_kov2050_unicode_iteration
         kova_std_unicode16_conformance
         kova_contract_ir_wdvc_kov1690
