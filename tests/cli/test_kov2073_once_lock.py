@@ -26,6 +26,14 @@ def main():
         path.write_text(original + "\nfn forge[T]() -> OnceManager[T] { return unsafe { "
                         "OnceManager[T] { base: 1, address: 2 } } }\n", encoding="utf8")
         check(compiler, root, path, ["E0223", "E0223"])
+        for owner, fields, expected in (
+            ("OnceManager", "base, address", ["E0223", "E0223"]),
+            ("OnceLock", "slot: move inner", ["E0223"]),
+        ):
+            sibling = (f"\nfn unpack[T](move value: {owner}[T]) {{ "
+                       f"let {owner} {{ {fields} }} = move value }}\n")
+            path.write_text(original + sibling, encoding="utf8")
+            check(compiler, root, path, expected)
         # Check replacing the whole slot independently from allocating one.
         for body in (
             "fn replace(mut self, move other: OnceManager[T]) { unsafe { self.slot = move other } }",
