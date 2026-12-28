@@ -21,9 +21,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "noncopy.kova"
         path.write_text("""package noncopy
-import std.collections.{Vec}
+import std.collections.{BoundedVec, Vec}
 @unique
 struct Item { id: i64 }
+@unique
+struct MoveOnlyKey { id: i64 }
+fn read(keys: BoundedVec[MoveOnlyKey]) {
+    let first = keys.get(0)
+    let second = keys.iter_get(0)
+}
 fn bad(mut dst: Vec[Item], src: []Item) {
     dst.extend_from_slice(src)
     let repeated = Vec[Item].filled(2, Item { id: 1 })
@@ -32,9 +38,9 @@ fn main() -> i64 { return 0 }
 """, encoding="utf8")
         result = invoke(compiler, "check", path)
         errors = result.stdout + result.stderr
-        assert result.returncode == 1 and errors.count("[E0210]") == 2, errors
-        for method in ("extend_from_slice", "filled"):
-            assert any("BitwiseCopy" in line and method in line for line in errors.splitlines()), errors
+        assert result.returncode == 1 and errors.count("[E0210]") == 4, errors
+        for method in ("extend_from_slice", "filled", "get", "iter_get"):
+            assert any("BitwiseCopy" in line and f"`{method}`" in line for line in errors.splitlines()), errors
 
     run = invoke(compiler, "run", "--opt=2", "tests/stage1_conformance/kov2071_batch_test.kova")
     assert run.returncode == 0, run.stderr
