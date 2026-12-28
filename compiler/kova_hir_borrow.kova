@@ -135,7 +135,7 @@ struct BorrowState {
     is_generic_fn: bool,
     suspend_blocks: DomainVec[i64],
     suspend_spans: DomainVec[AstSpan],
-    suspend_is_param_cb: DomainVec[u8],
+    suspend_param_cb: DomainVec[LocalId],
 }
 
 impl BorrowState {
@@ -264,7 +264,7 @@ impl BorrowState {
             is_generic_fn: false,
             suspend_blocks: DomainVec[i64].with_capacity(4),
             suspend_spans: DomainVec[AstSpan].with_capacity(4),
-            suspend_is_param_cb: DomainVec[u8].with_capacity(4),
+            suspend_param_cb: DomainVec[LocalId].with_capacity(4),
         }
     }
 
@@ -310,7 +310,7 @@ impl BorrowState {
         self.disjoint_right.destroy()
         self.suspend_blocks.destroy()
         self.suspend_spans.destroy()
-        self.suspend_is_param_cb.destroy()
+        self.suspend_param_cb.destroy()
     }
 
     fn slot(self, lid: LocalId) -> i64 {
@@ -463,7 +463,8 @@ fn opaque_callable_blocks_suspend(hir: TypedHir, ty: TypeId) -> bool {
 
 fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: ExprId, issued: i64) {
     if expr == HIR_NONE { return }
-    if opaque_callable_blocks_suspend(hir, hir.exprs.index_get(hir_i64(expr)).type_id) {
+    let mut tracked = opaque_callable_blocks_suspend(hir, hir.exprs.index_get(hir_i64(expr)).type_id)
+    if tracked {
         bs.suspend_holders.push(holder)
         bs.suspend_definitions.push(issued)
     }
@@ -473,7 +474,6 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
     collect_closure_ids_for_expr_b(hir, bs, expr, ids, 0)
     // A holder of a closure that itself captures a callable keeps that
     // callable's loans alive, even when the outer environment is owned.
-    let mut tracked = false
     let mut cursor: i64 = 0
     while cursor < ids.len() {
         let cid = ids.index_get(cursor)
@@ -802,9 +802,17 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
             }
         }
         for si in 0..bs.suspend_blocks.len() {
-            if hir.locals.index_get(plid).is_param && bs.is_generic_fn && !bs.in_closure && si < bs.suspend_is_param_cb.len() &&
-               bs.suspend_is_param_cb.index_get(si) != 0 {
-                continue
+            let loc = hir.locals.index_get(plid)
+            if loc.is_param && si < bs.suspend_param_cb.len() {
+                let invoked = bs.suspend_param_cb.index_get(si)
+                // A scoped shared callback may be invoked repeatedly by its
+                // adapter. Only exempt its own indirect call, never a wait
+                // or an invocation of a different potentially suspending job.
+                if hir_i64(invoked) == plid && hir.pool.is_callable(loc.type_id) &&
+                   (hir.pool.type_row(loc.type_id).tag_bits & HIR_FN_KIND_SCOPED) != 0 &&
+                   !is_exclusive_callable(hir, loc.type_id) { continue }
+                if invoked != HIR_NONE && bs.is_generic_fn && !bs.in_closure &&
+                   !hir.pool.is_callable(loc.type_id) { continue }
             }
             let sb = bs.suspend_blocks.index_get(si)
             if sb >= 0 && sb < n && sb != issued &&
@@ -6498,7 +6506,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let sblk = bs.emit_cfg_event(HirLifetimeEvent { binding: -1 })
         bs.suspend_blocks.push(sblk)
         bs.suspend_spans.push(e.span)
-        bs.suspend_is_param_cb.push(0)
+        bs.suspend_param_cb.push(HIR_NONE)
         return bs
     }
 
@@ -6693,7 +6701,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let sblk = bs.emit_cfg_event(HirLifetimeEvent { binding: -1 })
             bs.suspend_blocks.push(sblk)
             bs.suspend_spans.push(e.span)
-            bs.suspend_is_param_cb.push(0)
+            bs.suspend_param_cb.push(HIR_NONE)
         }
         return bs
     }
@@ -6777,19 +6785,19 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         }
         check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
         if indirect_call_may_suspend_borrow(hir, bs, e) {
-            let mut is_param_cb: u8 = 0
+            let mut param_cb = HIR_NONE
             if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
                 let ce = hir.exprs.index_get(hir_i64(e.data0))
                 if ce.kind == HIR_EXPR_LOCAL && ce.data0 != HIR_NONE &&
                    hir_i64(ce.data0) < hir.locals.len() &&
                    hir.locals.index_get(hir_i64(ce.data0)).is_param {
-                    is_param_cb = 1
+                    param_cb = ce.data0
                 }
             }
             let sblk = bs.emit_cfg_event(HirLifetimeEvent { binding: -1 })
             bs.suspend_blocks.push(sblk)
             bs.suspend_spans.push(e.span)
-            bs.suspend_is_param_cb.push(is_param_cb)
+            bs.suspend_param_cb.push(param_cb)
         }
         return bs
     }

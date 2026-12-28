@@ -105,7 +105,7 @@ fn main() {}
 """, "E0208")
 
     def test_opaque_suspension(self):
-        for param in ("mut job: mut fn()", "job: fn()", "mut job: send mut fn()"):
+        for param in ("mut job: mut fn()", "job: fn()", "job: scoped fn()", "mut job: send mut fn()"):
             with self.subTest(param=param):
                 self.reject("fn hold(" + param + ") { yield(); job() }\nfn main() {}", "E0912")
         self.reject("""fn make() -> mut fn() { return move mut || {} }
