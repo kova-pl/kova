@@ -134,7 +134,13 @@ fn update[T: Copy](mut x: T, v: T) {
 fn main() { let mut n: i64 = 1; update[i64](mut n, 2); assert(n == 2) }
 """
         self.check(source, "E0203")
-        self.check(source.replace("assign(x", "assign(mut x"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "main.kova"
+            path.write_text(source.replace("assign(x", "assign(mut x"))
+            for level in ("-O0", "-O2"):
+                with self.subTest(level=level):
+                    result = invoke(path, "run", level, "--verify-llvm")
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_environment_field_copy_permissions(self):
         self.check("""fn foo(v: []mut i64) {
