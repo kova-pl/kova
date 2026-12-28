@@ -373,9 +373,18 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
     while i < ctx.hir.impls.len() {
         let im = ctx.hir.impls.index_get(i)
         if im.trait_sym == HIR_NONE { i += 1; continue }
-        // Imported and marker-only traits have no dispatch slots and do not
-        // need a runtime vtable global. Ghost types are erased completely.
-        if im.is_imported || im.method_len == 0 { i += 1; continue }
+        if im.method_len == 0 { i += 1; continue }
+        let resolved = ctx.hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+        // Consumers erase concrete storage into PolicyMgr's backing. Only
+        // materialize imported tables attested by the provider pass. Never
+        // enter the spelling-based trait fallback for an imported impl.
+        if im.is_imported {
+            if !ctx.hir.manager_candidate(resolved) { i += 1; continue }
+            if !ctx.hir.pool.manager_accepts(resolved, im.target_type_id) ||
+               ctx.hir.pool.manager_impl(resolved, im.target_type_id) != im.def_id {
+                return Err("hir_to_cbpir: unverified imported manager vtable")
+            }
+        }
         if im.target_type_id != HIR_NONE && h2c_is_ghost_type_id(ctx.hir, im.target_type_id) { i += 1; continue }
         let initial_trait_name = ctx.hir.pool.sym_text(im.trait_sym)
         if initial_trait_name == "BitwiseCopy" || initial_trait_name == "AnyBitPattern" || initial_trait_name == "NoPadding" {
@@ -410,7 +419,6 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
 
         // Resolve HirTraitDef for im.trait_sym; built-in traits (e.g. Drop, Eq, Clone, Debug)
         // have no HirTraitDef and no `dyn Trait` vtable.
-        let resolved = ctx.hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
         let mut trait_def_idx: i64 = -1
         if resolved != HIR_NONE && hir_i64(resolved) < ctx.hir.traits.len() {
             trait_def_idx = hir_i64(resolved)

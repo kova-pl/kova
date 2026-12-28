@@ -50,8 +50,12 @@ fn main() -> i64 { return 0 }
         '''    let gate = Gate {}
     let arena = QuotaArenaMgr.create(ByteSize.b(1024))
     let manager = wrap(arena, gate)
-    if manager.used_bytes() != 0 { return 2 }''')
+    if manager.used_bytes() != 0 { return 2 }
+    unsafe { arena.destroy() }''')
     for name, case in baseline['cases'].items():
+        if name == 'concrete_policy':
+            # 303 requires actual erased dispatch. Keep the 301 snapshot historical.
+            case = dict(case, run='clean')
         yield name, paths.get(name, FIXTURES / f'{name}.kova'), case
 
     blocks = re.findall(r'^// BEGIN compile-fail (\S+) E0223\n(.*?)^// END compile-fail',
