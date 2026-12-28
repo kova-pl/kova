@@ -92,15 +92,22 @@ def boundaries(name, packages, review):
 
 
 def behavior(name, old, new):
-    if not old or not new:
-        return UNKNOWN
     for surface in (old, new):
+        if surface is None or surface.get("declarations") is None:
+            continue
+        declarations = surface["declarations"]
+        if not isinstance(declarations, list) or not all(isinstance(d, dict) for d in declarations):
+            raise ValueError("expected declaration objects")
+        if any(d.get(field, name) != name for d in declarations for field in ("package", "package_name")):
+            raise ValueError(f"wrong defining package: {name}")
         records = semantic["normalize_snapshot"](surface)["declarations"]
         keys = [r["key"] for r in records]
-        if not keys or len(set(keys)) != len(keys) or not all(keys):
+        if len(set(keys)) != len(keys) or not all(keys):
             raise ValueError(f"missing or ambiguous declaration in {name}")
         if any(not r["symbol"].startswith(name + ".") for r in records):
             raise ValueError(f"wrong defining package: {name}")
+    if any(surface is None or surface.get("declarations") is None for surface in (old, new)):
+        return UNKNOWN
     return semantic["classify_pair"](old, new)
 
 

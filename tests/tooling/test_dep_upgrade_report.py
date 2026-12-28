@@ -30,6 +30,22 @@ def snapshot():
 
 
 class ReportTests(unittest.TestCase):
+    def test_last_declaration_deleted_or_snapshot_missing(self):
+        new = snapshot()
+        surface = new["reviews"]["adapter"]["surface"]
+        surface["declarations"] = []
+        result = compare(snapshot(), new)["packages"][0]["behavioral_guarantees"]
+        self.assertEqual(result["declarations"][0]["classification"], "breaking")
+        del surface["declarations"]
+        self.assertEqual(compare(snapshot(), new)["packages"][0]["behavioral_guarantees"], "unknown")
+
+    def test_conflicting_package(self):
+        for field in ("package", "package_name"):
+            new = snapshot()
+            new["reviews"]["adapter"]["surface"]["declarations"][0][field] = "other"
+            with self.assertRaisesRegex(ValueError, "wrong defining package"):
+                compare(snapshot(), new)
+
     def test_first_is_by_dependency_depth_and_excludes_existing_edges(self):
         old = snapshot()
         old["lock"]["packages"][1]["links_native"] = "existing"
