@@ -1,0 +1,160 @@
+"""Compare stage1 VCs with KOV-1925 and exhaustive two's-complement arithmetic."""
+import itertools
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import z3
+
+from tools.fv_verify.bmc_vc import Binding, BoundedGoal
+
+ROOT = Path(__file__).resolve().parents[2]
+ORACLE = ROOT / "tests/cli/fixed-int-semantics"
+
+
+def verify(path, *options):
+    run = subprocess.run([os.environ["KOVA_BIN"], "verify", "--json", *options, str(path)],
+                         capture_output=True, text=True, timeout=90)
+    report = json.loads(run.stdout)
+    if run.returncode not in (0, 10) or not report["results"]:
+        raise AssertionError((run.returncode, run.stderr, report))
+    return report["results"]
+
+
+def expected(x, y, width, signed):
+    modulus = 1 << width
+    low = -modulus // 2 if signed else 0
+    high = low + modulus - 1
+    for value in (x + y, x - y, x * y):
+        yield low <= value <= high
+        yield value % modulus if low <= value <= high else 0
+        yield value % modulus
+        yield min(high, max(low, value)) % modulus
+    # Python // floors negatives. Compute the magnitude first for truncation.
+    q = abs(x) // abs(y) if y else 0
+    if (x < 0) != (y < 0):
+        q = -q
+    valid = y != 0 and low <= q <= high
+    yield valid
+    yield q % modulus if valid else 0
+    yield y != 0
+    yield (x - q * y) % modulus if y else 0
+
+
+def probes():
+    for name, op in zip(("add", "sub", "mul", "div", "rem"), "+-*/%"):
+        yield name, f"x {op} y"
+        if op in "+-*":
+            for mode in ("wrapping", "saturating"):
+                yield mode + name, f"x.{mode}_{name}(y)"
+
+
+def packed_terms(folder, ty):
+    # Each straight-line probe emits a result definition and a negated goal.
+    # Pack results together for a single Z3 ground reduction per input pair.
+    bindings = dict(x=Binding("p_x_1", ty), y=Binding("p_y_2", ty))
+    terms = []
+    for name, _ in probes():
+        files = list(folder.glob(f"*__{name}__*.smt2"))
+        goals = [BoundedGoal(p.read_text(), bindings).assertions for p in files]
+        definition, = [g[0] for g in goals if len(g) == 2]
+        assert z3.is_eq(definition) and str(definition.arg(0)).startswith("result_")
+        value = definition.arg(1)
+        if name in ("add", "sub", "mul", "div", "rem"):
+            failure, = [g[0] for g in goals if len(g) == 1]
+            terms.append(z3.If(failure, 0 * value, z3.BitVecVal(1, value.size())))
+            terms.append(z3.If(failure, 0 * value, value))
+        else:
+            terms.append(value)
+    return z3.Concat(*terms)
+
+
+class Numeric(unittest.TestCase):
+    def test_oracle(self):
+        cases = json.loads((ORACLE / "oracle-v1.json").read_text())["cases"]
+        rows = verify(ORACLE / "fixtures")
+        for case in cases:
+            goals = [r for r in rows if r["function"] == case["witness"]]
+            self.assertTrue(goals, case)
+            outcome = case["expected_outcome"]
+            if outcome["kind"] == "failure" and outcome["value"] != "checked_overflow":
+                self.assertTrue(any(r["kind"] == "safety" and r["status"] == "failed"
+                                    for r in goals), case)
+            else:
+                self.assertEqual({r["status"] for r in goals}, {"proved"}, case)
+
+    def test_paths_conversions_and_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = verify(ROOT / "tests/verify/kov2041_numeric.kova", "--emit-smt2", tmp)
+            for name in ("unreachable_rhs", "guarded", "optional", "payload", "same_width", "low_bits"):
+                self.assertEqual({r["status"] for r in rows if r["function"] == name}, {"proved"}, name)
+            fp, = [r for r in rows if r["function"] == "unsupported_fp"]
+            self.assertIn("unsupported", fp["detail"])
+            self.assertIn(fp["status"], ("unsupported", "unknown"))
+            for goal, ty, good in (("overflow_add", "i8", 126), ("narrow", "i16", 255)):
+                row, = [r for r in rows if r["goal"] == goal]
+                self.assertEqual(row["status"], "failed")
+                x, = [int(v["value"]) for v in row["counterexample"] if v["name"] == "x"]
+                if ty == "i8":
+                    self.assertEqual(x, 127)
+                vc = BoundedGoal(Path(row["smt2_path"]).read_text(), {"x": Binding("p_x_1", ty)})
+                witness = vc.first_violation([{"x": good}, {"x": x}])
+                self.assertEqual(witness["step"], 1)
+                solver = z3.Solver()
+                solver.from_string(witness["smt2"])
+                self.assertEqual(solver.check(), z3.sat)
+
+    def test_conversion_domains(self):
+        for width, sign in itertools.product((8, 16, 32, 64), "iu"):
+            ty = sign + str(width)
+            dst = "u8" if sign == "i" else "i8"
+            with self.subTest(ty=ty), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                src = folder / "conversion.kova"
+                src.write_text(f"""package conversion
+@ensures(r => r == builtin.lossy_to[{dst}](x))
+pub fn narrow_value(x: {ty}) -> {dst} {{ return builtin.narrow[{dst}](x) }}
+@ensures(r => r)
+pub fn fits(x: {ty}) -> bool {{ return builtin.try_to[{dst}](x).is_some() }}
+""")
+                verify(src, "--emit-only", "--emit-smt2", tmp)
+                binding = dict(x=Binding("p_x_1", ty))
+                narrow, = folder.glob("*__narrow_value__narrow_*.smt2")
+                fits, = folder.glob("*__fits__ensures*.smt2")
+                guard = BoundedGoal(narrow.read_text(), binding)
+                tag = BoundedGoal(fits.read_text(), binding)
+                lo = -(1 << (width - 1)) if sign == "i" else 0
+                hi = lo + (1 << width) - 1
+                domain = range(lo, hi + 1) if width == 8 else (lo, hi, -1, 0, 127, 128, 255, 256)
+                for x in domain:
+                    if lo <= x <= hi:
+                        valid = 0 <= x <= 255 if dst == "u8" else -128 <= x <= 127
+                        self.assertEqual(guard.check({"x": x}) is None, valid, x)
+                        self.assertEqual(tag.check({"x": x}) is None, valid, x)
+
+    def test_domains(self):
+        for width, sign in itertools.product((8, 16, 32, 64), "iu"):
+            ty = sign + str(width)
+            with self.subTest(ty=ty), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                src = folder / "domain.kova"
+                src.write_text("package domain\n" + "".join(
+                    f"@ensures(r => r == x)\npub fn {name}(x: {ty}, y: {ty}) -> {ty} "
+                    f"{{ return {expr} }}\n" for name, expr in probes()))
+                verify(src, "--emit-only", "--emit-smt2", tmp)
+                packed = packed_terms(folder, ty)
+                lo = -(1 << (width - 1)) if sign == "i" else 0
+                hi = lo + (1 << width) - 1
+                domain = range(lo, hi + 1) if width == 8 else {lo, lo + 1, hi - 1, hi, 0, 1, 2, max(lo, -1)}
+                xs = z3.BitVec("p_x_1", width)
+                ys = z3.BitVec("p_y_2", width)
+                values = {v: z3.BitVecVal(v, width) for v in domain}
+                for x, y in itertools.product(domain, repeat=2):
+                    actual = z3.simplify(z3.substitute(packed, (xs, values[x]), (ys, values[y])))
+                    want = 0
+                    for part in expected(x, y, width, sign == "i"):
+                        want = (want << width) | part
+                    self.assertEqual(actual.as_long(), want, (ty, x, y))
