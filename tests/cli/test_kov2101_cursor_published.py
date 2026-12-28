@@ -198,11 +198,15 @@ fn main() -> i64 {
         self.check(source, cache=True)
         original = json.loads(raw)
         mutations = {"control": copy.deepcopy(original["summary"]["semantic_facts"])}
-        for kind in ("target", "identity", "path", "insufficient", "source", "legacy"):
+        for kind in ("target", "identity", "path", "insufficient", "source", "legacy", "precondition", "v4_flag", "abi"):
             section = copy.deepcopy(original["summary"]["semantic_facts"])
             proof = next(row[5] for row in section[3] if row[1] == "Cursor.next")
             if kind == "target":
                 section[1] = "other-target 8 little"
+            elif kind in ("precondition", "v4_flag"):
+                proof[-1] |= 8 if kind == "precondition" else 32
+            elif kind == "abi":
+                pass  # Keep the semantic digest valid.
             elif kind == "legacy":
                 section[0] = 4
                 for row in section[3]:
@@ -237,6 +241,8 @@ fn main() -> i64 {
             for kind, section in mutations.items():
                 with self.subTest(kind=kind):
                     doc = copy.deepcopy(original)
+                    if kind == "abi":
+                        doc["summary"]["bmeta_layers"]["abi"] = "l3_abi_v2"
                     if section is None:
                         del doc["summary"]["semantic_facts"]
                     else:
