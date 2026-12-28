@@ -23,6 +23,10 @@ an Entry or schedules a second invocation.
 | Scope canceled before dispatch | held through synchronous scope join in this fixture | released after discard | zero starts, typed owner drops | released after payload |
 | Run | already returned | retained through exit | one invocation then destruction | retained through last access |
 
+Reservation rejection and synchronous scoped cancellation both return the
+slot before releasing the business permit. After reentrant close, scoped
+submission fails before allocating an epoch or acquiring any claims.
+
 A successful reservation alone moves no capture. Dropping an unresolved
 SpawnPermit aborts scheduler capacity. Resolve before joining. The previous
 spawn_with_permit stub trapped even for tests/fixtures/m7/permit_drop.kova.

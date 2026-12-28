@@ -178,6 +178,8 @@ class Protocol(unittest.TestCase):
                 before("submit", "permit-acquire", "slot-debit", "lease-acquire",
                        "env-create", route, "env-destroy", "lease-release", "slot-release")
                 before("admit" if accepted else "reject", "permit-release", "drain")
+                if canceled or not accepted:
+                    before("slot-release", "permit-release")
                 if accepted:
                     if route != "direct":
                         before(route, "reserved", "admit")
@@ -206,6 +208,17 @@ class Protocol(unittest.TestCase):
             with self.subTest(level=level):
                 lines = self.run_trace("main", level)
                 self.verify(lines)
+                for epoch, boundaries in [
+                    (2, ["env-destroy", "lease-release", "slot-release"]),
+                    (4, ["caller-retained", "env-destroy", "lease-release", "slot-release"]),
+                ]:
+                    for boundary in boundaries:
+                        mutated = lines.copy()
+                        release = f"permit-release {epoch}"
+                        mutated.remove(release)
+                        mutated.insert(mutated.index(f"{boundary} {epoch}"), release)
+                        with self.subTest(epoch=epoch, boundary=boundary), self.assertRaises(AssertionError):
+                            self.verify(mutated)
                 for original, replacement in [
                     ("slot-debit 1", ["slot-debit 1"] * 2),
                     ("lease-release 1", []),
