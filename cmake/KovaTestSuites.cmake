@@ -1753,6 +1753,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2091_positional_calls_cli
         kova_kov2092_transfer
         kova_kov2092_suspend
+        kova_kov2092_snapshot
         kova_kov2147_mvs_same_source_snapshot_matrix
         kova_kov2148_call_access
         kova_kov2148_call_access_cli
