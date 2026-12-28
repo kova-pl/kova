@@ -34,6 +34,24 @@ def main():
                        f"let {owner} {{ {fields} }} = move value }}\n")
             path.write_text(original + sibling, encoding="utf8")
             check(compiler, root, path, expected)
+        # Both fields expand at the same source span, so E0223 is deduplicated.
+        for read in ("field.get(value)", "meta.field_get(value, field)"):
+            sibling = ("\nfn reflect(value: OnceManager[i64]) {\n"
+                       "    comptime for field in meta.fields(comptime OnceManager[i64]) {\n"
+                       f"        let _ = {read}\n"
+                       "    }\n}\n")
+            path.write_text(original + sibling, encoding="utf8")
+            check(compiler, root, path, ["E0223"])
+        # Descriptor.get projects by index even if the descriptor names a different field.
+        path.write_text(original + """
+struct Other { first: i64 }
+fn mismatched(value: OnceManager[i64]) {
+    comptime for field in meta.fields(comptime Other) {
+        let _ = field.get(value)
+    }
+}
+""", encoding="utf8")
+        check(compiler, root, path, ["E0223"])
         # Check replacing the whole slot independently from allocating one.
         for body in (
             "fn replace(mut self, move other: OnceManager[T]) { unsafe { self.slot = move other } }",
