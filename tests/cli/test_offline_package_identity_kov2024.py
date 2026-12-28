@@ -420,3 +420,19 @@ pub fn answer() -> i64 { return dep.read(dep.make()) }
     (offline / "main.kova").write_text(
         "package app\nimport relay\nfn main() -> i64 { return relay.answer() - 42 }\n")
     cli(offline, "check", "main.kova")
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_offline_sync_capture(tmp_path, bound):
+    annotation = "@thread_bound\n" if bound else ""
+    offline_header(tmp_path, annotation + "pub struct Token { pub value: i64 }\n")
+    (tmp_path / "main.kova").write_text("""package app
+import library
+fn invoke(work: sync fn() -> i64) -> i64 { return work() }
+fn run_it(t: library.Token) -> i64 {
+    return invoke(|| { return t.value })
+}
+""")
+    result = cli(tmp_path, "check", "main.kova", ok=not bound)
+    if bound:
+        assert "E0729" in result and "sync fn" in result
