@@ -54,6 +54,10 @@ import kova_resource_facts.{
     resource_fact_cache_lookup, resource_fact_format, resource_fact_invalidation_reason,
     resource_fact_parse_summary, resource_fact_summary, resource_fact_with_cache_status,
 }
+import kova_rfc_signoff.{
+    DmaEvidence, RfcSignoff, rfc_evaluate_dma, rfc_evaluate_joint,
+    rfc_format_signoff, rfc_parse_dma_evidence,
+}
 import kova_query_scan.{
     scan_collect_pkg_siblings, scan_discover_search_roots, scan_file_exists,
     scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
@@ -1283,6 +1287,34 @@ fn verify_wave_a_write_resource_summary(out_path: String, cache_dir: String,
     return report
 }
 
+fn verify_wave_a_joint_signoff_status(options: FinalWaveAOptions) -> i64 {
+    if options.evidence_dir == "" {
+        return DRIVER_USAGE
+    }
+    if options.signoff_out_path == "" {
+        return DRIVER_USAGE
+    }
+    let dma_path = host_path_join(options.evidence_dir, "dual_manager_dma.json")
+    let receipts_path = host_path_join(options.evidence_dir, "rfc_receipts.json")
+    let dma_raw = driver_tool_read(dma_path) catch rerr {
+        return DRIVER_USAGE
+    }
+    let receipts_raw = driver_tool_read(receipts_path) catch rerr {
+        return DRIVER_USAGE
+    }
+    let dma = rfc_parse_dma_evidence(dma_raw)
+    let dma_result = rfc_evaluate_dma(dma)
+    let mut signoff = rfc_evaluate_joint(dma_result, receipts_raw)
+    defer signoff.destroy()
+    let parent = host_path_dirname(options.signoff_out_path)
+    if parent != "" && parent != "." { let _ = hps_create_directory(parent) }
+    driver_tool_write(options.signoff_out_path, rfc_format_signoff(signoff)) catch werr {
+        return DRIVER_USAGE
+    }
+    if signoff.release_recommendation == "GO" { return VERIFY_EXIT_OK }
+    return VERIFY_EXIT_FAILED
+}
+
 fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyReport) -> VerifyReport {
     let tmp_root = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
     let is_win = env_get("PATHEXT").is_some()
@@ -2480,6 +2512,17 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         inputs.push(arg)
     }
 
+    if wave_a.evidence_dir != "" {
+        if wave_a.signoff_out_path == "" {
+            return driver_write("kova verify: error: --joint-signoff requires --signoff-out <path>\n", err, DRIVER_USAGE)
+        }
+        let signoff_status = verify_wave_a_joint_signoff_status(wave_a)
+        if signoff_status == DRIVER_USAGE && wave_a.signoff_out_path != "" {
+            return driver_write("kova verify: error: cannot evaluate joint signoff evidence in `" + wave_a.evidence_dir + "`\n", err, DRIVER_USAGE)
+        }
+        return driver_write("kova verify: joint signoff " + if signoff_status == VERIFY_EXIT_OK { "GO" } else { "NO_GO" } + "\n",
+                            if signoff_status == VERIFY_EXIT_OK { out } else { err }, signoff_status)
+    }
     if inputs.is_empty() {
         return driver_write("kova verify: error: expected at least one <file|dir> target\n" + driver_verify_usage(), err, DRIVER_USAGE)
     }
