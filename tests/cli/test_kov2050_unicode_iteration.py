@@ -13,7 +13,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class UnicodeIterationCost(unittest.TestCase):
     def run_kova(self, source, std, *options):
-        env = dict(os.environ, KOVA_STD_DIR=str(std))
+        env = dict(os.environ, KOVA_STD_DIR=str(std), KEEL_STD_DIR=str(std))
+        if std != ROOT / "std":
+            for name in ("KOVA_SOURCE_ROOT", "KEEL_SOURCE_ROOT", "KEEL_INSTALLED_ROOT"):
+                env.pop(name, None)
         run = subprocess.run(
             [os.environ["KOVA_BIN"], "run", str(source), *options],
             cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
@@ -85,6 +88,10 @@ fn main() -> i64 { return 0 }
             tmp = Path(directory)
             std = tmp / "std"
             shutil.copytree(ROOT / "std", std)
+            rt_inc = tmp / "include/kova/runtime"
+            rt_inc.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "runtime/abi/include/kova/runtime/rt_types.h",
+                         rt_inc / "rt_types.h")
             decoder = std / "internal/utf8/utf8.kova"
             code = decoder.read_text(encoding="utf-8")
             anchor = "    let size = bytes.len()"
