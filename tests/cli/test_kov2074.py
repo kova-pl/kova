@@ -127,7 +127,7 @@ fn probe(dst: []mut u8) {
                     self.assertEqual(d["reason"], "missing_protection")
                 at = error["definition"]
                 self.assertEqual(at, rejection["definition"]["location"])
-                lines = Path(at["file"]).read_text().splitlines()
+                lines = Path(at["file"]).read_text(encoding="utf-8").splitlines()
                 self.assertIn("fn reset(", lines[at["line"] - 1])
                 self.assertIn(operation.split(".")[0], next(line for line in reversed(lines[:at["line"]])
                                                             if line.startswith(("impl ", "pub trait "))))
