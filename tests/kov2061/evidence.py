@@ -26,7 +26,11 @@ import std.cmp.{PartialEq}
 import std.derive.{derive_eq}
 @derive(PartialEq, Hash)
 pub struct User[T] { pub id: T, pub label: i64 }
-fn main() { let a = User[TYPE] { id: 1, label: 2 }; assert(a == a) }
+fn main() {
+    let a = User[TYPE] { id: 1, label: 2 }
+    let b = User[TYPE] { id: builtin.lossy_to[TYPE](4294967297), label: 2 }
+    if a == b { println("equal") } else { println("different") }
+}
 """
 
 
@@ -136,31 +140,51 @@ pub fn from_{pkg}() -> i64 {{ return from_{dep}() }}
         assert not any(w["code"] == "W1214" for w in report["warnings"]), report
     else:
         assert mode == "query"
-        trace = invoke("run", source, "--opt=0")
-        assert trace.split() == ["eq"] * 2 + ["partial_cmp"] * 4
-        assert any((root / "cache").rglob("*.o")), "expected a populated object cache"
-        mixed = query()
+
+        def compiled(cache, repeat=False):
+            binary = root / ("app.exe" if os.name == "nt" else "app")
+            binary.unlink(missing_ok=True)
+            env["KOVA_CACHE_DIR"] = str(root / cache)
+            timings = json.loads(invoke("build", source, "--opt=0", "--timings",
+                                        "--format=json", "-o", binary).splitlines()[-1])
+            if repeat:
+                assert timings["cgu_hits"] > 0 or timings["noop_fastpath"], timings
+            else:
+                assert timings["cgu_misses"] > 0 and not timings["noop_fastpath"], timings
+                if cache != "cache":
+                    assert timings["cgu_hits"] == 0, timings
+            return subprocess.run([binary], cwd=root, env=env, check=True, timeout=30,
+                                  text=True, capture_output=True).stdout.split()
+
+        def compare_builds(case, expected):
+            warm = compiled("cache")
+            assert warm == expected, (case, warm)
+            assert compiled("cache", repeat=True) == warm
+            assert compiled("cold-" + case) == warm
+            cold_rows = query()
+            env["KOVA_CACHE_DIR"] = str(root / "cache")
+            warm_rows = query()
+            assert cold_rows == warm_rows
+            return warm_rows
+
+        trace = ["eq"] * 2 + ["partial_cmp"] * 4
+        mixed = compare_builds("manual", trace)
         assert set(mixed) == {"PartialEq", "Eq", "PartialOrd", "Hash", "Ord"}
         assert mixed["PartialEq"]["origin"] == "manual" and mixed == query()
         source.write_text(DERIVED, encoding="utf8")
-        assert invoke("run", source, "--opt=0") == ""
-        derived = query()
+        derived = compare_builds("derived", [])
         assert set(derived) == {"PartialEq", "Hash", "Ord"}
         assert all(row["origin"] == "derived" for row in derived.values())
         assert derived == query()
         for ty in ("i64", "i32"):
             source.write_text(GENERIC.replace("TYPE", ty), encoding="utf8")
-            invoke("run", source, "--opt=0")
-            current = query()
+            current = compare_builds(ty, ["equal" if ty == "i32" else "different"])
             assert current == query()
             assert current["PartialEq"]["observed_types"].count("main.User[" + ty + "]") == 1
             if ty == "i32":
                 assert "main.User[i64]" not in current["PartialEq"]["observed_types"]
-        env["KOVA_CACHE_DIR"] = str(root / "cold")
-        invoke("run", source, "--opt=0")
-        assert query() == current
         source.write_text(MIXED, encoding="utf8")
-        assert invoke("run", source, "--opt=0") == trace
+        assert compiled("cache", repeat=True) == trace
         assert query() == mixed
 
 
