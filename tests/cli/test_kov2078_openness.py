@@ -49,13 +49,13 @@ class Openness(unittest.TestCase):
     def test_invalid_annotations(self):
         for decl in ("@open struct Internal {}", "@closed enum Local { A }",
                      "@open @open pub struct S {}", "@closed @closed pub enum E { A }",
-                     "@open @closed pub enum E { A }", "@open(1) struct S {}",
-                     "@closed() struct S {}", "@open fn f() {}", "@closed type T = i64",
+                     "@open @closed pub enum E { A }", "@open(1) pub struct S {}",
+                     "@closed() pub struct S {}", "@open fn f() {}", "@closed type T = i64",
                      "struct S { @open x: i64 }", "enum E { @closed A }",
                      "@closed const X: i64 = 1", "@open trait T {}",
                      "@annotation struct open {}", "@annotation struct closed {}",
-                     "@fake.open struct S {}", "@open enum Option { A }",
-                     "@open enum Result { A }", "@open enum Ordering { A }"):
+                     "@fake.open pub struct S {}", "@open pub enum Option { A }",
+                     "@open pub enum Result { A }", "@open pub enum Ordering { A }"):
             with self.subTest(decl=decl):
                 self.source.write_text("package seed\n" + decl + "\n")
                 self.assertIn("E0801", self.cli("check", self.source.name, ok=False))
