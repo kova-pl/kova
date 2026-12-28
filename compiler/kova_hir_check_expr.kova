@@ -288,7 +288,7 @@ fn hir_validate_default_literal_compat(hir: TypedHir, ctx: HirResolveContext, ty
     return true
 }
 
-fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
+fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState, owner: HirTypeDef,
                                        ty: TypeId, raw: String, default_kind: String, span: AstSpan, depth: i64) -> (ExprId, FnCheckState) {
     if default_kind != "struct" &&
        (ty == HIR_TID_STRING || ty == HIR_TID_BOOL || hir.pool.is_int(ty) || hir.pool.is_float(ty) ||
@@ -298,7 +298,7 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
         }
         return (meta_literal(hir, ty, raw, span), st)
     }
-    if raw == "{}" {
+    if default_kind == "struct" {
         if depth >= 16 {
             hir.diags.error("E0202", span, "cyclic struct field default")
             return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
@@ -307,6 +307,10 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
         if nested_def != HIR_NONE && hir_i64(nested_def) < hir.types.len() {
             let ntd = hir.types.index_get(hir_i64(nested_def))
             if ntd.kind == HIR_TY_STRUCT {
+                if hir_foreign_open_type(hir, ntd, Some(hir.pool.sym_text(owner.pkg_sym))) {
+                    hir.diags.error("E0212", span, hir_open_struct_message(hir, ntd))
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
+                }
                 let ntargs = DomainVec[u32].with_capacity(4)
                 defer ntargs.destroy()
                 let nrow = hir.pool.type_row(ty)
@@ -330,7 +334,7 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
                             nfe = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, span, 0, 0, 0, 0)
                         } else if let Some(nraw) = hir.attributes.get(nkey + "=default") {
                             let nkind = hir.attributes.get(nkey + "=default_kind") ?? ""
-                            let (ne, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, nfty, nraw, nkind, span, depth + 1)
+                            let (ne, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, ntd, nfty, nraw, nkind, span, depth + 1)
                             cur_st = next_st
                             nfe = ne
                         } else if let Some(nraw) = hir.attributes.get(nkey + "=expr") {
@@ -353,10 +357,12 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
             }
         }
     }
-    if default_kind != "" {
-        let _ = hir_validate_default_literal_compat(hir, ctx, ty, raw, default_kind, span)
+    if default_kind == "struct" {
+        hir.diags.error("E0202", span, "struct field default type mismatch")
+    } else if hir_validate_default_literal_compat(hir, ctx, ty, raw, default_kind, span) {
+        return (HIR_NONE, st)
     }
-    return (HIR_NONE, st)
+    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
 }
 
 fn meta_descriptor_prefix(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
@@ -2380,7 +2386,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     values.index_set(j, err_e)
                 } else if let Some(raw) = hir.attributes.get(key + "=default") {
                     let dkind = hir.attributes.get(key + "=default_kind") ?? ""
-                    let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, ty, raw, dkind, node.span, 0)
+                    let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, td, ty, raw, dkind, node.span, 0)
                     cur_st = next_st
                     if synth != HIR_NONE {
                         let mut values = field_vals
@@ -2884,7 +2890,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                             init = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
                         } else if let Some(raw) = hir.attributes.get(key + "=default") {
                             let dkind = hir.attributes.get(key + "=default_kind") ?? ""
-                            let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, fty, raw, dkind, node.span, 0)
+                            let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, td, fty, raw, dkind, node.span, 0)
                             cur_st = next_st
                             if synth != HIR_NONE { init = synth }
                         } else if let Some(raw) = hir.attributes.get(key + "=expr") {

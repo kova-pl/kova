@@ -173,3 +173,13 @@ import helper.{build}
 @open pub struct Token { secret: i64 = 7 }
 fn make() -> Token { return build[Token]() }
 """, "E0212", "@open")
+
+    def test_generic_literal_default(self):
+        holder = 'struct Holder[T] { pub value: T = "{}" }\n'
+        (self.work / "defaults.kova").write_text("package defaults\n@closed pub " + holder)
+        for decl in (holder, "import defaults.{Holder}\n"):
+            with self.subTest(decl=decl):
+                prefix = "package app\nimport seed.{Point}\n" + decl
+                self.check(prefix + "fn f() { let _ = Holder[Point] {} }",
+                           "E0202", "field default type mismatch")
+                self.check(prefix + "fn f() { let _ = Holder[String] {} }")
