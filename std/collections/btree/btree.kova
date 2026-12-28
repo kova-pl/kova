@@ -863,32 +863,28 @@ impl[K: Ord, V] BTreeIndex[K, V] {
     }
 
     fn entry_at_rank(self, node_index: i64, index: i64) -> BTreeEntryView[K, V] {
+        let (node, slot) = self.locate_rank(node_index, index)
         let nodes = self.nodes.as_slice()
-        let mut rank = index
-        if !nodes[node_index].leaf {
-            let mut position = 0
-            let klen = nodes[node_index].keys.count
-            while position < klen {
-                let child = nodes[node_index].children.index_get_copy(position)
-                let length = nodes[child].subtree_len
-                if rank < length {
-                    return self.entry_at_rank(child, rank)
-                }
-                if rank == length {
-                    return BTreeEntryView[K, V] {
-                        key: nodes[node_index].keys.index_get_copy(position),
-                        value: nodes[node_index].values.index_get_copy(position),
-                    }
-                }
-                rank -= length + 1
-                position += 1
-            }
-            return self.entry_at_rank(nodes[node_index].children.index_get_copy(position), rank)
-        }
         return BTreeEntryView[K, V] {
-            key: nodes[node_index].keys.index_get_copy(rank),
-            value: nodes[node_index].values.index_get_copy(rank),
+            key: nodes[node].keys.index_get_copy(slot),
+            value: nodes[node].values.index_get_copy(slot),
         }
+    }
+
+    // Return coordinates only. A value projection must never load an owned K.
+    fn locate_rank(self, node_index: i64, index: i64) -> (i64, i64) {
+        let nodes = self.nodes.as_slice()
+        if nodes[node_index].leaf { return (node_index, index) }
+        let mut rank = index
+        let count = nodes[node_index].keys.count
+        for position in 0..count {
+            let child = nodes[node_index].children.index_get_copy(position)
+            let length = nodes[child].subtree_len
+            if rank < length { return self.locate_rank(child, rank) }
+            if rank == length { return (node_index, position) }
+            rank -= length + 1
+        }
+        return self.locate_rank(nodes[node_index].children.index_get_copy(count), rank)
     }
 
     // Explicit cursor checks for structural changes between calls.
@@ -1656,6 +1652,32 @@ impl[K: Ord, V] BTreeMap[K, V] {
         self.storage.clear()
     }
 
+    /// One occupied slot borrowed in ascending order. Match Some on slot[0]
+    /// in place so that the node retains ownership of the key.
+    pub fn key_slot_at(self, index: i64) -> []Option[K] {
+        if index < 0 || index >= self.len() { return [] }
+        let (node, slot) = self.tree.locate_rank(self.tree.root(), index)
+        let nodes = self.tree.nodes.as_slice()
+        return nodes[node].keys.items[slot..slot + 1]
+    }
+
+    fn value_slot_at(self, index: i64) -> SlotKey {
+        let (node, slot) = self.tree.locate_rank(self.tree.root(), index)
+        let nodes = self.tree.nodes.as_slice()
+        return nodes[node].values.index_get_copy(slot)
+    }
+
+    pub fn value_at(self, index: i64) -> Option[[]V] {
+        if index < 0 || index >= self.len() { return None }
+        return self.storage.get(self.value_slot_at(index))
+    }
+
+    pub fn value_at_mut(mut self, index: i64) -> Option[[]mut V] {
+        if index < 0 || index >= self.len() { return None }
+        let slot = self.value_slot_at(index)
+        return self.storage.get_mut(slot)
+    }
+
     // By-value projections are copy-only. get/get_mut borrow and remove/remove_entry
     // transfer stored ownership, including for affine `@unique` key/value types.
     fn project(self, entry: BTreeEntryView[K, SlotKey]) -> BTreeEntryView[K, V] {
@@ -2060,6 +2082,12 @@ impl[T: Ord] BTreeSet[T] {
     pub fn destroy_with(move self, on_key: fn(T) -> void) -> void {
         let mut set = move self
         set.clear_with(on_key)
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn key_slot_at(self, index: i64) -> []Option[T] {
+        return self.map.key_slot_at(index)
     }
 
     pub fn first(self) -> Option[T] { return self.map.first_key() }
