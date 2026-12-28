@@ -3,11 +3,11 @@ package kova_stage1
 import doc_tags.{doc_tags_analyze_file, doc_tags_collect_pkg_symbols}
 import driver_cli
 import driver_query_calls
-import driver_lsp_query.{LspQueryEngine}
+import kova_query_graph.{QueryDb}
 import driver_check
 import driver_tool_inputs
 import host_platform
-import kova_query_scan.{scan_list_dir_names}
+import kova_query_scan.{scan_list_dir_names, scan_normalize_path}
 import runtime_abi
 import session_config.{compile_session_config_from_env}
 import lint.model
@@ -578,13 +578,15 @@ fn driver_lint_relative(path: String, root: String) -> String {
 }
 
 fn driver_lint_calls(items: DriverFindingIndex, path: String, source: String, tokens: DomainVec[DriverLintToken]) {
-    let engine = LspQueryEngine.new()
-    defer engine.destroy()
-    engine.did_open(path, "", 1, source)
-    let Some((fid, pid)) = engine.ensure_file_ready(path) else { return }
+    let db = QueryDb.new()
+    defer db.destroy()
     let slots = DomainVec[CallSlot].new()
     defer slots.destroy()
-    query_call_slots(engine.db, pid, fid, engine.ensure_stream(fid), slots)
+    let target = scan_normalize_path(hps_real(path))
+    let _fid = load_call_slots(db, path, unsafe { keel_rt_host_executable() }, |file: String| {
+        if file == target { return Ok(source) }
+        return driver_tool_read(file)
+    }, slots) catch { return }
     for i in 0..slots.len() {
         let risk = call_risk(slots, i, source)
         if risk == "" { continue }

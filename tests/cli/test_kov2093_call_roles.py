@@ -198,6 +198,24 @@ fn bug() -> u8 {
         self.assertEqual(hints["#1 header"]["position"],
                          {"line": 19, "character": len(prefix.encode("utf-16-le")) // 2})
 
+    def test_same_package_sibling_lint_parity(self):
+        (self.root / "flags.kova").write_text(
+            "package main\nfn flags(active: bool, enabled: bool) {}\n")
+        self.main.write_text("package main\nfn main() { flags(true, false) }\n")
+        rows = self.rows()["flags"]
+        expected = []
+        for row in rows:
+            contract = row["api_contract"]
+            self.assertIn("flags.kova:2", contract["declaration_origin"])
+            name = contract["parameter_name"]["value"]
+            for advice in row["heuristic_advice"]:
+                self.assertIn("consecutive boolean flags", advice)
+                expected.append((row["argument_span"]["start"], f"flags #{row['slot']} {name}{advice}"))
+        self.assertEqual(len(expected), 2)
+        result = json.loads(self.cli("lint", self.main, "--preset=agent", "--format=json"))
+        actual = [(w["offset"], w["message"]) for w in result["warnings"] if w["code"] == "W1109"]
+        self.assertCountEqual(actual, expected)
+
     def test_editor_lint_and_emission(self):
         def compile_artifact():
             check = self.cli("check", self.main, "--format=json")

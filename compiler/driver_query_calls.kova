@@ -8,6 +8,8 @@ import kova_hir_model
 import kova_hir_pool
 import kova_hir_borrow.{call_arg_should_consume}
 import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
+import host_platform.{hps_real}
+import kova_query_scan.{scan_load_package_graph_into_db, scan_normalize_path}
 import kova_query_graph
 import kova_query_model
 import kova_syntax_arena
@@ -71,6 +73,21 @@ fn implicit_string_usable(hir: TypedHir, arg: HirExpr) -> String {
     }
     if local.span.tok_start < ci.span.tok_start || local.span.tok_end > ci.span.tok_end { return "unknown" }
     return "no"
+}
+
+// CLI query and lint must resolve the same siblings and imports. The caller
+// owns the database for the lifetime of the projected slots.
+pub fn load_call_slots(db: QueryDb, path: String, exe: String,
+                       read_file: fn(String) -> Result[String, String],
+                       slots: DomainVec[CallSlot]) -> Result[u32, String] {
+    let pid = scan_load_package_graph_into_db(db, path, exe, read_file)?
+    let _ok = db.query_pkg_hir(pid)
+    let Some(fid) = db.file_by_path.get(scan_normalize_path(hps_real(path))) else { return Err("missing call source") }
+    let ft = db.files.index_get(builtin.to[i64](fid))
+    let stream = lex_syntax_source(ft.content, ft.path, builtin.truncate[u16](builtin.to[i64](fid)))
+    defer stream.destroy()
+    query_call_slots(db, pid, fid, stream, slots)
+    return Ok(fid)
 }
 
 pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStream,
