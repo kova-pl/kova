@@ -153,7 +153,8 @@ impl[T] Vec[T] {
         let manager = buffer_manager(self.data, self.tagged)
         let data = buffer_alloc(manager, next * stride, alignment)
         if data == 0 { return false }
-        relocate_prefix[T](data, self.data, self.tagged, self.count)
+        buffer_copy(data, self.data, self.count * stride)
+        buffer_free(self.data, self.tagged, alignment)
         self.data = data
         self.tagged = (self.tagged & CUSTOM_MEM_BIT) | next
         return true
@@ -192,13 +193,13 @@ impl[T] Vec[T] {
     @no_alloc
     @no_suspend
     fn read(self, index: i64) -> T {
-        return RawSlots[T] { address: self.data }.read(index)
+        return unsafe { ptr_load[T](self.data, index) }
     }
 
     @no_alloc
     @no_suspend
     fn write(mut self, index: i64, move value: T) -> void {
-        RawSlots[T] { address: self.data }.write(index, move value)
+        unsafe { ptr_store[T](self.data, index, move value) }
     }
 
     /// Moves the whole backing owner into a head-aware iterator handoff.
@@ -711,14 +712,14 @@ impl[T: BitwiseCopy] Vec[T] {
     @no_suspend
     pub fn get_copy(self, index: i64) -> Option[T] {
         if !self.contains_index(index) { return None }
-        return Some(RawSlots[T] { address: self.data }.read(index))
+        return Some(unsafe { ptr_load[T](self.data, index) })
     }
 
     @no_alloc
     @no_suspend
     pub fn get_or(self, index: i64, fallback: T) -> T {
         if !self.contains_index(index) { return fallback }
-        return RawSlots[T] { address: self.data }.read(index)
+        return unsafe { ptr_load[T](self.data, index) }
     }
 
     /// Construct a vector of repeated numeric or boolean values.
@@ -840,7 +841,7 @@ impl[T] VecIterOwner[T] {
     @no_suspend
     pub fn take_next(mut self) -> Option[T] {
         if self.head >= self.tail { return None }
-        let value = RawSlots[T] { address: self.data }.read(self.head)
+        let value = unsafe { ptr_load[T](self.data, self.head) }
         self.head += 1
         return Some(value)
     }
@@ -858,7 +859,7 @@ impl[T] Drop for VecIterOwner[T] {
         } = move self
         let mut cursor = head
         while cursor < tail {
-            builtin.drop_in_place[T](RawSlots[T] { address: data }.read(cursor))
+            builtin.drop_in_place[T](unsafe { ptr_load[T](data, cursor) })
             cursor += 1
         }
         buffer_destroy(data, tagged, contiguous_align[T]())
@@ -940,7 +941,7 @@ impl[T] BoundedVec[T] {
             })
         }
         let previous = RawSlots[T] { address: self.data }.read(index)
-        RawSlots[T] { address: self.data }.write(index, move value)
+        unsafe { ptr_store[T](self.data, index, move value) }
         return Ok(move previous)
     }
 
@@ -974,7 +975,7 @@ impl[T: BitwiseCopy] BoundedVec[T] {
     @no_suspend
     pub fn get(self, index: i64) -> Option[T] {
         if index < 0 || index >= self.count { return None }
-        return Some(RawSlots[T] { address: self.data }.read(index))
+        return Some(unsafe { ptr_load[T](self.data, index) })
     }
 
     @no_alloc
@@ -983,7 +984,7 @@ impl[T: BitwiseCopy] BoundedVec[T] {
         if index < 0 || index >= self.count {
             assert_msg(false, "BoundedVec index out of bounds")
         }
-        return RawSlots[T] { address: self.data }.read(index)
+        return unsafe { ptr_load[T](self.data, index) }
     }
 }
 
