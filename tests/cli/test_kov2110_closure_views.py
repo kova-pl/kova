@@ -79,6 +79,15 @@ fn bad(row: RowView, mut out: Box) { save(move || row.bytes.len(), mut out) }
 fn good(row: RowView, mut out: Box) -> bool { return compare(move || row.bytes.len(), mut out) }
 """)
 
+    def test_method_writeback(self):
+        self.check(HEADER + """struct Writer { id: i64 }
+impl Writer {
+    fn save(self, cb: fn() -> i64, mut out: Box) { out.cb = cb }
+}
+fn bad(w: Writer, row: RowView, mut out: Box) {
+    w.save(move || row.bytes.len(), mut out)
+}""", "E0712", "transfer closure", "from `row`")
+
     def test_local_derived_return(self):
         self.check(HEADER + "fn bad() -> fn() -> i64 {\n" + LOCAL +
                    "let part = row.bytes[0..1]\nreturn move || part.len()\n}",
