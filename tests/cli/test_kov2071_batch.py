@@ -44,13 +44,14 @@ fn main() -> i64 { return 0 }
 
     run = invoke(compiler, "run", "--opt=2", "tests/stage1_conformance/kov2071_batch_test.kova")
     assert run.returncode == 0, run.stderr
-    direct, direct_ns, staged, staged_ns = map(int, run.stdout.split())
-    assert direct == staged == 16384 and min(direct_ns, staged_ns) >= 0
-    # Logical writes derived from validated lengths. Exclude the common
-    # destination and executor. Each nonempty staging Vec reserves exactly once.
-    print(f"push writes={direct} extra_vec_allocations=0 elapsed_ns={direct_ns}")
-    print(f"batch writes={3 * staged} (empty={staged} fill={staged} publish={staged}) "
-          f"extra_vec_allocations=2 elapsed_ns={staged_ns}")
+    direct, push_allocs, direct_ns, empty, fill, publish, batch_allocs, staged_ns = map(
+        int, run.stdout.split())
+    assert direct == empty == fill == publish == 16384, run.stdout
+    assert (push_allocs, batch_allocs) == (0, 2), run.stdout
+    assert min(direct_ns, staged_ns) >= 0
+    print(f"push writes={direct} extra_vec_allocations={push_allocs} elapsed_ns={direct_ns}")
+    print(f"batch writes={empty + fill + publish} (empty={empty} fill={fill} publish={publish}) "
+          f"extra_vec_allocations={batch_allocs} elapsed_ns={staged_ns}")
 
 
 if __name__ == "__main__":

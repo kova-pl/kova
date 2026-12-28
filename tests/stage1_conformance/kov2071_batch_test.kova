@@ -15,27 +15,46 @@ impl Drop for Item {
     }
 }
 
+struct Counts { empty: i64, fill: i64, publish: i64, allocations: i64 }
+
+fn counters() -> Counts {
+    return Counts { empty: 0, fill: 0, publish: 0, allocations: 0 }
+}
+
+@unique
+struct Partition { slots: Vec[Option[Item]], counts: Counts }
+
 // The tags are the occupancy bitmap. Reject duplicates before taking
 // ownership. Neither a hole nor a duplicate can count toward completion.
-fn write_once(mut slots: Vec[Option[Item]], i: i64, id: i64, p: *mut i64) -> bool {
-    let Some(view) = slots.get(i) else { return false }
+fn write_once(mut part: Partition, i: i64, id: i64, p: *mut i64) -> bool {
+    let Some(view) = part.slots.get(i) else { return false }
     if let Some(_) = view[0] { return false }
-    return slots.set(i, Some(Item { id: id, log: p }))
+    if !part.slots.set(i, Some(Item { id: id, log: p })) { return false }
+    part.counts.fill += 1
+    return true
 }
 
 // Exclusive logical interval [lo, hi). Even offsets first, then odd.
-fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64, capacity: i64) -> Result[Vec[Option[Item]], CollectionErrorKind] {
-    let mut slots = Vec[Option[Item]].try_with_capacity(capacity) catch e { return Err(e) }
-    for i in lo..hi { slots.push(None) }
+fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64, capacity: i64) -> Result[Partition, CollectionErrorKind] {
+    let slots = Vec[Option[Item]].try_with_capacity(capacity) catch e { return Err(e) }
+    let mut part = Partition { slots: move slots, counts: counters() }
+    // Vec allocates one backing buffer per positive capacity transition.
+    if part.slots.capacity() > 0 { part.counts.allocations += 1 }
+    for i in lo..hi {
+        let before = part.slots.capacity()
+        part.slots.push(None)
+        part.counts.empty += 1
+        if part.slots.capacity() != before { part.counts.allocations += 1 }
+    }
     for parity in 0..2 {
         let mut i = parity
         while i < hi - lo {
-            if lo + i == stop { return Ok(move slots) }
-            assert(write_once(mut slots, hi - lo - 1 - i, lo + i + 1, p))
+            if lo + i == stop { return Ok(move part) }
+            assert(write_once(mut part, hi - lo - 1 - i, lo + i + 1, p))
             i += 2
         }
     }
-    return Ok(move slots)
+    return Ok(move part)
 }
 
 fn complete(slots: Vec[Option[Item]]) -> bool {
@@ -45,49 +64,66 @@ fn complete(slots: Vec[Option[Item]]) -> bool {
     return true
 }
 
-fn transfer(mut dst: Vec[Item], move mut slots: Vec[Option[Item]]) {
+fn publish(mut dst: Vec[Item], move item: Item, mut counts: Counts) {
+    let before = dst.capacity()
+    dst.push(move item)
+    counts.publish += 1
+    if dst.capacity() != before { counts.allocations += 1 }
+}
+
+fn transfer(mut dst: Vec[Item], move mut part: Partition, mut counts: Counts) {
     // Physical slots run backwards so pop publishes in logical order.
-    while let Some(move slot) = slots.pop() {
+    while let Some(move slot) = part.slots.pop() {
         let Some(move item) = move slot else { assert(false); return }
-        dst.push(move item)
+        publish(mut dst, move item, mut counts)
     }
 }
 
 fn batch(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64) -> bool {
-    return batch_with_capacity(mut dst, n, stop, p, n / 2) catch { false }
+    let mut counts = counters()
+    return batch_with_capacity(mut dst, n, stop, p, n / 2, mut counts) catch { false }
 }
 
-fn batch_with_capacity(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64, left_capacity: i64) -> Result[bool, CollectionErrorKind] {
+fn batch_with_capacity(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64, left_capacity: i64, mut counts: Counts) -> Result[bool, CollectionErrorKind] {
     let mid = n / 2
-    let (a, b) = par.join[Result[Vec[Option[Item]], CollectionErrorKind], Result[Vec[Option[Item]], CollectionErrorKind]](
+    let (a, b) = par.join[Result[Partition, CollectionErrorKind], Result[Partition, CollectionErrorKind]](
         || { partition(0, mid, stop, p, left_capacity) },
         || { partition(mid, n, stop, p, n - mid) })
     let left = move a catch e { return Err(e) }
     let right = move b catch e { return Err(e) }
-    if !complete(left) || !complete(right) { return Ok(false) }
+    counts.empty = left.counts.empty + right.counts.empty
+    counts.fill = left.counts.fill + right.counts.fill
+    counts.allocations = left.counts.allocations + right.counts.allocations
+    if !complete(left.slots) || !complete(right.slots) { return Ok(false) }
+    let before = dst.capacity()
     dst.try_reserve(builtin.to[usize](n)) catch e { return Err(e) }
-    transfer(mut dst, move left)
-    transfer(mut dst, move right)
+    if dst.capacity() != before { counts.allocations += 1 }
+    transfer(mut dst, move left, mut counts)
+    transfer(mut dst, move right, mut counts)
     return Ok(true)
 }
 
 // Same warmed pool, same pre-reserved destination. Time construction only.
-// On success each occupied tag proves one None write and one Some write.
-// Each nonempty partition reserves once and never exceeds its capacity.
 fn measure(n: i64, p: *mut i64) {
     let mut direct = Vec[Item].with_capacity(n)
     let mut staged = Vec[Item].with_capacity(n)
+    let mut push = counters()
+    let mut batch_counts = counters()
     let start = now_mono_ns()
-    for i in 0..n { direct.push(Item { id: i + 1, log: p }) }
+    for i in 0..n { publish(mut direct, Item { id: i + 1, log: p }, mut push) }
     let middle = now_mono_ns()
-    assert(batch(mut staged, n, -1, p))
+    assert(batch_with_capacity(mut staged, n, -1, p, n / 2, mut batch_counts) catch { false })
     let end = now_mono_ns()
     assert_eq(direct.len(), n)
     assert_eq(staged.len(), n)
     for i in 0..n { assert_eq(direct.as_slice()[i].id, staged.as_slice()[i].id) }
-    println(direct.len())
+    println(push.publish)
+    println(push.allocations)
     println(middle - start)
-    println(staged.len())
+    println(batch_counts.empty)
+    println(batch_counts.fill)
+    println(batch_counts.publish)
+    println(batch_counts.allocations)
     println(end - middle)
 }
 
@@ -97,7 +133,8 @@ fn exercise() -> i64 {
     let mut dst = Vec[Item].with_capacity(6)
     assert(batch(mut dst, 0, -1, p))
     // Exceed the checked buffer limit without attempting a huge allocation.
-    let Err(kind) = batch_with_capacity(mut dst, 6, -1, p, 9223372036854775807) else { return 1 }
+    let mut counts = counters()
+    let Err(kind) = batch_with_capacity(mut dst, 6, -1, p, 9223372036854775807, mut counts) else { return 1 }
     assert(kind == CollectionErrorKind.CapacityExceeded)
     assert_eq(dst.len(), 0)
     assert_eq(unsafe { *p }, 456)
@@ -113,11 +150,12 @@ fn exercise() -> i64 {
     unsafe { *p = 0 }
     {
         let mut sparse = partition(0, 3, 1, p, 3) catch { return 2 }
-        assert(!complete(sparse))
+        assert(!complete(sparse.slots))
         assert(!write_once(mut sparse, 2, 9, p))
         assert(!write_once(mut sparse, 3, 9, p))
         assert(write_once(mut sparse, 1, 2, p))
-        assert(complete(sparse))
+        assert(complete(sparse.slots))
+        assert_eq(sparse.counts.fill, 3)
     }
     assert_eq(unsafe { *p }, 123)
     unsafe { *p = 0 }
