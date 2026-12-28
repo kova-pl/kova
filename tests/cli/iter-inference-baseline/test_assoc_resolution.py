@@ -111,3 +111,15 @@ fn main() {
 """
         self.check(source)
         self.check(source.replace('Wrap[i64]', 'Wrap[bool]'), 'E0210')
+
+    def test_recursion_distinguishes_trait_arguments(self):
+        source = """
+trait Convert[A] { type Output }
+struct Key { n: i64 }
+impl Convert[i64] for Key { type Output = i64 }
+impl[T: Convert[i64]] Convert[bool] for T { type Output = bool }
+fn accepts[K: Convert[bool, Output = bool]](key: K) -> bool { return true }
+fn main() { assert(accepts(Key { n: 1 })) }
+"""
+        self.check(source)
+        self.check(source.replace('T: Convert[i64]', 'T: Convert[bool]'), 'E0210')

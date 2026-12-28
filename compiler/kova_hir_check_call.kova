@@ -2604,8 +2604,22 @@ fn assoc_same_type(hir: TypedHir, a: TypeId, b: TypeId) -> bool {
     return a == b || str_eq(hir.pool.canonical_type_key(a), hir.pool.canonical_type_key(b))
 }
 
+struct TraitProof {
+    receiver: TypeId,
+    trait_id: DefId,
+    args: TypeId,
+}
+
+fn enter_trait_proof(active: DomainVec[TraitProof], receiver: TypeId, trait_id: DefId, args: TypeId) -> bool {
+    for proof in active {
+        if proof.receiver == receiver && proof.trait_id == trait_id && proof.args == args { return false }
+    }
+    active.push(TraitProof { receiver: receiver, trait_id: trait_id, args: args })
+    return true
+}
+
 fn assoc_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ty: TypeId,
-                         b: HirTypeParamBound, subst: DomainVec[u32], active: DomainVec[u32]) -> bool {
+                         b: HirTypeParamBound, subst: DomainVec[u32], active: DomainVec[TraitProof]) -> bool {
     if hir.pool.is_error_or_unknown(ty) { return false }
     ensure_fn_bounds_indexed(hir, ctx)
     let nested = DomainVec[String].with_capacity(0)
@@ -2626,7 +2640,7 @@ fn assoc_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId, t
 // missing evidence or substitute an impl parameter in the caller's scope.
 fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
                       im: HirImplDef, args: DomainVec[u32], subst: DomainVec[u32],
-                      active: DomainVec[u32]) -> bool {
+                      active: DomainVec[TraitProof]) -> bool {
     if hir_i64(im.trait_arg_len) != args.len() { return false }
     let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
     if hir.pool.is_error_or_unknown(head) { return false }
@@ -2647,7 +2661,7 @@ fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actu
     while bi >= 0 {
         let b = hir.impl_type_param_bounds.index_get(bi)
         bi = ctx.impl_bounds_by_impl_next.index_get(bi)
-        if !impl_condition_holds(hir, ctx, caller, b, subst, active.len() / 2, active, true) { return false }
+        if !impl_condition_holds(hir, ctx, caller, b, subst, active.len(), active, true) { return false }
     }
     return true
 }
@@ -2656,20 +2670,9 @@ fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actu
 // -2 for invalid evidence. Equal outputs never collapse distinct impls.
 fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
                         b: HirTypeParamBound, sym: SymId, targs: DomainVec[u32],
-                        active: DomainVec[u32], origins: DomainVec[String]) -> (i64, TypeId) {
+                        active: DomainVec[TraitProof], origins: DomainVec[String]) -> (i64, TypeId) {
     if actual == HIR_NONE || hir_type_has_error(hir, actual) { return (-1, HIR_NONE) }
-    if b.trait_id == HIR_NONE || hir_i64(b.trait_id) >= hir.traits.len() || active.len() >= 32 { return (-2, HIR_NONE) }
-    let mut i: i64 = 0
-    while i < active.len() {
-        if active.index_get(i) == actual && active.index_get(i + 1) == b.trait_id { return (-2, HIR_NONE) }
-        i += 2
-    }
-    active.push(actual)
-    active.push(b.trait_id)
-    defer {
-        let _ = active.pop()
-        let _ = active.pop()
-    }
+    if b.trait_id == HIR_NONE || hir_i64(b.trait_id) >= hir.traits.len() || active.len() >= 16 { return (-2, HIR_NONE) }
     let args = DomainVec[u32].with_capacity(hir_i64(b.trait_arg_len))
     defer args.destroy()
     for k in 0..hir_i64(b.trait_arg_len) {
@@ -2682,6 +2685,10 @@ fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ac
         if hir.pool.is_error_or_unknown(arg) { return (-1, HIR_NONE) }
         args.push(arg)
     }
+    // Intern the ordered argument IDs after substitution. Empty tuples
+    // share the same key as ordinary, unparameterized trait checks.
+    if !enter_trait_proof(active, actual, b.trait_id, hir.pool.intern_tuple(args)) { return (-2, HIR_NONE) }
+    defer { let _ = active.pop() }
     let ar = hir.pool.type_row(actual)
     if ar.kind == HIR_TY_PARAM {
         let mut ci = ctx.bounds_by_fn_head.get(hir_i64(caller)) ?? -1
@@ -2710,7 +2717,7 @@ fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ac
     for j in 0..parents.len() {
         let pid = resolve_impl_trait_id(hir, ctx, hir.pool.intern_sym(parents.index_get(j)))
         if pid == HIR_NONE || !type_satisfies_trait_bound_depth(hir, ctx, caller, actual, pid,
-            active.len() / 2, active, true) {
+            active.len(), active, true) {
             return (0, HIR_NONE)
         }
     }
@@ -2742,7 +2749,7 @@ fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ac
 // prove the entire condition in the candidate's substitution.
 fn impl_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId,
                         b: HirTypeParamBound, subst: DomainVec[u32], depth: i64,
-                        active: DomainVec[u32], strict: bool) -> bool {
+                        active: DomainVec[TraitProof], strict: bool) -> bool {
     let idx = hir_i64(b.param_idx)
     let full = b.assoc_len > 0 || b.trait_arg_len > 0
     if idx >= subst.len() { return !strict && !full }
@@ -2763,24 +2770,13 @@ fn impl_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId,
 
 fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                                     actual_ty: TypeId, trait_id: DefId, depth: i64,
-                                    active: DomainVec[u32], strict: bool) -> bool {
+                                    active: DomainVec[TraitProof], strict: bool) -> bool {
     // A structural proof that reaches the recursion limit is inconclusive.
     // Treating it as valid can allow nested unique or non-copy fields through
     // the layout checks.
     if depth >= 16 { return false }
-    let mut active_i: i64 = 0
-    while active_i + 1 < active.len() {
-        if active.index_get(active_i) == actual_ty && active.index_get(active_i + 1) == trait_id {
-            return false
-        }
-        active_i += 2
-    }
-    active.push(actual_ty)
-    active.push(trait_id)
-    defer {
-        let _ = active.pop()
-        let _ = active.pop()
-    }
+    if !enter_trait_proof(active, actual_ty, trait_id, HIR_TID_VOID) { return false }
+    defer { let _ = active.pop() }
     if trait_id == HIR_NONE || hir_i64(trait_id) >= hir.traits.len() { return !strict }
     if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return !strict }
     let arow = hir.pool.type_row(actual_ty)
@@ -3134,22 +3130,11 @@ fn hir_builtin_capability_bound_name(hir: TypedHir, b: HirTypeParamBound) -> Str
 }
 
 fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
-                                actual_ty: TypeId, depth: i64, active: DomainVec[u32], strict: bool) -> bool {
+                                actual_ty: TypeId, depth: i64, active: DomainVec[TraitProof], strict: bool) -> bool {
     if depth >= 16 || actual_ty == HIR_NONE { return false }
     if hir.pool.is_const_generic_param(actual_ty) { return true }
-    let mut ai: i64 = 0
-    while ai + 1 < active.len() {
-        if active.index_get(ai) == actual_ty && active.index_get(ai + 1) == 4294967290 {
-            return false
-        }
-        ai += 2
-    }
-    active.push(actual_ty)
-    active.push(4294967290)
-    defer {
-        let _ = active.pop()
-        let _ = active.pop()
-    }
+    if !enter_trait_proof(active, actual_ty, 4294967290, HIR_TID_VOID) { return false }
+    defer { let _ = active.pop() }
     let arow = hir.pool.type_row(actual_ty)
     let k = arow.kind
     if k == HIR_TY_PARAM {
@@ -3263,7 +3248,7 @@ fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn
 }
 
 fn type_satisfies_builtin_capability(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
-                                     actual_ty: TypeId, bname: String, depth: i64, active: DomainVec[u32], strict: bool) -> bool {
+                                     actual_ty: TypeId, bname: String, depth: i64, active: DomainVec[TraitProof], strict: bool) -> bool {
     if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return !strict }
     let arow = hir.pool.type_row(actual_ty)
     if str_eq(bname, "Copy") {
@@ -3293,7 +3278,7 @@ fn type_satisfies_builtin_capability(hir: TypedHir, ctx: HirResolveContext, call
 
 pub fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                               actual_ty: TypeId, trait_id: DefId) -> bool {
-    let active = DomainVec[u32].with_capacity(32)
+    let active = DomainVec[TraitProof].with_capacity(16)
     defer active.destroy()
     return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, actual_ty, trait_id, 0, active, false)
 }
@@ -3343,7 +3328,7 @@ fn infer_call_assoc_equalities(hir: TypedHir, ctx: HirResolveContext, caller: De
                 let slot = if row.kind == HIR_TY_PARAM { hir_i64(row.first) } else { -1 }
                 let empty = slot >= 0 && slot < targs.len() && targs.index_get(slot) == HIR_NONE
                 if !empty && !final_pass { continue }
-                let active = DomainVec[u32].with_capacity(8)
+                let active = DomainVec[TraitProof].with_capacity(8)
                 defer active.destroy()
                 let mut origins = DomainVec[String].with_capacity(2)
                 defer origins.destroy()
@@ -3428,7 +3413,7 @@ pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_
                 } else {
                     let bname = hir_builtin_capability_bound_name(hir, b)
                     if !str_eq(bname, "") {
-                        let active = DomainVec[u32].with_capacity(32)
+                        let active = DomainVec[TraitProof].with_capacity(16)
                         let sat = type_satisfies_builtin_capability(hir, ctx, caller_fn_id, actual_ty, bname, 0, active, false)
                         active.destroy()
                         if !sat {
