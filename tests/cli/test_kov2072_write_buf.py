@@ -22,6 +22,8 @@ def main():
             "unsafe { self.set_init(1) }",
             "return unsafe { self.unfilled_ptr() }",
             "unsafe { let _ = WriteBuf.fill_pinned(buffer, 0, 0, false) }",
+            "unsafe { let _ = write_buf_slice(buffer.address(), 1) }",
+            "unsafe { let _ = write_buf_slice_mut(buffer.address(), 1) }",
             "self.filled = 1",
             "self.initialized = 1",
             "unsafe { let _ = self.data }",
@@ -36,6 +38,8 @@ def main():
                 raise AssertionError(body) from error
 
         for probe in (
+            "impl WriteBuf { fn unrelated(move self) -> usize { "
+            "let WriteBuf { data, .. } = move self; return data } }",
             "impl PinnedRead { fn unrelated(mut self) { self.progress = Ok(16384) } }",
             "impl PinnedBytes { fn unrelated(mut self) { self.count = 16384 } }",
         ):
