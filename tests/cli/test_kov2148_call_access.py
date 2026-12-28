@@ -77,6 +77,15 @@ class CallAccess(unittest.TestCase):
             self.check("fn take[T](move x: T) {}\n"
                        f"fn twice[T{bound}](move x: T) {{ take[T](x); take[T](x) }}", error)
 
+    def test_computed_view_owners(self):
+        for base in ("if cond { s.as_slice() } else { t.as_slice() }",
+                     "match cond { true => s.as_slice(), false => t.as_slice() }"):
+            for owner in ("s", "t"):
+                with self.subTest(base=base, owner=owner):
+                    self.check("fn take(n: i64, dst: []mut i64) {}\n"
+                               "fn bad(cond: bool, s: []mut i64, t: []mut i64) "
+                               f"{{ take(({base})[0], {owner}) }}", "E0944")
+
     def test_view_and_capture_outlive_evaluation(self):
         self.check("struct View { xs: []i64 }\n"
                    "fn take(mut dst: View, src: View) {}\n"
