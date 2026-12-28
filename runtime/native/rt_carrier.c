@@ -1200,6 +1200,8 @@ void kova_wait_obs_park(uint64_t token) {
     keel_wait_obs_emit(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){.wait_token = token});
 }
 
+extern struct keel_cancel_owner* kova_task_inherit_cancel(const struct keel_cancel_state* state);
+
 static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg,
                                    keel_exec_rec_t* recycled) {
     keel_exec_rec_t* rec = exec_alloc(coroutine, recycled);
@@ -1210,9 +1212,12 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
     rec->machine.coro.arg = arg;
     const keel_context_frame_t* parent = keel_current_frame();
     rec->root_frame = *parent;
-    rec->inherited_cancel = keel_cancel_owner_retain(parent->cancel_state);
+    rec->inherited_cancel = coroutine ? kova_task_inherit_cancel(parent->cancel_state)
+                                      : keel_cancel_owner_retain(parent->cancel_state);
     // A virtual thread can start after the parent's scoped arena or ledger is disposed.
     if (coroutine) {
+        rec->root_frame.deadline_ns = 0;
+        rec->root_frame.cancel_state = (struct keel_cancel_state*)rec->inherited_cancel;
         rec->root_frame.mem_mgr = NULL;
         rec->root_frame.mem_ledger = 0;
     }
