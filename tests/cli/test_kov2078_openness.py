@@ -69,6 +69,13 @@ class Openness(unittest.TestCase):
                             f"fn main() {{ let _ = seed.add({value}) }}\n")
             self.cli("build", "main.kova", "-o", "app")
 
+    def test_open_match_depends_on_defining_package(self):
+        match = "fn read(s: State) -> i64 { return match s { State.Ready => 1, } }\n"
+        self.source.write_text("package seed\n@open pub enum State { Ready }\n" + match)
+        self.cli("check", "seed.kova")
+        (self.work / "main.kova").write_text("package app\nimport seed.{State}\n" + match)
+        self.assertIn("E0846", self.cli("check", "main.kova", ok=False))
+
     def test_derive(self):
         self.source.write_text("package seed\n@derive(Debug)\n@open\n"
                                "pub struct Label { pub value: i64 }\n")
