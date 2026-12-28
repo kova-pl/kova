@@ -1,0 +1,120 @@
+package kov2149_copy_snapshot
+
+import std.collections.{Vec}
+import std.ffi.{out_i64}
+
+struct Pair { a: i64, b: i64 }
+struct Wide { a: i64, b: i64, c: i64 }
+
+fn change_pair(mut p: Pair) -> i64 { p.a = 9; return 1 }
+fn read_pair(p: Pair, n: i64) -> i64 { return p.a + p.b + n }
+
+fn change(mut p: Wide) -> i64 {
+    p.a = 9
+    p.c = 99
+    return 1
+}
+
+fn read(p: Wide, n: i64) -> i64 { return p.a + p.b + p.c + n }
+fn indirect(f: fn(Wide, i64) -> i64, mut p: Wide) -> i64 {
+    return f(p, change(mut p))
+}
+
+impl Wide {
+    fn before(self, n: i64) -> i64 { return self.a + self.b + self.c + n }
+}
+
+fn moved(move p: Wide, n: i64) -> i64 { return p.a + p.b + p.c + n }
+fn moved_mut(move mut p: Wide, n: i64) -> i64 {
+    p.a += n
+    return p.a + p.b + p.c
+}
+
+fn grow(before: Wide, mut cols: Vec[Wide]) -> i64 {
+    cols[0] = Wide { a: 90, b: 91, c: 92 }
+    cols.push(cols[0])
+    return read(before, 1)
+}
+
+fn growth() {
+    let mut cols = Vec[Wide].with_capacity(1)
+    defer cols.drop()
+    cols.push(Wide { a: 7, b: 14, c: 20 })
+    while cols.len() < cols.capacity() { cols.push(cols[0]) }
+    let first = cols.capacity()
+    cols.push(cols[0])
+    assert(cols.capacity() > first)
+    assert_eq(read(cols[first], 1), 42)
+    while cols.len() < cols.capacity() { cols.push(cols[0]) }
+    let second = cols.capacity()
+    assert_eq(grow(cols[0], mut cols), 42)
+    assert(cols.capacity() > second)
+    assert_eq(cols[second].c, 92)
+}
+
+@unique
+struct Token { drops: *mut i64 }
+
+impl Drop for Token {
+    fn drop(move self) {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn step(fail: bool) -> Result[i64, i64] {
+    if fail { return Err(9) }
+    return Ok(7)
+}
+
+fn take(move token: Token, fail: bool) -> Result[i64, i64] {
+    let n = step(fail)?
+    return Ok(n)
+}
+
+fn transfer(fail: bool) {
+    let mut drops = out_i64()
+    {
+        let token = Token { drops: drops.as_mut_ptr() }
+        let n = take(move token, fail) catch err { err }
+        assert_eq(n, if fail { 9 } else { 7 })
+        assert_eq(drops.get(), 1)
+    }
+    assert_eq(drops.get(), 1)
+}
+
+fn read_scalar(before: i64, n: i64) -> i64 { return before + n }
+fn change_scalar(mut x: i64) -> i64 { x = 9; return 1 }
+fn observe_wide(before: Wide, n: i64) -> i64 { return before.a }
+
+fn main() -> i64 {
+    let mut scalar: i64 = 7
+    assert_eq(read_scalar(scalar, change_scalar(mut scalar)), 8)
+    assert_eq(scalar, 9)
+    let mut pair = Pair { a: 7, b: 34 }
+    assert_eq(read_pair(pair, change_pair(mut pair)), 42)
+    assert_eq(pair.a, 9)
+    let original = Wide { a: 7, b: 14, c: 20 }
+    let mut x = original
+    assert_eq(observe_wide(x, change(mut x)), 7)
+    assert_eq(x.a, 9)
+    x = original
+    assert_eq(read(x, change(mut x)), 42)
+    assert_eq(x.c, 99)
+    x = original
+    assert_eq(x.before(change(mut x)), 42)
+    assert_eq(x.a, 9)
+    x = original
+    assert_eq(indirect(read, mut x), 42)
+    assert_eq(x.c, 99)
+    x = original
+    assert_eq(moved(move x, change(mut x)), 42)
+    assert_eq(x.a, 9)
+    x = original
+    assert_eq(moved_mut(move x, change(mut x)), 42)
+    assert_eq(x.c, 99)
+    assert_eq(read(original, 1), 42)
+    growth()
+    transfer(false)
+    transfer(true)
+    return 0
+}

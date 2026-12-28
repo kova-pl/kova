@@ -161,6 +161,8 @@ pub const HIR_EFLAG_BUILTIN: u16 = 256
 pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
 pub const HIR_EFLAG_TRAIT_METHOD: u16 = 1024
 pub const HIR_EFLAG_DYN_SYNC: u16 = 2048
+// Short reads, including computed values. Array literals use this bit for repetition.
+pub const HIR_EFLAG_COPY_SNAPSHOT: u16 = 4096
 pub const HIR_EFLAG_ARRAY_REPEAT: u16 = 4096
 pub const HIR_EFLAG_SLICE_LIT: u16 = 8192
 pub const HIR_EFLAG_SUBSLICE: u16 = 16384
@@ -739,6 +741,19 @@ pub struct TypedHir {
 }
 
 impl TypedHir {
+    // A lifted closure may have a hidden environment ahead of its user parameters.
+    pub fn closure_slot_moves(self, ty: TypeId, index: i64) -> bool {
+        let row = self.pool.type_row(ty)
+        if row.kind != HIR_TY_CLOSURE || index >= hir_i64(row.extra_len) ||
+           hir_i64(row.second) >= self.closures.len() { return false }
+        let ci = self.closures.index_get(hir_i64(row.second))
+        if hir_i64(ci.lifted_fn_id) >= self.funcs.len() { return false }
+        let lifted = self.funcs.index_get(hir_i64(ci.lifted_fn_id))
+        if lifted.param_len < row.extra_len { return false }
+        let start = hir_i64(lifted.param_start) + hir_i64(lifted.param_len) - hir_i64(row.extra_len)
+        return self.params.index_get(start + index).is_move
+    }
+
     pub fn new(pkg_name: String) -> TypedHir {
         let pool = HirInternPool.new()
         let pkg_sym = pool.intern_sym_opt(pkg_name)

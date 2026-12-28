@@ -1808,6 +1808,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2006_agent_parity
         kova_kov2116_fastlanes
         kova_kov2116_closure_evidence
+        kova_kov2149_copy_snapshot_o0
+        kova_kov2149_copy_snapshot_o2
+        kova_kov2149_argument_order_llvm_o0
+        kova_kov2149_argument_order_llvm_o2
+        kova_kov2149_argument_order_direct_cbpir
         kova_kov2025_dev_ci_release_matrix
         kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
