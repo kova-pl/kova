@@ -1,6 +1,7 @@
 """KOV-2062. Compare independently specified values and ordered call traces."""
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -16,6 +17,16 @@ from comparisons import CALL_RESOLVED, ENV, _parse_cbpir
 BASE = TESTS / "kov2054"
 TRACES = [54141, 541, 54, 23232323, 3, 1, 0]
 TARGET = "--target=wasm32-unknown-unknown"
+
+
+def native_backends(system, machine):
+    yield "llvm", 0
+    yield "llvm", 2
+    arch = machine.lower()
+    if arch in ("arm64", "aarch64") or (system == "Windows" and arch in ("amd64", "x86_64")):
+        yield "direct-strict", 0
+    else:
+        print(f"UNCOVERED direct-strict (unsupported host: {system} {machine})")
 
 
 def vectors():
@@ -143,7 +154,7 @@ fn main() {}
 
         src.write_text(code + native_main())
         binary = root / ("dispatch.exe" if os.name == "nt" else "dispatch")
-        for backend, opt in (("llvm", 0), ("llvm", 2), ("direct-strict", 0)):
+        for backend, opt in native_backends(platform.system(), platform.machine()):
             _, log = run(exe, "build", src, "--backend=" + backend, f"--opt={opt}", "-o", binary)
             emitted = set(re.findall(r"^kova cgu emit \S+ backend=([\w-]+)", log, re.M))
             allowed = ({"llvm"},) if backend == "llvm" else ({"direct-aarch64"}, {"direct-x86_64"})

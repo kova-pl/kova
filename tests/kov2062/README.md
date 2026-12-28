@@ -10,7 +10,9 @@ python3 -B tests/kov2062/parity.py "$KOVA_BIN" run
 
 The float oracle reads the **spec** column of KOV-2054. The negative tests use
 KOV-2056's non-const methods. The native drivers print results and Node calls
-the same functions through Wasm exports. The exported float operands come
+the same functions through Wasm exports. LLVM runs at O0 and O2 on every host. Direct strict runs at O0 on arm64
+and Windows x86_64. Other hosts report Direct as uncovered and continue to
+Wasm. The exported float operands come
 from JS, including negative zero. A missing Wasm toolchain or Node is reported
 as uncovered. Other build, link and execution failures fail the test.
 
