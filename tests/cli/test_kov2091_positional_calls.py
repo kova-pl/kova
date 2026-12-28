@@ -85,6 +85,12 @@ fn main() -> i64 {
         self.check(prefix + "fn ok(move b: Box) { take(b.value); take(b.other) }")
         self.check(prefix + "fn bad(xs: []String) { take(xs[0]) }", "E0713")
 
+        # SDK record snapshots must not turn string-bearing user records into Copy.
+        self.check("import std.fs.{write_bytes}\nfn ok() {}")
+        record = "struct Entry { name: String, kind: i64 }\nfn store(move e: Entry) {}\n"
+        self.check(record + "fn bad(e: Entry) { store(e) }", "E0713")
+        self.check(record + "fn bad(xs: []Entry) { store(xs[0]) }", "E0713")
+
     def test_closure_modes(self):
         for mode in ("move", "move mut"):
             start = 'fn test() { let take = |' + mode + ' x: String| {}; let s = "abc"; '

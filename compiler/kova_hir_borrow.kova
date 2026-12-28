@@ -2987,19 +2987,35 @@ fn is_once_fn_expr(hir: TypedHir, expr_id: ExprId) -> bool {
     return is_once_fn_type(hir, e.type_id)
 }
 
-// Compiler metadata records contain immutable strings and plain values.
+// SDK metadata records contain immutable strings and plain values.
 // This is a call snapshot only, never evidence for a generic Copy bound.
-fn compiler_record_snapshot(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+fn sdk_record_snapshot(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     if tid == HIR_NONE || depth > 16 { return false }
     if tid == HIR_TID_STRING { return true }
     let row = hir.pool.type_row(tid)
-    if row.kind != HIR_TY_STRUCT { return depth > 0 && hir.pool.copy_evidence(tid) == HIR_COPY_PROVEN_COPY }
+    if row.kind == HIR_TY_ARRAY && !hir.pool.is_unique(tid) {
+        return sdk_record_snapshot(hir, row.first, depth + 1)
+    }
+    if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM {
+        return depth > 0 && hir.pool.copy_evidence(tid) == HIR_COPY_PROVEN_COPY
+    }
     if row.def_id == HIR_NONE || hir_i64(row.def_id) >= hir.types.len() || hir.pool.is_unique(tid) { return false }
     let td = hir.types.index_get(hir_i64(row.def_id))
-    if td.type_param_len != 0 || td.field_len == 0 || hir_type_has_explicit_drop(hir, tid) { return false }
+    if td.type_param_len != 0 || hir_type_has_explicit_drop(hir, tid) { return false }
+    if row.kind == HIR_TY_ENUM {
+        for i in 0..hir_i64(td.variant_len) {
+            let variant = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            for j in 0..hir_i64(variant.payload_len) {
+                let payload = hir.extra_u32.index_get(hir_i64(variant.payload_start) + j)
+                if !sdk_record_snapshot(hir, payload, depth + 1) { return false }
+            }
+        }
+        return td.variant_len > 0
+    }
+    if td.field_len == 0 { return false }
     for i in 0..hir_i64(td.field_len) {
         let field = hir.fields.index_get(hir_i64(td.field_start) + i)
-        if !compiler_record_snapshot(hir, field.type_id, depth + 1) { return false }
+        if !sdk_record_snapshot(hir, field.type_id, depth + 1) { return false }
     }
     return true
 }
@@ -3073,8 +3089,8 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
     if param_is_move && !is_explicit_move && hir.module.sdk_origin == HIR_SOURCE_STD &&
        ae.kind == HIR_EXPR_INDEX && hir.pool.type_row(ae.type_id).kind == HIR_TY_PARAM &&
        !hir.pool.is_unique(ae.type_id) { return false }
-    if param_is_move && !is_explicit_move && hir.module.sdk_origin == HIR_SOURCE_COMPILER &&
-       compiler_record_snapshot(hir, ae.type_id, 0) { return false }
+    if param_is_move && !is_explicit_move && hir.module.sdk_origin != HIR_SOURCE_USER &&
+       sdk_record_snapshot(hir, ae.type_id, 0) { return false }
     if is_explicit_move || param_is_move {
         return true
     }
