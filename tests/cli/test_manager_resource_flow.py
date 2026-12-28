@@ -83,8 +83,12 @@ def main(compiler):
                            for item in part.get('diagnostics', [])]
             codes = [item['code'] for item in diagnostics]
             print(f"{name}: expected {case['expected']}, check rc={result.returncode} {codes}")
+            # Preserve the pre-enforcement snapshot. Creation and extraction
+            # are two separate restricted operations, even via a free function.
+            if name in {'missing_unsafe', 'spoof', 'public_wrapper'}:
+                case = dict(case, observed=[*case['observed'], 'E0223', 'E0223'])
             if name == 'unrelated':
-                expected = [('E0223', 5), ('E0224', 6), ('E0724', 6)]
+                expected = [('E0223', 5), ('E0223', 6), ('E0224', 6), ('E0724', 6)]
                 actual = sorted((d['code'], d['line']) for d in diagnostics)
                 if actual != expected or any(Path(d['file']).resolve() != path.resolve()
                                              or d['package'] != 'unrelated' for d in diagnostics):
