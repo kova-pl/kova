@@ -258,3 +258,34 @@ def test_import_location(tmp_path):
     report = json.loads(cli(tmp_path, "check", "--format=json", "main.kova", ok=False))
     [diag] = report["targets"][0]["diagnostics"]
     assert (diag["code"], diag["line"], diag["col"]) == ("E0925", 3, 5)
+
+
+def offline_header(work, source):
+    producer = work / "producer"
+    producer.mkdir()
+    (producer / "library.kova").write_text("package library\n" + source)
+    raw = cli(producer, "check", "--emit-bmeta", "library.kova")
+    shutil.rmtree(producer)
+    (work / "library.bmeta").write_text(raw)
+    return json.loads(raw)["declarations"]
+
+
+def test_offline_layout(tmp_path):
+    decls = offline_header(tmp_path, """
+@repr(.packed)
+pub struct Packed { pub tag: u8, pub value: u64 }
+@repr(.c, align: 32)
+pub struct Aligned {
+    @repr(align: 16)
+    hidden: u8,
+    @repr(align: 8)
+    pub value: u64,
+}
+""")
+    assert "@repr(.packed)" in decls and "@repr(.c, align: 32)" in decls
+    assert "@repr(align: 16)\n__slot0" in decls
+    assert "@repr(align: 8)\npub value" in decls
+    (tmp_path / "main.kova").write_text(
+        "package app\nimport library\nfn main() -> i64 { return "
+        "builtin.size_of[library.Packed]() - 9 + builtin.align_of[library.Aligned]() - 32 }\n")
+    cli(tmp_path, "run", "main.kova")
