@@ -2331,6 +2331,20 @@ fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out
     }
 }
 
+// An abstract value can carry loans of its own. The temporary loan on
+// the scrutinee protects the binding, but is not part of the value.
+// Moving a binding without Copy proof is diagnosed separately (E0713).
+fn collect_pattern_value_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out: DomainVec[LocalId]) -> void {
+    let roots = DomainVec[LocalId].new()
+    defer roots.destroy()
+    collect_local_direct_owners(hir, bs, lid, roots)
+    let storage = bs.borrowed_pat_roots.index_get(bs.slot(lid))
+    for root in roots {
+        if root != storage || root == BORROW_TEMP_OWNER { push_unique_local_b(out, root) }
+        else { collect_local_direct_owners(hir, bs, root, out) }
+    }
+}
+
 fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                             include_direct_mut_local: bool, follow_wrapper_calls: bool,
                             out: DomainVec[LocalId], depth: i64) -> void {
@@ -2395,6 +2409,10 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         if include_direct_mut_local && hir_type_is_direct_mut_slice_view_depth(hir, e.type_id, 0) {
             push_unique_local_b(out, e.data0)
         }
+        if bs.is_borrowed_pat(e.data0) && hir.pool.type_row(e.type_id).kind == HIR_TY_PARAM {
+            collect_pattern_value_owners(hir, bs, e.data0, out)
+            return
+        }
         collect_local_direct_owners(hir, bs, e.data0, out)
         return
     }
@@ -2403,19 +2421,9 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
             collect_expr_borrow_roots(hir, bs, e.data0, out, false, follow_wrapper_calls, depth + 1)
         }
         let base_e = hir.exprs.index_get(hir_i64(e.data0))
-        // Copying an abstract field out of a borrowed pattern does not
-        // borrow the pattern's storage. Preserve loans carried by the
-        // source value itself, as distinct from the arm's temporary loan.
         if base_e.kind == HIR_EXPR_LOCAL && bs.is_borrowed_pat(base_e.data0) &&
            hir.pool.type_row(e.type_id).kind == HIR_TY_PARAM && !hir.pool.is_unique(e.type_id) {
-            let roots = DomainVec[LocalId].new()
-            defer roots.destroy()
-            collect_local_direct_owners(hir, bs, base_e.data0, roots)
-            let storage = bs.borrowed_pat_roots.index_get(bs.slot(base_e.data0))
-            for root in roots {
-                if root != storage || root == BORROW_TEMP_OWNER { push_unique_local_b(out, root) }
-                else { collect_local_direct_owners(hir, bs, root, out) }
-            }
+            collect_pattern_value_owners(hir, bs, base_e.data0, out)
             return
         }
         if hir.pool.type_row(base_e.type_id).kind == HIR_TY_TUPLE && base_e.kind == HIR_EXPR_LOCAL &&
