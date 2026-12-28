@@ -145,6 +145,14 @@ class Imported(Project):
         self.assertEqual(warm["definition"]["line"], 5)
         self.assertGreater(warm["definition"]["col"], 0)
 
+    def test_imported_function_definitions(self):
+        expected = self.check(cold=True)
+        actual = self.query("probe")["construction_rejections"]
+        self.assertEqual([d["definition"]["location"] for d in actual],
+                         [d["definition"] for d in expected])
+        self.assertEqual([d["definition"]["location"]["line"] for d in actual
+                          if d["reason"] == "missing_field"], [3, 5])
+
     def test_visibility_and_order(self):
         row = self.query("Item")
         self.assertNotIn("hidden", json.dumps(row))
