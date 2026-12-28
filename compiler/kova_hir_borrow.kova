@@ -4391,7 +4391,14 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
                 if access == CALL_EXCLUSIVE {
                     check_place_conflict_with_shared(hir, bs, call_span, nae_id, false, skip_arg_idx, shared, shared_args, steps)
                 } else if access == CALL_TRANSFER {
-                    check_place_conflict_with_shared(hir, bs, call_span, nae_id, true, skip_arg_idx, shared, shared_args, steps)
+                    // Evacuating an indexed value copies it into the destination
+                    // arena. The source slice itself is never transferred.
+                    let relocates_element = (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE &&
+                        hir.pool.sym_text(e.data3) == "$prim.arena_evacuate" && nae.kind == HIR_EXPR_INDEX &&
+                        (nae.flags & (HIR_EFLAG_MOVE | HIR_EFLAG_SUBSLICE)) == 0
+                    if !relocates_element {
+                        check_place_conflict_with_shared(hir, bs, call_span, nae_id, true, skip_arg_idx, shared, shared_args, steps)
+                    }
                 }
                 collect_closure_ids_for_expr_b(hir, bs, nae_id, ncids, 0)
                 scan_sibling_arg_expr(hir, bs, call_span, nae_id, false, true, skip_arg_idx, shared, shared_args, steps, depth + 1)
@@ -4968,6 +4975,15 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
             } else { "value" }
             for loan in loaned {
                 if loaned_places_overlap(hir, bs, loan, sp, steps) {
+                    // Vec rebases an internal scalar subslice after growth.
+                    // Only this receiver/source pair admits aliasing.
+                    if mut_self && a_len == 2 && shared_args.index_get(si) == 1 &&
+                       e.kind == HIR_EXPR_METHOD_CALL && hir_i64(e.data0) < hir.funcs.len() &&
+                       hir_resolved_callee_name(hir, e) == "Vec.extend_from_slice" {
+                        let f = hir.funcs.index_get(hir_i64(e.data0))
+                        if f.owner_type_id != HIR_NONE && hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).pkg_sym) == "std.collections" &&
+                           (hir.generic_providers.get(hir_i64(e.data0)) ?? hir.module.pkg_name) == "std.collections" { continue }
+                    }
                     hir.diags.error("E0944", e.span, "cannot mutably borrow `" + lname + "` while it is borrowed as a place argument in the same call")
                     break
                 }
