@@ -49,3 +49,27 @@ fn probe(obj: Obj, cb: @no_suspend fn() -> bool) -> bool {
     return match obj { x if x.read() && cb() => true, _ => false }
 }
 """)
+
+    def test_mixed_bindings(self):
+        template = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+enum Pair { Both(Item, Item, i64) }
+fn probe(move p: Pair) -> Item {
+    return match p { Pair.Both(move x, y, n) => { let k = n + n; RESULT } }
+}
+"""
+        self.check(template.replace("RESULT", "y"), "E0713")
+        self.check(template.replace("RESULT", "x"))
+
+    def test_borrowed_or(self):
+        self.check("""
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+enum Pair { A(Item), B(Item) }
+fn probe(p: Pair) -> i64 {
+    return match p { Pair.A(move x) | Pair.B(move x) => x.id }
+}
+""", "E0713")
