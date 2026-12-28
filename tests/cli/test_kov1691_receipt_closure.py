@@ -142,6 +142,16 @@ class TestConsumerMatrix(ClosureCase):
         r = p.replay()
         self.assertFalse(any("receipt_digest" in s for s in r["stale_reasons"]))
 
+    def test_missing_dependency(self):
+        p = self.project(API.replace("package api", "package api\nimport predicates.{LIMIT}")
+                         .replace("x >= 0", "x >= LIMIT"),
+                         **{"predicates.kova": "package predicates\npub const LIMIT: i64 = 0\n"})
+        p.baseline()
+        (p.root / "predicates.kova").unlink()
+        r = p.verify("--check-receipt", "proof.json", code=2)
+        self.assertFalse(r["receipt_fresh"])
+        self.assertIn("predicates", r["error"])
+
     def test_selected_target_and_diagnostic(self):
         unused = 'fn unused() { assert_msg(true, "diagnostic") }\n'
         p = self.project(API + unused)

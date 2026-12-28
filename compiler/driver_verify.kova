@@ -620,15 +620,18 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             defer resolved.destroy()
             let same = scan_resolve_same_package_import(spec.path, cur_dir, hdr.pkg_name, include_tests, resolved)
             let ok = same || scan_resolve_import_files_from(spec.path, cur_dir, roots, include_tests, resolved)
-            if ok {
-                let mut ri: i64 = 0
-                while ri < resolved.len() {
-                    let rp = scan_normalize_path(resolved.index_get(ri))
-                    ri += 1
-                    if !visited.contains(rp) {
-                        let _ = visited.insert(rp, true)
-                        queue.push(rp)
-                    }
+            if !ok {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "cannot resolve proof import " + spec.path
+                return report
+            }
+            let mut ri: i64 = 0
+            while ri < resolved.len() {
+                let rp = scan_normalize_path(resolved.index_get(ri))
+                ri += 1
+                if !visited.contains(rp) {
+                    let _ = visited.insert(rp, true)
+                    queue.push(rp)
                 }
             }
         }
@@ -708,18 +711,21 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 defer ures.destroy()
                 let usame = scan_resolve_same_package_import(uspec.path, up_dir, up_pkg, include_tests, ures)
                 let uok = usame || scan_resolve_import_files_from(uspec.path, up_dir, roots, include_tests, ures)
-                if uok {
-                    let mut uri: i64 = 0
-                    while uri < ures.len() {
-                        let urp = scan_normalize_path(ures.index_get(uri))
-                        uri += 1
-                        if let Some(dvec) = pkg_dep_files.get(up_pkg) {
-                            dvec.push(urp)
-                        }
-                        if !visited.contains(urp) {
-                            let _ = visited.insert(urp, true)
-                            queue.push(urp)
-                        }
+                if !uok {
+                    report.exit_code = VERIFY_EXIT_USAGE
+                    report.error_message = "cannot resolve proof dependency " + uspec.path + " from " + up_path
+                    return report
+                }
+                let mut uri: i64 = 0
+                while uri < ures.len() {
+                    let urp = scan_normalize_path(ures.index_get(uri))
+                    uri += 1
+                    if let Some(dvec) = pkg_dep_files.get(up_pkg) {
+                        dvec.push(urp)
+                    }
+                    if !visited.contains(urp) {
+                        let _ = visited.insert(urp, true)
+                        queue.push(urp)
                     }
                 }
             }
@@ -775,20 +781,17 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         if db.pkgs.len() > 0 {
             let mut exec_opts = DagExecOptions.parallel(1)
             exec_opts.emit_artifacts = false
-            if let Ok(dag_rep) = execute_dag_incremental(db, exec_opts) {
-                dag_rep.destroy()
-                let mut hi: i64 = 0
-                while hi < db.pkg_exports.len() {
-                    let pe = db.pkg_exports.index_get(hi)
-                    if pe.has_exports { merged_exports.merge_from(pe.exports) }
-                    hi += 1
-                }
-                hi = 0
-                while hi < db.pkg_hirs.len() {
-                    let he = db.pkg_hirs.index_get(hi)
-                    if he.has_hir { upstream_hirs.push(he.hir) }
-                    hi += 1
-                }
+            let dag_rep = execute_dag_incremental(db, exec_opts) catch {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "cannot compile proof dependencies for " + norm
+                return report
+            }
+            dag_rep.destroy()
+            for pe in db.pkg_exports {
+                if pe.has_exports { merged_exports.merge_from(pe.exports) }
+            }
+            for he in db.pkg_hirs {
+                if he.has_hir { upstream_hirs.push(he.hir) }
             }
         }
         let upstream_streams = DomainVec[SyntaxTokenStream].new()
