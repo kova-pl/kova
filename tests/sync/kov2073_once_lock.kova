@@ -1,0 +1,198 @@
+// Native task and ownership witnesses for std.sync.once_lock (not locks.kova).
+package kov2073_once_lock
+
+import std.sync.once_lock.{OnceLock, OnceInitError}
+import std.sync.arc.{Arc}
+import std.sync.atomic.{SyncAtomicI64}
+import std.task.{TaskMgr, TaskScope, is_canceled}
+import std.time.{Deadline}
+import std.ffi.{out_i64}
+
+extern "C" fn kova_carrier_yield_once()
+
+@unique
+@repr(align: 16)
+struct Probe { generation: i64, drops: *mut i64 }
+
+impl Drop for Probe {
+    fn drop(move self) {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn generation(value: Probe) -> i64 { return value.generation }
+fn fail() -> Result[Probe, i64] { return Err(17) }
+
+fn ownership() {
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    for i in 0..64 {
+        let empty = OnceLock[Probe].new()
+        assert(!empty.is_initialized())
+        empty.drop()
+        assert_eq(unsafe { *p }, i)
+        let failed = OnceLock[Probe].new()
+        assert(failed.try_get_or_init[i64, i64](fail, generation).is_err())
+        assert(failed.with_get(generation).is_none())
+        failed.drop()
+        assert_eq(unsafe { *p }, i)
+        let cell = OnceLock[Probe].new()
+        if let Err(e) = cell.try_get_or_init[i64, i64](fail, generation) {
+            if let OnceInitError.Failed(code) = e { assert_eq(code, 17) } else { assert(false) }
+        } else { assert(false) }
+        assert(cell.with_get(generation).is_none())
+        let seen = cell.try_get_or_init[i64, i64](|| -> Result[Probe, i64] {
+            return Ok(Probe { generation: i, drops: p })
+        }, generation) catch { -1 }
+        assert_eq(seen, i)
+        assert_eq(cell.with_get(generation) ?? -1, i)
+        assert_eq(unsafe { *p }, i)
+        if i % 2 == 0 {
+            cell.drop()
+        } else {
+            let inner = cell.into_inner()
+            if let Some(move owner) = move inner {
+                assert_eq(unsafe { *p }, i)
+                assert_eq(owner.generation, i)
+                owner.drop()
+            } else { assert(false) }
+        }
+        assert_eq(unsafe { *p }, i + 1)
+    }
+}
+
+fn read(n: i64) -> i64 { return n }
+fn unexpected() -> Result[i64, i64] {
+    assert_msg(false, "second initializer")
+    return Ok(-1)
+}
+
+fn reentry() {
+    let cell = OnceLock[i64].new()
+    defer cell.drop()
+    let value = cell.with_or_init(|| {
+        assert(cell.set(3).is_err())
+        if let Err(e) = cell.try_get_or_init[i64, i64](unexpected, read) {
+            if let OnceInitError.Reentrant = e {} else { assert(false) }
+        } else { assert(false) }
+        return 91
+    }, read)
+    assert_eq(value, 91)
+    assert_eq(cell.get_cloned() ?? 0, 91)
+}
+
+struct Payload { left: i64, right: i64 }
+
+fn validate(v: Payload) -> i64 {
+    assert(v.left == 41 || v.left == 42)
+    assert_eq(v.right, v.left * 101)
+    return v.left
+}
+
+fn racing() {
+    let mgr = TaskMgr.isolated(4, 8)
+    defer mgr.destroy()
+    for round in 0..16 {
+        let cell = Arc[OnceLock[Payload]].new(OnceLock[Payload].new())
+        defer cell.drop()
+        let calls = SyncAtomicI64.new(0)
+        defer calls.drop()
+        let scope = TaskScope.new(mgr, Deadline.none())
+        defer scope.destroy()
+        for i in 0..4 {
+            let shared = cell.clone()
+            let count = calls.retain()
+            assert(scope.spawn(move || {
+                defer shared.drop()
+                defer count.drop()
+                let observed = shared.with_ref(|lock| {
+                    if i < 2 {
+                        return lock.with_or_init(|| {
+                            assert(count.fetch_add(1, .Relaxed).is_ok())
+                            let n = i + 41
+                            unsafe { kova_carrier_yield_once() }
+                            return Payload { left: n, right: n * 101 }
+                        }, validate)
+                    }
+                    while true {
+                        if let Some(n) = lock.with_get(validate) { return n }
+                        unsafe { kova_carrier_yield_once() }
+                    }
+                })
+                assert_eq(observed, shared.with_ref(|lock| { return lock.with_get(validate) ?? 0 }))
+            }).is_ok())
+        }
+        assert(scope.join().is_ok())
+        assert_eq(calls.load(.Acquire) catch { 0 }, 1)
+        assert_eq(cell.strong_count(), 1)
+    }
+}
+
+fn unexpected_arc() -> Result[Arc[i64], i64] {
+    assert_msg(false, "waiter took ownership")
+    return Err(1)
+}
+
+fn read_arc(value: Arc[i64]) -> i64 { return value.with_ref(read) }
+
+fn cancel_waiter() {
+    // With one worker the canceller can observe phase 2 only after the
+    // waiter yields in claim. Keep the winner on the calling thread.
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    let mut scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let target = scope.handle()
+    let control = TaskScope.new(mgr, Deadline.none())
+    defer control.destroy()
+    let value = Arc[i64].new(73)
+    defer value.drop()
+    let cell = Arc[OnceLock[Arc[i64]]].new(OnceLock[Arc[i64]].new())
+    let phase = SyncAtomicI64.new(0)
+    defer phase.drop()
+    let shared = cell.clone()
+    let signal = phase.retain()
+    assert(scope.spawn(move || {
+        defer shared.drop()
+        defer signal.drop()
+        while (signal.load(.Acquire) catch { -1 }) == 0 { unsafe { kova_carrier_yield_once() } }
+        let canceled = shared.with_ref(|lock| {
+            assert(lock.with_get(read_arc).is_none())
+            assert(signal.store(2, .Release).is_ok())
+            if let Err(e) = lock.try_get_or_init[i64, i64](unexpected_arc, read_arc) {
+                if let OnceInitError.Canceled = e { return true }
+            }
+            return false
+        })
+        assert(canceled && is_canceled())
+        assert(signal.store(3, .Release).is_ok())
+    }).is_ok())
+    let progress = phase.retain()
+    assert(control.spawn(move || {
+        defer progress.drop()
+        while (progress.load(.Acquire) catch { -1 }) != 2 { unsafe { kova_carrier_yield_once() } }
+        target.cancel()
+    }).is_ok())
+    let observed = cell.with_ref(|lock| {
+        return lock.with_or_init(|| {
+            assert(phase.store(1, .Release).is_ok())
+            while (phase.load(.Acquire) catch { -1 }) != 3 { unsafe { kova_carrier_yield_once() } }
+            return value.clone()
+        }, read_arc)
+    })
+    assert(control.join().is_ok())
+    let _ = scope.join()
+    assert_eq(observed, 73)
+    assert_eq(cell.with_ref(|lock| { return lock.with_get(read_arc) ?? 0 }), 73)
+    assert_eq(value.strong_count(), 2)
+    cell.drop()
+    assert_eq(value.strong_count(), 1)
+}
+
+fn main() -> i64 {
+    ownership()
+    reentry()
+    racing()
+    cancel_waiter()
+    return 0
+}

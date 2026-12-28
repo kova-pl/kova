@@ -1,4 +1,4 @@
-//! A single-assignment cell. Initializers must not reenter the same cell.
+//! Single assignment. Failed attempts leave an empty, retryable cell.
 package std.sync.once_lock
 
 import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_cmpxchg_i64_relaxed_failure}
@@ -7,57 +7,106 @@ import std.meta
 
 extern "C" fn kova_carrier_yield_once() -> void
 
+extern "C" fn keel_carrier_current_owner_id() -> u64
+extern "C" fn keel_task_is_canceled() -> bool
+extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
+extern "C" fn keel_cleanup_remove(node: usize)
+
+pub enum OnceInitError[E] {
+    Failed(E),
+    Reentrant,
+    Canceled,
+}
+
 const UNINIT: i64 = 0
-const INITIALIZING: i64 = 1
+// Negative words encode the initializing task lease. A single CAS installs
+// both phase and identity, including when a carrier is reused or migrated.
+const REENTRANT: i64 = 1
+const CANCELED: i64 = 3
 const INIT: i64 = 2
 
 // Places one atomic state word before an aligned, initially empty payload slot.
 // All operations are package-private; ownership transfers consume the slot and
 // inspect its state word directly so destruction/extraction cannot double-free.
 @unique
-struct OnceSlot[T] {
+struct OnceManager[T] {
     base: i64,
     address: i64,
 }
 
-impl[T] OnceSlot[T] {
-    fn allocate() -> OnceSlot[T] {
+impl[T] OnceManager[T] {
+    fn allocate() -> OnceManager[T] {
         let align = builtin.align_of[T]()
         let base = __alloc_state(8 + align + builtin.size_of[T]())
         assert_msg(base != 0, "std.sync: out of memory")
         atomic_store_i64(builtin.lossy_to[usize](base), UNINIT, .Relaxed)
-        return OnceSlot[T] { base: base, address: (base + 8 + align - 1) & -align }
+        return unsafe { OnceManager[T] { base: base, address: (base + 8 + align - 1) & -align } }
     }
 
-    fn word(self) -> usize { return builtin.lossy_to[usize](self.base) }
+    fn word(self) -> usize { return unsafe { builtin.lossy_to[usize](self.base) } }
 
     fn pointer(self) -> *mut T {
         return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](self.address)) }
     }
 
     fn is_initialized(self) -> bool {
-        return atomic_load_i64(self.word(), .Acquire) == INIT
+        return unsafe { atomic_load_i64(self.word(), .Acquire) } == INIT
     }
 
-    fn write(self, move value: T) {
-        let storage = self.pointer()
+    // Return UNINIT only to the winner. Waiters never register cleanup.
+    fn claim(self, cancellable: bool) -> i64 {
+        let word = unsafe { self.word() }
+        let id = unsafe { keel_carrier_current_owner_id() }
+        assert_msg(id > 0 && id <= 9223372036854775807, "OnceLock: invalid task lease")
+        let lease = -builtin.lossy_to[i64](id)
+        while true {
+            let state = atomic_load_i64(word, .Acquire)
+            if state == INIT { return INIT }
+            if state == lease { return REENTRANT }
+            if cancellable && unsafe { keel_task_is_canceled() } { return CANCELED }
+            if state == UNINIT {
+                if atomic_cmpxchg_i64_relaxed_failure(word, UNINIT, lease, 0, .Acquire) {
+                    return UNINIT
+                }
+            } else {
+                unsafe { kova_carrier_yield_once() }
+            }
+        }
+    }
+
+    // Native isolation can bypass lexical errdefer. Only arm while running
+    // the user's initializer, before any T has been moved into storage.
+    fn arm(self, key: usize) {
+        let rollback: extern "C" fn(usize, i32) = |word: usize, _reason: i32| {
+            atomic_store_i64(word, UNINIT, .Release)
+        }
+        unsafe { keel_cleanup_register_owned(key, rollback, self.word()) }
+    }
+
+    fn rollback(self) {
+        atomic_store_i64(unsafe { self.word() }, UNINIT, .Release)
+    }
+
+    fn publish(self, move value: T) {
+        let storage = unsafe { self.pointer() }
         unsafe { *storage = move value }
+        atomic_store_i64(unsafe { self.word() }, INIT, .Release)
     }
 
     fn read_owned(move self) -> T {
         assert_msg(self.is_initialized(), "OnceLock: read uninitialized slot")
-        atomic_store_i64(self.word(), UNINIT, .Release)
-        defer __free_state(self.base)
-        let storage = self.pointer()
+        atomic_store_i64(unsafe { self.word() }, UNINIT, .Release)
+        defer { unsafe { __free_state(self.base) } }
+        let storage = unsafe { self.pointer() }
         return unsafe { *storage }
     }
 
     fn destroy(move self) {
         let initialized = self.is_initialized()
-        atomic_store_i64(self.word(), UNINIT, .Release)
-        defer __free_state(self.base)
+        atomic_store_i64(unsafe { self.word() }, UNINIT, .Release)
+        defer { unsafe { __free_state(self.base) } }
         if initialized {
-            let storage = self.pointer()
+            let storage = unsafe { self.pointer() }
             unsafe { builtin.drop_in_place[T](*storage) }
         }
     }
@@ -66,16 +115,16 @@ impl[T] OnceSlot[T] {
 @trusted_sync
 @unique
 pub struct OnceLock[T] {
-    slot: OnceSlot[T],
+    slot: OnceManager[T],
 }
 
 impl[T] OnceLock[T] {
     pub fn new() -> OnceLock[T] {
-        return OnceLock[T] { slot: OnceSlot[T].allocate() }
+        return unsafe { OnceLock[T] { slot: OnceManager[T].allocate() } }
     }
 
     pub fn is_initialized(self) -> bool {
-        return self.slot.is_initialized()
+        return unsafe { self.slot.is_initialized() }
     }
 
     /// Runs `f` with a borrow of the initialized payload, or returns `None` if
@@ -84,54 +133,61 @@ impl[T] OnceLock[T] {
     @effects_of(f)
     pub fn with_get[R: BitwiseCopy](self, f: fn(T) -> R) -> Option[R] {
         if !self.is_initialized() { return None }
-        let storage = self.slot.pointer()
+        let storage = unsafe { self.slot.pointer() }
         return Some(unsafe { f(*storage) })
     }
 
-    // Only the winner may write. Losers acquire the published value or
-    // retry if the initializer unwound before publication.
-    fn claim(self) -> bool {
-        let word = self.slot.word()
-        while true {
-            let state = atomic_load_i64(word, .Acquire)
-            if state == INIT { return false }
-            if state == UNINIT {
-                if atomic_cmpxchg_i64_relaxed_failure(word, UNINIT, INITIALIZING, 0, .Acquire) {
-                    return true
-                }
-            } else {
-                unsafe { kova_carrier_yield_once() }
-            }
-        }
-    }
-
-    fn publish(self, move value: T) {
-        self.slot.write(move value)
-        atomic_store_i64(self.slot.word(), INIT, .Release)
-    }
-
+    /// Reentry and already published cells return the value to the caller.
     pub fn set(self, move value: T) -> Result[void, T] {
-        if !self.claim() { return Err(move value) }
-        self.publish(move value)
+        if unsafe { self.slot.claim(false) } != UNINIT { return Err(move value) }
+        unsafe { self.slot.publish(move value) }
         return Ok(void)
     }
 
-    /// Initializes the cell if empty, then runs `f` with a borrow of the payload.
-    /// Requires `R: BitwiseCopy` so payload-derived slices and references cannot escape.
+    /// Non-cancellable wait. Reentry traps before running a second initializer.
     pub fn with_or_init[R: BitwiseCopy](self, init: fn() -> T, f: fn(T) -> R) -> R {
-        if self.claim() {
-            errdefer atomic_store_i64(self.slot.word(), UNINIT, .Release)
-            self.publish(init())
+        let state = unsafe { self.slot.claim(false) }
+        assert_msg(state != REENTRANT, "OnceLock: reentrant initialization")
+        if state == UNINIT {
+            let mut node: [4]u64 = [0; 4]
+            let key = unsafe { builtin.addr(builtin.stack_addr(node)) }
+            unsafe { self.slot.arm(key) }
+            let value = init()
+            unsafe { keel_cleanup_remove(key) }
+            unsafe { self.slot.publish(move value) }
         }
-        let storage = self.slot.pointer()
+        let storage = unsafe { self.slot.pointer() }
         return unsafe { f(*storage) }
+    }
+
+    /// Like with_or_init, with cooperative cancellation before election.
+    /// Published values win over cancellation. Callback errors permit retry,
+    /// and a recursive call fails without disturbing the outer attempt.
+    pub fn try_get_or_init[R: BitwiseCopy, E](self, init: fn() -> Result[T, E], f: fn(T) -> R) -> Result[R, OnceInitError[E]] {
+        let state = unsafe { self.slot.claim(true) }
+        if state == REENTRANT { return Err(OnceInitError.Reentrant) }
+        if state == CANCELED { return Err(OnceInitError.Canceled) }
+        if state == UNINIT {
+            let mut node: [4]u64 = [0; 4]
+            let key = unsafe { builtin.addr(builtin.stack_addr(node)) }
+            unsafe { self.slot.arm(key) }
+            let result = init()
+            unsafe { keel_cleanup_remove(key) }
+            let value = result catch error {
+                unsafe { self.slot.rollback() }
+                return Err(OnceInitError.Failed(error))
+            }
+            unsafe { self.slot.publish(move value) }
+        }
+        let storage = unsafe { self.slot.pointer() }
+        return Ok(unsafe { f(*storage) })
     }
 
     pub fn into_inner(move self) -> Option[T] {
         if self.is_initialized() {
-            return Some(self.slot.read_owned())
+            return Some(unsafe { self.slot.read_owned() })
         }
-        self.slot.destroy()
+        unsafe { self.slot.destroy() }
         return None
     }
 }
@@ -140,14 +196,14 @@ impl[T: Clone] OnceLock[T] {
     /// Returns a cloned copy of the payload if initialized.
     pub fn get_cloned(self) -> Option[T] {
         if !self.is_initialized() { return None }
-        let storage = self.slot.pointer()
+        let storage = unsafe { self.slot.pointer() }
         return Some(clone_payload[T](unsafe { *storage }))
     }
 }
 
 impl[T] Drop for OnceLock[T] {
     fn drop(move self) {
-        self.slot.destroy()
+        unsafe { self.slot.destroy() }
     }
 }
 

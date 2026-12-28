@@ -1214,6 +1214,13 @@ set_tests_properties(kova_kov2072_page_bench_cli PROPERTIES
   ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
   TIMEOUT 180)
 
+add_test(NAME kova_kov2073_once_lock_cli
+  COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2073_once_lock.py "${_keel_public_exe}"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_kov2073_once_lock_cli PROPERTIES
+  ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+  TIMEOUT 180)
+
 add_test(NAME kova_kov2130_manager_cli
   COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2130_manager_authorization.py "${_keel_public_exe}"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1858,6 +1865,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2072_write_buf_cli
         kova_kov2072_page
         kova_kov2072_page_bench_cli
+        kova_kov2073_once_lock
+        kova_kov2073_once_lock_cli
         kova_kov2130_manager_authorization
         kova_kov2130_manager_cli
         kova_manager_resource_flow
