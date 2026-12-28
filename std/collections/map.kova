@@ -190,7 +190,7 @@ fn map_buckets_for_items(target_items: i64) -> Result[i64, CollectionErrorKind] 
         return Err(CollectionErrorKind.IndexOutOfRange)
     }
     let mut buckets = map_min_capacity()
-    let max_buckets = 4611686018427387903
+    let max_buckets = buffer_limit(builtin.size_of[MapSlot](), builtin.align_of[MapSlot]()) / 2
     while buckets - buckets / 4 <= target_items {
         if buckets > max_buckets {
             return Err(CollectionErrorKind.CapacityExceeded)
@@ -412,7 +412,7 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
         let target_items = capacity
-        let needed_buckets = map_buckets_for_items(target_items)?
+        let needed_buckets = self.checked_buckets(target_items)?
         if self.header == 0 {
             if target_items == 0 { return Ok(void) }
             return self.initialize(target_items, needed_buckets)
@@ -426,19 +426,58 @@ impl[K: HashKey, V] HashMap[K, V] {
         if target_items <= entries_cap && has_probe_headroom {
             return Ok(void)
         }
-        if target_items > entries_cap {
-            if unsafe { keel_typed_buf_reserve(state.entries, target_items) } == 0 {
+        let buckets = if needed_buckets > state.capacity { needed_buckets } else { state.capacity }
+        state = self.grow_backings(state, target_items, buckets, !has_probe_headroom, CollectionObserver.disabled())?
+        map_store_header(self.header, state)
+        return Ok(void)
+    }
+
+    @internal
+    pub fn checked_buckets(self, items: i64) -> Result[i64, CollectionErrorKind] {
+        if items > buffer_limit(contiguous_stride[MapEntry[K, V]](), contiguous_align[MapEntry[K, V]]()) {
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        return map_buckets_for_items(items)
+    }
+
+    // Allocate replacement buckets first. The dense reserve is the last
+    // fallible step. Until then no existing bucket or entry has been edited.
+    fn grow_backings(self, mut state: MapHeader, items: i64, buckets: i64, rebuild: bool,
+        observer: CollectionObserver) -> Result[MapHeader, CollectionErrorKind] {
+        let stride = contiguous_stride[MapEntry[K, V]]()
+        let width = builtin.size_of[MapSlot]()
+        if buckets > buffer_limit(width, builtin.align_of[MapSlot]()) ||
+            items > buffer_limit(stride, contiguous_align[MapEntry[K, V]]()) {
+            observer.reject(CollectionResourceOp.CapacityRejected)
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        let replace = buckets > unsafe { keel_typed_buf_cap(state.slots) }
+        if replace && !observer.permits_backing(buckets, width) {
+            observer.reject(CollectionResourceOp.BudgetRejected)
+            return Err(CollectionErrorKind.BudgetExceeded)
+        }
+        let started = observer.begin()
+        let mut slots = state.slots
+        if replace {
+            slots = unsafe { keel_typed_buf_create_owned(width, builtin.align_of[MapSlot](), buckets) }
+            if slots == 0 {
+                observer.reject(CollectionResourceOp.AllocationRejected)
                 return Err(CollectionErrorKind.AllocationFailed)
             }
         }
-        if needed_buckets > state.capacity {
-            state = self.rehash_checked(state, needed_buckets)?
-            map_store_header(self.header, state)
-        } else if !has_probe_headroom {
-            state = self.rebuild_slots(state, state.capacity)
-            map_store_header(self.header, state)
+        reserve_observed_storage(state.entries, items, stride, observer) catch kind {
+            if replace { unsafe { keel_typed_buf_destroy(slots) } }
+            return Err(kind)
         }
-        return Ok(void)
+        if replace {
+            unsafe { keel_typed_buf_destroy(state.slots) }
+            state.slots = slots
+        }
+        if rebuild || buckets > state.capacity {
+            state = self.rebuild_slots(state, buckets)
+            observer.complete(CollectionResourceOp.Rehash, started)
+        }
+        return Ok(state)
     }
 
     fn compact(self, mut state: MapHeader) -> MapHeader {
@@ -555,16 +594,13 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mut bucket = self.probe(state, key, hash)
         let mut dense = map_read_slot(state.slots, bucket)
         if dense >= 0 { return Ok(Some(self.update_entry(state, dense, key, move value))) }
-        state = self.prepare_dense_insert(state)
-        let stride = contiguous_stride[MapEntry[K, V]]()
-        reserve_observed_storage(state.entries, state.length + state.holes + 1, stride, observer) catch kind {
+        let rebuild = dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity)
+        let buckets = if rebuild && state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
+        state = self.grow_backings(state, state.length + 1, buckets, rebuild, observer) catch kind {
             return Err(CapacityRejected[MapEntryView[K, V]] { kind: kind, value: MapEntryView[K, V] { key: key, value: move value } })
         }
-        if dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity) {
-            let capacity = if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
-            state = self.rehash_observed_state(state, capacity, observer) catch kind {
-                return Err(CapacityRejected[MapEntryView[K, V]] { kind: kind, value: MapEntryView[K, V] { key: key, value: move value } })
-            }
+        state = self.prepare_dense_insert(state)
+        if rebuild {
             bucket = self.probe(state, key, hash)
             dense = map_read_slot(state.slots, bucket)
         }
