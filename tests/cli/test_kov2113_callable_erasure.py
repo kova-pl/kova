@@ -24,6 +24,22 @@ fn main() {
 }
 """, ["drop 12", "discarded"])
 
+    def test_reassigned_sync_pair(self):
+        self.trace("""
+fn invoke(cb: fn() -> i64) -> i64 { return cb() }
+fn main() {
+    let first: i64 = 1
+    let mut slot: @no_suspend fn() -> i64 = move || first + 100
+    let x: i64 = 6
+    let y: i64 = 7
+    slot = move || x * y
+    let adapted: fn() -> i64 = slot
+    slot = || 99
+    println(invoke(adapted))
+    println(invoke(|| { yield(); return 8 }))
+}
+""", ["42", "8"])
+
     def test_one_slot_three_targets(self):
         self.trace(PROBE + """
 fn main() {
