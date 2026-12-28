@@ -247,11 +247,6 @@ class Protocol(unittest.TestCase):
             self.verify(lines[:i] + lines[i+1:], limit=True)
 
     def test_running_cancel(self):
-        # The ready channel orders cancellation after entry, and the gate
-        # cannot complete normally. Join must observe the owner's destruction.
-        source = (FIXTURES.parent / "kov2112/cancel.kova").read_text(encoding="utf-8")
-        source = source.replace("let mut job = move f", 'println("start"); let mut job = move f')
-        source = source.replace("let _ = ready.send", 'println("in-flight"); let _ = ready.send')
-        result = invoke(source, "run", "--verify-llvm", "--sanitize=mem")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["start", "in-flight", "cancel", "drop 42", "joined"])
+        self.assertEqual(self.run_trace("running"), [
+            "in-flight", "cancel", "env-destroy 1", "lease-release 1", "slot-release 1", "joined",
+        ])
