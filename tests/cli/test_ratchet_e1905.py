@@ -73,6 +73,16 @@ def run(command, directory, environment, expected=None):
     return result
 
 
+def run_bytes(command, directory, environment, expected=None):
+    result = subprocess.run(
+        [str(part) for part in command], cwd=directory, env=environment,
+        capture_output=True, timeout=120, check=False,
+    )
+    if expected is not None:
+        assert result.returncode == expected, (command, result.returncode, result.stdout, result.stderr)
+    return result
+
+
 def check_todo(compiler, directory, environment):
     tests_dir = directory / "tests"
     tests_dir.mkdir()
@@ -291,8 +301,8 @@ def check_ratchet(compiler, directory, environment, governance_only=False):
 
     git("rm", "--", contract_only.name)
     check(*explicit, expected="@ensures on fn nonnegative")
-    patch = run(("git", "-c", "core.quotePath=true", "diff", "--no-ext-diff", "--binary", base, "--"),
-                directory, environment, expected=0).stdout
+    patch = run_bytes(("git", "-c", "core.quotePath=true", "diff", "--no-ext-diff", "--binary", base, "--"),
+                      directory, environment, expected=0).stdout
     deletion_ack = {
         "ack_id": "approved-deletion",
         "baseline_sha": base,
@@ -300,7 +310,7 @@ def check_ratchet(compiler, directory, environment, governance_only=False):
         "reason": "Reviewed the tracked deletion",
         "scope": contract_only.name,
         "expires_epoch": int(time.time()) + 3600,
-        "diff_sha256": hashlib.sha256(patch.encode()).hexdigest(),
+        "diff_sha256": hashlib.sha256(patch).hexdigest(),
     }
     acks = directory / "acks.json"
     environment["KOVA_CI_GOVERNANCE_ACKS"] = str(acks)
