@@ -215,6 +215,21 @@ fn main() {
                 self.assertLess(lines.index("drop 8"), lines.index("received 7"))
                 self.assertLess(lines.index("received 7"), lines.index("drop 7"))
 
+    def test_spawn_rejection(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                self.trace(TASK_IMPORTS + PROBE + """
+fn main() {
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    scope.cancel()
+    let p = Probe { id: 27 }
+    assert(scope.spawn(move || { entered(p.id); p.drop() }).is_err())
+}
+""", flags, (), (27,))
+
     def test_cancel_after_submission(self):
         for flags in BACKENDS:
             with self.subTest(flags=flags):

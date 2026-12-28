@@ -35,7 +35,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_drop_permit_env, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -790,6 +790,11 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
 
         let cleanups = DomainVec[u32].with_capacity(hir_i64(cl.capture_len))
         defer cleanups.drop()
+        if cl.closure_id == ctx.native_discard_cid {
+            let permit = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start))
+            let arg = pb.emit_val(CBPIR_OP_VAR, 0, permit.type_id, permit.name_sym, 0, 0, cl.span)
+            pb = h2c_drop_permit_env(mut ctx, pb, arg, stmt_insts, cl.span)?
+        }
         let binding = ctx.hir.closure_binding(cl)
         pb = h2c_register_owned_params(mut ctx, pb, hir_i64(binding.remaining_start),
             binding.remaining_len, 0, cl.span, stmt_insts, cleanups)?
@@ -1005,6 +1010,7 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
         trait_type_map: DomainMap[String, u32].with_capacity(hir.traits.len() + 4),
         vtable_by_key: DomainMap[String, u32].with_capacity(hir.impls.len() + 4),
         global_map: DomainVec[u32].with_capacity(hir.globals.len() + 4),
+        native_discard_cid: HIR_NONE,
         closure_body_exprs: DomainMap[i64, u32].with_capacity(hir.closures.len() + 4),
         closure_env_name_override: DomainMap[i64, String].with_capacity(hir.closures.len() + 4),
         closure_fn_name_override: DomainMap[i64, String].with_capacity(hir.closures.len() + 4),
