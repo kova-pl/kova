@@ -94,11 +94,21 @@ class Numeric(unittest.TestCase):
                 self.assertEqual({r["status"] for r in rows if r["function"] == name}, {"proved"}, name)
             bad, = [r for r in rows if r["function"] == "stale_payload"]
             self.assertEqual(bad["status"], "failed")
+            for fn, failure in (("successor", "overflow_add"), ("checked_cast", "narrow"),
+                                ("div_trap", "div_by_zero"), ("after_trap", "narrow"),
+                                ("guarded_narrow", None), ("live_narrow", "narrow"),
+                                ("and_safe", None), ("or_safe", None),
+                                ("and_bad", "narrow"), ("or_bad", "narrow")):
+                goals = [r for r in rows if r["function"] == fn]
+                self.assertTrue(goals, fn)
+                self.assertEqual([r["goal"] for r in goals if r["status"] != "proved"],
+                                 [failure] if failure else [], fn)
             fp, = [r for r in rows if r["function"] == "unsupported_fp"]
             self.assertIn("unsupported", fp["detail"])
             self.assertIn(fp["status"], ("unsupported", "unknown"))
             for goal, ty, good in (("overflow_add", "i8", 126), ("narrow", "i16", 255)):
-                row, = [r for r in rows if r["goal"] == goal]
+                row, = [r for r in rows if r["goal"] == goal and
+                        r["function"] in ("successor", "checked_cast")]
                 self.assertEqual(row["status"], "failed")
                 x, = [int(v["value"]) for v in row["counterexample"] if v["name"] == "x"]
                 if ty == "i8":
