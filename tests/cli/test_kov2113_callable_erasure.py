@@ -13,6 +13,17 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout.splitlines(), expected)
 
+    def test_implicit_discard_after_replacement(self):
+        self.trace(PROBE + """
+fn main() {
+    let mut slot: mut fn() -> i64 = || 0
+    let p = Probe { id: 12 }
+    slot = move || p.id
+    let _ = slot
+    println("discarded")
+}
+""", ["drop 12", "discarded"])
+
     def test_one_slot_three_targets(self):
         self.trace(PROBE + """
 fn main() {
