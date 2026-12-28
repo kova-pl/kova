@@ -1325,9 +1325,25 @@ fn comparison_bootstrap_package(pkg: String) -> bool {
            str_starts_with(pkg, "std.") || str_starts_with(pkg, "rt.")
 }
 
+// A comparison against a nullary variant can only inspect the tag.
+// Restrict nominal tag tests to the two bootstrap enums that use them.
+fn intrinsic_tag_test(hir: TypedHir, ty: TypeId, lhs: ExprId, rhs: ExprId) -> bool {
+    let row = hir.pool.type_row(ty)
+    if row.kind != HIR_TY_OPT && row.kind != HIR_TY_ENUM { return false }
+    let a = hir.exprs.index_get(hir_i64(lhs))
+    let b = hir.exprs.index_get(hir_i64(rhs))
+    if !(a.kind == HIR_EXPR_ENUM_CTOR && a.data2 == 0) && !(b.kind == HIR_EXPR_ENUM_CTOR && b.data2 == 0) {
+        return false
+    }
+    if row.kind == HIR_TY_OPT { return true }
+    let key = hir.pool.canonical_type_key(ty)
+    return (hir.module.pkg_name == "std.cli" && key == "std.cli.CliFieldKind") ||
+           (hir.module.pkg_name == "std.sync.broadcast" && key == "std.sync.broadcast.BroadcastErr")
+}
+
 // A structural comparison is valid only if every leaf has intrinsic
 // semantics. Never infer this from a user enum's layout or Copy status.
-fn intrinsic_equality(hir: TypedHir, ty: TypeId) -> bool {
+pub fn intrinsic_equality(hir: TypedHir, ty: TypeId) -> bool {
     let r = hir.pool.type_row(ty)
     if r.kind == HIR_TY_ENUM && hir_i64(r.def_id) < hir.types.len() {
         let td = hir.types.index_get(hir_i64(r.def_id))
@@ -1900,6 +1916,14 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 "` vs `" + hir.pool.canonical_type_key(rty) + "`")
         } else if is_cmp && !hir.pool.is_error_or_unknown(lty) && !hir.pool.is_error_or_unknown(rty) {
             let kind = hir.pool.type_row(lty).kind
+            // The bootstrap assert_ne helper has no std.cmp dependency.
+            // Its concrete instantiation must prove intrinsic equality.
+            if kind == HIR_TY_PARAM && op == TOK_NE && lty == rty && hir.module.pkg_name == "std.testing" &&
+               hir_i64(st.fn_def_id) < hir.funcs.len() &&
+               hir.pool.sym_text(hir.funcs.index_get(hir_i64(st.fn_def_id)).name_sym) == "assert_ne" {
+                return (hir.alloc_expr(HIR_EXPR_BINARY, HIR_EFLAG_COMPARISON, HIR_TID_BOOL,
+                                       node.span, node.data0, lhs, rhs, 0), st2)
+            }
             // std.derive formats wide integers in a generic helper selected
             // by comptime reflection. Prove its literal comparisons after
             // substitution, when the integer width is known.
@@ -1920,7 +1944,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
                 let intrinsic = if is_ord {
                     hir.pool.is_numeric(lty) || kind == HIR_TY_CHAR || kind == HIR_TY_PTR || kind == HIR_TY_PTR_MUT
-                } else { intrinsic_equality(hir, lty) }
+                } else { intrinsic_equality(hir, lty) || intrinsic_tag_test(hir, lty, lhs, rhs) }
                 if !intrinsic {
                     let required = if is_ord { "PartialOrd.partial_cmp" } else { "PartialEq.eq" }
                     hir.diags.error("E0202", node.span, "comparison requires " + required + " for " + hir.pool.canonical_type_key(lty) + comparison_declaration(hir, lty))

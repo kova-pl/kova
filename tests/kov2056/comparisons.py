@@ -115,6 +115,15 @@ fn main() {{}}
                 invoke("check", error=diagnostic)
         else:
             assert mode == "dispatch"
+            src.write_text("""package main
+import std.cli
+import std.http
+import std.sync.broadcast
+import std.testing.{assert_ne}
+import std.derive
+fn main() { assert_ne(1i64, 2i64) }
+""", encoding="utf8")
+            invoke("check")
             for op in ("==", "!="):
                 src.write_text(f"""package main
 fn same(a: String, b: String) -> bool {{ return a {op} b }}
