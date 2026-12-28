@@ -3,15 +3,18 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
-import z3
-
-from tools.fv_verify.bmc_vc import Binding, BoundedGoal
-
 ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from tools.fv_verify.bmc_vc import Binding, BoundedGoal, run_smt2
+
 ORACLE = ROOT / "tests/cli/fixed-int-semantics"
 
 
@@ -56,20 +59,38 @@ def packed_terms(folder, ty):
     # Each straight-line probe emits a result definition and a negated goal.
     # Pack results together for a single Z3 ground reduction per input pair.
     bindings = dict(x=Binding("p_x_1", ty), y=Binding("p_y_2", ty))
+    width = int(ty[1:])
     terms = []
     for name, _ in probes():
         files = list(folder.glob(f"*__{name}__*.smt2"))
-        goals = [BoundedGoal(p.read_text(), bindings).assertions for p in files]
-        definition, = [g[0] for g in goals if len(g) == 2]
-        assert z3.is_eq(definition) and str(definition.arg(0)).startswith("result_")
-        value = definition.arg(1)
+        goals = [BoundedGoal(p.read_text(), bindings) for p in files]
+        # Stage1 emits one assertion per line. Only extract straight-line SSA
+        # definitions here. The solver evaluates the complete BV expressions.
+        assertions = [re.findall(r"^\(assert (.*)\)$", g.prefix, re.M) for g in goals]
+        definition, = [g[0] for g in assertions if len(g) == 2]
+        value = re.fullmatch(r"\(= result_\d+ (.*)\)", definition).group(1)
         if name in ("add", "sub", "mul", "div", "rem"):
-            failure, = [g[0] for g in goals if len(g) == 1]
-            terms.append(z3.If(failure, 0 * value, z3.BitVecVal(1, value.size())))
-            terms.append(z3.If(failure, 0 * value, value))
+            failure, = [g[0] for g in assertions if len(g) == 1]
+            terms.append(f"(ite {failure} (_ bv0 {width}) (_ bv1 {width}))")
+            terms.append(f"(ite {failure} (_ bv0 {width}) {value})")
         else:
             terms.append(value)
-    return z3.Concat(*terms)
+    sort = f"(_ BitVec {width})"
+    return (f"(define-fun packed ((p_x_1 {sort}) (p_y_2 {sort})) "
+            f"(_ BitVec {width * len(terms)}) (concat {' '.join(terms)}))\n")
+
+
+def evaluate_pairs(packed, domain, width):
+    values = {v: f"(_ bv{v % (1 << width)} {width})" for v in domain}
+    commands = "".join(f"(simplify (packed {x} {y}))\n"
+                       for x, y in itertools.product(values.values(), repeat=2))
+    results = run_smt2(packed + commands)
+    if len(results) != len(values) ** 2:
+        raise AssertionError("incomplete exhaustive batch")
+    for result in results:
+        if not result.startswith("#x"):
+            raise AssertionError(result)
+        yield int(result[2:], 16)
 
 
 class Numeric(unittest.TestCase):
@@ -118,9 +139,7 @@ class Numeric(unittest.TestCase):
                 vc = BoundedGoal(Path(row["smt2_path"]).read_text(), {"x": Binding("p_x_1", ty)})
                 witness = vc.first_violation([{"x": good}, {"x": x}])
                 self.assertEqual(witness["step"], 1)
-                solver = z3.Solver()
-                solver.from_string(witness["smt2"])
-                self.assertEqual(solver.check(), z3.sat)
+                self.assertEqual(run_smt2(witness["smt2"])[0], "sat")
 
     def test_conversion_domains(self):
         for width, sign in itertools.product((8, 16, 32, 64), "iu"):
@@ -147,11 +166,12 @@ pub fn fits(x: {ty}) -> bool {{ return builtin.try_to[{dst}](x).is_some() }}
                 lo = -(1 << (width - 1)) if sign == "i" else 0
                 hi = lo + (1 << width) - 1
                 domain = range(lo, hi + 1) if width == 8 else (lo, hi, -1, 0, 127, 128, 255, 256)
-                for x in domain:
-                    if lo <= x <= hi:
+                states = [{"x": x} for x in domain if lo <= x <= hi]
+                for goal in (guard, tag):
+                    for state, violation in zip(states, goal.check_many(states)):
+                        x = state["x"]
                         valid = 0 <= x <= 255 if dst == "u8" else -128 <= x <= 127
-                        self.assertEqual(guard.check({"x": x}) is None, valid, x)
-                        self.assertEqual(tag.check({"x": x}) is None, valid, x)
+                        self.assertEqual(violation is None, valid, x)
 
     def test_domains(self):
         for width, sign in itertools.product((8, 16, 32, 64), "iu"):
@@ -167,12 +187,13 @@ pub fn fits(x: {ty}) -> bool {{ return builtin.try_to[{dst}](x).is_some() }}
                 lo = -(1 << (width - 1)) if sign == "i" else 0
                 hi = lo + (1 << width) - 1
                 domain = range(lo, hi + 1) if width == 8 else {lo, lo + 1, hi - 1, hi, 0, 1, 2, max(lo, -1)}
-                xs = z3.BitVec("p_x_1", width)
-                ys = z3.BitVec("p_y_2", width)
-                values = {v: z3.BitVecVal(v, width) for v in domain}
-                for x, y in itertools.product(domain, repeat=2):
-                    actual = z3.simplify(z3.substitute(packed, (xs, values[x]), (ys, values[y])))
+                actuals = evaluate_pairs(packed, domain, width)
+                for actual, (x, y) in zip(actuals, itertools.product(domain, repeat=2)):
                     want = 0
                     for part in expected(x, y, width, sign == "i"):
                         want = (want << width) | part
-                    self.assertEqual(actual.as_long(), want, (ty, x, y))
+                    self.assertEqual(actual, want, (ty, x, y))
+
+
+if __name__ == "__main__":
+    unittest.main()

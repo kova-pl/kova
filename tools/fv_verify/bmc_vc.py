@@ -1,13 +1,29 @@
 """Instantiate stage1 --emit-smt2 goals at states supplied by a bounded explorer.
 
-Requires z3-solver. The compiler owns all expression and path semantics. An
+Uses z3-solver when installed, otherwise the z3 executable. The compiler owns all expression and path semantics. An
 unsatisfiable query excludes a violation only at the supplied state, for this
 one goal. Callers must check every goal, including well-definedness.
 """
 from dataclasses import dataclass
 import re
 
-import z3
+import subprocess
+
+try:
+    import z3
+except ModuleNotFoundError as exc:
+    if exc.name != "z3":
+        raise
+    z3 = None
+
+
+def run_smt2(script):
+    """Evaluate SMT-LIB via the CLI, failing closed on solver errors."""
+    proc = subprocess.run(["z3", "-in", "-smt2"], input=script, capture_output=True,
+                          text=True, timeout=25)
+    if proc.returncode or "(error " in proc.stdout:
+        raise RuntimeError((proc.stderr or proc.stdout)[:1000])
+    return proc.stdout.splitlines()
 
 
 @dataclass(frozen=True)
@@ -17,14 +33,14 @@ class Binding:
 
     def equality(self, value):
         if self.ty == "bool" and type(value) is bool:
-            return z3.Bool(self.symbol) == value
+            return f"(= {self.symbol} {str(value).lower()})"
         if not re.fullmatch(r"[iu](8|16|32|64)", self.ty):
             raise ValueError(f"unsupported binding: {self.ty}")
         width = int(self.ty[1:])
         low = -(1 << (width - 1)) if self.ty.startswith("i") else 0
         if type(value) is not int or not low <= value < low + (1 << width):
             raise ValueError(f"{value!r} outside {self.ty}")
-        return z3.BitVec(self.symbol, width) == value
+        return f"(= {self.symbol} (_ bv{value % (1 << width)} {width}))"
 
 
 class BoundedGoal:
@@ -46,12 +62,13 @@ class BoundedGoal:
         if len(metadata) != len(params) or set(metadata) != expected:
             raise ValueError("parameter type or signedness mismatch")
         for b in bindings.values():
-            sample = b.equality(False if b.ty == "bool" else 0)
-            if sample.arg(0).sort().sexpr() != params[b.symbol]:
+            b.equality(False if b.ty == "bool" else 0)
+            sort = "Bool" if b.ty == "bool" else f"(_ BitVec {b.ty[1:]})"
+            if sort != params[b.symbol]:
                 raise ValueError(f"width mismatch for {b.symbol}")
-        self.assertions = tuple(z3.parse_smt2_string(script))
-        if not self.assertions:
-            raise ValueError("empty VC")
+        self.prefix, _, tail = script.partition("(check-sat)")
+        if tail.strip() or "(assert " not in self.prefix:
+            raise ValueError("expected a single nonempty VC")
 
     def first_violation(self, states):
         """Consume an existing bounded trace in order, without scheduling it."""
@@ -63,13 +80,25 @@ class BoundedGoal:
 
     def check(self, state):
         """Return a standalone SMT-LIB replay for a violation, else None."""
-        solver = z3.SolverFor("QF_BV")
-        solver.add(*self.assertions)
-        for key, binding in self.bindings.items():
-            solver.add(binding.equality(state[key]))
-        status = solver.check()
-        if status == z3.unknown:
-            raise RuntimeError(solver.reason_unknown())
-        if status == z3.sat:
-            return solver.to_smt2() + "(get-model)\n"
-        return None
+        return self.check_many([state])[0]
+
+    def check_many(self, states):
+        """Reuse the same VC for a batch of independent states."""
+        constraints = ["".join(f"(assert {b.equality(state[k])})\n"
+                               for k, b in self.bindings.items()) for state in states]
+        if z3 is None:
+            statuses = run_smt2(self.prefix + "".join(
+                f"(push 1)\n{c}(check-sat)\n(pop 1)\n" for c in constraints))
+        else:
+            solver = z3.SolverFor("QF_BV")
+            solver.from_string(self.prefix)
+            statuses = []
+            for c in constraints:
+                solver.push()
+                solver.from_string(c)
+                statuses.append(str(solver.check()))
+                solver.pop()
+        if len(statuses) != len(constraints) or any(s not in ("sat", "unsat") for s in statuses):
+            raise RuntimeError(f"inconclusive solver response: {statuses[:5]}")
+        return [self.prefix + c + "(check-sat)\n(get-model)\n" if status == "sat" else None
+                for c, status in zip(constraints, statuses)]
