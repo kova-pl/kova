@@ -331,8 +331,22 @@ pub const CV_TASK_ESCAPE: i64 = 16
 pub const CV_RETURN_DERIVED: i64 = 17
 pub const CV_BATCH_START: i64 = 18
 pub const CV_BATCH_END: i64 = 19
+pub const CV_RESET: i64 = 20
+pub const CV_CLOSE: i64 = 21
+
+// A pin proves storage lifetime only. A lease at the read must also cover
+// the active generation and the complete projected byte interval.
+pub struct HirCursorLease {
+    pub backing_live: bool,
+    pub cursor_id: i64,
+    pub row_generation: i64,
+    pub accessible_lo: i64,
+    pub accessible_hi: i64,
+    pub valid: bool,
+}
 
 pub struct HirCursorEvent {
+    pub lease: Option[HirCursorLease] = None,
     pub action: i64 = 0,
     pub cursor_id: i64 = -1,
     pub view_id: i64 = -1,
@@ -406,8 +420,8 @@ fn cv_fail(mut res: HirCursorResult, code: i64, diag: String, idx: i64,
     return res
 }
 
-fn cv_view_is_live(views: DomainVec[CursorViewState], cursors: DomainVec[CursorSlotState],
-                   vidx: i64) -> (bool, i64, i64, String) {
+fn cv_check_source_read(views: DomainVec[CursorViewState], cursors: DomainVec[CursorSlotState],
+                   vidx: i64, ev: HirCursorEvent, idx: i64) -> (bool, i64, i64, String) {
     let v = views.index_get(vidx)
     if v.is_snapshot { return (true, BV_OK, -1, "") }
     if v.ended {
@@ -422,6 +436,14 @@ fn cv_view_is_live(views: DomainVec[CursorViewState], cursors: DomainVec[CursorS
     if c.closed || c.generation != v.generation {
         return (false, BV_ERR_ROW_STALE_AFTER_ADVANCE, c.last_invalidation_event,
             "cannot use stale row view after cursor advance/overwrite/reset/close")
+    }
+    if let Some(lease) = ev.lease {
+        if !lease.backing_live || !lease.valid || lease.cursor_id != c.cursor_id ||
+           lease.row_generation != v.generation || lease.accessible_lo < 0 ||
+           lease.accessible_lo > v.range_lo || lease.accessible_hi < v.range_hi {
+            return (false, BV_ERR_ROW_STALE_AFTER_ADVANCE, idx,
+                "cursor lease does not cover this row generation and byte range")
+        }
     }
     return (true, BV_OK, -1, "")
 }
@@ -449,7 +471,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
         if act == CV_ENTER_SCAN_CB || act == CV_EXIT_SCAN_CB ||
             act == CV_BATCH_START || act == CV_BATCH_END ||
             act == CV_ADVANCE_NEXT || act == CV_ADVANCE_ERR_OVERWRITE ||
-            act == CV_RESET_OR_CLOSE || act == CV_REENTRANT_MUTATE {
+            act == CV_RESET || act == CV_CLOSE || act == CV_RESET_OR_CLOSE || act == CV_REENTRANT_MUTATE {
             let cidx = find_cursor_slot(cursors, ev.cursor_id)
             if cidx < 0 {
                 return cv_fail(res, BV_ERR_INVALID_INPUT, "KFCT0007", idx, -1, -1, -1,
@@ -515,7 +537,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
             }
             c.generation += 1
             c.last_invalidation_event = idx
-            if act == CV_RESET_OR_CLOSE { c.closed = true }
+            if act == CV_CLOSE || act == CV_RESET_OR_CLOSE { c.closed = true }
             let _c = cursors.set(cidx, c)
             continue
         }
@@ -554,7 +576,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 return cv_fail(res, BV_ERR_INVALID_INPUT, "KFCT0007", idx, -1, -1, -1,
                     "invalid parent view or duplicate derived view id")
             }
-            let (live, err_code, inv_ev, msg) = cv_view_is_live(views, cursors, pidx)
+            let (live, err_code, inv_ev, msg) = cv_check_source_read(views, cursors, pidx, ev, idx)
             let parent = views.index_get(pidx)
             if !live {
                 return cv_fail(res, err_code, "E0712", idx, parent.created_event, inv_ev, idx, msg)
@@ -617,7 +639,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 return cv_fail(res, BV_ERR_INVALID_INPUT, "KFCT0007", idx, -1, -1, -1,
                     "unknown source view for copy/snapshot")
             }
-            let (live, err_code, inv_ev, msg) = cv_view_is_live(views, cursors, pidx)
+            let (live, err_code, inv_ev, msg) = cv_check_source_read(views, cursors, pidx, ev, idx)
             let parent = views.index_get(pidx)
             if !live {
                 return cv_fail(res, err_code, "E0712", idx, parent.created_event, inv_ev, idx, msg)
@@ -661,7 +683,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 // transferred to tasks, or returned past the callback/cursor window!
                 continue
             }
-            let (live, err_code, inv_ev, msg) = cv_view_is_live(views, cursors, vidx)
+            let (live, err_code, inv_ev, msg) = cv_check_source_read(views, cursors, vidx, ev, idx)
             if !live {
                 return cv_fail(res, err_code, "E0712", idx, v.created_event, inv_ev, idx, msg)
             }
@@ -870,7 +892,8 @@ pub fn bv_verify_cross_pkg_derived_view(facts: BmetaSemanticFacts, identity: Sta
             "cross-package external view forward requires external carrier or borrow role"), HirViewDescriptor {})
     }
     let summary_inv = summary.return_invalidation_mask ?? { 0 }
-    if summary_inv <= 0 {
+    let required = arg_view.invalidation_mask & FACT_INV_ON_CURSOR_ADVANCE
+    if summary_inv <= 0 || (summary_inv & required) != required {
         return (bv_err_result(BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, "KFCT0007",
             "cross-package borrowed projection lacks invalidation mask"), HirViewDescriptor {})
     }

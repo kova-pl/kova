@@ -608,23 +608,35 @@ pub fn hir_type_contains_scoped_fn(hir: TypedHir, tid: TypeId, depth: i64) -> bo
 }
 
 pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
+    return contains_storage_kind(hir, false, tid, depth)
+}
+
+pub fn hir_type_contains_callback(hir: TypedHir, tid: TypeId) -> bool {
+    return contains_storage_kind(hir, true, tid, 0)
+}
+
+// Deep or recursive storage may retain borrows or callbacks. Actual owners still
+// come from the stored expression, never from the type alone.
+fn contains_storage_kind(hir: TypedHir, callbacks: bool, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE { return false }
+    if depth > 4 { return true }
     let r = hir.pool.type_row(tid)
+    if callbacks && hir.pool.is_callable(tid) { return true }
     if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF {
-        return true
+        return !callbacks || contains_storage_kind(hir, true, r.first, depth + 1)
     }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
        r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
-        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1)
+        return contains_storage_kind(hir, callbacks, r.first, depth + 1)
     }
     if r.kind == HIR_TY_RES {
-        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1) ||
-               hir_type_contains_borrowed_slice(hir, r.second, depth + 1)
+        return contains_storage_kind(hir, callbacks, r.first, depth + 1) ||
+               contains_storage_kind(hir, callbacks, r.second, depth + 1)
     }
     if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
         let mut ti: i64 = 0
         while ti < hir_i64(r.extra_len) {
-            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
+            if contains_storage_kind(hir, callbacks, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
                 return true
             }
             ti += 1
@@ -634,7 +646,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
     if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
         let mut gi: i64 = 0
         while gi < hir_i64(r.extra_len) {
-            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
+            if contains_storage_kind(hir, callbacks, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
                 return true
             }
             gi += 1
@@ -647,7 +659,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
                 while fi < hir_i64(td.field_len) {
                     let fidx = hir_i64(td.field_start) + fi
                     if fidx >= hir.fields.len() { break }
-                    if hir_type_contains_borrowed_slice(hir, hir.fields.index_get(fidx).type_id, depth + 1) {
+                    if contains_storage_kind(hir, callbacks, hir.fields.index_get(fidx).type_id, depth + 1) {
                         return true
                     }
                     fi += 1
@@ -662,7 +674,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
                     while pi < hir_i64(vd.payload_len) {
                         let pidx = hir_i64(vd.payload_start) + pi
                         if pidx >= hir.extra_u32.len() { break }
-                        if hir_type_contains_borrowed_slice(hir, hir.extra_u32.index_get(pidx), depth + 1) {
+                        if contains_storage_kind(hir, callbacks, hir.extra_u32.index_get(pidx), depth + 1) {
                             return true
                         }
                         pi += 1

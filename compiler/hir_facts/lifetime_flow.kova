@@ -8,6 +8,12 @@ import stage1.hir_facts.function_snapshot.{HirSourceBlock}
 pub struct HirLifetimeEvent {
     // Zero overlaps the whole root. Otherwise this is the first field symbol plus one.
     pub projection: i64 = 0,
+    // A zero field covers the entire owner. Only two statically distinct
+    // immediate fields of the same local prove disjoint storage.
+    pub owner_field: i64 = 0,
+    pub field_root: i64 = -1,
+    pub line: u32 = 0,
+    pub col: u16 = 0,
     pub binding: i64 = -1,
     pub defines: bool = false,
     pub reads: bool = false,
@@ -368,9 +374,15 @@ pub struct HirLoan {
     pub owner: i64,
     pub holder: i64,
     pub issued: i64,
+    // Zero means this holder itself created the loan (entry is synthetic).
+    pub origin: i64 = 0,
+    // A representative creation site cannot prove field disjointness.
+    pub merged_origin: bool = false,
 }
 
 pub struct HirLifetimeResult {
+    pub created: i64 = -1,
+    pub issued: i64 = -1,
     pub complete: bool = false,
     pub checked: i64 = 0,
     pub conflict: i64 = -1,
@@ -445,6 +457,8 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
         if loan.owner < 0 || loan.holder < 0 || loan.owner == loan.holder ||
             loan.issued < 0 || loan.issued >= n { return incomplete }
         let event = events.index_get(loan.issued)
+        if loan.origin < 0 || loan.origin > loan.issued { return incomplete }
+        let origin = if loan.origin > 0 { events.index_get(loan.origin) } else { event }
         if !event.defines || event.binding != loan.holder { return incomplete }
         if !reachable.index_get(loan.issued) { continue }
         checked += 1
@@ -490,9 +504,16 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
             cursor += 1
             if i == loan.issued { continue }
             let access = events.index_get(i)
-            if access.binding == loan.owner && access.invalidates &&
-                (loan.projection == 0 || access.projection == 0 || loan.projection == access.projection) {
-                return HirLifetimeResult { checked: checked, conflict: i, witness: witness.index_get(i) }
+            let disjoint_projection = loan.projection > 0 && access.projection > 0 &&
+                loan.projection != access.projection
+            let disjoint_field = !loan.merged_origin && origin.field_root == loan.owner && origin.owner_field > 0 &&
+                access.owner_field > 0 && access.owner_field != origin.owner_field
+            if access.binding == loan.owner && access.invalidates && !disjoint_projection && !disjoint_field {
+                return HirLifetimeResult {
+                    checked: checked, issued: loan.issued,
+                    created: if loan.origin > 0 { loan.origin } else { loan.issued },
+                    conflict: i, witness: witness.index_get(i),
+                }
             }
             let mut edge = head.index_get(i)
             while edge >= 0 {
