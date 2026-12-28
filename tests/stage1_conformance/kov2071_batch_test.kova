@@ -3,6 +3,7 @@ package kov2071_batch_test
 import std.collections.{Vec}
 import std.par
 import std.par.{ParExecutor}
+import std.time.{now_mono_ns}
 import std.ffi.{out_i64}
 
 @unique
@@ -10,7 +11,7 @@ struct Item { id: i64, log: *mut i64 }
 
 impl Drop for Item {
     fn drop(move self) -> void {
-        unsafe { *self.log = *self.log * 10 + self.id }
+        unsafe { *self.log = (*self.log).wrapping_mul(10).wrapping_add(self.id) }
     }
 }
 
@@ -57,9 +58,30 @@ fn batch(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64) -> bool {
     let (left, right) = par.join[Vec[Option[Item]], Vec[Option[Item]]](
         || { partition(0, mid, stop, p) }, || { partition(mid, n, stop, p) })
     if !complete(left) || !complete(right) { return false }
+    dst.try_reserve(builtin.to[usize](n)) catch { return false }
     transfer(mut dst, move left)
     transfer(mut dst, move right)
     return true
+}
+
+// Same warmed pool, same pre-reserved destination. Time construction only.
+// On success each occupied tag proves one None write and one Some write.
+// Each nonempty partition reserves once and never exceeds its capacity.
+fn measure(n: i64, p: *mut i64) {
+    let mut direct = Vec[Item].with_capacity(n)
+    let mut staged = Vec[Item].with_capacity(n)
+    let start = now_mono_ns()
+    for i in 0..n { direct.push(Item { id: i + 1, log: p }) }
+    let middle = now_mono_ns()
+    assert(batch(mut staged, n, -1, p))
+    let end = now_mono_ns()
+    assert_eq(direct.len(), n)
+    assert_eq(staged.len(), n)
+    for i in 0..n { assert_eq(direct.as_slice()[i].id, staged.as_slice()[i].id) }
+    println(direct.len())
+    println(middle - start)
+    println(staged.len())
+    println(end - middle)
 }
 
 fn exercise() -> i64 {
@@ -91,6 +113,7 @@ fn exercise() -> i64 {
     for i in 0..6 { assert_eq(dst.as_slice()[i].id, i + 1) }
     dst.clear()
     assert_eq(unsafe { *p }, 654321)
+    measure(16384, p)
     return 0
 }
 
