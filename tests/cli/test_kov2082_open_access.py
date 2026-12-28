@@ -1,0 +1,146 @@
+"""KOV-2082 access checks at source package boundaries."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+SEED = """package seed
+@open pub enum State { Ready }
+@closed pub enum Color { Red, Blue }
+@open pub struct Point { pub x: i64 = 0 }
+@closed pub struct Fixed { pub x: i64 }
+@closed pub struct Hidden { pub x: i64, y: i64 }
+pub fn make() -> Point { return Point { x: 1 } }
+"""
+
+
+class OpenAccess(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        (self.work / "seed.kova").write_text(SEED)
+
+    def check(self, source, diagnostic=None, detail=None):
+        (self.work / "main.kova").write_text(source)
+        result = subprocess.run(
+            [os.environ["KOVA_BIN"], "check", "main.kova"], cwd=self.work,
+            env=dict(os.environ, KOVA_NO_CACHE="1"), text=True, timeout=90,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        if diagnostic is None:
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("W0105", result.stdout)
+        else:
+            self.assertGreater(result.returncode, 0, result.stdout)
+            self.assertIn(diagnostic, result.stdout)
+            if detail:
+                self.assertIn(detail, result.stdout)
+
+    def test_same_package_sibling(self):
+        self.check("""package seed
+fn read(s: State) -> i64 {
+    let p = Point {}
+    let Point { x } = Point { x: 1, ..p }
+    let Hidden { y, .. } = Hidden { x: x, y: 2 }
+    return match s { State.Ready => y, }
+}
+""")
+
+    def test_unconditional_coverage(self):
+        prefix = """package app
+import seed.{State}
+type Local = State
+fn read(s: Local, flag: bool) -> i64 {
+    return match s { Local.Ready => 1,
+"""
+        for arm in ("", "_ if flag => 2,", "other if flag => 2,"):
+            with self.subTest(arm=arm):
+                self.check(prefix + arm + "\n} }", "E0846", "missing witness")
+        for arm in ("_ => 2,", "other => 2,"):
+            with self.subTest(arm=arm):
+                self.check(prefix + arm + "\n} }")
+
+    def test_nested_domains(self):
+        for ty, arms, fallback in (
+            ("Option[State]", "Some(State.Ready) => 1, None => 2,", "Some(_)"),
+            ("(State, Color)", "(State.Ready, _) => 1,", "(_, _)"),
+        ):
+            with self.subTest(ty=ty):
+                prefix = ("package app\nimport seed.{State, Color}\n"
+                          f"fn read(s: {ty}) -> i64 {{ return match s {{ {arms}")
+                self.check(prefix + " } }", "E0846")
+                self.check(prefix + fallback + " => 0, } }")
+
+    def test_reexport_and_local_alias(self):
+        (self.work / "relay.kova").write_text("""package relay
+import seed as src
+pub type Event = src.State
+pub type Record = src.Point
+""")
+        prefix = """package app
+import relay.{Event, Record}
+type Local = Record
+"""
+        self.check(prefix + """fn read(s: Event, p: Local) -> i64 {
+    let Local { x, .. } = p
+    return match s { Event.Ready => x, _ => 0, }
+}""")
+        self.check(prefix + "fn f(s: Event) -> i64 { return match s { Event.Ready => 1, } }",
+                   "E0846")
+        self.check(prefix + "fn f() -> Local { return Local { x: 1 } }",
+                   "E0212", "outside package `seed`")
+        self.check(prefix + "fn f(p: Record) { let Record { x } = p }", "E0841", "`..`")
+
+    def test_generic_definitions_and_clients(self):
+        (self.work / "generic.kova").write_text("""package generic
+@open pub enum Remote[T] { Item(T) }
+@open pub struct Boxed[T] { pub value: T }
+pub fn wrap[T](v: T) -> Boxed[T] { return Boxed[T] { value: v } }
+pub fn read[T](e: Remote[T]) -> i64 { return match e { Remote.Item(_) => 1, } }
+""")
+        prefix = "package app\nimport generic.{Remote, Boxed, wrap, read}\n"
+        self.check(prefix + """fn f(e: Remote[i64]) -> i64 {
+    let Boxed { value, .. } = wrap[i64](1)
+    return match e { Remote.Item(_) => read[i64](e), _ => value, }
+}""")
+        self.check(prefix + "fn f(e: Remote[i64]) -> i64 { return match e { Remote.Item(_) => 1, } }",
+                   "E0846")
+        self.check(prefix + "fn f() { let _ = Boxed[i64] { value: 1 } }", "E0212", "@open")
+        self.check(prefix + "fn f(p: Boxed[i64]) { let Boxed { value } = p }", "E0841", "`..`")
+
+    def test_factory_updates_and_field_defaults(self):
+        prefix = "package app\nimport seed.{Point, make}\n"
+        self.check(prefix + "fn f() -> i64 { let Point { x, .. } = make(); return x }")
+        for literal in ("Point { x: 1 }", "Point {}", "Point { x: 1, ..p }", "Point { ..p }"):
+            with self.subTest(literal=literal):
+                self.check(prefix + f"fn f(p: Point) -> Point {{ return {literal} }}",
+                           "E0212", "public constructor")
+        self.check(prefix + "struct Holder { point: Point = Point {} }", "E0212", "@open")
+        self.check(prefix + "fn f(p: Point) { let Point { x } = p }", "E0841", "`..`")
+
+    def test_derived_default(self):
+        (self.work / "derived.kova").write_text("""package derived
+import std.derive.{Default}
+@open @derive(Default) pub struct Auto { pub x: i64 = 1 }
+pub fn make_auto() -> Auto { return Auto.default() }
+""")
+        prefix = "package app\nimport derived.{Auto, make_auto}\n"
+        self.check(prefix + "fn f() -> Auto { return make_auto() }")
+        self.check(prefix + "fn f() -> Auto { return Auto.default() }", "E0201", "default")
+        self.check(prefix + "import std.derive.{derive_default}\n"
+                   "fn f() -> Auto { return derive_default[Auto]() }", "E0212", "@open")
+
+    def test_closed_and_private_fields(self):
+        prefix = "package app\nimport seed.{Color, Fixed, Hidden}\n"
+        self.check(prefix + """fn f(c: Color, p: Hidden) -> i64 {
+    let Hidden { x, .. } = p
+    let Fixed { x: value } = Fixed { x: x }
+    return match c { Color.Red => value, Color.Blue => 2, _ => 0, }
+}""")
+        self.check(prefix + "fn f(p: Hidden) { let Hidden { y, .. } = p }", "E0212", "private")
+        self.check(prefix + "fn f() { let _ = Hidden { x: 1, y: 2 } }", "E0212", "private")
+        self.check(prefix + "fn f() { let _ = Fixed {} }", "E0202", "missing field")
