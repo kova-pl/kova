@@ -233,7 +233,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
         axioms_src = axioms_path.read_text(encoding="utf-8")
         manifest_txt = manifest_path.read_text(encoding="utf-8")
         impl_axioms = re.findall(r"pub fn (axiom_[a-z0-9_]+)\s*\(", axioms_src)
-        self.assertEqual(len(impl_axioms), 18, f"Expected 18 axiom_* fns in axioms.kova, got {impl_axioms}")
+        self.assertEqual(len(impl_axioms), 24, f"Expected 24 axiom_* fns in axioms.kova, got {impl_axioms}")
         for sym in impl_axioms:
             self.assertIn(sym, manifest_txt, f"Manifest missing implemented axiom `{sym}`")
         for ghost_ty in ("GhostSet", "GhostMap", "PointsToBytes", "FrozenPerm", "ArenaToken", "InArena", "UniquePerm", "MutexGhost"):
@@ -280,7 +280,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 tcb = payload["tcb"]
                 self.assertEqual(tcb["kernel_version"], "rfc0023-16-axiom-v1")
                 self.assertEqual(tcb["rfc_axiom_count"], 16)
-                self.assertEqual(tcb["implemented_axiom_symbols"], 18)
+                self.assertEqual(tcb["implemented_axiom_symbols"], 24)
                 self.assertTrue(tcb["unused_axioms_excluded"])
                 used_by_sym = {u["symbol"]: u for u in tcb["used_axioms"]}
                 self.assertEqual(

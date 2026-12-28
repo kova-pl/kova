@@ -1,0 +1,170 @@
+//! KOV-1867: G1 Scalar, Bounds, Uninit & Option/Result Unwrap Verification Corpus.
+//!
+//! Positive functions (`safe_*`) MUST verify (`exit 0`, all goals PROVED).
+//! Negative functions (`bug_*`) MUST be disproved (`exit 10`, concrete counterexample).
+//! Uncovered functions (`uncovered_*`) MUST explicitly report `unsupported`/`unknown`
+//! (`NOT_CHECKED`) and NEVER false-prove.
+package g1_scalar_bounds_unwrap
+
+const I64_MIN_VAL: i64 = -9223372036854775807 - 1
+const I64_MAX_VAL: i64 = 9223372036854775807
+
+// ── Positive Corpus (ALL PROVED) ──────────────────────────────────────────────
+
+@requires(a >= -1000000 && a <= 1000000 && b >= -1000000 && b <= 1000000)
+@ensures(res => res == a + b && res >= -2000000 && res <= 2000000)
+pub fn safe_i64_bounds_add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+@requires(x > I64_MIN_VAL)
+@ensures(res => res >= 0)
+pub fn safe_i64_abs_bounds(x: i64) -> i64 {
+    if x < 0 {
+        return -x
+    }
+    return x
+}
+
+@requires(d != 0 && !(a == I64_MIN_VAL && d == -1))
+@ensures(res => res == a / d)
+pub fn safe_i64_div(a: i64, d: i64) -> i64 {
+    return a / d
+}
+
+@requires(d != 0 && !(a == I64_MIN_VAL && d == -1))
+@ensures(res => res == a % d)
+pub fn safe_i64_rem(a: i64, d: i64) -> i64 {
+    return a % d
+}
+
+@requires(idx >= 0 && idx < xs.len())
+@ensures(res => res == xs[idx])
+pub fn safe_slice_read(xs: []i64, idx: i64) -> i64 {
+    return xs[idx]
+}
+
+@requires(xs.len() > 0 && idx >= 0 && idx < xs.len())
+@ensures(res => res == val)
+pub fn safe_slice_write_and_read(mut xs: []mut i64, idx: i64, val: i64) -> i64 {
+    xs[idx] = val
+    return xs[idx]
+}
+
+@ensures(res => res == x)
+pub fn safe_maybe_uninit_write_then_read(x: i64) -> i64 {
+    let mut slot = builtin.uninit[MaybeUninit[i64]]()
+    let _p = slot.write(x)
+    return unsafe { slot.assume_init() }
+}
+
+@requires(opt.is_some())
+@ensures(res => Some(res) == opt)
+pub fn safe_option_unwrap(opt: Option[i64]) -> i64 {
+    return opt ?? { trap(); return 0 }
+}
+
+@requires(r.is_ok())
+@ensures(res => Ok(res) == r)
+pub fn safe_result_unwrap(r: Result[i64, i64]) -> i64 {
+    return r catch { trap(); return 0 }
+}
+
+// ── Negative Corpus (ALL DISPROVED WITH CONCRETE COUNTEREXAMPLES) ─────────────
+
+// Missing `!(a == I64_MIN && d == -1)` guard: signed MIN / -1 overflows!
+@requires(d != 0)
+@ensures(res => res == res)
+pub fn bug_i64_min_div_neg_one(a: i64, d: i64) -> i64 {
+    return a / d
+}
+
+// Missing `!(a == I64_MIN && d == -1)` guard: signed MIN % -1 overflows!
+@requires(d != 0)
+@ensures(res => res == res)
+pub fn bug_i64_min_rem_neg_one(a: i64, d: i64) -> i64 {
+    return a % d
+}
+
+// Signed i64::MAX addition overflow.
+@requires(a >= 0 && b >= 1)
+@ensures(res => res > a)
+pub fn bug_i64_max_add_overflow(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+// Signed negation overflow at i64::MIN.
+@ensures(res => res == res)
+pub fn bug_i64_min_neg_overflow(x: i64) -> i64 {
+    return -x
+}
+
+// Division by zero.
+@ensures(res => res == res)
+pub fn bug_div_by_zero(a: i64, b: i64) -> i64 {
+    return a / b
+}
+
+// Remainder by zero.
+@ensures(res => res == res)
+pub fn bug_mod_by_zero(a: i64, b: i64) -> i64 {
+    return a % b
+}
+
+// Negative slice index (`idx < xs.len()` forgets `idx >= 0`).
+@requires(idx < xs.len())
+@ensures(res => res == res)
+pub fn bug_slice_neg_index(xs: []i64, idx: i64) -> i64 {
+    return xs[idx]
+}
+
+// End-of-slice off-by-one OOB (`idx <= xs.len()` allows `idx == xs.len()`).
+@requires(idx >= 0 && idx <= xs.len())
+@ensures(res => res == res)
+pub fn bug_slice_end_oob(xs: []i64, idx: i64) -> i64 {
+    return xs[idx]
+}
+
+// Direct uninitialized read via MaybeUninit.assume_init.
+@ensures(res => res == res)
+pub fn bug_uninit_read_direct() -> i64 {
+    let slot = builtin.uninit[MaybeUninit[i64]]()
+    return unsafe { slot.assume_init() }
+}
+
+// Conditional uninitialized read when `flag == false`.
+@ensures(res => res == res)
+pub fn bug_uninit_read_conditional(flag: bool, x: i64) -> i64 {
+    let mut slot = builtin.uninit[MaybeUninit[i64]]()
+    if flag {
+        let _p = slot.write(x)
+    }
+    return unsafe { slot.assume_init() }
+}
+
+// Invalid Option unwrap on None.
+@ensures(res => res == res)
+pub fn bug_option_invalid_unwrap(opt: Option[i64]) -> i64 {
+    return opt ?? { trap(); return 0 }
+}
+
+// Invalid Result unwrap on Err.
+@ensures(res => res == res)
+pub fn bug_result_invalid_unwrap(r: Result[i64, i64]) -> i64 {
+    return r catch { trap(); return 0 }
+}
+
+// ── Explicit Uncovered / Unsupported Constructs (`NOT_CHECKED`) ───────────────
+
+@ensures(res => res == res)
+pub fn uncovered_raw_ptr_uninit_escape(x: i64) -> i64 {
+    let mut slot = builtin.uninit[MaybeUninit[i64]]()
+    let _p = slot.as_mut_ptr()
+    let _w = slot.write(x)
+    return unsafe { slot.assume_init() }
+}
+
+@ensures(res => res == res)
+pub fn uncovered_float_arithmetic(a: f64, b: f64) -> f64 {
+    return a + b
+}

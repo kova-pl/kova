@@ -1,0 +1,160 @@
+//! KOV-1872: GhostSet, GhostMap, Bounded Quantifiers, Anti-Hijack & Capability Boundary Corpus.
+//!
+//! Covers:
+//! - GhostSet insert / remove / empty / is_empty / union / diff / subset / disjoint.
+//! - GhostMap insert / overwrite / remove / empty / is_empty / get / get_or / extensionality.
+//! - Bounded range quantifiers over GhostSet, GhostMap, and slices (positive + negative).
+//! - Explicit `NOT_CHECKED` / `unsupported` when backend capability is missing.
+package ghost_containers_quantifiers
+
+import std.contracts.axioms.{
+    GhostMap, GhostSet,
+    axiom_exists_map_range_eq, axiom_exists_set_range,
+    axiom_forall_map_range_eq, axiom_forall_map_range_ge, axiom_forall_set_range,
+    axiom_forall_unbounded_not_checked,
+}
+
+// ── 1. GhostSet & GhostMap Positive Laws (ALL PROVED) ─────────────────────────
+
+@requires(k1 != k2)
+@ensures(
+    GhostSet[u64].empty().is_empty() &&
+    !GhostSet[u64].empty().insert(k1).is_empty() &&
+    GhostSet[u64].empty().insert(k1).remove(k1).is_empty() &&
+    GhostSet[u64].empty().insert(k1).insert(k1) == GhostSet[u64].empty().insert(k1) &&
+    GhostSet[u64].empty().insert(k1).insert(k2).remove(k1).contains(k2) &&
+    !GhostSet[u64].empty().insert(k1).insert(k2).remove(k1).contains(k1)
+)
+pub fn ghost_set_empty_insert_remove_proved(k1: u64, k2: u64) -> void {
+    @ghost let mut s = GhostSet[u64].empty()
+    ghost {
+        assert(s.is_empty())
+        s = s.insert(k1)
+        assert(!s.is_empty())
+        assert(s.contains(k1))
+        s = s.insert(k2)
+        s = s.remove(k1)
+        assert(!s.contains(k1) && s.contains(k2))
+        s = s.remove(k2)
+        assert(s.is_empty())
+    }
+}
+
+@ghost
+@requires(k1 != k2 && m == GhostMap[u64, u64].empty(0))
+@ensures(
+    GhostMap[u64, u64].empty(0).is_empty() &&
+    !GhostMap[u64, u64].empty(0).insert(k1, v1).is_empty() &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).insert(k1, v2).get(k1) == v2 &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).insert(k2, v2).insert(k1, v3).get(k2) == v2 &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).remove(k1).is_empty() &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).remove(k1).get_or(k1, 77) == 77
+)
+pub fn ghost_map_insert_overwrite_remove_proved(m: GhostMap[u64, u64], k1: u64, k2: u64, v1: u64, v2: u64, v3: u64) -> void {
+    @ghost let mut cur = m
+    ghost {
+        assert(cur.is_empty())
+        cur = cur.insert(k1, v1)
+        assert(cur.contains_key(k1) && cur.get(k1) == v1)
+        // Overwrite k1 with v2 while keeping k2 distinct
+        cur = cur.insert(k2, v2)
+        cur = cur.insert(k1, v3)
+        assert(cur.get(k1) == v3 && cur.get(k2) == v2)
+        cur = cur.remove(k1)
+        assert(!cur.contains_key(k1) && cur.get(k1) == 0)
+        cur = cur.remove(k2)
+        assert(cur.is_empty())
+        assert(cur == GhostMap[u64, u64].empty(0))
+    }
+}
+
+// ── 2. Bounded Range Quantifiers (Positive: PROVED) ───────────────────────────
+
+@ensures(res => res == 4)
+pub fn quantifier_set_range_proved() -> u64 {
+    @ghost let s = GhostSet[u64].empty().insert(0).insert(1).insert(2).insert(3)
+    ghost {
+        assert(axiom_forall_set_range(s, 0, 4))
+        assert(axiom_exists_set_range(s, 0, 4))
+        assert(!axiom_exists_set_range(GhostSet[u64].empty(), 0, 4))
+        // Empty range [5, 5) is vacuously true for forall and false for exists
+        assert(axiom_forall_set_range(GhostSet[u64].empty(), 5, 5))
+        assert(!axiom_exists_set_range(s, 5, 5))
+    }
+    return 4
+}
+
+@ensures(res => res == 3)
+pub fn quantifier_map_range_proved() -> u64 {
+    @ghost let m = GhostMap[u64, u64].empty(0).insert(0, 10).insert(1, 20).insert(2, 30)
+    @ghost let m_eq = GhostMap[u64, u64].empty(0).insert(0, 5).insert(1, 5).insert(2, 5)
+    ghost {
+        assert(axiom_forall_map_range_ge(m, 0, 3, 10))
+        assert(axiom_exists_map_range_eq(m, 0, 3, 20))
+        assert(axiom_forall_map_range_eq(m_eq, 0, 3, 5))
+    }
+    return 3
+}
+
+@ghost
+@requires(lo < hi && axiom_forall_set_range(s, lo, hi) && idx >= lo && idx < hi)
+@ensures(res => res)
+pub fn quantifier_symbolic_range_proved(s: GhostSet[u64], lo: u64, hi: u64, idx: u64) -> bool {
+    return s.contains(idx) && axiom_exists_set_range(s, lo, hi)
+}
+
+// ── 3. Negative Bounded Quantifier & Overwrite Bugs (DISPROVED) ───────────────
+
+// Missing element 2 in [0, 4): forall MUST be disproved!
+@ensures(res => res == 1)
+pub fn bug_quantifier_set_missing_elem() -> i64 {
+    @ghost let s = GhostSet[u64].empty().insert(0).insert(1).insert(3)
+    ghost {
+        assert(axiom_forall_set_range(s, 0, 4))
+    }
+    return 1
+}
+
+// Overwriting key 1 with 5 breaks `>= 10` over [0, 3): MUST be disproved!
+@ensures(res => res == 1)
+pub fn bug_quantifier_map_overwrite_breaks_ge() -> i64 {
+    @ghost let m = GhostMap[u64, u64].empty(0).insert(0, 10).insert(1, 20).insert(2, 30).insert(1, 5)
+    ghost {
+        assert(axiom_forall_map_range_ge(m, 0, 3, 10))
+    }
+    return 1
+}
+
+// Deleting key 1 breaks `contains_key(1)` and `get(1) == 20`!
+@ensures(res => res == 1)
+pub fn bug_ghost_map_remove_clears_key() -> i64 {
+    @ghost let m = GhostMap[u64, u64].empty(0).insert(1, 20).remove(1)
+    ghost {
+        assert(m.contains_key(1))
+    }
+    return 1
+}
+
+// ── 4. Explicit `NOT_CHECKED` When Backend Capability Is Missing ──────────────
+
+@ensures(res => res == 1)
+pub fn not_checked_unbounded_quantifier(flag: bool) -> i64 {
+    ghost {
+        assert(axiom_forall_unbounded_not_checked(flag))
+    }
+    return 1
+}
+
+@ghost
+@ensures(res => res == 1)
+pub fn not_checked_ghost_set_string(s: GhostSet[String]) -> i64 {
+    let _ = s
+    return 1
+}
+
+@ghost
+@ensures(res => res == 1)
+pub fn not_checked_ghost_map_string(m: GhostMap[String, i64]) -> i64 {
+    let _ = m
+    return 1
+}
