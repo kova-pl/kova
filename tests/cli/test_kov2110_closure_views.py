@@ -121,6 +121,23 @@ struct D { c: C, count: i64 }
 }""", "E0712", "return closure", "from `d`")
         self.check(wrappers + "fn good(d: D) -> fn() -> i64 { return move || d.count }")
 
+    def test_inline_callback_across_suspend(self):
+        header = HEADER + """extern "C" fn keel_coro_yield()
+fn apply(cb: fn() -> i64, n: i64) -> i64 { return cb() + n }
+fn read_box(b: dyn Read, n: i64) -> i64 { return b.read() + n }
+"""
+        for call in (
+            "apply(move || row.bytes.len(),",
+            "read_box(Box { cb: move || row.bytes.len() },",
+            "let f = apply; f(move || row.bytes.len(),",
+        ):
+            with self.subTest(call=call):
+                self.check(header + "fn bad(row: RowView) { " + call +
+                           " unsafe { keel_coro_yield(); 1 }) }", "E0912", "suspension point")
+        self.check(header + """fn good(n: i64) {
+    apply(move || n, unsafe { keel_coro_yield(); 1 })
+}""")
+
     def test_local_derived_return(self):
         self.check(HEADER + "fn bad() -> fn() -> i64 {\n" + LOCAL +
                    "let part = row.bytes[0..1]\nreturn move || part.len()\n}",
