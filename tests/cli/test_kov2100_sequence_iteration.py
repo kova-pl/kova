@@ -68,6 +68,14 @@ class SequenceIteration(unittest.TestCase):
                         "E0713", "borrowed")
 
     def test_loans(self):
+        # A second pull on the same receiver lacks the proof supplied by
+        # split_at_mut in the two-cursor positive client.
+        self.reject("""fn bad(v: []mut i64) {
+    let mut cursor = iter_mut[i64](v)
+    let Some(first) = cursor.next() else { return }
+    let Some(second) = cursor.next() else { return }
+    first[0] += second[0]
+}""", "E0712", "while its slice is borrowed")
         for constructor, projection in (("iter", "as_slice"), ("iter_mut", "as_mut_slice")):
             for change in ("v.push(1)", "let _ = v.remove(0)", "v.reserve(10)", "v.clear()",
                            "v.reverse()", "let _ = into_iter[i64](move v)"):
