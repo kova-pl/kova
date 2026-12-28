@@ -121,6 +121,22 @@ fn bad() -> Result[TextView, TextSliceError] {{
 fn main() {{}}
 """, "E0712")
 
+    def test_inline_field_does_not_borrow_sibling(self):
+        source = """
+struct T {
+    s: String,
+    other: []u8,
+}
+fn bad(other: []u8) -> Result[TextView, TextSliceError] {
+    let t = T { s: "abc", other: other }
+    return t.s.slice(0..2)
+}
+fn main() {}
+"""
+        self.compile_case(source, "E0712")
+        self.compile_case(source.replace("Result[TextView, TextSliceError]", "[]u8")
+                          .replace("t.s.slice(0..2)", "t.other"))
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),
