@@ -286,7 +286,7 @@ fn main() -> i64 {{
 }}
 """, encoding="utf-8")
                     result = self.run_kova(work, "check", entry, status=1)
-                    self.assertIn("E0223", result.stdout + result.stderr)
+                    self.assertIn("E0201", result.stdout + result.stderr)
 
     def test_arith_llvm_intrinsics_and_no_nsw_nuw_for_wrapping(self):
         source = r'''

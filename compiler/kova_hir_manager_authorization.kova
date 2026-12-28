@@ -55,7 +55,7 @@ pub fn manager_entry(link: String, owner: String, trait_slot: bool) -> u32 {
 }
 
 pub fn manager_authorize(op: u32, evidence: ManagerEvidence) -> u32 {
-    if op >= STORAGE_CREATE && op <= STORAGE_SLOT_ADDRESS {
+    if op >= STORAGE_CREATE && op <= STORAGE_DMA_CONSTRUCT {
         if !evidence.verified { return MANAGER_UNVERIFIED }
         if op != evidence.entry { return MANAGER_WRONG_OPERATION }
         if evidence.owner != "" && evidence.owner_package != evidence.defining_package { return MANAGER_OUT_OF_SCOPE }
@@ -106,6 +106,18 @@ pub const STORAGE_LOAD_SLOTS: u32 = 20
 pub const STORAGE_TYPED_POINTER: u32 = 21
 pub const STORAGE_SLOT_CAST: u32 = 22
 pub const STORAGE_SLOT_ADDRESS: u32 = 23
+pub const STORAGE_CURSOR_INIT: u32 = 24
+pub const STORAGE_CURSOR_FIELD: u32 = 25
+pub const STORAGE_CURSOR_CONSTRUCT: u32 = 26
+pub const STORAGE_READ_FIELD: u32 = 27
+pub const STORAGE_READ_CONSTRUCT: u32 = 28
+pub const STORAGE_PREFIX_FIELD: u32 = 29
+pub const STORAGE_PREFIX_CONSTRUCT: u32 = 30
+pub const STORAGE_PINNED_FILL: u32 = 31
+pub const STORAGE_CURSOR_VIEW: u32 = 32
+pub const STORAGE_CURSOR_VIEW_MUT: u32 = 33
+pub const STORAGE_DMA_FIELD: u32 = 34
+pub const STORAGE_DMA_CONSTRUCT: u32 = 35
 
 fn storage_admitted(op: u32, pkg: String, owner: String, name: String) -> bool {
     if pkg == "std.mem.maybe_uninit" && owner == "" {
@@ -127,7 +139,35 @@ fn storage_admitted(op: u32, pkg: String, owner: String, name: String) -> bool {
         return owner == "" && name == "empty_slots" && op == STORAGE_LOAD_SLOTS
     }
     if pkg == "std.io" {
-        if owner == "WriteBuf" && name == "uninit" { return op == STORAGE_SLICE_PTR || op == STORAGE_SLOT_ADDRESS }
+        if owner == "ArenaDmaBuffer" {
+            if op == STORAGE_DMA_CONSTRUCT { return name == "allocate" }
+            return op == STORAGE_DMA_FIELD && (name == "address" || name == "len" || name == "drop")
+        }
+        if owner == "PinnedRead" {
+            if op == STORAGE_PINNED_FILL { return name == "start" }
+            if op == STORAGE_READ_CONSTRUCT { return name == "start" || name == "complete" }
+            if op == STORAGE_PREFIX_CONSTRUCT { return name == "complete" }
+            return op == STORAGE_READ_FIELD && (name == "operation_id" || name == "cancel" || name == "complete")
+        }
+        if owner == "PinnedBytes" { return (op == STORAGE_PREFIX_FIELD || op == STORAGE_CURSOR_VIEW) && name == "filled" }
+        if owner == "WriteBuf" {
+            if op == STORAGE_CURSOR_VIEW { return name == "filled" || name == "initialized" }
+            if op == STORAGE_CURSOR_VIEW_MUT { return name == "filled_mut" || name == "unfilled_mut" }
+            if op == STORAGE_CURSOR_CONSTRUCT { return name == "uninit" || name == "new" || name == "fill_pinned" }
+            if op == STORAGE_CURSOR_FIELD {
+                return name == "scratch" || name == "capacity" || name == "len" || name == "filled_len" ||
+                    name == "initialized_len" || name == "remaining" || name == "filled" || name == "filled_mut" ||
+                    name == "initialized" || name == "clear" || name == "unfilled_mut" ||
+                    name == "unfilled_ptr" || name == "advance" || name == "set_init"
+            }
+            if name == "uninit" { return op == STORAGE_SLICE_PTR || op == STORAGE_SLOT_ADDRESS }
+            if name == "advance" { return op == STORAGE_CURSOR_INIT }
+            if name == "read_from" { return op == STORAGE_CURSOR_ADVANCE }
+            if name == "append" || name == "put_byte" || name == "fill_pinned" {
+                return op == STORAGE_CURSOR_PTR || op == STORAGE_CURSOR_ADVANCE
+            }
+            return false
+        }
         return owner == "" && (name == "write_buffer" || name == "io_buffered_drain") && op == STORAGE_BYTES_PTR
     }
     if pkg == "std.bytes" && owner == "Bytes" {

@@ -145,6 +145,9 @@ def main():
             rc, items = check(compiler, path)
             errors = [d["code"] for d in items if d["severity"] == "error"]
             expected = [] if name in ALLOWED else ["E0223"]
+            if name in {"reexport", "ptr", "publish"}:
+                # Private cursor methods are absent from imported method tables.
+                expected = ["E0201"]
             if name in BORROW:
                 expected = ["E0712"]
             if name in {"commit", "handle", "spare"}:

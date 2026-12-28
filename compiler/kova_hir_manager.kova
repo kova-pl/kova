@@ -218,7 +218,7 @@ fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
     if f.is_method {
         if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return empty_manager_evidence() }
         let im = hir.impls.index_get(hir_i64(f.impl_id))
-        if im.is_imported || im.trait_sym != HIR_NONE || im.def_id != f.impl_id ||
+        if im.is_imported || im.def_id != f.impl_id ||
            im.target_type_id != f.owner_type_id { return empty_manager_evidence() }
         let mut member = false
         for i in 0..hir_i64(im.method_len) {
@@ -230,6 +230,12 @@ fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
         owner = hir.pool.sym_text(row.name_sym)
         owner_pkg = hir.pool.sym_text(row.pkg_sym)
         if owner == "" { return empty_manager_evidence() }
+        // Only the built-in destructor may unpack the pin for release.
+        let dma_drop = op == STORAGE_DMA_FIELD && owner == "ArenaDmaBuffer" && name == "drop"
+        if dma_drop {
+            if hir.pool.sym_text(im.trait_sym) != "Drop" ||
+               (hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != HIR_NONE { return empty_manager_evidence() }
+        } else if im.trait_sym != HIR_NONE { return empty_manager_evidence() }
         key = owner + "." + name
     } else if f.impl_id != HIR_NONE || f.owner_type_id != HIR_NONE { return empty_manager_evidence() }
     return ManagerEvidence {
@@ -298,6 +304,11 @@ fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
     if f.owner_type_id == HIR_NONE {
         let pkg = if f.is_imported { hir.generic_providers.get(hir_i64(f.def_id)) ?? "" } else { hir.module.pkg_name }
         if pkg == "std.mem.maybe_uninit" { return STORAGE_RAW_ADAPTER }
+        if pkg == "std.io" {
+            let name = hir.pool.sym_text(f.name_sym)
+            if name == "write_buf_slice" { return STORAGE_CURSOR_VIEW }
+            if name == "write_buf_slice_mut" { return STORAGE_CURSOR_VIEW_MUT }
+        }
         return 0
     }
     let row = hir.pool.type_row(f.owner_type_id)
@@ -312,8 +323,10 @@ fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
         // set_len calls initialize_to before publishing the new length.
     }
     if pkg == "std.io" && owner == "WriteBuf" {
+        if name == "fill_pinned" { return STORAGE_PINNED_FILL }
         if name == "unfilled_ptr" { return STORAGE_CURSOR_PTR }
-        if name == "set_init" || name == "advance" || name == "advance_written" || name == "set_len" {
+        if name == "set_init" { return STORAGE_CURSOR_INIT }
+        if name == "advance" || name == "advance_written" || name == "set_len" {
             return STORAGE_CURSOR_ADVANCE
         }
     }
@@ -324,4 +337,21 @@ pub fn check_storage_call(hir: TypedHir, arena: AstArena, caller: DefId, local_u
                           span: AstSpan, fid: DefId, escapes: bool) -> void {
     let op = storage_target(hir, hir.funcs.index_get(hir_i64(fid)))
     if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, escapes) }
+}
+
+// Private fields are package-visible. Guard projections and literals too,
+// so a sibling cannot bypass the operation checks by editing a watermark.
+pub fn check_io_representation(hir: TypedHir, arena: AstArena, caller: DefId, span: AstSpan,
+                           td: HirTypeDef, construct: bool, closure: bool) -> void {
+    if hir.pool.sym_text(td.pkg_sym) != "std.io" { return }
+    let owner = hir.pool.sym_text(td.name_sym)
+    let mut op: u32 = 0
+    if owner == "WriteBuf" { op = if construct { STORAGE_CURSOR_CONSTRUCT } else { STORAGE_CURSOR_FIELD } }
+    if owner == "PinnedRead" { op = if construct { STORAGE_READ_CONSTRUCT } else { STORAGE_READ_FIELD } }
+    if owner == "ArenaDmaBuffer" { op = if construct { STORAGE_DMA_CONSTRUCT } else { STORAGE_DMA_FIELD } }
+    if owner == "PinnedBytes" { op = if construct { STORAGE_PREFIX_CONSTRUCT } else { STORAGE_PREFIX_FIELD } }
+    if op == 0 { return }
+    // A projection is not itself an unsafe call. Only the defining body
+    // may access the representation, never a nested closure.
+    require_storage(hir, arena, caller, !closure, span, op, false)
 }
