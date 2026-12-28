@@ -105,6 +105,18 @@ class ManifestTest(unittest.TestCase):
                          {'Vec', 'Slice', 'Map', 'Set'})
         self.assertEqual({entry['stage'] for entry in entries if 'stage' in entry}, {'collection', 'adapter', 'terminal'})
 
+    def test_associative_traversal(self):
+        routes = {(e['target'], e['ownership']): e for e in self.data['entries']
+                  if e['intent'] == 'traverse'}
+        for target, mode, method in (
+            ('Map', 'borrow', 'entry_at'), ('Map', 'borrow_mut', 'value_at_mut'),
+            ('Set', 'borrow', 'member_at'), ('Map', 'move', 'drain'), ('Set', 'move', 'drain'),
+        ):
+            route = routes[target, mode]
+            self.assertEqual(route['primary'], f'std.collections.Hash{target}.{method}')
+            if mode == 'move':
+                self.assertIn('std.iter.generic.into_iter', route['experts'])
+
     def test_fixtures(self):
         for fixture in json.loads(FIXTURES.read_text(encoding='utf-8')):
             with self.subTest(case=fixture['case']):
