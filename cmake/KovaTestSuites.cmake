@@ -1733,6 +1733,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2077_match_evolution
         kova_kov2079_kov2080_pattern_matching
         kova_kov2080_pattern_coverage_unit_tests
+        kova_kov2081_match_ownership
+        kova_kov2081_match_cancel
+        kova_kov2081_match_cleanup
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
