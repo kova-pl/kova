@@ -28,8 +28,11 @@ fn submit(move job: once fn(), run: i64) {
     job()
 }
 
+fn read(p: Probe) -> i64 { return p.id }
+
 fn transferred(id: i64, run: i64) {
     let p = Probe { id: id }
+    assert(read(p) == id)
     let job: once fn() = move || { entered(p.id); p.drop() }
     submit(move job, run)
 }
