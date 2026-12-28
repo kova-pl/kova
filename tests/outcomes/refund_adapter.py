@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -18,7 +19,7 @@ MODEL = Path(__file__).resolve().parents[2] / "examples/order_refund"
 class CommitUnknown:
     transaction_id: str
     original: str
-    reconciliation: CommitError | None = None
+    reconciliation: CommitError | str | None = None
 
 
 def decode(item):
@@ -162,21 +163,27 @@ class Refunds:
         if item["kind"] != "Refunded":
             return Err("InvalidInput")
         key = item["key"]
-        saved = self.pending.execute("SELECT body, cause FROM pending WHERE key=?", (key,)).fetchone()
-        if saved:
-            if json.loads(saved[0]) != item:
-                return Err("KeyConflict")
-            cause = saved[1]
-        else:
+        cause = "CommitTimeout"
+        try:
+            saved = self.pending.execute("SELECT body, cause FROM pending WHERE key=?", (key,)).fetchone()
+            if saved:
+                cause = saved[1]
+                if json.loads(saved[0]) != item:
+                    return Err("KeyConflict")
+        except (ValueError, sqlite3.Error) as exc:
+            return Err(CommitUnknown(key, cause, type(exc).__name__))
+        if not saved:
             # Journal before send so even a client restart cannot authorize a second payout.
-            cause = "CommitTimeout"
             self.pending.execute("INSERT INTO pending VALUES (?,?,?)", (key, json.dumps(item), cause))
             result = self.service.call("write", key, fault, item)
             if result != Err(CommitError.UNKNOWN):
                 self.pending.execute("DELETE FROM pending WHERE key=?", (key,))
                 return Ok(self.service.decision) if isinstance(result, Ok) else Err(self.service.decision)
-        read = self.service.call("read", key, read_fault, item)
-        if isinstance(read, Err):
-            return Err(CommitUnknown(key, cause, read.error))
-        self.pending.execute("DELETE FROM pending WHERE key=?", (key,))
+        try:
+            read = self.service.call("read", key, read_fault, item)
+            if isinstance(read, Err):
+                return Err(CommitUnknown(key, cause, read.error))
+            self.pending.execute("DELETE FROM pending WHERE key=?", (key,))
+        except (ValueError, sqlite3.Error, OSError, socket.timeout) as exc:
+            return Err(CommitUnknown(key, cause, type(exc).__name__))
         return Ok("Reconciled")

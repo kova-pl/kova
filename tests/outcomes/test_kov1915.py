@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from unittest.mock import patch
 
 from refund_adapter import CommitUnknown, Domain, Err, Ledger, Ok, Refunds
 
@@ -25,7 +26,7 @@ def outcome(result):
     error = result.error
     if isinstance(error, CommitUnknown):
         return dict(remote="CommitUnknown", transaction_id=error.transaction_id,
-                    original=error.original, reconciliation=error.reconciliation.value)
+                    original=error.original, reconciliation=getattr(error.reconciliation, "value", error.reconciliation))
     return error
 
 
@@ -76,6 +77,36 @@ class Loopback(unittest.TestCase):
         self.assertNotIn("tx-a", service.traces)
         self.assertEqual(service.events(), [INPUTS["pay"]])
         self.assertEqual(service.audit(), 0)
+
+    def pending_client(self):
+        client = self.new_client()
+        result = client.submit(INPUTS["a"], "lose_reply", "disconnect")
+        self.assertIsInstance(result.error, CommitUnknown)
+        return client
+
+    def assert_pending(self, client, failure):
+        before = list(client.pending.execute("SELECT * FROM pending"))
+        self.assertEqual(client.submit(INPUTS["a"]),
+                         Err(CommitUnknown("tx-a", "CommitTimeout", failure)))
+        self.assertEqual(list(client.pending.execute("SELECT * FROM pending")), before)
+        self.assertEqual(client.service.requests.count(["write", "tx-a"]), 1)
+
+    def test_reconciliation_failures_keep_journal(self):
+        client = self.pending_client()
+        db = client.service.db
+        with db:
+            db.execute("UPDATE events SET body = '{' WHERE version = 2")
+        self.assert_pending(client, "JSONDecodeError")
+        db.close()
+        self.assert_pending(client, "ProgrammingError")
+        with patch.object(client.service, "call", side_effect=ConnectionResetError):
+            self.assert_pending(client, "ConnectionResetError")
+
+    def test_failed_journal_cleanup_keeps_pending(self):
+        client = self.pending_client()
+        client.pending.execute("""CREATE TRIGGER keep_pending BEFORE DELETE ON pending
+                                  BEGIN SELECT RAISE(ABORT, 'busy'); END""")
+        self.assert_pending(client, "IntegrityError")
 
     def test_schedules(self):
         for case in PACK["cases"]:
