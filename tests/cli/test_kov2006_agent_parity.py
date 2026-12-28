@@ -26,7 +26,7 @@ TASKS = {
                  ("filter", "FilterIter.next", "map", "MapIter.next"), 8,
                  64 * sum(3 * i for i in range(1, 7) if i % 2 == 0)),
     "parallel": (("std.par", "ord_par"), ("with_deterministic", "join"), 4,
-                 sum(i + 2 + i * 3 for i in range(64))),
+                 sum((i + 2) * 5 + i * 3 for i in range(64))),
 }
 
 # Both calls must produce a transferable worker, independently of the
