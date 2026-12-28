@@ -67,8 +67,9 @@ class Pack3Harness:
         args: Sequence[str | os.PathLike[str]],
         *,
         timeout: float = 30,
+        check: bool = True,
     ) -> dict[str, Any]:
-        result = self.run(args, timeout=timeout)
+        result = self.run(args, timeout=timeout, check=check)
         output = result.stdout.strip()
         if not output:
             raise AssertionError(f"expected JSON on stdout from {self.kova} {' '.join(map(str, args))}")
