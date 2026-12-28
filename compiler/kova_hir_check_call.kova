@@ -2107,8 +2107,14 @@ fn bind_slot_mode(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
     let place = arg.kind == HIR_EXPR_LOCAL || arg.kind == HIR_EXPR_FIELD ||
         arg.kind == HIR_EXPR_GLOBAL || arg.kind == HIR_EXPR_INDEX ||
         (arg.kind == HIR_EXPR_UNARY && hir_i64(arg.data0) == TOK_STAR)
-    if (arg.flags & HIR_EFLAG_MOVE) != 0 || !place || !receiver_expr_is_mutable(hir, st, ae) ||
-       (!explicit_mut && !implicit) {
+    let writable_place = place && receiver_expr_is_mutable(hir, st, ae)
+    // Trusted std helpers also take mutable local copies of immutable
+    // headers and scalar temporaries. These cannot loan the caller's place.
+    if !explicit_mut && !writable_place && (arg.flags & HIR_EFLAG_MOVE) == 0 &&
+       hir_is_trusted_std_pkg(hir.module.pkg_name) && hir_is_proven_copy_in_fn(hir, st.fn_def_id, arg.type_id) {
+        return false
+    }
+    if (arg.flags & HIR_EFLAG_MOVE) != 0 || !writable_place || (!explicit_mut && !implicit) {
         hir.diags.error("E0203", arg.span, "argument " + hir_fmt_i64(ai + 1) +
             " requires a mutable place; pass `mut` with a writable binding")
         return false
@@ -2127,7 +2133,7 @@ fn record_mut_loan(hir: TypedHir, st: FnCheckState, ae: ExprId, explicit_mut: bo
 fn bind_declared_slot(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
                       param_index: i64, explicit_mut: bool) -> bool {
     let pm = hir.params.index_get(param_index)
-    let implicit = !explicit_mut && pm.is_mut && !pm.is_move && implicit_mut_aggregate(hir, ae)
+    let implicit = !explicit_mut && pm.is_mut && !pm.is_move && implicit_mut_aggregate(hir, st, ae)
     return bind_slot_mode(hir, st, ae, ai, explicit_mut, pm.is_mut, pm.is_move, implicit)
 }
 
@@ -2190,7 +2196,7 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         st = next_st
         if p_exp != HIR_NONE {
             let _ = bind_slot_mode(hir, st, ae, ai, is_mut_arg, param_is_scoped_mut, hir.closure_slot_moves(callee_ty, ai),
-                param_is_scoped_mut && !is_mut_arg && implicit_mut_aggregate(hir, ae))
+                param_is_scoped_mut && !is_mut_arg && implicit_mut_aggregate(hir, st, ae))
             let _ok = check_slot_type(hir, ae, ai, callee_label, arg_check_exp, arg_check_exp)
         }
         args_out.push(ae)
@@ -2233,12 +2239,21 @@ fn mark_mut_argument(hir: TypedHir, eid: ExprId, is_explicit: bool) {
     es.index_set(hir_i64(eid), ex)
 }
 
-fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId) -> bool {
+fn implicit_mut_aggregate(hir: TypedHir, st: FnCheckState, eid: ExprId) -> bool {
     if eid == HIR_NONE { return false }
     let ex = hir.exprs.index_get(hir_i64(eid))
     if (ex.flags & HIR_EFLAG_MOVE) != 0 || ex.type_id == HIR_NONE { return false }
     let kind = hir.pool.type_row(ex.type_id).kind
-    return kind == HIR_TY_PARAM || hir_implicit_mut_kind(kind)
+    // Only captured generic places have deferred authorization. Forwarded
+    // generic parameters require explicit mut even before specialization.
+    if kind == HIR_TY_PARAM && st.closure_frames.len() > 0 {
+        let frame = st.closure_frames.index_get(st.closure_frames.len() - 1)
+        let root = capture_place_root_local(hir, eid)
+        for i in 0..frame.captures.len() {
+            if frame.captures.index_get(i).local_id == root { return true }
+        }
+    }
+    return hir_implicit_mut_kind(kind)
 }
 
 fn check_mut_receiver(hir: TypedHir, st: FnCheckState, recv: ExprId, name: String, span: AstSpan) {
