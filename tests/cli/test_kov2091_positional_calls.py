@@ -102,6 +102,13 @@ fn main() -> i64 {
         self.check(prefix + "fn forward[T](mut x: T, value: T) { assign(mut x, value) }\n"
                    "fn ok(mut x: i64) { forward[i64](mut x, 3) }")
 
+    def test_receiver_role(self):
+        prefix = API + "fn make_item() -> Item { return Item { value: 1 } }\n"
+        for call in ("Item.sum(x, 2, None)", "make_item().build(x, 2)"):
+            self.check(prefix + "fn bad(x: Item) { let _ = " + call + " }", "E0202", "receiver")
+        self.check("trait Make { fn make() -> i64 }\nfn bad[T: Make](x: T) { let _ = x.make() }",
+                   "E0202", "receiver")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API
