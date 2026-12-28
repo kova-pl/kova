@@ -171,6 +171,12 @@ for i in 0..3 {{
 right[0] = 9
 {READ}""", flag != "true")
 
+    def test_copy_of_narrowed_view(self):
+        for remote in (False, True):
+            for owner in ("left", "right"):
+                self.check(f"let x = choose(a, b, false)\nlet y = x\nlet v = y\n{owner}[0] = 9\n{READ}",
+                           owner == "right", remote=remote)
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {

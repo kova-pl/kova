@@ -7244,13 +7244,19 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     if hir_type_may_hold_borrow(hir, loc.type_id, 0) {
                         remember_loop_view_b(hir, bs, blid, src_e, def_blk)
                         let owners = DomainVec[LocalId].with_capacity(4)
-                        let has_exact_mask = src_e != HIR_NONE && hir_i64(src_e) < hir.exprs.len() &&
-                            callee_return_source_param_mask(hir, hir.exprs.index_get(hir_i64(src_e)), 0) >= 0
-                        if loc.loan_owner_local != HIR_NONE && !has_exact_mask {
+                        // The preliminary checker may have copied the first argument's
+                        // owner before its source call was narrowed by this pass.
+                        let valid_src = src_e != HIR_NONE && hir_i64(src_e) < hir.exprs.len()
+                        let copy = valid_src && hir.exprs.index_get(hir_i64(src_e)).kind == HIR_EXPR_LOCAL &&
+                            !loc.is_mut && (hir_type_is_pure_ro_view_carrier(hir, loc.type_id) ||
+                            hir.pool.type_row(loc.type_id).kind == HIR_TY_SLICE)
+                        let refresh = copy || (valid_src &&
+                            callee_return_source_param_mask(hir, hir.exprs.index_get(hir_i64(src_e)), 0) >= 0)
+                        if loc.loan_owner_local != HIR_NONE && !refresh {
                             push_unique_local_b(owners, loc.loan_owner_local)
                         }
                         collect_expr_loan_owners(hir, bs, src_e, true, false, owners, 0)
-                        if has_exact_mask {
+                        if refresh {
                             let mut upd_loc = loc
                             upd_loc.loan_owner_local = if owners.len() == 1 { owners.index_get(0) } else { HIR_NONE }
                             let mut locs_ref = hir.locals
