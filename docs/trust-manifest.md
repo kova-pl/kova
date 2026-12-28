@@ -23,3 +23,31 @@ call coverage or correct behavior. A missing or ambiguous reviewed declaration
 fails export. External behavior lacks verified summaries, so each such edge
 has an unknown item and the API remains incomplete. The export makes no
 claim about other APIs, target-specific implementations or proof of safety.
+
+## Offline upgrades (KOV-1918, RFC 0055 / 0044 / 0007)
+
+Run `python3 -B scripts/dep_upgrade_report.py old.json new.json` for a read-only
+JSON comparison. Each input contains a v1 `kova.lock` object under `lock` and
+a `reviews` map keyed by locked package name. See the executable examples in
+[the live replay](../tests/cli/test_dep_upgrade_report.py) and
+[the snapshot tests](../tests/tooling/test_dep_upgrade_report.py).
+
+- Each reviewed API has a direct-to-defining `package_path`, a `callers`
+  prefix excluding the entry, and the export's `api`, `paths`, `manual`
+  and `unknown` fields. Prepend the local entry to imported SDK paths.
+  Native library claims come from the lock. The shortest reviewed package
+  path wins, then the shortest call path, with lexical tie breaking.
+  `first_by_kind` keeps simultaneous boundaries visible. Missing reviews
+  limit coverage. An empty delta makes no assertion about unreviewed code.
+- `surface` is a KOV-1909 snapshot with package-qualified declarations.
+  Read the declaration key and changes alongside the defining package and
+  both versions. `targets` lists declared SDK target names. A listed target
+  does not imply that a native artifact ran on this host.
+- Record `offline_cache_hit` independently of `frozen_provenance`. Supply the
+  exact replayed lock entry as `pin` with the offline verification outcome.
+  The report consumes that evidence and does not authenticate the producer.
+  A path dependency or an unmatched Git pin has unknown frozen provenance.
+  Only explicit boolean evidence establishes `update_authorized`.
+  Set `capabilities_declared` to true only for an explicit declaration.
+  The lock writer also emits an empty array for omitted capabilities.
+  The report never fetches, grants updates or writes a lock.
