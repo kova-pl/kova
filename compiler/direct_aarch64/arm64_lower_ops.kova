@@ -771,6 +771,14 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
                              args: DomainVec[EvalVal], is_extern_c: bool, large_abi: bool,
                              callee_sym: Option[u32], indirect_op: Option[Operand],
                              ret_tid: u32) -> Result[EvalVal, DirectError] {
+    return emit_aapcs64_call_with_env(cur, fctx, unit, args, is_extern_c, large_abi,
+        callee_sym, indirect_op, ret_tid, false)
+}
+
+pub fn emit_aapcs64_call_with_env(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
+                             args: DomainVec[EvalVal], is_extern_c: bool, large_abi: bool,
+                             callee_sym: Option[u32], indirect_op: Option[Operand],
+                             ret_tid: u32, optional_env: bool) -> Result[EvalVal, DirectError] {
     let params = DomainVec[AbiLeaf].new()
     defer params.drop()
     let results = DomainVec[AbiLeaf].new()
@@ -825,9 +833,29 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
         } else { abi_value(cur, params, av.type_id, slot, is_extern_c, false)? }
     }
     fctx.spill_ssa_temps()
-    let bias = abi_stack(params, fctx.is_macos, false)
-    adjust_sp(fctx.code, bias, true)
-    abi_transfer(fctx.code, params, fctx.is_macos, false, bias, false)
+    let mut bias = abi_stack(params, fctx.is_macos, false)
+    if optional_env {
+        // A named function has a null environment. Stage the arguments once,
+        // then choose the complete register/stack layout before the same call.
+        let plain = DomainVec[AbiLeaf].new()
+        defer plain.drop()
+        for i in 1..params.len() { plain.push(params.index_get(i)) }
+        let plain_bias = abi_stack(plain, fctx.is_macos, false)
+        if plain_bias > bias { bias = plain_bias }
+        let captured = fctx.code.new_label()
+        let ready = fctx.code.new_label()
+        adjust_sp(fctx.code, bias, true)
+        fctx.code.ldr_uoff(X16, SP, params.index_get(0).off + bias, 8, false)
+        fctx.code.cbnz_label(X16, captured, true)
+        abi_transfer(fctx.code, plain, fctx.is_macos, false, bias, false)
+        fctx.code.b_label(ready)
+        fctx.code.bind_label(captured)
+        abi_transfer(fctx.code, params, fctx.is_macos, false, bias, false)
+        fctx.code.bind_label(ready)
+    } else {
+        adjust_sp(fctx.code, bias, true)
+        abi_transfer(fctx.code, params, fctx.is_macos, false, bias, false)
+    }
     if indirect { fctx.code.compute_addr(X8, SP, builtin.to[i64](rs) + bias) }
     if let Some(sym_id) = callee_sym { fctx.code.bl_sym(sym_id) }
     else if indirect_op.is_some() {

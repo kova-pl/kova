@@ -242,6 +242,24 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
             }
         }
     }
+    let captured = c.new_label()
+    let ready = c.new_label()
+    if closure {
+        let plain = DomainVec[u32].new()
+        defer plain.drop()
+        for i in 1..tids.len() { plain.push(tids.index_get(i)) }
+        let direct = x64_assign_call_plan(cur, DirectAbi.Win64, plain, dst.tid, false)?
+        defer direct.destroy()
+        c.load_mem(reg_r10(), reg_rsp(), callable.off + 8, 8, false)
+        c.cmp_ri(reg_r10(), 0, 64)
+        c.jcc_label(X64Cond.Ne, captured)
+        if direct.has_sret { c.lea_mem(reg_rcx(), reg_rsp(), dst.off) }
+        for i in 0..plain.len() {
+            transfer(c, direct.param_locs.index_get(i), args.index_get(i + 1), false, false)?
+        }
+        c.jmp_label(ready)
+    }
+    c.bind_label(captured)
     if plan.has_sret { c.lea_mem(reg_rcx(), reg_rsp(), dst.off) }
     for i in 0..args.len() {
         let v = args.index_get(i)
@@ -251,6 +269,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
         } else { v }
         transfer(c, plan.param_locs.index_get(i), arg, false, (closure && i == 0) || ext_text)?
     }
+    c.bind_label(ready)
     if invoke {
         c.load_mem(reg_r10(), reg_rsp(), callable.off, 8, false)
         c.call_reg(reg_r10())
@@ -921,7 +940,10 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let f = cur.func_row(u32_to_i64(ins.op0))?
         c.lea_rip_sym(a, b.unit.intern_sym(link_name(cur, f)?), 0)
         c.store_mem(a, sp, dst.off, 8)
-        if op == CBPIR_OP_CLOSURE {
+        if op == CBPIR_OP_FN_ADDR && (cur.type_row(dst.tid)?).kind == CBPIR_TY_CLOSURE {
+            c.mov_ri64(a, 0)
+            c.store_mem(a, sp, dst.off + 8, 8)
+        } else if op == CBPIR_OP_CLOSURE {
             if ins.op1 == CBPIR_NONE { c.mov_ri64(a, 0) }
             else {
                 let env = value(b, ins.op1)?
