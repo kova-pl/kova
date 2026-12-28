@@ -441,7 +441,7 @@ fn main() -> i64 {
     let snap_lens: []mut i64 = [0, 0]
     let snap_first: []mut u8 = [0, 0]
     let cb_sum: []mut i64 = [0]
-    c.scan(|row: RowView| {
+    c.scan(mut |row: RowView| {
         cb_sum[0] += row.tag + builtin.to[i64](row.bytes[0])
         let snap = Bytes.from_slice(row.bytes)
         defer snap.drop()
