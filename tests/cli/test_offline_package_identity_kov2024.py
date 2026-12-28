@@ -396,6 +396,14 @@ def test_workspace_lock_uses_workspace_root_not_first_entry(tmp_path):
     assert "Valid" in use_dep["signature"]
 
 
+def test_publish_after_cached_build(tmp_path, monkeypatch):
+    monkeypatch.setenv("KOVA_GLOBAL_CACHE_DIR", str(tmp_path / "cache"))
+    stage(tmp_path, "origin_a")
+    cli(tmp_path, "build", "--emit-obj", "identity.kova", "-o", "identity.o")
+    raw = cli(tmp_path, "check", "--emit-bmeta", "identity.kova")
+    assert json.loads(raw)["summary"]["package"] == "identity"
+
+
 def test_transitive_republication_invalidates_pin(tmp_path):
     origin = tmp_path / "origin"
     origin.mkdir()
