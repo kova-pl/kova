@@ -193,17 +193,22 @@ fn main() {
 
     def test_scoped_storage_recovery(self):
         for storage in ("let box = Box { cb: cb }", "let item = Item.Job(cb)",
-                        "let mut cell = uninit[scoped fn()](); let _ = cell.write(cb)",
                         "let opt: Option[scoped fn()] = Some(cb)",
                         "let res: Result[scoped fn(), i64] = Ok(cb)",
                         "let err: Result[i64, scoped fn()] = Err(cb)"):
             with self.subTest(storage=storage):
-                self.reject("""import std.mem.maybe_uninit.{uninit}
-struct Box { cb: scoped fn() }
+                self.reject("""struct Box { cb: scoped fn() }
 enum Item { Job(scoped fn()) }
 fn main() {
     let cb: fn() = || {}
     """ + storage + "\n}", "E0933")
+
+    def test_scoped_uninit_write(self):
+        self.reject("""fn store(mut cell: MaybeUninit[scoped fn()], cb: fn()) {
+    let _ = cell.write(cb)
+}
+fn main() {}
+""", "E0933")
 
     def test_scoped_call_loan(self):
         result = invoke("""fn borrow(cb: scoped fn()) { cb() }
