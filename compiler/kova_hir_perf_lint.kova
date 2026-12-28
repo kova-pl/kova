@@ -40,15 +40,17 @@ fn record_copy(hir: TypedHir, ctx: PerfContext, ty: TypeId, span: AstSpan,
     if kind != HIR_TY_STRUCT && kind != HIR_TY_ENUM && kind != HIR_TY_ARRAY && kind != HIR_TY_TUPLE { return }
     let (size, alignment) = builtin_layout_of_target(hir, ctx.target, ty, 0)
     if alignment <= 0 || size <= 0 { return }
-    let address = borrow_large && size > 16 && kind != HIR_TY_TUPLE
+    // BORROW_LARGE is permission, not proof of the final ABI. For example
+    // LLVM can still disable it if a function address is taken.
+    let address = borrow_large && size > 16
     let mut backend = "unknown"
     if snapshot { backend = "cbpir_copy" }
-    else if address { backend = "pass_by_address" }
+    else if address { backend = "pass_by_address_candidate" }
     else if site == "capture" { backend = "closure_environment" }
     rows.push(CopyCost {
         span: span, site: site, subject: subject, logical_bytes: size,
         repetition: if ctx.in_loop { "loop" } else if indirect || ctx.deferred { "unknown" } else { "single" },
-        backend: backend, passing: if address { "by_address" } else { "unknown" },
+        backend: backend, passing: if address { "by_address_candidate" } else { "unknown" },
         suppressed: ctx.suppressed,
     })
 }
@@ -73,7 +75,8 @@ fn copy_call(hir: TypedHir, ctx: PerfContext, e: HirExpr) {
     if !indirect {
         let f = hir.funcs.index_get(hir_i64(e.data0))
         name = hir.pool.sym_text(f.name_sym)
-        borrow_large = !f.is_extern && !hir_has_writer_param(hir, f)
+        borrow_large = !f.is_extern && !f.is_pub && !f.is_imported &&
+            (f.effect_flags & HIR_EFF_MAY_SUSPEND) == 0 && !hir_has_writer_param(hir, f)
     }
     for i in 0..hir_i64(e.data2) {
         if !indirect {
