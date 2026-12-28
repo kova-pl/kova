@@ -2,6 +2,7 @@
 from collections import Counter
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -82,6 +83,21 @@ def matrix(output):
     return results
 
 
+def check_rejections(compiler, env):
+    rejected = {}
+    for name, code in (("group", "E0712"), ("suspend", "E0912"),
+                       ("callback", "E0912"), ("captured", "E0912")):
+        path = HERE / "reject" / (name + ".kova")
+        result = subprocess.run([compiler, "check", path], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=60)
+        diagnostics = result.stdout + result.stderr
+        errors = set(re.findall(r"\bE[0-9]{4}\b", diagnostics))
+        if result.returncode != 1 or errors != {code}:
+            raise AssertionError(f"{path}: expected {code}, rc={result.returncode}\n{diagnostics}")
+        rejected[name] = code
+    return rejected
+
+
 def main():
     compiler = sys.argv[1] if len(sys.argv) > 1 else os.environ["KOVA_BIN"]
     env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
@@ -91,7 +107,7 @@ def main():
         cwd=ROOT, env=env, text=True, timeout=180)
     cases = matrix(output)
     print(json.dumps(dict(ticket="KOV-2014", scope="external-ui-model",
-                          passed=len(cases), cases=cases), indent=2))
+                          rejected=check_rejections(compiler, env), passed=len(cases), cases=cases), indent=2))
 
 
 if __name__ == "__main__":
