@@ -91,6 +91,17 @@ def main(exe, mode):
                 invoke("check", error=diagnostic)
         else:
             assert mode == "dispatch"
+            src.write_text("""package main
+fn main() {
+    let left = "abc"
+    let right = "abd"
+    assert(left < right)
+    assert(right >= left)
+    assert(false < true)
+    assert(!(true <= false))
+}
+""", encoding="utf8")
+            invoke("run", "--opt=0")
             shutil.copytree(HERE / "provider", root / "provider")
             shutil.copyfile(HERE / "operators.kova", src)
             invoke("check", "--emit-cbpir=ops.pir", "--opt=0")
