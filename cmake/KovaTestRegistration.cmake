@@ -217,13 +217,6 @@ set_tests_properties(kova_offline_package_identity_kov2024 PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
     TIMEOUT 300)
 
-add_test(NAME kova_kov2032_locked_replay
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/locked_replay_kov2032.py")
-set_tests_properties(kova_kov2032_locked_replay PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
-    TIMEOUT 180)
-
 add_test(NAME kova_kov1918_offline_upgrade
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_dep_upgrade_report.py")
 set_tests_properties(kova_kov1918_offline_upgrade PROPERTIES
@@ -374,6 +367,13 @@ if(KEEL_PREBUILT_STAGE1_COMPILER AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # against the runtime built for this configuration.
     list(APPEND _keel_native_test_runtime_env "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>")
 endif()
+
+add_test(NAME kova_kov2032_locked_replay
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/locked_replay_kov2032.py")
+set_tests_properties(kova_kov2032_locked_replay PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 180)
 
 add_test(NAME kova_rt_core_replay_conformance
     COMMAND "${_keel_public_exe}" run --release
