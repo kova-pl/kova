@@ -281,20 +281,33 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
 
     def test_invalid_snapshot_fails_closed(self):
         a = self.capture(self.a)
-        for mutation in ('target', 'null_target', 'duplicate', 'escape', 'empty_write_set', 'empty_acceptance',
-                         'unrelated_write', 'broad_write', 'contract_write', 'wildcard_write'):
+        for mutation in ('target', 'null_target', 'duplicate', 'escape', 'empty_write_set', 'empty_acceptance'):
             bad = copy.deepcopy(a)
             if mutation == 'target': del bad.api_surface['target']
             if mutation == 'null_target': bad.api_surface['target'] = None
             if mutation == 'empty_write_set': bad.task['suggested_lease']['write_set'] = []
             if mutation == 'empty_acceptance': bad.task['acceptance_commands'] = []
-            if mutation == 'unrelated_write': bad.task['suggested_lease']['write_set'] = ['policy/lib.kova#policy.limit']
-            if mutation == 'broad_write': bad.task['suggested_lease']['write_set'] = ['quota/lib.kova']
-            if mutation == 'contract_write': bad.task['suggested_lease']['write_set'] = ['quota/lib.kova#quota.compute_allowed:contract']
-            if mutation == 'wildcard_write': bad.task['suggested_lease']['write_set'] = ['quota/lib.kova#quota.*']
             if mutation == 'duplicate': bad.api_surface['symbols'].append(copy.deepcopy(bad.api_surface['symbols'][0]))
             if mutation == 'escape': bad.task['baseline']['file'] = '/tmp/outside.kova'
             self.assertEqual(self.co.claim(bad, 'a', mutation, 0).status, 'invalid_snapshot')
+
+    def test_write_set_entries_must_match_canonical_body_scope(self):
+        a = self.capture(self.a)
+        grants = {
+            'unrelated': 'policy/lib.kova#policy.limit',
+            'broad_file': 'quota/lib.kova',
+            'contract_scope': 'quota/lib.kova#quota.compute_allowed:contract',
+            'all_scope': 'quota/lib.kova#quota.compute_allowed:all',
+            'wildcard_symbol': 'quota/lib.kova#quota.*',
+            'absolute_escape': str(self.base / 'outside/lib.kova#quota.compute_allowed'),
+        }
+        for name, grant in grants.items():
+            task = copy.deepcopy(a.task)
+            task['suggested_lease']['write_set'] = [grant]
+            self.assertEqual(self.co.claim(replace(a, task=task), 'a', name, 0).status, 'invalid_snapshot')
+        task = copy.deepcopy(a.task)
+        task['suggested_lease']['write_set'] = ['quota/lib.kova#quota.compute_allowed:body']
+        self.assertIsInstance(self.co.claim(replace(a, task=task), 'a', 'body', 0), h.Lease)
 
     def test_budget_and_unrun_acceptance(self):
         a = self.capture(self.a)

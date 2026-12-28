@@ -105,7 +105,7 @@ def validate_task(task, root):
                 pathpart = patpath.resolve().relative_to(Path(root).resolve()).as_posix()
             except ValueError:
                 return False
-        return (sep == '#' and not colon and symbol == key.qualified_symbol and
+        return (sep == '#' and (not colon or scope == 'body') and symbol == key.qualified_symbol and
                 pathpart == key.path)
     if (lease['scope'] != 'body_only' or not isinstance(lease.get('write_set'), list) or not lease['write_set'] or
             not any(covers(p) for p in task['scope']['allowed_write']) or
