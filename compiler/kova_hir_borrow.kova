@@ -44,7 +44,6 @@ struct LoopContext {
 }
 
 struct BorrowState {
-    target: HirTargetLayout,
     body_id: BodyId,
     local_start: u32,
     local_len: u32,
@@ -87,7 +86,7 @@ struct BorrowState {
 }
 
 impl BorrowState {
-    fn new(hir: TypedHir, body: HirBody, target: HirTargetLayout) -> BorrowState {
+    fn new(hir: TypedHir, body: HirBody) -> BorrowState {
         let count = hir_i64(body.local_len)
         let states = DomainVec[u8].with_capacity(count + 4)
         let ldepths = DomainVec[i64].with_capacity(count + 4)
@@ -161,7 +160,6 @@ impl BorrowState {
         // Entry CFG block 0
         events.push(HirLifetimeEvent { binding: -1 })
         return BorrowState {
-            target: target,
             body_id: body.body_id,
             local_start: body.local_start,
             local_len: body.local_len,
@@ -1653,7 +1651,8 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
             (is_borrowed_param && utk != HIR_TY_STRING &&
                 (ult.is_mut || ult.is_unique || utk == HIR_TY_PARAM || utk == HIR_TY_DYN ||
                  str_eq(hir.pool.sym_text(ult.name_sym), "self") ||
-                 call_place_is_borrowed(hir, ult.type_id, bs.target)))
+                 // An indirect ABI argument can still be a local Copy snapshot.
+                 hir_is_proven_non_copy_in_fn(hir, borrow_body_fn_id(hir, bs), ult.type_id)))
         if !param_ok { return false }
     }
     return true
@@ -2983,17 +2982,11 @@ fn call_arg_is_mut_slice(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae: HirEx
     return true
 }
 
-fn call_place_is_borrowed(hir: TypedHir, tid: TypeId, target: HirTargetLayout) -> bool {
-    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
-    if hir.pool.is_unique(tid) { return true }
-    let row = hir.pool.type_row(tid)
-    if row.kind == HIR_TY_REF { return true }
-    if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM &&
-       row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE &&
-       row.kind != HIR_TY_MAYBE_UNINIT { return false }
-    let (size, align) = builtin_layout_of_target(hir, target, tid, 0)
-    if size == 0 && align == 0 { return true }
-    return size > 16
+// Destructuring keeps owner links for views and unresolved capabilities.
+// Callable captures have their own edges even when the callable is Copy.
+fn binding_needs_loan_tracking(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
+    return type_contains_borrow(hir, tid, 0) ||
+        !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), tid)
 }
 
 fn check_place_conflict_with_shared(hir: TypedHir, bs: BorrowState, span: AstSpan, place_expr_id: ExprId,
@@ -4600,7 +4593,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let ci = hir.closures.index_get(hir_i64(cid))
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
-        let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
+        let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)))
         let mut cci: i64 = 0
         while cci < bs.local_closure_lids.len() {
             inner.local_closure_lids.push(bs.local_closure_lids.index_get(cci))
@@ -5152,8 +5145,7 @@ fn bs_record_pat_bindings_from_expr(hir: TypedHir, bs: BorrowState, pat_id: PatI
         if type_may_hold_callable(hir, p.type_id) {
             bs_record_local_closures_from_expr(hir, bs, p.local_id, expr_id)
         }
-        if p.type_id == HIR_NONE || hir.pool.is_error_or_unknown(p.type_id) ||
-           type_contains_borrow(hir, p.type_id, 0) || call_place_is_borrowed(hir, p.type_id, bs.target) {
+        if binding_needs_loan_tracking(hir, bs, p.type_id) {
             bs_record_local_loans_from_expr(hir, bs, p.local_id, expr_id)
         }
         return
@@ -5436,8 +5428,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         if type_may_hold_callable(hir, loc.type_id) {
                             bs_record_local_closures_from_expr(hir, bs, blid, src_e)
                         }
-                        if loc.type_id == HIR_NONE || hir.pool.is_error_or_unknown(loc.type_id) ||
-                           type_contains_borrow(hir, loc.type_id, 0) || call_place_is_borrowed(hir, loc.type_id, bs.target) {
+                        if binding_needs_loan_tracking(hir, bs, loc.type_id) {
                             bs_record_local_loans_from_expr(hir, bs, blid, src_e)
                         }
                     }
@@ -5842,13 +5833,13 @@ pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
     return hir_run_borrow_pass_for_target(hir, HirTargetLayout.host_default())
 }
 
-fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> TypedHir {
+fn hir_run_borrow_pass_for_target(hir: TypedHir, _target: HirTargetLayout) -> TypedHir {
     let mut bi: i64 = 0
     while bi < hir.bodies.len() {
         let mut body = hir.bodies.index_get(bi)
         let f = hir.funcs.index_get(hir_i64(body.fn_id))
         let drop_start = hir_u32(hir.drops.len())
-        let mut bs = BorrowState.new(hir, body, target)
+        let mut bs = BorrowState.new(hir, body)
         bs.allow_arena_growth = body.allow_arena_growth
         bs.allow_unbounded_arena = body.allow_unbounded_arena
 
