@@ -397,6 +397,14 @@ def apply_seed_key_adapters(destination):
     with maps.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(source)
 
+    # The pinned seed predates `send @no_suspend once fn(...)` qualifier order in std.task.
+    tasks = destination / "std/task/task.kova"
+    if tasks.is_file():
+        tsrc = tasks.read_text(encoding="utf-8")
+        tsrc = tsrc.replace("send @no_suspend once fn() -> void", "@no_suspend once fn() -> void")
+        with tasks.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(tsrc)
+
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
     for name in SEED_KEY_ADAPTER_STD_FILES + SEED_KEY_ADAPTER_COMPILER_FILES:
