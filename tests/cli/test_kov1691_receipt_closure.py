@@ -26,6 +26,16 @@ class TestE5Neg(ClosureCase):
                 findings = p.governance("E1905")
                 self.assertIn("predicates.kova", [f["scope"] for f in findings])
 
+    def test_move_and_rebind(self):
+        src = ("package api\nimport strict.{valid}\n@ensures(valid(result))\n"
+               "pub fn checked(x: i64) -> i64 { return x }\n")
+        helper = PURE + "pub fn valid(x: i64) -> bool { return x >= 0 }\n"
+        p = self.project(src, **{"strict.kova": "package strict\n" + helper,
+                                 "weak.kova": "package weak\n" + helper.replace("x >= 0", "true")})
+        p.run("git", "mv", "api.kova", "moved.kova")
+        p.governance()
+        p.write("moved.kova", src.replace("strict", "weak"))
+        self.assertIn("moved.kova", [f["scope"] for f in p.governance("E1905")])
     def test_distinct_method_owners(self):
         src = ("package api\nstruct A {}\nstruct B {}\n"
                "impl A { @pure fn valid(self) -> bool { return true } }\n"
