@@ -312,3 +312,15 @@ fn duplicate(move t: library.Token) -> void {
 }
 """)
     assert "moved" in cli(tmp_path, "check", main.name, ok=False)
+
+
+@pytest.mark.parametrize("modifier,code", [("", "E0986"), ("@internal\npub ", "E0925")])
+def test_qualified_alias_access(tmp_path, modifier, code):
+    provider = tmp_path / "api.kova"
+    main = tmp_path / "main.kova"
+    main.write_text("package app\nimport api as a\nfn use_it(x: a.Handle) -> void {}\n")
+    for prefix in ["pub ", modifier]:
+        provider.write_text("package api\npub struct Visible {}\n" + prefix + "type Handle = Visible\n")
+        result = cli(tmp_path, "check", main.name, ok=prefix == "pub ")
+        if prefix == modifier:
+            assert code in result and "Handle" in result

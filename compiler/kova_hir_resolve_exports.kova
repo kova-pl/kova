@@ -95,7 +95,26 @@ fn hir_check_type_origin(arena: AstArena, hir: TypedHir, tid: TypeId, span: AstS
     }
 }
 
+pub struct HirAliasOrigin {
+    pub pkg: String,
+    pub is_pub: bool,
+}
+
+fn hir_check_alias_origin(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                          key: String, span: AstSpan) -> bool {
+    if let Some(origin) = ctx.alias_origins.get(key) {
+        if !origin.is_pub {
+            hir.diags.error("E0986", span, "cannot name private alias `" + key + "`")
+            return false
+        }
+        hir_check_symbol_access(arena, hir, origin.pkg, hir_last_dot_segment(key), span)
+        hir_require_opt_in(arena, hir, origin.pkg, span)
+    }
+    return true
+}
+
 pub struct HirResolveContext {
+    pub alias_origins: DomainMap[String, HirAliasOrigin],
     pub type_by_name: DomainMap[String, u32],
     pub alias_by_name: DomainMap[String, u32],
     pub func_by_name: DomainMap[String, u32],
@@ -124,6 +143,7 @@ impl HirResolveContext {
     pub fn new(target: HirTargetLayout) -> HirResolveContext {
         return HirResolveContext {
             type_by_name: DomainMap[String, u32].with_capacity(32),
+            alias_origins: DomainMap[String, HirAliasOrigin].with_capacity(16),
             alias_by_name: DomainMap[String, u32].with_capacity(16),
             func_by_name: DomainMap[String, u32].with_capacity(64),
             global_by_name: DomainMap[String, u32].with_capacity(16),
@@ -150,6 +170,7 @@ impl HirResolveContext {
 
     pub fn destroy(self) -> void {
         self.type_by_name.destroy()
+        self.alias_origins.destroy()
         self.alias_by_name.destroy()
         self.func_by_name.destroy()
         self.global_by_name.destroy()
@@ -2095,6 +2116,7 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         // Check per-file import alias mapping first
         let lookup = ctx.resolve_import_alias(arena.file_id, raw_name)
         if let Some(aliased) = ctx.alias_by_name.get(lookup) {
+            if !hir_check_alias_origin(arena, hir, ctx, lookup, node.span) { return HIR_TID_ERROR }
             hir_check_type_origin(arena, hir, aliased, node.span)
             if arg_len == 0 { return aliased }
             let args = DomainVec[u32].with_capacity(arg_len)
@@ -2116,6 +2138,8 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         } else {
             let short = hir_last_dot_segment(lookup)
             if let Some(aliased_short) = ctx.alias_by_name.get(short) {
+                if !hir_check_alias_origin(arena, hir, ctx, short, node.span) { return HIR_TID_ERROR }
+                hir_check_type_origin(arena, hir, aliased_short, node.span)
                 if arg_len == 0 { return aliased_short }
                 let args = DomainVec[u32].with_capacity(arg_len)
                 defer args.destroy()
@@ -2545,6 +2569,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     let qnom_idx = last_nom_idx.get(qname) ?? -1
                     if i > qnom_idx {
                         let _oa2 = ctx.alias_by_name.insert(qname, aty)
+                        let _ = ctx.alias_origins.insert(qname, HirAliasOrigin { pkg: et.pkg_name, is_pub: is_pub_a })
                         let _ = ctx.type_by_name.remove(qname)
                     }
                 }
@@ -2552,6 +2577,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     let nom_idx = last_nom_idx.get(et.name) ?? -1
                     if i > nom_idx {
                         let _oa1 = ctx.alias_by_name.insert(et.name, aty)
+                        let _ = ctx.alias_origins.insert(et.name, HirAliasOrigin { pkg: et.pkg_name, is_pub: is_pub_a })
                         let _ = ctx.type_by_name.remove(et.name)
                     }
                     if !str_eq(et.pkg_name, "") {
@@ -2561,6 +2587,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                             let snom_idx = last_nom_idx.get(sqname) ?? -1
                             if i > snom_idx {
                                 let _oa3 = ctx.alias_by_name.insert(sqname, aty)
+                                let _ = ctx.alias_origins.insert(sqname, HirAliasOrigin { pkg: et.pkg_name, is_pub: is_pub_a })
                                 let _ = ctx.type_by_name.remove(sqname)
                             }
                         }
