@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
 import fnmatch
@@ -186,13 +187,17 @@ def snapshot_data(snapshot):
 
 
 def input_digest(snapshot):
-    data = snapshot_data(snapshot)
-    # Revision and absolute output paths are informational, not lock versions.
-    return digest({'key': asdict(resource_key(snapshot.task, snapshot.root)),
-                   'body': snapshot.task['target']['expected_body_hash'],
-                   'contract': snapshot.task['target']['expected_contract_hash'],
-                   'acceptance': snapshot.task['acceptance_commands'],
-                   'dependencies': snapshot.dependencies})
+    # Preserve all inputs while normalizing worktree-local paths.
+    root = str(Path(snapshot.root).resolve())
+    def normalize(value):
+        if isinstance(value, str):
+            return value.replace(root, '<worktree>')
+        if isinstance(value, list):
+            return [normalize(v) for v in value]
+        if isinstance(value, dict):
+            return {k: normalize(v) for k, v in value.items()}
+        return value
+    return digest(normalize(asdict(snapshot)))
 
 
 class LocalCoordinator:
@@ -204,10 +209,14 @@ class LocalCoordinator:
             CREATE TABLE IF NOT EXISTS results (key TEXT PRIMARY KEY, version INTEGER, generation INTEGER, candidate TEXT, publishes INTEGER);
             CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, fingerprint TEXT, decision TEXT);''')
 
+    @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         db.row_factory = sqlite3.Row
-        return db
+        try:
+            yield db
+        finally:
+            db.close()
 
     def claim(self, snapshot, owner, request_id, now, previous=None):
         try:
@@ -228,8 +237,14 @@ class LocalCoordinator:
             row = db.execute('SELECT * FROM leases WHERE key=?', (keystr,)).fetchone()
             if row and now < row['expires']:
                 return Decision('conflict')
-            if previous and (not row or previous.key != key or previous.owner != row['owner'] or previous.generation != row['generation'] or previous.input_digest != row['input_digest']):
+            if previous and (not row or previous.key != key or previous.owner != row['owner'] or previous.generation != row['generation'] or previous.input_digest != row['input_digest'] or previous.expires_at != row['expires']):
                 return Decision('fenced')
+            result = db.execute('SELECT * FROM results WHERE key=?', (keystr,)).fetchone()
+            if result:
+                authority = Snapshot(**json.loads(result['candidate']))
+                check = compare_inputs(authority, snapshot)
+                if check.status != 'ok':
+                    return check
             generation = row['generation'] + 1 if row else 1
             lease = Lease(key, owner, generation, inp, now + self.ttl)
             version = row['result_version'] if row else 0
@@ -283,6 +298,12 @@ class LocalCoordinator:
             decision = compare_inputs(base, current)
             if decision.status != 'ok':
                 return decision
+            candidate_check = compare_inputs(base, candidate)
+            if candidate_check.status == 'invalid_snapshot':
+                return candidate_check
+            forbidden = tuple(r for r in candidate_check.reasons if r != 'stale_body')
+            if forbidden:
+                return Decision('rejected', forbidden, candidate_check.semantic_diff, candidate_check.acceptance_diff)
             if acceptance_run != current.task['acceptance_commands']:
                 return Decision('unrun_acceptance')
             if not isinstance(tokens_used, int) or tokens_used < 0 or tokens_used > current.task['budget']['max_tokens']:
