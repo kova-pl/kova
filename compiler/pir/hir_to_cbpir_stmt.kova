@@ -1574,34 +1574,45 @@ pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
     return false
 }
 
-// An explicit `send mut fn` annotation erases the capture layout.
-// Recover it only along direct, single-definition moves of a local owner.
-// A reassigned slot or opaque parameter has no proven concrete layout.
-fn h2c_exclusive_owner(hir: TypedHir, lid: u32, ty: u32) -> u32 {
-    let row = hir.pool.type_row(ty)
+// Local IDs are module-wide and direct moves refer to earlier IDs. Index
+// all bodies together, then replace each initializer with its final layout.
+pub fn h2c_index_owner_layouts(ctx: H2cCtx) -> void {
+    let hir = ctx.hir
+    let mut layouts = ctx.owner_layouts
+    let reassigned = HIR_NONE - 1
+    for i in 0..hir.locals.len() { layouts.push(HIR_NONE) }
+    for i in 0..hir.stmts.len() {
+        let st = hir.stmts.index_get(i)
+        if st.kind == HIR_STMT_ASSIGN && hir_i64(st.data1) < hir.exprs.len() {
+            let lhs = hir.exprs.index_get(hir_i64(st.data1))
+            if lhs.kind == HIR_EXPR_LOCAL && hir_i64(lhs.data0) < layouts.len() {
+                layouts.index_set(hir_i64(lhs.data0), reassigned)
+            }
+        } else if st.kind == HIR_STMT_LET && hir_i64(st.data2) < layouts.len() &&
+                  layouts.index_get(hir_i64(st.data2)) != reassigned {
+            layouts.index_set(hir_i64(st.data2), st.data1)
+        }
+    }
+    for i in 0..layouts.len() {
+        let init = hir_i64(layouts.index_get(i))
+        let mut cid = HIR_NONE
+        if init < hir.exprs.len() {
+            let src = hir.exprs.index_get(init)
+            if src.kind == HIR_EXPR_CLOSURE { cid = src.data0 }
+            if src.kind == HIR_EXPR_LOCAL && hir_i64(src.data0) < i && (src.flags & HIR_EFLAG_MOVE) != 0 {
+                cid = layouts.index_get(hir_i64(src.data0))
+            }
+        }
+        layouts.index_set(i, cid)
+    }
+}
+
+fn h2c_exclusive_owner(ctx: H2cCtx, lid: u32, ty: u32) -> u32 {
+    let row = ctx.hir.pool.type_row(ty)
     if row.kind == HIR_TY_CLOSURE { return row.second }
     if row.kind != HIR_TY_FNPTR || (row.tag_bits & HIR_FN_KIND_MUT_FN) == 0 ||
-       !hir.pool.is_unique(ty) { return HIR_NONE }
-    let mut owner = lid
-    while hir_i64(owner) < hir.locals.len() {
-        let mut init = HIR_NONE
-        for i in 0..hir.stmts.len() {
-            let st = hir.stmts.index_get(i)
-            if st.kind == HIR_STMT_ASSIGN && hir_i64(st.data1) < hir.exprs.len() {
-                let lhs = hir.exprs.index_get(hir_i64(st.data1))
-                if lhs.kind == HIR_EXPR_LOCAL && lhs.data0 == owner { return HIR_NONE }
-            }
-            if st.kind == HIR_STMT_LET && st.data2 == owner { init = st.data1 }
-        }
-        if hir_i64(init) >= hir.exprs.len() { return HIR_NONE }
-        let src = hir.exprs.index_get(hir_i64(init))
-        if src.kind == HIR_EXPR_CLOSURE { return src.data0 }
-        if src.kind != HIR_EXPR_LOCAL || src.data0 >= owner || (src.flags & HIR_EFLAG_MOVE) == 0 {
-            return HIR_NONE
-        }
-        owner = src.data0
-    }
-    return HIR_NONE
+       hir_i64(lid) >= ctx.owner_layouts.len() { return HIR_NONE }
+    return ctx.owner_layouts.index_get(hir_i64(lid))
 }
 
 pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
@@ -1621,7 +1632,7 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
     let lval = pb.local_place(lid, lsym, cb_ty, span)
-    let cid = h2c_exclusive_owner(ctx.hir, lid, hir_ty)
+    let cid = h2c_exclusive_owner(ctx, lid, hir_ty)
     if hir_i64(cid) < ctx.hir.closures.len() {
         let cl = ctx.hir.closures.index_get(hir_i64(cid))
         if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE {

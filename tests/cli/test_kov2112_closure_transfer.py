@@ -48,6 +48,13 @@ class Worker(unittest.TestCase):
                 program = source("cancel").replace("let mut f =", "let mut f" + annotation + " =")
                 self.trace(program, ["cancel", "drop 42", "joined"])
 
+    def test_annotated_move_chain(self):
+        program = source("cancel").split("    assert(scope.spawn")[0]
+        program += "    let mut j0: send mut fn() -> i64 = move f\n"
+        for i in range(1, 128):
+            program += f"    let mut j{i}: send mut fn() -> i64 = move j{i-1}\n"
+        self.trace(program + "    assert_eq(j127(), 41)\n}\n", ["drop 41"])
+
     def test_dynamic_reentry(self):
         for level in ("-O0", "-O2"):
             with self.subTest(level=level):
