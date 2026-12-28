@@ -320,6 +320,8 @@ class LocalCoordinator:
                         return Decision('stale_result')
                     if authority.task['target']['expected_body_hash'] != snapshot.task['target']['expected_body_hash']:
                         return Decision('rejected', ('stale_body',))
+                    if authority.task['target']['expected_contract_hash'] != snapshot.task['target']['expected_contract_hash']:
+                        return Decision('rejected', ('stale_contract',))
                     check = compare_body_scope(authority, snapshot)
                     if check.status != 'ok':
                         return check

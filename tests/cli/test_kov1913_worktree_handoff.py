@@ -186,6 +186,12 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
         published = self.capture(self.a, acceptance='check-old', dep=True)
         self.assertEqual(self.publish(lease, a, published, 'publish').status, 'published')
         version = self.co.result(lease.key)['version']
+        contract_only = replace(published, task=copy.deepcopy(published.task))
+        contract_only.task['target']['expected_contract_hash'] = '0' * 64
+        contract_only.task['suggested_lease']['expected_contract_hash'] = '0' * 64
+        contract = self.co.refresh_baseline(lease, contract_only, 'contract', 'contract-change', 2, version)
+        self.assertEqual(contract.status, 'rejected')
+        self.assertEqual(contract.reasons, ('stale_contract',))
 
         self.change(self.a, 'policy', 'pub fn', '@pure\npub fn')
         refreshed = self.capture(self.a, acceptance='check-new', dep=True)
