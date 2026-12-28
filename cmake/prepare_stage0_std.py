@@ -412,6 +412,8 @@ def rewrite_seed_0_5_0_probe_equality(destination):
     ):
         path = destination / name
         source = path.read_text(encoding="utf-8")
+        if source.count(comparison) == 1 and source.count(call) == 0:
+            continue
         if source.count(call) != 1:
             raise ValueError(f"expected one probe equality call in {name}")
         path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
