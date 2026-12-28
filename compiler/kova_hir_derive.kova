@@ -315,6 +315,7 @@ fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     if row.kind == HIR_TY_STRING { return "String" }
     if row.kind == HIR_TY_BYTES { return "Bytes" }
     if row.kind == HIR_TY_VOID { return "void" }
+    if row.kind == HIR_TY_ARRAY { return "[" + hir_fmt_u32(row.second) + "]" + hdrv_type_spelling(hir, row.first) }
     if row.kind == HIR_TY_SLICE { return "[]" + hdrv_type_spelling(hir, row.first) }
     if row.kind == HIR_TY_SLICE_MUT { return "[]mut " + hdrv_type_spelling(hir, row.first) }
     if row.kind == HIR_TY_REF { return (if row.tag_bits == HIR_REF_MUT { "ref mut " } else { "ref " }) + hdrv_type_spelling(hir, row.first) }
@@ -2207,7 +2208,7 @@ fn hdrv_emit_defaults(asts: DomainVec[AstArena], hir: TypedHir, td: HirTypeDef, 
 // named arguments are indexed, so quoted text cannot introduce flags.
 // Publish declaration-only input for the normal syntax and HIR passes. Never
 // serialize function bodies, private members, or sensitive default values.
-pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
+pub fn hir_wire_declarations(hir: TypedHir, pkg: String, slots: DomainMap[u32, String]) -> String {
     let mut text = "package " + pkg + "\n"
     for td in hir.types {
         if td.is_imported || !td.is_pub || (td.kind != HIR_TY_STRUCT && td.kind != HIR_TY_ENUM) { continue }
@@ -2233,7 +2234,14 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
                 }
             } else {
                 let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-                if !f.is_pub { hidden = true; continue }
+                if !f.is_pub {
+                    // Preserve physical field order without publishing private
+                    // names, defaults, or expressions.
+                    hidden = true
+                    let slot = slots.get(td.field_start + hir_u32(i)) ?? hdrv_type_spelling(hir, f.type_id)
+                    body = body + "__slot" + hir_fmt_i64(i) + ": " + slot + ",\n"
+                    continue
+                }
                 name = hir.pool.sym_text(f.name_sym)
                 ty = f.type_id
                 item = "pub " + name + ": " + hdrv_type_spelling(hir, ty)

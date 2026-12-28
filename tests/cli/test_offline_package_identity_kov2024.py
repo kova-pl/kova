@@ -128,3 +128,75 @@ def test_untrusted_origin(tmp_path, monkeypatch):
     src = root / "std" / "contracts.kova"
     src.write_text("package std.contracts\npub fn forall_range() -> i64 { return 1 }\n")
     assert "E0925" in cli(tmp_path, "check", str(src), ok=False)
+
+
+def publish(work, out, pkg):
+    raw = cli(work, "check", "--emit-bmeta", f"{pkg}.kova")
+    header = json.loads(raw)
+    assert header["schema_version"] == EXPECTED["schema_version"]
+    summary = header["summary"]
+    assert summary["package"] == pkg and summary["target"]
+    assert len(summary["abi_digest"]) == len(summary["package_instance"]) == 64
+    assert "secret" not in raw
+    (out / f"{pkg}.bmeta").write_text(raw)
+    cli(work, "build", f"{pkg}.kova", "--emit-obj", "-o", str(out / f"{pkg}.o"))
+    return summary
+
+
+def test_offline_metadata_object(tmp_path):
+    producer, consumer, other = [tmp_path / p for p in ("producer", "consumer", "other")]
+    for path in (producer, consumer, other):
+        path.mkdir()
+    stage(producer, "origin_a", "forward_b", "consumer_c")
+    source_id = assert_origin(producer)
+    summary = publish(producer, consumer, "identity")
+    assert summary["package_instance"] == source_id
+    assert {f["name"] for f in summary["fns"]} == {"make", "read"}
+    stage(other, "origin_other")
+    alternate = publish(other, other, "identity")
+    assert alternate["package_instance"] != source_id
+    shutil.copy(other / "identity.o", consumer / "wrong.o")
+    shutil.rmtree(other)
+    shutil.rmtree(producer)
+    main = consumer / "main.kova"
+    main.write_text("package app\nimport identity\nfn main() -> i64 { return identity.read(identity.make()) - 42 }\n")
+    cli(consumer, "check", main.name)
+    cli(consumer, "run", main.name, "--link-lib=identity.o")
+    cli(consumer, "run", main.name, ok=False)
+    cli(consumer, "run", main.name, "--link-lib=wrong.o", ok=False)
+
+    forward = tmp_path / "relay"
+    forward.mkdir()
+    stage(forward, "forward_b")
+    shutil.copy(consumer / "identity.bmeta", forward)
+    relay = publish(forward, consumer, "forward")
+    assert relay["reexports"]["Token"] == EXPECTED["canonical_symbol"]
+    shutil.rmtree(forward)
+    stage(consumer, "consumer_c")
+    assert assert_origin(consumer) == source_id
+    cli(consumer, "check", main.name)
+    cli(consumer, "run", main.name, "--link-lib=identity.o", "--link-lib=forward.o")
+    cli(consumer, "run", main.name, "--link-lib=forward.o", ok=False)
+    cli(consumer, "run", main.name, "--link-lib=identity.o", ok=False)
+    metadata = consumer / "identity.bmeta"
+    original = json.loads(metadata.read_text())
+    for key in ("package_instance", "required_features", "abi_digest", "definition_locations"):
+        broken = dict(original, summary=dict(original["summary"]))
+        del broken["summary"][key]
+        metadata.write_text(json.dumps(broken))
+        assert "metadata" in cli(consumer, "check", main.name, ok=False).lower()
+
+
+def test_cache_isolation(tmp_path):
+    stage(tmp_path, "origin_a", "forward_b", "consumer_c")
+    original = assert_origin(tmp_path)
+    cli(tmp_path, "check", "main.kova")
+    assert assert_origin(tmp_path) == original
+    stage(tmp_path, "origin_other")
+    assert assert_origin(tmp_path) != original
+    src = tmp_path / "identity.kova"
+    src.write_text(src.read_text().replace("pub fn read", "fn read"))
+    cli(tmp_path, "check", "main.kova", ok=False)
+    stage(tmp_path, "origin_a")
+    cli(tmp_path, "check", "main.kova")
+    assert assert_origin(tmp_path) == original
