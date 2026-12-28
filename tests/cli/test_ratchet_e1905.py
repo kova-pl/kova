@@ -66,7 +66,7 @@ struct Bounded { value: i64 }
 def run(command, directory, environment, expected=None):
     result = subprocess.run(
         [str(part) for part in command], cwd=directory, env=environment,
-        text=True, capture_output=True, timeout=120, check=False,
+        text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=120, check=False,
     )
     if expected is not None:
         assert result.returncode == expected, (command, result.returncode, result.stdout, result.stderr)
@@ -106,7 +106,10 @@ def check_todo(compiler, directory, environment):
 
     # Force the KIR adapter. Both strings originate in frontend storage and
     # must survive teardown, linking and the isolated child invocation.
-    source.write_text(TESTS.replace("known trap", "缺陷 🚧").replace("the contract is pending", "依赖待修复"))
+    source.write_text(
+        TESTS.replace("known trap", "缺陷 🚧").replace("the contract is pending", "依赖待修复"),
+        encoding="utf-8",
+    )
     legacy = dict(environment, KEEL_FRONTEND_CACHE="1")
     result = run((compiler, "test", source), directory, legacy, expected=0)
     assert "[TODO/XFAIL] 缺陷 🚧: 依赖待修复" in result.stdout, result.stdout
