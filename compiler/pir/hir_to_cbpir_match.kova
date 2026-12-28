@@ -75,7 +75,7 @@ import stage1.pir.hir_to_cbpir_builtin.{h2c_emit_runtime_trap, h2c_lower_builtin
 import stage1.pir.hir_to_cbpir_stmt.{
     h2c_emit_drop_insts, h2c_emit_match_arm, h2c_emit_set_bool_sym,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_expr_as_block,
-    h2c_lower_expr_with_expected, h2c_lower_pat_arm_block, h2c_register_local_drop,
+    h2c_lower_expr_with_expected, h2c_lower_selected_arm,
 }
 
 
@@ -202,18 +202,14 @@ fn h2c_emit_pat_dispatch(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_sym: u32, sc
         if p.local_id == HIR_NONE { return Ok((on_match_blk, pb)) }
         let bid = pb.reserve_block(0)
         let stmt_insts = DomainVec[u32].with_capacity(4)
-        let cleanups = DomainVec[u32].with_capacity(2)
         defer stmt_insts.drop()
-        defer cleanups.drop()
         let sr = h2c_local_sym(mut ctx, pb, p.local_id)?
         let lsym = sr.0
         pb = sr.1
         let bind_cb_ty = h2c_map_ty(ctx, p.type_id)
         let sv = pb.emit_val(CBPIR_OP_VAR, 0, scrut_cb_ty, scrut_sym, 0, 0, span)
         stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, lsym, sv, bind_cb_ty, span))
-        if p.data1 == 0 {
-            pb = h2c_register_local_drop(mut ctx, pb, p.local_id, lsym, p.type_id, bind_cb_ty, span, stmt_insts, cleanups)?
-        }
+        // This alias is speculative until the guard succeeds.
         let wstart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
         let _ = ctx.pool.push_extra(on_match_blk)?
@@ -225,12 +221,9 @@ fn h2c_emit_pat_dispatch(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_sym: u32, sc
         let istart = h2c_u32(ctx.pool.extra_u32.len())
         let mut ii: i64 = 0
         while ii < stmt_insts.len() { let _ = ctx.pool.push_extra(stmt_insts.index_get(ii))?; ii += 1 }
-        let cstart = h2c_u32(ctx.pool.extra_u32.len())
-        let mut ci = cleanups.len()
-        while ci > 0 { ci -= 1; let _ = ctx.pool.push_extra(cleanups.index_get(ci))? }
         pb.patch_block(bid, CbpirBlock {
             insts_start: istart, insts_len: h2c_u32(stmt_insts.len()), tail_inst: CBPIR_NONE,
-            cleanups_start: cstart, cleanups_len: h2c_u32(cleanups.len()), flags: 0,
+            cleanups_start: 0, cleanups_len: 0, flags: 0,
         })
         return Ok((bid, pb))
     }
@@ -565,7 +558,7 @@ fn h2c_emit_pat_dispatch(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_sym: u32, sc
 }
 
 pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32, scrut_id: u32, scrut_hir_ty: TypeId,
-                           scrut_cb_ty: u32, astart: i64, alen: i64, cb_ty: u32,
+                           scrut_cb_ty: u32, astart: i64, alen: i64, cb_ty: u32, owns_source: bool,
                            span: AstSpan) -> Result[(u32, PodBuilder), String] {
     let outer_blk = pb.reserve_block(0)
     let outer_insts = DomainVec[u32].with_capacity(alen + 4)
@@ -605,7 +598,7 @@ pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32
         let sm_r = h2c_emit_set_bool_sym(mut ctx, pb, matched_sym, true, span)?
         exec_insts.push(sm_r.0)
         pb = sm_r.1
-        let rb = h2c_lower_pat_arm_block(mut ctx, pb, scrut_id, pat_id, arm_body_e, false, span)?
+        let rb = h2c_lower_selected_arm(mut ctx, pb, scrut_id, pat_id, arm_body_e, false, scrut_sym, owns_source, span)?
         let body_blk = rb.0
         pb = rb.1
         let body_ty = if has_res { cb_ty } else { ctx.void_tid }

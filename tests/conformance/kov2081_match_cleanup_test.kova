@@ -1,0 +1,72 @@
+import std.ffi.{out_i64}
+
+@unique
+struct Ticket { id: i64, trace: *mut i64 }
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        unsafe { *self.trace = 10 * *self.trace + self.id }
+    }
+}
+
+struct Pair { left: Ticket, right: Ticket }
+enum Payload { A(Ticket, Ticket), B(Ticket, Ticket) }
+
+fn ticket(id: i64, trace: *mut i64) -> Ticket {
+    return Ticket { id: id, trace: trace }
+}
+
+fn select_ticket(trace: *mut i64, accept: bool) -> i64 {
+    let pair = Pair { left: ticket(1, trace), right: ticket(2, trace) }
+    match pair {
+        Pair { left: move x, right: y } if accept => {
+            assert(unsafe { *trace } == 0)
+            return x.id + y.id
+        },
+        Pair { left: x, .. } => {
+            assert(unsafe { *trace } == 0)
+            assert_eq(x.id, 1)
+        },
+    }
+    return pair.right.id
+}
+
+@test("guard commits only the selected field and preserves its sibling")
+fn test_guard() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    assert_eq(select_ticket(ptr, false), 2)
+    assert_eq(unsafe { *ptr }, 21)
+    unsafe { *ptr = 0 }
+    assert_eq(select_ticket(ptr, true), 3)
+    assert_eq(unsafe { *ptr }, 12)
+}
+
+fn consume(move p: Payload, accept: bool) -> i64 {
+    return match move p {
+        Payload.A(move x, _) | Payload.B(_, move x) if accept => x.id,
+        Payload.A(move y, _) | Payload.B(_, move y) => y.id,
+    }
+}
+
+@test("OR alternatives transfer different projections and drop the remaining payload")
+fn test_or_cleanup() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    assert_eq(consume(Payload.A(ticket(1, ptr), ticket(2, ptr)), false), 1)
+    assert_eq(unsafe { *ptr }, 12)
+    unsafe { *ptr = 0 }
+    assert_eq(consume(Payload.B(ticket(1, ptr), ticket(2, ptr)), true), 2)
+    assert_eq(unsafe { *ptr }, 21)
+}
+
+@test("temporary wildcard keeps the owner across guard failure")
+fn test_temporary() {
+    let mut log = out_i64()
+    let ptr = log.as_mut_ptr()
+    match Payload.A(ticket(1, ptr), ticket(2, ptr)) {
+        Payload.A(move x, _) if x.id == 0 => assert(false),
+        _ => assert(unsafe { *ptr } == 0),
+    }
+    assert_eq(unsafe { *ptr }, 21)
+}
