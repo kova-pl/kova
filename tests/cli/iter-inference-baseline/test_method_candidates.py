@@ -29,6 +29,16 @@ fn main() {
 """)
                 self.invoke('run', self.project / 'main.kova')
 
+    def test_associated_call_through_value_without_receiver_method(self):
+        self.check("""struct Rows { n: i64 }
+impl Rows { pub fn offset(n: i64) -> i64 { return n + 1 } }
+fn main() {
+    let xs = Rows { n: 10 }
+    assert_eq(xs.offset(41), 42)
+}
+""")
+        self.invoke('run', self.project / 'main.kova')
+
     def test_unary_from_ranking(self):
         rows = 'struct Rows { n: i64 }\n'
         first = """trait First { fn from(n: i64) -> Rows }
