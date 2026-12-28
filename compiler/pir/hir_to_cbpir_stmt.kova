@@ -1591,7 +1591,28 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
     let lval = pb.local_place(lid, lsym, cb_ty, span)
-    pb = h2c_emit_guarded_drop_insts(mut ctx, pb, lval, hir_ty, h2c_drop_field_key(lid, ""), true, true, drop_insts, span, stmt_insts)?
+    let row = ctx.hir.pool.type_row(hir_ty)
+    if row.kind == HIR_TY_CLOSURE && hir_i64(row.second) < ctx.hir.closures.len() {
+        let cl = ctx.hir.closures.index_get(hir_i64(row.second))
+        if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE {
+            // The second word of the callable is the environment address.
+            // The owner settles its slots once, never on a repeatable call.
+            let env_ty = h2c_map_ty(ctx, cl.env_struct_type_id)
+            let ptr = h2c_mut_arg_ptr_type(mut ctx, env_ty)?
+            let env = pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr, lval, 1, 0, span)
+            let mut i = hir_i64(cl.capture_len)
+            while i > 0 {
+                i -= 1
+                let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + i)
+                if !cap.by_move || !h2c_has_drop_glue(ctx.hir, cap.type_id, 0) { continue }
+                let sym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
+                let slot = pb.emit_val(CBPIR_OP_FIELD, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i), sym, span)
+                pb = h2c_emit_drop_insts(mut ctx, pb, slot, cap.type_id, drop_insts, span, 0)?
+            }
+        }
+    } else {
+        pb = h2c_emit_guarded_drop_insts(mut ctx, pb, lval, hir_ty, h2c_drop_field_key(lid, ""), true, true, drop_insts, span, stmt_insts)?
+    }
     if drop_insts.len() == 0 { return Ok(pb) }
     if h2c_find_drop_fn(ctx, hir_ty) == CBPIR_NONE {
         let trow_d = ctx.hir.pool.type_row(hir_ty)
