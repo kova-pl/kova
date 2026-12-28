@@ -1284,7 +1284,7 @@ add_test(NAME kova_kov1915_refund_replay
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/outcomes/test_kov1915.py" Replay)
 set_tests_properties(kova_kov1915_refund_replay PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    ENVIRONMENT "${_keel_native_test_runtime_env};KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
 add_test(NAME kova_fixed_int_semantics

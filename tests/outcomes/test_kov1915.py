@@ -32,6 +32,14 @@ def outcome(result):
 
 
 class Replay(unittest.TestCase):
+    def test_native_runtime_environment(self):
+        for module, suite in [("Registration", "loopback"), ("Suites", "replay")]:
+            with self.subTest(suite=suite):
+                source = (TESTS.parent / "cmake" / f"KovaTest{module}.cmake").read_text()
+                marker = f"set_tests_properties(kova_kov1915_refund_{suite} PROPERTIES"
+                properties = source.split(marker, 1)[1].split(")", 1)[0]
+                self.assertIn('ENVIRONMENT "${_keel_native_test_runtime_env};KOVA_BIN=', properties)
+
     def test_event_streams(self):
         self.assertEqual(PACK["schema"], "kov1915.refunds.v1")
         domain = Domain(os.environ["KOVA_BIN"])
