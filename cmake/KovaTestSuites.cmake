@@ -1636,6 +1636,13 @@ set_tests_properties(kova_call_protocol_classifier_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 300)
 
+add_test(NAME kova_pack1_stackless_reclaim_admission
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_pack1_stackless_reclaim_admission.py)
+set_tests_properties(kova_pack1_stackless_reclaim_admission PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 add_test(NAME kova_obs_profile_cli_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_obs_profile.py)
 set_tests_properties(kova_obs_profile_cli_tests PROPERTIES
@@ -1733,6 +1740,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_herd7_atomic_litmus
         kova_dev_tests
         kova_inspect_profile_tests
+        kova_pack1_stackless_reclaim_admission
         kova_obs_profile_cli_tests
         kova_obs_profile_unit_tests
         kova_kov1968_query_api_contracts_tests
