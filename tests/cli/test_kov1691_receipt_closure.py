@@ -153,6 +153,16 @@ class TestConsumerMatrix(ClosureCase):
         self.assertFalse(r["receipt_fresh"])
         self.assertIn("cannot compile proof dependencies", r["error"])
 
+    def test_transitive_constant_same_folded_value(self):
+        src = "package api\nimport predicates.{valid}\n" + CHECKED.replace("valid(x)", "valid[i64](x)")
+        helper = ("package predicates\nimport constants.{STEP}\n" + PURE
+                  + "pub fn valid[T](x: T) -> bool { return STEP > 0 }\n")
+        dep = "package constants\npub const STEP: i64 = 1\n"
+        p = self.project(src, **{"predicates.kova": helper, "constants.kova": dep})
+        first = p.baseline()
+        p.write("constants.kova", dep.replace("= 1", "= 2 - 1"))
+        self.assertNotEqual(first["invalidation"]["dependency_digest"],
+                            p.replay()["invalidation"]["dependency_digest"])
     def test_missing_dependency(self):
         p = self.project(API.replace("package api", "package api\nimport predicates.{LIMIT}")
                          .replace("x >= 0", "x >= LIMIT"),
