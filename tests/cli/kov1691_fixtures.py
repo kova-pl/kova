@@ -28,7 +28,7 @@ class Project:
         self.solver = shutil.which("z3")
         assert self.solver, "KOV-1691 requires real Z3"
         self.env = dict(os.environ, CI="true")
-        self.env.pop("KEEL_CI_GOVERNANCE_ACKS", None)
+        self.env.pop("KOVA_CI_GOVERNANCE_ACKS", None)
         self.write("api.kova", source)
         self.write("api.verify.json", json.dumps(CONFIG))
         self.write("contract.lock", "tool = 1\n")

@@ -40,5 +40,5 @@ class TestE5Neg(unittest.TestCase):
         p.run("git", "rm", "contract.lock")
         p.write("contract.lock", "unreviewed")
         p.write("acks.json", p.approval("contract.lock"))
-        p.env["KEEL_CI_GOVERNANCE_ACKS"] = str(p.root / "acks.json")
+        p.env["KOVA_CI_GOVERNANCE_ACKS"] = str(p.root / "acks.json")
         p.governance("E1905")

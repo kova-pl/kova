@@ -127,7 +127,7 @@ def check_todo(compiler, directory, environment):
         assert diagnostic in result.stdout + result.stderr, (declaration, result.stdout, result.stderr)
 
 
-def check_ratchet(compiler, directory, environment):
+def check_ratchet(compiler, directory, environment, governance_only=False):
     def git(*arguments):
         return run(("git", *arguments), directory, environment, expected=0).stdout.strip()
 
@@ -178,19 +178,20 @@ def check_ratchet(compiler, directory, environment):
     findings = json.loads(blanket.stdout)["findings"]
     assert [(f["code"], f["scope"]) for f in findings] == [("E1901", "--ack-all")], findings
 
-    pattern = directory / "pattern.kova"
-    pattern.write_text("fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
-    for flag in ("--json", "--format=agent"):
-        result = run((compiler, "check", pattern, "--ci-governance", flag, *explicit),
-                     directory, environment, expected=1)
-        if flag == "--json":
-            records = json.loads(result.stdout)["findings"]
-        else:
-            assert len(result.stdout.encode()) <= 1024
-            *records, summary = map(json.loads, result.stdout.splitlines())
-        assert any(r["code"] == "E0844" and r.get("origin_code") == "E0202"
-                   and r.get("reason") == "literal_range" for r in records), records
-    pattern.unlink()
+    if not governance_only:
+        pattern = directory / "pattern.kova"
+        pattern.write_text("fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
+        for flag in ("--json", "--format=agent"):
+            result = run((compiler, "check", pattern, "--ci-governance", flag, *explicit),
+                         directory, environment, expected=1)
+            if flag == "--json":
+                records = json.loads(result.stdout)["findings"]
+            else:
+                assert len(result.stdout.encode()) <= 1024
+                *records, summary = map(json.loads, result.stdout.splitlines())
+            assert any(r["code"] == "E0844" and r.get("origin_code") == "E0202"
+                       and r.get("reason") == "literal_range" for r in records), records
+        pattern.unlink()
 
     variants.write_text(linux + requires + ensures + identity + other)
     check(*explicit, expected="@requires on fn identity")
@@ -291,7 +292,7 @@ def check_ratchet(compiler, directory, environment):
         "diff_sha256": hashlib.sha256(patch.encode()).hexdigest(),
     }
     acks = directory / "acks.json"
-    environment["KEEL_CI_GOVERNANCE_ACKS"] = str(acks)
+    environment["KOVA_CI_GOVERNANCE_ACKS"] = str(acks)
     for invalid in ("", "0" * 40):
         acks.write_text(json.dumps([{**deletion_ack, "baseline_sha": invalid}]))
         check(*explicit, expected="@ensures on fn nonnegative")
@@ -309,7 +310,7 @@ def check_ratchet(compiler, directory, environment):
     (directory / ".git" / "info" / "exclude").write_text(f"/{contract_only.name}\n")
     check(*explicit, expected="@ensures on fn nonnegative")
     check(*explicit, expected="net increase in unsafe")
-    del environment["KEEL_CI_GOVERNANCE_ACKS"]
+    del environment["KOVA_CI_GOVERNANCE_ACKS"]
     git("checkout", base, "--", contract_only.name)
 
     source.write_text(BASE + extra_unsafe)
@@ -325,9 +326,9 @@ def check_ratchet(compiler, directory, environment):
 
     source.write_text('@ensures(expr: "unknown()")\nfn legacy_expr() -> bool { return true }\n')
     strict = run((compiler, "check", source), directory, environment, expected=1)
-    # Source migration rejects the retired annotation before contract checking.
+    # Typed annotations remain supported. Legacy string arguments are rejected.
     diagnostic = strict.stdout + strict.stderr
-    assert "E0920" in diagnostic and "`@ensures` is retired" in diagnostic, diagnostic
+    assert "E0891" in diagnostic and "legacy string contract" in diagnostic, diagnostic
     governed = run((compiler, "check", "--ci", "--json", *explicit), directory,
                    dict(environment, CI="false"), expected=1)
     assert any(f["code"] == "E0891" and "legacy expr" in f["message"]
@@ -413,7 +414,7 @@ def check_cfg_and_special_predicate_contracts(compiler, directory, environment):
 def main():
     compiler = Path(sys.argv[1]).resolve(strict=True)
     environment = os.environ.copy()
-    for key in ("KEEL_CI_GOVERNANCE_BASE", "KEEL_CI_GOVERNANCE_ACKS", "KEEL_CI_GOVERNANCE_EVIDENCE",
+    for key in ("KOVA_CI_GOVERNANCE_BASE", "KOVA_CI_GOVERNANCE_ACKS", "KOVA_CI_GOVERNANCE_EVIDENCE",
                 "GITHUB_BASE_SHA", "GITHUB_BASE_REF", "KEEL_PERSISTENT_TEST_HOST", "KOVA_PERSISTENT_TEST_HOST"):
         environment.pop(key, None)
     environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -423,8 +424,10 @@ def main():
         governance = work / "governance"
         isolation.mkdir()
         governance.mkdir()
-        check_todo(compiler, isolation, environment)
-        check_ratchet(compiler, governance, environment)
+        governance_only = sys.argv[2:] == ["--governance-only"]
+        if not governance_only:
+            check_todo(compiler, isolation, environment)
+        check_ratchet(compiler, governance, environment, governance_only)
         cfg_gov = work / "cfg_governance"
         cfg_gov.mkdir()
         check_cfg_and_special_predicate_contracts(compiler, cfg_gov, environment)
