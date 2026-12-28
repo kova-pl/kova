@@ -58,6 +58,13 @@ fn main() {{
 }}
 """, "E0712")
 
+    def test_parameter_storage_cannot_escape(self):
+        # A by-value String parameter may contain inline storage in this frame.
+        self.compile_case("""
+fn bad(s: String) -> Result[TextView, TextSliceError] { return s.slice(0..3) }
+fn main() {}
+""", "E0712")
+
     def test_direct_and_nested_loans(self):
         for projection in ("s.slice(1..4)", "parent.slice(1..4)"):
             with self.subTest(projection=projection):
@@ -85,12 +92,19 @@ fn main() {
                 s = "changed"
                 assert_eq(snapshot, "bcd")
             },
-            Err(_) => { s = "released" },
+            Err(error) => {
+                s = "released"
+                match error {
+                    TextSliceError.OutOfRange => assert_eq(s, "released"),
+                    TextSliceError.InvalidBoundary => assert(false),
+                }
+            },
         }
     }
 }
 """
         self.compile_case(source, run=True)
+        self.compile_case(source.replace("prefix(parent, 3)", "prefix(parent, 9)"), run=True)
         self.compile_case(source.replace("v.to_owned()", "v").replace(
             'assert_eq(snapshot, "bcd")', "assert_eq(snapshot.len(), 3)"), "E0712")
 
