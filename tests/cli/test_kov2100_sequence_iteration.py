@@ -194,6 +194,19 @@ fn saved(mut out: {ty}) {{
     if let Some(x) = it.next() {{ {place} = x }}
 }}""", "E0712", "borrowed container", 6)
 
+    def test_wrapped_parameter_stores(self):
+        for ty, store in (
+            ("Vec[Wrap]", "out.push(Wrap { view: s })"),
+            ("[]mut Wrap", "out[0] = Wrap { view: s }"),
+            ("Holder", "out.field = Wrap { view: s }"),
+            ("Vec[Option[(Wrap, i64)]]", "out.push(Some((Wrap { view: s }, 1)))"),
+        ):
+            self.reject(f"""struct Wrap {{ view: []i64 }}
+struct Holder {{ field: Wrap }}
+fn save(mut out: {ty}, s: []i64) {{
+    {store}
+}}""", "E0712", "borrowed container", 4)
+
     def test_escape(self):
         self.reject("""fn bad(mut out: Vec[[]i64]) {
     let v = Vec[i64].new()

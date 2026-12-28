@@ -2259,6 +2259,12 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         return
     }
     if e.kind == HIR_EXPR_LOCAL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
+        // A borrowed parameter can be the origin itself, with no loan link.
+        // Record it at the leaf so aggregate literals and wrapper calls retain it.
+        if follow_wrapper_calls && bs.is_borrowed_param(e.data0) &&
+           hir_type_contains_borrowed_slice(hir, e.type_id, 0) {
+            push_unique_local_b(out, e.data0)
+        }
         if include_direct_mut_local && hir_type_is_direct_mut_slice_view_depth(hir, e.type_id, 0) {
             push_unique_local_b(out, e.data0)
         }
@@ -2268,12 +2274,6 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
     if e.kind == HIR_EXPR_FIELD && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
         if include_direct_mut_local && hir_type_is_direct_mut_slice_view_depth(hir, e.type_id, 0) {
             collect_expr_borrow_roots(hir, bs, e.data0, out, false, follow_wrapper_calls, depth + 1)
-        }
-        let base_e = hir.exprs.index_get(hir_i64(e.data0))
-        if hir.pool.type_row(base_e.type_id).kind == HIR_TY_TUPLE && base_e.kind == HIR_EXPR_LOCAL &&
-           base_e.data0 != HIR_NONE && hir_i64(base_e.data0) < hir.locals.len() {
-            collect_local_direct_owners(hir, bs, base_e.data0, out)
-            return
         }
         collect_expr_loan_owners(hir, bs, e.data0, false, follow_wrapper_calls, out, depth + 1)
         return
@@ -2576,11 +2576,6 @@ fn check_borrowed_output_store(hir: TypedHir, bs: BorrowState, dest: LocalId,
     let owners = DomainVec[LocalId].with_capacity(4)
     defer owners.destroy()
     collect_expr_loan_owners(hir, bs, value, false, true, owners, 0)
-    // A slice parameter can be its own origin, without a local loan link.
-    let root = extract_assign_root_local(hir, value)
-    if root != HIR_NONE && bs.is_borrowed_param(root) {
-        push_unique_local_b(owners, root)
-    }
     for i in 0..owners.len() {
         let owner = owners.index_get(i)
         // Trusted std internals (e.g. the JSON member index) already manage
