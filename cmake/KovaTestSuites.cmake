@@ -1821,6 +1821,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2000_lifetime_flow_witness
         kova_kov2068_storage
         kova_kov2068_storage_cli
+        kova_kov2069_manager_slots
         kova_kov2130_manager_authorization
         kova_kov2130_manager_cli
         kova_manager_resource_flow
