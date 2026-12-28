@@ -108,7 +108,7 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
     def test_read_only_move_closure_is_reusable(self):
         self.assert_current('readonly_move')
         self.assertEqual(self.observations['readonly_move']['stdout'],
-                         ['read 71', 'read 71'])
+                         ['read 71', 'read 71', 'drop 71'])
 
     def test_unexecuted_once_closure_is_rejected(self):
         self.assert_current('unexecuted_once')
