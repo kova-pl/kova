@@ -209,3 +209,13 @@ struct Hidden { pub x: i64 }
                 self.check(prefix + f"fn f() {{ let _ = a.{name} {{ x: 1 }} }}", "E0986")
         self.check(prefix + "fn f() { let _ = missing.Visible { x: 1 } }",
                    "E0201", "missing.Visible")
+
+    def test_generic_alias_literal(self):
+        prefix = """package app
+struct Box[T] { value: T }
+type MaybeBox[T] = Box[Option[T]]
+"""
+        self.check(prefix + """fn make() -> MaybeBox[i64] {
+    return MaybeBox[i64] { value: Some(1) }
+}""")
+        self.check(prefix + "fn f() { let _ = MaybeBox[i64] { value: 1 } }", "E0202")
