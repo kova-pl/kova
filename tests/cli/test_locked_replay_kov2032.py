@@ -29,6 +29,15 @@ class LockedReplay(unittest.TestCase):
             self.assertFalse(replay.matching_identity(bad, good, "identity"))
         self.assertFalse(replay.matching_identity(good, good, "other"))
 
+    def test_network_requires_effective_sandbox(self):
+        with patch.object(replay, "SANDBOX", []):
+            self.assertEqual(replay.network_isolation(), "unimplemented")
+        connected = subprocess.CompletedProcess([], 0, "connected", "")
+        with patch.object(replay, "SANDBOX", ["ineffective"]), patch.object(
+                subprocess, "run", return_value=connected):
+            with self.assertRaisesRegex(AssertionError, "expected denied"):
+                replay.network_isolation()
+
     def test_materialized_handoff(self):
         base = self.root / "handoff"
         result = subprocess.run([sys.executable, "-B", replay.__file__, "--output", base],
@@ -46,6 +55,7 @@ class LockedReplay(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 row = cases[name]
+                self.assertEqual(row["network_isolation"], "verified" if replay.SANDBOX else "unimplemented")
                 steps = row["steps"]
                 self.assertEqual(steps["offline"]["exit"] == 0, offline_ok)
                 self.assertEqual(steps["update"]["exit"] == 0, update_ok)

@@ -101,7 +101,9 @@ recorded as `unimplemented` under `source_swap` and require new expectations
 when implemented. Each case independently runs `kova build main.kova -o consumer.exe`
 and requires the same dependency rejection as offline fetch or a native
 artifact on success. Git Trace2 must see the seed and explicit update and remain
-silent during replay. On macOS the runner also denies network access with
-`sandbox-exec`. Elsewhere `network_sandbox: false` means only Git transport
-is monitored. Cache presence, verified provenance and update authorization
+silent during replay. Each case reports `network_isolation: verified` only when
+a loopback connection succeeds outside macOS `sandbox-exec` and is denied
+under the same profile used for the CLI. A failed control fails the case.
+Without a sandbox, `network_isolation: unimplemented` means only Git transport
+is monitored, even when the case passes. Cache presence, verified provenance and update authorization
 remain separate in the KOV-1918 report.

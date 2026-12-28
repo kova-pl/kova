@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,12 +17,36 @@ import dep_upgrade_report as report
 FIX = Path(__file__).parent / "fixtures"
 IDENTITY = FIX / "kov2024"
 CASES = ("missing_transitive", "source_swap", "capability", "legacy", "corrupt", "withdrawal")
-SANDBOX = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"] if sys.platform == "darwin" else []
+SANDBOX = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"] \
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file() else []
 
 
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def network_isolation():
+    if not SANDBOX:
+        return "unimplemented"
+    # A live loopback listener distinguishes policy denial from a closed port.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        probe = [sys.executable, "-I", "-B", "-c", """
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3).close()
+except PermissionError:
+    print("denied")
+else:
+    print("connected")
+""", str(listener.getsockname()[1])]
+        for prefix, outcome in (([], "connected"), (SANDBOX, "denied")):
+            result = subprocess.run([*prefix, *probe], text=True, capture_output=True, timeout=10)
+            require(result.returncode == 0 and result.stdout.strip() == outcome,
+                    f"network control expected {outcome}: {result.stdout} {result.stderr}")
+    return "verified"
 
 
 def stamp(lock):
@@ -229,9 +254,10 @@ def replay(root, row):
 def matrix(base):
     rows = []
     for case in CASES:
-        row = {"case": case, "steps": {}, "status": "fail"}
+        row = {"case": case, "steps": {}, "status": "fail", "network_isolation": "unimplemented"}
         rows.append(row)
         try:
+            row["network_isolation"] = network_isolation()
             replay(base / case, row)
         except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             row["error"] = str(exc)
