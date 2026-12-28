@@ -115,3 +115,14 @@ class BindingChecks(unittest.TestCase):
                        "fn main() { let x: i64 = 1; set(" + arg + ") }", "E0203")
         self.check("package std\nfn take[T](move t: T) {}\n"
                    "fn twice[T](move t: T) { take(t); take(t) }", "E0208")
+
+    def test_indirect_move_requires_capture_authorization(self):
+        self.check("""struct Item { s: String }
+fn f(move x: Item) {
+    let take = |move v: Item| {}
+    let g = || take(x)
+    g()
+    g()
+    let _ = x.s
+}
+""", "E0960")

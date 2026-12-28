@@ -1627,6 +1627,15 @@ fn analyze_capture_indices(hir: TypedHir, mut frame: ClosureCaptureFrame, eid: E
     return frame
 }
 
+fn analyze_capture_argument(hir: TypedHir, frame: ClosureCaptureFrame, eid: ExprId,
+                            consumes: bool, move_param: bool) -> ClosureCaptureFrame {
+    if consumes && move_param && hir.exprs.index_get(hir_i64(eid)).kind == HIR_EXPR_LOCAL {
+        let _ = capture_access_with_mode(hir, frame, eid, false, true, true)
+        return frame
+    }
+    return analyze_closure_body_expr(hir, frame, eid, consumes)
+}
+
 fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr_id: ExprId, consume_value: bool) -> ClosureCaptureFrame {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return frame }
     let e = hir.exprs.index_get(hir_i64(expr_id))
@@ -1925,11 +1934,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                         let _ = capture_access(hir, frame, ae_id, true, false)
                     }
                 }
-                if consumes_arg && param_is_move && ae.kind == HIR_EXPR_LOCAL {
-                    let _ = capture_access_with_mode(hir, frame, ae_id, false, true, true)
-                } else {
-                    frame = analyze_closure_body_expr(hir, frame, ae_id, consumes_arg)
-                }
+                frame = analyze_capture_argument(hir, frame, ae_id, consumes_arg, param_is_move)
             }
             i += 1
         }
@@ -1967,9 +1972,11 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                     let _ = capture_access(hir, frame, ae_id, true, false)
                 }
                 let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
-                let transfers = callee_is_callable && i < hir_i64(crow.extra_len) &&
-                    (hir_is_once_fn_type(hir, ae.type_id) || hir.closure_slot_moves(callee_ty, i))
-                frame = analyze_closure_body_expr(hir, frame, ae_id, !is_mut && (is_explicit_move || transfers))
+                let has_slot = callee_is_callable && i < hir_i64(crow.extra_len)
+                let move_param = has_slot && hir.closure_slot_moves(callee_ty, i)
+                let transfers = (has_slot && hir_is_once_fn_type(hir, ae.type_id)) ||
+                    (move_param && ae.type_id != HIR_TID_STRING)
+                frame = analyze_capture_argument(hir, frame, ae_id, !is_mut && (is_explicit_move || transfers), move_param)
             }
             i += 1
         }
