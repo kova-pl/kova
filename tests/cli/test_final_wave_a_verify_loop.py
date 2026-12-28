@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.cli._final_wave_a_harness import run_kova, write_fixture
+import sys
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _final_wave_a_harness import run_kova, write_fixture
 
 
 CLEAN_VERIFY_SRC = """package verify_loop_fixture

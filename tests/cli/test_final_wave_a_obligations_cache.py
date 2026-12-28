@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.cli._final_wave_a_harness import run_kova, write_fixture
+import sys
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _final_wave_a_harness import run_kova, write_fixture
 
 
 ORDERED_RANGE_SRC = """package g2_ok_fixture
