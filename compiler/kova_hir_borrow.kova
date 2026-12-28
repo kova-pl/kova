@@ -1759,7 +1759,12 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         }
         return -1
     }
-    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CAST ||
+    if e.kind == HIR_EXPR_INDEX {
+        let base = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
+        if base < 0 || index_effects_b(hir, sources, e, depth) < 0 { return -1 }
+        return base
+    }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST ||
        e.kind == HIR_EXPR_NEW {
         return expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
     }
@@ -1767,7 +1772,7 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         if hir_i64(e.data0) == TOK_STAR {
             return expr_param_source_mask_b(hir, sources, e.data1, depth + 1)
         }
-        return 0
+        return stmt_expr_returns_param_mask_b(hir, sources, e.data1, depth + 1)
     }
     if e.kind == HIR_EXPR_FIELD_OP {
         return expr_param_source_mask_b(hir, sources, e.data1, depth + 1)
@@ -1800,10 +1805,10 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         let mut ti: i64 = 0
         while ti < hir_i64(e.data1) {
             let sub = hir.extra_u32.index_get(hir_i64(e.data0) + ti)
+            let m = expr_param_source_mask_b(hir, sources, sub, depth + 1)
+            if m < 0 { return -1 }
             if sub != HIR_NONE && hir_i64(sub) < hir.exprs.len() &&
                hir_type_may_hold_borrow(hir, hir.exprs.index_get(hir_i64(sub)).type_id, 0) {
-                let m = expr_param_source_mask_b(hir, sources, sub, depth + 1)
-                if m < 0 { return -1 }
                 mask = mask | m
             }
             ti += 1
@@ -1815,10 +1820,10 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         let mut fi: i64 = 0
         while fi < hir_i64(e.data2) {
             let sub = hir.extra_u32.index_get(hir_i64(e.data1) + fi)
+            let m = expr_param_source_mask_b(hir, sources, sub, depth + 1)
+            if m < 0 { return -1 }
             if sub != HIR_NONE && hir_i64(sub) < hir.exprs.len() &&
                hir_type_may_hold_borrow(hir, hir.exprs.index_get(hir_i64(sub)).type_id, 0) {
-                let m = expr_param_source_mask_b(hir, sources, sub, depth + 1)
-                if m < 0 { return -1 }
                 mask = mask | m
             }
             fi += 1
@@ -1829,9 +1834,7 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
             let tag_str = hir.pool.sym_text(e.data0)
             if e.data2 != 0 || (e.data1 != 0 && (str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err"))) {
-                if hir_type_may_hold_borrow(hir, hir.exprs.index_get(hir_i64(e.data1)).type_id, 0) {
-                    return expr_param_source_mask_b(hir, sources, e.data1, depth + 1)
-                }
+                return expr_param_source_mask_b(hir, sources, e.data1, depth + 1)
             }
         }
         return 0
@@ -1860,8 +1863,13 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         }
         return mask
     }
-    if e.kind == HIR_EXPR_INDIRECT_CALL || e.kind == HIR_EXPR_CLOSURE {
-        return -1
+    return stmt_expr_returns_param_mask_b(hir, sources, expr_id, depth)
+}
+
+fn index_effects_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr, depth: i64) -> i64 {
+    if stmt_expr_returns_param_mask_b(hir, sources, e.data1, depth + 1) < 0 { return -1 }
+    if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+        return stmt_expr_returns_param_mask_b(hir, sources, e.data2, depth + 1)
     }
     return 0
 }
@@ -1968,7 +1976,16 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
     if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
         return stmt_expr_returns_param_mask_b(hir, sources, e.data0, depth + 1)
     }
-    if e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_INDIRECT_CALL { return -1 }
+    if e.kind == HIR_EXPR_INDEX {
+        if stmt_expr_returns_param_mask_b(hir, sources, e.data0, depth + 1) < 0 { return -1 }
+        return index_effects_b(hir, sources, e, depth)
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        if stmt_expr_returns_param_mask_b(hir, sources, e.data0, depth + 1) < 0 { return -1 }
+        let mut fallback = sources
+        fallback.weak_updates = true
+        return stmt_expr_returns_param_mask_b(hir, fallback, e.data1, depth + 1)
+    }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         for ai in 0..hir_i64(e.data2) {
             let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
@@ -1999,7 +2016,9 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
         return if_param_sources_b(hir, sources, e, true, depth)
     }
     if e.kind == HIR_EXPR_MATCH { return match_param_sources_b(hir, sources, e, true, depth) }
-    return 0
+    // Only leaf expressions are known to have no further evaluation.
+    if e.kind >= HIR_EXPR_INT && e.kind <= HIR_EXPR_FN_REF { return 0 }
+    return -1
 }
 
 fn match_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr,

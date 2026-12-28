@@ -190,6 +190,17 @@ right[0] = 9
 return match v {{ Some(x) => x.bytes[0], None => 0 }}""",
                            owner == "right" and flag != "true", extra=extra)
 
+    def test_nested_scalar_exits(self):
+        for expr in ("a.bytes[if flag { return b } else { 0 }] == 1",
+                     "Gate { open: if flag { return b } else { false } }.open"):
+            with self.subTest(expr=expr):
+                self.check("let v = guarded(a, b, true)\nright[0] = 9\n" + READ, True,
+                           extra=f"""struct Gate {{ open: bool }}
+fn guarded(a: View, b: View, flag: bool) -> View {{
+    if ({expr}) {{ return a }}
+    return a
+}}""")
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {
