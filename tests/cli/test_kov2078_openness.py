@@ -76,6 +76,13 @@ class Openness(unittest.TestCase):
         (self.work / "main.kova").write_text("package app\nimport seed.{State}\n" + match)
         self.assertIn("E0846", self.cli("check", "main.kova", ok=False))
 
+    def test_strict_after_warm_compat_build(self):
+        self.source.write_text("package seed\npub struct New {}\nfn main() {}\n")
+        args = ("build", "seed.kova", "-o", "app")
+        self.cli(*args)
+        self.cli(*args)
+        self.assertIn("requires @open or @closed", self.cli(*args, strict=True, ok=False))
+
     def test_derive(self):
         self.source.write_text("package seed\n@derive(Debug)\n@open\n"
                                "pub struct Label { pub value: i64 }\n")
