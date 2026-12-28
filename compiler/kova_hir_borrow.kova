@@ -4894,8 +4894,8 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
 
     if is_consuming_use && bs.is_borrowed_pat(lid) && borrow_is_move_or_unknown_copy(hir, bs, loc.type_id) {
         hir.diags.error("E0713", span,
-            "cannot move borrowed match binding `" + hir.pool.sym_text(loc.name_sym) +
-            "` out of borrowed scrutinee")
+            "cannot move borrowed binding `" + hir.pool.sym_text(loc.name_sym) +
+            "` out of its source")
     }
 
     let is_unknown_copy = !loc.is_unique && borrow_is_unknown_copy(hir, bs, loc.type_id)
@@ -6220,7 +6220,18 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         let mut has_ext = false
                         let mut ni: i64 = 0
                         while ni < new_owners.len() {
-                            if new_owners.index_get(ni) != recv_root { has_ext = true; break }
+                            let owner = new_owners.index_get(ni)
+                            if owner != recv_root {
+                                has_ext = true
+                                // A write through a borrowed container survives this
+                                // call just like a returned collection of views.
+                                if bs.is_borrowed_param(recv_root) &&
+                                   !local_borrow_can_escape_return(hir, bs, owner) {
+                                    hir.diags.error("E0712", e.span,
+                                        "cannot store a local view in a borrowed container")
+                                    break
+                                }
+                            }
                             ni += 1
                         }
                         if has_ext {
@@ -6928,6 +6939,20 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                             push_unique_local_b(owners, loc.loan_owner_local)
                         }
                         collect_expr_loan_owners(hir, bs, src_e, true, false, owners, 0)
+                        // A cursor cannot extend a temporary backing owner's life.
+                        // Slice literals carry their own direct handle, not a
+                        // temporary owner loan.
+                        if hir.pool.type_row(loc.type_id).kind == HIR_TY_STRUCT &&
+                           (hir_type_is_pure_ro_view_carrier(hir, loc.type_id) ||
+                            hir_type_contains_mut_slice(hir, loc.type_id)) {
+                            for oi in 0..owners.len() {
+                                if owners.index_get(oi) == BORROW_TEMP_OWNER {
+                                    hir.diags.error("E0712", st.span,
+                                        "cannot retain a view of a temporary value")
+                                    break
+                                }
+                            }
+                        }
                         if has_exact_mask {
                             let mut upd_loc = loc
                             upd_loc.loan_owner_local = if owners.len() == 1 { owners.index_get(0) } else { HIR_NONE }

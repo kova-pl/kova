@@ -105,6 +105,15 @@ class SequenceIteration(unittest.TestCase):
 }""", "E0208", "moved", 4)
 
     def test_escape(self):
+        self.reject("""fn bad(mut out: Vec[[]i64]) {
+    let v = Vec[i64].new()
+    let mut it = iter[i64](v.as_slice())
+    if let Some(x) = it.next() { out.push(x) }
+}""", "E0712", "borrowed container", 4)
+        self.reject("""fn bad() -> i64 {
+    let it = iter[i64](Vec[i64].new().as_slice())
+    return it.len()
+}""", "E0712", "temporary", 2)
         self.reject("""fn bad() -> fn() -> i64 {
     let v = Vec[i64].new()
     let mut it = iter[i64](v.as_slice())
