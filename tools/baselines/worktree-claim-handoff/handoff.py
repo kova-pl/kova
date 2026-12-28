@@ -94,7 +94,7 @@ def validate_task(task, root):
         return (fnmatch.fnmatchcase(key.path, pathpart) and
                 (not sep or fnmatch.fnmatchcase(key.qualified_symbol, symbol or '*')) and
                 scope in ('', 'body', 'all'))
-    if (lease['scope'] != 'body_only' or
+    if (lease['scope'] != 'body_only' or not isinstance(lease.get('write_set'), list) or not lease['write_set'] or
             not any(covers(p) for p in task['scope']['allowed_write']) or
             any(covers(p) for p in task['scope']['protected'])):
         raise ValueError('missing write permission or protected target')
@@ -102,9 +102,11 @@ def validate_task(task, root):
         v = target[field]
         if not isinstance(v, str) or len(v) != 64 or any(c not in '0123456789abcdef' for c in v) or lease[field] != v:
             raise ValueError('invalid digest')
-    if task['budget']['truncated'] or task['budget']['estimated_tokens'] > task['budget']['max_tokens'] or task['missing_context']:
+    if (not isinstance(task['budget']['max_tokens'], int) or task['budget']['max_tokens'] <= 0 or
+            not isinstance(task['budget']['estimated_tokens'], int) or task['budget']['estimated_tokens'] < 0 or
+            task['budget']['truncated'] or task['budget']['estimated_tokens'] > task['budget']['max_tokens'] or task['missing_context']):
         raise ValueError('incomplete task')
-    if not isinstance(task['acceptance_commands'], list) or not all(isinstance(x, str) and x for x in task['acceptance_commands']):
+    if not isinstance(task['acceptance_commands'], list) or not task['acceptance_commands'] or not all(isinstance(x, str) and x for x in task['acceptance_commands']):
         raise ValueError('invalid acceptance')
     return key
 
@@ -173,7 +175,7 @@ def compare_inputs(base, current):
         if any(c['needs_review'] for c in counts):
             reasons.append('needs_review')
         return Decision('rejected' if reasons else 'ok', tuple(dict.fromkeys(reasons)), reports, delta)
-    except (KeyError, TypeError, ValueError, classifier.ClassifierError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError, classifier.ClassifierError) as exc:
         return Decision('invalid_snapshot', (str(exc),))
 
 
@@ -225,7 +227,7 @@ class LocalCoordinator:
                 raise ValueError('invalid request')
             keystr, inp = encode(asdict(key)), input_digest(snapshot)
             fp = digest([keystr, owner, inp, asdict(previous) if previous else None])
-        except (KeyError, TypeError, ValueError, classifier.ClassifierError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, classifier.ClassifierError) as exc:
             return Decision('invalid_snapshot', (str(exc),))
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -278,7 +280,7 @@ class LocalCoordinator:
             if validate_snapshot(candidate) != lease.key or not operation_id:
                 raise ValueError('candidate mismatch')
             fp = digest([asdict(lease), asdict(current), asdict(candidate), acceptance_run, tokens_used])
-        except (KeyError, TypeError, ValueError, classifier.ClassifierError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, classifier.ClassifierError) as exc:
             return Decision('invalid_snapshot', (str(exc),))
         keystr = encode(asdict(lease.key))
         with self.connect() as db:
