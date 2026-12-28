@@ -5,12 +5,22 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from .test_r35_wrapping_builtin import _find_func, _parse_cbpir
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "kov2083"
 NATIVE = (("llvm", 0), ("llvm", 2), ("direct-strict", 0))
+# Keep the Memory64/Table64 module in sync with tests/wasm/test_wasm_cli.mjs.
+WASM64_PROBE = """
+const wasm64Probe = Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    4, 4, 1, 0x70, 0x04, 0, // One 64-bit funcref table.
+    5, 3, 1, 0x04, 1,       // One 64-bit memory.
+)
+console.log(WebAssembly.validate(wasm64Probe))
+"""
 NODE = """
 const bytes = require('fs').readFileSync(process.argv[1]);
 WebAssembly.instantiate(bytes).then(({instance}) => {
@@ -93,11 +103,38 @@ fn probe() {
         targets = os.environ.get("KOVA_MATCH_WASM", "").split()
         if not targets:
             self.skipTest("no configured Node/Wasm runtime")
+        node = os.environ.get("KOVA_MATCH_NODE", "node")
         for arch in targets:
+            if arch == "wasm64":
+                supported = self.invoke(node, "-e", WASM64_PROBE).strip()
+                if supported == "false":
+                    with self.subTest(arch=arch):
+                        self.skipTest("wasm64: Node lacks memory64 or table64 support")
+                    continue
+                self.assertEqual(supported, "true")
             for name in ("dispatch", "cleanup"):
                 with self.subTest(arch=arch, fixture=name):
                     module = self.work / (name + ".wasm")
                     self.invoke(self.compiler, "build", FIXTURES / (name + ".kova"),
                                 f"--target={arch}-unknown-unknown", "--wasm-chunks=single",
                                 "--verify-llvm", "-o", module)
-                    self.invoke(os.environ.get("KOVA_MATCH_NODE", "node"), "-e", NODE, module)
+                    self.invoke(node, "-e", NODE, module)
+
+
+class WasmCapabilityTest(unittest.TestCase):
+    @mock.patch.dict(os.environ, KOVA_MATCH_WASM="wasm64 wasm32", KOVA_MATCH_NODE="test-node",
+                     KOVA_BIN="test-compiler")
+    def test_wasm64_probe(self):
+        for supported in (True, False):
+            with self.subTest(supported=supported):
+                case = MatchParity("test_wasm")
+                with mock.patch.object(case, "invoke", return_value=str(supported).lower()) as invoke:
+                    result = case.run()
+                self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+                self.assertEqual(len(result.skipped), 0 if supported else 1)
+                calls = invoke.call_args_list
+                self.assertEqual(calls[0], mock.call("test-node", "-e", WASM64_PROBE))
+                targets = [c.args[3] for c in calls if c.args[1] == "build"]
+                expected = ["--target=wasm64-unknown-unknown"] * 2 if supported else []
+                self.assertEqual(targets, expected + ["--target=wasm32-unknown-unknown"] * 2)
+                self.assertEqual(sum(c.args[2] == NODE for c in calls), len(targets))
