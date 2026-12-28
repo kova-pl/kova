@@ -18,7 +18,7 @@ import stage1.build_dag.{
     BuildDag, BuildPlan, BuildSymbol, BuildBmeta, BuildUsedSymbol, BuildUsedSymbols,
     build_dag_new, build_dag_destroy, build_dag_add, build_dag_depend, build_dag_append,
     build_dag_plan, build_plan_destroy, build_symbol, build_sort_symbols, build_bmeta,
-    build_bmeta_encode, build_bmeta_decode, build_early_cutoff, build_find_symbol,
+    build_bmeta_encode, build_bmeta_decode, build_bmeta_parse_json, build_early_cutoff, build_find_symbol,
     build_blake3_bytes, build_blake3_hex,
 }
 import stage1.build_dag_json.{build_less, build_str_eq, build_i64_text}
@@ -243,6 +243,8 @@ fn test_5000_symbols_and_codec_parity() {
 
 // 2. Duplicate names, invalid digests, invalid symbol kinds, and empty names.
 fn test_symbol_validation_errors() {
+    let wire = "{\"summary\":{\"package\":\"old\",\"wire\":{\"types\":[{\"name\":\"T\"}]}}}"
+    expect_err_msg(build_bmeta_parse_json(wire), "unsupported wire summary in BuildDag; rebuild dependency")
     let valid_a = make_sym(1, "body_a")
     let valid_b = make_sym(2, "body_b")
 
