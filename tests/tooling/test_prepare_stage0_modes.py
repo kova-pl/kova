@@ -63,7 +63,7 @@ class BootstrapSourceModesTest(unittest.TestCase):
             staged = Path(tmp) / "stage0-key-adapters"
             subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
                             "mem.kova", "--seed-key-adapters"], check=True)
-            self.assert_seed_0_5_0_staging(staged, operator_equality=False)
+            self.assert_seed_0_5_0_staging(staged, operator_equality=True)
 
     def test_staging_modes(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -447,6 +447,7 @@ def main():
     if args.seed_key_adapters:
         shutil.copytree(args.source / "std", args.destination / "std")
         stage_seed_distribution(args.source, args.destination)
+        rewrite_seed_0_5_0_probe_equality(args.destination)
         return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
