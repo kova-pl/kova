@@ -110,6 +110,18 @@ fn invoke(row: RowView, mut out: Box) {
 fn bad(row: RowView, mut out: Box) { save(move || row.bytes.len(), mut out) }
 """, "E0712", "transfer closure", "from `row`")
 
+    def test_loop_carried_callback_writeback(self):
+        self.check(HEADER + """fn other_cb() -> i64 { return 0 }
+fn save(cb: fn() -> i64, mut out: Box) {
+    let mut saved: fn() -> i64 = other_cb
+    for _ in 0..2 {
+        out.cb = saved
+        saved = cb
+    }
+}
+fn bad(row: RowView, mut out: Box) { save(move || row.bytes.len(), mut out) }
+""", "E0712", "transfer closure", "from `row`")
+
     def test_deep_copy_capture(self):
         wrappers = HEADER + """struct A { row: RowView }
 struct B { a: A }

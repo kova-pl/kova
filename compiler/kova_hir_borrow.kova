@@ -5729,6 +5729,14 @@ fn expr_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
     return false
 }
 
+fn tainted_local_count(tainted: DomainVec[u8]) -> i64 {
+    let mut count: i64 = 0
+    for i in 0..tainted.len() {
+        if tainted.index_get(i) != 0 { count += 1 }
+    }
+    return count
+}
+
 fn block_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
                                 tainted: DomainVec[u8], block_id: u32, depth: i64) -> bool {
     if block_id == HIR_NONE { return false }
@@ -5774,10 +5782,18 @@ fn block_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
                   st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
             if expr_may_retain_into_self_b(hir, body, self_lid, tainted, st.data0, depth + 1) { return true }
         } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
-            if expr_may_retain_into_self_b(hir, body, self_lid, tainted, st.data0, depth + 1) { return true }
-            if st.kind == HIR_STMT_FOR &&
-               expr_may_retain_into_self_b(hir, body, self_lid, tainted, st.data2, depth + 1) { return true }
-            if block_may_retain_into_self_b(hir, body, self_lid, tainted, st.data1, depth + 1) { return true }
+            // Taint only grows. Each repeat adds at least one local, and the
+            // final pass checks earlier writes against all loop-carried aliases.
+            let mut count = tainted_local_count(tainted)
+            for _ in 0..(tainted.len() - count + 1) {
+                if expr_may_retain_into_self_b(hir, body, self_lid, tainted, st.data0, depth + 1) { return true }
+                if st.kind == HIR_STMT_FOR &&
+                   expr_may_retain_into_self_b(hir, body, self_lid, tainted, st.data2, depth + 1) { return true }
+                if block_may_retain_into_self_b(hir, body, self_lid, tainted, st.data1, depth + 1) { return true }
+                let after = tainted_local_count(tainted)
+                if after == count { break }
+                count = after
+            }
         } else if st.kind != HIR_STMT_EMPTY && st.kind != HIR_STMT_BREAK && st.kind != HIR_STMT_CONTINUE {
             // An unmodelled statement cannot prove the output stays untouched.
             return true
