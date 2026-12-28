@@ -186,7 +186,7 @@ def collect_e1(root, kova, z3, cases):
             result.extend({'case_id': cid, 'consumer': 'e1', 'status': 'skipped_env',
                            'reason': 'solver missing'} for cid in standard.values())
         else:
-            suite = e1.run_e1_parity_suite(root, str(kova), str(z3))
+            suite = e1.run_e1_parity_suite(root, str(kova), str(z3), case_ids=tuple(sorted(standard)))
             for item in suite['results']:
                 if item['case_id'] not in standard:
                     continue

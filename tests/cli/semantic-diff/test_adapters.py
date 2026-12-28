@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 PATH = Path(__file__).resolve().parents[3] / 'tools/baselines/semantic-diff/adapters.py'
 spec = importlib.util.spec_from_file_location('semantic_adapters', PATH)
@@ -71,6 +72,37 @@ class TraceAdapterTests(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             self.assertTrue(all(r['status'] == 'unexpected_exit' for r in rows))
             self.assertTrue(all(r['raw']['exit_code'] == -6 for r in rows))
+
+
+class E1AdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(__file__).resolve().parents[3] / 'tools/fv_verify/e1_four_way_parity.py'
+        self.e1 = adapters.load_module('semantic_e1_test_' + self.id(), self.path)
+
+    def test_selected_case_ids_filter_corpus(self):
+        cases = self.e1.build_e1_corpus()
+        selected = next(c for c in cases if c.case_id == 'wd_i64_div_by_zero')
+        self.assertEqual(self.e1.select_e1_cases(cases, (selected.case_id,)), [selected])
+        self.assertEqual(len(self.e1.select_e1_cases(cases, None)), len(cases))
+
+    def test_unknown_case_ids_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'unknown E1 case ids'):
+            self.e1.select_e1_cases(self.e1.build_e1_corpus(), ('missing',))
+
+    def test_adapter_scopes_runner_to_selected_cases(self):
+        cases = [{'id': 'i64.div_zero', 'sources': ['e1:wd_i64_div_by_zero']}]
+        suite = {'results': [{'case_id': 'wd_i64_div_by_zero',
+                              'smir_digest': 'digest',
+                              'oracle': {'status': 'ok'},
+                              'comptime_vm': {'status': 'ok'},
+                              'native_runtime': {'status': 'ok'},
+                              'z3_qfbv_wdvc': {'status': 'ok'},
+                              'smir_tlc': {'status': 'skipped_env'}}]}
+        with (mock.patch.object(adapters, 'load_module', return_value=self.e1),
+              mock.patch.object(self.e1, 'run_e1_parity_suite', return_value=suite) as runner):
+            adapters.collect_e1(Path.cwd(), Path('kova'), 'z3', cases)
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.kwargs['case_ids'], ('wd_i64_div_by_zero',))
 
 
 if __name__ == '__main__':
