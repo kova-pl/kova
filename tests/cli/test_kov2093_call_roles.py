@@ -45,10 +45,10 @@ class CallRoles(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.main = self.root / "main.kova"
-        self.main.write_text(SOURCE, encoding="utf-8")
+        self.main.write_text(SOURCE, encoding="utf-8", newline="\n")
         self.api = self.root / "api/api.kova"
         self.api.parent.mkdir()
-        self.api.write_text("package api\npub fn send(host: String, header: String, port: u16) {}\n")
+        self.api.write_text("package api\npub fn send(host: String, header: String, port: u16) {}\n", encoding="utf-8", newline="\n")
 
     def cli(self, *args, session=None):
         result = subprocess.run([str(BIN), *args], cwd=self.root, input=session,
@@ -200,8 +200,8 @@ fn bug() -> u8 {
 
     def test_same_package_sibling_lint_parity(self):
         (self.root / "flags.kova").write_text(
-            "package main\nfn flags(active: bool, enabled: bool) {}\n")
-        self.main.write_text("package main\nfn main() { flags(true, false) }\n")
+            "package main\nfn flags(active: bool, enabled: bool) {}\n", encoding="utf-8", newline="\n")
+        self.main.write_text("package main\nfn main() { flags(true, false) }\n", encoding="utf-8", newline="\n")
         rows = self.rows()["flags"]
         expected = []
         for row in rows:
