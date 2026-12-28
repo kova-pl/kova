@@ -69,7 +69,7 @@ const PROVIDER_LIVE: i64 = 1
 struct ProviderSlot {
     state: i64,
     generation: u64,
-    provider: dyn ProgressProvider,
+    provider: Option[dyn ProgressProvider],
 }
 
 struct AdmissionState {
@@ -114,14 +114,15 @@ impl ProviderRegistration {
 
     @no_suspend
     fn release_slot(self) -> void {
-        if self.state == 0 || self.providers == 0 { return }
+        if self.providers == 0 || self.state == 0 { return }
         let gate = admission_lock(self.state)
         let mut slot = unsafe { ptr_load[ProviderSlot](self.providers, self.slot) }
         if slot.state == PROVIDER_LIVE && slot.generation == self.generation {
             slot.state = PROVIDER_EMPTY
+            slot.provider = None
             unsafe { ptr_store[ProviderSlot](self.providers, self.slot, slot) }
         }
-        unsafe { keel_sync_resource_publish(gate, self.providers, 0) }
+        unsafe { keel_sync_resource_publish(gate, builtin.lossy_to[usize](self.state), 0) }
         unsafe { keel_sync_resource_unlock(gate) }
     }
 }
@@ -145,7 +146,7 @@ fn admission_store(address: i64, state: AdmissionState) -> void {
 }
 
 fn admission_provider_slot(address: usize, index: i64) -> usize {
-    return address + builtin.lossy_to[usize](index) * builtin.size_of[ProviderSlot]()
+    return address + builtin.lossy_to[usize](index) * builtin.lossy_to[usize](builtin.size_of[ProviderSlot]())
 }
 
 fn admission_provider_read(address: usize, index: i64) -> ProviderSlot {
@@ -208,27 +209,33 @@ fn admission_project(address: i64) -> AdmissionProjection {
     }
 }
 
-fn admission_provider_pressure(address: i64) -> DomainPressure {
-    let providers = admission_state(address).providers
+fn admission_provider_pressure_locked(providers: usize) -> DomainPressure {
     let mut scanned: i64 = 0
     let mut total: DomainPressure = DomainPressure {
         pending_reclaim: 0, soft_limit: 0, hard_limit: 0, progress_seq: 0,
     }
     if providers == 0 { return total }
-    let gate = unsafe { keel_sync_resource_lock(providers) }
     while scanned < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
         let slot = admission_provider_read(providers, scanned)
         if slot.state == PROVIDER_LIVE {
-            let sample = slot.provider.sample_pressure()
-            total.pending_reclaim += sample.pending_reclaim
-            if sample.soft_limit > total.soft_limit { total.soft_limit = sample.soft_limit }
-            if sample.hard_limit > total.hard_limit { total.hard_limit = sample.hard_limit }
-            if sample.progress_seq > total.progress_seq { total.progress_seq = sample.progress_seq }
+            if let Some(provider) = slot.provider {
+                let sample = provider.sample_pressure()
+                total.pending_reclaim += sample.pending_reclaim
+                if sample.soft_limit > total.soft_limit { total.soft_limit = sample.soft_limit }
+                if sample.hard_limit > total.hard_limit { total.hard_limit = sample.hard_limit }
+                if sample.progress_seq > total.progress_seq { total.progress_seq = sample.progress_seq }
+            }
         }
         scanned += 1
     }
-    unsafe { keel_sync_resource_unlock(gate) }
     return total
+}
+
+fn admission_provider_pressure(address: i64) -> DomainPressure {
+    let gate = admission_lock(address)
+    let pressure = admission_provider_pressure_locked(admission_state(address).providers)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return pressure
 }
 
 fn admission_record_release(address: i64, started: i64, permits: i64) -> void {
@@ -251,15 +258,22 @@ pub struct LocalPermit {
 
 impl LocalPermit {
     pub fn release_permit(move self) -> Result[void, PermitErr] {
-        if self.state == 0 { return Err(PermitErr.InvalidRelease) }
+        let LocalPermit { pool: pool, lease: move lease, state: state } = move self
+        if state == 0 { return Err(PermitErr.InvalidRelease) }
         let started = unsafe { keel_monotonic_now_ns() }
-        let permits = self.lease.permits
-        admission_record_release(self.state, started, permits)
-        let pool_ok = self.pool.release(move self.lease, started) catch error { return Err(error) }
+        let permits = lease.permits
+        admission_record_release(state, started, permits)
+        let pool_ok = pool.release(move lease, started) catch error { return Err(error) }
         return Ok(void)
     }
 
     pub fn complete(move self) -> void {
+        let _ = self.release_permit()
+    }
+}
+
+impl Drop for LocalPermit {
+    fn drop(move self) -> void {
         let _ = self.release_permit()
     }
 }
@@ -355,9 +369,9 @@ impl AdmissionMgr {
         if self.state == 0 { return Err(AdmitErr.ShuttingDown) }
         let permits = if requested == 0 { 1 } else { requested }
         let permit_count = builtin.lossy_to[i64](permits)
-        let pressure = admission_provider_pressure(self.state)
         let gate = admission_lock(self.state)
         let mut state = admission_state(self.state)
+        let pressure = admission_provider_pressure_locked(state.providers)
         if state.adaptive_mode && !state.in_fallback
             && state.inflight + permit_count > builtin.lossy_to[i64](state.current_limit) {
             state.rejected += 1
@@ -371,9 +385,9 @@ impl AdmissionMgr {
             unsafe { keel_sync_resource_unlock(gate) }
             return Err(AdmitErr.Backpressure)
         }
-        if admission_provider_pressure(self.state).pending_reclaim > 0
+        if pressure.pending_reclaim > 0
             && state.policy.max_reclaim_backlog > 0
-            && admission_provider_pressure(self.state).pending_reclaim >= state.policy.max_reclaim_backlog {
+            && pressure.pending_reclaim >= state.policy.max_reclaim_backlog {
             state.rejected += 1
             admission_store(self.state, state)
             unsafe { keel_sync_resource_unlock(gate) }
@@ -401,9 +415,9 @@ impl AdmissionMgr {
         let gate = admission_lock(self.state)
         let mut state = admission_state(self.state)
         if state.providers == 0 {
-            let table_bytes = builtin.lossy_to[i64](builtin.size_of[ProviderSlot]() *
-                ADMISSION_PROVIDER_SLOTS)
-            state.providers = __alloc_state(builtin.size_of[AdmissionState]() + table_bytes)
+            let table_bytes = builtin.size_of[ProviderSlot]() *
+                builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS)
+            state.providers = builtin.lossy_to[usize](__alloc_state(table_bytes))
             if state.providers == 0 {
                 admission_store(self.state, state)
                 unsafe { keel_sync_resource_unlock(gate) }
@@ -412,7 +426,7 @@ impl AdmissionMgr {
             let mut index: i64 = 0
             while index < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
                 admission_provider_write(state.providers, index, ProviderSlot {
-                    state: PROVIDER_EMPTY, generation: 0, provider: provider,
+                    state: PROVIDER_EMPTY, generation: 0, provider: None,
                 })
                 index += 1
             }
@@ -434,7 +448,7 @@ impl AdmissionMgr {
         let generation = state.provider_next_generation
         state.provider_next_generation += 1
         admission_provider_write(state.providers, found, ProviderSlot {
-            state: PROVIDER_LIVE, generation: generation, provider: provider,
+            state: PROVIDER_LIVE, generation: generation, provider: Some(provider),
         })
         admission_store(self.state, state)
         unsafe { keel_sync_resource_unlock(gate) }
@@ -451,8 +465,11 @@ impl AdmissionMgr {
                 rejected: 0, admitted: 0, progress_seq: 0, provider_count: 0,
             }
         }
-        let pressure = admission_provider_pressure(self.state)
+        let gate = admission_lock(self.state)
         let projection = admission_project(self.state)
+        let pressure = admission_provider_pressure_locked(projection.providers)
+        let provider_count = admission_provider_count(projection.providers)
+        unsafe { keel_sync_resource_unlock(gate) }
         return AdmissionSnapshot {
             max_inflight: projection.policy.max_inflight,
             inflight: projection.inflight,
@@ -461,7 +478,7 @@ impl AdmissionMgr {
             rejected: projection.rejected,
             admitted: projection.admitted,
             progress_seq: projection.progress_seq,
-            provider_count: admission_provider_count(projection.providers),
+            provider_count: provider_count,
         }
     }
 
@@ -575,7 +592,11 @@ impl AdmissionMgr {
 
 impl Drop for AdmissionMgr {
     fn drop(mut self) -> void {
-        if self.state != 0 { __free_state(self.state) }
+        if self.state != 0 {
+            let providers = admission_state(self.state).providers
+            if providers != 0 { __free_state(builtin.lossy_to[i64](providers)) }
+            __free_state(self.state)
+        }
         self.pool.close()
         self.pool.destroy()
     }
