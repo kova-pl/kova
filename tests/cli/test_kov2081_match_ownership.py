@@ -134,6 +134,23 @@ fn probe(move p: Pair) -> i64 {
                    .replace("a: move x, b: y", "b: y, ..")
                    .replace("BODY", "p.b.id = 2; y.id"), "E0712")
 
+    def test_struct_choice_join(self):
+        source = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+struct Pair { tag: bool, a: Item, b: Item }
+fn probe(move p: Pair) -> i64 {
+    match p {
+        Pair { tag: true, a: move x, .. } |
+        Pair { tag: false, a: move x, .. } => drop(move x),
+    }
+    return p.b.id
+}
+"""
+        self.check(source)
+        self.check(source.replace("false, a:", "false, b:"), "E0208")
+
     def test_field_join(self):
         template = """
 @unique

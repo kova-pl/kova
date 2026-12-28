@@ -3,6 +3,7 @@
 package stage1.pir.hir_to_cbpir_stmt
 
 import stage1.kova_hir_model.{
+    hir_pat_is_struct_choice,
     HirBlock, HirExpr, HirFunc, HirStmt, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND,
@@ -1688,6 +1689,46 @@ fn h2c_pat_transfers(ctx: H2cCtx, pid: u32) -> bool {
     return lids.len() != 0
 }
 
+fn h2c_emit_choice_branch(mut ctx: H2cCtx, mut pb: PodBuilder, choice: u32, i: i64,
+                          drops: DomainVec[u32], out_insts: DomainVec[u32], span: AstSpan) -> Result[PodBuilder, String] {
+    if drops.len() == 0 { return Ok(pb) }
+    let blk = pb.reserve_block(0)
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    for j in 0..drops.len() { let _ = ctx.pool.push_extra(drops.index_get(j))? }
+    pb.patch_block(blk, CbpirBlock { insts_start: start, insts_len: h2c_u32(drops.len()),
+        tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    let c = ctx.pool.intern_const_scalar(builtin.to[u64](i + 1), CBPIR_CONST_INT, ctx.i64_tid)?
+    let v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, c, 0, 0, span)
+    let actual = pb.emit_val(CBPIR_OP_VAR, 0, ctx.i64_tid, choice, 0, 0, span)
+    let hit = pb.emit_val(CBPIR_OP_EQ, 0, ctx.bool_tid, actual, v, 0, span)
+    out_insts.push(pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, hit, blk, CBPIR_NONE, span))
+    return Ok(pb)
+}
+
+fn h2c_clear_struct_choice(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, pid: u32,
+                           stmts: DomainVec[u32], span: AstSpan) -> Result[PodBuilder, String] {
+    let pat = ctx.hir.pats.index_get(hir_i64(pid))
+    if pat.kind == HIR_PAT_OR {
+        let choice = h2c_or_choice_sym(mut ctx, pid)?
+        for i in 0..hir_i64(pat.data1) {
+            let alt = ctx.hir.extra_u32.index_get(hir_i64(pat.data0) + i)
+            let clears = DomainVec[u32].new()
+            defer clears.drop()
+            pb = h2c_clear_struct_choice(mut ctx, pb, lid, alt, clears, span)?
+            pb = h2c_emit_choice_branch(mut ctx, pb, choice, i, clears, stmts, span)?
+        }
+    } else {
+        for i in 0..builtin.to[i64](pat.flags) {
+            let at = hir_i64(pat.data0) + 2 * i
+            if !h2c_pat_transfers(ctx, ctx.hir.extra_u32.index_get(at + 1)) { continue }
+            let fi = h2c_field_idx_in_def(ctx, pat.data1, ctx.hir.extra_u32.index_get(at))
+            if fi < 0 { return Err("unknown moved match field") }
+            pb = h2c_clear_projected_move(mut ctx, pb, lid, span, stmts, fi)?
+        }
+    }
+    return Ok(pb)
+}
+
 fn h2c_emit_remaining_drops(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
                            out_insts: DomainVec[u32], span: AstSpan, depth: i64,
                            pat_id: u32, partial_struct: bool) -> Result[PodBuilder, String] {
@@ -1700,17 +1741,7 @@ fn h2c_emit_remaining_drops(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hi
                 let drops = DomainVec[u32].new()
                 defer drops.drop()
                 pb = h2c_emit_remaining_drops(mut ctx, pb, val_id, hir_ty, drops, span, depth, alt, partial_struct)?
-                if drops.len() == 0 { continue }
-                let blk = pb.reserve_block(0)
-                let start = h2c_u32(ctx.pool.extra_u32.len())
-                for j in 0..drops.len() { let _ = ctx.pool.push_extra(drops.index_get(j))? }
-                pb.patch_block(blk, CbpirBlock { insts_start: start, insts_len: h2c_u32(drops.len()),
-                    tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
-                let c = ctx.pool.intern_const_scalar(builtin.to[u64](i + 1), CBPIR_CONST_INT, ctx.i64_tid)?
-                let v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, c, 0, 0, span)
-                let actual = pb.emit_val(CBPIR_OP_VAR, 0, ctx.i64_tid, choice, 0, 0, span)
-                let hit = pb.emit_val(CBPIR_OP_EQ, 0, ctx.bool_tid, actual, v, 0, span)
-                out_insts.push(pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, hit, blk, CBPIR_NONE, span))
+                pb = h2c_emit_choice_branch(mut ctx, pb, choice, i, drops, out_insts, span)?
             }
             return Ok(pb)
         }
@@ -3701,21 +3732,8 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
         source = ctx.hir.exprs.index_get(hir_i64(source.data0))
     }
     if source.kind == HIR_EXPR_LOCAL && (source.flags & HIR_EFLAG_ARM_MOVE) != 0 {
-        let pat = ctx.hir.pats.index_get(hir_i64(pat_id))
-        if pat.kind == HIR_PAT_STRUCT && ctx.hir.exprs.index_get(hir_i64(scrut_id)).kind == HIR_EXPR_LOCAL {
-            let lids = DomainVec[u32].new()
-            let tys = DomainVec[u32].new()
-            defer lids.drop()
-            defer tys.drop()
-            for i in 0..builtin.to[i64](pat.flags) {
-                let at = hir_i64(pat.data0) + 2 * i
-                let before = lids.len()
-                h2c_collect_unique_pat_binds(ctx, ctx.hir.extra_u32.index_get(at + 1), lids, tys)
-                if lids.len() == before { continue }
-                let fi = h2c_field_idx_in_def(ctx, pat.data1, ctx.hir.extra_u32.index_get(at))
-                if fi < 0 { return Err("unknown moved match field") }
-                pb = h2c_clear_projected_move(mut ctx, pb, source.data0, source.span, stmt_insts, fi)?
-            }
+        if hir_pat_is_struct_choice(ctx.hir, pat_id) && ctx.hir.exprs.index_get(hir_i64(scrut_id)).kind == HIR_EXPR_LOCAL {
+            pb = h2c_clear_struct_choice(mut ctx, pb, source.data0, pat_id, stmt_insts, source.span)?
         } else {
             pb = h2c_clear_move_flags(mut ctx, pb, source.data0, source.span, stmt_insts)?
         }
@@ -3723,7 +3741,7 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
     if scrut_sym != CBPIR_NONE {
         let subject = ctx.hir.exprs.index_get(hir_i64(scrut_id))
         let partial = !owns_source && subject.kind == HIR_EXPR_LOCAL &&
-            ctx.hir.pats.index_get(hir_i64(pat_id)).kind == HIR_PAT_STRUCT
+            hir_pat_is_struct_choice(ctx.hir, pat_id)
         let value = pb.emit_val(CBPIR_OP_VAR, 0, h2c_map_ty(ctx, subject.type_id), scrut_sym, 0, 0, span)
         let drops = DomainVec[u32].new()
         defer drops.drop()

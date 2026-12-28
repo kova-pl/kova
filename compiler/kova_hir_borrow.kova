@@ -5122,7 +5122,26 @@ fn pat_has_explicit_move_unique_bind(hir: TypedHir, bs: BorrowState, pat_id: Pat
 fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id: PatId) -> BorrowState {
     let p = hir.pats.index_get(hir_i64(pat_id))
     let root = hir.exprs.index_get(hir_i64(source))
-    if p.kind == HIR_PAT_STRUCT && root.kind == HIR_EXPR_LOCAL && bs.slot(root.data0) >= 0 {
+    if root.kind == HIR_EXPR_LOCAL && bs.slot(root.data0) >= 0 && hir_pat_is_struct_choice(hir, pat_id) {
+        if p.kind == HIR_PAT_OR {
+            let entry = clone_own_states(bs.own_states)
+            let joined = clone_own_states(bs.own_states)
+            defer entry.destroy()
+            defer joined.destroy()
+            let dispatch = bs.cur_cfg_block
+            let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
+            for i in 0..hir_i64(p.data1) {
+                restore_own_states(bs.own_states, entry)
+                bs.cur_cfg_block = dispatch
+                bs = commit_match_moves(hir, bs, source, hir.extra_u32.index_get(hir_i64(p.data0) + i))
+                if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
+                if i == 0 { restore_own_states(joined, bs.own_states) }
+                else { join_own_states(joined, bs.own_states) }
+            }
+            restore_own_states(bs.own_states, joined)
+            bs.cur_cfg_block = join_blk
+            return bs
+        }
         let slot = bs.slot(root.data0)
         let mut states = bs.own_states
         for i in 0..builtin.to[i64](p.flags) {
