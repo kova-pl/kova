@@ -1899,6 +1899,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2004_2008_borrow_views_cursor
         kova_kov2009_2011_derived_views_suspend
         kova_kov2101_cursor_published
+        kova_kov2010_conditional_borrow_views
+        kova_kov2010_conditional_borrow_views_conformance
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
         kova_kov1910_semantic_diff_caller_impact
@@ -1932,6 +1934,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_verify_z3_tests
         kova_verify_v2_tests
         kova_verify_honesty_tests
+        kova_ratchet_e1905_tests
+        kova_kov1691_e5_neg
+        kova_kov1691_consumer_matrix
         kova_verify_trust_replay_tests
         kova_verify_ghost_erasure_kov1871
         kova_kov1903_evidence

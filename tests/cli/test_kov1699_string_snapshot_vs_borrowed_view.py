@@ -117,6 +117,25 @@ fn main() {
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
         self.assertIn("KOV1699_POS_OK", res.stdout)
 
+    def test_shared_cursor_results_keep_backing_storage_live(self):
+        source = """
+import std.json.{JsonSliceCursor}
+
+fn probe() -> u8 {
+    let raw: []mut u8 = [34, 97, 34]
+    let [..input] = raw[0..3]
+    let scratch: []mut u8 = [0, 0, 0]
+    let mut cursor = JsonSliceCursor { input: input }
+    let decoded = cursor.read_slice_into_scratch(scratch)
+    ACTION
+    return match decoded { Ok(bytes) => bytes[0], Err(_) => 0 }
+}
+"""
+        self._assert_check_ok("state.kova", source.replace("ACTION", "let _ = cursor.expect_eof()"))
+        for owner in ("input", "raw", "scratch"):
+            with self.subTest(owner=owner):
+                self._assert_e0712(f"{owner}.kova", source.replace("ACTION", f"{owner}[0] = 9"))
+
     def test_positive_non_escaping_and_param_views_still_allowed(self):
         cases = (
             (
