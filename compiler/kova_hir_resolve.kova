@@ -403,7 +403,13 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
     let mut cbpir_flags = ann.cbpir_fn_flags
     let mut eff_flags = ann.effect_flags
     let is_pub = (fn_node.flags & AST_FLAG_PUB) != 0
-    let is_extern = (fn_node.flags & AST_FLAG_EXTERN) != 0
+    // The header grammar uses a bodyless extern declaration. Its ABI is
+    // the producer's Kova package ABI, not the host C calling convention.
+    let header = hir_bound_import(arena.resolved_imports, "#header") == "1"
+    if header && (body_node != AST_NONE || !is_pub || (fn_node.flags & AST_FLAG_EXTERN) == 0) {
+        hir.diags.error("E0201", fn_node.span, "invalid function in published header")
+    }
+    let is_extern = !header && (fn_node.flags & AST_FLAG_EXTERN) != 0
     let is_comptime = (fn_node.flags & AST_FLAG_COMPTIME) != 0
     let is_method = owner_type_id != HIR_NONE
     let eff_self_ty = if self_type_id != HIR_NONE { self_type_id } else { owner_type_id }
@@ -497,7 +503,11 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
         let oname = hir.pool.sym_text(hir.pool.type_row(owner_type_id).name_sym)
         if !str_eq(oname, "") { oname + "." + name } else { name }
     } else { name }
-    let link_str = hir_mangle_fn_link(hir.module.pkg_name, full_name, is_extern, is_method, is_generic)
+    let abi = hir_bound_import(arena.resolved_imports, "#abi")
+    let offline = abi != "#abi" && is_pub && !is_extern && !is_method && !is_generic && ann.export_name == ""
+    let link_pkg = if offline { hir.module.pkg_name + "_abi_" + abi } else { hir.module.pkg_name }
+    let link_str = hir_mangle_fn_link(link_pkg, full_name, is_extern, is_method, is_generic)
+    if offline { let _ = hir.attributes.insert("$offline$" + name, link_str) }
     let link_sym = hir.pool.intern_sym(link_str)
 
     // Record trait bounds from enclosing impl (using impl's arena) and function type parameters
@@ -512,7 +522,8 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
         owner_type_id: owner_type_id,
         impl_id: impl_id,
         is_pub: is_pub,
-        is_imported: false,
+        is_imported: header,
+        is_header: header,
         is_method: is_method,
         is_const_fn: (fn_node.flags & AST_FLAG_CONST) != 0,
         is_extern: is_extern,
@@ -3715,7 +3726,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     i = 0
     while i < hir.funcs.len() {
         let f = hir.funcs.index_get(i)
-        if f.is_pub && !f.is_imported {
+        if f.is_pub && (!f.is_imported || f.is_header) {
             let p_start = hir_u32(exp.str_pool.len())
             let mut j: i64 = 0
             while j < hir_i64(f.param_len) {
@@ -3752,6 +3763,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             }
             let exp_fn_name = hir.attributes.get("$disamb_fn$" + hir_fmt_u32(f.def_id)) ?? hir.pool.sym_text(f.name_sym)
             exp.funcs.push(ExportedFunc {
+                link_name: hir.attributes.get("$offline$" + exp_fn_name) ?? "",
                 pkg_name: hir.module.pkg_name,
                 name: exp_fn_name,
                 owner_type: owner_str,

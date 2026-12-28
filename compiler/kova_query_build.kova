@@ -3834,6 +3834,27 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedD
     return Ok((false, locked_roots))
 }
 
+// Bind the ordinary package ABI to the complete, sorted input closure.
+// Never use db-local file ids, aliases or absolute installation paths.
+fn qbuild_package_abi(db: QueryDb, graph: QbuildGraphInfo, target: String) -> String {
+    let rows = DomainVec[String].new()
+    defer rows.drop()
+    for pid in graph.user_pkg_ids {
+        let rec = db.pkgs.index_get(qdb_i64(pid))
+        for fid in rec.file_ids {
+            let f = db.files.index_get(qdb_i64(fid))
+            let name = if rec.pkg_name == f.path { "main" } else { rec.pkg_name }
+            rows.push(name + "\n" + scan_path_basename(f.path) + "\n" + blake3_hex(f.content + "\n" + f.resolved_imports))
+        }
+    }
+    scan_sort_str_vec(rows)
+    let buf = buf_new()
+    defer { unsafe { keel_buf_free(buf) } }
+    buf_push_str(buf, "kova.package.abi.v1\n" + target + "\n")
+    for row in rows { buf_push_str(buf, row + "\n") }
+    return blake3_hex(buf_as_str(buf))
+}
+
 fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
     let ids = DomainVec[u32].new()
     defer ids.destroy()
@@ -4390,6 +4411,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
     let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots) catch err_msg { return qbuild_err(err_msg) }
+    let abi_target = qbuild_resolve_direct_triple(target_triple)
+    let mut package_abi = ""
+    if metadata || (emit_obj && !export_only) {
+        package_abi = qbuild_package_abi(db, graph, abi_target)
+        let producer = db.pkgs.index_get(qdb_i64(graph.entry_pkg_id))
+        scan_bind_files(db, producer.file_ids, producer.pkg_name, "#abi=" + package_abi + "\n")
+    }
     if !str_eq(graph.trusted_pure_ffi_csv, "") {
         let mut st_cfg = db.state.index_get(0)
         st_cfg.config.target.trusted_pure_ffi_csv = graph.trusted_pure_ffi_csv
