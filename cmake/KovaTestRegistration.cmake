@@ -573,6 +573,21 @@ set_tests_properties(kova_kov2032_r22_handoff PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2078_openness
+    COMMAND "${_keel_public_exe}" test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2078_openness_test.kova" --opt=0)
+set_tests_properties(kova_kov2078_openness PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov2078_openness_cli
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2078_openness.py)
+set_tests_properties(kova_kov2078_openness_cli PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 # Resolve rt.obs imports from the source tree in out-of-tree builds.
 set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"

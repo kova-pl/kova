@@ -1717,6 +1717,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2137_object_copy_ownership
         kova_official_offline_pkg_discovery_kov1826
         kova_offline_package_identity_kov2024
+        kova_kov2078_openness_cli
+        kova_kov2078_openness
         kova_kov2032_r22_handoff
         kova_kov2032_locked_replay
         kova_kov1918_upgrade_report

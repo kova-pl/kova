@@ -2018,9 +2018,40 @@ fn hir_disambiguate_colliding_method_links(hir: TypedHir) {
     }
 }
 
+fn hir_decl_evolution(arena: AstArena, hir: TypedHir, decl: AstNode, name: String, sema: u32, strict: bool) -> u32 {
+    if (sema & HIR_TSEMA_ANNOTATION) != 0 && (name == "open" || name == "closed") {
+        hir.diags.error("E0801", decl.span, "reserved built-in annotation @" + name)
+    }
+    let mode = sema & HIR_TSEMA_EVOLUTION_MASK
+    let builtin_enum = decl.kind == AST_ENUM_DECL && (name == "Option" || name == "Result" || name == "Ordering")
+    if hir_bound_import(arena.resolved_imports, "#header") == "1" {
+        let summary = hir_bound_import(arena.resolved_imports, "#openness." + name)
+        let expected = if builtin_enum { "builtin_closed" } else if mode == 0 { "unspecified" } else { hir_openness(mode) }
+        if summary != expected {
+            hir.diags.error("E0801", decl.span, "missing or inconsistent openness metadata for " + name + "; rebuild dependency")
+        }
+    }
+    if (decl.flags & AST_FLAG_PUB) == 0 {
+        if mode != 0 {
+            hir.diags.error("E0801", decl.span, "@open and @closed require a public type")
+        }
+        return (sema & ~HIR_TSEMA_EVOLUTION_MASK) | HIR_TSEMA_PRIVATE_CLOSED
+    }
+    if builtin_enum {
+        if mode == HIR_TSEMA_OPEN {
+            hir.diags.error("E0801", decl.span, name + " is permanently @closed")
+        }
+        return (sema & ~HIR_TSEMA_EVOLUTION_MASK) | HIR_TSEMA_BUILTIN_CLOSED
+    }
+    if mode != 0 { return sema }
+    if strict { hir.diags.error("E0801", decl.span, "public type " + name + " requires @open or @closed") }
+    return sema | HIR_TSEMA_STAGED
+}
+
 pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                               mut hir: TypedHir, mut ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
     hir.module.file_count = hir_u32(asts.len())
+    let strict_evolution = unsafe { keel_env_get("KOVA_REQUIRE_TYPE_OPENNESS") } == "1"
 
     let trait_eff_flags = DomainMap[i64, u64].with_capacity(16)
     defer trait_eff_flags.destroy()
@@ -2132,7 +2163,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
-                let mut sema = ann.sema_flags
+                let mut sema = hir_decl_evolution(arena, hir, decl, sname, ann.sema_flags, strict_evolution)
                 // Default structs are Send+Sync unless @thread_bound
                 if (sema & HIR_TSEMA_THREAD_BOUND) == 0 {
                     sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
@@ -2215,7 +2246,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
-                let mut sema = ann.sema_flags
+                let mut sema = hir_decl_evolution(arena, hir, decl, ename, ann.sema_flags, strict_evolution)
                 if (sema & HIR_TSEMA_THREAD_BOUND) == 0 {
                     sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
                 }
@@ -2391,7 +2422,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     is_imported: false,
                     cbpir_flags: 0,
                     align: 0,
-                    sema_flags: 0,
+                    sema_flags: hir.pool.type_row(target_tid).sema_flags & HIR_TSEMA_EVOLUTION_MASK,
                     type_param_start: 0,
                     type_param_len: 0,
                     field_start: 0,
@@ -2773,6 +2804,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 for mi in 0..m_len_ast {
                     let member = arena.node(arena.extra_at(hir_u32(m_start_ast + mi)))
                     if member.kind == AST_TYPE_ALIAS {
+                        hir_validate_decl_annotations(arena, ctx, arena.extra_at(member.data2), hir, HIR_ANN_TGT_TYPE)
                         let aname = arena.str_at(member.data0)
                         if !str_eq(aname, "") {
                             if str_eq(tr_assocs_csv, "") {
@@ -3133,6 +3165,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let m_id = arena.extra_at(hir_u32(m_start + aj_m))
                     let mn = arena.node(m_id)
                     if mn.kind == AST_TYPE_ALIAS {
+                        hir_validate_decl_annotations(arena, ctx, arena.extra_at(mn.data2), hir, HIR_ANN_TGT_TYPE)
                         let aname = arena.str_at(mn.data0)
                         if seen_impl_assocs.contains(aname) {
                             hir.diags.error("E0724", mn.span,

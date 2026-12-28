@@ -137,8 +137,28 @@ pub const HIR_TSEMA_SYNC_LOCK_GUARD: u32 = 64
 pub const HIR_TSEMA_USES_TPARAM: u32 = 128
 pub const HIR_TSEMA_ANNOTATION: u32 = 256
 pub const HIR_TSEMA_GHOST: u32 = 512
-pub const HIR_TSEMA_OPEN_REMAINDER: u32 = 1024
+pub const HIR_TSEMA_OPEN: u32 = 1024
+// Explicit coverage override, independent of the exported declaration mode.
+pub const HIR_TSEMA_OPEN_REMAINDER: u32 = 65536
 pub const HIR_TSEMA_CHECKED_CONSTRUCTION: u32 = 2048
+
+// Exactly one contract per nominal definition. Zero is legacy/missing.
+// PkgExports hashes and serializes these bits with the instance-qualified name.
+pub const HIR_TSEMA_CLOSED: u32 = 4096
+pub const HIR_TSEMA_PRIVATE_CLOSED: u32 = 8192
+pub const HIR_TSEMA_STAGED: u32 = 16384
+pub const HIR_TSEMA_BUILTIN_CLOSED: u32 = 32768
+pub const HIR_TSEMA_EVOLUTION_MASK: u32 = HIR_TSEMA_OPEN | HIR_TSEMA_CLOSED | HIR_TSEMA_PRIVATE_CLOSED | HIR_TSEMA_STAGED | HIR_TSEMA_BUILTIN_CLOSED
+
+pub fn hir_openness(sema: u32) -> String {
+    let mode = sema & HIR_TSEMA_EVOLUTION_MASK
+    if mode == HIR_TSEMA_OPEN { return "open" }
+    if mode == HIR_TSEMA_CLOSED { return "closed" }
+    if mode == HIR_TSEMA_PRIVATE_CLOSED { return "private_closed" }
+    if mode == HIR_TSEMA_STAGED { return "unspecified" }
+    if mode == HIR_TSEMA_BUILTIN_CLOSED { return "builtin_closed" }
+    return ""
+}
 
 // Custom `@annotation(targets: [...])` target bitmask packed into `sema_flags` (bits 16..26)
 pub const HIR_ANN_TGT_FN: u32 = 65536
@@ -550,7 +570,7 @@ impl HirInternPool {
 
     fn compute_unary_composite_sema(self, inner: TypeId) -> u32 {
         let ir = self.type_row(inner)
-        return hir_normalize_sema_flags(ir.sema_flags, ir.cbpir_flags)
+        return hir_normalize_sema_flags(ir.sema_flags, ir.cbpir_flags) & ~HIR_TSEMA_EVOLUTION_MASK
     }
 
     fn compute_res_sema(self, ok_ty: TypeId, err_ty: TypeId) -> u32 {
@@ -651,7 +671,9 @@ impl HirInternPool {
                 self.extra_at(row.extra_start)
             } else { row.first }
             if inner == tid { return hir_normalize_sema_flags(row.sema_flags, row.cbpir_flags) }
-            return self.compute_unary_composite_sema(inner)
+            let flags = self.compute_unary_composite_sema(inner)
+            if row.kind == HIR_TY_OPT { return flags | HIR_TSEMA_BUILTIN_CLOSED }
+            return flags
         }
         if row.kind == HIR_TY_MAYBE_UNINIT {
             if row.first == tid { return hir_normalize_sema_flags(row.sema_flags, row.cbpir_flags) }
@@ -664,7 +686,7 @@ impl HirInternPool {
             let err_ty = if row.extra_len > 1 && row.first != tid {
                 self.extra_at(row.extra_start + 1)
             } else { row.second }
-            return self.compute_res_sema(ok_ty, err_ty)
+            return self.compute_res_sema(ok_ty, err_ty) | HIR_TSEMA_BUILTIN_CLOSED
         }
         if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION {
             return self.compute_nary_composite_sema(row.extra_start, row.extra_len)
@@ -880,7 +902,7 @@ impl HirInternPool {
             cbpir_flags: 0,
             tag_bits: 0,
             align: ir.align,
-            sema_flags: self.compute_unary_composite_sema(inner),
+            sema_flags: self.compute_unary_composite_sema(inner) | HIR_TSEMA_BUILTIN_CLOSED,
             name_sym: self.intern_sym("Option"),
             pkg_sym: HIR_NONE,
             def_id: HIR_NONE,
@@ -902,7 +924,7 @@ impl HirInternPool {
             cbpir_flags: 0,
             tag_bits: 0,
             align: al,
-            sema_flags: sema,
+            sema_flags: sema | HIR_TSEMA_BUILTIN_CLOSED,
             name_sym: self.intern_sym("Result"),
             pkg_sym: HIR_NONE,
             def_id: HIR_NONE,
