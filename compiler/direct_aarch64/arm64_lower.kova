@@ -26,6 +26,7 @@ import stage1.direct_aarch64.arm64_lower_ops.{
 import stage1.direct_aarch64.arm64_hotpatch.{indirect_externals}
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
+import stage1.pir.cbpir_cgu.{cbpir_is_local_inline}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_WEAK_ODR, CBPIR_FN_IMPORTED, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL, CBPIR_GLOBAL_CTX_KEY,
@@ -747,7 +748,13 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         let name = cur.sym_str(fd.export_sym)?
         if !hot_reload && name != "" { let _ = unit.define_func(name, true, fn_off, fctx.code.buf.len()) }
     }
-    let sid = unit.define_func(if hot_reload { link + "$impl" } else { link }, !export_only, fn_off, fctx.code.buf.len())
+    // Partitioning replicates inline bodies into each CGU. Keep imported
+    // copies local and let the defining package retain its weak ODR entry.
+    let local_inline = !hot_reload && cbpir_is_local_inline(fd.flags) && fd.export_sym == CBPIR_NONE &&
+        fn_id != a64_u32_i64(cur.entry_fn_id) && !cur.sym_eq_ascii(fd.name_sym, "main")? &&
+        !cur.sym_eq_ascii(fd.name_sym, "keel_vthread_entry")?
+    let sid = unit.define_func(if hot_reload { link + "$impl" } else { link },
+        !export_only && !local_inline, fn_off, fctx.code.buf.len())
     record_frame(unit, sid, fn_off, fctx.ra.aligned_frame_size())
     if (fd.flags & CBPIR_FN_WEAK_ODR) != 0 { unit.mark_weak(sid, true) }
     return Ok(void)
