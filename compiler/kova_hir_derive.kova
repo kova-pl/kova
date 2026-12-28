@@ -1445,6 +1445,31 @@ fn hdrv_forward(hir: TypedHir, target: String, method: String, callee: String,
     buf_push_str(out, callee + "[" + target + "](" + buf_as_str(args) + ") }\n")
 }
 
+fn hdrv_std_eq_impls(hir: TypedHir, tid: TypeId, bounds: String, target: String, out: i64) -> void {
+    let (_, has_partial_eq) = hdrv_has_trait_impl_for(hir, tid, "PartialEq")
+    if !has_partial_eq {
+        buf_push_str(out, "impl" + bounds + " std.cmp.PartialEq for " + target + " {\n")
+        buf_push_str(out, "    @no_suspend\n")
+        buf_push_str(out, "    pub fn eq(self, other: " + target + ") -> bool { return derive_eq[" + target + "](self, other) }\n")
+        buf_push_str(out, "}\n")
+    }
+    let (_, has_eq) = hdrv_has_trait_impl_for(hir, tid, "Eq")
+    if !has_eq {
+        buf_push_str(out, "impl" + bounds + " std.cmp.Eq for " + target + " {}\n")
+    }
+}
+
+fn hdrv_std_ord_impls(bounds: String, target: String, out: i64) -> void {
+    buf_push_str(out, "impl" + bounds + " std.cmp.PartialOrd for " + target + " {\n")
+    buf_push_str(out, "    @no_suspend\n")
+    buf_push_str(out, "    pub fn partial_cmp(self, other: " + target + ") -> Option[std.cmp.Ordering] { return Some(self.cmp(other)) }\n")
+    buf_push_str(out, "}\n")
+    buf_push_str(out, "impl" + bounds + " std.cmp.Ord for " + target + " {\n")
+    buf_push_str(out, "    @no_suspend\n")
+    buf_push_str(out, "    pub fn cmp(self, other: " + target + ") -> std.cmp.Ordering { return derive_ord[" + target + "](self, other) }\n")
+    buf_push_str(out, "}\n")
+}
+
 fn hdrv_invalidate_placeholder_impl(hir: TypedHir, owner_tid: TypeId, trait_name: String) -> void {
     let mut i: i64 = 0
     while i < hir.impls.len() {
@@ -2011,7 +2036,8 @@ fn hdrv_emit_field_by_field_clone(hir: TypedHir, ctx: HirResolveContext, td: Hir
 }
 
 fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params: u32,
-                              hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, tr_name: String, out: i64) {
+                              hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, tr_name: String,
+                              eq_requested: bool, out: i64) {
     let lookup = ctx.resolve_import_alias(arena.file_id, tr_name)
     let name = hir_last_dot_segment(lookup)
     let td_name = hir.pool.sym_text(td.name_sym)
@@ -2061,6 +2087,16 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         hir.diags.error("E0721", td.span, "duplicate implementation of trait `" + name + "` for type `" +
             hir.pool.sym_text(td.name_sym) + "`")
         hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
+        return
+    }
+    if (name == "Eq" || name == "Ord") &&
+       (trait_id == HIR_NONE || trait_id == (ctx.trait_by_name.get("std.cmp." + name) ?? HIR_NONE)) {
+        let (bounds, target) = hdrv_impl_types(arena, params, td_name, name)
+        // An explicit Eq owns its weaker generic bounds, even when Ord comes first.
+        if name == "Eq" || !eq_requested {
+            hdrv_std_eq_impls(hir, td.type_id, bounds, target, out)
+        }
+        if name == "Ord" { hdrv_std_ord_impls(bounds, target, out) }
         return
     }
     if name == "Clone" && std_recipe {
@@ -2724,12 +2760,13 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     }
                     let seen = DomainMap[String, bool].with_capacity(dnames.len() + 1)
                     defer seen.destroy()
+                    let eq_requested = hdrv_requested(dnames, "Eq")
                     let mut dni: i64 = 0
                     while dni < dnames.len() {
                         let dname = dnames.index_get(dni)
                         if !derive_builtin_recipe(dname) && !seen.contains(dname) {
                             let _ = seen.insert(dname, true)
-                            hdrv_emit_extensible_trait(asts, arena, arena.extra_at(decl.data1 + 1), hir, ctx, td, dname, synth)
+                            hdrv_emit_extensible_trait(asts, arena, arena.extra_at(decl.data1 + 1), hir, ctx, td, dname, eq_requested, synth)
                         }
                         dni += 1
                     }

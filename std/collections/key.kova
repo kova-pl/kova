@@ -2,6 +2,7 @@
 
 package std.collections
 
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
 import std.contracts.collections.{
     KeyDependencies, spec_eq_laws, spec_hash_eq_law, spec_key_dependencies_stable,
 }
@@ -45,6 +46,15 @@ pub trait StableHashKey {
     fn stable_equal(self, other: Self) -> bool
 }
 
+/// Custom ordered-key methods on this path must carry all three effect guarantees.
+/// Implementations must also satisfy the algebraic laws in std.contracts.collections.
+pub trait StableOrdKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn stable_cmp(self, other: Self) -> Ordering
+}
+
 /// Captures a key whose comparison and hashing inputs are immutable values.
 /// The dependency declaration describes the data actually used by the methods.
 pub struct StableKey[T] {
@@ -86,6 +96,35 @@ impl[T: StableHashKey] HashKey for StableKey[T] {
     @no_suspend
     fn equal(self, other: StableKey[T]) -> bool {
         return self.item.stable_equal(other.item)
+    }
+}
+
+impl[T: StableOrdKey] PartialEq for StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn eq(self, other: StableKey[T]) -> bool {
+        return self.item.stable_cmp(other.item).is_eq()
+    }
+}
+
+impl[T: StableOrdKey] Eq for StableKey[T] {}
+
+impl[T: StableOrdKey] PartialOrd for StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn partial_cmp(self, other: StableKey[T]) -> Option[Ordering] {
+        return Some(self.item.stable_cmp(other.item))
+    }
+}
+
+impl[T: StableOrdKey] Ord for StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cmp(self, other: StableKey[T]) -> Ordering {
+        return self.item.stable_cmp(other.item)
     }
 }
 
@@ -134,6 +173,46 @@ impl HashKey for ByteKey {
     }
 }
 
+impl PartialEq for ByteKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn eq(self, other: ByteKey) -> bool {
+        if self.bytes.len() != other.bytes.len() { return false }
+        for index in 0..self.bytes.len() {
+            if self.bytes[index] != other.bytes[index] { return false }
+        }
+        return true
+    }
+}
+
+impl Eq for ByteKey {}
+
+impl PartialOrd for ByteKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn partial_cmp(self, other: ByteKey) -> Option[Ordering] {
+        return Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByteKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cmp(self, other: ByteKey) -> Ordering {
+        let left = self.bytes
+        let right = other.bytes
+        let shared = if left.len() < right.len() { left.len() } else { right.len() }
+        for index in 0..shared {
+            if left[index] < right[index] { return Ordering.Less }
+            if left[index] > right[index] { return Ordering.Greater }
+        }
+        return left.len().cmp(right.len())
+    }
+}
+
 /// A two-component key. Operations borrow both fields and cost at most
 /// one call per component, with no extra storage allocation.
 pub struct PairKey[A, B] {
@@ -150,6 +229,33 @@ impl[A: HashKey, B: HashKey] HashKey for PairKey[A, B] {
     @no_suspend
     fn equal(self, other: PairKey[A, B]) -> bool {
         return self.first.equal(other.first) && self.second.equal(other.second)
+    }
+}
+
+impl[A: PartialEq, B: PartialEq] PartialEq for PairKey[A, B] {
+    @no_suspend
+    pub fn eq(self, other: PairKey[A, B]) -> bool {
+        return self.first.eq(other.first) && self.second.eq(other.second)
+    }
+}
+
+impl[A: Eq, B: Eq] Eq for PairKey[A, B] {}
+
+impl[A: PartialOrd, B: PartialOrd] PartialOrd for PairKey[A, B] {
+    @no_suspend
+    pub fn partial_cmp(self, other: PairKey[A, B]) -> Option[Ordering] {
+        let Some(first_order) = self.first.partial_cmp(other.first) else { return None }
+        if first_order.is_ne() { return Some(first_order) }
+        return self.second.partial_cmp(other.second)
+    }
+}
+
+impl[A: Ord, B: Ord] Ord for PairKey[A, B] {
+    @no_suspend
+    pub fn cmp(self, other: PairKey[A, B]) -> Ordering {
+        let order = self.first.cmp(other.first)
+        if order.is_ne() { return order }
+        return self.second.cmp(other.second)
     }
 }
 

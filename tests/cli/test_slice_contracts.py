@@ -40,18 +40,27 @@ fn leak() -> {kind} {{
 
     def test_missing_key_effects(self):
         source = self.kova.source("effects.kova", """
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
 import std.collections.{HashKey}
-import std.collections.btree.{BTreeKey}
 struct Missing { id: i64 }
 impl HashKey for Missing {
     fn hash(self) -> i64 { return self.id }
     fn equal(self, other: Missing) -> bool { return self.id == other.id }
 }
-impl BTreeKey for Missing {
-    fn compare(self, other: Missing) -> i64 { return 0 }
+impl PartialEq for Missing {
+    @no_suspend
+    pub fn eq(self, other: Missing) -> bool { return self.id == other.id }
+}
+impl Eq for Missing {}
+impl PartialOrd for Missing {
+    @no_suspend
+    pub fn partial_cmp(self, other: Missing) -> Option[Ordering] { return Some(Ordering.Equal) }
+}
+impl Ord for Missing {
+    pub fn cmp(self, other: Missing) -> Ordering { return Ordering.Equal }
 }
 """)
         diagnostics = self.kova.diagnostics(source)
         self.assertEqual([d["code"] for d in diagnostics], ["E0724"] * 3)
-        for method in ("hash", "equal", "compare"):
+        for method in ("hash", "equal", "cmp"):
             self.assertTrue(any(f"`{method}`" in d["message"] for d in diagnostics))
