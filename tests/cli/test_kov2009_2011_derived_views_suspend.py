@@ -257,6 +257,7 @@ fn main() -> i64 {
             v5_consumer = ws / "v5_consumer_verify.kova"
             v5_consumer.write_text(f"""\
 package v5_consumer_verify
+import stage1.runtime_abi.{{str_at, str_slice}}
 import stage1.storage.vec.{{DomainVec}}
 import stage1.build_dag.{{build_bmeta_decode, build_bmeta_encode, build_bmeta_parse_json}}
 import stage1.build_dag_json.{{build_quote}}
@@ -283,9 +284,9 @@ fn decl_sig(record: String) -> String {{
     let mut nl = 0
     let mut start = 0
     for i in 0..key.len() {{
-        if key[i] == 10 {{ nl += 1; if nl == 2 {{ start = i + 1; break }} }}
+        if str_at(key, i) == 10 {{ nl += 1; if nl == 2 {{ start = i + 1; break }} }}
     }}
-    return key[start..key.len()]
+    return str_slice(key, start, key.len())
 }}
 
 fn main() -> i64 {{
