@@ -144,3 +144,26 @@ class Openness(unittest.TestCase):
         metadata.write_text(json.dumps(header))
         self.assertIn("rebuild", self.cli("check", "main.kova", ok=False))
         self.assertIn("rebuild", self.cli(*query, ok=False))
+        (self.work / "main.kova").write_text("package app\nfn main() {}\n")
+        self.cli(*query)
+
+    def test_daemon_recovers_after_stale_header_pin(self):
+        # Keep both headers individually valid so the error occurs only when
+        # the daemon checks relay's pin against the replacement seed.
+        relay = self.work / "relay.kova"
+        relay.write_text("package relay\nimport seed as src\npub type Alias = src.Point\n")
+        forwarded = self.emit("relay")
+        relay.unlink()
+        (self.work / "relay.bmeta").write_text(json.dumps(forwarded))
+        self.source.write_text("package seed\n@closed pub struct Point { pub x: i64, pub y: i64 }\n")
+        replacement = self.emit()
+        self.source.unlink()
+        (self.work / "seed.bmeta").write_text(json.dumps(replacement))
+
+        main = self.work / "main.kova"
+        main.write_text("package app\nimport relay\nimport seed\nfn main() {}\n")
+        query = (*self.start_query_daemon(), main.name)
+        self.assertIn("metadata dependency identity mismatch for seed", self.cli(*query, ok=False))
+        # Same workspace and socket. Leave the offending header on disk.
+        main.write_text("package app\nfn main() {}\n")
+        self.cli(*query)
