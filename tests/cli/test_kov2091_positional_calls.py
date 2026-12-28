@@ -95,6 +95,13 @@ fn main() -> i64 {
         self.check(prefix + "change(n) }", "E0203")
         self.check(prefix + "change(mut n) }")
 
+    def test_generic_mut_requires_explicit_place(self):
+        prefix = "fn assign[T](mut x: T, value: T) { x = value }\n"
+        self.check(prefix + "fn forward[T](mut x: T, value: T) { assign(x, value) }",
+                   "E0203", "argument 1")
+        self.check(prefix + "fn forward[T](mut x: T, value: T) { assign(mut x, value) }\n"
+                   "fn ok(mut x: i64) { forward[i64](mut x, 3) }")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API
