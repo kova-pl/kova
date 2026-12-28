@@ -1456,6 +1456,14 @@ set_tests_properties(kova_kov2109_callable_permissions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
     TIMEOUT 360)
 
+add_test(NAME kova_kov2116_closure_evidence
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/goosedb-numeric/test_fastlanes.py" Evidence)
+set_tests_properties(kova_kov2116_closure_evidence PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    LABELS closure_capture
+    TIMEOUT 360)
+
 set_property(TEST kova_kov1896_closure_capture_escape kova_kov2107_closure_capture_env
     kova_kov2108_closure_capture_auth kova_kov2109_callable_evaluation
     kova_kov2109_callable_permissions APPEND PROPERTY LABELS closure_capture)
@@ -1785,6 +1793,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2091_positional_calls_cli
         kova_kov2109_callable_evaluation
         kova_kov2109_callable_permissions
+        kova_kov2116_fastlanes
+        kova_kov2116_closure_evidence
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
         kova_kov2022_executor_boundary
