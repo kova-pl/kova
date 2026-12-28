@@ -144,6 +144,15 @@ pub fn blocked(ctx: AnalysisCtx) -> void {
             out.write(line.replace("vendor.audit", "vendor.blocked").replace("required", "disabled") + "\n")
         self.check(app, "SANDBOX_VIOLATION", "direct call to @comptime_check")
 
+    def test_lock_version_only(self):
+        app, pin = self.workspace("reversion")
+        self.configure(app, pin)
+        lock = app / "kova.lock"
+        data = json.loads(lock.read_text())
+        data["packages"][0]["vers"] = "2.0.0"
+        lock.write_text(json.dumps(data))
+        self.cli(app, "check", "main.kova", error="path package identity differs")
+
     def test_identity_and_policy(self):
         a, first = self.workspace("alpha")
         b, second = self.workspace("beta")
