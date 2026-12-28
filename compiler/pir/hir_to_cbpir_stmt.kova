@@ -3283,6 +3283,26 @@ pub fn h2c_emit_ensures_and_return(mut ctx: H2cCtx, mut pb: PodBuilder, rv_id: u
     return Ok(pb)
 }
 
+pub fn h2c_register_param_drops(mut ctx: H2cCtx, mut pb: PodBuilder, hf: HirFunc, first: i64,
+                                span: AstSpan, stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
+    let mut pi = first
+    while pi < hir_i64(hf.param_len) {
+        let pm = ctx.hir.params.index_get(hir_i64(hf.param_start) + pi)
+        if pm.is_move && pm.local_id != HIR_NONE && ctx.hir.pool.is_unique(pm.type_id) {
+            let sr_pm = h2c_local_sym(mut ctx, pb, pm.local_id)?
+            let pm_sym = sr_pm.0
+            pb = sr_pm.1
+            let pm_cb_ty = h2c_map_ty(ctx, pm.type_id)
+            pb = h2c_register_local_drop(
+                mut ctx, pb, pm.local_id, pm_sym, pm.type_id, pm_cb_ty,
+                span, stmt_insts, block_cleanups,
+            )?
+        }
+        pi += 1
+    }
+    return Ok(pb)
+}
+
 pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bflags: u32) -> Result[(u32, PodBuilder), String] {
     let bid = pb.reserve_block(bflags)
     if hir_blk_id == HIR_NONE || hir_i64(hir_blk_id) >= ctx.hir.blocks.len() {
@@ -3333,21 +3353,8 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                     }
                 }
             }
-            let mut pi: i64 = if is_drop_fn { 1 } else { 0 }
-            while pi < hir_i64(hf.param_len) {
-                let pm = ctx.hir.params.index_get(hir_i64(hf.param_start) + pi)
-                if pm.is_move && pm.local_id != HIR_NONE && ctx.hir.pool.is_unique(pm.type_id) {
-                    let sr_pm = h2c_local_sym(mut ctx, pb, pm.local_id)?
-                    let pm_sym = sr_pm.0
-                    pb = sr_pm.1
-                    let pm_cb_ty = h2c_map_ty(ctx, pm.type_id)
-                    pb = h2c_register_local_drop(
-                        mut ctx, pb, pm.local_id, pm_sym, pm.type_id, pm_cb_ty,
-                        blk.span, stmt_insts, block_cleanups,
-                    )?
-                }
-                pi += 1
-            }
+            let first: i64 = if is_drop_fn { 1 } else { 0 }
+            pb = h2c_register_param_drops(mut ctx, pb, hf, first, blk.span, stmt_insts, block_cleanups)?
         }
         if ctx.emit_contract_checks && pb.hir_fn_id != HIR_NONE && ctx.hir.contracts.len() > 0 {
             let mut rci: i64 = 0
