@@ -840,13 +840,24 @@ impl[K: Ord, V] BTreeIndex[K, V] {
     pub fn remove_entry(mut self, key: K) -> Option[BTreeEntryView[K, V]] {
         if self.is_empty() || !self.contains(key) { return None }
         let removed = self.remove_from_node(self.root(), key)
+        self.collapse_root()
+        return move removed
+    }
+
+    fn pop_min(mut self) -> Option[BTreeEntryView[K, V]] {
+        if self.is_empty() { return None }
+        let move entry = self.remove_minimum(self.root())
+        self.collapse_root()
+        return Some(move entry)
+    }
+
+    fn collapse_root(mut self) -> void {
         let root = self.root()
         if !self.node_is_leaf(root) && self.node_key_count(root) == 0 {
             let next_root = self.node_child_at(root, 0)
             self.set_root(next_root)
             self.release_node(root)
         }
-        return move removed
     }
 
     pub fn remove(mut self, key: K) -> Option[V] {
@@ -1652,6 +1663,20 @@ impl[K: Ord, V] BTreeMap[K, V] {
         self.storage.clear()
     }
 
+    /// Transfer in Ord order. Removing the minimum moves the key and slot
+    /// together without looking up or duplicating a borrowed key.
+    pub fn drain(mut self) -> Vec[BTreeEntryView[K, V]] {
+        let mut entries = Vec[BTreeEntryView[K, V]].with_capacity(self.len())
+        while let Some(move entry) = self.tree.pop_min() {
+            let Some(move value) = self.storage.remove(entry.value) else {
+                assert_msg(false, "stale B-tree value slot")
+                break
+            }
+            entries.push(BTreeEntryView[K, V] { key: move entry.key, value: move value })
+        }
+        return move entries
+    }
+
     /// One occupied slot borrowed in ascending order. Match Some on slot[0]
     /// in place so that the node retains ownership of the key.
     pub fn key_slot_at(self, index: i64) -> []Option[K] {
@@ -2085,6 +2110,16 @@ impl[T: Ord] BTreeSet[T] {
     }
 
     pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn drain(mut self) -> Vec[T] {
+        let mut members = Vec[T].with_capacity(self.len())
+        while let Some(move entry) = self.map.tree.pop_min() {
+            let removed = self.map.storage.remove(entry.value)
+            assert_msg(removed.is_some(), "stale B-tree member slot")
+            members.push(move entry.key)
+        }
+        return move members
+    }
 
     pub fn key_slot_at(self, index: i64) -> []Option[T] {
         return self.map.key_slot_at(index)
