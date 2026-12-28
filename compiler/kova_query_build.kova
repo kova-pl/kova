@@ -998,18 +998,20 @@ fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
 // file or a byte-identical copy at its original distribution-relative name.
 fn qbuild_is_trusted_source(path: String, content: String, reference: String,
                             trusted_dirs: DomainVec[String], std_env_dirs: DomainVec[String]) -> bool {
-    if reference == "" || ends_with(path, ".bmeta") { return false }
+    if ends_with(path, ".bmeta") { return false }
     let real = unsafe { keel_rt_host_realpath(path) }
     if real == "" { return false }
     let candidate = scan_normalize_path(real)
-    for dirs in [trusted_dirs, std_env_dirs] {
-        for dir in dirs {
-            if !qbuild_path_within(dir, candidate) { continue }
-            let rel = str_slice(candidate, str_len(scan_path_dirname(dir)) + 1, str_len(candidate))
-            let source = scan_path_join(reference, rel)
-            if candidate == source { return true }
-            if scan_file_exists(source) && unsafe { keel_read_file(source) } == content { return true }
-        }
+    for dir in std_env_dirs {
+        if qbuild_path_within(dir, candidate) { return true }
+    }
+    if reference == "" { return false }
+    for dir in trusted_dirs {
+        if !qbuild_path_within(dir, candidate) { continue }
+        let rel = str_slice(candidate, str_len(scan_path_dirname(dir)) + 1, str_len(candidate))
+        let source = scan_path_join(reference, rel)
+        if candidate == source { return true }
+        if scan_file_exists(source) && unsafe { keel_read_file(source) } == content { return true }
     }
     return false
 }
@@ -1261,7 +1263,17 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
 
     let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
     let dist = host_executable_distribution(exe)
-    let reference = if dist != "" { dist } else { host_source_ancestor(exe) }
+    // An out-of-tree bootstrap binary has no adjacent distribution.
+    let reference = if qbuild_is_kova_checkout(sess_env.source_root) {
+        unsafe { keel_rt_host_realpath(sess_env.source_root) }
+    } else if dist != "" { dist } else { host_source_ancestor(exe) }
+    // Instrumented copies of std can differ from the checkout. Only grant
+    // access inside the canonical SDK directory, never its parent or siblings.
+    if sess_env.std_dir != "" && scan_file_exists(scan_path_join(sess_env.std_dir, "collections/vec.kova")) &&
+       scan_file_exists(scan_path_join(sess_env.std_dir, "mem/mem.kova")) {
+        let sdk = unsafe { keel_rt_host_realpath(sess_env.std_dir) }
+        if sdk != "" { std_env_dirs.push(scan_normalize_path(sdk)) }
+    }
     let external = DomainMap[String, bool].with_capacity(8)
     defer external.destroy()
     let experimental = DomainMap[String, String].with_capacity(8)
