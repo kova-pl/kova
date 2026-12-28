@@ -177,6 +177,19 @@ right[0] = 9
                 self.check(f"let x = choose(a, b, false)\nlet y = x\nlet v = y\n{owner}[0] = 9\n{READ}",
                            owner == "right", remote=remote)
 
+    def test_dependency_free_reassignment(self):
+        extra = """fn maybe(a: View, b: View, flag: bool) -> Option[View] {
+    let mut v: Option[View] = Some(a)
+    if flag { v = None } else { v = Some(b) }
+    return v
+}"""
+        for flag in ("true", "false", "flag"):
+            for owner in ("left", "right"):
+                self.check(f"""let v = maybe(a, b, {flag})
+{owner}[0] = 9
+return match v {{ Some(x) => x.bytes[0], None => 0 }}""",
+                           owner == "right" and flag != "true", extra=extra)
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {
