@@ -131,8 +131,21 @@ def collect_numeric(root, kova, env, cases, output):
             else:
                 os.environ['KOVA_BIN'] = old
     index = {s[8:]: c['id'] for c in cases for s in c['sources'] if s.startswith('numeric:')}
-    rows = [{**row, 'source_case_id': row['case_id'], 'case_id': index[row['case_id']], 'consumer': 'numeric'}
-            for row in report['records']]
+    specs = {c['id']: c for c in oracle['cases']}
+    targets = {t['id']: t for t in report['targets']}
+    rows = []
+    for row in report['records']:
+        spec = specs[row['case_id']]
+        src = source / spec['source']
+        evidence = {'source': str(src.relative_to(root)), 'source_sha256': sha(src),
+                    'inputs': spec['inputs'], 'operation': spec['operation'],
+                    'target_probe': targets[row['backend']]}
+        if row['backend'] == 'wasm32':
+            companion = source / module.wasm_source_for(spec)
+            evidence['companion'] = str(companion.relative_to(root))
+            evidence['companion_sha256'] = sha(companion) if companion.is_file() else None
+        rows.append({**row, 'source_case_id': row['case_id'], 'case_id': index[row['case_id']],
+                     'consumer': 'numeric', 'evidence': evidence})
     return rows, report
 
 
@@ -175,3 +188,47 @@ def collect_e1(root, kova, z3, cases):
              'verdict': asdict(v), 'scope': 'E1 model; equivalent expression, distinct source',
              'smir_digest': (smir or {}).get('smir_digest') if v.consumer == 'smir_tlc' else None}
             for cid in sorted(mappings) for v in verdicts]
+
+
+def collect_shared_rem(root, kova, z3, env, cases):
+    if not any(c['id'] == 'i64.min_rem_neg_one' for c in cases):
+        return []
+    source = root / 'tests/cli/semantic-diff/fixtures/arithmetic.kova'
+    content = source.read_text(encoding='utf-8')
+    rows = []
+    with tempfile.TemporaryDirectory(prefix='semantic-shared-') as tmp:
+        temp = Path(tmp)
+        for mode, flag in (('Debug', '-O0'), ('Release', '--release')):
+            for path in ('comptime', 'runtime'):
+                call = 'semantic_rem(-9223372036854775807 - 1, -1)'
+                value = 'comptime { ' + call + ' }' if path == 'comptime' else call
+                wrapper = ('\nfn main() -> i64 {\n    let v: i64 = ' + value +
+                           '\n    if v == 0 { return 0 }\n    return 1\n}\n')
+                program = temp / (mode + '-' + path + '.kova')
+                binary = temp / (mode + '-' + path)
+                program.write_text(content + wrapper, encoding='utf-8')
+                build = run([kova, 'build', program, flag, '-o', binary], root, env)
+                execution = run([binary], root, env) if build['exit_code'] == 0 else None
+                status = ('compile_error' if build['exit_code'] != 0 else
+                          'value_zero' if execution and execution['exit_code'] == 0 else
+                          'nonzero_or_trap' if execution and execution['exit_code'] is not None else 'error')
+                rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.' + path,
+                             'mode': mode, 'status': status, 'source_sha256': sha(source),
+                             'wrapper_sha256': hashlib.sha256(wrapper.encode()).hexdigest(),
+                             'input': {'a': '-9223372036854775808', 'd': '-1'},
+                             'build': build, 'raw': execution})
+        if z3:
+            proof = run([kova, 'verify', '--json', '--solver', z3, '--fn', 'semantic_rem', source], root, env)
+            try:
+                payload = json.loads(proof['stdout'])
+                goals = parse_verify_result('semantic_rem', payload, proof['exit_code'])
+                rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.g1',
+                             'status': payload['status'], 'source_sha256': sha(source),
+                             'goals': goals, 'raw': proof})
+            except (ValueError, KeyError, TypeError) as exc:
+                rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.g1',
+                             'status': 'error', 'reason': str(exc), 'raw': proof})
+        else:
+            rows.append({'case_id': 'i64.min_rem_neg_one', 'consumer': 'shared.g1',
+                         'status': 'skipped_env', 'reason': 'solver missing'})
+    return rows

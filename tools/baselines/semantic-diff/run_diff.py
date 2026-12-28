@@ -55,6 +55,7 @@ def collect(root, kova, z3, cases, args):
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             failures.append({'consumer': name, 'status': 'error', 'reason': str(exc)})
             return None
+    rows.extend(get('shared', lambda: adapters.collect_shared_rem(root, kova, z3, env, cases)) or [])
     rows.extend(get('g1', lambda: adapters.collect_g1(root, kova, z3, env, cases)) or [])
     rows.extend(get('trace', lambda: adapters.collect_trace(root, kova, env, cases)) or [])
     rows.extend(get('e1', lambda: adapters.collect_e1(root, kova, z3, cases)) or [])
@@ -64,7 +65,7 @@ def collect(root, kova, z3, cases, args):
     differences = [classify(case, [r for r in rows if r['case_id'] == case['id']]) for case in cases]
     gaps = failures[:]
     for r in rows:
-        if (r.get('status') in ('unknown', 'unsupported', 'skipped_env', 'error', 'timeout')
+        if (r.get('status') in ('unknown', 'unsupported', 'skipped_env', 'error', 'timeout', 'compile_error', 'nonzero_or_trap')
                 or r.get('verdict') == 'SKIPPED' or r.get('observed', {}).get('kind') in ('unavailable', 'crash')):
             gaps.append({'case_id': r['case_id'], 'consumer': r['consumer'],
                          'status': r.get('status', r.get('verdict')), 'reason': r.get('reason') or (r.get('verdict', {}).get('reason', '') if isinstance(r.get('verdict'), dict) else '')})

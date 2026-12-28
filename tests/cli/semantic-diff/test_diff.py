@@ -107,7 +107,11 @@ class TestReportReplay(unittest.TestCase):
     def test_four_way_isolation_and_live_replay(self):
         observations = self.report['observations']
         consumers = {r['consumer'] for r in observations}
-        self.assertTrue({'g1', 'numeric', 'e1.reference_oracle', 'e1.z3_qfbv_wdvc', 'e1.smir_tlc'} <= consumers)
+        self.assertTrue({'g1', 'numeric', 'e1.reference_oracle', 'e1.z3_qfbv_wdvc', 'e1.smir_tlc',
+                         'shared.comptime', 'shared.runtime', 'shared.g1'} <= consumers)
+        shared = [r for r in observations if r['consumer'].startswith('shared.')]
+        self.assertEqual(len({r['source_sha256'] for r in shared}), 1)
+        self.assertEqual({r['mode'] for r in shared if 'mode' in r}, {'Debug', 'Release'})
         self.assertTrue(any(r.get('backend') == 'llvm' for r in observations))
         result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'),
                                  '--input-dir', str(self.output), '--validate-only'],
