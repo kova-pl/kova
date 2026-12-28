@@ -1350,6 +1350,13 @@ set_tests_properties(kova_kov2081_match_cancel PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 260)
 
+add_test(NAME kova_kov2083_match_cancel
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2083_match_cancel.py)
+set_tests_properties(kova_kov2083_match_cancel PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 260)
+
 add_test(NAME kova_kov2081_match_cleanup
     COMMAND "${_keel_public_exe}" test --sanitize=mem
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov2081_match_cleanup_test.kova")
@@ -1755,6 +1762,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2081_match_cancel
         kova_kov2081_match_cleanup
         kova_kov2083_match_parity
+        kova_kov2083_match_cancel
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership

@@ -1,0 +1,43 @@
+extern "C" fn keel_vthread_local_create(limit: i64) -> i64
+extern "C" fn keel_vthread_spawn_native(manager: i64, run: extern "C" fn(*mut i64), arg: *mut i64) -> i64
+extern "C" fn keel_vthread_join(manager: i64, deadline: i64) -> i64
+extern "C" fn keel_vthread_destroy(manager: i64)
+extern "C" fn keel_task_cancel_current()
+extern "C" fn keel_task_is_canceled() -> bool
+
+@unique
+struct Token { digit: i64, log: *mut i64 }
+impl Drop for Token {
+    fn drop(move self) {
+        unsafe { *self.log = *self.log * 10 + self.digit }
+    }
+}
+enum Work { Both(Token, Token) }
+
+fn worker(log: *mut i64) {
+    let job = Work.Both(Token { digit: 1, log: log }, Token { digit: 2, log: log })
+    match move job {
+        Work.Both(move x, _) if x.digit == 0 => { return },
+        Work.Both(move y, _) => {
+            if unsafe { keel_task_is_canceled() } { return }
+            unsafe { keel_task_cancel_current() }
+            if unsafe { keel_task_is_canceled() } && y.digit == 1 {
+                unsafe { *log = 3 }
+                return
+            }
+        },
+    }
+}
+
+fn main() -> i64 {
+    let mut trace: [1]i64 = [0]
+    let log = trace[..].as_mut_ptr()
+    let run: extern "C" fn(*mut i64) = |p: *mut i64| { worker(p) }
+    let manager = unsafe { keel_vthread_local_create(1) }
+    if manager == 0 { return 1 }
+    defer { unsafe { keel_vthread_destroy(manager) } }
+    if unsafe { keel_vthread_spawn_native(manager, run, log) } != 0 { return 2 }
+    if unsafe { keel_vthread_join(manager, 0) } != 1 { return 3 }
+    if unsafe { *log } != 312 { return 4 }
+    return 42
+}

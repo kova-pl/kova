@@ -58,14 +58,14 @@ fn probe() {
             self.assertIn("E0208", self.invoke(self.compiler, "check", src, status=1))
 
     def test_lowering(self):
-        for name in ("dispatch", "cleanup"):
+        for name in ("dispatch", "cleanup", "task"):
             src = FIXTURES / (name + ".kova")
             pir = self.work / (name + ".pir")
             self.invoke(self.compiler, "check", src)
             self.invoke(self.compiler, "check", src, "--emit-cbpir", pir)
             blob = pir.read_bytes()
             funcs = _parse_cbpir(blob)["funcs"]
-            if name == "cleanup":
+            if name != "dispatch":
                 self.assertIn(b"$mpending_", blob)
                 continue
             # Isolated value producers. Each arm writes once. Only match has
@@ -81,7 +81,7 @@ fn probe() {
 
     def test_native(self):
         for backend, level in NATIVE:
-            for name in ("dispatch", "cleanup"):
+            for name in ("dispatch", "cleanup", "task"):
                 with self.subTest(backend=backend, opt=level, fixture=name):
                     exe = self.work / (name + ".exe")
                     flags = ["--verify-llvm"] if backend == "llvm" else []
