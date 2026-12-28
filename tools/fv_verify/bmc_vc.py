@@ -6,6 +6,8 @@ one goal. Callers must check every goal, including well-definedness.
 """
 from dataclasses import dataclass
 import re
+import os
+import shutil
 
 import subprocess
 
@@ -19,7 +21,11 @@ except ModuleNotFoundError as exc:
 
 def run_smt2(script):
     """Evaluate SMT-LIB via the CLI, failing closed on solver errors."""
-    proc = subprocess.run(["z3", "-in", "-smt2"], input=script, capture_output=True,
+    z3_env = os.environ.get("Z3_BIN")
+    solver = shutil.which(z3_env) if z3_env else shutil.which("z3")
+    if not solver:
+        raise RuntimeError("z3 not installed in environment")
+    proc = subprocess.run([solver, "-in", "-smt2"], input=script, capture_output=True,
                           text=True, timeout=25)
     if proc.returncode or "(error " in proc.stdout:
         raise RuntimeError((proc.stderr or proc.stdout)[:1000])
