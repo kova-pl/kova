@@ -57,7 +57,8 @@ class Kov2101PublishedCursorTests(unittest.TestCase):
         self.fixture("current_row")
 
     def test_capture_manager(self):
-        self.fixture("stale_capture", "E0712")
+        error = self.fixture("stale_capture", "E0712")[0]
+        self.assert_sites(error, [(6, 19), (9, 13), (10, 12)])
         managed = self.source("""    let arena = ArenaMgr.create(ByteSize.b(4096))
     defer arena.destroy()
     let Some(row) = c.next() else { return 1 }
@@ -156,6 +157,24 @@ pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
     c.reset()
     return data.len()"""), "E0712")
         self.check(self.row("    let _ = payload(mut c, true)\n    return row.header.payload.len()"), "E0712")
+
+    def assert_sites(self, error, coordinates):
+        sites = error["related"]
+        self.assertEqual([s["kind"] for s in sites], ["created", "invalidated", "reused"])
+        self.assertEqual([(s["line"], s["col"]) for s in sites], coordinates)
+        self.assertTrue(all(Path(s["file"]).name == "main.kova" for s in sites))
+
+    def test_derived_diagnostic_chain(self):
+        error = self.check(self.row("""    let bytes = row.header.payload
+    c.reset()
+    return bytes.len()"""), "E0712")[0]
+        self.assert_sites(error, [(8, 21), (10, 5), (11, 12)])
+        error = self.check(self.row("""    let saved = || row.header.payload.len()
+    let mut out = Vec[fn() -> i64].new()
+    out.push(saved)
+    c.close()
+    return out.len()"""), "E0712")[0]
+        self.assert_sites(error, [(8, 21), (12, 5), (13, 12)])
 
     def test_stale_advance_diagnostic_chain(self):
         source = self.row("    let _ = c.next()\n    return row.header.payload.len()")
