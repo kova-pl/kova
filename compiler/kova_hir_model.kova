@@ -959,7 +959,7 @@ impl TypedHir {
     }
 
     // Resolve by name and owner before inspecting any user argument.
-    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, bool) {
+    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, DefId) {
         let mut conversions = str_eq(method_name, "from")
         let mut conversion_trait = HIR_NONE
         let mut inherent = HIR_NONE
@@ -976,9 +976,7 @@ impl TypedHir {
                         is_inherent = false
                         if conversions {
                             let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
-                            let name = self.pool.sym_text(im.trait_sym)
-                            if (!str_eq(name, "From") && !str_eq(name, "std.prelude.From")) ||
-                               (fallback != HIR_NONE && conversion_trait != tid) ||
+                            if tid == HIR_NONE || (fallback != HIR_NONE && conversion_trait != tid) ||
                                im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
                                self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
                             conversion_trait = tid
@@ -986,7 +984,7 @@ impl TypedHir {
                     }
                 }
                 if is_inherent {
-                    if inherent != HIR_NONE { return (inherent, true, false) }
+                    if inherent != HIR_NONE { return (inherent, true, HIR_NONE) }
                     inherent = f.def_id
                 } else if fallback == HIR_NONE {
                     fallback = f.def_id
@@ -996,22 +994,28 @@ impl TypedHir {
             }
             i += 1
         }
-        if inherent != HIR_NONE { return (inherent, false, false) }
-        return (fallback, ambiguous, conversions && ambiguous)
+        if inherent != HIR_NONE { return (inherent, false, HIR_NONE) }
+        if conversions && ambiguous && conversion_trait != HIR_NONE {
+            // Classify the declaration once, independently of how each impl spelled it.
+            let tr = self.traits.index_get(hir_i64(conversion_trait))
+            if str_eq(self.pool.sym_text(tr.name_sym), "From") {
+                return (fallback, true, conversion_trait)
+            }
+        }
+        return (fallback, ambiguous, HIR_NONE)
     }
 
     // Only for a family already resolved to From. Match the impl head and
     // trait argument together, never the compatibility of a method parameter.
-    pub fn unique_from_impl(self, target: TypeId, source: TypeId) -> DefId {
+    pub fn unique_from_impl(self, trait_id: DefId, target: TypeId, source: TypeId) -> DefId {
+        if trait_id == HIR_NONE { return HIR_NONE }
         let args = DomainVec[u32].with_capacity(1)
         defer args.destroy()
         args.push(source)
         let mut result = HIR_NONE
         for i in 0..self.impls.len() {
             let im = self.impls.index_get(i)
-            if im.trait_sym == HIR_NONE { continue }
-            let name = self.pool.sym_text(im.trait_sym)
-            if !str_eq(name, "From") && !str_eq(name, "std.prelude.From") { continue }
+            if (self.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != trait_id { continue }
             let head = self.impl_head_types.get(i) ?? im.target_type_id
             let bindings = DomainMap[i64, TypeId].with_capacity(4)
             let matches = (head == target || hir_match_impl_head_rec(self.pool, head, target, bindings)) &&
