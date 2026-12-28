@@ -41,6 +41,9 @@ import kova_hir_pool.{
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_query_dag.{DagExecOptions, execute_dag_incremental}
 import kova_query_model.{QueryDb, QueryDbConfig, qdb_i64}
+import kova_final_wave_a.{
+    FinalWaveAOptions, final_wave_a_usage_extension,
+}
 import kova_query_scan.{
     scan_collect_pkg_siblings, scan_discover_search_roots, scan_file_exists,
     scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
@@ -104,6 +107,7 @@ pub fn driver_verify_usage() -> String {
         "  --unroll <k>                 Bounded unroll limit for unannotated loops (default: 8)\n" +
         "  --assertion-profile <name>   Assertion/verification config profile recorded in receipt digest (default: default)\n" +
         "  -h, --help                   Show this help message\n\n" +
+        final_wave_a_usage_extension() + "\n" +
         "Subcommands:\n" +
         "  reconcile [options]          Reconcile proof facts/receipts with OBS observations,\n" +
         "                               isolate same-build conflicts, and verify post-fix recovery (RFC 0053)\n\n" +
@@ -114,6 +118,15 @@ pub fn driver_verify_usage() -> String {
         "      or PARTIAL (some goals proved, >=1 target skipped/uninstantiated/unsupported)\n" +
         "  11  STALE (cached verification receipt invalidated by config/source/dependency/certificate/scope change)\n" +
         "  2   INFRA_ERROR (invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error)\n"
+}
+
+fn driver_verify_wave_a_value(argv: DomainVec[String], mut i: i64, name: String) -> Result[String, String] {
+    if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+        return Err("missing value for " + name)
+    }
+    let value = argv.index_get(i)
+    i += 1
+    return Ok(value)
 }
 
 // ── Verifier Loop Invariant Extraction (`@loop_invariant` on `while`) ─────────
@@ -1972,6 +1985,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     defer inputs.destroy()
 
     let mut format_explicit = false
+    let mut wave_a = FinalWaveAOptions.new()
     let mut i: i64 = 2
     while i < argv.len() {
         let arg = argv.index_get(i)
@@ -2018,6 +2032,142 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         }
         if arg == "--replay-counterexamples" {
             opts.replay_counterexamples = true
+            continue
+        }
+        if arg == "--emit-g1-facts" || starts_with(arg, "--emit-g1-facts=") {
+            let val = if arg == "--emit-g1-facts" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 16, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing file path for --emit-g1-facts\n", err, DRIVER_USAGE) }
+            wave_a.emit_g1_facts_path = val
+            continue
+        }
+        if arg == "--emit-g2-obligations" || starts_with(arg, "--emit-g2-obligations=") {
+            let val = if arg == "--emit-g2-obligations" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 22, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing file path for --emit-g2-obligations\n", err, DRIVER_USAGE) }
+            wave_a.emit_g2_obligations_path = val
+            continue
+        }
+        if arg == "--receipt-out" || starts_with(arg, "--receipt-out=") {
+            let val = if arg == "--receipt-out" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 14, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing file path for --receipt-out\n", err, DRIVER_USAGE) }
+            wave_a.receipt_out_path = val
+            continue
+        }
+        if arg == "--recover" || starts_with(arg, "--recover=") {
+            let val = if arg == "--recover" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 10, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing file path for --recover\n", err, DRIVER_USAGE) }
+            wave_a.recover_path = val
+            continue
+        }
+        if arg == "--emit-regression-kova" || starts_with(arg, "--emit-regression-kova=") {
+            let val = if arg == "--emit-regression-kova" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 23, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing directory for --emit-regression-kova\n", err, DRIVER_USAGE) }
+            wave_a.regression_out_dir = val
+            continue
+        }
+        if arg == "--independent-reverify" || starts_with(arg, "--independent-reverify=") {
+            let val = if arg == "--independent-reverify" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 23, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing file path for --independent-reverify\n", err, DRIVER_USAGE) }
+            wave_a.independent_reverify_path = val
+            continue
+        }
+        if arg == "--eliminate-redundant-checks" || starts_with(arg, "--eliminate-redundant-checks=") {
+            let val = if arg == "--eliminate-redundant-checks" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 30, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing receipt path for --eliminate-redundant-checks\n", err, DRIVER_USAGE) }
+            wave_a.eliminate_redundant_checks_path = val
+            continue
+        }
+        if arg == "--fact-cache-dir" || starts_with(arg, "--fact-cache-dir=") {
+            let val = if arg == "--fact-cache-dir" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 16, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing directory for --fact-cache-dir\n", err, DRIVER_USAGE) }
+            wave_a.fact_cache_dir = val
+            continue
+        }
+        if arg == "--resource-summary-out" || starts_with(arg, "--resource-summary-out=") {
+            let val = if arg == "--resource-summary-out" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 23, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing file path for --resource-summary-out\n", err, DRIVER_USAGE) }
+            wave_a.resource_summary_out_path = val
+            continue
+        }
+        if arg == "--joint-signoff" {
+            if wave_a.evidence_dir == "" { wave_a.evidence_dir = "." }
+            continue
+        }
+        if arg == "--evidence-dir" || starts_with(arg, "--evidence-dir=") {
+            let val = if arg == "--evidence-dir" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 15, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing directory for --evidence-dir\n", err, DRIVER_USAGE) }
+            wave_a.evidence_dir = val
+            continue
+        }
+        if arg == "--signoff-out" || starts_with(arg, "--signoff-out=") {
+            let val = if arg == "--signoff-out" {
+                let taken = driver_verify_wave_a_value(argv, i, arg) catch werr {
+                    return driver_write("kova verify: error: " + werr + "\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                taken
+            } else { byte_slice(arg, 14, byte_len(arg)) }
+            if val == "" { return driver_write("kova verify: error: missing file path for --signoff-out\n", err, DRIVER_USAGE) }
+            wave_a.signoff_out_path = val
             continue
         }
         if arg == "--emit-receipt" {
