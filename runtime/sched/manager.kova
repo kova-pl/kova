@@ -48,6 +48,12 @@ struct SlStats {
 }
 
 @repr(.c)
+struct SlPressureSnapshot {
+    active: i64, limit: i64, ready_depth: i64, parked_depth: i64,
+    destroying_depth: i64, frame_bytes_live: i64, rejected_hard_cap: i64,
+}
+
+@repr(.c)
 struct SpawnPermit {
     reservation: usize, payload: usize, run: usize, drop: usize, canceled: bool, child: usize,
 }
@@ -70,6 +76,7 @@ extern "C" fn keel_ws_sched_begin_drain(sched: usize)
 extern "C" fn keel_local_sched_begin_drain(sched: usize)
 extern "C" fn kova_vthread_stackless_gate() -> usize
 extern "C" fn kova_vthread_stackful_stats(sched: usize, isolated: bool, out: usize)
+extern "C" fn kova_sl_pressure_snapshot(sched: usize, out: usize)
 extern "C" fn kova_vthread_cpu_run(pool: usize, entry: usize, arg: i64) -> i32
 extern "C" fn kova_ws_runs_here(sched: usize) -> bool
 extern "C" fn kova_sl_runs_here(sched: usize) -> bool
@@ -615,11 +622,41 @@ fn manager_spawn_stackless(handle: i64, entry: usize, arg: usize) -> i64 {
     let gate = manager_read[usize](manager, M_SL_GATE)
     unsafe { keel_os_mutex_lock(gate) }
     let status = if manager_closing(manager) { SHUTTING_DOWN } else {
-        let sl = manager_enable_stackless_locked(manager)
-        if sl == 0 { OVERLOADED } else { unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64 }
+        let cap = manager_read[usize](manager, M_MAX_TASKS)
+        let combined = manager_stats_stackful(manager).active +
+            (if manager_stackless(manager) != 0 { builtin.lossy_to[usize](manager_stats_stackless(manager_stackless(manager), false).active) } else { 0 })
+        if cap != 0 && combined >= cap {
+            OVERLOADED
+        } else {
+            let sl = manager_enable_stackless_locked(manager)
+            if sl == 0 { OVERLOADED } else { unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64 }
+        }
     }
     unsafe { keel_os_mutex_unlock(gate) }
     return status
+}
+
+@export("keel_vthread_pressure_snapshot")
+fn manager_pressure_snapshot(handle: i64, out: usize) {
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    let mut snapshot = SlPressureSnapshot {
+        active: 0, limit: 0, ready_depth: 0, parked_depth: 0,
+        destroying_depth: 0, frame_bytes_live: 0, rejected_hard_cap: 0,
+    }
+    if manager != 0 {
+        let cap = manager_read[usize](manager, M_MAX_TASKS)
+        let stackful = manager_stats_stackful(manager)
+        let sl = manager_stackless(manager)
+        snapshot.active = builtin.lossy_to[i64](stackful.active)
+        snapshot.limit = builtin.lossy_to[i64](cap)
+        if sl != 0 {
+            unsafe { kova_sl_pressure_snapshot(sl, builtin.addr(builtin.stack_addr(snapshot))) }
+            snapshot.active += builtin.lossy_to[i64](stackful.active)
+            snapshot.limit = builtin.lossy_to[i64](cap)
+        }
+    }
+    sl_write[SlPressureSnapshot](out, 0, snapshot)
 }
 
 fn run_permit(address: usize, cancel: usize) -> i32 {
