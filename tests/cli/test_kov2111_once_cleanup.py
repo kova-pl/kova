@@ -340,6 +340,23 @@ fn ignore(move w: Wrapper) {}
                 self.reject(header + DEBT + "    let cb: once fn() = move || { d.settle() }\n    " +
                             storage + "\n}\n", "E0709", "capture `d`")
 
+    def test_inline_aggregate_after_callback_reassignment(self):
+        source = "@unique\nstruct Wrapper { job: once fn() }\n" + DEBT + """
+    let mut cb: once fn() = move || {}
+    cb = move || { d.settle() }
+    let alias: once fn() = move cb
+"""
+        for storage in (
+            "let w = Wrapper { job: move || { alias() } }",
+            "let w = (move || { alias() }, 1)",
+            "let w = [move || { alias() }]",
+            "let w = [move || { alias() }; 1]",
+            "let w = Some(move || { alias() })",
+            "let mut w = Wrapper { job: move || {} }; w.job = move || { alias() }",
+        ):
+            with self.subTest(storage=storage):
+                self.reject(source + "    " + storage + "\n}\n", "E0709", "capture `d`")
+
     def test_nested_linear_capture(self):
         nested = "fn ignore(move job: once fn()) {}\n" + DEBT + """
     let inner: once fn() = move || { d.settle() }
