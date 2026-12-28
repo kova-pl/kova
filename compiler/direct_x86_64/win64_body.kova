@@ -130,6 +130,16 @@ fn load(c: X64CodeBuf, dst: X64Reg, v: Win64Slot) {
     c.load_mem(dst, reg_rsp(), v.off, v.size, v.signed)
 }
 
+fn load_xmm(c: X64CodeBuf, dst: X64Xmm, v: Win64Slot) {
+    if v.size == 8 { c.movsd_load(dst, reg_rsp(), v.off) }
+    else { c.movss_load(dst, reg_rsp(), v.off) }
+}
+
+fn store_xmm(c: X64CodeBuf, src: X64Xmm, v: Win64Slot) {
+    if v.size == 8 { c.movsd_store(src, reg_rsp(), v.off) }
+    else { c.movss_store(src, reg_rsp(), v.off) }
+}
+
 fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Win64Slot, incoming: bool, pointer_value: bool) -> Result[void, DirectError] {
     let sp = reg_rsp()
     match loc {
@@ -137,8 +147,8 @@ fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Win64Slot, incoming: bool, pointer
             if incoming { c.store_mem(r, sp, v.off, v.size) } else { load(c, r, v) }
         },
         X64ArgLoc.Xmm(r) => {
-            if incoming { c.movsd_store(r, sp, v.off) }
-            else { c.movsd_load(r, sp, v.off) }
+            if incoming { store_xmm(c, r, v) }
+            else { load_xmm(c, r, v) }
         },
         X64ArgLoc.IndirectReg(r) => {
             if incoming { copy_bytes(c, sp, v.off, r, 0, v.size) }
@@ -277,7 +287,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     } else { c.call_sym(b.unit.intern_sym(name)) }
     match plan.ret_loc {
         X64RetLoc.Gpr(r) => { c.store_mem(r, reg_rsp(), dst.off, dst.size) },
-        X64RetLoc.Xmm(r) => { c.movsd_store(r, reg_rsp(), dst.off) },
+        X64RetLoc.Xmm(r) => { store_xmm(c, r, dst) },
         X64RetLoc.Void => {},
         X64RetLoc.Sret(_) => {},
         _ => { return Err(DirectError.Fallback("Win64 call result")) },
@@ -458,8 +468,8 @@ fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slo
     let v = xmm_1()
     if x.size != y.size { return Err(DirectError.Fallback("mixed float widths")) }
     let wide = x.size == 8
-    c.movsd_load(u, sp, x.off)
-    c.movsd_load(v, sp, y.off)
+    load_xmm(c, u, x)
+    load_xmm(c, v, y)
     if op == CBPIR_OP_ADD { if wide { c.addsd(u, v) } else { c.addss(u, v) } }
     else if op == CBPIR_OP_SUB { if wide { c.subsd(u, v) } else { c.subss(u, v) } }
     else if op == CBPIR_OP_MUL { if wide { c.mulsd(u, v) } else { c.mulss(u, v) } }
@@ -483,7 +493,7 @@ fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slo
         c.store_mem(a, sp, dst.off, 1)
         return Ok(void)
     }
-    c.movsd_store(u, sp, dst.off)
+    store_xmm(c, u, dst)
     return Ok(void)
 }
 
@@ -517,7 +527,7 @@ fn win64_emit_return(b: Win64Body, v: Win64Slot) -> Result[void, DirectError] {
     let a = reg_rax()
     match b.ret.ret_loc {
         X64RetLoc.Gpr(r) => { load(c, r, v) },
-        X64RetLoc.Xmm(r) => { c.movsd_load(r, sp, v.off) },
+        X64RetLoc.Xmm(r) => { load_xmm(c, r, v) },
         X64RetLoc.Sret(_) => {
             c.load_mem(a, sp, b.hidden, 8, false)
             copy_bytes(c, a, 0, sp, v.off, v.size)
@@ -776,11 +786,11 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                 c.alu_rr(ALU_XOR, a, reg_rcx(), 64)
                 c.store_mem(a, sp, dst.off, dst.size)
             } else if cur.is_float(v.tid) {
-                c.movsd_load(u, sp, v.off)
+                load_xmm(c, u, v)
                 if cur.is_float(dst.tid) {
                     if v.size < dst.size { c.cvtss2sd(u, u) }
                     if v.size > dst.size { c.cvtsd2ss(u, u) }
-                    c.movsd_store(u, sp, dst.off)
+                    store_xmm(c, u, dst)
                 } else {
                     if !dst.signed || dst.size > 8 { return Err(DirectError.Fallback("float to unsigned or wide")) }
                     if v.size == 8 { c.cvttsd2si(a, u) } else { c.cvttss2si(a, u) }
@@ -790,7 +800,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                 if v.size > 8 || (!v.signed && v.size == 8) { return Err(DirectError.Fallback("wide integer to float")) }
                 load(c, a, v)
                 if dst.size == 8 { c.cvtsi2sd(u, a) } else { c.cvtsi2ss(u, a) }
-                c.movsd_store(u, sp, dst.off)
+                store_xmm(c, u, dst)
             }
             return Ok(dst)
         }
