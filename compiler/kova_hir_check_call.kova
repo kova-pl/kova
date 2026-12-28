@@ -1115,23 +1115,22 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if arena.node(field_node.data0).kind == AST_EXPR_INDEX {
                 validate_explicit_call_targs(arena, hir, field_node.data0, recv_targs, 0, node.span)
             }
-            let (candidate, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false)
-            let mut method_fid = candidate
-            if ambiguous && !(str_eq(mname, "from") && a_len == 1) {
-                hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
-                return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
-            }
-            // Disambiguate multiple `impl From[Inner] for T` methods on `T.from(arg)`.
-            if method_fid != HIR_NONE && str_eq(mname, "from") && a_len == 1 {
-                let mut from_candidates: i64 = 0
+            // Probe only overloaded conversions and mixed static/explicit-self calls.
+            let mut unary_input: TypeId = HIR_NONE
+            if a_len == 1 {
+                let mut count: i64 = 0
+                let mut has_receiver = false
+                let mut has_static = false
                 for fi in 0..hir.funcs.len() {
                     let cf = hir.funcs.index_get(fi)
-                    if cf.is_method && cf.owner_type_id == static_owner_tid &&
-                       str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
-                        from_candidates += 1
-                    }
+                    if !cf.is_method || cf.owner_type_id != static_owner_tid || cf.param_len != 1 ||
+                        !str_eq(hir.pool.sym_text(cf.name_sym), mname) { continue }
+                    count += 1
+                    if hir.params.index_get(hir_i64(cf.param_start)).is_self { has_receiver = true }
+                    else { has_static = true }
+                    if (has_receiver && has_static) || (count > 1 && str_eq(mname, "from")) { break }
                 }
-                if from_candidates >= 2 {
+                if (has_receiver && has_static) || (count > 1 && str_eq(mname, "from")) {
                     let (a0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
                     let err_mark = hir.error_count()
                     let diag_mark = hir.diags.items.len()
@@ -1142,19 +1141,13 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     while hir.diags.items.len() > diag_mark {
                         let _ = hir.diags.items.pop()
                     }
-                    let probe_ty = hir.exprs.index_get(hir_i64(probe_e)).type_id
-                    for fi in 0..hir.funcs.len() {
-                        let cf = hir.funcs.index_get(fi)
-                        if cf.is_method && cf.owner_type_id == static_owner_tid &&
-                           str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
-                            let pty = hir.params.index_get(hir_i64(cf.param_start)).type_id
-                            if hir.pool.types_compatible(pty, probe_ty) {
-                                method_fid = cf.def_id
-                                break
-                            }
-                        }
-                    }
+                    unary_input = hir.exprs.index_get(hir_i64(probe_e)).type_id
                 }
+            }
+            let (method_fid, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false, unary_input)
+            if ambiguous {
+                hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
+                return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
             }
             // Static trait method on generic type parameter (`T.decode_local(value)` for `T: LocalValue`)
             if method_fid == HIR_NONE && hir.pool.type_row(static_owner_tid).kind == HIR_TY_PARAM {
@@ -1484,7 +1477,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let (method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true)
+        let (method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true, HIR_NONE)
         if ambiguous {
             hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
             return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)

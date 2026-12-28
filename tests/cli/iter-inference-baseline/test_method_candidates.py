@@ -23,6 +23,41 @@ impl Make for Rows { pub fn iter(n: i64) -> i64 { return n + 1 } }
 fn main() {
     let xs = Rows { n: 42 }
     assert_eq(xs.iter(), 42)
+    assert_eq(Rows.iter(xs), 42)
+    assert_eq(Rows.iter(1), 2)
+}
+""")
+                self.invoke('run', self.project / 'main.kova')
+
+    def test_unary_from_ranking(self):
+        rows = 'struct Rows { n: i64 }\n'
+        first = """trait First { fn from(n: i64) -> Rows }
+impl First for Rows { pub fn from(n: i64) -> Rows { return Rows { n: n } } }
+"""
+        second = """trait Second { fn from(n: i64) -> Rows }
+impl Second for Rows { pub fn from(n: i64) -> Rows { return Rows { n: 2 } } }
+"""
+        inherent = 'impl Rows { pub fn from(n: i64) -> Rows { return Rows { n: 42 } } }\n'
+        main = """fn main() {
+    let value: i64 = 1
+    assert_eq(Rows.from(value).n, 42)
+}
+"""
+        for methods in (first + second, second + first):
+            with self.subTest(methods=methods):
+                out = self.check(rows + methods + main, 'E0201')
+                self.assertIn('ambiguous method `from`', out)
+                for source in (methods + inherent, inherent + methods):
+                    self.check(rows + source + main)
+                    self.invoke('run', self.project / 'main.kova')
+
+        string = second.replace('n: i64', 'n: String')
+        for methods in (first + string, string + first, inherent + string, string + inherent):
+            with self.subTest(methods=methods):
+                self.check(rows + methods + """
+fn main() {
+    assert_eq(Rows.from(42).n, 42)
+    assert_eq(Rows.from("text").n, 2)
 }
 """)
                 self.invoke('run', self.project / 'main.kova')
