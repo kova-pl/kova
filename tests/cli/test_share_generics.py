@@ -36,8 +36,17 @@ class ShareGenerics(unittest.TestCase):
         path.parent.mkdir(exist_ok=True)
         path.write_text(src, encoding="utf-8")
 
+    def cache_env(self, **options):
+        # These tests inspect objects and warm hits in a private temporary
+        # cache, even when the parent conformance suite disables caching.
+        env = dict(os.environ, **options)
+        for prefix in ("KEEL", "KOVA"):
+            for flag in ("NO_CACHE", "FRONTEND_CACHE", "CGU_CACHE"):
+                env.pop(f"{prefix}_{flag}", None)
+        return env
+
     def build(self, flags, expected, *, sharing=True, prune=True):
-        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_ZERO_KIR_TRACE="1",
+        env = self.cache_env(KOVA_SOURCE_ROOT=str(ROOT), KOVA_ZERO_KIR_TRACE="1",
                    KOVA_SHARE_GENERICS=str(int(sharing)), KOVA_PRUNE_REACHABLE=str(int(prune)),
                    KOVA_CGU_TIMINGS="1", KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
         result = subprocess.run(
@@ -55,7 +64,7 @@ class ShareGenerics(unittest.TestCase):
                        KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
         if ir_dir is not None:
             options["KOVA_EMIT_LLVM_DIR"] = str(ir_dir)
-        env = dict(os.environ, **options)
+        env = self.cache_env(**options)
         result = subprocess.run(
             [KOVA, "check", self.root / "main.kova", *flags, "--emit-llvm"], env=env,
             capture_output=True, text=True, timeout=240)
