@@ -25,6 +25,14 @@ fn probe() -> i64 {
 }
 """
 DENIED = {
+    "reverse_ptr": "fn raw(p: *const MaybeUninit[i64]) -> i64 { return unsafe { *builtin.ptr_cast[*const i64](p) } }",
+    "reverse_bits": "fn raw(p: *mut MaybeUninit[u8]) -> *mut u8 { return unsafe { builtin.bitcast[*mut u8](p) } }",
+    "reverse_method": "fn raw(p: *mut MaybeUninit[u8]) -> *mut u8 { return unsafe { p.bitcast[*mut u8]() } }",
+    "reverse_addr": "fn raw(p: *const MaybeUninit[u8]) -> usize { return unsafe { builtin.addr(p) } }",
+    "generic_ptr": """fn cast_slot[T](p: *const T) -> *const i64 { return unsafe { builtin.ptr_cast[*const i64](p) } }
+fn raw(p: *const MaybeUninit[i64]) -> *const i64 { return cast_slot[MaybeUninit[i64]](p) }""",
+    "generic_method": """fn cast_slot[T](p: *mut T) -> *mut u8 { return p.bitcast[*mut u8]() }
+fn raw(p: *mut MaybeUninit[u8]) -> *mut u8 { return cast_slot[MaybeUninit[u8]](p) }""",
     "builtin_bitcast": "fn raw(p: *mut u8) -> *mut MaybeUninit[u8] { return builtin.bitcast[*mut MaybeUninit[u8]](p) }",
     "method_bitcast": "fn raw(p: *mut u8) -> *mut MaybeUninit[u8] { return p.bitcast[*mut MaybeUninit[u8]]() }",
     "builtin": "fn raw[T]() -> T { return unsafe { builtin.uninit[T]() } }",

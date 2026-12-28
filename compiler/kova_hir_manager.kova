@@ -246,17 +246,28 @@ fn require_storage(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: 
 }
 
 pub fn check_storage_primitive(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
-                              span: AstSpan, primitive: String, result: TypeId) -> void {
-    let op = storage_primitive(hir, primitive, result)
+                              span: AstSpan, primitive: String, result: TypeId, arg: ExprId) -> void {
+    let op = storage_primitive(hir, primitive, result, arg)
     if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false) }
 }
 
-fn storage_primitive(hir: TypedHir, primitive: String, result: TypeId) -> u32 {
+fn storage_primitive(hir: TypedHir, primitive: String, result: TypeId, arg: ExprId) -> u32 {
     if primitive == "builtin.uninit" { return STORAGE_CREATE }
     if primitive == "$prim.maybe_uninit_write" { return STORAGE_WRITE }
     if primitive == "$prim.maybe_uninit_assume_init" { return STORAGE_ASSUME }
     if primitive == "$prim.maybe_uninit_as_ptr" || primitive == "$prim.maybe_uninit_as_mut_ptr" {
         return STORAGE_SLOT_PTR
+    }
+    // Erasing the slot type via an integer address also permits a later
+    // ptr.from_addr to manufacture an initialized pointer.
+    if arg != HIR_NONE && hir_i64(arg) < hir.exprs.len() &&
+       (primitive == "builtin.ptr_cast" || primitive == "builtin.bitcast" || primitive == "builtin.addr" ||
+        primitive == "builtin.to" || primitive == "builtin.lossy_to" || primitive == "builtin.truncate") {
+        let src = hir.pool.type_row(hir.exprs.index_get(hir_i64(arg)).type_id)
+        if (src.kind == HIR_TY_PTR || src.kind == HIR_TY_PTR_MUT) && storage_slots(hir, src.first) {
+            if primitive == "builtin.addr" { return STORAGE_SLOT_ADDRESS }
+            return STORAGE_SLOT_CAST
+        }
     }
     let row = hir.pool.type_row(result)
     if primitive == "ptr_load" && storage_slots(hir, result) { return STORAGE_LOAD_SLOTS }
@@ -276,9 +287,9 @@ fn storage_slots(hir: TypedHir, tid: TypeId) -> bool {
 // Newly exposed operations have no grant in the checked template. Never
 // synthesize one from the specializing consumer or its unsafe context.
 pub fn check_specialized_storage(hir: TypedHir, span: AstSpan, primitive: String,
-                                 original: TypeId, concrete: TypeId) -> void {
-    let op = storage_primitive(hir, primitive, concrete)
-    if op != 0 && op != storage_primitive(hir, primitive, original) {
+                                 original: TypeId, concrete: TypeId, original_arg: ExprId, concrete_arg: ExprId) -> void {
+    let op = storage_primitive(hir, primitive, concrete, concrete_arg)
+    if op != 0 && op != storage_primitive(hir, primitive, original, original_arg) {
         manager_require(hir, span, op, empty_manager_evidence())
     }
 }
