@@ -148,6 +148,52 @@ def acceptance_delta(before, after):
             'order_changed': a == b and before != after}
 
 
+def public_declaration(declaration):
+    # Body-only leases may change implementation facts, but never identity or
+    # a caller-visible declaration promise. Drop classifier fields derived from
+    # implementation details before comparing the public projections.
+    public = json.loads(encode(declaration))
+    for field in ('raw', 'impl', 'cost', 'call_sites'):
+        public.pop(field, None)
+    effects = public.get('effects')
+    if isinstance(effects, dict):
+        effects.pop('status', None)
+        effects.pop('inferred_may', None)
+    compat = public.get('compat')
+    if isinstance(compat, dict):
+        compat.pop('derived_fact', None)
+    aspect = public.get('aspect')
+    if isinstance(aspect, dict):
+        aspect.pop('derived_fact', None)
+        aspect.pop('call_count', None)
+    semantics = public.get('semantics')
+    if isinstance(semantics, dict):
+        semantics.pop('derived_fact', None)
+    return public
+
+
+def compare_body_scope(base, current):
+    try:
+        if validate_snapshot(base) != validate_snapshot(current):
+            raise ValueError('resource mismatch')
+        before = {d['key']: public_declaration(d) for d in classifier.normalize_snapshot(base.api_surface)['declarations']}
+        after = {d['key']: public_declaration(d) for d in classifier.normalize_snapshot(current.api_surface)['declarations']}
+        added = sorted(after.keys() - before.keys())
+        removed = sorted(before.keys() - after.keys())
+        changed = sorted(key for key in before.keys() & after.keys() if before[key] != after[key])
+        reasons = []
+        if added:
+            reasons.append('public_declaration_added')
+        if removed:
+            reasons.append('public_declaration_removed')
+        if changed:
+            reasons.append('public_contract_changed')
+        report = {'added': added, 'removed': removed, 'changed': changed}
+        return Decision('rejected' if reasons else 'ok', tuple(reasons), {'body_scope': report})
+    except (KeyError, TypeError, ValueError, AttributeError, classifier.ClassifierError) as exc:
+        return Decision('invalid_snapshot', (str(exc),))
+
+
 def compare_inputs(base, current):
     try:
         if validate_snapshot(base) != validate_snapshot(current):
@@ -300,9 +346,17 @@ class LocalCoordinator:
             decision = compare_inputs(base, current)
             if decision.status != 'ok':
                 return decision
+            current_scope = compare_body_scope(base, current)
+            if current_scope.status != 'ok':
+                return current_scope
             candidate_check = compare_inputs(base, candidate)
             if candidate_check.status == 'invalid_snapshot':
                 return candidate_check
+            candidate_scope = compare_body_scope(base, candidate)
+            if candidate_scope.status != 'ok':
+                if candidate_scope.status == 'invalid_snapshot':
+                    return candidate_scope
+                return Decision('rejected', candidate_scope.reasons, candidate_scope.semantic_diff)
             forbidden = tuple(r for r in candidate_check.reasons if r != 'stale_body')
             if forbidden:
                 return Decision('rejected', forbidden, candidate_check.semantic_diff, candidate_check.acceptance_diff)

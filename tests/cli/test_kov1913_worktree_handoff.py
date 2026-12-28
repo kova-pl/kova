@@ -154,6 +154,21 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
         fresh = self.co.reclaim(lease, current, 'b', 'b', 10)
         self.assertEqual(fresh.generation, 2)
 
+    def test_body_only_lease_rejects_public_addition(self):
+        a = self.capture(self.a)
+        lease = self.co.claim(a, 'a', 'a', 0)
+        p = self.a / 'quota/lib.kova'
+        p.write_text(p.read_text() + '\npub fn added_public(x: i64) -> i64 { return x }\n')
+        candidate = self.capture(self.a)
+        # The generic classifier calls a new public declaration compatible.
+        self.assertEqual(h.compare_inputs(a, candidate).status, 'ok')
+        report = h.classifier.classify_pair(a.api_surface, candidate.api_surface)
+        self.assertIn('new public declaration added', [r for d in report['declarations'] for r in d['reasons']])
+        result = self.publish(lease, a, candidate)
+        self.assertEqual(result.status, 'rejected')
+        self.assertIn('public_declaration_added', result.reasons)
+        self.assertIsNone(self.co.result(lease.key))
+
     def test_dependency_change_invalidates_reader(self):
         a = self.capture(self.a, dep=True)
         lease = self.co.claim(a, 'a', 'a', 0)
