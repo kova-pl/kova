@@ -1,0 +1,111 @@
+package kov2071_prefix_test
+
+import std.collections.{ArrayVec, RingBuf, Vec, ManagerSlots, CollectionErrorKind}
+import std.mem.{ArenaMgr, ByteSize}
+import std.ffi.{out_i64}
+
+@unique
+struct Key { id: i64, log: *mut i64 }
+
+impl Drop for Key {
+    fn drop(move self) -> void {
+        unsafe { *self.log = *self.log * 10 + self.id }
+    }
+}
+
+// Bulk-load a B+ leaf's strictly increasing separator prefix. The parent
+// can consume keys only after the whole requested prefix commits.
+fn load_leaf(mut leaf: ManagerSlots[Key], ids: []i64, p: *mut i64) -> Result[void, CollectionErrorKind] {
+    let gen = leaf.generation()
+    return leaf.construct(gen, ids.len(), |mut keys: ManagerSlots[Key]| -> Result[void, CollectionErrorKind] {
+        for i in 0..ids.len() {
+            if i > 0 && ids[i] <= ids[i - 1] { return Err(CollectionErrorKind.RangeMismatch) }
+            keys.write(gen, Key { id: ids[i], log: p }) catch e { return Err(e.kind) }
+            assert_eq(keys.initialized(), i + 1)
+            if let Some(_) = keys.take_last(gen) { assert(false) }
+        }
+        return Ok(void)
+    })
+}
+
+fn leaf_case() -> i64 {
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    let arena = ArenaMgr.new(ByteSize.b(4096))
+    defer arena.destroy()
+    {
+        let mut leaf = ManagerSlots[Key].new_in(arena)
+        let bad = [1, 2, 2, 4]
+        let Err(e) = load_leaf(mut leaf, bad[0..4], p) else { return 1 }
+        assert(e == CollectionErrorKind.RangeMismatch)
+        assert_eq(leaf.initialized(), 0)
+        assert_eq(unsafe { *p }, 21)
+        let good = [3, 4, 5]
+        load_leaf(mut leaf, good[0..3], p) catch { return 2 }
+        let Some(move last) = leaf.take_last(2) else { return 3 }
+        assert_eq(last.id, 5)
+        assert(leaf.recycle(2))
+    }
+    assert_eq(unsafe { *p }, 21435)
+    return 0
+}
+
+fn array_case() -> i64 {
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    {
+        let mut a = ArrayVec[Key, 2].new()
+        assert(a.get(0).is_none())
+        a.push(Key { id: 1, log: p }) catch { return 4 }
+        a.insert_reserved(0, Key { id: 2, log: p }) catch { return 5 }
+        let Err(move rejected) = a.push(Key { id: 3, log: p }) else { return 6 }
+        assert(rejected.kind == CollectionErrorKind.CapacityExceeded)
+        assert_eq(rejected.value.id, 3)
+        a.clear()
+        assert_eq(unsafe { *p }, 12)
+    }
+    assert_eq(unsafe { *p }, 123)
+    return 0
+}
+
+fn ring_case() -> i64 {
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    {
+        let mut ring = RingBuf[Key, 2].new()
+        ring.push(Key { id: 1, log: p }) catch { return 7 }
+        ring.push(Key { id: 2, log: p }) catch { return 8 }
+        let Some(move old) = ring.push_overwrite(Key { id: 3, log: p }) else { return 9 }
+        assert_eq(old.id, 1)
+        let Some(front) = ring.peek_front() else { return 10 }
+        assert_eq(front[0].id, 2)
+        ring.clear()
+        assert_eq(unsafe { *p }, 23)
+    }
+    assert_eq(unsafe { *p }, 231)
+    return 0
+}
+
+fn vec_case() -> i64 {
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    {
+        let mut v = Vec[Key].new()
+        let Err(move full) = v.push_reserved(Key { id: 4, log: p }) else { return 11 }
+        assert_eq(full.value.id, 4)
+        for i in 1..4 { v.push(Key { id: i, log: p }) }
+        v.reserve_total(64)
+        let compact = v.shrink_to_fit()
+        assert_eq(compact.len(), 3)
+        assert_eq(unsafe { *p }, 0)
+    }
+    assert_eq(unsafe { *p }, 3214)
+    return 0
+}
+
+fn main() -> i64 {
+    assert_eq(leaf_case(), 0)
+    assert_eq(array_case(), 0)
+    assert_eq(ring_case(), 0)
+    return vec_case()
+}
