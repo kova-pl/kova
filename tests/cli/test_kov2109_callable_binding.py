@@ -96,7 +96,7 @@ class Permissions(unittest.TestCase):
     def test_method_reference_is_not_a_field(self):
         self.reject("let f = t.read", "E0204", "read")
 
-    def check(self, source, code=None):
+    def check(self, source, code=None, fragment=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "main.kova"
             path.write_text(source)
@@ -105,7 +105,9 @@ class Permissions(unittest.TestCase):
                              (source, result.stdout, result.stderr))
             if code:
                 diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
-                self.assertIn(code, [d["code"] for d in diagnostics if d["severity"] == "error"])
+                self.assertTrue(any(d["severity"] == "error" and d["code"] == code and
+                                    (not fragment or fragment in d["message"])
+                                    for d in diagnostics), (source, diagnostics))
 
     def test_package_name_grants_no_call_permissions(self):
         for arg in ("x", "1"):
@@ -192,6 +194,33 @@ fn main() {
     g()
 }
 """)
+
+    def test_concrete_copy_parameter_rejects_linear_environment(self):
+        prefix = HEADER + "fn copy[T: Copy](x: T) -> T { return x }\n"
+        for mode in ("move ", ""):
+            take = ("fn take(" + mode + "f: fn() -> i64) { "
+                    "let _ = copy[fn() -> i64](f) }\n")
+            with self.subTest(mode=mode):
+                self.check(prefix + take + "fn main() { take(|| 7) }")
+                self.check(prefix + take + """fn main() {
+    let t = Ticket { id: 7 }
+    take(move || t.read())
+}
+""", "E0202", "non-Copy environment")
+                self.check(prefix + take + """fn main() {
+    let t = Ticket { id: 7 }
+    let f: fn() -> i64 = move || t.read()
+    take(move f)
+}
+""", "E0202", "non-Copy environment")
+
+    def test_concrete_copy_return_and_assignment_reject_linear_environment(self):
+        self.check(HEADER + """fn make() -> fn() -> i64 {
+    let t = Ticket { id: 7 }
+    return move || t.read()
+}
+""", "E0202", "non-Copy environment")
+        self.reject("let mut f: fn() -> i64 = || 0\nf = move || t.read()", "E0202", "non-Copy environment")
 
     def test_trait_and_dyn_receiver_slots(self):
         for signature in ("[T: Edit](e: T)", "(e: dyn Edit)"):
