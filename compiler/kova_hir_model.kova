@@ -954,10 +954,14 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
-        return self.find_method_with_arity(type_id, method_name, -1)
+        let (fid, _) = self.lookup_method_target(type_id, method_name)
+        return fid
     }
 
-    pub fn find_method_with_arity(self, type_id: TypeId, method_name: String, arity: i64) -> DefId {
+    // Resolve by name and owner before inspecting any user argument.
+    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool) {
+        let mut inherent = HIR_NONE
+        let mut ambiguous = false
         let mut fallback: DefId = HIR_NONE
         let mut i: i64 = 0
         while i < self.funcs.len() {
@@ -969,13 +973,19 @@ impl TypedHir {
                         is_inherent = false
                     }
                 }
-                if is_inherent { return f.def_id }
-                if arity >= 0 && hir_i64(f.param_len) == arity { return f.def_id }
-                if fallback == HIR_NONE { fallback = f.def_id }
+                if is_inherent {
+                    if inherent != HIR_NONE { return (inherent, true) }
+                    inherent = f.def_id
+                } else if fallback == HIR_NONE {
+                    fallback = f.def_id
+                } else {
+                    ambiguous = true
+                }
             }
             i += 1
         }
-        return fallback
+        if inherent != HIR_NONE { return (inherent, false) }
+        return (fallback, ambiguous)
     }
 
     pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {
@@ -1287,7 +1297,8 @@ impl TypedHir {
         return -1
     }
 
-    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> u32 {
+    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> (u32, bool) {
+        let mut found = HIR_NONE
         let mut bi: i64 = 0
         while bi < self.type_param_bounds.len() {
             let b = self.type_param_bounds.index_get(bi)
@@ -1301,7 +1312,8 @@ impl TypedHir {
                         if hir_i64(tm_idx) >= self.trait_methods.len() { break }
                         let tm = self.trait_methods.index_get(hir_i64(tm_idx))
                         if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            return tm_idx
+                            if found != HIR_NONE && found != tm_idx { return (found, true) }
+                            found = tm_idx
                         }
                         mi += 1
                     }
@@ -1309,7 +1321,7 @@ impl TypedHir {
             }
             bi += 1
         }
-        return HIR_NONE
+        return (found, false)
     }
 
     pub fn fn_has_trait_bounds(self, fn_id: DefId) -> bool {
