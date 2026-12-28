@@ -545,6 +545,20 @@ set_tests_properties(kova_offline_package_identity_kov2024 PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
     TIMEOUT 300)
 
+add_test(NAME kova_kov1918_offline_upgrade
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_dep_upgrade_report.py")
+set_tests_properties(kova_kov1918_offline_upgrade PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
+    TIMEOUT 120)
+
+add_test(NAME kova_kov1918_upgrade_report
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_dep_upgrade_report.py")
+set_tests_properties(kova_kov1918_upgrade_report PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_library_conformance_env}"
+    TIMEOUT 30)
+
 # Resolve rt.obs imports from the source tree in out-of-tree builds.
 set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
