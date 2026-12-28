@@ -3065,21 +3065,42 @@ fn qbuild_loan_site(kind: String, file: String, span: AstSpan) -> String {
 fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
-    buf_push_str(out, "{\"targets\":[{\"path\":" + bmeta_quote(input) + ",\"diagnostics\":[")
-    let mut first = true
+    // Report independent errors in sibling sources under their own targets.
+    // Keep dependency errors with the requested client and never discard a
+    // sibling diagnostic, including when only a sibling failed.
+    let paths = DomainVec[String].new()
+    let groups = DomainMap[String, i64].new()
+    defer paths.destroy()
+    defer groups.destroy()
+    let entry = scan_normalize_path(input)
+    paths.push(input)
+    let _ = groups.insert(input, buf_new())
     for i in 0..rep.pkgs.len() {
         let pid = qdb_i64(rep.pkgs.index_get(i).pkg_id)
         let he = db.pkg_hirs.index_get(pid)
         if !he.has_hir { continue }
+        let mut has_entry_error = false
+        for diag in he.hir.diags.items {
+            let idx = builtin.to[i64](diag.span.file_id)
+            if diag.severity == HIR_DIAG_ERROR && idx < db.files.len() && db.files.index_get(idx).path == entry {
+                has_entry_error = true
+                break
+            }
+        }
         for j in 0..he.hir.diags.items.len() {
             let d = he.hir.diags.items.index_get(j)
-            if !first { buf_push_str(out, ",") }
-            first = false
             let severity = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
             let dfid = builtin.to[i64](d.span.file_id)
             let dfile = if dfid >= 0 && dfid < db.files.len() {
                 db.files.index_get(dfid).path
             } else { input }
+            let target = if has_entry_error && dfile != entry { dfile } else { input }
+            if !groups.contains(target) {
+                paths.push(target)
+                let _ = groups.insert(target, buf_new())
+            }
+            let group = groups.index_get(target)
+            if buf_as_str(group) != "" { buf_push_str(group, ",") }
             let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
             let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
             let mut related = ""
@@ -3090,7 +3111,7 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
                 }
             }
             let dhint = diagnostic_recipe_hint(d.code)
-            buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
+            buf_push_str(group, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
                 ",\"file\":" + bmeta_quote(dfile) +
                 ",\"line\":" + fmt_u64(builtin.bitcast[u64](dline)) +
                 ",\"col\":" + fmt_u64(builtin.bitcast[u64](dcol)) +
@@ -3099,7 +3120,17 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
                 (if dhint != "" { ",\"hint\":" + bmeta_quote(dhint) } else { "" }) + "}")
         }
     }
-    buf_push_str(out, "]}]}")
+    buf_push_str(out, "{\"targets\":[")
+    for i in 0..paths.len() {
+        let path = paths.index_get(i)
+        let group = groups.index_get(path)
+        if i > 0 { buf_push_str(out, ",") }
+        buf_push_str(out, "{\"path\":" + bmeta_quote(path) + ",\"diagnostics\":[")
+        buf_push_str(out, buf_as_str(group))
+        buf_push_str(out, "]}")
+        buf_free(group)
+    }
+    buf_push_str(out, "]}")
     println(buf_as_str(out))
 }
 
