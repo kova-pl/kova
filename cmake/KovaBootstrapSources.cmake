@@ -870,6 +870,8 @@ elseif(_keel_bootstrap_needs_key_adapters)
     endif()
 endif()
 set(_keel_bootstrap_std_env
+    "KOVA_SOURCE_ROOT=${_keel_bootstrap_source_root}"
+    "KEEL_SOURCE_ROOT=${_keel_bootstrap_source_root}"
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"
     "KOVA_STD_DIR=${_keel_bootstrap_std_dir}" "KEEL_STD_DIR=${_keel_bootstrap_std_dir}")
 set(_kova_bootstrap_compat_deps)
