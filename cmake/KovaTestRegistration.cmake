@@ -109,13 +109,6 @@ add_test(NAME kova_arena_escape_and_budget_lint
 set_tests_properties(kova_arena_escape_and_budget_lint PROPERTIES
     ENVIRONMENT "${_keel_depfile_test_environment}" TIMEOUT 300)
 
-add_test(NAME kova_derive_expansion_provenance
-    COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2057/provenance.py"
-        "${_keel_public_exe}")
-set_tests_properties(kova_derive_expansion_provenance PROPERTIES
-    TIMEOUT 300 ENVIRONMENT "${_keel_depfile_test_environment}")
-
 add_test(NAME kova_generic_effects COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/test_effect_bc03.py" "${_keel_public_exe}" -k unused_generic)
 add_test(NAME kova_warm_noop COMMAND "${Python3_EXECUTABLE}"
@@ -745,6 +738,13 @@ set_tests_properties(kova_kov2009_2011_derived_views_suspend PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1"
     TIMEOUT 600)
+
+add_test(NAME kova_derive_expansion_provenance
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2057/provenance.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_derive_expansion_provenance PROPERTIES
+    TIMEOUT 300 ENVIRONMENT "${_keel_depfile_test_environment}")
 
 add_test(NAME kova_kov2049_text_view_borrow
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2049_text_view_borrow.py")

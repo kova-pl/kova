@@ -1839,6 +1839,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_mega2b_borrow_views_conformance
         kova_kov2004_2008_borrow_views_cursor
         kova_kov2009_2011_derived_views_suspend
+        kova_kov2140_vec_clone_bounds
         kova_kov2049_text_view_borrow
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
