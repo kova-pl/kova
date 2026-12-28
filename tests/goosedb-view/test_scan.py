@@ -57,7 +57,7 @@ def check_windows(kova, directory):
 fn bad() {
     let mut c = PackedLanes { data: Vec[u8].with_capacity(SIZE) }
     fill(mut c.data)
-    let _ = c.scan(ROWS, |row: RowView| -> Result[bool, Failure] {
+    let _ = c.scan(ROWS, mut |row: RowView| -> Result[bool, Failure] {
         BODY
         return Ok(row.bytes.len() > 0)
     })
