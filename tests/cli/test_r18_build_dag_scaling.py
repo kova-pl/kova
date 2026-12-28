@@ -64,7 +64,7 @@ fn make_fast_sym(id: i64, digest_prefix: String) -> BuildSymbol {
     let name = "sym_" + pad4(id)
     let sig = "pub fn " + name + "() -> i64"
     return BuildSymbol {
-        kind: id % 8,
+        kind: 0, // Synthetic function signatures need no nominal summary.
         name: name,
         signature: sig,
         digest: digest_prefix + pad4(id),
@@ -242,6 +242,15 @@ fn test_5000_symbols_and_codec_parity() {
 }
 
 // 2. Duplicate names, invalid digests, invalid symbol kinds, and empty names.
+fn test_nominal_without_summary() {
+    let symbols = DomainVec[BuildSymbol].new()
+    defer symbols.drop()
+    symbols.push(build_symbol(1, "S", "pub struct S {}", false, false, ""))
+    let metadata = expect_ok(build_bmeta("missing", symbols, build_blake3_hex("artifact")))
+    defer metadata.symbols.drop()
+    expect_err_msg(build_bmeta_encode(metadata), "missing or invalid type openness metadata; rebuild dependency")
+}
+
 fn test_symbol_validation_errors() {
     let wire = "{\"summary\":{\"package\":\"old\",\"wire\":{\"types\":[{\"name\":\"T\"}]}}}"
     expect_err_msg(build_bmeta_parse_json(wire), "unsupported wire summary in BuildDag; rebuild dependency")
@@ -578,6 +587,7 @@ fn test_early_cutoff_and_unsorted_compat() {
 
 fn main() -> i64 {
     test_5000_symbols_and_codec_parity()
+    test_nominal_without_summary()
     test_symbol_validation_errors()
     test_dag_indexing_invariants_and_append()
     test_early_cutoff_and_unsorted_compat()
