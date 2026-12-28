@@ -4488,6 +4488,22 @@ fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, s: HirStmt) -> (SymState,
     return (cur_st, ctx)
 }
 
+// Exclusive callers cannot observe intermediate states. Check these roots at
+// the existing mut-parameter exit obligation, after the final write.
+fn is_mut_parameter_place(ctx: VerifyCtx, id: u32) -> bool {
+    let mut place = ctx.hir.exprs.index_get(hir_i64(id))
+    while place.kind == HIR_EXPR_FIELD {
+        place = ctx.hir.exprs.index_get(hir_i64(place.data0))
+    }
+    if place.kind != HIR_EXPR_LOCAL { return false }
+    let f = ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id))
+    for i in 0..hir_i64(f.param_len) {
+        let pm = ctx.hir.params.index_get(hir_i64(f.param_start) + i)
+        if pm.local_id == place.data0 { return pm.is_mut }
+    }
+    return false
+}
+
 fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, VerifyCtx) {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= ctx.hir.stmts.len() {
         return (st, ctx)
@@ -4635,7 +4651,8 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             let fname = ctx.hir.pool.sym_text(lhs_e.data1)
             let fk = field_key(base_v.prefix, fname)
             ctx = assign_sym_val_guarded(ctx, mut st, fk, new_val, fname)
-            if !ctx.in_contract_eval && type_has_any_invariant(ctx.hir, ctx.contracts, base_v.hir_tid, 0) {
+            if !ctx.in_contract_eval && !is_mut_parameter_place(ctx, lhs_e.data0) &&
+                type_has_any_invariant(ctx.hir, ctx.contracts, base_v.hir_tid, 0) {
                 ctx = emit_nested_struct_invariant_vcs(ctx, mut st, base_v.hir_tid, base_v,
                     "update_edge_invariant", "field update ", s.span, st.active(), 0)
             }

@@ -34,7 +34,12 @@ class ContractEdges(unittest.TestCase):
 
     def test_update(self):
         rows = self.verify("pub fn probe(mut s: Span, n: i32) { s.lo = n }", 10)
-        self.assertTrue(any(r["goal"].startswith("update_edge_invariant") for r in rows))
+        self.assertTrue(any(r["goal"].startswith("mut_s_invariant") for r in rows))
+        self.verify("pub fn probe(mut s: Span, n: i32) { s.lo = n; s.hi = n }", 0)
+        local = self.verify("pub fn probe(n: i32) -> i32 {\n"
+                            "    let mut s = Span { lo: 0, hi: 1 }\n"
+                            "    s.lo = n\n    return s.lo\n}", 10)
+        self.assertTrue(any(r["goal"].startswith("update_edge_invariant") for r in local))
 
     def test_contradictory_precondition(self):
         rows = self.verify("@requires(x > 0 && x < 0)\n@ensures(result > 0)\n"
