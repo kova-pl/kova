@@ -3545,7 +3545,7 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
     if reason == MANAGER_OUT_OF_SCOPE { detail = "storage provider outside audited impl scope" }
     if reason == MANAGER_WRONG_OPERATION { detail = "operation not authorized by this entry" }
     if reason == MANAGER_ESCAPE { detail = "restricted manager function cannot escape as a value" }
-    if reason == MANAGER_NEEDS_UNSAFE { detail = "storage reclamation requires local unsafe" }
+    if reason == MANAGER_NEEDS_UNSAFE { detail = "restricted storage operation requires local unsafe" }
     hir.diags.error("E0223", span, detail)
 }
 
@@ -3586,7 +3586,8 @@ fn check_manager_slot(hir: TypedHir, st: FnCheckState, span: AstSpan, tm: HirTra
 pub fn check_manager_function(hir: TypedHir, st: FnCheckState, span: AstSpan, fid: DefId, escapes: bool) -> void {
     let f = hir.funcs.index_get(hir_i64(fid))
     let name = hir.pool.sym_text(f.name_sym)
-    if name != "reset" && name != "destroy" && name != "free_slot" && name != "custom_mem_destroy" { return }
+    if name != "reset" && name != "destroy" && name != "free_slot" &&
+       name != "custom_mem_destroy" && name != "custom_mem_alloc" && name != "custom_mem_used" { return }
     let origin = if f.is_imported { hir.generic_providers.get(hir_i64(fid)) ?? "" } else { hir.module.pkg_name }
     let mut op: u32 = 0
     let mut owner = ""
@@ -3601,8 +3602,11 @@ pub fn check_manager_function(hir: TypedHir, st: FnCheckState, span: AstSpan, fi
         if name == "reset" && manager_storage_provider(owner) { op = MANAGER_RESET }
         if name == "free_slot" && owner == "PoolMgr" { op = MANAGER_FREE_SLOT }
         if name == "destroy" && manager_storage_provider(owner) { op = MANAGER_DESTROY }
-    } else if name == "custom_mem_destroy" && (origin == "std.mem" || origin == "") {
-        op = MANAGER_BRIDGE_DESTROY
+    } else if origin == "std.mem" || origin == "" {
+        // All three adapters dereference or release an opaque raw state.
+        if name == "custom_mem_destroy" { op = MANAGER_BRIDGE_DESTROY }
+        if name == "custom_mem_alloc" { op = MANAGER_BRIDGE_ALLOC }
+        if name == "custom_mem_used" { op = MANAGER_BRIDGE_USED }
     }
     if op == 0 { return }
     manager_require(hir, span, op, ManagerEvidence {

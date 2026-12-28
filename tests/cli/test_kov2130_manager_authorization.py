@@ -43,6 +43,15 @@ impl Manager { fn accept(self, m: PoolMgr) -> void { m.free_slot(self.config) } 
     "bridge": ("E0223", """import std.mem.{custom_mem_destroy}
 fn reclaim(address: i64) -> void { custom_mem_destroy(address) }
 """),
+    "raw_read": ("E0223", """import std.mem.{custom_mem_used}
+fn inspect(state: i64) -> i64 { return custom_mem_used(state) }
+"""),
+    "raw_allocate": ("E0223", """import std.mem.{custom_mem_alloc}
+fn allocate(state: i64) -> i64 { return custom_mem_alloc(state, 8, 8) }
+"""),
+    "unsafe_bridge": ("", """import std.mem.{custom_mem_used}
+fn inspect(state: i64) -> i64 { return unsafe { custom_mem_used(state) } }
+"""),
     "policy": ("E0224", """import std.mem.{MemPolicy}
 import std.mem.maybe_uninit.{uninit}
 struct Gate {}
