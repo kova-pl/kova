@@ -44,6 +44,7 @@ fn consumer() {
 """, "new(42)", "E0223")
 
     pair = header + """
+fn id_arena(a: ArenaMgr) -> ArenaMgr { return a }
 fn consumer(flag: bool) {
     let a = ArenaMgr.create(ByteSize.b(4096))
     let b = ArenaMgr.create(ByteSize.b(4096))
@@ -67,6 +68,7 @@ fn consumer(flag: bool) {
 
     for name, setup, owner, release in (
         ("copy", "let other = a", "a", "other.destroy()"),
+        ("returned", "let other = id_arena(a)", "a", "other.destroy()"),
         ("original", "let other = a", "other", "a.destroy()"),
         ("assigned", "let mut other = b\n    other = a", "other", "a.destroy()"),
         ("chain", "let other = a", "a", "let last = other\n    last.destroy()"),

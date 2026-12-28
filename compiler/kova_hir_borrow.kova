@@ -1469,6 +1469,22 @@ fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out
     }
 }
 
+fn manager_handle_type(hir: TypedHir, ty: TypeId) -> bool {
+    if ty == HIR_NONE { return false }
+    let row = hir.pool.type_row(ty)
+    return (hir.pool.sym_text(row.pkg_sym) == "std.mem" && hir.pool.sym_text(row.name_sym) != "ByteSize") ||
+        (row.kind == HIR_TY_DYN && hir.manager_candidate(row.def_id))
+}
+
+fn collect_active_managers(hir: TypedHir, bs: BorrowState, out: DomainVec[LocalId]) -> void {
+    for i in 0..bs.active_locals.len() {
+        let lid = bs.active_locals.index_get(i)
+        if manager_handle_type(hir, hir.locals.index_get(hir_i64(lid)).type_id) {
+            push_unique_local_b(out, lid)
+        }
+    }
+}
+
 // Placement is a value, not necessarily a place. Keep all branch roots
 // and report incomplete provenance even if another branch resolved.
 fn collect_placement_roots(hir: TypedHir, id: ExprId, out: DomainVec[LocalId], depth: i64) -> bool {
@@ -1477,6 +1493,19 @@ fn collect_placement_roots(hir: TypedHir, id: ExprId, out: DomainVec[LocalId], d
     if e.kind == HIR_EXPR_LOCAL {
         push_unique_local_b(out, e.data0)
         return e.data0 != HIR_NONE
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+        if e.data1 == HIR_NONE { return false }
+        let mut found = false
+        let mut resolved = true
+        for i in 0..hir_i64(e.data2) {
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+            if arg == HIR_NONE || hir_i64(arg) >= hir.exprs.len() { resolved = false; continue }
+            if !manager_handle_type(hir, hir.exprs.index_get(hir_i64(arg)).type_id) { continue }
+            found = true
+            if !collect_placement_roots(hir, arg, out, depth + 1) { resolved = false }
+        }
+        return found && resolved
     }
     if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
         return collect_placement_roots(hir, e.data0, out, depth + 1)
@@ -1863,20 +1892,28 @@ fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) ->
 // Reuse the directed owner links (including may-aliases at joins), but
 // issue CFG loans only for references allocated through the handle.
 fn record_manager_copy(hir: TypedHir, bs: BorrowState, lid: LocalId, ty: TypeId, src: ExprId) -> void {
-    if ty == HIR_NONE { return }
-    let row = hir.pool.type_row(ty)
-    if hir.pool.sym_text(row.pkg_sym) != "std.mem" &&
-       !(row.kind == HIR_TY_DYN && hir.manager_candidate(row.def_id)) { return }
+    if !manager_handle_type(hir, ty) { return }
     let roots = DomainVec[LocalId].with_capacity(2)
     defer roots.destroy()
-    let _ = collect_placement_roots(hir, src, roots, 0)
+    if !collect_placement_roots(hir, src, roots, 0) {
+        // A named fresh allocation has its own identity. A temporary still
+        // fails placement validation because it has no stable local.
+        if src != HIR_NONE && hir_i64(src) < hir.exprs.len() {
+            let name = hir_resolved_callee_name(hir, hir.exprs.index_get(hir_i64(src)))
+            if name == "ArenaMgr.create" || name == "QuotaArenaMgr.create" ||
+               name == "BudgetArenaMgr.create" || name == "PoolMgr.create" { return }
+        }
+        collect_active_managers(hir, bs, roots)
+    }
     for i in 0..roots.len() { bs_add_loan_link(bs, lid, roots.index_get(i)) }
 }
 
 fn invalidate_manager_storage(hir: TypedHir, mut bs: BorrowState, recv: ExprId) -> BorrowState {
     let owners = DomainVec[LocalId].with_capacity(2)
     defer owners.destroy()
-    let _ = collect_placement_roots(hir, recv, owners, 0)
+    if !collect_placement_roots(hir, recv, owners, 0) {
+        collect_active_managers(hir, bs, owners)
+    }
     let mut i: i64 = 0
     while i < owners.len() {
         let owner = owners.index_get(i)
