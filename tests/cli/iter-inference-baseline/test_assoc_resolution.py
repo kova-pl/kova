@@ -1,0 +1,63 @@
+from assoc_support import AssocCase, FIXTURES
+
+HEADER = """trait Job { type Output }
+struct Wrap[A] { value: A }
+impl[A] Job for Wrap[A] { type Output = A }
+fn accept[T, J: Job[Output = T]](job: J) -> bool { return true }
+"""
+CALL = 'fn main() { assert(accept(Wrap[i64] { value: 3 })) }\n'
+
+
+class Resolution(AssocCase):
+    def test_nested(self):
+        self.invoke('run', 'nested.kova')
+
+    def test_underconstrained_and_repair(self):
+        source = (FIXTURES / 'underconstrained.kova').read_text()
+        output = self.check(source, 'E0202')
+        self.assertIn('explicit type arguments for `Unused`', output)
+        self.check(source.replace('marker()', 'marker[i64]()'))
+
+    def test_generic_head_and_forwarding(self):
+        self.check(HEADER + CALL)
+        self.check(HEADER + """
+fn forward[A, B: Job[Output = A]](b: B) -> bool { return accept(b) }
+fn main() { assert(forward(Wrap[i64] { value: 1 })) }
+""")
+        self.check(HEADER + """
+fn forward[B: Job](b: B) -> bool { return accept(b) }
+fn main() {}
+""", 'E0913')
+
+    def test_conflict_and_missing(self):
+        source = HEADER + CALL.replace('accept(', 'accept[bool, Wrap[i64]](')
+        output = self.check(source, 'E0202')
+        self.assertIn('Output = bool', output)
+        self.assertIn('Output = i64', output)
+        self.check(HEADER + CALL.replace('Wrap[i64] { value: 3 }', 'true'), 'E0210')
+        self.check(HEADER.replace('Output = T', 'Unknown = T') + CALL, 'E0883')
+        self.check(HEADER.replace('Output = T', 'Output = T, Output = T') + CALL, 'E0883')
+
+    def test_repeated_parameter(self):
+        self.check(HEADER + """
+struct Pair[A, B] { a: A, b: B }
+impl[A] Job for Pair[A, A] { type Output = A }
+fn main() { assert(accept(Pair[i64, bool] { a: 1, b: true })) }
+""", 'E0210')
+
+    def test_coherence(self):
+        self.check(HEADER + 'impl Job for Wrap[i64] { type Output = i64 }\n' + CALL, 'E0721')
+        self.check('trait Parent { fn id(self) -> i64 }\n' +
+                   HEADER.replace('trait Job', 'trait Job: Parent') + CALL, 'E0723')
+
+    def test_method(self):
+        self.check(HEADER + """
+struct Sink { tag: bool }
+impl Sink {
+    fn apply[T, J: Job[Output = T]](self, job: J, cb: fn(T) -> bool) -> bool { return true }
+}
+fn main() {
+    let sink = Sink { tag: true }
+    assert(sink.apply(Wrap[i64] { value: 1 }, |x| { return x > 0 }))
+}
+""")
