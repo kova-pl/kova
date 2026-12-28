@@ -831,6 +831,14 @@ add_test(NAME kova_kov1897_outcomes COMMAND "${Python3_EXECUTABLE}" -B
 add_test(NAME kova_kov1899_retry COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/outcomes/test_kov1899.py")
 
+add_test(NAME kova_kov1915_refund_loopback
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/outcomes/test_kov1915.py" Loopback)
+set_tests_properties(kova_kov1915_refund_loopback PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov1900_budget COMMAND "${_keel_public_exe}" test tests/conformance/kov1900_budget.kova)
 set_tests_properties(kova_kov1900_budget PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

@@ -1279,6 +1279,14 @@ set_tests_properties(kova_kov1904_same_effect_business_trace PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 240)
 
+add_test(NAME kova_kov1915_refund_replay
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/outcomes/test_kov1915.py" Replay)
+set_tests_properties(kova_kov1915_refund_replay PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
+
 add_test(NAME kova_fixed_int_semantics
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/fixed-int-semantics/test_fixed_int_semantics.py)
 set_tests_properties(kova_fixed_int_semantics PROPERTIES
@@ -1869,6 +1877,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2021_combined_budget
         kova_rfc0052_progress_and_budgets_cli
         kova_kov1899_retry
+        kova_kov1915_refund_loopback
+        kova_kov1915_refund_replay
         kova_kov1897_outcomes
         kova_sql_custom_annotations_noninterference
         kova_kov1897_channel
