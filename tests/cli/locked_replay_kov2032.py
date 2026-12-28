@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,15 @@ def pin_for(lock, case):
         expected["forward"] = {"identity"}
     require(not unknown and edges == expected, "bad locked graph")
     return packages["identity"]
+
+
+def matching_identity(alias, direct, package):
+    pkg = alias.get("defining_package")
+    identity = alias.get("defining_package_id")
+    return (isinstance(pkg, str) and pkg == direct.get("defining_package") and
+            re.fullmatch(r"(?:ki_[0-9a-f]{64}\.)?" + re.escape(package), pkg) is not None and
+            isinstance(identity, str) and bool(identity.strip()) and
+            identity == direct.get("defining_package_id"))
 
 
 def replay(root, row):
@@ -118,17 +128,18 @@ def replay(root, row):
     run("consumer", "check", "main.kova")
     if case == "source_swap":
         expected = json.loads((IDENTITY / "expected.json").read_text())
-        alias, direct = [json.loads(run(symbol, "query", symbol, "--file", "main.kova", "--json"))
-                         for symbol in (expected["symbol"], expected["canonical_symbol"])]
-        require(alias["reexport_of"] == expected["canonical_symbol"] and
-                Path(direct["file"]).resolve() == cache / "identity.kova" and
-                direct["symbol"] == alias["canonical_symbol"], "reexport lost identity")
-        if "defining_package_id" in alias or "defining_package_id" in direct:
-            require(alias["defining_package_id"] == direct["defining_package_id"] and
-                    alias["defining_package"] == pin["name"], "package ID mismatch")
-            row["query_package_id"] = "pass"
-        else:
-            row["query_package_id"] = "unimplemented"
+        alias = json.loads(run(expected["symbol"], "query", expected["symbol"], "--file", "main.kova", "--json"))
+        canonical_symbol = alias["canonical_symbol"]
+        require(isinstance(canonical_symbol, str) and
+                re.fullmatch(r"(?:ki_[0-9a-f]{64}\.)?" + re.escape(expected["canonical_symbol"]), canonical_symbol)
+                and alias["reexport_of"] == canonical_symbol, "unexpected reexport target")
+        direct = json.loads(run(expected["canonical_symbol"], "query", canonical_symbol, "--file", "main.kova", "--json"))
+        require(Path(direct["file"]).resolve() == cache / "identity.kova" and
+                direct["symbol"] == canonical_symbol, "reexport lost identity")
+        # Keep the independent build probe observable even on a broken query CLI.
+        valid = matching_identity(alias, direct, pin["name"]) and (
+            alias["defining_package"] == canonical_symbol.rsplit(".", 1)[0])
+        row["query_package_id"] = "pass" if valid else "fail"
         main = app / "main.kova"
         original = main.read_text()
         main.write_text(original + "fn breach() -> i64 { return forward.issue().secret }\n")
@@ -168,6 +179,8 @@ def replay(root, row):
         run("offline", "fetch", "--offline", error=reject)
         run("locked_build", "build", "main.kova", "-o", "consumer.exe", error=reject)
         require((app / "consumer.exe").is_file() == (reject is None), "unexpected build output state")
+        if case == "source_swap":
+            require(row["query_package_id"] == "pass", "missing or mismatched package identity")
         if not reject:
             run("locked_check", "check", "main.kova")
         if case == "capability":

@@ -16,6 +16,19 @@ class LockedReplay(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
+    def test_query_requires_matching_package_identity(self):
+        good = {"defining_package": "identity", "defining_package_id": "id"}
+        self.assertTrue(replay.matching_identity(good, good, "identity"))
+        for value in (None, "", "  ", 1, False):
+            bad = dict(good, defining_package_id=value)
+            self.assertFalse(replay.matching_identity(bad, bad, "identity"))
+        missing = {"defining_package": "identity"}
+        self.assertFalse(replay.matching_identity(missing, missing, "identity"))
+        for bad in (missing, dict(good, defining_package_id="other"), dict(good, defining_package="other")):
+            self.assertFalse(replay.matching_identity(good, bad, "identity"))
+            self.assertFalse(replay.matching_identity(bad, good, "identity"))
+        self.assertFalse(replay.matching_identity(good, good, "other"))
+
     def test_materialized_handoff(self):
         base = self.root / "handoff"
         result = subprocess.run([sys.executable, "-B", replay.__file__, "--output", base],
@@ -61,6 +74,7 @@ class LockedReplay(unittest.TestCase):
                 entry = app / ".kova-cache" / f"identity@{pin['rev']}" / row["checker"]["entry"]
                 self.assertEqual(entry.is_file(), name != "missing_transitive")
                 if name == "source_swap":
+                    self.assertEqual(row["query_package_id"], "pass")
                     self.assertNotEqual(pin["url"], row["updated_pin"]["url"])
                     self.assertEqual(pin["hash"], row["updated_pin"]["hash"])
                 if name == "withdrawal":
