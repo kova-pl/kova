@@ -5056,6 +5056,34 @@ fn ct_convert(c: CtFrame, bname: String, src_ty: TypeId, dst_ty: TypeId, arg: i6
 
 fn ct_binary(c: CtFrame, t: TypeId, op: i64, a: i64, b: i64) -> Result[i64, String] {
     if ct_is_float(t) { return ct_float_binary(t, op, a, b) }
+    // Aggregate cells contain indices, not values. HIR has already
+    // resolved trait calls separately. Only descend into intrinsic shapes.
+    if (op == TOK_EQEQ || op == TOK_NE) && ct_width(c, t) == 0 {
+        let row = c.hir.pool.type_row(t)
+        let different: i64 = if op == TOK_NE { 1 } else { 0 }
+        if row.kind == HIR_TY_OPT {
+            if a < 4 || b < 4 || a > c.cells.len() - 2 || b > c.cells.len() - 2 {
+                return Err("invalid const option")
+            }
+            let tag = c.cells.index_get(a)
+            if tag != c.cells.index_get(b) { return Ok(different) }
+            if tag == 0 { return Ok(1 - different) }
+            return ct_binary(c, row.first, op, c.cells.index_get(a + 1), c.cells.index_get(b + 1))
+        }
+        if row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE {
+            return Err("unsupported equality in const evaluation")
+        }
+        let n = ct_count(c, t)
+        if a < 4 || b < 4 || a > c.cells.len() - n || b > c.cells.len() - n {
+            return Err("invalid const aggregate")
+        }
+        ct_charge(c, n)?
+        for i in 0..n {
+            let equal = ct_binary(c, ct_member(c, t, i), TOK_EQEQ, c.cells.index_get(a + i), c.cells.index_get(b + i))?
+            if equal == 0 { return Ok(different) }
+        }
+        return Ok(1 - different)
+    }
     let ua = builtin.bitcast[u64](a)
     let ub = builtin.bitcast[u64](b)
     let uns = ct_unsigned(t)
