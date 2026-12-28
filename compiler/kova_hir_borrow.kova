@@ -2639,7 +2639,32 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
     return true
 }
 
+// The two-word callable ABI carries no destructor. Direct local moves
+// preserve a statically recoverable layout, opaque ownership transfers do not.
+fn check_exclusive_erasure(hir: TypedHir, bs: BorrowState, eid: ExprId) -> void {
+    if hir_i64(eid) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if !is_exclusive_callable(hir, e.type_id) { return }
+    let ids = DomainVec[u32].with_capacity(2)
+    defer ids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, eid, ids, 0)
+    for i in 0..ids.len() {
+        let cid = ids.index_get(i)
+        if hir_i64(cid) >= hir.closures.len() { continue }
+        let ci = hir.closures.index_get(hir_i64(cid))
+        for j in 0..hir_i64(ci.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(ci.capture_start) + j)
+            if cap.by_move && hir_type_needs_drop_in_fn(hir, borrow_body_fn_id(hir, bs), cap.type_id) {
+                hir.diags.error("E0713", e.span,
+                    "cannot erase or reassign an exclusive callable with owned Drop captures: no environment destructor in the callable ABI; keep a direct local owner or spawn it directly")
+                return
+            }
+        }
+    }
+}
+
 fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan) -> void {
+    check_exclusive_erasure(hir, bs, val_e)
     let owners = DomainVec[LocalId].with_capacity(4)
     defer owners.destroy()
     collect_expr_loan_owners(hir, bs, val_e, false, true, owners, 0)
@@ -3133,6 +3158,7 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
 // A declared move also transfers non-unique non-Copy values (e.g. String).
 fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> BorrowState {
     let consume = call_arg_should_consume(hir, call, index, eid)
+    if consume { check_exclusive_erasure(hir, bs, eid) }
     bs = borrow_walk_expr(hir, bs, eid, consume, HIR_EFLAG_MOVE, consume && (call.flags & HIR_EFLAG_BUILTIN) == 0)
     if !consume || eid == HIR_NONE || (call.flags & HIR_EFLAG_BUILTIN) != 0 { return bs }
     let arg = hir.exprs.index_get(hir_i64(eid))
@@ -7341,6 +7367,8 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     let rhs_e = st.data2
     let lhs = hir.exprs.index_get(hir_i64(lhs_e))
     let rhs = hir.exprs.index_get(hir_i64(rhs_e))
+    check_exclusive_erasure(hir, bs, lhs_e)
+    check_exclusive_erasure(hir, bs, rhs_e)
     // Inspect the old provenance before recording any loans of the new generation.
     if hir_type_may_hold_borrow(hir, rhs.type_id, 0) && replacement_retains_storage(hir, bs, lhs_e, rhs_e) {
         hir.diags.error("E0712", rhs.span, "replacement retains a borrow of overwritten storage")
@@ -7581,6 +7609,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         reads: false,
                         invalidates: false,
                     })
+                    if src_e != HIR_NONE && is_exclusive_callable(hir, loc.type_id) {
+                        let src = hir.exprs.index_get(hir_i64(src_e))
+                        if src.kind != HIR_EXPR_LOCAL && src.kind != HIR_EXPR_CLOSURE {
+                            check_exclusive_erasure(hir, bs, src_e)
+                        }
+                    }
                     record_closure_loans(hir, bs, blid, src_e, def_blk)
                     if hir_type_may_hold_borrow(hir, loc.type_id, 0) {
                         let owners = DomainVec[LocalId].with_capacity(4)

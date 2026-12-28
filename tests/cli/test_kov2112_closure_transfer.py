@@ -104,6 +104,17 @@ fn main() {
 """, "check")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_drop_erasure(self):
+        head = source("cancel").split("fn main")[0] + """
+fn transfer(m: TaskMgr, move job: send mut fn()) { let _ = m.spawn(move job) }
+fn submit(m: TaskMgr) {
+    let mut t = Ticket { id: 40 }
+    let mut job: send mut fn() = move mut || { t.id += 1 }
+"""
+        for action in ("transfer(m, move job)", "job = move mut || {}"):
+            with self.subTest(action=action):
+                self.reject(head + action + "\n}\nfn main() {}", "E0713")
+
     def test_original_owner_invalidated(self):
         self.reject(source("worker").replace("assert(scope.join", "f()\n    assert(scope.join"),
                     "E0208")
