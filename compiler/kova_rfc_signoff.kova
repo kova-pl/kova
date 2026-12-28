@@ -1,0 +1,358 @@
+//! Dual-Manager/DMA parity and four-RFC joint signoff for KOV-2007 / KOV-2015.
+//!
+//! This module is intentionally pure: callers provide evidence JSON text and
+//! receive deterministic `rfc_joint_signoff_v1` output. No compiler cache or
+//! query-fingerprint machinery is involved.
+package stage1.kova_rfc_signoff
+
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder, JsonCursor}
+
+pub const RFC_SIGNOFF_SCHEMA: String = "rfc_joint_signoff_v1"
+pub const RFC_DMA_EVIDENCE_SCHEMA: String = "dual_manager_dma_v1"
+pub const RFC_RECEIPTS_SCHEMA: String = "rfc_receipts_v1"
+
+pub struct DmaRange {
+    pub lo: i64,
+    pub hi: i64,
+}
+
+pub struct DmaManager {
+    pub lease_id: String,
+    pub buffer_len: i64,
+    pub align: i64,
+    pub owner_state: String,
+    pub fence_digest: String,
+}
+
+pub struct DmaEvidence {
+    pub host_manager: DmaManager,
+    pub device_manager: DmaManager,
+    pub src_range: DmaRange,
+    pub dst_range: DmaRange,
+    pub direction: String,
+    pub completed: bool,
+}
+
+pub struct RfcReceipt {
+    pub rfc: i64,
+    pub name: String,
+    pub status: String,
+    pub quarantined: bool,
+}
+
+pub struct RfcSignoff {
+    pub schema: String,
+    pub lease_id: String,
+    pub buffer_len: i64,
+    pub align: i64,
+    pub fence_digest: String,
+    pub host_owner_state: String,
+    pub device_owner_state: String,
+    pub src_range_lo: i64,
+    pub src_range_hi: i64,
+    pub dst_range_lo: i64,
+    pub dst_range_hi: i64,
+    pub direction: String,
+    pub completed: bool,
+    pub dma_parity_ok: bool,
+    pub dma_mismatches: DomainVec[String],
+    pub rfc_statuses: DomainVec[RfcReceipt],
+    pub blocking_reasons: DomainVec[String],
+    pub release_recommendation: String,
+}
+
+impl RfcSignoff {
+    pub fn new() -> RfcSignoff {
+        return RfcSignoff {
+            schema: RFC_SIGNOFF_SCHEMA,
+            lease_id: "",
+            buffer_len: 0,
+            align: 0,
+            fence_digest: "",
+            host_owner_state: "",
+            device_owner_state: "",
+            src_range_lo: 0,
+            src_range_hi: 0,
+            dst_range_lo: 0,
+            dst_range_hi: 0,
+            direction: "",
+            completed: false,
+            dma_parity_ok: false,
+            dma_mismatches: DomainVec[String].with_capacity(8),
+            rfc_statuses: DomainVec[RfcReceipt].with_capacity(4),
+            blocking_reasons: DomainVec[String].with_capacity(8),
+            release_recommendation: "NO_GO",
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.dma_mismatches.destroy()
+        self.rfc_statuses.destroy()
+        self.blocking_reasons.destroy()
+    }
+}
+
+fn rfc_json_str(text: String, field_name: String) -> String {
+    let c = JsonCursor.create(text)
+    c.expect_object_start() catch { return "" }
+    while true {
+        let next = c.next_object_field() catch { return "" }
+        let key = next ?? { return "" }
+        if key == field_name { return c.read_string() catch { "" } }
+        c.skip_value() catch { return "" }
+    }
+    return ""
+}
+
+fn rfc_json_i64(text: String, field_name: String) -> i64 {
+    let c = JsonCursor.create(text)
+    c.expect_object_start() catch { return 0 }
+    while true {
+        let next = c.next_object_field() catch { return 0 }
+        let key = next ?? { return 0 }
+        if key == field_name { return c.read_i64() catch { 0 } }
+        c.skip_value() catch { return 0 }
+    }
+    return 0
+}
+
+fn rfc_json_bool(text: String, field_name: String) -> bool {
+    let c = JsonCursor.create(text)
+    c.expect_object_start() catch { return false }
+    while true {
+        let next = c.next_object_field() catch { return false }
+        let key = next ?? { return false }
+        if key == field_name { return c.read_bool() catch { false } }
+        c.skip_value() catch { return false }
+    }
+    return false
+}
+
+fn rfc_json_object(text: String, field_name: String) -> String {
+    let c = JsonCursor.create(text)
+    c.expect_object_start() catch { return "" }
+    while true {
+        let next = c.next_object_field() catch { return "" }
+        let key = next ?? { return "" }
+        if key == field_name { return c.read_raw_value() catch { "" } }
+        c.skip_value() catch { return "" }
+    }
+    return ""
+}
+
+fn rfc_json_range(text: String, field_name: String) -> DmaRange {
+    let raw = rfc_json_object(text, field_name)
+    if raw == "" { return DmaRange { lo: 0, hi: 0 } }
+    let c = JsonCursor.create(raw)
+    c.expect_array_start() catch { return DmaRange { lo: 0, hi: 0 } }
+    let mut lo: i64 = 0
+    let mut hi: i64 = 0
+    let mut count: i64 = 0
+    while c.next_array_elem() catch { return DmaRange { lo: 0, hi: 0 } } {
+        let value = c.read_i64() catch { return DmaRange { lo: 0, hi: 0 } }
+        if count == 0 { lo = value }
+        if count == 1 { hi = value }
+        count += 1
+    }
+    if count != 2 { return DmaRange { lo: 0, hi: 0 } }
+    return DmaRange { lo: lo, hi: hi }
+}
+
+fn rfc_parse_manager(text: String, field_name: String) -> DmaManager {
+    let raw = rfc_json_object(text, field_name)
+    return DmaManager {
+        lease_id: rfc_json_str(raw, "lease_id"),
+        buffer_len: rfc_json_i64(raw, "buffer_len"),
+        align: rfc_json_i64(raw, "align"),
+        owner_state: rfc_json_str(raw, "owner_state"),
+        fence_digest: rfc_json_str(raw, "fence_digest"),
+    }
+}
+
+pub fn rfc_parse_dma_evidence(text: String) -> DmaEvidence {
+    let dma_raw = rfc_json_object(text, "dma_transfer")
+    return DmaEvidence {
+        host_manager: rfc_parse_manager(text, "host_manager"),
+        device_manager: rfc_parse_manager(text, "device_manager"),
+        src_range: rfc_json_range(dma_raw, "src_range"),
+        dst_range: rfc_json_range(dma_raw, "dst_range"),
+        direction: rfc_json_str(dma_raw, "direction"),
+        completed: rfc_json_bool(dma_raw, "completed"),
+    }
+}
+
+fn rfc_push_mismatch(signoff: RfcSignoff, name: String) -> void {
+    signoff.dma_mismatches.push(name)
+}
+
+pub fn rfc_evaluate_dma(evidence: DmaEvidence) -> RfcSignoff {
+    let mut signoff = RfcSignoff.new()
+    let host = evidence.host_manager
+    let device = evidence.device_manager
+    signoff.lease_id = host.lease_id
+    signoff.buffer_len = host.buffer_len
+    signoff.align = host.align
+    signoff.fence_digest = host.fence_digest
+    signoff.host_owner_state = host.owner_state
+    signoff.device_owner_state = device.owner_state
+    signoff.src_range_lo = evidence.src_range.lo
+    signoff.src_range_hi = evidence.src_range.hi
+    signoff.dst_range_lo = evidence.dst_range.lo
+    signoff.dst_range_hi = evidence.dst_range.hi
+    signoff.direction = evidence.direction
+    signoff.completed = evidence.completed
+    if host.lease_id != device.lease_id { rfc_push_mismatch(signoff, "lease_id") }
+    if host.buffer_len != device.buffer_len { rfc_push_mismatch(signoff, "buffer_len") }
+    if host.align != device.align { rfc_push_mismatch(signoff, "align") }
+    if host.fence_digest != device.fence_digest { rfc_push_mismatch(signoff, "fence_digest") }
+    if !((host.owner_state == "handed_off" && device.owner_state == "active_dma") ||
+         (host.owner_state == "active_dma" && device.owner_state == "handed_off")) {
+        rfc_push_mismatch(signoff, "owner_state")
+    }
+    if evidence.src_range.lo > evidence.src_range.hi {
+        rfc_push_mismatch(signoff, "src_range_inverted")
+    }
+    if evidence.dst_range.lo > evidence.dst_range.hi {
+        rfc_push_mismatch(signoff, "dst_range_inverted")
+    }
+    if evidence.src_range.hi > host.buffer_len {
+        rfc_push_mismatch(signoff, "src_range_out_of_bounds")
+    }
+    if evidence.dst_range.hi > host.buffer_len {
+        rfc_push_mismatch(signoff, "dst_range_out_of_bounds")
+    }
+    if evidence.direction == "same_buffer" && evidence.src_range.lo < evidence.dst_range.hi &&
+       evidence.dst_range.lo < evidence.src_range.hi {
+        rfc_push_mismatch(signoff, "range_overlap")
+    }
+    if !evidence.completed { rfc_push_mismatch(signoff, "dma_incomplete") }
+    signoff.dma_parity_ok = signoff.dma_mismatches.len() == 0
+    return signoff
+}
+
+fn rfc_receipt_from_raw(raw: String, index: i64,
+                        name_field: String, status_field: String,
+                        quarantined_field: String) -> RfcReceipt {
+    let name = rfc_json_str(raw, name_field)
+    return RfcReceipt {
+        rfc: index,
+        name: if name == "" { "rfc" + fmt_i64(index) } else { name },
+        status: rfc_json_str(raw, status_field),
+        quarantined: rfc_json_bool(raw, quarantined_field),
+    }
+}
+
+fn rfc_add_blocker(signoff: RfcSignoff, reason: String) -> void {
+    signoff.blocking_reasons.push(reason)
+}
+
+pub fn rfc_evaluate_joint(dma: RfcSignoff, receipts_json: String) -> RfcSignoff {
+    let mut signoff = RfcSignoff.new()
+    signoff.lease_id = dma.lease_id
+    signoff.buffer_len = dma.buffer_len
+    signoff.align = dma.align
+    signoff.fence_digest = dma.fence_digest
+    signoff.host_owner_state = dma.host_owner_state
+    signoff.device_owner_state = dma.device_owner_state
+    signoff.src_range_lo = dma.src_range_lo
+    signoff.src_range_hi = dma.src_range_hi
+    signoff.dst_range_lo = dma.dst_range_lo
+    signoff.dst_range_hi = dma.dst_range_hi
+    signoff.direction = dma.direction
+    signoff.completed = dma.completed
+    let mut mi: i64 = 0
+    while mi < dma.dma_mismatches.len() {
+        signoff.dma_mismatches.push(dma.dma_mismatches.index_get(mi))
+        mi += 1
+    }
+    signoff.dma_parity_ok = dma.dma_parity_ok
+    let c = JsonCursor.create(receipts_json)
+    let receipts = rfc_json_object(receipts_json, "receipts")
+    let mut arrays = DomainVec[String].with_capacity(4)
+    arrays.push(rfc_json_object(receipts_json, "rfc1_ownership"))
+    arrays.push(rfc_json_object(receipts_json, "rfc2_verify_quarantine"))
+    arrays.push(rfc_json_object(receipts_json, "rfc3_g2_resource_facts"))
+    arrays.push(rfc_json_object(receipts_json, "rfc4_dual_manager_dma"))
+    let mut index: i64 = 1
+    let mut ai: i64 = 0
+    while ai < arrays.len() {
+        let raw = if arrays.index_get(ai) != "" { arrays.index_get(ai) } else { receipts }
+        signoff.rfc_statuses.push(rfc_receipt_from_raw(raw, index, "name", "status", "quarantined"))
+        index += 1
+        ai += 1
+    }
+    arrays.destroy()
+    let _ = c
+    let mut ri: i64 = 0
+    while ri < signoff.rfc_statuses.len() {
+        let receipt = signoff.rfc_statuses.index_get(ri)
+        ri += 1
+        if receipt.status != "pass" {
+            rfc_add_blocker(signoff, "rfc" + fmt_i64(receipt.rfc) + "_status_" + receipt.status)
+        }
+        if receipt.quarantined {
+            rfc_add_blocker(signoff, "rfc" + fmt_i64(receipt.rfc) + "_quarantined")
+        }
+    }
+    if !signoff.dma_parity_ok {
+        rfc_add_blocker(signoff, "dma_parity_mismatch")
+    }
+    if signoff.blocking_reasons.len() == 0 {
+        signoff.release_recommendation = "GO"
+    } else {
+        signoff.release_recommendation = "NO_GO"
+    }
+    return signoff
+}
+
+pub fn rfc_format_signoff(signoff: RfcSignoff) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", RFC_SIGNOFF_SCHEMA)
+    jb.field_str("lease_id", signoff.lease_id)
+    jb.field_i64("buffer_len", signoff.buffer_len)
+    jb.field_i64("align", signoff.align)
+    jb.field_str("fence_digest", signoff.fence_digest)
+    jb.field_str("host_owner_state", signoff.host_owner_state)
+    jb.field_str("device_owner_state", signoff.device_owner_state)
+    jb.field_i64("src_range_lo", signoff.src_range_lo)
+    jb.field_i64("src_range_hi", signoff.src_range_hi)
+    jb.field_i64("dst_range_lo", signoff.dst_range_lo)
+    jb.field_i64("dst_range_hi", signoff.dst_range_hi)
+    jb.field_str("direction", signoff.direction)
+    jb.field_bool("completed", signoff.completed)
+    jb.field_bool("dma_parity_ok", signoff.dma_parity_ok)
+    jb.begin_field_array("dma_mismatches")
+    let mut mi: i64 = 0
+    while mi < signoff.dma_mismatches.len() {
+        jb.elem_str(signoff.dma_mismatches.index_get(mi))
+        mi += 1
+    }
+    jb.end_array()
+    jb.begin_field_array("rfc_receipts")
+    let mut ri: i64 = 0
+    while ri < signoff.rfc_statuses.len() {
+        let receipt = signoff.rfc_statuses.index_get(ri)
+        ri += 1
+        jb.begin_object()
+        jb.field_i64("rfc", receipt.rfc)
+        jb.field_str("name", receipt.name)
+        jb.field_str("status", receipt.status)
+        jb.field_bool("quarantined", receipt.quarantined)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.begin_field_array("blocking_reasons")
+    let mut bi: i64 = 0
+    while bi < signoff.blocking_reasons.len() {
+        jb.elem_str(signoff.blocking_reasons.index_get(bi))
+        bi += 1
+    }
+    jb.end_array()
+    jb.field_str("release_recommendation", signoff.release_recommendation)
+    jb.end_object()
+    return jb.finish() + "\n"
+}
