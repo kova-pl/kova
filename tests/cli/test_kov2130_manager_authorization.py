@@ -8,6 +8,23 @@ import tempfile
 
 MEM = "import std.mem.{MemManager, PoolMgr, QuotaArenaMgr}\n"
 MAIN = "fn main() -> i64 { return 0 }\n"
+# The default body only becomes a checked method through hdrv_emit_defaults.
+DERIVED = MEM + """
+trait Reclaim {
+    pub fn release(self, m: PoolMgr) -> void { m.reset() }
+}
+@derive(Reclaim)
+struct Manager { config: i64 }
+"""
+LINT_PROBE = MEM + """import std.collections.{Vec}
+fn release(m: PoolMgr) -> void {
+    for i in 0..2 {
+        let mut v = Vec[i64].new()
+        v.push(i)
+    }
+    m.reset()
+}
+"""
 CASES = {
     "deferred": ("", """trait MemManager { pub fn reset(self) -> void }
 struct PoolMgr {}
@@ -53,11 +70,8 @@ fn release(m: Handle) -> void { m.destroy() }
 fn unrelated(m: PoolMgr) -> void { m.reset() }
 fn wrapper(m: PoolMgr) -> void { unsafe { unrelated(m) } }
 """),
-    "derived": ("E0223", MEM + """
-@derive(Debug)
-struct Manager { config: i64 }
-impl Manager { fn accept(self, m: PoolMgr) -> void { m.free_slot(self.config) } }
-"""),
+    "derived": ("E0223", DERIVED),
+    "no_derive": ("", DERIVED.replace("@derive(Reclaim)", "")),
     "bridge": ("E0223", """import std.mem.{custom_mem_destroy}
 fn reclaim(address: i64) -> void { custom_mem_destroy(address) }
 """),
@@ -92,7 +106,7 @@ def check(compiler, directory, name, source):
                             env=dict(os.environ, Z3_BIN=str(directory / "absent-z3")))
     data = json.loads(result.stdout)
     codes = [d["code"] for part in [data, *data.get("targets", [])]
-             for d in part.get("diagnostics", []) if d["code"].startswith("E")]
+             for d in part.get("diagnostics", [])]
     return result.returncode, codes
 
 
@@ -107,8 +121,17 @@ def main():
             "pub fn clean[T: MemManager](m: T) -> void { unsafe { m.reset() } }\n",
             encoding="utf-8")
         for name, (expected, source) in CASES.items():
-            actual = check(compiler, directory, name, source)
+            rc, codes = check(compiler, directory, name, source)
+            actual = rc, [code for code in codes if code.startswith("E")]
             assert actual == (int(bool(expected)), [expected] if expected else []), (name, actual)
+
+        # Suppress both HIR lint rules on the very function under test.
+        # W0961 witnesses the pass running in the positive control.
+        on = check(compiler, directory, "lint_on", LINT_PROBE)
+        off = check(compiler, directory, "lint_off", LINT_PROBE.replace(
+            "fn release", "@allow(W0960, W0961)\nfn release"))
+        assert on[0] == off[0] == 1 and sorted(on[1]) == ["E0223", "W0961"], (on, off)
+        assert off[1] == ["E0223"], (on, off)
 
 
 if __name__ == "__main__":
