@@ -73,6 +73,17 @@ fn consumer(flag: bool) {
 }}
 """, "fn consumer", "E0712")
 
+    probe(compiler, root, "lent", "import std.task.{TaskMgr}\n" + header + """
+fn consumer(mgr: TaskMgr) {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    let item = with (mem: arena) {
+        mgr.offload_cpu[ref Item](|| { return new Item { value: 37 } }) catch { return }
+    }
+    arena.destroy()
+    assert_eq(item.value, 37)
+}
+""", "fn consumer", "E0712")
+
     probe(compiler, root, "escape", header + """
 fn leak() -> ref Item {
     let arena = ArenaMgr.create(ByteSize.b(4096))

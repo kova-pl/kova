@@ -60,6 +60,9 @@ struct BorrowState {
     diverged: bool,
     // Arena loop growth lint (W0952) state
     mem_with_depth: i64,
+    invocation_mem: ExprId,
+    // Pairs of (call, manager expression) survive a with-block tail.
+    invocation_loans: DomainVec[ExprId],
     arena_loop_mem_depth: i64,
     arena_loop_has_alloc: bool,
     arena_loop_has_guard: bool,
@@ -176,6 +179,8 @@ impl BorrowState {
             loop_depth: 0,
             diverged: false,
             mem_with_depth: 0,
+            invocation_mem: HIR_NONE,
+            invocation_loans: DomainVec[ExprId].with_capacity(0),
             arena_loop_mem_depth: 0,
             arena_loop_has_alloc: false,
             arena_loop_has_guard: false,
@@ -223,6 +228,7 @@ impl BorrowState {
         self.cfg_events.destroy()
         self.cfg_loans.destroy()
         self.cfg_mut_loans.destroy()
+        self.invocation_loans.destroy()
         self.loan_link_holder.destroy()
         self.loan_link_owner.destroy()
         self.local_init_expr.destroy()
@@ -1519,6 +1525,14 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
     }
     if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
        e.data1 != HIR_NONE && e.data2 > 0 && type_contains_borrow(hir, e.type_id, 0) {
+        let mut li: i64 = 0
+        while li < bs.invocation_loans.len() {
+            if bs.invocation_loans.index_get(li) == expr_id {
+                let _ = collect_placement_roots(hir, bs.invocation_loans.index_get(li + 1), out, 0)
+                break
+            }
+            li += 2
+        }
         let allow_cfg_wrapper = !hir.pool.is_unique(e.type_id) &&
             hir_type_contains_mut_slice(hir, e.type_id)
         if follow_wrapper_calls || allow_cfg_wrapper {
@@ -4371,6 +4385,22 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
     }
 }
 
+fn call_lends_arena(hir: TypedHir, e: HirExpr, name: String) -> bool {
+    if e.data1 == HIR_NONE || e.data2 == 0 { return false }
+    if starts_with(name, "TaskMgr.offload_cpu") { return true }
+    for i in 0..hir_i64(e.data2) {
+        let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+        if arg == HIR_NONE || hir_i64(arg) >= hir.exprs.len() { continue }
+        let cb = hir.exprs.index_get(hir_i64(arg))
+        if cb.kind == HIR_EXPR_CLOSURE && hir_i64(cb.data0) < hir.closures.len() {
+            let fid = hir.closures.index_get(hir_i64(cb.data0)).lifted_fn_id
+            if hir_i64(fid) < hir.funcs.len() &&
+               (hir.funcs.index_get(hir_i64(fid)).effect_flags & HIR_EFF_MAY_ALLOC) != 0 { return true }
+        }
+    }
+    return false
+}
+
 fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consume_value: bool) -> BorrowState {
     return borrow_check_expr_mode(hir, bs, expr_id, consume_value, HIR_EFLAG_MOVE)
 }
@@ -4771,6 +4801,18 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             }
         }
         check_call_exclusive_loans(hir, bs, e, a_start, a_len)
+        // Offload lends the invocation arena even for an opaque callback.
+        // For other synchronous calls use the lifted callback's alloc effect.
+        if bs.invocation_mem != HIR_NONE && type_contains_borrow(hir, e.type_id, 0) &&
+           call_lends_arena(hir, e, callee_name) {
+            bs.invocation_loans.push(expr_id)
+            bs.invocation_loans.push(bs.invocation_mem)
+            let roots = DomainVec[LocalId].with_capacity(2)
+            if !collect_placement_roots(hir, bs.invocation_mem, roots, 0) {
+                hir.diags.error("E0712", e.span, "callback allocation requires a stable invocation arena")
+            }
+            roots.destroy()
+        }
         // Handle-based providers can reclaim storage through shared self.
         let mut reclaim = false
         if a_len > 0 && (hir_str_ends_with(callee_name, ".destroy") ||
@@ -4929,9 +4971,12 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 }
             }
             bs = bs_note_arena_guard(bs)
+            let previous = bs.invocation_mem
+            bs.invocation_mem = e.data2
             bs.mem_with_depth += 1
             bs = borrow_check_block(hir, bs, e.data0)
             bs.mem_with_depth -= 1
+            bs.invocation_mem = previous
             return bs
         }
         return borrow_check_block(hir, bs, e.data0)
