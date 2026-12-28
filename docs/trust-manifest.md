@@ -86,6 +86,11 @@ stale cached symbols. The runner only uses file Git origins and needs no registr
 | corrupt | digest mismatch | cache collision, preserves lock |
 | withdrawal | cached pin still resolves after origin removal | origin unavailable, preserves lock |
 
+Before updating the legacy fixture, the runner writes
+`legacy/migration-preview.json`. Its `diff` contains unified diff lines from the
+literal lock to the canonical seed JSON. The case repeats this preview under
+`migration_preview` and checks the updated bytes against the seed.
+
 For KOV-2122, match `checker.pin` against the entire dependency lock entry.
 Resolve `checker.entry` relative to that package only after successful validation.
 A source swap invalidates the old match. A missing checkout provides no checker.

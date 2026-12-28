@@ -73,6 +73,11 @@ class LockedReplay(unittest.TestCase):
                     self.assertEqual(provenance["update_authorized"], "unknown")
                     self.assertEqual(provenance["frozen_provenance"], "unknown")
                 if name == "legacy":
+                    preview = row["migration_preview"]
+                    self.assertEqual(preview, json.loads((base / name / "migration-preview.json").read_text()))
+                    self.assertEqual((preview["from"], preview["to"]), ("literal-v1", "canonical-json"))
+                    self.assertIn("-/* legacy lock */ .{", preview["diff"])
+                    self.assertIn("+{", preview["diff"])
                     self.assertTrue(steps["offline"]["lock_unchanged"])
                     self.assertFalse(steps["update"]["lock_unchanged"])
                     continue

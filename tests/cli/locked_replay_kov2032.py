@@ -1,5 +1,6 @@
 """RFC 0044 locked resolution matrix and materialized R22 fixtures."""
 import argparse
+import difflib
 import json
 from pathlib import Path
 import re
@@ -213,6 +214,16 @@ def replay(root, row):
             mod.write_text(manifest(repo, rev, ".net"))
             run("no_grant", "fetch", "--update", error="E0985", frozen=False)
             mod.write_text(manifest(repo, rev, ".net") + 'Grant { via = ["identity"] }\n')
+        if case == "legacy":
+            preview = {
+                "from": "literal-v1", "to": "canonical-json",
+                "diff": list(difflib.unified_diff(
+                    lock.read_bytes().decode().splitlines(), canonical.decode().splitlines(),
+                    fromfile="literal-v1", tofile="canonical-json", lineterm="")),
+            }
+            require(preview["diff"], "missing lock format change")
+            (root / "migration-preview.json").write_text(json.dumps(preview, indent=2) + "\n")
+            row["migration_preview"] = preview
         run("update", "fetch", "--update", error=update_error, frozen=False)
         require(row["steps"]["update"]["git"], "explicit update did not consult origin")
         new = json.loads(lock.read_bytes())
