@@ -2582,7 +2582,11 @@ fn check_borrowed_output_store(hir: TypedHir, bs: BorrowState, dest: LocalId,
         push_unique_local_b(owners, root)
     }
     for i in 0..owners.len() {
-        if owners.index_get(i) != dest {
+        let owner = owners.index_get(i)
+        // Trusted std internals (e.g. the JSON member index) already manage
+        // parameter lifetimes. Still reject local and temporary storage.
+        if owner != dest && !(hir_is_trusted_std_pkg(hir.module.pkg_name) &&
+                              local_borrow_can_escape_return(hir, bs, owner)) {
             hir.diags.error("E0712", span,
                 "cannot store a view from another owner in a borrowed container")
             return
@@ -4058,12 +4062,23 @@ fn borrow_is_move_or_unknown_copy(hir: TypedHir, bs: BorrowState, tid: TypeId) -
 fn borrowed_element_requires_move(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
     if hir.pool.is_unique(tid) { return true }
     let fid = borrow_body_fn_id(hir, bs)
-    // Trusted std implementations transfer managed values (e.g. String)
-    // internally. Never extend that exemption to exclusive slice descriptors.
-    if borrow_is_trusted_std_fn(hir, fid) && !hir_type_contains_mut_slice(hir, tid) {
+    let kind = hir.pool.type_row(tid).kind
+    if kind == HIR_TY_SLICE_MUT { return true }
+    // Keep the existing trusted std implementation boundary for internal
+    // records such as JSON index entries. Direct exclusive slices never pass.
+    if borrow_is_trusted_std_fn(hir, fid) { return false }
+    let copy = hir_copy_capability_in_fn(hir, fid, tid)
+    if copy == HIR_COPY_PROVEN_COPY { return false }
+    // Stage-1 bootstraps with managed strings and records containing them.
+    // Keep rejecting unknown generics and carriers of exclusive views.
+    let pkg = hir.module.pkg_name
+    if copy == HIR_COPY_PROVEN_NON_COPY &&
+       (str_eq(pkg, "kova_stage1") || starts_with(pkg, "stage1.")) &&
+       (kind == HIR_TY_STRING || kind == HIR_TY_STRUCT || kind == HIR_TY_ENUM) &&
+       !hir_type_contains_mut_slice(hir, tid) {
         return false
     }
-    return hir_copy_capability_in_fn(hir, fid, tid) != HIR_COPY_PROVEN_COPY
+    return true
 }
 
 fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, expr_id: ExprId, consume_value: bool,

@@ -68,6 +68,8 @@ class SequenceIteration(unittest.TestCase):
                         "E0713", "borrowed")
 
     def test_noncopy_descriptors(self):
+        self.reject("fn bad(v: []String) -> String { return v[0] }",
+                    "E0713", "indexed container")
         self.reject("""fn bad(v: [][]mut i64) {
     let mut it = iter[[]mut i64](v)
     let Some(x) = it.next() else { return }
