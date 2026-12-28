@@ -3925,7 +3925,9 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let binding = hir.callable_binding(method_fid, HirBoundFields {
         receiver: if allow_self { recv_e } else { HIR_NONE }, capture_start: 0, capture_len: 0,
     })
-    let has_self = binding.remaining_start != mf.param_start
+    // A type-qualified call supplies self as its first positional argument.
+    let has_self = allow_self && binding.remaining_start != mf.param_start
+    let arg_start = if has_self { binding.remaining_start } else { mf.param_start }
     // Synthetic with-cleanup and the SDK's legacy Local.__pop spelling
     // select a static method through the slot. Never bind a receiver argument.
     let slot_pop = allow_self && !has_self && mname == "__pop" &&
@@ -3937,7 +3939,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
     let p_offset: i64 = if has_self { 1 } else { 0 }
-    let expected_arity = hir_i64(binding.remaining_len)
+    let expected_arity = total_params - p_offset
 
     if !cur_st.in_ghost && hir_fn_is_ghost(hir, mf) {
         hir.diags.error("E0988", node.span,
@@ -3968,7 +3970,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
         let p_idx = p_offset + ai
         let p_raw = if has_fixed_sig && p_idx < total_params {
-            hir.params.index_get(hir_i64(binding.remaining_start) + ai).type_id
+            hir.params.index_get(hir_i64(arg_start) + ai).type_id
         } else { HIR_NONE }
         let mut p_exp = if p_raw != HIR_NONE {
             hir_subst_type_list(hir, p_raw, targs)
@@ -3997,13 +3999,13 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         if mf.is_extern && is_mut_arg {
             record_mut_loan(hir, cur_st, ae, true)
         } else if !mf.is_extern && has_fixed_sig && p_idx < total_params {
-            let _ = bind_declared_slot(hir, cur_st, ae, ai, hir_i64(binding.remaining_start) + ai, is_mut_arg)
+            let _ = bind_declared_slot(hir, cur_st, ae, ai, hir_i64(arg_start) + ai, is_mut_arg)
         }
         if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
             if expr_may_suspend_as_callback(hir, cur_st, ae) {
                 cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](p_idx))
-                if p_idx < hir_i64(mf.param_len) && (hir_i64(binding.remaining_start) + ai) < hir.params.len() {
-                    let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(binding.remaining_start) + ai).name_sym)
+                if p_idx < hir_i64(mf.param_len) && (hir_i64(arg_start) + ai) < hir.params.len() {
+                    let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(arg_start) + ai).name_sym)
                     if !str_eq(spn, "") {
                         cb_susp_names = if str_eq(cb_susp_names, "") { spn } else { cb_susp_names + ", " + spn }
                     }
