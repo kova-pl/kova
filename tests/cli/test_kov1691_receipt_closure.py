@@ -26,6 +26,17 @@ class TestE5Neg(ClosureCase):
                 findings = p.governance("E1905")
                 self.assertIn("predicates.kova", [f["scope"] for f in findings])
 
+    def test_distinct_method_owners(self):
+        src = ("package api\nstruct A {}\nstruct B {}\n"
+               "impl A { @pure fn valid(self) -> bool { return true } }\n"
+               "impl B { @pure fn valid(self) -> bool { return false } }\n"
+               "@requires(x.valid())\nfn checked(x: A) {}\n")
+        p = self.project(src)
+        p.write("api.kova", src.replace("return false", "return true"))
+        p.governance()
+        p.write("api.kova", src.replace("return true", "return false"))
+        p.governance("E1905")
+
     def test_unrelated_package(self):
         other = "package other\n" + CHAIN
         p = self.project(API, **{"other.kova": other})
