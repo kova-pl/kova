@@ -105,7 +105,7 @@ fn main() {
     defer gate.destroy()
     let p = Probe { id: 12 }
     let queued = Probe { id: 13 }
-    let job: once fn() = move || { entered(queued.id); queued.drop() }
+    let job: send once fn() = move || { entered(queued.id); queued.drop() }
     assert(scope.spawn(move || {
         entered(p.id)
         ready.send(1) catch { assert(false) }
@@ -254,6 +254,12 @@ fn main() {
     assert(scope.spawn(move || { entered(p.id); p.drop() }).is_err())
 }
 """, flags, (), (27,))
+
+    def test_cancel_job_needs_explicit_send(self):
+        program = TASK_IMPORTS + PROBE + CANCEL.replace("job: send once", "job: once")
+        result = invoke(program, "check", ())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("E0945", result.stderr)
 
     def test_cancel_after_submission(self):
         for flags in BACKENDS:

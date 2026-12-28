@@ -455,6 +455,20 @@ fn collect_capture_sources(hir: TypedHir, bs: BorrowState, cap: HirCapture, owne
     }
 }
 
+// A shared forwarding adapter may invoke its only borrowed parameter
+// on the pinned caller. This grants no permission to retain it across a
+// different wait or to publish it to another worker.
+fn forwards_shared_parameter(hir: TypedHir, ci: HirClosureInfo, inner: BorrowState) -> bool {
+    if ci.invoke_mode != HIR_INVOKE_SHARED || ci.capture_len != 1 || inner.suspend_param_cb.len() != 1 {
+        return false
+    }
+    let cap = hir.captures.index_get(hir_i64(ci.capture_start))
+    return !cap.by_move && !cap.by_mut && cap.local_id != HIR_NONE &&
+        inner.suspend_param_cb.index_get(0) == cap.local_id &&
+        hir.pool.type_row(cap.type_id).kind == HIR_TY_FNPTR &&
+        !is_exclusive_callable(hir, cap.type_id) && !is_once_fn_type(hir, cap.type_id)
+}
+
 // SDK callback adapters run pinned when their signature has no Send
 // summary. This does not authorize publication or an exclusive loan.
 fn closure_blocks_suspend(hir: TypedHir, ci: HirClosureInfo) -> bool {
@@ -6561,9 +6575,11 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         inner = borrow_check_expr(hir, inner, e.data1, true)
         // An invocation holds the environment for its whole duration.
         // Check after effect propagation so indirect and transitive waits count.
-        if (ci.may_suspend || inner.suspend_spans.len() > 0) && closure_blocks_suspend(hir, ci) {
-            let at = if inner.suspend_spans.len() > 0 { inner.suspend_spans.index_get(0) } else { e.span }
-            hir.diags.error("E0912", at,
+        // An erased call can use the suspend ABI even when all reaching
+        // targets are synchronous. Use the resolved suspension events.
+        if inner.suspend_spans.len() > 0 && closure_blocks_suspend(hir, ci) &&
+           !forwards_shared_parameter(hir, ci, inner) {
+            hir.diags.error("E0912", inner.suspend_spans.index_get(0),
                 "cannot suspend with exclusive, non-Send or short-borrowed closure environment")
         }
         if !inner.diverged && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
