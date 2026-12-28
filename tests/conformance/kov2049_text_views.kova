@@ -1,0 +1,121 @@
+//! Public checked byte ranges and owned copies across arena lifetimes.
+
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{TextSliceError, TextView, byte_slice, copy_string, repeat, split, trim}
+import std.fmt.{Buf}
+
+fn snapshot(s: String, start: i64, end: i64) -> String {
+    let Ok(v) = s.slice(start..end) else { assert(false); return "" }
+    assert_eq(v.len(), end - start)
+    assert_eq(v.bytes().len(), v.len())
+    return v.to_owned()
+}
+
+fn expect_error(s: String, start: i64, end: i64, boundary: bool) {
+    match s.slice(start..end) {
+        Err(TextSliceError.InvalidBoundary) => assert(boundary),
+        Err(TextSliceError.OutOfRange) => assert(!boundary),
+        Ok(_) => assert(false),
+    }
+}
+
+@test("Half-open UTF-8 endpoints and range error precedence")
+fn text_boundaries() {
+    let s = "你好"
+    let cut = byte_slice(s, 0, 1)
+    assert_eq(cut, "")
+    expect_error(cut, 0, 1, false)
+    assert_eq(byte_slice(s, 1, 3), "")
+    assert_eq(byte_slice(s, 3, 6), "好")
+    assert_eq(byte_slice("a😀b", 1, 5), "😀")
+    assert_eq(byte_slice("a😀b", 1, 4), "")
+    assert_eq(snapshot(s, 0, 3), "你")
+    assert_eq(snapshot(s, 3, 6), "好")
+    assert_eq(snapshot(s, 0, 0), "")
+    assert_eq(snapshot(s, 3, 3), "")
+    assert_eq(snapshot(s, 6, 6), "")
+    expect_error(s, 0, 1, true)
+    expect_error(s, 1, 1, true)
+    expect_error(s, 1, 3, true)
+    expect_error(s, -1, 3, false)
+    expect_error(s, 0, -1, false)
+    expect_error(s, 4, 3, false)
+    expect_error(s, 0, 7, false)
+    expect_error(s, 7, 7, false)
+    expect_error(s, 1, 9223372036854775807, false)
+    let Ok(parent) = s.slice(0..6) else { assert(false); return }
+    let Ok(child) = parent.slice(3..6) else { assert(false); return }
+    assert_eq(child.to_owned(), "好")
+    assert(child.slice(0..9223372036854775807).is_err())
+    assert(child.slice(1..1).is_err())
+    assert_eq(snapshot("!a\0b!", 1, 4), "a\0b")
+}
+
+fn step(mut counter: i64, expected: i64) -> i64 {
+    assert_eq(counter, expected)
+    counter += 1
+    return expected
+}
+
+@test("Receiver and endpoints evaluate once in order for inline and backed text")
+fn projection_order() {
+    for n in 22..26 {
+        let s = repeat("x", n)
+        assert_eq(s.bytes().len(), n)
+        assert_eq(snapshot(s, 0, n), s)
+        let Ok(v) = s.slice(0..n) else { assert(false); return }
+        let views = [v]
+        let mut counter = 0
+        let Ok(part) = views[step(mut counter, 0)].slice(step(mut counter, 1)..step(mut counter, 2)) else {
+            assert(false)
+            return
+        }
+        assert_eq(counter, 3)
+        assert_eq(part.to_owned(), "x")
+    }
+}
+
+@test("Only projected bytes are copied and survive destruction of a large source")
+fn small_snapshots() {
+    let source = ArenaMgr.new(ByteSize.b(8388608))
+    let dest = ArenaMgr.new(ByteSize.b(4096))
+    defer dest.destroy()
+    let large = with (mem: source) { repeat("0123456789abcdef", 65537) }
+    assert(large.len() > 1048576)
+    let before = dest.used()
+    let count = with (mem: dest) {
+        let Ok(view) = large.slice(16..1048576) else { assert(false); return }
+        view.bytes().len()
+    }
+    assert_eq(count, 1048560)
+    assert_eq(dest.used(), before)
+    let short = with (mem: dest) { snapshot(large, 1, 4) }
+    assert_eq(dest.used(), before)
+    let medium = with (mem: dest) { snapshot(large, 0, 24) }
+    let long = with (mem: dest) { snapshot(large, 16, 80) }
+    assert(dest.used() > before && dest.used() - before <= 256)
+    source.destroy()
+    assert_eq(short, "123")
+    assert_eq(medium, "0123456789abcdef01234567")
+    assert_eq(long, repeat("0123456789abcdef", 4))
+}
+
+@test("Existing trim, split, copy and buffer snapshots remain independent")
+fn owned_operations() {
+    let source = ArenaMgr.new(ByteSize.b(4096))
+    let body = "abcdefghijklmnopqrstuvwxyz"
+    let s = with (mem: source) { copy_string(" " + body + " ") }
+    let copied = copy_string(s)
+    let trimmed = trim(s)
+    let mut fields = split(s, "z")
+    let Some(first) = fields.next() else { assert(false); return }
+    let mut buf = Buf.new()
+    buf.push_str(s)
+    let saved = buf.as_str()
+    buf.push_str("more")
+    source.destroy()
+    assert_eq(copied, " " + body + " ")
+    assert_eq(trimmed, body)
+    assert_eq(first.value, " abcdefghijklmnopqrstuvwxy")
+    assert_eq(saved, copied)
+}

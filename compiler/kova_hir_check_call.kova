@@ -1307,6 +1307,43 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         let rty = hir.exprs.index_get(hir_i64(recv_e)).type_id
         let rrow = hir.pool.type_row(rty)
 
+        // Only std.text.TextView can carry a checked text range. Project the
+        // original String place before calling into std, including for SSO.
+        if str_eq(mname, "slice") && a_len == 1 && arena.node(arena.extra_at(node.data1)).kind == AST_EXPR_RANGE {
+            let range_arg = arena.node(arena.extra_at(node.data1))
+            let view_def = if str_eq(hir.module.pkg_name, "std.text") {
+                ctx.type_by_name.get("TextView") ?? HIR_NONE
+            } else {
+                ctx.type_by_name.get("std.text.TextView") ?? HIR_NONE
+            }
+            if view_def != HIR_NONE && meth_targs_ast == AST_NONE {
+                let view = hir.types.index_get(hir_i64(view_def))
+                let fid = hir.find_method_with_arity(view.type_id, "checked_slice", 3)
+                let bytes_ty = hir.pool.intern_slice(HIR_TID_U8, false)
+                if fid != HIR_NONE && view.field_len == 1 &&
+                   hir.fields.index_get(hir_i64(view.field_start)).type_id == bytes_ty &&
+                   (rrow.kind == HIR_TY_STRING || rty == view.type_id) {
+                    let mut receiver = recv_e
+                    if rrow.kind == HIR_TY_STRING {
+                        let mut single = DomainVec[u32].with_capacity(1)
+                        defer single.destroy()
+                        single.push(recv_e)
+                        let bytes = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN | HIR_EFLAG_BORROW_LOAN,
+                            bytes_ty, field_node.span, HIR_NONE, hir.push_extra_vec(single), 1, hir.pool.intern_sym("$prim.str_as_bytes"))
+                        single.index_set(0, bytes)
+                        receiver = hir.alloc_expr(HIR_EXPR_STRUCT_LIT, HIR_EFLAG_BORROW_LOAN, view.type_id,
+                            field_node.span, view_def, hir.push_extra_vec(single), 1, 0)
+                    }
+                    let targs = DomainVec[u32].with_capacity(0)
+                    defer targs.destroy()
+                    return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, "checked_slice",
+                        fid, receiver, true, targs, hir_i64(range_arg.data2), 2, expected)
+                }
+            }
+            hir.diags.error("E0202", node.span, "slice(start..end) requires String or TextView and an import of std.text")
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+        }
+
         // C3 `Field[Root, Leaf]` methods: `compose`, `get`, `set`, `read`, `write`, `borrow`, `borrow_mut`
         if rrow.kind == HIR_TY_FIELD_PROJ {
             if let Some(res) = check_field_method_call(arena, stream_opt, hir, ctx, cur_st, node, recv_e, rrow, mname, a_start, a_len) {
@@ -1622,7 +1659,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         let mut prim_arg_exp1: TypeId = HIR_NONE
         let mut prim_is_borrow_loan = false
         if rrow.kind == HIR_TY_STRING {
-            if str_eq(mname, "as_bytes") && a_len == 0 {
+            if (str_eq(mname, "bytes") || str_eq(mname, "as_bytes")) && a_len == 0 {
                 prim_bname = "$prim.str_as_bytes"
                 prim_ret = hir.pool.intern_slice(HIR_TID_U8, false)
                 prim_is_borrow_loan = true
@@ -3806,8 +3843,14 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let ret_is_non_unique_view = !hir.pool.is_unique(ret_ty) &&
         hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
         !hir_type_contains_mut_slice_call(hir, ret_ty, 0)
+    // A TextView projects its existing loan even though it owns no storage.
+    // Never infer a loan just from a user-defined method named bytes.
+    let view_method = has_self && (str_eq(mname, "checked_slice") || str_eq(mname, "bytes")) &&
+        hir.pool.type_row(recv_ty).kind == HIR_TY_STRUCT &&
+        str_eq(hir.pool.sym_text(hir.pool.type_row(recv_ty).name_sym), "TextView") &&
+        str_eq(hir.pool.sym_text(hir.pool.type_row(recv_ty).pkg_sym), "std.text")
     let recv_is_borrowable = recv_ty != HIR_NONE &&
-        (hir_type_owns_borrowable_storage_call(hir, recv_ty) ||
+        (view_method || hir_type_owns_borrowable_storage_call(hir, recv_ty) ||
          hir.pool.type_row(recv_ty).kind == HIR_TY_SLICE_MUT ||
          hir.pool.type_row(recv_ty).kind == HIR_TY_PARAM ||
          hir.pool.type_row(recv_ty).kind == HIR_TY_DYN)

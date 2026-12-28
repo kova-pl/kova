@@ -7,6 +7,18 @@ import scan
 import std.collections.{Vec}
 import std.internal.utf8.{Utf8Scalar, decode_utf8_scalar}
 
+// Bootstrap still uses the as_bytes spelling. Copy before the String
+// parameter (including its inline storage) leaves this frame.
+fn copy_text_range(s: String, start: i64, end: i64) -> String {
+    return match checked_text_view(s.as_bytes(), start, end) {
+        Ok(view) => view.to_owned(),
+        // Legacy trim and split accept malformed byte strings, including
+        // isolated continuation bytes. Preserve those bytes verbatim.
+        Err(TextSliceError.InvalidBoundary) => byte_slice_raw(s, start, end),
+        Err(TextSliceError.OutOfRange) => "",
+    }
+}
+
 // Locate and decode the valid UTF-8 scalar ending at `end` within [floor, end).
 // Returns `Utf8Scalar { code: -1, width: 1 }` when the trailing byte is invalid.
 fn trailing_scalar(bytes: []u8, floor: i64, end: i64) -> Utf8Scalar {
@@ -77,7 +89,7 @@ fn trim_spaces(s: String, unicode: bool) -> String {
         }
     }
     let end = trim_end_offset(bytes, start, unicode)
-    return byte_slice(s, start, end)
+    return copy_text_range(s, start, end)
 }
 
 pub fn trim_ascii(s: String) -> String {
@@ -94,7 +106,7 @@ pub fn trim_start(s: String) -> String {
     while pos < bytes.len() {
         let scalar = decode_utf8_scalar(bytes, pos)
         if !unicode_space(scalar.code) {
-            return byte_slice(s, pos, bytes.len())
+            return copy_text_range(s, pos, bytes.len())
         }
         pos += scalar.width
     }
@@ -104,7 +116,7 @@ pub fn trim_start(s: String) -> String {
 pub fn trim_end(s: String) -> String {
     let bytes = s.as_bytes()
     let end = trim_end_offset(bytes, 0, true)
-    return byte_slice(s, 0, end)
+    return copy_text_range(s, 0, end)
 }
 
 @no_suspend
@@ -233,20 +245,20 @@ pub fn strip_prefix(s: String, prefix: String) -> Option[String] {
     if !starts_with(s, prefix) {
         return None
     }
-    return Some(byte_slice(s, byte_len(prefix), byte_len(s)))
+    return Some(copy_text_range(s, byte_len(prefix), byte_len(s)))
 }
 
 pub fn strip_suffix(s: String, suffix: String) -> Option[String] {
     if !ends_with(s, suffix) {
         return None
     }
-    return Some(byte_slice(s, 0, byte_len(s) - byte_len(suffix)))
+    return Some(copy_text_range(s, 0, byte_len(s) - byte_len(suffix)))
 }
 
 pub fn split_once(s: String, sep: String) -> Option[(String, String)] {
     let Some(found) = find_byte_offset(s, sep, 0) else { return None }
     let after = found + byte_len(sep)
-    return Some((byte_slice(s, 0, found), byte_slice(s, after, byte_len(s))))
+    return Some((copy_text_range(s, 0, found), copy_text_range(s, after, byte_len(s))))
 }
 
 pub fn repeat(s: String, count: i64) -> String {
@@ -370,7 +382,7 @@ impl Split {
                 None => { self.pos = self.size + 1 },
             }
         }
-        let value = byte_slice(self.input, start, end)
+        let value = copy_text_range(self.input, start, end)
         return Some(SplitPart { value: value, rest: self })
     }
 }
@@ -400,7 +412,7 @@ pub fn lines(s: String) -> Vec[String] {
         match cursor.next() {
             Some(part) => {
                 let value = if ends_with(part.value, "\r") {
-                    byte_slice(part.value, 0, byte_len(part.value) - 1)
+                    copy_text_range(part.value, 0, byte_len(part.value) - 1)
                 } else {
                     part.value
                 }
