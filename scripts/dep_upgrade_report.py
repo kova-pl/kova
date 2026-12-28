@@ -1,0 +1,151 @@
+"""Read-only comparison of two offline lock and reviewed manifest snapshots."""
+import argparse
+import json
+from pathlib import Path
+import runpy
+
+ROOT = Path(__file__).resolve().parents[1]
+semantic = runpy.run_path(str(ROOT / "tools/baselines/substitutability-semantic-diff/classify.py"))
+UNKNOWN = "unknown"
+
+
+def inventory(snapshot):
+    lock = snapshot["lock"]
+    if lock["lock_version"] != 1:
+        raise ValueError("unsupported lock version")
+    packages = {}
+    for pin in lock["packages"]:
+        name = pin["name"]
+        if name in packages or not pin["vers"]:
+            raise ValueError(f"ambiguous package identity: {name}")
+        packages[name] = pin
+    for name, pin in packages.items():
+        for dep, version in pin["deps"].items():
+            if packages.get(dep, {}).get("vers") != version:
+                raise ValueError(f"unresolved edge: {name} -> {dep}")
+    if snapshot["reviews"].keys() - packages.keys():
+        raise ValueError("review without locked package")
+    return packages
+
+
+def source(pin, review):
+    if pin is None:
+        return None
+    url = pin.get("url") or UNKNOWN
+    rev = pin.get("rev") or UNKNOWN
+    digest = pin.get("hash") or UNKNOWN
+    frozen = review.get("frozen_provenance", UNKNOWN)
+    # Cached bytes and a lock digest alone do not attest the source or grant updates.
+    if not url.startswith("git+") or UNKNOWN in (rev, digest) or review.get("pin") != pin:
+        frozen = UNKNOWN
+    caps = pin.get("capabilities")
+    return {"url": url, "revision": rev, "digest": digest,
+            "capabilities": sorted(caps) if isinstance(caps, list) else UNKNOWN,
+            "offline_cache_hit": review.get("offline_cache_hit", UNKNOWN),
+            "frozen_provenance": frozen,
+            "update_authorized": review.get("update_authorized", UNKNOWN)}
+
+
+def boundaries(name, packages, review):
+    """Join reviewed caller prefixes to KOV-1905 paths. Ignore line-number churn."""
+    if name not in packages:
+        return {}
+    if not review.get("apis") or "links_native" not in review:
+        return None
+    result = {}
+    for api in review["apis"]:
+        chain = api["package_path"]
+        if not chain or chain[-1] != name or any(
+                b not in packages[a]["deps"] for a, b in zip(chain, chain[1:])):
+            raise ValueError(f"invalid dependency path to {name}")
+        prefix = api["callers"]
+        if not prefix or not api["api"].startswith(name + "."):
+            raise ValueError(f"invalid caller or defining package: {name}")
+
+        def add(kind, via, detail):
+            if not via or via[0] != api["api"]:
+                raise ValueError("invalid trust path entry")
+            row = {"package": name, "package_path": chain, "kind": kind,
+                   "call_path": prefix + via, "detail": detail}
+            result[json.dumps(row, sort_keys=True)] = row
+
+        if review["links_native"]:
+            add("native", [api["api"]], review["links_native"])
+        for key, premise in api["manual"].items():
+            add("manual", [api["api"]], {key: premise})
+        for path in api["paths"]:
+            if path["kind"] == "ffi":
+                add("ffi", path["via"], {"export": path["native"]["export"],
+                                         "phase": path["phase"],
+                                         "external_summary": path.get("external_summary", UNKNOWN)})
+            else:
+                add(path["kind"], path["via"], path.get("premise", path.get("slot", UNKNOWN)))
+    return result
+
+
+def behavior(name, old, new):
+    if not old or not new:
+        return UNKNOWN
+    for surface in (old, new):
+        records = semantic["normalize_snapshot"](surface)["declarations"]
+        keys = [r["key"] for r in records]
+        if not keys or len(set(keys)) != len(keys) or not all(keys):
+            raise ValueError(f"missing or ambiguous declaration in {name}")
+        if any(not r["symbol"].startswith(name + ".") for r in records):
+            raise ValueError(f"wrong defining package: {name}")
+    return semantic["classify_pair"](old, new)
+
+
+def target_delta(old, new):
+    if not isinstance(old, list) or not isinstance(new, list):
+        return UNKNOWN
+    return {"old": sorted(old), "new": sorted(new), "lost": sorted(set(old) - set(new)),
+            "gained": sorted(set(new) - set(old))}
+
+
+def compare(old, new):
+    before, after = inventory(old), inventory(new)
+    rows, introduced, incomplete = [], [], []
+    for name in sorted(before.keys() | after.keys()):
+        a, b = before.get(name), after.get(name)
+        left, right = (s["reviews"].get(name, {}) for s in (old, new))
+        prev = boundaries(name, before, left)
+        curr = boundaries(name, after, right)
+        delta = UNKNOWN
+        if prev is None or curr is None:
+            incomplete.append(name)
+        else:
+            added = [curr[k] for k in sorted(curr.keys() - prev.keys())]
+            introduced.extend(added)
+            delta = {"added": added, "removed": [prev[k] for k in sorted(prev.keys() - curr.keys())]}
+        rows.append({
+            "defining_package": name, "old_version": a and a["vers"], "new_version": b and b["vers"],
+            "source_verification": {"old": source(a, left), "new": source(b, right)},
+            "behavioral_guarantees": behavior(name, left.get("surface"), right.get("surface")),
+            "target_support": target_delta(left.get("targets"), right.get("targets")),
+            "trust_delta": delta,
+            "unknowns": {side: [u for api in review.get("apis", []) for u in api.get("unknown", [])]
+                         for side, review in (("old", left), ("new", right))},
+        })
+    # First observed frontier, independent of lock order or package spelling.
+    first = min(introduced, key=lambda r: (len(r["package_path"]), len(r["call_path"]),
+                                          r["call_path"], r["kind"]), default=None)
+    return {"schema": "kova.dep-upgrade.v1", "packages": rows,
+            "first_introduced": first if first or not incomplete else UNKNOWN,
+            "missing_reviews": incomplete}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("old", type=Path)
+    parser.add_argument("new", type=Path)
+    args = parser.parse_args()
+    try:
+        report = compare(*(json.loads(p.read_text(encoding="utf-8")) for p in (args.old, args.new)))
+    except (OSError, KeyError, TypeError, ValueError, semantic["ClassifierError"]) as error:
+        parser.error(str(error))
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
