@@ -1582,6 +1582,26 @@ struct ReturnParamSources {
     call_depth: i64,
 }
 
+fn bind_if_let_sources(hir: TypedHir, sources: ReturnParamSources, e: HirExpr, depth: i64) -> bool {
+    if (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE {
+        let sm = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
+        if sm < 0 { return false }
+        let plids = DomainVec[LocalId].with_capacity(4)
+        collect_pat_locals_b(hir, e.data3, plids, 0)
+        let mut pi: i64 = 0
+        while pi < plids.len() {
+            let psl = hir_i64(plids.index_get(pi)) - hir_i64(sources.body.local_start)
+            if psl >= 0 && psl < sources.local_masks.len() {
+                let mut lm = sources.local_masks
+                lm.index_set(psl, sources.local_masks.index_get(psl) | sm)
+            }
+            pi += 1
+        }
+        plids.destroy()
+    }
+    return true
+}
+
 fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
                             expr_id: ExprId, depth: i64) -> i64 {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return 0 }
@@ -1615,6 +1635,7 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         return -1
     }
     if e.kind == HIR_EXPR_IF {
+        if !bind_if_let_sources(hir, sources, e, depth) { return -1 }
         let mut mask: i64 = 0
         if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
             let m1 = block_param_source_mask_b(hir, sources, e.data1, false, depth + 1)
@@ -1851,23 +1872,8 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
         return block_param_source_mask_b(hir, sources, e.data0, true, depth + 1)
     }
     if e.kind == HIR_EXPR_IF {
+        if !bind_if_let_sources(hir, sources, e, depth) { return -1 }
         let mut mask: i64 = 0
-        if (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE {
-            let sm = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
-            if sm < 0 { return -1 }
-            let plids = DomainVec[LocalId].with_capacity(4)
-            collect_pat_locals_b(hir, e.data3, plids, 0)
-            let mut pi: i64 = 0
-            while pi < plids.len() {
-                let psl = hir_i64(plids.index_get(pi)) - hir_i64(sources.body.local_start)
-                if psl >= 0 && psl < sources.local_masks.len() {
-                    let mut lm = sources.local_masks
-                    lm.index_set(psl, sources.local_masks.index_get(psl) | sm)
-                }
-                pi += 1
-            }
-            plids.destroy()
-        }
         if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
             let m1 = block_param_source_mask_b(hir, sources, e.data1, true, depth + 1)
             if m1 < 0 { return -1 }

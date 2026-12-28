@@ -121,6 +121,34 @@ fn main() -> i64 {
         self.check(src.replace("    c.reset()", ""))
         self.check(src, "E0712")
 
+    def test_if_let_union_is_unproven(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "choice.kova"
+            shutil.copy(self.client / "cursor_api.bmeta", tmp)
+            path.write_text("""package choice
+import cursor_api.{Cursor}
+pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
+    let data = if let Some(row) = c.next() {
+        row.header.payload
+    } else {
+        fallback
+    }
+    return data
+}
+""")
+            result = self.invoke(tmp, "check", path.name, "--emit-bmeta")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            proof = json.loads(result.stdout)["summary"]["semantic_facts"][3][0][5]
+            self.assertIsNone(proof[4])
+            self.assertTrue(proof[-1] & 1)
+            path.unlink()
+            (Path(tmp) / "choice.bmeta").write_text(result.stdout)
+            (Path(tmp) / "main.kova").write_text(
+                "package main\nimport choice.{choose}\nfn main() -> i64 { return 0 }\n")
+            result = self.invoke(tmp, "check", "main.kova", "--json")
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("KFCT0003", result.stdout)
+
     def test_published_wrapper(self):
         proof = self.projection("cursor_wrap", "payload")
         self.assertEqual(proof[:7], ["cursor_api", "Cursor.next_result", [3, 1], 2, 0, "header.payload", 15])
