@@ -1,0 +1,68 @@
+"""Exercise the same cross-package view checks as KOV-2100."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+if __package__:
+    from .test_diag_agent_format import Compiler
+else:
+    from test_diag_agent_format import Compiler
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+CLIENTS = ROOT / "tests/kov2102"
+PRELUDE = (CLIENTS / "owners.kova").read_text(encoding="utf-8").split("fn exercise(")[0]
+PROJECTIONS = {
+    "HashMap": ("let Some(v) = m.entry_at(0) else { return }", "v.key[0]"),
+    "IndexMap": ("let Some(v) = m.entry_at(0) else { return }", "v.key[0]"),
+    "HashSet": ("let Some(v) = m.member_at(0) else { return }", "v[0]"),
+    "BTreeMap": ("let v = m.key_slot_at(0)", "v[0]"),
+    "BTreeSet": ("let v = m.key_slot_at(0)", "v[0]"),
+}
+
+
+class AssociativeIteration(unittest.TestCase):
+    def test_runtime(self):
+        with tempfile.TemporaryDirectory() as work:
+            compiler = Compiler(BIN, Path(work))
+            compiler.run("run", CLIENTS / "order.kova")
+            compiler.run("run", CLIENTS / "owners.kova", "--sanitize=mem")
+
+    def reject(self, name, key, body, code, reason):
+        args = key if name.endswith("Set") else key + ", i64"
+        with self.subTest(collection=name, body=body), tempfile.TemporaryDirectory() as work:
+            compiler = Compiler(BIN, Path(work))
+            source = PRELUDE + f"fn bad(mut m: {name}[{args}]) {{\n{body}\n}}\n"
+            path = compiler.source("invalid.kova", source)
+            errors = [d for d in compiler.diagnostics(path) if d["severity"] == "error"]
+            self.assertTrue(any(d["code"] == code and reason in d["message"]
+                                for d in errors), errors)
+
+    def test_key_permissions(self):
+        for name, (borrow, key) in PROJECTIONS.items():
+            replacement = "None" if name.startswith("BTree") else "1"
+            self.reject(name, "i64", f"{borrow}\n{key} = {replacement}",
+                        "E0203", "read-only slice")
+            self.reject(name, "i64", f"{borrow}\nm.clear()\nlet _ = {key}",
+                        "E0712", "borrowed")
+
+    def test_exclusive_values(self):
+        for name in ("HashMap", "IndexMap", "BTreeMap"):
+            borrow = "let Some(v) = m.value_at_mut(0) else { return }"
+            for change in ("m.clear()", "let _ = m.value_at_mut(0)"):
+                self.reject(name, "i64", f"{borrow}\n{change}\nv[0] += 1",
+                            "E0712", "borrow")
+
+    def test_no_implicit_snapshot(self):
+        for name in PROJECTIONS:
+            code = "E0713" if name.startswith("BTree") else "E0210"
+            self.reject(name, "Owner", "let _ = m.iter_get(0)", code, "Copy")
+        self.reject("HashMap", "Owner", "let Some(v) = m.entry_at(0) else { return }\n"
+                    "let _ = v.key[0].clone()", "E0201", "clone")
+
+
+if __name__ == "__main__":
+    unittest.main()
