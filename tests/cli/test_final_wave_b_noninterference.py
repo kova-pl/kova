@@ -49,7 +49,7 @@ fn main() -> i64 {
     let ranged = bounded_sum(8)
     let closures = apply_twice(21)
     let total = scaled + ranged + closures
-    println("theme total: " + builtin.i64_to_string(total))
+    println(f"theme total: {total}")
     return 0
 }
 """
@@ -92,7 +92,6 @@ fn bounded_sum(limit: i64) -> i64 {
     return sum
 }
 
-@pure
 @no_io
 @no_alloc
 @no_suspend
@@ -112,7 +111,7 @@ fn main() -> i64 {
     let ranged = bounded_sum(8)
     let closures = apply_twice(21)
     let total = scaled + ranged + closures
-    println("theme total: " + builtin.i64_to_string(total))
+    println(f"theme total: {total}")
     return 0
 }
 """
