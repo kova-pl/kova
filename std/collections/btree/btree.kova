@@ -1432,7 +1432,13 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
     pub fn clear_with(mut self, on_value: fn(V) -> void) -> void {
         let slots = self.tree.entries()
         defer slots.drop()
-        for i in 0..slots.len() { on_value(self.project(slots.index_get(i)).value) }
+        for i in 0..slots.len() {
+            let Some(move value) = self.storage.remove(slots.index_get(i).value) else {
+                assert_msg(false, "stale B-tree value slot")
+                continue
+            }
+            on_value(value)
+        }
         self.clear()
     }
 
@@ -1440,9 +1446,13 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         let slots = self.tree.entries()
         defer slots.drop()
         for i in 0..slots.len() {
-            let entry = self.project(slots.index_get(i))
+            let entry = slots.index_get(i)
+            let Some(move value) = self.storage.remove(entry.value) else {
+                assert_msg(false, "stale B-tree value slot")
+                continue
+            }
             on_key(entry.key)
-            on_value(entry.value)
+            on_value(value)
         }
         self.clear()
     }
@@ -1473,7 +1483,9 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         self.tree.clear()
         self.storage.clear()
     }
+}
 
+impl[K: BTreeKey + Copy, V: Copy] BTreeMap[K, V] {
     // By-value projections are copy-only. get/get_mut borrow and remove
     // transfers the stored value, including for affine element types.
     fn project(self, entry: BTreeEntryView[K, SlotKey]) -> BTreeEntryView[K, V] {
@@ -1483,9 +1495,7 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         }
         return BTreeEntryView[K, V] { key: entry.key, value: value[0] }
     }
-}
 
-impl[K: BTreeKey + NoDrop, V: NoDrop] BTreeMap[K, V] {
     pub fn iter_get(self, index: i64) -> BTreeEntryView[K, V] {
         return self.project(self.tree.iter_get(index))
     }
@@ -1527,12 +1537,12 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
     pub fn validate(self) -> bool { return self.tree.validate() }
 }
 
-impl[K: BTreeKey + NoDrop, V] BTreeMap[K, V] {
+impl[K: BTreeKey + Copy, V] BTreeMap[K, V] {
     pub fn first_key(self) -> Option[K] { return self.tree.first_key() }
     pub fn last_key(self) -> Option[K] { return self.tree.last_key() }
 }
 
-impl[K: BTreeKey + NoDrop, V: NoDrop] BTreeMap[K, V] {
+impl[K: BTreeKey + Copy, V: Copy] BTreeMap[K, V] {
     pub fn first(self) -> Option[BTreeEntryView[K, V]] {
         let Some(entry) = self.tree.first() else { return None }
         return Some(self.project(entry))
@@ -1757,7 +1767,7 @@ impl[T: BTreeKey] BTreeSet[T] {
     }
 }
 
-impl[T: BTreeKey + NoDrop] BTreeSet[T] {
+impl[T: BTreeKey + Copy] BTreeSet[T] {
     pub fn first(self) -> Option[T] { return self.map.first_key() }
     pub fn last(self) -> Option[T] { return self.map.last_key() }
     pub fn min(self) -> Option[T] { return self.map.first_key() }
@@ -1902,7 +1912,7 @@ impl[A: BTreeKey, B: BTreeKey] BTreeKey for PairKey[A, B] {
 
 /// Search a String tree with borrowed UTF-8 bytes. No allocation or retention.
 /// Each of O(log n) comparisons examines at most the shared prefix plus one.
-pub fn btree_get_bytes[V](mut tree: BTreeMap[String, V], bytes: []u8) -> Option[V] {
+pub fn btree_get_bytes[V: Copy](mut tree: BTreeMap[String, V], bytes: []u8) -> Option[V] {
     let key = ByteKey { bytes: bytes }
     let mut index = tree.tree.root()
     while true {
@@ -1912,10 +1922,10 @@ pub fn btree_get_bytes[V](mut tree: BTreeMap[String, V], bytes: []u8) -> Option[
             let text = node.keys.index_get(position)
             let candidate = ByteKey { bytes: text.as_bytes() }
             let order = key.compare(candidate)
-            if order == 0 { return Some(tree.project(BTreeEntryView[
-                String,
-                SlotKey,
-            ] { key: text, value: node.values.index_get(position) }).value) }
+            if order == 0 {
+                let Some(value) = tree.storage.get(node.values.index_get(position)) else { return None }
+                return Some(value[0])
+            }
             if order < 0 { break }
             position += 1
         }

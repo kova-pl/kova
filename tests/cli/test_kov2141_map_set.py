@@ -9,8 +9,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 BIN = os.environ.get("KOVA_BIN", str(ROOT / "build/kova"))
 PRELUDE = """
-import std.collections.{HashKey, HashMap, HashSet, IndexMap, Map}
-import std.collections.btree.{BTreeKey, BTreeMap, BTreeSet}
+import std.collections.{HashKey, HashMap, HashSet, IndexMap, Map, hash_get_bytes}
+import std.collections.btree.{BTreeKey, BTreeMap, BTreeSet, btree_get_bytes}
 import std.hash.{XxHash3Builder}
 
 @unique
@@ -75,10 +75,22 @@ class MapSetCapabilities(unittest.TestCase):
     def test_by_value_projection_cannot_drop_a_live_entry(self):
         for m in MAPS:
             self.reject(f"let m = {m}[i64, Resource].new()\nlet _ = m.iter_get(0)",
-                        "E0210", "trait `NoDrop`")
+                        "E0210", "trait `Copy`")
         for s in SETS:
             self.reject(f"let s = {s}[Resource].new()\nlet _ = s.iter_get(0)",
-                        "E0210", "trait `NoDrop`")
+                        "E0210", "trait `Copy`")
+
+    def test_by_value_projection_cannot_duplicate_mutable_slice(self):
+        for m in MAPS:
+            extra = ("first()", "lower_bound(0)") if m == "BTreeMap" else ("get_index(0)",)
+            for call in ("iter_get(0)", *extra):
+                self.reject(f"let m = {m}[i64, []mut i64].new()\nlet _ = m.{call}",
+                            "E0210", "trait `Copy`")
+
+        for m, lookup in (("HashMap", "hash_get_bytes"), ("BTreeMap", "btree_get_bytes")):
+            self.reject(f'let mut m = {m}[String, []mut i64].new()\n'
+                        f'let _ = {lookup}[[]mut i64](mut m, "key".as_bytes())',
+                        "E0210", "trait `Copy`")
 
     def test_lookup_does_not_survive_mutation(self):
         constructors = [f"{m}[i64, i64].new()" for m in MAPS]
