@@ -37,7 +37,7 @@ import build_dag_json.{build_json_text}
 import kova_hir_check_closures.{FnCheckState}
 import kova_hir_check_expr.{check_expr}
 import kova_hir_model
-import kova_hir_resolve_exports.{hir_internal_module}
+import kova_hir_resolve_exports.{hir_internal_module, hir_bound_import}
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
@@ -1278,7 +1278,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let declared = if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path }
         let pname = match owner {
             Some(dep) => "ki_" + dep.instance + "." + declared,
-            None => scan_local_instance(roots, cur_path, declared),
+            None => scan_local_instance(roots, db.files.index_get(qdb_i64(fid)), declared),
         }
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
@@ -1554,6 +1554,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     dep_opt = db.pkg_by_name.get(target_pname)
                     if starts_with(target_pname, "ki_") {
                         bindings = bindings + imp + "=" + target_pname + "\n"
+                        bindings = bindings + "#import." + target_pname + "=" + imp + "\n"
                     }
                 }
             }
@@ -3822,7 +3823,17 @@ fn qbuild_package_abi(db: QueryDb, graph: QbuildGraphInfo, target: String) -> St
 fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
                         abi: String, target: String) -> Result[String, String] {
     let rec = db.pkgs.index_get(pid)
-    let pkg = rec.pkg_name
+    let source = db.files.index_get(qdb_i64(rec.file_ids.index_get(0)))
+    let hdr = scan_package_imports(source.content)
+    defer hdr.destroy()
+    let pkg = if hdr.pkg_name == "" { rec.pkg_name } else { hdr.pkg_name }
+    let mut origin = ""
+    if pkg != rec.pkg_name {
+        if !starts_with(rec.pkg_name, "ki_") || str_len(rec.pkg_name) != 68 + str_len(pkg) {
+            return Err("cannot publish package origin for " + pkg)
+        }
+        origin = str_slice(rec.pkg_name, 3, 67)
+    }
     let slots = DomainMap[u32, String].with_capacity(8)
     defer slots.destroy()
     for td in hir.types {
@@ -3849,11 +3860,15 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
     let mut dependencies = ""
     for dep in rec.dep_pkg_ids {
         let owner = db.pkgs.index_get(qdb_i64(dep))
-        let name = owner.pkg_name
-        if starts_with(name, "ki_") { return Err("cannot publish unresolved instance import " + name) }
+        let lookup = "#import." + owner.pkg_name
+        let name = if starts_with(owner.pkg_name, "ki_") {
+            hir_bound_import(source.resolved_imports, lookup)
+        } else { owner.pkg_name }
+        if name == lookup { return Err("missing import spelling for " + owner.pkg_name) }
         prefix = prefix + "import " + name + "\n"
         if dependencies != "" { dependencies = dependencies + "," }
         dependencies = dependencies + "{\"package\":" + bmeta_quote(name) +
+            ",\"key\":" + bmeta_quote(owner.pkg_name) +
             ",\"instance\":" + bmeta_quote(query_package_identity(db, owner)) + "}"
     }
     decls = prefix + str_slice(decls, str_len("package " + pkg + "\n"), str_len(decls))
@@ -3865,7 +3880,7 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         if locations != "" { locations = locations + "," }
         locations = locations + "{\"name\":" + bmeta_quote(name) + ",\"file\":" + bmeta_quote(td.origin_file) +
             ",\"line\":" + i64_text(hir_i64(td.origin_line)) + ",\"col\":" + i64_text(builtin.to[i64](td.origin_col)) + "}"
-        if hir.attributes.contains("#internal." + pkg + "." + name) { return Err("cannot publish internal type " + name) }
+        if hir.attributes.contains("#internal." + rec.pkg_name + "." + name) { return Err("cannot publish internal type " + name) }
         if td.kind == 255 {
             let original = hir.pool.canonical_type_key(td.type_id)
             decls = decls + "pub type " + name + " = " + original + "\n"
@@ -3878,7 +3893,7 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         if !f.is_pub || f.is_imported || f.is_generic || f.is_method || f.is_extern || f.is_comptime { continue }
         let name = hir.pool.sym_text(f.name_sym)
         if name == "main" || f.export_sym != HIR_NONE { continue }
-        if hir.attributes.contains("#internal." + pkg + "." + name) { decls = decls + "@internal\n" }
+        if hir.attributes.contains("#internal." + rec.pkg_name + "." + name) { decls = decls + "@internal\n" }
         let file = scan_path_basename(db.files.index_get(builtin.to[i64](f.span.file_id)).path)
         if locations != "" { locations = locations + "," }
         locations = locations + "{\"name\":" + bmeta_quote(name) + ",\"file\":" + bmeta_quote(file) +
@@ -3927,6 +3942,7 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
             ",\"effect_flags\":" + fmt_u64(f.effect_flags) + ",\"scoped_mut_cb_mask\":[" + scoped + "]}"
     }
     let summary = "{\"wire\":" + wire + ",\"package\":" + bmeta_quote(pkg) +
+        ",\"local_origin\":" + bmeta_quote(origin) +
         ",\"package_instance\":" + bmeta_quote(query_package_identity(db, rec)) +
         ",\"target\":" + bmeta_quote(target) + ",\"abi_digest\":" + bmeta_quote(abi) +
         ",\"dependencies\":[" + dependencies + "],\"definition_locations\":[" + locations + "],\"reexports\":{" + aliases +

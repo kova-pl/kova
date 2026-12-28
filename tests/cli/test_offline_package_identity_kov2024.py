@@ -393,3 +393,30 @@ def test_transitive_republication_invalidates_pin(tmp_path):
     relay.unlink()
     assert before["package_instance"] != after["package_instance"]
     assert "identity mismatch for forward" in cli(tmp_path, "check", "main.kova", ok=False)
+
+
+def test_nested_local_origin_survives_publication(tmp_path):
+    src, offline = tmp_path / "project", tmp_path / "offline"
+    (src / "nested").mkdir(parents=True)
+    offline.mkdir()
+    (src / "mod.kova").write_text('Mod { name: "project", version: "0.1.0" }\n')
+    stage(src / "nested", "origin_a")
+    (src / "relay.kova").write_text("""package relay
+import nested.identity as dep
+pub type Token = dep.Token
+pub fn answer() -> i64 { return dep.read(dep.make()) }
+""")
+    raw = cli(src, "check", "--emit-bmeta", "nested/identity.kova")
+    direct = json.loads(raw)["summary"]
+    assert direct["package"] == "identity" and len(direct["local_origin"]) == 64
+    (offline / "nested.identity.bmeta").write_text(raw)
+    raw = cli(src, "check", "--emit-bmeta", "relay.kova")
+    [pin] = json.loads(raw)["summary"]["dependencies"]
+    assert pin["package"] == "nested.identity"
+    assert pin["instance"] == direct["package_instance"]
+    assert "import nested.identity\n" in json.loads(raw)["declarations"]
+    (offline / "relay.bmeta").write_text(raw)
+    shutil.rmtree(src)
+    (offline / "main.kova").write_text(
+        "package app\nimport relay\nfn main() -> i64 { return relay.answer() - 42 }\n")
+    cli(offline, "check", "main.kova")

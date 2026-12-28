@@ -2860,6 +2860,7 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let summary = build_json_raw(raw, "summary")
     let abi = build_json_text(summary, "abi_digest")
     let instance = build_json_text(summary, "package_instance")
+    let origin = build_json_text(summary, "local_origin")
     let pkg = build_json_text(summary, "package")
     let features = build_json_raw(summary, "required_features")
     let dependencies = build_json_raw(summary, "dependencies")
@@ -2867,6 +2868,7 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     defer hdr.destroy()
     let invalid = "invalid or incompatible package metadata, rebuild " + path
     if build_json_raw(raw, "schema_version") != "1" || pkg == "" || hdr.pkg_name != pkg ||
+       (origin != "" && !scan_header_hex(origin)) ||
        dependencies == "" || build_json_text(summary, "target") == "" ||
        !scan_header_hex(abi) || !scan_header_hex(instance) ||
        build_json_text(summary, "visibility") != "public" ||
@@ -2896,6 +2898,8 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let mut file = files.index_get(qdb_i64(fid))
     file.resolved_imports = bindings
     file.published_instance = instance
+    // Installing a header in another directory must not remangle its exports.
+    file.resolved_package = if origin == "" { pkg } else { "ki_" + origin + "." + pkg }
     file.published_dependencies = dependencies
     file.content_hash = query_hash_fnv64(digest)
     files.index_set(qdb_i64(fid), file)
@@ -2945,7 +2949,8 @@ pub fn scan_validate_headers(db: QueryDb) -> Result[void, String] {
             for pin in pins {
                 let name = build_json_text(pin, "package")
                 let expected = build_json_text(pin, "instance")
-                let Some(pid) = db.pkg_by_name.get(name) else { return Err("missing metadata dependency " + name) }
+                let key = build_json_text(pin, "key")
+                let Some(pid) = db.pkg_by_name.get(key) else { return Err("missing metadata dependency " + name) }
                 if !vec_contains_u32(rec.dep_pkg_ids, pid) ||
                    query_package_identity(db, db.pkgs.index_get(qdb_i64(pid))) != expected {
                     return Err("metadata dependency identity mismatch for " + name)
@@ -3034,10 +3039,12 @@ pub fn scan_bound_import(roots: QuerySearchRoots, deps: DomainVec[LockedDependen
 
 // A local short package name under two different module directories
 // denotes two origins. Never bake the absolute checkout path into the key.
-pub fn scan_local_instance(roots: QuerySearchRoots, path: String, declared: String) -> String {
+pub fn scan_local_instance(roots: QuerySearchRoots, file: FileTextEntry, declared: String) -> String {
+    if file.published_instance != "" { return file.resolved_package }
+    let path = file.path
     let base = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
     let dir = scan_path_dirname(path)
-    if base != "" && dir != roots.entry_dir && scan_starts_with(dir, base + "/") &&
+    if base != "" && scan_starts_with(dir, base + "/") &&
        declared == scan_pkg_leaf_name(declared) && declared != path && declared != "kova_stage1" &&
        (roots.compiler_dir == "" || !scan_starts_with(path, roots.compiler_dir + "/")) {
         let rel = str_slice(dir, str_len(base) + 1, str_len(dir))
@@ -3114,7 +3121,7 @@ pub fn scan_load_package_graph_into_db(
         let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
         let pname = match owner {
             Some(dep) => "ki_" + dep.instance + "." + declared,
-            None => scan_local_instance(roots, cur_path, declared),
+            None => scan_local_instance(roots, db.files.index_get(qdb_i64(fid)), declared),
         }
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
@@ -3432,7 +3439,7 @@ pub fn scan_load_workspace_packages_into_db(
         let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
         let pname = match owner {
             Some(dep) => "ki_" + dep.instance + "." + declared,
-            None => scan_local_instance(roots, cur_path, declared),
+            None => scan_local_instance(roots, db.files.index_get(qdb_i64(fid)), declared),
         }
         if entry_set.contains(cur_path) {
             let _ = workspace_pkgs.insert(pname, true)
