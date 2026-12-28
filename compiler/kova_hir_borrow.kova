@@ -2104,6 +2104,24 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
 }
 
 
+// The declaration determines transfer even on the last use. The common
+// expression walker already handles unique, generic and once-only locals.
+// A declared move also transfers non-unique non-Copy values (e.g. String).
+fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> BorrowState {
+    let consume = call_arg_should_consume(hir, call, index, eid)
+    bs = borrow_check_expr(hir, bs, eid, consume)
+    if !consume || eid == HIR_NONE || (call.flags & HIR_EFLAG_BUILTIN) != 0 { return bs }
+    let arg = hir.exprs.index_get(hir_i64(eid))
+    if arg.kind != HIR_EXPR_LOCAL || bs.slot(arg.data0) < 0 || is_once_fn_expr(hir, eid) { return bs }
+    let loc = hir.locals.index_get(hir_i64(arg.data0))
+    if loc.is_unique || hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), loc.type_id) { return bs }
+    if bs.is_borrowed_param(arg.data0) || bs.is_borrowed_pat(arg.data0) {
+        hir.diags.error("E0713", arg.span, "cannot transfer borrowed non-Copy value `" + hir.pool.sym_text(loc.name_sym) + "`")
+    }
+    bs.set_own(arg.data0, OWN_MOVED)
+    return bs
+}
+
 const PROJ_FIELD: u8 = 1
 const PROJ_INDEX_CONST: u8 = 2
 const PROJ_INDEX_LOCAL: u8 = 3
@@ -3190,7 +3208,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
                 let is_explicit_mut = (nae.flags & HIR_EFLAG_MUT_ARG) != 0 || (k == 0 && nested_mut_self)
                 let consumes_arg = call_arg_should_consume(hir, e, k, nae_id)
                 let is_move_arg = consumes_arg && ((nae.flags & HIR_EFLAG_MOVE) != 0 ||
-                    borrow_is_move_or_unknown_copy(hir, bs, nae.type_id) || is_once_fn_expr(hir, nae_id))
+                    !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), nae.type_id) || is_once_fn_expr(hir, nae_id))
                 let is_mut_loan = (is_explicit_mut && !consumes_arg) || (!consumes_arg && call_arg_is_mut_slice(hir, e, k, nae))
                 if is_mut_loan {
                     check_place_conflict_with_shared(hir, bs, call_span, nae_id, false, skip_arg_idx, shared, shared_args, steps)
@@ -3629,7 +3647,7 @@ fn check_call_mut_slice_aliasing(hir: TypedHir, bs: BorrowState, e: HirExpr, a_s
 
 fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_start: i64, a_len: i64) -> void {
     if a_len < 2 && e.kind != HIR_EXPR_INDIRECT_CALL { return }
-    let target = bs.target
+    let caller = borrow_body_fn_id(hir, bs)
     let loaned = DomainVec[LoanedPlace].with_capacity(4)
     defer loaned.destroy()
     let loaned_args = DomainVec[i64].with_capacity(4)
@@ -3656,7 +3674,7 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
             let is_explicit_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0 || (i == 0 && mut_self)
             let consumes_arg = call_arg_should_consume(hir, e, i, ae_id)
             let is_move_arg = consumes_arg && ((ae.flags & HIR_EFLAG_MOVE) != 0 ||
-                borrow_is_move_or_unknown_copy(hir, bs, ae.type_id) || is_once_fn_expr(hir, ae_id))
+                !hir_is_proven_copy_in_fn(hir, caller, ae.type_id) || is_once_fn_expr(hir, ae_id))
             let is_mut_loan = (is_explicit_mut && !consumes_arg) || (!consumes_arg && call_arg_is_mut_slice(hir, e, i, ae))
             if is_mut_loan {
                 let step_start = steps.len()
@@ -3684,7 +3702,11 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
                         step_len: steps.len() - step_start,
                     })
                 }
-            } else if !consumes_arg && call_place_is_borrowed(hir, ae.type_id, target) {
+            } else if !consumes_arg && ae.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(ae.type_id) &&
+                // A Copy value is a snapshot even when passed indirectly by the ABI.
+                // References and views still keep the underlying storage live.
+                (hir.pool.type_row(ae.type_id).kind == HIR_TY_REF ||
+                 !hir_is_proven_copy_in_fn(hir, caller, ae.type_id)) {
                 let step_start = steps.len()
                 let root = extract_place_path(hir, ae_id, steps)
                 if root != HIR_NONE {
@@ -4044,13 +4066,15 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     }
 
     let is_unknown_copy = !loc.is_unique && borrow_is_unknown_copy(hir, bs, loc.type_id)
-    if (loc.is_unique || is_unknown_copy || is_once) && (cur == OWN_MOVED || cur == OWN_MAYBE_MOVED) {
+    if cur == OWN_MOVED || cur == OWN_MAYBE_MOVED {
         if is_once {
             hir.diags.error("E0941", span,
                 "use of already-consumed `once fn` closure `" + hir.pool.sym_text(loc.name_sym) + "`")
         } else if is_unknown_copy {
             hir.diags.error("E0208", span,
                 "use of moved generic value `" + hir.pool.sym_text(loc.name_sym) + "` (add a `Copy` bound or call `.clone()` explicitly)")
+        } else if !loc.is_unique {
+            hir.diags.error("E0208", span, "use of moved non-Copy value `" + hir.pool.sym_text(loc.name_sym) + "`")
         } else {
             hir.diags.error("E0208", span,
                 "use of moved `@unique` value `" + hir.pool.sym_text(loc.name_sym) + "`")
@@ -4706,8 +4730,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
-            let consume = call_arg_should_consume(hir, e, i, ae_id)
-            bs = borrow_check_expr(hir, bs, ae_id, consume)
+            bs = borrow_check_call_slot(hir, bs, e, i, ae_id)
             let mut mutates_arg = (i == 0 && (mut_self || builtin_mut_recv))
             if !mutates_arg && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                hir_type_contains_mut_slice(hir, e.type_id) &&
@@ -4776,8 +4799,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
-            let consume = call_arg_should_consume(hir, e, i, ae_id)
-            bs = borrow_check_expr(hir, bs, ae_id, consume)
+            bs = borrow_check_call_slot(hir, bs, e, i, ae_id)
             let mut mutates_arg = (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
                 hir_type_contains_mut_slice(hir, e.type_id) &&
                 call_arg_is_borrowable_b(hir, e, i, ae_id)
@@ -5734,6 +5756,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         } else if borrow_is_unknown_copy(hir, bs, loc.type_id) {
                             hir.diags.error("E0208", st.span,
                                 "cannot move generic value `" + hir.pool.sym_text(loc.name_sym) + "` without a `Copy` bound inside a loop (would move on next iteration)")
+                        } else {
+                            hir.diags.error("E0208", st.span, "cannot repeatedly move non-Copy value `" +
+                                hir.pool.sym_text(loc.name_sym) + "` inside a loop")
                         }
                     }
                     si += 1
