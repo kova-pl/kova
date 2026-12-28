@@ -3,7 +3,8 @@
 package kova_stage1
 
 import runtime_abi
-import kova_hir_model.{hir_mangle_fn_link}
+import kova_hir_model.{hir_mangle_fn_link, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND}
+import kova_syntax_arena.{syn_parse_u64}
 import stage1.hir_facts.fact_wire.{bmeta_opaque_call_projection}
 import build_dag_json.{build_quote, build_json_text, build_json_raw, build_json_array, build_canonical_json}
 import host_project_build.{LockedDependency, host_load_locked_dependency_instances}
@@ -2840,8 +2841,9 @@ pub const SCAN_HEADER_FEATURES: String = "[\"package_identity_v1\",\"scoped_mut_
 // Only ordinary public wrappers cross this boundary. Reconstruct a closed
 // contract rather than accepting provider-supplied authority or cost facts.
 pub fn scan_call_contract(owner: String, name: String, instance: String, link: String,
-                          arity: i64) -> String {
+                          arity: i64, may_suspend: bool) -> String {
     return "{\"instance\":" + build_quote(instance) + ",\"target\":" + build_quote(link) +
+        ",\"entry\":" + (if may_suspend { "\"resumable\"" } else { "\"direct\"" }) +
         ",\"callback\":\"unknown\",\"cleanup\":\"original_domain\",\"projection_v5\":" +
         bmeta_opaque_call_projection(owner, name, arity) + "}"
 }
@@ -2861,11 +2863,17 @@ fn scan_call_bindings(summary: String, owner: String, instance: String, abi: Str
         let params = build_json_array(args)?
         defer params.drop()
         let link = hir_mangle_fn_link(owner + "_abi_" + abi, name, false, false, false)
-        let expected = scan_call_contract(owner, name, instance, link, params.len())
+        let Some(flags) = syn_parse_u64(build_json_raw(entry, "effect_flags"), 0, 10) else {
+            return Err("missing public effects for " + name)
+        }
+        let suspends = (flags & HIR_EFF_MAY_SUSPEND) != 0
+        if suspends && (flags & HIR_EFF_NO_SUSPEND) != 0 { return Err("conflicting public effects for " + name) }
+        let expected = scan_call_contract(owner, name, instance, link, params.len(), suspends)
         let contract = build_json_raw(entry, "restricted_call")
         if contract == "" || build_canonical_json(contract)? != build_canonical_json(expected)? {
             return Err("restricted call contract mismatch for " + owner + "." + name)
         }
+        if suspends { bindings = bindings + "#suspend." + name + "=1\n" }
         bindings = bindings + "#target." + name + "=" + link + "\n"
     }
     return Ok(bindings)
