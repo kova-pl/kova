@@ -89,8 +89,11 @@ class Numeric(unittest.TestCase):
     def test_paths_conversions_and_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             rows = verify(ROOT / "tests/verify/kov2041_numeric.kova", "--emit-smt2", tmp)
-            for name in ("unreachable_rhs", "guarded", "optional", "payload", "same_width", "low_bits"):
+            for name in ("unreachable_rhs", "guarded", "optional", "payload", "same_width", "low_bits",
+                         "early", "fallback"):
                 self.assertEqual({r["status"] for r in rows if r["function"] == name}, {"proved"}, name)
+            bad, = [r for r in rows if r["function"] == "stale_payload"]
+            self.assertEqual(bad["status"], "failed")
             fp, = [r for r in rows if r["function"] == "unsupported_fp"]
             self.assertIn("unsupported", fp["detail"])
             self.assertIn(fp["status"], ("unsupported", "unknown"))
