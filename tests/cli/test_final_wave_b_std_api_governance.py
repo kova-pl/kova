@@ -158,7 +158,9 @@ class TestKov1970StdApiLintPilot(unittest.TestCase, FinalWaveBTestCase):
         self.assertEqual(payload["stale_baseline_count"], 0)
         self.assertEqual(payload["applied_fixes"], 0)
         self.assertEqual(payload["checked"], len(payload["targets"]))
-        self.assertTrue(all(target["path"].startswith(str(ROOT)) for target in payload["targets"]))
+        self.assertTrue(
+            all(Path(target["path"]).resolve().is_relative_to(ROOT.resolve()) for target in payload["targets"])
+        )
         self.assertTrue(payload["warnings"], "the std pilot must exercise at least one real lint rule")
         self.assertTrue(
             {"silent_catch_swallow", "W_TAIL_ALLOC_IN_LOOP", "unbounded_arena_literal"}
