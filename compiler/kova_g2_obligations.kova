@@ -124,69 +124,78 @@ fn fwa_g2_contains(items: DomainVec[String], value: String) -> bool {
     return false
 }
 
+fn fwa_g2_match_lease_op(source: String, pos: i64) -> String {
+    let names = DomainVec[String].with_capacity(5)
+    defer names.destroy()
+    names.push("lease_acquire")
+    names.push("lease_release")
+    names.push("lease_write")
+    names.push("lease_read")
+    names.push("@lease")
+    let mut i: i64 = 0
+    while i < names.len() {
+        let name = names.index_get(i)
+        i += 1
+        if starts_with(byte_slice(source, pos, byte_len(source)), name) {
+            return copy_string(name)
+        }
+    }
+    return ""
+}
+
 fn fwa_g2_scan_lease(source: String, obligations: DomainVec[G2Obligation]) -> void {
     let released = DomainVec[String].with_capacity(8)
     defer released.destroy()
     let writers = DomainVec[String].with_capacity(8)
     defer writers.destroy()
-    let operations = DomainVec[String].with_capacity(8)
-    defer operations.destroy()
-    operations.push("lease_acquire")
-    operations.push("lease_release")
-    operations.push("lease_read")
-    operations.push("lease_write")
-    operations.push("@lease")
-
-    let mut op_index: i64 = 0
-    while op_index < operations.len() {
-        let op = operations.index_get(op_index)
-        op_index += 1
-        let mut from: i64 = 0
-        while from < byte_len(source) {
-            let found = find_byte_offset(source, op, from)
-            let Some(pos) = found else { break }
-            from = pos + byte_len(op)
-            if pos > 0 {
-                let prev = byte_at(source, pos - 1)
-                if fwa_g2_is_ident(prev) { continue }
-            }
-            let subject = fwa_g2_read_subject(source, pos + byte_len(op))
-            let line = fwa_g2_line_of(source, pos)
-            if op == "lease_acquire" {
-                fwa_g2_push_obligation(obligations, "lease_acquire", subject, line,
-                    "proven", "lease acquired")
-                continue
-            }
-            if op == "lease_release" {
-                if !fwa_g2_contains(released, subject) { released.push(copy_string(subject)) }
-                fwa_g2_push_obligation(obligations, "lease_release", subject, line,
-                    "proven", "lease released")
-                continue
-            }
-            if op == "@lease" {
-                fwa_g2_push_obligation(obligations, "lease_decl", subject, line,
-                    "unproven", "annotation-only lease declaration")
-                continue
-            }
-            if fwa_g2_contains(released, subject) {
-                fwa_g2_push_obligation(obligations, op, subject, line,
-                    "violated", "use after lease_release")
-                continue
-            }
-            if op == "lease_write" {
-                if fwa_g2_contains(writers, subject) {
-                    fwa_g2_push_obligation(obligations, op, subject, line,
-                        "violated", "overlapping mutable leases")
-                } else {
-                    writers.push(copy_string(subject))
-                    fwa_g2_push_obligation(obligations, op, subject, line,
-                        "proven", "exclusive mutable lease")
-                }
-                continue
-            }
-            fwa_g2_push_obligation(obligations, op, subject, line,
-                "proven", "lease is live")
+    let mut pos: i64 = 0
+    while pos < byte_len(source) {
+        let op = fwa_g2_match_lease_op(source, pos)
+        if op == "" {
+            pos += 1
+            continue
         }
+        if pos > 0 && fwa_g2_is_ident(byte_at(source, pos - 1)) {
+            pos += 1
+            continue
+        }
+        let subject = fwa_g2_read_subject(source, pos + byte_len(op))
+        let line = fwa_g2_line_of(source, pos)
+        pos += byte_len(op)
+        if op == "lease_acquire" {
+            fwa_g2_push_obligation(obligations, "lease_acquire", subject, line,
+                "proven", "lease acquired")
+            continue
+        }
+        if op == "lease_release" {
+            if !fwa_g2_contains(released, subject) { released.push(copy_string(subject)) }
+            fwa_g2_push_obligation(obligations, "lease_release", subject, line,
+                "proven", "lease released")
+            continue
+        }
+        if op == "@lease" {
+            fwa_g2_push_obligation(obligations, "lease_decl", subject, line,
+                "unproven", "annotation-only lease declaration")
+            continue
+        }
+        if fwa_g2_contains(released, subject) {
+            fwa_g2_push_obligation(obligations, op, subject, line,
+                "violated", "use after lease_release")
+            continue
+        }
+        if op == "lease_write" {
+            if fwa_g2_contains(writers, subject) {
+                fwa_g2_push_obligation(obligations, op, subject, line,
+                    "violated", "overlapping mutable leases")
+            } else {
+                writers.push(copy_string(subject))
+                fwa_g2_push_obligation(obligations, op, subject, line,
+                    "proven", "exclusive mutable lease")
+            }
+            continue
+        }
+        fwa_g2_push_obligation(obligations, op, subject, line,
+            "proven", "lease is live")
     }
 }
 
