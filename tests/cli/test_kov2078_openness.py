@@ -83,6 +83,19 @@ class Openness(unittest.TestCase):
         self.cli(*args)
         self.assertIn("requires @open or @closed", self.cli(*args, strict=True, ok=False))
 
+    def start_query_daemon(self, strict=False):
+        socket = str(self.work / "query.sock")
+        self.cli("daemon", "start", "--socket", socket, strict=strict)
+        self.addCleanup(self.cli, "daemon", "stop", "--socket", socket)
+        return ("daemon", "query-check", "--socket", socket)
+
+    def test_explicit_daemon_client_mode(self):
+        self.source.write_text("package seed\npub struct New {}\n")
+        args = (*self.start_query_daemon(), "seed.kova")
+        self.cli(*args)
+        self.assertIn("requires @open or @closed", self.cli(*args, strict=True, ok=False))
+        self.cli(*args)
+
     def test_derive(self):
         self.source.write_text("package seed\n@derive(Debug)\n@open\n"
                                "pub struct Label { pub value: i64 }\n")
