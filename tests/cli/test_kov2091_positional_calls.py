@@ -85,6 +85,16 @@ fn main() -> i64 {
         self.check(prefix + "fn ok(move b: Box) { take(b.value); take(b.other) }")
         self.check(prefix + "fn bad(xs: []String) { take(xs[0]) }", "E0713")
 
+    def test_closure_modes(self):
+        for mode in ("move", "move mut"):
+            start = 'fn test() { let take = |' + mode + ' x: String| {}; let s = "abc"; '
+            self.check(start + "take(s) }")
+            self.check(start + "take(s); take(s) }", "E0208")
+            self.check(start + "let f: fn(String) -> void = take }", "E0202")
+        prefix = "fn test() { let change = |mut x: i64| { x = 2 }; let mut n: i64 = 1; "
+        self.check(prefix + "change(n) }", "E0203")
+        self.check(prefix + "change(mut n) }")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API
