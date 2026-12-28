@@ -92,6 +92,12 @@ let _ = m.insert(1, 2)
 assert(view[0] == 1)
 """, "E0712", "borrowed")
 
+    def test_inline_tree_slots_reject_move_only_keys(self):
+        for ctor, args in (("BTreeSet[Resource]", "Resource { id: 1 }"),
+                           ("BTreeMap[Resource, i64]", "Resource { id: 1 }, 2")):
+            self.reject(f"let mut t = {ctor}.new()\nlet _ = t.insert({args})",
+                        "E0713", "non-Copy")
+
     def test_set_keys_have_no_mutable_lookup(self):
         for s in SETS:
             self.reject(f"let mut s = {s}[i64].new()\nlet _ = s.get_mut(0)",
