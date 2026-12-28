@@ -114,6 +114,10 @@ class Permissions(unittest.TestCase):
         self.check("package std\nfn take[T](move t: T) {}\n"
                    "fn twice[T](move t: T) { take(t); take(t) }", "E0208")
 
+        self.check("package std\nfn take[T](move t: T) {}\n"
+                   "fn forward[T](t: T) { take(t) }", "E0713")
+        self.check("import std.collections\nfn count(xs: Vec[i64]) -> i64 { return xs.len() }")
+
     def test_indirect_move_requires_capture_authorization(self):
         self.check("""struct Item { s: String }
 fn f(move x: Item) {

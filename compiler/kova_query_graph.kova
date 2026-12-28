@@ -5,6 +5,7 @@
 package kova_stage1
 
 import runtime_abi
+import session_config.{compile_session_config_from_env}
 import abi_flags
 import kova_syntax_arena
 import kova_syntax_decl
@@ -111,7 +112,18 @@ fn qdb_dedup_deps_u32_vec(src: DomainVec[u32], self_pkg_id: u32) -> DomainVec[u3
 }
 
 
+// Only configuration or the installed distribution can establish SDK
+// authority. A project-local search fallback is not a trust anchor.
+fn qdb_std_root() -> String {
+    let cfg = compile_session_config_from_env()
+    if cfg.std_dir != "" { return host_root_path(cfg.std_dir) }
+    let root = if cfg.source_root != "" { cfg.source_root } else { host_installed_root() }
+    if root == "" { return "" }
+    return host_root_path(host_path_join(root, "std"))
+}
+
 struct QueryDbState {
+    std_root: String,
     revision: u64,
     access_clock: u64,
     stats: QueryStats,
@@ -223,6 +235,7 @@ impl QueryDb {
     pub fn with_config(cfg: QueryDbConfig) -> QueryDb {
         let st = DomainVec[QueryDbState].with_capacity(1)
         st.push(QueryDbState {
+            std_root: qdb_std_root(),
             revision: 1,
             access_clock: 1,
             stats: QueryStats.zero(),
@@ -314,6 +327,17 @@ impl QueryDb {
 
     pub fn revision(self) -> u64 {
         return self.state.index_get(0).revision
+    }
+
+    pub fn is_sdk_std(self, rec: PkgRecord) -> bool {
+        let root = self.state.index_get(0).std_root
+        if root == "" || rec.file_ids.len() == 0 { return false }
+        let prefix = root + "/"
+        for fid in rec.file_ids {
+            let path = self.files.index_get(qdb_i64(fid)).path
+            if !starts_with(host_root_path(path), prefix) { return false }
+        }
+        return true
     }
 
     pub fn config(self) -> QueryDbConfig {
@@ -1360,7 +1384,7 @@ impl QueryDb {
             }
         }
 
-        let mut hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, self.config().target)
+        let mut hir = lower_package_hir(asts, merged_deps, upstream_hirs, self.config().target, self.is_sdk_std(rec))
         let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
         defer {
             let mut odi: i64 = 0
@@ -1471,7 +1495,7 @@ impl QueryDb {
             missing_links.destroy()
             if !added_any { break }
             hir.destroy()
-            hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, self.config().target)
+            hir = lower_package_hir(asts, merged_deps, upstream_hirs, self.config().target, self.is_sdk_std(rec))
             tpl_iter += 1
         }
         return hir
@@ -1531,7 +1555,7 @@ impl QueryDb {
         }
         let empty_up = DomainVec[TypedHir].new()
         defer empty_up.destroy()
-        return Some(lower_ast_to_hir_with_templates(u_asts, u_merged, empty_up, self.config().target))
+        return Some(lower_package_hir(u_asts, u_merged, empty_up, self.config().target, self.is_sdk_std(rec)))
     }
 
     pub fn query_pkg_artifact(self, pkg_id: u32) -> Result[u64, String] {
