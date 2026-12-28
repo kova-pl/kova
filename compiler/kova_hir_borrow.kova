@@ -455,8 +455,19 @@ fn closure_blocks_suspend(hir: TypedHir, ci: HirClosureInfo) -> bool {
     return false
 }
 
+fn opaque_callable_blocks_suspend(hir: TypedHir, ty: TypeId) -> bool {
+    if ty == HIR_NONE || hir.pool.type_row(ty).kind != HIR_TY_FNPTR { return false }
+    return is_exclusive_callable(hir, ty) || (hir.module.sdk_origin == HIR_SOURCE_USER &&
+        (hir.pool.type_row(ty).tag_bits & (HIR_FN_KIND_SEND | HIR_FN_KIND_EXTERN_C)) == 0)
+}
+
 fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: ExprId, issued: i64) {
-    if hir.closures.len() == 0 || expr == HIR_NONE { return }
+    if expr == HIR_NONE { return }
+    if opaque_callable_blocks_suspend(hir, hir.exprs.index_get(hir_i64(expr)).type_id) {
+        bs.suspend_holders.push(holder)
+        bs.suspend_definitions.push(issued)
+    }
+    if hir.closures.len() == 0 { return }
     let ids = DomainVec[u32].with_capacity(2)
     defer ids.destroy()
     collect_closure_ids_for_expr_b(hir, bs, expr, ids, 0)
@@ -7949,7 +7960,8 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
                     param_locals.push(pm.local_id)
                     bs.active_locals.push(pm.local_id)
                 }
-                if !pm.is_move && hir_type_contains_mut_slice(hir, loc.type_id) {
+                if (!pm.is_move && hir_type_contains_mut_slice(hir, loc.type_id)) ||
+                   opaque_callable_blocks_suspend(hir, loc.type_id) {
                     let pblk = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(pm.local_id),
                         defines: true,

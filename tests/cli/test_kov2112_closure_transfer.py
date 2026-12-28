@@ -74,6 +74,15 @@ fn submit(m: TaskMgr, move job: send mut fn()) {
 fn main() {}
 """, "E0208")
 
+    def test_opaque_suspension(self):
+        for param in ("mut job: mut fn()", "job: fn()", "mut job: send mut fn()"):
+            with self.subTest(param=param):
+                self.reject("fn hold(" + param + ") { yield(); job() }\nfn main() {}", "E0912")
+        self.reject("""fn make() -> mut fn() { return move mut || {} }
+fn hold() { let mut job = make(); yield(); job() }
+fn main() {}
+""", "E0912")
+
     def test_original_owner_invalidated(self):
         self.reject(source("worker").replace("assert(scope.join", "f()\n    assert(scope.join"),
                     "E0208")
