@@ -475,8 +475,15 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
                 sg_put_str(buf, hir.pool.canonical_type_key(bt))?
             }
         } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 && hir_i64(e.data3) < hir.trait_methods.len() {
-            sg_put_u8(buf, 3)? // trait method call tag
             let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+            if hir.manager_candidate(tm.trait_id) {
+                // A name-only synthetic method cannot be reauthorized by mono.
+                let tr = hir.traits.index_get(hir_i64(tm.trait_id))
+                if hir.trait_origin(tm.trait_id) != "std.mem" || e.data3 < tr.method_start ||
+                   e.data3 >= tr.method_start + tr.method_len { return Err("sg: invalid manager slot") }
+                sg_put_u8(buf, 4)? // std.mem.MemManager, never an authorization decision
+                sg_put_u32(buf, e.data3 - tr.method_start)?
+            } else { sg_put_u8(buf, 3)? }
             sg_put_str(buf, hir.pool.sym_text(tm.name_sym))?
             sg_put_str(buf, hir.pool.canonical_type_key(tm.ret_type))?
             sg_put_u8(buf, if tm.is_no_suspend { 1 } else { 0 })?
@@ -952,6 +959,22 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
             if has_bt != 0 {
                 let (btk, rb3) = sg_read_str(r)?; r = rb3
                 btarg_ty = hir_resolve_type_key_str(hir, ctx, btk)
+            }
+        } else if ctag == 4 {
+            let (ordinal, ro) = sg_read_u32(r)?
+            let (name, rn) = sg_read_str(ro)?
+            let (_, rk) = sg_read_str(rn)?
+            let (_, rs) = sg_read_u8(rk)?; r = rs
+            let tid = ctx.trait_by_name.get("std.mem.MemManager") ?? HIR_NONE
+            if !hir.manager_candidate(tid) || hir.trait_origin(tid) != "std.mem" ||
+               !hir.attributes.contains("#verified.std.mem") { return Err("sg: missing manager identity") }
+            let tr = hir.traits.index_get(hir_i64(tid))
+            if ordinal >= tr.method_len { return Err("sg: invalid manager ordinal") }
+            d0 = HIR_NONE
+            d3 = tr.method_start + ordinal
+            let tm = hir.trait_methods.index_get(hir_i64(d3))
+            if tm.trait_id != tid || !tm.has_self || hir.pool.sym_text(tm.name_sym) != name {
+                return Err("sg: manager slot mismatch")
             }
         } else if ctag == 3 {
             let (mname, rm1) = sg_read_str(r)?
