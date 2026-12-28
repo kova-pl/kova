@@ -4482,6 +4482,49 @@ fn check_call_mut_slice_aliasing(hir: TypedHir, bs: BorrowState, e: HirExpr, a_s
     }
 }
 
+// A projection through a borrowed slice still depends on that view. Walking
+// only the projection spine lets owned fields and array elements snapshot.
+fn projects_through_view(hir: TypedHir, bs: BorrowState, eid: ExprId) -> bool {
+    let mut cur = eid
+    while cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        // A slice iteration binding has no explicit index in its HIR.
+        // Its recorded owner still keeps the view live through the call.
+        if e.kind == HIR_EXPR_LOCAL {
+            for holder in bs.local_loan_holders {
+                if holder == e.data0 { return true }
+            }
+            return false
+        }
+        if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR { return true }
+        if e.kind != HIR_EXPR_FIELD && e.kind != HIR_EXPR_INDEX { return false }
+        cur = e.data0
+        if cur == HIR_NONE || hir_i64(cur) >= hir.exprs.len() { return false }
+        let tid = hir.exprs.index_get(hir_i64(cur)).type_id
+        if tid == HIR_NONE { return true }
+        let kind = hir.pool.type_row(tid).kind
+        if kind == HIR_TY_REF || kind == HIR_TY_SLICE || kind == HIR_TY_SLICE_MUT { return true }
+    }
+    return false
+}
+
+// A backend may forward the address of an aggregate place for BORROW_LARGE.
+// Complete the short read at its argument position even when a later effect
+// is hidden inside a call. Blocks, branches and identity conversions can
+// all forward their input slot. Only skip known independent literals.
+fn mark_copy_snapshot(hir: TypedHir, eid: ExprId, mut arg: HirExpr, has_later: bool) -> void {
+    if arg.kind == HIR_EXPR_INT || arg.kind == HIR_EXPR_FLOAT ||
+       arg.kind == HIR_EXPR_CHAR || arg.kind == HIR_EXPR_BOOL ||
+       arg.kind == HIR_EXPR_STR || arg.kind == HIR_EXPR_ARRAY_LIT { return }
+    let kind = hir.pool.type_row(arg.type_id).kind
+    // Direct can defer even a scalar stack load until ABI packing.
+    if !has_later && kind != HIR_TY_STRUCT && kind != HIR_TY_ENUM && kind != HIR_TY_ARRAY &&
+       kind != HIR_TY_TUPLE && kind != HIR_TY_MAYBE_UNINIT && kind != HIR_TY_PARAM { return }
+    arg.flags = arg.flags | HIR_EFLAG_COPY_SNAPSHOT
+    let mut exprs = hir.exprs
+    exprs.index_set(hir_i64(eid), arg)
+}
+
 fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_start: i64, a_len: i64) -> void {
     if a_len < 2 && e.kind != HIR_EXPR_INDIRECT_CALL { return }
     let target = bs.target
@@ -4529,6 +4572,11 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
                     }
                     collect_mut_slice_places(hir, ae_id, i, loaned, loaned_args, steps, 0)
                 }
+            } else if (e.flags & HIR_EFLAG_BUILTIN) == 0 &&
+                      hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), ae.type_id) &&
+                      !is_once_fn_expr(hir, ae_id) && !type_contains_borrow(hir, ae.type_id, 0) &&
+                      !projects_through_view(hir, bs, ae_id) {
+                mark_copy_snapshot(hir, ae_id, ae, i + 1 < a_len)
             } else if is_move_arg {
                 let step_start = steps.len()
                 let root = extract_place_path(hir, ae_id, steps)

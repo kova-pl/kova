@@ -1701,8 +1701,18 @@ set_tests_properties(kova_kov2062_comparison_run PROPERTIES
     ENVIRONMENT "${_keel_library_conformance_env}"
     TIMEOUT 300)
 
+add_test(NAME kova_kov2144_copy_cost_cli
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/kov2144_copy_cost.py" "${_keel_public_exe}")
+set_tests_properties(kova_kov2144_copy_cost_cli PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov2144_copy_cost_cli
+        kova_kov2144_copy_cost_o0
+        kova_kov2144_copy_cost_o2
         kova_kov2062_comparison_check
         kova_kov2062_comparison_run
         kova_comparison_query_evidence

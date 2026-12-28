@@ -555,6 +555,17 @@ set_tests_properties(kova_kov2062_comparison_check PROPERTIES
     ENVIRONMENT "${_keel_library_conformance_env}"
     TIMEOUT 300)
 
+foreach(_opt IN ITEMS 0 2)
+    add_test(NAME kova_kov2144_copy_cost_o${_opt}
+        COMMAND "${_keel_public_exe}" run --backend=llvm --opt=${_opt}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2144_copy_cost.kova")
+    set_tests_properties(kova_kov2144_copy_cost_o${_opt} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+        PASS_REGULAR_EXPRESSION "snapshot=41 before=42 after=99"
+        TIMEOUT 180)
+endforeach()
+
 # Resolve rt.obs imports from the source tree in out-of-tree builds.
 set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
