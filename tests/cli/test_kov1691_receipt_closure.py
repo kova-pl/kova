@@ -142,6 +142,17 @@ class TestConsumerMatrix(ClosureCase):
         r = p.replay()
         self.assertFalse(any("receipt_digest" in s for s in r["stale_reasons"]))
 
+    def test_upstream_type_error_refuses_reuse(self):
+        src = API.replace("package api", "package api\nimport predicates.{LIMIT}").replace(
+            "x >= 0", "x >= LIMIT")
+        dep = "package predicates\npub const LIMIT: i64 = 0\n"
+        p = self.project(src, **{"predicates.kova": dep})
+        p.baseline()
+        p.write("predicates.kova", dep + "fn broken() -> bool { return 42 }\n")
+        r = p.verify("--check-receipt", "proof.json", code=2)
+        self.assertFalse(r["receipt_fresh"])
+        self.assertIn("cannot compile proof dependencies", r["error"])
+
     def test_missing_dependency(self):
         p = self.project(API.replace("package api", "package api\nimport predicates.{LIMIT}")
                          .replace("x >= 0", "x >= LIMIT"),
