@@ -2,7 +2,6 @@
 //! for `kova_hir`. Specializes generic functions & generic struct/impl methods into
 //! concrete package-mangled `HirFunc` + `HirBody` entries while resolving bounded
 //! trait method calls (`T: Step` -> `Op0N0.step`) to direct `DefId`s.
-// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import runtime_abi
@@ -2090,6 +2089,31 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 let ocap = hir.captures.index_get(hir_i64(orig_cl.capture_start) + cki)
                 let cty = mono_subst_type(hir, mctx, ocap.type_id)
                 let clid = mono_remap_local(mctx, ocap.local_id)
+                let storage = mono_subst_type(hir, mctx, ocap.env_type_id)
+                let place_start = hir_u32(hir.capture_places.len())
+                for pi in 0..hir_i64(ocap.place_len) {
+                    let mut place = hir.capture_places.index_get(hir_i64(ocap.place_start) + pi)
+                    place.local_id = mono_remap_local(mctx, place.local_id)
+                    place.type_id = mono_subst_type(hir, mctx, place.type_id)
+                    let moves_linear = (place.uses & HIR_CAPTURE_USE_DEFERRED_LINEAR) != 0 &&
+                        (hir.pool.is_unique(place.type_id) || hir_is_once_fn_type(hir, place.type_id))
+                    let moves_arg = (place.uses & HIR_CAPTURE_USE_DEFERRED_CONSUME) != 0 &&
+                        place.type_id != HIR_TID_STRING && hir_copy_capability(hir, place.type_id) == HIR_COPY_PROVEN_NON_COPY
+                    if !ocap.by_move && (moves_linear || moves_arg) {
+                        reject_borrowed_consumption(hir, ocap.name_sym, place.span)
+                    }
+                    let start = hir_u32(hir.capture_steps.len())
+                    for si in 0..hir_i64(place.step_len) {
+                        let mut step = hir.capture_steps.index_get(hir_i64(place.step_start) + si)
+                        if step.kind == PROJ_INDEX_LOCAL { step.sym_or_local = mono_remap_local(mctx, step.sym_or_local) }
+                        // Expression identities are body-local. Keep constant bounds and
+                        // treat dynamic bounds as unknown instead of cloning side effects.
+                        if step.kind == PROJ_INDEX_DYNAMIC || step.kind == PROJ_SUBSLICE { step.sym_or_local = HIR_NONE }
+                        hir.capture_steps.push(step)
+                    }
+                    place.step_start = start
+                    hir.capture_places.push(place)
+                }
                 hir.captures.push(HirCapture {
                     local_id: clid,
                     name_sym: ocap.name_sym,
@@ -2098,10 +2122,16 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     by_mut: ocap.by_mut,
                     is_unique: hir.pool.is_unique(cty),
                     is_consumed: ocap.is_consumed,
+                    mode: ocap.mode,
+                    copy_capability: hir_copy_capability(hir, cty),
+                    env_type_id: storage,
+                    place_start: place_start,
+                    place_len: ocap.place_len,
+                    span: ocap.span,
                 })
                 hir.fields.push(HirFieldDef {
                     name_sym: ocap.name_sym,
-                    type_id: cty,
+                    type_id: storage,
                     is_pub: false,
                     align: 8,
                     cbpir_flags: 0,

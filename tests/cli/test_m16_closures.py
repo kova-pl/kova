@@ -90,7 +90,7 @@ fn apply_twice(mut cb: mut fn(i64) -> i64, x: i64) -> i64 {
 fn add_one(x: i64) -> i64 { return x + 1 }
 fn main() {
     let mut count: i64 = 0
-    let mut bump: mut fn(i64) -> i64 = |delta: i64| -> i64 {
+    let mut bump: mut fn(i64) -> i64 = mut |delta: i64| -> i64 {
         count += delta
         return count
     }
@@ -114,19 +114,19 @@ fn main() {
 
 @pytest.mark.parametrize("snippet, code", [
     ("""let mut count: i64 = 0
-    let imm: mut fn() -> i64 = || -> i64 { count += 1; return count }
+    let imm: mut fn() -> i64 = mut || -> i64 { count += 1; return count }
     let _ = imm()""", "E0203"),
     ("""let mut count: i64 = 0
-    let mut bump: mut fn() -> i64 = || -> i64 { count += 1; return count }
+    let mut bump: mut fn() -> i64 = mut || -> i64 { count += 1; return count }
     let alias = bump""", "E0713"),
     ("""let mut count: i64 = 0
-    let mut bump: mut fn() -> i64 = || -> i64 { count += 1; return count }
+    let mut bump: mut fn() -> i64 = mut || -> i64 { count += 1; return count }
     let shared: fn() -> i64 = move bump""", "E0202"),
     ("""let mut count: i64 = 0
-    let mut cb: mut fn(fn()) = |trigger: fn()| { count += 1; trigger() }
+    let mut cb: mut fn(fn()) = mut |trigger: fn()| { count += 1; trigger() }
     cb(|| { let _ = cb })""", "E0943"),
     ("""let mut count: i64 = 0
-    let mut bump: mut fn() -> i64 = || -> i64 { count += 1; return count }
+    let mut bump: mut fn() -> i64 = mut || -> i64 { count += 1; return count }
     both(mut bump, mut bump)""", "E0909"),
 ])
 def test_m14_3_mut_exclusive_static_rejections(kova, snippet, code):
@@ -159,7 +159,7 @@ fn main() {
     let raw = unsafe { malloc(builtin.size_of[Host]()) }
     defer unsafe { free(raw) }
     let p = unsafe { ptr.from_addr[*mut Host](builtin.lossy_to[usize](raw)) }
-    let mut f: mut fn(*mut Host) = |q: *mut Host| {
+    let mut f: mut fn(*mut Host) = move mut |q: *mut Host| {
         count += 1
         unsafe {
             let d = (*q).depth

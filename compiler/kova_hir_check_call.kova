@@ -1441,7 +1441,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         }
                     }
                     if is_mut_arg || (p_idx < hir_i64(tm.param_len) &&
-                        implicit_mut_aggregate(hir, ae, hir_i64(tm.param_start) + p_idx)) {
+                        implicit_mut_aggregate(hir, cur_st, ae, hir_i64(tm.param_start) + p_idx)) {
                         if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
                             hir.diags.error("E0988", node.span,
                                 "ghost block cannot pass non-ghost runtime state as `mut`")
@@ -1735,7 +1735,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 prim_ret = hir.pool.intern_slice(rrow.first, false)
                 prim_is_borrow_loan = true
             } else if str_eq(mname, "as_mut_slice") && a_len == 0 {
-                if !receiver_expr_is_mutable(hir, recv_e) {
+                if !receiver_expr_is_mutable(hir, cur_st, recv_e) {
                     hir.diags.error("E0203", node.span,
                         "method `as_mut_slice` requires a mutable receiver; help: add 'mut' to binding")
                 }
@@ -1955,16 +1955,21 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                st.unsafe_ffi_level != st.closure_level {
                 hir.diags.error("E0224", node.span, "calling a foreign function pointer requires unsafe")
             }
+            // Capture if invoking outer closure inside inner closure
+            if entry.closure_level < st.closure_level {
+                st.record_capture(hir, entry)
+            }
+
             let is_exclusive_mut = (lrow.tag_bits & HIR_FN_KIND_MUT_FN) != 0
             if loc.closure_id != HIR_NONE {
                 let ci = hir.closures.index_get(hir_i64(loc.closure_id))
                 if ci.invoke_mode == HIR_INVOKE_EXCLUSIVE {
-                    if !loc.is_mut {
+                    if !loc.is_mut && !owned_mut_slot(st, entry.local_id) {
                         hir.diags.error("E0203", node.span,
                             "invoking exclusive `mut` closure `" + direct_name + "` requires a `mut` binding; help: add 'mut' to binding")
                     }
                 }
-            } else if is_exclusive_mut && !loc.is_mut {
+            } else if is_exclusive_mut && !loc.is_mut && !owned_mut_slot(st, entry.local_id) {
                 hir.diags.error("E0203", node.span,
                     "invoking exclusive `mut fn` `" + direct_name + "` requires a `mut` binding; help: add 'mut' to binding")
             }
@@ -1974,13 +1979,6 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if is_excl && st.is_mut_callback_active(entry.local_id) {
                 hir.diags.error("E0943", node.span,
                     "reentrant invocation of exclusive `mut` closure `" + direct_name + "` while it is already active")
-            }
-
-            // Capture if invoking outer closure inside inner closure
-            if entry.closure_level < st.closure_level {
-                let is_once_loc = (lrow.tag_bits & HIR_FN_KIND_ONCE_FN) != 0 ||
-                    (loc.closure_id != HIR_NONE && hir.closures.index_get(hir_i64(loc.closure_id)).invoke_mode == HIR_INVOKE_ONCE)
-                st.record_capture(hir, entry, is_excl, is_once_loc)
             }
 
             // C2 suspension check when invoking callback local
@@ -2137,7 +2135,7 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
             let mut es = hir.exprs
             es.index_set(hir_i64(ae), ex)
-            if param_is_scoped_mut && !receiver_expr_is_mutable(hir, ae) {
+            if param_is_scoped_mut && !receiver_expr_is_mutable(hir, st, ae) {
                 hir.diags.error("E0203", span,
                     "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label +
                     " requires a mutable place; help: add 'mut' to binding")
@@ -2195,7 +2193,7 @@ fn mark_mut_argument(hir: TypedHir, eid: ExprId, is_explicit: bool) {
     es.index_set(hir_i64(eid), ex)
 }
 
-fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId, param_index: i64) -> bool {
+fn implicit_mut_aggregate(hir: TypedHir, st: FnCheckState, eid: ExprId, param_index: i64) -> bool {
     let pm = hir.params.index_get(param_index)
     if !pm.is_mut || pm.is_move || pm.is_self || eid == HIR_NONE { return false }
     let ex = hir.exprs.index_get(hir_i64(eid))
@@ -2205,10 +2203,10 @@ fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId, param_index: i64) -> bool 
     let place = ex.kind == HIR_EXPR_LOCAL || ex.kind == HIR_EXPR_FIELD ||
         ex.kind == HIR_EXPR_GLOBAL || ex.kind == HIR_EXPR_INDEX ||
         (ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR)
-    return place && receiver_expr_is_mutable(hir, eid)
+    return place && receiver_expr_is_mutable(hir, st, eid)
 }
 
-fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
+fn receiver_expr_is_mutable(hir: TypedHir, st: FnCheckState, eid: ExprId) -> bool {
     if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return true }
     let ex = hir.exprs.index_get(hir_i64(eid))
     let trow = hir.pool.type_row(ex.type_id)
@@ -2220,14 +2218,14 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
 
     if ex.kind == HIR_EXPR_LOCAL {
         if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.locals.len() { return true }
-        return hir.locals.index_get(hir_i64(ex.data0)).is_mut
+        return hir.locals.index_get(hir_i64(ex.data0)).is_mut || owned_mut_slot(st, ex.data0)
     }
     if ex.kind == HIR_EXPR_GLOBAL {
         if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.globals.len() { return true }
         return !hir.globals.index_get(hir_i64(ex.data0)).is_const
     }
     if ex.kind == HIR_EXPR_FIELD {
-        return receiver_expr_is_mutable(hir, ex.data0)
+        return receiver_expr_is_mutable(hir, st, ex.data0)
     }
     if ex.kind == HIR_EXPR_INDEX {
         if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
@@ -2243,7 +2241,7 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
                 return false
             }
         }
-        return receiver_expr_is_mutable(hir, base_id)
+        return receiver_expr_is_mutable(hir, st, base_id)
     }
     if ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR {
         let inner_id = ex.data1
@@ -2254,7 +2252,7 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
             return inner_row.tag_bits == HIR_REF_MUT || inner_row.tag_bits == HIR_REF_SCOPED_MUT
         }
         if inner_row.kind == HIR_TY_PTR { return false }
-        return receiver_expr_is_mutable(hir, inner_id)
+        return receiver_expr_is_mutable(hir, st, inner_id)
     }
     return true
 }
@@ -3627,7 +3625,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             hir.diags.error("E0988", node.span,
                 "ghost block cannot call mutating method `" + mname + "` on non-ghost runtime state")
         }
-        if !receiver_expr_is_mutable(hir, recv_e) {
+        if !receiver_expr_is_mutable(hir, cur_st, recv_e) {
             hir.diags.error("E0203", node.span,
                 "method `" + mname + "` requires a mutable receiver; help: add 'mut' to binding")
         }
@@ -3692,7 +3690,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             hir_check_scoped_fn_escape(hir, ae, node.span, "passed to `extern \"C\"` method `" + mname + "`")
         }
         if is_mut_arg || (!mf.is_extern && has_fixed_sig && p_idx < total_params &&
-            implicit_mut_aggregate(hir, ae, hir_i64(mf.param_start) + p_idx)) {
+            implicit_mut_aggregate(hir, cur_st, ae, hir_i64(mf.param_start) + p_idx)) {
             if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
                 hir.diags.error("E0988", node.span,
                     "ghost block cannot pass non-ghost runtime state as `mut`")
@@ -3881,7 +3879,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             had_arg_error = true
         }
         if is_mut_arg || (!f.is_extern && has_fixed_sig && ai < expected_arity &&
-            implicit_mut_aggregate(hir, ae, hir_i64(f.param_start) + ai)) {
+            implicit_mut_aggregate(hir, cur_st, ae, hir_i64(f.param_start) + ai)) {
             if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
                 hir.diags.error("E0988", node.span,
                     "ghost block cannot pass non-ghost runtime state as `mut`")

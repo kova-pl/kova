@@ -225,7 +225,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                 "fn red_f(a: @no_suspend fn() -> i64, _b: @no_suspend fn() -> i64) -> @no_suspend fn() -> i64 { return a }\n"
                 "\n"
                 "pub fn q1_par_escaping_identity(x: i64, y: i64) -> @no_suspend fn() -> i64 {\n"
-                "    return par.map_reduce[@no_suspend fn() -> i64](5, 0, 1, map_i, red_f, || x + y)\n"
+                "    return par.map_reduce[@no_suspend fn() -> i64](5, 0, 1, map_i, red_f, move || x + y)\n"
                 "}\n"
                 + CLOBBER_HELPER +
                 "\n"
@@ -272,7 +272,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                     "package cap_probe\nimport std.par\n"
                     "fn bad() -> i64 {\n"
                     "    let mut x: i64 = 0\n"
-                    "    let (a, _b) = par.join[i64, i64](|| { x = x + 1; return x }, || 1)\n"
+                    "    let (a, _b) = par.join[i64, i64](mut || { x = x + 1; return x }, || 1)\n"
                     "    return a\n"
                     "}\n",
                     {"E0202"},
@@ -282,7 +282,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                     "package cap_probe\nimport ord_par\n"
                     "fn bad() -> i64 {\n"
                     "    let mut x: i64 = 0\n"
-                    "    let (a, _b) = ord_par.join_scoped[i64, i64](|| { x = x + 1; return x }, || 1)\n"
+                    "    let (a, _b) = ord_par.join_scoped[i64, i64](mut || { x = x + 1; return x }, || 1)\n"
                     "    return a\n"
                     "}\n",
                     {"E0202"},
@@ -292,7 +292,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                     "package cap_probe\nimport ord_par\n"
                     "fn bad() -> i64 {\n"
                     "    let mut x: i64 = 0\n"
-                    "    let (a, _b) = ord_par.join[i64, i64](|| { x = x + 1; return x }, || 1)\n"
+                    "    let (a, _b) = ord_par.join[i64, i64](mut || { x = x + 1; return x }, || 1)\n"
                     "    return a\n"
                     "}\n",
                     {"E0729"},
@@ -468,7 +468,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                 "fn red_f(a: @no_suspend fn() -> i64, _b: @no_suspend fn() -> i64) -> @no_suspend fn() -> i64 { return a }\n"
                 "\n"
                 "pub fn q2_ord_escaping_identity(x: i64, y: i64) -> @no_suspend fn() -> i64 {\n"
-                "    return ord_par.map_reduce_scoped[@no_suspend fn() -> i64](5, 0, 1, map_i, red_f, || x + y)\n"
+                "    return ord_par.map_reduce_scoped[@no_suspend fn() -> i64](5, 0, 1, map_i, red_f, move || x + y)\n"
                 "}\n"
                 + CLOBBER_HELPER +
                 "\n"
@@ -536,7 +536,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                 "fn red_f(a: @no_alloc @no_suspend fn() -> i64, _b: @no_alloc @no_suspend fn() -> i64) -> @no_alloc @no_suspend fn() -> i64 { return a }\n"
                 "@no_alloc\n"
                 "fn bad(x: i64) -> @no_alloc @no_suspend fn() -> i64 {\n"
-                "    return ord_par.map_reduce_no_alloc[@no_alloc @no_suspend fn() -> i64](5, 0, 1, map_i, red_f, || x + 1)\n"
+                "    return ord_par.map_reduce_no_alloc[@no_alloc @no_suspend fn() -> i64](5, 0, 1, map_i, red_f, move || x + 1)\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -684,11 +684,11 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                 "import std_par\n"
                 "\n"
                 "pub fn q3_make_spoof_cb(x: i64, y: i64) -> @no_alloc @no_suspend fn() -> i64 {\n"
-                "    return spoof_par.fork(|| x + y, || 0)\n"
+                "    return spoof_par.fork(move || x + y, || 0)\n"
                 "}\n"
                 "\n"
                 "pub fn q3_make_mangle_spoof_cb(x: i64, y: i64) -> @no_alloc @no_suspend fn() -> i64 {\n"
-                "    return std_par.fork(|| x + y, || 0)\n"
+                "    return std_par.fork(move || x + y, || 0)\n"
                 "}\n"
                 + CLOBBER_HELPER +
                 "\n"
@@ -767,7 +767,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                 "fn run_scoped(cb: scoped @no_alloc @no_suspend fn() -> i64) -> i64 { return cb() }\n"
                 "@no_alloc\n"
                 "fn bad(x: i64) -> @no_alloc @no_suspend fn() -> i64 {\n"
-                "    let f = || x + 1\n"
+                "    let f = move || x + 1\n"
                 "    let _ = run_scoped(f)\n"
                 "    return f\n"
                 "}\n",
@@ -781,7 +781,7 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                 "@no_suspend\n"
                 "fn run_scoped(cb: scoped @no_suspend fn() -> i64) -> i64 { return cb() }\n"
                 "fn make_mixed(x: i64, y: i64) -> @no_suspend fn() -> i64 {\n"
-                "    let f = || x + y\n"
+                "    let f = move || x + y\n"
                 "    assert_eq(run_scoped(f), x + y)\n"
                 "    return f\n"
                 "}\n"
