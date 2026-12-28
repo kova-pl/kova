@@ -67,14 +67,16 @@ pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStre
             callable = hir.exprs.index_get(hir_i64(e.data0)).type_id
             if !hir.pool.is_callable(callable) { continue }
         } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
-            if hir_i64(e.data0) >= hir.trait_methods.len() { continue }
-            let tm = hir.trait_methods.index_get(hir_i64(e.data0))
-            let binding = hir.trait_binding(e.data0, HIR_NONE)
+            if hir_i64(e.data3) >= hir.trait_methods.len() { continue }
+            let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+            let binding = hir.trait_binding(e.data3, HIR_NONE)
             first = hir_i64(binding.remaining_start)
             skip = if tm.has_self { 1 } else { 0 }
             if hir_i64(e.data2) != hir_i64(binding.remaining_len) + skip { continue }
             callee = hir.pool.sym_text(tm.name_sym)
-            origin = call_origin(db, tm.span)
+            if hir_i64(tm.trait_id) < hir.traits.len() && !hir.traits.index_get(hir_i64(tm.trait_id)).is_imported {
+                origin = call_origin(db, tm.span)
+            }
         } else {
             if hir_i64(e.data0) >= hir.funcs.len() { continue }
             let f = hir.funcs.index_get(hir_i64(e.data0))
@@ -94,6 +96,18 @@ pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStre
             first = hir_i64(binding.remaining_start)
             if f.param_len != e.data2 { continue }
         }
+        // A lifetime diagnostic can cover an entire function. Do not
+        // attribute that conflict to an individual argument without evidence.
+        let mut conflict = ""
+        for d in hir.diags.items {
+            if d.code == "E0712" && d.span.file_id == e.span.file_id &&
+               d.span.tok_start <= e.span.tok_start && d.span.tok_end >= e.span.tok_end {
+                let scope = if d.span.tok_start == e.span.tok_start && d.span.tok_end == e.span.tok_end {
+                    "call"
+                } else { "enclosing scope" }
+                conflict = "E0712 in " + scope + " at " + call_origin(db, d.span) + ": " + d.msg
+            }
+        }
         for i in skip..hir_i64(e.data2) {
             let id = hir.extra_u32.index_get(hir_i64(e.data1) + i)
             if hir_i64(id) >= hir.exprs.len() { continue }
@@ -103,7 +117,7 @@ pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStre
             if len == 0 || place <= call || place + len > call + width { continue }
             let mut start = place
             let prev = hir_i64(arg.span.tok_start) - 1
-            if prev >= 0 && prev < stream.len() && stream.texts.index_get(prev) == "mut" {
+            if prev >= 0 && prev < stream.len() && (stream.texts.index_get(prev) == "mut" || stream.texts.index_get(prev) == "move") {
                 start = stream.offsets.index_get(prev)
             }
             let slot = i - skip
@@ -142,7 +156,10 @@ pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStre
                 callee: callee, origin: origin, name: name, ty: ty, mode: mode,
                 snapshot: if writes { "none" } else { "argument evaluation " + site },
                 writeback: if writes { "caller place " + site } else { "none" },
-                usable: usable, witness: if view { "view " + site + " depends on backing storage" }
+                usable: if conflict != "" { "unknown" } else { usable },
+                witness: if conflict != "" && (view || writes || consumes) { conflict }
+                    else if view { "view " + site + " depends on backing storage until mutation or move" }
+                    else if usable == "no" { "transfer at " + site + " may invalidate dependent views" }
                     else if writes { "mutation at " + site + " may invalidate dependent views" }
                     else { "unknown" },
             })
@@ -154,7 +171,12 @@ pub fn call_slot_text(s: CallSlot) -> String {
     return s.callee + " #" + fmt_i64(s.slot) + " [" + fmt_i64(s.start) + "," + fmt_i64(s.end) +
         ") " + s.name + " " + s.mode + " " + s.ty + " @ " + s.origin +
         " snapshot=" + s.snapshot + " writeback=" + s.writeback + " usable_after=" + s.usable +
-        " view_witness=" + s.witness
+        " view_witness=" + s.witness + call_copy_advice(s)
+}
+
+pub fn call_copy_advice(s: CallSlot) -> String {
+    if s.usable != "no" { return "" }
+    return " If a special copy is required, use an explicit named function."
 }
 
 // Language facts above are independent of these deliberately conservative hints.
@@ -171,13 +193,13 @@ fn call_pair_risk(a: CallSlot, b: CallSlot, source: String) -> String {
        a.name == "unknown" || b.name == "unknown" { return "" }
     if a.ty == "bool" { return "consecutive boolean flags" }
     if a.mode != "value" || b.mode != "value" { return "" }
+    if byte_len(a.name) < 2 || byte_len(b.name) < 2 { return "" }
     let left = byte_slice(source, a.start, a.end)
     let right = byte_slice(source, b.start, b.end)
     if left == b.name && right == a.name { return "possible swapped roles" }
     let x = call_dimension(a.name)
     let y = call_dimension(b.name)
     if x != "" && y != "" && x != y { return "different units or dimensions" }
-    if byte_len(a.name) < 2 || byte_len(b.name) < 2 { return "" }
     if byte_slice(a.name, 0, 2) == byte_slice(b.name, 0, 2) { return "similar parameter names" }
     if left != a.name || right != b.name { return "same type with distinct roles" }
     return ""
@@ -199,5 +221,5 @@ pub fn call_risk(slots: DomainVec[CallSlot], i: i64, source: String) -> String {
 
 pub fn call_advice(risk: String) -> String {
     if risk == "" { return "" }
-    return " heuristic: " + risk + ". Verify argument order and units. For special copies use an explicit named function."
+    return " heuristic: " + risk + ". Verify argument order and units."
 }
