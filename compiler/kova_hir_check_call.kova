@@ -3549,17 +3549,21 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
     hir.diags.error("E0223", span, detail)
 }
 
-// Run after derive expansion. Imported impls have already been checked in
-// their defining package. A consumer importing std.mem gains no impl rights.
+// Run after derive expansion. Revalidate imported impls against their own
+// defining origin, never against the consumer's access to the trait.
 pub fn check_manager_providers(hir: TypedHir, verified_source: bool) -> void {
     for im in hir.impls {
-        if im.is_imported { continue }
         let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
         if !manager_trait(hir, tid) { continue }
         let owner = hir.pool.type_row(im.target_type_id)
         let tr = hir.traits.index_get(hir_i64(tid))
+        let origin = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { hir.module.pkg_name }
+        let verified = if im.is_imported {
+            tr.is_imported && (hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? "") == origin &&
+                hir.attributes.contains("#verified." + origin)
+        } else { verified_source && !tr.is_imported }
         manager_require(hir, im.span, MANAGER_PROVIDER, ManagerEvidence {
-            defining_package: hir.module.pkg_name, verified: verified_source && !tr.is_imported,
+            defining_package: origin, verified: verified,
             owner_package: hir.pool.sym_text(owner.pkg_sym), owner: hir.pool.sym_text(owner.name_sym),
             entry: MANAGER_PROVIDER,
         })
