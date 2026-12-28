@@ -136,10 +136,19 @@ class Numeric(unittest.TestCase):
                          "wrap_add", "wrap_sub", "wrap_mul", "contract_none", "contract_safe"):
                 self.assertEqual({r["status"] for r in rows if r["function"] == name}, {"proved"}, name)
             bad, = [r for r in rows if r["function"] == "stale_payload"]
-            self.assertEqual(bad["status"], "failed")
+            self.assertEqual((bad["goal"], bad["status"]), ("ensures_1", "failed"))
+            self.assertEqual({b["name"]: int(b["value"]) for b in bad["counterexample"]},
+                             {"x": 256, "result": 7})
+            for fn in ("successor", "checked_cast", "div_trap", "after_trap"):
+                self.assertIn(("ensures_1", "proved"),
+                              [(r["goal"], r["status"]) for r in rows if r["function"] == fn])
+            guarded_wd = [r["status"] for r in rows if r["function"] == "contract_guarded"
+                          and r["goal"] == "wd_narrow"]
+            self.assertEqual(guarded_wd, ["proved", "proved"])
             for fn, failure in (("successor", "overflow_add"), ("checked_cast", "narrow"),
                                 ("div_trap", "div_by_zero"), ("after_trap", "narrow"),
                                 ("guarded_narrow", None), ("live_narrow", "narrow"),
+                                ("nested_safe", None), ("contract_guarded", None),
                                 ("and_safe", None), ("or_safe", None),
                                 ("and_bad", "narrow"), ("or_bad", "narrow"),
                                 ("contract_bad", "wd_narrow")):
