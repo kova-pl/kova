@@ -45,8 +45,9 @@ class Openness(unittest.TestCase):
                 self.assertIn("requires @open or @closed", err)
 
     def test_invalid_annotations(self):
-        for decl in ("@open @open struct S {}", "@closed @closed enum E { A }",
-                     "@open @closed enum E { A }", "@open(1) struct S {}",
+        for decl in ("@open struct Internal {}", "@closed enum Local { A }",
+                     "@open @open pub struct S {}", "@closed @closed pub enum E { A }",
+                     "@open @closed pub enum E { A }", "@open(1) struct S {}",
                      "@closed() struct S {}", "@open fn f() {}", "@closed type T = i64",
                      "struct S { @open x: i64 }", "enum E { @closed A }",
                      "@closed const X: i64 = 1", "@open trait T {}",
