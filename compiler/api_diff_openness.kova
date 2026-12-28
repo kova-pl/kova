@@ -1,0 +1,317 @@
+//! Public-type openness is annotation driven so the 0.5.0 seed grammar stays
+//! untouched: `@open` permits additive evolution; absence of `@open` is sealed.
+//! This module owns the inspect-public-api projection, the compatibility gate
+//! used by `kova api-diff`, and the openness component of the ABI hash.
+package kova_stage1
+
+import std.json.{JsonBuilder, JsonCursor}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.text.{domain_split}
+import std.text.{contains, starts_with, str_slice}
+
+pub struct ApiTypeRow {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub openness: String,
+    pub members: DomainVec[String],
+}
+
+pub struct ApiDiffFinding {
+    pub code: String,
+    pub type_name: String,
+    pub member: String,
+    pub message: String,
+}
+
+pub struct ApiDiffReport {
+    pub compatible: bool,
+    pub findings: DomainVec[ApiDiffFinding],
+    pub old_types: i64,
+    pub new_types: i64,
+}
+
+fn api_text_contains(source: String, needle: String) -> bool {
+    if starts_with(source, needle) { return true }
+    return contains(source, " " + needle) || contains(source, "\n" + needle) ||
+        contains(source, "(" + needle) || contains(source, "\t" + needle)
+}
+
+fn api_source_annotation(row_json: String, source: String) -> String {
+    let offset = api_row_i64_field(row_json, "offset")
+    let mut before = source
+    if offset >= 0 && offset < str_len(source) {
+        before = str_slice(source, 0, offset)
+    }
+    let mut tail = before
+    if str_len(before) > 240 { tail = str_slice(before, str_len(before) - 240, str_len(before)) }
+    if api_text_contains(tail, "@open") { return "open" }
+    return "sealed"
+}
+
+fn api_row_i64_field(row_json: String, name: String) -> i64 {
+    let raw = api_row_raw_field(row_json, name)
+    if raw == "" { return -1 }
+    let cursor = JsonCursor.create(raw)
+    return cursor.read_i64() catch { -1 }
+}
+
+fn api_row_raw_field(row_json: String, name: String) -> String {
+    let cursor = JsonCursor.create(row_json)
+    let start = cursor.expect_object_start() catch { return "" }
+    let _start = start
+    let mut found = ""
+    let mut running = 0
+    while running >= 0 {
+        let key = cursor.next_object_field() catch { return found }
+        let Some(key_text) = key else { return found }
+        if key_text == name {
+            let value_start = cursor.position()
+            cursor.skip_value() catch { return found }
+            let value_end = cursor.position()
+            found = str_slice(row_json, value_start, value_end)
+            return found
+        }
+        cursor.skip_value() catch { return found }
+    }
+    return found
+}
+
+fn api_row_string_field(row_json: String, name: String) -> String {
+    let raw = api_row_raw_field(row_json, name)
+    if raw == "" { return "" }
+    let cursor = JsonCursor.create(raw)
+    return cursor.read_string() catch { "" }
+}
+
+fn api_row_kind_members(row_json: String, kind: String, source: String) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    let owner = api_row_string_field(row_json, "owner")
+    let name = api_row_string_field(row_json, "name")
+    let qualified = api_row_string_field(row_json, "qualified_name")
+    let file = api_row_string_field(row_json, "file")
+    let mut probe = owner
+    if probe == "" { probe = name }
+    if probe == "" { probe = qualified }
+    let rows = api_top_level_array(source, "symbols")
+    defer rows.drop()
+    for row in rows {
+        if api_row_string_field(row, "kind") != kind { continue }
+        let row_owner = api_row_string_field(row, "owner")
+        if row_owner != probe && row_owner != qualified { continue }
+        if file != "" && api_row_string_field(row, "file") != file { continue }
+        let row_name = api_row_string_field(row, "name")
+        if row_name != "" { out.push(row_name) }
+    }
+    return out
+}
+
+fn api_top_level_array(json: String, name: String) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    let cursor = JsonCursor.create(json)
+    cursor.expect_object_start() catch { return out }
+    while true {
+        let key = cursor.next_object_field() catch { return out }
+        let Some(key_text) = key else { return out }
+        if key_text != name {
+            cursor.skip_value() catch { return out }
+            continue
+        }
+        let start = cursor.position()
+        cursor.skip_value() catch { return out }
+        let end = cursor.position()
+        let array_text = str_slice(json, start, end)
+        let inner = JsonCursor.create(array_text)
+        inner.expect_array_start() catch { return out }
+        while true {
+            let has = inner.has_array_item() catch { return out }
+            if !has { break }
+            let item_start = inner.position()
+            inner.skip_value() catch { return out }
+            let item_end = inner.position()
+            out.push(str_slice(array_text, item_start, item_end))
+        }
+        return out
+    }
+    return out
+}
+
+fn api_parse_type_row(row_json: String, source: String) -> Option[ApiTypeRow] {
+    let kind = api_row_string_field(row_json, "kind")
+    if kind != "struct" && kind != "enum" { return None }
+    let name = api_row_string_field(row_json, "name")
+    if name == "" { return None }
+    let mut qualified = api_row_string_field(row_json, "qualified_name")
+    if qualified == "" { qualified = name }
+    let members = if kind == "struct" {
+        api_row_kind_members(row_json, "field", source)
+    } else {
+        api_row_kind_members(row_json, "variant", source)
+    }
+    return Some(ApiTypeRow {
+        name: name,
+        qualified_name: qualified,
+        kind: kind,
+        openness: api_source_annotation(row_json, source),
+        members: members,
+    })
+}
+
+pub fn api_parse_type_rows(snapshot_json: String, source: String) -> DomainVec[ApiTypeRow] {
+    let out = DomainVec[ApiTypeRow].new()
+    let rows = api_top_level_array(snapshot_json, "symbols")
+    defer rows.drop()
+    for row in rows {
+        if let Some(parsed) = api_parse_type_row(row, source) { out.push(parsed) }
+    }
+    return out
+}
+
+fn api_member_index(members: DomainVec[String], member: String) -> i64 {
+    let mut i = 0
+    while i < members.len() {
+        if members.index_get(i) == member { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn api_find_type(types: DomainVec[ApiTypeRow], qualified: String, name: String) -> i64 {
+    let mut i = 0
+    while i < types.len() {
+        let row = types.index_get(i)
+        if row.qualified_name == qualified || row.name == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+pub fn api_diff_rows(old_types: DomainVec[ApiTypeRow], new_types: DomainVec[ApiTypeRow]) -> ApiDiffReport {
+    let findings = DomainVec[ApiDiffFinding].new()
+    let mut i = 0
+    while i < old_types.len() {
+        let old = old_types.index_get(i)
+        let index = api_find_type(new_types, old.qualified_name, old.name)
+        if index < 0 {
+            findings.push(ApiDiffFinding {
+                code: "E2084",
+                type_name: old.qualified_name,
+                member: "",
+                message: "public type removed",
+            })
+            i += 1
+            continue
+        }
+        let new = new_types.index_get(index)
+        if old.openness == "open" && new.openness == "sealed" {
+            findings.push(ApiDiffFinding {
+                code: "E2084",
+                type_name: old.qualified_name,
+                member: "",
+                message: "public openness narrowed from open to sealed",
+            })
+        }
+        if old.kind != new.kind {
+            findings.push(ApiDiffFinding {
+                code: "E2084",
+                type_name: old.qualified_name,
+                member: "",
+                message: "public type kind changed",
+            })
+        }
+        let mut m = 0
+        while m < old.members.len() {
+            if api_member_index(new.members, old.members.index_get(m)) < 0 {
+                findings.push(ApiDiffFinding {
+                    code: "E2084",
+                    type_name: old.qualified_name,
+                    member: old.members.index_get(m),
+                    message: "public " + old.kind + " member removed",
+                })
+            }
+            m += 1
+        }
+        if new.openness == "sealed" {
+            let mut added = 0
+            while added < new.members.len() {
+                if api_member_index(old.members, new.members.index_get(added)) < 0 {
+                    findings.push(ApiDiffFinding {
+                        code: "E2084",
+                        type_name: old.qualified_name,
+                        member: new.members.index_get(added),
+                        message: "sealed public " + new.kind + " gained a member",
+                    })
+                }
+                added += 1
+            }
+        }
+        i += 1
+    }
+    return ApiDiffReport {
+        compatible: findings.len() == 0,
+        findings: findings,
+        old_types: old_types.len(),
+        new_types: new_types.len(),
+    }
+}
+
+pub fn api_diff_render_json(
+    old_types: DomainVec[ApiTypeRow], new_types: DomainVec[ApiTypeRow], report: ApiDiffReport,
+) -> String {
+    let mut json = JsonBuilder.create()
+    json.begin_object()
+    json.field_i64("schema_version", 1)
+    json.field_str("command", "api-diff")
+    json.field_bool("compatible", report.compatible)
+    json.field_i64("old_public_types", report.old_types)
+    json.field_i64("new_public_types", report.new_types)
+    json.begin_field_array("findings")
+    for finding in report.findings {
+        json.begin_object()
+        json.field_str("code", finding.code)
+        json.field_str("type", finding.type_name)
+        json.field_str("member", finding.member)
+        json.field_str("message", finding.message)
+        json.end_object()
+    }
+    json.end_array()
+    json.begin_field_array("old_types")
+    for row in old_types {
+        json.begin_object()
+        json.field_str("qualified_name", row.qualified_name)
+        json.field_str("kind", row.kind)
+        json.field_str("openness", row.openness)
+        json.begin_field_array("members")
+        for key in row.members { json.elem_str(key) }
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+    json.begin_field_array("new_types")
+    for row in new_types {
+        json.begin_object()
+        json.field_str("qualified_name", row.qualified_name)
+        json.field_str("kind", row.kind)
+        json.field_str("openness", row.openness)
+        json.begin_field_array("members")
+        for key in row.members { json.elem_str(key) }
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+pub fn api_openness_abi_component(types: DomainVec[ApiTypeRow]) -> String {
+    let mut component = ""
+    let mut i = 0
+    while i < types.len() {
+        let row = types.index_get(i)
+        if row.kind == "struct" || row.kind == "enum" {
+            component = component + row.qualified_name + ":" + row.openness + ";"
+        }
+        i += 1
+    }
+    return component
+}
