@@ -133,6 +133,7 @@ pub struct H2cCtx {
     pub expr_in_template: DomainVec[bool],
     pub closure_in_template: DomainVec[bool],
     pub lifted_in_template: DomainVec[bool],
+    pub drop_fn_cache: DomainMap[i64, u32],
     pub sl_thunk_cache: DomainMap[i64, u32],
     pub sl_vinit_cache: DomainMap[i64, u32],
     pub ptr_mut_void_tid: u32,
@@ -154,7 +155,9 @@ pub struct PodBuilder {
     pub blocks: DomainVec[CbpirBlock],
     pub spans: DomainVec[CbpirSpan],
     pub scopes: DomainVec[CbpirScope],
+    pub capture_addr: DomainMap[i64, u32],
     pub local_syms: DomainMap[i64, u32],
+    pub slice_ptr_locals: DomainVec[u32],
     pub builder_places: DomainMap[i64, u32],
     pub old_syms: DomainMap[i64, u32],
     pub drop_flag_syms: DomainMap[i64, u32],
@@ -181,7 +184,9 @@ impl PodBuilder {
             blocks: DomainVec[CbpirBlock].with_capacity(16),
             spans: DomainVec[CbpirSpan].with_capacity(32),
             scopes: scopes,
+            capture_addr: DomainMap[i64, u32].new(),
             local_syms: DomainMap[i64, u32].with_capacity(32),
+            slice_ptr_locals: DomainVec[u32].with_capacity(0),
             builder_places: DomainMap[i64, u32].with_capacity(0),
             old_syms: DomainMap[i64, u32].with_capacity(4),
             drop_flag_syms: DomainMap[i64, u32].with_capacity(8),
@@ -202,7 +207,9 @@ impl PodBuilder {
         self.blocks.drop()
         self.spans.drop()
         self.scopes.drop()
+        self.capture_addr.drop()
         self.local_syms.drop()
+        self.slice_ptr_locals.drop()
         self.builder_places.drop()
         self.old_syms.drop()
         self.drop_flag_syms.drop()
@@ -280,7 +287,7 @@ impl PodBuilder {
         if let Some(hook) = self.lower_expr_hook {
             return hook(ctx, self, expr_id)
         }
-        let vid = self.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, AstSpan { tok_start: 0, tok_end: 0, file_id: 0 })
+        let vid = self.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
         return Ok((vid, self))
     }
 }
@@ -785,7 +792,9 @@ fn h2c_compute_live_non_ghost_types(ctx: H2cCtx, live_order: DomainVec[u32]) -> 
         h2c_mark_live_ty(hir, mut live, type_q, live_order, cl.env_struct_type_id)
         h2c_mark_live_ty(hir, mut live, type_q, live_order, cl.closure_type_id)
         for k in 0..hir_i64(cl.capture_len) {
-            h2c_mark_live_ty(hir, mut live, type_q, live_order, hir.captures.index_get(hir_i64(cl.capture_start) + k).type_id)
+            let cap = hir.captures.index_get(hir_i64(cl.capture_start) + k)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, cap.type_id)
+            h2c_mark_live_ty(hir, mut live, type_q, live_order, cap.env_type_id)
         }
     }
     if ctx.emit_contract_checks {
@@ -1960,7 +1969,7 @@ pub fn h2c_get_or_emit_sl_sync_thunk(mut ctx: H2cCtx, sync_cb_fid: u32, is_vtabl
     let _ = ctx.sl_thunk_cache.insert(key, thunk_fid)
 
     // Emit zero-allocation 5-instruction `$sl_sync_thunk` pod: call sync_fn, store *out, return NULL.
-    let zero_span = AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }
+    let zero_span = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
     let pb = PodBuilder.create(thunk_fid)
     let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
     let stmt_insts = DomainVec[u32].with_capacity(h2c_i64(orig.params_len) + 8)

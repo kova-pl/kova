@@ -404,7 +404,7 @@ class TestKovaVerifyV2(unittest.TestCase):
                 "package g17\n"
                 "pub fn f(x: i64) -> i64 {\n"
                 "    let mut r = x\n"
-                "    let mut c = || -> void { r = 99 }\n"
+                "    let mut c = mut || -> void { r = 99 }\n"
                 "    ghost { c() }\n"
                 "    return r\n"
                 "}\n",

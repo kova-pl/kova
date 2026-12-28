@@ -1,0 +1,277 @@
+// KOV-1907 protocol trace judge.
+// Independently evaluates the same business traces with plain-Kova predicates:
+// out-of-order ACKs, duplicate ACKs/callbacks, cancellation-vs-rollback, and
+// late commit-ACK after waiter cancellation. Duplicate ACKs never count as a
+// second payout; multiple real commits are counted separately.
+//
+// Test-only fixture. No std, compiler, runtime, or C++ edits.
+
+package kov1907_protocol_trace_judge
+
+enum Op { Attempt, Ack, Commit, Cleanup }
+enum Operation { Save, Charge, Callback }
+enum Outcome { Started, CancelObserved }
+enum Verdict { Pass, DuplicateCommit, DuplicateAck, OutOfOrder, LateCommitAfterCancel, Indeterminate, Unknown, CancellationException }
+
+struct Event {
+    id: String,
+    op: Op,
+    seq: i64,
+    operation: Operation,
+    outcome: Outcome,
+    cause: String,
+    commit_id: String,
+    rolls_back: bool,
+}
+
+struct Counts {
+    attempt: i64,
+    ack: i64,
+    commit: i64,
+    cleanup: i64,
+}
+
+fn event(id: String, op: Op, seq: i64, operation: Operation, cause: String, commit_id: String) -> Event {
+    return Event {
+        id: id, op: op, seq: seq, operation: operation, outcome: Outcome.Started,
+        cause: cause, commit_id: commit_id, rolls_back: false,
+    }
+}
+
+fn cancel_event(id: String, seq: i64, operation: Operation, cause: String) -> Event {
+    return Event {
+        id: id, op: Op.Attempt, seq: seq, operation: operation, outcome: Outcome.CancelObserved,
+        cause: cause, commit_id: "", rolls_back: false,
+    }
+}
+
+fn index_of(events: []Event, id: String) -> i64 {
+    let mut i: i64 = 0
+    while i < events.len() {
+        if events[i].id == id { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn reaches(events: []Event, start: String, target: String) -> bool {
+    if start == "" || target == "" { return false }
+    let mut cursor = start
+    let mut guard: i64 = 0
+    while guard < 32 {
+        let idx = index_of(events, cursor)
+        if idx < 0 { return false }
+        if cursor == target { return true }
+        cursor = events[idx].cause
+        if cursor == "" { return false }
+        guard += 1
+    }
+    return false
+}
+
+fn count_op(events: []Event, op: Op) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < events.len() {
+        if events[i].op == op { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+fn count_commits(events: []Event, operation: Operation) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < events.len() {
+        if events[i].op == Op.Commit && events[i].operation == operation { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+fn sequence_valid(events: []Event) -> bool {
+    let mut i: i64 = 1
+    while i < events.len() {
+        if events[i - 1].seq >= events[i].seq { return false }
+        i += 1
+    }
+    return true
+}
+
+fn missing_causal_link(events: []Event) -> bool {
+    let mut i: i64 = 0
+    while i < events.len() {
+        let cause = events[i].cause
+        if i == 0 {
+            if cause != "" { return true }
+        } else if cause == "" || index_of(events, cause) < 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn future_cause_ack(events: []Event) -> bool {
+    let mut i: i64 = 0
+    while i < events.len() {
+        if events[i].op == Op.Ack {
+            let cause_idx = index_of(events, events[i].cause)
+            if cause_idx > i { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn commit_ack_after_cancel(events: []Event) -> bool {
+    let mut c: i64 = 0
+    while c < events.len() {
+        if events[c].op == Op.Attempt && events[c].outcome == Outcome.CancelObserved {
+            let mut i: i64 = c + 1
+            while i < events.len() {
+                if events[i].op == Op.Commit || events[i].op == Op.Ack {
+                    if reaches(events, events[i].id, events[c].id) { return true }
+                }
+                i += 1
+            }
+        }
+        c += 1
+    }
+    return false
+}
+
+fn duplicate_ack(events: []Event) -> bool {
+    let mut i: i64 = 0
+    while i < events.len() {
+        if events[i].op == Op.Ack {
+            let mut j: i64 = i + 1
+            while j < events.len() {
+                if events[j].op == Op.Ack
+                    && events[i].operation == events[j].operation
+                    && events[i].commit_id == events[j].commit_id {
+                    return true
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn save_before_charge(events: []Event) -> bool {
+    let save = index_of(events, "commit-save-1")
+    let charge = index_of(events, "commit-charge-1")
+    if save < 0 || charge < 0 { return false }
+    if events[save].seq >= events[charge].seq { return false }
+    return reaches(events, events[charge].id, events[save].id)
+}
+
+fn callback_once(events: []Event) -> bool {
+    let callback_commits = count_commits(events, Operation.Callback)
+    let callback_acks = count_op(events, Op.Ack)
+    return callback_commits == 1 && callback_acks <= 2
+}
+
+fn verdict(events: []Event) -> Verdict {
+    if !sequence_valid(events) { return Verdict.OutOfOrder }
+    if missing_causal_link(events) { return Verdict.Indeterminate }
+    if future_cause_ack(events) { return Verdict.OutOfOrder }
+    if commit_ack_after_cancel(events) { return Verdict.LateCommitAfterCancel }
+    if !save_before_charge(events) {
+        if count_commits(events, Operation.Save) > 0 && count_commits(events, Operation.Charge) > 0 {
+            return Verdict.OutOfOrder
+        }
+    }
+    let callback_commits = count_commits(events, Operation.Callback)
+    if callback_commits > 1 { return Verdict.DuplicateCommit }
+    if duplicate_ack(events) { return Verdict.DuplicateAck }
+    return Verdict.Pass
+}
+
+fn verdict_name(v: Verdict) -> String {
+    return match v {
+        Verdict.Pass => "Pass",
+        Verdict.DuplicateCommit => "DuplicateCommit",
+        Verdict.DuplicateAck => "DuplicateAck",
+        Verdict.OutOfOrder => "OutOfOrder",
+        Verdict.LateCommitAfterCancel => "LateCommitAfterCancel",
+        Verdict.Indeterminate => "Indeterminate",
+        Verdict.Unknown => "Unknown",
+        Verdict.CancellationException => "CancellationException",
+    }
+}
+
+fn counts(events: []Event) -> Counts {
+    return Counts {
+        attempt: count_op(events, Op.Attempt),
+        ack: count_op(events, Op.Ack),
+        commit: count_op(events, Op.Commit),
+        cleanup: count_op(events, Op.Cleanup),
+    }
+}
+
+// Traces mirror the JSON fixture; the host test compares both judges.
+fn case_single_attempt() -> []Event {
+    return [
+        event("attempt-1", Op.Attempt, 1, Operation.Charge, "", ""),
+        event("commit-save-1", Op.Commit, 2, Operation.Save, "attempt-1", ""),
+        event("ack-save-1", Op.Ack, 3, Operation.Save, "commit-save-1", "commit-save-1"),
+        event("commit-charge-1", Op.Commit, 4, Operation.Charge, "ack-save-1", ""),
+        event("ack-charge-1", Op.Ack, 5, Operation.Charge, "commit-charge-1", "commit-charge-1"),
+        event("commit-callback-1", Op.Commit, 6, Operation.Callback, "ack-charge-1", ""),
+        event("ack-callback-1", Op.Ack, 7, Operation.Callback, "commit-callback-1", "commit-callback-1"),
+        event("cleanup-1", Op.Cleanup, 8, Operation.Charge, "ack-callback-1", ""),
+    ]
+}
+
+fn case_duplicate_ack() -> []Event {
+    return [
+        event("attempt-1", Op.Attempt, 1, Operation.Charge, "", ""),
+        event("commit-save-1", Op.Commit, 2, Operation.Save, "attempt-1", ""),
+        event("ack-save-1", Op.Ack, 3, Operation.Save, "commit-save-1", "commit-save-1"),
+        event("commit-charge-1", Op.Commit, 4, Operation.Charge, "ack-save-1", ""),
+        event("ack-charge-1", Op.Ack, 5, Operation.Charge, "commit-charge-1", "commit-charge-1"),
+        event("ack-charge-1-retry-delivery", Op.Ack, 6, Operation.Charge, "ack-charge-1", "commit-charge-1"),
+        event("commit-callback-1", Op.Commit, 7, Operation.Callback, "ack-charge-1-retry-delivery", ""),
+        event("ack-callback-1", Op.Ack, 8, Operation.Callback, "commit-callback-1", "commit-callback-1"),
+    ]
+}
+
+fn case_late_ack() -> []Event {
+    return [
+        event("attempt-1", Op.Attempt, 1, Operation.Charge, "", ""),
+        cancel_event("attempt-1-cancel", 2, Operation.Charge, "attempt-1"),
+        event("commit-save-1", Op.Commit, 3, Operation.Save, "attempt-1-cancel", ""),
+        event("ack-save-1", Op.Ack, 4, Operation.Save, "commit-save-1", "commit-save-1"),
+        event("commit-charge-1", Op.Commit, 5, Operation.Charge, "ack-save-1", ""),
+        event("ack-charge-1", Op.Ack, 6, Operation.Charge, "commit-charge-1", "commit-charge-1"),
+    ]
+}
+
+fn case_out_of_order() -> []Event {
+    return [
+        event("attempt-1", Op.Attempt, 1, Operation.Charge, "", ""),
+        event("commit-save-1", Op.Commit, 2, Operation.Save, "attempt-1", ""),
+        event("ack-save-1", Op.Ack, 3, Operation.Save, "commit-save-1", "commit-save-1"),
+        event("ack-charge-1", Op.Ack, 4, Operation.Charge, "commit-charge-1", "commit-charge-1"),
+        event("commit-charge-1", Op.Commit, 5, Operation.Charge, "ack-save-1", ""),
+        event("commit-callback-1", Op.Commit, 6, Operation.Callback, "ack-charge-1", ""),
+        event("ack-callback-1", Op.Ack, 7, Operation.Callback, "commit-callback-1", "commit-callback-1"),
+    ]
+}
+
+fn emit_case(id: String, events: []Event) {
+    let v = verdict(events)
+    let c = counts(events)
+    print(f"{{\"id\":\"{id}\",\"verdict\":\"{verdict_name(v)}\",\"attempt\":{c.attempt},\"ack\":{c.ack},\"commit\":{c.commit},\"cleanup\":{c.cleanup}}}\n")
+}
+
+fn main() -> i64 {
+    emit_case("single_attempt_committed", case_single_attempt())
+    emit_case("duplicate_ack_single_commit", case_duplicate_ack())
+    emit_case("late_commit_ack_after_cancel", case_late_ack())
+    emit_case("out_of_order_ack_before_commit", case_out_of_order())
+    return 0
+}
