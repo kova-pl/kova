@@ -1,0 +1,93 @@
+"""Offline snapshot invariants independent of a compiler or host SDK."""
+import copy
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from dep_upgrade_report import compare
+
+
+def snapshot():
+    pins, reviews = [], {}
+    for name, deps, chain, callers in [
+        ("adapter", {}, ["wrapper", "adapter"], ["app.run", "wrapper.read"]),
+        ("wrapper", {"adapter": "1.0.0"}, ["wrapper"], ["app.run"]),
+    ]:
+        pin = {"name": name, "vers": "1.0.0", "deps": deps, "capabilities": [],
+               "url": "git+file:///" + name, "rev": "a" * 40, "hash": "blake3-" + "b" * 64}
+        pins.append(pin)
+        symbol = name + ".read"
+        reviews[name] = {
+            "pin": copy.deepcopy(pin), "offline_cache_hit": True, "frozen_provenance": "verified",
+            "capabilities_declared": True, "targets": ["linux-x86_64"],
+            "apis": [{"api": symbol, "package_path": chain, "callers": callers,
+                      "manual": {}, "paths": []}],
+            "surface": {"schema": "kova.substitutability.snapshot.v1",
+                        "declarations": [{"symbol": symbol, "kind": "fn", "signature": "fn read() -> i64"}]},
+        }
+    return {"lock": {"lock_version": 1, "packages": pins}, "reviews": reviews}
+
+
+class ReportTests(unittest.TestCase):
+    def test_first_is_by_dependency_depth_and_excludes_existing_edges(self):
+        old = snapshot()
+        old["lock"]["packages"][1]["links_native"] = "existing"
+        new = copy.deepcopy(old)
+        new["lock"]["packages"].reverse()
+        new["lock"]["packages"][1]["links_native"] = "sqlite3"
+        new["reviews"]["wrapper"]["apis"][0]["manual"]["layout"] = "check alignment"
+        result = compare(old, new)
+        self.assertEqual(result["first_introduced"]["package"], "wrapper")
+        self.assertEqual(result["first_by_kind"]["native"]["package"], "adapter")
+        self.assertEqual(result["packages"][0]["behavioral_guarantees"]["declarations"][0]["classification"],
+                         "compatible")
+        reverse = compare(new, old)
+        self.assertIsNone(reverse["first_introduced"])
+        self.assertEqual(reverse["packages"][0]["trust_delta"]["removed"][0]["detail"], "sqlite3")
+
+    def test_hit_does_not_imply_frozen_or_authorized(self):
+        old, new = snapshot(), snapshot()
+        pin = new["lock"]["packages"][0]
+        for key in ("capabilities", "rev", "hash", "url"):
+            del pin[key]
+        review = new["reviews"]["adapter"]
+        del review["targets"]
+        review["update_authorized"] = None
+        row = compare(old, new)["packages"][0]
+        self.assertEqual(row["target_support"], "unknown")
+        source = row["source_verification"]["new"]
+        self.assertIs(source["offline_cache_hit"], True)
+        for key in ("capabilities", "revision", "digest", "url", "frozen_provenance", "update_authorized"):
+            self.assertEqual(source[key], "unknown")
+        self.assertEqual(row["source_verification"]["old"]["capabilities"], [])
+        self.assertTrue(row["behavioral_guarantees"]["ok"])
+
+    def test_changed_pin_invalidates_receipt_and_missing_review_is_unknown(self):
+        old, new = snapshot(), snapshot()
+        new["lock"]["packages"][0]["rev"] = "c" * 40
+        new["reviews"]["adapter"]["update_authorized"] = False
+        del new["reviews"]["wrapper"]
+        result = compare(old, new)
+        adapter, wrapper = result["packages"]
+        source = adapter["source_verification"]["new"]
+        self.assertEqual(source["frozen_provenance"], "unknown")
+        self.assertIs(source["update_authorized"], False)
+        self.assertEqual(result["first_introduced"], "unknown")
+        self.assertEqual(wrapper["trust_delta"], "unknown")
+        self.assertEqual(wrapper["behavioral_guarantees"], "unknown")
+
+    def test_refuse_ambiguous_identity_and_disconnected_path(self):
+        old, new = snapshot(), snapshot()
+        declarations = new["reviews"]["adapter"]["surface"]["declarations"]
+        declarations.append(declarations[0])
+        with self.assertRaisesRegex(ValueError, "ambiguous declaration"):
+            compare(old, new)
+        declarations.pop()
+        new["lock"]["packages"][1]["deps"].clear()
+        with self.assertRaisesRegex(ValueError, "invalid dependency path"):
+            compare(old, new)
+
+
+if __name__ == "__main__":
+    unittest.main()

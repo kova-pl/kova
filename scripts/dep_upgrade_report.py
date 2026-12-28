@@ -34,23 +34,31 @@ def source(pin, review):
     url = pin.get("url") or UNKNOWN
     rev = pin.get("rev") or UNKNOWN
     digest = pin.get("hash") or UNKNOWN
-    frozen = review.get("frozen_provenance", UNKNOWN)
+    frozen = review.get("frozen_provenance") or UNKNOWN
     # Cached bytes and a lock digest alone do not attest the source or grant updates.
     if not url.startswith("git+") or UNKNOWN in (rev, digest) or review.get("pin") != pin:
         frozen = UNKNOWN
+
+    def flag(key):
+        value = review.get(key)
+        return value if isinstance(value, bool) else UNKNOWN
+
+    # build_fetch serializes an omitted capability list as [] too.
     caps = pin.get("capabilities")
+    known = isinstance(caps, list) and (caps or review.get("capabilities_declared") is True)
     return {"url": url, "revision": rev, "digest": digest,
-            "capabilities": sorted(caps) if isinstance(caps, list) else UNKNOWN,
-            "offline_cache_hit": review.get("offline_cache_hit", UNKNOWN),
+            "locked_capabilities": caps if isinstance(caps, list) else UNKNOWN,
+            "capabilities": sorted(caps) if known else UNKNOWN,
+            "offline_cache_hit": flag("offline_cache_hit"),
             "frozen_provenance": frozen,
-            "update_authorized": review.get("update_authorized", UNKNOWN)}
+            "update_authorized": flag("update_authorized")}
 
 
 def boundaries(name, packages, review):
     """Join reviewed caller prefixes to KOV-1905 paths. Ignore line-number churn."""
     if name not in packages:
         return {}
-    if not review.get("apis") or "links_native" not in review:
+    if not review.get("apis"):
         return None
     result = {}
     for api in review["apis"]:
@@ -69,8 +77,8 @@ def boundaries(name, packages, review):
                    "call_path": prefix + via, "detail": detail}
             result[json.dumps(row, sort_keys=True)] = row
 
-        if review["links_native"]:
-            add("native", [api["api"]], review["links_native"])
+        if packages[name].get("links_native"):
+            add("native", [api["api"]], packages[name]["links_native"])
         for key, premise in api["manual"].items():
             add("manual", [api["api"]], {key: premise})
         for path in api["paths"]:
@@ -121,6 +129,7 @@ def compare(old, new):
         rows.append({
             "defining_package": name, "old_version": a and a["vers"], "new_version": b and b["vers"],
             "source_verification": {"old": source(a, left), "new": source(b, right)},
+            "links_native": {"old": a and a.get("links_native"), "new": b and b.get("links_native")},
             "behavioral_guarantees": behavior(name, left.get("surface"), right.get("surface")),
             "target_support": target_delta(left.get("targets"), right.get("targets")),
             "trust_delta": delta,
@@ -128,11 +137,15 @@ def compare(old, new):
                          for side, review in (("old", left), ("new", right))},
         })
     # First observed frontier, independent of lock order or package spelling.
-    first = min(introduced, key=lambda r: (len(r["package_path"]), len(r["call_path"]),
-                                          r["call_path"], r["kind"]), default=None)
+    introduced.sort(key=lambda r: (len(r["package_path"]), len(r["call_path"]),
+                                   r["call_path"], r["kind"]))
+    first = introduced[0] if introduced else None
+    by_kind = {}
+    for boundary in introduced:
+        by_kind.setdefault(boundary["kind"], boundary)
     return {"schema": "kova.dep-upgrade.v1", "packages": rows,
             "first_introduced": first if first or not incomplete else UNKNOWN,
-            "missing_reviews": incomplete}
+            "first_by_kind": by_kind, "missing_reviews": incomplete}
 
 
 def main():

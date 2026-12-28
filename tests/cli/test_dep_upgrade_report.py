@@ -103,11 +103,11 @@ class OfflineUpgrade(unittest.TestCase):
         inventory = json.loads((ROOT / "toolchain-sdk.lock.json").read_text())["targets"]
         self.assertTrue(all(inventory[t]["sha256"] for t in support))
         reviews = {
-            "bridge": {"links_native": None, "apis": [
+            "bridge": {"apis": [
                 {"api": "bridge.read", "package_path": ["bridge"], "callers": ["main.main"],
                  "manual": {}, "paths": []}]},
             "leaf": {"pin": copy.deepcopy(leaf), "offline_cache_hit": cached.is_file(),
-                     "frozen_provenance": "verified", "links_native": native,
+                     "frozen_provenance": "verified",
                      "targets": support, "surface": surface, "apis": [api]},
         }
         return {"lock": pins, "reviews": reviews}, app, cached
@@ -145,6 +145,8 @@ class OfflineUpgrade(unittest.TestCase):
         self.assertEqual((decl["key"], decl["classification"]), ("leaf.val|kind=fn", "breaking"))
         self.assertIn("no_alloc", str(decl["changes"]))
         provenance = leaf["source_verification"]["new"]
+        self.assertEqual(provenance["locked_capabilities"], [])
+        self.assertEqual(provenance["capabilities"], "unknown")
         self.assertIs(provenance["offline_cache_hit"], True)
         self.assertEqual(provenance["frozen_provenance"], "verified")
         self.assertEqual(provenance["update_authorized"], "unknown")
