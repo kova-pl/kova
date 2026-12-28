@@ -25,6 +25,8 @@ fn probe() -> i64 {
 }
 """
 DENIED = {
+    "builtin_bitcast": "fn raw(p: *mut u8) -> *mut MaybeUninit[u8] { return builtin.bitcast[*mut MaybeUninit[u8]](p) }",
+    "method_bitcast": "fn raw(p: *mut u8) -> *mut MaybeUninit[u8] { return p.bitcast[*mut MaybeUninit[u8]]() }",
     "builtin": "fn raw[T]() -> T { return unsafe { builtin.uninit[T]() } }",
     "assume": "fn raw(x: MaybeUninit[i64]) -> i64 { return unsafe(mem) { x.assume_init() } }",
     "write": "fn raw(mut x: MaybeUninit[i64]) -> void { unsafe { let _ = x.write(1) } }",
