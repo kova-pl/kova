@@ -38,6 +38,10 @@ trait MemManager { pub fn reset(self) -> void }
 fn consume(m: dyn storage.MemManager) -> void {}
 fn bind(m: dyn MemManager) -> void { consume(m) }
 """),
+    "generic_consumer": ("", MEM + """import generic_relay.{clean}
+trait Other { pub fn reset(self) -> void }
+fn instantiate(m: PoolMgr) -> void { clean(m) }
+"""),
     "alias": ("E0223", """import std.mem as storage
 type Alias = storage.PoolMgr
 fn release(m: Alias) -> void { m.destroy() }
@@ -98,6 +102,10 @@ def main():
         directory = Path(temp)
         (directory / "relay.kova").write_text(
             "package relay\nimport std.mem.{PoolMgr}\npub type Handle = PoolMgr\n", encoding="utf-8")
+        (directory / "generic_relay.kova").write_text(
+            "package generic_relay\nimport std.mem.{MemManager}\n"
+            "pub fn clean[T: MemManager](m: T) -> void { unsafe { m.reset() } }\n",
+            encoding="utf-8")
         for name, (expected, source) in CASES.items():
             actual = check(compiler, directory, name, source)
             assert actual == (int(bool(expected)), [expected] if expected else []), (name, actual)
