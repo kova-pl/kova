@@ -175,6 +175,30 @@ fn main() {{
                     case = source.replace("v.to_owned()", loan)
                     self.compile_case(case.replace("let keep = s.bytes()", "let keep = s.bytes()[0..2]"), "E0712")
 
+    def test_temporary_and_loop_storage(self):
+        source = """
+import std.collections.{Vec}
+fn make(i: i64) -> String { return if i == 0 { "a" } else { "b" } }
+fn main() {
+    let mut out = Vec[TextView].new()
+    let outer = make(0)
+    for i in 0..2 {
+        let inner = make(i)
+        if let Ok(v) = outer.slice(0..1) { out.push(v) }
+    }
+}
+"""
+        self.compile_case(source)
+        for expr in ("make(i)", "inner"):
+            self.compile_case(source.replace("outer.slice", expr + ".slice"), "E0712")
+        self.compile_case("""
+fn make() -> String { return "abc" }
+fn main() {
+    let held = make().slice(0..1)
+    assert(held.is_ok())
+}
+""", "E0712")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),

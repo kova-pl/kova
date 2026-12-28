@@ -1489,6 +1489,7 @@ fn expr_unwrap_borrow_root(hir: TypedHir, expr_id: ExprId, depth: i64) -> LocalI
     return HIR_NONE
 }
 
+const UNBOUND_TEXT_OWNER: LocalId = 4294967293
 const BORROW_TEMP_OWNER: LocalId = 4294967294
 
 fn hir_type_is_direct_borrow_handle(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
@@ -1992,8 +1993,19 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
         // The compiler-created descriptor is temporary, its backing place
         // may not be. Follow the byte projection with the same escape check.
         if e.kind == HIR_EXPR_STRUCT_LIT && e.data2 == 1 {
-            collect_expr_borrow_roots(hir, bs, hir.extra_u32.index_get(hir_i64(e.data1)),
-                out, mark_temp, follow_wrapper_calls, depth + 1)
+            let projection = hir.extra_u32.index_get(hir_i64(e.data1))
+            let bytes = hir.exprs.index_get(hir_i64(projection))
+            if bytes.kind == HIR_EXPR_CALL && bytes.data2 == 1 && (bytes.flags & HIR_EFLAG_BUILTIN) != 0 &&
+               str_eq(hir.pool.sym_text(bytes.data3), "$prim.str_as_bytes") {
+                let place = hir.extra_u32.index_get(hir_i64(bytes.data1))
+                let path = DomainVec[PlaceStep].with_capacity(2)
+                defer path.destroy()
+                if extract_place_path(hir, place, path) == HIR_NONE {
+                    push_unique_local_b(out, UNBOUND_TEXT_OWNER)
+                    return
+                }
+            }
+            collect_expr_borrow_roots(hir, bs, projection, out, mark_temp, follow_wrapper_calls, depth + 1)
             return
         }
         if e.kind == HIR_EXPR_FIELD_OP {
@@ -2374,7 +2386,7 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
 }
 
 fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: LocalId) -> bool {
-    if start_lid == BORROW_TEMP_OWNER { return false }
+    if start_lid == UNBOUND_TEXT_OWNER || start_lid == BORROW_TEMP_OWNER { return false }
     if start_lid == HIR_NONE || hir_i64(start_lid) >= hir.locals.len() { return true }
     let queue = DomainVec[LocalId].with_capacity(8)
     let visited = DomainVec[LocalId].with_capacity(8)
@@ -2386,7 +2398,7 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
     while head < queue.len() {
         let cur = queue.index_get(head)
         head += 1
-        if cur == BORROW_TEMP_OWNER { return false }
+        if cur == UNBOUND_TEXT_OWNER || cur == BORROW_TEMP_OWNER { return false }
         if cur == HIR_NONE || hir_i64(cur) >= hir.locals.len() { continue }
         // A backing arena never extends the lifetime of inline String storage.
         if hir.pool.type_row(hir.locals.index_get(hir_i64(cur)).type_id).kind == HIR_TY_STRING { return false }
@@ -2580,9 +2592,21 @@ fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: 
     let esc_owners = DomainVec[LocalId].with_capacity(4)
     defer esc_owners.destroy()
     collect_expr_loan_owners(hir, bs, expr_id, false, true, esc_owners, 0)
+    let target = bs.slot(holder_lid)
     let mut ei: i64 = 0
     while ei < esc_owners.len() {
-        bs_add_loan_link(bs, holder_lid, esc_owners.index_get(ei))
+        let owner = esc_owners.index_get(ei)
+        let origin = bs.slot(owner)
+        if owner == UNBOUND_TEXT_OWNER {
+            hir.diags.error("E0712", hir.exprs.index_get(hir_i64(expr_id)).span,
+                "bind the temporary String before retaining its view")
+        } else if bs.loop_depth > 0 && target >= 0 && origin >= 0 &&
+                  bs.decl_loop_depth.index_get(origin) > bs.decl_loop_depth.index_get(target) &&
+                  !local_borrow_can_escape_return(hir, bs, owner) {
+            hir.diags.error("E0712", hir.exprs.index_get(hir_i64(expr_id)).span,
+                "cannot store an iteration-local borrow outside its loop")
+        }
+        bs_add_loan_link(bs, holder_lid, owner)
         ei += 1
     }
 }
