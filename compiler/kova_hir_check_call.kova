@@ -1478,7 +1478,20 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let method_fid = hir.find_method_with_arity(owner_tid, mname, a_len + 1)
+        let mut method_fid = hir.find_method_with_arity(owner_tid, mname, a_len + 1)
+        // Generated member calls use the defining trait, even when the
+        // receiver has a same-named inherent method. Option and Result
+        // also need head matching because their owner includes type args.
+        if hir_is_synthetic_span(node.span) || rrow.kind == HIR_TY_OPT || rrow.kind == HIR_TY_RES {
+            let trait_key = if mname == "eq" { "std.cmp.PartialEq" }
+                else if mname == "cmp" { "std.cmp.Ord" }
+                else if mname == "partial_cmp" { "std.cmp.PartialOrd" }
+                else if mname == "hash_into" { "std.hash.Hash" } else { "" }
+            if trait_key != "" {
+                let id = ctx.trait_by_name.get(trait_key) ?? HIR_NONE
+                if id != HIR_NONE { method_fid = hir.find_trait_impl_method(id, rty, mname) }
+            }
+        }
         if method_fid == HIR_NONE && def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(def_id))
             let mut fi_idx: i64 = 0
@@ -1521,6 +1534,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 m_targs.push(hir.pool.extra_at(base_rrow.extra_start + hir_u32(rti)))
                 rti += 1
             }
+        }
+        if method_fid != HIR_NONE && (base_rrow.kind == HIR_TY_OPT || base_rrow.kind == HIR_TY_RES) {
+            let mf = hir.funcs.index_get(hir_i64(method_fid))
+            let n = hir_i64(hir.impl_type_param_lens.get(hir_i64(mf.impl_id)) ?? 0)
+            for j in 0..n { m_targs.push(HIR_NONE) }
+            if n > 0 { hir_unify_generic_param(hir, mf.owner_type_id, rty, m_targs) }
         }
         if meth_targs_ast != AST_NONE {
             let mt_start = m_targs.len()
@@ -2568,7 +2587,27 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
     }
 }
 
-fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+pub fn impl_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, impl_id: DefId,
+                                  actual_ty: TypeId, trait_id: DefId) -> bool {
+    let active = DomainVec[u32].with_capacity(32)
+    defer active.destroy()
+    return type_satisfies_trait_bound_depth(hir, ctx, HIR_NONE, impl_id, actual_ty, trait_id, 0, active)
+}
+
+fn bound_in_scope(hir: TypedHir, ctx: HirResolveContext, fn_id: DefId, impl_id: DefId,
+                  param_idx: u32, trait_id: DefId) -> bool {
+    if impl_id == HIR_NONE { return caller_param_has_trait_bound(hir, ctx, fn_id, param_idx, trait_id) }
+    ensure_impl_bounds_indexed(hir, ctx)
+    let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(impl_id)) ?? -1
+    while bi >= 0 {
+        let b = hir.impl_type_param_bounds.index_get(bi)
+        if b.param_idx == param_idx && b.trait_id == trait_id { return true }
+        bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+    }
+    return false
+}
+
+fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId, impl_id: DefId,
                                     actual_ty: TypeId, trait_id: DefId, depth: i64,
                                     active: DomainVec[u32]) -> bool {
     // A structural proof that reaches the recursion limit is inconclusive.
@@ -2593,7 +2632,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
     let arow = hir.pool.type_row(actual_ty)
 
     if arow.kind == HIR_TY_PARAM {
-        return caller_param_has_trait_bound(hir, ctx, caller_fn_id, arow.first, trait_id)
+        return bound_in_scope(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id)
     }
 
     // Preserve `dyn Trait` dynamic dispatch path: `dyn T` satisfies bound `T`.
@@ -2685,12 +2724,12 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                 let sub_row = hir.pool.type_row(sub_ty)
                                 if b.trait_id != HIR_NONE {
                                     if sub_row.kind == HIR_TY_PARAM {
-                                        if !caller_param_has_trait_bound(hir, ctx, caller_fn_id, sub_row.first, b.trait_id) {
+                                        if !bound_in_scope(hir, ctx, caller_fn_id, impl_id, sub_row.first, b.trait_id) {
                                             im_matches = false
                                             if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                             break
                                         }
-                                    } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1, active) {
+                                    } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, sub_ty, b.trait_id, depth + 1, active) {
                                         im_matches = false
                                         if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                         break
@@ -2698,7 +2737,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                 } else {
                                     let bname = hir_builtin_capability_bound_name(hir, b)
                                     if !str_eq(bname, "") &&
-                                       !type_satisfies_builtin_capability(hir, ctx, caller_fn_id, sub_ty, bname, depth + 1, active) {
+                                       !builtin_bound_in_scope(hir, ctx, caller_fn_id, impl_id, sub_ty, bname, depth + 1, active) {
                                         im_matches = false
                                         if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                         break
@@ -2763,12 +2802,12 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                         let sub_row = hir.pool.type_row(sub_ty)
                                         if b.trait_id != HIR_NONE {
                                             if sub_row.kind == HIR_TY_PARAM {
-                                                if !caller_param_has_trait_bound(hir, ctx, caller_fn_id, sub_row.first, b.trait_id) {
+                                                if !bound_in_scope(hir, ctx, caller_fn_id, impl_id, sub_row.first, b.trait_id) {
                                                     im_matches = false
                                                     if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                                     break
                                                 }
-                                            } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1, active) {
+                                            } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, sub_ty, b.trait_id, depth + 1, active) {
                                                 im_matches = false
                                                 if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                                 break
@@ -2776,7 +2815,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                         } else {
                                             let bname = hir_builtin_capability_bound_name(hir, b)
                                             if !str_eq(bname, "") &&
-                                               !type_satisfies_builtin_capability(hir, ctx, caller_fn_id, sub_ty, bname, depth + 1, active) {
+                                               !builtin_bound_in_scope(hir, ctx, caller_fn_id, impl_id, sub_ty, bname, depth + 1, active) {
                                                 im_matches = false
                                                 if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                                 break
@@ -2826,7 +2865,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
     let target_pkg = if arow.pkg_sym != HIR_NONE { hir.pool.sym_text(arow.pkg_sym) } else { "" }
     let same_imported_pkg = !str_eq(tr_pkg, "") && str_eq(tr_pkg, target_pkg)
     if !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal &&
-       !is_clone_trait && !is_std_default && !same_imported_pkg { return true }
+       !is_clone_trait && !is_std_default && tr_pkg != "std.cmp" && tr_pkg != "std.hash" && !same_imported_pkg { return true }
 
     // Built-in layout witness traits (`BitwiseCopy`, `AnyBitPattern`, `NoPadding`)
     // follow structural axioms for non-nominal built-in types and never fall back
@@ -2840,17 +2879,17 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY || arow.kind == HIR_TY_OPT {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active)
             }
             if arow.kind == HIR_TY_RES {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active) &&
-                    type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.second, trait_id, depth + 1, active)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active) &&
+                    type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.second, trait_id, depth + 1, active)
             }
             if arow.kind == HIR_TY_TUPLE {
                 let mut ei: i64 = 0
                 while ei < hir_i64(arow.extra_len) {
                     let ety = hir.pool.extra_at(arow.extra_start + hir_u32(ei))
-                    if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, ety, trait_id, depth + 1, active) {
+                    if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, ety, trait_id, depth + 1, active) {
                         return false
                     }
                     ei += 1
@@ -2865,7 +2904,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active)
             }
             return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
         }
@@ -2876,7 +2915,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active)
             }
             return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
         }
@@ -3088,7 +3127,7 @@ fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn
                                                         im_ok = false
                                                         break
                                                     }
-                                                } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1, active) {
+                                                } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, HIR_NONE, sub_ty, b.trait_id, depth + 1, active) {
                                                     im_ok = false
                                                     break
                                                 }
@@ -3131,6 +3170,27 @@ fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn
     return false
 }
 
+fn builtin_bound_in_scope(hir: TypedHir, ctx: HirResolveContext, fn_id: DefId, impl_id: DefId,
+                          ty: TypeId, name: String, depth: i64, active: DomainVec[u32]) -> bool {
+    if impl_id != HIR_NONE && ty != HIR_NONE {
+        let row = hir.pool.type_row(ty)
+        if row.kind == HIR_TY_PARAM {
+            ensure_impl_bounds_indexed(hir, ctx)
+            let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(impl_id)) ?? -1
+            while bi >= 0 {
+                let b = hir.impl_type_param_bounds.index_get(bi)
+                if b.param_idx == row.first && b.trait_id == HIR_NONE {
+                    let capability = hir_builtin_capability_bound_name(hir, b)
+                    if capability == name || (capability == "Copy" && name == "Clone") { return true }
+                }
+                bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+            }
+            return false
+        }
+    }
+    return type_satisfies_builtin_capability(hir, ctx, fn_id, ty, name, depth, active)
+}
+
 fn type_satisfies_builtin_capability(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                                      actual_ty: TypeId, bname: String, depth: i64, active: DomainVec[u32]) -> bool {
     if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return true }
@@ -3164,7 +3224,7 @@ pub fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, caller_
                               actual_ty: TypeId, trait_id: DefId) -> bool {
     let active = DomainVec[u32].with_capacity(32)
     defer active.destroy()
-    return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, actual_ty, trait_id, 0, active)
+    return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, HIR_NONE, actual_ty, trait_id, 0, active)
 }
 
 pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,

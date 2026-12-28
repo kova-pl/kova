@@ -81,11 +81,11 @@ pub fn lookup_count(counts: HashMap[i64, i64], key: i64) -> i64 {
 
 Use `@derive(...)` instead of hand-writing boilerplate traits:
 
-- **Standard derives:** `Eq`, `Ord`, `Hash`, `Clone`, `Debug`, `Display`, `Default`, `Codec`
+- **Standard derives:** `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Clone`, `Debug`, `Display`, `Default`, `Codec`
 - **Domain & layout derives:** `Json` (with `@json(...)`), `Error` (with `@error` / `@from`), `SqlRow` (with `@sql(...)`), `AnyBitPattern`, `BitwiseCopy`, `NoPadding`
 
 ```kova
-@derive(Eq, Hash, Clone, Debug, Json)
+@derive(PartialEq, Eq, Hash, Clone, Debug, Json)
 pub struct RecordKey {
     pub tenant_id: u64,
     pub shard: u32,

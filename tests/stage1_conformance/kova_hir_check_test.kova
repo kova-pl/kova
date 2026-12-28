@@ -9,7 +9,7 @@
 //! 8. Zero allocation leaks across lower + destroy cycles under `TestDomain` & `--sanitize=mem`
 package kova_hir_tests
 
-import stage1.kova_syntax_arena.{AstArena}
+import stage1.kova_syntax_arena.{AstArena, AstSpan}
 import stage1.kova_syntax_decl.{parse_source}
 import stage1.kova_hir_pool.{
     HirInternPool, HirTargetLayout, PkgExports,
@@ -18,7 +18,7 @@ import stage1.kova_hir_pool.{
     hir_i64,
 }
 import stage1.kova_hir_model.{
-    TypedHir,
+    TypedHir, HIR_SYNTHETIC_FILE_ID, hir_attr_prefix,
     HIR_CAP_MOVE, HIR_CAP_BORROW_MUT,
     HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE, HIR_INVOKE_ONCE,
     HIR_EXPR_CALL, HIR_EXPR_INDIRECT_CALL, HIR_EXPR_METHOD_CALL,
@@ -41,6 +41,42 @@ import std.text.{contains}
 
 extern "C" fn keel_eprintln(s: String)
 extern "C" fn keel_read_file(path: String) -> String
+
+@test("enum discriminants are independent of runtime tags")
+fn test_enum_semantic_discriminants() {
+    let exports = PkgExports.empty()
+    defer exports.destroy()
+    let src = "package demo\nenum Priority { High = 90, Low = 10, Next, Zero = 0, After }\n"
+    let hir = lower_source_to_hir(src, "enum.kova", 1, exports, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "semantic discriminants")
+    let td = hir.types.index_get(hir_i64(hir.find_type_by_name("Priority")))
+    assert_eq(hir.attributes.get(hir_attr_prefix(hir, td, "High") + "=discriminant") ?? "", "90")
+    assert_eq(hir.attributes.get(hir_attr_prefix(hir, td, "Low") + "=discriminant") ?? "", "10")
+    assert_eq(hir.attributes.get(hir_attr_prefix(hir, td, "Next") + "=discriminant") ?? "", "11")
+    assert_eq(hir.attributes.get(hir_attr_prefix(hir, td, "Zero") + "=discriminant") ?? "", "0")
+    assert_eq(hir.attributes.get(hir_attr_prefix(hir, td, "After") + "=discriminant") ?? "", "1")
+    assert_eq(hir.variants.index_get(hir_i64(td.variant_start)).tag, 0)
+    assert_eq(hir.variants.index_get(hir_i64(td.variant_start + 1)).tag, 1)
+}
+
+@test("synthetic origins choose smallest containing span")
+fn test_synthetic_origin_specificity() {
+    let exports = PkgExports.empty()
+    defer exports.destroy()
+    let hir = lower_source_to_hir("package demo\n", "origin.kova", 1, exports, HirTargetLayout.host_default())
+    defer hir.destroy()
+    let target = AstSpan { tok_start: 0, tok_end: 1, file_id: 1, col: 1, line: 1 }
+    let field = AstSpan { tok_start: 2, tok_end: 3, file_id: 1, col: 3, line: 2 }
+    let outer = AstSpan { tok_start: 10, tok_end: 40, file_id: HIR_SYNTHETIC_FILE_ID, col: 0, line: 0 }
+    let inner = AstSpan { tok_start: 20, tok_end: 25, file_id: HIR_SYNTHETIC_FILE_ID, col: 0, line: 0 }
+    hir.record_synthetic_span_origin(outer, target)
+    hir.record_synthetic_span_origin(inner, field)
+    let Some(found) = hir.resolve_synthetic_origin(inner) else { assert(false); return }
+    assert_eq(found.line, 2)
+    let Some(fallback) = hir.resolve_synthetic_origin(outer) else { assert(false); return }
+    assert_eq(fallback.line, 1)
+}
 
 fn assert_no_hir_errors(hir: TypedHir, label: String) {
     if hir.error_count() > 0 {
@@ -428,7 +464,7 @@ fn test_annotation_stripping_audit() {
     let src = "package demo.ann\n" +
         "@doc(\"C-layout header\")\n" +
         "@schema(\"v1\")\n" +
-        "@derive(Clone, Eq)\n" +
+        "@derive(Clone)\n" +
         "@repr(C, packed, align: 16)\n" +
         "pub struct WireHeader {\n" +
         "    pub magic: u32,\n" +

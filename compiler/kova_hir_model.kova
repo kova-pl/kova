@@ -76,6 +76,28 @@ pub fn hir_is_synthetic_span(span: AstSpan) -> bool {
     return span.file_id == HIR_SYNTHETIC_FILE_ID
 }
 
+pub struct HirDerivedDeclaration {
+    pub impl_id: DefId,
+    pub owner_type_id: TypeId,
+    pub trait_id: DefId,
+    pub recipe_sym: SymId,
+    pub request_span: AstSpan,
+    pub target_span: AstSpan,
+    pub synthetic_span: AstSpan,
+    pub method_start: u32,
+    pub method_len: u32,
+    pub member_origin_start: u32,
+    pub member_origin_len: u32,
+}
+
+pub struct HirDerivedMemberOrigin {
+    pub synthetic_span: AstSpan,
+    pub source_span: AstSpan,
+    pub member_sym: SymId,
+    pub variant_sym: SymId,
+    pub member_index: u32,
+}
+
 pub struct HirSyntheticSpanOrigin {
     pub syn_tok_start: u32,
     pub syn_tok_end: u32,
@@ -730,6 +752,8 @@ pub struct TypedHir {
     pub imported_shared_monos: DomainMap[String, bool],
     pub extra_u32: DomainVec[u32],
     pub diags: HirDiagnostics,
+    pub derived_declarations: DomainVec[HirDerivedDeclaration],
+    pub derived_member_origins: DomainVec[HirDerivedMemberOrigin],
     pub synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin],
     // Annotation stripping audit counters (zero raw frontend annotations retained!)
     pub stripped_frontend_annotations: u32,
@@ -794,6 +818,8 @@ impl TypedHir {
             imported_shared_monos: DomainMap[String, bool].with_capacity(16),
             extra_u32: DomainVec[u32].with_capacity(128),
             diags: HirDiagnostics.new(),
+            derived_declarations: DomainVec[HirDerivedDeclaration].with_capacity(4),
+            derived_member_origins: DomainVec[HirDerivedMemberOrigin].with_capacity(8),
             synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin].with_capacity(4),
             stripped_frontend_annotations: 0,
             preserved_abi_flags_count: 0,
@@ -847,6 +873,8 @@ impl TypedHir {
         self.imported_shared_monos.destroy()
         self.extra_u32.destroy()
         self.diags.destroy()
+        self.derived_declarations.destroy()
+        self.derived_member_origins.destroy()
         self.synthetic_span_origins.destroy()
     }
 
@@ -862,18 +890,25 @@ impl TypedHir {
     pub fn resolve_synthetic_origin(self, span: AstSpan) -> Option[AstSpan] {
         if !hir_is_synthetic_span(span) { return Some(span) }
         let mut i: i64 = 0
+        let mut best: Option[AstSpan] = None
+        let mut best_width: u32 = 4294967295
         while i < self.synthetic_span_origins.len() {
             let entry = self.synthetic_span_origins.index_get(i)
             if span.tok_start >= entry.syn_tok_start &&
                 (span.tok_start < entry.syn_tok_end ||
-                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) {
+                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) &&
+                span.tok_end <= entry.syn_tok_end {
                 if !hir_is_synthetic_span(entry.origin_span) {
-                    return Some(entry.origin_span)
+                    let width = entry.syn_tok_end - entry.syn_tok_start
+                    if best.is_none() || width < best_width {
+                        best = Some(entry.origin_span)
+                        best_width = width
+                    }
                 }
             }
             i += 1
         }
-        return None
+        return best
     }
 
     pub fn push_extra_vec(self, items: DomainVec[u32]) -> u32 {
@@ -2208,4 +2243,31 @@ pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
         ui += 1
     }
     return false
+}
+
+pub fn hir_derived_declaration_for_impl(hir: TypedHir, id: DefId) -> Option[HirDerivedDeclaration] {
+    if id == HIR_NONE { return None }
+    for d in hir.derived_declarations {
+        if d.impl_id == id { return Some(d) }
+    }
+    return None
+}
+
+pub fn hir_derived_origin_for_span(hir: TypedHir, span: AstSpan) -> Option[AstSpan] {
+    return hir.resolve_synthetic_origin(span)
+}
+
+pub fn hir_derived_declarations_for_owner(hir: TypedHir, owner: TypeId) -> DomainVec[HirDerivedDeclaration] {
+    let result = DomainVec[HirDerivedDeclaration].with_capacity(4)
+    for d in hir.derived_declarations {
+        if d.owner_type_id == owner { result.push(d) }
+    }
+    return result
+}
+
+pub fn hir_derived_trait_name(hir: TypedHir, d: HirDerivedDeclaration) -> String {
+    if d.trait_id == HIR_NONE { return hir.pool.sym_text(hir.impls.index_get(hir_i64(d.impl_id)).trait_sym) }
+    let tr = hir.traits.index_get(hir_i64(d.trait_id))
+    let pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(d.trait_id)) ?? hir.module.pkg_name
+    return pkg + "." + hir.pool.sym_text(tr.name_sym)
 }

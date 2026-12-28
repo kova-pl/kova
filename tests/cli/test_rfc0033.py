@@ -143,11 +143,11 @@ fn work() {}
 
     def test_duplicate_impl_is_rejected(self):
         source = """\
-import std.derive.{Eq}
+import std.cmp.{PartialEq}
 
-@derive(Eq)
+@derive(PartialEq)
 struct Key { n: i64 }
-impl Eq for Key { fn eq(self, rhs: Key) -> bool { return false } }
+impl PartialEq for Key { fn eq(self, rhs: Key) -> bool { return false } }
 """
         result = self.compile(source, "check", status=1)
         self.assertIn("E0721", result)
@@ -404,6 +404,17 @@ impl Positive {
 '''
         self.assertIn("checked decoder adapter", self.compile(source, "check", status=1))
 
+    def test_custom_marker_recipe_registers_an_impl(self):
+        self.compile('''
+import std.derive.{comptime_derive}
+@comptime_derive
+trait Marker {}
+@derive(Marker)
+struct Subject { value: i64 }
+fn require_marker[T: Marker](value: T) -> void {}
+fn main() -> void { require_marker[Subject](Subject { value: 1 }) }
+''', "check")
+
     def test_derive_read_set_and_invalidation(self):
         source = '''
 import std.derive.{comptime_derive}
@@ -418,6 +429,7 @@ fn main() -> i64 { return Subject { field: 1 }.number() }
         self.assertEqual(exported["owner_visibility"], "public")
         self.assertEqual(exported["requested_recipes"], "Recipe")
         self.assertTrue(exported["file"].endswith("main.kova"))
+        self.assertGreater(exported["column"], 0)
         self.assertIn("field and variant types, defaults and metadata", exported["read_set"])
         with tempfile.TemporaryDirectory(prefix="kova-rfc0033-invalidate-") as tmp:
             path = Path(tmp) / "main.kova"
