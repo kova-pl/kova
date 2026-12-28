@@ -1117,6 +1117,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             // Probe only overloaded conversions and mixed static/explicit-self calls.
             let mut unary_input: TypeId = HIR_NONE
+            let mut literal_kind: u16 = 0
             if a_len == 1 {
                 let mut count: i64 = 0
                 let mut has_receiver = false
@@ -1132,19 +1133,27 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
                 if (has_receiver && has_static) || (count > 1 && str_eq(mname, "from")) {
                     let (a0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
-                    let err_mark = hir.error_count()
-                    let diag_mark = hir.diags.items.len()
-                    let (probe_e, probe_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0_ast, HIR_NONE)
-                    if hir.error_count() > err_mark {
-                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), probe_st)
+                    let arg = arena.node(a0_ast)
+                    // Leave range checking to the resolved call with its expected type.
+                    if str_eq(mname, "from") && ((arg.kind == AST_EXPR_INT && arg.data1 == 0) ||
+                        arg.kind == AST_EXPR_FLOAT) {
+                        literal_kind = arg.kind
+                        unary_input = if arg.kind == AST_EXPR_INT { HIR_TID_I64 } else { HIR_TID_F64 }
+                    } else {
+                        let err_mark = hir.error_count()
+                        let diag_mark = hir.diags.items.len()
+                        let (probe_e, probe_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0_ast, HIR_NONE)
+                        if hir.error_count() > err_mark {
+                            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), probe_st)
+                        }
+                        while hir.diags.items.len() > diag_mark {
+                            let _ = hir.diags.items.pop()
+                        }
+                        unary_input = hir.exprs.index_get(hir_i64(probe_e)).type_id
                     }
-                    while hir.diags.items.len() > diag_mark {
-                        let _ = hir.diags.items.pop()
-                    }
-                    unary_input = hir.exprs.index_get(hir_i64(probe_e)).type_id
                 }
             }
-            let (method_fid, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false, false, unary_input)
+            let (method_fid, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false, false, unary_input, literal_kind)
             if ambiguous {
                 hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
                 return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
@@ -1477,7 +1486,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let (method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true, false, HIR_NONE)
+        let (method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true, false, HIR_NONE, 0)
         if ambiguous {
             hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
             return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
@@ -1535,7 +1544,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, m_targs, a_start, a_len, expected)
         }
         // An exact associated call beats a receiver kept for arity diagnostics.
-        let (associated_fid, associated_ambiguous) = hir.method_candidate(owner_tid, mname, a_len, false, true, HIR_NONE)
+        let (associated_fid, associated_ambiguous) = hir.method_candidate(owner_tid, mname, a_len, false, true, HIR_NONE, 0)
         if associated_ambiguous {
             hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
             return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)

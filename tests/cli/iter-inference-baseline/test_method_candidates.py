@@ -73,6 +73,32 @@ fn main() {
 """)
                 self.invoke('run', self.project / 'main.kova')
 
+    def test_contextual_from_literals(self):
+        rows = 'struct Rows { n: i64 }\n'
+        string = """trait Text { fn from(n: String) -> Rows }
+impl Text for Rows { pub fn from(n: String) -> Rows { return Rows { n: 2 } } }
+"""
+        byte = """trait Byte { fn from(n: u8) -> Rows }
+impl Byte for Rows { pub fn from(n: u8) -> Rows { return Rows { n: 1 } } }
+"""
+        for numeric, literal in ((byte, '1'), (byte.replace('u8', 'f32'), '1.5')):
+            for methods in (string + numeric, numeric + string):
+                with self.subTest(methods=methods):
+                    self.check(rows + methods + f"""fn main() {{
+    assert_eq(Rows.from({literal}).n, 1)
+    assert_eq(Rows.from("text").n, 2)
+}}
+""")
+                    self.invoke('run', self.project / 'main.kova')
+
+        wide = string.replace('String', 'u16')
+        for methods in (byte + wide, wide + byte):
+            with self.subTest(methods=methods):
+                source = rows + methods + 'fn main() { assert_eq(Rows.from(1).n, 1) }\n'
+                self.assertIn('ambiguous method `from`', self.check(source, 'E0201'))
+                self.check(source.replace('from(1)', 'from(1u8)'))
+                self.invoke('run', self.project / 'main.kova')
+
     def test_conflict_and_inherent_priority(self):
         inherent = 'impl Rows { pub fn iter(self) -> i64 { return 42 } }\n'
         for call in ('xs.iter()', 'Rows.iter(xs)'):
