@@ -2620,6 +2620,8 @@ fn cc_static_sandbox_audit_body(db: QueryDb, mut idx: CcIndex, entry_pkg_id: i64
     let mut work_pkgs = Vec[i64].new()
     let mut work_fns = Vec[i64].new()
     let mut visited_keys = Vec[String].new()
+    // Finish transitive auditing first so unsafe operations keep their diagnostic.
+    let mut unsupported_import = ""
     work_pkgs.push(entry_pkg_id)
     work_fns.push(entry_fn_def_id)
 
@@ -2739,6 +2741,7 @@ fn cc_static_sandbox_audit_body(db: QueryDb, mut idx: CcIndex, entry_pkg_id: i64
                                 work_fns.push(callee_idx)
                             }
                         } else if cf.is_imported && !cc_is_trusted_pure_stdlib_pkg(cpkg) {
+                            unsupported_import = "unsupported imported checker helper: " + cname
                             let resolved = cc_push_imported_pkg_fns(db, cpkg, cname, clink, mut visited_keys, mut work_pkgs, mut work_fns)
                             if !resolved {
                                 return "cannot verify imported function `" + cname + "` inside @comptime_check sandbox: HIR body unavailable"
@@ -2869,7 +2872,7 @@ fn cc_static_sandbox_audit_body(db: QueryDb, mut idx: CcIndex, entry_pkg_id: i64
             }
         }
     }
-    return ""
+    return unsupported_import
 }
 
 // ── Phase 3: Deterministic Fuel-Bounded HIR Interpreter ───────────────────────
@@ -3524,6 +3527,11 @@ fn cc_vm_eval_expr(
             if cc_is_forbidden_io_call(cname, callee_pkg) {
                 vm.aborted = true
                 vm.abort_reason = "I/O call `" + cname + "` is forbidden inside @comptime_check @no_io sandbox"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
+            if tf.is_imported {
+                vm.aborted = true
+                vm.abort_reason = "unsupported imported checker helper: " + cname
                 return (cc_val_void(), CC_FLOW_ABORT)
             }
             // 5. Same-package pure helper function call

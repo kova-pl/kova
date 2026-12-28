@@ -65,11 +65,17 @@ class Consumer(unittest.TestCase):
             self.assertEqual(result.returncode, 0, text)
         return text
 
-    def workspace(self, name, transitive=False, unsafe=False, rule=RULE):
+    def workspace(self, name, transitive=False, unsafe=False, rule=RULE, helper=False):
         app = self.root / name
         pkg = app / "rules"
         pkg.mkdir(parents=True)
         src = rule.replace("FINDING", "finding-" + name)
+        if helper:
+            (pkg / "helper").mkdir()
+            (pkg / "helper/helper.kova").write_text(
+                "package rules.helper\n@pure\n@no_io\npub fn decide() -> i64 { return 1 }\n")
+            src = src.replace("package rules", "package rules\nimport rules.helper.{decide}")
+            src = src.replace("items.len() > 0", "items.len() >= decide()")
         if unsafe:
             src = src.replace("let items =", "let _ = unsafe { 7 }\n    let items =")
         (pkg / "rules.kova").write_text(src)
@@ -160,6 +166,11 @@ pub fn blocked(ctx: AnalysisCtx) -> void {
                 app, pin = self.workspace(key, rule=rule)
                 self.configure(app, pin)
                 self.check(app, "NOT_CHECKED", "incompatible checker")
+
+    def test_imported_helper(self):
+        app, pin = self.workspace("delegated", helper=True)
+        self.configure(app, pin)
+        self.check(app, "SANDBOX_VIOLATION", "unsupported imported checker helper")
 
     def test_identity_and_policy(self):
         a, first = self.workspace("alpha")
