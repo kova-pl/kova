@@ -57,6 +57,17 @@ class Openness(unittest.TestCase):
                 self.source.write_text("package seed\n" + decl + "\n")
                 self.assertIn("E0801", self.cli("check", self.source.name, ok=False))
 
+    def test_closure_dependency_cold_and_cached(self):
+        self.source.write_text("package seed\npub fn add(x: i64) -> i64 {\n"
+                               "    let f: fn(i64) -> i64 = |y: i64| { return x + y }\n"
+                               "    return f(1)\n}\n")
+        main = self.work / "main.kova"
+        for value in (1, 2):
+            # Invalidate only the consumer so the second build rehydrates seed.
+            main.write_text("package app\nimport seed\n"
+                            f"fn main() {{ let _ = seed.add({value}) }}\n")
+            self.cli("build", "main.kova", "-o", "app")
+
     def test_derive(self):
         self.source.write_text("package seed\n@derive(Debug)\n@open\n"
                                "pub struct Label { pub value: i64 }\n")
