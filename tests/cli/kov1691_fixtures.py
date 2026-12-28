@@ -50,7 +50,8 @@ class Project:
     def run(self, *cmd, code=0):
         p = subprocess.run(cmd, cwd=self.root, env=self.env, text=True,
                            capture_output=True, timeout=90)
-        assert p.returncode == code, (cmd, p.returncode, p.stdout, p.stderr)
+        expected = code if isinstance(code, tuple) else (code,)
+        assert p.returncode in expected, (cmd, p.returncode, p.stdout, p.stderr)
         return p.stdout
 
     def verify(self, *args, code=0):

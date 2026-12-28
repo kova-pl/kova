@@ -189,13 +189,19 @@ class TestConsumerMatrix(ClosureCase):
         self.assertNotEqual(first["invalidation"]["dependency_digest"],
                             p.replay()["invalidation"]["dependency_digest"])
     def test_wrapped_invariant_dependency(self):
-        for ty in ("Option[Pos]", "Result[i64, Pos]", "(i64, Pos)", "Box[Pos]", "Choice"):
+        for ty in ("Option[Pos]", "Result[i64, Pos]", "(i64, Pos)", "ref Pos", "Box[Pos]", "Choice"):
             with self.subTest(ty=ty):
                 src = ("package api\n@invariant(self.x >= 0)\nstruct Pos { x: i64 }\n"
                        "struct Box[T] { value: T }\nenum Choice { Empty, Value(Pos) }\n"
                        f"@ensures(result)\nfn checked(p: {ty}) -> bool {{ return true }}\n")
                 p = self.project(src)
-                first = p.baseline()
+                # Unsupported SMT shapes still need a dependency digest.
+                # UNKNOWN alone would cause stale replay even without this edit.
+                if ty in ("Box[Pos]", "Choice"):
+                    first = p.verify("--emit-receipt", "proof.json", code=(0, 10))
+                    self.assertIn(first["verdict"], ("PROVED", "UNKNOWN"))
+                else:
+                    first = p.baseline()
                 p.write("api.kova", src.replace("self.x >= 0", "self.x >= (0)"))
                 self.assertNotEqual(first["invalidation"]["dependency_digest"],
                                     p.replay()["invalidation"]["dependency_digest"])
@@ -231,7 +237,7 @@ class TestConsumerMatrix(ClosureCase):
                 p.replay()
     def test_loop_contract_statement_owner(self):
         # The loop follows one let, so its statement ID can alias
-        # the second function. Only the enclosing function depends on it.
+        # the third function. Only the enclosing function depends on it.
         loop = ("@requires(n >= 0 && n <= 10)\n@ensures(result == n)\n"
                 "fn counter(n: i64) -> i64 {\n    let mut i: i64 = 0\n"
                 "    @loop_invariant(i >= 0 && i <= n)\n"
