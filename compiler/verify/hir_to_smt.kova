@@ -42,7 +42,7 @@ import stage1.verify.smt_emit.{
     SmtParamInfo, SmtScript, SmtType,
     smt_and, smt_array_map_and, smt_array_map_not, smt_array_map_or,
     smt_array_sort, smt_bv_from_lit, smt_bv_i64, smt_bv_u64,
-    smt_cast_bv, smt_const_array, smt_default_scalar, smt_exists_bv64_range,
+    smt_cast_bv, smt_const_array, smt_conversion_fits, smt_safe_rem, smt_default_scalar, smt_exists_bv64_range,
     smt_forall_bv64_range, smt_implies, smt_ite,
     smt_no_overflow_add, smt_no_overflow_mul, smt_no_overflow_neg,
     smt_no_overflow_sub, smt_not, smt_or, smt_safe_div, smt_safe_index,
@@ -1626,11 +1626,11 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
     }
     if op == V_TOK_PERCENT {
         if !ctx.suppress_wd_vcs {
-            let safe = smt_safe_div(lv.expr, rhs_aligned, bits, signed)
+            let safe = smt_safe_rem(rhs_aligned, bits)
             if ctx.in_contract_eval {
-                ctx.add_vc("wd_rem_by_zero", "well_definedness", "contract well-definedness: remainder by zero / signed min overflow check", span, smt_implies(active, safe))
+                ctx.add_vc("wd_rem_by_zero", "well_definedness", "contract well-definedness: remainder by zero check", span, smt_implies(active, safe))
             } else {
-                ctx.add_vc("rem_by_zero", "safety", "remainder by zero / signed min overflow check", span, smt_implies(active, safe))
+                ctx.add_vc("rem_by_zero", "safety", "remainder by zero check", span, smt_implies(active, safe))
             }
         }
         let sop = if signed { "bvsrem" } else { "bvurem" }
@@ -1855,6 +1855,38 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
             return (sym_bool(smt_not(tag_v.expr)), ctx)
         }
         return (tag_v, ctx)
+    }
+    if (bname == "builtin.try_to" || bname == "builtin.narrow") && alen == 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let optional = bname == "builtin.try_to"
+        let result_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        if optional && !result_ty.is_option {
+            return (sym_void(), ctx.fail_unsupported("expected Option for builtin.try_to"))
+        }
+        let tid = if optional { ctx.hir.pool.type_row(e.type_id).first } else { e.type_id }
+        let dst = smt_type_from_hir(ctx.hir, tid)
+        if !av.ty.supported || !dst.supported || av.ty.bits <= 0 || dst.bits <= 0 || av.ty.is_bool || dst.is_bool {
+            return (sym_void(), ctx.fail_unsupported("unsupported checked conversion to " + dst.type_name))
+        }
+        let raw = smt_cast_bv(av.expr, av.ty.bits, av.ty.signed, false, dst.bits, false)
+        let fits = smt_conversion_fits(av.expr, av.ty, raw, dst)
+        let payload = sym_scalar(raw, dst, tid)
+        if optional {
+            let (prefix, next_ctx) = ctx.fresh_name("opt_conv")
+            st.set(prefix + ".tag", sym_bool(fits))
+            st.set(prefix + ".val", payload)
+            return (SymVal { expr: fits, len_expr: "", prefix: prefix, ty: result_ty, hir_tid: e.type_id }, next_ctx)
+        }
+        if !ctx.suppress_wd_vcs {
+            if ctx.in_contract_eval {
+                ctx.add_vc("wd_narrow", "well_definedness", "checked conversion out of range", e.span, smt_implies(active, fits))
+            } else {
+                ctx.add_vc("narrow", "safety", "checked conversion out of range", e.span, smt_implies(active, fits))
+            }
+        }
+        return (payload, ctx)
     }
     if (bname == "builtin.to" || bname == "builtin.truncate" || bname == "builtin.lossy_to" || bname == "builtin.bitcast") && alen == 1 {
         let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
@@ -3255,6 +3287,9 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
     }
     let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
 
+    if e.kind == HIR_EXPR_FLOAT {
+        return (sym_void(), ctx.fail_unsupported("floating-point expression requires exact FP encoding"))
+    }
     if e.kind == HIR_EXPR_VOID { return (sym_void(), ctx) }
     if e.kind == HIR_EXPR_BOOL { return (sym_bool(if e.data0 != 0 { "true" } else { "false" }), ctx) }
     if e.kind == HIR_EXPR_INT {
