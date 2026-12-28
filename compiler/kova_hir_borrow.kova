@@ -117,6 +117,9 @@ struct BorrowState {
     cur_cfg_block: i64,
     // Per-local closure ID edges (holder local -> closure ID) for reassigned / branch-init / wrapped closures
     captured_callbacks: DomainVec[ClosureLink],
+    // Body-local proofs only. Never publish them as callable type markers.
+    sync_once_targets: DomainVec[u32],
+    resolved_indirect: bool,
     // Per-local loan owner edges (holder local -> owner local) for branch-init / reassigned / mut-slice loans
     local_loan_holders: DomainVec[LocalId],
     local_loan_owners: DomainVec[LocalId],
@@ -252,6 +255,8 @@ impl BorrowState {
             local_init_expr: init_exprs,
             cur_cfg_block: 0,
             captured_callbacks: DomainVec[ClosureLink].with_capacity(4),
+            sync_once_targets: DomainVec[u32].with_capacity(2),
+            resolved_indirect: false,
             local_loan_holders: DomainVec[LocalId].with_capacity(8),
             local_loan_owners: DomainVec[LocalId].with_capacity(8),
             in_closure: false,
@@ -299,6 +304,7 @@ impl BorrowState {
         self.loan_link_owner.destroy()
         self.local_init_expr.destroy()
         self.captured_callbacks.destroy()
+        self.sync_once_targets.destroy()
         self.assignments.destroy()
         self.local_loan_holders.destroy()
         self.local_loan_owners.destroy()
@@ -5593,6 +5599,14 @@ fn call_may_suspend_borrow(hir: TypedHir, e: HirExpr, callee_name: String) -> bo
     return false
 }
 
+fn resolved_sync_target(hir: TypedHir, bs: BorrowState, cid: u32) -> bool {
+    if !hir.closures.index_get(hir_i64(cid)).may_suspend { return true }
+    for i in 0..bs.sync_once_targets.len() {
+        if bs.sync_once_targets.index_get(i) == cid { return true }
+    }
+    return false
+}
+
 fn expr_is_resolved_non_suspending_callable(hir: TypedHir, bs: BorrowState, expr_id: ExprId, depth: i64) -> bool {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
     let e = hir.exprs.index_get(hir_i64(expr_id))
@@ -5604,7 +5618,7 @@ fn expr_is_resolved_non_suspending_callable(hir: TypedHir, bs: BorrowState, expr
     }
     if e.kind == HIR_EXPR_CLOSURE {
         return e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() &&
-            !hir.closures.index_get(hir_i64(e.data0)).may_suspend
+            resolved_sync_target(hir, bs, e.data0)
     }
     if e.kind == HIR_EXPR_LOCAL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
         let loc = hir.locals.index_get(hir_i64(e.data0))
@@ -5613,7 +5627,7 @@ fn expr_is_resolved_non_suspending_callable(hir: TypedHir, bs: BorrowState, expr
         if sl < 0 || bs.local_unknown_callable.index_get(sl) != 0 { return false }
         let mut found: i64 = 0
         if loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
-            if hir.closures.index_get(hir_i64(loc.closure_id)).may_suspend { return false }
+            if !resolved_sync_target(hir, bs, loc.closure_id) { return false }
             found += 1
         }
         let mut ci: i64 = 0
@@ -5621,7 +5635,7 @@ fn expr_is_resolved_non_suspending_callable(hir: TypedHir, bs: BorrowState, expr
             if bs.own_states.callbacks.index_get(ci).holder == e.data0 {
                 let cid = bs.own_states.callbacks.index_get(ci).cid
                 if cid == HIR_NONE || hir_i64(cid) >= hir.closures.len() { return false }
-                if hir.closures.index_get(hir_i64(cid)).may_suspend { return false }
+                if !resolved_sync_target(hir, bs, cid) { return false }
                 found += 1
             }
             ci += 1
@@ -6493,6 +6507,9 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         }
         copy_callback_links(inner.own_states.callbacks, bs.own_states.callbacks)
         copy_callback_links(inner.captured_callbacks, bs.captured_callbacks)
+        for i in 0..bs.sync_once_targets.len() {
+            inner.sync_once_targets.push(bs.sync_once_targets.index_get(i))
+        }
         let mut cli: i64 = 0
         while cli < bs.local_loan_holders.len() {
             inner.local_loan_holders.push(bs.local_loan_holders.index_get(cli))
@@ -6576,9 +6593,13 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // Check after effect propagation so indirect and transitive waits count.
         // An erased call can use the suspend ABI even when all reaching
         // targets are synchronous. Use the resolved suspension events.
-        if inner.suspend_spans.len() > 0 && closure_blocks_suspend(hir, ci) &&
-           !forwards_shared_parameter(hir, ci, inner) {
-            hir.diags.error("E0912", inner.suspend_spans.index_get(0),
+        let resolved_once = ci.invoke_mode == HIR_INVOKE_ONCE && inner.resolved_indirect &&
+            inner.suspend_spans.len() == 0
+        if resolved_once { push_unique_u32_b(bs.sync_once_targets, cid) }
+        if (ci.may_suspend || inner.suspend_spans.len() > 0) && !resolved_once &&
+           closure_blocks_suspend(hir, ci) && !forwards_shared_parameter(hir, ci, inner) {
+            let at = if inner.suspend_spans.len() > 0 { inner.suspend_spans.index_get(0) } else { e.span }
+            hir.diags.error("E0912", at,
                 "cannot suspend with exclusive, non-Send or short-borrowed closure environment")
         }
         if !inner.diverged && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
@@ -6928,6 +6949,8 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             bs.suspend_blocks.push(sblk)
             bs.suspend_spans.push(e.span)
             bs.suspend_param_cb.push(param_cb)
+        } else {
+            bs.resolved_indirect = true
         }
         return bs
     }
