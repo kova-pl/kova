@@ -1406,54 +1406,39 @@ impl[T: HashKey] HashSet[T] {
 }
 
 impl[T: HashKey + Clone] HashSet[T] {
-    /// COL-01 / COL-11 deterministic set `union`: does not mutate inputs; outputs
-    /// all elements of `self` in `self`'s order followed by new elements from `other`
-    /// in `other`'s order.
+    // Borrow keys in place. Binding iter_get(i) to a local would give a
+    // second owner of a non-Copy key to the temporary's drop glue.
+    fn append_selected(self, mut out: HashSet[T], other: HashSet[T], shared: Option[bool]) -> void {
+        let state = map_load_header(self.map.header)
+        for i in 0..state.length + state.holes {
+            let slot = map_entry_ptr[T, bool](state.entries, i)
+            if !unsafe { (*slot).alive } { continue }
+            if let Some(required) = shared {
+                if other.contains(unsafe { (*slot).key }) != required { continue }
+            }
+            let _ = out.insert(unsafe { (*slot).key.clone() })
+        }
+    }
+
+    /// COL-01 / COL-11 union keeps left representatives in insertion order.
     pub fn union(self, other: HashSet[T]) -> HashSet[T] {
         let mut out = HashSet[T].with_capacity(self.len() + other.len())
-        let mut i = 0
-        while i < self.len() {
-            let _ = out.insert(self.iter_get(i).clone())
-            i += 1
-        }
-        let mut j = 0
-        while j < other.len() {
-            let item = other.iter_get(j)
-            if !out.contains(item) {
-                let _ = out.insert(item.clone())
-            }
-            j += 1
-        }
+        self.append_selected(mut out, other, None)
+        other.append_selected(mut out, self, Some(false))
         return out
     }
 
-    /// COL-01 / COL-11 deterministic set `intersection`: does not mutate inputs;
-    /// outputs shared elements in `self` (left) order.
+    /// Shared elements in left insertion order.
     pub fn intersection(self, other: HashSet[T]) -> HashSet[T] {
         let mut out = HashSet[T].with_capacity(self.len())
-        let mut i = 0
-        while i < self.len() {
-            let item = self.iter_get(i)
-            if other.contains(item) {
-                let _ = out.insert(item.clone())
-            }
-            i += 1
-        }
+        self.append_selected(mut out, other, Some(true))
         return out
     }
 
-    /// COL-01 / COL-11 deterministic set `difference`: does not mutate inputs;
-    /// outputs elements in `self` absent from `other` in `self` (left) order.
+    /// Left-only elements in left insertion order.
     pub fn difference(self, other: HashSet[T]) -> HashSet[T] {
         let mut out = HashSet[T].with_capacity(self.len())
-        let mut i = 0
-        while i < self.len() {
-            let item = self.iter_get(i)
-            if !other.contains(item) {
-                let _ = out.insert(item.clone())
-            }
-            i += 1
-        }
+        self.append_selected(mut out, other, Some(false))
         return out
     }
 }
