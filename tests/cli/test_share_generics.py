@@ -146,9 +146,9 @@ fn main() {
     let b: f64 = 0.9999999999999998
     let x = provider.strict_mix[bool](a, b, -1.0, true)
     let y = provider.strict_mix[i64](a, b, -1.0, 7)
-    print_i64(builtin.to[i64](builtin.bitcast[u64](x)))
-    print_i64(builtin.to[i64](builtin.bitcast[u64](y)))
-    print_i64(builtin.to[i64](builtin.bitcast[u64](provider.local())))
+    print_i64(builtin.bitcast[i64](x))
+    print_i64(builtin.bitcast[i64](y))
+    print_i64(builtin.bitcast[i64](provider.local()))
 }
 """)
         prohibited = re.compile(r"\b(?:fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b")
