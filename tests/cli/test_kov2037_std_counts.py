@@ -43,6 +43,10 @@ fn main() {{
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("E0202", result.stdout + result.stderr)
 
+    def test_map_rehash_trap(self):
+        subprocess.run([KOVA, "run", "tests/conformance/map_rehash_trap.kova"],
+                       cwd=ROOT, check=True, timeout=120)
+
     def test_native(self):
         subprocess.run([KOVA, "run", "tests/fixtures/kov2037_std_counts.kova"],
                        cwd=ROOT, check=True, timeout=120)
