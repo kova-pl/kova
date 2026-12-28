@@ -1,0 +1,142 @@
+package std.task
+
+import std.sync.permit_pool.{PermitErr, PermitLease, PermitPool}
+import std.mem.{__alloc_state, __free_state}
+import std.internal.rt.{keel_monotonic_now_ns}
+
+pub enum AdmitErr { Overloaded, Backpressure, ShuttingDown, Canceled }
+
+pub struct AdmissionPolicy {
+    pub max_inflight: i64,
+    pub soft_queue_depth: i64,
+    pub hard_queue_depth: i64,
+    pub max_reclaim_backlog: i64,
+}
+
+pub struct DomainPressure {
+    pub pending_reclaim: i64,
+    pub soft_limit: i64,
+    pub hard_limit: i64,
+    pub progress_seq: u64,
+}
+
+pub trait ProgressProvider {
+    pub fn sample_pressure(self) -> DomainPressure
+}
+
+struct AdmissionState {
+    policy: AdmissionPolicy,
+    inflight: i64,
+    rejected: i64,
+    admitted: i64,
+    ewma_ns: i64,
+    progress_seq: u64,
+    users: i64,
+    retiring: bool,
+    free_on_zero: bool,
+}
+
+pub struct LocalPermit {
+    pool: PermitPool,
+    lease: PermitLease,
+    state: i64,
+}
+
+impl LocalPermit {
+    pub fn release_permit(move self) -> Result[void, PermitErr] {
+        if self.state == 0 { return Err(PermitErr.InvalidRelease) }
+        let started = unsafe { keel_monotonic_now_ns() }
+        let pool_ok = self.pool.release(move self.lease, started) catch error { return Err(error) }
+        let mut state = unsafe { ptr_load[AdmissionState](self.state, 0) }
+        state.inflight -= 1
+        state.admitted += 1
+        state.ewma_ns = started
+        state.progress_seq += 1
+        unsafe { ptr_store[AdmissionState](self.state, 0, state) }
+        return Ok(void)
+    }
+
+    pub fn complete(move self) -> void {
+        let _ = self.release_permit()
+    }
+}
+
+pub struct AdmissionMgr {
+    pool: PermitPool,
+    state: i64,
+}
+
+impl AdmissionMgr {
+    pub fn new(policy: AdmissionPolicy) -> AdmissionMgr {
+        assert_msg(policy.max_inflight > 0, "AdmissionMgr requires positive max_inflight")
+        let pool = PermitPool.new(policy.max_inflight)
+        let raw = __alloc_state(builtin.size_of[AdmissionState]())
+        assert_msg(raw != 0, "AdmissionMgr state allocation failed")
+        unsafe {
+            ptr_store[AdmissionState](raw, 0, AdmissionState {
+                policy: policy,
+                inflight: 0,
+                rejected: 0,
+                admitted: 0,
+                ewma_ns: 0,
+                progress_seq: 0,
+                users: 1,
+                retiring: false,
+                free_on_zero: false,
+            })
+        }
+        return AdmissionMgr { pool: pool, state: raw }
+    }
+
+    pub fn policy(self) -> AdmissionPolicy {
+        if self.state == 0 { return AdmissionPolicy { max_inflight: 0, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0 } }
+        return unsafe { ptr_load[AdmissionState](self.state, 0).policy }
+    }
+
+    pub fn try_acquire(mut self) -> Result[LocalPermit, AdmitErr] {
+        if self.state == 0 { return Err(AdmitErr.ShuttingDown) }
+        let mut state = unsafe { ptr_load[AdmissionState](self.state, 0) }
+        if state.retiring { return Err(AdmitErr.ShuttingDown) }
+        if state.policy.max_reclaim_backlog > 0 && state.inflight + 1 > state.policy.max_reclaim_backlog {
+            state.rejected += 1
+            unsafe { ptr_store[AdmissionState](self.state, 0, state) }
+            return Err(AdmitErr.Backpressure)
+        }
+        let lease = self.pool.try_acquire(1) catch error {
+            state.rejected += 1
+            unsafe { ptr_store[AdmissionState](self.state, 0, state) }
+            return Err(match error {
+                PermitErr.Exhausted(_) => AdmitErr.Overloaded,
+                PermitErr.Closed => AdmitErr.ShuttingDown,
+                PermitErr.Canceled => AdmitErr.Canceled,
+                _ => AdmitErr.Overloaded,
+            })
+        }
+        state.inflight += 1
+        unsafe { ptr_store[AdmissionState](self.state, 0, state) }
+        return Ok(LocalPermit { pool: self.pool, lease: lease, state: self.state })
+    }
+
+    pub fn rejected(self) -> i64 {
+        if self.state == 0 { return 0 }
+        return unsafe { ptr_load[AdmissionState](self.state, 0).rejected }
+    }
+
+    pub fn admitted(self) -> i64 {
+        if self.state == 0 { return 0 }
+        return unsafe { ptr_load[AdmissionState](self.state, 0).admitted }
+    }
+
+    pub fn close(mut self) -> void {
+        self.state = 0
+        self.pool.close()
+    }
+}
+
+impl Drop for AdmissionMgr {
+    fn drop(mut self) -> void {
+        if self.state != 0 { __free_state(self.state) }
+        self.pool.close()
+        self.pool.destroy()
+    }
+}

@@ -38,6 +38,7 @@ const S_SHUTDOWN: usize = 105
 // Only the creating thread reads or writes DRAINING. A local scheduler may
 // be allocated lazily by a submitting worker on behalf of a local manager.
 const S_DRAINING: usize = 106
+const S_READY_STREAK: usize = 108
 const S_OWNER: usize = 112
 const S_BYTES: usize = 120
 
@@ -300,6 +301,28 @@ fn sl_pin_current() {
 
 // Called under the scheduler lock. Never remove or requeue a peer's task.
 fn sl_ready_pop(sched: usize) -> usize {
+    let streak = sl_read[usize](sched, S_READY_STREAK)
+    if streak >= 16 {
+        sl_write[usize](sched, S_READY_STREAK, 0)
+        let mut previous: usize = 0
+        let mut cleanup = sl_read[usize](sched, S_READY_HEAD)
+        while cleanup != 0 {
+            let self_tls = unsafe { sl_ffi_kova_sl_tls() }
+            let pin = sl_read[usize](cleanup, T_PIN)
+            if pin != 0 && pin != self_tls {
+                previous = cleanup
+                cleanup = sl_read[usize](cleanup, T_NEXT_READY)
+                continue
+            }
+            if sl_read[bool](cleanup, T_DESTROYING) {
+                return sl_ready_cut(sched, previous, cleanup)
+            }
+            previous = cleanup
+            cleanup = sl_read[usize](cleanup, T_NEXT_READY)
+        }
+    } else {
+        sl_write[usize](sched, S_READY_STREAK, streak + 1)
+    }
     let mut previous: usize = 0
     let mut self_tls: usize = 0
     let mut task = sl_read[usize](sched, S_READY_HEAD)
@@ -312,6 +335,16 @@ fn sl_ready_pop(sched: usize) -> usize {
         task = sl_read[usize](task, T_NEXT_READY)
     }
     if task == 0 { return 0 }
+    let next = sl_read[usize](task, T_NEXT_READY)
+    if previous == 0 { sl_write[usize](sched, S_READY_HEAD, next) }
+    else { sl_write[usize](previous, T_NEXT_READY, next) }
+    if next == 0 { sl_write[usize](sched, S_READY_TAIL, previous) }
+    sl_write[usize](task, T_NEXT_READY, 0)
+    sl_write[i32](task, T_STATE, RUNNING)
+    return task
+}
+
+fn sl_ready_cut(sched: usize, previous: usize, task: usize) -> usize {
     let next = sl_read[usize](task, T_NEXT_READY)
     if previous == 0 { sl_write[usize](sched, S_READY_HEAD, next) }
     else { sl_write[usize](previous, T_NEXT_READY, next) }
@@ -618,13 +651,13 @@ fn sl_run(task: usize) {
             }
             completed = handle == 0 || sl_ffi_keel_sl_coro_step(handle) == 0
         }
-        kova_obs_id = kova_obs_finish_poll(started)
-        kova_sl_heartbeat_leave(snapshot)
-        keel_carrier_warn_stall(started)
         if completed {
             sl_drain_reactor_timer(task)
             if !is_m23 { sl_drop_handle(task) }
         }
+        kova_obs_id = kova_obs_finish_poll(started)
+        kova_sl_heartbeat_leave(snapshot)
+        keel_carrier_warn_stall(started)
         sl_ffi_kova_sl_unbind_ctx(task)
         completed
     }
@@ -802,6 +835,7 @@ fn sl_worker(sched: usize) {
 }
 
 fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
+    let started = keel_monotonic_now_ns()
     unsafe {
         if armed {
             keel_mpmc_chan_wait_op_cancel_recv(sl_read[i64](task, T_WAIT_CHANNEL),
@@ -838,6 +872,7 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         sl_ffi_kova_sl_unbind_ctx(task)
         sl_set_current(previous)
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
+        let _ = kova_obs_finish_poll(started)
         sl_lock(sched)
         atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
         let active = sl_read[usize](sched, S_ACTIVE)
