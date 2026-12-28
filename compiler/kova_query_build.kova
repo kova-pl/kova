@@ -995,24 +995,21 @@ fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
     }
 }
 
-fn qbuild_is_trusted_source(path: String, entry_abs: String,
+// Environment roots are search locations. Authorize only a distribution
+// file or a byte-identical copy at its original distribution-relative name.
+fn qbuild_is_trusted_source(path: String, content: String, reference: String,
                             trusted_dirs: DomainVec[String], std_env_dirs: DomainVec[String]) -> bool {
+    if reference == "" || ends_with(path, ".bmeta") { return false }
     let real = unsafe { keel_rt_host_realpath(path) }
-    let candidate = scan_normalize_path(if !str_eq(real, "") { real } else { path })
-    let mut i: i64 = 0
-    while i < trusted_dirs.len() {
-        if qbuild_path_within(trusted_dirs.index_get(i), candidate) { return true }
-        i += 1
-    }
-    if !str_eq(path, entry_abs) {
-        let entry_real = unsafe { keel_rt_host_realpath(entry_abs) }
-        let nentry = scan_normalize_path(if !str_eq(entry_real, "") { entry_real } else { entry_abs })
-        if !str_eq(candidate, nentry) {
-            let mut j: i64 = 0
-            while j < std_env_dirs.len() {
-                if qbuild_path_within(std_env_dirs.index_get(j), candidate) { return true }
-                j += 1
-            }
+    if real == "" { return false }
+    let candidate = scan_normalize_path(real)
+    for dirs in [trusted_dirs, std_env_dirs] {
+        for dir in dirs {
+            if !qbuild_path_within(dir, candidate) { continue }
+            let rel = str_slice(candidate, str_len(scan_path_dirname(dir)) + 1, str_len(candidate))
+            let source = scan_path_join(reference, rel)
+            if candidate == source { return true }
+            if scan_file_exists(source) && unsafe { keel_read_file(source) } == content { return true }
         }
     }
     return false
@@ -1043,18 +1040,13 @@ fn qbuild_import_redirect(imp: String) -> String {
     return ""
 }
 
-fn qbuild_top_package_name(imp: String) -> String {
-    let n = str_len(imp)
-    let mut dots: i64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        if str_at(imp, i) == 46 {
-            dots += 1
-            if dots == 2 { return str_slice(imp, 0, i) }
-        }
-        i += 1
-    }
-    return imp
+fn qbuild_experimental_allowed(path: String, roots: QuerySearchRoots, defining: String) -> bool {
+    let root = scan_find_project_root(path)
+    if root == "" || defining == "" { return false }
+    if root == roots.project_root { return vec_contains_str(roots.allow_experimental, defining) }
+    let manifest = scan_parse_mod_kova(unsafe { keel_read_file(scan_path_join(root, "mod.kova")) }, root)
+    defer manifest.destroy()
+    return vec_contains_str(manifest.allow_experimental, defining)
 }
 
 fn qbuild_find_import_line(content: String, imp: String) -> i64 {
@@ -1224,7 +1216,7 @@ fn qbuild_file_has_package_experimental(path: String) -> bool {
     let mut i: i64 = 0
     while i < lines.len() {
         let line = lines.index_get(i)
-        if starts_with(line, "@experimental(") { saw_exp = true }
+        if line == "@experimental" || starts_with(line, "@experimental(") { saw_exp = true }
         if starts_with(line, "package ") { return saw_exp }
         i += 1
     }
@@ -1307,6 +1299,13 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     discovered.reserve(8); defer qbuild_destroy_discovered(discovered)
     let disc_by_name = DomainMap[String, i64].with_capacity(8); defer disc_by_name.destroy()
 
+    let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
+    let dist = host_executable_distribution(exe)
+    let reference = if dist != "" { dist } else { host_source_ancestor(exe) }
+    let external = DomainMap[String, bool].with_capacity(8)
+    defer external.destroy()
+    let experimental = DomainMap[String, String].with_capacity(8)
+    defer experimental.destroy()
     let mut entry_pkg_name = ""
     let mut q_head: i64 = 0
     while q_head < queue.len() {
@@ -1371,7 +1370,19 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let drec = discovered.index_get(d_idx)
         if !vec_contains_u32(drec.file_ids, fid) { drec.file_ids.push(fid) }
 
-        let cur_is_trusted = qbuild_is_trusted_source(cur_path, entry_abs, trusted_dirs, std_env_dirs)
+        let cur_is_trusted = owner.is_none() && qbuild_is_trusted_source(cur_path, content, reference, trusted_dirs, std_env_dirs)
+        if !cur_is_trusted {
+            let _ = external.insert(pname, true)
+            if starts_with(declared, "std.") || declared == "std" || starts_with(declared, "core.") {
+                qbuild_push_import_diag(import_diags, QbuildImportDiag {
+                    code: "E0925", is_error: true, file: cur_path, line: 1, col: 1, package: declared,
+                    message: "unverified source for reserved package `" + declared + "`",
+                })
+            }
+        }
+        if contains(content, "@experimental") && qbuild_file_has_package_experimental(cur_path) {
+            let _ = experimental.insert(pname, declared)
+        }
         let file_allows_exp = if cur_is_trusted { true } else { qbuild_file_allows_experimental(content) }
         let mut ii: i64 = 0
         while ii < hdr.imports.len() {
@@ -1433,31 +1444,19 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 if scan_file_exists(header) { resolved_files.push(header) }
             }
             if resolved || resolved_files.len() > 0 {
-                if !cur_is_trusted && !file_allows_exp && starts_with(imp, "std.") && resolved_files.len() > 0 {
-                    let top_pkg = qbuild_top_package_name(imp)
-                    if !vec_contains_str(roots.allow_experimental, top_pkg) &&
-                       !vec_contains_str(roots.allow_experimental, imp) {
-                        let mut is_exp = false
-                        let mut efi: i64 = 0
-                        while efi < resolved_files.len() {
-                            if qbuild_file_has_package_experimental(resolved_files.index_get(efi)) {
-                                is_exp = true
-                                break
-                            }
-                            efi += 1
-                        }
-                        if is_exp {
-                            let imp_line = qbuild_find_import_line(content, imp)
+                if !file_allows_exp && resolved_files.len() > 0 {
+                    for file in resolved_files {
+                        if !qbuild_file_has_package_experimental(file) { continue }
+                        let defining = std_demand.peek_pkg_name(file)
+                        if !qbuild_experimental_allowed(cur_path, roots, defining) {
                             qbuild_push_import_diag(import_diags, QbuildImportDiag {
-                                code: "W0113",
-                                is_error: false,
-                                file: cur_path,
-                                line: imp_line,
-                                col: 1,
-                                package: pname,
-                                message: "importing experimental module `" + imp + "`; opt in via allow_experimental = [\"" + top_pkg + "\"] in mod.kova",
+                                code: "W0113", is_error: false, file: cur_path,
+                                line: qbuild_find_import_line(content, imp), col: 1, package: pname,
+                                message: "importing experimental module `" + defining +
+                                    "`; opt in via allow_experimental = [\"" + defining + "\"] in mod.kova",
                             })
                         }
+                        break
                     }
                 }
                 if same_package && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
@@ -1602,6 +1601,20 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) { dep_pids.push(dep_pid) }
             }
         }
+        if external.contains(dp.pkg_name) {
+            let consumer = db.files.index_get(qdb_i64(dp.file_ids.index_get(0))).path
+            for j in 0..order.len() {
+                let provider = discovered.index_get(order.index_get(j)).pkg_name
+                if provider == dp.pkg_name { continue }
+                if let Some(name) = experimental.get(provider) {
+                    if !qbuild_experimental_allowed(consumer, roots, name) {
+                        // Reserved keys are outside the import grammar. The policy
+                        // follows the defining package even through a type alias.
+                        bindings = bindings + "!" + provider + "=" + name + "\n"
+                    }
+                }
+            }
+        } else { bindings = bindings + "#source=verified\n" }
         scan_bind_files(db, dp.file_ids, dp.pkg_name, bindings)
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(dp.pkg_name, dp.file_ids, dep_pids)

@@ -38,6 +38,40 @@ pub struct HirConstInt {
     pub neg: bool,
 }
 
+// The scanner emits only dotted identifiers here. Bindings belong to the
+// importing file, never to the exported declaration.
+pub fn hir_bound_import(bindings: String, path: String) -> String {
+    let n = str_len(bindings)
+    let mut start: i64 = 0
+    while start < n {
+        let mut end = start
+        while end < n && str_at(bindings, end) != 10 { end += 1 }
+        let eq = start + str_len(path)
+        if eq < end && str_at(bindings, eq) == 61 && str_slice(bindings, start, eq) == path {
+            return str_slice(bindings, eq + 1, end)
+        }
+        start = end + 1
+    }
+    return path
+}
+
+pub fn hir_require_opt_in(arena: AstArena, hir: TypedHir, provider: String, span: AstSpan) -> void {
+    if provider == "" || arena.resolved_imports == "" { return }
+    let key = "!" + provider
+    let name = hir_bound_import(arena.resolved_imports, key)
+    if name != key {
+        hir.diags.error("E0987", span, "use of experimental package `" + name +
+            "` requires exact allow_experimental selection in the consuming mod.kova")
+    }
+}
+
+fn hir_check_type_origin(arena: AstArena, hir: TypedHir, tid: TypeId, span: AstSpan) -> void {
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT {
+        hir_require_opt_in(arena, hir, hir.pool.sym_text(row.pkg_sym), span)
+    }
+}
+
 pub struct HirResolveContext {
     pub type_by_name: DomainMap[String, u32],
     pub alias_by_name: DomainMap[String, u32],
@@ -2036,6 +2070,7 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         // Check per-file import alias mapping first
         let lookup = ctx.resolve_import_alias(arena.file_id, raw_name)
         if let Some(aliased) = ctx.alias_by_name.get(lookup) {
+            hir_check_type_origin(arena, hir, aliased, node.span)
             if arg_len == 0 { return aliased }
             let args = DomainVec[u32].with_capacity(arg_len)
             defer args.destroy()
@@ -2051,6 +2086,7 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 hir.diags.error("E0986", node.span, "cannot name private type `" + lookup + "`")
                 return HIR_TID_ERROR
             }
+            hir_check_type_origin(arena, hir, td.type_id, node.span)
             base_tid = td.type_id
         } else {
             let short = hir_last_dot_segment(lookup)

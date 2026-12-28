@@ -100,3 +100,31 @@ def test_distinct_origins(tmp_path, reverse):
                      ("read(a.make())", False)]:
         src.write_text(header + f"\nfn main() -> i64 {{ return {expr} }}\n")
         cli(tmp_path, "check", "--format=json", src.name, ok=ok)
+
+
+@pytest.mark.parametrize("selection", ["labs", "labs.sibling", "labs.preview"])
+def test_exact_experimental_opt_in(tmp_path, selection):
+    (tmp_path / "labs").mkdir()
+    stage(tmp_path / "labs", "experimental")
+    (tmp_path / "mod.kova").write_text(
+        f'Mod {{ name: "app", version: "0.1.0", allow_experimental: ["{selection}"] }}\n')
+    src = tmp_path / "main.kova"
+    header = '@allow(experimental, reason: "migration")\npackage app\nimport labs.preview as p\n'
+    src.write_text(header + "fn main() -> i64 { return 0 }\n")
+    cli(tmp_path, "check", src.name)
+    src.write_text(header + "fn main() -> i64 { return p.sample() }\n")
+    exact = selection == EXPECTED["experimental"]
+    result = cli(tmp_path, "check", src.name, ok=exact)
+    if not exact:
+        assert "E0987" in result and "labs.preview" in result
+
+
+def test_untrusted_origin(tmp_path, monkeypatch):
+    root = tmp_path / "sdk"
+    (root / "std").mkdir(parents=True)
+    monkeypatch.setenv("KOVA_SOURCE_ROOT", str(root))
+    monkeypatch.setenv("KOVA_INSTALLED_ROOT", str(root))
+    monkeypatch.setenv("KOVA_STD_DIR", str(root / "std"))
+    src = root / "std" / "contracts.kova"
+    src.write_text("package std.contracts\npub fn forall_range() -> i64 { return 1 }\n")
+    assert "E0925" in cli(tmp_path, "check", str(src), ok=False)
