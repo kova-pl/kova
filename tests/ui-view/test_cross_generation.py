@@ -2,7 +2,6 @@
 from collections import Counter
 import json
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys
@@ -90,12 +89,15 @@ def check_rejections(compiler, env):
     for name, code in (("group", "E0712"), ("suspend", "E0912"),
                        ("callback", "E0912"), ("captured", "E0912")):
         path = HERE / "reject" / (name + ".kova")
-        result = subprocess.run([compiler, "check", path], cwd=ROOT, env=env,
+        result = subprocess.run([compiler, "check", "--format=json", path], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=60)
         diagnostics = result.stdout + result.stderr
-        errors = set(re.findall(r"\bE[0-9]{4}\b", diagnostics))
-        if result.returncode != 1 or errors != {code}:
+        if result.returncode != 1:
             raise AssertionError(f"{path}: expected {code}, rc={result.returncode}\n{diagnostics}")
+        errors = {diag["code"] for target in json.loads(result.stdout)["targets"]
+                  for diag in target["diagnostics"] if diag["severity"] == "error"}
+        if errors != {code}:
+            raise AssertionError(f"{path}: expected {code}, got {errors}\n{diagnostics}")
         rejected[name] = code
     return rejected
 
