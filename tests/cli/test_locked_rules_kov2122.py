@@ -157,6 +157,19 @@ pub fn blocked(ctx: AnalysisCtx) -> void {
             out.write(line.replace("vendor.audit", "vendor.blocked").replace("required", "disabled") + "\n")
         self.check(app, "SANDBOX_VIOLATION", "direct call to @comptime_check")
 
+    def test_duplicate_checker_entrypoint(self):
+        rule = RULE.replace("let items =", "duplicate(ctx)\n    let items =") + """
+@comptime_check(id: "vendor.audit", on: ["passive"])
+@pure
+@no_io
+pub fn duplicate(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("*").len()
+}
+"""
+        app, pin = self.workspace("duplicate", rule=rule)
+        self.configure(app, pin)
+        self.check(app, "SANDBOX_VIOLATION", "direct call to @comptime_check")
+
     def test_lock_version_only(self):
         app, pin = self.workspace("reversion")
         self.configure(app, pin)
