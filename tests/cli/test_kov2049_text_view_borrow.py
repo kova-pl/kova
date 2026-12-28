@@ -252,6 +252,29 @@ fn main() {
             self.compile_case(source)
             self.compile_case(source.replace('other = "replaced"', 's = "replaced"'), "E0712")
 
+    def test_forwarded_mut_output(self):
+        with (self.root / "src/parts/parts.kova").open("a") as parts:
+            parts.write("""
+pub fn forward(mut out: Result[TextView, TextSliceError], v: TextView) {
+    write_view(mut out, v)
+}
+fn write_view(mut out: Result[TextView, TextSliceError], v: TextView) {
+    out = v.slice(0..2)
+}
+""")
+        self.compile_case("""
+import parts.{forward}
+fn main() {
+    let mut s = "abc"
+    let seed = "ghi"
+    let mut out = seed.slice(0..1)
+    let Ok(v) = s.slice(0..3) else { return }
+    forward(mut out, v)
+    s = "changed"
+    if let Ok(saved) = out { assert_eq(saved.len(), 2) }
+}
+""", "E0712")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),

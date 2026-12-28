@@ -1757,6 +1757,10 @@ fn block_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         i += 1
     }
     if blk.tail_expr != HIR_NONE {
+        let tail = hir.exprs.index_get(hir_i64(blk.tail_expr))
+        if tail.kind == HIR_EXPR_CALL || tail.kind == HIR_EXPR_METHOD_CALL || tail.kind == HIR_EXPR_INDIRECT_CALL {
+            if stmt_expr_returns_param_mask_b(hir, sources, blk.tail_expr, depth + 1) < 0 { return -1 }
+        }
         let tm = expr_param_source_mask_b(hir, sources, blk.tail_expr, depth + 1)
         if tm < 0 { return -1 }
         if collect_returns {
@@ -6294,11 +6298,14 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // Unknown summaries conservatively include every view input.
         if a_len >= 2 && (e.flags & HIR_EFLAG_BUILTIN) == 0 {
             for oi in 0..a_len {
-                if oi == 0 && e.kind == HIR_EXPR_METHOD_CALL && mut_self { continue }
+                let is_receiver = oi == 0 && e.kind == HIR_EXPR_METHOD_CALL && mut_self
                 let dst = hir.extra_u32.index_get(a_start + oi)
                 if dst == HIR_NONE || hir_i64(dst) >= hir.exprs.len() { continue }
                 let de = hir.exprs.index_get(hir_i64(dst))
-                if (de.flags & HIR_EFLAG_MUT_ARG) == 0 || !hir_type_contains_borrowed_slice(hir, de.type_id, 0) { continue }
+                if !is_receiver && (de.flags & HIR_EFLAG_MUT_ARG) == 0 { continue }
+                // Unique containers use the retention-aware path below.
+                if is_receiver && hir.pool.is_unique(de.type_id) { continue }
+                if !hir_type_contains_borrowed_slice(hir, de.type_id, 0) { continue }
                 let target = extract_assign_root_local(hir, dst)
                 if bs.slot(target) < 0 { continue }
                 let mask = output_source_mask(hir, e, oi)
@@ -7615,7 +7622,7 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
            pf.param_len >= 2 && pf.param_len <= 62 {
             for oi in 0..hir_i64(pf.param_len) {
                 let param = hir.params.index_get(hir_i64(pf.param_start) + oi)
-                if !param.is_mut || param.is_self || !hir_type_contains_borrowed_slice(hir, param.type_id, 0) { continue }
+                if !param.is_mut || !hir_type_contains_borrowed_slice(hir, param.type_id, 0) { continue }
                 let mask = fn_body_source_mask(hir, pf, 0, oi)
                 if mask >= 0 {
                     let _ = hir.attributes.insert(output_source_key(hir, pf, oi), fmt_nonneg_i64_b(mask))
