@@ -32,8 +32,8 @@ impl MemPolicy for Wrong {
 )
 
 
-def invoke(root, *args, error=None):
-    proc = subprocess.run(args, cwd=root, env=ENV, timeout=150, text=True, capture_output=True)
+def invoke(root, *args, error=None, env=ENV):
+    proc = subprocess.run(args, cwd=root, env=env, timeout=150, text=True, capture_output=True)
     log = proc.stdout + proc.stderr
     ok = proc.returncode == 0 if error is None else proc.returncode > 0 and error in log
     if not ok:
@@ -73,6 +73,11 @@ def publish(root, name, backend, opt):
     assert row["target"].encode() in ir
     if name == "provider":
         assert b"Lease.drop" in ir and b"PoolMgr.free_slot" in ir
+    if backend == "llvm" and opt == 0:
+        warm = dict(ENV, KOVA_NO_CACHE="0", KOVA_GLOBAL_CACHE_DIR=str(root / "cache"),
+                    KEEL_GLOBAL_CACHE_DIR=str(root / "cache"))
+        invoke(root, KOVA, "build", src, "--emit-obj", "-o", "warm.o", env=warm)
+        assert json.loads(invoke(root, KOVA, "check", src, "--emit-bmeta", env=warm)) == json.loads(raw)
     src.unlink()
     (root / (name + ".bmeta")).write_text(raw)
     return row
