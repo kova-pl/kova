@@ -49,6 +49,13 @@ class AssociativeIteration(unittest.TestCase):
             self.reject(name, "i64", f"{borrow}\nm.clear()\nlet _ = {key}",
                         "E0712", "borrowed")
 
+    def test_borrowed_pattern_payload(self):
+        for name in ("BTreeMap", "BTreeSet"):
+            for slot in ("slot", "m.key_slot_at(0)"):
+                self.reject(name, "Owner", "let slot = m.key_slot_at(0)\n"
+                            f"if let Some(key) = {slot}[0] {{ m.clear(); let _ = key.id }}",
+                            "E0712", "borrowed")
+
     def test_exclusive_values(self):
         for name in ("HashMap", "IndexMap", "BTreeMap"):
             borrow = "let Some(v) = m.value_at_mut(0) else { return }"

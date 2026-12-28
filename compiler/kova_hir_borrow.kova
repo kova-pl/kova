@@ -3809,8 +3809,19 @@ fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32,
                 if type_may_hold_callable(hir, ploc.type_id) {
                     record_closure_loans(hir, bs, p_lid, scrut_e, db)
                 }
-                if hir_type_may_hold_borrow(hir, ploc.type_id, 0) {
+                // Matching a non-Copy payload in a slice borrows the slot even
+                // when the payload itself has no view fields. Keep the owner's
+                // loan alive through the last use of the pattern binding.
+                let indexed_borrow = scrut_e != HIR_NONE && hir_i64(scrut_e) < hir.exprs.len() &&
+                    hir.exprs.index_get(hir_i64(scrut_e)).kind == HIR_EXPR_INDEX &&
+                    (hir.exprs.index_get(hir_i64(scrut_e)).flags & HIR_EFLAG_SUBSLICE) == 0 &&
+                    borrowed_element_requires_move(hir, bs, ploc.type_id)
+                if indexed_borrow || hir_type_may_hold_borrow(hir, ploc.type_id, 0) {
                     let powners = DomainVec[LocalId].with_capacity(4)
+                    if indexed_borrow {
+                        let base = hir.exprs.index_get(hir_i64(scrut_e)).data0
+                        collect_expr_borrow_roots(hir, bs, base, powners, false, true, 0)
+                    }
                     let has_exact_pat_mask = scrut_e != HIR_NONE && hir_i64(scrut_e) < hir.exprs.len() &&
                         callee_return_source_param_mask(hir, hir.exprs.index_get(hir_i64(scrut_e)), 0) >= 0
                     if ploc.loan_owner_local != HIR_NONE && !has_exact_pat_mask {
