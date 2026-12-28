@@ -1210,9 +1210,19 @@ pub fn h2c_emit_move_var(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u3
 }
 
 pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
-    let fid = h2c_find_hir_drop_fn(ctx.hir, hir_ty)
+    let fid = h2c_cached_drop_fn(ctx.hir, ctx.drop_fn_cache, hir_ty)
     if hir_i64(fid) >= ctx.fn_map.len() { return CBPIR_NONE }
     return ctx.fn_map.index_get(hir_i64(fid))
+}
+
+// The impl and function tables are fixed during lowering. Cache misses too,
+// since most fields have no Drop. Resolve CBPIR IDs separately as fn_map fills.
+fn h2c_cached_drop_fn(hir: TypedHir, cache: DomainMap[i64, u32], hir_ty: u32) -> u32 {
+    let key = hir_i64(hir_ty)
+    if let Some(fid) = cache.get(key) { return fid }
+    let fid = h2c_find_hir_drop_fn(hir, hir_ty)
+    let _ = cache.insert(key, fid)
+    return fid
 }
 
 pub fn h2c_find_hir_drop_fn(hir: TypedHir, hir_ty: u32) -> u32 {
@@ -1484,26 +1494,26 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
 
 // Keep drop discovery and emission in sync across nested unique aggregates.
 pub const H2C_DROP_DEPTH_LIMIT: i64 = 32
-pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
+pub fn h2c_has_drop_glue(hir: TypedHir, cache: DomainMap[i64, u32], hir_ty: u32, depth: i64) -> bool {
     if hir_i64(hir_ty) >= hir.pool.types.len() || depth > H2C_DROP_DEPTH_LIMIT || h2c_is_ghost_type_id(hir, hir_ty) { return false }
-    if h2c_find_hir_drop_fn(hir, hir_ty) != HIR_NONE { return true }
+    if h2c_cached_drop_fn(hir, cache, hir_ty) != HIR_NONE { return true }
     let row = hir.pool.type_row(hir_ty)
     if row.kind == HIR_TY_OPT {
         let inner = if row.extra_len > 0 && row.first != hir_ty { hir.pool.extra_at(row.extra_start) } else { row.first }
-        return h2c_has_drop_glue(hir, inner, depth + 1)
+        return h2c_has_drop_glue(hir, cache, inner, depth + 1)
     }
     if row.kind == HIR_TY_RES {
         let ok_ty = if row.extra_len > 0 && row.first != hir_ty { hir.pool.extra_at(row.extra_start) } else { row.first }
         let err_ty = if row.extra_len > 1 && row.first != hir_ty { hir.pool.extra_at(row.extra_start + 1) } else { row.second }
-        return h2c_has_drop_glue(hir, ok_ty, depth + 1) || h2c_has_drop_glue(hir, err_ty, depth + 1)
+        return h2c_has_drop_glue(hir, cache, ok_ty, depth + 1) || h2c_has_drop_glue(hir, cache, err_ty, depth + 1)
     }
     if row.kind == HIR_TY_ARRAY {
-        return hir_i64(row.second) > 0 && h2c_has_drop_glue(hir, row.first, depth + 1)
+        return hir_i64(row.second) > 0 && h2c_has_drop_glue(hir, cache, row.first, depth + 1)
     }
     if row.kind == HIR_TY_TUPLE {
         let mut ti: i64 = 0
         while ti < hir_i64(row.extra_len) {
-            if h2c_has_drop_glue(hir, hir.pool.extra_at(row.extra_start + h2c_u32(ti)), depth + 1) {
+            if h2c_has_drop_glue(hir, cache, hir.pool.extra_at(row.extra_start + h2c_u32(ti)), depth + 1) {
                 return true
             }
             ti += 1
@@ -1518,7 +1528,7 @@ pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
             let mut pi: i64 = 0
             while pi < hir_i64(vd.payload_len) {
                 let pty = h2c_subst_type_for_owner(hir, hir_ty, hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi))
-                if h2c_has_drop_glue(hir, pty, depth + 1) { return true }
+                if h2c_has_drop_glue(hir, cache, pty, depth + 1) { return true }
                 pi += 1
             }
             vi += 1
@@ -1532,7 +1542,7 @@ pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
             let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { fi += 1; continue }
             let fty = h2c_subst_type_for_owner(hir, hir_ty, fd.type_id)
-            if h2c_has_drop_glue(hir, fty, depth + 1) { return true }
+            if h2c_has_drop_glue(hir, cache, fty, depth + 1) { return true }
             fi += 1
         }
     }
@@ -1709,7 +1719,7 @@ fn h2c_emit_drop_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_kind: u32, p
 pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
                        out_insts: DomainVec[u32], span: AstSpan, depth: i64) -> Result[PodBuilder, String] {
     if depth > H2C_DROP_DEPTH_LIMIT || hir_ty == HIR_NONE ||
-       (!ctx.hir.pool.is_unique(hir_ty) && !h2c_has_drop_glue(ctx.hir, hir_ty, depth)) { return Ok(pb) }
+       (!ctx.hir.pool.is_unique(hir_ty) && !h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, hir_ty, depth)) { return Ok(pb) }
     let drop_fn = h2c_find_drop_fn(ctx, hir_ty)
     if drop_fn != CBPIR_NONE {
         let estart = h2c_u32(ctx.pool.extra_u32.len())
@@ -2635,7 +2645,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             return Ok(pb)
         }
         let settle = op == H2C_TOK_EQ && !direct_field && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
-            h2c_has_drop_glue(ctx.hir, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
+            h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
         if (place_tag == CBPIR_XTAG_VALUE && !direct_field) || settle {
             let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$assign_rhs_")?
             pb = tmp.1
