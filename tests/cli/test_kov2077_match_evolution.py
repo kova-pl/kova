@@ -42,7 +42,12 @@ CASES = {
     'or_full': value('.Ready | .Busy => 1'),
     'or_missing': value('.Ready | .Busy => 1', prefix='enum State { Ready, Busy, Other }\n'),
     'slice_fallback': value('[first, ..] => first, _ => 0', '[1, 2]', ''),
+    # The fixed array always has a head. A slice parameter may be empty.
     'slice_missing': value('[first, ..] => first', '[1, 2]', ''),
+    'slice_missing_empty': (
+        'fn head(xs: []i64) -> i64 { return match xs { [first, ..] => first } }\n'
+        'fn main() -> i64 { return 0 }\n'
+    ),
     'reachable': value('.Ready => 1, _ => 2'),
     'unreachable': value('_ => 2, .Ready => 1'),
     'local_original': value('.Ready => 1, .Busy => 2', prefix='pub enum State { Ready, Busy }'),
@@ -95,6 +100,8 @@ class MatchEvolution(unittest.TestCase):
                 actual = measure(name)
                 for mode, (status, diagnostic) in actual.items():
                     self.assertEqual(status, expected[name][mode][0], diagnostic)
+                    if name == 'slice_missing_empty':
+                        self.assertIn('missing witness: []', diagnostic)
                     for marker in re.findall(r'\[(?:E\d+|BACKEND)\]', expected[name][mode][1]):
                         self.assertIn(marker, diagnostic)
 
