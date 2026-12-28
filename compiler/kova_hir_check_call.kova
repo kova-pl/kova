@@ -2109,11 +2109,19 @@ fn bind_slot_mode(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
         arg.kind == HIR_EXPR_GLOBAL || arg.kind == HIR_EXPR_INDEX ||
         (arg.kind == HIR_EXPR_UNARY && hir_i64(arg.data0) == TOK_STAR)
     let writable_place = place && receiver_expr_is_mutable(hir, st, ae)
-    // SDK helpers take private mutable copies of headers and scalars.
-    // Do not mark these expressions as loans of the caller's storage.
-    if hir.module.sdk_std && !explicit_mut && !writable_place &&
-       (arg.flags & HIR_EFLAG_MOVE) == 0 && hir_is_proven_copy_in_fn(hir, st.fn_def_id, arg.type_id) {
-        return false
+    // Legacy SDK value parameters can mutate a private snapshot. A
+    // mutable slice already carries write access to its backing storage.
+    // Neither case creates a write loan of the caller's binding.
+    if hir.module.sdk_origin != HIR_SOURCE_USER && !explicit_mut &&
+       (arg.flags & HIR_EFLAG_MOVE) == 0 && (!writable_place || !implicit) {
+        let kind = hir.pool.type_row(arg.type_id).kind
+        if kind == HIR_TY_SLICE_MUT || hir_is_proven_copy_in_fn(hir, st.fn_def_id, arg.type_id) {
+            return false
+        }
+        // Compiler arena handles are passed by value, even for an
+        // immutable binding. Their storage is owned by the enclosing arena.
+        if hir.module.sdk_origin == HIR_SOURCE_COMPILER && kind == HIR_TY_STRUCT &&
+           !hir.pool.is_unique(arg.type_id) { return false }
     }
     if (arg.flags & HIR_EFLAG_MOVE) != 0 || !writable_place || (!explicit_mut && !implicit) {
         hir.diags.error("E0203", arg.span, "argument " + hir_fmt_i64(ai + 1) +

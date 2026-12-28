@@ -114,16 +114,21 @@ fn qdb_dedup_deps_u32_vec(src: DomainVec[u32], self_pkg_id: u32) -> DomainVec[u3
 
 // Only configuration or the installed distribution can establish SDK
 // authority. A project-local search fallback is not a trust anchor.
-fn qdb_std_root() -> String {
+fn qdb_sdk_roots() -> (String, String) {
     let cfg = compile_session_config_from_env()
-    if cfg.std_dir != "" { return host_root_path(cfg.std_dir) }
     let root = if cfg.source_root != "" { cfg.source_root } else { host_installed_root() }
-    if root == "" { return "" }
-    return host_root_path(host_path_join(root, "std"))
+    let std_dir = if cfg.std_dir != "" { cfg.std_dir }
+        else if root != "" { host_path_join(root, "std") } else { "" }
+    let compiler = if cfg.source_root != "" { host_path_join(cfg.source_root, "compiler") } else { "" }
+    let bootstrap = if compiler != "" && unsafe { keel_file_exists(host_path_join(compiler, "kova_s1.kova")) } != 0 {
+        host_root_path(compiler)
+    } else { "" }
+    return (host_root_path(std_dir), bootstrap)
 }
 
 struct QueryDbState {
     std_root: String,
+    compiler_root: String,
     revision: u64,
     access_clock: u64,
     stats: QueryStats,
@@ -234,8 +239,10 @@ impl QueryDb {
 
     pub fn with_config(cfg: QueryDbConfig) -> QueryDb {
         let st = DomainVec[QueryDbState].with_capacity(1)
+        let (std_root, compiler_root) = qdb_sdk_roots()
         st.push(QueryDbState {
-            std_root: qdb_std_root(),
+            std_root: std_root,
+            compiler_root: compiler_root,
             revision: 1,
             access_clock: 1,
             stats: QueryStats.zero(),
@@ -329,15 +336,19 @@ impl QueryDb {
         return self.state.index_get(0).revision
     }
 
-    pub fn is_sdk_std(self, rec: PkgRecord) -> bool {
-        let root = self.state.index_get(0).std_root
-        if root == "" || rec.file_ids.len() == 0 { return false }
-        let prefix = root + "/"
+    pub fn sdk_origin(self, rec: PkgRecord) -> u8 {
+        let state = self.state.index_get(0)
+        let mut standard = state.std_root != "" && rec.file_ids.len() > 0
+        let mut bootstrap = state.compiler_root != "" && rec.file_ids.len() > 0
         for fid in rec.file_ids {
-            let path = self.files.index_get(qdb_i64(fid)).path
-            if !starts_with(host_root_path(path), prefix) { return false }
+            let path = host_root_path(self.files.index_get(qdb_i64(fid)).path)
+            standard = standard && starts_with(path, state.std_root + "/")
+            bootstrap = bootstrap && starts_with(path, state.compiler_root + "/")
+            if !standard && !bootstrap { return HIR_SOURCE_USER }
         }
-        return true
+        if standard { return HIR_SOURCE_STD }
+        if bootstrap { return HIR_SOURCE_COMPILER }
+        return HIR_SOURCE_USER
     }
 
     pub fn config(self) -> QueryDbConfig {
@@ -1352,7 +1363,7 @@ impl QueryDb {
             }
         }
 
-        let mut hir = lower_package_hir(asts, merged_deps, upstream_hirs, self.config().target, self.is_sdk_std(rec))
+        let mut hir = lower_package_hir(asts, merged_deps, upstream_hirs, self.config().target, self.sdk_origin(rec))
         let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
         defer {
             let mut odi: i64 = 0
@@ -1463,7 +1474,7 @@ impl QueryDb {
             missing_links.destroy()
             if !added_any { break }
             hir.destroy()
-            hir = lower_package_hir(asts, merged_deps, upstream_hirs, self.config().target, self.is_sdk_std(rec))
+            hir = lower_package_hir(asts, merged_deps, upstream_hirs, self.config().target, self.sdk_origin(rec))
             tpl_iter += 1
         }
         return hir
@@ -1523,7 +1534,7 @@ impl QueryDb {
         }
         let empty_up = DomainVec[TypedHir].new()
         defer empty_up.destroy()
-        return Some(lower_package_hir(u_asts, u_merged, empty_up, self.config().target, self.is_sdk_std(rec)))
+        return Some(lower_package_hir(u_asts, u_merged, empty_up, self.config().target, self.sdk_origin(rec)))
     }
 
     pub fn query_pkg_artifact(self, pkg_id: u32) -> Result[u64, String] {
