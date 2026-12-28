@@ -42,6 +42,7 @@ pub struct HirResolveContext {
     pub type_by_name: DomainMap[String, u32],
     pub alias_by_name: DomainMap[String, u32],
     pub func_by_name: DomainMap[String, u32],
+    pub local_fn_names: DomainMap[String, u32],
     pub global_by_name: DomainMap[String, u32],
     pub trait_by_name: DomainMap[String, u32],
     pub import_aliases: DomainMap[String, String],
@@ -69,6 +70,7 @@ impl HirResolveContext {
             type_by_name: DomainMap[String, u32].with_capacity(32),
             alias_by_name: DomainMap[String, u32].with_capacity(16),
             func_by_name: DomainMap[String, u32].with_capacity(64),
+            local_fn_names: DomainMap[String, u32].with_capacity(64),
             global_by_name: DomainMap[String, u32].with_capacity(16),
             trait_by_name: DomainMap[String, u32].with_capacity(16),
             import_aliases: DomainMap[String, String].with_capacity(16),
@@ -95,6 +97,7 @@ impl HirResolveContext {
         self.type_by_name.destroy()
         self.alias_by_name.destroy()
         self.func_by_name.destroy()
+        self.local_fn_names.destroy()
         self.global_by_name.destroy()
         self.trait_by_name.destroy()
         self.import_aliases.destroy()
@@ -123,6 +126,15 @@ impl HirResolveContext {
     pub fn lookup_import_alias(self, file_id: u16, local_name: String) -> Option[String] {
         let key = hir_fmt_i64(builtin.to[i64](file_id)) + ":" + local_name
         return self.import_aliases.get(key)
+    }
+
+    pub fn has_func_named(self, file_id: u16, raw_name: String) -> bool {
+        if self.local_fn_names.contains(raw_name) { return true }
+        let aliased = self.resolve_import_alias(file_id, raw_name)
+        if self.func_by_name.contains(aliased) { return true }
+        if self.func_by_name.contains(raw_name) { return true }
+        if self.lookup_import_alias(file_id, raw_name).is_some() { return true }
+        return false
     }
 
     pub fn lookup_global(self, file_id: u16, raw_name: String) -> Option[u32] {
@@ -741,6 +753,24 @@ pub fn hir_perf_allow_key(span: AstSpan, code: String) -> String {
     return "$allow$" + code + ":" + hir_fmt_i64(builtin.to[i64](span.file_id)) + ":" + hir_fmt_u32(span.tok_start)
 }
 
+pub fn hir_ann_list_is_cfg_disabled(arena: AstArena, ann_list: u32) -> bool {
+    if ann_list == AST_NONE { return false }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return false }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), "cfg") &&
+           ann.flags != 0 && ann.data3 != AST_NONE {
+            if !hir_cfg_eval_raw(arena.str_at(ann.data3)) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
 pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32, hir: TypedHir) -> ParsedAnnInfo {
     let mut info = ParsedAnnInfo.new()
     if ann_list == AST_NONE { return info }
@@ -1128,6 +1158,12 @@ const HIR_CONST_FRAME_EVAL: u8 = 0
 const HIR_CONST_FRAME_UNARY: u8 = 1
 const HIR_CONST_FRAME_BINARY: u8 = 2
 const HIR_CONST_FRAME_OPERANDS: u8 = 3
+const HIR_CONST_FRAME_CONV: u8 = 4
+
+const HIR_CONST_CONV_TO: i64 = 1
+const HIR_CONST_CONV_LOSSY: i64 = 2
+const HIR_CONST_CONV_TRUNCATE: i64 = 3
+const HIR_CONST_CONV_NARROW: i64 = 4
 
 pub struct HirConstEvalResult {
     pub full: HirConstInt,
@@ -1207,7 +1243,7 @@ fn hir_const_unsigned(tid: TypeId) -> bool {
 }
 
 fn hir_const_sign_bit(width: i64) -> u128 {
-    return builtin.to[u128](1) << builtin.to[u128](width - 1)
+    return (1 as u128) << builtin.lossy_to[u128](width - 1)
 }
 
 fn hir_const_u128_max() -> u128 {
@@ -1215,12 +1251,12 @@ fn hir_const_u128_max() -> u128 {
 }
 
 pub fn hir_literal_magnitude(parsed: HirParsedInt128) -> u128 {
-    return (builtin.to[u128](parsed.hi) << builtin.to[u128](64)) | builtin.to[u128](parsed.lo)
+    return (builtin.to[u128](parsed.hi) << (64 as u128)) | builtin.to[u128](parsed.lo)
 }
 
 pub fn hir_literal_max(tid: TypeId, target: HirTargetLayout) -> u128 {
     let width = hir_const_width(tid, target)
-    if hir_const_unsigned(tid) { return hir_const_u128_max() >> builtin.to[u128](128 - width) }
+    if hir_const_unsigned(tid) { return hir_const_u128_max() >> builtin.lossy_to[u128](128 - width) }
     return hir_const_sign_bit(width) - 1
 }
 
@@ -1240,7 +1276,7 @@ fn hir_const_bits(v: HirConstInt) -> u128 {
 
 // Mask to the operand width and interpret its sign bit after each bit operation.
 fn hir_const_bit_result(bits: u128, tid: TypeId, width: i64, unsigned: bool) -> HirConstInt {
-    let mask = hir_const_u128_max() >> builtin.to[u128](128 - width)
+    let mask = hir_const_u128_max() >> builtin.lossy_to[u128](128 - width)
     let out = bits & mask
     let neg = !unsigned && out > (mask >> 1)
     let mag = if neg { (mask ^ out) + 1 } else { out }
@@ -1248,13 +1284,106 @@ fn hir_const_bit_result(bits: u128, tid: TypeId, width: i64, unsigned: bool) -> 
 }
 
 fn hir_const_unsigned_hi(v: HirConstInt) -> bool {
-    return !v.neg && v.mag > builtin.to[u128](HIR_CONST_I64_MAX)
+    return !v.neg && v.mag > builtin.lossy_to[u128](HIR_CONST_I64_MAX)
 }
 
 fn hir_const_val_cmp(lhs: HirConstInt, rhs: HirConstInt) -> i64 {
     if lhs.neg != rhs.neg { return if lhs.neg { -1 } else { 1 } }
     if lhs.mag == rhs.mag { return 0 }
     return if (lhs.mag < rhs.mag) != lhs.neg { -1 } else { 1 }
+}
+
+fn hir_const_prim_kind(tid: TypeId) -> u8 {
+    if tid == HIR_TID_BOOL { return HIR_TY_BOOL }
+    if tid == HIR_TID_I8 { return HIR_TY_I8 }
+    if tid == HIR_TID_I16 { return HIR_TY_I16 }
+    if tid == HIR_TID_I32 { return HIR_TY_I32 }
+    if tid == HIR_TID_I64 { return HIR_TY_I64 }
+    if tid == HIR_TID_I128 { return HIR_TY_I128 }
+    if tid == HIR_TID_ISIZE { return HIR_TY_ISIZE }
+    if tid == HIR_TID_U8 { return HIR_TY_U8 }
+    if tid == HIR_TID_U16 { return HIR_TY_U16 }
+    if tid == HIR_TID_U32 { return HIR_TY_U32 }
+    if tid == HIR_TID_U64 { return HIR_TY_U64 }
+    if tid == HIR_TID_U128 { return HIR_TY_U128 }
+    if tid == HIR_TID_USIZE { return HIR_TY_USIZE }
+    if tid == HIR_TID_F32 { return HIR_TY_F32 }
+    if tid == HIR_TID_F64 { return HIR_TY_F64 }
+    return HIR_TY_INVALID
+}
+
+fn hir_const_tid_name(tid: TypeId) -> String {
+    if tid == HIR_TID_BOOL { return "bool" }
+    if tid == HIR_TID_I8 { return "i8" }
+    if tid == HIR_TID_I16 { return "i16" }
+    if tid == HIR_TID_I32 { return "i32" }
+    if tid == HIR_TID_I64 { return "i64" }
+    if tid == HIR_TID_I128 { return "i128" }
+    if tid == HIR_TID_ISIZE { return "isize" }
+    if tid == HIR_TID_U8 { return "u8" }
+    if tid == HIR_TID_U16 { return "u16" }
+    if tid == HIR_TID_U32 { return "u32" }
+    if tid == HIR_TID_U64 { return "u64" }
+    if tid == HIR_TID_U128 { return "u128" }
+    if tid == HIR_TID_USIZE { return "usize" }
+    if tid == HIR_TID_F32 { return "f32" }
+    if tid == HIR_TID_F64 { return "f64" }
+    return "unknown"
+}
+
+fn hir_const_ast_int_type(arena: AstArena, nid: u32) -> TypeId {
+    if nid == AST_NONE { return HIR_NONE }
+    let n = arena.node(nid)
+    if n.kind == AST_TYPE_NAMED || n.kind == AST_EXPR_IDENT {
+        return hir_int_suffix_type(arena.str_at(n.data0))
+    }
+    return HIR_NONE
+}
+
+fn hir_const_conv_op(name: String) -> i64 {
+    if str_eq(name, "to") { return HIR_CONST_CONV_TO }
+    if str_eq(name, "lossy_to") { return HIR_CONST_CONV_LOSSY }
+    if str_eq(name, "truncate") { return HIR_CONST_CONV_TRUNCATE }
+    if str_eq(name, "narrow") { return HIR_CONST_CONV_NARROW }
+    return 0
+}
+
+fn hir_const_match_conv_call(arena: AstArena, ctx: HirResolveContext, node: AstNode) -> (i64, TypeId, u32) {
+    if node.kind == AST_EXPR_CAST {
+        let dst = hir_const_ast_int_type(arena, node.data1)
+        if dst != HIR_NONE { return (HIR_CONST_CONV_LOSSY, dst, node.data0) }
+        return (0, HIR_NONE, AST_NONE)
+    }
+    if node.kind != AST_EXPR_CALL { return (0, HIR_NONE, AST_NONE) }
+    let callee = arena.node(node.data0)
+    if callee.kind != AST_EXPR_INDEX || callee.data2 != 1 { return (0, HIR_NONE, AST_NONE) }
+    let dst = hir_const_ast_int_type(arena, arena.extra_at(callee.data1))
+    if dst == HIR_NONE { return (0, HIR_NONE, AST_NONE) }
+    let base = arena.node(callee.data0)
+    if base.kind == AST_EXPR_FIELD {
+        let cop = hir_const_conv_op(arena.str_at(base.data1))
+        if cop == 0 { return (0, HIR_NONE, AST_NONE) }
+        let recv = arena.node(base.data0)
+        if recv.kind == AST_EXPR_IDENT && str_eq(arena.str_at(recv.data0), "builtin") && node.data2 == 1 {
+            let raw_arg = arena.extra_at(node.data1)
+            let an = arena.node(raw_arg)
+            let arg = if an.kind == AST_EXPR_ARG { an.data1 } else { raw_arg }
+            return (cop, dst, arg)
+        }
+        if node.data2 == 0 {
+            return (cop, dst, base.data0)
+        }
+    } else if base.kind == AST_EXPR_IDENT && node.data2 == 1 {
+        let raw_name = arena.str_at(base.data0)
+        let cop = hir_const_conv_op(raw_name)
+        if cop != 0 && !ctx.has_func_named(arena.file_id, raw_name) {
+            let raw_arg = arena.extra_at(node.data1)
+            let an = arena.node(raw_arg)
+            let arg = if an.kind == AST_EXPR_ARG { an.data1 } else { raw_arg }
+            return (cop, dst, arg)
+        }
+    }
+    return (0, HIR_NONE, AST_NONE)
 }
 
 fn hir_const_is_supported_unary_op(op: i64) -> bool {
@@ -1439,7 +1568,61 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                 })
                 continue
             }
+            if node.kind == AST_EXPR_CALL || node.kind == AST_EXPR_CAST {
+                let (cop, dst_tid, arg_nid) = hir_const_match_conv_call(arena, ctx, node)
+                if cop != 0 && dst_tid != HIR_NONE && arg_nid != AST_NONE {
+                    if frame.depth >= HIR_CONST_EVAL_MAX_DEPTH {
+                        return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation depth")
+                    }
+                    frames.push(HirConstEvalFrame {
+                        kind: HIR_CONST_FRAME_CONV,
+                        node_id: frame.node_id,
+                        op: cop,
+                        expected: dst_tid,
+                        depth: frame.depth,
+                    })
+                    frames.push(HirConstEvalFrame {
+                        kind: HIR_CONST_FRAME_OPERANDS,
+                        node_id: arg_nid,
+                        op: 0,
+                        expected: if node.kind == AST_EXPR_CAST { dst_tid } else { HIR_NONE },
+                        depth: frame.depth + 1,
+                    })
+                    continue
+                }
+            }
             return hir_const_eval_unfoldable()
+        }
+        if frame.kind == HIR_CONST_FRAME_CONV {
+            let Some(v) = values.pop() else { return hir_const_eval_unfoldable() }
+            let span = arena.node(frame.node_id).span
+            let dst_tid = frame.expected
+            let src_tid = if v.tid == HIR_NONE { HIR_TID_I64 } else { v.tid }
+            if frame.op == HIR_CONST_CONV_TO {
+                if !hir_is_lossless_numeric_conv(hir_const_prim_kind(src_tid), hir_const_prim_kind(dst_tid), ctx.target.ptr_size) {
+                    return hir_const_eval_invalid(span,
+                        "conversion from `" + hir_const_tid_name(src_tid) + "` to `" +
+                        hir_const_tid_name(dst_tid) + "` is not lossless; use `builtin.try_to` or `builtin.lossy_to`")
+                }
+                values.push(HirConstInt { tid: dst_tid, mag: v.mag, neg: v.neg })
+                continue
+            }
+            if frame.op == HIR_CONST_CONV_NARROW {
+                if v.tid == HIR_TID_BOOL {
+                    return hir_const_eval_invalid(span, "builtin.narrow requires numeric source and target types")
+                }
+                if !hir_integer_fits(v.mag, v.neg, dst_tid, ctx.target) {
+                    return hir_const_eval_invalid(span, "numeric narrow out of range")
+                }
+                values.push(HirConstInt { tid: dst_tid, mag: v.mag, neg: v.neg && v.mag != 0 })
+                continue
+            }
+            if frame.op == HIR_CONST_CONV_TRUNCATE && v.tid == HIR_TID_BOOL {
+                return hir_const_eval_invalid(span, "builtin.truncate requires integer source and integer target types")
+            }
+            let dst_w = hir_const_width(dst_tid, ctx.target)
+            values.push(hir_const_bit_result(hir_const_bits(v), dst_tid, dst_w, hir_const_unsigned(dst_tid)))
+            continue
         }
         if frame.kind == HIR_CONST_FRAME_UNARY {
             let Some(v) = values.pop() else { return hir_const_eval_unfoldable() }
@@ -1489,7 +1672,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
             // already occupies the upper half of u64.
             let hi = tid == HIR_NONE && (hir_const_unsigned_hi(lhs) || (!shift && hir_const_unsigned_hi(rhs)))
             if shift {
-                if rhs.neg || rhs.mag >= builtin.to[u128](width) {
+                if rhs.neg || rhs.mag >= builtin.lossy_to[u128](width) {
                     return hir_const_eval_invalid(span, "shift count out of range in constant expression")
                 }
                 let unsigned = hir_const_unsigned(tid) || hi
@@ -1509,7 +1692,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
             }
             if op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == 47 || op == 37 {
                 let mut neg = lhs.neg
-                let mut mag = builtin.to[u128](0)
+                let mut mag: u128 = 0
                 let mut overflow = false
                 if op == TOK_PLUS || op == TOK_MINUS {
                     let rhs_neg = rhs.neg != (op == TOK_MINUS)
@@ -1537,7 +1720,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                 let sign = hir_const_sign_bit(width)
                 let unsigned = hir_const_unsigned(tid)
                 let limit = if neg { sign }
-                    else if unsigned || hi { hir_const_u128_max() >> builtin.to[u128](128 - width) }
+                    else if unsigned || hi { hir_const_u128_max() >> builtin.lossy_to[u128](128 - width) }
                     else { sign - 1 }
                 if overflow || mag > limit || (unsigned && neg && mag != 0) {
                     let message = if op == TOK_PLUS { "integer overflow in constant addition" }

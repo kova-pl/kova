@@ -129,7 +129,7 @@ class Case(unittest.TestCase):
         self.assertIsFile(binary)
         self.assertIsFile(objects)
         self.assertIsFile(kir)
-        self.assertIn('KIR', read(kir))
+        self.assertEqual(kir.read_bytes()[:4], b'CBPR')
         run = subprocess.run([str(binary), *(str(item) for item in args)], cwd=cwd or self.work, env=env or self.env, input='', encoding='utf-8', capture_output=True, timeout=120)
         return (run, result)
 
