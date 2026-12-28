@@ -373,11 +373,14 @@ def apply_seed_key_adapters(destination):
     # The pinned seed cannot validate bounded marker impls against their
     # supertraits. The compiler itself uses neither of these adapters.
     # Stage-1 checks the real implementations in the installed std.
-    source = re.sub(r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[.*?^\}\n", "", source)
-    for name in ("StableKey", "PairKey"):
-        source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
+    for name, trait in (("StableKey", "Ord"), ("PairKey", "PartialOrd"), ("PairKey", "Ord")):
+        pattern = rf"(?ms)^impl\[[^\n]+\] {trait} for {name}\[.*?^\}}\n"
+        source, count = re.subn(pattern, "", source)
         if count != 1:
-            raise ValueError(f"expected one conditional Eq implementation for {name}")
+            raise ValueError(f"expected one {trait} implementation for {name}")
+    source, count = re.subn(r"(?m)^impl\[[^\n]+\] Eq for PairKey\[[^\n]+\] \{\}\n", "", source)
+    if count != 1:
+        raise ValueError("expected one conditional Eq implementation for PairKey")
     keys.write_text(source, encoding="utf-8", newline="\n")
 
     # The seed also predates the scoped callable spelling used by sort.
