@@ -1,6 +1,6 @@
 # Kova Verify TCB & 16-Axiom Kernel Manifest (`KOV-1873`)
 
-> Status: Audited against `#930` (`std/contracts/axioms.kova`, `compiler/verify/*`) and `#953` (RFC-0012 Evidence Honesty)
+> Status: Audited against `#930` (`std/contracts/axioms.kova`, `compiler/verify/*`), `#953` (RFC-0012 Evidence Honesty), and PR `#959` (`KOV-1872` G1 bounded-range quantifiers)
 > Kernel Version: `rfc0023-16-axiom-v1`
 > Verifier Version: `kova-verify-v2`
 > Receipt Schema: `kova.verify.receipt.v1` / Report Schema: `kova.verify.v1`
@@ -29,7 +29,7 @@ A `kova verify` verdict depends strictly on the following trusted components, al
 RFC-0023 specifies **16 orthogonal axioms across 5 families**. The actual implementation in `std/contracts/axioms.kova` (246 LOC) + `compiler/verify/hir_to_smt.kova` implements:
 - **2 `@ghost` container types** (`GhostSet[K]` with 10 methods, `GhostMap[K, V]` with 7 methods) covering Axioms **A1–A2** (SMT Array theory & extensionality/combinators),
 - **6 `@ghost` permission/token structs** (`PointsToBytes`, `FrozenPerm`, `ArenaToken`, `InArena`, `UniquePerm`, `MutexGhost`),
-- **18 `axiom_*` functions** covering Axioms **A3–A16**.
+- **24 `axiom_*` functions**: 18 covering Axioms **A3–A16**, plus 6 G1 bounded-range quantifier/capability helpers (`KOV-1872`).
 
 ### Complete Per-Axiom Inventory & RFC Delta Table
 
@@ -53,9 +53,22 @@ RFC-0023 specifies **16 orthogonal axioms across 5 families**. The actual implem
 | **A16** | `trusted_boundary` | Mode B external boundary escape hatch | `axiom_trusted_boundary_audited(premise_holds)` + compiler `@trusted_premise` / `builtin.assume` | L244–246 (`axioms.kova`) + `hir_to_smt.kova` | Identity predicate (`premise_holds`) for the ghost helper; `@trusted_premise` & `builtin.assume` assert path-guarded assumptions and downgrade trust mode to Mode B | **Delta**: `axiom_trusted_boundary_audited` alone is an identity witness; the actual Mode B audit trail, transitive cross-function propagation, and PCO export gate are enforced by compiler `@trusted_premise` and `builtin.assume`. |
 
 ### Summary of RFC-0023 vs Implementation Deltas
-1. **Symbol Count**: 16 RFC axioms map to **18 `axiom_*` functions** (4 split pairs: A4, A6, A10, A13) plus **17 ghost container methods** (`GhostSet` 10 + `GhostMap` 7) + **2 extensionality operators** (`==`/`!=`).
+1. **Symbol Count**: 16 RFC axioms map to **18 RFC `axiom_*` functions** (4 split pairs: A4, A6, A10, A13), plus **6 G1 bounded-range quantifier/capability helpers** for **24 implemented `axiom_*` symbols** in total. The container surface adds **17 ghost container methods** (`GhostSet` 10 + `GhostMap` 7) + **2 extensionality operators** (`==`/`!=`).
 2. **Dual Representation**: `std/contracts/axioms.kova` declares ghost-erased Kova signatures/reference bodies, while `compiler/verify/hir_to_smt.kova` hardcodes their SMT-LIB2 translations. Both are tracked in receipts: `tcb.used_axioms[].definition_digest` hashes the live definition snippet in `std/contracts/axioms.kova`, and `identity.verifier_version` + `tcb.kernel_version` version the compiler SMT encoding.
 3. **Partial Helper Surfaces**: A5 omits `join`, A7 takes an explicit caller-supplied `bit_witness_ok` bool (no `t_to_bytes`), A11 omits `rc_clone`/`rc_drop`, and A3 is a single-step predicate only.
+
+### KOV-1872 / G1 Bounded-Range Quantifier Extensions
+
+These six symbols extend the implemented axiom catalog without changing the RFC-0023 kernel's 16-axiom count (`tcb.rfc_axiom_count == 16`). Five are lowered to native SMT bounded-range quantifiers; `axiom_forall_unbounded_not_checked` is an explicit capability boundary that the verifier reports as `NOT_CHECKED` / `unsupported`.
+
+| Symbol | Purpose | Definition Location (`std/contracts/axioms.kova`) | SMT Encoding (`compiler/verify/hir_to_smt.kova`) |
+| --- | --- | --- | --- |
+| `axiom_forall_set_range(s, lo, hi)` | Every key in `[lo, hi)` is a member of `s` | L257–259 | `(forall ((qk (_ BitVec 64))) (=> (and (bvuge qk lo) (bvult qk hi)) (select s qk)))` with range guards |
+| `axiom_exists_set_range(s, lo, hi)` | Some key in `[lo, hi)` is a member of `s` | L262–264 | `(exists ((qk (_ BitVec 64))) (and (bvuge qk lo) (bvult qk hi) (select s qk)))` with range guards |
+| `axiom_forall_map_range_eq(m, lo, hi, expected)` | Every key in `[lo, hi)` is present and maps to `expected` | L267–269 | Bounded `forall` over `m.dom` with `m.val[qk] == expected` |
+| `axiom_forall_map_range_ge(m, lo, hi, min_val)` | Every key in `[lo, hi)` is present and maps to an unsigned value `>= min_val` | L272–274 | Bounded `forall` over `m.dom` with `(bvuge (select m.val qk) min_val)` |
+| `axiom_exists_map_range_eq(m, lo, hi, target)` | Some key in `[lo, hi)` is present and maps to `target` | L277–279 | Bounded `exists` over `m.dom` with `m.val[qk] == target` |
+| `axiom_forall_unbounded_not_checked(cond)` | Explicit marker for unsupported unbounded quantification | L283–285 | **No encoding**: verifier fails with `NOT_CHECKED: unbounded quantifier lacks backend capability` |
 
 ---
 

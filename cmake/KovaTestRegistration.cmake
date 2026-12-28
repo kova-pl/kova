@@ -444,7 +444,8 @@ foreach(_suite IN ITEMS
     kov2036_numeric_conversions
     kov2039_strict_numeric
     kov1796_sync_hof_recursion
-    obs_export_lifecycle_and_redaction)
+    obs_export_lifecycle_and_redaction
+    verify_g1_enum_termination_ghost)
     add_test(NAME kova_${_suite}
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
     set_tests_properties(kova_${_suite} PROPERTIES
