@@ -71,12 +71,19 @@ class Ledger(Service):
 
     def __init__(self, path, domain):
         super().__init__()
+        self.traces = {}
         self.domain = domain
         self.db = sqlite3.connect(path)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS events(version INTEGER PRIMARY KEY, key TEXT UNIQUE, body TEXT);
             CREATE TABLE IF NOT EXISTS ledger(key TEXT PRIMARY KEY, version INTEGER, delta INTEGER);
         """)
+
+    def record(self, key, op, operation):
+        trace = self.traces.setdefault(key, [])
+        seq = len(trace) + 1
+        trace.append(dict(id=str(seq), seq=seq, cause=trace[-1]["id"] if trace else None,
+                          op=op, operation=operation))
 
     def events(self):
         return [json.loads(row[0]) for row in self.db.execute("SELECT body FROM events ORDER BY version")]
@@ -115,8 +122,10 @@ class Ledger(Service):
             key, version = item["key"], int(row[3])
             delta = item["units"] if row[0] == "Paid" else -item["units"]
             self.db.execute("INSERT INTO events VALUES (?,?,?)", (version, key, json.dumps(item)))
+            self.record(key, "commit", "save")
             self.db.execute("INSERT INTO ledger VALUES (?,?,?)", (key, version, delta))
-            return "Committed"
+        self.record(key, "commit", "charge")
+        return "Committed"
 
     def handle(self, peer, fault):
         op, key, item = json.loads(receive(peer))
