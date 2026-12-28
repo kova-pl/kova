@@ -191,6 +191,8 @@ fn make() -> Token { return build[Token]() }
                 self.check(prefix + "fn f() { let _ = Holder[String] {} }")
 
     def test_shape_result_identity(self):
+        (self.work / "mod.kova").write_text(
+            'Mod { name: "app", allow_experimental: ["std.meta"] }\n')
         fields = "{ pub a: String, pub b: String, pub c: String, pub d: i64, pub e: String }"
         (self.work / "records.kova").write_text("package records\n@open pub struct Record " + fields)
         prefix = "package app\nimport records.{Record}\nimport std.meta\nstruct Local { x: i64 }\n"
