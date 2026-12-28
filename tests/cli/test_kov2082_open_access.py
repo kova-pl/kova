@@ -195,3 +195,17 @@ fn make() -> Token { return build[Token]() }
                 self.check(prefix + "struct WireShape " + fields +
                            f"\nfn f() -> WireShape {{ return {call} }}", "E0202", "WireShape")
                 self.check(prefix + f"fn f() -> meta.WireShape {{ return {call} }}")
+
+    def test_literal_visibility(self):
+        (self.work / "api.kova").write_text("""package api
+@closed pub struct Visible { pub x: i64 }
+type Handle = Visible
+struct Hidden { pub x: i64 }
+""")
+        prefix = "package app\nimport api as a\nstruct Visible { x: i64 }\n"
+        self.check(prefix + "fn f() { let _ = a.Visible { x: 1 } }")
+        for name in ("Handle", "Hidden"):
+            with self.subTest(name=name):
+                self.check(prefix + f"fn f() {{ let _ = a.{name} {{ x: 1 }} }}", "E0986")
+        self.check(prefix + "fn f() { let _ = missing.Visible { x: 1 } }",
+                   "E0201", "missing.Visible")
