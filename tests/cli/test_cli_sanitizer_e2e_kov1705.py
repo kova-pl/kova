@@ -157,6 +157,7 @@ extern "C" fn free(p: *mut u8) -> void
 struct ArenaMark {
     chunk: usize,
     used_bytes: i64,
+    live_objects: i64,
 }
 
 extern "C" fn kova_arena_create_budget(budget: i64) -> usize
@@ -356,6 +357,7 @@ package san_arena_rewind
 struct ArenaMark {
     chunk: usize,
     used_bytes: i64,
+    live_objects: i64,
 }
 
 extern "C" fn kova_arena_create_budget(budget: i64) -> usize
@@ -443,6 +445,7 @@ package san_multichunk
 struct ArenaMark {
     chunk: usize,
     used_bytes: i64,
+    live_objects: i64,
 }
 
 extern "C" fn kova_arena_create_budget(budget: i64) -> usize
@@ -546,6 +549,7 @@ package san_multichunk_stale
 struct ArenaMark {
     chunk: usize,
     used_bytes: i64,
+    live_objects: i64,
 }
 
 extern "C" fn kova_arena_create_budget(budget: i64) -> usize

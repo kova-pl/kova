@@ -4610,6 +4610,364 @@ static void test_scheduled_reactor_and_offload_ambient_cancel_unlink(void) {
     require(after.frame_bytes_live == before.frame_bytes_live,
             "scheduled reactor/offload cancel leaked frame slab bytes");
 }
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_mpmc_chan_t* ch1;
+    keel_mpmc_chan_t* ch2;
+    bool is_send;
+    bool destroy_ch1_on_resume;
+    bool rearm_ch2_on_resume;
+    int64_t send_value;
+    int64_t received1;
+    int64_t received2;
+    keel_atomic_i64_t* started;
+    keel_atomic_i64_t* peer_done;
+    keel_atomic_i64_t* out_status;
+    keel_atomic_i64_t* out_received;
+    keel_atomic_i64_t* exited;
+} chan_arm_cancel_frame_t;
+
+typedef struct {
+    keel_mpmc_chan_t* ch1;
+    keel_mpmc_chan_t* ch2;
+    bool is_send;
+    bool destroy_ch1_on_resume;
+    bool rearm_ch2_on_resume;
+    int64_t send_value;
+    keel_atomic_i64_t* started;
+    keel_atomic_i64_t* peer_done;
+    keel_atomic_i64_t* out_status;
+    keel_atomic_i64_t* out_received;
+    keel_atomic_i64_t* exited;
+} chan_arm_cancel_arg_t;
+
+static int32_t chan_arm_cancel_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    chan_arm_cancel_frame_t* f = (chan_arm_cancel_frame_t*)h;
+    if (h->state == 0) {
+        if (f->started) keel_atomic_i64_store(f->started, 1, KEEL_MEM_RELEASE);
+        int32_t rc = f->is_send
+            ? keel_sl_chan_send_arm((intptr_t)f->ch1, f->send_value)
+            : keel_sl_chan_recv_arm((intptr_t)f->ch1, (intptr_t)&f->received1);
+        if (rc == KEEL_SL_PENDING) {
+            h->state = 1;
+            return KEEL_POLL_PENDING;
+        }
+        int64_t st = keel_sl_last_status();
+        if (f->out_status) keel_atomic_i64_store(f->out_status, st, KEEL_MEM_RELEASE);
+        if (f->out_received) keel_atomic_i64_store(f->out_received, f->received1, KEEL_MEM_RELEASE);
+        if (f->rearm_ch2_on_resume && f->ch2 != NULL) {
+            int32_t rc2 = keel_sl_chan_recv_arm((intptr_t)f->ch2, (intptr_t)&f->received2);
+            if (rc2 == KEEL_SL_PENDING) {
+                h->state = 2;
+                return KEEL_POLL_PENDING;
+            }
+        }
+        if (f->destroy_ch1_on_resume && f->ch1 != NULL) {
+            if (f->peer_done) {
+                while (keel_atomic_i64_load(f->peer_done, KEEL_MEM_ACQUIRE) == 0) {
+                    /* wait for peer send to exit channel lock before destroying */
+                }
+            }
+            keel_mpmc_chan_close(f->ch1);
+            keel_mpmc_chan_destroy(f->ch1);
+            f->ch1 = NULL;
+        }
+        if (f->exited) keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
+    if (h->state == 1) {
+        int64_t st = keel_sl_last_status();
+        if (f->out_status) keel_atomic_i64_store(f->out_status, st, KEEL_MEM_RELEASE);
+        if (f->out_received) keel_atomic_i64_store(f->out_received, f->received1, KEEL_MEM_RELEASE);
+        if (f->destroy_ch1_on_resume && f->ch1 != NULL) {
+            if (f->peer_done) {
+                while (keel_atomic_i64_load(f->peer_done, KEEL_MEM_ACQUIRE) == 0) {
+                    /* wait for peer send to exit channel lock before destroying */
+                }
+            }
+            keel_mpmc_chan_close(f->ch1);
+            keel_mpmc_chan_destroy(f->ch1);
+            f->ch1 = NULL;
+        }
+        if (f->rearm_ch2_on_resume && f->ch2 != NULL) {
+            int32_t rc2 = keel_sl_chan_recv_arm((intptr_t)f->ch2, (intptr_t)&f->received2);
+            if (rc2 == KEEL_SL_PENDING) {
+                h->state = 2;
+                return KEEL_POLL_PENDING;
+            }
+        }
+        if (f->exited) keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
+    if (f->exited) keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t chan_arm_cancel_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    chan_arm_cancel_frame_t* f = (chan_arm_cancel_frame_t*)h;
+    if (f->destroy_ch1_on_resume && f->ch1 != NULL) {
+        if (f->peer_done) {
+            while (keel_atomic_i64_load(f->peer_done, KEEL_MEM_ACQUIRE) == 0) {}
+        }
+        keel_mpmc_chan_close(f->ch1);
+        keel_mpmc_chan_destroy(f->ch1);
+        f->ch1 = NULL;
+    }
+    if (f->exited && (h->flags & KEEL_CORO_HDR_COMPLETED) == 0) {
+        keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+    }
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* chan_arm_cancel_init(keel_task_ctx_t* ctx, void* arg_ptr, void* out_ptr) {
+    (void)out_ptr;
+    chan_arm_cancel_arg_t* arg = (chan_arm_cancel_arg_t*)arg_ptr;
+    uint32_t flags = 0;
+    chan_arm_cancel_frame_t* f = (chan_arm_cancel_frame_t*)keel_task_frame_alloc(
+        ctx, sizeof(*f), &flags);
+    require(f != NULL, "chan_arm_cancel_frame_t alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->ch1 = arg->ch1;
+    f->ch2 = arg->ch2;
+    f->is_send = arg->is_send;
+    f->destroy_ch1_on_resume = arg->destroy_ch1_on_resume;
+    f->rearm_ch2_on_resume = arg->rearm_ch2_on_resume;
+    f->send_value = arg->send_value;
+    f->started = arg->started;
+    f->peer_done = arg->peer_done;
+    f->out_status = arg->out_status;
+    f->out_received = arg->out_received;
+    f->exited = arg->exited;
+    keel_coro_frame_link(ctx, &f->hdr, chan_arm_cancel_resume, chan_arm_cancel_destroy,
+                         "test.chan_arm_cancel", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_channel_arm_cancel_toctou_and_peer_race(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    int64_t mgr = keel_vthread_isolated_create(2, 128);
+    require(mgr != 0, "toctou manager create failed");
+
+    /* Sub-case A: Empty recv and full send concurrently canceled must never hang. */
+    for (int iter = 0; iter < 128; ++iter) {
+        const bool is_send = (iter & 1) != 0;
+        keel_mpmc_chan_t* ch = keel_mpmc_chan_create(is_send ? 1 : 0);
+        require(ch != NULL, "toctou channel create failed");
+        if (is_send) {
+            keel_wait_status_t st = 0;
+            require(keel_mpmc_chan_try_send_status(ch, 999, &st) && st == KEEL_WAIT_OK,
+                    "prefill capacity-1 channel for full send_arm cancel test");
+        }
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope != 0, "toctou scope create failed");
+        keel_atomic_i64_t started = {0};
+        keel_atomic_i64_t exited = {0};
+        keel_atomic_i64_t out_status = {0};
+        chan_arm_cancel_arg_t arg = {
+            .ch1 = ch,
+            .is_send = is_send,
+            .send_value = 42,
+            .started = &started,
+            .out_status = &out_status,
+            .exited = &exited,
+        };
+        int32_t out = 0;
+        require(keel_vscope_spawn_stackless(scope, chan_arm_cancel_init, &arg, &out) == KEEL_SPAWN_OK,
+                "toctou child spawn failed");
+
+        /* Vary cancel timing across the sl_channel_arm TOCTOU window. */
+        if ((iter % 3) == 1) {
+            while (keel_atomic_i64_load(&started, KEEL_MEM_ACQUIRE) == 0) {}
+        } else if ((iter % 3) == 2) {
+            while (keel_atomic_i64_load(&started, KEEL_MEM_ACQUIRE) == 0) {}
+            for (volatile int spin = 0; spin < (iter & 63) * 8; ++spin) {}
+        }
+        keel_vthread_scope_cancel(scope);
+
+        const uint64_t t0 = keel_monotonic_now_ns();
+        (void)keel_vthread_scope_join(scope);
+        require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000),
+                "sl_channel_arm concurrent cancel hung permanently (TOCTOU regression)");
+        require(keel_atomic_i64_load(&exited, KEEL_MEM_ACQUIRE) == 1,
+                "canceled channel_arm child must exit exactly once");
+
+        keel_vthread_scope_destroy(scope);
+        keel_mpmc_chan_close(ch);
+        keel_mpmc_chan_destroy(ch);
+    }
+
+    /* Sub-case B: Concurrent cancel vs peer send must never silently drop a delivered value. */
+    for (int iter = 0; iter < 128; ++iter) {
+        keel_mpmc_chan_t* ch = keel_mpmc_chan_create(0);
+        require(ch != NULL, "peer race channel create failed");
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope != 0, "peer race scope create failed");
+        keel_atomic_i64_t started = {0};
+        keel_atomic_i64_t exited = {0};
+        keel_atomic_i64_t out_status = {0};
+        keel_atomic_i64_t out_received = {0};
+        const int64_t expected = INT64_C(0x5A0000) + iter;
+        chan_arm_cancel_arg_t arg = {
+            .ch1 = ch,
+            .is_send = false,
+            .started = &started,
+            .out_status = &out_status,
+            .out_received = &out_received,
+            .exited = &exited,
+        };
+        int32_t out = 0;
+        require(keel_vscope_spawn_stackless(scope, chan_arm_cancel_init, &arg, &out) == KEEL_SPAWN_OK,
+                "peer race child spawn failed");
+
+        while (keel_atomic_i64_load(&started, KEEL_MEM_ACQUIRE) == 0) {}
+        keel_wait_status_t send_status = 0;
+        bool sent = false;
+        if ((iter & 1) == 0) {
+            sent = keel_mpmc_chan_try_send_status(ch, expected, &send_status);
+            keel_vthread_scope_cancel(scope);
+        } else {
+            keel_vthread_scope_cancel(scope);
+            sent = keel_mpmc_chan_try_send_status(ch, expected, &send_status);
+        }
+
+        const uint64_t t0 = keel_monotonic_now_ns();
+        (void)keel_vthread_scope_join(scope);
+        require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000),
+                "peer race cancel+send hung in scope join");
+        require(keel_atomic_i64_load(&exited, KEEL_MEM_ACQUIRE) == 1,
+                "peer race child must exit once");
+
+        if (sent && send_status == KEEL_WAIT_OK) {
+            require(keel_atomic_i64_load(&out_status, KEEL_MEM_ACQUIRE) == KEEL_WAIT_OK &&
+                        keel_atomic_i64_load(&out_received, KEEL_MEM_ACQUIRE) == expected,
+                    "successful peer send must be observed by receiver without message loss");
+        }
+
+        keel_vthread_scope_destroy(scope);
+        keel_mpmc_chan_close(ch);
+        keel_mpmc_chan_destroy(ch);
+    }
+
+    require(keel_vthread_destroy_checked(mgr) == 0, "toctou manager destroy failed");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "channel_arm cancel TOCTOU test leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "channel_arm cancel TOCTOU test leaked frame slab bytes");
+}
+
+#if !defined(_WIN32)
+typedef struct {
+    keel_mpmc_chan_t* ch1;
+    keel_mpmc_chan_t* ch2;
+    keel_atomic_i64_t* started;
+    keel_atomic_i64_t* peer_done;
+    int64_t payload;
+} inflight_peer_arg_t;
+
+static void* inflight_peer_sender(void* raw) {
+    inflight_peer_arg_t* arg = (inflight_peer_arg_t*)raw;
+    while (keel_atomic_i64_load(arg->started, KEEL_MEM_ACQUIRE) == 0) {
+        sched_yield();
+    }
+    for (int tries = 0; tries < 64; ++tries) {
+        keel_wait_status_t st = 0;
+        if (keel_mpmc_chan_try_send_status(arg->ch1, arg->payload, &st)) {
+            break;
+        }
+        sched_yield();
+    }
+    if (arg->ch2 != NULL) {
+        keel_wait_status_t st2 = 0;
+        (void)keel_mpmc_chan_try_send_status(arg->ch2, arg->payload + 1, &st2);
+    }
+    keel_atomic_i64_store(arg->peer_done, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static void test_channel_cancel_inflight_barrier_stress(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    int64_t mgr = keel_vthread_isolated_create(2, 128);
+    require(mgr != 0, "inflight barrier manager create failed");
+
+    for (int iter = 0; iter < 128; ++iter) {
+        const bool destroy_on_resume = (iter & 1) == 0;
+        keel_mpmc_chan_t* ch1 = keel_mpmc_chan_create(0);
+        keel_mpmc_chan_t* ch2 = destroy_on_resume ? NULL : keel_mpmc_chan_create(1);
+        require(ch1 != NULL && (destroy_on_resume || ch2 != NULL),
+                "inflight barrier channel create failed");
+
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope != 0, "inflight barrier scope create failed");
+        keel_atomic_i64_t started = {0};
+        keel_atomic_i64_t peer_done = {0};
+        keel_atomic_i64_t exited = {0};
+
+        inflight_peer_arg_t peer_arg = {
+            .ch1 = ch1,
+            .ch2 = ch2,
+            .started = &started,
+            .peer_done = &peer_done,
+            .payload = INT64_C(0x770000) + iter,
+        };
+        pthread_t peer_thread;
+        require(pthread_create(&peer_thread, NULL, inflight_peer_sender, &peer_arg) == 0,
+                "start inflight peer sender thread");
+
+        chan_arm_cancel_arg_t child_arg = {
+            .ch1 = ch1,
+            .ch2 = ch2,
+            .is_send = false,
+            .destroy_ch1_on_resume = destroy_on_resume,
+            .rearm_ch2_on_resume = !destroy_on_resume,
+            .started = &started,
+            .peer_done = &peer_done,
+            .exited = &exited,
+        };
+        int32_t out = 0;
+        require(keel_vscope_spawn_stackless(scope, chan_arm_cancel_init, &child_arg, &out) == KEEL_SPAWN_OK,
+                "inflight barrier child spawn failed");
+
+        while (keel_atomic_i64_load(&started, KEEL_MEM_ACQUIRE) == 0) {
+            sched_yield();
+        }
+        /* Race scope cancel (SL_CANCEL_WAKE_STATUS -> cancel_recv) against peer wake +
+         * immediate channel destruction (even iters) or consecutive rearm/completion (odd iters). */
+        keel_vthread_scope_cancel(scope);
+
+        require(pthread_join(peer_thread, NULL) == 0, "join inflight peer sender thread");
+        const uint64_t t0 = keel_monotonic_now_ns();
+        (void)keel_vthread_scope_join(scope);
+        require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000),
+                "inflight barrier stress hung in scope join");
+        require(keel_atomic_i64_load(&exited, KEEL_MEM_ACQUIRE) == 1,
+                "inflight barrier child must exit once");
+
+        keel_vthread_scope_destroy(scope);
+        if (!destroy_on_resume) {
+            keel_mpmc_chan_close(ch1);
+            keel_mpmc_chan_destroy(ch1);
+        }
+        if (ch2 != NULL) {
+            keel_mpmc_chan_close(ch2);
+            keel_mpmc_chan_destroy(ch2);
+        }
+    }
+
+    require(keel_vthread_destroy_checked(mgr) == 0, "inflight barrier manager destroy failed");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "inflight barrier stress leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "inflight barrier stress leaked frame slab bytes");
+}
+#endif
+
 int main(int argc, char** argv) {
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
@@ -4679,6 +5037,10 @@ int main(int argc, char** argv) {
     test_reactor_ambient_cancel_no_repark();
     test_offload_ambient_cancel_no_repark();
     test_scheduled_reactor_and_offload_ambient_cancel_unlink();
+    test_channel_arm_cancel_toctou_and_peer_race();
+#if !defined(_WIN32)
+    test_channel_cancel_inflight_barrier_stress();
+#endif
     puts("stackless coroutine tests passed");
     return 0;
 }
