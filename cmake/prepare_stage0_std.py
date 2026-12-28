@@ -436,6 +436,8 @@ def rewrite_seed_0_5_0_probe_equality(destination):
 def stage_seed_distribution(source, destination):
     for name in ("compiler", "runtime"):
         shutil.copytree(source / name, destination / name)
+    if (source / "CMakeLists.txt").is_file():
+        shutil.copy2(source / "CMakeLists.txt", destination / "CMakeLists.txt")
     apply_seed_manifest_default(destination)
     apply_seed_key_adapters(destination)
     # The seed resolves stage1 and rt relative to the selected std root.
