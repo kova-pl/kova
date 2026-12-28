@@ -7,8 +7,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'cli' / 'iter-inference-baseline'))
 from assoc_support import AssocCase
 
-PREDICATE = '|x| { trace.set(trace.get() * 10 + 6); return x.id % 2 == 0 }'
-TRANSFORM = '|x| { trace.set(trace.get() * 10 + 7); return x.id * scale }'
+PREDICATE = 'move |x| { trace.set(trace.get() * 10 + 6); return x.id % 2 == 0 }'
+TRANSFORM = 'move |x| { trace.set(trace.get() * 10 + 7); return x.id * scale }'
 METHOD = f'xs.iter().filter({PREDICATE}).map({TRANSFORM}).take(2).collect()'
 EXPLICIT = (f'Limited.collect(Mapped.take(Selected.map(Source.filter(Rows.iter(xs), '
             f'{PREDICATE}), {TRANSFORM}), 2))')
@@ -19,7 +19,7 @@ class Chain(AssocCase):
         provider = (HERE / 'orchard.kova').read_text()
         if external:
             (self.project / 'orchard.kova').write_text(provider)
-            return 'package client\nimport orchard\nimport std.sync.{LockSlot}\n'
+            return 'package client\nimport orchard\n'
         return provider
 
     def parity(self, external):
