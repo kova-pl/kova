@@ -232,6 +232,13 @@ fn hir_parse_csv_names(csv: String, out: DomainVec[String]) {
     }
 }
 
+fn hir_record_access(hir: TypedHir, key: String) -> void {
+    if !hir.attributes.contains(key) {
+        let _ = hir.attributes.insert(key, "1")
+        hir.exports.access_keys.push(key)
+    }
+}
+
 pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], mut hir: TypedHir, mut ctx: HirResolveContext,
                     file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, self_type_id: TypeId, impl_id: DefId,
                     impl_is_no_suspend: bool, parent_tparams_node: u32) -> DefId {
@@ -503,6 +510,7 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
         let oname = hir.pool.sym_text(hir.pool.type_row(owner_type_id).name_sym)
         if !str_eq(oname, "") { oname + "." + name } else { name }
     } else { name }
+    if ann.is_internal { hir_record_access(hir, "#internal." + hir.module.pkg_name + "." + full_name) }
     let abi = hir_bound_import(arena.resolved_imports, "#abi")
     let offline = abi != "#abi" && is_pub && !is_extern && !is_method && !is_generic && ann.export_name == ""
     let link_pkg = if offline { hir.module.pkg_name + "_abi_" + abi } else { hir.module.pkg_name }
@@ -2085,6 +2093,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     hir.module.pkg_name = pname
                     hir.module.pkg_sym = hir.pool.intern_sym(pname)
                     hir.exports.pkg_name = pname
+                    if hir_bound_import(arena.resolved_imports, "#source") == "verified" {
+                        hir_record_access(hir, "#verified." + pname)
+                    }
                 }
                 let pann = hir_parse_annotations(arena, stream_opt, decl.data1, hir)
                 hir_reject_fast_math(hir, pann.cbpir_fn_flags, decl.span)
@@ -2103,6 +2114,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let it = arena.node(arena.extra_at(hir_u32(item_start + j)))
                         let orig = arena.str_at(it.data0)
                         let local_name = if it.data1 != AST_NONE { arena.str_at(it.data1) } else { orig }
+                        hir_check_symbol_access(arena, hir, ipath, orig, it.span)
                         ctx.insert_import_alias(arena.file_id, local_name, ipath + "." + orig)
                         j += 1
                     }
@@ -2116,6 +2128,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
+                if ann.is_internal { hir_record_access(hir, "#internal." + hir.module.pkg_name + "." + sname) }
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
@@ -2198,6 +2211,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
+                if ann.is_internal { hir_record_access(hir, "#internal." + hir.module.pkg_name + "." + ename) }
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
@@ -2267,6 +2281,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
+                if ann.is_internal { hir_record_access(hir, "#internal." + hir.module.pkg_name + "." + tname) }
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
@@ -2334,6 +2349,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let tparams_node = arena.extra_at(hir_u32(hdr + 1))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
+                if ann.is_internal { hir_record_access(hir, "#internal." + hir.module.pkg_name + "." + aname) }
                 hir_validate_decl_annotations(arena, ctx, ann_list, hir, HIR_ANN_TGT_TYPE)
                 hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
                 total_stripped += ann.stripped_count
@@ -2784,6 +2800,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             }
                         }
                         let mann = hir_parse_annotations(arena, stream_opt, m_ann_list, hir)
+                        if mann.is_internal { hir_record_access(hir, "#internal." + hir.module.pkg_name + "." + tname + "." + mname) }
                         hir_validate_decl_annotations(arena, ctx, m_ann_list, hir, HIR_ANN_TGT_FN)
                         total_stripped += mann.stripped_count
                         total_abi += mann.abi_count
@@ -3639,8 +3656,9 @@ fn hir_validate_public_surface(hir: TypedHir) -> void {
 
 pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     hir_disambiguate_colliding_method_links(hir)
-    hir.exports.destroy()
     let mut exp = PkgExports.new(hir.module.pkg_name)
+    for key in hir.exports.access_keys { exp.access_keys.push(key) }
+    hir.exports.destroy()
 
     // 1. Export all local types (marking non-`pub` types with bit 30 so importers
     // preserve exact ABI layout for private fields of `pub` structs without exposing

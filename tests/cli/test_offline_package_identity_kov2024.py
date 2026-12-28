@@ -200,3 +200,26 @@ def test_cache_isolation(tmp_path):
     stage(tmp_path, "origin_a")
     cli(tmp_path, "check", "main.kova")
     assert assert_origin(tmp_path) == original
+
+
+@pytest.mark.parametrize("entry", [
+    "import api.{hidden}\nfn main() -> i64 { return 0 }",
+    "import api as a\nfn main() -> i64 { return a.hidden() }",
+    "import api\nfn main() -> i64 { return api.Visible {}.reveal() }",
+    "import api.{Visible, Secret}\nfn main() -> i64 { let v: dyn Secret = Visible {}\n return v.reveal() }",
+])
+def test_internal_dispatch(tmp_path, entry):
+    (tmp_path / "api.kova").write_text("""package api
+@internal
+pub fn hidden() -> i64 { return 7 }
+pub trait Secret {
+    @internal
+    pub fn reveal(self) -> i64
+}
+pub struct Visible {}
+impl Secret for Visible {
+    pub fn reveal(self) -> i64 { return 42 }
+}
+""")
+    (tmp_path / "main.kova").write_text("package app\n" + entry + "\n")
+    assert "E0925" in cli(tmp_path, "check", "--format=json", "main.kova", ok=False)

@@ -55,6 +55,28 @@ pub fn hir_bound_import(bindings: String, path: String) -> String {
     return path
 }
 
+pub fn hir_internal_module(imp: String) -> bool {
+    if str_eq(imp, "std.internal") || str_starts_with(imp, "std.internal.") { return true }
+    if str_eq(imp, "std.sys") || str_starts_with(imp, "std.sys.") { return true }
+    if str_eq(imp, "std.recipes") || str_starts_with(imp, "std.recipes.") { return true }
+    if str_eq(imp, "core") || str_starts_with(imp, "core.") { return true }
+    if str_starts_with(imp, "std.contracts.") {
+        // RFC-0023 Phase 1 (`@ghost` 16-axiom formal verification kernel):
+        // `std.contracts.axioms` is purely erased ghost specifications used by `kova verify`;
+        // all other `std.contracts.*` submodules remain strictly internal.
+        return !str_eq(imp, "std.contracts.axioms") && !str_starts_with(imp, "std.contracts.axioms.")
+    }
+    return false
+}
+
+pub fn hir_check_symbol_access(arena: AstArena, hir: TypedHir, pkg: String, name: String, span: AstSpan) -> void {
+    if pkg == "" || pkg == hir.module.pkg_name || hir_bound_import(arena.resolved_imports, "#source") == "verified" { return }
+    let symbol = pkg + "." + name
+    if hir_internal_module(pkg) || hir.attributes.contains("#internal." + symbol) {
+        hir.diags.error("E0925", span, "cannot access internal symbol `" + symbol + "`")
+    }
+}
+
 pub fn hir_require_opt_in(arena: AstArena, hir: TypedHir, provider: String, span: AstSpan) -> void {
     if provider == "" || arena.resolved_imports == "" { return }
     let key = "!" + provider
@@ -69,6 +91,7 @@ fn hir_check_type_origin(arena: AstArena, hir: TypedHir, tid: TypeId, span: AstS
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT {
         hir_require_opt_in(arena, hir, hir.pool.sym_text(row.pkg_sym), span)
+        hir_check_symbol_access(arena, hir, hir.pool.sym_text(row.pkg_sym), hir.pool.sym_text(row.name_sym), span)
     }
 }
 
@@ -378,6 +401,7 @@ pub fn hir_last_dot_segment(path: String) -> String {
 // ── Annotation Validation, Consumption & Stripping ────────────────────────────
 
 pub struct ParsedAnnInfo {
+    pub is_internal: bool = false,
     pub cbpir_ty_flags: u8,
     pub cbpir_fn_flags: u32,
     pub align: u32,
@@ -795,6 +819,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
         if hir_is_frontend_only_annotation(name) {
             // Consumed & STRIPPED from TypedHir!
             info.stripped_count += 1
+            if name == "internal" { info.is_internal = true }
             if str_eq(name, "deprecated") {
                 info.is_deprecated = true
                 if has_args {
@@ -2438,6 +2463,7 @@ fn hir_note_instance(owners: DomainMap[String, String], pkg: String) -> void {
 }
 
 pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
+    for key in imports.access_keys { let _ = hir.attributes.insert(key, "1") }
     // A short spelling cannot select between distinct package instances.
     let owners = DomainMap[String, String].with_capacity(16)
     defer owners.destroy()

@@ -37,6 +37,7 @@ import build_dag_json.{build_json_text}
 import kova_hir_check_closures.{FnCheckState}
 import kova_hir_check_expr.{check_expr}
 import kova_hir_model
+import kova_hir_resolve_exports.{hir_internal_module}
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
@@ -1013,20 +1014,6 @@ fn qbuild_is_trusted_source(path: String, content: String, reference: String,
     return false
 }
 
-fn qbuild_is_internal_module(imp: String) -> bool {
-    if str_eq(imp, "std.internal") || starts_with(imp, "std.internal.") { return true }
-    if str_eq(imp, "std.sys") || starts_with(imp, "std.sys.") { return true }
-    if str_eq(imp, "std.recipes") || starts_with(imp, "std.recipes.") { return true }
-    if str_eq(imp, "core") || starts_with(imp, "core.") { return true }
-    if starts_with(imp, "std.contracts.") {
-        // RFC-0023 Phase 1 (`@ghost` 16-axiom formal verification kernel):
-        // `std.contracts.axioms` is purely erased ghost specifications used by `kova verify`;
-        // all other `std.contracts.*` submodules remain strictly internal.
-        return !str_eq(imp, "std.contracts.axioms") && !starts_with(imp, "std.contracts.axioms.")
-    }
-    return false
-}
-
 fn qbuild_import_redirect(imp: String) -> String {
     if str_eq(imp, "std.encoding.json") || str_eq(imp, "std.data.json") { return "std.json" }
     if str_eq(imp, "std.encoding.toml") || str_eq(imp, "std.toml") { return "x.toml" }
@@ -1388,7 +1375,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             let spec = hdr.imports.index_get(ii)
             let imp = copy_string(spec.path)
             ii += 1
-            if !cur_is_trusted && qbuild_is_internal_module(imp) {
+            if !cur_is_trusted && hir_internal_module(imp) {
                 let imp_line = qbuild_find_import_line(content, imp)
                 qbuild_push_import_diag(import_diags, QbuildImportDiag {
                     code: "E0925",
@@ -3895,6 +3882,7 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         if locations != "" { locations = locations + "," }
         locations = locations + "{\"name\":" + bmeta_quote(name) + ",\"file\":" + bmeta_quote(td.origin_file) +
             ",\"line\":" + i64_text(hir_i64(td.origin_line)) + ",\"col\":" + i64_text(builtin.to[i64](td.origin_col)) + "}"
+        if hir.attributes.contains("#internal." + pkg + "." + name) { return Err("cannot publish internal type " + name) }
         if td.kind == 255 {
             let original = hir.pool.canonical_type_key(td.type_id)
             decls = decls + "pub type " + name + " = " + original + "\n"
@@ -3907,6 +3895,7 @@ fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
         if !f.is_pub || f.is_imported || f.is_generic || f.is_method || f.is_extern || f.is_comptime { continue }
         let name = hir.pool.sym_text(f.name_sym)
         if name == "main" || f.export_sym != HIR_NONE { continue }
+        if hir.attributes.contains("#internal." + pkg + "." + name) { decls = decls + "@internal\n" }
         let mut params = ""
         let mut args = ""
         let mut effects = ""
