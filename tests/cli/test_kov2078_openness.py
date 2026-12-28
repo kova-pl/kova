@@ -118,6 +118,9 @@ class Openness(unittest.TestCase):
             "package app\nimport relay\nimport seed\n"
             "fn take(x: relay.Alias) -> seed.Point { return x }\nfn main() {}\n")
         self.cli("check", "main.kova")
+        query = (*self.start_query_daemon(), "main.kova")
+        self.cli(*query)
+        self.cli(*query)
         info = json.loads(self.cli("query", "relay.Alias", "--file", "main.kova", "--json"))
         self.assertEqual(info["openness"], "closed")
         self.assertEqual(info["canonical_symbol"], "seed.Point")
@@ -129,3 +132,4 @@ class Openness(unittest.TestCase):
         header["summary"]["required_features"].remove("type_openness_v1")
         metadata.write_text(json.dumps(header))
         self.assertIn("rebuild", self.cli("check", "main.kova", ok=False))
+        self.assertIn("rebuild", self.cli(*query, ok=False))
