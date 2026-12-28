@@ -32,7 +32,9 @@ class MatchCancellation(unittest.TestCase):
             path = Path(tmp) / "match_cancel.kova"
             path.write_text(source)
             exe = Path(tmp) / "match_cancel"
-            env = dict(os.environ, KOVA_FRAME_TRACE="1", KOVA_TEST_CAPTURE="0",
+            # Owned task submission parks in the reactor. The harness waits
+            # for the ready signal and a timed-out join before cancellation.
+            env = dict(os.environ, KOVA_TEST_CAPTURE="1",
                        KOVA_TEST_LOCAL="1", KOVA_TEST_ERROR="0")
             subprocess.run([Path(os.environ["KOVA_BIN"]).resolve(), "build", path,
                             "--verify-llvm", "--coro-mode=stackless", "--opt=0", "-o", exe],
@@ -44,9 +46,9 @@ class MatchCancellation(unittest.TestCase):
                     run = subprocess.run([exe], cwd=tmp, env=env, text=True,
                                          capture_output=True, timeout=20)
                     self.assertEqual(run.returncode, 42, (run.stdout, run.stderr[-1200:]))
-                    self.assertIn("event=pending", run.stderr)
                     lines = run.stdout.splitlines()
                     self.assertEqual("rollback" in lines, mode == "cancel")
+                    self.assertEqual("left" in lines, mode != "early")
                     self.assertEqual(lines[-1], "drained")
                     expected = [7, 8, 42] if mode == "early" else [42, 7, 8]
                     self.assertEqual([line for line in lines if line.startswith("drop ")],
