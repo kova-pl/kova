@@ -132,7 +132,10 @@ entry's `name`, `vers`, `url` and `hash`. Include `revision` for a Git
 "vendor.audit" = { package = "rules", instance = "ki_<instance-hash>.rules", version = "1.0.0", source = "path:rules", digest = "<lock-hash>", facts = "v1", scope = "project", budget = 5000, policy = "required" }
 ```
 
-Only project scope and v1 facts are supported. The budget is 1–200000
+Only project scope and v1 facts are supported. A checker may declare
+`fact_version: "v1"` (alias `facts`) and `rule_version: "v1"` on
+`@comptime_check`. Both default to v1. Duplicate or incompatible versions
+prevent execution. The budget is 1–200000
 steps. The rule declaration and environment can lower that ceiling.
 `disabled` skips the rule. `advisory` warns on findings or an unavailable
 matching rule. `required` fails acceptance on rule errors or a missing

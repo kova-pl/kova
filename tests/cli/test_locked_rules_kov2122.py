@@ -153,6 +153,14 @@ pub fn blocked(ctx: AnalysisCtx) -> void {
         lock.write_text(json.dumps(data))
         self.cli(app, "check", "main.kova", error="path package identity differs")
 
+    def test_checker_versions(self):
+        for key in ("fact_version", "facts", "rule_version"):
+            with self.subTest(key=key):
+                rule = RULE.replace("on: [", f'{key}: "v2", on: [')
+                app, pin = self.workspace(key, rule=rule)
+                self.configure(app, pin)
+                self.check(app, "NOT_CHECKED", "incompatible checker")
+
     def test_identity_and_policy(self):
         a, first = self.workspace("alpha")
         b, second = self.workspace("beta")
