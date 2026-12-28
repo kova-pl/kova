@@ -1,11 +1,13 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 
+@unittest.skipUnless(shutil.which("z3") or os.environ.get("Z3_BIN"), "z3 not installed in environment")
 class ContractEdges(unittest.TestCase):
     def verify(self, body, expected):
         with tempfile.TemporaryDirectory() as tmp:

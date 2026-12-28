@@ -1,11 +1,13 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import unittest
 import tempfile
 
 
 class BoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("z3") or os.environ.get("Z3_BIN"), "z3 not installed in environment")
     def test_revoked_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "identity.kova"

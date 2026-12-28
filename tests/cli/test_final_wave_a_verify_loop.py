@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +33,7 @@ class FinalWaveAVerifyLoopTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    @unittest.skipUnless(shutil.which("z3") or os.environ.get("Z3_BIN"), "z3 not installed in environment")
     def test_verify_emits_g1_facts_and_receipt_deterministically(self) -> None:
         src = write_fixture(self.tmp, "clean.kova", CLEAN_VERIFY_SRC)
         g1_path = self.tmp / "g1_facts.json"
@@ -60,6 +63,7 @@ class FinalWaveAVerifyLoopTests(unittest.TestCase):
         self.assertNotEqual(proc2.returncode, 0)
         self.assertIn("missing", (proc2.stdout + proc2.stderr).lower())
 
+    @unittest.skipUnless(shutil.which("z3") or os.environ.get("Z3_BIN"), "z3 not installed in environment")
     def test_verify_agent_output_format_is_structured(self) -> None:
         src = write_fixture(self.tmp, "agent_fmt.kova", CLEAN_VERIFY_SRC)
         proc = run_kova(["verify", "--format=agent", str(src)], cwd=self.tmp)

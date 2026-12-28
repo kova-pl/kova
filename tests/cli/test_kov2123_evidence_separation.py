@@ -3,11 +3,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 
+@unittest.skipUnless(shutil.which("z3") or os.environ.get("Z3_BIN"), "z3 not installed in environment")
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()

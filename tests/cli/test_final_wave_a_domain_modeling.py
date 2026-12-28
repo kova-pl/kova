@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,6 +66,7 @@ pub fn transition_amount(state: OrderState) -> i64 {
         proc = run_kova(["check", str(src)], cwd=self.tmp)
         assert_clean_pass(proc)
 
+    @unittest.skipUnless(shutil.which("z3") or os.environ.get("Z3_BIN"), "z3 not installed in environment")
     def test_verify_domain_model_succeeds_with_zero_violations(self) -> None:
         src = write_fixture(
             self.tmp,
