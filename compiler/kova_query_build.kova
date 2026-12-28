@@ -68,7 +68,7 @@ import stage1.pir.cbpir_opt_bce.{cbpir_opt_pco_apply_blob}
 import stage1.pir.pco_verified_facts.{PCO_HIR_CONTRACT_LOOP_INVARIANT, PcoElideStats, PcoVerifiedFacts, pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.cbpir_cgu.{
-    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
+    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_rooted_reachability,
     cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
     cbpir_shard_fn_digest, cbpir_body_neutral_owner_digest,
 }
@@ -3123,8 +3123,30 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
 }
 
 fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
-                                 qdb_cache_dir: String, is_test_cmd: bool, base: QbuildStaticBase, packages: DomainVec[QbuildWasmPackage],
+                                 qdb_cache_dir: String, is_test_cmd: bool, publishing: bool, base: QbuildStaticBase, packages: DomainVec[QbuildWasmPackage],
                                  out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    // The provider object already contains its private dependency closure.
+    // Follow source edges only when packing a relay, retaining independently
+    // imported source dependencies even when also reachable through a header.
+    let owned = DomainMap[u32, bool].with_capacity(8)
+    defer owned.destroy()
+    if publishing {
+        let queue = DomainVec[u32].new()
+        defer queue.drop()
+        queue.push(graph.entry_pkg_id)
+        let mut next: i64 = 0
+        while next < queue.len() {
+            let pid = queue.index_get(next)
+            next += 1
+            if owned.contains(pid) { continue }
+            let rec = db.pkgs.index_get(qdb_i64(pid))
+            if rec.file_ids.len() > 0 && db.files.index_get(qdb_i64(rec.file_ids.index_get(0))).published_instance != "" {
+                continue
+            }
+            let _ = owned.insert(pid, true)
+            for dep in rec.dep_pkg_ids { queue.push(dep) }
+        }
+    }
     let pkgs = DomainVec[QbuildPrunedPkg].new()
     pkgs.reserve(graph.topo_order.len())
     defer {
@@ -3148,6 +3170,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let pid = graph.topo_order.index_get(i)
         i += 1
         if !vec_contains_u32(graph.user_pkg_ids, pid) || qbuild_is_sysroot_pkg(db, pid) { continue }
+        if publishing && !owned.contains(pid) { continue }
         let rec = db.pkgs.index_get(qdb_i64(pid))
         let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
@@ -3173,7 +3196,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     }
 
     let t_reach0 = unsafe { keel_monotonic_now_ns() }
-    let reach = cbpir_compute_whole_program_reachability(blobs, is_entries, is_test_cmd)?
+    let reach = cbpir_compute_rooted_reachability(blobs, is_entries, is_test_cmd, publishing)?
     let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
     if cfg.session.cgu_timings {
         let _ = stage1_stderr(
@@ -4645,9 +4668,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
 
-    let whole_program_prune = !hot_reload && need_objects && !emit_obj && !shared && !export_only &&
+    // Relay objects have public roots but no main. Filter unused hydrated
+    // templates as well as upstream objects, including in debug builds.
+    let mut relay = false
+    if emit_obj && !export_only && !shared && !hot_reload {
+        for file in db.files {
+            if file.published_instance != "" { relay = true; break }
+        }
+    }
+    let whole_program_prune = relay || (!hot_reload && need_objects && !emit_obj && !shared && !export_only &&
         // Retain the same reachable objects that feed the executable link.
-        (base.packs.len() > 0 || sess.prune_reachable != "0")
+        (base.packs.len() > 0 || sess.prune_reachable != "0"))
 
     let mut exec_opts = DagExecOptions.parallel(worker_cnt)
     exec_opts.worker_arenas_addr = worker_arenas_addr
@@ -4898,7 +4929,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let packages = DomainVec[QbuildWasmPackage].new(); defer packages.drop()
     let lower_start_ns = unsafe { keel_monotonic_now_ns() }
     let (extra_hits, extra_misses) = if whole_program_prune {
-        qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, base, packages, objects) catch cerr { return qbuild_err(cerr) }
+        qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, relay, base, packages, objects) catch cerr { return qbuild_err(cerr) }
     } else {
         qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, packages, objects) catch cerr { return qbuild_err(cerr) }
     }
