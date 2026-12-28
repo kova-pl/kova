@@ -559,6 +559,20 @@ set_tests_properties(kova_kov1918_upgrade_report PROPERTIES
     ENVIRONMENT "${_keel_library_conformance_env}"
     TIMEOUT 30)
 
+add_test(NAME kova_kov2032_locked_replay
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/locked_replay_kov2032.py")
+set_tests_properties(kova_kov2032_locked_replay PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov2032_r22_handoff
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_locked_replay_kov2032.py")
+set_tests_properties(kova_kov2032_r22_handoff PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
 # Resolve rt.obs imports from the source tree in out-of-tree builds.
 set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"

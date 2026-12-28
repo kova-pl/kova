@@ -60,3 +60,55 @@ a `reviews` map keyed by locked package name. See the executable examples in
   Set `capabilities_declared` to true only for an explicit declaration.
   The lock writer also emits an empty array for omitted capabilities.
   The report never fetches, grants updates or writes a lock.
+
+### Locked replay and R22 checker handoff (KOV-2032)
+
+Set `KOVA_BIN` to the built CLI. Run from the repository root with a fresh
+output directory. Keep that directory in place because the Git URLs are absolute.
+
+```sh
+out=$(mktemp -d)/r22
+python3 -B tests/cli/locked_replay_kov2032.py --output "$out"
+```
+
+Read `$out/outcomes.json` (`kova.locked-replay.v1`). Each `cases[]` entry names
+a directory. Its `app/` is the pre-update replay fixture, including `kova.lock`.
+`after/` preserves the update attempt. Run `kova fetch --offline` in `app/`
+before `kova check main.kova`. Stop on rejection. Standalone checking can see
+stale cached symbols. The runner only uses file Git origins and needs no registry.
+
+| case | offline | explicit update |
+| --- | --- | --- |
+| missing_transitive | missing cached identity via forward | restores the pinned package |
+| source_swap | rejects a different URL at equal name, version, revision and digest | changes URL only |
+| capability | rejects changed revision | E0983, then E0985 until the root requests net and grants the exact path |
+| legacy | reads the literal v1 lock unchanged | rewrites canonical JSON |
+| corrupt | digest mismatch | cache collision, preserves lock |
+| withdrawal | cached pin still resolves after origin removal | origin unavailable, preserves lock |
+
+Before updating the legacy fixture, the runner writes
+`legacy/migration-preview.json`. Its `diff` contains unified diff lines from the
+literal lock to the canonical seed JSON. The case repeats this preview under
+`migration_preview` and checks the updated bytes against the seed.
+
+For KOV-2122, match `checker.pin` against the entire dependency lock entry.
+Resolve `checker.entry` relative to that package only after successful validation.
+A source swap invalidates the old match. A missing checkout provides no checker.
+Withdrawal models loss of the Git origin. Native revocation policy remains
+unimplemented. Neither a cache hit nor successful resolution grants permission
+to run an analyzer. The Python payload is a receipt probe for these fixtures.
+Only a separate positive control runs it explicitly.
+
+A case passes when the observed exits, diagnostics and side effects match the
+table. Unexpected outcomes produce `status: fail` and a nonzero runner exit.
+Inspect `steps` for per-command evidence. Unsupported fetch/build flags are
+recorded as `unimplemented` under `source_swap` and require new expectations
+when implemented. Each case independently runs `kova build main.kova -o consumer.exe`
+and requires the same dependency rejection as offline fetch or a native
+artifact on success. Git Trace2 must see the seed and explicit update and remain
+silent during replay. Each case reports `network_isolation: verified` only when
+a loopback connection succeeds outside macOS `sandbox-exec` and is denied
+under the same profile used for the CLI. A failed control fails the case.
+Without a sandbox, `network_isolation: unimplemented` means only Git transport
+is monitored, even when the case passes. Cache presence, verified provenance and update authorization
+remain separate in the KOV-1918 report.
