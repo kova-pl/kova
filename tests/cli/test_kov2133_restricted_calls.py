@@ -62,6 +62,9 @@ def publish(root, name, backend, opt):
     summary = json.loads(raw)["summary"]
     [fn] = summary["fns"]
     row = fn["restricted_call"]
+    for field in ("params", "modes", "return", "scoped_mut_cb_mask", "effects_of_mask", "decl_effects"):
+        assert row[field] == fn[field]
+    assert row["params"] == ["i64"] and row["modes"] == ["borrow"] and row["return"] == "i64"
     assert row["instance"] == summary["package_instance"]
     assert row["callback"] == "unknown" and row["cleanup"] == "original_domain"
     assert row["projection_v5"] == [name, fn["name"], [0], 0, None, None, None, None,
@@ -98,6 +101,13 @@ def corrupt(root, backend):
     path.write_text(json.dumps({"schema_version": 1, "declarations": original["declarations"]}))
     reject(root, "rebuild", backend)
     docs = [original]
+    for old, new in (("arg0: i64", "arg0: f64"), ("arg0:", "move arg0:"),
+                     ("arg0:", "mut arg0:"), ("-> i64", "-> f64"),
+                     ("pub extern", "@no_io\npub extern")):
+        doc = copy.deepcopy(original)
+        assert old in doc["declarations"]
+        doc["declarations"] = doc["declarations"].replace(old, new, 1)
+        docs.append(doc)
     for key, value in (("target", "other"), ("instance", "0" * 64), ("callback", "zero_cost"),
                        ("cleanup", "early_release"), ("entry", "direct"), ("missing", None),
                        ("movable", True), ("migratable", True), (6, 0), (8, 0), (10, 0)):
