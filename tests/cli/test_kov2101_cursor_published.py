@@ -222,6 +222,21 @@ pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
     c.close()
     return saved()"""))
 
+    def test_indirect_field_mutation(self):
+        src = """package main
+import cursor_api.{Cursor}
+struct Pair { left: Cursor, right: Cursor }
+fn use_pair(callback: @no_suspend fn(mut Cursor) -> void) -> i64 {
+    let mut pair = Pair { left: Cursor.new(), right: Cursor.new() }
+    let Some(row) = pair.left.next() else { return 1 }
+    callback(mut pair.right)
+    return row.header.payload.len()
+}
+fn main() -> i64 { return 0 }
+"""
+        self.check(src)
+        self.check(src.replace("mut pair.right", "mut pair.left"), "E0712")
+
     def test_independent_fields_and_batches(self):
         source = self.source("""    let mut pair = Pair { left: Cursor.new(), right: Cursor.new() }
     let Some(row) = pair.left.next() else { return 1 }
