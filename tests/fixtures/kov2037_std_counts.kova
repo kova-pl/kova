@@ -1,6 +1,33 @@
-import std.collections.{Vec, HashMap}
+import std.collections.{CollectionErrorKind, CollectionObserver, CollectionResourceOp, CollectionResourceSink, HashMap, SlotMap, Vec}
 import std.bytes.{Bytes}
 import std.fmt.{Buf}
+
+struct RejectionSink { counts: []mut i64 }
+
+impl CollectionResourceSink for RejectionSink {
+    @no_alloc
+    @no_suspend
+    fn publish(self, operation: CollectionResourceOp, timestamp_ns: i64, elapsed_ns: i64) {
+        match operation {
+            CollectionResourceOp.CapacityRejected => { self.counts[0] += 1 },
+            _ => { self.counts[1] += 1 },
+        }
+    }
+}
+
+fn observed_limits() {
+    let mut counts: []mut i64 = [0, 0]
+    let sink: dyn CollectionResourceSink = RejectionSink { counts: counts }
+    let observer = CollectionObserver.with_sink(sink, 0)
+    let v = Vec[i64].new()
+    let Err(kind) = v.next_growth_capacity_observed(9223372036854775807, observer) else { assert(false); return }
+    assert(match kind { CollectionErrorKind.CapacityExceeded => true, _ => false })
+    assert(counts[0] == 1 && counts[1] == 0)
+    let mut slots = SlotMap[i64].new()
+    let Err(kind) = slots.reserve_total_observed(4294967297, observer) else { assert(false); return }
+    assert(match kind { CollectionErrorKind.CapacityExceeded => true, _ => false })
+    assert(counts[0] == 2 && counts[1] == 0)
+}
 
 fn signed_limits() {
     let minimum: i64 = -9223372036854775807 - 1
@@ -60,6 +87,7 @@ fn map_rollback() {
 }
 
 fn main() {
+    observed_limits()
     signed_limits()
     map_rollback()
     let mut v = Vec[i64].with_capacity(4)
