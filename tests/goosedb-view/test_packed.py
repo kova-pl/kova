@@ -34,12 +34,12 @@ fn stale() -> u8 {
 }
 
 
-def invoke(*args, reject=False):
+def invoke(*args, reject=None):
     result = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=180)
     log = result.stdout + result.stderr
     if reject:
-        if result.returncode <= 0 or "E0712" not in log:
-            raise AssertionError(f"expected E0712 for {args}: {result.returncode} {log}")
+        if result.returncode <= 0 or reject not in log:
+            raise AssertionError(f"expected {reject} for {args}: {result.returncode} {log}")
     elif result.returncode:
         raise AssertionError(f"{args}: {result.returncode} {log}")
     return result.stdout
@@ -105,7 +105,7 @@ def main():
         for case, code in NEGATIVE.items():
             source = Path(tmp) / (case + ".kova")
             source.write_text(SOURCE.read_text(encoding="utf-8") + code, encoding="utf-8")
-            invoke(kova, "check", source, reject=True)
+            invoke(kova, "check", source, reject="E0712")
         compare(binary, bool(flags))
 
 

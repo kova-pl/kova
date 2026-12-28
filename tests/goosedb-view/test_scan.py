@@ -46,6 +46,45 @@ def measure(binary, mode, scenario, count, status=0):
                 copied_bytes=copied, pin_drops=drops)
 
 
+def check_windows(kova, directory):
+    cases = {
+        "reenter": ("E0944", "c.reset()"),
+        "task_escape": ("E0933", "spawn(move || { let _ = row.bytes[0] })"),
+    }
+    for name, (diagnostic, body) in cases.items():
+        source = directory / (name + ".kova")
+        source.write_text(program() + """
+fn bad() {
+    let mut c = PackedLanes { data: Vec[u8].with_capacity(SIZE) }
+    fill(mut c.data)
+    let _ = c.scan(ROWS, |row: RowView| -> Result[bool, Failure] {
+        BODY
+        return Ok(row.bytes.len() > 0)
+    })
+}
+""".replace("BODY", body), encoding="utf-8")
+        invoke(kova, "check", source, reject=diagnostic)
+
+    # KOV-2008 scan_ret counterexample. Only the returned projection escapes.
+    source = directory / "return_window.kova"
+    source.write_text(program() + """
+impl PackedLanes {
+    fn project(mut self, f: scoped @no_suspend fn(RowView) -> []u8) -> []u8 {
+        let leaked = f(RowView { bytes: self.data.as_slice(), index: 0 })
+        self.data.clear()
+        return leaked
+    }
+}
+fn bad() -> u8 {
+    let mut c = PackedLanes { data: Vec[u8].with_capacity(SIZE) }
+    fill(mut c.data)
+    let leaked = c.project(|row: RowView| -> []u8 { return row.bytes })
+    return leaked[0]
+}
+""", encoding="utf-8")
+    invoke(kova, "check", source, reject="E0712")
+
+
 def main():
     kova = Path(os.environ["KOVA_BIN"]).resolve()
     with tempfile.TemporaryDirectory(prefix="kov2013-") as tmp:
@@ -53,6 +92,7 @@ def main():
         source.write_text(program(), encoding="utf-8")
         binary = Path(tmp) / ("comparison.exe" if os.name == "nt" else "comparison")
         invoke(kova, "build", source, "--release", "-o", binary)
+        check_windows(kova, Path(tmp))
         report = {}
         for mode in MODES:
             report[mode] = measure(binary, mode, "full", ROWS)
