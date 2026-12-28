@@ -1746,6 +1746,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_bounded_conc_cancel_unit
         kova_kov1794_const_match
         kova_kov2035_numeric_typing
+        kova_kov2036_numeric_conversions
         kova_kov2039_strict_numeric
         kova_kov1796_sync_hof_recursion
         kova_noncopy_slice_views

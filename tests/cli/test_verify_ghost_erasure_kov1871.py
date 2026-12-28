@@ -153,7 +153,7 @@ pub fn main() -> i64 {
     let x = CLayout { tag: 7, cap: 64, count: 3 }
     let w = Wrap { inner: 99 }
     let d = DefaultLayout { a: 1, b: 2, c: 3 }
-    return builtin.to[i64](x.tag) + builtin.to[i64](x.cap) + builtin.to[i64](x.count) + builtin.to[i64](w.inner) + builtin.to[i64](d.a + d.c) - 177
+    return builtin.to[i64](x.tag) + builtin.lossy_to[i64](x.cap) + builtin.to[i64](x.count) + builtin.lossy_to[i64](w.inner) + builtin.lossy_to[i64](d.a + d.c) - 177
 }
 """
 
@@ -210,7 +210,7 @@ pub fn main() -> i64 {
     }
     let w = Wrap { g_tag: GhostSet[u64].empty(), inner: 99 }
     let d = DefaultLayout { g0: 1, a: 1, g1: GhostSet[u64].empty(), b: 2, c: 3, g2: GhostMap[u64, i64].empty(0) }
-    return builtin.to[i64](x.tag) + builtin.to[i64](x.cap) + builtin.to[i64](x.count) + builtin.to[i64](w.inner) + builtin.to[i64](d.a + d.c) - 177
+    return builtin.to[i64](x.tag) + builtin.lossy_to[i64](x.cap) + builtin.to[i64](x.count) + builtin.lossy_to[i64](w.inner) + builtin.lossy_to[i64](d.a + d.c) - 177
 }
 """
 
