@@ -210,6 +210,18 @@ pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
     c.close()
     return {use}"""), "E0712")
 
+    def test_nested_callbacks(self):
+        for ty, value in (("Option[fn() -> i64]", "Some(saved)"),
+                          ("Boxed", "Boxed { cb: saved }")):
+            with self.subTest(ty=ty):
+                src = self.row(f"""    let saved = || row.header.payload.len()
+    let mut out = Vec[{ty}].new()
+    out.push({value})
+    c.close()
+    return out.len()""").replace("fn main()", "struct Boxed { cb: fn() -> i64 }\nfn main()")
+                self.check(src.replace("    c.close()", ""))
+                self.check(src, "E0712")
+
     def test_independent(self):
         self.assertEqual(self.projection("cursor_api", "Cursor.external")[4], 1)
         self.fixture("stable_external")

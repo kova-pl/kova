@@ -2284,7 +2284,7 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                             out: DomainVec[LocalId], depth: i64) -> void {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
-    if !hir_type_may_hold_borrow(hir, e.type_id, 0) { return }
+    if !hir_type_may_hold_borrow(hir, e.type_id, 0) && !hir_type_contains_callback(hir, e.type_id) { return }
     if expr_is_slice_borrow_loan(hir, e) {
         collect_expr_borrow_roots(hir, bs, expr_id, out, true, follow_wrapper_calls, depth + 1)
         return
@@ -2396,7 +2396,7 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         while cap_i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + cap_i < hir.captures.len() {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cap_i)
             if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() &&
-               (hir_type_contains_borrowed_slice(hir, cap.type_id, 0) || hir.pool.is_callable(cap.type_id)) {
+               (hir_type_contains_borrowed_slice(hir, cap.type_id, 0) || hir_type_contains_callback(hir, cap.type_id)) {
                 let prev_len = out.len()
                 collect_local_direct_owners(hir, bs, cap.local_id, out)
                 if out.len() == prev_len && hir_type_contains_mut_slice(hir, cap.type_id) {
@@ -6264,17 +6264,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let recv_ty = hir.locals.index_get(hir_i64(recv_root)).type_id
                 // A container of function values can retain a view through the
                 // captured environment even though its element type has no slice.
-                let receiver = hir.pool.type_row(recv_ty)
-                let mut stores_callbacks = false
-                if receiver.kind == HIR_TY_STRUCT || receiver.kind == HIR_TY_ENUM {
-                    for ti in 0..hir_i64(receiver.extra_len) {
-                        if hir.pool.is_callable(hir.pool.extra_at(receiver.extra_start + hir_u32(ti))) {
-                            stores_callbacks = true
-                            break
-                        }
-                    }
-                }
-                if hir.pool.is_unique(recv_ty) && (stores_callbacks || hir_type_contains_borrowed_slice(hir, recv_ty, 0)) {
+                let stores_callbacks = hir_type_contains_callback(hir, recv_ty)
+                if stores_callbacks || (hir.pool.is_unique(recv_ty) && hir_type_contains_borrowed_slice(hir, recv_ty, 0)) {
                     let prev_owners = DomainVec[LocalId].with_capacity(4)
                     defer prev_owners.destroy()
                     let new_owners = DomainVec[LocalId].with_capacity(4)
@@ -6286,7 +6277,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         if arg_eid != HIR_NONE && hir_i64(arg_eid) < hir.exprs.len() {
                             let ae = hir.exprs.index_get(hir_i64(arg_eid))
                             let arg_has_slice = hir_type_contains_borrowed_slice(hir, ae.type_id, 0) ||
-                                (stores_callbacks && hir.pool.is_callable(ae.type_id))
+                                (stores_callbacks && hir_type_contains_callback(hir, ae.type_id))
                             let mut_compat = !hir_type_contains_mut_slice(hir, ae.type_id) ||
                                 hir_type_contains_mut_slice(hir, recv_ty) ||
                                 hir_type_contains_any_slice_depth(hir, recv_ty, 0)
