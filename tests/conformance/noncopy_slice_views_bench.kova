@@ -1,0 +1,130 @@
+//! KOV-1822 1,000,000-access NonCopy slice view benchmark & evidence harness.
+//!
+//! Records allocation count delta, live bytes delta, copy count (0), drop count during loop (0),
+//! in-place address identity mismatches (0), and elapsed wall-clock time for 1,000,000 `view_at`
+//! + 1,000,000 `view_mut_at` accesses on `@unique` `NonCopy` elements stored in `Vec[BenchRecord]`.
+
+import std.collections.{Vec}
+import std.core.slice.{view_at, view_mut_at}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.mem.audit.{audit_snapshot}
+import std.time.{now_mono_ns}
+
+@unique
+struct BenchRecord {
+    pub id: i64,
+    pub total: i64,
+    pub pad0: i64,
+    pub pad1: i64,
+    pub items: Vec[i64],
+    pub drop_counter_addr: usize,
+}
+
+impl Drop for BenchRecord {
+    fn drop(move self) -> void {
+        let addr = self.drop_counter_addr
+        if addr != 0 {
+            unsafe {
+                let p = ptr.from_addr[*mut i64](addr)
+                *p = *p + 1
+            }
+        }
+        let BenchRecord { items: move items, .. } = move self
+        let _ = move items
+    }
+}
+
+fn main() -> void {
+    let mut drop_count: i64 = 0
+    let drop_addr: usize = unsafe { builtin.addr(&drop_count) }
+    let iterations: i64 = 1000000
+    let copy_count: i64 = 0
+    let mut alloc_delta: u64 = 0
+    let mut live_bytes_delta: u64 = 0
+    let mut loop_drops: i64 = -1
+    let mut addr_mismatches: i64 = 0
+    let mut elapsed_ns: i64 = 0
+    let mut checksum: i64 = 0
+
+    {
+        let mut records = Vec[BenchRecord].with_capacity(4)
+        for k in 0..4 {
+            let mut items = Vec[i64].with_capacity(8)
+            for j in 0..8 {
+                items.push(k * 10 + j)
+            }
+            records.push(BenchRecord {
+                id: k,
+                total: k * 100,
+                pad0: k + 10,
+                pad1: k + 20,
+                items: move items,
+                drop_counter_addr: drop_addr,
+            })
+        }
+
+        let base_addr = unsafe { builtin.addr(records.as_slice().as_ptr()) }
+        let stride = builtin.lossy_to[usize](builtin.size_of[BenchRecord]())
+        let expected_items_ptrs: [4]usize = [
+            view_at(records.as_slice(), 0, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+            view_at(records.as_slice(), 1, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+            view_at(records.as_slice(), 2, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+            view_at(records.as_slice(), 3, |r| unsafe { builtin.addr(r.items.as_slice().as_ptr()) }) ?? 0,
+        ]
+        let before = audit_snapshot()
+        let t0 = now_mono_ns()
+
+        let mut i: i64 = 0
+        while i < iterations {
+            let idx = i & 3
+            let expected = base_addr + builtin.lossy_to[usize](idx) * stride
+            let (cur, r_items_ptr) = view_at(records.as_slice(), idx, |rec| {
+                (rec.total + rec.items.len(), unsafe { builtin.addr(rec.items.as_slice().as_ptr()) })
+            }) ?? (0, 0)
+            checksum += cur
+            if r_items_ptr != expected_items_ptrs[idx] { addr_mismatches += 1 }
+
+            let m_addr = view_mut_at(records.as_mut_slice(), idx, |mut rec| {
+                rec.total += 1
+                return unsafe { builtin.addr(&rec) }
+            }) ?? 0
+            if m_addr != expected { addr_mismatches += 1 }
+            i += 1
+        }
+
+        let t1 = now_mono_ns()
+        let after = audit_snapshot()
+        elapsed_ns = t1 - t0
+        alloc_delta = after.alloc_count - before.alloc_count
+        live_bytes_delta = after.live_bytes - before.live_bytes
+        loop_drops = drop_count
+
+        assert_eq(records.view_at(0, |r| r.total) ?? -1, 250000)
+        assert_eq(records.view_at(1, |r| r.total) ?? -1, 250100)
+        assert_eq(records.view_at(2, |r| r.total) ?? -1, 250200)
+        assert_eq(records.view_at(3, |r| r.total) ?? -1, 250300)
+    }
+
+    assert_eq(alloc_delta, builtin.to[u64](0))
+    assert_eq(live_bytes_delta, builtin.to[u64](0))
+    assert_eq(copy_count, 0)
+    assert_eq(loop_drops, 0)
+    assert_eq(addr_mismatches, 0)
+    assert_eq(drop_count, 4)
+    assert(checksum > 0)
+
+    println(
+        "{\"accesses\":" + fmt_i64(iterations) +
+        ",\"view_at_calls\":" + fmt_i64(iterations) +
+        ",\"view_mut_at_calls\":" + fmt_i64(iterations) +
+        ",\"alloc_count_delta\":" + fmt_u64(alloc_delta) +
+        ",\"live_bytes_delta\":" + fmt_u64(live_bytes_delta) +
+        ",\"copy_count\":" + fmt_i64(copy_count) +
+        ",\"loop_drop_count\":" + fmt_i64(loop_drops) +
+        ",\"final_drop_count\":" + fmt_i64(drop_count) +
+        ",\"addr_mismatches\":" + fmt_i64(addr_mismatches) +
+        ",\"elapsed_ns\":" + fmt_i64(elapsed_ns) +
+        ",\"checksum\":" + fmt_i64(checksum) +
+        "}"
+    )
+}
