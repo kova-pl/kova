@@ -238,3 +238,10 @@ class TestConsumerMatrix(ClosureCase):
                 self.assertGreater(compiled, 0)
                 self.assertEqual(warm, cold)
                 self.assertEqual(cold[0], status)
+
+    def test_local_binding_rename(self):
+        src = API.replace("return x }", "let copied = x; return copied }")
+        p = self.project(src)
+        p.baseline()
+        p.write("api.kova", src.replace("copied", "renamed"))
+        p.replay(True)

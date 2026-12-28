@@ -4,7 +4,7 @@ package stage1.verify.semantic_hir
 
 import stage1.kova_hir_model.{
     TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT,
-    HIR_EXPR_GLOBAL, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
+    HIR_EXPR_GLOBAL, HIR_EXPR_LOCAL, HIR_PAT_BIND, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
 }
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream, lex_syntax_source}
@@ -23,11 +23,44 @@ pub fn proof_symbol(hir: TypedHir, f: HirFunc) -> String {
     return key + "->" + hir.pool.canonical_type_key(f.ret_type)
 }
 
-fn proof_tokens(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
+// Number simple local bindings within their own body. Only replace tokens
+// identified by typed binding/use spans. Never substitute by spelling alone.
+fn proof_binding(hir: TypedHir, streams: DomainVec[SyntaxTokenStream], ordinals: DomainMap[i64, i64],
+    names: DomainMap[i64, String], span: AstSpan, lid: u32) {
+    let slot = ordinals.get(hir_i64(lid)) ?? { return }
+    let file = builtin.to[i64](span.file_id)
+    if file >= streams.len() || hir_i64(lid) >= hir.locals.len() { return }
+    let stream = streams.index_get(file)
+    let pos = hir_i64(span.tok_start)
+    if pos >= stream.len() || hir_i64(span.tok_end) != pos + 1 { return }
+    let local = hir.locals.index_get(hir_i64(lid))
+    if local.is_param || stream.texts.index_get(pos) != hir.pool.sym_text(local.name_sym) { return }
+    let _ = names.insert(file * 4294967296 + pos, "$local" + fmt_i64(slot))
+}
+
+fn proof_bindings(hir: TypedHir, streams: DomainVec[SyntaxTokenStream], names: DomainMap[i64, String]) {
+    let ordinals = DomainMap[i64, i64].new()
+    defer ordinals.destroy()
+    for body in hir.bodies {
+        if hir.mono_origin_fn.contains(hir_i64(body.fn_id)) { continue }
+        for i in 0..hir_i64(body.local_len) {
+            let _ = ordinals.insert(hir_i64(body.local_start) + i, i)
+        }
+    }
+    for pat in hir.pats {
+        if pat.kind == HIR_PAT_BIND { proof_binding(hir, streams, ordinals, names, pat.span, pat.local_id) }
+    }
+    for e in hir.exprs {
+        if e.kind == HIR_EXPR_LOCAL { proof_binding(hir, streams, ordinals, names, e.span, e.data0) }
+    }
+}
+
+fn proof_tokens(stream: SyntaxTokenStream, start: i64, end: i64, file: i64, names: DomainMap[i64, String]) -> String {
     let mut out = Buf.new()
     defer out.drop()
     for i in start..end {
-        out.append(fmt_i64(stream.kinds.index_get(i)) + ":" + semantic_field(stream.texts.index_get(i)))
+        let text = names.get(file * 4294967296 + i) ?? stream.texts.index_get(i)
+        out.append(fmt_i64(stream.kinds.index_get(i)) + ":" + semantic_field(text))
     }
     return out.finish()
 }
@@ -35,7 +68,9 @@ fn proof_tokens(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
 pub fn proof_expression(text: String) -> String {
     let stream = lex_syntax_source(text, "", 0)
     defer stream.destroy()
-    return proof_tokens(stream, 0, stream.len())
+    let names = DomainMap[i64, String].new()
+    defer names.destroy()
+    return proof_tokens(stream, 0, stream.len(), 0, names)
 }
 
 // Token offsets join expressions to their enclosing declarations only.
@@ -52,6 +87,9 @@ fn proof_type_edge(types: DomainMap[i64, String], tid: u32, edges: DomainVec[Str
 
 pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[HirContract],
     streams: DomainVec[SyntaxTokenStream]) {
+    let names = DomainMap[i64, String].new()
+    defer names.destroy()
+    proof_bindings(hir, streams, names)
     let owners = DomainMap[i64, String].new()
     let types = DomainMap[i64, String].new()
     let definitions = DomainMap[i64, String].new()
@@ -65,7 +103,7 @@ pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[H
             if file < streams.len() {
                 let stream = streams.index_get(file)
                 if hir_i64(t.span.tok_end) <= stream.len() {
-                    let _ = graph.add(key, stream.file, proof_tokens(stream, hir_i64(t.span.tok_start), hir_i64(t.span.tok_end)))
+                    let _ = graph.add(key, stream.file, proof_tokens(stream, hir_i64(t.span.tok_start), hir_i64(t.span.tok_end), file, names))
                 }
             }
         }
@@ -94,7 +132,7 @@ pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[H
         let start = hir_i64(f.span.tok_start)
         let end = hir_i64(f.span.tok_end)
         if start >= end || end > stream.len() { continue }
-        let node = graph.add(key, stream.file, f"fn:{f.effect_flags}:" + proof_tokens(stream, start, end))
+        let node = graph.add(key, stream.file, f"fn:{f.effect_flags}:" + proof_tokens(stream, start, end, file, names))
         proof_interval(f.span, owners, key)
         proof_type_edge(types, f.ret_type, node.edges)
         for i in 0..hir_i64(f.param_len) {
