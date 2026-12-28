@@ -35,9 +35,16 @@ class BoundedGoal:
             raise ValueError("unsupported or missing scalar VC")
         params = dict(re.findall(
             r"^\(declare-const (p_\w+) (Bool|\(_ BitVec \d+\))\)$", script, re.M))
+        metadata = re.findall(
+            r"^; kova-param smt_name=(\w+) kova_type=(\w+) bits=(\d+) signed=(true|false)$",
+            script, re.M)
         self.bindings = dict(bindings)
         if len(params) != len(bindings) or set(params) != {b.symbol for b in bindings.values()}:
             raise ValueError("expected exactly all scalar parameters")
+        expected = {(b.symbol, b.ty, "1" if b.ty == "bool" else b.ty[1:],
+                     "true" if b.ty.startswith("i") else "false") for b in bindings.values()}
+        if len(metadata) != len(params) or set(metadata) != expected:
+            raise ValueError("parameter type or signedness mismatch")
         for b in bindings.values():
             sample = b.equality(False if b.ty == "bool" else 0)
             if sample.arg(0).sort().sexpr() != params[b.symbol]:

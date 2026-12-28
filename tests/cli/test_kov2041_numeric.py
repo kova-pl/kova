@@ -140,6 +140,9 @@ pub fn fits(x: {ty}) -> bool {{ return builtin.try_to[{dst}](x).is_some() }}
                 narrow, = folder.glob("*__narrow_value__narrow_*.smt2")
                 fits, = folder.glob("*__fits__ensures*.smt2")
                 guard = BoundedGoal(narrow.read_text(), binding)
+                if ty == "i8":
+                    with self.assertRaisesRegex(ValueError, "signedness"):
+                        BoundedGoal(narrow.read_text(), {"x": Binding("p_x_1", "u8")}).check({"x": 255})
                 tag = BoundedGoal(fits.read_text(), binding)
                 lo = -(1 << (width - 1)) if sign == "i" else 0
                 hi = lo + (1 << width) - 1
