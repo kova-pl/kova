@@ -51,19 +51,22 @@ def trace_kernel():
     # Instrument only a temporary copy. Keep the original predicate and hit
     # counter, emit nulls too, and stop after the first signed comparison.
     source = KERNEL.read_text(encoding="utf8")
-    guard = "if row_selected(selection, i) && row_not_null(nulls, i) {"
+    branch = """if row_selected(selection, i) && row_not_null(nulls, i) {
+            if kgt_i64(values[i], bound) { hits += 1 }
+        }"""
     end = "    let h_u64 = compare_u64("
-    if source.count(end) != 1 or guard not in source:
+    if source.count(end) != 1 or source.count(branch) != 1:
         raise ValueError("review KOV-1997 trace insertion points")
     source = source.split(end)[0] + "    print_i64(h_i64)\n    return 0\n}\n"
-    return source.replace(guard, """if row_selected(selection, i) {
+    traced = branch.replace("hits += 1 }", """hits += 1
+                result = 1
+            } else { result = 0 }""")
+    return source.replace(branch, "let mut result: i64 = -1\n        " + traced + """
+        if row_selected(selection, i) {
             print_i64(i)
             print_i64(values[i])
-            if !row_not_null(nulls, i) { print_i64(-1) }
-            else if kgt_i64(values[i], bound) { print_i64(1) }
-            else { print_i64(0) }
-        }
-        """ + guard, 1)
+            print_i64(result)
+        }""")
 
 
 def execute(command, env):
@@ -137,6 +140,7 @@ class BatchReplay(unittest.TestCase):
                     output = execute([temp / (name + ".exe")], replay)
                     actual = list(map(int, output.split()))
                     self.assertEqual(len(actual), len(expected), (case, name))
+                    self.assertEqual(actual[2:-1:3].count(1), actual[-1], (case, name))
                     for position, (got, want) in enumerate(zip(actual, expected)):
                         self.assertEqual(got, want, (case, name, divmod(position, 3)))
                 report["parity"][case] = {"rows": len(expected) // 3, "hits": expected[-1]}
