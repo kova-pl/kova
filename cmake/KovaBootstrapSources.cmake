@@ -767,7 +767,8 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
     if(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_LESS "0.5.0")
         list(APPEND _keel_bootstrap_prepare_args --portable-seed)
     elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
-        # Only this seed needs the explicit BuildManifest.lint initializer.
+        # This seed needs the explicit BuildManifest.lint initializer and the
+        # KOV-2058 key-adapter rewrites.
         set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-0.5.0")
         list(APPEND _keel_bootstrap_prepare_args --seed-0-5-0)
     else()

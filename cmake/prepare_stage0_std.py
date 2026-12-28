@@ -334,54 +334,90 @@ def seed_compiler_source(name, text):
     return text
 
 
+SEED_KEY_ADAPTER_STD_FILES = (
+    "std/collections/map.kova",
+    "std/collections/index_map.kova",
+)
+
+SEED_KEY_ADAPTER_COMPILER_FILES = (
+    "compiler/storage/map.kova",
+    "compiler/llvm_ir_analysis_types.kova",
+)
+
+
+def rewrite_seed_key_adapters(path):
+    source = path.read_text(encoding="utf-8")
+    source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
+    source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+
+def apply_seed_manifest_default(destination):
+    workspace = destination / "std/sys/workspace/workspace.kova"
+    source = workspace.read_text(encoding="utf-8")
+    ctor = "return BuildManifest {"
+    if source.count(ctor) != 1:
+        raise ValueError("expected one BuildManifest constructor in Tier 0")
+    workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
+
+
+def apply_seed_key_adapters(destination):
+    keys = destination / "std/collections/key.kova"
+    source = keys.read_text(encoding="utf-8")
+    # The pinned seed cannot validate bounded marker impls against their
+    # supertraits. The compiler itself uses neither of these adapters.
+    # Stage-1 checks the real implementations in the installed std.
+    for name in ("StableKey", "PairKey"):
+        source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
+        if count != 1:
+            raise ValueError(f"expected one conditional Eq implementation for {name}")
+    keys.write_text(source, encoding="utf-8", newline="\n")
+
+    # The seed also predates the scoped callable spelling used by sort.
+    maps = destination / "std/collections/map.kova"
+    source = maps.read_text(encoding="utf-8")
+    source, count = re.subn(r"@no_suspend scoped fn\(i64, i64, i64\)",
+                            "@no_suspend fn(i64, i64, i64)", source)
+    if count != 2:
+        raise ValueError("expected two scoped sort callbacks in std.collections.map")
+    maps.write_text(source, encoding="utf-8", newline="\n")
+
+    # The seed dispatches the inherited eq method only with an explicit
+    # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
+    for name in SEED_KEY_ADAPTER_STD_FILES + SEED_KEY_ADAPTER_COMPILER_FILES:
+        rewrite_seed_key_adapters(destination / name)
+
+
+def stage_seed_distribution(source, destination):
+    for name in ("compiler", "runtime"):
+        shutil.copytree(source / name, destination / name)
+    apply_seed_manifest_default(destination)
+    apply_seed_key_adapters(destination)
+    # The seed resolves stage1 and rt relative to the selected std root.
+    link_source((destination / "compiler").resolve(), destination / "stage1")
+    link_source((destination / "runtime").resolve(), destination / "rt")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--seed-0-5-0", action="store_true",
-                      help="stage Tier 0 with explicit defaults for the 0.5.0 bitcode seed")
-    mode.add_argument("--portable-seed", action="store_true",
-                      help="apply compatibility transformations for the portable seed")
+    parser.add_argument("--seed-0-5-0", action="store_true",
+                        help="stage Tier 0 for the 0.5.0 bitcode seed")
+    parser.add_argument("--portable-seed", action="store_true",
+                        help="apply compatibility transformations for the portable seed")
     parser.add_argument("--seed-key-adapters", action="store_true",
-                        help="stage the Stage-1 build SDK for a bootstrap compiler needing key adapters")
+                        help="apply the KOV-2058 key-adapter transforms to the staged sources")
     args = parser.parse_args()
+    if args.portable_seed and (args.seed_0_5_0 or args.seed_key_adapters):
+        parser.error("--portable-seed cannot be combined with 0.5.0 seed modes")
     mem = Path("mem") / args.mem_source
     if args.destination.exists():
         shutil.rmtree(args.destination)
     if args.seed_key_adapters:
-        std = args.destination / "std"
-        shutil.copytree(args.source / "std", std)
-        keys = std / "collections/key.kova"
-        source = keys.read_text(encoding="utf-8")
-        # The pinned seed cannot validate bounded marker impls against their
-        # supertraits. The compiler itself uses neither of these adapters.
-        # Stage-1 checks the real implementations in the installed std.
-        for name in ("StableKey", "PairKey"):
-            source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n",
-                                    "", source)
-            if count != 1:
-                raise ValueError(f"expected one conditional Eq implementation for {name}")
-        keys.write_text(source, encoding="utf-8", newline="\n")
-        # The seed also predates the scoped callable spelling used by sort.
-        maps = std / "collections/map.kova"
-        source = maps.read_text(encoding="utf-8").replace(
-            "@no_suspend scoped fn(i64, i64, i64)", "@no_suspend fn(i64, i64, i64)")
-        maps.write_text(source, encoding="utf-8", newline="\n")
-        for name in ("compiler", "runtime"):
-            shutil.copytree(args.source / name, args.destination / name)
-        # The seed dispatches the inherited eq method only with an explicit
-        # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
-        for name in ("std/collections/map.kova", "std/collections/index_map.kova",
-                     "compiler/storage/map.kova", "compiler/llvm_ir_analysis_types.kova"):
-            path = args.destination / name
-            source = path.read_text(encoding="utf-8")
-            source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
-            source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
-            path.write_text(source, encoding="utf-8", newline="\n")
-        link_source((args.destination / "compiler").resolve(), args.destination / "stage1")
-        link_source((args.destination / "runtime").resolve(), args.destination / "rt")
+        shutil.copytree(args.source / "std", args.destination / "std")
+        stage_seed_distribution(args.source, args.destination)
         return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
@@ -392,7 +428,7 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if args.seed_0_5_0:
+            if args.seed_0_5_0 or args.seed_key_adapters:
                 shutil.copy2(path, destination)
             elif args.portable_seed:
                 stage_std_source(path, destination)
@@ -405,18 +441,8 @@ def main():
                 )
             else:
                 shutil.copy2(path, destination)
-    if args.seed_0_5_0:
-        # This seed leaves an absent operand for omitted Option defaults.
-        workspace = args.destination / "std/sys/workspace/workspace.kova"
-        source = workspace.read_text(encoding="utf-8")
-        ctor = "return BuildManifest {"
-        if source.count(ctor) != 1:
-            raise ValueError("expected one BuildManifest constructor in Tier 0")
-        workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
-        # The seed resolves stage1 and rt relative to the selected std root.
-        for name in ("compiler", "runtime"):
-            shutil.copytree(args.source / name, args.destination / name)
-        link_source(args.destination / "runtime", args.destination / "rt")
+    if args.seed_0_5_0 or args.seed_key_adapters:
+        stage_seed_distribution(args.source, args.destination)
         return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map

@@ -14,20 +14,43 @@ SCRIPT = ROOT / "cmake/prepare_stage0_std.py"
 
 
 class BootstrapSourceModesTest(unittest.TestCase):
+    def assert_seed_0_5_0_staging(self, staged):
+        workspace = Path("std/sys/workspace/workspace.kova")
+        source = (staged / workspace).read_text(encoding="utf-8")
+        self.assertIn("return BuildManifest { lint: None,", source)
+        self.assertEqual(source.replace(" lint: None,", "", 1),
+                         (ROOT / workspace).read_text(encoding="utf-8"))
+        for name in ("compiler/kova_s1.kova", "runtime/atomic.kova", "std/bytes/bytes.kova"):
+            self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
+        self.assertTrue((staged / "rt/atomic.kova").is_file())
+        self.assertTrue((staged / "stage1/kova_s1.kova").is_file())
+        self.assertTrue(any((staged / "std/bits").glob("*.kova")))
+        keys = (staged / "std/collections/key.kova").read_text(encoding="utf-8")
+        map_source = (staged / "std/collections/map.kova").read_text(encoding="utf-8")
+        self.assertNotIn("impl[T: StableHashKey] Eq for StableKey[T]", keys)
+        self.assertNotIn("impl[A: Eq, B: Eq] Eq for PairKey[A, B]", keys)
+        self.assertNotIn("@no_suspend scoped fn(i64, i64, i64)", map_source)
+        for name in ("std/collections/map.kova", "std/collections/index_map.kova",
+                     "compiler/storage/map.kova", "compiler/llvm_ir_analysis_types.kova"):
+            source = (staged / name).read_text(encoding="utf-8")
+            self.assertIn("import std.cmp.{Eq, PartialEq}", source)
+            self.assertIn("PartialEq + Eq + Hash", source)
+            self.assertNotIn("impl[K: Eq + Hash", source)
+            self.assertNotIn("impl[T: Eq + Hash", source)
+
     def test_seed_0_5_0_explicit_manifest_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp) / "stage0-sources-0.5.0"
             subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
                             "mem.kova", "--seed-0-5-0"], check=True)
-            workspace = Path("std/sys/workspace/workspace.kova")
-            source = (staged / workspace).read_text(encoding="utf-8")
-            self.assertIn("return BuildManifest { lint: None,", source)
-            self.assertEqual(source.replace(" lint: None,", "", 1),
-                             (ROOT / workspace).read_text(encoding="utf-8"))
-            for name in ("compiler/kova_s1.kova", "runtime/atomic.kova", "std/bytes/bytes.kova"):
-                self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
-            self.assertTrue((staged / "rt/atomic.kova").is_file())
-            self.assertTrue(any((staged / "std/bits").glob("*.kova")))
+            self.assert_seed_0_5_0_staging(staged)
+
+    def test_seed_key_adapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "stage0-key-adapters"
+            subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
+                            "mem.kova", "--seed-key-adapters"], check=True)
+            self.assert_seed_0_5_0_staging(staged)
 
     def test_staging_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
