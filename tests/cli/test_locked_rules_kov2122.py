@@ -65,7 +65,7 @@ class Consumer(unittest.TestCase):
             self.assertEqual(result.returncode, 0, text)
         return text
 
-    def workspace(self, name, transitive=False, unsafe=False, rule=RULE, helper=False):
+    def workspace(self, name, transitive=False, unsafe=False, rule=RULE, helper=False, subpackage=False):
         app = self.root / name
         pkg = app / "rules"
         pkg.mkdir(parents=True)
@@ -78,7 +78,11 @@ class Consumer(unittest.TestCase):
             src = src.replace("items.len() > 0", "items.len() >= decide()")
         if unsafe:
             src = src.replace("let items =", "let _ = unsafe { 7 }\n    let items =")
-        (pkg / "rules.kova").write_text(src)
+        if subpackage:
+            (pkg / "audit").mkdir()
+            (pkg / "audit/audit.kova").write_text(src.replace("package rules", "package rules.audit"))
+        else:
+            (pkg / "rules.kova").write_text(src)
         (pkg / "mod.kova").write_text('Mod { name: "rules", version: "1.0.0" }\n')
         dep = "rules"
         if transitive:
@@ -93,6 +97,9 @@ class Consumer(unittest.TestCase):
             'Mod { name: "consumer", deps: { %s: { path: "./%s" } } }\n' % (dep, dep))
         (app / "main.kova").write_text(
             "package consumer\nimport %s\nfn main() -> i64 { return %s.marker() }\n" % (dep, dep))
+        if subpackage:
+            (app / "main.kova").write_text(
+                "package consumer\nimport rules.audit.{marker}\nfn main() -> i64 { return marker() }\n")
         self.cli(app, "fetch")
         self.cli(app, "fetch", "--offline")
         entries = json.loads((app / "kova.lock").read_text())["packages"]
@@ -102,7 +109,7 @@ class Consumer(unittest.TestCase):
         self.assertTrue(all(r["status"] == "NOT_CHECKED" for r in rows), rows)
         rows = [r for r in rows if r["id"] == "vendor.audit"]
         self.assertEqual(len(rows), 1)
-        instance = re.search(r"ki_[0-9a-f]{64}\.rules$", rows[0]["reason"])
+        instance = re.search(r"ki_[0-9a-f]{64}\.rules(?:\.audit)?$", rows[0]["reason"])
         self.assertIsNotNone(instance, rows)
         return app, dict(package=pin["name"], instance=instance.group(),
                          source=pin["url"], version=pin["vers"],
@@ -171,6 +178,16 @@ pub fn blocked(ctx: AnalysisCtx) -> void {
         app, pin = self.workspace("delegated", helper=True)
         self.configure(app, pin)
         self.check(app, "SANDBOX_VIOLATION", "unsupported imported checker helper")
+
+    def test_subpackage_owner(self):
+        app, pin = self.workspace("subpkg", subpackage=True)
+        self.assertTrue(pin["instance"].endswith(".rules.audit"))
+        self.configure(app, pin)
+        self.check(app, "EXECUTED", "finding-subpkg")
+        self.configure(app, pin, package="rules.audit")
+        self.check(app, "NOT_CHECKED", "identity mismatch")
+        self.configure(app, pin, instance=pin["instance"][:-6])
+        self.check(app, "NOT_CHECKED", "identity mismatch")
 
     def test_identity_and_policy(self):
         a, first = self.workspace("alpha")
