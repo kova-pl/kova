@@ -1,0 +1,97 @@
+package kov2071_batch_test
+
+import std.collections.{Vec}
+import std.par
+import std.par.{ParExecutor}
+import std.ffi.{out_i64}
+
+@unique
+struct Item { id: i64, log: *mut i64 }
+
+impl Drop for Item {
+    fn drop(move self) -> void {
+        unsafe { *self.log = *self.log * 10 + self.id }
+    }
+}
+
+// The tags are the occupancy bitmap. Reject duplicates before taking
+// ownership. Neither a hole nor a duplicate can count toward completion.
+fn write_once(mut slots: Vec[Option[Item]], i: i64, id: i64, p: *mut i64) -> bool {
+    let Some(view) = slots.get(i) else { return false }
+    if let Some(_) = view[0] { return false }
+    return slots.set(i, Some(Item { id: id, log: p }))
+}
+
+// Exclusive logical interval [lo, hi). Even offsets first, then odd.
+fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64) -> Vec[Option[Item]] {
+    let mut slots = Vec[Option[Item]].with_capacity(hi - lo)
+    for i in lo..hi { slots.push(None) }
+    for parity in 0..2 {
+        let mut i = parity
+        while i < hi - lo {
+            if lo + i == stop { return move slots }
+            assert(write_once(mut slots, hi - lo - 1 - i, lo + i + 1, p))
+            i += 2
+        }
+    }
+    return move slots
+}
+
+fn complete(slots: Vec[Option[Item]]) -> bool {
+    for i in 0..slots.len() {
+        if let None = slots.as_slice()[i] { return false }
+    }
+    return true
+}
+
+fn transfer(mut dst: Vec[Item], move mut slots: Vec[Option[Item]]) {
+    // Physical slots run backwards so pop publishes in logical order.
+    while let Some(move slot) = slots.pop() {
+        let Some(move item) = move slot else { assert(false); return }
+        dst.push(move item)
+    }
+}
+
+fn batch(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64) -> bool {
+    let mid = n / 2
+    let (left, right) = par.join[Vec[Option[Item]], Vec[Option[Item]]](
+        || { partition(0, mid, stop, p) }, || { partition(mid, n, stop, p) })
+    if !complete(left) || !complete(right) { return false }
+    transfer(mut dst, move left)
+    transfer(mut dst, move right)
+    return true
+}
+
+fn exercise() -> i64 {
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    let mut dst = Vec[Item].with_capacity(6)
+    assert(batch(mut dst, 0, -1, p))
+    assert(!batch(mut dst, 6, 1, p))
+    assert_eq(dst.len(), 0)
+    // Both workers settle. The cancelled left side owns 1 and 3 only.
+    assert_eq(unsafe { *p }, 45613)
+    unsafe { *p = 0 }
+    assert(!batch(mut dst, 6, 5, p))
+    assert_eq(dst.len(), 0)
+    assert_eq(unsafe { *p }, 4123)
+    unsafe { *p = 0 }
+    {
+        let mut sparse = partition(0, 3, 1, p)
+        assert(!complete(sparse))
+        assert(!write_once(mut sparse, 2, 9, p))
+        assert(!write_once(mut sparse, 3, 9, p))
+        assert(write_once(mut sparse, 1, 2, p))
+        assert(complete(sparse))
+    }
+    assert_eq(unsafe { *p }, 123)
+    unsafe { *p = 0 }
+    assert(batch(mut dst, 6, -1, p))
+    assert_eq(unsafe { *p }, 0)
+    for i in 0..6 { assert_eq(dst.as_slice()[i].id, i + 1) }
+    dst.clear()
+    assert_eq(unsafe { *p }, 654321)
+    return 0
+}
+
+fn main() -> i64 { return ParExecutor.thread_pool(2).with(exercise) }
