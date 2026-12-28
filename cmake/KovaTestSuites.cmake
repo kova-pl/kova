@@ -1779,9 +1779,18 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_public_effect_compat
         kova_inferred_vs_public_effect_promises
         kova_effects_hof_trait_ffi_xpkg
+
+        kova_kov2092_transfer
+        kova_kov2092_suspend
+        kova_kov2092_snapshot
         kova_kov2147_mvs_same_source_snapshot_matrix
         kova_kov2148_call_access
         kova_kov2148_call_access_cli
+        kova_kov2149_copy_snapshot_o0
+        kova_kov2149_copy_snapshot_o2
+        kova_kov2149_argument_order_llvm_o0
+        kova_kov2149_argument_order_llvm_o2
+        kova_kov2149_argument_order_direct_cbpir
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
         kova_kov2022_executor_boundary

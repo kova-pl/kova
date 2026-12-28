@@ -32,6 +32,8 @@ Local run on `0a3345a8f` with the Windows build above:
 
 ## Delta cases
 
+The original results below are historical. The live matrix now requires one final `drop 71` after both reads. At `041c03247`, calling a shadowing integer produces `E0202` during checking, and labeled legacy construction produces `E0101` followed by `E0200`.
+
 | Case | Current (`0a3345a8f`) | Target | Verdict |
 | --- | --- | --- | --- |
 | Implicit mutable write in closure | `E0203` needs `mut` binding | `E0203` (same rule) | MATCH |
@@ -53,7 +55,7 @@ Checked independently of the ticket:
 - Query: `kova query bind --layer=all --json --schema=3` returns only existing library members (`TcpListener.bind`, `HttpServer.bind`, `TaskLogFields.bind`, ...), no keyword or new type.
 - Migration: the only `bind` route is the retired build-script message (`E0920: ... use T { ... }`), not a language or stdlib symbol.
 
-## Gaps (recorded, not fixed here)
+## Historical gaps at `0a3345a8f`
 
 1. Unexecuted `once` closure is rejected by `E0942`, not `E0709`; legacy `test_m16_closures.py` pins `E0709` and is an expected failure on this base.
 2. When a function `bind` is shadowed by a value and then invoked, the *program* crashes (`0xC0000005`; the harness normalizes the child status to signed `-1073741819`; Python raw child status may appear as `3221225477`) instead of producing a diagnostic. A plain `bind(41)` (no shadow) runs `42`, and `bind(bind(41))` runs `43`. This is an identifier/call-dispatch boundary, not a keyword residence; it is recorded and printed by the suite.
