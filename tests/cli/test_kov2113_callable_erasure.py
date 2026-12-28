@@ -192,6 +192,23 @@ fn main() {
 }
 """, "E0202", ": " + op + " cannot change a callable environment or its permissions")
 
+    def test_specialized_generic_casts(self):
+        for op, cast in (("cast", "v as U"), ("bitcast", "unsafe { builtin.bitcast[U](v) }")):
+            forge = "fn forge[T, U](v: T) -> U { return " + cast + " }\n"
+            for target in ("scoped fn() -> i64", "mut fn() -> i64", 'extern "C" fn() -> i64'):
+                with self.subTest(op=op, target=target):
+                    self.reject(forge + "type Target = " + target + """
+type Source = fn() -> i64
+fn main() {
+    let n: i64 = 7
+    let cb: Source = move || n
+    let _ = forge[Source, Target](cb)
+}
+""", "E0202", ": " + op + " cannot change a callable environment or its permissions")
+            with self.subTest(op=op, target="u64"):
+                result = invoke(forge + "fn main() { let _ = forge[i64, u64](7) }", "check", ())
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_scoped_storage_recovery(self):
         for storage in ("let box = Box { cb: cb }", "let item = Item.Job(cb)",
                         "let opt: Option[scoped fn()] = Some(cb)",
