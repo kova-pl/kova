@@ -77,7 +77,7 @@ struct BorrowState {
     allow_unbounded_arena: bool,
     unbounded_arena_locals: DomainVec[u8],
     borrowed_param_kind: DomainVec[u8],
-    borrowed_pats: DomainVec[u8],
+    borrowed_pat_roots: DomainVec[LocalId],
     // CFG + lifetime_flow tables (packed into contiguous HirSourceBlock CSR before check_live_loans)
     cfg_edge_from: DomainVec[i64],
     cfg_edge_to: DomainVec[i64],
@@ -120,7 +120,7 @@ impl BorrowState {
         let unbounded_locals = DomainVec[u8].with_capacity(count + 4)
         let init_exprs = DomainVec[ExprId].with_capacity(count + 4)
         let borrowed_params = DomainVec[u8].with_capacity(count + 4)
-        let borrowed_pats = DomainVec[u8].with_capacity(count + 4)
+        let borrowed_pat_roots = DomainVec[LocalId].with_capacity(count + 4)
         let unknown_callables = DomainVec[u8].with_capacity(count + 4)
         let mut i: i64 = 0
         while i < count {
@@ -130,7 +130,7 @@ impl BorrowState {
             unbounded_locals.push(0)
             init_exprs.push(HIR_NONE)
             borrowed_params.push(BORROW_PARAM_NONE)
-            borrowed_pats.push(0)
+            borrowed_pat_roots.push(HIR_NONE)
             unknown_callables.push(if loc.is_param && type_may_hold_callable(hir, loc.type_id) { 1 } else { 0 })
             i += 1
         }
@@ -212,7 +212,7 @@ impl BorrowState {
             allow_unbounded_arena: false,
             unbounded_arena_locals: unbounded_locals,
             borrowed_param_kind: borrowed_params,
-            borrowed_pats: borrowed_pats,
+            borrowed_pat_roots: borrowed_pat_roots,
             cfg_edge_from: edge_from,
             cfg_edge_to: edge_to,
             cfg_events: events,
@@ -248,7 +248,7 @@ impl BorrowState {
         self.decl_loop_depth.destroy()
         self.unbounded_arena_locals.destroy()
         self.borrowed_param_kind.destroy()
-        self.borrowed_pats.destroy()
+        self.borrowed_pat_roots.destroy()
         self.active_locals.destroy()
         let mut li: i64 = 0
         while li < self.loop_stack.len() {
@@ -313,14 +313,14 @@ impl BorrowState {
     fn is_borrowed_pat(self, lid: LocalId) -> bool {
         let s = self.slot(lid)
         if s < 0 { return false }
-        return self.borrowed_pats.index_get(s) != 0
+        return self.borrowed_pat_roots.index_get(s) != HIR_NONE
     }
 
-    fn set_borrowed_pat(self, lid: LocalId, borrowed: bool) -> void {
+    fn set_borrowed_pat(self, lid: LocalId, borrowed: bool, root: LocalId) -> void {
         let s = self.slot(lid)
         if s < 0 { return }
-        let mut bp = self.borrowed_pats
-        bp.index_set(s, if borrowed { 1 } else { 0 })
+        let mut bp = self.borrowed_pat_roots
+        bp.index_set(s, if !borrowed { HIR_NONE } else if root == HIR_NONE { BORROW_TEMP_OWNER } else { root })
     }
 
     fn new_cfg_block(self, ev: HirLifetimeEvent) -> i64 {
@@ -2403,6 +2403,21 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
             collect_expr_borrow_roots(hir, bs, e.data0, out, false, follow_wrapper_calls, depth + 1)
         }
         let base_e = hir.exprs.index_get(hir_i64(e.data0))
+        // Copying an abstract field out of a borrowed pattern does not
+        // borrow the pattern's storage. Preserve loans carried by the
+        // source value itself, as distinct from the arm's temporary loan.
+        if base_e.kind == HIR_EXPR_LOCAL && bs.is_borrowed_pat(base_e.data0) &&
+           hir.pool.type_row(e.type_id).kind == HIR_TY_PARAM && !hir.pool.is_unique(e.type_id) {
+            let roots = DomainVec[LocalId].new()
+            defer roots.destroy()
+            collect_local_direct_owners(hir, bs, base_e.data0, roots)
+            let storage = bs.borrowed_pat_roots.index_get(bs.slot(base_e.data0))
+            for root in roots {
+                if root != storage || root == BORROW_TEMP_OWNER { push_unique_local_b(out, root) }
+                else { collect_local_direct_owners(hir, bs, root, out) }
+            }
+            return
+        }
         if hir.pool.type_row(base_e.type_id).kind == HIR_TY_TUPLE && base_e.kind == HIR_EXPR_LOCAL &&
            base_e.data0 != HIR_NONE && hir_i64(base_e.data0) < hir.locals.len() {
             collect_local_direct_owners(hir, bs, base_e.data0, out)
@@ -5417,7 +5432,7 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
             bs.set_own(p.local_id, OWN_ALIVE)
             if !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), p.type_id) {
                 let read_only = borrowed && !(allow_moves && (p.flags & AST_FLAG_MOVE) != 0)
-                bs.set_borrowed_pat(p.local_id, read_only)
+                bs.set_borrowed_pat(p.local_id, read_only, owner)
                 // A view produced by a borrowed payload inherits the source's
                 // lifetime. An owning binding must remain a local root.
                 if read_only && owner != HIR_NONE && bs.slot(owner) >= 0 && bs.cur_cfg_block >= 0 {
@@ -6108,7 +6123,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             if e.kind == HIR_EXPR_CATCH && e.data2 != HIR_NONE {
                 bs.set_own(e.data2, OWN_ALIVE)
                 if hir_i64(e.data2) < hir.locals.len() && hir.locals.index_get(hir_i64(e.data2)).is_unique {
-                    bs.set_borrowed_pat(e.data2, !catch_owns_src)
+                    bs.set_borrowed_pat(e.data2, !catch_owns_src, HIR_NONE)
                 }
             }
             bs = borrow_check_expr(hir, bs, e.data1, consume_value)
