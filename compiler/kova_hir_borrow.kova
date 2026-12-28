@@ -2176,6 +2176,23 @@ fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out
     }
 }
 
+fn check_temporary_view_owner(hir: TypedHir, tid: TypeId, owners: DomainVec[LocalId], span: AstSpan) -> void {
+    // A cursor cannot extend a temporary backing owner's life.
+    // Slice literals carry their own direct handle, not a
+    // temporary owner loan.
+    if hir.pool.type_row(tid).kind == HIR_TY_STRUCT &&
+       (hir_type_is_pure_ro_view_carrier(hir, tid) ||
+        hir_type_contains_mut_slice(hir, tid)) {
+        for oi in 0..owners.len() {
+            if owners.index_get(oi) == BORROW_TEMP_OWNER {
+                hir.diags.error("E0712", span,
+                    "cannot retain a view of a temporary value")
+                break
+            }
+        }
+    }
+}
+
 fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                             include_direct_mut_local: bool, follow_wrapper_calls: bool,
                             out: DomainVec[LocalId], depth: i64) -> void {
@@ -2187,9 +2204,13 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         return
     }
     if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
-       e.data1 != HIR_NONE && e.data2 > 0 && type_contains_borrow(hir, e.type_id, 0) {
-        let allow_cfg_wrapper = !hir.pool.is_unique(e.type_id) &&
-            hir_type_contains_mut_slice(hir, e.type_id)
+       e.data1 != HIR_NONE && e.data2 > 0 {
+        // An owning collection can store views behind a pointer. Its element
+        // type carries the borrow even when no inline field does (collect).
+        let owns_views = hir.pool.is_unique(e.type_id) &&
+            hir_type_contains_borrowed_slice(hir, e.type_id, 0)
+        if !owns_views && !type_contains_borrow(hir, e.type_id, 0) { return }
+        let allow_cfg_wrapper = owns_views || hir_type_contains_mut_slice(hir, e.type_id)
         if follow_wrapper_calls || allow_cfg_wrapper {
             let src_mask = callee_return_source_param_mask(hir, e, 0)
             let mut ai: i64 = 0
@@ -2201,9 +2222,10 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                 let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
                 if arg_eid != HIR_NONE && hir_i64(arg_eid) < hir.exprs.len() {
                     let ae = hir.exprs.index_get(hir_i64(arg_eid))
-                    if type_contains_borrow(hir, ae.type_id, 0) {
+                    if type_contains_borrow(hir, ae.type_id, 0) ||
+                       (owns_views && hir_type_contains_borrowed_slice(hir, ae.type_id, 0)) {
                         collect_expr_loan_owners(hir, bs, arg_eid, include_direct_mut_local,
-                            follow_wrapper_calls, out, depth + 1)
+                            follow_wrapper_calls || owns_views, out, depth + 1)
                     }
                 }
                 ai += 1
@@ -2237,6 +2259,12 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         return
     }
     if e.kind == HIR_EXPR_LOCAL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
+        // A borrowed parameter can be the origin itself, with no loan link.
+        // Record it at the leaf so aggregate literals and wrapper calls retain it.
+        if follow_wrapper_calls && bs.is_borrowed_param(e.data0) &&
+           hir_type_contains_borrowed_slice(hir, e.type_id, 0) {
+            push_unique_local_b(out, e.data0)
+        }
         if include_direct_mut_local && hir_type_is_direct_mut_slice_view_depth(hir, e.type_id, 0) {
             push_unique_local_b(out, e.data0)
         }
@@ -2246,12 +2274,6 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
     if e.kind == HIR_EXPR_FIELD && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
         if include_direct_mut_local && hir_type_is_direct_mut_slice_view_depth(hir, e.type_id, 0) {
             collect_expr_borrow_roots(hir, bs, e.data0, out, false, follow_wrapper_calls, depth + 1)
-        }
-        let base_e = hir.exprs.index_get(hir_i64(e.data0))
-        if hir.pool.type_row(base_e.type_id).kind == HIR_TY_TUPLE && base_e.kind == HIR_EXPR_LOCAL &&
-           base_e.data0 != HIR_NONE && hir_i64(base_e.data0) < hir.locals.len() {
-            collect_local_direct_owners(hir, bs, base_e.data0, out)
-            return
         }
         collect_expr_loan_owners(hir, bs, e.data0, false, follow_wrapper_calls, out, depth + 1)
         return
@@ -2544,6 +2566,27 @@ fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) ->
     }
     bs.loan_link_holder.push(holder_lid)
     bs.loan_link_owner.push(owner_lid)
+}
+
+// Return-source masks describe results only. Until calls also describe
+// writeback dependencies, a borrowed output cannot retain another owner's view.
+fn check_borrowed_output_store(hir: TypedHir, bs: BorrowState, dest: LocalId,
+                               value: ExprId, span: AstSpan) -> void {
+    if !bs.is_borrowed_param(dest) { return }
+    let owners = DomainVec[LocalId].with_capacity(4)
+    defer owners.destroy()
+    collect_expr_loan_owners(hir, bs, value, false, true, owners, 0)
+    for i in 0..owners.len() {
+        let owner = owners.index_get(i)
+        // Trusted std internals (e.g. the JSON member index) already manage
+        // parameter lifetimes. Still reject local and temporary storage.
+        if owner != dest && !(hir_is_trusted_std_pkg(hir.module.pkg_name) &&
+                              local_borrow_can_escape_return(hir, bs, owner)) {
+            hir.diags.error("E0712", span,
+                "cannot store a view from another owner in a borrowed container")
+            return
+        }
+    }
 }
 
 fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId) -> void {
@@ -4009,6 +4052,42 @@ fn borrow_is_move_or_unknown_copy(hir: TypedHir, bs: BorrowState, tid: TypeId) -
     return hir.pool.is_unique(tid) || borrow_is_unknown_copy(hir, bs, tid)
 }
 
+// A borrowed element cannot be moved out. Non-unique descriptors such as
+// mutable slices still require Copy evidence for a by-value transfer.
+fn borrowed_element_requires_move(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
+    if hir.pool.is_unique(tid) { return true }
+    let fid = borrow_body_fn_id(hir, bs)
+    let kind = hir.pool.type_row(tid).kind
+    if kind == HIR_TY_SLICE_MUT { return true }
+    // Keep the existing trusted std implementation boundary for internal
+    // records such as JSON index entries. Direct exclusive slices never pass.
+    if borrow_is_trusted_std_fn(hir, fid) { return false }
+    return hir_copy_capability_in_fn(hir, fid, tid) != HIR_COPY_PROVEN_COPY
+}
+
+// KOV-2145: remove with the compiler's legacy Vec.index_get/iter_get reads.
+// Package names alone are user-controlled. Only compiler sources can opt in.
+fn is_stage1_source(pkg: String, asts: DomainVec[AstArena]) -> bool {
+    if asts.len() == 0 || !(pkg == "kova_stage1" || starts_with(pkg, "stage1.")) { return false }
+    let root = host_source_root()
+    if root == "" { return false }
+    let prefix = host_path_join(root, "compiler/")
+    for arena in asts {
+        if !starts_with(host_root_path(arena.source_path), prefix) { return false }
+    }
+    return true
+}
+
+fn legacy_stage1_vec_read(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
+    if !hir.module.stage1_source || hir.pool.is_unique(tid) { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRING { return true }
+    if row.kind != HIR_TY_STRUCT || hir_type_contains_mut_slice(hir, tid) { return false }
+    let pkg = hir.pool.sym_text(row.pkg_sym)
+    return (pkg == "kova_stage1" || starts_with(pkg, "stage1.")) &&
+        hir_copy_capability_in_fn(hir, borrow_body_fn_id(hir, bs), tid) == HIR_COPY_PROVEN_NON_COPY
+}
+
 fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, expr_id: ExprId, consume_value: bool,
                          skip_self_flags: bool, skip_arg_idx: i64,
                          shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
@@ -4892,10 +4971,10 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         }
     }
 
-    if is_consuming_use && loc.is_unique && bs.is_borrowed_pat(lid) {
+    if is_consuming_use && bs.is_borrowed_pat(lid) && borrowed_element_requires_move(hir, bs, loc.type_id) {
         hir.diags.error("E0713", span,
-            "cannot move borrowed match binding `" + hir.pool.sym_text(loc.name_sym) +
-            "` out of borrowed scrutinee")
+            "cannot move borrowed binding `" + hir.pool.sym_text(loc.name_sym) +
+            "` out of its source")
     }
 
     let is_unknown_copy = !loc.is_unique && borrow_is_unknown_copy(hir, bs, loc.type_id)
@@ -5382,7 +5461,7 @@ fn indirect_call_may_suspend_borrow(hir: TypedHir, bs: BorrowState, e: HirExpr) 
     return !expr_is_resolved_non_suspending_callable(hir, bs, e.data0, 0)
 }
 
-fn is_known_container_store_method_name(callee_name: String) -> bool {
+fn borrow_method_basename(callee_name: String) -> String {
     let mut start: i64 = 0
     for i in 0..callee_name.len() {
         if callee_name[i] == 46 { start = i + 1 }
@@ -5396,7 +5475,11 @@ fn is_known_container_store_method_name(callee_name: String) -> bool {
         }
         j += 1
     }
-    let base = callee_name[start..end]
+    return callee_name[start..end]
+}
+
+fn is_known_container_store_method_name(callee_name: String) -> bool {
+    let base = borrow_method_basename(callee_name)
     return str_eq(base, "push") || str_eq(base, "push_back") || str_eq(base, "push_front") ||
         str_eq(base, "insert") || str_eq(base, "set") || str_eq(base, "put") ||
         str_eq(base, "extend") || str_eq(base, "append") || str_eq(base, "index_set") ||
@@ -5806,7 +5889,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_INDEX {
-        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && hir.pool.is_unique(e.type_id) {
+        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && borrowed_element_requires_move(hir, bs, e.type_id) {
             hir.diags.error("E0713", e.span,
                 "cannot move non-Copy element out of indexed container; access `container[i].field` in place or use a `[]T` / `[]mut T` view via `.as_slice()`; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }
@@ -6048,6 +6131,20 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
         let callee_name = hir_resolved_callee_name(hir, e)
+        // Explicit protocol calls and lowered vector loops bypass HIR_EXPR_INDEX.
+        // Only a value transfer needs Copy. Borrowed field reads stay in place.
+        if consume_value && e.kind == HIR_EXPR_METHOD_CALL && a_len == 2 &&
+           borrowed_element_requires_move(hir, bs, e.type_id) {
+            let method = borrow_method_basename(callee_name)
+            let recv = hir.extra_u32.index_get(a_start)
+            if (str_eq(method, "index_get") || str_eq(method, "iter_get")) &&
+               recv != HIR_NONE && hir_i64(recv) < hir.exprs.len() &&
+               meta_kind_name(hir, hir.exprs.index_get(hir_i64(recv)).type_id) == "Vec" &&
+               !legacy_stage1_vec_read(hir, bs, e.type_id) {
+                hir.diags.error("E0713", e.span,
+                    "cannot move non-Copy element out of indexed container; borrow a slice view or consume the vector")
+            }
+        }
         if !str_eq(callee_name, "") {
             if hir_is_arena_guard_call(callee_name) {
                 bs = bs_note_arena_guard(bs)
@@ -6191,6 +6288,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                     if !any_new {
                                         collect_local_direct_owners(hir, bs, recv_root, prev_owners)
                                     }
+                                    check_borrowed_output_store(hir, bs, recv_root, arg_eid, e.span)
                                     bs_record_escape_links_from_expr(hir, bs, recv_root, arg_eid)
                                     collect_expr_loan_owners(hir, bs, arg_eid, false, true, new_owners, 0)
                                     any_new = true
@@ -6203,7 +6301,11 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         let mut has_ext = false
                         let mut ni: i64 = 0
                         while ni < new_owners.len() {
-                            if new_owners.index_get(ni) != recv_root { has_ext = true; break }
+                            let owner = new_owners.index_get(ni)
+                            if owner != recv_root {
+                                has_ext = true
+                                break
+                            }
                             ni += 1
                         }
                         if has_ext {
@@ -6911,6 +7013,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                             push_unique_local_b(owners, loc.loan_owner_local)
                         }
                         collect_expr_loan_owners(hir, bs, src_e, true, false, owners, 0)
+                        check_temporary_view_owner(hir, loc.type_id, owners, st.span)
                         if has_exact_mask {
                             let mut upd_loc = loc
                             upd_loc.loan_owner_local = if owners.len() == 1 { owners.index_get(0) } else { HIR_NONE }
@@ -7010,6 +7113,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if hir_type_may_hold_borrow(hir, rhs.type_id, 0) {
                     let owners = DomainVec[LocalId].with_capacity(4)
                     collect_expr_loan_owners(hir, bs, rhs_e, true, false, owners, 0)
+                    check_temporary_view_owner(hir, rhs.type_id, owners, st.span)
                     if owners.len() > 0 {
                         bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk,
                             expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
@@ -7061,6 +7165,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         }
                     }
                     if is_borrow_store {
+                        if (lhs.kind == HIR_EXPR_INDEX || lhs.kind == HIR_EXPR_FIELD) &&
+                           hir_type_contains_borrowed_slice(hir, rhs.type_id, 0) {
+                            check_borrowed_output_store(hir, bs, lhs_root, rhs_e, st.span)
+                        }
                         bs_record_escape_links_from_expr(hir, bs, lhs_root, rhs_e)
                     }
                     let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
@@ -7190,6 +7298,15 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     })
                     if st.data2 == HIR_NONE {
                         let fl_loc = hir.locals.index_get(hir_i64(st.data3))
+                        // Slice iteration lends the binding. Reading its fields is
+                        // valid, but moving the element would leave a hole.
+                        if st.data0 != HIR_NONE {
+                            let source = hir.pool.type_row(hir.exprs.index_get(hir_i64(st.data0)).type_id)
+                            if (source.kind == HIR_TY_SLICE || source.kind == HIR_TY_SLICE_MUT) &&
+                               borrowed_element_requires_move(hir, bs, fl_loc.type_id) {
+                                bs.set_borrowed_pat(st.data3, true)
+                            }
+                        }
                         if hir_type_may_hold_borrow(hir, fl_loc.type_id, 0) {
                             let fowners = DomainVec[LocalId].with_capacity(4)
                             if fl_loc.loan_owner_local != HIR_NONE {
@@ -7481,6 +7598,7 @@ pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], st
         hir = hir_run_check_pass_with_templates(asts, streams, hir, ctx, upstream_hirs)
     }
     ctx.destroy()
+    hir.module.stage1_source = is_stage1_source(hir.module.pkg_name, asts)
     hir = hir_run_borrow_pass_for_target(hir, target)
     hir = hir_run_perf_lint_pass(hir)
     return hir

@@ -33,9 +33,29 @@ state again. Owned inputs drop automatically.
 
 ## Sources
 
-- `from_slice[T](values: []T) -> SliceIter[T]` borrows without allocation.
-- `from_values[T](values: []T)` mirrors the legacy spelling.
-- `from_vec[T](move values: Vec[T]) -> VecIntoIter[T]` moves the vector's backing
+Choose the traversal by the item you need. Each cursor takes O(1) space.
+
+| Item | From a vector `v` | From a slice `s` |
+| --- | --- | --- |
+| Snapshot `T: Copy` | `from_slice[T](v.as_slice())` | `from_slice[T](s)` |
+| Shared view `[]T` | `iter[T](v.as_slice())` | `iter[T](s)` |
+| Exclusive view `[]mut T` | `iter_mut[T](v.as_mut_slice())` | `iter_mut[T](s)` requires `[]mut T` |
+| Owned `T` | `into_iter[T](move v)` | Unavailable |
+
+`from_values` is another spelling of `from_slice`. Both return a `SliceIter`.
+For resources such as `File`, use `SliceViewIter` or `SliceMutIter` to access
+the original element through a one-element slice. These cursors allocate
+nothing and never clone elements. All three slice cursors report the exact
+remaining count through `len()` and both bounds of `size_hint()`.
+
+Keep the backing storage and its manager alive until the last use of the
+cursor and its items. During that time, avoid growing, shrinking, clearing,
+reordering or moving the vector. An exclusive cursor is unique. Each pull
+removes the first element from its remaining slice. Finish using that item
+before the next pull. To modify two items together, first use `split_at_mut`
+and iterate the two disjoint slices independently.
+
+- `into_iter[T](move values: Vec[T])` delegates to `from_vec[T]`, which moves the vector's backing
   owner behind an internal `[head, tail)` cursor in O(1) time. Construction moves
   no elements, performs no per-element clones, and allocates no second backing
   buffer. The iterator retains the original `Vec` backing storage, capacity
@@ -47,8 +67,6 @@ state again. Owned inputs drop automatically.
 - `std.iter.IntRange` also implements Iterator. Its cursor is inline. Use
   `source.take(n)` and `source.skip(n)` for the fallible IntIter adapters
   so they can coexist with generic `take` and `skip`.
-
-Keep borrowed slices alive until traversal ends.
 
 ## Lazy adapters
 
@@ -67,6 +85,9 @@ Keep borrowed slices alive until traversal ends.
 
 Adapters move their inputs at construction. Use `move source` for an owning iterator. Each `next()` pulls only the input needed
 to produce one result.
+
+`filter` and `filter_map` expose no exact length. Their `size_hint()` returns
+`(0, None)` until a pull observes exhaustion, then `(0, Some(0))` permanently.
 
 ## Terminal consumers
 
