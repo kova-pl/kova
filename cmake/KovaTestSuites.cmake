@@ -1595,6 +1595,12 @@ set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_kov1918_upgrade_report
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_dep_upgrade_report.py")
+set_tests_properties(kova_kov1918_upgrade_report PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 30)
+
 add_test(NAME kova_substitutability_semantic_diff_tests
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_substitutability_semantic_diff.py"
         "${_keel_public_exe}")
@@ -1715,6 +1721,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
         kova_official_offline_pkg_discovery_kov1826
+        kova_kov1918_offline_upgrade
+        kova_kov1918_upgrade_report
         kova_kov1956_shared_handle_page_guard
         kova_kov1958_retained_storage
         kova_kov2138_copy_capability
