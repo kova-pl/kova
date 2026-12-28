@@ -38,8 +38,7 @@ pub fn proof_expression(text: String) -> String {
     return proof_tokens(stream, 0, stream.len())
 }
 
-// The token index is a temporary join key only. Multiple generic instances may
-// share an interval, so record each specialization's edges separately.
+// Token offsets join expressions to their enclosing declarations only.
 fn proof_interval(span: AstSpan, owners: DomainMap[i64, String], key: String) {
     let base = builtin.to[i64](span.file_id) * 4294967296
     for i in hir_i64(span.tok_start)..hir_i64(span.tok_end) {
@@ -72,6 +71,22 @@ pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[H
         }
     }
     for f in hir.funcs {
+        let key = proof_symbol(hir, f)
+        // An instantiated template has the provider's span, which must never
+        // be interpreted as an interval in the importing source file.
+        if let Some(origin) = hir.mono_origin_fn.get(hir_i64(f.def_id)) {
+            if origin != f.def_id && hir_i64(origin) < hir.funcs.len() {
+                let template = hir.funcs.index_get(hir_i64(origin))
+                let instance = graph.add(key, "", f"instance:{f.effect_flags}")
+                let provider = hir.generic_providers.get(hir_i64(origin)) ?? ""
+                if provider == "std.contracts.axioms" {
+                    instance.edges.push("tcb:std.contracts.axioms")
+                } else {
+                    instance.edges.push(proof_symbol(hir, template))
+                }
+                continue
+            }
+        }
         if f.is_imported { continue }
         let file = builtin.to[i64](f.span.file_id)
         if file >= streams.len() { continue }
@@ -79,7 +94,6 @@ pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[H
         let start = hir_i64(f.span.tok_start)
         let end = hir_i64(f.span.tok_end)
         if start >= end || end > stream.len() { continue }
-        let key = proof_symbol(hir, f)
         let node = graph.add(key, stream.file, f"fn:{f.effect_flags}:" + proof_tokens(stream, start, end))
         proof_interval(f.span, owners, key)
         proof_type_edge(types, f.ret_type, node.edges)
