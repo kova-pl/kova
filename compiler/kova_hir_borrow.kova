@@ -6319,8 +6319,9 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let cap_loc = hir.locals.index_get(hir_i64(cap.local_id))
             inner.closure_captured_locals.push(cap.local_id)
             inner.set_own(cap.local_id, OWN_ALIVE)
-            if cap.by_move && cap.is_unique &&
-               (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
+            if cap.by_move && ((cap.is_unique &&
+                (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0) ||
+                (is_once_fn_local(hir, cap.local_id) && local_has_linear_capture(hir, inner, cap.local_id, false))) {
                 inner.active_locals.push(cap.local_id)
             }
             // TLS address captured in a `Send` closure escapes thread!
@@ -7100,16 +7101,41 @@ fn bs_record_pat_bindings_from_expr(hir: TypedHir, bs: BorrowState, pat_id: PatI
 
 // ── Statement & Block Borrow/Drop/TLS Checking ────────────────────────────────
 
-fn check_linear_environment(hir: TypedHir, cid: u32, span: AstSpan) -> void {
-    if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
+// The unique worklist doubles as a visited set. Follow owned environments
+// captured at construction, even after the original holder has moved.
+fn walk_linear_environments(hir: TypedHir, bs: BorrowState, ids: DomainVec[u32],
+                            span: AstSpan, report: bool) -> bool {
+    let mut found = false
+    let mut next: i64 = 0
+    while next < ids.len() {
+        let cid = ids.index_get(next)
+        next += 1
+        if hir_i64(cid) >= hir.closures.len() { continue }
         let cl = hir.closures.index_get(hir_i64(cid))
+        collect_callback_links(bs.captured_callbacks, cid, ids)
         for i in 0..hir_i64(cl.capture_len) {
             let cap = hir.captures.index_get(hir_i64(cl.capture_start) + i)
-            if cap.by_move && (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
+            if !cap.by_move { continue }
+            if (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
+                if !report { return true }
+                found = true
                 hir.diags.error("E0709", span, "unconsumed linear capture `" + hir.pool.sym_text(cap.name_sym) + "`")
+            }
+            if is_once_fn_local(hir, cap.local_id) {
+                push_unique_u32_b(ids, hir.locals.index_get(hir_i64(cap.local_id)).closure_id)
             }
         }
     }
+    return found
+}
+
+fn local_has_linear_capture(hir: TypedHir, bs: BorrowState, lid: LocalId, report: bool) -> bool {
+    let loc = hir.locals.index_get(hir_i64(lid))
+    let ids = DomainVec[u32].with_capacity(2)
+    defer ids.destroy()
+    push_unique_u32_b(ids, loc.closure_id)
+    collect_callback_links(bs.own_states.callbacks, lid, ids)
+    return walk_linear_environments(hir, bs, ids, loc.span, report)
 }
 
 // The erased callable signature cannot promise that the receiver invokes it.
@@ -7122,7 +7148,7 @@ fn check_linear_transfer(hir: TypedHir, bs: BorrowState, eid: ExprId) -> void {
     if arg.kind == HIR_EXPR_LOCAL {
         push_unique_u32_b(ids, hir.locals.index_get(hir_i64(arg.data0)).closure_id)
     }
-    for cid in ids { check_linear_environment(hir, cid, arg.span) }
+    let _ = walk_linear_environments(hir, bs, ids, arg.span, true)
 }
 
 fn emit_local_exit(hir: TypedHir, bs: BorrowState, lid: LocalId, span: AstSpan, is_err: bool) -> void {
@@ -7135,7 +7161,7 @@ fn emit_local_exit(hir: TypedHir, bs: BorrowState, lid: LocalId, span: AstSpan, 
     if loc.is_unique && (hir.pool.type_row(loc.type_id).sema_flags & HIR_TSEMA_MUST_CONSUME) != 0 {
         hir.diags.error("E0709", loc.span, "unconsumed linear resource `" + hir.pool.sym_text(loc.name_sym) + "`")
     }
-    if once { check_linear_environment(hir, loc.closure_id, loc.span) }
+    if once { let _ = local_has_linear_capture(hir, bs, lid, true) }
     if loc.is_unique || once {
         hir.drops.push(HirDropSite {
             body_id: bs.body_id,

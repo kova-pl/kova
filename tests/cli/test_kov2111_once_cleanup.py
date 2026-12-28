@@ -339,3 +339,31 @@ fn ignore(move w: Wrapper) {}
             with self.subTest(storage=storage):
                 self.reject(header + DEBT + "    let cb: once fn() = move || { d.settle() }\n    " +
                             storage + "\n}\n", "E0709", "capture `d`")
+
+    def test_nested_linear_capture(self):
+        nested = "fn ignore(move job: once fn()) {}\n" + DEBT + """
+    let inner: once fn() = move || { d.settle() }
+    let outer: once fn() = move || { inner() }
+"""
+        for end in ("", "ignore(move outer)", "let top: once fn() = move || { outer() }"):
+            with self.subTest(end=end):
+                self.reject(nested + end + "\n}\n", "E0709", "capture `d`")
+
+    def test_nested_linear_early_return(self):
+        self.reject(DEBT + """
+    let inner: once fn() = move || { d.settle() }
+    let outer: once fn(bool) = move |skip: bool| { if skip { return }; inner() }
+    outer(true)
+}
+""", "E0709", "capture `d`")
+
+    def test_nested_linear_consumption(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                result = invoke(DEBT + """
+    let inner: once fn() = move || { d.settle() }
+    let outer: once fn() = move || { inner() }
+    outer()
+}
+""", "check", flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
