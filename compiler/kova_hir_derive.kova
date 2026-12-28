@@ -677,11 +677,10 @@ fn hdrv_emit_sql_row(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResol
 
 // ── Extensible @derive(AnyTraitInScope) Synthesis for TypedHir ───────────────
 
-fn hdrv_requested(names: DomainVec[String], target: String) -> bool {
-    for i in 0..names.len() {
-        if str_eq(names.index_get(i), target) { return true }
-    }
-    return false
+struct HdrvExpansion {
+    end_offset: i64,
+    recipe: String,
+    request: AstSpan,
 }
 
 fn hdrv_collect_derive_names(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32, spans: DomainVec[AstSpan]) -> DomainVec[String] {
@@ -2023,11 +2022,9 @@ fn hdrv_emit_field_by_field_clone(hir: TypedHir, ctx: HirResolveContext, td: Hir
 // Each emitted member operation starts on its own line. Locate its
 // receiver in the generated token stream, skipping tag and framing calls.
 fn hdrv_record_declaration(hir: TypedHir, td: HirTypeDef, im: HirImplDef, trait_id: DefId,
-                            trait_name: String, tokens: SyntaxTokenStream, origins: DomainMap[String, AstSpan]) {
-    let prefix = hir_attr_prefix(hir, td, "")
-    if !hir.attributes.contains(prefix + "=derive_recipes") { return }
-    let recipe = hir_last_dot_segment(trait_name)
-    let request = origins.get(prefix + recipe) ?? td.span
+                            expansion: HdrvExpansion, tokens: SyntaxTokenStream, origins: DomainMap[String, AstSpan]) {
+    let recipe = expansion.recipe
+    let request = expansion.request
     hir.record_synthetic_span_origin(im.span, request)
     let start = hir_u32(hir.derived_member_origins.len())
     if hdrv_is_comparison_recipe(recipe) {
@@ -2759,6 +2756,9 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     let origins = DomainMap[String, AstSpan].with_capacity(16)
     defer origins.destroy()
     let synth = buf_new()
+    let expansions = DomainVec[HdrvExpansion].with_capacity(8)
+    defer expansions.destroy()
+    let mut offset: i64 = 0
     let test_names = DomainVec[String].new()
     let budgets = DomainSet[String].new()
     defer budgets.destroy()
@@ -3005,8 +3005,6 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         for j in 0..dnames.len() {
                             if j > 0 { buf_push_str(recorded, ",") }
                             let resolved = ctx.resolve_import_alias(arena.file_id, dnames.index_get(j))
-                            let key = hir_attr_prefix(hir, td, "") + hir_last_dot_segment(resolved)
-                            if !origins.contains(key) { let _ = origins.insert(key, requests.index_get(j)) }
                             buf_push_str(recorded, resolved)
                         }
                         let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=derive_recipes", buf_as_str(recorded))
@@ -3017,35 +3015,44 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         i += 1
                         continue
                     }
-                    if hdrv_requested(dnames, "Json") {
-                        let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=json_derive", "true")
-                        hdrv_emit_json(arena, decl_id, hir, ctx, td, synth)
-                    }
-                    if hdrv_requested(dnames, "Error") {
-                        hdrv_emit_error(arena, decl_id, hir, ctx, td, synth)
-                    }
-                    // Imported traits expose signatures only. Delegate to the
-                    // generic validator so both entry points share field checks.
-                    if hdrv_requested(dnames, "Validate") && !hdrv_has_method(hir, td.type_id, "validate") {
-                        if let Some(id) = ctx.type_by_name.get("ValidationErrors") {
-                            if hir.pool.sym_text(hir.types.index_get(hir_i64(id)).pkg_sym) == "std.validate" {
-                                buf_push_str(synth, "impl Validate for " + name + " { pub fn validate(self) -> Result[void, ValidationErrors] { return validate_struct_fields[" + name + "](self) } }\n")
-                            }
-                        }
-                    }
-                    if hdrv_requested(dnames, "SqlRow") {
-                        hdrv_emit_sql_row(arena, decl_id, hir, ctx, td, synth)
-                    }
-                    let seen = DomainMap[String, bool].with_capacity(dnames.len() + 1)
+                    let seen = DomainSet[String].new()
                     defer seen.destroy()
-                    let mut dni: i64 = 0
-                    while dni < dnames.len() {
-                        let dname = dnames.index_get(dni)
-                        if !derive_builtin_recipe(dname) && !seen.contains(dname) {
-                            let _ = seen.insert(dname, true)
-                            hdrv_emit_extensible_trait(asts, arena, arena.extra_at(decl.data1 + 1), hir, ctx, td, dname, synth)
+                    // Keep native recipe order, then expand extensible requests in source order.
+                    for phase in 0..5 {
+                        for j in 0..dnames.len() {
+                            let dname = dnames.index_get(j)
+                            let order = if dname == "Json" { 0 } else if dname == "Error" { 1 }
+                                else if dname == "Validate" { 2 } else if dname == "SqlRow" { 3 } else { 4 }
+                            if order != phase || seen.contains(dname) { continue }
+                            let _ = seen.insert(dname)
+                            if phase == 4 && derive_builtin_recipe(dname) { continue }
+                            let out = buf_new()
+                            if dname == "Json" {
+                                let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=json_derive", "true")
+                                hdrv_emit_json(arena, decl_id, hir, ctx, td, out)
+                            } else if dname == "Error" {
+                                hdrv_emit_error(arena, decl_id, hir, ctx, td, out)
+                            } else if dname == "Validate" {
+                                if let Some(id) = ctx.type_by_name.get("ValidationErrors") {
+                                    if !hdrv_has_method(hir, td.type_id, "validate") &&
+                                       hir.pool.sym_text(hir.types.index_get(hir_i64(id)).pkg_sym) == "std.validate" {
+                                        buf_push_str(out, "impl Validate for " + name + " { pub fn validate(self) -> Result[void, ValidationErrors] { return validate_struct_fields[" + name + "](self) } }\n")
+                                    }
+                                }
+                            } else if dname == "SqlRow" {
+                                hdrv_emit_sql_row(arena, decl_id, hir, ctx, td, out)
+                            } else {
+                                hdrv_emit_extensible_trait(asts, arena, arena.extra_at(decl.data1 + 1), hir, ctx, td, dname, out)
+                            }
+                            let fragment = buf_as_str(out)
+                            buf_push_str(synth, fragment)
+                            offset += str_len(fragment)
+                            buf_free(out)
+                            let resolved = ctx.resolve_import_alias(arena.file_id, dname)
+                            expansions.push(HdrvExpansion {
+                                end_offset: offset, recipe: hir_last_dot_segment(resolved), request: requests.index_get(j),
+                            })
                         }
-                        dni += 1
                     }
                     dnames.destroy()
                 }
@@ -3197,6 +3204,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     let first_impl_bound = hir.impl_type_param_bounds.len()
     let derived_impls = DomainVec[u32].with_capacity(8)
     defer derived_impls.destroy()
+    let mut expansion_index: i64 = 0
     let mut si: i64 = 0
     while si < sd_len {
         let decl_id = syn_arena.extra_at(hir_u32(sd_start + si))
@@ -3289,8 +3297,13 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), param_count)
                 hir_record_impl_type_param_bounds(syn_arena, syn_stream_opt, hir, ctx, tparams_node, impl_id, itmap, target_tid)
             }
+            // One request may emit multiple trait or inherent implementations.
+            let start = syn_stream.offsets.index_get(hir_i64(decl.span.tok_start))
+            while expansion_index < expansions.len() && start >= expansions.index_get(expansion_index).end_offset {
+                expansion_index += 1
+            }
             hdrv_record_declaration(hir, hir.types.index_get(hir_i64(target_row.def_id)), im,
-                                     trait_id, trait_name, syn_stream, origins)
+                                     trait_id, expansions.index_get(expansion_index), syn_stream, origins)
             method_ids.destroy()
         } else if decl.kind == AST_FN_DECL && test_names.len() > 0 {
             let name = syn_arena.str_at(decl.data0)

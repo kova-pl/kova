@@ -78,6 +78,29 @@ enum Second { A = 90, B { id: i64 } }
     assert any(d.get("code") == "E0210" and d["loc"] == f"{path}:4:5" for d in errors), output
 
     other.unlink()
+    path.write_text("""package main
+@derive(Error)
+pub enum Cause {
+    @error("cause", "cause")
+    Failed,
+}
+@derive(Error)
+pub enum Failure {
+    @from
+    @error("wrapped", "wrapped {0}")
+    Wrapped(Cause),
+}
+fn main() {}
+""")
+    report = json.loads(invoke("check", path, "--emit-sema-json"))
+    failure = [row for row in report["derived_impls"] if row["owner"] == "main.Failure"]
+    assert len(failure) == 2 and any("from" in row["methods"] for row in failure), failure
+    for row in failure:
+        assert (row["recipe"], row["line"], row["column"]) == ("Error", 7, 9), row
+    for cache in ("0", "1", "1"):
+        ENV["KEEL_FRONTEND_CACHE"] = cache
+        assert query(path, "Failure")["derived_impls"] == failure
+
     domain = root / "domain" / "domain.kova"
     domain.parent.mkdir()
     domain.write_text("""package domain
