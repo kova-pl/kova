@@ -101,7 +101,7 @@ fn main() {
 }
 """)
                 diagnostics = self.compiler.diagnostics(source)
-                self.assertTrue(any(d["line"] == 16 and "Copy" in d["message"]
+                self.assertTrue(any(d["line"] == 17 and "Copy" in d["message"]
                                     and "Owner" in d["message"] for d in diagnostics), diagnostics)
 
     def test_decimal_lookup_links_and_runs(self):
