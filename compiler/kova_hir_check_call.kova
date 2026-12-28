@@ -2423,7 +2423,8 @@ fn ensure_impls_by_trait_indexed(hir: TypedHir, ctx: HirResolveContext) -> void 
         if im.trait_sym != HIR_NONE {
             let mut tr_id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
             if tr_id == HIR_NONE {
-                tr_id = resolve_impl_trait_id(hir, ctx, im.trait_sym)
+                let fallback = resolve_impl_trait_id(hir, ctx, im.trait_sym)
+                if !hir.manager_candidate(fallback) { tr_id = fallback }
             }
             if tr_id != HIR_NONE {
                 let key = hir_i64(tr_id)
@@ -2607,6 +2608,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
         let dyn_tr_id = if arow.def_id != HIR_NONE {
             arow.def_id
         } else {
+            if hir.manager_candidate(trait_id) { return false }
             ctx.trait_by_name.get(hir.pool.sym_text(arow.name_sym)) ?? HIR_NONE
         }
         return dyn_tr_id == trait_id
@@ -3527,17 +3529,6 @@ fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u3
     return hir_call_has_borrowable_arg_from(hir, fid, args_out, 0)
 }
 
-// Resolve through the defining trait, never through the import spelling or
-// the current package's visible set of traits.
-fn manager_trait(hir: TypedHir, tid: DefId) -> bool {
-    if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() { return false }
-    let tr = hir.traits.index_get(hir_i64(tid))
-    if hir.pool.sym_text(tr.name_sym) != "MemManager" { return false }
-    if !tr.is_imported { return hir.module.pkg_name == "std.mem" }
-    let origin = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? ""
-    return origin == "std.mem" || origin == ""
-}
-
 fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence) -> void {
     let reason = manager_authorize(operation, evidence)
     if reason == MANAGER_ALLOWED { return }
@@ -3554,7 +3545,13 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
 pub fn check_manager_providers(hir: TypedHir, verified_source: bool) -> void {
     for im in hir.impls {
         let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
-        if !manager_trait(hir, tid) { continue }
+        if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() {
+            if im.trait_sym != HIR_NONE && hir_last_dot_segment(hir.pool.sym_text(im.trait_sym)) == "MemManager" {
+                hir.diags.error("E0223", im.span, "missing manager trait identity")
+            }
+            continue
+        }
+        if !hir.manager_candidate(tid) { continue }
         let owner = hir.pool.type_row(im.target_type_id)
         let tr = hir.traits.index_get(hir_i64(tid))
         let origin = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { hir.module.pkg_name }
@@ -3571,7 +3568,7 @@ pub fn check_manager_providers(hir: TypedHir, verified_source: bool) -> void {
 }
 
 fn check_manager_slot(hir: TypedHir, st: FnCheckState, span: AstSpan, tm: HirTraitMethodDef) -> void {
-    if hir.pool.sym_text(tm.name_sym) != "reset" || !manager_trait(hir, tm.trait_id) { return }
+    if hir.pool.sym_text(tm.name_sym) != "reset" || !hir.manager_candidate(tm.trait_id) { return }
     let tr = hir.traits.index_get(hir_i64(tm.trait_id))
     let origin = if tr.is_imported {
         hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tm.trait_id)) ?? ""
