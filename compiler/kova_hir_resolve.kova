@@ -786,6 +786,10 @@ fn hir_decode_imported_trait_meta(hir: TypedHir,
                                     let bit: u64 = 1 << builtin.bitcast[u64](pk)
                                     pm.is_mut = (mut_mask & bit) != 0
                                     pm.is_move = (move_mask & bit) != 0
+                                } else if 7 + (pk - 64) < parts.len() {
+                                    let mode = parts.index_get(7 + (pk - 64))
+                                    pm.is_mut = (mode & 1) != 0
+                                    pm.is_move = (mode & 2) != 0
                                 }
                                 let mut pms = hir.params
                                 pms.index_set(pidx, pm)
@@ -2784,6 +2788,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let mut self_is_move = false
                         let mut mut_mask: u64 = 0
                         let mut move_mask: u64 = 0
+                        // Keep the original seven metadata fields for old readers.
+                        // Append one two-bit mode per declaration slot from 64 on.
+                        let mut extra_modes = ""
                         let mut pi: i64 = 0
                         while pi < mp_len_ast {
                             let pn = arena.node(arena.extra_at(hir_u32(mp_start_ast + pi)))
@@ -2799,6 +2806,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                                 let bit: u64 = 1 << builtin.bitcast[u64](pi)
                                 if is_mut { mut_mask = mut_mask | bit }
                                 if is_move { move_mask = move_mask | bit }
+                            } else {
+                                extra_modes = extra_modes + (if is_move {
+                                    if is_mut { "_3" } else { "_2" }
+                                } else if is_mut { "_1" } else { "_0" })
                             }
                             let pty = if is_self && pn.data1 == AST_NONE {
                                 HIR_TID_UNKNOWN
@@ -2838,7 +2849,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let meta_str = hir_fmt_u64_dec(mflags) + "_" + hir_fmt_u64_dec(mut_mask) + "_" +
                             hir_fmt_u64_dec(move_mask) + "_" + hir_fmt_u64_dec(tm_eff) + "_" +
                             hir_fmt_u64_dec(builtin.to[u64](ttp_l)) + "_" + hir_fmt_u64_dec(builtin.to[u64](own_tp_l)) + "_" +
-                            hir_fmt_u64_dec(tm_effects_of_mask)
+                            hir_fmt_u64_dec(tm_effects_of_mask) + extra_modes
                         let _ = hir.attributes.insert("$trm_meta$" + hir_fmt_i64(new_tm_idx), meta_str)
                         hir.trait_methods.push(HirTraitMethodDef {
                             trait_id: tr_def_id,
@@ -3651,12 +3662,13 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             while j < hir_i64(f.param_len) {
                 let pm = hir.params.index_get(hir_i64(f.param_start) + j)
                 let pkey = hir.pool.canonical_type_key(pm.type_id)
-                let enc_key = if !f.is_extern && !pm.is_self && pm.is_mut && !pm.is_move {
-                    "$mut:" + pkey
-                } else if pm.is_move {
-                    "$move:" + pkey
-                } else { pkey }
-                exp.str_pool.push(enc_key)
+                // A static method may take its owner type as user argument 1.
+                let role = if f.is_method && j == 0 {
+                    if pm.is_self { "$self:" } else { "$static:" }
+                } else { "" }
+                let transfer = if pm.is_move { "$move:" } else { "" }
+                let writable = if !f.is_extern && pm.is_mut { "$mut:" } else { "" }
+                exp.str_pool.push(role + transfer + writable + pkey)
                 j += 1
             }
             for k in 0..hir_i64(f.type_param_len) {

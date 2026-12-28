@@ -1114,91 +1114,64 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if arena.node(field_node.data0).kind == AST_EXPR_INDEX {
                 validate_explicit_call_targs(arena, hir, field_node.data0, recv_targs, 0, node.span)
             }
-            let mut method_fid = hir.find_method_on_type(static_owner_tid, mname)
-            // Disambiguate multiple `impl From[Inner] for T` methods on `T.from(arg)`.
-            if method_fid != HIR_NONE && str_eq(mname, "from") && a_len == 1 {
-                let mut from_candidates: i64 = 0
-                for fi in 0..hir.funcs.len() {
-                    let cf = hir.funcs.index_get(fi)
-                    if cf.is_method && cf.owner_type_id == static_owner_tid &&
-                       str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
-                        from_candidates += 1
-                    }
+            let (mut method_fid, ambiguous, conversion_trait) = hir.lookup_method_target(static_owner_tid, mname)
+            let mut first_arg = HIR_NONE
+            if ambiguous {
+                method_fid = HIR_NONE
+                // A local homonym must not redirect an already resolved imported family.
+                let canonical_from = ctx.trait_by_name.get("std.convert.From") ??
+                    (ctx.trait_by_name.get("std.prelude.From") ?? conversion_trait)
+                if conversion_trait != HIR_NONE && conversion_trait == canonical_from && a_len == 1 {
+                    let (arg_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+                    let (arg, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, HIR_NONE)
+                    st = next
+                    first_arg = arg
+                    method_fid = hir.unique_from_impl(conversion_trait, static_inst_tid, hir.exprs.index_get(hir_i64(arg)).type_id)
                 }
-                if from_candidates >= 2 {
-                    let (a0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
-                    let err_mark = hir.error_count()
-                    let diag_mark = hir.diags.items.len()
-                    let (probe_e, probe_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0_ast, HIR_NONE)
-                    if hir.error_count() > err_mark {
-                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), probe_st)
-                    }
-                    while hir.diags.items.len() > diag_mark {
-                        let _ = hir.diags.items.pop()
-                    }
-                    let probe_ty = hir.exprs.index_get(hir_i64(probe_e)).type_id
-                    for fi in 0..hir.funcs.len() {
-                        let cf = hir.funcs.index_get(fi)
-                        if cf.is_method && cf.owner_type_id == static_owner_tid &&
-                           str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
-                            let pty = hir.params.index_get(hir_i64(cf.param_start)).type_id
-                            if hir.pool.types_compatible(pty, probe_ty) {
-                                method_fid = cf.def_id
-                                break
-                            }
-                        }
-                    }
+                if method_fid == HIR_NONE {
+                    hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                 }
             }
             // Static trait method on generic type parameter (`T.decode_local(value)` for `T: LocalValue`)
             if method_fid == HIR_NONE && hir.pool.type_row(static_owner_tid).kind == HIR_TY_PARAM {
                 let tp_idx = hir.pool.type_row(static_owner_tid).first
-                let tm_idx = hir.find_trait_method_for_param(st.fn_def_id, tp_idx, mname)
+                let (tm_idx, bound_idx, tm_ambiguous) = hir.find_trait_method_for_param(st.fn_def_id, tp_idx, mname)
+                if tm_ambiguous {
+                    hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                }
                 if tm_idx != HIR_NONE && hir_i64(tm_idx) < hir.trait_methods.len() {
+                    let bound_args = DomainVec[u32].with_capacity(2)
+                    defer bound_args.destroy()
+                    hir.append_bound_args(bound_idx, bound_args)
                     let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
+                    let label = "trait method `" + mname + "`"
+                    if tm.has_self {
+                        hir.diags.error("E0202", node.span, label + " requires a receiver")
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                    }
+                    let _ = check_call_arity(hir, node.span, label, hir_i64(tm.param_len), a_len)
                     let args_out = DomainVec[u32].with_capacity(a_len)
                     defer args_out.destroy()
                     let mut cur_st = st
                     let mut ai: i64 = 0
                     while ai < a_len {
                         let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
+                        let pi = hir_i64(tm.param_start) + ai
                         let p_exp = if ai < hir_i64(tm.param_len) {
-                            hir.params.index_get(hir_i64(tm.param_start) + ai).type_id
+                            hir_subst_self_type(hir, hir_subst_type_list(hir, hir.params.index_get(pi).type_id, bound_args), static_owner_tid, 0)
                         } else { HIR_NONE }
                         let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                         cur_st = next_st
-                        if p_exp != HIR_NONE && hir.pool.is_callable(p_exp) {
-                            let aty = hir.exprs.index_get(hir_i64(ae)).type_id
-                            if !hir.pool.types_compatible(p_exp, aty) {
-                                let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
-                                    else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
-                                    else { "E0202" }
-                                hir.diags.error(ecode, node.span,
-                                    "argument " + hir_fmt_i64(ai + 1) + " of trait method `" + mname + "` expects `" +
-                                    hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-                            }
-                        } else {
-                            let aty = hir.exprs.index_get(hir_i64(ae)).type_id
-                            if hir_type_contains_scoped_fn(hir, aty, 0) &&
-                               (p_exp == HIR_NONE || !hir_type_contains_scoped_fn(hir, p_exp, 0)) {
-                                hir.diags.error("E0933", node.span,
-                                    "argument " + hir_fmt_i64(ai + 1) + " of trait method `" + mname + "` cannot accept `scoped fn` in non-scoped parameter")
-                            }
-                        }
-                        if is_mut_arg {
-                            if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
-                                hir.diags.error("E0988", node.span,
-                                    "ghost block cannot pass non-ghost runtime state as `mut`")
-                            }
-                            let mut ex = hir.exprs.index_get(hir_i64(ae))
-                            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-                            let mut es = hir.exprs
-                            es.index_set(hir_i64(ae), ex)
+                        if ai < hir_i64(tm.param_len) {
+                            let _mode = bind_declared_slot(hir, cur_st, ae, ai, pi, is_mut_arg)
+                            let _ok = check_slot_type(hir, ae, ai, label, p_exp, p_exp)
                         }
                         args_out.push(ae)
                         ai += 1
                     }
-                    let mut ret_ty = tm.ret_type
+                    let mut ret_ty = hir_subst_self_type(hir, hir_subst_type_list(hir, tm.ret_type, bound_args), static_owner_tid, 0)
                     let rtr = hir.pool.type_row(ret_ty)
                     if rtr.kind == HIR_TY_UNKNOWN || (rtr.kind == HIR_TY_PARAM && str_eq(hir.pool.sym_text(rtr.name_sym), "Self")) {
                         ret_ty = static_owner_tid
@@ -1274,7 +1247,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 validate_explicit_call_targs(arena, hir, meth_targs_ast, recv_targs, mt_start, node.span)
             }
             if method_fid != HIR_NONE {
-                return check_resolved_method_call(arena, stream_opt, hir, ctx, st, node, mname, method_fid, HIR_NONE, false, recv_targs, a_start, a_len, expected)
+                return check_resolved_method_call(arena, stream_opt, hir, ctx, st, node, mname, method_fid, HIR_NONE, false, first_arg, recv_targs, a_start, a_len, expected)
             }
             let args_out = DomainVec[u32].with_capacity(a_len)
             defer args_out.destroy()
@@ -1343,8 +1316,16 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Trait method call on generic `HIR_TY_PARAM` (e.g. `op.step(x)` for `T: Step0`) or `dyn Trait`!
         if rrow.kind == HIR_TY_PARAM || rrow.kind == HIR_TY_DYN {
             let mut tm_idx: u32 = HIR_NONE
+            let bound_args = DomainVec[u32].with_capacity(2)
+            defer bound_args.destroy()
             if rrow.kind == HIR_TY_PARAM {
-                tm_idx = hir.find_trait_method_for_param(cur_st.fn_def_id, rrow.first, mname)
+                let (bound_method, bound_idx, ambiguous) = hir.find_trait_method_for_param(cur_st.fn_def_id, rrow.first, mname)
+                if ambiguous {
+                    hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+                }
+                hir.append_bound_args(bound_idx, bound_args)
+                tm_idx = bound_method
                 if tm_idx == HIR_NONE && str_eq(mname, "clone") && a_len == 0 &&
                    hir_type_param_has_builtin_bound(hir, cur_st.fn_def_id, rrow.first, "Clone") {
                     let args_out = DomainVec[u32].with_capacity(1)
@@ -1373,6 +1354,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             if tm_idx != HIR_NONE {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
+                if !tm.has_self {
+                    hir.diags.error("E0202", node.span, "trait method `" + mname + "` cannot take a receiver")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+                }
                 if rrow.kind == HIR_TY_DYN {
                     let mut dyn_uses_self = hir_type_mentions_self(hir, tm.ret_type, 0)
                     let mut dpi: i64 = if tm.has_self { 1 } else { 0 }
@@ -1397,6 +1382,11 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 defer args_out.destroy()
                 if tm.has_self { args_out.push(recv_e) }
                 let p_off: i64 = if tm.has_self { 1 } else { 0 }
+                let label = "trait method `" + mname + "`"
+                let _ = check_call_arity(hir, node.span, label, hir_i64(tm.param_len) - p_off, a_len)
+                if tm.has_self && tm.is_mut_self && !hir.params.index_get(hir_i64(tm.param_start)).is_move {
+                    check_mut_receiver(hir, cur_st, recv_e, mname, node.span)
+                }
                 let mut tm_cb_susp_mask: u64 = 0
                 let mut tm_cb_susp_names = ""
                 let mut ai: i64 = 0
@@ -1407,27 +1397,13 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         hir.params.index_get(hir_i64(tm.param_start) + p_idx).type_id
                     } else { HIR_NONE }
                     let p_exp = if rrow.kind == HIR_TY_PARAM && raw_p_exp != HIR_NONE {
-                        hir_subst_self_type(hir, raw_p_exp, rty, 0)
+                        hir_subst_self_type(hir, hir_subst_type_list(hir, raw_p_exp, bound_args), rty, 0)
                     } else { raw_p_exp }
                     let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                     cur_st = next_st
-                    if p_exp != HIR_NONE && hir.pool.is_callable(p_exp) {
-                        let aty = hir.exprs.index_get(hir_i64(ae)).type_id
-                        if !hir.pool.types_compatible(p_exp, aty) {
-                            let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
-                                else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
-                                else { "E0202" }
-                            hir.diags.error(ecode, node.span,
-                                "argument " + hir_fmt_i64(ai + 1) + " of trait method `" + mname + "` expects `" +
-                                hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-                        }
-                    } else {
-                        let aty = hir.exprs.index_get(hir_i64(ae)).type_id
-                        if hir_type_contains_scoped_fn(hir, aty, 0) &&
-                           (p_exp == HIR_NONE || !hir_type_contains_scoped_fn(hir, p_exp, 0)) {
-                            hir.diags.error("E0933", node.span,
-                                "argument " + hir_fmt_i64(ai + 1) + " of trait method `" + mname + "` cannot accept `scoped fn` in non-scoped parameter")
-                        }
+                    if p_idx < hir_i64(tm.param_len) {
+                        let _mode = bind_declared_slot(hir, cur_st, ae, ai, hir_i64(tm.param_start) + p_idx, is_mut_arg)
+                        let _ok = check_slot_type(hir, ae, ai, label, p_exp, p_exp)
                     }
                     if p_idx < 64 && (tm.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
                         if expr_may_suspend_as_callback(hir, cur_st, ae) {
@@ -1440,14 +1416,6 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                             }
                         }
                     }
-                    if is_mut_arg || (p_idx < hir_i64(tm.param_len) &&
-                        implicit_mut_aggregate(hir, ae, hir_i64(tm.param_start) + p_idx)) {
-                        if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
-                            hir.diags.error("E0988", node.span,
-                                "ghost block cannot pass non-ghost runtime state as `mut`")
-                        }
-                        mark_mut_argument(hir, ae, is_mut_arg)
-                    }
                     args_out.push(ae)
                     ai += 1
                 }
@@ -1457,7 +1425,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
                 let as_ = hir.push_extra_vec(args_out)
                 let tm_ret_ty = if rrow.kind == HIR_TY_PARAM {
-                    hir_subst_self_type(hir, tm.ret_type, rty, 0)
+                    hir_subst_self_type(hir, hir_subst_type_list(hir, tm.ret_type, bound_args), rty, 0)
                 } else { tm.ret_type }
                 let tm_ret_kind = hir.pool.type_row(tm_ret_ty).kind
                 let dyn_sync_ok = tm.is_no_suspend || (tm.effects_of_param_mask != 0 && tm_cb_susp_mask == 0)
@@ -1478,7 +1446,11 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let method_fid = hir.find_method_with_arity(owner_tid, mname, a_len + 1)
+        let (method_fid, ambiguous, _) = hir.lookup_method_target(owner_tid, mname)
+        if ambiguous {
+            hir.diags.error("E0202", field_node.span, "ambiguous method `" + mname + "`")
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+        }
         if method_fid == HIR_NONE && def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(def_id))
             let mut fi_idx: i64 = 0
@@ -1504,7 +1476,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         fty = hir_subst_type_list(hir, fty, f_targs)
                     }
                     let callee_e = hir.alloc_expr(HIR_EXPR_FIELD, HIR_EFLAG_NONE, fty, field_node.span, recv_e, hir.pool.intern_sym(mname), hir_u32(fi_idx), 0)
-                    return check_indirect_call_expr(arena, stream_opt, hir, ctx, cur_st, node.span, "callable field `" + mname + "`", callee_e, fty, a_start, a_len, 0)
+                    return check_indirect_call_expr(arena, stream_opt, hir, ctx, cur_st, node.span, "callable field `" + mname + "`", callee_e, fty, a_start, a_len, HIR_NONE)
                 }
                 fi_idx += 1
             }
@@ -1529,7 +1501,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         }
 
         if method_fid != HIR_NONE {
-            return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, m_targs, a_start, a_len, expected)
+            return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, HIR_NONE, m_targs, a_start, a_len, expected)
         }
         // Compiler-known MutIsland[Root] activation & frozen-import methods
         if base_rrow.kind == HIR_TY_STRUCT && str_eq(hir.pool.sym_text(base_rrow.name_sym), "MutIsland") {
@@ -2073,12 +2045,93 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     return check_indirect_call_expr(arena, stream_opt, hir, ctx, cur_st, node.span, "callable expression", callee_e, cty, a_start, a_len, HIR_NONE)
 }
 
+// HIR stores the receiver before source arguments. ABI-only parameters are
+// introduced later. Keep the user index separate from the signature index.
+fn check_call_arity(hir: TypedHir, span: AstSpan, label: String, expected: i64, actual: i64) -> bool {
+    if actual == expected { return true }
+    hir.diags.error("E0202", span, label + " expects " + hir_fmt_i64(expected) +
+        (if expected == 1 { " argument, got " } else { " arguments, got " }) + hir_fmt_i64(actual))
+    return false
+}
+
+// Validate after substitution, retaining the pre-inference type for scoped
+// escape checks. A generic parameter must not erase a callback qualifier.
+fn check_slot_type(hir: TypedHir, ae: ExprId, ai: i64, label: String,
+                   declared: TypeId, expected: TypeId) -> bool {
+    if expected == HIR_NONE || ae == HIR_NONE { return false }
+    let arg = hir.exprs.index_get(hir_i64(ae))
+    let actual = arg.type_id
+    if hir.pool.is_error_or_unknown(actual) { return false }
+    if !hir.pool.types_compatible(expected, actual) {
+        let code = if hir.pool.is_callable_scoped_escape(expected, actual) { "E0933" }
+            else if hir.pool.is_callable_effect_mismatch(expected, actual) { "E0729" }
+            else { "E0202" }
+        hir.diags.error(code, arg.span, "argument " + hir_fmt_i64(ai + 1) + " of " + label +
+            " expects `" + hir.pool.canonical_type_key(expected) + "`, got `" + hir.pool.canonical_type_key(actual) + "`")
+        return false
+    }
+    if hir_type_contains_scoped_fn(hir, actual, 0) &&
+       (declared == HIR_NONE || !hir_type_contains_scoped_fn(hir, declared, 0)) {
+        hir.diags.error("E0933", arg.span, "argument " + hir_fmt_i64(ai + 1) + " of " + label +
+            " cannot accept `scoped fn` in non-scoped or generic parameter")
+        return false
+    }
+    return true
+}
+
+// A move-mut parameter owns its local binding. Only a non-moving mut
+// parameter can grant a write loan on the caller's original place.
+fn bind_slot_mode(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
+                  explicit_mut: bool, writable: bool, transfer: bool, implicit: bool) -> bool {
+    if ae == HIR_NONE { return false }
+    let arg = hir.exprs.index_get(hir_i64(ae))
+    if hir.pool.is_error_or_unknown(arg.type_id) { return false }
+    let loan = writable && !transfer
+    if explicit_mut && !loan {
+        hir.diags.error("E0203", arg.span, "argument " + hir_fmt_i64(ai + 1) + " does not accept `mut`")
+        return false
+    }
+    if !loan { return false }
+    let place = arg.kind == HIR_EXPR_LOCAL || arg.kind == HIR_EXPR_FIELD ||
+        arg.kind == HIR_EXPR_GLOBAL || arg.kind == HIR_EXPR_INDEX ||
+        (arg.kind == HIR_EXPR_UNARY && hir_i64(arg.data0) == TOK_STAR)
+    if (arg.flags & HIR_EFLAG_MOVE) != 0 || !place || !receiver_expr_is_mutable(hir, ae) ||
+       (!explicit_mut && !implicit) {
+        hir.diags.error("E0203", arg.span, "argument " + hir_fmt_i64(ai + 1) +
+            " requires a mutable place; pass `mut` with a writable binding")
+        return false
+    }
+    record_mut_loan(hir, st, ae, explicit_mut)
+    return true
+}
+
+fn record_mut_loan(hir: TypedHir, st: FnCheckState, ae: ExprId, explicit_mut: bool) {
+    if st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
+        hir.diags.error("E0988", hir.exprs.index_get(hir_i64(ae)).span, "ghost block cannot pass non-ghost runtime state as `mut`")
+    }
+    mark_mut_argument(hir, ae)
+}
+
+fn bind_declared_slot(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
+                      param_index: i64, explicit_mut: bool) -> bool {
+    let pm = hir.params.index_get(param_index)
+    let implicit = !explicit_mut && pm.is_mut && !pm.is_move && implicit_mut_aggregate(hir, ae)
+    return bind_slot_mode(hir, st, ae, ai, explicit_mut, pm.is_mut, pm.is_move, implicit)
+}
+
 fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                             ctx: HirResolveContext, mut st: FnCheckState, span: AstSpan,
                             callee_label: String, callee_e: ExprId, callee_ty: TypeId,
                             a_start: i64, a_len: i64, callee_local_id: u32) -> (ExprId, FnCheckState) {
     let is_callable = hir.pool.is_callable(callee_ty)
     let crow = hir.pool.type_row(callee_ty)
+    if !is_callable && !hir.pool.is_error_or_unknown(callee_ty) {
+        hir.diags.error("E0202", span, callee_label + " is not callable")
+    }
+    if is_callable && callee_local_id == HIR_NONE && (crow.tag_bits & HIR_FN_KIND_MUT_FN) != 0 &&
+       !receiver_expr_is_mutable(hir, callee_e) {
+        hir.diags.error("E0203", span, callee_label + " requires a mutable binding")
+    }
     if st.in_ghost_block && is_callable {
         let mut cid = find_closure_id_for_expr(hir, callee_e)
         if cid == HIR_NONE && callee_local_id != HIR_NONE && hir_i64(callee_local_id) < hir.locals.len() {
@@ -2105,12 +2158,7 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         }
     }
     let expected_arity = if is_callable { hir_i64(crow.extra_len) } else { 0 }
-    if is_callable && a_len != expected_arity {
-        hir.diags.error("E0202", span,
-            callee_label + " expects " + hir_fmt_i64(expected_arity) +
-            (if expected_arity == 1 { " argument, got " } else { " arguments, got " }) +
-            hir_fmt_i64(a_len))
-    }
+    if is_callable { let _ = check_call_arity(hir, span, callee_label, expected_arity, a_len) }
 
     let args_out = DomainVec[u32].with_capacity(a_len)
     defer args_out.destroy()
@@ -2123,42 +2171,15 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let param_is_scoped_mut = p_exp != HIR_NONE &&
             hir.pool.type_row(p_exp).kind == HIR_TY_REF &&
             hir.pool.type_row(p_exp).tag_bits == HIR_REF_SCOPED_MUT
-        let arg_check_exp = if param_is_scoped_mut && is_mut_arg {
+        let arg_check_exp = if param_is_scoped_mut {
             hir.pool.type_row(p_exp).first
         } else { p_exp }
         let (ae, next_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, arg_check_exp)
         st = next_st
-        if is_mut_arg {
-            if st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
-                hir.diags.error("E0988", span,
-                    "ghost block cannot pass non-ghost runtime state as `mut`")
-            }
-            let mut ex = hir.exprs.index_get(hir_i64(ae))
-            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-            let mut es = hir.exprs
-            es.index_set(hir_i64(ae), ex)
-            if param_is_scoped_mut && !receiver_expr_is_mutable(hir, ae) {
-                hir.diags.error("E0203", span,
-                    "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label +
-                    " requires a mutable place; help: add 'mut' to binding")
-            }
-        }
-        if is_callable && p_exp != HIR_NONE {
-            let aty = hir.exprs.index_get(hir_i64(ae)).type_id
-            let cmp_exp = if param_is_scoped_mut && is_mut_arg {
-                hir.pool.type_row(p_exp).first
-            } else { p_exp }
-            if !hir.pool.types_compatible(cmp_exp, aty) {
-                let ecode = if hir.pool.is_callable_scoped_escape(cmp_exp, aty) { "E0933" }
-                    else if hir.pool.is_callable_effect_mismatch(cmp_exp, aty) { "E0729" }
-                    else { "E0202" }
-                hir.diags.error(ecode, span,
-                    "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label + " expects `" +
-                    hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-            } else if hir_type_contains_scoped_fn(hir, aty, 0) && !hir_type_contains_scoped_fn(hir, cmp_exp, 0) {
-                hir.diags.error("E0933", span,
-                    "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label + " cannot accept `scoped fn` in non-scoped parameter")
-            }
+        if p_exp != HIR_NONE {
+            let _ = bind_slot_mode(hir, st, ae, ai, is_mut_arg, param_is_scoped_mut, hir.closure_slot_moves(callee_ty, ai),
+                param_is_scoped_mut && !is_mut_arg && implicit_mut_aggregate(hir, ae))
+            let _ok = check_slot_type(hir, ae, ai, callee_label, arg_check_exp, arg_check_exp)
         }
         args_out.push(ae)
         ai += 1
@@ -2183,29 +2204,28 @@ pub fn hir_implicit_mut_kind(kind: u8) -> bool {
         kind == HIR_TY_OPT || kind == HIR_TY_RES
 }
 
-fn mark_mut_argument(hir: TypedHir, eid: ExprId, is_explicit: bool) {
+fn mark_mut_argument(hir: TypedHir, eid: ExprId) {
     let mut es = hir.exprs
     let mut ex = es.index_get(hir_i64(eid))
-    // A generic place becomes an implicit loan only in aggregate specializations.
-    if !is_explicit && hir.pool.type_row(ex.type_id).kind == HIR_TY_PARAM {
-        ex.flags = ex.flags | HIR_EFLAG_DEFERRED_MUT_ARG
-    } else {
-        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-    }
+    ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
     es.index_set(hir_i64(eid), ex)
 }
 
-fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId, param_index: i64) -> bool {
-    let pm = hir.params.index_get(param_index)
-    if !pm.is_mut || pm.is_move || pm.is_self || eid == HIR_NONE { return false }
+fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId) -> bool {
+    if eid == HIR_NONE { return false }
     let ex = hir.exprs.index_get(hir_i64(eid))
     if (ex.flags & HIR_EFLAG_MOVE) != 0 || ex.type_id == HIR_NONE { return false }
     let kind = hir.pool.type_row(ex.type_id).kind
-    if kind != HIR_TY_PARAM && !hir_implicit_mut_kind(kind) { return false }
-    let place = ex.kind == HIR_EXPR_LOCAL || ex.kind == HIR_EXPR_FIELD ||
-        ex.kind == HIR_EXPR_GLOBAL || ex.kind == HIR_EXPR_INDEX ||
-        (ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR)
-    return place && receiver_expr_is_mutable(hir, eid)
+    return hir_implicit_mut_kind(kind)
+}
+
+fn check_mut_receiver(hir: TypedHir, st: FnCheckState, recv: ExprId, name: String, span: AstSpan) {
+    if st.in_ghost_block && !hir_expr_targets_ghost(hir, recv, 0) {
+        hir.diags.error("E0988", span, "ghost block cannot call mutating method `" + name + "` on non-ghost runtime state")
+    }
+    if !receiver_expr_is_mutable(hir, recv) {
+        hir.diags.error("E0203", span, "method `" + name + "` requires a mutable receiver; help: add 'mut' to binding")
+    }
 }
 
 fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
@@ -3587,7 +3607,7 @@ fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u3
 
 fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                               ctx: HirResolveContext, mut cur_st: FnCheckState, node: AstNode,
-                              mname: String, method_fid: DefId, recv_e: ExprId, allow_self: bool,
+                              mname: String, method_fid: DefId, recv_e: ExprId, allow_self: bool, first_arg: ExprId,
                               mut targs: DomainVec[u32], a_start: i64, a_len: i64,
                               expected: TypeId) -> (ExprId, FnCheckState) {
     let mf = hir.funcs.index_get(hir_i64(method_fid))
@@ -3613,8 +3633,13 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
 
     let total_params = hir_i64(mf.param_len)
     let has_fixed_sig = hir_i64(mf.param_start) + total_params <= hir.params.len()
-    let has_self = allow_self && has_fixed_sig && total_params > 0 &&
+    let has_self = has_fixed_sig && total_params > 0 &&
         hir.params.index_get(hir_i64(mf.param_start)).is_self
+    if has_fixed_sig && has_self != allow_self {
+        let reason = if has_self { " requires a receiver" } else { " cannot take a receiver" }
+        hir.diags.error("E0202", node.span, "method `" + mname + "`" + reason)
+        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+    }
     let p_offset: i64 = if has_self { 1 } else { 0 }
     let expected_arity = total_params - p_offset
 
@@ -3622,24 +3647,15 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         hir.diags.error("E0988", node.span,
             "cannot call @ghost method `" + mname + "` in non-ghost runtime code")
     }
-    if has_self && hir.params.index_get(hir_i64(mf.param_start)).is_mut {
-        if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, recv_e, 0) {
-            hir.diags.error("E0988", node.span,
-                "ghost block cannot call mutating method `" + mname + "` on non-ghost runtime state")
-        }
-        if !receiver_expr_is_mutable(hir, recv_e) {
-            hir.diags.error("E0203", node.span,
-                "method `" + mname + "` requires a mutable receiver; help: add 'mut' to binding")
-        }
+    if has_self {
+        let receiver = hir.params.index_get(hir_i64(mf.param_start))
+        if receiver.is_mut && !receiver.is_move { check_mut_receiver(hir, cur_st, recv_e, mname, node.span) }
     }
 
     let mut had_arg_error = recv_e != HIR_NONE && hir_i64(recv_e) < hir.exprs.len() &&
         hir.pool.is_error_or_unknown(hir.exprs.index_get(hir_i64(recv_e)).type_id)
-    if has_fixed_sig && a_len != expected_arity {
-        hir.diags.error("E0202", node.span,
-            "method `" + mname + "` expects " + hir_fmt_i64(expected_arity) +
-            (if expected_arity == 1 { " argument, got " } else { " arguments, got " }) +
-            hir_fmt_i64(a_len))
+    let label = "method `" + mname + "`"
+    if has_fixed_sig && !check_call_arity(hir, node.span, label, expected_arity, a_len) {
         had_arg_error = true
     }
 
@@ -3661,8 +3677,12 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         let mut p_exp = if p_raw != HIR_NONE {
             hir_subst_type_list(hir, p_raw, targs)
         } else { HIR_NONE }
-        let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
-        cur_st = next_st
+        let mut ae = first_arg
+        if ai != 0 || ae == HIR_NONE {
+            let (checked, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
+            cur_st = next_st
+            ae = checked
+        }
         let aty = hir.exprs.index_get(hir_i64(ae)).type_id
         if hir.pool.is_error_or_unknown(aty) {
             had_arg_error = true
@@ -3673,31 +3693,14 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
             p_exp = hir_subst_type_list(hir, p_exp, targs)
         }
-        if p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(p_exp) && !hir.pool.is_error_or_unknown(aty) &&
-           hir.pool.type_row(p_exp).kind != HIR_TY_PARAM && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
-                else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
-                else { "E0202" }
-            hir.diags.error(ecode, node.span,
-                "argument " + hir_fmt_i64(ai + 1) + " of method `" + mname + "` expects `" +
-                hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-            had_arg_error = true
-        } else if !had_arg_error && hir_type_contains_scoped_fn(hir, aty, 0) &&
-                  (p_raw_before_unify == HIR_NONE || !hir_type_contains_scoped_fn(hir, p_raw_before_unify, 0)) {
-            hir.diags.error("E0933", node.span,
-                "`scoped fn` callback cannot be passed to non-scoped or generic parameter of method `" + mname + "`")
-            had_arg_error = true
-        }
+        if !check_slot_type(hir, ae, ai, label, p_raw_before_unify, p_exp) { had_arg_error = true }
         if mf.is_extern {
             hir_check_scoped_fn_escape(hir, ae, node.span, "passed to `extern \"C\"` method `" + mname + "`")
         }
-        if is_mut_arg || (!mf.is_extern && has_fixed_sig && p_idx < total_params &&
-            implicit_mut_aggregate(hir, ae, hir_i64(mf.param_start) + p_idx)) {
-            if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
-                hir.diags.error("E0988", node.span,
-                    "ghost block cannot pass non-ghost runtime state as `mut`")
-            }
-            mark_mut_argument(hir, ae, is_mut_arg)
+        if mf.is_extern && is_mut_arg {
+            record_mut_loan(hir, cur_st, ae, true)
+        } else if !mf.is_extern && has_fixed_sig && p_idx < total_params {
+            let _ = bind_declared_slot(hir, cur_st, ae, ai, hir_i64(mf.param_start) + p_idx, is_mut_arg)
         }
         if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
             if expr_may_suspend_as_callback(hir, cur_st, ae) {
@@ -3821,14 +3824,9 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         direct_name == "__kova_atomic_cmpxchg_u32" || direct_name == "__kova_atomic_cmpxchg_weak_u32" ||
         direct_name == "__kova_atomic_cmpxchg_u64" || direct_name == "__kova_atomic_cmpxchg_weak_u64" ||
         direct_name == "__kova_atomic_cmpxchg_usize" || direct_name == "__kova_atomic_cmpxchg_weak_usize")
-    let mut had_arg_error = false
-    if has_fixed_sig && a_len != expected_arity && !default_orders {
-        hir.diags.error("E0202", node.span,
-            "function `" + direct_name + "` expects " + hir_fmt_i64(expected_arity) +
-            (if expected_arity == 1 { " argument, got " } else { " arguments, got " }) +
-            hir_fmt_i64(a_len))
-        had_arg_error = true
-    }
+    let label = "`" + direct_name + "`"
+    let mut had_arg_error = has_fixed_sig && !default_orders &&
+        !check_call_arity(hir, node.span, "function " + label, expected_arity, a_len)
 
     let expl_targs = DomainVec[u32].with_capacity(4)
     defer expl_targs.destroy()
@@ -3880,14 +3878,13 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         if hir.pool.is_error_or_unknown(aty) {
             had_arg_error = true
         }
-        if is_mut_arg || (!f.is_extern && has_fixed_sig && ai < expected_arity &&
-            implicit_mut_aggregate(hir, ae, hir_i64(f.param_start) + ai)) {
-            if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
-                hir.diags.error("E0988", node.span,
-                    "ghost block cannot pass non-ghost runtime state as `mut`")
-            }
-            mark_mut_argument(hir, ae, is_mut_arg)
+        if f.is_extern && is_mut_arg {
+            record_mut_loan(hir, cur_st, ae, true)
             any_callback_loan = true
+        } else if !f.is_extern && has_fixed_sig && ai < expected_arity {
+            if bind_declared_slot(hir, cur_st, ae, ai, hir_i64(f.param_start) + ai, is_mut_arg) {
+                any_callback_loan = true
+            }
         }
         let p_raw_before_unify = p_exp
         if f.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
@@ -3895,20 +3892,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
             p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         }
-        if p_exp != HIR_NONE && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
-                else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
-                else { "E0202" }
-            hir.diags.error(ecode, node.span,
-                "argument " + hir_fmt_i64(ai + 1) + " of `" + direct_name + "` expects `" +
-                hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-            had_arg_error = true
-        } else if !had_arg_error && hir_type_contains_scoped_fn(hir, aty, 0) &&
-                  (p_raw_before_unify == HIR_NONE || !hir_type_contains_scoped_fn(hir, p_raw_before_unify, 0)) {
-            hir.diags.error("E0933", node.span,
-                "`scoped fn` callback cannot be passed to non-scoped or generic parameter of `" + direct_name + "`")
-            had_arg_error = true
-        }
+        if !check_slot_type(hir, ae, ai, label, p_raw_before_unify, p_exp) { had_arg_error = true }
         if f.is_extern {
             hir_check_extern_c_call_arg(hir, cur_st, direct_name, f.name_sym, ae, p_exp, node.span)
             hir_check_scoped_fn_escape(hir, ae, node.span, "passed to `extern \"C\"` function `" + direct_name + "`")

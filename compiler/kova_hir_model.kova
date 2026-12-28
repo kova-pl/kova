@@ -943,10 +943,16 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
-        return self.find_method_with_arity(type_id, method_name, -1)
+        let (fid, _, _) = self.lookup_method_target(type_id, method_name)
+        return fid
     }
 
-    pub fn find_method_with_arity(self, type_id: TypeId, method_name: String, arity: i64) -> DefId {
+    // Resolve by name and owner before inspecting any user argument.
+    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, DefId) {
+        let mut conversions = str_eq(method_name, "from")
+        let mut conversion_trait = HIR_NONE
+        let mut inherent = HIR_NONE
+        let mut ambiguous = false
         let mut fallback: DefId = HIR_NONE
         let mut i: i64 = 0
         while i < self.funcs.len() {
@@ -954,17 +960,65 @@ impl TypedHir {
             if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
                 let mut is_inherent = true
                 if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
-                    if self.impls.index_get(hir_i64(f.impl_id)).trait_sym != HIR_NONE {
+                    let im = self.impls.index_get(hir_i64(f.impl_id))
+                    if im.trait_sym != HIR_NONE {
                         is_inherent = false
+                        if conversions {
+                            let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
+                            if tid == HIR_NONE || (fallback != HIR_NONE && conversion_trait != tid) ||
+                               im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
+                               self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
+                            conversion_trait = tid
+                        }
                     }
                 }
-                if is_inherent { return f.def_id }
-                if arity >= 0 && hir_i64(f.param_len) == arity { return f.def_id }
-                if fallback == HIR_NONE { fallback = f.def_id }
+                if is_inherent {
+                    if inherent != HIR_NONE { return (inherent, true, HIR_NONE) }
+                    inherent = f.def_id
+                } else if fallback == HIR_NONE {
+                    fallback = f.def_id
+                } else {
+                    ambiguous = true
+                }
             }
             i += 1
         }
-        return fallback
+        if inherent != HIR_NONE { return (inherent, false, HIR_NONE) }
+        if conversions && ambiguous && conversion_trait != HIR_NONE {
+            // Classify the declaration once, independently of how each impl spelled it.
+            let tr = self.traits.index_get(hir_i64(conversion_trait))
+            if str_eq(self.pool.sym_text(tr.name_sym), "From") {
+                return (fallback, true, conversion_trait)
+            }
+        }
+        return (fallback, ambiguous, HIR_NONE)
+    }
+
+    // Only for a family already resolved to From. Match the impl head and
+    // trait argument together, never the compatibility of a method parameter.
+    pub fn unique_from_impl(self, trait_id: DefId, target: TypeId, source: TypeId) -> DefId {
+        if trait_id == HIR_NONE { return HIR_NONE }
+        let args = DomainVec[u32].with_capacity(1)
+        defer args.destroy()
+        args.push(source)
+        let mut result = HIR_NONE
+        for i in 0..self.impls.len() {
+            let im = self.impls.index_get(i)
+            if (self.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != trait_id { continue }
+            let head = self.impl_head_types.get(i) ?? im.target_type_id
+            let bindings = DomainMap[i64, TypeId].with_capacity(4)
+            let matches = (head == target || hir_match_impl_head_rec(self.pool, head, target, bindings)) &&
+                self.impl_matches_trait_args_with_bindings(im, args, bindings)
+            bindings.destroy()
+            if !matches { continue }
+            for j in 0..hir_i64(im.method_len) {
+                let fid = self.extra_u32.index_get(hir_i64(im.method_start) + j)
+                if !str_eq(self.pool.sym_text(self.funcs.index_get(hir_i64(fid)).name_sym), "from") { continue }
+                if result != HIR_NONE { return HIR_NONE }
+                result = fid
+            }
+        }
+        return result
     }
 
     pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {
@@ -1251,32 +1305,28 @@ impl TypedHir {
         return HIR_NONE
     }
 
-    pub fn find_trait_bound_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> i64 {
-        let mut bi: i64 = 0
-        while bi < self.type_param_bounds.len() {
-            let b = self.type_param_bounds.index_get(bi)
-            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id != HIR_NONE {
-                let tidx = hir_i64(b.trait_id)
-                if tidx >= 0 && tidx < self.traits.len() {
-                    let tr = self.traits.index_get(tidx)
-                    let mut mi: i64 = 0
-                    while mi < hir_i64(tr.method_len) {
-                        let tm_idx = tr.method_start + hir_u32(mi)
-                        if hir_i64(tm_idx) >= self.trait_methods.len() { break }
-                        let tm = self.trait_methods.index_get(hir_i64(tm_idx))
-                        if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            return bi
-                        }
-                        mi += 1
-                    }
-                }
-            }
-            bi += 1
-        }
-        return -1
+    // Lifted parameters end with the source slots, with or without an environment.
+    pub fn closure_slot_moves(self, ty: TypeId, index: i64) -> bool {
+        let row = self.pool.type_row(ty)
+        if row.kind != HIR_TY_CLOSURE || (row.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) == 0 ||
+           index >= hir_i64(row.extra_len) || hir_i64(row.second) >= self.closures.len() { return false }
+        let ci = self.closures.index_get(hir_i64(row.second))
+        let lifted = self.funcs.index_get(hir_i64(ci.lifted_fn_id))
+        let start = hir_i64(lifted.param_start) + hir_i64(lifted.param_len) - hir_i64(row.extra_len)
+        return self.params.index_get(start + index).is_move
     }
 
-    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> u32 {
+    pub fn append_bound_args(self, index: i64, args: DomainVec[u32]) {
+        if index < 0 { return }
+        let b = self.type_param_bounds.index_get(index)
+        for i in 0..hir_i64(b.trait_arg_len) {
+            args.push(self.extra_u32.index_get(hir_i64(b.trait_arg_start) + i))
+        }
+    }
+
+    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> (u32, i64, bool) {
+        let mut bound: i64 = -1
+        let mut found = HIR_NONE
         let mut bi: i64 = 0
         while bi < self.type_param_bounds.len() {
             let b = self.type_param_bounds.index_get(bi)
@@ -1290,7 +1340,16 @@ impl TypedHir {
                         if hir_i64(tm_idx) >= self.trait_methods.len() { break }
                         let tm = self.trait_methods.index_get(hir_i64(tm_idx))
                         if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            return tm_idx
+                            if bound >= 0 {
+                                let prev = self.type_param_bounds.index_get(bound)
+                                if found != tm_idx || prev.trait_arg_len != b.trait_arg_len { return (HIR_NONE, -1, true) }
+                                for k in 0..hir_i64(b.trait_arg_len) {
+                                    if self.extra_u32.index_get(hir_i64(prev.trait_arg_start) + k) !=
+                                       self.extra_u32.index_get(hir_i64(b.trait_arg_start) + k) { return (HIR_NONE, -1, true) }
+                                }
+                            }
+                            bound = bi
+                            found = tm_idx
                         }
                         mi += 1
                     }
@@ -1298,7 +1357,7 @@ impl TypedHir {
             }
             bi += 1
         }
-        return HIR_NONE
+        return (found, bound, false)
     }
 
     pub fn fn_has_trait_bounds(self, fn_id: DefId) -> bool {
@@ -1877,7 +1936,7 @@ pub fn hir_subst_closure_type(hir: TypedHir, tid: TypeId, new_closure_id: u32, t
         i += 1
     }
     let ret_ty = hir_subst_type_list(hir, r.first, targs)
-    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync)
+    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync, (r.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) != 0)
 }
 
 pub fn hir_type_contains_param(pool: HirInternPool, tid: TypeId) -> bool {
