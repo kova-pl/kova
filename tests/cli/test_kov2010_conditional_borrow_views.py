@@ -127,6 +127,14 @@ fn project(a: View, flag: bool) -> View {{
     return a
 }""")
 
+    def test_unselected_argument_effects(self):
+        for body in (
+            "return choose(a, if flag { return b } else { a }, true)",
+            "let mut v = a\nlet unused = choose(a, if flag { v = b\n a } else { a }, true)\nreturn v",
+        ):
+            self.check("let v = nested(a, b, true)\nright[0] = 9\n" + READ, True,
+                       extra="fn nested(a: View, b: View, flag: bool) -> View {\n" + body + "\n}")
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {

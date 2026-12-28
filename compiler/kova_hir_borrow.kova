@@ -1840,36 +1840,24 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         if e.data1 == HIR_NONE || e.data2 == 0 { return 0 }
         let cname = hir_resolved_callee_name(hir, e)
-        if hir_name_is_slice_borrow(cname) {
-            return expr_param_source_mask_b(hir, sources, hir.extra_u32.index_get(hir_i64(e.data1)), depth + 1)
-        }
+        let mut first_only = hir_name_is_slice_borrow(cname)
         if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
             let bn = hir.pool.sym_text(e.data3)
-            if str_starts_with(bn, "$prim.slice_") || str_starts_with(bn, "$prim.arr_") {
-                return expr_param_source_mask_b(hir, sources, hir.extra_u32.index_get(hir_i64(e.data1)), depth + 1)
-            }
+            first_only = first_only || str_starts_with(bn, "$prim.slice_") || str_starts_with(bn, "$prim.arr_")
         }
-        // Only descending into a callee spends the call-depth budget.
-        let sub_mask = resolved_call_mask_b(hir, e, sources.call_depth + 1, sources.condition, sources.evidence)
+        let sub_mask = if first_only { 1 } else {
+            resolved_call_mask_b(hir, e, sources.call_depth + 1, sources.condition, sources.evidence)
+        }
         if sub_mask < 0 && (e.data2 >= 2 || (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0) { return -1 }
         let mut mask: i64 = 0
-        let mut ai: i64 = 0
-        while ai < hir_i64(e.data2) {
-            if sub_mask >= 0 {
-                if ai < 62 && (sub_mask & (1 << ai)) != 0 {
-                    let am = expr_param_source_mask_b(hir, sources, hir.extra_u32.index_get(hir_i64(e.data1) + ai), depth + 1)
-                    if am < 0 { return -1 }
-                    mask = mask | am
-                }
-            } else {
-                let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
-                if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
-                    let am = expr_param_source_mask_b(hir, sources, arg_eid, depth + 1)
-                    if am < 0 { return -1 }
-                    mask = mask | am
-                }
-            }
-            ai += 1
+        for ai in 0..hir_i64(e.data2) {
+            // Evaluation can exit or change locals even for a discarded argument.
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            let am = expr_param_source_mask_b(hir, sources, arg, depth + 1)
+            if am < 0 { return -1 }
+            let selected = if sub_mask < 0 { call_arg_is_borrowable_b(hir, e, ai, arg) }
+                           else { ai < 62 && (sub_mask & (1 << ai)) != 0 }
+            if selected { mask = mask | am }
         }
         return mask
     }
@@ -1969,6 +1957,13 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return 0 }
     if depth > 12 { return -1 }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        for ai in 0..hir_i64(e.data2) {
+            let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            if stmt_expr_returns_param_mask_b(hir, sources, arg, depth + 1) < 0 { return -1 }
+        }
+        return 0
+    }
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH {
         return block_param_source_mask_b(hir, sources, e.data0, depth + 1)
     }
