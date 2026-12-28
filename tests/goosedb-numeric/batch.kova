@@ -1,0 +1,142 @@
+// KOV-2043. Standalone fixed-width gather fixture, no GooseDB dependency.
+package goosedb.batch
+
+import std.collections.{Vec}
+import std.io.{stdout, write_all}
+import std.process.{env_get}
+import std.testing.{bench, black_box_i64}
+
+fn byte_span(rows: usize, stride: usize) -> Option[usize] {
+    return rows.checked_mul(stride)
+}
+
+fn in_bounds(row: u32, physical: usize) -> bool {
+    return builtin.to[usize](row) < physical
+}
+
+// Borrow the same immutable buffers throughout validation and evaluation.
+// Physical and logical counts need not fit in the compact index type.
+fn validate(values: []i64, valid: []bool, rows: []u32) -> bool {
+    let physical = builtin.try_to[usize](values.len()) ?? { return false }
+    let logical = builtin.try_to[usize](rows.len()) ?? { return false }
+    if valid.len() != values.len() { return false }
+    if byte_span(physical, 8).is_none() || byte_span(logical, 4).is_none() ||
+        byte_span(logical, 8).is_none() { return false }
+    if builtin.try_to[i64](logical).is_none() { return false }
+    for i in 0..logical {
+        if !in_bounds(rows[i], physical) { return false }
+    }
+    return true
+}
+
+// -1 preserves nulls separately from false in the row trace.
+fn compare(values: []i64, valid: []bool, row: u32) -> i64 {
+    let index = builtin.to[usize](row)
+    if !valid[index] { return -1 }
+    if values[index] > 0 { return 1 }
+    return 0
+}
+
+fn hits(values: []i64, valid: []bool, rows: []u32) -> i64 {
+    let mut count: i64 = 0
+    for i in 0..rows.len() {
+        if compare(values, valid, rows[i]) == 1 { count += 1 }
+    }
+    return count
+}
+
+fn boundaries() {
+    let max: u32 = 4294967295
+    let n = builtin.to[usize](max)
+    assert(!in_bounds(max, n))
+    assert(in_bounds(max - 1, n))
+    assert((builtin.try_to[u32](n) ?? 0) == max)
+    assert((builtin.try_to[i64](n) ?? 0) == 4294967295)
+    let negative: i64 = -1
+    assert(builtin.try_to[usize](negative).is_none())
+    let wide: i64 = 4294967296
+    let mut top = n
+    if let Some(more) = builtin.try_to[usize](wide) {
+        assert(in_bounds(max, more))
+        assert(builtin.try_to[u32](more).is_none())
+        let largest: u64 = 18446744073709551615
+        top = builtin.try_to[usize](largest) ?? 0
+        assert(builtin.try_to[i64](top).is_none())
+    }
+    assert((byte_span(0, top) ?? 1) == 0)
+    assert((byte_span(top, 1) ?? 0) == top)
+    assert((byte_span(top / 8, 8) ?? 0) == top - 7)
+    assert(byte_span(top / 8 + 1, 8).is_none())
+    assert(byte_span(top, 4).is_none())
+
+    let mut values = Vec[i64].new()
+    let mut mask = Vec[bool].new()
+    let mut rows = Vec[u32].new()
+    assert(validate(values.as_slice(), mask.as_slice(), rows.as_slice()))
+    assert(hits(values.as_slice(), mask.as_slice(), rows.as_slice()) == 0)
+    rows.push(0)
+    assert(!validate(values.as_slice(), mask.as_slice(), rows.as_slice()))
+    values.push(9)
+    assert(!validate(values.as_slice(), mask.as_slice(), rows.as_slice()))
+    mask.push(false)
+    rows.push(0)
+    assert(validate(values.as_slice(), mask.as_slice(), rows.as_slice()))
+    assert(hits(values.as_slice(), mask.as_slice(), rows.as_slice()) == 0)
+    values.push(7)
+    mask.push(true)
+    rows.push(1)
+    rows.push(1)
+    rows.push(0)
+    assert(validate(values.as_slice(), mask.as_slice(), rows.as_slice()))
+    assert(hits(values.as_slice(), mask.as_slice(), rows.as_slice()) == 2)
+    rows.push(2)
+    assert(!validate(values.as_slice(), mask.as_slice(), rows.as_slice()))
+    let mut extreme = Vec[u32].new()
+    extreme.push(max)
+    assert(!validate(values.as_slice(), mask.as_slice(), extreme.as_slice()))
+}
+
+fn main() -> i64 {
+    boundaries()
+    let count: i64 = 4096
+    let physical = builtin.try_to[usize](count) ?? { return 1 }
+    let mut values = Vec[i64].new()
+    let mut mask = Vec[bool].new()
+    let mut rows = Vec[u32].new()
+    let selection = env_get("KOV_BENCH_SELECTION") ?? "all"
+    let nulls = env_get("KOV_BENCH_NULLS") ?? "none"
+    // Same signed xorshift and bound as KOV-1997 compare_i64.
+    let mut state: i64 = 0x5eed_1234
+    for i in 0..physical {
+        let x = state ^ (state << 13)
+        let y = x ^ (x >> 7)
+        state = y ^ (y << 17)
+        values.push(state)
+        mask.push(nulls == "none" || (nulls == "dense" && i % 2 == 0) ||
+            (nulls == "sparse" && i % 16 != 0))
+        if selection == "all" || (selection == "sparse" && i % 8 == 0) {
+            let row = builtin.try_to[u32](i) ?? { return 2 }
+            rows.push(row)
+        }
+    }
+    let v = values.as_slice()
+    let m = mask.as_slice()
+    let r = rows.as_slice()
+    if !validate(v, m, r) { return 3 }
+    if env_get("KOV2043_TRACE").is_some() {
+        for i in 0..r.len() {
+            print_i64(builtin.to[i64](r[i]))
+            print_i64(v[builtin.to[usize](r[i])])
+            print_i64(compare(v, m, r[i]))
+        }
+    } else {
+        let series = bench("goosedb.batch.i64", 64, || {
+            let _ = black_box_i64(hits(v, m, r))
+        })
+        let line = series.format() + "\n"
+        let mut out = stdout()
+        let _ = write_all(out, line.as_bytes())
+    }
+    print_i64(hits(v, m, r))
+    return 0
+}
