@@ -83,6 +83,18 @@ fn probe(xs: []mut i64) -> bool {
         self.check(source, "E0845")
         self.check(source.replace("[]mut", "[]"))
 
+    def test_fixed_width_coverage(self):
+        template = """
+fn classify(xs: []u8) -> i64 {
+    return match xs { [] => 0, PAT => 1, EXTRA }
+}
+"""
+        for pat in ("[head: 4, ..]", "[.., tail: 4]", "[head: 2, .., tail: 2]"):
+            source = template.replace("PAT", pat)
+            self.check(source.replace("EXTRA", ""), "E0846")
+            self.check(source.replace("EXTRA", "[_] => 2, [_, _] => 3, [_, _, _] => 4,"))
+        self.check(template.replace("PAT", "[head: 4294967295, ..]").replace("EXTRA", ""), "E0846")
+
     def test_read_only(self):
         self.check("""
 struct Obj { x: i64 }
