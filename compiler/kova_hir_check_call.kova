@@ -1229,7 +1229,39 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     }
                 }
             }
-            let (method_fid, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false, false, unary_input, literal_kind)
+            let (ranked_fid, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false, false, unary_input, literal_kind)
+            let mut method_fid = ranked_fid
+            // Canonical From overloads need evidence from one trait declaration.
+            // Other unary factories retain contextual literal ranking.
+            if mname == "from" && a_len == 1 && unary_input != HIR_NONE {
+                let mut conversion = HIR_NONE
+                let mut count: i64 = 0
+                let mut from_count: i64 = 0
+                let mut inherent = false
+                for i in 0..hir.funcs.len() {
+                    let f = hir.funcs.index_get(i)
+                    if !f.is_method || f.owner_type_id != static_owner_tid || hir.pool.sym_text(f.name_sym) != mname { continue }
+                    if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() ||
+                       hir.impls.index_get(hir_i64(f.impl_id)).trait_sym == HIR_NONE {
+                        inherent = true
+                        break
+                    }
+                    count += 1
+                    let tid = hir.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
+                    if tid != HIR_NONE && hir.pool.sym_text(hir.traits.index_get(hir_i64(tid)).name_sym) == "From" &&
+                       (conversion == HIR_NONE || conversion == tid) {
+                        conversion = tid
+                        from_count += 1
+                    }
+                }
+                if !inherent && count > 1 && conversion != HIR_NONE {
+                    method_fid = hir.unique_from_impl(conversion, static_owner_tid, unary_input)
+                    if from_count != count || method_fid == HIR_NONE {
+                        hir.diags.error("E0202", field_node.span, "ambiguous method `from`")
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                    }
+                }
+            }
             if ambiguous {
                 hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
                 return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
