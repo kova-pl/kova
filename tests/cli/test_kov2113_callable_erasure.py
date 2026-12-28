@@ -174,22 +174,23 @@ fn main() {
 
 
 class Permissions(unittest.TestCase):
-    def reject(self, program, code):
+    def reject(self, program, code, message=""):
         result = invoke(program, "check", ())
         self.assertEqual(result.returncode, 1, (program, result.stderr))
-        self.assertIn("error[" + code + "]", result.stderr)
+        self.assertNotIn("error[E0101]", result.stderr)
+        self.assertIn("error[" + code + "]" + message, result.stderr)
 
     def test_unproven_generic_casts(self):
         for target in ("send fn() -> i64", 'extern "C" fn() -> i64'):
-            for cast in ("v as " + target, "unsafe { builtin.bitcast[" + target + "](v) }"):
-                with self.subTest(cast=cast):
-                    self.reject("fn forge[T](v: T) -> " + target + " { return " + cast + " }" + """
+            for op, cast in (("cast", "v as Target"), ("bitcast", "unsafe { builtin.bitcast[Target](v) }")):
+                with self.subTest(target=target, cast=cast):
+                    self.reject("type Target = " + target + "\nfn forge[T](v: T) -> Target { return " + cast + " }" + """
 fn main() {
     let n: i64 = 7
     let cb: fn() -> i64 = move || n
     let _ = forge(cb)
 }
-""", "E0202")
+""", "E0202", ": " + op + " cannot change a callable environment or its permissions")
 
     def test_scoped_storage_recovery(self):
         for storage in ("let box = Box { cb: cb }", "let item = Item.Job(cb)",
