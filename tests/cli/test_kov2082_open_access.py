@@ -135,6 +135,12 @@ pub fn make_auto() -> Auto { return Auto.default() }
         self.check(prefix + "import std.derive.{derive_default}\n"
                    "fn f() -> Auto { return derive_default[Auto]() }", "E0212", "@open")
 
+        bounds = prefix + "import std.derive.{Default}\n"
+        self.check(bounds + """fn require_default[T: Default]() -> i64 { return 1 }
+fn f() -> i64 { return require_default[Auto]() }""", "E0210", "Default")
+        self.check(bounds + """fn construct[T: Default]() -> T { return T.default() }
+fn f() -> Auto { return construct[Auto]() }""", "E0210", "Default")
+
     def test_closed_and_private_fields(self):
         prefix = "package app\nimport seed.{Color, Fixed, Hidden}\n"
         self.check(prefix + """fn f(c: Color, p: Hidden) -> i64 {
