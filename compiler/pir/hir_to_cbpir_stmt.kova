@@ -27,7 +27,7 @@ import stage1.kova_hir_model.{
     hir_closure_may_escape, hir_scoped_cb_mask, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
-    HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_MUT_FN, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_MAYBE_UNINIT,
     HIR_TY_OPT, HIR_TY_PARAM, HIR_TY_PTR, HIR_TY_PTR_MUT,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
@@ -1574,6 +1574,36 @@ pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
     return false
 }
 
+// An explicit `send mut fn` annotation erases the capture layout.
+// Recover it only along direct, single-definition moves of a local owner.
+// A reassigned slot or opaque parameter has no proven concrete layout.
+fn h2c_exclusive_owner(hir: TypedHir, lid: u32, ty: u32) -> u32 {
+    let row = hir.pool.type_row(ty)
+    if row.kind == HIR_TY_CLOSURE { return row.second }
+    if row.kind != HIR_TY_FNPTR || (row.tag_bits & HIR_FN_KIND_MUT_FN) == 0 ||
+       !hir.pool.is_unique(ty) { return HIR_NONE }
+    let mut owner = lid
+    while hir_i64(owner) < hir.locals.len() {
+        let mut init = HIR_NONE
+        for i in 0..hir.stmts.len() {
+            let st = hir.stmts.index_get(i)
+            if st.kind == HIR_STMT_ASSIGN && hir_i64(st.data1) < hir.exprs.len() {
+                let lhs = hir.exprs.index_get(hir_i64(st.data1))
+                if lhs.kind == HIR_EXPR_LOCAL && lhs.data0 == owner { return HIR_NONE }
+            }
+            if st.kind == HIR_STMT_LET && st.data2 == owner { init = st.data1 }
+        }
+        if hir_i64(init) >= hir.exprs.len() { return HIR_NONE }
+        let src = hir.exprs.index_get(hir_i64(init))
+        if src.kind == HIR_EXPR_CLOSURE { return src.data0 }
+        if src.kind != HIR_EXPR_LOCAL || src.data0 >= owner || (src.flags & HIR_EFLAG_MOVE) == 0 {
+            return HIR_NONE
+        }
+        owner = src.data0
+    }
+    return HIR_NONE
+}
+
 pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                            hir_ty: u32, cb_ty: u32, span: AstSpan,
                            stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
@@ -1591,9 +1621,9 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
     let lval = pb.local_place(lid, lsym, cb_ty, span)
-    let row = ctx.hir.pool.type_row(hir_ty)
-    if row.kind == HIR_TY_CLOSURE && hir_i64(row.second) < ctx.hir.closures.len() {
-        let cl = ctx.hir.closures.index_get(hir_i64(row.second))
+    let cid = h2c_exclusive_owner(ctx.hir, lid, hir_ty)
+    if hir_i64(cid) < ctx.hir.closures.len() {
+        let cl = ctx.hir.closures.index_get(hir_i64(cid))
         if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE {
             // The second word of the callable is the environment address.
             // The owner settles its slots once, never on a repeatable call.
