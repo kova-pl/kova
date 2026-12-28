@@ -13,7 +13,7 @@ import stage1.kova_hir_model.{
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
     HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_MUT_ARG,
-    HIR_EFLAG_SUBSLICE,
+    HIR_EFLAG_SUBSLICE, HIR_EFLAG_COMPARISON, HIR_EFLAG_TRAIT_METHOD, hir_mangle_fn_link,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR,
     HIR_EXPR_FIELD, HIR_EXPR_FLOAT, HIR_EXPR_FN_REF, HIR_EXPR_GHOST, HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX,
@@ -33,7 +33,7 @@ import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_ENUM, HIR_TY_MAYBE_UNINIT, HIR_TY_OPT, HIR_TY_PTR_MUT, HIR_TY_REF,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
-    ExprId, TypeId, hir_i64,
+    ExprId, TypeId, hir_i64, hir_u32, HIR_TY_BOOL, HIR_TY_CHAR,
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
 import stage1.storage.map.{DomainMap}
@@ -336,7 +336,9 @@ impl SymState {
     }
 
     // Call only after recording the safety VC on the pre-trap path.
-    fn abort_unless(mut self, safe: String) {
+    fn abort_unless(mut self, safe: String, ghost: bool) {
+        // Ghost arithmetic still has a safety VC, but cannot trap at runtime.
+        if ghost { return }
         // Avoid duplicating the accumulated abort expression at each operation.
         self.aborted = smt_or(self.aborted, smt_and(self.flow_path(), smt_not(safe)))
     }
@@ -1593,7 +1595,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_add", "safety", "integer addition overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe)
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         return (sym_scalar("(bvadd " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1605,7 +1607,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_sub", "safety", "integer subtraction overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe)
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         return (sym_scalar("(bvsub " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1617,7 +1619,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_mul", "safety", "integer multiplication overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe)
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         return (sym_scalar("(bvmul " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1629,7 +1631,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("div_by_zero", "safety", "division by zero / signed min overflow check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe)
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         let sop = if signed { "bvsdiv" } else { "bvudiv" }
         return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
@@ -1642,7 +1644,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("rem_by_zero", "safety", "remainder by zero check", span, smt_implies(active, safe))
             }
-            st.abort_unless(safe)
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         let sop = if signed { "bvsrem" } else { "bvurem" }
         return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
@@ -1897,7 +1899,7 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
             } else {
                 ctx.add_vc("narrow", "safety", "checked conversion out of range", e.span, smt_implies(conversion_path, fits))
             }
-            st.abort_unless(fits)
+            st.abort_unless(fits, ctx.in_ghost_eval)
         }
         return (payload, ctx)
     }
@@ -3295,11 +3297,34 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
     return (final_val, ctx)
 }
 
+// Only fold the resolved standard scalar implementation. User-defined
+// PartialEq/PartialOrd calls must still be verified through their bodies.
+fn scalar_comparison(hir: TypedHir, e: HirExpr) -> HirExpr {
+    if (e.flags & HIR_EFLAG_COMPARISON) == 0 ||
+       (e.kind != HIR_EXPR_MATCH && e.kind != HIR_EXPR_METHOD_CALL) { return e }
+    let ordered = e.kind == HIR_EXPR_MATCH
+    let call = if ordered { hir.exprs.index_get(hir_i64(e.data0)) } else { e }
+    if call.kind != HIR_EXPR_METHOD_CALL || (call.flags & HIR_EFLAG_TRAIT_METHOD) != 0 ||
+       call.data2 != 2 || hir_i64(call.data0) >= hir.funcs.len() { return e }
+    let target = hir.funcs.index_get(hir_i64(call.data0))
+    if !target.is_imported || target.is_generic || target.is_extern { return e }
+    let lhs = hir.extra_u32.index_get(hir_i64(call.data1))
+    let rhs = hir.extra_u32.index_get(hir_i64(call.data1) + 1)
+    let ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    let kind = hir.pool.type_row(ty).kind
+    if !hir.pool.is_numeric(ty) && kind != HIR_TY_CHAR && (ordered || kind != HIR_TY_BOOL) { return e }
+    let method = if ordered { ".partial_cmp" } else { ".eq" }
+    let link = hir_mangle_fn_link("std.cmp", hir.pool.canonical_type_key(ty) + method, false, true, false)
+    if hir.pool.sym_text(target.link_sym) != link { return e }
+    return HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: e.type_id, span: e.span,
+        data0: if ordered { e.data3 } else { hir_u32(V_TOK_EQEQ) }, data1: lhs, data2: rhs, data3: 0 }
+}
+
 fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, VerifyCtx) {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
         return (sym_void(), ctx)
     }
-    let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
+    let e = scalar_comparison(ctx.hir, ctx.hir.exprs.index_get(hir_i64(expr_id)))
 
     if e.kind == HIR_EXPR_FLOAT {
         return (sym_void(), ctx.fail_unsupported("floating-point expression requires exact FP encoding"))
@@ -3380,7 +3405,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
                 } else {
                     ctx.add_vc("overflow_neg", "safety", "integer negation overflow check", e.span, smt_implies(st.active(), safe))
                 }
-                st.abort_unless(safe)
+                st.abort_unless(safe, ctx.in_ghost_eval)
             }
             return (sym_scalar("(bvneg " + v1.expr + ")", v1.ty, e.type_id), ctx)
         }
