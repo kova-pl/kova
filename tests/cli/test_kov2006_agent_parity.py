@@ -108,7 +108,7 @@ class AgentParity(unittest.TestCase):
             self.assertEqual(live["evidence"]["analyses"]["effects_public"], "CHECKED")
             params = live["ownership"]["params"]
             contract = {key: row[key] for key in ("kind", "ownership", "data_movement", "failure")}
-            contract.update(signature=live["signature"], params=params,
+            contract.update(api_contract=row.get("api_contract"), signature=live["signature"], params=params,
                             effects=live["effects"]["public_guarantees"])
             if name.endswith(".next"):
                 self.assertEqual(row["trait"].split(".")[-1], "Iterator")
@@ -209,14 +209,22 @@ class AgentParity(unittest.TestCase):
                     self.assertEqual((result["result"], result["hidden_allocations"]), (oracle, 0))
                     self.assertEqual((result["extra_lookups"], result["retries"]), (0, 0))
             self.assertEqual(pair["std"]["rejections"], pair["user"]["rejections"])
+            left, right = pair["std"]["contracts"], pair["user"]["contracts"]
             for name in names:
-                std = pair["std"]["contracts"][name]
-                user = pair["user"]["contracts"][name]
+                std, user = left[name], right[name]
                 if task == "iterator":
-                    self.assertEqual(std, user)
+                    # Indexed API annotations can differ even for identical live signatures.
+                    for key in std.keys() - {"api_contract"}:
+                        self.assertEqual(std[key], user[key], (name, key))
                 else:
                     self.compare_parallel(name, std, user)
-            pair["identical_contracts"] = pair["std"]["contracts"] == pair["user"]["contracts"]
+            pair["signature_parity"] = all(left[n]["signature"] == right[n]["signature"] for n in names)
+            pair["discovery_metadata_parity"] = all(
+                left[n]["api_contract"] == right[n]["api_contract"] for n in names)
+            pair["execution_parity"] = all(
+                pair["std"][key] == pair["user"][key]
+                for key in ("first_pass", "retries", "result", "hidden_allocations"))
+            pair["identical_contracts"] = left == right
         parallel = report["parallel"]
         parallel["direct_capture_parity"] = all(
             side["direct_thread_bound_capture"] for side in (parallel["std"], parallel["user"]))
