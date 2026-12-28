@@ -86,6 +86,12 @@ class CallAccess(unittest.TestCase):
                                "fn bad(cond: bool, s: []mut i64, t: []mut i64) "
                                f"{{ take(({base})[0], {owner}) }}", "E0944")
 
+    def test_disjoint_view_conversions(self):
+        prefix = "fn mix(src: []i64, dst: []mut i64) {}\n"
+        self.check(prefix + "struct Two { a: []mut i64, b: []mut i64 }\n"
+                   "fn ok(t: Two) { mix(t.a.as_slice(), t.b) }")
+        self.check(prefix + "fn ok(s: []mut i64) { mix(s[0..2].as_slice(), s[2..4]) }")
+
     def test_view_and_capture_outlive_evaluation(self):
         self.check("struct View { xs: []i64 }\n"
                    "fn take(mut dst: View, src: View) {}\n"
