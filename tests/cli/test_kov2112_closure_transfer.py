@@ -42,6 +42,13 @@ class Worker(unittest.TestCase):
     def test_named_job(self):
         self.trace(source("worker"), ["worker 2"])
 
+    def test_typed_parameter_handoff(self):
+        program = source("worker").replace("fn main()", """fn submit(scope: TaskScope, move job: send mut fn()) {
+    assert(scope.spawn(move job).is_ok())
+}
+fn main()""").replace("assert(scope.spawn(move f).is_ok())", "submit(scope, move f)")
+        self.trace(program, ["worker 2"])
+
     def test_cancel_after_two_calls(self):
         for annotation in ("", ": send mut fn() -> i64"):
             with self.subTest(annotation=annotation):
@@ -94,6 +101,7 @@ class Permissions(unittest.TestCase):
         diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
         self.assertIn(code, {d["code"] for d in diagnostics if d["severity"] == "error"},
                       (program, diagnostics))
+        return diagnostics
 
     def test_parameter_double_spawn(self):
         self.reject("""import std.task.{TaskMgr}
@@ -136,7 +144,9 @@ fn submit(m: TaskMgr) {
 """
         for action in ("transfer(m, move job)", "job = move mut || {}"):
             with self.subTest(action=action):
-                self.reject(head + action + "\n}\nfn main() {}", "E0713")
+                errors = self.reject(head + action + "\n}\nfn main() {}", "E0713")
+                self.assertTrue(any(d["code"] == "E0713" and "environment destructor" in d["message"]
+                                    for d in errors), errors)
 
     def test_original_owner_invalidated(self):
         self.reject(source("worker").replace("assert(scope.join", "f()\n    assert(scope.join"),
