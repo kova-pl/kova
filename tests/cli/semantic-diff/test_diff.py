@@ -40,6 +40,11 @@ class TestCaseIdentity(unittest.TestCase):
 
 
 class TestNumericNormalization(unittest.TestCase):
+    def test_float_nan_and_signed_zero(self):
+        self.assertFalse(compare.float_bits_equal('0', '0x8000000000000000', 64, 'category'))
+        self.assertFalse(compare.float_bits_equal('0x7ff8000000000001', '0x7ff8000000000002', 64))
+        self.assertTrue(compare.float_bits_equal('0x7ff8000000000001', '0x7ff8000000000002', 64, 'category'))
+
     def test_twos_complement_and_bits(self):
         self.assertEqual(compare.normalize_bits('-1', 64), compare.normalize_bits('0xffffffffffffffff', 64))
         self.assertNotEqual(compare.normalize_bits('0', 64), compare.normalize_bits('0x8000000000000000', 64))
@@ -49,6 +54,14 @@ class TestNumericNormalization(unittest.TestCase):
 
 
 class TestProofReachability(unittest.TestCase):
+    def test_requires_and_path_bindings(self):
+        conditions = [{'name': 'd', 'op': 'ne', 'value': '0'},
+                      {'name': 'rhs', 'op': 'eq', 'value': 'entered'}]
+        self.assertEqual(compare.check_reachability({'d': '2', 'rhs': 'entered'}, conditions), 'reached')
+        self.assertEqual(compare.check_reachability({'d': '0', 'rhs': 'entered'}, conditions), 'unreached')
+        self.assertEqual(compare.check_reachability({'d': '2'}, conditions), 'unknown')
+        self.assertEqual(compare.check_reachability({'rhs': 'short_circuit'}, conditions), 'unknown')
+
     def test_unknown_and_unreached(self):
         a = observation()
         for reach in ({}, {'reached': False}, {'reached': None}):

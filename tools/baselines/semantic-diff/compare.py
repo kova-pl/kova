@@ -88,3 +88,43 @@ def compare_case(case: dict, observations: list[Observation]) -> dict:
 
 def build_gap_table(rows: list[dict]) -> list[dict]:
     return [row for row in rows if row['classification'] in {'BACKEND_GAP', 'INVALID_EVIDENCE'}]
+
+
+def check_reachability(bindings: dict, conditions: list[dict]) -> str:
+    """Check explicitly supplied simple path predicates; unknown is never reached."""
+    for condition in conditions:
+        name, op = condition.get('name'), condition.get('op')
+        if name not in bindings or op not in {'eq', 'ne', 'lt', 'le', 'gt', 'ge'} or 'value' not in condition:
+            return 'unknown'
+        left, right = bindings[name], condition['value']
+        try:
+            if op in {'lt', 'le', 'gt', 'ge'}:
+                left, right = int(left), int(right)
+            tests = {'eq': lambda: left == right, 'ne': lambda: left != right,
+                     'lt': lambda: left < right, 'le': lambda: left <= right,
+                     'gt': lambda: left > right, 'ge': lambda: left >= right}
+            if not tests[op]():
+                return 'unreached'
+        except (ValueError, TypeError):
+            return 'unknown'
+    return 'reached' if conditions else 'unknown'
+
+
+def float_bits_equal(left: str, right: str, width: int, mode: str = 'exact') -> bool:
+    """Compare float bit patterns exactly or by IEEE-754 category."""
+    if width not in (32, 64) or mode not in ('exact', 'category'):
+        raise ValueError('unsupported floating point comparison')
+    a, b = int(normalize_bits(left, width), 16), int(normalize_bits(right, width), 16)
+    if mode == 'exact':
+        return a == b
+    expbits, fractionbits = (8, 23) if width == 32 else (11, 52)
+    def category(bits):
+        sign = bits >> (width - 1)
+        exponent = (bits >> fractionbits) & ((1 << expbits) - 1)
+        fraction = bits & ((1 << fractionbits) - 1)
+        if exponent == (1 << expbits) - 1:
+            return 'nan' if fraction else ('-inf' if sign else '+inf')
+        if exponent == 0 and fraction == 0:
+            return '-zero' if sign else '+zero'
+        return 'finite'
+    return category(a) == category(b)
