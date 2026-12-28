@@ -1564,7 +1564,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         pb = rc.1
     } else if e.kind == HIR_EXPR_INDIRECT_CALL {
         let rc = h2c_lower_expr(mut ctx, pb, e.data0)?
-        let callee_val = rc.0
+        let mut callee_val = rc.0
         pb = rc.1
         if h2c_is_unreachable_inst(ctx, pb, callee_val) {
             out_id = callee_val
@@ -1575,6 +1575,30 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let alen = hir_i64(e.data2)
             let arg_vals = DomainVec[u32].with_capacity(alen + 1)
             defer arg_vals.drop()
+            let mut stage = alen > 0 && h2c_once_type(ctx.hir, callee_hir_ty)
+            for i in 0..(alen - 1) {
+                if i >= hir_i64(callee_row.extra_len) { break }
+                let ty = ctx.hir.pool.extra_at(callee_row.extra_start + h2c_u32(i))
+                if h2c_once_type(ctx.hir, ty) {
+                    stage = true
+                    break
+                }
+            }
+            let wrap = if stage { pb.reserve_block(0) } else { CBPIR_NONE }
+            let stmts = DomainVec[u32].with_capacity(if stage { alen * 4 } else { 0 })
+            defer stmts.drop()
+            let cleanups = DomainVec[u32].with_capacity(if stage { alen } else { 0 })
+            defer cleanups.drop()
+            let flags = DomainVec[u32].with_capacity(if stage { alen } else { 0 })
+            defer flags.drop()
+            if stage {
+                // Evaluate the callee before its arguments, including a consumed once receiver.
+                let tmp = h2c_stage_operand(mut ctx, pb, expr_id, wrap, 0, -1,
+                    h2c_once_type(ctx.hir, callee_hir_ty), callee_val, h2c_map_ty(ctx, callee_hir_ty),
+                    callee_hir_ty, e.span, stmts, cleanups, flags)?
+                callee_val = tmp.0
+                pb = tmp.1
+            }
             let mut unreach_hit = CBPIR_NONE
             let mut ai: i64 = 0
             while ai < alen {
@@ -1588,15 +1612,25 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     break
                 }
                 let param = ctx.hir.pool.type_row(arg_exp_hir)
+                let mut aval = ra.0
                 if param.kind == HIR_TY_REF && param.tag_bits == HIR_REF_SCOPED_MUT {
                     let ptr_ty = h2c_map_ty(ctx, arg_exp_hir)
-                    arg_vals.push(pb.emit_val(CBPIR_OP_ADDR_LOCAL, CBPIR_IF_AUX_A, ptr_ty, ra.0, 1, 0, e.span))
-                } else {
-                    arg_vals.push(ra.0)
+                    aval = pb.emit_val(CBPIR_OP_ADDR_LOCAL, CBPIR_IF_AUX_A, ptr_ty, ra.0, 1, 0, e.span)
                 }
+                if stage {
+                    let ty = pb.insts.index_get(h2c_i64(aval)).type_id
+                    let protect = ai + 1 < alen && h2c_once_type(ctx.hir, arg_exp_hir)
+                    let tmp = h2c_stage_operand(mut ctx, pb, expr_id, wrap, ai + 1, ai, protect, aval, ty,
+                        arg_exp_hir, e.span, stmts, cleanups, flags)?
+                    aval = tmp.0
+                    pb = tmp.1
+                }
+                arg_vals.push(aval)
                 ai += 1
             }
-            if unreach_hit != CBPIR_NONE {
+            if stage && unreach_hit != CBPIR_NONE {
+                out_id = unreach_hit
+            } else if unreach_hit != CBPIR_NONE {
                 let prefix = DomainVec[u32].with_capacity(arg_vals.len() + 1)
                 defer prefix.drop()
                 prefix.push(callee_val)
@@ -1609,6 +1643,11 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 out_id = ru.0
                 pb = ru.1
             } else {
+                for flag in flags {
+                    let clear = h2c_emit_set_bool_sym(mut ctx, pb, flag, false, e.span)?
+                    stmts.push(clear.0)
+                    pb = clear.1
+                }
                 let estart = h2c_u32(ctx.pool.extra_u32.len())
                 ai = 0
                 while ai < arg_vals.len() {
@@ -1620,6 +1659,12 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 let ifl: u16 = if is_sync { CBPIR_IF_DYN_SYNC } else { 0 }
                 out_id = pb.emit_val(CBPIR_OP_INVOKE, ifl, cb_ty, estart, h2c_u32(arg_vals.len()), callee_val, e.span)
             }
+        if stage {
+                let wrapped = h2c_finish_staging(mut ctx, pb, wrap, stmts, cleanups, out_id, cb_ty, e.span)?
+                out_id = wrapped.0
+                pb = wrapped.1
+            }
+
         }
     } else if e.kind == HIR_EXPR_SUSPEND {
         pb.may_suspend = true

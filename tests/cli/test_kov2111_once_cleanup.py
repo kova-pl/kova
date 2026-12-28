@@ -148,6 +148,22 @@ class Cleanup(unittest.TestCase):
         self.assertEqual(Counter(lines), executions + drops + Counter(extra))
         return lines
 
+    def test_indirect_abort(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                self.trace(PROBE + """
+enum Failure { Stop }
+fn fail() -> Result[i64, Failure] { return Err(Failure.Stop) }
+fn abort() -> Result[i64, Failure] {
+    let dispatch = |move cb: once fn(), n: i64| { cb() }
+    let p = Probe { id: 20 }
+    let job: once fn() = move || { entered(p.id); p.drop() }
+    dispatch(move job, fail()?)
+    return Ok(0)
+}
+fn main() { assert(abort().is_err()) }
+""", flags, (), (20,))
+
     def test_ownership(self):
         for flags in BACKENDS:
             with self.subTest(flags=flags):
