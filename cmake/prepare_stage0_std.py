@@ -394,6 +394,22 @@ def apply_seed_key_adapters(destination):
         rewrite_seed_key_adapters(destination / name)
 
 
+def rewrite_seed_0_5_0_probe_equality(destination):
+    # The 0.5.0 seed type-checks PartialEq.eq but emits a pointer-valued
+    # $unresolved_call for primitive keys in both generic probe methods.
+    # Use the equality operator (also the body of their PartialEq impls)
+    # inside the existing short circuit so hash misses never compare keys.
+    for name, call, comparison in (
+        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key"),
+        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key"),
+    ):
+        path = destination / name
+        source = path.read_text(encoding="utf-8")
+        if source.count(call) != 1:
+            raise ValueError(f"expected one probe equality call in {name}")
+        path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
+
+
 def stage_seed_distribution(source, destination):
     for name in ("compiler", "runtime"):
         shutil.copytree(source / name, destination / name)
@@ -447,8 +463,9 @@ def main():
                 )
             else:
                 shutil.copy2(path, destination)
-    if args.seed_0_5_0 or args.seed_key_adapters:
+    if args.seed_0_5_0:
         stage_seed_distribution(args.source, args.destination)
+        rewrite_seed_0_5_0_probe_equality(args.destination)
         return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map

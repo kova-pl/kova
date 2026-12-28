@@ -14,7 +14,7 @@ SCRIPT = ROOT / "cmake/prepare_stage0_std.py"
 
 
 class BootstrapSourceModesTest(unittest.TestCase):
-    def assert_seed_0_5_0_staging(self, staged):
+    def assert_seed_0_5_0_staging(self, staged, *, operator_equality):
         workspace = Path("std/sys/workspace/workspace.kova")
         source = (staged / workspace).read_text(encoding="utf-8")
         self.assertIn("return BuildManifest { lint: None,", source)
@@ -34,6 +34,15 @@ class BootstrapSourceModesTest(unittest.TestCase):
         self.assertNotIn("impl[T: StableHashKey] Eq for StableKey[T]", keys)
         self.assertNotIn("impl[A: Eq, B: Eq] Eq for PairKey[A, B]", keys)
         self.assertNotIn("@no_suspend scoped fn(i64, i64, i64)", map_source)
+        for name, guard, call, comparison in (
+            ("compiler/storage/map.kova", "entry.hash == hash && ",
+             "key.eq(entry.key)", "key == entry.key"),
+            ("std/collections/map.kova", "unsafe { (*slot_ptr).hash } == hash && unsafe { ",
+             "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key"),
+        ):
+            source = (staged / name).read_text(encoding="utf-8")
+            self.assertIn(guard + (comparison if operator_equality else call), source)
+            self.assertNotIn(call if operator_equality else comparison, source)
         for name in ("std/collections/map.kova", "std/collections/index_map.kova",
                      "compiler/storage/map.kova", "compiler/llvm_ir_analysis_types.kova"):
             source = (staged / name).read_text(encoding="utf-8")
@@ -47,14 +56,14 @@ class BootstrapSourceModesTest(unittest.TestCase):
             staged = Path(tmp) / "stage0-sources-0.5.0"
             subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
                             "mem.kova", "--seed-0-5-0"], check=True)
-            self.assert_seed_0_5_0_staging(staged)
+            self.assert_seed_0_5_0_staging(staged, operator_equality=True)
 
     def test_seed_key_adapters(self):
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp) / "stage0-key-adapters"
             subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
                             "mem.kova", "--seed-key-adapters"], check=True)
-            self.assert_seed_0_5_0_staging(staged)
+            self.assert_seed_0_5_0_staging(staged, operator_equality=False)
 
     def test_staging_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
