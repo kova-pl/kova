@@ -1004,7 +1004,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         }
         let (pat_id, mut st2) = check_let_pattern(arena, hir, ctx, st_pre_pat, sn.data0, bind_ty, has_else)
         let pat_row = hir.pats.index_get(hir_i64(pat_id))
-        let irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        let irref = hir_pat_check_irrefutable_with_config(hir, pat_id, bind_ty, pat_coverage_for_package(st2.template_pkg))
         if !has_else {
             if !irref.is_irrefutable {
                 let wmsg = if irref.budget_exhausted {
@@ -1288,7 +1288,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         cur_st.scope_depth += 1
         let (pat_id, st3) = check_let_pattern(arena, hir, ctx, cur_st, pat_ast, bind_ty, false)
         let for_pat_row = hir.pats.index_get(hir_i64(pat_id))
-        let for_irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        let for_irref = hir_pat_check_irrefutable_with_config(hir, pat_id, bind_ty, pat_coverage_for_package(st3.template_pkg))
         if !for_irref.is_irrefutable {
             hir.diags.error("E0844", for_pat_row.span,
                 "refutable pattern in `for` loop binding: pattern is not irrefutable; missing witness: " + for_irref.missing_witness)
@@ -3492,7 +3492,9 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
         let pm = hir.params.index_get(hir_i64(f.param_start) + i)
         st.bind_local(hir.pool.sym_text(pm.name_sym), pm.local_id)
     }
+    let first_expr = hir.exprs.len()
     let (root, _, done) = check_block(parser.arena, Some(template.tokens), hir, ctx, st, block, f.ret_type)
+    hir_check_match_range(hir, first_expr, Some(template.pkg))
     body.local_len = hir_u32(hir.locals.len()) - body.local_start
     body.has_defer = done.has_defer
     body.has_errdefer = done.has_errdefer
@@ -4112,12 +4114,8 @@ fn fdc_validate_ast(fdc: FieldDefaultCheckCtx, arena: AstArena, nid: u32, expect
                 return fdc_validate_enum_struct_payload(fdc, arena, n, edef, arena.str_at(tgt.data1), expected, depth)
             }
         }
-        let mut sname = ""
-        if tgt.kind == AST_EXPR_IDENT { sname = arena.str_at(tgt.data0) }
-        else if tgt.kind == AST_EXPR_INDEX && arena.node(tgt.data0).kind == AST_EXPR_IDENT {
-            sname = arena.str_at(arena.node(tgt.data0).data0)
-        }
-        let sdef = fdc_resolve_type_def(hir, ctx, arena.file_id, sname)
+        let (sname, target_ty) = hir_literal_target(arena, hir, ctx, n.data0)
+        let sdef = hir.pool.type_row(target_ty).def_id
         if sdef == HIR_NONE || hir_i64(sdef) >= hir.types.len() {
             hir.diags.error("E0202", n.span, "unknown struct `" + sname + "` in field default")
             return false
@@ -4125,6 +4123,10 @@ fn fdc_validate_ast(fdc: FieldDefaultCheckCtx, arena: AstArena, nid: u32, expect
         let std = hir.types.index_get(hir_i64(sdef))
         if std.kind != HIR_TY_STRUCT {
             hir.diags.error("E0202", n.span, "`" + sname + "` is not a struct in field default")
+            return false
+        }
+        if hir_foreign_open_type(hir, std, None) {
+            hir.diags.error("E0212", n.span, hir_open_struct_message(hir, std))
             return false
         }
         if concrete && hir_base_type_def_id(hir, expected) != sdef {

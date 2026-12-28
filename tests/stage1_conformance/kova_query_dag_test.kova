@@ -36,6 +36,9 @@ import std.testing.{TestDomain}
 import std.text.{contains}
 import std.fmt.{fmt_i64, fmt_u64}
 
+// Bind the generated test runner to the runtime ABI in this package.
+extern "C" fn keel_argc() -> i64
+extern "C" fn keel_argv(idx: i64) -> String
 extern "C" fn keel_eprintln(s: String)
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_write_file(path: String, content: String) -> i64
@@ -1293,6 +1296,9 @@ fn test_no_worker_arenas_serial_fallback_and_repeated_parallel_runs() {
 fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
     let mut exp = PkgExports.new("def.unit")
     exp.fields.push(ExportedField {
+        literal_kind: "str",
+        expr_default: None,
+        cbpir_flags: 0,
         literal_default: lit_default,
         name: "label",
         type_key: "String",
@@ -1300,6 +1306,11 @@ fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
         align: 8,
     })
     exp.types.push(ExportedType {
+        origin_file: "",
+        origin_line: 0,
+        origin_col: 0,
+        checked_head_start: 0,
+        checked_head_len: 0,
         pkg_name: "def.unit",
         name: "Cfg",
         kind: HIR_TY_STRUCT,
@@ -1314,6 +1325,36 @@ fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
     })
     exp.exports_digest = exp.compute_digest()
     return exp
+}
+
+@test("Field default kinds participate in the digest and survive sidecar hydration")
+fn test_default_kind_round_trip() {
+    let mut exp = make_single_field_exports(Some("{}"))
+    defer exp.destroy()
+    let string_digest = exp.exports_digest
+    let cgus = DomainVec[CguObjectHandle].new()
+    defer cgus.destroy()
+    for kind in ["str", "struct"] {
+        let mut fields = exp.fields
+        let mut field = fields.index_get(0)
+        field.literal_kind = kind
+        fields.index_set(0, field)
+        exp.exports_digest = exp.compute_digest()
+        if kind == "struct" { assert(exp.exports_digest != string_digest) }
+        let blob = encode_pkg_exports_sidecar(exp, 1, 2, 3, cgus) catch {
+            assert_msg(false, "failed to encode default kind")
+            return
+        }
+        defer blob.drop()
+        let hydrated = decode_pkg_exports_sidecar(blob) catch {
+            assert_msg(false, "failed to hydrate default kind")
+            return
+        }
+        defer hydrated.destroy()
+        let restored = hydrated.exports.fields.index_get(0)
+        assert_eq(restored.literal_kind, kind)
+        assert_eq(restored.literal_default ?? "", "{}")
+    }
 }
 
 @test("13. Exported field literal_default digest sensitivity, None vs empty string, and stale sidecar rejection")
@@ -1345,6 +1386,9 @@ fn test_exported_field_literal_default_digest_and_stale_sidecar() {
     let d_before = exp_removed.compute_digest()
     let mut removed_fields = exp_removed.fields
     removed_fields.index_set(0, ExportedField {
+        literal_kind: "",
+        expr_default: None,
+        cbpir_flags: 0,
         literal_default: None,
         name: "label",
         type_key: "String",

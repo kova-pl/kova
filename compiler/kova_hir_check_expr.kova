@@ -288,7 +288,7 @@ fn hir_validate_default_literal_compat(hir: TypedHir, ctx: HirResolveContext, ty
     return true
 }
 
-fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
+fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState, owner: HirTypeDef,
                                        ty: TypeId, raw: String, default_kind: String, span: AstSpan, depth: i64) -> (ExprId, FnCheckState) {
     if default_kind != "struct" &&
        (ty == HIR_TID_STRING || ty == HIR_TID_BOOL || hir.pool.is_int(ty) || hir.pool.is_float(ty) ||
@@ -298,7 +298,7 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
         }
         return (meta_literal(hir, ty, raw, span), st)
     }
-    if raw == "{}" {
+    if default_kind == "struct" {
         if depth >= 16 {
             hir.diags.error("E0202", span, "cyclic struct field default")
             return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
@@ -307,6 +307,10 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
         if nested_def != HIR_NONE && hir_i64(nested_def) < hir.types.len() {
             let ntd = hir.types.index_get(hir_i64(nested_def))
             if ntd.kind == HIR_TY_STRUCT {
+                if hir_foreign_open_type(hir, ntd, Some(hir.pool.sym_text(owner.pkg_sym))) {
+                    hir.diags.error("E0212", span, hir_open_struct_message(hir, ntd))
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
+                }
                 let ntargs = DomainVec[u32].with_capacity(4)
                 defer ntargs.destroy()
                 let nrow = hir.pool.type_row(ty)
@@ -330,7 +334,7 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
                             nfe = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, span, 0, 0, 0, 0)
                         } else if let Some(nraw) = hir.attributes.get(nkey + "=default") {
                             let nkind = hir.attributes.get(nkey + "=default_kind") ?? ""
-                            let (ne, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, nfty, nraw, nkind, span, depth + 1)
+                            let (ne, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, ntd, nfty, nraw, nkind, span, depth + 1)
                             cur_st = next_st
                             nfe = ne
                         } else if let Some(nraw) = hir.attributes.get(nkey + "=expr") {
@@ -353,10 +357,12 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
             }
         }
     }
-    if default_kind != "" {
-        let _ = hir_validate_default_literal_compat(hir, ctx, ty, raw, default_kind, span)
+    if default_kind == "struct" {
+        hir.diags.error("E0202", span, "struct field default type mismatch")
+    } else if hir_validate_default_literal_compat(hir, ctx, ty, raw, default_kind, span) {
+        return (HIR_NONE, st)
     }
-    return (HIR_NONE, st)
+    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
 }
 
 fn meta_descriptor_prefix(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
@@ -922,6 +928,20 @@ fn meta_descriptor(arena: AstArena, st: FnCheckState, arg: u32) -> Option[MetaBi
     return None
 }
 
+fn meta_struct_target(hir: TypedHir, st: FnCheckState, td: HirTypeDef, tid: TypeId, span: AstSpan) -> bool {
+    let derived = (hir.attributes.get("#derive_target." + hir_fmt_u32(st.fn_def_id)) ?? "") == hir_fmt_u32(tid)
+    if hir_foreign_open_type(hir, td, st.template_pkg) && !(derived && !td.is_imported) {
+        hir.diags.error("E0212", span, hir_open_struct_message(hir, td))
+        return false
+    }
+    if hir_requires_checked_construction(hir, td, tid) {
+        hir.diags.error("E0202", span, "structural meta construction of `" + hir.pool.sym_text(td.name_sym) +
+            "` requires its checked constructor")
+        return false
+    }
+    return true
+}
+
 fn meta_error(hir: TypedHir, st: FnCheckState, span: AstSpan, msg: String) -> (ExprId, FnCheckState) {
     hir.diags.error("E0202", span, msg)
     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
@@ -973,7 +993,10 @@ fn check_meta_construct(arena: AstArena, stream: Option[SyntaxTokenStream], hir:
     let name = meta_param(arena, closure, 0)
     let body = arena.extra_at(closure.data0 + 3)
     let td = hir.types.index_get(hir_i64(row.def_id))
-    if hir_requires_checked_construction(hir, td, owner) {
+    if !variant && !meta_struct_target(hir, st, td, owner, node.span) {
+        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+    }
+    if variant && hir_requires_checked_construction(hir, td, owner) {
         return meta_error(hir, st, node.span, "structural meta construction of `" + hir.pool.sym_text(td.name_sym) +
             "` requires its checked constructor")
     }
@@ -2077,37 +2100,25 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
             }
         }
-        let mut sname = ""
-        let mut targs_node_id: u32 = AST_NONE
-        if target_node.kind == AST_EXPR_IDENT {
-            sname = arena.str_at(target_node.data0)
-        } else if target_node.kind == AST_EXPR_INDEX {
-            targs_node_id = node.data0
-            let base = arena.node(target_node.data0)
-            if base.kind == AST_EXPR_IDENT { sname = arena.str_at(base.data0) }
-        }
-        let mut stid: TypeId = HIR_TID_ERROR
-        let mut def_id: DefId = HIR_NONE
-        let lookup_sname = ctx.resolve_import_alias(arena.file_id, sname)
-        let struct_def = if let Some(did) = ctx.type_by_name.get(lookup_sname) {
-            Some(did)
-        } else if let Some(did2) = ctx.type_by_name.get(sname) {
-            Some(did2)
-        } else {
-            ctx.type_by_name.get(hir_last_dot_segment(lookup_sname))
-        }
-        if let Some(did) = struct_def {
-            def_id = did
-            let s_td = hir.types.index_get(hir_i64(did))
-            stid = s_td.type_id
-        } else if !str_eq(sname, "") {
+        let (sname, target_ty) = hir_literal_target(arena, hir, ctx, node.data0)
+        let mut stid = if target_node.kind == AST_EXPR_INDEX && target_ty != HIR_TID_ERROR {
+            hir_resolve_expr_type_arg(arena, stream_opt, hir, ctx, st, node.data0)
+        } else { target_ty }
+        let target_row = hir.pool.type_row(stid)
+        let def_id = target_row.def_id
+        if def_id == HIR_NONE || target_row.kind != HIR_TY_STRUCT {
             hir.diags.error("E0201", node.span, "unknown struct `" + sname + "`")
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+        }
+        let literal_td = hir.types.index_get(hir_i64(def_id))
+        if hir_foreign_open_type(hir, literal_td, st.template_pkg) {
+            hir.diags.error("E0212", node.span, hir_open_struct_message(hir, literal_td))
         }
         let st_targs = DomainVec[u32].with_capacity(4)
         defer st_targs.destroy()
-        if targs_node_id != AST_NONE && stid != HIR_TID_ERROR {
-            hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, targs_node_id, st_targs)
-            stid = hir_checked_generic_inst(hir, stid, st_targs, node.span)
+        // Alias parameters can be nested, reordered or omitted by the target.
+        for ti in 0..hir_i64(target_row.extra_len) {
+            st_targs.push(hir.pool.extra_at(target_row.extra_start + hir_u32(ti)))
         }
         if st_targs.len() == 0 && def_id != HIR_NONE && expected != HIR_NONE && !hir_type_has_unknown(hir, expected) {
             let exp_row = hir.pool.type_row(expected)
@@ -2387,7 +2398,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     values.index_set(j, err_e)
                 } else if let Some(raw) = hir.attributes.get(key + "=default") {
                     let dkind = hir.attributes.get(key + "=default_kind") ?? ""
-                    let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, ty, raw, dkind, node.span, 0)
+                    let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, td, ty, raw, dkind, node.span, 0)
                     cur_st = next_st
                     if synth != HIR_NONE {
                         let mut values = field_vals
@@ -2805,18 +2816,28 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         if op == "serialize_shape" || op == "deserialize_shape" {
             let def = hir_base_type_def_id(hir, tid)
-            if def != HIR_NONE && expected != HIR_NONE {
-                let td = hir.types.index_get(hir_i64(def))
-                let (json, count) = hir_wire_shape(hir, td, op == "deserialize_shape")
-                let vals = DomainVec[u32].new()
-                defer vals.destroy()
-                vals.push(meta_literal(hir, HIR_TID_STRING, if op == "deserialize_shape" { "deserialize" } else { "serialize" }, node.span))
-                vals.push(meta_literal(hir, HIR_TID_STRING, hir_meta_name(hir, tid), node.span))
-                vals.push(meta_literal(hir, HIR_TID_STRING, hir_wire_kind(hir, td), node.span))
-                vals.push(meta_literal(hir, HIR_TID_I64, i64_text(count), node.span))
-                vals.push(meta_literal(hir, HIR_TID_STRING, json, node.span))
-                return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, expected, node.span, hir_base_type_def_id(hir, expected), hir.push_extra_vec(vals), 5, 0), st)
+            let target = if expected != HIR_NONE { hir_base_type_def_id(hir, expected) } else { HIR_NONE }
+            if target == HIR_NONE || def == HIR_NONE {
+                return meta_error(hir, st, node.span, "expected std.meta.WireShape result and nominal input")
             }
+            let wire = hir.types.index_get(hir_i64(target))
+            if wire.kind != HIR_TY_STRUCT || wire.type_id != expected || hir.pool.sym_text(wire.pkg_sym) != "std.meta" ||
+               hir.pool.sym_text(wire.name_sym) != "WireShape" || !hir.attributes.contains("#verified.std.meta") {
+                return meta_error(hir, st, node.span, "expected std.meta.WireShape result")
+            }
+            if !meta_struct_target(hir, st, wire, expected, node.span) {
+                return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+            }
+            let td = hir.types.index_get(hir_i64(def))
+            let (json, count) = hir_wire_shape(hir, td, op == "deserialize_shape")
+            let vals = DomainVec[u32].new()
+            defer vals.destroy()
+            vals.push(meta_literal(hir, HIR_TID_STRING, if op == "deserialize_shape" { "deserialize" } else { "serialize" }, node.span))
+            vals.push(meta_literal(hir, HIR_TID_STRING, hir_meta_name(hir, tid), node.span))
+            vals.push(meta_literal(hir, HIR_TID_STRING, hir_wire_kind(hir, td), node.span))
+            vals.push(meta_literal(hir, HIR_TID_I64, i64_text(count), node.span))
+            vals.push(meta_literal(hir, HIR_TID_STRING, json, node.span))
+            return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, expected, node.span, target, hir.push_extra_vec(vals), 5, 0), st)
         }
         if op == "config_kind" || op == "config_root_decoder" || op == "config_has_codec" || op == "config_can_encode" || op == "config_env_conflicts" {
             let mut value: i64 = 0
@@ -2859,10 +2880,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let def = hir_base_type_def_id(hir, tid)
             if def != HIR_NONE && hir.types.index_get(hir_i64(def)).kind == HIR_TY_STRUCT {
                 let td = hir.types.index_get(hir_i64(def))
-                if hir_requires_checked_construction(hir, td, tid) {
-                    return meta_error(hir, st, node.span, "meta.builder cannot construct `" +
-                        hir.pool.sym_text(td.name_sym) + "`; use its checked constructor")
-                }
+                // Retain descriptors after reporting a denied builder to avoid cascading errors.
+                let _ = meta_struct_target(hir, st, td, tid, node.span)
                 let count = td.field_len
                 let fields = DomainVec[u32].new()
                 defer fields.destroy()
@@ -2886,7 +2905,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                             init = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
                         } else if let Some(raw) = hir.attributes.get(key + "=default") {
                             let dkind = hir.attributes.get(key + "=default_kind") ?? ""
-                            let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, fty, raw, dkind, node.span, 0)
+                            let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, td, fty, raw, dkind, node.span, 0)
                             cur_st = next_st
                             if synth != HIR_NONE { init = synth }
                         } else if let Some(raw) = hir.attributes.get(key + "=expr") {
@@ -3106,6 +3125,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         match_merged_builders.destroy()
         let as_ = hir.push_extra_vec(arm_triples)
         let eid = hir.alloc_expr(HIR_EXPR_MATCH, HIR_EFLAG_NONE, res_ty, node.span, subj, as_, hir_u32(a_len), node.data3)
+        if let Some(owner) = st.template_pkg {
+            let _ = hir.attributes.insert("#match_owner." + hir_fmt_u32(eid), owner)
+        }
         return (eid, cur_st)
     }
 

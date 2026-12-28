@@ -1422,13 +1422,13 @@ fn hdrv_companion(hir: TypedHir, ctx: HirResolveContext, tr: String, method: Str
 
 // Imported traits expose signatures without syntax bodies. Forward the
 // receiver and arguments in declaration order, including static constructors.
-fn hdrv_forward(hir: TypedHir, target: String, method: String, callee: String,
+fn hdrv_forward(hir: TypedHir, target: String, method: String, callee: String, publish: bool,
                 start: u32, count: u32, ret: TypeId, has_self: bool, out: i64) {
     let args = buf_new()
     let types = DomainVec[u32].with_capacity(1)
     defer types.destroy()
     types.push(hir.pool.intern_type_param("Self", HIR_NONE))
-    buf_push_str(out, "    pub fn " + method + "(")
+    buf_push_str(out, (if publish { "    pub fn " } else { "    fn " }) + method + "(")
     for i in 0..hir_i64(count) {
         let p = hir.params.index_get(hir_i64(start) + i)
         let receiver = has_self && i == 0
@@ -2101,6 +2101,9 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
             return
         }
     }
+    // A generated structural default is package-local for open records.
+    // Explicit public factory methods retain their declared visibility.
+    let publish = !(std_recipe && name == "Default" && td.kind == HIR_TY_STRUCT && (td.sema_flags & HIR_TSEMA_OPEN) != 0)
     let (bounds, target) = hdrv_impl_types(arena, params, td_name, name)
     let body = buf_new()
     let forwarded = DomainMap[String, bool].with_capacity(4)
@@ -2113,7 +2116,7 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
             if hdrv_has_method(hir, td.type_id, method) { continue }
             let callee = hdrv_companion(hir, ctx, name, method, tr.method_len == 1, std_recipe)
             if callee == "" { continue }
-            hdrv_forward(hir, target, method, callee, tm.param_start, tm.param_len, tm.ret_type, tm.has_self, body)
+            hdrv_forward(hir, target, method, callee, publish, tm.param_start, tm.param_len, tm.ret_type, tm.has_self, body)
             let _ = forwarded.insert(method, true)
         }
     } else if hdrv_std_trait(name) {
@@ -2126,7 +2129,7 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         let key = ctx.resolve_import_alias(HIR_SYNTHETIC_FILE_ID, callee)
         let Some(id) = ctx.func_by_name.get(key) else { return }
         let f = hir.funcs.index_get(hir_i64(id))
-        hdrv_forward(hir, target, method, callee, f.param_start, f.param_len, f.ret_type, f.param_len > 0, body)
+        hdrv_forward(hir, target, method, callee, publish, f.param_start, f.param_len, f.ret_type, f.param_len > 0, body)
     }
     if trait_id != HIR_NONE && !hir.traits.index_get(hir_i64(trait_id)).is_imported {
         hdrv_emit_defaults(asts, hir, td, name, target, forwarded, body)
