@@ -53,6 +53,16 @@ class Permissions(unittest.TestCase):
     let p = m.try_spawn_permit[i64]() catch { return }
     """ + op + "\n}", code)
 
+    def test_relay_requires_owned_capture(self):
+        self.reject("""fn relay(m: TaskMgr, move job: send @no_suspend once fn() -> void) {
+    let p = m.try_spawn_permit[i64]() catch { return }
+    p.spawn_with_permit(move job)
+}
+fn submit(m: TaskMgr) {
+    let local: i64 = 7
+    relay(m, || { println(local) })
+}""", "E0713", "local")
+
     def test_forwarding_target(self):
         self.reject("""struct Relay { address: i64 }
 impl Relay {
