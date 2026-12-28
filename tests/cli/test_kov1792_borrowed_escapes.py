@@ -478,7 +478,7 @@ fn id_move_mut(move mut v: Vec[i64]) -> Vec[i64] { v.push(1); return v }
 fn bad() -> i64 {
     let mut v = Vec[i64].new()
     v.push(10)
-    let mut f = || -> Vec[i64] { return id_move_mut(move v) }
+    let mut f = move || -> Vec[i64] { return id_move_mut(move v) }
     let a = f()
     let b = f()
     return a.len() + b.len()
@@ -500,7 +500,7 @@ fn id_move_mut(move mut v: Vec[i64]) -> Vec[i64] { v.push(1); return v }
 fn main() -> i64 {
     let mut v = Vec[i64].new()
     v.push(10)
-    let f = || -> Vec[i64] { return id_move_mut(move v) }
+    let f = move || -> Vec[i64] { return id_move_mut(move v) }
     let out = f()
     assert(out.len() == 2)
     return 0

@@ -1,9 +1,7 @@
-// verify_cmd: build/kova check compiler/kova_s1.kova && build/kova test tests/mut_aggregate_param_test.kova && KOVA_BIN="$PWD/build/kova" uv run --no-project --with pytest python -B -m pytest -q tests/cli/test_c4_scoped_mut_fn.py -k implicit_aggregate && git diff --check
 //! HIR Call, Method, Builtin, and Generic Resolution Checking.
 //! Split from `kova_hir_check_expr.kova` to keep compiler modules under 1,500 LOC.
 //! Pass 3 expression, call, method-call, and generic/`$poly` witness checking
 //! for `kova_hir`. Imports `kova_hir_check_closures` (no cycle back to `kova_hir_check`).
-// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import stage1.abi_flags.{CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG}
@@ -1715,7 +1713,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 prim_ret = hir.pool.intern_slice(rrow.first, false)
                 prim_is_borrow_loan = true
             } else if str_eq(mname, "as_mut_slice") && a_len == 0 {
-                if !receiver_expr_is_mutable(hir, recv_e) {
+                if !receiver_expr_is_mutable(hir, cur_st, recv_e) {
                     hir.diags.error("E0203", node.span,
                         "method `as_mut_slice` requires a mutable receiver; help: add 'mut' to binding")
                 }
@@ -1950,16 +1948,21 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                st.unsafe_ffi_level != st.closure_level {
                 hir.diags.error("E0224", node.span, "calling a foreign function pointer requires unsafe")
             }
+            // Capture if invoking outer closure inside inner closure
+            if entry.closure_level < st.closure_level {
+                st.record_capture(hir, entry)
+            }
+
             let is_exclusive_mut = (lrow.tag_bits & HIR_FN_KIND_MUT_FN) != 0
             if loc.closure_id != HIR_NONE {
                 let ci = hir.closures.index_get(hir_i64(loc.closure_id))
                 if ci.invoke_mode == HIR_INVOKE_EXCLUSIVE {
-                    if !loc.is_mut {
+                    if !loc.is_mut && !owned_mut_slot(st, entry.local_id) {
                         hir.diags.error("E0203", node.span,
                             "invoking exclusive `mut` closure `" + direct_name + "` requires a `mut` binding; help: add 'mut' to binding")
                     }
                 }
-            } else if is_exclusive_mut && !loc.is_mut {
+            } else if is_exclusive_mut && !loc.is_mut && !owned_mut_slot(st, entry.local_id) {
                 hir.diags.error("E0203", node.span,
                     "invoking exclusive `mut fn` `" + direct_name + "` requires a `mut` binding; help: add 'mut' to binding")
             }
@@ -1969,13 +1972,6 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if is_excl && st.is_mut_callback_active(entry.local_id) {
                 hir.diags.error("E0943", node.span,
                     "reentrant invocation of exclusive `mut` closure `" + direct_name + "` while it is already active")
-            }
-
-            // Capture if invoking outer closure inside inner closure
-            if entry.closure_level < st.closure_level {
-                let is_once_loc = (lrow.tag_bits & HIR_FN_KIND_ONCE_FN) != 0 ||
-                    (loc.closure_id != HIR_NONE && hir.closures.index_get(hir_i64(loc.closure_id)).invoke_mode == HIR_INVOKE_ONCE)
-                st.record_capture(hir, entry, is_excl, is_once_loc)
             }
 
             // C2 suspension check when invoking callback local
@@ -2118,7 +2114,7 @@ fn bind_slot_mode(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
     let place = arg.kind == HIR_EXPR_LOCAL || arg.kind == HIR_EXPR_FIELD ||
         arg.kind == HIR_EXPR_GLOBAL || arg.kind == HIR_EXPR_INDEX ||
         (arg.kind == HIR_EXPR_UNARY && hir_i64(arg.data0) == TOK_STAR)
-    if (arg.flags & HIR_EFLAG_MOVE) != 0 || !place || !receiver_expr_is_mutable(hir, ae) ||
+    if (arg.flags & HIR_EFLAG_MOVE) != 0 || !place || !receiver_expr_is_mutable(hir, st, ae) ||
        (!explicit_mut && !implicit) {
         hir.diags.error("E0203", arg.span, "argument " + hir_fmt_i64(ai + 1) +
             " requires a mutable place; pass `mut` with a writable binding")
@@ -2132,7 +2128,7 @@ fn record_mut_loan(hir: TypedHir, st: FnCheckState, ae: ExprId, explicit_mut: bo
     if st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
         hir.diags.error("E0988", hir.exprs.index_get(hir_i64(ae)).span, "ghost block cannot pass non-ghost runtime state as `mut`")
     }
-    mark_mut_argument(hir, ae)
+    mark_mut_argument(hir, ae, explicit_mut)
 }
 
 fn bind_declared_slot(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
@@ -2152,7 +2148,7 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         hir.diags.error("E0202", span, callee_label + " is not callable")
     }
     if is_callable && callee_local_id == HIR_NONE && (crow.tag_bits & HIR_FN_KIND_MUT_FN) != 0 &&
-       !receiver_expr_is_mutable(hir, callee_e) {
+       !receiver_expr_is_mutable(hir, st, callee_e) {
         hir.diags.error("E0203", span, callee_label + " requires a mutable binding")
     }
     if st.in_ghost_block && is_callable {
@@ -2227,10 +2223,20 @@ pub fn hir_implicit_mut_kind(kind: u8) -> bool {
         kind == HIR_TY_OPT || kind == HIR_TY_RES
 }
 
-fn mark_mut_argument(hir: TypedHir, eid: ExprId) {
+// POLY_WITNESS is call-only. On place expressions retain the distinction
+// between an inferred mutable parameter and an explicit `mut` argument.
+pub const HIR_EFLAG_IMPLICIT_MUT_PLACE: u16 = HIR_EFLAG_POLY_WITNESS
+
+fn mark_mut_argument(hir: TypedHir, eid: ExprId, is_explicit: bool) {
     let mut es = hir.exprs
     let mut ex = es.index_get(hir_i64(eid))
-    ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+    if !is_explicit { ex.flags = ex.flags | HIR_EFLAG_IMPLICIT_MUT_PLACE }
+    // A generic place becomes an implicit loan only in aggregate specializations.
+    if !is_explicit && hir.pool.type_row(ex.type_id).kind == HIR_TY_PARAM {
+        ex.flags = ex.flags | HIR_EFLAG_DEFERRED_MUT_ARG
+    } else {
+        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+    }
     es.index_set(hir_i64(eid), ex)
 }
 
@@ -2239,19 +2245,19 @@ fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId) -> bool {
     let ex = hir.exprs.index_get(hir_i64(eid))
     if (ex.flags & HIR_EFLAG_MOVE) != 0 || ex.type_id == HIR_NONE { return false }
     let kind = hir.pool.type_row(ex.type_id).kind
-    return hir_implicit_mut_kind(kind)
+    return kind == HIR_TY_PARAM || hir_implicit_mut_kind(kind)
 }
 
 fn check_mut_receiver(hir: TypedHir, st: FnCheckState, recv: ExprId, name: String, span: AstSpan) {
     if st.in_ghost_block && !hir_expr_targets_ghost(hir, recv, 0) {
         hir.diags.error("E0988", span, "ghost block cannot call mutating method `" + name + "` on non-ghost runtime state")
     }
-    if !receiver_expr_is_mutable(hir, recv) {
+    if !receiver_expr_is_mutable(hir, st, recv) {
         hir.diags.error("E0203", span, "method `" + name + "` requires a mutable receiver; help: add 'mut' to binding")
     }
 }
 
-fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
+fn receiver_expr_is_mutable(hir: TypedHir, st: FnCheckState, eid: ExprId) -> bool {
     if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return true }
     let ex = hir.exprs.index_get(hir_i64(eid))
     let trow = hir.pool.type_row(ex.type_id)
@@ -2263,14 +2269,14 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
 
     if ex.kind == HIR_EXPR_LOCAL {
         if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.locals.len() { return true }
-        return hir.locals.index_get(hir_i64(ex.data0)).is_mut
+        return hir.locals.index_get(hir_i64(ex.data0)).is_mut || owned_mut_slot(st, ex.data0)
     }
     if ex.kind == HIR_EXPR_GLOBAL {
         if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.globals.len() { return true }
         return !hir.globals.index_get(hir_i64(ex.data0)).is_const
     }
     if ex.kind == HIR_EXPR_FIELD {
-        return receiver_expr_is_mutable(hir, ex.data0)
+        return receiver_expr_is_mutable(hir, st, ex.data0)
     }
     if ex.kind == HIR_EXPR_INDEX {
         if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
@@ -2286,7 +2292,7 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
                 return false
             }
         }
-        return receiver_expr_is_mutable(hir, base_id)
+        return receiver_expr_is_mutable(hir, st, base_id)
     }
     if ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR {
         let inner_id = ex.data1
@@ -2297,7 +2303,7 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
             return inner_row.tag_bits == HIR_REF_MUT || inner_row.tag_bits == HIR_REF_SCOPED_MUT
         }
         if inner_row.kind == HIR_TY_PTR { return false }
-        return receiver_expr_is_mutable(hir, inner_id)
+        return receiver_expr_is_mutable(hir, st, inner_id)
     }
     return true
 }
@@ -3656,6 +3662,60 @@ fn hir_ret_type_is_borrowed_slice(hir: TypedHir, tid: TypeId) -> bool {
     return hir_ret_type_is_borrowed_slice_depth(hir, tid, 0)
 }
 
+fn hir_type_contains_array_call(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_ARRAY { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_array_call(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_array_call(hir, r.first, depth + 1) ||
+            hir_type_contains_array_call(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_array_call(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_array_call(hir, fty, depth + 1) { return true }
+                fi += 1
+            }
+        }
+    }
+    return false
+}
+
+fn hir_type_owns_borrowable_storage_call(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
+    if hir.pool.is_unique(tid) { return true }
+    let rk = hir.pool.type_row(tid).kind
+    if rk == HIR_TY_BYTES || rk == HIR_TY_ARRAY { return true }
+    return hir_type_contains_mut_slice_call(hir, tid, 0) || hir_type_contains_array_call(hir, tid, 0)
+}
+
 fn hir_trait_call_has_borrowable_arg(hir: TypedHir, tm_idx: u32, args_out: DomainVec[u32]) -> bool {
     let has_tm = tm_idx != HIR_NONE && hir_i64(tm_idx) < hir.trait_methods.len()
     let mut ai: i64 = 0
@@ -3668,13 +3728,18 @@ fn hir_trait_call_has_borrowable_arg(hir: TypedHir, tm_idx: u32, args_out: Domai
             if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
                tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
             if hir_ret_type_is_borrowed_slice(hir, ae.type_id) { return true }
+            let mut param_is_move = false
             if has_tm {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
                 if ai == 0 && tm.has_self { return true }
                 if ai < hir_i64(tm.param_len) && hir_i64(tm.param_start) + ai < hir.params.len() {
                     let pm = hir.params.index_get(hir_i64(tm.param_start) + ai)
+                    param_is_move = pm.is_move
                     if pm.is_mut || pm.is_self { return true }
                 }
+            }
+            if !param_is_move && hir_type_owns_borrowable_storage_call(hir, ae.type_id) {
+                return true
             }
         }
         ai += 1
@@ -3694,12 +3759,17 @@ fn hir_call_has_borrowable_arg_from(hir: TypedHir, fid: DefId, args_out: DomainV
             if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
                tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
             if hir_ret_type_is_borrowed_slice(hir, ae.type_id) { return true }
+            let mut param_is_move = false
             if has_fn {
                 let f = hir.funcs.index_get(hir_i64(fid))
                 if ai < hir_i64(f.param_len) && hir_i64(f.param_start) + ai < hir.params.len() {
                     let pm = hir.params.index_get(hir_i64(f.param_start) + ai)
+                    param_is_move = pm.is_move
                     if pm.is_mut || pm.is_self { return true }
                 }
+            }
+            if !param_is_move && hir_type_owns_borrowable_storage_call(hir, ae.type_id) {
+                return true
             }
         }
         ai += 1
@@ -3935,17 +4005,27 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let is_vec_index_get = str_eq(mname, "index_get") || str_starts_with(mname, "index_get$m$") ||
         str_eq(mname, "get_mut") || str_starts_with(mname, "get_mut$m$")
     let ret_is_direct_view = hir_type_is_direct_slice_view_depth(hir, ret_ty, 0)
+    let ret_is_non_unique_view = !hir.pool.is_unique(ret_ty) &&
+        hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
+        !hir_type_contains_mut_slice_call(hir, ret_ty, 0)
+    let recv_is_borrowable = recv_ty != HIR_NONE &&
+        (hir_type_owns_borrowable_storage_call(hir, recv_ty) ||
+         hir.pool.type_row(recv_ty).kind == HIR_TY_SLICE_MUT ||
+         hir.pool.type_row(recv_ty).kind == HIR_TY_PARAM ||
+         hir.pool.type_row(recv_ty).kind == HIR_TY_DYN)
     if !is_vec_index_get && ((has_self && ((ret_is_direct_view && (hir_type_contains_mut_slice_call(hir, ret_ty, 0) ||
         (ret_kind == HIR_TY_SLICE && (str_eq(mname, "as_slice") || str_eq(mname, "as_bytes"))) ||
         (hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-         (hir_type_contains_mut_slice_call(hir, recv_ty, 0) ||
+         (recv_is_borrowable ||
           (args_out.len() > 1 && hir_call_has_borrowable_arg_from(hir, method_fid, args_out, 1)))))) ||
         (!ret_is_direct_view && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-         (hir_call_has_direct_borrowable_arg_from(hir, args_out, 0) ||
+         ((ret_is_non_unique_view && (recv_is_borrowable ||
+           (args_out.len() > 1 && hir_call_has_borrowable_arg_from(hir, method_fid, args_out, 1)))) ||
+          hir_call_has_direct_borrowable_arg_from(hir, args_out, 0) ||
           (hir_type_contains_mut_slice_call(hir, ret_ty, 0) &&
            hir_call_has_mut_arg_or_param_from(hir, method_fid, args_out, 0)))))) ||
        (!has_self && args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-        (if ret_is_direct_view { hir_call_has_borrowable_arg(hir, method_fid, args_out) }
+        (if ret_is_direct_view || ret_is_non_unique_view { hir_call_has_borrowable_arg(hir, method_fid, args_out) }
          else { hir_call_has_direct_borrowable_arg_from(hir, args_out, 0) ||
                 (hir_type_contains_mut_slice_call(hir, ret_ty, 0) &&
                  hir_call_has_mut_arg_or_param_from(hir, method_fid, args_out, 0)) }))) {
@@ -4137,7 +4217,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if f.is_generic { cflags = cflags | HIR_EFLAG_POLY_WITNESS }
     if any_callback_loan { cflags = cflags | HIR_EFLAG_CALLBACK_LOAN }
     if args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
-       (if hir_type_is_direct_slice_view_depth(hir, ret_ty, 0) &&
+       (if (hir_type_is_direct_slice_view_depth(hir, ret_ty, 0) || !hir.pool.is_unique(ret_ty)) &&
            !hir_type_contains_mut_slice_call(hir, ret_ty, 0) {
             hir_call_has_borrowable_arg(hir, fid, args_out)
         } else {

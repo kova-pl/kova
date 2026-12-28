@@ -13,59 +13,28 @@ SPEC = importlib.util.spec_from_file_location(
 )
 conformance = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(conformance)
-conformance.KOVA = os.environ.get("KOVA_BIN", str(ROOT / "build/kova"))
-
-
-def text_encoder(name, length):
-    return f'''fn {name}(codes: [{length}]i64, offset: i64, count: i64) -> String {{
-    let mut text = ""
-    let mut index = 0
-    while index < count {{
-        text = text + (encode_scalar_utf8(codes[offset + index]) ?? "")
-        index += 1
-    }}
-    return text
-}}
-'''
-
-
-conformance.text_encoder = text_encoder
+conformance.KOVA = os.environ.get("KOVA_BIN", os.environ.get("KOVA", str(ROOT / "build/kova")))
 
 
 class Unicode16Conformance(unittest.TestCase):
-    def run_fixture(self, source, label):
-        with tempfile.TemporaryDirectory(prefix="kova-unicode16-") as directory:
-            temporary = Path(directory)
-            fixture = temporary / "fixture.kova"
-            source = source.replace("import std.internal.rt", "import std.unicode.text.{encode_scalar_utf8}")
-            fixture.write_text(source, encoding="utf-8")
-            conformance.run_keel(fixture, temporary, label)
-
     def test_grapheme_break_vectors(self):
-        cases = conformance.parse_grapheme_vectors()
-        self.assertEqual(len(cases), 1093)
-        self.run_fixture(conformance.grapheme_fixture(cases), "grapheme vectors")
+        with tempfile.TemporaryDirectory(prefix="kova-grapheme16-") as directory:
+            rows = conformance.test_graphemes(Path(directory))
+        self.assertEqual(rows, 1093)
+        print(f"Unicode 16.0.0 GraphemeBreakTest: {rows}/1093 vectors, 0 failed, 0 skipped", flush=True)
+
+    def assert_normalization(self, form):
+        with tempfile.TemporaryDirectory(prefix=f"kova-{form.lower()}16-") as directory:
+            rows, checks = conformance.test_normalization(Path(directory), form)
+        self.assertEqual((rows, checks), (19965, 37505))
+        print(f"Unicode 16.0.0 NormalizationTest {form}: {rows}/19965 rows, "
+              f"{checks} unique checks, 0 failed, 0 skipped", flush=True)
+
+    def test_nfc_normalization_vectors(self):
+        self.assert_normalization("NFC")
 
     def test_nfd_normalization_vectors(self):
-        lines = conformance.NORMALIZATION_TEST.read_text(encoding="utf-8").splitlines()
-        self.assertIn("NormalizationTest-16.0.0.txt", lines[0])
-        assertions = set()
-        for raw in lines:
-            line = raw.split("#", 1)[0].strip()
-            if not line or line.startswith("@"):
-                continue
-            columns = [tuple(int(c, 16) for c in field.split())
-                       for field in line.split(";")[:5]]
-            c1, c2, c3, c4, c5 = columns
-            assertions.update(((c1, c3), (c2, c3), (c3, c3),
-                               (c4, c5), (c5, c5)))
-        self.assertGreater(len(assertions), 30000)
-        assertions = sorted(assertions)
-        for start in range(0, len(assertions), 1000):
-            source = conformance.normalization_fixture(assertions[start:start + 1000])
-            source = source.replace("{nfc, default_nfc_limits}", "{nfd, default_nfc_limits}")
-            source = source.replace("nfc(text, limits)", "nfd(text, limits)")
-            self.run_fixture(source, f"NFD vectors {start}")
+        self.assert_normalization("NFD")
 
 
 if __name__ == "__main__":

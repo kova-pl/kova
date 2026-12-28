@@ -184,7 +184,7 @@ fn assign_place_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
     return HIR_NONE
 }
 
-fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
+fn analyze_assign_place(hir: TypedHir, st: FnCheckState, eid: ExprId) -> AssignPlaceInfo {
     if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() {
         return assign_place_ok_no_capture()
     }
@@ -198,7 +198,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
             return assign_place_ok_no_capture()
         }
         let loc = hir.locals.index_get(hir_i64(ex.data0))
-        if !loc.is_mut {
+        if !loc.is_mut && !owned_mut_slot(st, ex.data0) {
             return assign_place_err("cannot assign to immutable `" + hir.pool.sym_text(loc.name_sym) + "`; help: add 'mut' to binding")
         }
         return AssignPlaceInfo {
@@ -231,7 +231,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
         if inner.kind == HIR_EXPR_ERROR || inner.type_id == HIR_TID_ERROR {
             return assign_place_ok_no_capture()
         }
-        let inner_place = analyze_assign_place(hir, inner_id)
+        let inner_place = analyze_assign_place(hir, st, inner_id)
         let irow = hir.pool.type_row(inner.type_id)
         if irow.kind == HIR_TY_PTR_MUT || irow.kind == HIR_TY_PTR || irow.kind == HIR_TY_REF {
             return step_deref_place(inner_place, irow)
@@ -255,7 +255,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
         if recv.kind == HIR_EXPR_ERROR || recv.type_id == HIR_TID_ERROR {
             return assign_place_ok_no_capture()
         }
-        let recv_place = analyze_assign_place(hir, recv_id)
+        let recv_place = analyze_assign_place(hir, st, recv_id)
         let (_inner_ty, _crossed, after_deref) = apply_assign_deref_chain(hir, recv_place, recv.type_id)
         return after_deref
     }
@@ -275,7 +275,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
             }
             return assign_place_ok_no_capture()
         }
-        let base_place = analyze_assign_place(hir, base_id)
+        let base_place = analyze_assign_place(hir, st, base_id)
         let (target_ty, _crossed, cur_place) = apply_assign_deref_chain(hir, base_place, base.type_id)
         if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
             return AssignPlaceInfo {
@@ -592,6 +592,8 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
     if arg_idx == 0 && call_e.kind == HIR_EXPR_METHOD_CALL {
         if call_e.data2 <= 1 || hir_type_contains_mut_slice_c(hir, ae.type_id, 0) ||
            hir_type_contains_mut_slice_c(hir, call_e.type_id, 0) ||
+           hir.pool.is_unique(ae.type_id) || tk == HIR_TY_BYTES ||
+           tk == HIR_TY_ARRAY || hir_type_contains_any_slice_c(hir, ae.type_id, 0) ||
            tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
            tk == HIR_TY_PARAM || tk == HIR_TY_DYN {
             return true
@@ -616,6 +618,7 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
     if hir_type_contains_any_slice_c(hir, ae.type_id, 0) {
         return hir_type_contains_ro_slice_c(hir, call_e.type_id, 0)
     }
+    let mut param_is_move = false
     if call_e.kind != HIR_EXPR_INDIRECT_CALL && (call_e.flags & HIR_EFLAG_BUILTIN) == 0 {
         if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
             if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
@@ -623,6 +626,7 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
                 if arg_idx == 0 && tm.has_self { return true }
                 if arg_idx < hir_i64(tm.param_len) && hir_i64(tm.param_start) + arg_idx < hir.params.len() {
                     let pm = hir.params.index_get(hir_i64(tm.param_start) + arg_idx)
+                    param_is_move = pm.is_move
                     if pm.is_mut || pm.is_self { return true }
                 }
             }
@@ -630,9 +634,14 @@ fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ar
             let cfn = hir.funcs.index_get(hir_i64(call_e.data0))
             if arg_idx < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + arg_idx < hir.params.len() {
                 let pm = hir.params.index_get(hir_i64(cfn.param_start) + arg_idx)
+                param_is_move = pm.is_move
                 if pm.is_mut || pm.is_self { return true }
             }
         }
+    }
+    if !param_is_move && (hir.pool.is_unique(ae.type_id) ||
+        tk == HIR_TY_BYTES || tk == HIR_TY_ARRAY) {
+        return true
     }
     return false
 }
@@ -641,6 +650,11 @@ fn hir_unwrap_borrow_source_local(hir: TypedHir, expr_id: ExprId, depth: i64) ->
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind == HIR_EXPR_LOCAL {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() &&
+           !hir.pool.is_unique(e.type_id) && !hir_type_contains_mut_slice_c(hir, e.type_id, 0) {
+            let lown = hir.locals.index_get(hir_i64(e.data0)).loan_owner_local
+            if lown != HIR_NONE { return lown }
+        }
         return e.data0
     }
     if e.kind == HIR_EXPR_FIELD {
@@ -1016,6 +1030,13 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 let _ = st2.shape_calls.insert(pat_row.local_id, if init.kind == AST_EXPR_COMPTIME { init.data0 } else { sn.data2 })
             }
             loc.closure_id = find_closure_id_for_expr(hir, init_e)
+            // Repeatability does not make an owned environment duplicable.
+            if closure_owns_linear_capture(hir, loc.closure_id) {
+                loc.is_unique = true
+                if init_row.kind == HIR_EXPR_LOCAL && (init_row.flags & HIR_EFLAG_MOVE) == 0 {
+                    hir.diags.error("E0713", init_row.span, "cannot copy a closure owning a non-Copy capture; transfer it with `move`")
+                }
+            }
             loc.field_proj_id = find_proj_id_for_expr(hir, init_e)
             if (init_row.flags & HIR_EFLAG_TLS_ADDR) != 0 { loc.is_tls_ref = true }
             if init_row.kind == HIR_EXPR_LOCAL {
@@ -1046,15 +1067,15 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         } else if !st1.in_ghost && targets_ghost {
             hir.diags.error("E0988", sn.span, "cannot assign to @ghost state outside a ghost block")
         }
-        // Validate projected assignment place writability and upgrade outer local captures by LocalId.
-        let place = analyze_assign_place(hir, lhs_e)
+        // Validate projected assignment place writability and discover outer locals.
+        let place = analyze_assign_place(hir, st1, lhs_e)
         let mut assigned_outer_capture = false
         if !place.writable {
             hir.diags.error("E0203", sn.span, place.diag_msg)
         } else if place.capture_local_id != HIR_NONE {
             if let Some(ent) = lookup_scope_entry_by_local_id(st1, place.capture_local_id) {
                 if ent.closure_level < st1.closure_level {
-                    st1.record_capture(hir, ent, true, false)
+                    st1.record_capture(hir, ent)
                     assigned_outer_capture = true
                 }
             }
