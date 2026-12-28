@@ -2208,6 +2208,51 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
     return HIR_TID_UNKNOWN
 }
 
+pub fn hir_parse_csv_names(csv: String, out: DomainVec[String]) {
+    let n = str_len(csv)
+    if n == 0 { return }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || str_at(csv, i) == 44 {
+            if i > start {
+                out.push(str_slice(csv, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+pub fn hir_sort_strings(mut xs: DomainVec[String]) -> void {
+    let n = xs.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = xs.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && hir_string_lt(key, xs.index_get(j)) {
+            let _ = xs.set(j + 1, xs.index_get(j))
+            j -= 1
+        }
+        let _ = xs.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn hir_string_lt(a: String, b: String) -> bool {
+    let la = str_len(a)
+    let lb = str_len(b)
+    let lim = if la < lb { la } else { lb }
+    let mut i: i64 = 0
+    while i < lim {
+        let ca = str_at(a, i)
+        let cb = str_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return la < lb
+}
+
 pub fn hir_format_bound_trait_with_args(hir: TypedHir, b: HirTypeParamBound) -> String {
     let mut base = hir.pool.sym_text(b.trait_sym)
     if b.trait_id != HIR_NONE && hir_i64(b.trait_id) < hir.traits.len() {
@@ -2229,7 +2274,7 @@ pub fn hir_format_bound_trait_with_args(hir: TypedHir, b: HirTypeParamBound) -> 
             base = tname
         }
     }
-    if b.trait_arg_len == 0 { return base }
+    if b.trait_arg_len == 0 && b.assoc_len == 0 { return base }
     let mut out = base + "["
     let mut i: i64 = 0
     while i < hir_i64(b.trait_arg_len) {
@@ -2239,6 +2284,19 @@ pub fn hir_format_bound_trait_with_args(hir: TypedHir, b: HirTypeParamBound) -> 
             out = out + hir.pool.canonical_type_key(hir.extra_u32.index_get(idx))
         }
         i += 1
+    }
+    if b.assoc_len > 0 {
+        let mut entries = DomainVec[String].with_capacity(hir_i64(b.assoc_len))
+        defer entries.destroy()
+        for j in 0..hir_i64(b.assoc_len) {
+            let eq = hir.assoc_eqs.index_get(hir_i64(b.assoc_start) + j)
+            entries.push(hir.pool.sym_text(eq.name_sym) + "=" + hir.pool.canonical_type_key(eq.rhs))
+        }
+        hir_sort_strings(entries)
+        for j in 0..entries.len() {
+            if i + j > 0 { out = out + "," }
+            out = out + entries.index_get(j)
+        }
     }
     return out + "]"
 }
@@ -2265,7 +2323,16 @@ pub fn hir_parse_bound_trait_and_args(hir: TypedHir, ctx: HirResolveContext, tra
             } else if at_end || (ch == 44 && depth == 0) {
                 let part = str_slice(inner, start, i)
                 if !str_eq(part, "") {
-                    out_args.push(hir_resolve_type_key_str(hir, ctx, part))
+                    let sep = hir_find_top_level_char(part, 61)
+                    if sep > 0 {
+                        hir.assoc_eqs.push(HirAssocEq {
+                            name_sym: hir.pool.intern_sym(str_slice(part, 0, sep)),
+                            rhs: hir_resolve_type_key_str(hir, ctx, str_slice(part, sep + 1, str_len(part))),
+                            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                        })
+                    } else {
+                        out_args.push(hir_resolve_type_key_str(hir, ctx, part))
+                    }
                 }
                 start = i + 1
             }
@@ -2411,6 +2478,19 @@ pub fn collect_type_params_into_map(arena: AstArena, hir: TypedHir, tparams_node
 }
 
 // ── Hydrate Cross-Package `PkgExports` ────────────────────────────────────────
+
+pub fn hir_restore_impl_assocs(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports,
+                                im: ExportedImpl, id: DefId) -> void {
+    let _ = hir.attributes.insert("$impl_pkg$" + hir_fmt_u32(id), im.pkg_name)
+    for i in 0..hir_i64(im.assoc_len) {
+        let entry = imports.str_pool.index_get(hir_i64(im.assoc_start) + i)
+        let sep = hir_find_top_level_char(entry, 61)
+        if sep > 0 {
+            let rhs = hir_resolve_type_key_str(hir, ctx, str_slice(entry, sep + 1, str_len(entry)))
+            let _ = hir.impl_assoc_types.insert(hir_fmt_u32(id) + "." + str_slice(entry, 0, sep), rhs)
+        }
+    }
+}
 
 pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
     // Pass A: Register imported types first so fields/funcs can refer to them
@@ -2758,7 +2838,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         }
                         ak += 1
                     }
-                    if args_same {
+                    if args_same && (hir.attributes.get("$impl_pkg$" + hir_fmt_u32(existing.def_id)) ?? hir.module.pkg_name) == ei.pkg_name {
                         duplicate = true
                         break
                     }
@@ -2782,6 +2862,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     method_len: 0,
                     span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
                 })
+                hir_restore_impl_assocs(hir, ctx, imports, ei, impl_id)
                 let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
                 let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), trait_id)
                 if ei.type_param_count > 0 {
@@ -2798,6 +2879,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                             if v >= 0 { hir_u32(v) } else { 0 }
                         } else { 0 }
                         let b_args = DomainVec[u32].with_capacity(4)
+                        let eq_start = hir_u32(hir.assoc_eqs.len())
                         let (base_trait_raw, parsed_tid) = hir_parse_bound_trait_and_args(hir, ctx, trait_raw, b_args)
                         let mut b_trait_id = parsed_tid
                         if b_trait_id == HIR_NONE && !str_eq(ei.pkg_name, "") {
@@ -2807,7 +2889,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         let ba_len = hir_u32(b_args.len())
                         b_args.destroy()
                         hir.impl_type_param_bounds.push(HirTypeParamBound {
-                            assoc_start: 0, assoc_len: 0,
+                            assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                             owner_fn_id: impl_id,
                             param_idx: param_idx,
                             trait_id: b_trait_id,
@@ -2980,6 +3062,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     if v >= 0 { hir_u32(v) } else { 0 }
                 } else { 0 }
                 let b_args = DomainVec[u32].with_capacity(4)
+                let eq_start = hir_u32(hir.assoc_eqs.len())
                 let (base_trait_raw, parsed_tid) = hir_parse_bound_trait_and_args(hir, ctx, trait_raw, b_args)
                 let mut trait_id = parsed_tid
                 if trait_id == HIR_NONE && !str_eq(ef.pkg_name, "") {
@@ -2989,7 +3072,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 let ba_len = hir_u32(b_args.len())
                 b_args.destroy()
                 hir.type_param_bounds.push(HirTypeParamBound {
-                    assoc_start: 0, assoc_len: 0,
+                    assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                     owner_fn_id: def_id,
                     param_idx: param_idx,
                     trait_id: trait_id,

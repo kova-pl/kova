@@ -216,22 +216,6 @@ fn hir_resolve_effects_of_mask(hir: TypedHir, p_start: u32, p_len: i64, ann: Par
 
 // ── Pass 1 & 2: Collect Top-Level Declarations ────────────────────────────────
 
-fn hir_parse_csv_names(csv: String, out: DomainVec[String]) {
-    let n = str_len(csv)
-    if n == 0 { return }
-    let mut start: i64 = 0
-    let mut i: i64 = 0
-    while i <= n {
-        if i == n || str_at(csv, i) == 44 {
-            if i > start {
-                out.push(str_slice(csv, start, i))
-            }
-            start = i + 1
-        }
-        i += 1
-    }
-}
-
 pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], mut hir: TypedHir, mut ctx: HirResolveContext,
                     file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, self_type_id: TypeId, impl_id: DefId,
                     impl_is_no_suspend: bool, parent_tparams_node: u32) -> DefId {
@@ -1664,7 +1648,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                     }
                     ak += 1
                 }
-                if args_same {
+                if args_same && (hir.attributes.get("$impl_pkg$" + hir_fmt_u32(existing_impl.def_id)) ?? hir.module.pkg_name) == eim.pkg_name {
                     impl_id = existing_impl.def_id
                     break
                 }
@@ -1796,6 +1780,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
             let mut impls_ref = hir.impls
             impls_ref.index_set(existing_impl_i, existing_impl)
         }
+        hir_restore_impl_assocs(hir, ctx, imports, eim, impl_id)
         let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
         if tr_id != HIR_NONE {
             let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), tr_id)
@@ -1813,6 +1798,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                         if v >= 0 { hir_u32(v) } else { 0 }
                     } else { 0 }
                     let b_args = DomainVec[u32].with_capacity(4)
+                    let eq_start = hir_u32(hir.assoc_eqs.len())
                     let (base_trait_raw, parsed_tid) = hir_parse_bound_trait_and_args(hir, ctx, trait_raw, b_args)
                     let mut b_trait_id = parsed_tid
                     if b_trait_id == HIR_NONE && !str_eq(eim.pkg_name, "") {
@@ -1822,7 +1808,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                     let ba_len = hir_u32(b_args.len())
                     b_args.destroy()
                     hir.impl_type_param_bounds.push(HirTypeParamBound {
-                        assoc_start: 0, assoc_len: 0,
+                        assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                         owner_fn_id: impl_id,
                         param_idx: param_idx,
                         trait_id: b_trait_id,
@@ -3839,7 +3825,22 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 }
                 bound_i += 1
             }
+            let eq_start = hir_u32(exp.str_pool.len())
+            let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+            if let Some(csv) = hir.attributes.get("$tr_assocs$" + hir_fmt_u32(tid)) {
+                let mut names = DomainVec[String].with_capacity(4)
+                defer names.destroy()
+                hir_parse_csv_names(csv, names)
+                hir_sort_strings(names)
+                for k in 0..names.len() {
+                    let name = names.index_get(k)
+                    if let Some(rhs) = hir.impl_assoc_types.get(hir_fmt_u32(im.def_id) + "." + name) {
+                        exp.str_pool.push(name + "=" + hir.pool.canonical_type_key(rhs))
+                    }
+                }
+            }
             exp.impls.push(ExportedImpl {
+                assoc_start: eq_start, assoc_len: hir_u32(exp.str_pool.len()) - eq_start,
                 pkg_name: hir.module.pkg_name,
                 trait_name: exp_trait_name,
                 target_name: hir.pool.canonical_type_key(exp_target_tid),

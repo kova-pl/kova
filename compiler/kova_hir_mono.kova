@@ -994,6 +994,12 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
         span: src_tr.span,
     })
 
+    let names = DomainVec[String].with_capacity(4)
+    defer names.destroy()
+    if let Some(csv) = src_hir.attributes.get("$tr_assocs$" + hir_fmt_u32(src_trait_id)) {
+        let _ = hir.attributes.insert("$tr_assocs$" + hir_fmt_u32(dst_tr_id), csv)
+        hir_parse_csv_names(csv, names)
+    }
     // Migrate upstream impls for this private trait
     let mut ii: i64 = 0
     while ii < src_hir.impls.len() {
@@ -1081,12 +1087,54 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
                 let _ = hir.impl_trait_ids.insert(hir_i64(dimpl_id), dst_tr_id)
                 let _ = hir.impl_head_types.insert(hir_i64(dimpl_id),
                     if dst_head_tid != HIR_NONE { dst_head_tid } else { dst_target_tid })
+                let origin = src_hir.attributes.get("$impl_pkg$" + hir_fmt_u32(sim.def_id)) ?? src_hir.module.pkg_name
+                let _ = hir.attributes.insert("$impl_pkg$" + hir_fmt_u32(dimpl_id), origin)
+                let count = src_hir.impl_type_param_lens.get(hir_i64(sim.def_id)) ?? 0
+                let _ = hir.impl_type_param_lens.insert(hir_i64(dimpl_id), count)
+                for j in 0..names.len() {
+                    let suffix = "." + names.index_get(j)
+                    if let Some(rhs) = src_hir.impl_assoc_types.get(hir_fmt_u32(sim.def_id) + suffix) {
+                        let dst = mono_remap_src_impl_head(hir, src_hir, rhs, dst_type_by_name)
+                        let _ = hir.impl_assoc_types.insert(hir_fmt_u32(dimpl_id) + suffix, dst)
+                    }
+                }
+                for j in 0..src_hir.impl_type_param_bounds.len() {
+                    let mut b = src_hir.impl_type_param_bounds.index_get(j)
+                    if b.owner_fn_id != sim.def_id { continue }
+                    b.owner_fn_id = dimpl_id
+                    b.trait_sym = hir.pool.intern_sym(src_hir.pool.sym_text(b.trait_sym))
+                    if b.trait_id != HIR_NONE {
+                        b.trait_id = mono_find_or_import_src_trait(hir, src_hir, b.trait_id, dst_type_by_name, dst_fn_by_link)
+                    }
+                    b.assoc_start = mono_remap_assocs(hir, src_hir, b, dst_type_by_name)
+                    let start = hir_u32(hir.extra_u32.len())
+                    for k in 0..hir_i64(b.trait_arg_len) {
+                        let arg = src_hir.extra_u32.index_get(hir_i64(b.trait_arg_start) + k)
+                        hir.extra_u32.push(mono_remap_src_impl_head(hir, src_hir, arg, dst_type_by_name))
+                    }
+                    b.trait_arg_start = start
+                    hir.impl_type_param_bounds.push(b)
+                }
                 mids.destroy()
             }
         }
         ii += 1
     }
     return dst_tr_id
+}
+
+fn mono_remap_assocs(hir: TypedHir, src: TypedHir, b: HirTypeParamBound,
+                     types: DomainMap[String, DefId]) -> u32 {
+    let start = hir_u32(hir.assoc_eqs.len())
+    for i in 0..hir_i64(b.assoc_len) {
+        let eq = src.assoc_eqs.index_get(hir_i64(b.assoc_start) + i)
+        hir.assoc_eqs.push(HirAssocEq {
+            name_sym: hir.pool.intern_sym(src.pool.sym_text(eq.name_sym)),
+            rhs: mono_remap_src_impl_head(hir, src, eq.rhs, types),
+            span: eq.span,
+        })
+    }
+    return start
 }
 
 fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefId, gen_fid: DefId,
@@ -1146,7 +1194,11 @@ fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefI
                                 }
                             }
                             if same_args {
-                                if db.trait_id != dst_tr_id || (ba_len > 0 && db.trait_arg_len == ba_len) {
+                                if db.trait_id != dst_tr_id || ba_len > 0 || (b.assoc_len > 0 && db.assoc_len == 0) {
+                                    if db.assoc_len == 0 {
+                                        db.assoc_start = mono_remap_assocs(hir, src_hir, b, dst_type_by_name)
+                                        db.assoc_len = b.assoc_len
+                                    }
                                     db.trait_id = dst_tr_id
                                     let mut bref = hir.type_param_bounds
                                     bref.index_set(di, db)
@@ -1161,7 +1213,7 @@ fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefI
                 if !exists {
                     let ba_start = if ba_len > 0 { hir.push_extra_vec(dst_bargs) } else { hir_u32(0) }
                     hir.type_param_bounds.push(HirTypeParamBound {
-                        assoc_start: 0, assoc_len: 0,
+                        assoc_start: mono_remap_assocs(hir, src_hir, b, dst_type_by_name), assoc_len: b.assoc_len,
                         owner_fn_id: gen_fid,
                         param_idx: b.param_idx,
                         trait_id: dst_tr_id,
