@@ -32,10 +32,11 @@ class SequenceIteration(unittest.TestCase):
                     compiler.run("run", client)
             compiler.run("run", ROOT / "tests/dwu/004/disposal_test.kova", "--sanitize=mem")
 
-    def reject(self, source, code, reason, line=1):
-        with self.subTest(source=source), tempfile.TemporaryDirectory() as work:
+    def reject(self, source, code, reason, line=1, package="client"):
+        with self.subTest(package=package, source=source), tempfile.TemporaryDirectory() as work:
             compiler = Compiler(BIN, Path(work))
-            path = compiler.source("invalid.kova", PRELUDE + source + "\n")
+            prelude = PRELUDE.replace("package client", f"package {package}")
+            path = compiler.source("invalid.kova", prelude + source + "\n")
             errors = [d for d in compiler.diagnostics(path) if d["severity"] == "error"]
             self.assertEqual([d["code"] for d in errors], [code], errors)
             error = errors[0]
@@ -85,6 +86,20 @@ class SequenceIteration(unittest.TestCase):
     let mut out = Vec[[]mut i64].new()
     for item in v { out.push(item) }
 }""", "E0713", "borrowed binding", 3)
+
+    def test_noncopy_indexed_transfers(self):
+        for package in ("client", "kova_stage1", "stage1.client"):
+            for ty in ("[]mut i64", "String", "Record"):
+                for arg, read in (
+                    (f"[]{ty}", "v[0]"),
+                    (f"Vec[{ty}]", "v.index_get(0)"),
+                    (f"Vec[{ty}]", "v.iter_get(0)"),
+                ):
+                    self.reject(f"""struct Record {{ text: String }}
+fn bad(v: {arg}) {{
+    let mut out = Vec[{ty}].new()
+    out.push({read})
+}}""", "E0713", "indexed container", 4, package=package)
 
     def test_element_reborrows(self):
         with tempfile.TemporaryDirectory() as work:
