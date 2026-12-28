@@ -665,7 +665,7 @@ fn gov_unchanged_specs(base: GovernanceBase, files: DomainVec[GovFile],
     // Unchanged tracked blobs are shared by the two snapshots. Never use the
     // worktree copy for a deletion or a replacement outside the reviewed diff.
     let list = hps_gov_git(base.root, hps_args(["grep", "-l", "-E",
-        "(requires|ensures|invariant|pure|const)", base.revision, "--", "*.kova"]))?
+        "(requires|ensures|invariant|pure|ghost|const)", base.revision, "--", "*.kova"]))?
     if list.status == 1 { return Ok(void) }
     if list.status != 0 { return Err("cannot enumerate specification dependencies") }
     let lines = domain_split(list.text, "\n")
@@ -818,7 +818,7 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
             continue
         }
         let kind_tok = gov_token(stream, pos)
-        let word = gov_text(stream, pos)
+        let mut word = gov_text(stream, pos)
         if kind_tok == TOK_IDENT && word == "pub" { decl_pub = true; pos += 1; continue }
         if kind_tok == TOK_IDENT && word == "comptime" { pos += 1; continue }
         if kind_tok == TOK_IDENT && word == "extern" {
@@ -832,6 +832,12 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
             continue
         }
         let decl_start = pos
+        let const_fn = kind_tok == TOK_IDENT && word == "const" &&
+            gov_token(stream, pos + 1) == TOK_IDENT && gov_text(stream, pos + 1) == "fn"
+        if const_fn {
+            pos += 1
+            word = "fn"
+        }
         if owner == "" && kind_tok == TOK_IDENT && word == "package" {
             pos += 1
             scope = ""
@@ -861,19 +867,21 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
             let is_pub_decl = decl_pub || owner_is_pub_trait
             gov_record_declaration(stream, source, subject, word == "fn", is_pub_decl, parent_g_mask, parent_p_mask, pos, abi_sig, records)
             if word == "fn" {
+                let mut helper = const_fn
                 for rec in records {
-                    if rec.name == "pure" {
-                        let name = gov_text(stream, pos - 1)
-                        let key = if owner == "" { source.pkg + name } else { source.receiver + "." + name }
-                        if owner != "" {
-                            // Inferred receiver: conservatively follow all package
-                            // candidates. Explicitly typed receivers use the owner.
-                            let bucket = source.revision.graph.ensure(source.pkg + "." + name)
-                            bucket.edges.push(key)
-                        }
-                        gov_record_dependency(stream, source, key, subject + gov_cfg_suffix(stream, records),
-                            decl_start, gov_definition_end(stream, pos, false))
+                    if rec.name == "pure" || rec.name == "ghost" { helper = true }
+                }
+                if helper {
+                    let name = gov_text(stream, pos - 1)
+                    let key = if owner == "" { source.pkg + name } else { source.receiver + "." + name }
+                    if owner != "" {
+                        // Inferred receiver: conservatively follow all package
+                        // candidates. Explicitly typed receivers use the owner.
+                        let bucket = source.revision.graph.ensure(source.pkg + "." + name)
+                        bucket.edges.push(key)
                     }
+                    gov_record_dependency(stream, source, key, subject + gov_cfg_suffix(stream, records),
+                        decl_start, gov_definition_end(stream, pos, false))
                 }
             }
             if word == "trait" {

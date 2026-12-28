@@ -36,6 +36,14 @@ class TestE5Neg(ClosureCase):
         p.governance()
         p.write("moved.kova", src.replace("strict", "weak"))
         self.assertIn("moved.kova", [f["scope"] for f in p.governance("E1905")])
+    def test_const_and_ghost_predicates(self):
+        for modifier in ("const ", "@ghost\n"):
+            with self.subTest(modifier=modifier):
+                dep = "package api\n" + modifier + "fn valid(x: i64) -> bool { return x >= 0 }\n"
+                p = self.project("package api\n" + CHECKED, **{"predicate.kova": dep})
+                p.write("predicate.kova", dep.replace("x >= 0", "true"))
+                self.assertIn("predicate.kova", [f["scope"] for f in p.governance("E1905")])
+
     def test_distinct_method_owners(self):
         src = ("package api\nstruct A {}\nstruct B {}\n"
                "impl A { @pure fn valid(self) -> bool { return true } }\n"
