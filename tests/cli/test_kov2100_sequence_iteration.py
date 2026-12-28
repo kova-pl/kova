@@ -112,6 +112,20 @@ class SequenceIteration(unittest.TestCase):
     let _ = b.next()
 }""", "E0208", "moved", 4)
 
+    def test_temporary_reassignment(self):
+        for ctor, projection in (("iter", "as_slice"), ("iter_mut", "as_mut_slice")):
+            self.reject(f"""fn make() -> Vec[i64] {{
+    let mut v = Vec[i64].new()
+    v.push(1)
+    return v
+}}
+fn bad(mut src: Vec[i64]) -> i64 {{
+    let mut it = {ctor}[i64](src.{projection}())
+    it = {ctor}[i64](make().{projection}())
+    let Some(x) = it.next() else {{ return 0 }}
+    return x[0]
+}}""", "E0712", "temporary", 8)
+
     def test_escape(self):
         self.reject("""fn bad(mut out: Vec[[]i64]) {
     let v = Vec[i64].new()

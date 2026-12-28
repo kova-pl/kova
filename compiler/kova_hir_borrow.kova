@@ -2176,6 +2176,23 @@ fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out
     }
 }
 
+fn check_temporary_view_owner(hir: TypedHir, tid: TypeId, owners: DomainVec[LocalId], span: AstSpan) -> void {
+    // A cursor cannot extend a temporary backing owner's life.
+    // Slice literals carry their own direct handle, not a
+    // temporary owner loan.
+    if hir.pool.type_row(tid).kind == HIR_TY_STRUCT &&
+       (hir_type_is_pure_ro_view_carrier(hir, tid) ||
+        hir_type_contains_mut_slice(hir, tid)) {
+        for oi in 0..owners.len() {
+            if owners.index_get(oi) == BORROW_TEMP_OWNER {
+                hir.diags.error("E0712", span,
+                    "cannot retain a view of a temporary value")
+                break
+            }
+        }
+    }
+}
+
 fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                             include_direct_mut_local: bool, follow_wrapper_calls: bool,
                             out: DomainVec[LocalId], depth: i64) -> void {
@@ -6939,20 +6956,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                             push_unique_local_b(owners, loc.loan_owner_local)
                         }
                         collect_expr_loan_owners(hir, bs, src_e, true, false, owners, 0)
-                        // A cursor cannot extend a temporary backing owner's life.
-                        // Slice literals carry their own direct handle, not a
-                        // temporary owner loan.
-                        if hir.pool.type_row(loc.type_id).kind == HIR_TY_STRUCT &&
-                           (hir_type_is_pure_ro_view_carrier(hir, loc.type_id) ||
-                            hir_type_contains_mut_slice(hir, loc.type_id)) {
-                            for oi in 0..owners.len() {
-                                if owners.index_get(oi) == BORROW_TEMP_OWNER {
-                                    hir.diags.error("E0712", st.span,
-                                        "cannot retain a view of a temporary value")
-                                    break
-                                }
-                            }
-                        }
+                        check_temporary_view_owner(hir, loc.type_id, owners, st.span)
                         if has_exact_mask {
                             let mut upd_loc = loc
                             upd_loc.loan_owner_local = if owners.len() == 1 { owners.index_get(0) } else { HIR_NONE }
@@ -7052,6 +7056,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if hir_type_may_hold_borrow(hir, rhs.type_id, 0) {
                     let owners = DomainVec[LocalId].with_capacity(4)
                     collect_expr_loan_owners(hir, bs, rhs_e, true, false, owners, 0)
+                    check_temporary_view_owner(hir, rhs.type_id, owners, st.span)
                     if owners.len() > 0 {
                         bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk,
                             expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
