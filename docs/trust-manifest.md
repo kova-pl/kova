@@ -36,15 +36,16 @@ a `reviews` map keyed by locked package name. See the executable examples in
   importer and dependency alias to the locked defining package. Use defining
   names in package paths. Unmapped edges without an exact name and version
   match appear in `unresolved_edges`. Versions alone never resolve aliases.
-- Each reviewed API has a direct-to-defining `package_path`, a `callers`
+- Each reviewed API has a direct-to-defining `package_path`, an optional `callers`
   prefix excluding the entry, and the export's `api`, `paths`, `manual`
   and `unknown` fields. Prepend the local entry to imported SDK paths.
-  Package-level native claims come from the lock and have unknown paths.
+  Without a caller prefix, the API retains its defining package and reports
+  an unknown call path. Package-level native claims come from the lock and have unknown paths.
   Explicit call paths rank ahead of package-only evidence. Attribute edits
   appear in `trust_delta.changed`. Missing counterpart reviews appear in
   `missing_reviews` and incomplete API comparisons in `trust_delta.unknown`.
-  The shortest reviewed package
-  path wins, then the shortest call path, with lexical tie breaking.
+  The shortest reviewed package path wins, then the shortest call path,
+  with lexical tie breaking.
   `first_by_kind` keeps simultaneous boundaries visible. Missing reviews
   limit coverage. An empty delta makes no assertion about unreviewed code.
 - `surface` is a KOV-1909 snapshot with package-qualified declarations.

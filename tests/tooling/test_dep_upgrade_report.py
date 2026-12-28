@@ -30,6 +30,14 @@ def snapshot():
 
 
 class ReportTests(unittest.TestCase):
+    def test_no_caller_evidence_retains_defining_package(self):
+        new = snapshot()
+        api = new["reviews"]["adapter"]["apis"][0]
+        api["paths"] = [{"kind": "unsafe", "via": ["adapter.read"]}]
+        del api["callers"]
+        first = compare(snapshot(), new)["first_introduced"]
+        self.assertEqual((first["package"], first["call_path"]), ("adapter", "unknown"))
+
     def test_invalid_containers(self):
         for field in ("apis", "targets", "surface"):
             new = snapshot()

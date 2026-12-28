@@ -33,7 +33,7 @@ def validate_review(review):
         if not isinstance(api["api"], str):
             raise ValueError("invalid api")
         array(api["package_path"], "package_path", str)
-        array(api["callers"], "callers", str)
+        array(api.get("callers", []), "callers", str)
         mapping(api["manual"], "manual")
         array(api.get("unknown", []), "unknown")
         for path in array(api["paths"], "paths", dict):
@@ -174,15 +174,15 @@ def boundaries(name, packages, review, edges, unresolved):
                 uncertain.add(api["api"])
         if api["api"] in uncertain:
             continue
-        prefix = api["callers"]
-        if not prefix or not api["api"].startswith(name + "."):
+        prefix = api.get("callers", [])
+        if not all(prefix) or not api["api"].startswith(name + "."):
             raise ValueError(f"invalid caller or defining package: {name}")
 
         def add(kind, via, detail, discriminator=None):
             if not via or via[0] != api["api"]:
                 raise ValueError("invalid trust path entry")
             row = {"package": name, "api": api["api"], "package_path": chain, "kind": kind,
-                   "call_path": prefix + via, "detail": detail}
+                   "call_path": prefix + via if prefix else UNKNOWN, "detail": detail}
             key = json.dumps([api["api"], chain, prefix, kind, via, discriminator], sort_keys=True)
             if key in result and result[key] != row:
                 raise ValueError("conflicting boundary evidence")
