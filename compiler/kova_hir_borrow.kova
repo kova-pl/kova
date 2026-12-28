@@ -5382,7 +5382,7 @@ fn indirect_call_may_suspend_borrow(hir: TypedHir, bs: BorrowState, e: HirExpr) 
     return !expr_is_resolved_non_suspending_callable(hir, bs, e.data0, 0)
 }
 
-fn is_known_container_store_method_name(callee_name: String) -> bool {
+fn borrow_method_basename(callee_name: String) -> String {
     let mut start: i64 = 0
     for i in 0..callee_name.len() {
         if callee_name[i] == 46 { start = i + 1 }
@@ -5396,7 +5396,11 @@ fn is_known_container_store_method_name(callee_name: String) -> bool {
         }
         j += 1
     }
-    let base = callee_name[start..end]
+    return callee_name[start..end]
+}
+
+fn is_known_container_store_method_name(callee_name: String) -> bool {
+    let base = borrow_method_basename(callee_name)
     return str_eq(base, "push") || str_eq(base, "push_back") || str_eq(base, "push_front") ||
         str_eq(base, "insert") || str_eq(base, "set") || str_eq(base, "put") ||
         str_eq(base, "extend") || str_eq(base, "append") || str_eq(base, "index_set") ||
@@ -5806,7 +5810,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_INDEX {
-        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && hir.pool.is_unique(e.type_id) {
+        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && borrow_is_move_or_unknown_copy(hir, bs, e.type_id) {
             hir.diags.error("E0713", e.span,
                 "cannot move non-Copy element out of indexed container; access `container[i].field` in place or use a `[]T` / `[]mut T` view via `.as_slice()`; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }
@@ -6048,6 +6052,19 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
         let callee_name = hir_resolved_callee_name(hir, e)
+        // Explicit protocol calls and lowered vector loops bypass HIR_EXPR_INDEX.
+        // Only a value transfer needs Copy. Borrowed field reads stay in place.
+        if consume_value && e.kind == HIR_EXPR_METHOD_CALL && a_len == 2 &&
+           borrow_is_move_or_unknown_copy(hir, bs, e.type_id) {
+            let method = borrow_method_basename(callee_name)
+            let recv = hir.extra_u32.index_get(a_start)
+            if (str_eq(method, "index_get") || str_eq(method, "iter_get")) &&
+               recv != HIR_NONE && hir_i64(recv) < hir.exprs.len() &&
+               meta_kind_name(hir, hir.exprs.index_get(hir_i64(recv)).type_id) == "Vec" {
+                hir.diags.error("E0713", e.span,
+                    "cannot move non-Copy element out of indexed container; borrow a slice view or consume the vector")
+            }
+        }
         if !str_eq(callee_name, "") {
             if hir_is_arena_guard_call(callee_name) {
                 bs = bs_note_arena_guard(bs)
@@ -7119,6 +7136,15 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             // For `for` loops, evaluate range start (`data0`) and end (`data2`) ONCE before the loop header.
             if !is_while {
                 bs = borrow_check_expr(hir, bs, st.data0, false)
+                // A slice loop materializes its binding by value on each pull.
+                if st.data2 == HIR_NONE && st.data0 != HIR_NONE {
+                    let source = hir.pool.type_row(hir.exprs.index_get(hir_i64(st.data0)).type_id)
+                    if (source.kind == HIR_TY_SLICE || source.kind == HIR_TY_SLICE_MUT) &&
+                       borrow_is_move_or_unknown_copy(hir, bs, source.first) {
+                        hir.diags.error("E0713", st.span,
+                            "cannot move non-Copy element out of indexed container in a for loop; iterate over views")
+                    }
+                }
                 if st.data2 != HIR_NONE {
                     bs = borrow_check_expr(hir, bs, st.data2, false)
                 }
