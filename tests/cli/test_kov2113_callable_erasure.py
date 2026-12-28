@@ -161,6 +161,18 @@ class Permissions(unittest.TestCase):
         self.assertEqual(result.returncode, 1, (program, result.stderr))
         self.assertIn("error[" + code + "]", result.stderr)
 
+    def test_unproven_generic_casts(self):
+        for target in ("send fn() -> i64", 'extern "C" fn() -> i64'):
+            for cast in ("v as " + target, "unsafe { builtin.bitcast[" + target + "](v) }"):
+                with self.subTest(cast=cast):
+                    self.reject("fn forge[T](v: T) -> " + target + " { return " + cast + " }" + """
+fn main() {
+    let n: i64 = 7
+    let cb: fn() -> i64 = move || n
+    let _ = forge(cb)
+}
+""", "E0202")
+
     def test_owned_copy_and_clone(self):
         for trait in ("Copy", "Clone"):
             with self.subTest(trait=trait):
