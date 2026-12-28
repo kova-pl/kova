@@ -2,6 +2,7 @@ package kov2071_batch_test
 
 import std.collections.{CollectionErrorKind, Vec}
 import std.par
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
 import std.par.{ParExecutor}
 import std.time.{now_mono_ns}
 import std.ffi.{out_i64}
@@ -34,8 +35,11 @@ fn write_once(mut part: Partition, i: i64, id: i64, p: *mut i64) -> bool {
     return true
 }
 
+fn keep_going(lo: i64) -> bool { return false }
+
 // Exclusive logical interval [lo, hi). Even offsets first, then odd.
-fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64, capacity: i64) -> Result[Partition, CollectionErrorKind] {
+fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64, capacity: i64,
+             cancelled: @no_suspend fn(i64) -> bool) -> Result[Partition, CollectionErrorKind] {
     let slots = Vec[Option[Item]].try_with_capacity(capacity) catch e { return Err(e) }
     let mut part = Partition { slots: move slots, counts: counters() }
     // Vec allocates one backing buffer per positive capacity transition.
@@ -51,6 +55,7 @@ fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64, capacity: i64) -> Result[
         while i < hi - lo {
             if lo + i == stop { return Ok(move part) }
             assert(write_once(mut part, hi - lo - 1 - i, lo + i + 1, p))
+            if part.counts.fill == 1 && cancelled(lo) { return Ok(move part) }
             i += 2
         }
     }
@@ -81,14 +86,15 @@ fn transfer(mut dst: Vec[Item], move mut part: Partition, mut counts: Counts) {
 
 fn batch(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64) -> bool {
     let mut counts = counters()
-    return batch_with_capacity(mut dst, n, stop, p, n / 2, mut counts) catch { false }
+    return batch_with_capacity(mut dst, n, stop, p, n / 2, mut counts, keep_going) catch { false }
 }
 
-fn batch_with_capacity(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64, left_capacity: i64, mut counts: Counts) -> Result[bool, CollectionErrorKind] {
+fn batch_with_capacity(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64, left_capacity: i64,
+                       mut counts: Counts, cancelled: @no_suspend fn(i64) -> bool) -> Result[bool, CollectionErrorKind] {
     let mid = n / 2
     let (a, b) = par.join[Result[Partition, CollectionErrorKind], Result[Partition, CollectionErrorKind]](
-        || { partition(0, mid, stop, p, left_capacity) },
-        || { partition(mid, n, stop, p, n - mid) })
+        || { partition(0, mid, stop, p, left_capacity, cancelled) },
+        || { partition(mid, n, stop, p, n - mid, cancelled) })
     let left = move a catch e { return Err(e) }
     let right = move b catch e { return Err(e) }
     counts.empty = left.counts.empty + right.counts.empty
@@ -112,7 +118,7 @@ fn measure(n: i64, p: *mut i64) {
     let start = now_mono_ns()
     for i in 0..n { publish(mut direct, Item { id: i + 1, log: p }, mut push) }
     let middle = now_mono_ns()
-    assert(batch_with_capacity(mut staged, n, -1, p, n / 2, mut batch_counts) catch { false })
+    assert(batch_with_capacity(mut staged, n, -1, p, n / 2, mut batch_counts, keep_going) catch { false })
     let end = now_mono_ns()
     assert_eq(direct.len(), n)
     assert_eq(staged.len(), n)
@@ -127,14 +133,50 @@ fn measure(n: i64, p: *mut i64) {
     println(end - middle)
 }
 
+// The left worker signals progress (1) and cannot continue until the
+// right worker requests cancellation (2). Both return their live slots
+// to the joining thread, which alone writes the destruction log.
+fn cancel_after_progress(p: *mut i64) {
+    let phase = SyncAtomicI64.new(0)
+    let mut dst = Vec[Item].with_capacity(7)
+    dst.push(Item { id: 9, log: p })
+    let mut counts = counters()
+    let committed = batch_with_capacity(mut dst, 6, -1, p, 3, mut counts, |lo: i64| -> bool {
+        let start = now_mono_ns()
+        if lo == 0 {
+            phase.store(1, SyncMemoryOrder.Release) catch { return false }
+            while (phase.load(SyncMemoryOrder.Acquire) catch { -1 }) != 2 {
+                if now_mono_ns() - start > 5000000000 { return false }
+            }
+        } else {
+            while (phase.load(SyncMemoryOrder.Acquire) catch { -1 }) != 1 {
+                if now_mono_ns() - start > 5000000000 { return false }
+            }
+            phase.store(2, SyncMemoryOrder.Release) catch { return false }
+        }
+        return true
+    }) catch { true }
+    assert(!committed)
+    assert_eq(phase.load(SyncMemoryOrder.Acquire) catch { -1 }, 2)
+    assert_eq(counts.fill, 2)
+    assert_eq(counts.publish, 0)
+    assert_eq(dst.len(), 1)
+    assert_eq(dst.as_slice()[0].id, 9)
+    // Exactly one drop per initialized item, right then left.
+    assert_eq(unsafe { *p }, 41)
+}
+
 fn exercise() -> i64 {
     let mut out = out_i64()
     let p = out.as_mut_ptr()
+    cancel_after_progress(p)
+    assert_eq(unsafe { *p }, 419)
+    unsafe { *p = 0 }
     let mut dst = Vec[Item].with_capacity(6)
     assert(batch(mut dst, 0, -1, p))
     // Exceed the checked buffer limit without attempting a huge allocation.
     let mut counts = counters()
-    let Err(kind) = batch_with_capacity(mut dst, 6, -1, p, 9223372036854775807, mut counts) else { return 1 }
+    let Err(kind) = batch_with_capacity(mut dst, 6, -1, p, 9223372036854775807, mut counts, keep_going) else { return 1 }
     assert(kind == CollectionErrorKind.CapacityExceeded)
     assert_eq(dst.len(), 0)
     assert_eq(unsafe { *p }, 456)
@@ -149,7 +191,7 @@ fn exercise() -> i64 {
     assert_eq(unsafe { *p }, 4123)
     unsafe { *p = 0 }
     {
-        let mut sparse = partition(0, 3, 1, p, 3) catch { return 2 }
+        let mut sparse = partition(0, 3, 1, p, 3, keep_going) catch { return 2 }
         assert(!complete(sparse.slots))
         assert(!write_once(mut sparse, 2, 9, p))
         assert(!write_once(mut sparse, 3, 9, p))
