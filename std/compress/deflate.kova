@@ -259,7 +259,7 @@ impl DeflateHuffmanTree {
         return Err(CompressErr.Malformed)
     }
 
-    fn decode_symbol_fast(self, mut reader: DeflateFastBitReader) -> Result[(DeflateFastBitReader, i64), CompressErr] {
+    fn decode_symbol_fast(self, mut reader: DeflateFastBitReader) -> Result[i64, CompressErr] {
         if reader.bits_avail < 15 {
             reader.refill()
         }
@@ -271,7 +271,7 @@ impl DeflateHuffmanTree {
                 if bit_len <= reader.bits_avail {
                     reader.bitbuf = reader.bitbuf >> builtin.lossy_to[u64](bit_len)
                     reader.bits_avail -= bit_len
-                    return Ok((reader, entry >> 4))
+                    return Ok(entry >> 4)
                 }
             }
         }
@@ -285,7 +285,7 @@ impl DeflateHuffmanTree {
             let count = self.table[bits]
             if code < first + count {
                 let sym = self.table[index + code - first]
-                return Ok((reader, sym))
+                return Ok(sym)
             }
             first = (first + count) * 2
             index += count
@@ -376,7 +376,7 @@ fn deflate_build_dynamic(
     mut lit: DeflateHuffmanTree,
     mut dist: DeflateHuffmanTree,
     mut lengths: Vec[i64],
-) -> Result[DeflateFastBitReader, CompressErr] {
+) -> Result[void, CompressErr] {
     let hlit = (reader.take(5)?) + 257
     let hdist = (reader.take(5)?) + 1
     let hclen = (reader.take(4)?) + 4
@@ -400,8 +400,7 @@ fn deflate_build_dynamic(
     lengths.clear()
     let total = hlit + hdist
     while lengths.len() < total {
-        let (r2, sym) = lit.decode_symbol_fast(reader)?
-        reader = r2
+        let sym = lit.decode_symbol_fast(mut reader)?
         if sym < 16 {
             push_i64(mut lengths, sym)?
         } else {
@@ -435,7 +434,7 @@ fn deflate_build_dynamic(
     }
     lit.build(mut lengths, 0, hlit, false)?
     dist.build(mut lengths, hlit, hdist, false)?
-    return Ok(reader)
+    return Ok(())
 }
 
 // Inflates a single RFC 1951 stream starting at `start_byte` up to `end_byte`,
@@ -485,11 +484,10 @@ pub fn deflate_decompress_stream_at(
             if btype == 1 {
                 deflate_build_fixed(mut lit, mut dist, mut lengths)?
             } else {
-                reader = deflate_build_dynamic(reader, mut lit, mut dist, mut lengths)?
+                deflate_build_dynamic(mut reader, mut lit, mut dist, mut lengths)?
             }
             while true {
-                let (r2, code) = lit.decode_symbol_fast(reader)?
-                reader = r2
+                let code = lit.decode_symbol_fast(mut reader)?
                 if code == 256 {
                     break
                 }
@@ -503,8 +501,7 @@ pub fn deflate_decompress_stream_at(
                     }
                     let lidx = code - 257
                     let length = deflate_length_base(lidx) + (reader.take(deflate_length_extra(lidx))?)
-                    let (r3, dcode) = dist.decode_symbol_fast(reader)?
-                    reader = r3
+                    let dcode = dist.decode_symbol_fast(mut reader)?
                     if dcode > 29 {
                         return Err(CompressErr.Malformed)
                     }
