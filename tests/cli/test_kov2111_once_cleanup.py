@@ -3,6 +3,7 @@
 from collections import Counter
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -214,6 +215,17 @@ fn main() {
                 lines = self.trace(PROBE + CASES, flags, (4, 7, 9), range(1, 12), ("received 7",))
                 self.assertLess(lines.index("drop 8"), lines.index("received 7"))
                 self.assertLess(lines.index("received 7"), lines.index("drop 7"))
+
+    def test_permit_discard_before_free(self):
+        result = subprocess.run([BIN, "check", "--emit-llvm", "--opt=0", ROOT / "std/task/task.kova"],
+                                cwd=ROOT, capture_output=True, text=True, timeout=180,
+                                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std")))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Resolve the actual discard thunk without pinning its closure ordinal.
+        target = re.search(r'store ptr @"([^"]+)\.cabi_thunk", ptr %"discard\$', result.stdout)
+        self.assertIsNotNone(target)
+        body = result.stdout.split('void @"' + target[1] + '"(', 1)[1].split("\n}", 1)[0]
+        self.assertRegex(body, r"(?s)@keel_vthread_spawn_permit_storage.*call void %.*@kova_fn_std_mem____free_state")
 
     def test_spawn_rejection(self):
         for flags in BACKENDS:
