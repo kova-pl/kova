@@ -1557,7 +1557,7 @@ add_test(NAME kova_host_test_runner_tests
     COMMAND "${_keel_public_exe}" test "${_kova_host_test_runner_test}" --opt=0)
 set_tests_properties(kova_host_test_runner_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
     TIMEOUT 600)
 
 if(UNIX)
@@ -1612,6 +1612,19 @@ set_tests_properties(kova_workspace_api_index_recipes_tests PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
     TIMEOUT 300)
 
+add_test(NAME kova_kov2032_r22_handoff
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_locked_replay_kov2032.py")
+set_tests_properties(kova_kov2032_r22_handoff PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov1918_upgrade_report
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_dep_upgrade_report.py")
+set_tests_properties(kova_kov1918_upgrade_report PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 30)
+
 add_test(NAME kova_substitutability_semantic_diff_tests
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_substitutability_semantic_diff.py"
         "${_keel_public_exe}")
@@ -1625,7 +1638,7 @@ add_test(NAME kova_driver_inspect_tests
     COMMAND "${_keel_public_exe}" test "${_kova_driver_inspect_test}" --opt=0)
 set_tests_properties(kova_driver_inspect_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
     TIMEOUT 600)
 
 add_test(NAME kova_kov1588_implementation_task
@@ -1734,6 +1747,13 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
+        kova_official_offline_pkg_discovery_kov1826
+        kova_offline_package_identity_kov2024
+
+        kova_kov2032_locked_replay
+        kova_kov2032_r22_handoff
+        kova_kov1918_offline_upgrade
+        kova_kov1918_upgrade_report
         kova_kov1956_shared_handle_page_guard
         kova_kov1958_retained_storage
         kova_kov2138_copy_capability
@@ -1931,7 +1951,7 @@ add_test(NAME pir_drop_storage_contract
             "${_keel_public_exe}")
 set_tests_properties(pir_drop_storage_contract PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KEEL_CGU_JOBS=1;KOVA_QUERY_JOBS=1"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_CGU_JOBS=1;KOVA_QUERY_JOBS=1"
     TIMEOUT 300)
 
 add_test(NAME kova_kov1954_file_completion

@@ -202,6 +202,28 @@ add_test(NAME kova_bc01_package_conformance
             "${_keel_public_exe}")
 set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
 
+add_test(NAME kova_official_offline_pkg_discovery_kov1826
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_official_offline_pkg_discovery_kov1826.py)
+set_tests_properties(kova_official_offline_pkg_discovery_kov1826 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_offline_package_identity_kov2024
+    COMMAND "${Python3_EXECUTABLE}" -B -m pytest -q -p no:cacheprovider
+            tests/cli/test_offline_package_identity_kov2024.py)
+set_tests_properties(kova_offline_package_identity_kov2024 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov1918_offline_upgrade
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_dep_upgrade_report.py")
+set_tests_properties(kova_kov1918_offline_upgrade PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 120)
+
 add_test(NAME kova_diagnostic_registry
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diagnostic_registry.py"
             --compiler "${_keel_public_exe}")
@@ -352,6 +374,13 @@ if(KEEL_PREBUILT_STAGE1_COMPILER AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # against the runtime built for this configuration.
     list(APPEND _keel_native_test_runtime_env "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>")
 endif()
+
+add_test(NAME kova_kov2032_locked_replay
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/locked_replay_kov2032.py")
+set_tests_properties(kova_kov2032_locked_replay PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 180)
 
 add_test(NAME kova_rt_core_replay_conformance
     COMMAND "${_keel_public_exe}" run --release

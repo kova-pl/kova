@@ -5,7 +5,8 @@ import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
 import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
 import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
-import std.text.{split_vec}
+import std.text.{split_vec, copy_string}
+import std.crypto.{blake3_hex}
 import runtime_abi
 import host_platform
 import llvm_ir_lower.{
@@ -274,6 +275,89 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
         if previous != next { fetch_write_named_lock(owner, "kova.lock", state.result)? }
     }
     return Ok(void)
+}
+
+// One edge per importer spelling. No manifest vectors survive FetchState.
+pub struct LockedDependency {
+    pub root: String,
+    pub package: String,
+    pub importer: String,
+    pub alias: String,
+    pub instance: String,
+}
+
+pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, DomainVec[LockedDependency]), String] {
+    let locked_roots = DomainVec[LockedDependency].new()
+    let mut ok = false
+    defer { if !ok { locked_roots.drop() } }
+    if input == "" { ok = true; return Ok((false, locked_roots)) }
+    let dir = hpb_real(input)
+    if dir == "" { ok = true; return Ok((false, locked_roots)) }
+    let location = hpb_discover(dir)?
+    if location.root == "" || location.file == "" { ok = true; return Ok((false, locked_roots)) }
+    // Fast-path unlocked projects without eagerly running full manifest validation
+    // inside `hpb_find_workspace` (which parses `mod.kova` via `hpb_read_mod_kova`).
+    let mut has_any_lock = false
+    let mut probe = location.root
+    let mut depth: i64 = 0
+    while probe != "" && depth < 16 {
+        let lp = host_path_join(probe, "kova.lock")
+        if hpb_is_file(lp) || fetch_path_exists(lp) { has_any_lock = true; break }
+        let parent = host_path_dirname(probe)
+        if parent == probe { break }
+        probe = parent
+        depth += 1
+    }
+    if !has_any_lock {
+        ok = true
+        return Ok((false, locked_roots))
+    }
+    let workspace = hpb_find_workspace(location.root)?
+    defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
+    let owner = match workspace { Some(w) => w.root, None => location.root }
+    let lock_path = host_path_join(owner, "kova.lock")
+    if !hpb_is_file(lock_path) && !fetch_path_exists(lock_path) {
+        ok = true
+        return Ok((false, locked_roots))
+    }
+    let lock = read_fetch_lock(lock_path)?
+    defer fetch_lock_destroy(lock)
+    fetch_validate_lock_oids(lock)?
+    let mut state = hpb_fetch_state(owner, lock, FetchOptions { update: false, offline: true })?
+    defer fetch_state_destroy(state)
+    let member_roots = DomainVec[String].new()
+    defer member_roots.drop()
+    if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { all: true }, member_roots)? }
+    else { member_roots.push(owner) }
+    state.load_manifest = Some(|r: String| {
+        let member_ws: Option[HpbWorkspace] = if hpb_contains(member_roots, r) { workspace } else { None }
+        return hpb_manifest(r, hpb_manifest_file(r), member_ws)
+    })
+    let parsed = hpb_manifest(location.root, location.file, workspace)?
+    defer fetch_manifest_destroy(parsed)
+    let dependencies = fetch_visit(state, location.root, parsed.manifest, parsed.git_sources, "")?
+    dependencies.drop()
+    fetch_solver_apply(state)?
+    for i in 0..state.sources.len() {
+        let src = state.sources.index_get(i)
+        if src.root == "" { continue }
+        let pin = state.result.entries.index_get(i)
+        // Local Git URLs are installation paths. Use the locked revision and
+        // tree in that case. Path pins are relative to the declaring manifest.
+        let origin = if build_text_starts(pin.url, "git+https://") || build_text_starts(pin.url, "path:") { pin.url } else { "" }
+        let id = blake3_hex("kova.package.v1\n" + origin + "\n" + pin.git_revision + "\n" +
+            pin.subdir + "\n" + pin.hash + "\n" + src.package + "\n" + src.manifest.version +
+            "\n" + src.manifest.edition + "\n" + src.selection_metadata)
+        for edge in state.import_edges {
+            if edge.package != src.package { continue }
+            locked_roots.push(LockedDependency {
+                root: copy_string(src.root), package: copy_string(src.package),
+                importer: copy_string(edge.importer), alias: copy_string(edge.alias), instance: id,
+            })
+        }
+    }
+    ok = true
+    return Ok((true, locked_roots))
 }
 
 fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> Result[HpbScript, String] {
