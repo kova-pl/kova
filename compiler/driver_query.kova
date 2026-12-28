@@ -1,6 +1,10 @@
 package kova_stage1
 
 import runtime_abi
+import driver_query_calls
+import kova_query_graph
+import kova_query_scan.{scan_load_package_graph_into_db, scan_normalize_path}
+import kova_syntax_arena.{lex_syntax_source}
 import session_config.{compile_session_config_from_env}
 import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_query_reindex.{driver_query_argv_is_reindex, driver_query_reindex_cli}
@@ -14,7 +18,7 @@ import std.json.{JsonBuilder, JsonCursor}
 import stage1.storage.text.{domain_split}
 import std.text.{contains, byte_address, ends_with, find_byte_offset, parse_i64, replace_all, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--workspace[=<dir>]] [--root <dir>] [--refresh-workspace] [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id|p:slug>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
+pub const QUERY_USAGE: String = "Usage: kova query --calls --file <path> [--json]\n       kova query <symbol>... [--workspace[=<dir>]] [--root <dir>] [--refresh-workspace] [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id|p:slug>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
 
 pub fn driver_query_inspect_api_surface(args: DomainVec[String], compiler_exe: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let mut argv = Vec[String].with_capacity(args.len())
@@ -1997,6 +2001,53 @@ fn query_error(message: String, status: i64, json: bool, schema: i64, out: fn(St
     return driver_write(message, err, status)
 }
 
+fn query_calls(path: String, exe: String, json: bool) -> Result[String, String] {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let pid = scan_load_package_graph_into_db(db, path, exe, driver_tool_read)?
+    let _ok = db.query_pkg_hir(pid)
+    let Some(fid) = db.file_by_path.get(scan_normalize_path(unsafe { keel_rt_host_realpath(path) })) else { return Err("missing call source") }
+    let ft = db.files.index_get(builtin.to[i64](fid))
+    let stream = lex_syntax_source(ft.content, ft.path, builtin.truncate[u16](builtin.to[i64](fid)))
+    defer stream.destroy()
+    let slots = DomainVec[CallSlot].new()
+    defer slots.destroy()
+    query_call_slots(db, pid, fid, stream, slots)
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", "kova.query.calls.v1")
+    b.field_str("file", ft.path)
+    b.begin_field_array("results")
+    let mut lines = ""
+    for s in slots {
+        if !json { lines = lines + call_slot_text(s) + "\n"; continue }
+        b.begin_object()
+        b.field_i64("call_start", s.call)
+        b.field_i64("slot", s.slot)
+        b.begin_field_object("argument_span")
+        b.field_i64("start", s.start)
+        b.field_i64("end", s.end)
+        b.end_object()
+        b.begin_field_object("api_contract")
+        b.field_str("callee", s.callee)
+        b.field_str("declaration_origin", s.origin)
+        query_emit_provenance_field(mut b, "parameter_name", s.name, if s.name == "unknown" { "unknown" } else { "declared" })
+        b.field_str("parameter_type", s.ty)
+        b.field_str("passing_mode", s.mode)
+        b.field_str("snapshot_point", s.snapshot)
+        b.field_str("writeback_site", s.writeback)
+        b.field_str("source_usable_after_call", s.usable)
+        b.field_str("view_invalidation_witness", s.witness)
+        b.end_object()
+        b.end_object()
+    }
+    b.end_array()
+    b.end_object()
+    if !json { return Ok(lines) }
+    return Ok(b.finish() + "\n")
+}
+
 pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let mut reidx_argv = Vec[String].with_capacity(argv.len())
     for a in argv { reidx_argv.push(a) }
@@ -2009,6 +2060,16 @@ pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String
         if arg == "--help" || arg == "-h" { return driver_write(QUERY_USAGE, out, 0) }
         if arg == "--schema=3" || arg == "--schema=kova.query.v3" || arg == "--schema=v3" || arg == "--semantic" { schema = 3 }
         if arg == "--json" || arg == "--format=json" { json = true }
+    }
+    if argv.len() > 2 && argv.index_get(2) == "--calls" {
+        if argv.len() != (if json { 6 } else { 5 }) || argv.index_get(3) != "--file" ||
+           (json && argv.index_get(5) != "--json" && argv.index_get(5) != "--format=json") {
+            return query_error(QUERY_USAGE, 2, json, schema, out, err)
+        }
+        let answer = query_calls(argv.index_get(4), argv.index_get(0), json) catch problem {
+            return query_error(problem, 1, json, schema, out, err)
+        }
+        return driver_write(answer, out, 0)
     }
     let inputs = DomainVec[QueryInput].new()
     defer inputs.drop()
