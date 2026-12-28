@@ -29,10 +29,14 @@ import std.io.{MemoryWriter, Writer}
 import std.bytes.{Bytes, BytesErr}
 
 fn check_buf(text: String, size: i64) {
-    let requested: usize = 24
+    let requested: i64 = 24
     let mut buf: Buf = Buf.with_capacity(requested)
     let capacity: i64 = buf.capacity()
     assert(capacity >= 24)
+    assert(buf.try_reserve(-1).is_err())
+    assert(buf.try_reserve_total(-1).is_err())
+    assert(buf.try_reserve(9223372036854775807).is_err())
+    assert(buf.capacity() == capacity)
     assert(buf.len() == 0)
     buf.push_str(text)
     let length: i64 = buf.len()
