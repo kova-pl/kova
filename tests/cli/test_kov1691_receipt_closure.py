@@ -27,3 +27,18 @@ class TestE5Neg(unittest.TestCase):
         p = self.project(API, **{"other.kova": other})
         p.write("other.kova", other.replace("x >= 0", "true"))
         p.governance()
+
+    def test_untracked_inputs(self):
+        for name, body in (("sub/contract.lock", ""), ("sub/other.verify.json", "{}")):
+            with self.subTest(name=name):
+                p = self.project()
+                p.write(name, body)
+                self.assertEqual(p.governance("E1905")[0]["scope"], name)
+
+    def test_staged_lock_replacement(self):
+        p = self.project()
+        p.run("git", "rm", "contract.lock")
+        p.write("contract.lock", "unreviewed")
+        p.write("acks.json", p.approval("contract.lock"))
+        p.env["KEEL_CI_GOVERNANCE_ACKS"] = str(p.root / "acks.json")
+        p.governance("E1905")

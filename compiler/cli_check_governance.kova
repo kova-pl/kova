@@ -1,7 +1,7 @@
 //! Source verification monotonicity for `check --ci-governance`.
 package kova_stage1
 
-import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
 import diagnostics.registry.{diagnostic_reason}
 import build_fetch
 import host_platform
@@ -1193,8 +1193,8 @@ struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: b
 
 fn gov_source_changes(base: GovernanceBase, files: DomainVec[GovFile]) -> Result[void, String] {
     let tracked = hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
-        base.revision, "--", "*.kova", "*.kova"]))?
-    let untracked = hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.kova"]))?
+        base.revision, "--", "*.kova", "*.verify.json", "contract.lock", "**/contract.lock"]))?
+    let untracked = hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.verify.json", "contract.lock", "**/contract.lock"]))?
     if tracked.status != 0 || untracked.status != 0 { return Err("cannot list reviewed Kova sources") }
     let pending = DomainSet[String].create()
     defer pending.drop()
@@ -1248,6 +1248,17 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
             blob.text
         } else { "" }
         let new_text = if file.in_tree { hps_gov_evidence(host_path_join(base.root, file.path))? } else { "" }
+        if !ends_with(file.path, ".kova") {
+            let old_key = semantic_external(file.path, file.in_base, old_text) catch { "invalid baseline" }
+            let new_key = semantic_external(file.path, file.in_tree, new_text) catch {
+                hps_gov_finding(findings, "E1905", file.path, "invalid verification manifest")
+                continue
+            }
+            if old_key != new_key && !(file.in_reviewed_diff && acknowledge(file.path)) {
+                hps_gov_finding(findings, "E1905", file.path, "changed verification input")
+            }
+            continue
+        }
         if file.path == "mod.kova" || ends_with(file.path, "/mod.kova") {
             let old_ffi = gov_parse_mod_trusted_ffi(old_text)
             let new_ffi = gov_parse_mod_trusted_ffi(new_text)
