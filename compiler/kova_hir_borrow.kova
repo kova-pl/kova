@@ -1845,6 +1845,38 @@ fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) ->
     bs.loan_link_owner.push(owner_lid)
 }
 
+// A copied handle shares storage without borrowing the handle variable.
+// Reuse the directed owner links (including may-aliases at joins), but
+// issue CFG loans only for references allocated through the handle.
+fn record_manager_copy(hir: TypedHir, bs: BorrowState, lid: LocalId, ty: TypeId, src: ExprId) -> void {
+    if ty == HIR_NONE { return }
+    let row = hir.pool.type_row(ty)
+    if hir.pool.sym_text(row.pkg_sym) != "std.mem" &&
+       !(row.kind == HIR_TY_DYN && hir.manager_candidate(row.def_id)) { return }
+    let roots = DomainVec[LocalId].with_capacity(2)
+    defer roots.destroy()
+    let _ = collect_placement_roots(hir, src, roots, 0)
+    for i in 0..roots.len() { bs_add_loan_link(bs, lid, roots.index_get(i)) }
+}
+
+fn invalidate_manager_storage(hir: TypedHir, mut bs: BorrowState, recv: ExprId) -> BorrowState {
+    let owners = DomainVec[LocalId].with_capacity(2)
+    defer owners.destroy()
+    let _ = collect_placement_roots(hir, recv, owners, 0)
+    let mut i: i64 = 0
+    while i < owners.len() {
+        let owner = owners.index_get(i)
+        if bs.slot(owner) >= 0 {
+            let _ = bs.emit_cfg_event(HirLifetimeEvent {
+                binding: hir_i64(owner), defines: false, reads: false, invalidates: true,
+            })
+        }
+        collect_local_direct_owners(hir, bs, owner, owners)
+        i += 1
+    }
+    return bs
+}
+
 fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId) -> void {
     let esc_owners = DomainVec[LocalId].with_capacity(4)
     defer esc_owners.destroy()
@@ -4798,7 +4830,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     if !p_is_ro_slice { mutates_arg = true }
                 }
             }
-            if mutates_arg {
+            if i == 0 && reclaim {
+                bs = invalidate_manager_storage(hir, bs, ae_id)
+            } else if mutates_arg {
                 let arg_root = extract_assign_root_local(hir, ae_id)
                 if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
                     let _b = bs.emit_cfg_event(HirLifetimeEvent {
@@ -5441,6 +5475,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     declared.push(blid)
                     bs.active_locals.push(blid)
                     let loc = hir.locals.index_get(hir_i64(blid))
+                    record_manager_copy(hir, bs, blid, loc.type_id, src_e)
                     let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(blid),
                         defines: true,
@@ -5521,6 +5556,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     reads: false,
                     invalidates: true,
                 })
+                record_manager_copy(hir, bs, lid, lhs.type_id, rhs_e)
                 let lsl = bs.slot(lid)
                 if lsl >= 0 {
                     let mut ie_mut = bs.local_init_expr

@@ -59,6 +59,20 @@ fn consumer(flag: bool) {
 }
 """, "new Item", "E0712")
 
+    for name, setup, owner, release in (
+        ("copy", "let other = a", "a", "other.destroy()"),
+        ("original", "let other = a", "other", "a.destroy()"),
+        ("assigned", "let mut other = b\n    other = a", "other", "a.destroy()"),
+        ("chain", "let other = a", "a", "let last = other\n    last.destroy()"),
+    ):
+        probe(compiler, root, name, pair + f"""
+    {setup}
+    let item = new({owner}) Item {{ value: 42 }}
+    {release}
+    assert_eq(item.value, 42)
+}}
+""", "fn consumer", "E0712")
+
     probe(compiler, root, "escape", header + """
 fn leak() -> ref Item {
     let arena = ArenaMgr.create(ByteSize.b(4096))
