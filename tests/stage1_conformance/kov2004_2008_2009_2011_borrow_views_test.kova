@@ -1,0 +1,981 @@
+//! Mega-PR 2B Conformance Suite (`KOV-2004`, `KOV-2008`, `KOV-2009`, `KOV-2011`):
+//! End-to-end pure-Kova verification over `stage1.hir_facts.borrow_views`,
+//! `stage1.hir_facts.fact_wire` (v5), `stage1.hir_facts.fact_contract`, and
+//! `stage1.hir_facts.drop_quiescence`.
+package kov2004_2008_2009_2011_borrow_views_test
+
+import stage1.storage.vec.{DomainVec}
+import stage1.build_dag.{build_bmeta_decode, build_bmeta_encode, build_bmeta_parse_json}
+import stage1.build_dag_json.{build_quote}
+import stage1.hir_facts.borrow_views.{
+    BV_ERR_AMBIENT_CTX_INVALIDATION_BREACH, BV_ERR_CALLBACK_WINDOW_RETURN_ESCAPE,
+    BV_ERR_CLEANUP_ORDER_VIOLATION, BV_ERR_CONTAINER_STORAGE_ESCAPE,
+    BV_ERR_COPY_PARAM_INLINE_ESCAPE, BV_ERR_CURSOR_REENTRANT_MUTATION,
+    BV_ERR_DEFINING_IDENTITY_LOST, BV_ERR_ERR_BRANCH_FABRICATED_BORROW,
+    BV_ERR_EXCLUSIVE_ACROSS_SUSPEND, BV_ERR_EXCLUSIVE_VIEW_COPY,
+    BV_ERR_FRAME_EXIT_RECLAIM_ESCAPE, BV_ERR_INVALID_INPUT,
+    BV_ERR_LEASE_NOT_SEND, BV_ERR_LEASE_NOT_SUSPENDABLE,
+    BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, BV_ERR_LOCAL_STACK_ESCAPE,
+    BV_ERR_PERMISSION_CONFLICT, BV_ERR_POST_OWNER_MOVE,
+    BV_ERR_POST_OWNER_MUTATION, BV_ERR_POST_OWNER_REBIND,
+    BV_ERR_RANGE_OUT_OF_PARENT, BV_ERR_RESUME_ARG_REPLAY_FORBIDDEN,
+    BV_ERR_ROW_STALE_AFTER_ADVANCE, BV_ERR_SELF_REF_FORBIDDEN,
+    BV_ERR_SHORT_BORROW_ACROSS_SUSPEND, BV_ERR_SINGLE_GEN_CHECK_INSUFFICIENT,
+    BV_ERR_SNAPSHOT_VIEW_UNPROVEN, BV_ERR_STALE_GENERATION,
+    BV_ERR_TASK_ESCAPE, BV_ERR_TASKSCOPE_NOT_SEND_OR_LIFETIME,
+    BV_ERR_TEMP_RVALUE_ESCAPE, BV_ERR_UNKNOWN_EXTERNAL_CALL,
+    BV_ERR_UNVERIFIED_EXTERNAL_FORWARD, BV_ERR_VARIANT_MISMATCH, BV_OK,
+    BV_PERM_EXCLUSIVE_MUT, BV_PERM_SHARED,
+    BV_SRC_FROZEN_SHARED, BV_SRC_LOCAL_STACK, BV_SRC_NONE,
+    BV_SRC_PARAM_BORROWED, BV_SRC_PARAM_COPY_INLINE,
+    BV_SRC_PARAM_EXTERNAL_CARRIER, BV_SRC_SELF_BORROWED, BV_SRC_TEMPORARY,
+    BV_STR_REPR_HEAP, BV_STR_REPR_INLINE_SSO,
+    BV_VARIANT_ERR, BV_VARIANT_NONE, BV_VARIANT_OK, BV_VARIANT_SOME,
+    CV_ADVANCE_ERR_OVERWRITE, CV_ADVANCE_NEXT, CV_BATCH_END, CV_BATCH_START,
+    CV_BORROW_ROW, CV_COPY_SCALAR, CV_CREATE_CURSOR, CV_END_VIEW,
+    CV_ENTER_SCAN_CB, CV_EXIT_SCAN_CB, CV_EXPLICIT_SNAPSHOT,
+    CV_PASS_ROW_BY_VALUE, CV_PROJECT_FIELD, CV_READ_VIEW,
+    CV_REENTRANT_MUTATE, CV_RESET_OR_CLOSE, CV_RETURN_DERIVED,
+    CV_TASK_ESCAPE, CV_WRITE_EXTERNAL_CONTAINER,
+    HirCrossPkgCallProof, HirCursorEvent, HirSuspendMatrixCase,
+    HirViewDescriptor,
+    SV_KIND_AMBIENT_CTX_BORROW, SV_KIND_BORROWED_CURSOR,
+    SV_KIND_EXCLUSIVE_MUT, SV_KIND_FROZEN_SHARED, SV_KIND_OWNED_CURSOR,
+    SV_KIND_OWNED_INDEPENDENT, SV_KIND_PROTECTED_LEASE, SV_KIND_SHORT_SHARED,
+    SV_KIND_SHORT_VIEW_IN_CLOSURE, SV_KIND_TASKSCOPE_BOUND,
+    SV_KIND_VIEW_SNAPSHOT,
+    SV_TRANS_ACTUAL_SUSPEND, SV_TRANS_CANCEL_SETTLE, SV_TRANS_CHECK_ONLY_POLL,
+    SV_TRANS_FRAME_EXIT_RECLAIM, SV_TRANS_MIGRATE_WORKER,
+    bv_check_single_source_return, bv_check_string_as_bytes, bv_check_view_use,
+    bv_copy_view_descriptor, bv_destructure_pattern_view,
+    bv_independent_snapshot, bv_project_subrange,
+    bv_verify_cross_pkg_derived_view, verify_cursor_window_trace,
+    verify_suspend_view_case, verify_suspend_with_lifecycle,
+}
+import stage1.hir_facts.drop_quiescence.{
+    HirLifecycleEvent, HirLifecyclePolicy,
+    LC_ALLOCATE, LC_COMMIT, LC_DROP, LC_LATE_COMPLETION,
+    LC_PIN_ACQUIRE, LC_PIN_RELEASE, LC_QUIESCE, STORAGE_DOMAIN_DIRECT_HEAP,
+}
+import stage1.hir_facts.fact_contract.{
+    FACT_EXIT_DROP_CANCEL, FACT_EXIT_DROP_ERROR, FACT_EXIT_DROP_NORMAL,
+    FACT_INV_ON_CURSOR_ADVANCE, FACT_INV_ON_OWNER_DROP, FACT_INV_ON_OWNER_MOVE,
+    FACT_INV_ON_OWNER_WRITE, FACT_INV_ON_REBIND,
+    FACT_PARAM_ROLE_BORROW_EXCLUSIVE, FACT_PARAM_ROLE_BORROW_SHARED,
+    FACT_PARAM_ROLE_COPY_VALUE, FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER,
+    FACT_PRECOND_DISJOINT_MUT, FACT_PRECOND_LIVE_INPUT,
+    FACT_PRECOND_NO_SUSPEND_CALLER, FACT_PRECOND_PINNED_BACKING,
+    FACT_PRECOND_QUIESCENT_INPUT,
+    FACT_RET_ORIGIN_PARAM_BORROW, FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD,
+    FACT_UNK_INDIRECT_OR_DYN,
+    FnEffectCostFact, HirCaptureEnvFact, HirFunctionFacts,
+    HirItemProjectionSummary, HirValueFacts, StableItemIdentity,
+}
+import stage1.hir_facts.fact_wire.{
+    bmeta_close_facts, bmeta_decode_fact_section,
+    bmeta_encode_v5_function_facts, bmeta_encode_v5_projection_summary,
+    bmeta_encode_v5_section, bmeta_encode_v5_value_facts, bmeta_fact_decl_key,
+    bmeta_fact_digest,
+}
+
+fn decl_sig(record: String, kind: String) -> String {
+    let key = bmeta_fact_decl_key(record, kind) catch { assert(false); "" }
+    let mut nl = 0
+    let mut start = 0
+    for i in 0..key.len() {
+        if key[i] == 10 {
+            nl += 1
+            if nl == 2 { start = i + 1; break }
+        }
+    }
+    return key[start..key.len()]
+}
+
+fn wrap_summary(pkg: String, fns_json: String, facts_section: String) -> String {
+    return "{\"package\":" + build_quote(pkg) +
+        ",\"bmeta_layers\":{\"abi\":\"l3_abi_v3\"}" +
+        ",\"fns\":" + fns_json +
+        ",\"methods\":[],\"structs\":[],\"enums\":[]" +
+        ",\"semantic_facts\":" + facts_section + "}"
+}
+
+fn wrap_bmeta_doc(summary: String) -> String {
+    return "{\"version\":3,\"summary\":" + summary + "}"
+}
+
+// ── 1. KOV-2004: Single-Source Views, String.as_bytes, R25 Copy & R26 MVS ────
+
+fn test_kov2004_single_source_string_r25_r26() {
+    let std_inv = FACT_INV_ON_OWNER_MOVE | FACT_INV_ON_OWNER_WRITE |
+        FACT_INV_ON_OWNER_DROP | FACT_INV_ON_REBIND
+
+    // Single-source views from self & borrowed parameter are legal returns.
+    let self_view = HirViewDescriptor {
+        view_id: 1, source_id: 10, source_kind: BV_SRC_SELF_BORROWED,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 16, generation: 1,
+        invalidation_mask: std_inv, defining_pkg: "app", defining_sym: "Table.slice",
+        field_path: "buf",
+    }
+    assert(bv_check_single_source_return(self_view, false, 0).ok)
+
+    let param_view = HirViewDescriptor {
+        view_id: 2, source_id: 11, source_kind: BV_SRC_PARAM_BORROWED,
+        perm: BV_PERM_SHARED, range_lo: 4, range_hi: 12, generation: 1,
+        invalidation_mask: std_inv,
+    }
+    assert(bv_check_single_source_return(param_view, false, 0).ok)
+
+    // Reject local stack escape, temporary rvalue escape, and self-referential struct.
+    let local_view = HirViewDescriptor {
+        view_id: 3, source_id: 12, source_kind: BV_SRC_LOCAL_STACK,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 8, generation: 1,
+        invalidation_mask: std_inv,
+    }
+    let r_local = bv_check_single_source_return(local_view, false, 0)
+    assert(!r_local.ok && r_local.error_code == BV_ERR_LOCAL_STACK_ESCAPE)
+
+    let temp_view = HirViewDescriptor {
+        view_id: 4, source_id: 13, source_kind: BV_SRC_TEMPORARY,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 5, generation: 1,
+        invalidation_mask: std_inv,
+    }
+    let r_temp = bv_check_single_source_return(temp_view, false, 0)
+    assert(!r_temp.ok && r_temp.error_code == BV_ERR_TEMP_RVALUE_ESCAPE)
+
+    let self_ref_view = HirViewDescriptor {
+        view_id: 5, source_id: 10, source_kind: BV_SRC_SELF_BORROWED,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 8, generation: 1,
+        invalidation_mask: std_inv, is_self_ref: true,
+    }
+    let r_self_ref = bv_check_single_source_return(self_ref_view, false, 0)
+    assert(!r_self_ref.ok && r_self_ref.error_code == BV_ERR_SELF_REF_FORBIDDEN)
+
+    // Post-move / post-rebind / post-mutation / stale-gen / out-of-range / mut-conflict / missing-mask checks.
+    assert(bv_check_view_use(param_view, true, false, false, false, 1, 16, false).ok)
+    assert_eq(bv_check_view_use(param_view, true, true, false, false, 1, 16, false).error_code, BV_ERR_POST_OWNER_MOVE)
+    assert_eq(bv_check_view_use(param_view, true, false, true, false, 1, 16, false).error_code, BV_ERR_POST_OWNER_REBIND)
+    assert_eq(bv_check_view_use(param_view, true, false, false, true, 1, 16, false).error_code, BV_ERR_POST_OWNER_MUTATION)
+    assert_eq(bv_check_view_use(param_view, true, false, false, false, 2, 16, false).error_code, BV_ERR_STALE_GENERATION)
+    assert_eq(bv_check_view_use(param_view, true, false, false, false, 1, 8, false).error_code, BV_ERR_RANGE_OUT_OF_PARENT)
+    assert_eq(bv_check_view_use(param_view, true, false, false, false, 1, 16, true).error_code, BV_ERR_PERMISSION_CONFLICT)
+
+    let zero_mask_view = HirViewDescriptor {
+        view_id: 6, source_id: 11, source_kind: BV_SRC_PARAM_BORROWED,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 4, generation: 1,
+        invalidation_mask: 0,
+    }
+    assert_eq(bv_check_view_use(zero_mask_view, true, false, false, false, 1, 8, false).error_code, BV_ERR_INVALID_INPUT)
+
+    // Independent owned snapshot does NOT inherit owner borrow invalidations.
+    let snap = bv_independent_snapshot(7, 16)
+    assert(bv_check_single_source_return(snap, false, 0).ok)
+    assert(bv_check_view_use(snap, false, true, true, true, 99, 0, true).ok)
+
+    // String.as_bytes witness covering inline SSO (<= 23B) and heap (>= 24B).
+    let sso_ok = HirViewDescriptor {
+        view_id: 20, source_id: 200, source_kind: BV_SRC_LOCAL_STACK,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 22, generation: 1,
+        invalidation_mask: std_inv, str_repr: BV_STR_REPR_INLINE_SSO,
+    }
+    let heap_ok = HirViewDescriptor {
+        view_id: 21, source_id: 201, source_kind: BV_SRC_LOCAL_STACK,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 48, generation: 1,
+        invalidation_mask: std_inv, str_repr: BV_STR_REPR_HEAP,
+    }
+    let sso_temp = HirViewDescriptor {
+        view_id: 22, source_id: 202, source_kind: BV_SRC_TEMPORARY,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 5, generation: 1,
+        invalidation_mask: std_inv, str_repr: BV_STR_REPR_INLINE_SSO,
+    }
+    assert(bv_check_string_as_bytes(sso_ok, false, true, false, false, 1, 22).ok)
+    assert(bv_check_string_as_bytes(heap_ok, false, true, false, false, 1, 48).ok)
+    assert_eq(bv_check_string_as_bytes(sso_ok, true, true, false, false, 1, 22).error_code, BV_ERR_LOCAL_STACK_ESCAPE)
+    assert_eq(bv_check_string_as_bytes(heap_ok, true, true, false, false, 1, 48).error_code, BV_ERR_LOCAL_STACK_ESCAPE)
+    assert_eq(bv_check_string_as_bytes(sso_temp, true, true, false, false, 1, 5).error_code, BV_ERR_TEMP_RVALUE_ESCAPE)
+    assert_eq(bv_check_string_as_bytes(sso_ok, false, true, true, false, 1, 22).error_code, BV_ERR_POST_OWNER_MOVE)
+    assert_eq(bv_check_string_as_bytes(heap_ok, false, true, false, true, 1, 48).error_code, BV_ERR_POST_OWNER_REBIND)
+
+    // RFC 0062 / R25: Shared View copy preserves source/range/gen/perm; exclusive mut View is non-copyable.
+    let (cp_res, copied) = bv_copy_view_descriptor(self_view, 30)
+    assert(cp_res.ok)
+    assert_eq(copied.source_id, self_view.source_id)
+    assert_eq(copied.range_lo, self_view.range_lo)
+    assert_eq(copied.range_hi, self_view.range_hi)
+    assert_eq(copied.generation, self_view.generation)
+    assert_eq(copied.perm, BV_PERM_SHARED)
+    // Copied shared View MUST still fail on owner move, rebind, or mutation!
+    assert_eq(bv_check_view_use(copied, true, true, false, false, 1, 16, false).error_code, BV_ERR_POST_OWNER_MOVE)
+    assert_eq(bv_check_view_use(copied, true, false, true, false, 1, 16, false).error_code, BV_ERR_POST_OWNER_REBIND)
+    assert_eq(bv_check_view_use(copied, true, false, false, true, 1, 16, false).error_code, BV_ERR_POST_OWNER_MUTATION)
+
+    let excl_mut_view = HirViewDescriptor {
+        view_id: 31, source_id: 10, source_kind: BV_SRC_SELF_BORROWED,
+        perm: BV_PERM_EXCLUSIVE_MUT, range_lo: 0, range_hi: 16, generation: 1,
+        invalidation_mask: std_inv,
+    }
+    let (mut_cp_res, _) = bv_copy_view_descriptor(excl_mut_view, 32)
+    assert(!mut_cp_res.ok)
+    assert_eq(mut_cp_res.error_code, BV_ERR_EXCLUSIVE_VIEW_COPY)
+    assert_eq(mut_cp_res.diag_code, "E0713")
+
+    // RFC 0062 / R26: Copy param inline array rejected even if ABI passes by address (`abi_by_ptr: true`);
+    // external View carrier passed inside parameter is allowed ONLY with verifiable provenance summary.
+    let copy_inline = HirViewDescriptor {
+        view_id: 40, source_id: 400, source_kind: BV_SRC_PARAM_COPY_INLINE,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 64, generation: 1,
+        invalidation_mask: std_inv, abi_by_ptr: true,
+    }
+    let r_copy_inline = bv_check_single_source_return(copy_inline, true, std_inv)
+    assert(!r_copy_inline.ok && r_copy_inline.error_code == BV_ERR_COPY_PARAM_INLINE_ESCAPE)
+
+    let ext_forward = HirViewDescriptor {
+        view_id: 41, source_id: 401, source_kind: BV_SRC_PARAM_EXTERNAL_CARRIER,
+        perm: BV_PERM_SHARED, range_lo: 2, range_hi: 10, generation: 3,
+        invalidation_mask: std_inv,
+    }
+    assert_eq(bv_check_single_source_return(ext_forward, false, 0).error_code, BV_ERR_UNVERIFIED_EXTERNAL_FORWARD)
+    assert(bv_check_single_source_return(ext_forward, true, FACT_INV_ON_OWNER_MOVE | FACT_INV_ON_OWNER_WRITE).ok)
+}
+
+// ── 2. KOV-2008: Cursor Callback Window & Row Invalidation ───────────────────
+
+fn test_kov2008_cursor_callback_window_and_invalidation() {
+    // Legal: row-by-row, Copy scalar before advance, advance after borrow ends, explicit snapshot, and batched rows.
+    let good = DomainVec[HirCursorEvent].new()
+    defer good.drop()
+    good.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    // Row 1 inside scan callback -> project field -> copy scalar -> explicit snapshot -> exit scan -> advance.
+    good.push(HirCursorEvent { action: CV_ENTER_SCAN_CB, cursor_id: 1 })
+    good.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 10, range_lo: 0, range_hi: 32 })
+    good.push(HirCursorEvent { action: CV_PROJECT_FIELD, view_id: 11, parent_view_id: 10, range_lo: 4, range_hi: 12 })
+    good.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 11 })
+    good.push(HirCursorEvent { action: CV_COPY_SCALAR, parent_view_id: 11 })
+    good.push(HirCursorEvent { action: CV_EXPLICIT_SNAPSHOT, view_id: 12, parent_view_id: 11 })
+    good.push(HirCursorEvent { action: CV_END_VIEW, view_id: 11 })
+    good.push(HirCursorEvent { action: CV_END_VIEW, view_id: 10 })
+    good.push(HirCursorEvent { action: CV_EXIT_SCAN_CB, cursor_id: 1 })
+    good.push(HirCursorEvent { action: CV_ADVANCE_NEXT, cursor_id: 1 })
+    // Independent owned snapshot survives scan exit + advance + container write + task transfer + return!
+    good.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 12 })
+    good.push(HirCursorEvent { action: CV_WRITE_EXTERNAL_CONTAINER, view_id: 12 })
+    good.push(HirCursorEvent { action: CV_TASK_ESCAPE, view_id: 12 })
+    good.push(HirCursorEvent { action: CV_RETURN_DERIVED, view_id: 12 })
+    // Batched rows in single batch generation -> read both -> end batch -> advance -> row 4.
+    good.push(HirCursorEvent { action: CV_BATCH_START, cursor_id: 1 })
+    good.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 20, range_lo: 0, range_hi: 16 })
+    good.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 21, range_lo: 16, range_hi: 32 })
+    good.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 20 })
+    good.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 21 })
+    good.push(HirCursorEvent { action: CV_BATCH_END, cursor_id: 1 })
+    good.push(HirCursorEvent { action: CV_ADVANCE_NEXT, cursor_id: 1 })
+    good.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 22, range_lo: 0, range_hi: 8 })
+    good.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 22 })
+
+    let res_good = verify_cursor_window_trace(good)
+    assert(res_good.ok)
+    assert_eq(res_good.rows_processed, 4)
+    assert_eq(res_good.batches_processed, 1)
+    assert_eq(res_good.snapshots_taken, 1)
+    assert_eq(res_good.scalars_copied, 1)
+
+    // Negative (a): old row view after 2nd next() / failed-advance overwrite / reset-close.
+    let stale_next = DomainVec[HirCursorEvent].new()
+    defer stale_next.drop()
+    stale_next.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    stale_next.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 16 })
+    stale_next.push(HirCursorEvent { action: CV_ADVANCE_NEXT, cursor_id: 1 })
+    stale_next.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 1 })
+    let r_stale = verify_cursor_window_trace(stale_next)
+    assert(!r_stale.ok && r_stale.error_code == BV_ERR_ROW_STALE_AFTER_ADVANCE)
+    assert_eq(r_stale.creation_witness, 1)
+    assert_eq(r_stale.invalidation_witness, 2)
+    assert_eq(r_stale.reuse_witness, 3)
+
+    let stale_err = DomainVec[HirCursorEvent].new()
+    defer stale_err.drop()
+    stale_err.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    stale_err.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 16 })
+    stale_err.push(HirCursorEvent { action: CV_ADVANCE_ERR_OVERWRITE, cursor_id: 1 })
+    stale_err.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 1 })
+    assert_eq(verify_cursor_window_trace(stale_err).error_code, BV_ERR_ROW_STALE_AFTER_ADVANCE)
+
+    let stale_close = DomainVec[HirCursorEvent].new()
+    defer stale_close.drop()
+    stale_close.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    stale_close.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 16 })
+    stale_close.push(HirCursorEvent { action: CV_RESET_OR_CLOSE, cursor_id: 1 })
+    stale_close.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 1 })
+    assert_eq(verify_cursor_window_trace(stale_close).error_code, BV_ERR_ROW_STALE_AFTER_ADVANCE)
+
+    // Negative (b): reentrant cursor mutation inside scan callback.
+    let reentrant = DomainVec[HirCursorEvent].new()
+    defer reentrant.drop()
+    reentrant.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    reentrant.push(HirCursorEvent { action: CV_ENTER_SCAN_CB, cursor_id: 1 })
+    reentrant.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 8 })
+    reentrant.push(HirCursorEvent { action: CV_REENTRANT_MUTATE, cursor_id: 1 })
+    let r_reent = verify_cursor_window_trace(reentrant)
+    assert(!r_reent.ok && r_reent.error_code == BV_ERR_CURSOR_REENTRANT_MUTATION && r_reent.diag_code == "E0944")
+
+    // Negative (c): writing borrowed row view into external container.
+    let write_ext = DomainVec[HirCursorEvent].new()
+    defer write_ext.drop()
+    write_ext.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    write_ext.push(HirCursorEvent { action: CV_ENTER_SCAN_CB, cursor_id: 1 })
+    write_ext.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 8 })
+    write_ext.push(HirCursorEvent { action: CV_WRITE_EXTERNAL_CONTAINER, view_id: 1 })
+    assert_eq(verify_cursor_window_trace(write_ext).error_code, BV_ERR_CONTAINER_STORAGE_ESCAPE)
+
+    // Negative (d): task escape of borrowed row view.
+    let task_esc = DomainVec[HirCursorEvent].new()
+    defer task_esc.drop()
+    task_esc.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    task_esc.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 8 })
+    task_esc.push(HirCursorEvent { action: CV_TASK_ESCAPE, view_id: 1 })
+    assert_eq(verify_cursor_window_trace(task_esc).error_code, BV_ERR_TASK_ESCAPE)
+
+    // Negative (e): returning derived field past callback/window lifetime (direct return & post-exit use).
+    let ret_esc = DomainVec[HirCursorEvent].new()
+    defer ret_esc.drop()
+    ret_esc.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    ret_esc.push(HirCursorEvent { action: CV_ENTER_SCAN_CB, cursor_id: 1 })
+    ret_esc.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 8 })
+    ret_esc.push(HirCursorEvent { action: CV_PROJECT_FIELD, view_id: 2, parent_view_id: 1, range_lo: 0, range_hi: 4 })
+    ret_esc.push(HirCursorEvent { action: CV_RETURN_DERIVED, view_id: 2 })
+    assert_eq(verify_cursor_window_trace(ret_esc).error_code, BV_ERR_CALLBACK_WINDOW_RETURN_ESCAPE)
+
+    let post_cb = DomainVec[HirCursorEvent].new()
+    defer post_cb.drop()
+    post_cb.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    post_cb.push(HirCursorEvent { action: CV_ENTER_SCAN_CB, cursor_id: 1 })
+    post_cb.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 8 })
+    post_cb.push(HirCursorEvent { action: CV_PASS_ROW_BY_VALUE, view_id: 2, parent_view_id: 1 })
+    post_cb.push(HirCursorEvent { action: CV_EXIT_SCAN_CB, cursor_id: 1 })
+    post_cb.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 2 })
+    assert_eq(verify_cursor_window_trace(post_cb).error_code, BV_ERR_CALLBACK_WINDOW_RETURN_ESCAPE)
+
+    // Pass-by-value row descriptor does NOT extend the Cursor window across advance!
+    let by_val = DomainVec[HirCursorEvent].new()
+    defer by_val.drop()
+    by_val.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 1 })
+    by_val.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 1, view_id: 1, range_lo: 0, range_hi: 16 })
+    by_val.push(HirCursorEvent { action: CV_PASS_ROW_BY_VALUE, view_id: 2, parent_view_id: 1 })
+    by_val.push(HirCursorEvent { action: CV_ADVANCE_NEXT, cursor_id: 1 })
+    by_val.push(HirCursorEvent { action: CV_READ_VIEW, view_id: 2 })
+    assert_eq(verify_cursor_window_trace(by_val).error_code, BV_ERR_ROW_STALE_AFTER_ADVANCE)
+}
+
+// ── 3. KOV-2009: Derived Views, Pattern Projection & Cross-Package v5 ────────
+
+fn test_kov2009_derived_views_pattern_and_cross_pkg_v5() {
+    let target = "x86_64-pc-windows-msvc 8 little"
+    let std_inv = FACT_INV_ON_OWNER_MOVE | FACT_INV_ON_OWNER_WRITE |
+        FACT_INV_ON_OWNER_DROP | FACT_INV_ON_CURSOR_ADVANCE
+
+    // Local derived subrange + pattern destructure (`header.payload` + nested Option/Result).
+    let root = HirViewDescriptor {
+        view_id: 1, source_id: 50, source_kind: BV_SRC_PARAM_BORROWED,
+        perm: BV_PERM_SHARED, range_lo: 10, range_hi: 40, generation: 2,
+        invalidation_mask: std_inv, defining_pkg: "pkg_a", defining_sym: "Cursor.row",
+        field_path: "row",
+    }
+    let (p1_ok, hdr) = bv_project_subrange(root, "header.payload", 4, 20, 2)
+    assert(p1_ok.ok)
+    assert_eq(hdr.range_lo, 14)
+    assert_eq(hdr.range_hi, 30)
+    assert_eq(hdr.field_path, "row.header.payload")
+    assert_eq(hdr.source_id, 50)
+    assert_eq(hdr.generation, 2)
+    // Out-of-parent subrange and private field path rejected.
+    let (p_oob, _) = bv_project_subrange(hdr, "sub", 0, 20, 3)
+    assert(!p_oob.ok && p_oob.error_code == BV_ERR_RANGE_OUT_OF_PARENT)
+    let (p_priv, _) = bv_project_subrange(hdr, "_secret", 0, 4, 4)
+    assert(!p_priv.ok && p_priv.error_code == BV_ERR_INVALID_INPUT)
+
+    // Result/Option destructuring: Ok/Some preserves parent source & offset; Err/None fabricates NO borrow.
+    let (ok_arm, unpacked_ok) = bv_destructure_pattern_view(hdr, BV_VARIANT_OK, BV_VARIANT_OK, false, 5)
+    assert(ok_arm.ok && unpacked_ok.source_id == 50 && unpacked_ok.range_lo == 14 && unpacked_ok.range_hi == 30)
+    let (some_arm, unpacked_some) = bv_destructure_pattern_view(unpacked_ok, BV_VARIANT_SOME, BV_VARIANT_SOME, false, 6)
+    assert(some_arm.ok && unpacked_some.source_id == 50 && unpacked_some.generation == 2)
+    let (err_arm, unpacked_err) = bv_destructure_pattern_view(hdr, BV_VARIANT_ERR, BV_VARIANT_ERR, false, 7)
+    assert(err_arm.ok && unpacked_err.source_kind == BV_SRC_NONE && unpacked_err.source_id == -1)
+    let (bad_err_arm, _) = bv_destructure_pattern_view(hdr, BV_VARIANT_ERR, BV_VARIANT_ERR, true, 8)
+    assert(!bad_err_arm.ok && bad_err_arm.error_code == BV_ERR_ERR_BRANCH_FABRICATED_BORROW)
+    let (bad_var, _) = bv_destructure_pattern_view(hdr, BV_VARIANT_OK, BV_VARIANT_ERR, false, 9)
+    assert(!bad_var.ok && bad_var.error_code == BV_ERR_VARIANT_MISMATCH)
+
+    // Cross-package v5 KBM3 binary round-trip: pkg_a -> pkg_b (wrapper preserving defining identity) -> pkg_c!
+    let fn_ok_rec = "{\"name\":\"wrap_row_payload\",\"params\":[\"RowCursor\"],\"ret\":\"Result[[]u8, Err]\"}"
+    let fn_bad_copy_rec = "{\"name\":\"bad_copy_proj\",\"params\":[\"CopyArr\"],\"ret\":\"[]u8\"}"
+    let fn_unk_rec = "{\"name\":\"unk_proj\",\"params\":[\"RowCursor\"],\"ret\":\"[]u8\"}"
+    let sig_ok = decl_sig(fn_ok_rec, "fn")
+    let sig_copy = decl_sig(fn_bad_copy_rec, "fn")
+    let sig_unk = decl_sig(fn_unk_rec, "fn")
+
+    let roles_ok = DomainVec[i64].new()
+    defer roles_ok.drop()
+    roles_ok.push(FACT_PARAM_ROLE_BORROW_SHARED)
+    let caps_empty = DomainVec[HirCaptureEnvFact].new()
+    defer caps_empty.drop()
+
+    let proj_ok = HirItemProjectionSummary {
+        defining_package: "pkg_a",
+        defining_symbol: "Cursor.row_payload",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_BORROW,
+        return_source_param: Some(0),
+        return_public_path: "header.payload",
+        return_invalidation_mask: Some(std_inv),
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_NO_SUSPEND_CALLER),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL | FACT_EXIT_DROP_ERROR | FACT_EXIT_DROP_CANCEL),
+        unknown_flags: 0,
+    }
+
+    let roles_ext = DomainVec[i64].new()
+    defer roles_ext.drop()
+    roles_ext.push(FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER)
+    let proj_ext = HirItemProjectionSummary {
+        defining_package: "pkg_a",
+        defining_symbol: "RowView.forward_slice",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD,
+        return_source_param: Some(0),
+        return_public_path: "payload",
+        return_invalidation_mask: Some(std_inv),
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_NO_SUSPEND_CALLER),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL | FACT_EXIT_DROP_ERROR | FACT_EXIT_DROP_CANCEL),
+        unknown_flags: 0,
+    }
+
+    let proj_unk = HirItemProjectionSummary {
+        defining_package: "pkg_a",
+        defining_symbol: "unk_proj",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_BORROW,
+        return_source_param: Some(0),
+        return_public_path: "payload",
+        return_invalidation_mask: Some(std_inv),
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: FACT_UNK_INDIRECT_OR_DYN,
+    }
+
+    let vf = bmeta_encode_v5_value_facts(HirValueFacts {})
+    let vals2 = "[" + vf + "," + vf + "]"
+    let ff = bmeta_encode_v5_function_facts(HirFunctionFacts {
+        effects: FnEffectCostFact { allocation_upper_bound: Some(0), may_suspend: Some(false), trap_free: true },
+    })
+    let row_ok = "[\"fn\",\"wrap_row_payload\"," + build_quote(sig_ok) + "," + vals2 + "," + ff + "," +
+        bmeta_encode_v5_projection_summary(proj_ok, roles_ok, caps_empty) + "]"
+    let row_ext = "[\"fn\",\"bad_copy_proj\"," + build_quote(sig_copy) + "," + vals2 + "," + ff + "," +
+        bmeta_encode_v5_projection_summary(proj_ext, roles_ext, caps_empty) + "]"
+    let row_unk = "[\"fn\",\"unk_proj\"," + build_quote(sig_unk) + "," + vals2 + "," + ff + "," +
+        bmeta_encode_v5_projection_summary(proj_unk, roles_ok, caps_empty) + "]"
+
+    let fns_json = "[" + fn_bad_copy_rec + "," + fn_unk_rec + "," + fn_ok_rec + "]"
+    let rows_v5 = "[" + row_ext + "," + row_unk + "," + row_ok + "]"
+    let section_v5 = bmeta_encode_v5_section("pkg_b", target, rows_v5)
+    let summary_v5 = wrap_summary("pkg_b", fns_json, section_v5)
+    let parsed_doc = build_bmeta_parse_json(wrap_bmeta_doc(summary_v5)) catch err { assert_msg(false, err); return }
+    let kbm3 = build_bmeta_encode(parsed_doc) catch err { assert_msg(false, err); return }
+    defer kbm3.drop()
+    let restored = build_bmeta_decode(kbm3) catch err { assert_msg(false, err); return }
+    assert(restored.payload != "")
+    let Some(move facts_v5) = (bmeta_decode_fact_section(summary_v5, "pkg_b", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+
+    // Wire-level rejection: a Copy parameter claiming FACT_RET_ORIGIN_PARAM_BORROW is rejected at decode time!
+    let roles_copy = DomainVec[i64].new()
+    defer roles_copy.drop()
+    roles_copy.push(FACT_PARAM_ROLE_COPY_VALUE)
+    let proj_bad_copy = HirItemProjectionSummary {
+        defining_package: "pkg_a",
+        defining_symbol: "bad_copy_proj",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_BORROW,
+        return_source_param: Some(0),
+        return_public_path: "arr",
+        return_invalidation_mask: Some(std_inv),
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: 0,
+    }
+    let row_bad_copy = "[\"fn\",\"bad_copy_proj\"," + build_quote(sig_copy) + "," + vals2 + "," + ff + "," +
+        bmeta_encode_v5_projection_summary(proj_bad_copy, roles_copy, caps_empty) + "]"
+    let bad_copy_sum = wrap_summary("pkg_b", "[" + fn_bad_copy_rec + "]",
+        bmeta_encode_v5_section("pkg_b", target, "[" + row_bad_copy + "]"))
+    assert(bmeta_decode_fact_section(bad_copy_sum, "pkg_b", true).is_err())
+
+    let id_ok = StableItemIdentity {
+        package_path: "pkg_b", item_kind: "fn", canonical_name: "wrap_row_payload",
+        signature_digest_hex: sig_ok, ir_schema_version: 5,
+    }
+    let id_ext = StableItemIdentity {
+        package_path: "pkg_b", item_kind: "fn", canonical_name: "bad_copy_proj",
+        signature_digest_hex: sig_copy, ir_schema_version: 5,
+    }
+    let id_unk = StableItemIdentity {
+        package_path: "pkg_b", item_kind: "fn", canonical_name: "unk_proj",
+        signature_digest_hex: sig_unk, ir_schema_version: 5,
+    }
+
+    let ok_proof = HirCrossPkgCallProof {
+        live_arg_mask: 1,
+        quiescent_arg_mask: 1,
+        disjoint_mut_proven: true,
+        backing_pinned_proven: true,
+        caller_no_suspend: true,
+    }
+
+    // Valid cross-pkg Cursor -> RowView -> header.payload -> []u8 via Result Ok arm!
+    let (xok, xview) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_OK, BV_VARIANT_OK,
+        true, false, false, 2, ok_proof, false, 100)
+    assert(xok.ok)
+    assert_eq(xview.defining_pkg, "pkg_a")
+    assert_eq(xview.defining_sym, "Cursor.row_payload")
+    assert_eq(xview.field_path, "row.header.payload")
+    assert_eq(xview.range_lo, 12)
+    assert_eq(xview.range_hi, 22)
+
+    // Cross-pkg pure Err arm succeeds without fabricating a borrow even after owner dropped/moved!
+    let (xerr, xerr_view) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_ERR, BV_VARIANT_ERR,
+        false, true, true, 99, ok_proof, false, 101)
+    assert(xerr.ok && xerr_view.source_kind == BV_SRC_NONE)
+
+    // Negative cross-pkg checks: post-move, post-reallocation/growth, stale gen, container escape,
+    // lost defining identity, target mismatch, Copy-param borrow, and unknown summary.
+    let (x_move, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_OK, BV_VARIANT_OK, true, true, false, 2, ok_proof, false, 102)
+    assert_eq(x_move.error_code, BV_ERR_POST_OWNER_MOVE)
+
+    let (x_realloc, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_OK, BV_VARIANT_OK, true, false, true, 2, ok_proof, false, 103)
+    assert_eq(x_realloc.error_code, BV_ERR_POST_OWNER_MUTATION)
+
+    let (x_gen, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 3, ok_proof, false, 104)
+    assert_eq(x_gen.error_code, BV_ERR_STALE_GENERATION)
+
+    let (x_cont, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 2, ok_proof, true, 105)
+    assert_eq(x_cont.error_code, BV_ERR_CONTAINER_STORAGE_ESCAPE)
+
+    let (x_id, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_wrong", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 2, ok_proof, false, 106)
+    assert_eq(x_id.error_code, BV_ERR_DEFINING_IDENTITY_LOST)
+
+    let (x_tgt, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, "aarch64-unknown-linux-gnu 8 little", "pkg_a", "Cursor.row_payload",
+        root, 2, 12, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 2, ok_proof, false, 107)
+    assert_eq(x_tgt.error_code, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+
+    let (x_ext_ok, x_ext_view) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ext, target, "pkg_a", "RowView.forward_slice",
+        root, 0, 4, BV_VARIANT_SOME, BV_VARIANT_SOME, true, false, false, 2, ok_proof, false, 108)
+    assert(x_ext_ok.ok && x_ext_view.defining_pkg == "pkg_a" && x_ext_view.field_path == "row.payload")
+
+    let (x_unk, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_unk, target, "pkg_a", "unk_proj",
+        root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 2, ok_proof, false, 109)
+    assert_eq(x_unk.error_code, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+
+    // R1 #10: Borrowed v5 return on owned snapshot (`BV_SRC_NONE`) MUST establish a real backing-storage loan!
+    let owned_snap = bv_independent_snapshot(77, 20)
+    let (snap_ok, snap_derived) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        owned_snap, 2, 8, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 1, ok_proof, false, 120)
+    assert(snap_ok.ok)
+    assert_eq(snap_derived.source_kind, BV_SRC_LOCAL_STACK)
+    assert_eq(snap_derived.source_id, 77)
+    assert_eq(snap_derived.range_lo, 2)
+    assert_eq(snap_derived.range_hi, 8)
+    // Borrowed view derived from owned snapshot CANNOT escape return, container, owner move, realloc, or stale gen!
+    assert_eq(bv_check_single_source_return(snap_derived, false, 0).error_code, BV_ERR_LOCAL_STACK_ESCAPE)
+    let (snap_cont, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        owned_snap, 2, 8, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 1, ok_proof, true, 121)
+    assert_eq(snap_cont.error_code, BV_ERR_CONTAINER_STORAGE_ESCAPE)
+    let (snap_move, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        owned_snap, 2, 8, BV_VARIANT_OK, BV_VARIANT_OK, true, true, false, 1, ok_proof, false, 122)
+    assert_eq(snap_move.error_code, BV_ERR_POST_OWNER_MOVE)
+    let (snap_realloc, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        owned_snap, 2, 8, BV_VARIANT_OK, BV_VARIANT_OK, true, false, true, 1, ok_proof, false, 123)
+    assert_eq(snap_realloc.error_code, BV_ERR_POST_OWNER_MUTATION)
+    let (snap_stale, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        owned_snap, 2, 8, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 2, ok_proof, false, 124)
+    assert_eq(snap_stale.error_code, BV_ERR_STALE_GENERATION)
+    // Snapshot with missing backing id (-1) rejected with BV_ERR_INVALID_INPUT.
+    let bad_snap = bv_independent_snapshot(-1, 20)
+    let (snap_noid, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ok, target, "pkg_a", "Cursor.row_payload",
+        bad_snap, 2, 8, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 1, ok_proof, false, 125)
+    assert_eq(snap_noid.error_code, BV_ERR_INVALID_INPUT)
+    // External-forward summary on owned snapshot (BV_SRC_NONE) rejected!
+    let (snap_ext_bad, _) = bv_verify_cross_pkg_derived_view(
+        facts_v5, id_ext, target, "pkg_a", "RowView.forward_slice",
+        owned_snap, 0, 4, BV_VARIANT_SOME, BV_VARIANT_SOME, true, false, false, 1, ok_proof, false, 126)
+    assert_eq(snap_ext_bad.error_code, BV_ERR_UNVERIFIED_EXTERNAL_FORWARD)
+    bmeta_close_facts(move facts_v5)
+
+    // Legacy v4 summary MUST be strictly rejected (never silently permitted)!
+    let v4_val = "[0,0,0,0,0,null,null,null,null,0,null,null]"
+    let v4_ff = "[null,null,null,null,null,null,null,null,null]"
+    let v4_rows = "[[\"fn\",\"wrap_row_payload\"," + build_quote(sig_ok) + ",[" + v4_val + "," + v4_val + "]," + v4_ff + "]]"
+    let v4_digest = bmeta_fact_digest("pkg_b", target, v4_rows)
+    let v4_section = "[4," + build_quote(target) + "," + build_quote(v4_digest) + "," + v4_rows + "]"
+    let v4_summary = wrap_summary("pkg_b", "[" + fn_ok_rec + "]", v4_section)
+    let Some(move facts_v4) = (bmeta_decode_fact_section(v4_summary, "pkg_b", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+
+    let (x_v4, _) = bv_verify_cross_pkg_derived_view(
+        facts_v4, id_ok, target, "pkg_a", "Cursor.row_payload",
+        root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 2, ok_proof, false, 110)
+    assert(!x_v4.ok && x_v4.error_code == BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    bmeta_close_facts(move facts_v4)
+
+    // R1 #9: Actual caller precondition proofs checked on 2-arg contract requiring live/quiescent/disjoint/pin/no_suspend!
+    let fn_two_rec = "{\"name\":\"two_arg_view\",\"params\":[\"Buf\",\"Buf\"],\"ret\":\"[]u8\"}"
+    let sig_two = decl_sig(fn_two_rec, "fn")
+    let roles_two = DomainVec[i64].new()
+    defer roles_two.drop()
+    roles_two.push(FACT_PARAM_ROLE_BORROW_EXCLUSIVE)
+    roles_two.push(FACT_PARAM_ROLE_BORROW_SHARED)
+    let proj_two = HirItemProjectionSummary {
+        defining_package: "pkg_a",
+        defining_symbol: "Buf.two_arg_view",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_BORROW,
+        return_source_param: Some(0),
+        return_public_path: "payload",
+        return_invalidation_mask: Some(std_inv),
+        captures_known: true,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT | FACT_PRECOND_QUIESCENT_INPUT |
+            FACT_PRECOND_DISJOINT_MUT | FACT_PRECOND_PINNED_BACKING | FACT_PRECOND_NO_SUSPEND_CALLER),
+        handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL),
+        unknown_flags: 0,
+    }
+    let vals3 = "[" + vf + "," + vf + "," + vf + "]"
+    let row_two = "[\"fn\",\"two_arg_view\"," + build_quote(sig_two) + "," + vals3 + "," + ff + "," +
+        bmeta_encode_v5_projection_summary(proj_two, roles_two, caps_empty) + "]"
+    let sum_two = wrap_summary("pkg_b", "[" + fn_two_rec + "]",
+        bmeta_encode_v5_section("pkg_b", target, "[" + row_two + "]"))
+    let Some(move facts_two) = (bmeta_decode_fact_section(sum_two, "pkg_b", true) catch err { assert_msg(false, err); return }) else { assert(false); return }
+    let id_two = StableItemIdentity {
+        package_path: "pkg_b", item_kind: "fn", canonical_name: "two_arg_view",
+        signature_digest_hex: sig_two, ir_schema_version: 5,
+    }
+    let full_proof2 = HirCrossPkgCallProof {
+        live_arg_mask: 3, quiescent_arg_mask: 3,
+        disjoint_mut_proven: true, backing_pinned_proven: true, caller_no_suspend: true,
+    }
+    let (p2_ok, p2_view) = bv_verify_cross_pkg_derived_view(
+        facts_two, id_two, target, "pkg_a", "Buf.two_arg_view",
+        root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK, true, false, false, 2, full_proof2, false, 130)
+    assert(p2_ok.ok && p2_view.perm == BV_PERM_EXCLUSIVE_MUT)
+    // Missing arg 1 live bit -> REJECTED!
+    let (p2_bad_live, _) = bv_verify_cross_pkg_derived_view(
+        facts_two, id_two, target, "pkg_a", "Buf.two_arg_view", root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK,
+        true, false, false, 2, HirCrossPkgCallProof { live_arg_mask: 1, quiescent_arg_mask: 3, disjoint_mut_proven: true, backing_pinned_proven: true, caller_no_suspend: true }, false, 131)
+    assert_eq(p2_bad_live.error_code, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    // Missing quiescent bit -> REJECTED!
+    let (p2_bad_q, _) = bv_verify_cross_pkg_derived_view(
+        facts_two, id_two, target, "pkg_a", "Buf.two_arg_view", root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK,
+        true, false, false, 2, HirCrossPkgCallProof { live_arg_mask: 3, quiescent_arg_mask: 1, disjoint_mut_proven: true, backing_pinned_proven: true, caller_no_suspend: true }, false, 132)
+    assert_eq(p2_bad_q.error_code, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    // Missing disjoint_mut proof -> REJECTED!
+    let (p2_bad_disj, _) = bv_verify_cross_pkg_derived_view(
+        facts_two, id_two, target, "pkg_a", "Buf.two_arg_view", root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK,
+        true, false, false, 2, HirCrossPkgCallProof { live_arg_mask: 3, quiescent_arg_mask: 3, disjoint_mut_proven: false, backing_pinned_proven: true, caller_no_suspend: true }, false, 133)
+    assert_eq(p2_bad_disj.error_code, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    // Missing backing_pinned proof -> REJECTED!
+    let (p2_bad_pin, _) = bv_verify_cross_pkg_derived_view(
+        facts_two, id_two, target, "pkg_a", "Buf.two_arg_view", root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK,
+        true, false, false, 2, HirCrossPkgCallProof { live_arg_mask: 3, quiescent_arg_mask: 3, disjoint_mut_proven: true, backing_pinned_proven: false, caller_no_suspend: true }, false, 134)
+    assert_eq(p2_bad_pin.error_code, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    // Missing caller_no_suspend proof -> REJECTED!
+    let (p2_bad_ns, _) = bv_verify_cross_pkg_derived_view(
+        facts_two, id_two, target, "pkg_a", "Buf.two_arg_view", root, 0, 4, BV_VARIANT_OK, BV_VARIANT_OK,
+        true, false, false, 2, HirCrossPkgCallProof { live_arg_mask: 3, quiescent_arg_mask: 3, disjoint_mut_proven: true, backing_pinned_proven: true, caller_no_suspend: false }, false, 135)
+    assert_eq(p2_bad_ns.error_code, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    bmeta_close_facts(move facts_two)
+
+    // R1 #12: Overflow-safe relative subrange bounds checks (no signed i64 wraparound!).
+    let (ovf1, _) = bv_project_subrange(root, "sub", 0, 9223372036854775807, 140)
+    assert(!ovf1.ok && ovf1.error_code == BV_ERR_RANGE_OUT_OF_PARENT)
+    let (ovf2, _) = bv_project_subrange(root, "sub", 9223372036854775800, 9223372036854775807, 141)
+    assert(!ovf2.ok && ovf2.error_code == BV_ERR_RANGE_OUT_OF_PARENT)
+    let ovf_cur = DomainVec[HirCursorEvent].new()
+    defer ovf_cur.drop()
+    ovf_cur.push(HirCursorEvent { action: CV_CREATE_CURSOR, cursor_id: 9 })
+    ovf_cur.push(HirCursorEvent { action: CV_BORROW_ROW, cursor_id: 9, view_id: 1, range_lo: 10, range_hi: 40 })
+    ovf_cur.push(HirCursorEvent { action: CV_PROJECT_FIELD, view_id: 2, parent_view_id: 1, range_lo: 0, range_hi: 9223372036854775807 })
+    let r_ovf_cur = verify_cursor_window_trace(ovf_cur)
+    assert(!r_ovf_cur.ok && r_ovf_cur.error_code == BV_ERR_RANGE_OUT_OF_PARENT)
+}
+
+// ── 4. KOV-2011: Cross-Suspend View & Scope Settlement Matrix ────────────────
+
+fn test_kov2011_suspend_cancel_matrix_and_lifecycle() {
+    // Check-only poll (no actual suspend) allows live short view; actual suspend rejects it!
+    let check_only = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_SHORT_SHARED,
+        transition: SV_TRANS_CHECK_ONLY_POLL,
+        is_local_frame_view: true,
+    })
+    assert(check_only.allowed && !check_only.suspendable_ok)
+
+    let short_susp = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_SHORT_SHARED,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        is_local_frame_view: true,
+        single_gen_check_only: true,
+    })
+    assert(!short_susp.allowed && short_susp.error_code == BV_ERR_SINGLE_GEN_CHECK_INSUFFICIENT)
+
+    // Frame-exit / reclaim queue strictly rejects carrying any local view.
+    let frame_reclaim = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE,
+        transition: SV_TRANS_FRAME_EXIT_RECLAIM,
+        is_local_frame_view: true,
+        lease_suspendable: true,
+        lease_send: true,
+        window_protected: true,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+    })
+    assert(!frame_reclaim.allowed && frame_reclaim.error_code == BV_ERR_FRAME_EXIT_RECLAIM_ESCAPE)
+
+    // Exclusive mut access never crosses actual suspend, cancel, or migration.
+    let mut_susp = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_EXCLUSIVE_MUT,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+    })
+    assert(!mut_susp.allowed && mut_susp.error_code == BV_ERR_EXCLUSIVE_ACROSS_SUSPEND)
+    let mut_mig = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_EXCLUSIVE_MUT,
+        transition: SV_TRANS_MIGRATE_WORKER,
+    })
+    assert(!mut_mig.allowed && mut_mig.error_code == BV_ERR_EXCLUSIVE_ACROSS_SUSPEND && mut_mig.diag_code == "E0943")
+
+    // Frozen immutable shared view survives suspend and migration when keepalive & Send hold.
+    let frozen_ok = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_FROZEN_SHARED,
+        transition: SV_TRANS_MIGRATE_WORKER,
+        keepalive_proven: true,
+    })
+    assert(frozen_ok.allowed && frozen_ok.suspendable_ok && frozen_ok.migration_send_ok)
+    let frozen_nosend = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_FROZEN_SHARED,
+        transition: SV_TRANS_MIGRATE_WORKER,
+        keepalive_proven: true,
+        captures_non_send: true,
+    })
+    assert(!frozen_nosend.allowed && frozen_nosend.error_code == BV_ERR_LEASE_NOT_SEND)
+
+    // Protected Lease checks suspendability and Send migration SEPARATELY!
+    let lease_susp_only = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        window_protected: true,
+        lease_suspendable: true,
+        lease_send: false,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+    })
+    assert(lease_susp_only.allowed && lease_susp_only.suspendable_ok && !lease_susp_only.migration_send_ok)
+
+    let lease_migrate_nosend = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE,
+        transition: SV_TRANS_MIGRATE_WORKER,
+        window_protected: true,
+        lease_suspendable: true,
+        lease_send: false,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+    })
+    assert(!lease_migrate_nosend.allowed && lease_migrate_nosend.error_code == BV_ERR_LEASE_NOT_SEND && lease_migrate_nosend.diag_code == "E0945")
+
+    let lease_not_susp = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        window_protected: true,
+        lease_suspendable: false,
+        lease_send: true,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+    })
+    assert(!lease_not_susp.allowed && lease_not_susp.error_code == BV_ERR_LEASE_NOT_SUSPENDABLE)
+
+    let lease_full_ok = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE,
+        transition: SV_TRANS_MIGRATE_WORKER,
+        window_protected: true,
+        lease_suspendable: true,
+        lease_send: true,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+    })
+    assert(lease_full_ok.allowed && lease_full_ok.suspendable_ok && lease_full_ok.migration_send_ok)
+
+    // Owned cursor vs borrowed byte/grapheme/row cursor (single gen check alone is insufficient!).
+    let owned_cur_ok = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_OWNED_CURSOR,
+        transition: SV_TRANS_CANCEL_SETTLE,
+        source_invalidated: true,
+    })
+    assert(owned_cur_ok.allowed)
+
+    let borrowed_cur_bad = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_BORROWED_CURSOR,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        single_gen_check_only: true,
+        window_protected: false,
+    })
+    assert(!borrowed_cur_bad.allowed && borrowed_cur_bad.error_code == BV_ERR_SINGLE_GEN_CHECK_INSUFFICIENT)
+
+    // Short View moved into closure env under TaskScope: TaskScope is NOT Send or lifetime substitute!
+    let clo_short = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_SHORT_VIEW_IN_CLOSURE,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        has_task_scope_barrier: true,
+        captures_non_send: true,
+    })
+    assert(!clo_short.allowed && clo_short.error_code == BV_ERR_TASKSCOPE_NOT_SEND_OR_LIFETIME)
+
+    let scope_nosend_mig = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_TASKSCOPE_BOUND,
+        transition: SV_TRANS_MIGRATE_WORKER,
+        has_task_scope_barrier: true,
+        window_protected: true,
+        captures_non_send: true,
+    })
+    assert(!scope_nosend_mig.allowed && scope_nosend_mig.error_code == BV_ERR_TASKSCOPE_NOT_SEND_OR_LIFETIME)
+
+    let scope_same_worker_ok = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_TASKSCOPE_BOUND,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        has_task_scope_barrier: true,
+        window_protected: true,
+        captures_non_send: true,
+    })
+    assert(scope_same_worker_ok.allowed && scope_same_worker_ok.suspendable_ok && !scope_same_worker_ok.migration_send_ok)
+
+    // Ambient / task-following context NEVER lets short borrow outlive invalidation; unknown ext call rejected.
+    let amb_bad = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_AMBIENT_CTX_BORROW,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        ambient_ctx_follows_task: true,
+        source_invalidated: true,
+    })
+    assert(!amb_bad.allowed && amb_bad.error_code == BV_ERR_AMBIENT_CTX_INVALIDATION_BREACH)
+
+    let ext_unk = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_FROZEN_SHARED,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        keepalive_proven: true,
+        calls_unknown_external: true,
+    })
+    assert(!ext_unk.allowed && ext_unk.error_code == BV_ERR_UNKNOWN_EXTERNAL_CALL)
+
+    // Independent value vs View-containing snapshot across suspend (no arg replay on resume!).
+    let indep_ok = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_OWNED_INDEPENDENT,
+        transition: SV_TRANS_MIGRATE_WORKER,
+        source_invalidated: true,
+    })
+    assert(indep_ok.allowed)
+
+    let view_snap_unproven = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_VIEW_SNAPSHOT,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        window_protected: true,
+        keepalive_proven: true,
+        non_invalidation_proven: false,
+    })
+    assert(!view_snap_unproven.allowed && view_snap_unproven.error_code == BV_ERR_SNAPSHOT_VIEW_UNPROVEN)
+
+    let view_snap_replay = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_VIEW_SNAPSHOT,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        window_protected: true,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+        replays_call_args_on_resume: true,
+    })
+    assert(!view_snap_replay.allowed && view_snap_replay.error_code == BV_ERR_RESUME_ARG_REPLAY_FORBIDDEN)
+
+    let view_snap_ok = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_VIEW_SNAPSHOT,
+        transition: SV_TRANS_ACTUAL_SUSPEND,
+        window_protected: true,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+        perm_valid: true,
+    })
+    assert(view_snap_ok.allowed)
+
+    // Joint suspend + KOV-1996 drop/pin/quiescence LIFO settlement verification!
+    let lc_policy = HirLifecyclePolicy { require_explicit_quiesce: true }
+    let good_trace = DomainVec[HirLifecycleEvent].new()
+    defer good_trace.drop()
+    good_trace.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1, storage_domain: STORAGE_DOMAIN_DIRECT_HEAP, storage_id: 10, owner_id: 1 })
+    good_trace.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    good_trace.push(HirLifecycleEvent { action: LC_PIN_ACQUIRE, object_id: 1, generation: 1, owner_id: 1, pin_id: 1 })
+    good_trace.push(HirLifecycleEvent { action: LC_LATE_COMPLETION, object_id: 1, generation: 1, pin_id: 1 })
+    good_trace.push(HirLifecycleEvent { action: LC_PIN_RELEASE, object_id: 1, generation: 1, owner_id: 1, pin_id: 1 })
+    good_trace.push(HirLifecycleEvent { action: LC_QUIESCE, object_id: 1, generation: 1 })
+    good_trace.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+
+    let (j_ok, lc_ok) = verify_suspend_with_lifecycle(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE,
+        transition: SV_TRANS_CANCEL_SETTLE,
+        window_protected: true,
+        lease_suspendable: true,
+        lease_send: true,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+    }, good_trace, lc_policy)
+    assert(j_ok.allowed && lc_ok.ok)
+
+    // Bad cancellation settlement: drops backing buffer while pin is still active!
+    let bad_trace = DomainVec[HirLifecycleEvent].new()
+    defer bad_trace.drop()
+    bad_trace.push(HirLifecycleEvent { action: LC_ALLOCATE, object_id: 1, generation: 1, place_id: 1, storage_domain: STORAGE_DOMAIN_DIRECT_HEAP, storage_id: 10, owner_id: 1 })
+    bad_trace.push(HirLifecycleEvent { action: LC_COMMIT, object_id: 1, generation: 1, owner_id: 1 })
+    bad_trace.push(HirLifecycleEvent { action: LC_PIN_ACQUIRE, object_id: 1, generation: 1, owner_id: 1, pin_id: 1 })
+    bad_trace.push(HirLifecycleEvent { action: LC_DROP, object_id: 1, generation: 1, owner_id: 1 })
+
+    let (j_bad, lc_bad) = verify_suspend_with_lifecycle(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE,
+        transition: SV_TRANS_CANCEL_SETTLE,
+        window_protected: true,
+        lease_suspendable: true,
+        lease_send: true,
+        keepalive_proven: true,
+        non_invalidation_proven: true,
+    }, bad_trace, lc_policy)
+    assert(!j_bad.allowed && j_bad.error_code == BV_ERR_CLEANUP_ORDER_VIOLATION && !lc_bad.ok)
+}
+
+fn main() -> i64 {
+    test_kov2004_single_source_string_r25_r26()
+    test_kov2008_cursor_callback_window_and_invalidation()
+    test_kov2009_derived_views_pattern_and_cross_pkg_v5()
+    test_kov2011_suspend_cancel_matrix_and_lifecycle()
+    println("kov2004_2008_2009_2011_borrow_views_test PASS")
+    return 0
+}
