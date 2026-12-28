@@ -1,5 +1,5 @@
 package jobs
-import std.sync.{PermitLease, PermitPool}
+import std.sync.{Channel, TryRecv, PermitLease, PermitPool}
 import std.task.{TaskMgr, TaskScope, SpawnErr}
 import std.time.{Deadline}
 
@@ -51,13 +51,22 @@ fn execute(move task: Entry) {
 
 struct Control {
     queue: TaskMgr,
+    // Never carries values. Closing it broadcasts permanent admission state.
+    admission: Channel[i64],
     slots: PermitPool,
     external: PermitPool,
 }
 
 impl Control {
     fn busy(self) -> bool { return self.slots.snapshot().available_permits == 0 }
-    fn close(self) { self.queue.close() }
+    fn close(self) {
+        self.admission.close()
+        self.queue.close()
+    }
+
+    fn closed(self) -> bool {
+        return match self.admission.try_recv_status() { TryRecv.Closed => true, _ => false }
+    }
 }
 
 // Single producer. Only the owner pumps the local queue and advances the epoch.
@@ -70,7 +79,8 @@ pub struct Manager {
 
 impl Manager {
     pub fn new() -> Manager {
-        let c = Control { queue: TaskMgr.local(1), slots: PermitPool.new(1),
+        let c = Control { queue: TaskMgr.local(1), admission: Channel[i64].new(1),
+            slots: PermitPool.new(1),
             external: PermitPool.new(1) }
         return Manager { control: c, business: PermitPool.new(1), generation: 0 }
     }
@@ -87,6 +97,7 @@ impl Manager {
     }
 
     pub fn submit(mut self, reserve: bool, reenter: bool, cancel: bool) -> bool {
+        if cancel && self.control.closed() { return false }
         if self.control.busy() || self.generation == 9223372036854775807 { return false }
         self.generation += 1
         let id = self.generation
@@ -159,6 +170,7 @@ impl Manager {
 
     pub fn destroy(move self) {
         self.control.queue.destroy()
+        self.control.admission.destroy()
         self.business.destroy()
         self.control.slots.destroy()
         self.control.external.destroy()
