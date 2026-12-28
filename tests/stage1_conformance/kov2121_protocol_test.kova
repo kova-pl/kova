@@ -1,0 +1,96 @@
+package kov2121_protocol_test
+
+import stage1.verify.protocol_rule_kit
+import stage1.hir_facts.cross_pkg_facts
+import stage1.hir_facts.function_snapshot.{HirSourceAnchor}
+import stage1.storage.vec.{DomainVec}
+
+fn symbol(op: String) -> OpaqueSymbolRef {
+    return OpaqueSymbolRef { pkg_id: "db", pkg_ver: "1", canonical_path: op, export_digest: op }
+}
+
+fn rule(op: String, label: String, src: i64, dst: i64, opens: bool, closes: bool) -> ProtocolRule {
+    return ProtocolRule { op: symbol(op), label: label, from_mask: src, to_mask: dst, opens: opens, closes: closes }
+}
+
+fn protocol(version: String) -> ProtocolSpec {
+    let rules = DomainVec[ProtocolRule].new()
+    rules.push(rule("open", "Normal", 1, 2, true, false))
+    rules.push(rule("close", "Normal", 2, 1, false, true))
+    rules.push(rule("close", "Cleanup", 2, 1, false, true))
+    for label in ["Cancel", "Error"] {
+        if version == "v1" { rules.push(rule("open", label, 1, 1, false, false)) }
+        else { rules.push(rule("open", label, 1, 2, true, false)) }
+    }
+    for label in ["LoopBack", "LoopExit", "Normal"] {
+        rules.push(rule("wait", label, 1, 1, false, false))
+        rules.push(rule("wait", label, 2, 2, false, false))
+    }
+    return ProtocolSpec { version: version, initial_mask: 1, accept_mask: 1, rules: rules, max_steps: 50 }
+}
+
+fn graph() -> PublicPkgSummary {
+    let s = PublicPkgSummary { owner: "app", version: "1", digest: "d", calls: DomainVec[ResolvedCallFact].new(),
+        resources: DomainVec[ResourceIdentityFact].new(), edges: DomainVec[LabeledCfgEdge].new() }
+    let a = HirSourceAnchor { file: "app.kova", line: 1, column: 1 }
+    s.resources.push(ResourceIdentityFact { origin: a, generation: 1, alias_group: 1, invalidated: false, invalidation: a })
+    return s
+}
+
+fn append(s: PublicPkgSummary, op: String, label: String) {
+    let i = s.calls.len()
+    let a = HirSourceAnchor { file: "app.kova", line: i + 1, column: 1 }
+    s.calls.push(ResolvedCallFact { callee: symbol(op), kind: "Direct", site: a, args: DomainVec[i64].new(),
+        receiver: 1, result: 0, write_effect: "KnownParam" })
+    s.edges.push(LabeledCfgEdge { src: i, dst: i + 1, label: label, site: a })
+}
+
+fn check(s: PublicPkgSummary, spec: ProtocolSpec) -> PropOutcome {
+    return run_protocol_fixpoint(project_cross_pkg_facts(s, 7, "d"), 1, spec).outcome
+}
+
+fn main() -> i64 {
+    let v1 = protocol("v1")
+    let mut v2 = protocol("v2")
+    let s = graph()
+    append(s, "open", "Cancel")
+    if check(s, v1) != PropOutcome.Conforms || check(s, v2) != PropOutcome.Violated { return 1 }
+    append(s, "close", "Cleanup")
+    append(s, "wait", "LoopExit")
+    let a = s.resources.index_get(0).origin
+    s.edges.push(LabeledCfgEdge { src: 2, dst: 2, label: "LoopBack", site: a })
+    if check(s, v2) != PropOutcome.Conforms { return 2 }
+    s.edges.push(LabeledCfgEdge { src: 0, dst: 2, label: "Error", site: a })
+    if check(s, v2) != PropOutcome.Violated { return 3 }
+    v2.max_steps = 1
+    if check(s, v2) != PropOutcome.BudgetExhausted { return 4 }
+    let unknown = graph()
+    append(unknown, "unmodeled", "Normal")
+    if check(unknown, v1) != PropOutcome.Unknown { return 5 }
+
+    // Binary tree of every open/close trace of length 1..6, up to three
+    // complete iterations. Independent concrete boolean oracle.
+    let mut fp = 0
+    let mut missed = 0
+    for code in 2..128 {
+        let g = graph()
+        let mut bits = code
+        let mut live = false
+        let mut bad = false
+        while bits > 1 {
+            let opening = (bits & 1) == 1
+            if opening == live { bad = true }
+            live = opening
+            append(g, if opening { "open" } else { "close" }, "Normal")
+            bits = bits / 2
+        }
+        let result = check(g, v1)
+        if result != PropOutcome.Violated && result != PropOutcome.Conforms { return 6 }
+        if bad || live {
+            if result == PropOutcome.Conforms { missed += 1 }
+        } else if result == PropOutcome.Violated { fp += 1 }
+    }
+    if missed != 0 || fp != 0 { return 7 }
+    println("KOV-2121 PASS")
+    return 0
+}

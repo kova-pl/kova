@@ -1,0 +1,133 @@
+// Ordinary Kova finite-state analysis for one selected resource generation.
+// Two masks preserve the correlation between state and outstanding debt.
+package stage1.verify
+
+import stage1.hir_facts.cross_pkg_facts
+import stage1.hir_facts.fact_contract.{FactStatus}
+import stage1.hir_facts.function_snapshot.{HirSourceAnchor}
+import stage1.storage.vec.{DomainVec}
+
+pub struct ProtocolRule {
+    pub op: OpaqueSymbolRef,
+    pub label: String,
+    pub from_mask: i64,
+    pub to_mask: i64,
+    pub opens: bool,
+    pub closes: bool,
+}
+
+pub struct ProtocolSpec {
+    pub version: String,
+    pub initial_mask: i64,
+    pub accept_mask: i64,
+    pub rules: DomainVec[ProtocolRule],
+    pub max_steps: i64,
+}
+
+pub enum PropOutcome { Conforms, Violated, Unknown, BudgetExhausted }
+
+pub struct ProtocolWitness {
+    pub outcome: PropOutcome,
+    pub version: String,
+    pub subject: i64,
+    pub generation: i64,
+    pub site: HirSourceAnchor,
+    pub label: String,
+    pub steps: i64,
+}
+
+pub struct AbsState {
+    pub free: i64,
+    pub owed: i64,
+}
+
+pub fn join_abs_state(a: AbsState, b: AbsState) -> AbsState {
+    return AbsState { free: a.free | b.free, owed: a.owed | b.owed }
+}
+
+// Missing operation/edge models are unknown. A modeled edge with no
+// transition for a reachable state is a concrete protocol violation.
+fn step_transfer(input: AbsState, call: ResolvedCallFact, label: String,
+                 spec: ProtocolSpec, mut w: ProtocolWitness) -> AbsState {
+    let mut out = AbsState { free: 0, owed: 0 }
+    let mut covered = 0
+    for r in spec.rules {
+        if r.label != label || !same_symbol(r.op, call.callee) { continue }
+        if r.from_mask <= 0 || r.to_mask <= 0 || (r.opens && r.closes) {
+            w.outcome = PropOutcome.Unknown
+            return out
+        }
+        covered = covered | r.from_mask
+        if (input.free & r.from_mask) != 0 {
+            if r.opens { out.owed = out.owed | r.to_mask }
+            else { out.free = out.free | r.to_mask }
+        }
+        if (input.owed & r.from_mask) != 0 {
+            if r.closes { out.free = out.free | r.to_mask }
+            else { out.owed = out.owed | r.to_mask }
+        }
+    }
+    let reachable = input.free | input.owed
+    if covered == 0 { w.outcome = PropOutcome.Unknown }
+    else if (reachable & covered) != reachable { w.outcome = PropOutcome.Violated }
+    return out
+}
+
+pub fn run_protocol_fixpoint(v: CrossPkgSummaryView, subject: i64, spec: ProtocolSpec) -> ProtocolWitness {
+    let mut w = ProtocolWitness { outcome: PropOutcome.Unknown, version: spec.version, subject: subject,
+        generation: 0, site: HirSourceAnchor { file: "", line: 0, column: 0 }, label: "", steps: 0 }
+    if v.status != FactStatus.Ok || subject <= 0 || subject > v.resource_count() ||
+        spec.version == "" || spec.initial_mask <= 0 || spec.accept_mask <= 0 { return w }
+    let selected = v.resource(subject)
+    w.generation = selected.generation
+    w.site = selected.origin
+    if selected.invalidated { w.site = selected.invalidation; return w }
+    let states = DomainVec[AbsState].new()
+    for _ in 0..v.call_count() { states.push(AbsState { free: 0, owed: 0 }) }
+    states.set(0, AbsState { free: spec.initial_mask, owed: 0 })
+    let pending = DomainVec[i64].new()
+    pending.push(0)
+    let mut exited = false
+    w.outcome = PropOutcome.Conforms
+    while let Some(i) = pending.pop() {
+        let input = states.index_get(i)
+        let call = v.call(i)
+        w.site = call.site
+        let id = if call.receiver > 0 { call.receiver } else { call.result }
+        if id == 0 || call.write_effect == "Unknown" { w.outcome = PropOutcome.Unknown; return w }
+        let obj = v.resource(id)
+        if obj.invalidated || obj.alias_group != selected.alias_group || obj.generation != selected.generation {
+            w.outcome = PropOutcome.Unknown
+            return w
+        }
+        let mut found = false
+        for j in 0..v.edge_count() {
+            let e = v.edge(j)
+            if e.src != i { continue }
+            found = true
+            w.site = e.site
+            w.label = e.label
+            if w.steps >= spec.max_steps { w.outcome = PropOutcome.BudgetExhausted; return w }
+            w.steps += 1
+            let out = step_transfer(input, call, e.label, spec, w)
+            if w.outcome != PropOutcome.Conforms { return w }
+            if e.dst == v.call_count() {
+                exited = true
+                if out.owed != 0 || (out.free & spec.accept_mask) != out.free {
+                    w.outcome = PropOutcome.Violated
+                    return w
+                }
+                continue
+            }
+            let old = states.index_get(e.dst)
+            let joined = join_abs_state(old, out)
+            if joined.free != old.free || joined.owed != old.owed {
+                states.set(e.dst, joined)
+                pending.push(e.dst)
+            }
+        }
+        if !found { w.outcome = PropOutcome.Unknown; return w }
+    }
+    if !exited { w.outcome = PropOutcome.Unknown }
+    return w
+}
