@@ -27,8 +27,17 @@ def run(*args, reject=False):
 
 
 def verify(compiler, case, tmp):
-    src = HERE / (case + ".kova")
-    expected = src.with_suffix(".trace").read_text().splitlines()
+    # Stage sources separately so package discovery cannot combine main
+    # declarations or let one negative fixture satisfy the other.
+    def stage(name):
+        path = tmp / name / "main.kova"
+        path.parent.mkdir()
+        path.write_bytes((HERE / (name + ".kova")).read_bytes())
+        return path
+
+    src = stage(case)
+    negatives = [stage("reuse"), stage("reuse_fail")] if case == "transfer" else []
+    expected = (HERE / (case + ".trace")).read_text().splitlines()
     pir = tmp / "entry.cbpir"
     modes = [("llvm", 0), ("llvm", 2)]
     if platform.system() == "Darwin" and platform.machine() == "arm64":
@@ -39,9 +48,8 @@ def verify(compiler, case, tmp):
     reference = None
     for backend, opt in modes:
         flags = [f"--backend={backend}", f"--opt={opt}"]
-        if case == "transfer":
-            for negative in ("reuse.kova", "reuse_fail.kova"):
-                run(compiler, "check", *flags, HERE / negative, reject=True)
+        for negative in negatives:
+            run(compiler, "check", *flags, negative, reject=True)
         exe = tmp / f"{backend}-{opt}"
         for action in ("check", "build"):
             pir.unlink(missing_ok=True)
