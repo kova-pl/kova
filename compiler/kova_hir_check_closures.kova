@@ -611,23 +611,35 @@ fn contains_callable_inner(hir: TypedHir, scoped_only: bool, include_dyn: bool, 
 }
 
 pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
+    let seen = DomainVec[TypeId].with_capacity(8)
+    defer seen.destroy()
+    return contains_borrowed_slice_inner(hir, seen, tid, depth)
+}
+
+fn contains_borrowed_slice_inner(hir: TypedHir, seen: DomainVec[TypeId], tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE { return false }
+    // Each type's outgoing edges are independent of the path to it.
+    for i in 0..seen.len() {
+        if seen.index_get(i) == tid { return false }
+    }
+    if depth > 64 { return true }
+    seen.push(tid)
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF {
         return true
     }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
        r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
-        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1)
+        return contains_borrowed_slice_inner(hir, seen, r.first, depth + 1)
     }
     if r.kind == HIR_TY_RES {
-        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1) ||
-               hir_type_contains_borrowed_slice(hir, r.second, depth + 1)
+        return contains_borrowed_slice_inner(hir, seen, r.first, depth + 1) ||
+               contains_borrowed_slice_inner(hir, seen, r.second, depth + 1)
     }
     if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
         let mut ti: i64 = 0
         while ti < hir_i64(r.extra_len) {
-            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
+            if contains_borrowed_slice_inner(hir, seen, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
                 return true
             }
             ti += 1
@@ -637,7 +649,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
     if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
         let mut gi: i64 = 0
         while gi < hir_i64(r.extra_len) {
-            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
+            if contains_borrowed_slice_inner(hir, seen, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
                 return true
             }
             gi += 1
@@ -650,7 +662,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
                 while fi < hir_i64(td.field_len) {
                     let fidx = hir_i64(td.field_start) + fi
                     if fidx >= hir.fields.len() { break }
-                    if hir_type_contains_borrowed_slice(hir, hir.fields.index_get(fidx).type_id, depth + 1) {
+                    if contains_borrowed_slice_inner(hir, seen, hir.fields.index_get(fidx).type_id, depth + 1) {
                         return true
                     }
                     fi += 1
@@ -665,7 +677,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
                     while pi < hir_i64(vd.payload_len) {
                         let pidx = hir_i64(vd.payload_start) + pi
                         if pidx >= hir.extra_u32.len() { break }
-                        if hir_type_contains_borrowed_slice(hir, hir.extra_u32.index_get(pidx), depth + 1) {
+                        if contains_borrowed_slice_inner(hir, seen, hir.extra_u32.index_get(pidx), depth + 1) {
                             return true
                         }
                         pi += 1

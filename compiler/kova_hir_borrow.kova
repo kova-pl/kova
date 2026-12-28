@@ -1259,7 +1259,8 @@ fn hir_type_may_hold_borrow(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
 }
 
 fn hir_type_may_hold_borrow_inner(hir: TypedHir, tid: TypeId, depth: i64, include_type_params: bool) -> bool {
-    if include_type_params && (depth > 4 || tid == HIR_NONE) { return false }
+    if include_type_params && depth > 4 { return hir_type_contains_borrowed_slice(hir, tid, depth) }
+    if include_type_params && tid == HIR_NONE { return false }
     if depth > 16 || tid == HIR_NONE { return true }
     if hir.pool.is_error_or_unknown(tid) { return true }
     let r = hir.pool.type_row(tid)
@@ -2666,16 +2667,17 @@ fn is_capture_destination(hir: TypedHir, bs: BorrowState, lid: LocalId) -> bool 
 }
 
 fn capture_contains_borrow(hir: TypedHir, cap: HirCapture) -> bool {
-    if !hir_type_contains_borrowed_slice(hir, cap.type_id, 0) { return false }
-    // Only precise field projections can exclude a borrowed sibling.
+    // A precise leaf can establish a loan independently of its root.
+    let mut needs_root = cap.place_len == 0
     for i in 0..hir_i64(cap.place_len) {
         let p = hir.capture_places.index_get(hir_i64(cap.place_start) + i)
-        if p.imprecise || p.step_len == 0 || hir_type_contains_borrowed_slice(hir, p.type_id, 0) { return true }
+        if hir_type_contains_borrowed_slice(hir, p.type_id, 0) { return true }
+        if p.imprecise || p.step_len == 0 || p.type_id == HIR_NONE { needs_root = true }
         for j in 0..hir_i64(p.step_len) {
-            if hir.capture_steps.index_get(hir_i64(p.step_start) + j).kind != PROJ_FIELD { return true }
+            if hir.capture_steps.index_get(hir_i64(p.step_start) + j).kind != PROJ_FIELD { needs_root = true }
         }
     }
-    return cap.place_len == 0
+    return needs_root && hir_type_contains_borrowed_slice(hir, cap.type_id, 0)
 }
 
 fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String, views_only: bool) -> bool {

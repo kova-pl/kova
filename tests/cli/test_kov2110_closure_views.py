@@ -110,6 +110,17 @@ fn invoke(row: RowView, mut out: Box) {
 fn bad(row: RowView, mut out: Box) { save(move || row.bytes.len(), mut out) }
 """, "E0712", "transfer closure", "from `row`")
 
+    def test_deep_copy_capture(self):
+        wrappers = HEADER + """struct A { row: RowView }
+struct B { a: A }
+struct C { b: B }
+struct D { c: C, count: i64 }
+"""
+        self.check(wrappers + """fn bad(d: D) -> fn() -> i64 {
+    return move || d.c.b.a.row.bytes.len()
+}""", "E0712", "return closure", "from `d`")
+        self.check(wrappers + "fn good(d: D) -> fn() -> i64 { return move || d.count }")
+
     def test_local_derived_return(self):
         self.check(HEADER + "fn bad() -> fn() -> i64 {\n" + LOCAL +
                    "let part = row.bytes[0..1]\nreturn move || part.len()\n}",
