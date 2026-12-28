@@ -380,7 +380,7 @@ fn main() {
     let mut items = Vec[i64].new()
     items.push(1)
     v.push(Bucket { id: 1, items: move items })
-    let _ = view_at(v.as_slice(), 0, |elem| { v.clear(); return elem.items.len() })
+    let _ = view_at(v.as_slice(), 0, mut |elem| { v.clear(); return elem.items.len() })
 }
 """
 
