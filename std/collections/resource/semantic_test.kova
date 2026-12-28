@@ -1,0 +1,57 @@
+package std.collections.resource.semantic
+
+import semantic
+import rt.obs.event_ring.{ProducerRingHeader, init_producer_ring_header}
+import rt.obs.events.{PrivacyClass, RtSemanticEvent, SemanticEventFamily, SemanticEventOp, make_semantic_event}
+import rt.obs.ledger.{OwnerResourceLedger, account_retain_alloc, init_owner_ledger, verify_ledger_soundness}
+import std.collections.{CollectionResourceOp, CollectionResourceSink}
+
+fn test_site() -> CollectionEventSite {
+    return CollectionEventSite {
+        build_id: [7; 32],
+        code_epoch_id: 9,
+        site_id: 42,
+        worker_id: 3,
+        subject_id: 101,
+        subject_gen: 2,
+    }
+}
+
+@test("negative timestamp and elapsed clamp to zero without freezing owner ledger")
+fn semantic_sink_clamps_negative_inputs() {
+    let ledger: []mut OwnerResourceLedger = [
+        account_retain_alloc(init_owner_ledger(10, 2, 20, 0), 768, 1024, 0),
+    ]
+    let header: []mut ProducerRingHeader = [init_producer_ring_header(3, 8, 4096, 4096)]
+    let empty = make_semantic_event(
+        0, 0, 0, 0,
+        SemanticEventFamily.ResourceOwnership,
+        SemanticEventOp.ResourceBindOwner,
+        PrivacyClass.SafeMetadata,
+        0, 0, 0, 0, 0,
+    )
+    let slots: []mut RtSemanticEvent = [empty, empty, empty, empty, empty, empty, empty, empty]
+    let sink = SemanticCollectionSink {
+        ledger: ledger,
+        ring: header,
+        slots: slots,
+        site: test_site(),
+    }
+
+    sink.publish(CollectionResourceOp.Grow, -1, -5)
+    assert_eq(sink.ledger[0].last_accounted_ns, 0)
+    assert_eq(sink.ledger[0].retained_byte_ns_accum, 0)
+    assert_eq(sink.ledger[0].total_pause_ns, 0)
+    assert_eq(sink.ledger[0].max_observed_pause_ns, 0)
+    assert_eq(sink.slots[0].mono_ns, 0)
+    assert_eq(sink.slots[0].metric_or_bytes, 0)
+
+    sink.publish(CollectionResourceOp.Grow, 1000, 10)
+    assert_eq(sink.ledger[0].last_accounted_ns, 1000)
+    assert_eq(sink.ledger[0].retained_byte_ns_accum, 1024000)
+    assert_eq(sink.ledger[0].total_pause_ns, 10)
+    assert_eq(sink.ledger[0].max_observed_pause_ns, 10)
+    assert_eq(sink.slots[1].mono_ns, 1000)
+    assert_eq(sink.slots[1].metric_or_bytes, 10)
+    assert(verify_ledger_soundness(sink.ledger[0]))
+}
