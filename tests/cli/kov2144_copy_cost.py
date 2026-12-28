@@ -103,6 +103,28 @@ def test_suppression(root):
     assert len([w for w in report["warnings"] if w["code"] == "W1207"]) == 1
 
 
+def test_range_suppression(root):
+    path = root / "bounds.kova"
+    path.write_text("""package bounds
+
+fn bound(data: [64]u8) -> i64 { return 1 }
+fn ranges(data: [64]u8) {
+    @allow(W1207, reason: "both bounds")
+    for i in bound(data)..bound(data) {}
+    for j in 0..2 {
+        @allow(W1207, reason: "nested bounds")
+        for k in bound(data)..bound(data) {}
+    }
+}
+""")
+    rows = query(source=path)["sites"]
+    assert all(r["subject"] == "bound" and r["large"] and r["suppressed"] and "code" not in r
+               for r in rows)
+    assert [(r["repetition"], r["count"]) for r in rows] == [
+        ("single", "1"), ("single", "1"), ("loop", "unknown"), ("loop", "unknown")]
+    invoke("lint", path, "--perf-hints", "--no-baseline", "--deny-warnings")
+
+
 def test_policy(root):
     original = SOURCE.read_bytes()
     reference = None
@@ -154,5 +176,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         test_wrappers(Path(tmp))
         test_suppression(Path(tmp))
+        test_range_suppression(Path(tmp))
         test_backend(Path(tmp))
         test_policy(Path(tmp))
