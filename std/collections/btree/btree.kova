@@ -1487,26 +1487,34 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
     pub fn iter_get(self, index: i64) -> BTreeEntryView[K, V] {
         return self.project(self.tree.iter_get(index))
     }
+}
 
+impl[K: BTreeKey, V: Clone] BTreeMap[K, V] {
     pub fn index_get(self, key: K) -> V {
         let Some(value) = self.get(key) else {
             assert_msg(false, "missing B-tree key")
             return self.index_get(key)
         }
-        return value[0]
+        return value[0].clone()
     }
+}
 
+impl[K: BTreeKey, V] BTreeMap[K, V] {
     pub fn index_set(
         mut self,
         key: K,
         move value: V,
     ) -> void { let _ = self.insert(key, move value) }
+}
 
-    pub fn get_or_insert(mut self, key: K, fallback: V) -> V {
-        if !self.contains(key) { let _ = self.insert(key, fallback) }
+impl[K: BTreeKey, V: Clone] BTreeMap[K, V] {
+    pub fn get_or_insert(mut self, key: K, move fallback: V) -> V {
+        if !self.contains(key) { let _ = self.insert(key, move fallback) }
         return self.index_get(key)
     }
+}
 
+impl[K: BTreeKey, V] BTreeMap[K, V] {
     pub fn len(self) -> i64 { return self.tree.len() }
     pub fn is_empty(self) -> bool { return self.tree.is_empty() }
     pub fn is_arena_backed(self) -> bool { return self.tree.is_arena_backed() }
@@ -1572,41 +1580,67 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         let Some(entry) = self.tree.next() else { return None }
         return Some(self.project(entry))
     }
+}
+
+impl[K: BTreeKey, V: Clone] BTreeMap[K, V] {
+    fn clone_slot(self, slot: SlotKey) -> V {
+        let Some(value) = self.storage.get(slot) else {
+            assert_msg(false, "stale B-tree value slot")
+            return self.clone_slot(slot)
+        }
+        return value[0].clone()
+    }
 
     pub fn first_value(self) -> Option[V] {
-        let Some(entry) = self.first() else { return None }
-        return Some(entry.value)
+        let Some(entry) = self.tree.first() else { return None }
+        return Some(self.clone_slot(entry.value))
     }
 
     pub fn last_value(self) -> Option[V] {
-        let Some(entry) = self.last() else { return None }
-        return Some(entry.value)
+        let Some(entry) = self.tree.last() else { return None }
+        return Some(self.clone_slot(entry.value))
+    }
+}
+
+impl[K: BTreeKey + Clone, V: Clone] BTreeMap[K, V] {
+    fn clone_entries(self, slots: []BTreeEntryView[K, SlotKey]) -> Vec[BTreeEntryView[K, V]] {
+        let mut out = Vec[BTreeEntryView[K, V]].with_capacity(slots.len())
+        for i in 0..slots.len() {
+            out.push(BTreeEntryView[K, V] {
+                key: slots[i].key.clone(), value: self.clone_slot(slots[i].value),
+            })
+        }
+        return out
     }
 
     pub fn entries(self) -> Vec[BTreeEntryView[K, V]] {
         let slots = self.tree.entries()
         defer slots.drop()
-        let mut out = Vec[BTreeEntryView[K, V]].with_capacity(slots.len())
-        for i in 0..slots.len() { out.push(self.project(slots.index_get(i))) }
-        return out
+        return self.clone_entries(slots.as_slice())
     }
+}
 
+impl[K: BTreeKey + Clone, V] BTreeMap[K, V] {
     pub fn keys(self) -> Vec[K] {
         let slots = self.tree.entries()
         defer slots.drop()
         let mut out = Vec[K].with_capacity(slots.len())
-        for i in 0..slots.len() { out.push(slots.index_get(i).key) }
+        for i in 0..slots.len() { out.push(slots.index_get(i).key.clone()) }
         return out
     }
+}
 
+impl[K: BTreeKey, V: Clone] BTreeMap[K, V] {
     pub fn values(self) -> Vec[V] {
         let slots = self.tree.entries()
         defer slots.drop()
         let mut out = Vec[V].with_capacity(slots.len())
-        for i in 0..slots.len() { out.push(self.project(slots.index_get(i)).value) }
+        for i in 0..slots.len() { out.push(self.clone_slot(slots.index_get(i).value)) }
         return out
     }
+}
 
+impl[K: BTreeKey, V] BTreeMap[K, V] {
     @doc(hidden)
     pub fn version_for_test(self) -> u32 {
         return self.tree.state.version
@@ -1618,19 +1652,17 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         state.version = version
         self.tree.state = state
     }
+}
 
+impl[K: BTreeKey + Clone, V: Clone] BTreeMap[K, V] {
     pub fn range(self, start: K, end: K) -> Vec[BTreeEntryView[K, V]] {
         let slots = self.tree.range(start, end)
-        let mut out = Vec[BTreeEntryView[K, V]].with_capacity(slots.len())
-        for i in 0..slots.len() { out.push(self.project(slots.index_get(i))) }
-        return out
+        return self.clone_entries(slots.as_slice())
     }
 
     pub fn range_inclusive(self, start: K, end: K) -> Vec[BTreeEntryView[K, V]] {
         let slots = self.tree.range_inclusive(start, end)
-        let mut out = Vec[BTreeEntryView[K, V]].with_capacity(slots.len())
-        for i in 0..slots.len() { out.push(self.project(slots.index_get(i))) }
-        return out
+        return self.clone_entries(slots.as_slice())
     }
 }
 
@@ -1646,84 +1678,6 @@ pub fn btree_merge_step_action(cmp: i64) -> i64 {
     if cmp < 0 { return -1 }
     if cmp > 0 { return 1 }
     return 0
-}
-
-fn btree_merge_union_keys[T: BTreeKey](left: []T, right: []T) -> Vec[T] {
-    let mut out = Vec[T].with_capacity(left.len() + right.len())
-    let mut i = 0
-    let mut j = 0
-    while i < left.len() && j < right.len() {
-        let a = left[i]
-        let b = right[j]
-        let act = btree_merge_step_action(a.compare(b))
-        if act < 0 {
-            out.push(a)
-            i += 1
-        } else if act > 0 {
-            out.push(b)
-            j += 1
-        } else {
-            out.push(a)
-            i += 1
-            j += 1
-        }
-    }
-    while i < left.len() {
-        out.push(left[i])
-        i += 1
-    }
-    while j < right.len() {
-        out.push(right[j])
-        j += 1
-    }
-    return out
-}
-
-fn btree_merge_intersection_keys[T: BTreeKey](left: []T, right: []T) -> Vec[T] {
-    let cap = if left.len() < right.len() { left.len() } else { right.len() }
-    let mut out = Vec[T].with_capacity(cap)
-    let mut i = 0
-    let mut j = 0
-    while i < left.len() && j < right.len() {
-        let a = left[i]
-        let b = right[j]
-        let act = btree_merge_step_action(a.compare(b))
-        if act < 0 {
-            i += 1
-        } else if act > 0 {
-            j += 1
-        } else {
-            out.push(a)
-            i += 1
-            j += 1
-        }
-    }
-    return out
-}
-
-fn btree_merge_difference_keys[T: BTreeKey](left: []T, right: []T) -> Vec[T] {
-    let mut out = Vec[T].with_capacity(left.len())
-    let mut i = 0
-    let mut j = 0
-    while i < left.len() && j < right.len() {
-        let a = left[i]
-        let b = right[j]
-        let act = btree_merge_step_action(a.compare(b))
-        if act < 0 {
-            out.push(a)
-            i += 1
-        } else if act > 0 {
-            j += 1
-        } else {
-            i += 1
-            j += 1
-        }
-    }
-    while i < left.len() {
-        out.push(left[i])
-        i += 1
-    }
-    return out
 }
 
 @unique
@@ -1824,10 +1778,6 @@ impl[T: BTreeKey] BTreeSet[T] {
         }
     }
 
-    pub fn keys(self) -> Vec[T] {
-        return self.map.keys()
-    }
-
     pub fn next(mut self) -> Option[T] {
         return match self.map.next() {
             Some(entry) => Some(entry.key),
@@ -1839,12 +1789,24 @@ impl[T: BTreeKey] BTreeSet[T] {
         return self.map.iter_get(index).key
     }
 
+    pub fn lower_bound(self, value: T) -> Option[T] { return self.first_ge(value) }
+    pub fn upper_bound(self, value: T) -> Option[T] { return self.first_gt(value) }
+
+    pub fn validate(self) -> bool { return self.map.validate() }
+    pub fn stats(self) -> BTreeStats { return self.map.stats() }
+}
+
+impl[T: BTreeKey + Clone] BTreeSet[T] {
+    pub fn keys(self) -> Vec[T] {
+        return self.map.keys()
+    }
+
     pub fn range(self, start: T, end: T) -> Vec[T] {
-        let entries = self.map.range(start, end)
+        let entries = self.map.tree.range(start, end)
         let mut output = Vec[T].with_capacity(entries.len())
         let mut index = 0
         while index < entries.len() {
-            output.push(entries.index_get(index).key)
+            output.push(entries.index_get(index).key.clone())
             index += 1
         }
         entries.drop()
@@ -1852,61 +1814,51 @@ impl[T: BTreeKey] BTreeSet[T] {
     }
 
     pub fn range_inclusive(self, start: T, end: T) -> Vec[T] {
-        let entries = self.map.range_inclusive(start, end)
+        let entries = self.map.tree.range_inclusive(start, end)
         let mut output = Vec[T].with_capacity(entries.len())
         let mut index = 0
         while index < entries.len() {
-            output.push(entries.index_get(index).key)
+            output.push(entries.index_get(index).key.clone())
             index += 1
         }
         entries.drop()
         return output
     }
 
-    pub fn lower_bound(self, value: T) -> Option[T] { return self.first_ge(value) }
-    pub fn upper_bound(self, value: T) -> Option[T] { return self.first_gt(value) }
-
-    fn from_sorted_keys(keys: []T) -> BTreeSet[T] {
-        let mut set = BTreeSet[T].with_capacity(keys.len())
-        for i in 0..keys.len() { let _ = set.insert(keys[i]) }
-        return set
+    // Merge sorted slot projections. Clone only selected keys, taking the
+    // left representative on equality, without cloning both input sets.
+    fn merge(self, other: BTreeSet[T], left_only: bool, shared: bool, right_only: bool) -> BTreeSet[T] {
+        let left = self.map.tree.entries()
+        let right = other.map.tree.entries()
+        let mut out = BTreeSet[T].new()
+        let mut i = 0
+        let mut j = 0
+        while i < left.len() || j < right.len() {
+            let step = if i == left.len() { 1 } else if j == right.len() { -1 } else {
+                btree_merge_step_action(left[i].key.compare(right[j].key))
+            }
+            if (step < 0 && left_only) || (step == 0 && shared) {
+                let _ = out.insert(left[i].key.clone())
+            } else if step > 0 && right_only {
+                let _ = out.insert(right[j].key.clone())
+            }
+            if step <= 0 { i += 1 }
+            if step >= 0 { j += 1 }
+        }
+        return out
     }
 
-    /// COL-01 / COL-12 total-order set `union` via sorted two-pointer merge.
     pub fn union(self, other: BTreeSet[T]) -> BTreeSet[T] {
-        let left_keys = self.keys()
-        let right_keys = other.keys()
-        let merged = btree_merge_union_keys[T](left_keys.as_slice(), right_keys.as_slice())
-        left_keys.drop()
-        right_keys.drop()
-        defer merged.drop()
-        return BTreeSet[T].from_sorted_keys(merged.as_slice())
+        return self.merge(other, true, true, true)
     }
 
-    /// COL-01 / COL-12 total-order set `intersection` via sorted two-pointer merge.
     pub fn intersection(self, other: BTreeSet[T]) -> BTreeSet[T] {
-        let left_keys = self.keys()
-        let right_keys = other.keys()
-        let merged = btree_merge_intersection_keys[T](left_keys.as_slice(), right_keys.as_slice())
-        left_keys.drop()
-        right_keys.drop()
-        defer merged.drop()
-        return BTreeSet[T].from_sorted_keys(merged.as_slice())
+        return self.merge(other, false, true, false)
     }
 
-    /// COL-01 / COL-12 total-order set `difference` (`self \ other`) via sorted two-pointer merge.
     pub fn difference(self, other: BTreeSet[T]) -> BTreeSet[T] {
-        let left_keys = self.keys()
-        let right_keys = other.keys()
-        let merged = btree_merge_difference_keys[T](left_keys.as_slice(), right_keys.as_slice())
-        left_keys.drop()
-        right_keys.drop()
-        defer merged.drop()
-        return BTreeSet[T].from_sorted_keys(merged.as_slice())
+        return self.merge(other, true, false, false)
     }
-
-    pub fn validate(self) -> bool { return self.map.validate() }
-    pub fn stats(self) -> BTreeStats { return self.map.stats() }
 }
 
 impl[T: BTreeKey] Drop for BTreeSet[T] {
