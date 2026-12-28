@@ -4,6 +4,7 @@ package dwu.w3_044
 
 import std.cmp.{Eq, PartialEq}
 import std.hash.{Hash, Hasher}
+import std.sync.{Mutex}
 import std.mem.{__alloc_state, __free_state}
 import std.collections.lru.{LruCache, LruEntry}
 
@@ -11,11 +12,11 @@ pub struct OwnedKey {
     id: i64,
     generation: i64,
     payload: i64,
-    releases: i64,
+    releases: Mutex[[6]i64],
 }
 
 impl OwnedKey {
-    fn create(id: i64, generation: i64, payload: i64, releases: i64) -> OwnedKey {
+    fn create(id: i64, generation: i64, payload: i64, releases: Mutex[[6]i64]) -> OwnedKey {
         let values = __alloc_state(builtin.size_of[i64]())
         assert(values != 0)
         unsafe { ptr_store[i64](values, 0, payload) }
@@ -41,27 +42,29 @@ impl Eq for OwnedKey {}
 
 fn release_owned_key(key: OwnedKey, value: i64) -> void {
     let _ = value
-    let next = unsafe { ptr_load[i64](key.releases, 0) } + 1
-    unsafe {
-        ptr_store[i64](key.releases, 0, next)
-        ptr_store[i64](key.releases, next, key.generation)
-    }
+    let gen = key.generation
+    key.releases.with_lock[void](|mut log| {
+        log[0] += 1
+        log[log[0]] = gen
+    })
     __free_state(key.payload)
 }
 
 fn main() -> i64 {
     // Slot zero counts releases, followed by the displaced generations.
-    let mut releases: [6]i64 = [0; 6]
-    let log = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(releases))) }
+    let releases = Mutex[[6]i64].new([0; 6])
+    defer releases.destroy()
     let mut cache = LruCache[OwnedKey, i64].with_capacity(1)
-    let _ = cache.put(OwnedKey.create(7, 1, 42, log), 10)
+    let _ = cache.put(OwnedKey.create(7, 1, 42, releases), 10)
 
-    let replacement = OwnedKey.create(7, 2, 99, log)
+    let replacement = OwnedKey.create(7, 2, 99, releases)
     assert(cache.put_with(replacement, 20, release_owned_key))
-    assert_eq(releases[0], 1)
-    assert_eq(releases[1], 1)
+    releases.with_lock[void](|mut log| {
+        assert_eq(log[0], 1)
+        assert_eq(log[1], 1)
+    })
 
-    let query = OwnedKey.create(7, 3, 99, log)
+    let query = OwnedKey.create(7, 3, 99, releases)
     match cache.peek_entry(query) {
         Some(entry) => {
             assert_eq(entry.key.generation, 2)
@@ -75,8 +78,10 @@ fn main() -> i64 {
     __free_state(query.payload)
 
     cache.clear_with(release_owned_key)
-    assert_eq(releases[0], 2)
-    assert_eq(releases[2], 2)
+    releases.with_lock[void](|mut log| {
+        assert_eq(log[0], 2)
+        assert_eq(log[2], 2)
+    })
     assert(cache.is_empty())
     cache.drop()
 
