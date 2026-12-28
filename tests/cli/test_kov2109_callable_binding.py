@@ -137,3 +137,29 @@ fn main() { let mut n: i64 = 1; update[i64](mut n, 2); assert(n == 2) }
 """
         self.check(source, "E0203")
         self.check(source.replace("assign(x", "assign(mut x"))
+
+    def test_environment_field_copy_permissions(self):
+        self.check("""fn foo(v: []mut i64) {
+    let mut f = move mut || { v[0] = 1 }
+    let mut g = f
+    g()
+    f()
+}
+""", "E0713")
+        self.check("""import std.collections.{Vec}
+fn main() {
+    let v = Vec[i64].new()
+    let f = move || v.len()
+    let g = f
+    g()
+    f()
+}
+""", "E0713")
+        self.check("""fn copy[T: Copy](x: T) -> T { return x }
+fn main() {
+    let n: i64 = 1
+    let f = move || n
+    let g = copy(f)
+    assert(g() == f())
+}
+""")

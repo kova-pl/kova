@@ -1407,12 +1407,16 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
     return HIR_NONE
 }
 
+fn capture_blocks_copy(c: HirCapture) -> bool {
+    return c.by_mut || (c.by_move && (c.is_unique || c.copy_capability != HIR_COPY_PROVEN_COPY))
+}
+
 pub fn closure_owns_linear_capture(hir: TypedHir, cid: u32) -> bool {
     if cid == HIR_NONE || hir_i64(cid) >= hir.closures.len() { return false }
     let binding = hir.closure_binding(hir.closures.index_get(hir_i64(cid)))
     for i in 0..hir_i64(binding.bound_fields.capture_len) {
         let c = hir.captures.index_get(hir_i64(binding.bound_fields.capture_start) + i)
-        if c.by_move && (c.is_unique || c.copy_capability == HIR_COPY_UNKNOWN) { return true }
+        if capture_blocks_copy(c) { return true }
     }
     return false
 }
@@ -1777,7 +1781,7 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
             while i < hir_i64(ci.capture_len) {
                 let icap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
                 if icap.by_move {
-                    let transfer = icap.is_unique || icap.copy_capability == HIR_COPY_UNKNOWN
+                    let transfer = icap.is_unique || icap.copy_capability != HIR_COPY_PROVEN_COPY
                     capture_root_use(hir, frame, icap.local_id, if transfer { HIR_CAPTURE_USE_CONSUME } else { HIR_CAPTURE_USE_READ }, e.span)
                 } else {
                     for j in 0..hir_i64(icap.place_len) {
@@ -2432,6 +2436,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     // Owning a linear field prevents copying the environment, even for
     // a shared invocation that only reads it.
     let mut has_owned_unique = false
+    let mut env_copy = true
     let mut is_send = cap_mode != HIR_CAP_BORROW_MUT
     let mut is_sync = cap_mode != HIR_CAP_BORROW_MUT
     let mut cb_send = is_send
@@ -2452,6 +2457,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             else { HIR_CAPTURE_READ }
         let mut cs = frame.captures
         cs.index_set(ci, c)
+        if capture_blocks_copy(c) { env_copy = false }
         if c.by_move && c.is_unique { has_owned_unique = true }
         if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0) { is_send = false; cb_send = false }
         if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0) { is_sync = false; cb_sync = false }
@@ -2629,7 +2635,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     })
 
     if omit_env_param { fn_kind = fn_kind | HIR_FN_KIND_EXTERN_C }
-    let ctid = hir.pool.intern_closure_type(closure_id, fn_kind, param_tys, actual_ret, is_send, is_sync, transfers)
+    let ctid = hir.pool.intern_closure_type(closure_id, fn_kind, param_tys, actual_ret, is_send, is_sync, transfers, env_copy)
     // Wire call edges from lifted closure fn to all functions invoked in its body
     let mut cfi: i64 = 0
     while cfi < frame.called_fns.len() {
