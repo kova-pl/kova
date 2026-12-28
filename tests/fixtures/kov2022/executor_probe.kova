@@ -1,0 +1,98 @@
+package kov2022_probe
+import ord_par
+import ord_par.{OrdExecutor}
+import std.err.{AnyError}
+import std.sync.{Channel, SyncErr}
+import std.task.{Deadline, SpawnErr, TaskScope, monotonic_now_ns, par, with_cancel_shield}
+import std.time.{Duration}
+
+fn run_policy(exec: OrdExecutor, name: String) {
+    let mgr = ord_par.create_task_mgr_for_policy(exec)
+    defer mgr.destroy()
+    let marks = Channel[i64].create(4)
+    defer marks.destroy()
+    assert(mgr.spawn(move || { defer { let _ = marks.send(5) }; let _ = marks.send(1) }).is_ok())
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    assert_eq(marks.try_recv() ?? 0, 1)
+    assert_eq(marks.try_recv() ?? 0, 5)
+    assert_eq(marks.try_recv() ?? 0, 0)
+    assert_eq(mgr.active(), 0)
+    println("KOV2022 {\"policy\":\"" + name + "\",\"case\":\"publish\",\"body\":1,\"cleanup\":1}")
+
+    let ready = Channel[i64].create(1)
+    defer ready.destroy()
+    let waiting = Channel[i64].create(0)
+    defer waiting.destroy()
+    let cleaned = Channel[i64].create(1)
+    defer cleaned.destroy()
+    let baseline = AnyError.live_count()
+    let mut sc = TaskScope.new(mgr, Deadline.none())
+    let h = sc.handle()
+    assert(sc.spawn(move || {
+        defer with_cancel_shield[void](Duration.from_ms(500), || { let _ = cleaned.send(1) })
+        let _ = ready.send(1)
+        assert(match waiting.recv() { Err(SyncErr.Canceled) => true, _ => false })
+    }).is_ok())
+    assert(sc.spawn(move || { let _ = ready.recv(); h.cancel() }).is_ok())
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    assert(sc.join().is_err())
+    sc.destroy()
+    assert_eq(cleaned.try_recv() ?? 0, 1)
+    println("KOV2022 {\"policy\":\"" + name + "\",\"case\":\"cancel\",\"observed\":1,\"cleanup\":1}")
+
+    assert(mgr.spawn(move || {
+    let pair = par[i64, i64, AnyError](mgr,
+        move || {
+            defer with_cancel_shield[void](Duration.from_ms(500), || { let _ = cleaned.send(1) })
+            let _ = ready.send(1)
+            assert(match waiting.recv() { Err(SyncErr.Canceled) => true, _ => false })
+            return Err(AnyError.coded("LOSER", "cancelled"))
+        },
+        move || { let _ = ready.recv(); return Err(AnyError.coded("WINNING_ERR", "winner")) },
+    ) catch { assert_msg(false, "par spawn failed"); return }
+    match pair {
+        Err(move winner) => { assert_eq(winner.code(), "WINNING_ERR"); winner.drop() },
+        Ok(_) => assert_msg(false, "expected error"),
+    }
+    }).is_ok())
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    assert_eq(cleaned.try_recv() ?? 0, 1)
+    assert_eq(AnyError.live_count(), baseline)
+    assert(mgr.spawn(move || { let _ = marks.send(2) }).is_ok())
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    assert_eq(marks.try_recv() ?? 0, 2)
+    println("KOV2022 {\"policy\":\"" + name + "\",\"case\":\"failure\",\"cleanup\":1,\"recovery\":1}")
+    assert(mgr.spawn(move || { let _ = marks.send(3) }).is_ok())
+    mgr.close()
+    assert(match mgr.spawn(move || { let _ = marks.send(4) }) { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    assert_eq(marks.try_recv() ?? 0, 3)
+    assert_eq(marks.try_recv() ?? 0, 0)
+    assert_eq(mgr.active(), 0)
+    assert(ord_par.run_trap_recovery_probe(exec))
+    println("KOV2022 {\"policy\":\"" + name + "\",\"case\":\"close\",\"rejected\":1}")
+}
+
+@thread_local
+let mut order: i64 = 0
+
+fn replay(seed: u64) -> i64 {
+    order = 0
+    ord_par.with_deterministic[void](seed, || {
+        ord_par.fork(|| { order = order * 10 + 1 }, || { order = order * 10 + 2 })
+    })
+    return order
+}
+
+pub fn main() -> i64 {
+    let a = replay(42)
+    let b = replay(42)
+    assert_eq(a, b)
+    assert(a == 12 || a == 21)
+    if a == 12 { println("KOV2022 {\"case\":\"deterministic\",\"order\":[1,2]}") }
+    else { println("KOV2022 {\"case\":\"deterministic\",\"order\":[2,1]}") }
+    run_policy(OrdExecutor.local_pump(0), "local_pump")
+    run_policy(OrdExecutor.thread_pool(2), "thread_pool")
+    run_policy(OrdExecutor.deterministic(42), "deterministic")
+    return 0
+}
