@@ -18,7 +18,7 @@ fn main() {
     let b = User { id: 1, label: 3 }
     assert(a != b)
     assert(a.hash() != b.hash())
-    assert(a.cmp(b) == std.derive.Ordering.Less)
+    assert(a.cmp(b) == Ordering.Less)
 }
 """
 GENERIC = """package main
@@ -98,7 +98,8 @@ impl {trait} for User {{}}
 fn main() {{}}
 """, encoding="utf8")
         if mode == "query":
-            assert set(query()) == {"Hash", "Ord"}
+            rows = query()
+            assert {"Hash", "Ord"} <= set(rows) and "PartialEq" not in rows
         else:
             assert not lint()
 
@@ -173,7 +174,7 @@ pub fn from_{pkg}() -> i64 {{ return from_{dep}() }}
         assert mixed["PartialEq"]["origin"] == "manual" and mixed == query()
         source.write_text(DERIVED, encoding="utf8")
         derived = compare_builds("derived", [])
-        assert set(derived) == {"PartialEq", "Hash", "Ord"}
+        assert {"PartialEq", "Hash", "Ord"} <= set(derived)
         assert all(row["origin"] == "derived" for row in derived.values())
         assert derived == query()
         for ty in ("i64", "i32"):

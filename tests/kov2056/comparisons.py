@@ -100,6 +100,7 @@ import std.cmp.{{PartialEq}}
 import provider.{{{inner}}}
 struct Wrapper[T] {{ value: T }}
 impl[T: PartialEq] PartialEq for Wrapper[T] {{
+    @no_suspend
     pub fn eq(self, other: Wrapper[T]) -> bool {{ return self.value == other.value }}
 }}
 fn same[T: PartialEq](a: T, b: T) -> bool {{ return a == b }}
