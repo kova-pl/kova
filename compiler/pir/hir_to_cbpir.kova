@@ -23,7 +23,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_BORROW_REF, CBPIR_FIELDF_BORROW_LARGE, CBPIR_TY_STRUCT, CBPIR_TY_ENUM, CBPIR_TY_ARRAY,
     CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO,
     CBPIR_MOD_HAS_TLS, CBPIR_NONE, CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_LET,
-    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
+    CBPIR_OP_STORE, CBPIR_OP_CAST, CBPIR_CONST_INT, CBPIR_OP_CONST, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
 }
 import stage1.pir.hir_to_cbpir_agg.{
     H2C_FIELDF_TRAIT_NO_SUSPEND, H2C_GLOBALF_SUSPEND_VTABLE,
@@ -35,7 +35,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -788,18 +788,31 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             env_param_val = pb.emit_val(CBPIR_OP_VAR, 0, pf0.type_id, pf0.name_sym, 0, 0, cl.span)
         }
 
+        let cleanups = DomainVec[u32].with_capacity(hir_i64(cl.capture_len))
+        defer cleanups.drop()
+        if cl.invoke_mode == HIR_INVOKE_ONCE && cl.capture_len > 0 {
+            // Transfer all owned fields before entering user code. The
+            // caller's environment guard must no longer destroy them.
+            let ptr = h2c_mut_arg_ptr_type(mut ctx, ctx.u64_tid)?
+            let header = pb.emit_val(CBPIR_OP_CAST, 0, ptr, env_param_val, 0, 0, cl.span)
+            let zero = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)?
+            let z = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zero, 0, 0, cl.span)
+            stmt_insts.push(pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, header, z, 0, cl.span))
+        }
+
         // Borrowed slots contain source addresses. Repeatable owned captures
         // live in the environment itself, including across exclusive calls.
         for k in 0..hir_i64(cl.capture_len) {
             let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + k)
             let csym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
             let storage = h2c_map_ty(ctx, cap.env_type_id)
-            let field = pb.emit_val(CBPIR_OP_FIELD, 0, storage, env_param_val, h2c_u32(k), csym, cl.span)
-            if cap.is_consumed {
+            let field = pb.emit_val(CBPIR_OP_FIELD, 0, storage, env_param_val, h2c_u32(k + 1), csym, cl.span)
+            if cap.is_consumed || (cl.invoke_mode == HIR_INVOKE_ONCE && cap.by_move) {
                 // Only a once invocation takes ownership of the slot.
                 let sr = h2c_local_sym(mut ctx, pb, cap.local_id)?
                 pb = sr.1
                 stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sr.0, field, storage, cl.span))
+                pb = h2c_register_local_drop(mut ctx, pb, cap.local_id, sr.0, cap.type_id, storage, cl.span, stmt_insts, cleanups)?
             } else {
                 let mut addr = field
                 if cap.by_move {
@@ -843,12 +856,18 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             let _ = ctx.pool.push_extra(stmt_insts.index_get(si))?
             si += 1
         }
+        let cleanup_start = h2c_u32(ctx.pool.extra_u32.len())
+        let mut j = cleanups.len()
+        while j > 0 {
+            j -= 1
+            let _ = ctx.pool.push_extra(cleanups.index_get(j))?
+        }
         pb.patch_block(bid, CbpirBlock {
             insts_start: insts_start,
             insts_len: h2c_u32(stmt_insts.len()),
             tail_inst: tail_inst,
-            cleanups_start: 0,
-            cleanups_len: 0,
+            cleanups_start: cleanup_start,
+            cleanups_len: h2c_u32(cleanups.len()),
             flags: CBPIR_BLKF_ENTRY,
         })
         let commit_res = h2c_commit_pod(mut ctx, pb, cl.span)

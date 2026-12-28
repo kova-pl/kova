@@ -27,7 +27,7 @@ import stage1.kova_hir_model.{
     hir_closure_may_escape, hir_scoped_cb_mask, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
-    HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_FN_KIND_ONCE_FN, HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_MAYBE_UNINIT,
     HIR_TY_OPT, HIR_TY_PARAM, HIR_TY_PTR, HIR_TY_PTR_MUT,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
@@ -35,7 +35,7 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
 import stage1.pir.cbpir_format.{
-    CbpirBlock, CbpirType, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_WEAK_ODR,
+    CBPIR_OP_NE, CBPIR_TY_FNPTR, CBPIR_TYF_C_ABI, CbpirBlock, CbpirType, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_WEAK_ODR,
     CBPIR_BLKF_DEFERRED, CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP,
     CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_F32, CBPIR_CONST_F64,
     CBPIR_CONST_INT,
@@ -276,6 +276,100 @@ pub fn h2c_lower_closure_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     return h2c_lower_closure_impl(mut ctx, pb, expr_id, force_suspend_abi, false)
 }
 
+fn h2c_once_type(hir: TypedHir, ty: u32) -> bool {
+    return ty != HIR_NONE && hir.pool.is_callable(ty) &&
+        (hir.pool.type_row(ty).tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+}
+
+fn h2c_env_drop_sig(mut ctx: H2cCtx) -> Result[u32, String] {
+    let ptr = h2c_ptr_mut_void_ty(mut ctx)?
+    let start = ctx.pool.push_extra(ptr)?
+    return ctx.pool.intern_type("$env_drop_sig", CbpirType {
+        kind: CBPIR_TY_FNPTR, flags: CBPIR_TYF_C_ABI, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: ctx.void_tid,
+        second: CBPIR_NONE, extra_start: start, extra_len: 1,
+    })
+}
+
+// Synthesize a destructor with just the lifted function's environment
+// parameter. Never evaluate the user body or follow a borrowed slot.
+fn h2c_env_drop_fn(mut ctx: H2cCtx, cid: u32, lifted: u32) -> Result[u32, String] {
+    let cl = ctx.hir.closures.index_get(hir_i64(cid))
+    if cl.capture_len == 0 { return Ok(CBPIR_NONE) }
+    let orig = ctx.pool.funcs.index_get(h2c_i64(lifted))
+    let name = ctx.pool.sym_str(orig.name_sym) + "$drop_env"
+    if let Some(fid) = ctx.fn_by_name.get(name) { return Ok(fid) }
+    let fid = h2c_u32(ctx.pool.funcs.len())
+    let mut body = PodBuilder.create(fid)
+    defer body.destroy()
+    let bid = body.reserve_block(CBPIR_BLKF_ENTRY)
+    let param = ctx.pool.fields.index_get(h2c_i64(orig.params_start))
+    let env = body.emit_val(CBPIR_OP_VAR, 0, param.type_id, param.name_sym, 0, 0, cl.span)
+    let drops = DomainVec[u32].with_capacity(hir_i64(cl.capture_len))
+    defer drops.drop()
+    let mut i = hir_i64(cl.capture_len)
+    while i > 0 {
+        i -= 1
+        let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + i)
+        if !cap.by_move || !h2c_has_drop_glue(ctx.hir, cap.type_id, 0) { continue }
+        let sym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
+        let field = body.emit_val(CBPIR_OP_FIELD, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i + 1), sym, cl.span)
+        body = h2c_emit_drop_insts(mut ctx, body, field, cap.type_id, drops, cl.span, 0)?
+    }
+    if drops.len() == 0 { return Ok(CBPIR_NONE) }
+    let mut thunk = orig
+    thunk.name_sym = ctx.pool.intern_sym(name)?
+    thunk.link_sym = ctx.pool.intern_sym(ctx.pool.sym_str(orig.link_sym) + "$drop_env")?
+    thunk.export_sym = CBPIR_NONE
+    thunk.pod_index = CBPIR_NONE
+    thunk.flags = CBPIR_FN_NO_SUSPEND
+    thunk.params_len = 1
+    thunk.ret_type = ctx.void_tid
+    thunk.effect_mask = 0
+    ctx.pool.funcs.try_push(thunk) catch { return Err("cannot declare environment destructor") }
+    let _ = ctx.fn_by_name.insert(name, fid)
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    for j in 0..drops.len() { let _ = ctx.pool.push_extra(drops.index_get(j))? }
+    body.patch_block(bid, CbpirBlock {
+        insts_start: start, insts_len: h2c_u32(drops.len()), tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    h2c_commit_pod(mut ctx, body, cl.span)?
+    return Ok(fid)
+}
+
+fn h2c_drop_environment(mut ctx: H2cCtx, mut pb: PodBuilder, value: u32,
+                         out: DomainVec[u32], span: AstSpan) -> Result[PodBuilder, String] {
+    let ptr = h2c_mut_arg_ptr_type(mut ctx, ctx.u64_tid)?
+    let env = pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr, value, 1, 0, span)
+    let zero = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)?
+    let z = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zero, 0, 0, span)
+    let addr = pb.emit_val(CBPIR_OP_CAST, 0, ctx.u64_tid, env, 0, 0, span)
+    let present = pb.emit_val(CBPIR_OP_NE, 0, ctx.bool_tid, addr, z, 0, span)
+    let header = pb.emit_val(CBPIR_OP_DEREF, 0, ctx.u64_tid, env, 0, 0, span)
+    let live = pb.emit_val(CBPIR_OP_NE, 0, ctx.bool_tid, header, z, 0, span)
+    let sig = h2c_env_drop_sig(mut ctx)?
+    let target = pb.emit_val(CBPIR_OP_CAST, 0, sig, header, 0, 0, span)
+    let args = ctx.pool.push_extra(env)?
+    let call = pb.emit_val(CBPIR_OP_INVOKE, CBPIR_IF_DYN_SYNC, ctx.void_tid, args, 1, target, span)
+    let xs = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(call)?
+    let stmt = pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, xs, 2, 0, span)
+    let invoke = pb.reserve_block(0)
+    let check = pb.reserve_block(0)
+    let start = ctx.pool.push_extra(stmt)?
+    let branch = pb.emit_stmt(CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, ctx.void_tid, live, invoke, CBPIR_NONE, span)
+    let guard = ctx.pool.push_extra(branch)?
+    pb.patch_block(invoke, CbpirBlock {
+        insts_start: start, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pb.patch_block(check, CbpirBlock {
+        insts_start: guard, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    out.push(pb.emit_stmt(CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, ctx.void_tid, present, check, CBPIR_NONE, span))
+    return Ok(pb)
+}
+
 pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
                               force_suspend_abi: bool, env_only: bool) -> Result[(u32, PodBuilder), String] {
     let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
@@ -291,6 +385,16 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     let env_cb_ty = h2c_map_ty(ctx, ci.env_struct_type_id)
     let cap_vals = DomainVec[u32].with_capacity(hir_i64(ci.capture_len) + 1)
     defer cap_vals.drop()
+    let destructor = h2c_env_drop_fn(mut ctx, cid, lifted_cb_fn)?
+    if destructor == CBPIR_NONE {
+        let zero = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)?
+        cap_vals.push(pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zero, 0, 0, e.span))
+    } else {
+        let sig = h2c_env_drop_sig(mut ctx)?
+        let sym = ctx.pool.funcs.index_get(h2c_i64(destructor)).name_sym
+        let addr = pb.emit_val(CBPIR_OP_FN_ADDR, 0, sig, destructor, sym, 0, e.span)
+        cap_vals.push(pb.emit_val(CBPIR_OP_CAST, 0, ctx.u64_tid, addr, 0, 0, e.span))
+    }
     let mut k: i64 = 0
     while k < hir_i64(ci.capture_len) {
         let cap = ctx.hir.captures.index_get(hir_i64(ci.capture_start) + k)
@@ -1484,7 +1588,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
 
 pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
     if hir_i64(hir_ty) >= hir.pool.types.len() || depth > 16 || h2c_is_ghost_type_id(hir, hir_ty) { return false }
-    if h2c_find_hir_drop_fn(hir, hir_ty) != HIR_NONE { return true }
+    if h2c_once_type(hir, hir_ty) || h2c_find_hir_drop_fn(hir, hir_ty) != HIR_NONE { return true }
     let row = hir.pool.type_row(hir_ty)
     if row.kind == HIR_TY_OPT {
         let inner = if row.extra_len > 0 && row.first != hir_ty { hir.pool.extra_at(row.extra_start) } else { row.first }
@@ -1554,6 +1658,10 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
     let lval = pb.local_place(lid, lsym, cb_ty, span)
+    if h2c_once_type(ctx.hir, hir_ty) {
+        pb = h2c_drop_environment(mut ctx, pb, lval, drop_insts, span)?
+        return h2c_emit_guarded_local_defer(mut ctx, pb, lid, drop_insts, span, stmt_insts, block_cleanups)
+    }
     pb = h2c_emit_guarded_drop_insts(mut ctx, pb, lval, hir_ty, h2c_drop_field_key(lid, ""), true, true, drop_insts, span, stmt_insts)?
     if drop_insts.len() == 0 { return Ok(pb) }
     if h2c_find_drop_fn(ctx, hir_ty) == CBPIR_NONE {
@@ -1706,6 +1814,7 @@ fn h2c_emit_drop_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_kind: u32, p
 
 pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
                        out_insts: DomainVec[u32], span: AstSpan, depth: i64) -> Result[PodBuilder, String] {
+    if h2c_once_type(ctx.hir, hir_ty) { return h2c_drop_environment(mut ctx, pb, val_id, out_insts, span) }
     if depth > 16 || hir_ty == HIR_NONE ||
        (!ctx.hir.pool.is_unique(hir_ty) && !h2c_has_drop_glue(ctx.hir, hir_ty, depth)) { return Ok(pb) }
     let drop_fn = h2c_find_drop_fn(ctx, hir_ty)
@@ -2554,7 +2663,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             pb = sr_dt.1
             let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp_sym, init_id, bind_ty, st.span)
             stmt_insts.push(sid)
-            if ctx.hir.pool.is_unique(st.type_id) {
+            if ctx.hir.pool.is_unique(st.type_id) || h2c_once_type(ctx.hir, st.type_id) {
                 let tmp_val = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, tmp_sym, 0, 0, st.span)
                 pb = h2c_emit_drop_insts(mut ctx, pb, tmp_val, st.type_id, stmt_insts, st.span, 0)?
                 stmt_insts.push(pb.emit_stmt(CBPIR_OP_NOP, CBPIR_IF_AUX_A, ctx.void_tid, tmp_val, CBPIR_NONE, CBPIR_NONE, st.span))
@@ -3189,7 +3298,7 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
             let mut pi: i64 = if is_drop_fn { 1 } else { 0 }
             while pi < hir_i64(hf.param_len) {
                 let pm = ctx.hir.params.index_get(hir_i64(hf.param_start) + pi)
-                if pm.is_move && pm.local_id != HIR_NONE && ctx.hir.pool.is_unique(pm.type_id) {
+                if pm.local_id != HIR_NONE && ((pm.is_move && ctx.hir.pool.is_unique(pm.type_id)) || h2c_once_type(ctx.hir, pm.type_id)) {
                     let sr_pm = h2c_local_sym(mut ctx, pb, pm.local_id)?
                     let pm_sym = sr_pm.0
                     pb = sr_pm.1
