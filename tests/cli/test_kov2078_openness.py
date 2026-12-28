@@ -1,0 +1,90 @@
+"""KOV-2078 source, staged enforcement and offline package contracts."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+SEED = Path(__file__).parents[1] / "fixtures" / "kov2078" / "seed.kova"
+
+
+class Openness(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.source = self.work / "seed.kova"
+        shutil.copyfile(SEED, self.source)
+
+    def cli(self, *args, strict=False, ok=True):
+        env = dict(os.environ, KOVA_REQUIRE_TYPE_OPENNESS="1" if strict else "0")
+        result = subprocess.run([env["KOVA_BIN"], *args], cwd=self.work, env=env,
+                                text=True, capture_output=True, timeout=90)
+        self.assertGreaterEqual(result.returncode, 0, result)
+        self.assertEqual(result.returncode == 0, ok, result)
+        return result.stdout if ok else result.stdout + result.stderr
+
+    def emit(self, name="seed", strict=False):
+        return json.loads(self.cli("check", "--emit-bmeta", name + ".kova", strict=strict))
+
+    def test_seed_and_staged_gate(self):
+        types = self.emit(strict=True)["summary"]["wire"]["types"]
+        self.assertEqual({t["name"]: t["openness"] for t in types},
+                         {"State": "open", "Point": "closed"})
+        for decl in ("pub struct New {}", "pub enum New { A }"):
+            self.source.write_text("package seed\n" + decl + "\n")
+            self.assertEqual(self.emit()["summary"]["wire"]["types"][0]["openness"],
+                             "unspecified")
+            err = self.cli("check", self.source.name, strict=True, ok=False)
+            self.assertIn("requires @open or @closed", err)
+
+    def test_invalid_annotations(self):
+        for decl in ("@open @open struct S {}", "@closed @closed enum E { A }",
+                     "@open @closed enum E { A }", "@open(1) struct S {}",
+                     "@closed() struct S {}", "@open fn f() {}", "@closed type T = i64",
+                     "struct S { @open x: i64 }", "enum E { @closed A }",
+                     "@closed const X: i64 = 1", "@open trait T {}",
+                     "@annotation struct open {}", "@annotation struct closed {}",
+                     "@fake.open struct S {}", "@open enum Option { A }",
+                     "@open enum Result { A }", "@open enum Ordering { A }"):
+            with self.subTest(decl=decl):
+                self.source.write_text("package seed\n" + decl + "\n")
+                self.assertIn("E0801", self.cli("check", self.source.name, ok=False))
+
+    def test_derive(self):
+        self.source.write_text("package seed\n@derive(Debug)\n@open\n"
+                               "pub struct Label { pub value: i64 }\n")
+        summary = self.emit()["summary"]
+        self.assertEqual(summary["wire"]["types"][0]["openness"], "open")
+        self.assertEqual(summary["definition_locations"][0]["file"], "seed.kova")
+
+    def test_offline_reexport_and_legacy_rejection(self):
+        header = self.emit()
+        self.source.unlink()
+        metadata = self.work / "seed.bmeta"
+        metadata.write_text(json.dumps(header))
+        relay = self.work / "relay.kova"
+        relay.write_text("package relay\nimport seed as src\npub type Alias = src.Point\n")
+        forwarded = self.emit("relay")
+        self.assertEqual(forwarded["summary"]["reexports"]["Alias"], "seed.Point")
+        relay.unlink()
+        (self.work / "relay.bmeta").write_text(json.dumps(forwarded))
+        (self.work / "main.kova").write_text(
+            "package app\nimport relay\nimport seed\n"
+            "fn take(x: relay.Alias) -> seed.Point { return x }\nfn main() {}\n")
+        self.cli("check", "main.kova")
+        info = json.loads(self.cli("query", "relay.Alias", "--file", "main.kova", "--json"))
+        self.assertEqual(info["openness"], "closed")
+        self.assertEqual(info["canonical_symbol"], "seed.Point")
+        self.assertEqual(info["defining_package_id"], header["summary"]["package_instance"])
+        self.assertEqual(info["definition"]["file"], "seed.kova")
+        self.assertEqual(info["definition"]["line"], 4)
+        for row in header["summary"]["wire"]["types"]:
+            del row["openness"]
+        header["summary"]["required_features"].remove("type_openness_v1")
+        metadata.write_text(json.dumps(header))
+        self.assertIn("rebuild", self.cli("check", "main.kova", ok=False))

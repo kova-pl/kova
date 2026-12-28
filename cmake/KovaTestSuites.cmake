@@ -1312,6 +1312,13 @@ set_tests_properties(kova_kov2077_match_evolution PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2078_openness_cli
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2078_openness.py)
+set_tests_properties(kova_kov2078_openness_cli PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
 add_test(NAME kova_kov2079_kov2080_pattern_matching
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2079_kov2080_pattern_matching.py)
 set_tests_properties(kova_kov2079_kov2080_pattern_matching PROPERTIES
@@ -1709,6 +1716,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
         kova_kov2077_match_evolution
+        kova_kov2078_openness
+        kova_kov2078_openness_cli
         kova_kov2079_kov2080_pattern_matching
         kova_kov2080_pattern_coverage_unit_tests
         kova_kov1791_borrowed_match_drop
