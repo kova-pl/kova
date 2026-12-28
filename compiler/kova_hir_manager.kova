@@ -218,7 +218,7 @@ fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
     if f.is_method {
         if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return empty_manager_evidence() }
         let im = hir.impls.index_get(hir_i64(f.impl_id))
-        if im.is_imported || im.trait_sym != HIR_NONE || im.def_id != f.impl_id ||
+        if im.is_imported || im.def_id != f.impl_id ||
            im.target_type_id != f.owner_type_id { return empty_manager_evidence() }
         let mut member = false
         for i in 0..hir_i64(im.method_len) {
@@ -230,6 +230,12 @@ fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
         owner = hir.pool.sym_text(row.name_sym)
         owner_pkg = hir.pool.sym_text(row.pkg_sym)
         if owner == "" { return empty_manager_evidence() }
+        // Only the built-in destructor may unpack the pin for release.
+        let dma_drop = op == STORAGE_DMA_FIELD && owner == "ArenaDmaBuffer" && name == "drop"
+        if dma_drop {
+            if hir.pool.sym_text(im.trait_sym) != "Drop" ||
+               (hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != HIR_NONE { return empty_manager_evidence() }
+        } else if im.trait_sym != HIR_NONE { return empty_manager_evidence() }
         key = owner + "." + name
     } else if f.impl_id != HIR_NONE || f.owner_type_id != HIR_NONE { return empty_manager_evidence() }
     return ManagerEvidence {
@@ -335,13 +341,14 @@ pub fn check_storage_call(hir: TypedHir, arena: AstArena, caller: DefId, local_u
 
 // Private fields are package-visible. Guard projections and literals too,
 // so a sibling cannot bypass the operation checks by editing a watermark.
-pub fn check_cursor_access(hir: TypedHir, arena: AstArena, caller: DefId, span: AstSpan,
+pub fn check_io_representation(hir: TypedHir, arena: AstArena, caller: DefId, span: AstSpan,
                            td: HirTypeDef, construct: bool, closure: bool) -> void {
     if hir.pool.sym_text(td.pkg_sym) != "std.io" { return }
     let owner = hir.pool.sym_text(td.name_sym)
     let mut op: u32 = 0
     if owner == "WriteBuf" { op = if construct { STORAGE_CURSOR_CONSTRUCT } else { STORAGE_CURSOR_FIELD } }
     if owner == "PinnedRead" { op = if construct { STORAGE_READ_CONSTRUCT } else { STORAGE_READ_FIELD } }
+    if owner == "ArenaDmaBuffer" { op = if construct { STORAGE_DMA_CONSTRUCT } else { STORAGE_DMA_FIELD } }
     if owner == "PinnedBytes" { op = if construct { STORAGE_PREFIX_CONSTRUCT } else { STORAGE_PREFIX_FIELD } }
     if op == 0 { return }
     // A projection is not itself an unsafe call. Only the defining body

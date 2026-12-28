@@ -40,6 +40,13 @@ def main():
         for probe in (
             "impl WriteBuf { fn unrelated(move self) -> usize { "
             "let WriteBuf { data, .. } = move self; return data } }",
+            "impl ArenaDmaBuffer { fn unrelated(mut self) { self.size = 16384 } }",
+            "impl ArenaDmaBuffer { fn unrelated(mut self, p: *const u8) { self.data = p } }",
+            "impl ArenaDmaBuffer { fn unrelated(mut self, p: *mut u8) { self.arena = p } }",
+            "impl ArenaDmaBuffer { fn unrelated(move self) -> usize { "
+            "let ArenaDmaBuffer { size, .. } = move self; return size } }",
+            "impl ArenaDmaBuffer { fn unrelated(a: *mut u8, p: *const u8) -> ArenaDmaBuffer { "
+            "return ArenaDmaBuffer { arena: a, data: p, size: 16384 } } }",
             "impl PinnedRead { fn unrelated(mut self) { self.progress = Ok(16384) } }",
             "impl PinnedBytes { fn unrelated(mut self) { self.count = 16384 } }",
         ):
