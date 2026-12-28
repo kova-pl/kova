@@ -74,6 +74,17 @@ def write_utf8(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+
+def load_ws_index_packages(idx_path: Path) -> dict[str, dict]:
+    text = idx_path.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if '"packages":' in line:
+            rec = json.loads(line.rstrip(","))
+            meta = rec[0] if isinstance(rec, list) else rec
+            return {pkg["package"]: pkg for pkg in meta["packages"]}
+    raise AssertionError(f"packages metadata record not found in {idx_path}")
+
+
 class W24LspPkgResolverRegressionTests(unittest.TestCase):
     def test_finding1_enum_impl_methods_in_document_symbol(self):
         src = (
@@ -124,6 +135,69 @@ class W24LspPkgResolverRegressionTests(unittest.TestCase):
             self.assertEqual(status_sym["kind"], 10)
             children = [(c["name"], c["kind"]) for c in status_sym["children"]]
             self.assertEqual(children, [("Ok", 22), ("Err", 22), ("is_ok", 6)])
+
+        # Cross-file impl block: methods must appear as top-level fn items without leaking param/local.
+        types_src = (
+            "package demo\n\n"
+            "pub struct Counter {\n"
+            "    pub value: i64,\n"
+            "}\n"
+        )
+        methods_src = (
+            "package demo\n\n"
+            "impl Counter {\n"
+            "    pub fn bump(self, delta: i64) -> i64 {\n"
+            "        let next = self.value + delta\n"
+            "        return next\n"
+            "    }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="kova-w24-f1-xfile-") as directory:
+            types_path = Path(directory) / "types.kova"
+            methods_path = Path(directory) / "methods.kova"
+            write_utf8(types_path, types_src)
+            write_utf8(methods_path, methods_src)
+            types_doc = {"uri": types_path.as_uri()}
+            methods_doc = {"uri": methods_path.as_uri()}
+            session = (
+                lsp_frame("initialize", request_id=1, params={})
+                + lsp_frame("initialized", params={})
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **types_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": types_src,
+                        }
+                    },
+                )
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **methods_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": methods_src,
+                        }
+                    },
+                )
+                + lsp_frame(
+                    "textDocument/documentSymbol",
+                    request_id=2,
+                    params={"textDocument": methods_doc},
+                )
+                + lsp_frame("shutdown", request_id=3)
+                + lsp_frame("exit")
+            )
+            messages = run_lsp(session, directory)
+            resp = next(m for m in messages if m.get("id") == 2)
+            symbols = resp["result"]
+            top = [(sym["name"], sym["kind"]) for sym in symbols]
+            self.assertEqual(top, [("bump", 6)])
+            self.assertEqual(symbols[0]["children"], [])
 
     def test_finding2_signature_help_skips_effects_of_annotation(self):
         src = (
@@ -358,6 +432,167 @@ class W24LspPkgResolverRegressionTests(unittest.TestCase):
             self.assertTrue(publishes)
             self.assertEqual(publishes[-1]["diagnostics"], [])
 
+        # Case C: Directly trigger try_load_disk_import's overlay protection branch.
+        # sub/mod_b.kova is open with an unsaved didChange renaming its package from `sub.mod_b`
+        # to `custom_pkg`, so has_active_pkg_or_stem("sub.mod_b.stale_only") returns false and
+        # try_load_disk_import resolves dir/sub/mod_b.kova on disk and must preserve the open overlay.
+        sub_disk = (
+            "package sub.mod_b\n\n"
+            "pub fn stale_only() -> i64 {\n"
+            "    return 1\n"
+            "}\n"
+        )
+        sub_overlay = (
+            "package custom_pkg\n\n"
+            "pub fn overlay_only(a: i64, b: i64) -> i64 {\n"
+            "    return a + b\n"
+            "}\n"
+        )
+        consumer_src = (
+            "package consumer\n\n"
+            "import custom_pkg.overlay_only\n\n"
+            "pub fn run() -> i64 {\n"
+            "    return overlay_only(2, 3)\n"
+            "}\n"
+        )
+        trigger_src = (
+            "package main\n\n"
+            "import sub.mod_b.stale_only\n\n"
+            "pub fn main() -> i64 {\n"
+            "    return stale_only()\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="kova-w24-f3c-") as directory:
+            sub_path = Path(directory) / "sub" / "mod_b.kova"
+            consumer_path = Path(directory) / "consumer.kova"
+            trigger_path = Path(directory) / "main.kova"
+            write_utf8(sub_path, sub_disk)
+            write_utf8(consumer_path, consumer_src)
+            write_utf8(trigger_path, trigger_src)
+            sub_doc = {"uri": sub_path.as_uri()}
+            consumer_doc = {"uri": consumer_path.as_uri()}
+            trigger_doc = {"uri": trigger_path.as_uri()}
+            session = (
+                lsp_frame("initialize", request_id=1, params={})
+                + lsp_frame("initialized", params={})
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **sub_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": sub_disk,
+                        }
+                    },
+                )
+                + lsp_frame(
+                    "textDocument/didChange",
+                    params={
+                        "textDocument": {**sub_doc, "version": 2},
+                        "contentChanges": [{"text": sub_overlay}],
+                    },
+                )
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **trigger_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": trigger_src,
+                        }
+                    },
+                )
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **consumer_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": consumer_src,
+                        }
+                    },
+                )
+                + lsp_frame(
+                    "textDocument/documentSymbol",
+                    request_id=2,
+                    params={"textDocument": sub_doc},
+                )
+                + lsp_frame("shutdown", request_id=3)
+                + lsp_frame("exit")
+            )
+            messages = run_lsp(session, directory)
+            sub_syms = next(m for m in messages if m.get("id") == 2)["result"]
+            self.assertEqual([(sym["name"], sym["kind"]) for sym in sub_syms], [("overlay_only", 12)])
+            consumer_pubs = [
+                m["params"]
+                for m in messages
+                if m.get("method") == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == consumer_doc["uri"]
+            ]
+            self.assertTrue(consumer_pubs)
+            self.assertEqual(consumer_pubs[-1]["diagnostics"], [])
+
+        # Case D: import helper.main (self-file name collision) and import helper.config
+        # (sibling file name collision) must resolve dir/helper.kova instead of main.kova or config.kova.
+        helper_collision_src = (
+            "package helper\n\n"
+            "pub fn main() -> i64 {\n"
+            "    return 40\n"
+            "}\n\n"
+            "pub fn config() -> i64 {\n"
+            "    return 2\n"
+            "}\n"
+        )
+        unrelated_config_src = (
+            "package config\n\n"
+            "pub fn unrelated() -> i64 {\n"
+            "    return 99\n"
+            "}\n"
+        )
+        main_collision_src = (
+            "package main\n\n"
+            "import helper.main\n"
+            "import helper.config\n\n"
+            "pub fn entry() -> i64 {\n"
+            "    return main() + config()\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="kova-w24-f3d-") as directory:
+            write_utf8(Path(directory) / "helper.kova", helper_collision_src)
+            write_utf8(Path(directory) / "config.kova", unrelated_config_src)
+            main_path = Path(directory) / "main.kova"
+            write_utf8(main_path, main_collision_src)
+            main_doc = {"uri": main_path.as_uri()}
+            session = (
+                lsp_frame("initialize", request_id=1, params={})
+                + lsp_frame("initialized", params={})
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **main_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": main_collision_src,
+                        }
+                    },
+                )
+                + lsp_frame("shutdown", request_id=2)
+                + lsp_frame("exit")
+            )
+            messages = run_lsp(session, directory)
+            publishes = [
+                m["params"]
+                for m in messages
+                if m.get("method") == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == main_doc["uri"]
+            ]
+            self.assertTrue(publishes)
+            self.assertEqual(publishes[-1]["diagnostics"], [])
+
     def test_finding4_workspace_dep_edge_qualified_import_and_cold_warm_parity(self):
         with tempfile.TemporaryDirectory(prefix="kova-w24-f4-") as directory:
             ws = Path(directory) / "ws"
@@ -377,23 +612,23 @@ class W24LspPkgResolverRegressionTests(unittest.TestCase):
             app_src = ws / "packages" / "app" / "src" / "lib.kova"
             payments_v1 = (
                 "package acme.payments\n\n"
-                "pub fn fee(x: i64) -> i64 {\n"
-                "    return x + 1\n"
+                "pub struct Rate {\n"
+                "    pub v: i64,   \n"
                 "}\n"
             )
             payments_v2 = (
                 "package acme.payments\n\n"
-                "pub fn fee(x: u64) -> u64 {\n"
-                "    return x + 1\n"
+                "pub struct Rate {\n"
+                "    pub v: String,\n"
                 "}\n"
             )
-            # Equal-length replacement check (i64 -> u64, exact same byte length).
+            # Equal-length replacement check (`i64,   ` -> `String,`, exact same byte length).
             self.assertEqual(len(payments_v1.encode("utf-8")), len(payments_v2.encode("utf-8")))
             app_v1 = (
                 "package acme.app\n\n"
-                "import acme.payments.fee\n\n"
-                "pub fn checkout(n: i64) -> i64 {\n"
-                "    return fee(n)\n"
+                "import acme.payments.Rate\n\n"
+                "pub fn checkout(r: Rate) -> Rate {\n"
+                "    return r\n"
                 "}\n"
             )
             write_utf8(payments_src, payments_v1)
@@ -438,10 +673,11 @@ class W24LspPkgResolverRegressionTests(unittest.TestCase):
             self.assertTrue(pkg_syms)
             self.assertEqual(pkg_syms, full_app_syms)
 
-            # 2. Build warm workspace query index, then apply equal-length change to acme.payments
-            #    and verify incremental warm query output matches fresh uncached cold query byte-for-byte.
+            # 2. Build warm workspace query index, then apply an upstream-only equal-length change
+            #    to acme.payments (without touching acme.app) and verify transitive dirty propagation
+            #    refreshes acme.app.checkout and matches a fresh KOVA_NO_CACHE=1 cold query byte-for-byte.
             warm_init = subprocess.run(
-                [str(COMPILER), "query", "--workspace", "fee", "--json"],
+                [str(COMPILER), "query", "--workspace", "acme.app.checkout", "--json", "--schema=kova.query.v3"],
                 cwd=str(ws),
                 env=env,
                 capture_output=True,
@@ -449,45 +685,108 @@ class W24LspPkgResolverRegressionTests(unittest.TestCase):
                 timeout=180,
             )
             self.assertEqual(warm_init.returncode, 0, warm_init.stderr)
+            self.assertIn('"is_copy":true', warm_init.stdout)
 
-            # Equal-length update in acme.payments and matching signature in acme.app
+            # Verify workspace_query.index recorded the acme.app -> acme.payments dep edge.
+            idx_path = ws / "target" / ".kova" / "workspace_query.index"
+            self.assertTrue(idx_path.is_file(), f"missing {idx_path}")
+            pkg_by_name = load_ws_index_packages(idx_path)
+            self.assertEqual(pkg_by_name["acme.app"]["deps"], "acme.payments")
+
+            # Upstream-only equal-length update: modify ONLY acme.payments without touching acme.app.
+            app_mtime_before = app_src.stat().st_mtime_ns
             write_utf8(payments_src, payments_v2)
-            write_utf8(
-                app_src,
-                "package acme.app\n\n"
-                "import acme.payments.fee\n\n"
-                "pub fn checkout(n: u64) -> u64 {\n"
-                "    return fee(n)\n"
-                "}\n",
-            )
+            self.assertEqual(app_src.stat().st_mtime_ns, app_mtime_before)
 
-            warm_after = subprocess.run(
-                [str(COMPILER), "query", "--workspace", "fee", "--json"],
+            warm_upstream_only_checkout = subprocess.run(
+                [str(COMPILER), "query", "--workspace", "acme.app.checkout", "--json", "--schema=kova.query.v3"],
                 cwd=str(ws),
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=180,
             )
-            self.assertEqual(warm_after.returncode, 0, warm_after.stderr)
+            self.assertEqual(warm_upstream_only_checkout.returncode, 0, warm_upstream_only_checkout.stderr)
+            self.assertIn('"is_copy":false', warm_upstream_only_checkout.stdout)
 
-            # Cold reference build in-place after wiping target/.kova cache (exact same root path)
+            warm_upstream_only_fee = subprocess.run(
+                [str(COMPILER), "query", "--workspace", "acme.payments.Rate", "--json", "--schema=kova.query.v3"],
+                cwd=str(ws),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(warm_upstream_only_fee.returncode, 0, warm_upstream_only_fee.stderr)
+
+            # Cold reference build in-place after wiping target/.kova cache (exact same root path, app_src still untouched).
             target_dir = ws / "target"
             if target_dir.exists():
                 shutil.rmtree(target_dir)
             cold_env = clean_env({"KOVA_NO_CACHE": "1"})
-            cold_ref = subprocess.run(
-                [str(COMPILER), "query", "--workspace", "fee", "--json"],
+            cold_ref_checkout = subprocess.run(
+                [str(COMPILER), "query", "--workspace", "acme.app.checkout", "--json", "--schema=kova.query.v3"],
                 cwd=str(ws),
                 env=cold_env,
                 capture_output=True,
                 text=True,
                 timeout=180,
             )
-            self.assertEqual(cold_ref.returncode, 0, cold_ref.stderr)
+            self.assertEqual(cold_ref_checkout.returncode, 0, cold_ref_checkout.stderr)
+            cold_ref_fee = subprocess.run(
+                [str(COMPILER), "query", "--workspace", "acme.payments.Rate", "--json", "--schema=kova.query.v3"],
+                cwd=str(ws),
+                env=cold_env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(cold_ref_fee.returncode, 0, cold_ref_fee.stderr)
 
-            self.assertEqual(warm_after.stdout, cold_ref.stdout)
-            self.assertIn("u64", warm_after.stdout)
+            self.assertEqual(warm_upstream_only_checkout.stdout, cold_ref_checkout.stdout)
+            self.assertEqual(warm_upstream_only_fee.stdout, cold_ref_fee.stdout)
+
+    def test_finding4_stdlib_and_external_imports_do_not_match_workspace_leaf(self):
+        with tempfile.TemporaryDirectory(prefix="kova-w24-f4-neg-") as directory:
+            ws = Path(directory) / "ws"
+            write_utf8(
+                ws / "mod.kova",
+                'Workspace {\n    members: ["packages/my_std", "packages/app"],\n}\n',
+            )
+            write_utf8(
+                ws / "packages" / "my_std" / "mod.kova",
+                'Mod {\n    name: "acme.std",\n    version: "0.1.0",\n}\n',
+            )
+            write_utf8(
+                ws / "packages" / "app" / "mod.kova",
+                'Mod {\n    name: "acme.app",\n    version: "0.1.0",\n}\n',
+            )
+            write_utf8(
+                ws / "packages" / "my_std" / "src" / "lib.kova",
+                "package acme.std\n\npub fn local_std_helper() -> i64 {\n    return 1\n}\n",
+            )
+            write_utf8(
+                ws / "packages" / "app" / "src" / "lib.kova",
+                "package acme.app\n\n"
+                "import std.fmt.fmt_i64\n\n"
+                "pub fn ok_fn(n: i64) -> String {\n"
+                "    return fmt_i64(n)\n"
+                "}\n",
+            )
+            env = clean_env()
+            res = subprocess.run(
+                [str(COMPILER), "query", "--workspace", "ok_fn", "--json"],
+                cwd=str(ws),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            idx_path = ws / "target" / ".kova" / "workspace_query.index"
+            self.assertTrue(idx_path.is_file(), f"missing {idx_path}")
+            pkg_by_name = load_ws_index_packages(idx_path)
+            self.assertEqual(pkg_by_name["acme.app"]["deps"], "")
 
     def test_finding6_symlinked_source_root_library_and_windows_drive_root(self):
         lib_src = (
