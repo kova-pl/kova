@@ -6233,7 +6233,19 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let recv_root = extract_assign_root_local(hir, recv_id)
             if recv_root != HIR_NONE && bs.slot(recv_root) >= 0 {
                 let recv_ty = hir.locals.index_get(hir_i64(recv_root)).type_id
-                if hir.pool.is_unique(recv_ty) && hir_type_contains_borrowed_slice(hir, recv_ty, 0) {
+                // A container of function values can retain a view through the
+                // captured environment even though its element type has no slice.
+                let receiver = hir.pool.type_row(recv_ty)
+                let mut stores_callbacks = false
+                if receiver.kind == HIR_TY_STRUCT || receiver.kind == HIR_TY_ENUM {
+                    for ti in 0..hir_i64(receiver.extra_len) {
+                        if hir.pool.is_callable(hir.pool.extra_at(receiver.extra_start + hir_u32(ti))) {
+                            stores_callbacks = true
+                            break
+                        }
+                    }
+                }
+                if hir.pool.is_unique(recv_ty) && (stores_callbacks || hir_type_contains_borrowed_slice(hir, recv_ty, 0)) {
                     let prev_owners = DomainVec[LocalId].with_capacity(4)
                     defer prev_owners.destroy()
                     let new_owners = DomainVec[LocalId].with_capacity(4)
@@ -6244,7 +6256,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         let arg_eid = hir.extra_u32.index_get(a_start + bi_arg)
                         if arg_eid != HIR_NONE && hir_i64(arg_eid) < hir.exprs.len() {
                             let ae = hir.exprs.index_get(hir_i64(arg_eid))
-                            let arg_has_slice = hir_type_contains_borrowed_slice(hir, ae.type_id, 0)
+                            let arg_has_slice = hir_type_contains_borrowed_slice(hir, ae.type_id, 0) ||
+                                (stores_callbacks && hir.pool.is_callable(ae.type_id))
                             let mut_compat = !hir_type_contains_mut_slice(hir, ae.type_id) ||
                                 hir_type_contains_mut_slice(hir, recv_ty) ||
                                 hir_type_contains_any_slice_depth(hir, recv_ty, 0)
