@@ -355,7 +355,8 @@ def rewrite_seed_key_adapters(path):
     source = path.read_text(encoding="utf-8")
     source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
     source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
-    path.write_text(source, encoding="utf-8", newline="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
 
 def apply_seed_manifest_default(destination):
@@ -381,7 +382,8 @@ def apply_seed_key_adapters(destination):
     source, count = re.subn(r"(?m)^impl\[[^\n]+\] Eq for PairKey\[[^\n]+\] \{\}\n", "", source)
     if count != 1:
         raise ValueError("expected one conditional Eq implementation for PairKey")
-    keys.write_text(source, encoding="utf-8", newline="\n")
+    with keys.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
     # The seed also predates the scoped callable spelling used by sort.
     maps = destination / "std/collections/map.kova"
@@ -390,7 +392,8 @@ def apply_seed_key_adapters(destination):
                             "@no_suspend fn(i64, i64, i64)", source)
     if count != 2:
         raise ValueError("expected two scoped sort callbacks in std.collections.map")
-    maps.write_text(source, encoding="utf-8", newline="\n")
+    with maps.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
@@ -411,7 +414,8 @@ def rewrite_seed_0_5_0_probe_equality(destination):
         source = path.read_text(encoding="utf-8")
         if source.count(call) != 1:
             raise ValueError(f"expected one probe equality call in {name}")
-        path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(source.replace(call, comparison))
 
 
 def stage_seed_distribution(source, destination):
