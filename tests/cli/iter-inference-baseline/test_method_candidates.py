@@ -1,0 +1,37 @@
+from assoc_support import AssocCase
+
+
+ROWS = """struct Rows { n: i64 }
+trait First { fn iter(self) -> i64 }
+trait Second { fn iter(self) -> i64 }
+impl First for Rows { pub fn iter(self) -> i64 { return self.n } }
+impl Second for Rows { pub fn iter(self) -> i64 { return self.n + 1 } }
+"""
+
+
+class MethodCandidates(AssocCase):
+    def test_conflict_and_inherent_priority(self):
+        inherent = 'impl Rows { pub fn iter(self) -> i64 { return 42 } }\n'
+        for call in ('xs.iter()', 'Rows.iter(xs)'):
+            main = 'fn main() { let xs = Rows { n: 1 }\nassert_eq(' + call + ', 42) }\n'
+            self.assertIn('ambiguous method `iter`', self.check(ROWS + main, 'E0201'))
+            for source in (ROWS + inherent, inherent + ROWS):
+                self.check(source + main)
+                self.invoke('run', self.project / 'main.kova')
+
+    def test_import_collision_and_explicit_aliases(self):
+        for package, value in [('left', 1), ('right', 2)]:
+            (self.project / (package + '.kova')).write_text(
+                f'package {package}\npub fn take() -> i64 {{ return {value} }}\n')
+        for a, b in [('left', 'right'), ('right', 'left')]:
+            out = self.check(f'import {a}.{{take}}\nimport {b}.{{take}}\nfn main() {{ take() }}\n', 'E0201')
+            for message in ('ambiguous import `take`', 'left.take', 'right.take'):
+                self.assertIn(message, out)
+        self.check("""import left.{take as ltake}
+import right.{take as rtake}
+fn main() {
+    assert_eq(ltake(), 1)
+    assert_eq(rtake(), 2)
+}
+""")
+        self.invoke('run', self.project / 'main.kova')
