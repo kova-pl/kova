@@ -2706,37 +2706,32 @@ fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) ->
     bs.loan_link_owner.push(owner_lid)
 }
 
-// Return-source masks describe results only. Until calls also describe
-// writeback dependencies, a borrowed output cannot retain another owner's view.
-fn check_borrowed_output_store(hir: TypedHir, bs: BorrowState, dest: LocalId,
-                               value: ExprId, span: AstSpan) -> void {
-    if !bs.is_borrowed_param(dest) { return }
-    let owners = DomainVec[LocalId].with_capacity(4)
-    defer owners.destroy()
-    collect_expr_loan_owners(hir, bs, value, false, true, owners, 0)
-    for i in 0..owners.len() {
-        let owner = owners.index_get(i)
-        // Trusted std internals (e.g. the JSON member index) already manage
-        // parameter lifetimes. Still reject local and temporary storage.
-        if owner != dest && !(hir_is_trusted_std_pkg(hir.module.pkg_name) &&
-                              local_borrow_can_escape_return(hir, bs, owner)) {
-            hir.diags.error("E0712", span,
-                "cannot store a view from another owner in a borrowed container")
-            return
-        }
-    }
+fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId) -> void {
+    if expr_id == HIR_NONE { return }
+    record_escape_links(hir, bs, holder_lid, expr_id, false, hir.exprs.index_get(hir_i64(expr_id)).span)
 }
 
-fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId) -> void {
+fn record_escape_links(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId,
+                       container_store: bool, span: AstSpan) -> void {
     let esc_owners = DomainVec[LocalId].with_capacity(4)
     defer esc_owners.destroy()
     collect_expr_loan_owners(hir, bs, expr_id, false, true, esc_owners, 0)
     let target = bs.slot(holder_lid)
+    let borrowed_store = container_store && bs.is_borrowed_param(holder_lid)
+    let mut reported = false
     let mut ei: i64 = 0
     while ei < esc_owners.len() {
         let owner = esc_owners.index_get(ei)
         let origin = bs.slot(owner)
-        if target >= 0 && hir.locals.index_get(hir_i64(holder_lid)).is_param &&
+        // Return-source masks describe results, not writeback dependencies.
+        // Report an invalid store once, but retain every owner link.
+        if borrowed_store && owner != holder_lid && !(hir_is_trusted_std_pkg(hir.module.pkg_name) &&
+           local_borrow_can_escape_return(hir, bs, owner)) {
+            if !reported {
+                hir.diags.error("E0712", span, "cannot store a view from another owner in a borrowed container")
+                reported = true
+            }
+        } else if target >= 0 && hir.locals.index_get(hir_i64(holder_lid)).is_param &&
            hir.locals.index_get(hir_i64(holder_lid)).is_mut && owner != holder_lid &&
            !local_borrow_can_escape_return(hir, bs, owner) {
             hir.diags.error("E0712", hir.exprs.index_get(hir_i64(expr_id)).span,
@@ -6544,8 +6539,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                     if !any_new {
                                         collect_local_direct_owners(hir, bs, recv_root, prev_owners)
                                     }
-                                    check_borrowed_output_store(hir, bs, recv_root, arg_eid, e.span)
-                                    bs_record_escape_links_from_expr(hir, bs, recv_root, arg_eid)
+                                    record_escape_links(hir, bs, recv_root, arg_eid, true, e.span)
                                     collect_expr_loan_owners(hir, bs, arg_eid, false, true, new_owners, 0)
                                     any_new = true
                                 }
@@ -7446,11 +7440,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         }
                     }
                     if is_borrow_store {
-                        if (lhs.kind == HIR_EXPR_INDEX || lhs.kind == HIR_EXPR_FIELD) &&
-                           hir_type_contains_borrowed_slice(hir, rhs.type_id, 0) {
-                            check_borrowed_output_store(hir, bs, lhs_root, rhs_e, st.span)
-                        }
-                        bs_record_escape_links_from_expr(hir, bs, lhs_root, rhs_e)
+                        let projected = (lhs.kind == HIR_EXPR_INDEX || lhs.kind == HIR_EXPR_FIELD) &&
+                            hir_type_contains_borrowed_slice(hir, rhs.type_id, 0)
+                        record_escape_links(hir, bs, lhs_root, rhs_e, projected, st.span)
                     }
                     let assign_blk = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(lhs_root),
