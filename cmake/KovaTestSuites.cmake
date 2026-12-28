@@ -1179,6 +1179,13 @@ set_tests_properties(kova_ui_nightly_regressions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2074_imported
+    COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2074.py Imported)
+set_tests_properties(kova_kov2074_imported PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 240)
+
 add_test(NAME kova_kov2068_storage_cli
   COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2068_storage.py "${_keel_public_exe}"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1892,6 +1899,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2025_dev_ci_release_matrix
         kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
+        kova_kov2074_origins
+        kova_kov2074_imported
         kova_kov2068_storage
         kova_kov2068_storage_cli
         kova_kov2069_manager_slots

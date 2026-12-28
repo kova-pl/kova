@@ -1,0 +1,178 @@
+"""Live HIR construction evidence and compiler diagnostics, including failed checks."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+BIN = Path(os.environ["KOVA_BIN"]).resolve()
+DOMAIN = """package app.domain
+pub struct Item {
+    pub z: i64,
+    hidden: i64 = 634192,
+    pub a: i64,
+    pub b: i64 = 17,
+}
+impl Item {
+    pub fn new(n: i64) -> Item { return Item { z: n, a: n } }
+}
+"""
+MAIN = """package app.main
+import domain.{Item}
+fn probe() {
+    let _ = Item { typo: 1 }
+    let _ = Item { z: 2, hidden: 3, a: 1 }
+    let _ = Item { z: 4, ..Item.new(1) }
+}
+"""
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        (self.root / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        self.provider = self.root / "src/domain/lib.kova"
+        self.provider.parent.mkdir(parents=True)
+        self.provider.write_text(DOMAIN)
+        self.source = self.root / "src/main.kova"
+        self.source.write_text(MAIN)
+
+    def invoke(self, *args, status=0, cold=False, hints=True):
+        result = subprocess.run(
+            [BIN, *args], cwd=self.root, text=True, capture_output=True, timeout=120,
+            env=dict(os.environ, KOVA_NO_CACHE="1" if cold else "0",
+                     KEEL_FRONTEND_CACHE="0" if cold else "1", KOVA_SUGGESTIONS="1" if hints else "0"),
+        )
+        self.assertEqual(result.returncode, status, result.stderr + result.stdout)
+        self.assertNotIn("634192", result.stdout + result.stderr)
+        return result.stdout
+
+    def query(self, name, **opts):
+        data = json.loads(self.invoke("query", name, "--file", self.source, "--json", **opts))
+        row, = data["results"]
+        return row
+
+    def check(self, **opts):
+        data = json.loads(self.invoke("check", self.source, "--format=json", status=1, **opts))
+        return [d for t in data["targets"] for d in t["diagnostics"] if d["severity"] == "error"]
+
+
+class Origins(Project):
+    def test_typed_sites_and_text(self):
+        self.source.write_text("""package app.main
+import std.derive.{Default, Codec}
+import std.io.{WriteBuf}
+@derive(Default, Codec)
+struct Record { pub z: i64, pub a: i64 = 8 }
+fn probe(dst: []mut u8) {
+    let base = Record { z: 1 }
+    let _ = Record { a: 4, ..base }
+    let _ = Record.default()
+    let _ = Record.decode_json("{}")
+    let _ = WriteBuf.scratch(dst)
+}
+""")
+        self.invoke("check", self.source)
+        for name, expected in (
+            ("Record", [["direct_literal", "field_default"], ["spread", "direct_literal"],
+                        ["derive_default"] * 2, ["codec"] * 2]),
+            ("WriteBuf", [["manager_constructor"]]),
+        ):
+            sites = self.query(name)["construction"]["sites"]
+            text = self.invoke("query", name, "--file", self.source)
+            self.assertEqual(len(sites), len(expected))
+            for site, origins in zip(sites, expected):
+                actual = [f["construction_origin"] for f in site["fields"]]
+                if name == "WriteBuf":
+                    self.assertTrue(actual)
+                    self.assertEqual(set(actual), set(origins))
+                else:
+                    self.assertEqual(actual, origins)
+                    self.assertEqual([f["location"]["line"] for f in site["fields"]], [5, 5])
+                for value in origins:
+                    self.assertIn(value, text)
+            if name == "Record":
+                self.assertEqual(sites[1]["spread"]["base"], "base")
+                self.assertEqual(sites[1]["spread"]["location"]["line"], 8)
+                self.assertIn("..base", text)
+
+    def test_trust_and_lint_independence(self):
+        src = """package app.main
+import std.derive.{Default}
+@invariant(self.n > 0)
+@derive(Default)
+struct Positive { n: i64 }
+fn raw(x: MaybeUninit[i64]) -> i64 { return x.assume_init() }
+"""
+        self.source.write_text(src)
+        errors = self.check()
+        expected = {"checked_constructor_required", "missing_protection", "restricted_operation"}
+        self.assertEqual({d["reason"] for d in errors}, expected)
+        for d in errors:
+            self.assertIn("definition", d)
+            self.assertNotIn("unsafe", d["hint"])
+            self.assertNotIn("@manager", d["hint"])
+        raw = self.query("raw")["construction_rejections"]
+        self.assertEqual({d["reason"] for d in raw}, expected - {"checked_constructor_required"})
+        self.assertEqual({d["operation"] for d in raw}, {"MaybeUninit.assume_init"})
+        denied, = [d for d in raw if d["code"] == "E0223"]
+        self.assertEqual(denied["definition"]["location"]["line"], 6)
+        self.assertIn("restricted_operation", self.invoke("query", "raw", "--file", self.source))
+        self.assertTrue(self.query("Positive")["construction"]["requires_checked_constructor"])
+        self.source.write_text(src.replace("fn raw", "@allow(W0960, W0961)\nfn raw"))
+        quiet = self.check(hints=False)
+        self.assertFalse(any(d.get("hint") for d in quiet))
+        def core(items):
+            return [(d["code"], d["reason"], d["operation"], d["message"]) for d in items]
+        self.assertEqual(core(errors), core(quiet))
+
+
+class Imported(Project):
+    def test_visibility_and_order(self):
+        row = self.query("Item")
+        self.assertNotIn("hidden", json.dumps(row))
+        first, private, update = row["construction"]["sites"]
+        self.assertEqual(first["missing_fields"], ["z", "a"])
+        self.assertEqual([d["reason"] for d in first["issues"]],
+                         ["unknown_field", "missing_field", "missing_field"])
+        self.assertEqual(first["suggestions"], ["call app.domain.Item.new"])
+        for site in (private, update):
+            self.assertEqual(site["issues"][0]["reason"], "inaccessible_field")
+            self.assertEqual(site["suggestions"], first["suggestions"])
+        self.assertFalse(any(s["suggestions"] for s in self.query("Item", hints=False)["construction"]["sites"]))
+        errors = self.check()
+        self.assertEqual([d["reason"] for d in errors],
+                         ["unknown_field", "missing_field", "missing_field", "inaccessible_field", "inaccessible_field"])
+        self.assertEqual([d["operation"] for d in errors[1:3]], ["z", "a"])
+        self.assertEqual([d["definition"]["line"] for d in errors[1:3]], [3, 5])
+        self.assertNotIn("hidden", self.invoke("query", "Item", "--file", self.source))
+
+    def test_imported_default_invalidation(self):
+        self.source.write_text(MAIN.split("    let _ = Item { z:")[0] + "}\n")
+        def snapshot(cold):
+            site, = self.query("Item", cold=cold)["construction"]["sites"]
+            return site, self.check(cold=cold)
+        def stable():
+            warm = snapshot(False)
+            self.assertEqual(warm, snapshot(False))
+            self.assertEqual(warm, snapshot(True))
+            return warm
+        initial, before = stable()
+        self.provider.write_text(DOMAIN.replace("= 17", "= 19"))
+        changed, after = stable()
+        self.assertNotEqual(initial["fields"][-1]["default_digest"], changed["fields"][-1]["default_digest"])
+        self.assertEqual(before, after)
+        self.provider.write_text(DOMAIN.replace(" = 17", "").replace("a: n }", "a: n, b: n }"))
+        removed, errors = stable()
+        self.assertEqual(removed["missing_fields"], ["z", "a", "b"])
+        self.assertEqual([d["operation"] for d in errors if d["reason"] == "missing_field"], ["z", "a", "b"])
+        self.provider.write_text(DOMAIN)
+        self.assertEqual(stable(), (initial, before))
+
+
+if __name__ == "__main__":
+    unittest.main()
