@@ -130,6 +130,7 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             "safe_i64_abs_bounds",
             "safe_i64_div",
             "safe_i64_rem",
+            "safe_i64_min_rem_neg_one",
             "safe_slice_read",
             "safe_slice_write_and_read",
             "safe_maybe_uninit_write_then_read",
@@ -150,7 +151,6 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             self.skipTest("z3 not installed in environment")
         negative_cases = [
             ("bug_i64_min_div_neg_one", {"a": "-9223372036854775808", "d": "-1"}),
-            ("bug_i64_min_rem_neg_one", {"a": "-9223372036854775808", "d": "-1"}),
             ("bug_i64_max_add_overflow", {}),
             ("bug_i64_min_neg_overflow", {"x": "-9223372036854775808"}),
             ("bug_div_by_zero", {"b": "0"}),

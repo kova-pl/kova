@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B -m unittest discover -s tests/cli/semantic-diff && python3 -B -m unittest -v tests.cli.test_kov2041_numeric && git diff --check
 # Several test fixtures use the native SDK's C++ compiler.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
     return()
@@ -581,6 +582,14 @@ set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
 
+add_test(NAME kova_kov1916_semantic_diff
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+        -s tests/cli/semantic-diff)
+set_tests_properties(kova_kov1916_semantic_diff PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 300)
+
 keel_source_path(_kova_replay_capsule_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/runtime_diag/replay_capsule")
 add_test(NAME kova_replay_capsule
     COMMAND "${_keel_public_exe}" test "${_kova_replay_capsule_test}" --opt=0)
@@ -925,6 +934,11 @@ add_test(NAME kova_kov2010_conditional_borrow_views_conformance
 set_tests_properties(kova_kov2010_conditional_borrow_views_conformance PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+add_test(NAME kova_kov2041_numeric
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests.cli.test_kov2041_numeric)
+set_tests_properties(kova_kov2041_numeric PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
 
 add_test(NAME kova_verify_z3_tests
