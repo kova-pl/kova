@@ -277,6 +277,18 @@ pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
                 self.check(src)
                 self.check(src.replace("right.reset()", "left.reset()"), "E0712")
 
+    def test_merged_capture_diagnostic_chain(self):
+        src = self.source("""    let mut pair = Pair { left: Cursor.new(), right: Cursor.new() }
+    let Some(left) = pair.left.next() else { return 1 }
+    let Some(right) = pair.right.next() else { return 2 }
+    let both = || right.header.payload.len() + left.header.payload.len()
+    let saved = || both()
+    pair.right.reset()
+    return saved()""").replace("fn main()", "struct Pair { left: Cursor, right: Cursor }\nfn main()")
+        self.check(src.replace("    pair.right.reset()", ""))
+        error = self.check(src, "E0712")[0]
+        self.assert_sites(error, [(10, 22), (14, 5), (15, 12)])
+
     def test_indirect_field_mutation(self):
         src = """package main
 import cursor_api.{Cursor}

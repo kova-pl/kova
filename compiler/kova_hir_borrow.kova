@@ -2660,27 +2660,37 @@ fn bs_record_escape_links_from_expr(hir: TypedHir, bs: BorrowState, holder_lid: 
     }
 }
 
-// Only inherit a projection from a holder actually used by this value.
-// Multiple reaching origins conservatively lose field precision. The current
-// definition still controls liveness, including after a container write.
-fn merge_loan_origin(left: i64, right: i64) -> i64 {
-    if left == 0 { return right }
-    if right == 0 || left == right { return left }
-    return -1
+// Keep a diagnostic site even when distinct projections lose field precision.
+// The current holder definition still controls liveness.
+struct LoanOrigin {
+    created: i64 = 0,
+    merged: bool = false,
 }
 
-fn holder_origin(bs: BorrowState, holder: LocalId, owner: LocalId, before: i64) -> i64 {
-    let mut found = 0
+fn merge_loan_origin(left: LoanOrigin, right: LoanOrigin) -> LoanOrigin {
+    if left.created == 0 { return right }
+    if right.created == 0 { return left }
+    return LoanOrigin {
+        created: if left.created < right.created { left.created } else { right.created },
+        merged: left.merged || right.merged || left.created != right.created,
+    }
+}
+
+fn holder_origin(bs: BorrowState, holder: LocalId, owner: LocalId, before: i64) -> LoanOrigin {
+    let mut found = LoanOrigin {}
     for loan in bs.cfg_loans {
         if loan.issued >= before || loan.holder != hir_i64(holder) || loan.owner != hir_i64(owner) { continue }
-        found = merge_loan_origin(found, if loan.origin > 0 { loan.origin } else { loan.issued })
+        found = merge_loan_origin(found, LoanOrigin {
+            created: if loan.origin > 0 { loan.origin } else { loan.issued },
+            merged: loan.merged_origin,
+        })
     }
     return found
 }
 
 fn inherited_origin(hir: TypedHir, bs: BorrowState, eid: ExprId, owner: LocalId,
-                    before: i64, depth: i64) -> i64 {
-    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return 0 }
+                    before: i64, depth: i64) -> LoanOrigin {
+    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return LoanOrigin {} }
     let e = hir.exprs.index_get(hir_i64(eid))
     if e.kind == HIR_EXPR_LOCAL { return holder_origin(bs, e.data0, owner, before) }
     if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CAST ||
@@ -2690,7 +2700,7 @@ fn inherited_origin(hir: TypedHir, bs: BorrowState, eid: ExprId, owner: LocalId,
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH {
         return inherited_origin(hir, bs, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, owner, before, depth + 1)
     }
-    let mut found = 0
+    let mut found = LoanOrigin {}
     if e.kind == HIR_EXPR_CLOSURE && e.data0 != HIR_NONE {
         let ci = hir.closures.index_get(hir_i64(e.data0))
         for i in 0..hir_i64(ci.capture_len) {
@@ -2703,7 +2713,7 @@ fn inherited_origin(hir: TypedHir, bs: BorrowState, eid: ExprId, owner: LocalId,
         }
     } else if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_ENUM_CTOR ||
               e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_CALL {
-        if published_call_mask(hir, e) > 0 { return 0 }
+        if published_call_mask(hir, e) > 0 { return LoanOrigin {} }
         for i in 0..hir_i64(e.data2) {
             let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
             found = merge_loan_origin(found, inherited_origin(hir, bs, arg, owner, before, depth + 1))
@@ -2747,7 +2757,8 @@ fn bs_record_loans_for_holder_list(hir: TypedHir, bs: BorrowState, holder_lid: L
                 holder_origin(bs, holder_lid, anc, def_blk)
             } else { inherited_origin(hir, bs, source, anc, def_blk, 0) }
             bs.cfg_loans.push(HirLoan {
-                origin: if origin > 0 { origin } else { 0 },
+                origin: origin.created,
+                merged_origin: origin.merged,
                 owner: hir_i64(anc),
                 holder: hir_i64(holder_lid),
                 issued: def_blk,
