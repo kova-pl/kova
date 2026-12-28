@@ -132,6 +132,19 @@ fn raw(x: MaybeUninit[i64]) -> i64 { return x.assume_init() }
 
 
 class Imported(Project):
+    def test_cached_provider_field_definition(self):
+        src = "package app.main\nimport domain.{Item}\nfn probe() { let _ = Item { z: 1, a: 2 } }\n"
+        self.source.write_text(src)
+        self.invoke("check", self.source, "--format=json")
+        self.source.write_text(src.replace(", a: 2", ""))
+        warm, = self.check()
+        cold, = self.check(cold=True)
+        self.assertEqual(warm["operation"], "a")
+        self.assertEqual(warm["definition"], cold["definition"])
+        self.assertEqual(Path(warm["definition"]["file"]).name, "lib.kova")
+        self.assertEqual(warm["definition"]["line"], 5)
+        self.assertGreater(warm["definition"]["col"], 0)
+
     def test_visibility_and_order(self):
         row = self.query("Item")
         self.assertNotIn("hidden", json.dumps(row))
