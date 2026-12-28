@@ -593,6 +593,120 @@ class W24LspPkgResolverRegressionTests(unittest.TestCase):
             self.assertTrue(publishes)
             self.assertEqual(publishes[-1]["diagnostics"], [])
 
+        # Case E1: main.kova (package main) imports disk-only subpackage main/helper.kova
+        # via `import main.helper.run`. Active parent package `main` must NOT suppress disk discovery.
+        main_sub_helper_src = (
+            "package main.helper\n\n"
+            "pub fn run() -> i64 {\n"
+            "    return 42\n"
+            "}\n"
+        )
+        main_sub_entry_src = (
+            "package main\n\n"
+            "import main.helper.run\n\n"
+            "pub fn main() -> i64 {\n"
+            "    return run()\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="kova-w24-f3e1-") as directory:
+            write_utf8(Path(directory) / "main" / "helper.kova", main_sub_helper_src)
+            main_path = Path(directory) / "main.kova"
+            write_utf8(main_path, main_sub_entry_src)
+            main_doc = {"uri": main_path.as_uri()}
+            session = (
+                lsp_frame("initialize", request_id=1, params={})
+                + lsp_frame("initialized", params={})
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **main_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": main_sub_entry_src,
+                        }
+                    },
+                )
+                + lsp_frame("shutdown", request_id=2)
+                + lsp_frame("exit")
+            )
+            messages = run_lsp(session, directory)
+            publishes = [
+                m["params"]
+                for m in messages
+                if m.get("method") == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == main_doc["uri"]
+            ]
+            self.assertTrue(publishes)
+            self.assertEqual(publishes[-1]["diagnostics"], [])
+
+        # Case E2: acme.kova (package acme) is already open while main.kova imports
+        # disk-only subpackage acme/payments.kova via `import acme.payments.Rate`.
+        acme_parent_src = (
+            "package acme\n\n"
+            "pub fn version() -> i64 {\n"
+            "    return 1\n"
+            "}\n"
+        )
+        acme_payments_src = (
+            "package acme.payments\n\n"
+            "pub struct Rate {\n"
+            "    pub bps: i64,\n"
+            "}\n"
+        )
+        main_uses_payments_src = (
+            "package main\n\n"
+            "import acme.payments.Rate\n\n"
+            "pub fn make_rate() -> Rate {\n"
+            "    return Rate { bps: 25 }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="kova-w24-f3e2-") as directory:
+            acme_path = Path(directory) / "acme.kova"
+            write_utf8(acme_path, acme_parent_src)
+            write_utf8(Path(directory) / "acme" / "payments.kova", acme_payments_src)
+            main_path = Path(directory) / "main.kova"
+            write_utf8(main_path, main_uses_payments_src)
+            acme_doc = {"uri": acme_path.as_uri()}
+            main_doc = {"uri": main_path.as_uri()}
+            session = (
+                lsp_frame("initialize", request_id=1, params={})
+                + lsp_frame("initialized", params={})
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **acme_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": acme_parent_src,
+                        }
+                    },
+                )
+                + lsp_frame(
+                    "textDocument/didOpen",
+                    params={
+                        "textDocument": {
+                            **main_doc,
+                            "version": 1,
+                            "languageId": "kova",
+                            "text": main_uses_payments_src,
+                        }
+                    },
+                )
+                + lsp_frame("shutdown", request_id=2)
+                + lsp_frame("exit")
+            )
+            messages = run_lsp(session, directory)
+            publishes = [
+                m["params"]
+                for m in messages
+                if m.get("method") == "textDocument/publishDiagnostics"
+                and m["params"]["uri"] == main_doc["uri"]
+            ]
+            self.assertTrue(publishes)
+            self.assertEqual(publishes[-1]["diagnostics"], [])
+
     def test_finding4_workspace_dep_edge_qualified_import_and_cold_warm_parity(self):
         with tempfile.TemporaryDirectory(prefix="kova-w24-f4-") as directory:
             ws = Path(directory) / "ws"
@@ -886,7 +1000,7 @@ class W24LspPkgResolverRegressionTests(unittest.TestCase):
                 + lsp_frame("shutdown", request_id=5)
                 + lsp_frame("exit")
             )
-            messages = run_lsp(session, directory, extra_env={"KOVA_SOURCE_ROOT": str(sym_root)})
+            messages = run_lsp(session, directory, extra_env={"KOVA_INSTALLED_ROOT": str(sym_root), "KOVA_SOURCE_ROOT": str(sym_root)})
             r_std = next(m for m in messages if m.get("id") == 2)["result"]
             r_ext = next(m for m in messages if m.get("id") == 3)["result"]
             r_user = next(m for m in messages if m.get("id") == 4)["result"]

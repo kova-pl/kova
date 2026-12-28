@@ -15,11 +15,18 @@ DEFAULT_BIN = ROOT / "build" / ("kova.exe" if os.name == "nt" else "kova")
 KOVA = Path(os.environ.get("KOVA_BIN", DEFAULT_BIN)).resolve()
 
 
-def fnv1a_64(data: bytes) -> int:
+def kqc_hash_bytes(data: bytes) -> int:
+    """Matches compiler/kova_query_cache.kova:kqc_hash_range (mixes u64 length before bytes)."""
     h = 0xCBF29CE484222325
+    for b in struct.pack("<Q", len(data)):
+        h = ((h ^ b) * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
     for b in data:
         h = ((h ^ b) * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return h
+    return 1 if h == 0 else h
+
+
+def encode_identity_entry(fn_name: bytes, decl_index: int, digest: int) -> bytes:
+    return struct.pack("<I", len(fn_name)) + fn_name + struct.pack("<IQ", decl_index, digest)
 
 
 KOVA_HARNESS = r'''
@@ -31,22 +38,31 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_query_cache.{
     encode_pkg_exports_sidecar,
+    encode_pkg_exports_sidecar_with_identity,
     decode_pkg_exports_sidecar,
-    hydrate_pkg_from_cache,
+    hydrate_db_from_cache,
 }
 import stage1.kova_query_graph.{CguObjectHandle}
-import stage1.kova_query_model.{QueryDb}
+import stage1.kova_query_model.{
+    QueryDb,
+    BodyHashEntry,
+    BodyHashMap,
+    qdb_i64,
+    qdb_fnv_mix_u64,
+}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
-fn fnv1a_prefix(bytes: DomainBytes, count: i64) -> u64 {
+fn kqc_checksum_prefix(bytes: DomainBytes, count: i64) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](count))
     let mut i: i64 = 0
     while i < count {
         let b = bytes.at(i) ?? 0
         h = (h ^ builtin.to[u64](b)).wrapping_mul(0x00000100000001b3)
         i += 1
     }
+    if h == 0 { return 1 }
     return h
 }
 
@@ -70,7 +86,7 @@ fn resign_truncated_payload(src: DomainBytes, keep_payload_bytes: i64) -> Result
         out.push_byte(b) catch { return Err("oom") }
         i += 1
     }
-    let csum = fnv1a_prefix(out, out.len())
+    let csum = kqc_checksum_prefix(out, out.len())
     push_u64_le(out, csum)?
     ok = true
     return Ok(out)
@@ -178,36 +194,67 @@ fn run_checks(cache_dir: String) -> Result[void, String] {
     })
     check_oob_case(exp6, "cache: invalid func bound range", "func_bound_oob")?
 
-    // 7. Truncated .exports identity tail (with recomputed valid FNV-1a checksum) -> Err + zero leak
+    // 7. Truncated .exports identity tail (with valid kqc_hash_range checksum and 1 decoded
+    //    BodyHashEntry already pushed to heap) -> exact EOF Err + zero leak
     let mut exp7 = PkgExports.new("w24.trunc.sidecar")
     defer exp7.destroy()
     exp7.exports_digest = exp7.compute_digest()
     let cgus7 = DomainVec[CguObjectHandle].new()
     defer cgus7.destroy()
-    let valid_sc = encode_pkg_exports_sidecar(exp7, 10, 20, 30, cgus7)?
+    let bodies7 = BodyHashMap.empty()
+    defer bodies7.destroy()
+    bodies7.items.push(BodyHashEntry { fn_name: "first_body_alloc", decl_index: 0, digest: 0x1111222233334444 })
+    bodies7.items.push(BodyHashEntry { fn_name: "second_body_trunc", decl_index: 1, digest: 0x5555666677778888 })
+    let valid_sc = encode_pkg_exports_sidecar_with_identity(exp7, 10, 20, 30, cgus7, 0x9999aaaabbbbcccc, bodies7)?
     defer valid_sc.drop()
+    // Strip 8-byte checksum + 4 bytes of second BodyHashEntry.digest so entry 0 allocates before entry 1 fails EOF.
     let trunc_sc = resign_truncated_payload(valid_sc, valid_sc.len() - 12)?
     defer trunc_sc.drop()
-    match decode_pkg_exports_sidecar(trunc_sc) {
-        Ok(sc) => {
-            sc.destroy()
-            return Err("trunc_sidecar_identity: expected Err, got Ok")
-        },
-        Err(_) => {},
-    }
+    expect_decode_err(trunc_sc, "cache: unexpected eof reading u64", "trunc_sidecar_identity")?
 
-    // 8. Truncated .identity file (written with valid FNV-1a checksum) -> Err inside hydrate_pkg_from_cache + zero leak
-    let id_pkg = "w24.trunc.identity"
+    // 8. Truncated .identity file via hydrate_db_from_cache (plus a valid control .identity):
+    //    - w24.valid.identity verifies hydrate_db_from_cache reads & decodes .identity files.
+    //    - w24.trunc.identity encodes 1 complete BodyHashEntry (allocating bodies.items on heap)
+    //      then truncates entry 1 -> cache_decode_pkg_identity early-returns Err and frees bodies
+    //      under --sanitize=mem without populating db.pkg_decl_indexes.
     let db = QueryDb.new()
     defer db.destroy()
-    let fid = db.register_file(cache_dir + "/id_pkg.kova", "package w24.trunc.identity\n", 1, 0)
-    let fids = DomainVec[u32].with_capacity(1)
-    defer fids.destroy()
-    fids.push(fid)
-    let deps = DomainVec[u32].new()
-    defer deps.destroy()
-    let pid = db.register_package(id_pkg, fids, deps)
-    let _hydrated = hydrate_pkg_from_cache(cache_dir, db, pid)
+
+    let fid_valid = db.register_file(cache_dir + "/valid_id_pkg.kova", "package w24.valid.identity\n", 1, 0)
+    let fids_valid = DomainVec[u32].with_capacity(1)
+    defer fids_valid.destroy()
+    fids_valid.push(fid_valid)
+    let deps_empty = DomainVec[u32].new()
+    defer deps_empty.destroy()
+    let pid_valid = db.register_package("w24.valid.identity", fids_valid, deps_empty)
+
+    let fid_trunc = db.register_file(cache_dir + "/trunc_id_pkg.kova", "package w24.trunc.identity\n", 1, 0)
+    let fids_trunc = DomainVec[u32].with_capacity(1)
+    defer fids_trunc.destroy()
+    fids_trunc.push(fid_trunc)
+    let pid_trunc = db.register_package("w24.trunc.identity", fids_trunc, deps_empty)
+
+    let topo = DomainVec[u32].with_capacity(2)
+    defer topo.destroy()
+    topo.push(pid_valid)
+    topo.push(pid_trunc)
+
+    let hydrated = hydrate_db_from_cache(cache_dir, db, topo)?
+    if hydrated != 0 {
+        return Err("identity_hydrate: expected 0 full pkg hydrations")
+    }
+    if db.pkg_decl_indexes.index_get(qdb_i64(pid_valid)).digest != 0x123456789abcdef0 {
+        return Err("identity_hydrate: valid .identity was not decoded by hydrate_db_from_cache")
+    }
+    if db.pkg_body_hashes.index_get(qdb_i64(pid_valid)).items.len() != 1 {
+        return Err("identity_hydrate: valid .identity body hash count mismatch")
+    }
+    if db.pkg_decl_indexes.index_get(qdb_i64(pid_trunc)).digest != 0 {
+        return Err("identity_hydrate: truncated .identity unexpectedly populated decl digest")
+    }
+    if db.pkg_body_hashes.index_get(qdb_i64(pid_trunc)).items.len() != 0 {
+        return Err("identity_hydrate: truncated .identity unexpectedly populated body hashes")
+    }
 
     return Ok(void)
 }
@@ -234,11 +281,24 @@ class W24ExportsSidecarBoundsTests(unittest.TestCase):
         case_dir = Path(tempfile.mkdtemp(prefix="sidecar-bounds-", dir=self.root))
         id_cache = Path(tempfile.mkdtemp(prefix="id-cache-", dir=case_dir))
 
-        # Write a truncated .identity file with a valid recomputed FNV-1a checksum:
-        # KQEX_MAGIC (0x5845514b), decl_index_digest, body_count=2, truncated str len=99.
-        id_payload = struct.pack("<IQII", 0x5845514B, 0x123456789ABCDEF0, 2, 99)
-        id_blob = id_payload + struct.pack("<Q", fnv1a_64(id_payload))
-        (id_cache / "w24_trunc_identity-0000000000000000.identity").write_bytes(id_blob)
+        # Control: valid .identity file with 1 BodyHashEntry and valid kqc_hash_range checksum.
+        valid_payload = (
+            struct.pack("<IQI", 0x5845514B, 0x123456789ABCDEF0, 1)
+            + encode_identity_entry(b"ok_body_entry", 0, 0x1122334455667788)
+        )
+        valid_blob = valid_payload + struct.pack("<Q", kqc_hash_bytes(valid_payload))
+        (id_cache / "w24_valid_identity-0000000000000000.identity").write_bytes(valid_blob)
+
+        # Truncated .identity file with valid kqc_hash_range checksum:
+        # body_count=2, entry 0 complete (forces heap allocation in bodies.items),
+        # entry 1 truncated with str len=99 (forces early `?` return inside cache_decode_pkg_identity).
+        trunc_payload = (
+            struct.pack("<IQI", 0x5845514B, 0x123456789ABCDEF0, 2)
+            + encode_identity_entry(b"first_entry_alloc", 0, 0xCAFEBABE11223344)
+            + struct.pack("<I", 99)
+        )
+        trunc_blob = trunc_payload + struct.pack("<Q", kqc_hash_bytes(trunc_payload))
+        (id_cache / "w24_trunc_identity-0000000000000000.identity").write_bytes(trunc_blob)
 
         src = case_dir / "main.kova"
         src.write_text(
@@ -271,7 +331,7 @@ class W24ExportsSidecarBoundsTests(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
-            timeout=600,
+            timeout=1200,
         )
         self.assertEqual(
             build.returncode,
