@@ -30,6 +30,23 @@ def snapshot():
 
 
 class ReportTests(unittest.TestCase):
+    def test_diamond_aliases_require_importer_specific_resolution(self):
+        old = snapshot()
+        old["lock"]["packages"][1]["deps"] = {"sh_a": "1.0.0"}
+        old["lock"]["packages"].append({"name": "other", "vers": "1.0.0", "deps": {"sh_b": "1.0.0"}})
+        old["resolutions"] = {"wrapper": {"sh_a": "adapter"}, "other": {"sh_b": "adapter"}}
+        new = copy.deepcopy(old)
+        new["reviews"]["adapter"]["apis"][0]["paths"] = [{"kind": "unsafe", "via": ["adapter.read"]}]
+        self.assertEqual(compare(old, new)["first_introduced"]["package"], "adapter")
+        del new["resolutions"]["wrapper"]
+        result = compare(old, new)
+        self.assertEqual(result["unresolved_edges"]["new"][0]["alias"], "sh_a")
+        self.assertIn("adapter", result["missing_reviews"])
+        self.assertEqual(result["first_introduced"], "unknown")
+        new["resolutions"]["wrapper"] = {"sh_a": "absent"}
+        with self.assertRaisesRegex(ValueError, "invalid resolution"):
+            compare(old, new)
+
     def test_partial_review_does_not_remove_unsafe(self):
         old = snapshot()
         old["reviews"]["adapter"]["apis"][0]["paths"] = [{"kind": "unsafe", "via": ["adapter.read"]}]

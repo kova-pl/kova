@@ -21,13 +21,26 @@ def inventory(snapshot):
         if name in packages or not pin["vers"]:
             raise ValueError(f"ambiguous package identity: {name}")
         packages[name] = pin
+    resolutions = snapshot.get("resolutions", {})
+    edges = {name: set() for name in packages}
+    unresolved = []
+    if resolutions.keys() - packages.keys():
+        raise ValueError("unknown importer")
     for name, pin in packages.items():
-        for dep, version in pin["deps"].items():
-            if packages.get(dep, {}).get("vers") != version:
-                raise ValueError(f"unresolved edge: {name} -> {dep}")
+        aliases = resolutions.get(name, {})
+        if aliases.keys() - pin["deps"].keys():
+            raise ValueError("unknown dependency alias")
+        for alias, version in sorted(pin["deps"].items()):
+            target = aliases.get(alias, alias)
+            if packages.get(target, {}).get("vers") == version:
+                edges[name].add(target)
+            elif alias in aliases:
+                raise ValueError(f"invalid resolution: {name} -> {alias}")
+            else:
+                unresolved.append({"importer": name, "alias": alias, "version": version})
     if snapshot["reviews"].keys() - packages.keys():
         raise ValueError("review without locked package")
-    return packages
+    return packages, edges, sorted(unresolved, key=lambda e: (e["importer"], e["alias"]))
 
 
 def valid_git_pin(url, rev, digest, pin):
@@ -98,9 +111,10 @@ def source(pin, review):
             "update_authorized": flag("update_authorized")}
 
 
-def boundaries(name, packages, review):
+def boundaries(name, packages, review, edges, unresolved):
     """Join reviewed caller prefixes to KOV-1905 paths. Ignore line-number churn."""
     result = {}
+    uncertain = set()
     native = packages.get(name, {}).get("links_native")
     if native:
         result[json.dumps([None, native])] = {
@@ -108,9 +122,15 @@ def boundaries(name, packages, review):
             "call_path": UNKNOWN, "detail": native}
     for api in review.get("apis", []):
         chain = api["package_path"]
-        if not chain or chain[-1] != name or any(
-                b not in packages[a]["deps"] for a, b in zip(chain, chain[1:])):
+        if not chain or chain[-1] != name or any(node not in packages for node in chain):
             raise ValueError(f"invalid dependency path to {name}")
+        for importer, target in zip(chain, chain[1:]):
+            if target not in edges[importer]:
+                if not any(edge["importer"] == importer for edge in unresolved):
+                    raise ValueError(f"invalid dependency path to {name}")
+                uncertain.add(api["api"])
+        if api["api"] in uncertain:
+            continue
         prefix = api["callers"]
         if not prefix or not api["api"].startswith(name + "."):
             raise ValueError(f"invalid caller or defining package: {name}")
@@ -137,7 +157,7 @@ def boundaries(name, packages, review):
                 add("manager", path["via"], {"slot": path["slot"], "type": path["type"]}, path["slot"])
             else:
                 add(path["kind"], path["via"], path.get("premise", path.get("slot", UNKNOWN)))
-    return result
+    return result, uncertain
 
 
 def behavior(name, old, new):
@@ -168,15 +188,16 @@ def target_delta(old, new):
 
 
 def compare(old, new):
-    before, after = inventory(old), inventory(new)
+    before, old_edges, old_unknown = inventory(old)
+    after, new_edges, new_unknown = inventory(new)
     rows, introduced, incomplete = [], [], []
     for name in sorted(before.keys() | after.keys()):
         a, b = before.get(name), after.get(name)
         left, right = (s["reviews"].get(name, {}) for s in (old, new))
-        prev = boundaries(name, before, left)
-        curr = boundaries(name, after, right)
+        prev, old_missing = boundaries(name, before, left, old_edges, old_unknown)
+        curr, new_missing = boundaries(name, after, right, new_edges, new_unknown)
         coverage = [{api["api"] for api in review.get("apis", [])} for review in (left, right)]
-        missing = set()
+        missing = old_missing | new_missing
         if a and b:
             for side, review in enumerate((left, right)):
                 surface = review.get("surface") or {}
@@ -195,7 +216,7 @@ def compare(old, new):
         added = [curr[k] for k in sorted(curr.keys() - prev.keys()) if curr[k].get("api") not in missing]
         removed = [prev[k] for k in sorted(prev.keys() - curr.keys()) if prev[k].get("api") not in missing]
         changed = [{"old": prev[k], "new": curr[k]} for k in sorted(prev.keys() & curr.keys())
-                   if prev[k] != curr[k]]
+                   if prev[k] != curr[k] and prev[k].get("api") not in missing]
         introduced.extend(added)
         delta = {"added": added, "removed": removed, "changed": changed, "unknown": sorted(missing)}
         if absent and not (added or removed or changed):
@@ -218,7 +239,8 @@ def compare(old, new):
     for boundary in introduced:
         by_kind.setdefault(boundary["kind"], boundary)
     return {"schema": "kova.dep-upgrade.v1", "packages": rows,
-            "first_introduced": first if first or not incomplete else UNKNOWN,
+            "unresolved_edges": {"old": old_unknown, "new": new_unknown},
+            "first_introduced": first if first or not (incomplete or old_unknown or new_unknown) else UNKNOWN,
             "first_by_kind": by_kind, "missing_reviews": incomplete}
 
 
