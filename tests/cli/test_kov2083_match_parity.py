@@ -2,7 +2,9 @@
 
 import os
 from pathlib import Path
+import platform
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -11,7 +13,14 @@ from .test_r35_wrapping_builtin import _find_func, _parse_cbpir
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "kov2083"
-NATIVE = (("llvm", 0), ("llvm", 2), ("direct-strict", 0))
+DIRECT_STRICT_SUPPORTED = (
+    sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
+)
+NATIVE = (
+    (("llvm", 0), ("llvm", 2), ("direct-strict", 0))
+    if DIRECT_STRICT_SUPPORTED
+    else (("llvm", 0), ("llvm", 2), ("direct", 0))
+)
 # Keep the Memory64/Table64 module in sync with tests/wasm/test_wasm_cli.mjs.
 WASM64_PROBE = """
 const wasm64Probe = Uint8Array.of(
