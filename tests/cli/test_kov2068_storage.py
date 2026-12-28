@@ -75,7 +75,25 @@ fn raw(mut c: Cursor) -> void { unsafe { c.advance(1) } }""",
     "spare": BYTES + "fn raw(mut b: Bytes) -> void { unsafe { let _ = b.__as_uninit_mut_ptr() } }",
     "cross": "import wrapper.{bad}\nfn call(x: MaybeUninit[i64]) -> i64 { return bad[i64](x) }",
 }
+SCRATCH = BYTES + IO + """fn raw() -> bool {
+    let mut owner = Bytes.with_capacity(8)
+    owner.set_len(8)
+    let mut w = WriteBuf.scratch(owner.as_mut_slice())
+    ACTION
+    return w.put_byte(1)
+}"""
+BORROW = {
+    "scratch_drop": SCRATCH.replace("ACTION", "owner.drop()"),
+    "scratch_realloc": SCRATCH.replace("ACTION", "owner.reserve(128)"),
+    "scratch_mutate": SCRATCH.replace("ACTION", "owner.set_len(0)"),
+    "scratch_escape": BYTES + IO + """fn raw() -> WriteBuf {
+    let mut owner = Bytes.with_capacity(8)
+    owner.set_len(8)
+    return WriteBuf.scratch(owner.as_mut_slice())
+}""",
+}
 ALLOWED = {
+    "scratch_write": SCRATCH.replace("ACTION", "assert(w.put_byte(7))"),
     "no_derive": DERIVE.replace("@derive(Inspect)", ""),
     "checked": BYTES + IO + """fn fill(mut b: Bytes, dst: []mut u8) -> void {
     b.set_len(0)
@@ -119,12 +137,14 @@ def main():
             "package wrapper\npub fn bad[T](x: MaybeUninit[T]) -> T { return unsafe { x.assume_init() } }\n",
             encoding="utf8")
         lint = {"lint_on": LINT, "lint_off": LINT.replace("fn probe", "@allow(W0960, W0961)\nfn probe")}
-        for name, body in {**DENIED, **ALLOWED, **lint}.items():
+        for name, body in {**DENIED, **BORROW, **ALLOWED, **lint}.items():
             path = directory / (name + ".kova")
             path.write_text(f"package probe_{name}\n{body}\nfn main() -> i64 {{ return 0 }}\n", encoding="utf8")
             rc, items = check(compiler, path)
             errors = [d["code"] for d in items if d["severity"] == "error"]
             expected = [] if name in ALLOWED else ["E0223"]
+            if name in BORROW:
+                expected = ["E0712"]
             if name in {"commit", "handle", "spare"}:
                 expected.append("E0925")
             assert (rc, sorted(errors)) == (int(bool(expected)), expected), (name, items)
