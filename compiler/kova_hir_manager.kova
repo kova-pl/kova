@@ -1,0 +1,195 @@
+//! Shared definition checks for HIR checking and specialization.
+package kova_stage1
+
+import runtime_abi
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import stage1.kova_hir_manager_authorization
+
+fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence) -> void {
+    let reason = manager_authorize(operation, evidence)
+    if reason == MANAGER_ALLOWED { return }
+    let mut detail = "unverified manager definition"
+    if reason == MANAGER_OUT_OF_SCOPE { detail = "storage provider outside audited impl scope" }
+    if reason == MANAGER_WRONG_OPERATION { detail = "operation not authorized by this entry" }
+    if reason == MANAGER_ESCAPE { detail = "restricted manager function cannot escape as a value" }
+    if reason == MANAGER_NEEDS_UNSAFE { detail = "restricted storage operation requires local unsafe" }
+    // A template and its specializations can reject the same source call.
+    if reason == MANAGER_NEEDS_UNSAFE {
+        for d in hir.diags.items {
+            if d.code == "E0223" && d.msg == detail && d.span.file_id == span.file_id &&
+               d.span.tok_start == span.tok_start && d.span.tok_end == span.tok_end { return }
+        }
+    }
+    hir.diags.error("E0223", span, detail)
+}
+
+// Run after derive expansion. Revalidate imported impls against their own
+// defining origin, never against the consumer's access to the trait.
+pub fn check_manager_providers(hir: TypedHir, verified_source: bool) -> void {
+    for tr in hir.traits {
+        if hir.manager_candidate(tr.def_id) { register_manager_trait(hir, tr.def_id) }
+    }
+    for im in hir.impls { check_manager_provider(hir, im, verified_source) }
+}
+
+pub fn register_manager_trait(hir: TypedHir, tid: DefId) -> void {
+    let verified = hir.trait_origin(tid) == "std.mem" && hir.attributes.contains("#verified.std.mem")
+    let _ = hir.pool.manager_traits.insert(hir_i64(tid), verified)
+}
+
+pub fn check_manager_provider(hir: TypedHir, im: HirImplDef, verified_source: bool) -> void {
+    let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+    if tid == HIR_NONE || hir_i64(tid) >= hir.traits.len() {
+        if im.trait_sym != HIR_NONE && hir_last_dot_segment(hir.pool.sym_text(im.trait_sym)) == "MemManager" {
+            hir.diags.error("E0223", im.span, "missing manager trait identity")
+        }
+        return
+    }
+    if !hir.manager_candidate(tid) { return }
+    let owner = hir.pool.type_row(im.target_type_id)
+    let tr = hir.traits.index_get(hir_i64(tid))
+    let origin = if im.is_imported { hir.pool.sym_text(im.defining_pkg_sym) } else { hir.module.pkg_name }
+    let verified = if im.is_imported {
+        tr.is_imported && (hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? "") == origin &&
+            hir.attributes.contains("#verified." + origin)
+    } else { verified_source && !tr.is_imported }
+    let evidence = ManagerEvidence {
+        defining_package: origin, verified: verified && hir.impl_matches_trait(im, tid),
+        owner_package: hir.pool.sym_text(owner.pkg_sym), owner: hir.pool.sym_text(owner.name_sym),
+        entry: MANAGER_PROVIDER,
+    }
+    if manager_authorize(MANAGER_PROVIDER, evidence) != MANAGER_ALLOWED {
+        manager_require(hir, im.span, MANAGER_PROVIDER, evidence)
+        return
+    }
+    let key = hir.pool.manager_impl_key(tid, im.target_type_id)
+    if hir.pool.manager_impls.contains(key) {
+        let _ = hir.pool.manager_impls.insert(key, HIR_NONE)
+        hir.diags.error("E0223", im.span, "ambiguous manager provider")
+        return
+    }
+    // Check every vtable slot, including the non-restricted operations.
+    // A valid reset alone cannot attest to the other method definitions.
+    if !manager_dispatch_complete(hir, im, tr, evidence.owner) {
+        hir.diags.error("E0223", im.span, "incomplete or ambiguous manager implementation")
+        return
+    }
+    let _ = hir.pool.manager_impls.insert(key, im.def_id)
+}
+
+fn manager_dispatch_complete(hir: TypedHir, im: HirImplDef, tr: HirTraitDef, owner: String) -> bool {
+    if im.method_len != tr.method_len || tr.method_len != 3 { return false }
+    let mut seen: u32 = 0
+    for i in 0..hir_i64(tr.method_len) {
+        let idx = hir_i64(tr.method_start) + i
+        if idx >= hir.trait_methods.len() { return false }
+        let tm = hir.trait_methods.index_get(idx)
+        if tm.trait_id != tr.def_id || !tm.has_self { return false }
+        let name = hir.pool.sym_text(tm.name_sym)
+        let fid = hir.find_trait_impl_method(tr.def_id, im.target_type_id, name)
+        if fid == HIR_NONE || hir_i64(fid) >= hir.funcs.len() { return false }
+        let f = hir.funcs.index_get(hir_i64(fid))
+        if f.def_id != fid || f.impl_id != im.def_id || f.owner_type_id != im.target_type_id ||
+           !f.is_method || f.is_extern || f.is_imported != im.is_imported ||
+           (f.is_imported && (hir.generic_providers.get(hir_i64(fid)) ?? "") != "std.mem") ||
+           hir.pool.sym_text(f.link_sym) != hir_mangle_fn_link("std.mem", owner + "." + name, false, true, false) {
+            return false
+        }
+        if name == "reset" && manager_definition_entry(hir, fid, owner) == MANAGER_RESET { seen = seen | 1 }
+        if name == "alloc_bytes" { seen = seen | 2 }
+        if name == "used_bytes" { seen = seen | 4 }
+    }
+    return seen == 7
+}
+
+pub fn check_manager_slot(hir: TypedHir, local_unsafe: bool, span: AstSpan, slot: u32) -> void {
+    let tm = hir.trait_methods.index_get(hir_i64(slot))
+    if hir.pool.sym_text(tm.name_sym) != "reset" || !hir.manager_candidate(tm.trait_id) { return }
+    let tr = hir.traits.index_get(hir_i64(tm.trait_id))
+    let origin = hir.trait_origin(tm.trait_id)
+    let in_table = slot >= tr.method_start && slot < tr.method_start + tr.method_len && tm.has_self
+    manager_require(hir, span, MANAGER_RESET, ManagerEvidence {
+        defining_package: origin, verified: hir.attributes.contains("#verified." + origin),
+        owner_package: origin, owner: hir_last_dot_segment(hir.pool.sym_text(tr.name_sym)),
+        entry: if in_table { MANAGER_RESET } else { 0 },
+        local_unsafe: local_unsafe,
+    })
+}
+
+fn manager_definition_entry(hir: TypedHir, fid: DefId, owner: String) -> u32 {
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if f.def_id != fid || f.is_extern || f.is_generic || !f.is_pub { return 0 }
+    let prefix = hir_mangle_fn_link("std.mem", "", false, f.is_method, false)
+    let link = hir.pool.sym_text(f.link_sym)
+    if str_len(link) <= str_len(prefix) || str_slice(link, 0, str_len(prefix)) != prefix { return 0 }
+    let key = str_slice(link, str_len(prefix), str_len(link))
+    if owner == "" {
+        if f.is_method || f.impl_id != HIR_NONE { return 0 }
+        return manager_entry(key, "", false)
+    }
+    if !f.is_method { return 0 }
+    // Exported inherent methods have no impl row. Trait methods must be
+    // bound back to the exact implementation by import hydration.
+    if f.impl_id == HIR_NONE {
+        if !f.is_imported { return 0 }
+        return manager_entry(key, owner, false)
+    }
+    if hir_i64(f.impl_id) >= hir.impls.len() { return 0 }
+    let im = hir.impls.index_get(hir_i64(f.impl_id))
+    if im.def_id != f.impl_id || im.target_type_id != f.owner_type_id ||
+       im.is_imported != f.is_imported || (im.is_imported && hir.pool.sym_text(im.defining_pkg_sym) != "std.mem") { return 0 }
+    let mut member = false
+    for i in 0..hir_i64(im.method_len) {
+        let idx = hir_i64(im.method_start) + i
+        if idx >= hir.extra_u32.len() { return 0 }
+        if hir.extra_u32.index_get(idx) == fid { member = true }
+    }
+    if !member { return 0 }
+    if im.trait_sym == HIR_NONE { return manager_entry(key, owner, false) }
+    let tid = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+    if !hir.manager_candidate(tid) || !hir.impl_matches_trait(im, tid) { return 0 }
+    let tr = hir.traits.index_get(hir_i64(tid))
+    for i in 0..hir_i64(tr.method_len) {
+        let tm = hir.trait_methods.index_get(hir_i64(tr.method_start) + i)
+        if tm.trait_id == tid && tm.has_self && tm.name_sym == f.name_sym && hir.pool.sym_text(tm.name_sym) == "reset" {
+            return manager_entry(key, owner, true)
+        }
+    }
+    return 0
+}
+
+pub fn check_manager_function(hir: TypedHir, local_unsafe: bool, span: AstSpan, fid: DefId, escapes: bool) -> void {
+    let f = hir.funcs.index_get(hir_i64(fid))
+    let name = hir.pool.sym_text(f.name_sym)
+    if name != "reset" && name != "destroy" && name != "free_slot" &&
+       name != "custom_mem_destroy" && name != "custom_mem_alloc" && name != "custom_mem_used" { return }
+    let origin = if f.is_imported { hir.generic_providers.get(hir_i64(fid)) ?? "" } else { hir.module.pkg_name }
+    let mut op: u32 = 0
+    let mut owner = ""
+    let mut pkg = ""
+    if f.owner_type_id != HIR_NONE {
+        let row = hir.pool.type_row(f.owner_type_id)
+        owner = hir.pool.sym_text(row.name_sym)
+        pkg = hir.pool.sym_text(row.pkg_sym)
+        if pkg != "std.mem" && origin != "std.mem" { return }
+        // Other std.mem types (e.g. ScopeArena) have ordinary methods too.
+        if owner == "" { hir.diags.error("E0223", span, "missing storage owner"); return }
+        if name == "reset" && manager_storage_provider(owner) { op = MANAGER_RESET }
+        if name == "free_slot" && owner == "PoolMgr" { op = MANAGER_FREE_SLOT }
+        if name == "destroy" && manager_storage_provider(owner) { op = MANAGER_DESTROY }
+    } else if origin == "std.mem" || origin == "" {
+        // All three adapters dereference or release an opaque raw state.
+        if name == "custom_mem_destroy" { op = MANAGER_BRIDGE_DESTROY }
+        if name == "custom_mem_alloc" { op = MANAGER_BRIDGE_ALLOC }
+        if name == "custom_mem_used" { op = MANAGER_BRIDGE_USED }
+    }
+    if op == 0 { return }
+    manager_require(hir, span, op, ManagerEvidence {
+        defining_package: origin, verified: !f.is_extern && hir.attributes.contains("#verified." + origin),
+        owner_package: pkg, owner: owner, entry: manager_definition_entry(hir, fid, owner), escapes: escapes,
+        local_unsafe: local_unsafe,
+    })
+}
