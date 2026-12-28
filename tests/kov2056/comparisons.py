@@ -52,6 +52,11 @@ def inspect_pir(blob):
 
 def negatives():
     bare = "struct Bare { id: i64 }\n"
+    enum = "enum State { A, B }\n"
+    yield enum + "fn bad(a: State, b: State) -> bool { return a == b }", "PartialEq"
+    custom = enum + "impl PartialEq for State { pub fn eq(self, other: State) -> bool { return true } }\n"
+    for ty in ("Option[State]", "(State, i64)", "[2]State", "Result[i64, State]", "Option[[2]State]"):
+        yield custom + f"fn bad(a: {ty}, b: {ty}) -> bool {{ return a != b }}", "PartialEq"
     for op in ("==", "!=", "<", "<=", ">", ">="):
         trait = "PartialEq" if op in ("==", "!=") else "PartialOrd"
         yield bare + f"fn bad(a: Bare, b: Bare) -> bool {{ return a {op} b }}", trait
@@ -82,6 +87,8 @@ def main(exe, mode):
                 assert result.returncode == 1 and error in log, (src.read_text(), log[:2000])
             else:
                 assert result.returncode == 0, log[:2000]
+            if error == "PartialEq" and "fn bad(a: State," in src.read_text():
+                assert "type declared at " in log, log
             if error == "E0721":
                 assert "candidates at " in log and " and " in log, log
             return result.stdout

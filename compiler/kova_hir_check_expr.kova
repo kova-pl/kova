@@ -1317,16 +1317,33 @@ fn comparison_result(hir: TypedHir, call: ExprId, op: i64, span: AstSpan) -> Exp
     return hir.alloc_expr(HIR_EXPR_MATCH, 0, HIR_TID_BOOL, span, call, hir.push_extra_vec(arms), hir_u32(count + 1), 0)
 }
 
-// Only tag-only enums and built-in values have intrinsic equality. Never
-// let a wrapper expose a record to the backend's structural comparator.
+// Bootstrap packages are checked without the automatic std.cmp dependency.
+// Keep their private tag comparisons inside that boundary. A consumer
+// importing one of these enums still has to prove PartialEq.
+fn comparison_bootstrap_package(pkg: String) -> bool {
+    return pkg == "kova_stage1" || str_starts_with(pkg, "stage1.") ||
+           str_starts_with(pkg, "std.") || str_starts_with(pkg, "rt.")
+}
+
+// A structural comparison is valid only if every leaf has intrinsic
+// semantics. Never infer this from a user enum's layout or Copy status.
 fn intrinsic_equality(hir: TypedHir, ty: TypeId) -> bool {
     let r = hir.pool.type_row(ty)
     if r.kind == HIR_TY_ENUM && hir_i64(r.def_id) < hir.types.len() {
         let td = hir.types.index_get(hir_i64(r.def_id))
+        let pkg = hir.pool.sym_text(td.pkg_sym)
+        let name = hir.pool.sym_text(td.name_sym)
+        // Ordering is the compiler's comparison result tag, TypeKind the
+        // reflection discriminator consumed by comptime conditions.
+        let builtin_tag = ((pkg == "std.cmp" || pkg == "std.derive") && name == "Ordering") ||
+                          (pkg == "std.meta" && name == "TypeKind")
+        if !builtin_tag && !(comparison_bootstrap_package(hir.module.pkg_name) && comparison_bootstrap_package(pkg)) {
+            return false
+        }
         for i in 0..hir_i64(td.variant_len) {
             if hir.variants.index_get(hir_i64(td.variant_start) + i).payload_len != 0 { return false }
         }
-        return true
+        return hir.find_builtin_trait_impl_method("PartialEq", ty, "eq") == HIR_NONE
     }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY { return intrinsic_equality(hir, r.first) }
     if r.kind == HIR_TY_RES { return intrinsic_equality(hir, r.first) && intrinsic_equality(hir, r.second) }
