@@ -1,0 +1,78 @@
+"""Compile each capability violation alone so an unrelated error cannot mask it."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = os.environ.get("KOVA_BIN", str(ROOT / "build/kova"))
+PRELUDE = """
+import std.collections.{HashKey, HashMap, HashSet, IndexMap, Map}
+import std.collections.btree.{BTreeKey, BTreeMap, BTreeSet}
+import std.hash.{XxHash3Builder}
+
+@unique
+struct Resource { id: i64 }
+impl HashKey for Resource {
+    @no_suspend
+    fn hash(self) -> i64 { return self.id }
+    @no_suspend
+    fn equal(self, other: Resource) -> bool { return self.id == other.id }
+}
+impl BTreeKey for Resource {
+    @no_suspend
+    fn compare(self, other: Resource) -> i64 { return self.id - other.id }
+}
+fn require_copy[T: Copy](x: T) -> void {}
+"""
+MAPS = ("HashMap", "IndexMap", "BTreeMap")
+SETS = ("HashSet", "BTreeSet")
+
+
+class MapSetCapabilities(unittest.TestCase):
+    def reject(self, body, diagnostic, detail):
+        with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "case.kova"
+            src.write_text(PRELUDE + "\nfn main() -> void {\n" + body + "\n}\n")
+            result = subprocess.run(
+                [BIN, "check", str(src)], cwd=tmp, timeout=90,
+                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                         KOVA_STD_DIR=str(ROOT / "std"), KOVA_NO_CACHE="1"),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(diagnostic, result.stdout)
+            self.assertIn(detail, result.stdout)
+
+    def test_unique_owners(self):
+        constructors = [f"{m}[i64, i64].new()" for m in MAPS]
+        constructors.extend(f"{s}[i64].new()" for s in SETS)
+        constructors.append("Map[i64, i64, XxHash3Builder].new(XxHash3Builder.new())")
+        for ctor in constructors:
+            self.reject(f"require_copy({ctor})", "E0210", "trait `Copy`")
+
+    def test_non_clone_snapshots(self):
+        for m in MAPS:
+            for call in ("values()", "index_get(1)", "get_or_insert(1, Resource { id: 0 })"):
+                self.reject(f"let mut m = {m}[i64, Resource].new()\nlet _ = m.{call}",
+                            "E0210", "trait `Clone`")
+            self.reject(f"let m = {m}[Resource, i64].new()\nlet _ = m.keys()",
+                        "E0210", "trait `Clone`")
+        for call in ("entries()", "range(0, 2)", "range_inclusive(0, 2)"):
+            self.reject(f"let m = BTreeMap[i64, Resource].new()\nlet _ = m.{call}",
+                        "E0210", "trait `Clone`")
+        for s in SETS:
+            for op in ("union", "intersection", "difference"):
+                self.reject(f"let s = {s}[Resource].new()\nlet _ = s.{op}(s)",
+                            "E0210", "trait `Clone`")
+
+    def test_set_keys_have_no_mutable_lookup(self):
+        for s in SETS:
+            self.reject(f"let mut s = {s}[i64].new()\nlet _ = s.get_mut(0)",
+                        "E0201", "get_mut")
+
+
+if __name__ == "__main__":
+    unittest.main()
