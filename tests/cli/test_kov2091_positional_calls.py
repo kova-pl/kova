@@ -72,6 +72,12 @@ fn main() -> i64 {
 }
 """)
 
+    def test_explicit_copy_is_not_destructive(self):
+        prefix = ("fn update(mut dst: i64, move snapshot: i64) { dst = snapshot }\n"
+                  "fn id(move n: i64) -> i64 { return n }\n")
+        for arg in ("n", "move n", "id(move n)"):
+            self.check(prefix + "fn ok(mut n: i64) { update(mut n, " + arg + ") }")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API
