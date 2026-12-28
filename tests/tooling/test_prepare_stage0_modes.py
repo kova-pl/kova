@@ -25,6 +25,10 @@ class BootstrapSourceModesTest(unittest.TestCase):
         self.assertTrue((staged / "rt/atomic.kova").is_file())
         self.assertTrue((staged / "stage1/kova_s1.kova").is_file())
         self.assertTrue(any((staged / "std/bits").glob("*.kova")))
+        for name in ("std/hash/blake3.kova", "std/hash/crc.kova",
+                     "std/hash/hash.kova", "std/hash/xxh3.kova"):
+            self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
+        self.assertIn("pub fn hash_with", (staged / "std/hash/hash.kova").read_text(encoding="utf-8"))
         keys = (staged / "std/collections/key.kova").read_text(encoding="utf-8")
         map_source = (staged / "std/collections/map.kova").read_text(encoding="utf-8")
         self.assertNotIn("impl[T: StableHashKey] Eq for StableKey[T]", keys)
