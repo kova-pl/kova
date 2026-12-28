@@ -32,15 +32,17 @@ import host_project_build
 import kova_emit_analysis
 import kova_hir_borrow.{hir_run_borrow_pass_for_target, hir_validate_unsafe_policy}
 import kova_hir_check.{hir_run_check_pass_with_templates}
+import kova_hir_check_call.{builtin_layout_of_target}
+import build_dag_json.{build_json_text}
 import kova_hir_check_closures.{FnCheckState}
 import kova_hir_check_expr.{check_expr}
 import kova_hir_model
+import kova_hir_resolve_exports.{hir_internal_module, hir_bound_import}
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
 import kova_hir_derive.{hir_run_derive_pass, hir_wire_shape, hir_wire_declarations}
-import build_dag_json.{build_json_text}
-import kova_hir_pool.{HIR_NONE, HIR_TID_BOOL, HIR_TY_ENUM, HIR_TY_STRUCT, hir_i64, hir_u32}
+import kova_hir_pool.{HIR_TY_FNPTR, HIR_TY_REF, HIR_REF_SCOPED_MUT, HIR_NONE, HIR_TID_BOOL, HIR_TY_ENUM, HIR_TY_STRUCT, hir_i64, hir_u32}
 import kova_syntax_arena.{AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE, AstArena, AstSpan, SyntaxTokenStream, lex_syntax_source}
 import kova_syntax_decl.{syn_parse_block}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
@@ -811,7 +813,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
 
 // ── Package Discovery, DAG Registration & Cycle Detection ─────────────────────
 
-fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, String), String] {
+fn qbuild_register_file_from_disk(db: QueryDb, path: String, target: String) -> Result[(u32, String), String] {
     let path = scan_normalize_path(path)
     if let Some(existing_fid) = db.file_by_path.get(path) {
         let _changed = db.refresh_file_from_disk(existing_fid)?
@@ -820,10 +822,7 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, Str
     let st = query_stat_file(path)
     if !st.exists { return Err("file not found: " + path) }
     let raw = copy_string(unsafe { keel_read_file(path) })
-    let content = if ends_with(path, ".bmeta") { build_json_text(raw, "declarations") } else { raw }
-    if ends_with(path, ".bmeta") && content == "" { return Err("invalid metadata: " + path) }
-    let fid = db.register_file(copy_string(path), content, st.mtime_ns, st.size)
-    return Ok((fid, content))
+    return scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, target)
 }
 
 fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
@@ -995,39 +994,22 @@ fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
     }
 }
 
-fn qbuild_is_trusted_source(path: String, entry_abs: String,
+// Environment roots are search locations. Authorize only a distribution
+// file or a byte-identical copy at its original distribution-relative name.
+fn qbuild_is_trusted_source(path: String, content: String, reference: String,
                             trusted_dirs: DomainVec[String], std_env_dirs: DomainVec[String]) -> bool {
+    if reference == "" || ends_with(path, ".bmeta") { return false }
     let real = unsafe { keel_rt_host_realpath(path) }
-    let candidate = scan_normalize_path(if !str_eq(real, "") { real } else { path })
-    let mut i: i64 = 0
-    while i < trusted_dirs.len() {
-        if qbuild_path_within(trusted_dirs.index_get(i), candidate) { return true }
-        i += 1
-    }
-    if !str_eq(path, entry_abs) {
-        let entry_real = unsafe { keel_rt_host_realpath(entry_abs) }
-        let nentry = scan_normalize_path(if !str_eq(entry_real, "") { entry_real } else { entry_abs })
-        if !str_eq(candidate, nentry) {
-            let mut j: i64 = 0
-            while j < std_env_dirs.len() {
-                if qbuild_path_within(std_env_dirs.index_get(j), candidate) { return true }
-                j += 1
-            }
+    if real == "" { return false }
+    let candidate = scan_normalize_path(real)
+    for dirs in [trusted_dirs, std_env_dirs] {
+        for dir in dirs {
+            if !qbuild_path_within(dir, candidate) { continue }
+            let rel = str_slice(candidate, str_len(scan_path_dirname(dir)) + 1, str_len(candidate))
+            let source = scan_path_join(reference, rel)
+            if candidate == source { return true }
+            if scan_file_exists(source) && unsafe { keel_read_file(source) } == content { return true }
         }
-    }
-    return false
-}
-
-fn qbuild_is_internal_module(imp: String) -> bool {
-    if str_eq(imp, "std.internal") || starts_with(imp, "std.internal.") { return true }
-    if str_eq(imp, "std.sys") || starts_with(imp, "std.sys.") { return true }
-    if str_eq(imp, "std.recipes") || starts_with(imp, "std.recipes.") { return true }
-    if str_eq(imp, "core") || starts_with(imp, "core.") { return true }
-    if starts_with(imp, "std.contracts.") {
-        // RFC-0023 Phase 1 (`@ghost` 16-axiom formal verification kernel):
-        // `std.contracts.axioms` is purely erased ghost specifications used by `kova verify`;
-        // all other `std.contracts.*` submodules remain strictly internal.
-        return !str_eq(imp, "std.contracts.axioms") && !starts_with(imp, "std.contracts.axioms.")
     }
     return false
 }
@@ -1043,30 +1025,13 @@ fn qbuild_import_redirect(imp: String) -> String {
     return ""
 }
 
-fn qbuild_top_package_name(imp: String) -> String {
-    let n = str_len(imp)
-    let mut dots: i64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        if str_at(imp, i) == 46 {
-            dots += 1
-            if dots == 2 { return str_slice(imp, 0, i) }
-        }
-        i += 1
-    }
-    return imp
-}
-
-fn qbuild_find_import_line(content: String, imp: String) -> i64 {
-    let needle = "import " + imp
-    let lines = domain_split(content, "\n")
-    defer lines.drop()
-    let mut i: i64 = 0
-    while i < lines.len() {
-        if contains(lines.index_get(i), needle) { return i + 1 }
-        i += 1
-    }
-    return 1
+fn qbuild_experimental_allowed(path: String, roots: QuerySearchRoots, defining: String) -> bool {
+    let root = scan_find_project_root(path)
+    if root == "" || defining == "" { return false }
+    if root == roots.project_root { return vec_contains_str(roots.allow_experimental, defining) }
+    let manifest = scan_parse_mod_kova(unsafe { keel_read_file(scan_path_join(root, "mod.kova")) }, root)
+    defer manifest.destroy()
+    return vec_contains_str(manifest.allow_experimental, defining)
 }
 
 fn qbuild_is_ws(ch: i64) -> bool {
@@ -1217,14 +1182,15 @@ fn qbuild_file_allows_experimental(content: String) -> bool {
 
 fn qbuild_file_has_package_experimental(path: String) -> bool {
     if !scan_file_exists(path) { return false }
-    let src = unsafe { keel_read_file(path) }
+    let raw = unsafe { keel_read_file(path) }
+    let src = if ends_with(path, ".bmeta") { build_json_text(raw, "declarations") } else { raw }
     let lines = domain_split(src, "\n")
     defer lines.drop()
     let mut saw_exp = false
     let mut i: i64 = 0
     while i < lines.len() {
         let line = lines.index_get(i)
-        if starts_with(line, "@experimental(") { saw_exp = true }
+        if line == "@experimental" || starts_with(line, "@experimental(") { saw_exp = true }
         if starts_with(line, "package ") { return saw_exp }
         i += 1
     }
@@ -1244,27 +1210,13 @@ fn qbuild_push_import_diag(diags: DomainVec[QbuildImportDiag], d: QbuildImportDi
 }
 
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
-                         has_locked_deps: bool, locked_dep_roots: DomainVec[String]) -> Result[QbuildGraphInfo, String] {
+                         has_locked_deps: bool, locked_dep_roots: DomainVec[LockedDependency], target: String) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
     defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
     let roots = scan_discover_search_roots_locked(target_input, compiler_exe, has_locked_deps)
     defer roots.destroy()
-    if has_locked_deps {
-        let mut li: i64 = 0
-        while li < locked_dep_roots.len() {
-            let dep_root = scan_normalize_path(locked_dep_roots.index_get(li))
-            li += 1
-            if str_eq(dep_root, "") { continue }
-            let dep_src = scan_normalize_path(scan_path_join(dep_root, "src"))
-            if scan_dir_exists(dep_src) && !vec_contains_str(roots.source_dirs, dep_src) {
-                roots.source_dirs.push(dep_src)
-            }
-            if !vec_contains_str(roots.source_dirs, dep_root) {
-                roots.source_dirs.push(dep_root)
-            }
-        }
-    }
+    // Locked roots are scoped to importer edges, never global search paths.
     let trusted_dirs = DomainVec[String].with_capacity(8)
     defer trusted_dirs.destroy()
     let std_env_dirs = DomainVec[String].with_capacity(4)
@@ -1307,14 +1259,27 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     discovered.reserve(8); defer qbuild_destroy_discovered(discovered)
     let disc_by_name = DomainMap[String, i64].with_capacity(8); defer disc_by_name.destroy()
 
+    let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
+    let dist = host_executable_distribution(exe)
+    let reference = if dist != "" { dist } else { host_source_ancestor(exe) }
+    let external = DomainMap[String, bool].with_capacity(8)
+    defer external.destroy()
+    let experimental = DomainMap[String, String].with_capacity(8)
+    defer experimental.destroy()
     let mut entry_pkg_name = ""
     let mut q_head: i64 = 0
     while q_head < queue.len() {
         let cur_path = scan_normalize_path(queue.index_get(q_head))
         q_head += 1
-        let (fid, content) = qbuild_register_file_from_disk(db, cur_path)?
+        let (fid, content) = qbuild_register_file_from_disk(db, cur_path, target)?
         let hdr = scan_package_imports_detailed(content)
-        let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { cur_path })
+        let owner = scan_owner(cur_path, locked_dep_roots)
+        let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
+        let declared = if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path }
+        let pname = match owner {
+            Some(dep) => "ki_" + dep.instance + "." + declared,
+            None => scan_local_instance(roots, db.files.index_get(qdb_i64(fid)), declared),
+        }
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
 
@@ -1343,7 +1308,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     let sibs = DomainVec[String].new()
                     sibs.reserve(8)
                     defer sibs.destroy()
-                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    scan_collect_pkg_siblings(cur_path, declared, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
                         let spath = scan_normalize_path(sibs.index_get(si))
@@ -1365,21 +1330,37 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let drec = discovered.index_get(d_idx)
         if !vec_contains_u32(drec.file_ids, fid) { drec.file_ids.push(fid) }
 
-        let cur_is_trusted = qbuild_is_trusted_source(cur_path, entry_abs, trusted_dirs, std_env_dirs)
+        let cur_is_trusted = owner.is_none() && qbuild_is_trusted_source(cur_path, content, reference, trusted_dirs, std_env_dirs)
+        if !cur_is_trusted {
+            let _ = external.insert(pname, true)
+            let mut forbidden_import = false
+            for spec in hdr.imports {
+                if hir_internal_module(spec.path) { forbidden_import = true; break }
+            }
+            if !forbidden_import && (starts_with(declared, "std.") || declared == "std" || starts_with(declared, "core.")) {
+                qbuild_push_import_diag(import_diags, QbuildImportDiag {
+                    code: "E0925", is_error: true, file: cur_path, line: 1, col: 1, package: declared,
+                    message: "unverified source for reserved package `" + declared + "`",
+                })
+            }
+        }
+        if contains(content, "@experimental") && qbuild_file_has_package_experimental(cur_path) {
+            let _ = experimental.insert(pname, declared)
+        }
         let file_allows_exp = if cur_is_trusted { true } else { qbuild_file_allows_experimental(content) }
         let mut ii: i64 = 0
         while ii < hdr.imports.len() {
             let spec = hdr.imports.index_get(ii)
             let imp = copy_string(spec.path)
             ii += 1
-            if !cur_is_trusted && qbuild_is_internal_module(imp) {
-                let imp_line = qbuild_find_import_line(content, imp)
+            if !cur_is_trusted && hir_internal_module(imp) {
+                let imp_line = spec.line
                 qbuild_push_import_diag(import_diags, QbuildImportDiag {
                     code: "E0925",
                     is_error: true,
                     file: cur_path,
                     line: imp_line,
-                    col: 1,
+                    col: spec.col,
                     package: pname,
                     message: "cannot import internal module `" + imp + "`",
                 })
@@ -1391,8 +1372,9 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             resolved_files.reserve(4)
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
-            let same_package = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
-            let resolved = same_package || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let same_package = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
+            let bound = !same_package && (scan_bound_import(roots, locked_dep_roots, importer, imp, include_tests, resolved_files)?)
+            let resolved = same_package || bound || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
@@ -1422,35 +1404,22 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 }
             }
             if !resolved && resolved_files.len() == 0 {
-                let header = scan_path_join(cur_dir, imp + ".bmeta")
-                if scan_file_exists(header) { resolved_files.push(header) }
+                scan_find_header(cur_dir, imp, resolved_files)
             }
             if resolved || resolved_files.len() > 0 {
-                if !cur_is_trusted && !file_allows_exp && starts_with(imp, "std.") && resolved_files.len() > 0 {
-                    let top_pkg = qbuild_top_package_name(imp)
-                    if !vec_contains_str(roots.allow_experimental, top_pkg) &&
-                       !vec_contains_str(roots.allow_experimental, imp) {
-                        let mut is_exp = false
-                        let mut efi: i64 = 0
-                        while efi < resolved_files.len() {
-                            if qbuild_file_has_package_experimental(resolved_files.index_get(efi)) {
-                                is_exp = true
-                                break
-                            }
-                            efi += 1
-                        }
-                        if is_exp {
-                            let imp_line = qbuild_find_import_line(content, imp)
+                if !file_allows_exp && resolved_files.len() > 0 {
+                    for file in resolved_files {
+                        if !qbuild_file_has_package_experimental(file) { continue }
+                        let defining = std_demand.peek_pkg_name(file)
+                        if !qbuild_experimental_allowed(cur_path, roots, defining) {
                             qbuild_push_import_diag(import_diags, QbuildImportDiag {
-                                code: "W0113",
-                                is_error: false,
-                                file: cur_path,
-                                line: imp_line,
-                                col: 1,
-                                package: pname,
-                                message: "importing experimental module `" + imp + "`; opt in via allow_experimental = [\"" + top_pkg + "\"] in mod.kova",
+                                code: "W0113", is_error: false, file: cur_path,
+                                line: spec.line, col: spec.col, package: pname,
+                                message: "importing experimental module `" + defining +
+                                    "`; opt in via allow_experimental = [\"" + defining + "\"] in mod.kova",
                             })
                         }
+                        break
                     }
                 }
                 if same_package && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
@@ -1511,7 +1480,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     }
                 }
             } else if (starts_with(imp, "std.") && !scan_is_compiler_virtual_std_module(imp)) || starts_with(imp, "x.") {
-                let imp_line = qbuild_find_import_line(content, imp)
+                let imp_line = spec.line
                 let redirect = qbuild_import_redirect(imp)
                 let msg = if !str_eq(redirect, "") {
                     "cannot resolve imported module `" + imp + "`. Use '" + redirect + "'"
@@ -1525,7 +1494,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     is_error: true,
                     file: cur_path,
                     line: imp_line,
-                    col: 1,
+                    col: spec.col,
                     package: pname,
                     message: msg,
                 })
@@ -1574,6 +1543,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let my_pid = db.pkg_by_name.get(dp.pkg_name) ?? { 0 }
         let dep_pids = DomainVec[u32].new()
         dep_pids.reserve(dp.imports.len())
+        let mut bindings = ""
         let mut k: i64 = 0
         while k < dp.imports.len() {
             let imp = dp.imports.index_get(k); k += 1
@@ -1582,6 +1552,10 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             if let Some(fpath) = import_file_map.get(imp_key) {
                 if let Some(target_pname) = file_pkg_map.get(fpath) {
                     dep_opt = db.pkg_by_name.get(target_pname)
+                    if starts_with(target_pname, "ki_") {
+                        bindings = bindings + imp + "=" + target_pname + "\n"
+                        bindings = bindings + "#import." + target_pname + "=" + imp + "\n"
+                    }
                 }
             }
             if dep_opt.is_none() {
@@ -1591,11 +1565,27 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) { dep_pids.push(dep_pid) }
             }
         }
+        if external.contains(dp.pkg_name) {
+            let consumer = db.files.index_get(qdb_i64(dp.file_ids.index_get(0))).path
+            for j in 0..order.len() {
+                let provider = discovered.index_get(order.index_get(j)).pkg_name
+                if provider == dp.pkg_name { continue }
+                if let Some(name) = experimental.get(provider) {
+                    if !qbuild_experimental_allowed(consumer, roots, name) {
+                        // Reserved keys are outside the import grammar. The policy
+                        // follows the defining package even through a type alias.
+                        bindings = bindings + "!" + provider + "=" + name + "\n"
+                    }
+                }
+            }
+        } else { bindings = bindings + "#source=verified\n" }
+        scan_bind_files(db, dp.file_ids, dp.pkg_name, bindings)
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(dp.pkg_name, dp.file_ids, dep_pids)
         dep_pids.destroy()
         i += 1
     }
+    scan_validate_headers(db) catch err { user_pkg_ids.destroy(); return Err(err) }
     db.rebuild_reverse_deps()
 
     let topo = qbuild_compute_topo_order(db) catch err_msg { user_pkg_ids.destroy(); return Err(err_msg) }
@@ -3772,8 +3762,8 @@ fn qbuild_wire_input(target: String) -> Result[String, String] {
     return Err("cannot find package " + target)
 }
 
-fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[String]), String] {
-    let loaded = host_load_locked_dependency_roots(root)?
+fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedDependency]), String] {
+    let loaded = host_load_locked_dependency_instances(root)?
     let (has_locked, locked_roots) = loaded
     if has_locked { return Ok((true, locked_roots)) }
     let mut ok = false
@@ -3807,6 +3797,161 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[String]
     }
     ok = true
     return Ok((false, locked_roots))
+}
+
+// Bind the ordinary package ABI to the complete, sorted input closure.
+// Never use db-local file ids, aliases or absolute installation paths.
+fn qbuild_package_abi(db: QueryDb, graph: QbuildGraphInfo, target: String) -> String {
+    let rows = DomainVec[String].new()
+    defer rows.drop()
+    for pid in graph.user_pkg_ids {
+        let rec = db.pkgs.index_get(qdb_i64(pid))
+        for fid in rec.file_ids {
+            let f = db.files.index_get(qdb_i64(fid))
+            let name = if rec.pkg_name == f.path { "main" } else { rec.pkg_name }
+            rows.push(name + "\n" + scan_path_basename(f.path) + "\n" + blake3_hex(f.content + "\n" + f.resolved_imports))
+        }
+    }
+    scan_sort_str_vec(rows)
+    let buf = buf_new()
+    defer { unsafe { keel_buf_free(buf) } }
+    buf_push_str(buf, "kova.package.abi.v1\n" + target + "\n")
+    for row in rows { buf_push_str(buf, row + "\n") }
+    return blake3_hex(buf_as_str(buf))
+}
+
+fn qbuild_public_header(db: QueryDb, pid: i64, hir: TypedHir, wire: String,
+                        abi: String, target: String) -> Result[String, String] {
+    let rec = db.pkgs.index_get(pid)
+    let source = db.files.index_get(qdb_i64(rec.file_ids.index_get(0)))
+    let hdr = scan_package_imports(source.content)
+    defer hdr.destroy()
+    let pkg = if hdr.pkg_name == "" { rec.pkg_name } else { hdr.pkg_name }
+    let mut origin = ""
+    if pkg != rec.pkg_name {
+        if !starts_with(rec.pkg_name, "ki_") || str_len(rec.pkg_name) != 68 + str_len(pkg) {
+            return Err("cannot publish package origin for " + pkg)
+        }
+        origin = str_slice(rec.pkg_name, 3, 67)
+    }
+    let slots = DomainMap[u32, String].with_capacity(8)
+    defer slots.destroy()
+    for td in hir.types {
+        if !td.is_pub || td.is_imported || td.kind != HIR_TY_STRUCT { continue }
+        for i in 0..hir_i64(td.field_len) {
+            let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if field.is_pub || hir_type_is_public(hir, field.type_id, 0) { continue }
+            let (size, align) = builtin_layout_of_target(hir, db.config().target, field.type_id, 0)
+            if size <= 0 || (align != 1 && align != 2 && align != 4 && align != 8 && align != 16) || size % align != 0 {
+                return Err("cannot publish opaque layout for " + hir.pool.sym_text(td.name_sym))
+            }
+            let slot = "[" + i64_text(size / align) + "]u" + i64_text(align * 8)
+            let _ = slots.insert(td.field_start + hir_u32(i), slot)
+        }
+    }
+    let mut decls = hir_wire_declarations(hir, pkg, slots)?
+    let mut prefix = "package " + pkg + "\n"
+    let mut experimental = false
+    for fid in rec.file_ids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if qbuild_file_has_package_experimental(file.path) { experimental = true }
+    }
+    if experimental { prefix = "@experimental(reason: \"published package\")\n" + prefix }
+    let mut dependencies = ""
+    for dep in rec.dep_pkg_ids {
+        let owner = db.pkgs.index_get(qdb_i64(dep))
+        let lookup = "#import." + owner.pkg_name
+        let name = if starts_with(owner.pkg_name, "ki_") {
+            hir_bound_import(source.resolved_imports, lookup)
+        } else { owner.pkg_name }
+        if name == lookup { return Err("missing import spelling for " + owner.pkg_name) }
+        prefix = prefix + "import " + name + "\n"
+        if dependencies != "" { dependencies = dependencies + "," }
+        dependencies = dependencies + "{\"package\":" + bmeta_quote(name) +
+            ",\"key\":" + bmeta_quote(owner.pkg_name) +
+            ",\"instance\":" + bmeta_quote(query_package_identity(db, owner)) + "}"
+    }
+    decls = prefix + str_slice(decls, str_len("package " + pkg + "\n"), str_len(decls))
+    let mut locations = ""
+    let mut aliases = ""
+    for td in hir.types {
+        if td.is_imported || !td.is_pub { continue }
+        let name = hir.pool.sym_text(td.name_sym)
+        if locations != "" { locations = locations + "," }
+        locations = locations + "{\"name\":" + bmeta_quote(name) + ",\"file\":" + bmeta_quote(td.origin_file) +
+            ",\"line\":" + i64_text(hir_i64(td.origin_line)) + ",\"col\":" + i64_text(builtin.to[i64](td.origin_col)) + "}"
+        if hir.attributes.contains("#internal." + rec.pkg_name + "." + name) { return Err("cannot publish internal type " + name) }
+        if td.kind == 255 {
+            let original = hir.pool.canonical_type_key(td.type_id)
+            decls = decls + "pub type " + name + " = " + original + "\n"
+            if aliases != "" { aliases = aliases + "," }
+            aliases = aliases + bmeta_quote(name) + ":" + bmeta_quote(original)
+        }
+    }
+    let mut signatures = ""
+    for f in hir.funcs {
+        if !f.is_pub || f.is_imported || f.is_generic || f.is_method || f.is_extern || f.is_comptime { continue }
+        let name = hir.pool.sym_text(f.name_sym)
+        if name == "main" || f.export_sym != HIR_NONE { continue }
+        if hir.attributes.contains("#internal." + rec.pkg_name + "." + name) { decls = decls + "@internal\n" }
+        let file = scan_path_basename(db.files.index_get(builtin.to[i64](f.span.file_id)).path)
+        if locations != "" { locations = locations + "," }
+        locations = locations + "{\"name\":" + bmeta_quote(name) + ",\"file\":" + bmeta_quote(file) +
+            ",\"line\":" + i64_text(hir_i64(f.span.line)) + ",\"col\":" + i64_text(builtin.to[i64](f.span.col)) + "}"
+        let mut params = ""
+        let mut args = ""
+        let mut effects = ""
+        let mut scoped = ""
+        for i in 0..hir_i64(f.param_len) {
+            let p = hir.params.index_get(hir_i64(f.param_start) + i)
+            let ty = hir.pool.canonical_type_key(p.type_id)
+            let arg = "arg" + i64_text(i)
+            if i > 0 { params = params + ","; args = args + ", " }
+            params = params + bmeta_quote(ty)
+            let mode = if p.is_move { "move " } else if p.is_mut { "mut " } else { "" }
+            args = args + mode + arg + ": " + ty
+            if i < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](i))) != 0 {
+                if effects != "" { effects = effects + ", " }
+                effects = effects + arg
+            }
+            let row = hir.pool.type_row(p.type_id)
+            let mut mask: u64 = 0
+            if row.kind == HIR_TY_FNPTR {
+                for j in 0..hir_i64(row.extra_len) {
+                    let arg_ty = hir.pool.type_row(hir.pool.extra_at(row.extra_start + hir_u32(j)))
+                    if arg_ty.kind == HIR_TY_REF && arg_ty.tag_bits == HIR_REF_SCOPED_MUT {
+                        if j >= 64 { return Err("callback mask exceeds header limit") }
+                        mask = mask | (1 << builtin.bitcast[u64](j))
+                    }
+                }
+            }
+            if scoped != "" { scoped = scoped + "," }
+            scoped = scoped + fmt_u64(mask)
+        }
+        if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 { decls = decls + "@no_suspend\n" }
+        if (f.effect_flags & HIR_EFF_PURE) != 0 { decls = decls + "@pure\n" }
+        if (f.effect_flags & HIR_EFF_NO_IO) != 0 { decls = decls + "@no_io\n" }
+        if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 { decls = decls + "@no_alloc\n" }
+        if (f.effect_flags & HIR_EFF_NO_PANIC) != 0 { decls = decls + "@no_panic\n" }
+        if effects != "" { decls = decls + "@effects_of(" + effects + ")\n" }
+        let ret = hir.pool.canonical_type_key(f.ret_type)
+        decls = decls + "pub extern \"C\" fn " + name + "(" + args + ") -> " + ret + "\n"
+        if signatures != "" { signatures = signatures + "," }
+        signatures = signatures + "{\"name\":" + bmeta_quote(name) + ",\"params\":[" + params +
+            "],\"return\":" + bmeta_quote(ret) + ",\"effects_of_mask\":" + fmt_u64(f.effects_of_param_mask) +
+            ",\"effect_flags\":" + fmt_u64(f.effect_flags) + ",\"scoped_mut_cb_mask\":[" + scoped + "]}"
+    }
+    let summary = "{\"wire\":" + wire + ",\"package\":" + bmeta_quote(pkg) +
+        ",\"local_origin\":" + bmeta_quote(origin) +
+        ",\"package_instance\":" + bmeta_quote(query_package_identity(db, rec)) +
+        ",\"target\":" + bmeta_quote(target) + ",\"abi_digest\":" + bmeta_quote(abi) +
+        ",\"dependencies\":[" + dependencies + "],\"definition_locations\":[" + locations + "],\"reexports\":{" + aliases +
+        "},\"visibility\":\"public\",\"experimental\":" + (if experimental { "true" } else { "false" }) +
+        ",\"required_features\":" + SCAN_HEADER_FEATURES + ",\"fns\":[" + signatures +
+        "],\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(abi) + "}}"
+    let digest = scan_header_digest(decls, summary)?
+    return Ok("{\"schema_version\":1,\"declarations\":" + bmeta_quote(decls) +
+        ",\"summary\":" + summary + ",\"digest\":" + bmeta_quote(digest) + "}")
 }
 
 fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
@@ -4368,7 +4513,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots, qbuild_resolve_direct_triple(target_triple)) catch err_msg { return qbuild_err(err_msg) }
+    let abi_target = qbuild_resolve_direct_triple(target_triple)
+    let mut package_abi = ""
+    if metadata || (emit_obj && !export_only) {
+        package_abi = qbuild_package_abi(db, graph, abi_target)
+        let producer = db.pkgs.index_get(qdb_i64(graph.entry_pkg_id))
+        scan_bind_files(db, producer.file_ids, producer.pkg_name, "#abi=" + package_abi + "\n")
+    }
     if !str_eq(graph.trusted_pure_ffi_csv, "") {
         let mut st_cfg = db.state.index_get(0)
         st_cfg.config.target.trusted_pure_ffi_csv = graph.trusted_pure_ffi_csv
@@ -4730,11 +4882,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let pkg = db.pkgs.index_get(pid).pkg_name
             let wire = qbuild_wire_json(he.hir, pkg)
             if metadata {
-                let decls = hir_wire_declarations(he.hir, pkg)
-                let exp_digest = db.pkg_exports.index_get(pid).meta.value_digest
-                let digest = blake3_hex("kova.bmeta.l3.v1\n" + decls + "\n" + wire + "\n" + fmt_u64(exp_digest))
-                println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{\"wire\":" + wire +
-                    ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) + "}}}")
+                let header = qbuild_public_header(db, pid, he.hir, wire, package_abi, abi_target) catch err { return qbuild_err(err) }
+                println(header)
             } else { println(wire) }
         }
         qbuild_emit_trace("check", "", rep, 0, 0, sess.zero_kir_trace)
@@ -4990,9 +5139,9 @@ pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result
     qdb_cfg.max_memory_bytes = 0
     let db = QueryDb.with_config(qdb_cfg)
     defer db.destroy()
-    let locked_dep_roots = DomainVec[String].new()
+    let locked_dep_roots = DomainVec[LockedDependency].new()
     defer locked_dep_roots.destroy()
-    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots) catch err_msg {
+    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots, "") catch err_msg {
         let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
             bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"

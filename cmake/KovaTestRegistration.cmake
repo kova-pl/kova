@@ -537,6 +537,14 @@ foreach(_fixture IN ITEMS
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
 
+add_test(NAME kova_offline_package_identity_kov2024
+    COMMAND "${Python3_EXECUTABLE}" -B -m pytest -q -p no:cacheprovider
+            tests/cli/test_offline_package_identity_kov2024.py)
+set_tests_properties(kova_offline_package_identity_kov2024 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
 # Resolve rt.obs imports from the source tree in out-of-tree builds.
 set_property(TEST kova_rt_obs_event_ledger APPEND PROPERTY ENVIRONMENT
     "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"

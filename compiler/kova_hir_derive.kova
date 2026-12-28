@@ -7,6 +7,7 @@ package kova_stage1
 
 import runtime_abi
 import kinds
+import stage1.abi_flags.{CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG}
 import kova_syntax_arena
 import kova_syntax_decl
 import kova_hir_pool
@@ -315,6 +316,7 @@ fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     if row.kind == HIR_TY_STRING { return "String" }
     if row.kind == HIR_TY_BYTES { return "Bytes" }
     if row.kind == HIR_TY_VOID { return "void" }
+    if row.kind == HIR_TY_ARRAY { return "[" + hir_fmt_u32(row.second) + "]" + hdrv_type_spelling(hir, row.first) }
     if row.kind == HIR_TY_SLICE { return "[]" + hdrv_type_spelling(hir, row.first) }
     if row.kind == HIR_TY_SLICE_MUT { return "[]mut " + hdrv_type_spelling(hir, row.first) }
     if row.kind == HIR_TY_REF { return (if row.tag_bits == HIR_REF_MUT { "ref mut " } else { "ref " }) + hdrv_type_spelling(hir, row.first) }
@@ -2207,10 +2209,44 @@ fn hdrv_emit_defaults(asts: DomainVec[AstArena], hir: TypedHir, td: HirTypeDef, 
 // named arguments are indexed, so quoted text cannot introduce flags.
 // Publish declaration-only input for the normal syntax and HIR passes. Never
 // serialize function bodies, private members, or sensitive default values.
-pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
+pub fn hir_wire_declarations(hir: TypedHir, pkg: String, slots: DomainMap[u32, String]) -> Result[String, String] {
     let mut text = "package " + pkg + "\n"
     for td in hir.types {
         if td.is_imported || !td.is_pub || (td.kind != HIR_TY_STRUCT && td.kind != HIR_TY_ENUM) { continue }
+        // Use the fixed-point capabilities, including private fields replaced by slots.
+        let unique = (td.sema_flags & HIR_TSEMA_UNIQUE) != 0
+        let copyable = (td.sema_flags & HIR_TSEMA_COPY) != 0
+        let sendable = (td.sema_flags & HIR_TSEMA_SEND) != 0
+        let syncable = (td.sema_flags & HIR_TSEMA_SYNC) != 0
+        if unique == copyable || sendable != syncable ||
+           (sendable && (td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0) {
+            return Err("cannot publish capabilities for " + hir.pool.sym_text(td.name_sym))
+        }
+        if unique { text = text + "@unique\n" }
+        if (td.sema_flags & HIR_TSEMA_SYNC_LOCK_GUARD) != 0 {
+            text = text + "@sync_lock_guard\n"
+        } else if !sendable {
+            text = text + "@thread_bound\n"
+        }
+        // The integer tag width is erased in HIR. Never guess its spelling.
+        if (td.cbpir_flags & CBPIR_TYF_EXPLICIT_TAG) != 0 {
+            return Err("cannot publish explicit tag layout for " + hir.pool.sym_text(td.name_sym))
+        }
+        let mut repr = ""
+        if (td.cbpir_flags & CBPIR_TYF_STRUCT_C) != 0 { repr = ".c" }
+        if (td.cbpir_flags & CBPIR_TYF_PACKED) != 0 {
+            if repr != "" { repr = repr + ", " }
+            repr = repr + ".packed"
+        }
+        if (td.cbpir_flags & CBPIR_TYF_TRANSPARENT) != 0 {
+            if repr != "" { repr = repr + ", " }
+            repr = repr + ".transparent"
+        }
+        if td.align > 0 {
+            if repr != "" { repr = repr + ", " }
+            repr = repr + "align: " + hir_fmt_i64(hir_i64(td.align))
+        }
+        if repr != "" { text = text + "@repr(" + repr + ")\n" }
         let variants = td.kind == HIR_TY_ENUM
         let count = if variants { td.variant_len } else { td.field_len }
         let mut body = ""
@@ -2233,7 +2269,18 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
                 }
             } else {
                 let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-                if !f.is_pub { hidden = true; continue }
+                if (f.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                    return Err("cannot publish ghost field in " + hir.pool.sym_text(td.name_sym))
+                }
+                if f.align > 0 { body = body + "@repr(align: " + hir_fmt_i64(hir_i64(f.align)) + ")\n" }
+                if !f.is_pub {
+                    // Preserve physical field order without publishing private
+                    // names, defaults, or expressions.
+                    hidden = true
+                    let slot = slots.get(td.field_start + hir_u32(i)) ?? hdrv_type_spelling(hir, f.type_id)
+                    body = body + "__slot" + hir_fmt_i64(i) + ": " + slot + ",\n"
+                    continue
+                }
                 name = hir.pool.sym_text(f.name_sym)
                 ty = f.type_id
                 item = "pub " + name + ": " + hdrv_type_spelling(hir, ty)
@@ -2262,7 +2309,7 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
         if hidden { text = text + "@json(unreflected: true)\n" }
         text = text + (if variants { "pub enum " } else { "pub struct " }) + hir.pool.sym_text(td.name_sym) + " {\n" + body + "}\n"
     }
-    return text
+    return Ok(text)
 }
 
 pub fn hir_wire_kind(hir: TypedHir, td: HirTypeDef) -> String {
