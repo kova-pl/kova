@@ -3,7 +3,7 @@
 package stage1.pir.hir_to_cbpir_stmt
 
 import stage1.kova_hir_model.{
-    HirBlock, HirExpr, HirFunc, HirStmt, TypedHir,
+    HirBlock, HirExpr, HirFunc, HirStmt, TypedHir, HIR_INVOKE_EXCLUSIVE,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_REQUIRES, HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_DYN_SYNC,
@@ -27,7 +27,7 @@ import stage1.kova_hir_model.{
     hir_closure_may_escape, hir_scoped_cb_mask, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_ONCE_FN, HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_FN_KIND_ONCE_FN, HIR_FN_KIND_MUT_FN, HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_MAYBE_UNINIT,
     HIR_TY_OPT, HIR_TY_PARAM, HIR_TY_PTR, HIR_TY_PTR_MUT,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
@@ -397,6 +397,39 @@ pub fn h2c_drop_env_ptr(mut ctx: H2cCtx, mut pb: PodBuilder, env: u32,
     return Ok(pb)
 }
 
+// Static loans prevent concurrent use. Check same-environment recursion
+// through erased/unsafe aliases before exposing any capture to the body.
+pub fn h2c_enter_exclusive(mut ctx: H2cCtx, mut pb: PodBuilder, env: u32,
+                           index: u32, span: AstSpan, stmts: DomainVec[u32]) -> Result[(u32, PodBuilder), String] {
+    let sym = ctx.pool.intern_sym("$active")?
+    let field = pb.emit_val(CBPIR_OP_FIELD, 0, ctx.bool_tid, env, index, sym, span)
+    let idle = pb.emit_val(CBPIR_OP_NOT, 0, ctx.bool_tid, field, 0, 0, span)
+    let msg = ctx.pool.intern_const_str("reentrant invocation of exclusive mut closure", ctx.str_tid)?
+    let text = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, msg, 0, 0, span)
+    let start = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(idle)?
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(text)?
+    stmts.push(pb.emit_stmt(CBPIR_OP_ASSERT, 0, ctx.void_tid, start, 4, 0, span))
+    let ptr = h2c_mut_arg_ptr_type(mut ctx, ctx.bool_tid)?
+    let addr = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ptr, field, 1, 0, span)
+    let one = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+    let zero = ctx.pool.intern_const_scalar(0, CBPIR_CONST_BOOL, ctx.bool_tid)?
+    let active = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, one, 0, 0, span)
+    let clear = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, zero, 0, 0, span)
+    stmts.push(pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, addr, active, 0, span))
+    let reset = pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, addr, clear, 0, span)
+    let dbid = pb.reserve_block(CBPIR_BLKF_DEFERRED)
+    let dstart = ctx.pool.push_extra(reset)?
+    pb.patch_block(dbid, CbpirBlock {
+        insts_start: dstart, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_DEFERRED,
+    })
+    pb.has_defer = true
+    stmts.push(pb.emit_stmt(CBPIR_OP_DEFER, 0, ctx.void_tid, dbid, 0, 0, span))
+    return Ok((dbid, pb))
+}
+
 pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
                               force_suspend_abi: bool, env_only: bool) -> Result[(u32, PodBuilder), String] {
     let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
@@ -446,6 +479,10 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
         cap_vals.push(cv)
         k += 1
     }
+    if ci.invoke_mode == HIR_INVOKE_EXCLUSIVE {
+        let idle = ctx.pool.intern_const_scalar(0, CBPIR_CONST_BOOL, ctx.bool_tid)?
+        cap_vals.push(pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, idle, 0, 0, e.span))
+    }
     let estart = h2c_u32(ctx.pool.extra_u32.len())
     k = 0
     while k < cap_vals.len() {
@@ -458,7 +495,7 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
         ctx.pool.fields.index_get(h2c_i64(lifted_decl.params_start)).type_id
     } else { env_cb_ty }
     let mut env_ptr: u32 = CBPIR_NONE
-    if ci.capture_len > 0 && !env_only && h2c_closure_may_escape(ctx, expr_id) {
+    if (ci.capture_len > 0 || ci.invoke_mode == HIR_INVOKE_EXCLUSIVE) && !env_only && h2c_closure_may_escape(ctx, expr_id) {
         let nstart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(env_agg)?
@@ -1685,7 +1722,8 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
     let lval = pb.local_place(lid, lsym, cb_ty, span)
-    if h2c_once_type(ctx.hir, hir_ty) {
+    if h2c_once_type(ctx.hir, hir_ty) || (ctx.hir.pool.is_callable(hir_ty) &&
+        (ctx.hir.pool.type_row(hir_ty).tag_bits & HIR_FN_KIND_MUT_FN) != 0) {
         pb = h2c_drop_environment(mut ctx, pb, lval, drop_insts, span)?
         return h2c_emit_guarded_local_defer(mut ctx, pb, lid, drop_insts, span, stmt_insts, block_cleanups)
     }

@@ -1446,7 +1446,9 @@ pub fn callable_has_linear_env(hir: TypedHir, eid: ExprId) -> bool {
 
 fn closure_owns_linear_capture(hir: TypedHir, cid: u32) -> bool {
     if cid == HIR_NONE || hir_i64(cid) >= hir.closures.len() { return false }
-    let binding = hir.closure_binding(hir.closures.index_get(hir_i64(cid)))
+    let cl = hir.closures.index_get(hir_i64(cid))
+    if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE { return true }
+    let binding = hir.closure_binding(cl)
     for i in 0..hir_i64(binding.bound_fields.capture_len) {
         let c = hir.captures.index_get(hir_i64(binding.bound_fields.capture_start) + i)
         if capture_blocks_copy(c) { return true }
@@ -2172,6 +2174,7 @@ pub fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId,
     if depth > 12 || tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if need_sync && (r.tag_bits & HIR_FN_KIND_MUT_FN) != 0 { return false }
         if need_sync { return (r.tag_bits & (HIR_FN_KIND_SYNC | HIR_FN_KIND_EXTERN_C)) != 0 }
         return (r.tag_bits & (HIR_FN_KIND_SEND | HIR_FN_KIND_EXTERN_C)) != 0
     }
@@ -2478,8 +2481,6 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     let mut env_copy = true
     let mut is_send = cap_mode != HIR_CAP_BORROW_MUT
     let mut is_sync = cap_mode != HIR_CAP_BORROW_MUT
-    let mut cb_send = is_send
-    let mut cb_sync = is_sync
     let mut captures_scoped = false
     let mut ci: i64 = 0
     while ci < frame.captures.len() {
@@ -2498,8 +2499,14 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         cs.index_set(ci, c)
         if capture_blocks_copy(c) { env_copy = false }
         if c.by_move && c.is_unique { has_owned_unique = true }
-        if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0) { is_send = false; cb_send = false }
-        if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0) { is_sync = false; cb_sync = false }
+        // Moving an owned slot requires Send. Crossing with a shared
+        // address also requires Sync on the referent.
+        let field_sync = hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0)
+        if !field_sync { is_sync = false }
+        if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0) ||
+           (!c.by_move && !field_sync) {
+            is_send = false
+        }
         if hir_type_contains_scoped_fn(hir, c.type_id, 0) { captures_scoped = true }
         if st1.closure_level > 0 && c.local_id != HIR_NONE && hir_i64(c.local_id) < hir.locals.len() {
             if !c.by_move && is_linear && hir.locals.index_get(hir_i64(c.local_id)).is_param {
@@ -2520,12 +2527,11 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     } else {
         HIR_INVOKE_SHARED
     }
-    // Exclusive `mut fn` requires unique/non-aliased invocation -> ThreadBound (!Send, !Sync)
+    // Exclusive invocation forbids sharing. Only an owned environment
+    // (or an empty one) can transfer its exclusive access.
     if invoke_mode == HIR_INVOKE_EXCLUSIVE {
-        is_send = false
         is_sync = false
-        cb_send = false
-        cb_sync = false
+        if !frame.is_move && frame.captures.len() > 0 { is_send = false }
     }
     let suspend_mode: u8 = if frame.may_suspend { HIR_SUSP_MAY } else { HIR_SUSP_NEVER }
     let xfer_mode: u8 = if is_send { HIR_XFER_SEND } else { HIR_XFER_THREAD_BOUND }
@@ -2540,8 +2546,8 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     // Whole-call-graph 5D effect lattice (`kova_hir_effects.kova`) enforces direct & transitive
     // `@no_io` (E0238) and `@no_panic` (E0239) on closures with full call-chain diagnostics.
     fn_kind = fn_kind | HIR_FN_KIND_NO_IO | HIR_FN_KIND_NO_PANIC
-    if cb_send { fn_kind = fn_kind | HIR_FN_KIND_SEND }
-    if cb_sync { fn_kind = fn_kind | HIR_FN_KIND_SYNC }
+    if is_send { fn_kind = fn_kind | HIR_FN_KIND_SEND }
+    if is_sync { fn_kind = fn_kind | HIR_FN_KIND_SYNC }
     if captures_scoped { fn_kind = fn_kind | HIR_FN_KIND_SCOPED }
 
     // Synthesize environment struct `$closure_env_N` in HirInternPool & hir.types
@@ -2588,7 +2594,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         type_param_start: 0,
         type_param_len: 0,
         field_start: env_f_start,
-        field_len: hir_u32(hir.fields.len()) - env_f_start,
+        field_len: 1 + hir_finish_env_fields(hir, invoke_mode, cap_len, node.span),
         variant_start: 0,
         variant_len: 0,
         span: node.span,

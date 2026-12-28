@@ -35,7 +35,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_drop_permit_env, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_enter_exclusive, h2c_drop_permit_env, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -782,7 +782,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
         pb.hir_fn_id = cl.lifted_fn_id
         pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if cl.may_suspend { pb.may_suspend = true; pb.has_coro = true }
-        if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE || cl.invoke_mode == HIR_INVOKE_ONCE || !cl.is_send {
+        if !cl.is_send {
             pb.pinned = true
         }
         let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
@@ -793,7 +793,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
         // and binds all closure params automatically by name_sym.
         let fdecl = ctx.pool.funcs.index_get(h2c_i64(cb_fn_id))
         let mut env_param_val = CBPIR_NONE
-        if cl.capture_len > 0 && fdecl.params_len > 0 {
+        if (cl.capture_len > 0 || cl.invoke_mode == HIR_INVOKE_EXCLUSIVE) && fdecl.params_len > 0 {
             let pf0 = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start))
             env_param_val = pb.emit_val(CBPIR_OP_VAR, 0, pf0.type_id, pf0.name_sym, 0, 0, cl.span)
         }
@@ -816,6 +816,10 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             let zero = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)?
             let z = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zero, 0, 0, cl.span)
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, header, z, 0, cl.span))
+        } else if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE && env_param_val != CBPIR_NONE {
+            let guard = h2c_enter_exclusive(mut ctx, pb, env_param_val, cl.capture_len + 1, cl.span, stmt_insts)?
+            pb = guard.1
+            cleanups.push(guard.0)
         }
 
         // Borrowed slots contain source addresses. Repeatable owned captures
