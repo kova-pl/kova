@@ -49,6 +49,20 @@ class CallAccess(unittest.TestCase):
                 self.check(view + "fn bad(s: []mut P) { take(s[0], s) }", "E0944")
                 self.check(view + "fn ok(s: []mut P) { take(s[0], s[1..2]) }")
 
+    def test_reservation_order(self):
+        prefix = ("fn change(mut x: i64) -> i64 { x = 99; return x }\n"
+                  "fn outer(mut dst: i64, n: i64) {}\n"
+                  "fn reverse(n: i64, mut dst: i64) {}\n")
+        self.check(prefix + "fn bad(mut x: i64) { outer(mut x, change(mut x)) }", "E0944")
+        self.check(prefix + "fn ok(mut x: i64) { outer(mut x, x); reverse(x, mut x) }")
+        self.check(prefix + "fn ok(mut x: i64) { reverse(change(mut x), mut x) }")
+        self.check("fn consume(move x: String) -> i64 { return 0 }\n"
+                   "fn outer(mut dst: String, n: i64) {}\n"
+                   "fn bad(move mut x: String) { outer(mut x, consume(move x)) }", "E0944")
+        self.check("import std.collections.{Vec}\n"
+                   "fn outer(mut dst: Vec[i64], n: i64) {}\n"
+                   "fn bad(mut v: Vec[i64]) { outer(mut v, { v.push(1); v.len() }) }", "E0944")
+
     def test_view_and_capture_outlive_evaluation(self):
         self.check("struct View { xs: []i64 }\n"
                    "fn take(mut dst: View, src: View) {}\n"
