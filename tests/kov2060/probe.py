@@ -67,7 +67,9 @@ def collect(binary, seed, timeout=120):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / 'laws.kova'
         path.write_text(source)
-        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / 'std'))
+        env = os.environ.copy()
+        env.setdefault('KOVA_SOURCE_ROOT', str(ROOT))
+        env.setdefault('KOVA_STD_DIR', str(ROOT / 'std'))
         result = subprocess.run([binary, 'run', '--opt=0', path], cwd=ROOT, env=env,
                                 stdout=subprocess.PIPE, text=True, timeout=timeout, check=True)
     tables = {k: {} for k in CASES}

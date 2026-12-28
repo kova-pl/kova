@@ -45,6 +45,14 @@ class LawTests(unittest.TestCase):
         self.assertEqual({json.loads(line)['evidence'] for line in output.getvalue().splitlines()},
                          {'timeout', 'unsupported'})
 
+    def test_replay_overrides(self):
+        overrides = {'KOVA_RT_LIB': '/a b/rt.a', 'KOVA_BACKEND_RSP': "/a'b/backend.rsp",
+                     'KOVA_SOURCE_ROOT': '/source', 'KOVA_STD_DIR': '/std'}
+        with patch.dict(os.environ, overrides, clear=True):
+            args = shlex.split(laws.replay_command('kova', 1, 'Near', 'PartialEq.symmetry', (0, 1)))
+        self.assertEqual(args[0], 'env')
+        self.assertCountEqual(args[1:5], [f'{k}={v}' for k, v in overrides.items()])
+
     def test_replay(self):
         command = [sys.executable, '-B', HERE / 'laws.py', os.environ['KOVA_BIN']]
         output = subprocess.check_output(command, text=True)
@@ -59,12 +67,18 @@ class LawTests(unittest.TestCase):
         self.assertEqual(len(failures), 6)
         self.assertEqual(evidence['PartialCycle', 'Ord.transitivity'], 'unsupported')
         self.assertEqual(evidence['PartialCycle', 'PartialOrd.transitivity'], 'counterexample_found')
+        standalone = os.environ.copy()
+        for key in laws.REPLAY_ENV:
+            standalone.pop(key, None)
         for row in failures:
             with self.subTest(case=row['case'], law=row['law']):
                 if row['case'] == 'PartialCycle':
                     self.assertEqual(row['witness'], [0, 1, 2])
                 self.assertNotEqual(row['initial'], row['witness'])
-                result = json.loads(subprocess.check_output(shlex.split(row['replay']), text=True))
+                args = shlex.split(row['replay'])
+                if 'KOVA_RT_LIB' in os.environ:
+                    self.assertIn('KOVA_RT_LIB=' + os.environ['KOVA_RT_LIB'], args)
+                result = json.loads(subprocess.check_output(args, env=standalone, text=True))
                 self.assertEqual(result['checked'], 1)
                 for key in ('case', 'law', 'seed', 'domain', 'witness', 'evidence'):
                     self.assertEqual(result[key], row[key])

@@ -2,6 +2,7 @@
 import argparse
 import itertools
 import json
+import os
 from pathlib import Path
 import random
 import shlex
@@ -9,6 +10,15 @@ import subprocess
 import sys
 
 from probe import CASES, HERE, collect
+
+
+REPLAY_ENV = ('KOVA_RT_LIB', 'KOVA_SOURCE_ROOT', 'KOVA_STD_DIR', 'KOVA_BACKEND_RSP')
+
+
+def replay_command(binary, seed, name, law, indices):
+    overrides = [f'{key}={os.environ[key]}' for key in REPLAY_ENV if key in os.environ]
+    return shlex.join(['env', *overrides, sys.executable, '-B', str(HERE / 'laws.py'),
+                       str(binary), '--seed', str(seed), '--replay', name, law, *map(str, indices)])
 
 
 def reversal(ab, ba):
@@ -82,11 +92,10 @@ def check(name, law, table, seed, binary, replay=None):
         # Search every smaller rank, including simultaneous changes to multiple
         # arguments. The first failure is globally minimal in this finite domain.
         minimal = next(filter(fails, sorted(samples)))
-        command = [sys.executable, '-B', str(HERE / 'laws.py'), str(binary),
-                   '--seed', str(seed), '--replay', name, law, *map(str, minimal)]
         return dict(report, evidence='counterexample_found', checked=count,
                     initial=[domain[i] for i in initial],
-                    witness=[domain[i] for i in minimal], replay=shlex.join(command))
+                    witness=[domain[i] for i in minimal],
+                    replay=replay_command(binary, seed, name, law, minimal))
     return dict(report, evidence='sampled_pass', checked=len(samples))
 
 
