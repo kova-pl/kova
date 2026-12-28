@@ -1469,6 +1469,12 @@ fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if !hir_type_may_hold_borrow(hir, e.type_id, 0) { return }
+    // NEW.data1 records placement at allocation, before a nested with pops.
+    if e.kind == HIR_EXPR_NEW && e.data1 != HIR_NONE {
+        let owner = extract_assign_root_local(hir, e.data1)
+        if owner != HIR_NONE { push_unique_local_b(out, owner) }
+        return
+    }
     if expr_is_slice_borrow_loan(hir, e) {
         collect_expr_borrow_roots(hir, bs, expr_id, out, true, follow_wrapper_calls, depth + 1)
         return
@@ -4685,7 +4691,18 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             }
         }
         check_call_exclusive_loans(hir, bs, e, a_start, a_len)
-        let mut_self = call_receiver_is_mut_self(hir, e)
+        // Handle-based providers can reclaim storage through shared self.
+        let mut reclaim = false
+        if a_len > 0 && (hir_str_ends_with(callee_name, ".destroy") ||
+            hir_str_ends_with(callee_name, ".reset") || callee_name == "reset") {
+            let recv = hir.extra_u32.index_get(a_start)
+            if recv != HIR_NONE && hir_i64(recv) < hir.exprs.len() {
+                let row = hir.pool.type_row(hir.exprs.index_get(hir_i64(recv)).type_id)
+                reclaim = hir.pool.sym_text(row.pkg_sym) == "std.mem" ||
+                    (row.kind == HIR_TY_DYN && hir.manager_candidate(row.def_id))
+            }
+        }
+        let mut_self = call_receiver_is_mut_self(hir, e) || reclaim
         let mut builtin_mut_recv = false
         if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
             let bn = hir.pool.sym_text(e.data3)
