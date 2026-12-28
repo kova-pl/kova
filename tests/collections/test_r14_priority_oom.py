@@ -123,6 +123,8 @@ package main
 
 import std.collections.{PriorityItem, PriorityQueue, SlotMap, Vec}
 import std.err.{isolate}
+import std.collections.btree.{BTreeMap}
+import std.collections.lru.{LruCache}
 
 extern "C" fn r14_oom_arm(fail_after: i64) -> void
 extern "C" fn r14_oom_disarm() -> void
@@ -335,6 +337,29 @@ fn rollback() {
     }
     slots.reserve(1)
     assert(slots.remove(key) == Some(23))
+
+    let mut tree = BTreeMap[i64, i64].with_capacity(1)
+    let _ = tree.insert(3, 11)
+    let cap = tree.capacity()
+    for n in 0..6 {
+        unsafe { r14_oom_arm(n) }
+        let failed = tree.try_reserve_total(32).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && tree.capacity() == cap && tree.len() == 1)
+    }
+    tree.reserve(31)
+    assert(tree.remove(3) == Some(11))
+
+    let mut cache = LruCache[i64, i64].with_capacity(1)
+    let _ = cache.put(4, 29)
+    for n in 0..2 {
+        unsafe { r14_oom_arm(n) }
+        let failed = cache.try_reserve_total(32).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && cache.capacity() == 1 && cache.contains(4))
+    }
+    cache.reserve(31)
+    assert(cache.remove(4) == Some(29))
 }
 
 fn main() -> void {
