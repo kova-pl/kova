@@ -25,20 +25,45 @@ fn published_name(hir: TypedHir, f: HirFunc) -> String {
 
 fn published_type(hir: TypedHir, tid: TypeId) -> String {
     if tid == HIR_NONE { return "void" }
-    let r = hir.pool.type_row(tid)
-    if r.kind != HIR_TY_FNPTR { return hdrv_type_spelling(hir, tid) }
-    let s = hir.pool.canonical_type_key(tid)
-    // Nominal types in callback signatures use the local spelling.
-    let prefix = hir.module.pkg_name + "."
+    // Canonical keys already recurse through nested callbacks and preserve
+    // their modifiers. Nominals are brought into scope by signature_imports.
+    let key = hir.pool.canonical_type_key(tid)
     let mut text = ""
     let mut start = 0
-    for i in 0..s.len() {
-        if i >= start && i + prefix.len() <= s.len() && s[i..i + prefix.len()] == prefix {
-            text = text + s[start..i]
-            start = i + prefix.len()
+    let mut token = 0
+    for i in 0..key.len() {
+        let c = key[i]
+        if c == 46 { // qualified name
+            text = text + key[start..token]
+            start = i + 1
+            token = start
+        } else if c == 32 || c == 40 || c == 44 || c == 62 || c == 91 || c == 93 {
+            token = i + 1
         }
     }
-    return text + s[start..s.len()]
+    return text + key[start..key.len()]
+}
+
+fn signature_imports(hir: TypedHir, pkg: String, tid: TypeId, previous: String) -> String {
+    let mut imports = previous
+    if tid == HIR_NONE { return imports }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TRAIT {
+        let dep = hir.pool.sym_text(r.pkg_sym)
+        let line = "import " + dep + ".{" + hir.pool.sym_text(r.name_sym) + "}\n"
+        if dep != "" && dep != pkg && !contains(imports, line) { imports = imports + line }
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_RES || r.kind == HIR_TY_ARRAY ||
+       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_FNPTR {
+        imports = signature_imports(hir, pkg, r.first, imports)
+    }
+    if r.kind == HIR_TY_RES { imports = signature_imports(hir, pkg, r.second, imports) }
+    for i in 0..hir_i64(r.extra_len) {
+        imports = signature_imports(hir, pkg, hir.pool.extra_at(r.extra_start + hir_u32(i)), imports)
+    }
+    return imports
 }
 
 fn published_role(hir: TypedHir, p: HirParam) -> i64 {
@@ -155,14 +180,11 @@ pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout
             return_origin_kind: FACT_RET_ORIGIN_UNKNOWN, return_source_param: None,
             return_invalidation_mask: None, captures_known: false, precondition_mask: None,
             handoff_mask: None, exit_drop_mask: None }
+        if f.is_method { imports = signature_imports(hir, pkg, f.owner_type_id, imports) }
+        imports = signature_imports(hir, pkg, f.ret_type, imports)
         for i in 0..hir_i64(f.param_len) {
             let p = hir.params.index_get(hir_i64(f.param_start) + i)
-            let ty = hir.pool.type_row(p.type_id)
-            if ty.kind == HIR_TY_STRUCT || ty.kind == HIR_TY_ENUM {
-                let dep = hir.pool.sym_text(ty.pkg_sym)
-                let line = "import " + dep + ".{" + hir.pool.sym_text(ty.name_sym) + "}\n"
-                if dep != "" && dep != pkg && !contains(imports, line) { imports = imports + line }
-            }
+            imports = signature_imports(hir, pkg, p.type_id, imports)
             roles.push(published_role(hir, p))
             values = values + "," + vf
         }

@@ -112,6 +112,15 @@ fn main() -> i64 {
         finally:
             path.write_text(raw)
 
+    def test_nested_signature_imports(self):
+        decls = json.loads((self.client / "cursor_wrap.bmeta").read_text())["declarations"]
+        for name in ("Cursor", "RowView", "BatchView"):
+            self.assertIn("import cursor_api.{" + name + "}", decls)
+        src = self.row("    c.reset()\n    return row.header.payload.len()")
+        src = src.replace("{payload}", "{forward_row}").replace("c.next()", "forward_row(mut c)")
+        self.check(src.replace("    c.reset()", ""))
+        self.check(src, "E0712")
+
     def test_published_wrapper(self):
         proof = self.projection("cursor_wrap", "payload")
         self.assertEqual(proof[:7], ["cursor_api", "Cursor.next_result", [3, 1], 2, 0, "header.payload", 15])
