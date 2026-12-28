@@ -377,6 +377,13 @@ def apply_seed_key_adapters(destination):
         source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
         if count != 1:
             raise ValueError(f"expected one conditional Eq implementation for {name}")
+    # Ordered adapters also depend on bounded supertrait proofs. The
+    # bootstrap compiler only needs the hash adapters in Tier 0.
+    source, count = re.subn(
+        r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[[^\n]+\] \{.*?^\}\n",
+        "", source)
+    if count != 4:
+        raise ValueError("expected four conditional ordered key implementations")
     keys.write_text(source, encoding="utf-8", newline="\n")
 
     # The seed also predates the scoped callable spelling used by sort.

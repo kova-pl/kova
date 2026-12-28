@@ -40,15 +40,27 @@ fn leak() -> {kind} {{
 
     def test_missing_key_effects(self):
         source = self.kova.source("effects.kova", """
-import std.collections.{StableHashKey}
-import std.collections.btree.{BTreeKey}
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
+import std.collections.{StableEqKey, StableHashKey}
 struct Missing { id: i64 }
 impl StableHashKey for Missing {
     fn stable_hash(self) -> i64 { return self.id }
+}
+
+impl StableEqKey for Missing {
     fn stable_equal(self, other: Missing) -> bool { return self.id == other.id }
 }
-impl BTreeKey for Missing {
-    fn compare(self, other: Missing) -> i64 { return 0 }
+impl PartialEq for Missing {
+    @no_suspend
+    pub fn eq(self, other: Missing) -> bool { return self.id == other.id }
+}
+impl Eq for Missing {}
+impl PartialOrd for Missing {
+    @no_suspend
+    pub fn partial_cmp(self, other: Missing) -> Option[Ordering] { return Some(Ordering.Equal) }
+}
+impl Ord for Missing {
+    pub fn cmp(self, other: Missing) -> Ordering { return Ordering.Equal }
 }
 """)
         diagnostics = self.kova.diagnostics(source)
@@ -56,7 +68,7 @@ impl BTreeKey for Missing {
         expected = {
             "stable_hash": ("no_suspend", "no_alloc", "pure"),
             "stable_equal": ("no_suspend", "no_alloc", "pure"),
-            "compare": ("no_suspend",),
+            "cmp": ("no_suspend",),
         }
         for method, effects in expected.items():
             for effect in effects:
