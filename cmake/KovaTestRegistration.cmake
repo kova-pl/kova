@@ -741,6 +741,13 @@ set_tests_properties(kova_kov2112_closure_worker PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 360)
 
+add_test(NAME kova_kov2113_callable_lifecycle
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2113_callable_erasure.Lifecycle)
+set_tests_properties(kova_kov2113_callable_lifecycle PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CLEANUP_VERIFY=1;${_keel_library_conformance_env}"
+    TIMEOUT 600)
+
 add_test(NAME kova_kov1996_drop_quiescence
     COMMAND "${_keel_public_exe}" run --opt=0
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov1996_drop_quiescence_test.kova")
