@@ -44,6 +44,13 @@ class TestE5Neg(ClosureCase):
                 p.write("predicate.kova", dep.replace("x >= 0", "true"))
                 self.assertIn("predicate.kova", [f["scope"] for f in p.governance("E1905")])
 
+    def test_generic_method_owner(self):
+        src = "package api\n@requires(x.valid())\nfn checked(x: Box[i64]) {}\n"
+        dep = ("package api\nstruct Box[T] { value: T }\n"
+               "impl[T] Box[T] { @pure fn valid(self) -> bool { return true } }\n")
+        p = self.project(src, **{"box.kova": dep})
+        p.write("box.kova", dep.replace("return true", "return false"))
+        self.assertIn("box.kova", [f["scope"] for f in p.governance("E1905")])
     def test_distinct_method_owners(self):
         src = ("package api\nstruct A {}\nstruct B {}\n"
                "impl A { @pure fn valid(self) -> bool { return true } }\n"
