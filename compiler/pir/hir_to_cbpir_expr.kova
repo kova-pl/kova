@@ -42,7 +42,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_ALIGNOF, CBPIR_OP_SIZEOF, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB,
     CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
-    CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_CONTINUE, CBPIR_OP_DEFER,
+    CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_CONTINUE, CBPIR_OP_DEFER,
     CBPIR_OP_DEREF, CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT,
     CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_MUL,
@@ -2049,22 +2049,11 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
 
     // Wrap branch likelihood hint if present.
     if !h2c_is_unreachable_inst(ctx, pb, out_id) {
-        // Keep the binding inside this operand, never hoist it ahead of
-        // earlier arguments. WITH_EXPR forces a value even for byref calls.
+        // COPY is a value, never a forwardable place. Even BORROW_LARGE
+        // now uses a private temporary evaluated at this operand position.
         if (e.flags & HIR_EFLAG_COPY_SNAPSHOT) != 0 && e.kind != HIR_EXPR_ARRAY_LIT {
             if cb_ty == CBPIR_NONE { return Err("missing Copy snapshot type") }
-            let bid = pb.reserve_block(0)
-            let sym = ctx.pool.intern_sym("$snapshot_" + hir_fmt_u32(bid))?
-            let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, out_id, cb_ty, e.span)
-            let value = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, sym, 0, 0, e.span)
-            let start = ctx.pool.push_extra(binding)?
-            pb.patch_block(bid, CbpirBlock {
-                insts_start: start, insts_len: 1, tail_inst: value,
-                cleanups_start: 0, cleanups_len: 0, flags: 0,
-            })
-            let block = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
-            let _ = ctx.pool.push_extra(bid)?
-            out_id = pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, block, 2, 0, e.span)
+            out_id = pb.emit_val(CBPIR_OP_COPY, 0, cb_ty, out_id, 0, 0, e.span)
         }
         if (e.flags & HIR_EFLAG_LIKELY) != 0 {
             out_id = pb.emit_val(CBPIR_OP_BRANCH_HINT, CBPIR_IF_LIKELY, cb_ty, out_id, 0, 0, e.span)
