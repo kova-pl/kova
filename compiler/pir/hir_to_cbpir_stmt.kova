@@ -1227,15 +1227,17 @@ fn h2c_cached_drop_fn(hir: TypedHir, cache: DomainMap[i64, u32], hir_ty: u32) ->
 
 pub fn h2c_find_hir_drop_fn(hir: TypedHir, hir_ty: u32) -> u32 {
     let wanted_row = hir.pool.type_row(hir_ty)
+    let mut matching_impl = false
     let mut i: i64 = 0
     while i < hir.impls.len() {
         let im = hir.impls.index_get(i)
-        let impl_row = hir.pool.type_row(im.target_type_id)
-        let same_def = wanted_row.def_id != HIR_NONE && impl_row.def_id == wanted_row.def_id &&
-            impl_row.kind == wanted_row.kind
-        if im.trait_sym != HIR_NONE && (im.target_type_id == hir_ty || same_def || hir.pool.types_compatible(im.target_type_id, hir_ty)) {
-            let tname = hir.pool.sym_text(im.trait_sym)
-            if tname == "Drop" || tname == "std.prelude.Drop" {
+        let tname = hir.pool.sym_text(im.trait_sym)
+        if tname == "Drop" || tname == "std.prelude.Drop" {
+            let impl_row = hir.pool.type_row(im.target_type_id)
+            let same_def = wanted_row.def_id != HIR_NONE && impl_row.def_id == wanted_row.def_id &&
+                impl_row.kind == wanted_row.kind
+            if same_def || hir.pool.types_compatible(im.target_type_id, hir_ty) {
+                matching_impl = true
                 let mut m: i64 = 0
                 while m < hir_i64(im.method_len) {
                     let mfid = hir.extra_u32.index_get(hir_i64(im.method_start) + m)
@@ -1251,22 +1253,20 @@ pub fn h2c_find_hir_drop_fn(hir: TypedHir, hir_ty: u32) -> u32 {
         }
         i += 1
     }
+    // The fallback also requires a matching Drop impl. Avoid walking every
+    // function for types that cannot satisfy that prerequisite.
+    if !matching_impl { return HIR_NONE }
     // Fallback: match imported `Drop.drop` methods and monomorphized `drop$m$*` functions by `owner_type_id`.
     let mut compat_hit: u32 = HIR_NONE
     let mut fi: i64 = 0
     while fi < hir.funcs.len() {
         let f = hir.funcs.index_get(fi)
-        if !(f.is_generic && f.type_param_len > 0) && f.owner_type_id != HIR_NONE && f.param_len == 1 {
-            let fname = hir.pool.sym_text(f.name_sym)
-            if fname == "drop" || starts_with(fname, "drop$m$") || contains(fname, ".drop$m$") {
-                if h2c_has_drop_impl_for_type(hir, f.owner_type_id, hir_ty) &&
-                    h2c_is_drop_method_func(hir, fi) && f.owner_type_id == hir_ty {
-                    return h2c_u32(fi)
-                }
-                if h2c_has_drop_impl_for_type(hir, f.owner_type_id, hir_ty) &&
-                    h2c_is_drop_method_func(hir, fi) && compat_hit == HIR_NONE && hir.pool.types_compatible(f.owner_type_id, hir_ty) {
-                    compat_hit = h2c_u32(fi)
-                }
+        if !(f.is_generic && f.type_param_len > 0) && h2c_is_drop_method_func(hir, fi) {
+            let exact = f.owner_type_id == hir_ty
+            if (exact || (compat_hit == HIR_NONE && hir.pool.types_compatible(f.owner_type_id, hir_ty))) &&
+                h2c_has_drop_impl_for_type(hir, f.owner_type_id, hir_ty) {
+                if exact { return h2c_u32(fi) }
+                compat_hit = h2c_u32(fi)
             }
         }
         fi += 1
