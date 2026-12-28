@@ -2633,7 +2633,9 @@ fn bs_record_loans_for_holder_list(hir: TypedHir, bs: BorrowState, holder_lid: L
 }
 
 fn collect_pat_locals_b(hir: TypedHir, pat_id: u32, out: DomainVec[LocalId], depth: i64) -> void {
-    if depth > 16 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+    // Each pattern on a descent is distinct. Do not truncate definitions
+    // for deep bindings that the ownership walker still visits.
+    if depth > hir.pats.len() || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
     let pat = hir.pats.index_get(hir_i64(pat_id))
     if pat.kind == HIR_PAT_BIND {
         if pat.local_id != HIR_NONE { out.push(pat.local_id) }
@@ -5192,12 +5194,21 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
                 // A view produced by a borrowed payload inherits the source's
                 // lifetime. An owning binding must remain a local root.
                 if read_only && owner != HIR_NONE && bs.slot(owner) >= 0 && bs.cur_cfg_block >= 0 {
-                    // Issue after the selected arm's transfers. OR alternatives
-                    // may contribute several possible sources for one holder.
-                    bs.cfg_loans.push(HirLoan {
-                        owner: hir_i64(owner), holder: hir_i64(p.local_id),
-                        issued: bs.cur_cfg_block, projection: projection,
-                    })
+                    // The selected pattern's definitions form a contiguous run.
+                    // OR alternatives share a definition but may borrow different fields.
+                    let mut issued = bs.cur_cfg_block
+                    while issued >= 0 {
+                        let ev = bs.cfg_events.index_get(issued)
+                        if !ev.defines { break }
+                        if ev.binding == hir_i64(p.local_id) {
+                            bs.cfg_loans.push(HirLoan {
+                                owner: hir_i64(owner), holder: ev.binding,
+                                issued: issued, projection: projection,
+                            })
+                            break
+                        }
+                        issued -= 1
+                    }
                     bs_add_loan_link(bs, p.local_id, owner)
                 }
                 let mut pm = p
@@ -6614,9 +6625,6 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let pat_id = hir.extra_u32.index_get(a_start + i * 3)
                 let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
                 let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
-                if pat_id != HIR_NONE && hir_i64(pat_id) < hir.pats.len() {
-                    bs = bs_bind_pat_locals_from_expr(hir, bs, pat_id, e.data0)
-                }
                 let pat_moves = !match_owns_scrutinee && pat_has_explicit_move_unique_bind(hir, bs, pat_id)
                 if pat_moves && is_borrowed_root {
                     hir.diags.error("E0713", hir.pats.index_get(hir_i64(pat_id)).span,
@@ -6624,6 +6632,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 }
                 bs_record_pat_bindings_from_expr(hir, bs, pat_id, e.data0, 0)
                 if guard_e != HIR_NONE {
+                    bs = bs_bind_pat_locals_from_expr(hir, bs, pat_id, e.data0)
                     // A failed guard must leave the payload available for later arms.
                     let _ = mark_match_pat_bindings(hir, bs, pat_id, true, false, HIR_NONE, 0)
                     let guard_entry = clone_own_states(bs.own_states)
@@ -6645,8 +6654,27 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 } else if arm_moves {
                     bs = commit_match_moves(hir, bs, e.data0, pat_id)
                 }
+                // End provisional guard loans and define body bindings after
+                // ownership transfers, including the join of OR alternatives.
+                let first_loan = bs.cfg_loans.len()
+                bs = bs_bind_pat_locals_from_expr(hir, bs, pat_id, e.data0)
+                let projected_start = bs.cfg_loans.len()
                 let _ = mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee, arm_moves,
                     peel_place_root_local(hir, e.data0), match_place_projection(hir, e.data0))
+                // A payload containing a view may already have a loan against
+                // this root. Narrow that duplicate, preserving ancestor loans.
+                for k in first_loan..projected_start {
+                    let mut prior = bs.cfg_loans.index_get(k)
+                    for j in projected_start..bs.cfg_loans.len() {
+                        let loan = bs.cfg_loans.index_get(j)
+                        if prior.owner == loan.owner && prior.holder == loan.holder {
+                            prior.projection = loan.projection
+                            let mut loans = bs.cfg_loans
+                            loans.index_set(k, prior)
+                            break
+                        }
+                    }
+                }
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
                 if !bs.diverged && !match_guard_is_false(hir, guard_e) {
                     if bs.cur_cfg_block >= 0 {

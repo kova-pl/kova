@@ -139,6 +139,9 @@ fn probe(move p: Pair) -> i64 {
 }
 """
         self.check(template.replace("BODY", "drop(move p.b); y.id"), "E0712")
+        guarded = template.replace("} => { BODY", "} if y.id > 0 => { BODY").replace(
+            "BODY } }", "BODY }, _ => 0 }")
+        self.check(guarded.replace("BODY", "drop(move p.b); y.id"), "E0712")
         self.check(template.replace("BODY", "let n = y.id; drop(move p.b); n"))
         self.check(template.replace("a: move x, b: y", "b: y, ..")
                    .replace("BODY", "drop(move p.a); y.id"))
