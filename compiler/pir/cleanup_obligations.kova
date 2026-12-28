@@ -22,7 +22,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_NONE, CBPIR_IF_SCOPED,
     CBPIR_OP_ADDRESS_OF, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ASSERT,
     CBPIR_OP_BITCAST, CBPIR_OP_BREAK, CBPIR_OP_CAST, CBPIR_OP_COPY, CBPIR_OP_DEREF,
-    CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXTRACT, CBPIR_OP_FMT_SPEC, CBPIR_OP_INSERT,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_INVOKE, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXTRACT, CBPIR_OP_FMT_SPEC, CBPIR_OP_INSERT,
     CBPIR_OP_INTOP, CBPIR_OP_LOAD, CBPIR_OP_MEM_OP, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NEG,
     CBPIR_OP_REM, CBPIR_OP_SIMD, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_WIDEN, CBPIR_OP_CALL, CBPIR_OP_CONTINUE,
@@ -723,6 +723,18 @@ fn co_drop_payload(blob: DomainBytes, t: CoPodView, target: u32) -> CoPlaceValue
             let call = if ins.opcode == CBPIR_OP_EXPR_STMT && co_extra(blob, ins.op0, 0) == CBPIR_XTAG_VALUE {
                 co_inst_at(blob, t, co_i64(co_extra(blob, ins.op0, 1)))
             } else { ins }
+            // The erased destructor invokes the header of the same env
+            // passed as its sole argument. A write to the pair replaces it.
+            if call.opcode == CBPIR_OP_INVOKE && call.op1 == 1 {
+                let arg = co_extra(blob, call.op0, 0)
+                let env = co_inst_at(blob, t, co_i64(arg))
+                let addr = co_inst_at(blob, t, co_i64(call.op2))
+                let header = co_inst_at(blob, t, co_i64(addr.op0))
+                if env.opcode == CBPIR_OP_EXTRACT && env.op1 == 1 && addr.opcode == CBPIR_OP_CAST &&
+                   header.opcode == CBPIR_OP_DEREF && header.op0 == arg {
+                    return co_place_of_value(blob, t, co_i64(env.op0))
+                }
+            }
             if call.opcode == CBPIR_OP_CALL_RESOLVED && call.op1 > 0 {
                 let place = co_place_of_value(blob, t, co_i64(co_extra(blob, call.op0, 0)))
                 if place.place != "" { return place }
