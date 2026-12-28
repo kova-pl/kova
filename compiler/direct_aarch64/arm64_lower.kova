@@ -265,7 +265,7 @@ pub fn arm64_object_bytes_with_cache(addr: i64, len: i64, opts: DirectLowerOptio
 pub fn emit_patch_impl_only(addr: i64, len: i64, shard_fns: DomainVec[u32]) -> Result[ObjUnit, DirectError] {
     let unit = ObjUnit.create()?
     let opts = DirectLowerOptions { target: DirectTarget.MacOsArm64, source_name: "patch", emit_entry: false,
-        export_only: false, shard_fns: Some(shard_fns) }
+        export_only: false, shard_fns: Some(shard_fns), package_object: false }
     lower_unit(unit, addr, len, opts, true, true) catch e { unit.destroy(); return Err(e) }
     indirect_externals(unit) catch e { unit.destroy(); return Err(e) }
     return Ok(unit)
@@ -352,7 +352,7 @@ fn lower_unit(unit: ObjUnit, blob_addr: i64, blob_len: i64, opts: DirectLowerOpt
         if (fd.flags & CBPIR_FN_DPS_SRET) != 0 || (fd.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
             return Err(DirectError.Fallback("function uses dps_sret or compact_result ABI"))
         }
-        lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only, hot_reload) catch err {
+        lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only, hot_reload, opts.package_object) catch err {
             if let DirectError.Fallback(reason) = err {
                 return Err(DirectError.Fallback(reason + " in " + (cur.sym_str(fd.name_sym)?)))
             }
@@ -548,7 +548,7 @@ fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32
 // ---------------------------------------------------------------------------
 fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
              vtable_sym_ids: DomainVec[u32], is_macos: bool,
-             fn_id: i64, pod: CbpirPod, export_only: bool, hot_reload: bool) -> Result[void, DirectError] {
+             fn_id: i64, pod: CbpirPod, export_only: bool, hot_reload: bool, package_object: bool) -> Result[void, DirectError] {
     let fd = cur.func_row(fn_id)?
     let mut link = cur.sym_str(fd.link_sym)?
     if link == "" { link = cur.sym_str(fd.name_sym)? }
@@ -757,6 +757,10 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         !export_only && !local_inline, fn_off, fctx.code.buf.len())
     record_frame(unit, sid, fn_off, fctx.ra.aligned_frame_size())
     if (fd.flags & CBPIR_FN_WEAK_ODR) != 0 { unit.mark_weak(sid, true) }
+    else if is_macos && package_object && !hot_reload && fd.export_sym == CBPIR_NONE {
+        // Visible across CGUs until ld -r packs this dependency into its owner.
+        unit.mark_private_func(sid)
+    }
     return Ok(void)
 }
 
