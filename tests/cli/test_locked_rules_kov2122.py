@@ -113,6 +113,18 @@ class Consumer(unittest.TestCase):
 
 
 class LockedRules(Consumer):
+    def test_padded_required_table(self):
+        app, pin = self.workspace("padded")
+        self.configure(app, pin, instance="ki_" + "0" * 64 + ".rules")
+        config = app / "kova.toml"
+        original = config.read_text()
+        for header in ("[ checks . rules ]", '[ "checks" . "rules" ]'):
+            config.write_text(original.replace("[checks.rules]", header))
+            self.check(app, "NOT_CHECKED", "missing rule artifact")
+        for header in ("[[ checks . rules ]]", "[checks..rules]", "[checks.rules"):
+            config.write_text(original.replace("[checks.rules]", header))
+            self.cli(app, "check", "main.kova", error="malformed checks table")
+
     def test_identity_and_policy(self):
         a, first = self.workspace("alpha")
         b, second = self.workspace("beta")
