@@ -24,7 +24,9 @@ class BootstrapSourceModesTest(unittest.TestCase):
             self.assertIn("return BuildManifest { lint: None,", source)
             self.assertEqual(source.replace(" lint: None,", "", 1),
                              (ROOT / workspace).read_text(encoding="utf-8"))
-            for name in ("compiler/kova_s1.kova", "runtime/atomic.kova", "std/bytes/bytes.kova"):
+            # Both collection keys and their contracts import Ordering from std.cmp.
+            for name in ("compiler/kova_s1.kova", "runtime/atomic.kova", "std/bytes/bytes.kova",
+                         "std/collections/key.kova", "std/contracts/collections.kova", "std/cmp/cmp.kova"):
                 self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
             self.assertTrue((staged / "rt/atomic.kova").is_file())
             self.assertTrue(any((staged / "std/bits").glob("*.kova")))
