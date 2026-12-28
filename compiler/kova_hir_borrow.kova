@@ -4847,6 +4847,21 @@ fn mark_copy_snapshot(hir: TypedHir, eid: ExprId, mut arg: HirExpr, has_later: b
     exprs.index_set(hir_i64(eid), arg)
 }
 
+// Vec.extend_from_slice checks scalar elements and rebases the source
+// after growth. Specializations have no owner, so inspect the declaration.
+fn vec_rebases_source(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.kind != HIR_EXPR_METHOD_CALL && e.kind != HIR_EXPR_CALL) ||
+       (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 || e.data0 == HIR_NONE { return false }
+    let fid = hir.mono_origin_fn.get(hir_i64(e.data0)) ?? e.data0
+    if hir_i64(fid) >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if !f.is_method || f.owner_type_id == HIR_NONE || hir.pool.sym_text(f.name_sym) != "extend_from_slice" { return false }
+    let owner = hir.pool.type_row(f.owner_type_id)
+    let pkg = if f.is_imported { hir.generic_providers.get(hir_i64(fid)) ?? "" } else { hir.module.pkg_name }
+    return pkg == "std.collections" && hir.pool.sym_text(owner.name_sym) == "Vec" &&
+        hir.pool.sym_text(owner.pkg_sym) == pkg
+}
+
 fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_start: i64, a_len: i64) -> void {
     if a_len < 2 && e.kind != HIR_EXPR_INDIRECT_CALL { return }
     let loaned = DomainVec[LoanedPlace].with_capacity(4)
@@ -4975,15 +4990,7 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
             } else { "value" }
             for loan in loaned {
                 if loaned_places_overlap(hir, bs, loan, sp, steps) {
-                    // Vec rebases an internal scalar subslice after growth.
-                    // Only this receiver/source pair admits aliasing.
-                    if mut_self && a_len == 2 && shared_args.index_get(si) == 1 &&
-                       e.kind == HIR_EXPR_METHOD_CALL && hir_i64(e.data0) < hir.funcs.len() &&
-                       hir_resolved_callee_name(hir, e) == "Vec.extend_from_slice" {
-                        let f = hir.funcs.index_get(hir_i64(e.data0))
-                        if f.owner_type_id != HIR_NONE && hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).pkg_sym) == "std.collections" &&
-                           (hir.generic_providers.get(hir_i64(e.data0)) ?? hir.module.pkg_name) == "std.collections" { continue }
-                    }
+                    if a_len == 2 && shared_args.index_get(si) == 1 && vec_rebases_source(hir, e) { continue }
                     hir.diags.error("E0944", e.span, "cannot mutably borrow `" + lname + "` while it is borrowed as a place argument in the same call")
                     break
                 }

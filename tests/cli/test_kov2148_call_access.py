@@ -28,6 +28,13 @@ class CallAccess(unittest.TestCase):
                 self.assertEqual([d["code"] for d in errors], [error], output)
                 self.assertEqual(errors[0]["line"], len(source.splitlines()) + 1, output)
 
+    def test_vec_rebase_is_specific_to_the_library_method(self):
+        self.check("import std.collections.{Vec}\n"
+                   "fn ok(mut v: Vec[i64]) { v.extend_from_slice(v.as_slice()[0..1]) }")
+        self.check("struct Vec { data: []i64 }\n"
+                   "impl Vec { fn extend_from_slice(mut self, src: []i64) {} }\n"
+                   "fn bad(mut v: Vec) { v.extend_from_slice(v.data) }", "E0944")
+
     def test_capability_in_caller(self):
         for bound, error in ((": Copy", None), ("", "E0944")):
             with self.subTest(bound=bound):
