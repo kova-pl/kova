@@ -9,6 +9,11 @@ import kova_hir_resolve_exports
 import stage1.kova_hir_manager_authorization
 
 fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence) -> void {
+    manager_require_at(hir, span, operation, evidence, "", None)
+}
+
+fn manager_require_at(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence,
+                      name: String, definition: Option[AstSpan]) -> void {
     let reason = manager_authorize(operation, evidence)
     if reason == MANAGER_ALLOWED { return }
     let mut detail = "unverified manager definition"
@@ -20,11 +25,13 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
     // A template and its specializations can reject the same source call.
     if reason == MANAGER_NEEDS_UNSAFE || operation >= STORAGE_CREATE {
         for d in hir.diags.items {
-            if d.code == "E0223" && d.msg == detail && d.span.file_id == span.file_id &&
+            if d.code == "E0223" && (d.msg == detail || d.operation == name && name != "") && d.span.file_id == span.file_id &&
                d.span.tok_start == span.tok_start && d.span.tok_end == span.tok_end { return }
         }
     }
-    hir.diags.error("E0223", span, detail)
+    if name == "" { hir.diags.error("E0223", span, detail); return }
+    let boundary = if reason == MANAGER_NEEDS_UNSAFE { "missing_protection" } else { "restricted_operation" }
+    hir.diags.reject("E0223", span, boundary, name, definition, detail + ": " + name)
 }
 
 // Run after derive expansion. Revalidate imported impls against their own
@@ -240,15 +247,18 @@ fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
 }
 
 fn require_storage(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
-                   span: AstSpan, op: u32, escapes: bool) -> void {
+                   span: AstSpan, op: u32, escapes: bool, name: String) -> void {
     let evidence = storage_evidence(hir, arena, caller, op, local_unsafe, escapes)
-    manager_require(hir, span, op, evidence)
+    let definition = if caller != HIR_NONE && hir_i64(caller) < hir.funcs.len() {
+        hir.resolve_synthetic_origin(hir.funcs.index_get(hir_i64(caller)).span)
+    } else { None }
+    manager_require_at(hir, span, op, evidence, name, definition)
 }
 
 pub fn check_storage_primitive(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
                               span: AstSpan, primitive: String, result: TypeId, arg: ExprId) -> void {
     let op = storage_primitive(hir, primitive, result, arg)
-    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false) }
+    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false, primitive) }
 }
 
 fn storage_primitive(hir: TypedHir, primitive: String, result: TypeId, arg: ExprId) -> u32 {
@@ -290,7 +300,7 @@ pub fn check_specialized_storage(hir: TypedHir, span: AstSpan, primitive: String
                                  original: TypeId, concrete: TypeId, original_arg: ExprId, concrete_arg: ExprId) -> void {
     let op = storage_primitive(hir, primitive, concrete, concrete_arg)
     if op != 0 && op != storage_primitive(hir, primitive, original, original_arg) {
-        manager_require(hir, span, op, empty_manager_evidence())
+        manager_require_at(hir, span, op, empty_manager_evidence(), primitive, hir.resolve_synthetic_origin(span))
     }
 }
 
@@ -323,5 +333,9 @@ fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
 pub fn check_storage_call(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
                           span: AstSpan, fid: DefId, escapes: bool) -> void {
     let op = storage_target(hir, hir.funcs.index_get(hir_i64(fid)))
-    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, escapes) }
+    if op != 0 {
+        let f = hir.funcs.index_get(hir_i64(fid))
+        let owner = if f.owner_type_id == HIR_NONE { "std.mem.maybe_uninit" } else { hir.pool.canonical_type_key(f.owner_type_id) }
+        require_storage(hir, arena, caller, local_unsafe, span, op, escapes, owner + "." + hir.pool.sym_text(f.name_sym))
+    }
 }
