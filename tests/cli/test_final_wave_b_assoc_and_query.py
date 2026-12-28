@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import sys
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _final_wave_b_harness import (
     FinalWaveBTestCase,
