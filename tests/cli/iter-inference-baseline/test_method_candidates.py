@@ -10,6 +10,23 @@ impl Second for Rows { pub fn iter(self) -> i64 { return self.n + 1 } }
 
 
 class MethodCandidates(AssocCase):
+    def test_receiver_excludes_static_method(self):
+        receiver = """trait Read { fn iter(self) -> i64 }
+impl Read for Rows { pub fn iter(self) -> i64 { return self.n } }
+"""
+        static = """trait Make { fn iter(n: i64) -> i64 }
+impl Make for Rows { pub fn iter(n: i64) -> i64 { return n + 1 } }
+"""
+        for methods in (receiver + static, static + receiver):
+            with self.subTest(methods=methods):
+                self.check('struct Rows { n: i64 }\n' + methods + """
+fn main() {
+    let xs = Rows { n: 42 }
+    assert_eq(xs.iter(), 42)
+}
+""")
+                self.invoke('run', self.project / 'main.kova')
+
     def test_conflict_and_inherent_priority(self):
         inherent = 'impl Rows { pub fn iter(self) -> i64 { return 42 } }\n'
         for call in ('xs.iter()', 'Rows.iter(xs)'):
