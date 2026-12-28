@@ -1,0 +1,125 @@
+//! Slice declarations using frontend spans, then discard coordinates. Call
+//! targets and constant values come from the resolved HIR, never token names.
+package stage1.verify.semantic_hir
+
+import stage1.kova_hir_model.{
+    TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT,
+    HIR_EXPR_GLOBAL, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
+}
+import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream, lex_syntax_source}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
+import std.fmt.{Buf, fmt_i64}
+
+pub fn proof_symbol(hir: TypedHir, f: HirFunc) -> String {
+    let mut key = semantic_field(hir.pool.sym_text(f.link_sym))
+    key = key + semantic_field(hir.pool.canonical_type_key(f.owner_type_id))
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        key = key + semantic_field(hir.pool.canonical_type_key(p.type_id))
+    }
+    return key + "->" + hir.pool.canonical_type_key(f.ret_type)
+}
+
+fn proof_tokens(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    for i in start..end {
+        out.append(fmt_i64(stream.kinds.index_get(i)) + ":" + semantic_field(stream.texts.index_get(i)))
+    }
+    return out.finish()
+}
+
+pub fn proof_expression(text: String) -> String {
+    let stream = lex_syntax_source(text, "", 0)
+    defer stream.destroy()
+    return proof_tokens(stream, 0, stream.len())
+}
+
+// The token index is a temporary join key only. Multiple generic instances may
+// share an interval, so record each specialization's edges separately.
+fn proof_interval(span: AstSpan, owners: DomainMap[i64, String], key: String) {
+    let base = builtin.to[i64](span.file_id) * 4294967296
+    for i in hir_i64(span.tok_start)..hir_i64(span.tok_end) {
+        let _ = owners.insert(base + i, key)
+    }
+}
+
+fn proof_type_edge(types: DomainMap[i64, String], tid: u32, edges: DomainVec[String]) {
+    if let Some(name) = types.get(hir_i64(tid)) { edges.push(name) }
+}
+
+pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[HirContract],
+    streams: DomainVec[SyntaxTokenStream]) {
+    let owners = DomainMap[i64, String].new()
+    let types = DomainMap[i64, String].new()
+    let definitions = DomainMap[i64, String].new()
+    defer { owners.destroy(); types.destroy(); definitions.destroy() }
+    for t in hir.types {
+        let key = "type:" + hir.pool.canonical_type_key(t.type_id)
+        let _ = types.insert(hir_i64(t.type_id), key)
+        let _ = definitions.insert(hir_i64(t.def_id), key)
+        if !t.is_imported {
+            let file = builtin.to[i64](t.span.file_id)
+            if file < streams.len() {
+                let stream = streams.index_get(file)
+                if hir_i64(t.span.tok_end) <= stream.len() {
+                    let _ = graph.add(key, stream.file, proof_tokens(stream, hir_i64(t.span.tok_start), hir_i64(t.span.tok_end)))
+                }
+            }
+        }
+    }
+    for f in hir.funcs {
+        if f.is_imported { continue }
+        let file = builtin.to[i64](f.span.file_id)
+        if file >= streams.len() { continue }
+        let stream = streams.index_get(file)
+        let start = hir_i64(f.span.tok_start)
+        let end = hir_i64(f.span.tok_end)
+        if start >= end || end > stream.len() { continue }
+        let key = proof_symbol(hir, f)
+        let node = graph.add(key, stream.file, f"fn:{f.effect_flags}:" + proof_tokens(stream, start, end))
+        proof_interval(f.span, owners, key)
+        proof_type_edge(types, f.ret_type, node.edges)
+        for i in 0..hir_i64(f.param_len) {
+            proof_type_edge(types, hir.params.index_get(hir_i64(f.param_start) + i).type_id, node.edges)
+        }
+    }
+    for c in contracts {
+        let key = if c.kind == HIR_CONTRACT_INVARIANT {
+            definitions.get(hir_i64(c.owner_id)) ?? { continue }
+        } else {
+            if hir_i64(c.owner_id) >= hir.funcs.len() { continue }
+            proof_symbol(hir, hir.funcs.index_get(hir_i64(c.owner_id)))
+        }
+        if graph.nodes.contains(key) {
+            let _ = graph.add(key, "", f"contract:{c.kind}:" + proof_expression(c.source_text))
+            proof_interval(c.span, owners, key)
+        }
+    }
+    for call in hir.call_edges {
+        if hir_i64(call.caller_fn_id) >= hir.funcs.len() || hir_i64(call.callee_fn_id) >= hir.funcs.len() { continue }
+        let caller = proof_symbol(hir, hir.funcs.index_get(hir_i64(call.caller_fn_id)))
+        if let Some(node) = graph.nodes.get(caller) {
+            node.edges.push(proof_symbol(hir, hir.funcs.index_get(hir_i64(call.callee_fn_id))))
+        }
+    }
+    // Function references and contract calls aren't necessarily runtime calls.
+    for expr in hir.exprs {
+        let off = builtin.to[i64](expr.span.file_id) * 4294967296 + hir_i64(expr.span.tok_start)
+        let key = owners.get(off) ?? { continue }
+        let node = graph.nodes.get(key) ?? { continue }
+        proof_type_edge(types, expr.type_id, node.edges)
+        if expr.kind == HIR_EXPR_GLOBAL && hir_i64(expr.data0) < hir.globals.len() {
+            let g = hir.globals.index_get(hir_i64(expr.data0))
+            let value = if g.const_str_sym == HIR_NONE { "" } else { hir.pool.sym_text(g.const_str_sym) }
+            let identity = semantic_field(hir.pool.sym_text(g.name_sym)) + semantic_field(hir.pool.canonical_type_key(g.type_id))
+            let _ = graph.add(key, "", "global:" + identity + f"{g.const_int}:{g.wide_mag}:" + value)
+        } else if (expr.kind == HIR_EXPR_FN_REF || expr.kind == HIR_EXPR_CALL || expr.kind == HIR_EXPR_METHOD_CALL) &&
+            (expr.flags & HIR_EFLAG_BUILTIN) == 0 && hir_i64(expr.data0) < hir.funcs.len() {
+            node.edges.push(proof_symbol(hir, hir.funcs.index_get(hir_i64(expr.data0))))
+        }
+    }
+}

@@ -20,6 +20,9 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
+import stage1.verify.semantic_hir.{proof_symbol}
+
 import runtime_abi.{host_path_join}
 import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
@@ -348,6 +351,7 @@ pub struct VerifyReport {
     pub source_file_digests: DomainVec[String],
     pub target_fn_fingerprints: DomainVec[String],
     pub dep_digests: DomainVec[String],
+    pub lock_digests: DomainVec[String],
     pub cert_entries: DomainVec[String],
     pub premise_entries: DomainVec[String],
 }
@@ -399,6 +403,7 @@ impl VerifyReport {
             source_file_digests: DomainVec[String].with_capacity(4),
             target_fn_fingerprints: DomainVec[String].with_capacity(16),
             dep_digests: DomainVec[String].with_capacity(8),
+            lock_digests: DomainVec[String].with_capacity(8),
             cert_entries: DomainVec[String].with_capacity(16),
             premise_entries: DomainVec[String].with_capacity(8),
         }
@@ -435,6 +440,7 @@ impl VerifyReport {
         self.source_file_digests.destroy()
         self.target_fn_fingerprints.destroy()
         self.dep_digests.destroy()
+        self.lock_digests.destroy()
         self.cert_entries.destroy()
         self.premise_entries.destroy()
     }
@@ -573,7 +579,7 @@ fn verify_fn_matches_exact_filter(hir: TypedHir, fid: u32, fname: String, fn_fil
     return false
 }
 
-pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
+pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract], graph: SemanticGraph,
                       file_paths: DomainVec[String], opts: VerifyOptions,
                       write_file: fn(String, String) -> Result[void, String],
                       mut report: VerifyReport) -> VerifyReport {
@@ -690,7 +696,18 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         report.functions_checked += 1
         report.target_functions.push(fname)
         let bundle = hir_build_fn_vcs_with_rlimit(hir, contracts, fid, fpath, unroll, opts.rlimit)
-        report.target_fn_fingerprints.push(fname + "=" + bundle.fn_hir_fingerprint)
+        let symbol = proof_symbol(hir, f)
+        let cone = graph.digest(symbol) catch err {
+            bundle.destroy()
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+        report.target_fn_fingerprints.push(semantic_field(symbol))
+        report.dep_digests.push(semantic_field(symbol) + cone)
+        if let Some(root) = graph.nodes.get(symbol) {
+            for part in root.parts { report.source_file_digests.push(part.digest) }
+        }
 
         let fn_has_tp = bundle.trusted_premises.len() > 0
         let fn_has_assume = bundle.uses_builtin_assume
@@ -1130,11 +1147,12 @@ pub fn verify_finalize_report(
         report.source_file_digests,
         report.target_fn_fingerprints,
         report.dep_digests,
+        report.lock_digests,
         report.cert_entries,
         report.premise_entries,
     )
 
-    if opts.check_receipt_path != "" {
+    if opts.check_receipt_path != "" && report.error_message == "" {
         let raw_opt = read_file(opts.check_receipt_path)
         if let Ok(raw) = raw_opt {
             let parsed_res = verify_parse_receipt_json(raw)
