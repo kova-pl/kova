@@ -123,8 +123,8 @@ class Ledger(Service):
             key, version = item["key"], int(row[3])
             delta = item["units"] if row[0] == "Paid" else -item["units"]
             self.db.execute("INSERT INTO events VALUES (?,?,?)", (version, key, json.dumps(item)))
-            self.record(key, "commit", "save")
             self.db.execute("INSERT INTO ledger VALUES (?,?,?)", (key, version, delta))
+        self.record(key, "commit", "save")
         self.record(key, "commit", "charge")
         return "Committed"
 

@@ -59,6 +59,24 @@ class Loopback(unittest.TestCase):
     def setUp(self):
         self.domain = Domain(os.environ["KOVA_BIN"])
 
+    def new_client(self):
+        service = Ledger(":memory:", self.domain)
+        self.addCleanup(service.db.close)
+        client = Refunds(service, ":memory:")
+        self.addCleanup(client.pending.close)
+        self.assertEqual(service.append(INPUTS["pay"]), "Committed")
+        return client
+
+    def test_rollback_has_no_commit_trace(self):
+        service = self.new_client().service
+        service.db.execute("""CREATE TRIGGER abort_payout BEFORE INSERT ON ledger
+                              BEGIN SELECT RAISE(ABORT, 'failed payout'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "failed payout"):
+            service.append(INPUTS["a"])
+        self.assertNotIn("tx-a", service.traces)
+        self.assertEqual(service.events(), [INPUTS["pay"]])
+        self.assertEqual(service.audit(), 0)
+
     def test_schedules(self):
         for case in PACK["cases"]:
             with self.subTest(case=case["id"]), tempfile.TemporaryDirectory() as tmp:
