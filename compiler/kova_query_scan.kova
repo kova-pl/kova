@@ -2903,6 +2903,16 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
 }
 
 pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
+    let memo = DomainMap[u32, String].with_capacity(16)
+    defer memo.destroy()
+    return scan_package_identity(db, rec, memo)
+}
+
+// Graph construction may still contain a cycle before diagnostics run.
+// Memoize completed subgraphs and bound recursion on an active edge.
+fn scan_package_identity(db: QueryDb, rec: PkgRecord, memo: DomainMap[u32, String]) -> String {
+    if let Some(id) = memo.get(rec.pkg_id) { return id }
+    let _ = memo.insert(rec.pkg_id, query_hash_blake3_hex("cycle:" + rec.pkg_name))
     let rows = DomainVec[String].new()
     defer rows.drop()
     for fid in rec.file_ids {
@@ -2910,10 +2920,16 @@ pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
         if file.published_instance != "" { return file.published_instance }
         rows.push(scan_path_basename(file.path) + "=" + file.blake3_hex)
     }
+    for dep in rec.dep_pkg_ids {
+        let upstream = db.pkgs.index_get(qdb_i64(dep))
+        rows.push("dependency:" + scan_package_identity(db, upstream, memo))
+    }
     scan_sort_str_vec(rows)
-    let mut material = "kova.package.v1\n" + rec.pkg_name
+    let mut material = "kova.package.v2\n" + rec.pkg_name
     for row in rows { material = material + "\n" + row }
-    return query_hash_blake3_hex(material)
+    let identity = query_hash_blake3_hex(material)
+    let _ = memo.insert(rec.pkg_id, identity)
+    return identity
 }
 
 // The forwarding package pins its upstream declaration owners. Check

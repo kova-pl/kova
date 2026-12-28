@@ -362,3 +362,34 @@ def test_locked_query_excludes_unscoped_cache(tmp_path):
                             text=True, timeout=120)
     assert result.returncode >= 0
     assert "symbol_not_found" in result.stdout or (result.returncode and "stray" in result.stderr)
+
+
+def test_transitive_republication_invalidates_pin(tmp_path):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    stage(tmp_path, "forward_b")
+
+    def emit(work, name):
+        raw = cli(work, "check", "--emit-bmeta", f"{name}.kova")
+        (tmp_path / f"{name}.bmeta").write_text(raw)
+        return json.loads(raw)["summary"]
+
+    stage(origin, "origin_a")
+    emit(origin, "identity")
+    before = emit(tmp_path, "forward")
+    relay = tmp_path / "forward.kova"
+    source = relay.read_text()
+    relay.unlink()
+    client = tmp_path / "client.kova"
+    client.write_text("package client\nimport forward\npub fn call() -> void { let x = forward.issue() }\n")
+    emit(tmp_path, "client")
+    client.unlink()
+    (tmp_path / "main.kova").write_text("package app\nimport client\nfn main() -> i64 { return 0 }\n")
+    cli(tmp_path, "check", "main.kova")
+    stage(origin, "origin_other")
+    emit(origin, "identity")
+    relay.write_text(source)
+    after = emit(tmp_path, "forward")
+    relay.unlink()
+    assert before["package_instance"] != after["package_instance"]
+    assert "identity mismatch for forward" in cli(tmp_path, "check", "main.kova", ok=False)
