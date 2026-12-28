@@ -324,3 +324,19 @@ def test_qualified_alias_access(tmp_path, modifier, code):
         result = cli(tmp_path, "check", main.name, ok=prefix == "pub ")
         if prefix == modifier:
             assert code in result and "Handle" in result
+
+
+@pytest.mark.parametrize("code", ["E0925", "E0987"])
+def test_restricted_function_value(tmp_path, code):
+    provider = tmp_path / "api.kova"
+    (tmp_path / "main.kova").write_text(
+        "package app\nimport api\nfn main() -> i64 {\n    let f = sample\n    return f()\n}\n")
+    for restricted in [False, True]:
+        header = "package api\n"
+        if restricted:
+            header = (header + "@internal\n" if code == "E0925" else
+                      '@experimental(reason: "test")\n' + header)
+        provider.write_text(header + "pub fn sample() -> i64 { return 0 }\n")
+        out = cli(tmp_path, "check", "main.kova", ok=not restricted)
+        if restricted:
+            assert code in out
