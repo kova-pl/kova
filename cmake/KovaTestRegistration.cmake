@@ -690,6 +690,13 @@ set_tests_properties(kova_kov2014_ui_cross_generation PROPERTIES
     ENVIRONMENT "${_keel_library_conformance_env}"
     TIMEOUT 450)
 
+add_test(NAME kova_kov2006_agent_parity
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2006_agent_parity.py")
+set_tests_properties(kova_kov2006_agent_parity PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}"
+    TIMEOUT 600)
+
 add_test(NAME kova_kov2025_dev_ci_release_matrix
     COMMAND "${Python3_EXECUTABLE}" -B
         tests/dev-ci-release/test_matrix.py)
