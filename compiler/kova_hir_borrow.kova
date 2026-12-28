@@ -3981,20 +3981,19 @@ fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i
     // of an ownership transfer of an ordinary synchronous callback.
     let mut writes_view = false
     if idx > 0 && call.kind == HIR_EXPR_METHOD_CALL && call_receiver_is_mut_self(hir, call) &&
-       call_may_retain_view_arg(hir, call, name, idx, 0) {
+       call_may_retain_view_arg(hir, bs, call, name, idx, 0) {
         writes_view = true
     }
     // Method slot zero is the receiver checked above. Keep the original
     // parameter indices for all explicit destinations.
-    if (call.kind == HIR_EXPR_CALL || call.kind == HIR_EXPR_METHOD_CALL) &&
-       (call.flags & HIR_EFLAG_BUILTIN) == 0 {
+    if (call.flags & HIR_EFLAG_BUILTIN) == 0 {
         for dest in 0..hir_i64(call.data2) {
             if dest == idx || (dest == 0 && call.kind == HIR_EXPR_METHOD_CALL) { continue }
             let target = hir.extra_u32.index_get(hir_i64(call.data1) + dest)
             if hir_i64(target) >= hir.exprs.len() { continue }
             let place = hir.exprs.index_get(hir_i64(target))
             if (place.flags & HIR_EFLAG_MUT_ARG) != 0 && hir_type_can_hide_callback(hir, place.type_id) &&
-               call_may_retain_view_arg(hir, call, name, idx, dest) {
+               call_may_retain_view_arg(hir, bs, call, name, idx, dest) {
                 writes_view = true
                 break
             }
@@ -5776,14 +5775,33 @@ fn block_may_retain_into_self_b(hir: TypedHir, body: HirBody, self_lid: LocalId,
     return expr_may_retain_into_self_b(hir, body, self_lid, tainted, blk.tail_expr, depth + 1)
 }
 
-fn call_may_retain_view_arg(hir: TypedHir, e: HirExpr, callee_name: String, arg_idx: i64, dest_idx: i64) -> bool {
+// Follow immutable aliases only. A mutable binding's initializer does
+// not determine its target at the call site.
+fn indirect_retention_target(hir: TypedHir, bs: BorrowState, callee: ExprId) -> u32 {
+    let mut id = callee
+    for _ in 0..(bs.local_init_expr.len() + 1) {
+        if hir_i64(id) >= hir.exprs.len() { break }
+        let e = hir.exprs.index_get(hir_i64(id))
+        if e.kind == HIR_EXPR_FN_REF { return e.data0 }
+        if e.kind != HIR_EXPR_LOCAL || hir_i64(e.data0) >= hir.locals.len() ||
+           hir.locals.index_get(hir_i64(e.data0)).is_mut { break }
+        let slot = bs.slot(e.data0)
+        if slot < 0 { break }
+        id = bs.local_init_expr.index_get(slot)
+    }
+    return HIR_NONE
+}
+
+fn call_may_retain_view_arg(hir: TypedHir, bs: BorrowState, e: HirExpr, callee_name: String, arg_idx: i64, dest_idx: i64) -> bool {
     if is_known_container_store_method_name(callee_name) { return true }
     if (e.flags & HIR_EFLAG_BUILTIN) != 0 { return false }
-    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 || e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() {
+    let target = if e.kind == HIR_EXPR_INDIRECT_CALL { indirect_retention_target(hir, bs, e.data0) } else { e.data0 }
+    if e.kind == HIR_EXPR_INDIRECT_CALL && hir_i64(target) >= hir.funcs.len() { return true }
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 || hir_i64(target) >= hir.funcs.len() {
         return !str_eq(callee_name, "read") && !str_eq(callee_name, "write") &&
             !hir_str_ends_with(callee_name, ".read") && !hir_str_ends_with(callee_name, ".write")
     }
-    let cfn = hir.funcs.index_get(hir_i64(e.data0))
+    let cfn = hir.funcs.index_get(hir_i64(target))
     if cfn.body_id == HIR_NONE || hir_i64(cfn.body_id) >= hir.bodies.len() ||
        dest_idx >= hir_i64(cfn.param_len) || arg_idx >= hir_i64(cfn.param_len) ||
        hir_i64(cfn.param_start) + hir_i64(cfn.param_len) > hir.params.len() {
@@ -6614,7 +6632,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                 hir_type_contains_mut_slice(hir, recv_ty) ||
                                 hir_type_contains_any_slice_depth(hir, recv_ty, 0)
                             if arg_has_slice && mut_compat &&
-                               call_may_retain_view_arg(hir, e, callee_name, bi_arg, 0) {
+                               call_may_retain_view_arg(hir, bs, e, callee_name, bi_arg, 0) {
                                 if bs.in_closure && bs_is_closure_captured(bs, recv_root) &&
                                    expr_borrows_from_closure_local_or_param(hir, bs, arg_eid) {
                                     hir.diags.error("E0712", e.span,

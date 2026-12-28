@@ -88,6 +88,21 @@ fn bad(w: Writer, row: RowView, mut out: Box) {
     w.save(move || row.bytes.len(), mut out)
 }""", "E0712", "transfer closure", "from `row`")
 
+    def test_indirect_writeback(self):
+        for body, expected in (
+            ("out.cb = cb", ("E0712", "transfer closure", "from `row`")),
+            ("println(cb())", ()),
+        ):
+            with self.subTest(body=body):
+                self.check(HEADER + "fn use_cb(cb: fn() -> i64, mut out: Box) { " + body + """ }
+fn invoke(row: RowView, mut out: Box) {
+    let f = use_cb
+    f(move || row.bytes.len(), mut out)
+}""", *expected)
+        self.check(HEADER + """fn bad(f: fn(fn() -> i64, mut Box) -> void, row: RowView, mut out: Box) {
+    f(move || row.bytes.len(), mut out)
+}""", "E0712", "transfer closure", "from `row`")
+
     def test_local_derived_return(self):
         self.check(HEADER + "fn bad() -> fn() -> i64 {\n" + LOCAL +
                    "let part = row.bytes[0..1]\nreturn move || part.len()\n}",
