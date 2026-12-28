@@ -46,6 +46,61 @@ fn leak() -> ref Item {
 """, "return with", "E0712")
 
 
+def authority(compiler, root):
+    # PolicyMgr calls Gate.admit via the real MemPolicy slot. Neither this
+    # dispatch nor an enclosing unsafe block authorizes the nested closure.
+    policy = """import std.mem.{ArenaMgr, MemManager, MemPolicy, PolicyMgr, PoolMgr}
+struct Gate { pool: PoolMgr, env: ArenaMgr }
+fn invoke(f: fn() -> void) { f() }
+impl MemPolicy for Gate {
+    pub fn admit(self, size: i64, align: i64) -> bool {
+        with (mem: self.env) {
+            ACTION
+        }
+        return true
+    }
+    pub fn record(self, size: i64, align: i64, success: bool) {}
+}
+fn request(pool: PoolMgr, gate: Gate) -> i64 {
+    let mgr = PolicyMgr.new(pool, gate)
+    with (mem: gate.env) {
+        CALLER
+        return mgr.alloc_bytes(8, 8)
+    }
+}
+"""
+    for name, action, caller, operation in (
+        ("caller", "", "mgr.reset()", "mgr.reset()"),
+        ("policy", "self.pool.reset()", "", "self.pool.reset()"),
+        ("callback", "unsafe { invoke(|| { self.pool.reset() }) }", "", "self.pool.reset()"),
+    ):
+        body = policy.replace("ACTION", action).replace("CALLER", caller)
+        probe(compiler, root, name + "_denied", body, operation)
+        probe(compiler, root, name + "_explicit", body.replace(operation, "unsafe { " + operation + " }"))
+
+    task = """import std.task.{TaskMgr, TaskScope, deadline}
+import std.time.{Deadline}
+import std.mem.{ArenaMgr, PoolMgr}
+fn observe(limit: Deadline) { let _ = limit.as_ns() }
+fn submit(env: ArenaMgr, mgr: TaskMgr, limit: Deadline, group: TaskScope, pool: PoolMgr) {
+    with (mem: env) {
+        ACTION
+    }
+}
+"""
+    for name, action, code in (
+        ("read_only", "(deadline() ?? Deadline.none()).cancel()", "E0201"),
+        ("no_ambient_task", "with (task: mgr) { observe(limit) }", "E0202"),
+        ("no_budget", "let _ = mgr.spawn(move || { observe() })", "E0202"),
+        ("explicit_budget", "let _ = mgr.spawn(move || { observe(limit) })", None),
+        ("explicit_cancel", "group.cancel()", None),
+        ("spawn_denied", "unsafe { let _ = mgr.spawn(move || { pool.reset() }) }", "E0223"),
+        ("spawn_explicit", "let _ = mgr.spawn(move || { unsafe { pool.reset() } })", None),
+    ):
+        probe(compiler, root, name, task.replace("ACTION", action), action if code else None, code)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
+        authority(Path(sys.argv[1]).resolve(), Path(directory))
         loans(Path(sys.argv[1]).resolve(), Path(directory))
