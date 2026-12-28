@@ -48,6 +48,12 @@ import kova_g2_obligations.{
     G2Obligation, G2Summary, g2_format_obligations, g2_obligations_digest,
     g2_scan_source,
 }
+import kova_resource_facts.{
+    ResourceFactCacheEntry, ResourceFactInputs, ResourceFactSummary,
+    resource_fact_cache_file_name, resource_fact_cache_insert,
+    resource_fact_cache_lookup, resource_fact_format, resource_fact_invalidation_reason,
+    resource_fact_parse_summary, resource_fact_summary, resource_fact_with_cache_status,
+}
 import kova_query_scan.{
     scan_collect_pkg_siblings, scan_discover_search_roots, scan_file_exists,
     scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
@@ -1172,8 +1178,109 @@ fn replay_remove_tree(path: String) -> void {
     let _removed = unsafe { keel_remove_dir(path) }
 }
 
+fn verify_wave_a_count_dir_entries(dir: String) -> i64 {
+    let names = DomainVec[String].new()
+    defer names.destroy()
+    if !scan_list_dir_names(dir, names) { return 0 }
+    return names.len()
+}
+
+fn verify_wave_a_find_prior_summary(dir: String, module_path: String,
+                                    current: ResourceFactSummary) -> Option[ResourceFactSummary] {
+    let names = DomainVec[String].new()
+    defer names.destroy()
+    if !scan_list_dir_names(dir, names) { return None }
+    let mut best = current
+    let mut found = false
+    let mut i: i64 = 0
+    while i < names.len() {
+        let name = names.index_get(i)
+        i += 1
+        if !starts_with(name, "fwa_") { continue }
+        let path = host_path_join(dir, name)
+        let some_summary = verify_wave_a_read_resource_summary(path)
+        let Some(summary) = some_summary else { continue }
+        if summary.module_path == module_path { return Some(summary) }
+        if !found {
+            best = summary
+            found = true
+        }
+    }
+    if found { return Some(best) }
+    return None
+}
+
+fn verify_wave_a_evict_cache_dir(dir: String, keep_key: String, max_entries: i64) -> void {
+    if max_entries <= 0 { return }
+    let names = DomainVec[String].new()
+    defer names.destroy()
+    if !scan_list_dir_names(dir, names) { return }
+    let keep_name = resource_fact_cache_file_name(keep_key)
+    let mut excess = names.len()
+    if excess <= max_entries { return }
+    let mut i: i64 = 0
+    while i < names.len() && excess > max_entries {
+        let name = names.index_get(i)
+        i += 1
+        if name == keep_name || !starts_with(name, "fwa_") { continue }
+        let removed = unsafe { keel_remove_file(host_path_join(dir, name)) }
+        if removed != 0 { excess -= 1 }
+    }
+}
+
 fn replay_cleanup_dir(tmp_root: String, sub_name: String) -> void {
     replay_remove_tree(host_path_join(tmp_root, sub_name))
+}
+
+fn verify_wave_a_read_resource_summary(path: String) -> Option[ResourceFactSummary] {
+    let raw = driver_tool_read(path) catch { return None }
+    let summary = resource_fact_parse_summary(raw)
+    if summary.schema != "resource_fact_summary_v1" { return None }
+    if summary.cache_key == "" { return None }
+    return Some(summary)
+}
+
+fn verify_wave_a_write_resource_summary(out_path: String, cache_dir: String,
+                                        module_path: String, source_text: String,
+                                        mut report: VerifyReport) -> VerifyReport {
+    let inputs = ResourceFactInputs.new(module_path, source_text)
+    let current = resource_fact_summary(inputs)
+    let mut final_summary = current
+    if cache_dir != "" {
+        let _ = hps_create_directory(cache_dir)
+        let cache_path = host_path_join(cache_dir, resource_fact_cache_file_name(current.cache_key))
+        let existing = verify_wave_a_read_resource_summary(cache_path)
+        let mut prior = verify_wave_a_find_prior_summary(cache_dir, module_path, current)
+        if let Some(_) = existing {
+            prior = existing
+        }
+        if let Some(previous) = prior {
+            let reason = resource_fact_invalidation_reason(previous, current)
+            if reason == "none" {
+                final_summary = resource_fact_with_cache_status(current, true, "none")
+            } else {
+                final_summary = resource_fact_with_cache_status(current, false, reason)
+            }
+        }
+        let prior_entries = verify_wave_a_count_dir_entries(cache_dir)
+        let write = driver_tool_write(cache_path, resource_fact_format(final_summary))
+        write catch werr {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = "failed to write resource-fact cache entry `" + cache_path + "`: " + werr
+            return report
+        }
+        verify_wave_a_evict_cache_dir(cache_dir, current.cache_key, 64)
+        if prior_entries >= 64 && final_summary.invalidation_reason != "none" {
+            final_summary = resource_fact_with_cache_status(final_summary, false, "evicted")
+        }
+    }
+    let parent = host_path_dirname(out_path)
+    if parent != "" && parent != "." { let _ = hps_create_directory(parent) }
+    driver_tool_write(out_path, resource_fact_format(final_summary)) catch werr {
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = "failed to write --resource-summary-out `" + out_path + "`: " + werr
+    }
+    return report
 }
 
 fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyReport) -> VerifyReport {
@@ -2476,6 +2583,18 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             report.is_stale = false
             report.error_message = "failed to write --emit-g2-obligations file `" + wave_a.emit_g2_obligations_path + "`: " + werr
         }
+    }
+
+    if wave_a.resource_summary_out_path != "" && report.error_message == "" && sources.files.len() > 0 {
+        let summary_source_path = sources.files.index_get(0)
+        let summary_source = driver_tool_read(summary_source_path) catch { "" }
+        report = verify_wave_a_write_resource_summary(
+            wave_a.resource_summary_out_path,
+            wave_a.fact_cache_dir,
+            summary_source_path,
+            summary_source,
+            report,
+        )
     }
 
     if opts.output_format == "agent" {
