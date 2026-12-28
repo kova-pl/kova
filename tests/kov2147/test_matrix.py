@@ -9,7 +9,7 @@ compares live ``run``/``check`` results with ``tests/kov2147/baseline.json``.
   * ``r26_target_verdict``   — the desired MVS behaviour
   * ``live_observed``        — what the supplied compiler actually did
 
-KOV-2148 keeps both historical gap observations intact. The live compiler
+KOV-2149 keeps both historical gap observations intact. The live compiler
 must now snapshot the plain Copy value and still reject the mutable view.
 
 Usage (worktree root):
@@ -133,7 +133,7 @@ class SnapshotMatrix(unittest.TestCase):
         if name == "gap_implicit24":
             self.assertTrue(row["pins_gap"])
             self.assertEqual(row["live_observed"]["diagnostics"][0]["code"], "E0944")
-            self.check_positive(name, row, {"mode": "run", "steps": ["7"]})
+            self.check_positive(name, row, {"mode": "run", "steps": ["7", "9", "11"]})
         elif row["kind"] == "positive":
             self.check_positive(name, row)
         else:

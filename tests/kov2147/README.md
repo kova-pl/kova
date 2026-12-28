@@ -1,8 +1,8 @@
 # KOV-2147 · MVS same-source snapshot observation matrix
 
-**KOV-2148 live contract.** The JSON and tables below record the original
+**KOV-2149 live contract.** The JSON and tables below record the original
 KOV-2147 observations. The runner now requires `gap_implicit24` to pass
-`check` and print `7`. The 1 MiB case holds a mutable slice, so it still
+`check` and print `7`, `9`, `11` for the first snapshot, the next snapshot and the final source. The 1 MiB case holds a mutable slice, so it still
 requires both E0944 and E0712. The legacy slice control calls `bad(sl)`
 to match its positional parameter and isolate the overlapping view error.
 All other rows retain their recorded output or diagnostics.
