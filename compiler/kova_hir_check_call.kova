@@ -3884,15 +3884,17 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
 
     let total_params = hir_i64(mf.param_len)
     let has_fixed_sig = hir_i64(mf.param_start) + total_params <= hir.params.len()
-    let has_self = has_fixed_sig && total_params > 0 &&
-        hir.params.index_get(hir_i64(mf.param_start)).is_self
+    let binding = hir.callable_binding(method_fid, HirBoundFields {
+        receiver: if allow_self { recv_e } else { HIR_NONE }, capture_start: 0, capture_len: 0,
+    })
+    let has_self = binding.remaining_start != mf.param_start
     if has_fixed_sig && has_self != allow_self {
         let reason = if has_self { " requires a receiver" } else { " cannot take a receiver" }
         hir.diags.error("E0202", node.span, "method `" + mname + "`" + reason)
         return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
     let p_offset: i64 = if has_self { 1 } else { 0 }
-    let expected_arity = total_params - p_offset
+    let expected_arity = hir_i64(binding.remaining_len)
 
     if !cur_st.in_ghost && hir_fn_is_ghost(hir, mf) {
         hir.diags.error("E0988", node.span,
@@ -3913,7 +3915,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let args_out = DomainVec[u32].with_capacity(a_len + p_offset)
     defer args_out.destroy()
     if has_self {
-        args_out.push(recv_e)
+        args_out.push(binding.bound_fields.receiver)
     }
 
     let mut cb_susp_mask: u64 = 0
@@ -3923,7 +3925,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
         let p_idx = p_offset + ai
         let p_raw = if has_fixed_sig && p_idx < total_params {
-            hir.params.index_get(hir_i64(mf.param_start) + p_idx).type_id
+            hir.params.index_get(hir_i64(binding.remaining_start) + ai).type_id
         } else { HIR_NONE }
         let mut p_exp = if p_raw != HIR_NONE {
             hir_subst_type_list(hir, p_raw, targs)
@@ -3957,13 +3959,13 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         if mf.is_extern && is_mut_arg {
             record_mut_loan(hir, cur_st, ae, true)
         } else if !mf.is_extern && has_fixed_sig && p_idx < total_params {
-            let _ = bind_declared_slot(hir, cur_st, ae, ai, hir_i64(mf.param_start) + p_idx, is_mut_arg)
+            let _ = bind_declared_slot(hir, cur_st, ae, ai, hir_i64(binding.remaining_start) + ai, is_mut_arg)
         }
         if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
             if expr_may_suspend_as_callback(hir, cur_st, ae) {
                 cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](p_idx))
-                if p_idx < hir_i64(mf.param_len) && (hir_i64(mf.param_start) + p_idx) < hir.params.len() {
-                    let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(mf.param_start) + p_idx).name_sym)
+                if p_idx < hir_i64(mf.param_len) && (hir_i64(binding.remaining_start) + ai) < hir.params.len() {
+                    let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(binding.remaining_start) + ai).name_sym)
                     if !str_eq(spn, "") {
                         cb_susp_names = if str_eq(cb_susp_names, "") { spn } else { cb_susp_names + ", " + spn }
                     }
@@ -4044,7 +4046,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
     }
     let call_kind: u16 = if has_self { HIR_EXPR_METHOD_CALL } else { HIR_EXPR_CALL }
-    let eid = hir.alloc_expr(call_kind, cflags, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)
+    let eid = hir.alloc_expr(call_kind, cflags, ret_ty, node.span, binding.target, as_, hir_u32(args_out.len()), 0)
     if (infer_ctor || variable != HIR_NONE) && hir.pool.type_row(targs.index_get(0)).kind == HIR_TY_INFER {
         if infer_ctor {
             cur_st.pending_ctors.push(PendingConstructor {

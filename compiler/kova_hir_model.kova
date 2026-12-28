@@ -530,6 +530,23 @@ pub struct HirPlaceStep {
     pub end_idx: i64,
 }
 
+// A non-owning view into TypedHir. A method binds one already checked
+// receiver expression. A lambda binds the ordered capture rows (including
+// their place provenance) behind one anonymous environment parameter.
+// Keep the target ID so later effect propagation and specialization are visible.
+pub struct HirBoundFields {
+    pub receiver: ExprId,
+    pub capture_start: u32,
+    pub capture_len: u32,
+}
+
+pub struct HirCallableBinding {
+    pub target: DefId,
+    pub bound_fields: HirBoundFields,
+    pub remaining_start: u32,
+    pub remaining_len: u32,
+}
+
 pub struct HirClosureInfo {
     pub closure_id: u32,
     pub owner_fn_id: DefId,
@@ -1368,15 +1385,39 @@ impl TypedHir {
         return HIR_NONE
     }
 
-    // Lifted parameters end with the source slots, with or without an environment.
+    // Both self and $env occupy one leading slot. A captureless extern C
+    // callback has no such slot. Never infer that offset from capture count.
+    pub fn callable_binding(self, target: DefId, fields: HirBoundFields) -> HirCallableBinding {
+        if target == HIR_NONE || hir_i64(target) >= self.funcs.len() {
+            return HirCallableBinding {
+                target: target, bound_fields: fields, remaining_start: 0, remaining_len: 0,
+            }
+        }
+        let f = self.funcs.index_get(hir_i64(target))
+        let has_self = f.param_len > 0 && hir_i64(f.param_start) + hir_i64(f.param_len) <= self.params.len() &&
+            self.params.index_get(hir_i64(f.param_start)).is_self
+        let prefix: u32 = if has_self { 1 } else { 0 }
+        return HirCallableBinding {
+            target: target, bound_fields: fields,
+            remaining_start: f.param_start + prefix,
+            remaining_len: if hir_i64(f.param_start) + hir_i64(f.param_len) <= self.params.len() { f.param_len - prefix } else { 0 },
+        }
+    }
+
+    pub fn closure_binding(self, ci: HirClosureInfo) -> HirCallableBinding {
+        return self.callable_binding(ci.lifted_fn_id, HirBoundFields {
+            receiver: HIR_NONE, capture_start: ci.capture_start, capture_len: ci.capture_len,
+        })
+    }
+
     pub fn closure_slot_moves(self, ty: TypeId, index: i64) -> bool {
         let row = self.pool.type_row(ty)
         if row.kind != HIR_TY_CLOSURE || (row.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) == 0 ||
            index >= hir_i64(row.extra_len) || hir_i64(row.second) >= self.closures.len() { return false }
         let ci = self.closures.index_get(hir_i64(row.second))
-        let lifted = self.funcs.index_get(hir_i64(ci.lifted_fn_id))
-        let start = hir_i64(lifted.param_start) + hir_i64(lifted.param_len) - hir_i64(row.extra_len)
-        return self.params.index_get(start + index).is_move
+        let binding = self.closure_binding(ci)
+        if index < 0 || index >= hir_i64(binding.remaining_len) { return false }
+        return self.params.index_get(hir_i64(binding.remaining_start) + index).is_move
     }
 
     pub fn append_bound_args(self, index: i64, args: DomainVec[u32]) {

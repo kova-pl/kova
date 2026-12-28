@@ -6244,6 +6244,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     if e.kind == HIR_EXPR_CLOSURE {
         let cid = e.data0
         let ci = hir.closures.index_get(hir_i64(cid))
+        let binding = hir.closure_binding(ci)
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
         let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
@@ -6251,8 +6252,8 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         inner.active_closure = cid
         // A moved environment retains the values at construction, even if
         // the source holder is subsequently overwritten.
-        for i in 0..hir_i64(ci.capture_len) {
-            let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        for i in 0..hir_i64(binding.bound_fields.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(binding.bound_fields.capture_start) + i)
             if !cap.by_move || !type_may_hold_callable(hir, cap.type_id) { continue }
             for j in 0..bs.own_states.callbacks.len() {
                 let link = bs.own_states.callbacks.index_get(j)
@@ -6283,24 +6284,19 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             }
             uci += 1
         }
-        if ci.lifted_fn_id != HIR_NONE && hir_i64(ci.lifted_fn_id) < hir.funcs.len() {
-            let lfn = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
-            let mut lpi: i64 = 0
-            while lpi < hir_i64(lfn.param_len) && hir_i64(lfn.param_start) + lpi < hir.params.len() {
-                let pm = hir.params.index_get(hir_i64(lfn.param_start) + lpi)
-                if !pm.is_move && pm.local_id != HIR_NONE {
-                    let pslot = inner.slot(pm.local_id)
-                    if pslot >= 0 {
-                        let mut bp_mut = inner.borrowed_param_kind
-                        bp_mut.index_set(pslot, BORROW_PARAM_ARG)
-                    }
+        for lpi in 0..hir_i64(binding.remaining_len) {
+            let pm = hir.params.index_get(hir_i64(binding.remaining_start) + lpi)
+            if !pm.is_move && pm.local_id != HIR_NONE {
+                let pslot = inner.slot(pm.local_id)
+                if pslot >= 0 {
+                    let mut bp_mut = inner.borrowed_param_kind
+                    bp_mut.index_set(pslot, BORROW_PARAM_ARG)
                 }
-                lpi += 1
             }
         }
         let mut i: i64 = 0
-        while i < hir_i64(ci.capture_len) {
-            let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        while i < hir_i64(binding.bound_fields.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(binding.bound_fields.capture_start) + i)
             let cap_loc = hir.locals.index_get(hir_i64(cap.local_id))
             inner.closure_captured_locals.push(cap.local_id)
             inner.set_own(cap.local_id, OWN_ALIVE)
