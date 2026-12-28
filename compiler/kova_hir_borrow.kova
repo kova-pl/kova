@@ -2103,11 +2103,52 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
 }
 
 
+// Vec.resize checks the element type before entering its push loop. Verify
+// the dominating guard and both receiver identities, not just the package.
+fn guarded_resize_push(hir: TypedHir, bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> bool {
+    if index != 1 || call.data2 != 2 || eid == HIR_NONE ||
+       !str_eq(hir.module.pkg_name, "std.collections") { return false }
+    let fid = borrow_body_fn_id(hir, bs)
+    if fid == HIR_NONE || hir_i64(fid) >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if !f.is_method || f.param_len != 3 || f.owner_type_id == HIR_NONE ||
+       !str_eq(hir.pool.sym_text(f.name_sym), "resize") ||
+       !str_eq(hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym), "Vec") { return false }
+    let value = hir.exprs.index_get(hir_i64(eid))
+    let recv = hir.params.index_get(hir_i64(f.param_start)).local_id
+    if value.kind != HIR_EXPR_LOCAL || value.data0 != hir.params.index_get(hir_i64(f.param_start) + 2).local_id ||
+       (value.flags & HIR_EFLAG_MOVE) != 0 || !hir_is_copy_unknown_in_fn(hir, fid, value.type_id) ||
+       !is_vec_self_call(hir, call, recv, "push") { return false }
+    let body = hir.bodies.index_get(hir_i64(bs.body_id))
+    let block = hir.blocks.index_get(hir_i64(body.root_block))
+    if block.stmt_len == 0 { return false }
+    let first = hir.stmts.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(block.stmt_start))))
+    if first.kind != HIR_STMT_EXPR || (first.flags & HIR_SFLAG_GHOST) != 0 || first.data0 == HIR_NONE { return false }
+    let guard = hir.exprs.index_get(hir_i64(first.data0))
+    return guard.data2 == 1 && is_vec_self_call(hir, guard, recv, "require_copy_scalar")
+}
+
+fn is_vec_self_call(hir: TypedHir, call: HirExpr, recv: LocalId, name: String) -> bool {
+    if (call.kind != HIR_EXPR_METHOD_CALL && call.kind != HIR_EXPR_CALL) ||
+       (call.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 ||
+       call.data0 == HIR_NONE || hir_i64(call.data0) >= hir.funcs.len() || call.data1 == HIR_NONE { return false }
+    let f = hir.funcs.index_get(hir_i64(call.data0))
+    if !f.is_method || f.owner_type_id == HIR_NONE ||
+       !str_eq(hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym), "Vec") { return false }
+    let method = hir.pool.sym_text(f.name_sym)
+    if !str_eq(method, name) && !starts_with(method, name + "$m$") { return false }
+    let rid = hir.extra_u32.index_get(hir_i64(call.data1))
+    if rid == HIR_NONE { return false }
+    let receiver = hir.exprs.index_get(hir_i64(rid))
+    return receiver.kind == HIR_EXPR_LOCAL && receiver.data0 == recv
+}
+
 // The declaration determines transfer even on the last use. The common
 // expression walker already handles unique, generic and once-only locals.
 // A declared move also transfers non-unique non-Copy values (e.g. String).
 fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> BorrowState {
-    let consume = call_arg_should_consume(hir, call, index, eid)
+    let consume = call_arg_should_consume(hir, call, index, eid) &&
+        !guarded_resize_push(hir, bs, call, index, eid)
     bs = borrow_walk_expr(hir, bs, eid, consume, HIR_EFLAG_MOVE, consume && (call.flags & HIR_EFLAG_BUILTIN) == 0)
     if !consume || eid == HIR_NONE || (call.flags & HIR_EFLAG_BUILTIN) != 0 { return bs }
     let arg = hir.exprs.index_get(hir_i64(eid))
@@ -2116,10 +2157,7 @@ fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, ind
     if loc.is_unique { return bs }
     let caller = borrow_body_fn_id(hir, bs)
     let capability = hir_copy_capability_in_fn(hir, caller, loc.type_id)
-    // Match borrow_use_local for generic std templates (e.g. guarded Vec.resize).
-    // This affects move bookkeeping only. Same-call conflicts still require proof.
-    if capability == HIR_COPY_PROVEN_COPY ||
-       (capability == HIR_COPY_UNKNOWN && borrow_is_trusted_std_fn(hir, caller)) { return bs }
+    if capability == HIR_COPY_PROVEN_COPY { return bs }
     if bs.is_borrowed_param(arg.data0) || bs.is_borrowed_pat(arg.data0) {
         hir.diags.error("E0713", arg.span, "cannot transfer borrowed non-Copy value `" + hir.pool.sym_text(loc.name_sym) + "`")
     }
@@ -3183,29 +3221,8 @@ fn borrow_body_fn_id(hir: TypedHir, bs: BorrowState) -> DefId {
     return HIR_NONE
 }
 
-fn borrow_is_trusted_std_fn(hir: TypedHir, fid: DefId) -> bool {
-    if hir_is_trusted_std_pkg(hir.module.pkg_name) { return true }
-    if fid != HIR_NONE && hir_i64(fid) < hir.funcs.len() {
-        if let Some(prov) = hir.generic_providers.get(hir_i64(fid)) {
-            if hir_is_trusted_std_pkg(prov) { return true }
-        }
-        let f = hir.funcs.index_get(hir_i64(fid))
-        if f.link_sym != HIR_NONE {
-            let ls = hir.pool.sym_text(f.link_sym)
-            if f.is_imported && (starts_with(ls, "kova_fn_std_") || starts_with(ls, "kova_fn_std__") || starts_with(ls, "std.")) {
-                return true
-            }
-            if contains(ls, "__std_") && contains(ls, "$") {
-                return true
-            }
-        }
-    }
-    return false
-}
-
 fn borrow_is_unknown_copy(hir: TypedHir, bs: BorrowState, tid: TypeId) -> bool {
     let fid = borrow_body_fn_id(hir, bs)
-    if borrow_is_trusted_std_fn(hir, fid) { return false }
     return hir_copy_capability_in_fn(hir, fid, tid) == HIR_COPY_UNKNOWN
 }
 

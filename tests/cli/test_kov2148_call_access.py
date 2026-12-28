@@ -72,6 +72,11 @@ class CallAccess(unittest.TestCase):
                 self.check(prefix + "fn probe(mut x: P) -> i64 { return observe(x, change(mut x)) }", error)
                 self.check(prefix + "fn ok(x: P, mut y: P) -> i64 { return observe(x, change(mut y)) }")
 
+    def test_generic_transfer_reuse(self):
+        for bound, error in (("", "E0208"), (": Copy", None)):
+            self.check("fn take[T](move x: T) {}\n"
+                       f"fn twice[T{bound}](move x: T) {{ take[T](x); take[T](x) }}", error)
+
     def test_view_and_capture_outlive_evaluation(self):
         self.check("struct View { xs: []i64 }\n"
                    "fn take(mut dst: View, src: View) {}\n"
