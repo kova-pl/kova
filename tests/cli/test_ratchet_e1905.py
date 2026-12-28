@@ -166,11 +166,22 @@ def check_ratchet(compiler, directory, environment, governance_only=False):
     identity = "fn identity(x: i64) -> i64 { return x }\n"
     other = '@cfg(target_os: "macos")\n' + requires + ensures + identity
     variants.write_text(linux + ensures + identity + other)
+    relaxation = directory / "relaxation.kova"
+    private = "@pure fn valid(x: i64) -> bool { return x >= 0 }\n"
+    unused = "@pure fn ready() -> bool { return true }\n"
+    checked = "fn checked(x: i64) {}\n"
+    relaxation.write_text(private + unused + "@requires(valid(x))\n" + checked)
     git("add", ".")
     git("commit", "-qm", "verification baseline")
     base = git("rev-parse", "HEAD")
     explicit = ("--base-ref", base)
     check(*explicit)
+    relaxation.write_text(unused + checked)
+    check(*explicit)
+    relaxation.write_text(private + unused.replace("true", "false") +
+                          "@requires(valid(x))\n" + checked + "@requires(ready())\nfn added() {}\n")
+    check(*explicit)
+    git("checkout", base, "--", relaxation.name)
     invalid = run((compiler, "check", "--ack-all"), directory, environment, expected=2)
     assert "require --ci-governance" in invalid.stderr, invalid
     blanket = run((compiler, "check", "--ci-governance", "--ack-all", "--json", *explicit),

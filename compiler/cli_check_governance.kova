@@ -278,8 +278,10 @@ fn gov_contract_terms(stream: SyntaxTokenStream, source: GovSource, subject: Str
         gov_contract_terms(stream, source, subject, annotation, split + 1, end)
     } else {
         let predicate = gov_token_key(stream, first, end)
-        let refs = gov_references(stream, source, first, end, source.revision.graph.roots)
-        let _ = source.revision.bindings.insert(gov_term_key(subject, annotation, predicate), refs)
+        let id = gov_term_key(subject, annotation, predicate)
+        let term = source.revision.graph.ensure("term:" + id)
+        let refs = gov_references(stream, source, first, end, term.edges)
+        let _ = source.revision.bindings.insert(id, refs)
         source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: predicate, legacy: false })
     }
 }
@@ -688,6 +690,8 @@ fn gov_add_unchanged(stream: SyntaxTokenStream, path: String, graph: SemanticGra
     let source = gov_source("", path, temp)
     defer gov_source_destroy(source)
     let _ = gov_collect_declarations(stream, 0, source, "", 0, 0, false)
+    // These terms are present in both snapshots by construction.
+    for entry in temp.bindings { graph.roots.push("term:" + entry.key) }
     gov_revision_destroy(temp)
 }
 
@@ -713,25 +717,24 @@ fn gov_check_parts(side: GovRevision, opposite: GovRevision, keys: DomainSet[Str
 }
 
 fn gov_check_dependencies(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
-    let reachable = before.graph.reachable()
-    let next = after.graph.reachable()
     let reported = DomainSet[String].create()
-    defer { reachable.destroy(); next.destroy(); reported.destroy() }
+    defer reported.destroy()
+    // Monotonicity handles removed guarantees and added requirements.
+    // Only retained terms protect helpers across the two revisions.
     for term in after.contracts {
-        if after.approved.contains(term.path) { continue }
         let id = gov_term_key(term.subject, term.annotation, term.predicate)
-        if let Some(old) = before.bindings.get(id) {
-            if let Some(current) = after.bindings.get(id) {
-                if old != current && reported.insert(term.path) {
-                    hps_gov_finding(findings, "E1905", term.path, "changed contract binding " + term.subject)
-                }
-            }
+        let old = before.bindings.get(id) ?? { continue }
+        let current = after.bindings.get(id) ?? { continue }
+        before.graph.roots.push("term:" + id)
+        after.graph.roots.push("term:" + id)
+        if old != current && !after.approved.contains(term.path) && reported.insert(term.path) {
+            hps_gov_finding(findings, "E1905", term.path, "changed contract binding " + term.subject)
         }
     }
-    // A new helper used only by a new contract is additive.
-    for key in next {
-        if before.graph.nodes.contains(key) { let _ = reachable.insert(key) }
-    }
+    let reachable = before.graph.reachable()
+    let next = after.graph.reachable()
+    defer { reachable.destroy(); next.destroy() }
+    for key in next { let _ = reachable.insert(key) }
     gov_check_parts(before, after, reachable, reported, findings)
     gov_check_parts(after, before, reachable, reported, findings)
 }
