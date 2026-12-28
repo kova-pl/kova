@@ -119,6 +119,21 @@ fn main() {{}}
         invoke("run", source, "--opt=0")
         source.write_text(MIXED.replace("@derive(Hash", "@derive(PartialEq, Hash"), encoding="utf8")
         invoke("check", source, error="E0721")
+
+        # A cycle leaves the comparison collector without entry HIR.
+        for pkg, dep in (("x", "y"), ("y", "x")):
+            (root / pkg).mkdir()
+            (root / pkg / f"{pkg}.kova").write_text(f"""package compare.{pkg}
+import compare.{dep}.{{from_{dep}}}
+@derive(Hash)
+pub struct Key {{ pub id: i64 }}
+pub fn from_{pkg}() -> i64 {{ return from_{dep}() }}
+""", encoding="utf8")
+        cycle = root / "x/x.kova"
+        invoke("check", cycle, error="E0152")
+        report = json.loads(invoke("lint", cycle, "--format=json", "--preset=minimal"))
+        assert report["checked"] == 1 and not report["errors"], report
+        assert not any(w["code"] == "W1214" for w in report["warnings"]), report
     else:
         assert mode == "query"
         trace = invoke("run", source, "--opt=0")
