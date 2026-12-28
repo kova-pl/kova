@@ -68,8 +68,11 @@ pub fn transition_amount(state: OrderState) -> i64 {
             """package domain_verify_fixture
 
 pub fn clamp_slot(v: i64) -> i64 {
-    let lo = 0..16
-    let _ = lo
+    let mut acc: i64 = 0
+    for i in 0..16 {
+        acc += i
+    }
+    let _ = acc
     if v < 0 { return 0 }
     if v > 15 { return 15 }
     return v

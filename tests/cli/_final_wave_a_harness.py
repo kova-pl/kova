@@ -32,6 +32,12 @@ def find_kova_bin() -> Path:
 def run_kova(args: list[str], cwd: Path, *, env_overrides: dict[str, str] | None = None,
              unset_z3: bool = False, timeout: int = 180) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
+    root = find_repo_root()
+    env["KOVA_SOURCE_ROOT"] = str(root)
+    env["KOVA_STD_DIR"] = str(root / "std")
+    env["KEEL_SOURCE_ROOT"] = str(root)
+    env["KEEL_STD_DIR"] = str(root / "std")
+    env.setdefault("PYTHONUTF8", "1")
     env.setdefault("KOVA_NO_CACHE", "1")
     if unset_z3:
         env.pop("Z3_BIN", None)
@@ -44,7 +50,7 @@ def run_kova(args: list[str], cwd: Path, *, env_overrides: dict[str, str] | None
 def write_fixture(tmp_dir: Path, rel_path: str, content: str) -> Path:
     target = tmp_dir / rel_path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    target.write_text(content, encoding="utf-8", newline="\n")
     return target
 
 

@@ -34,8 +34,8 @@ def _valid_dma_payload() -> dict:
             "fence_digest": "fence-abc123",
         },
         "dma_transfer": {
-            "src_range": {"lo": 0, "hi": 1024},
-            "dst_range": {"lo": 2048, "hi": 3072},
+            "src_range": [0, 1024],
+            "dst_range": [2048, 3072],
             "direction": "same_buffer",
             "completed": True,
         },
@@ -87,7 +87,7 @@ class FinalWaveASignoffParityTests(unittest.TestCase):
         ev_dir = self.tmp / "evidence_nogo"
         out_path = self.tmp / "signoff_nogo.json"
         bad_dma = _valid_dma_payload()
-        bad_dma["dma_transfer"]["dst_range"] = {"lo": 512, "hi": 1536}
+        bad_dma["dma_transfer"]["dst_range"] = [512, 1536]
         bad_receipts = _valid_receipts_payload()
         bad_receipts["rfc2_verify_quarantine"]["quarantined"] = True
         _write_json(ev_dir / "dual_manager_dma.json", bad_dma)
