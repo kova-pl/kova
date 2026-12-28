@@ -1713,11 +1713,24 @@ fn if_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr,
     return yes | no
 }
 
+// The operand mask covers both payloads. Keep the error path independent
+// of subsequent strong updates to the success binding.
+fn try_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr, depth: i64) -> i64 {
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.exprs.len() { return -1 }
+    let mask = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
+    if mask < 0 { return -1 }
+    let mut exits = sources.exits
+    exits.index_set(0, sources.exits.index_get(0) | mask)
+    if hir_type_is_scalar_non_borrow_b(hir, e.type_id) { return 0 }
+    return mask
+}
+
 fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
                             expr_id: ExprId, depth: i64) -> i64 {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return 0 }
     if depth > 12 { return -1 }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_TRY { return try_param_sources_b(hir, sources, e, depth) }
     if hir_type_is_scalar_non_borrow_b(hir, e.type_id) {
         return stmt_expr_returns_param_mask_b(hir, sources, expr_id, depth)
     }
@@ -1732,7 +1745,7 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         return -1
     }
     if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_CAST ||
-       e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_NEW {
+       e.kind == HIR_EXPR_NEW {
         return expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
     }
     if e.kind == HIR_EXPR_UNARY {
@@ -1957,6 +1970,7 @@ fn stmt_expr_returns_param_mask_b(hir: TypedHir, sources: ReturnParamSources,
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return 0 }
     if depth > 12 { return -1 }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_TRY { return try_param_sources_b(hir, sources, e, depth) }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         for ai in 0..hir_i64(e.data2) {
             let arg = hir.extra_u32.index_get(hir_i64(e.data1) + ai)

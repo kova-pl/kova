@@ -135,6 +135,17 @@ fn project(a: View, flag: bool) -> View {{
             self.check("let v = nested(a, b, true)\nright[0] = 9\n" + READ, True,
                        extra="fn nested(a: View, b: View, flag: bool) -> View {\n" + body + "\n}")
 
+    def test_try_error_survives_reassignment(self):
+        self.check("""let r: Result[View, View] = Err(b)
+let v = propagate(a, r, true)
+right[0] = 9
+return match v { Ok(x) => x.bytes[0], Err(y) => y.bytes[0] }""", True,
+                   extra="""fn propagate(a: View, r: Result[View, View], flag: bool) -> Result[View, View] {
+    let mut v = r?
+    if flag { v = a }
+    return Ok(v)
+}""")
+
     def test_opaque(self):
         self.check("let v = recur(a, b, true)\nright[0] = 9\n" + READ, True, reason="recursive",
                    extra="""fn recur(a: View, b: View, flag: bool) -> View {
