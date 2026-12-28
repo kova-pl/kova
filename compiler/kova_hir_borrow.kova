@@ -1569,11 +1569,13 @@ fn hir_type_is_scalar_non_borrow_b(hir: TypedHir, tid: TypeId) -> bool {
     return k == HIR_TY_VOID || k == HIR_TY_BOOL || (k >= HIR_TY_I8 && k <= HIR_TY_CHAR)
 }
 
-// Bits 0..61 identify parameters. The remaining non-sign bit follows a
-// verified imported projection through the same joins as its parameter.
-const IMPORTED_PROJECTION: i64 = 4611686018427387904
+// Parameter bits occupy the low end. Intern defining identities in the
+// remaining bits so locals, patterns and expression joins carry both together.
+// Reserve bit 62 for overflow: discarded calls must not poison the result.
+const ORIGIN_OVERFLOW: i64 = 4611686018427387904
 
 struct ReturnParamSources {
+    param_count: i64,
     imported_links: DomainVec[String],
     body: HirBody,
     local_masks: DomainVec[i64],
@@ -1722,10 +1724,17 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         let mut mask: i64 = 0
         if published_call_mask(hir, e) > 0 {
             let link = hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).link_sym)
-            if sources.imported_links.len() == 0 || sources.imported_links.index_get(0) != link {
-                sources.imported_links.push(link)
+            let mut slot = 0
+            while slot < sources.imported_links.len() {
+                let other = sources.imported_links.index_get(slot)
+                if other == link ||
+                   (hir.attributes.get("$view_pkg$" + other) == hir.attributes.get("$view_pkg$" + link) &&
+                    hir.attributes.get("$view_sym$" + other) == hir.attributes.get("$view_sym$" + link) &&
+                    hir.attributes.get("$view_path$" + other) == hir.attributes.get("$view_path$" + link)) { break }
+                slot += 1
             }
-            mask = IMPORTED_PROJECTION
+            if slot == sources.imported_links.len() { sources.imported_links.push(link) }
+            mask = if sources.param_count + slot >= 62 { ORIGIN_OVERFLOW } else { 1 << (sources.param_count + slot) }
         }
         let mut ai: i64 = 0
         while ai < hir_i64(e.data2) {
@@ -1952,14 +1961,22 @@ fn fn_body_return_source_param_mask(hir: TypedHir, cfn: HirFunc, depth: i64) -> 
     }
     let links = DomainVec[String].new()
     defer links.destroy()
-    let sources = ReturnParamSources { body: body, local_masks: local_masks, call_depth: depth, imported_links: links }
+    let sources = ReturnParamSources { param_count: p_len, body: body, local_masks: local_masks, call_depth: depth, imported_links: links }
     let result = block_param_source_mask_b(hir, sources, body.root_block, true, 0)
-    if result < 0 || (result & IMPORTED_PROJECTION) == 0 { return result }
-    if links.len() != 1 { return -1 }
+    if result < 0 || (result & ORIGIN_OVERFLOW) != 0 { return -1 }
+    let params = (1 << p_len) - 1
+    let origins = result & ~params
+    if origins == 0 { return result }
+    if (origins & (origins - 1)) != 0 { return -1 }
     if depth == 0 && cfn.is_pub {
-        let _ = hir.attributes.insert("$forward_view$" + hir.pool.sym_text(cfn.link_sym), links.index_get(0))
+        for slot in 0..links.len() {
+            if p_len + slot < 62 && origins == (1 << (p_len + slot)) {
+                let _ = hir.attributes.insert("$forward_view$" + hir.pool.sym_text(cfn.link_sym), links.index_get(slot))
+                break
+            }
+        }
     }
-    return result & (IMPORTED_PROJECTION - 1)
+    return result & params
 }
 
 // Compute exact parameter-index bitmask of arguments that can flow into a direct
