@@ -2,7 +2,9 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import runpy
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 semantic = runpy.run_path(str(ROOT / "tools/baselines/substitutability-semantic-diff/classify.py"))
@@ -28,6 +30,47 @@ def inventory(snapshot):
     return packages
 
 
+def valid_git_pin(url, rev, digest, pin):
+    if not all(isinstance(v, str) for v in (url, rev, digest)):
+        return False
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", rev):
+        return False
+    expected = "sha1" if len(rev) == 40 else "sha256"
+    if pin.get("object_format", expected) != expected or not re.fullmatch(r"(?:blake3[-:])?[0-9a-f]{64}", digest):
+        return False
+    if "subdir" in pin:
+        subdir = pin["subdir"]
+        if (not isinstance(subdir, str) or len(subdir.encode()) > 1024 or
+                re.search(r"[\\:\x00-\x1f\x7f]", subdir) or
+                any(part in ("", ".", "..") for part in subdir.split("/"))):
+            return False
+    if re.search(r"[\\?#\x00-\x1f\x7f]", url):
+        return False
+    if url.startswith("git+file:///"):
+        path = re.sub(r"^[A-Za-z]:/", "", url[len("git+file:///"):])
+        parts = path.split("/")
+        depth = 0
+        for part in parts:
+            if part == "..":
+                depth -= 1
+            elif part not in ("", "."):
+                depth += 1
+            if depth < 0:
+                return False
+        return depth > 0 and ":" not in path
+    if (not url.startswith("git+https://") or not re.fullmatch(r"[!-~]+", url)
+            or re.search(r"%(?![0-9a-fA-F]{2})", url) or re.search(r"[\x00-\x1f\x7f]", unquote(url))):
+        return False
+    try:
+        remote = urlsplit(url)
+        host = remote.hostname
+        return bool(host and remote.username is None and not remote.netloc.endswith(":")
+                    and remote.port != 0 and not host.startswith(".") and ".." not in host
+                    and (":" in host or re.fullmatch(r"[a-z0-9.-]+", host)))
+    except ValueError:
+        return False
+
+
 def source(pin, review):
     if pin is None:
         return None
@@ -36,7 +79,7 @@ def source(pin, review):
     digest = pin.get("hash") or UNKNOWN
     frozen = review.get("frozen_provenance") or UNKNOWN
     # Cached bytes and a lock digest alone do not attest the source or grant updates.
-    if not url.startswith("git+") or UNKNOWN in (rev, digest) or review.get("pin") != pin:
+    if not valid_git_pin(url, rev, digest, pin) or review.get("pin") != pin:
         frozen = UNKNOWN
 
     def flag(key):
@@ -47,6 +90,7 @@ def source(pin, review):
     caps = pin.get("capabilities")
     known = isinstance(caps, list) and (caps or review.get("capabilities_declared") is True)
     return {"url": url, "revision": rev, "digest": digest,
+            "subdir": pin.get("subdir"), "object_format": pin.get("object_format"),
             "locked_capabilities": caps if isinstance(caps, list) else UNKNOWN,
             "capabilities": sorted(caps) if known else UNKNOWN,
             "offline_cache_hit": flag("offline_cache_hit"),

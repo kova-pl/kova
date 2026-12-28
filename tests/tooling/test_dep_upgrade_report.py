@@ -30,6 +30,28 @@ def snapshot():
 
 
 class ReportTests(unittest.TestCase):
+    def test_matching_receipt_requires_valid_git_identity(self):
+        def sources(**fields):
+            new = snapshot()
+            pin = new["lock"]["packages"][0]
+            pin.update(fields)
+            new["reviews"]["adapter"]["pin"] = copy.deepcopy(pin)
+            return compare(snapshot(), new)["packages"][0]["source_verification"]
+
+        for field, value in [("url", "git+"), ("url", "git+file://host/x"),
+                             ("url", "git+https://host/x?q"), ("url", "git+http://host/x"),
+                             ("rev", "HEAD"), ("rev", "z" * 40), ("hash", "?"),
+                             ("hash", "blake3-" + "a" * 63), ("object_format", "sha256"),
+                             ("object_format", "sha512"), ("subdir", "../x")]:
+            with self.subTest(field=field, value=value):
+                self.assertEqual(sources(**{field: value})["new"]["frozen_provenance"], "unknown")
+        valid = sources(url="git+https://host/x", rev="a" * 64, object_format="sha256")
+        self.assertEqual(valid["new"]["frozen_provenance"], "verified")
+        moved = sources(subdir="lib", object_format="sha1")
+        self.assertEqual(moved["new"]["subdir"], "lib")
+        self.assertEqual(moved["new"]["object_format"], "sha1")
+        self.assertNotEqual(moved["old"], moved["new"])
+
     def test_last_declaration_deleted_or_snapshot_missing(self):
         new = snapshot()
         surface = new["reviews"]["adapter"]["surface"]
