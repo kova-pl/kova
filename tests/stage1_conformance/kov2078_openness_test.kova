@@ -1,0 +1,73 @@
+package kov2078_openness
+
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports, HIR_TID_I64, hir_openness}
+import stage1.kova_hir_resolve.{hir_run_resolve_passes}
+import stage1.kova_hir_resolve_exports.{HirResolveContext}
+import stage1.kova_syntax_arena.{AstArena, SyntaxTokenStream}
+import stage1.kova_syntax_decl.{parse_source}
+import stage1.storage.vec.{DomainVec}
+
+fn resolve_seed(pkg: String, src: String, imports: PkgExports) -> TypedHir {
+    let arena = parse_source(src, "generated.kova", 0)
+    defer arena.destroy()
+    assert_eq(arena.error_count(), 0)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    defer asts.destroy()
+    asts.push(arena)
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(0)
+    defer streams.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    return hir_run_resolve_passes(asts, streams, TypedHir.new(pkg), ctx, imports)
+}
+
+@test("type evolution survives export, hydration, aliases and composite refresh")
+fn test_evolution() {
+    let empty = PkgExports.new("")
+    defer empty.destroy()
+    let a = resolve_seed("seed", "package seed\n@open pub enum State { Ready }\nstruct Local {}\n", empty)
+    defer a.destroy()
+    assert_eq(a.error_count(), 0)
+    let state = a.exports.types.index_get(0)
+    assert_eq(state.origin_file, "generated.kova")
+    assert_eq(state.origin_line, 2)
+    assert_eq(hir_openness(state.sema_flags), "open")
+    assert_eq(hir_openness(a.exports.types.index_get(1).sema_flags), "private_closed")
+    let tid = a.types.index_get(0).type_id
+    let opt = a.pool.intern_opt(tid)
+    let res = a.pool.intern_res(tid, HIR_TID_I64)
+    a.pool.refresh_composite_sema_flags()
+    assert_eq(hir_openness(a.pool.type_row(opt).sema_flags), "builtin_closed")
+    assert_eq(hir_openness(a.pool.type_row(res).sema_flags), "builtin_closed")
+
+    let b = resolve_seed("relay", "package relay\nimport seed\npub type Alias = seed.State\n", a.exports)
+    defer b.destroy()
+    assert_eq(b.error_count(), 0)
+    assert_eq(hir_openness(b.exports.types.index_get(0).sema_flags), "open")
+    assert_eq(b.exports.fields.index_get(0).type_key, "seed.State")
+    let closed = resolve_seed("seed", "package seed\n@closed pub enum State { Ready }\nstruct Local {}\n", empty)
+    defer closed.destroy()
+    assert(a.exports.compute_digest() != closed.exports.compute_digest())
+
+    let mut legacy = state
+    legacy.sema_flags = 0
+    let mut rows = a.exports.types
+    rows.index_set(0, legacy)
+    let bad = resolve_seed("consumer", "package consumer\nimport seed\n", a.exports)
+    defer bad.destroy()
+    assert(bad.error_count() > 0)
+}
+
+@test("openness validation is active before the mandatory public gate")
+fn test_invalid_evolution() {
+    let empty = PkgExports.new("")
+    defer empty.destroy()
+    for src in ["@open @open struct S {}", "@closed @open enum E { A }",
+                "@closed(1) struct S {}", "@annotation struct open {}",
+                "@open fn f() {}", "@closed type T = i64", "@open enum Ordering { Less }"] {
+        let hir = resolve_seed("seed", "package seed\n" + src + "\n", empty)
+        defer hir.destroy()
+        assert_msg(hir.error_count() > 0, src)
+    }
+}
