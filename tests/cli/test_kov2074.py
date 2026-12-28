@@ -64,6 +64,19 @@ class Project(unittest.TestCase):
 
 
 class Origins(Project):
+    def test_nested_same_type_issues_have_one_owner(self):
+        self.source.write_text("""package app.main
+struct Foo { a: i64, b: i64 }
+fn helper(x: Foo) -> i64 { return x.a }
+fn probe() { let _ = Foo { a: helper(Foo { b: 2 }), b: 1 } }
+""")
+        sites = self.query("Foo")["construction"]["sites"]
+        outer, inner = sorted(sites, key=lambda s: len(s["missing_fields"]))
+        self.assertEqual(outer["missing_fields"], [])
+        self.assertEqual(outer["issues"], [])
+        self.assertEqual(inner["missing_fields"], ["a"])
+        self.assertEqual(inner["issues"], [{"operation": "a", "reason": "missing_field"}])
+
     def test_typed_sites_and_text(self):
         self.source.write_text("""package app.main
 import std.derive.{Default, Codec}
