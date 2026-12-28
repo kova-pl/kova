@@ -220,5 +220,38 @@ class TestCaseSelection(unittest.TestCase):
                                           'sources': ['numeric:i64_max_add_one_trap']}])
 
 
+class TestMalformedReport(unittest.TestCase):
+    def report(self):
+        return {'schema_version': 1,
+                'provenance': {'commit': 'a', 'compiler': {'path': 'kova', 'sha256': 'a' * 64},
+                               'inputs': {'tests/cli/semantic-diff/cases-v1.json': 'a' * 64,
+                                          'tests/cli/semantic-diff/schema-v1.json': 'a' * 64},
+                               'argv': ['run_diff.py']},
+                'cases': [{'id': 'case', 'sources': ['source']}],
+                'observations': [{'case_id': 'case'}], 'differences': [], 'gaps': [],
+                'summary': {'cases': 1, 'observations': 1, 'gaps': 0}, 'replay': {}}
+
+    def test_null_and_scalar_entries_rejected(self):
+        for key in ('observations', 'differences', 'gaps'):
+            for value in (None, 1, 'scalar', []):
+                report = self.report()
+                report[key] = [value]
+                with self.assertRaisesRegex(ValueError, f'invalid {key} entry'):
+                    run_diff.validate(report)
+
+    def test_cli_returns_2_for_malformed_entry(self):
+        with tempfile.TemporaryDirectory(prefix='semantic-malformed-') as tmp:
+            directory = Path(tmp)
+            report = self.report()
+            report['observations'] = [None]
+            report['replay']['sha256'] = run_diff.digest(report)
+            (directory / 'semantic-diff.v1.json').write_text(json.dumps(report))
+            result = subprocess.run([sys.executable, '-B', str(TOOL / 'run_diff.py'),
+                                     '--input-dir', str(directory), '--validate-only'],
+                                    cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

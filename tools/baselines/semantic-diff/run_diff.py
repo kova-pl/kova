@@ -166,6 +166,9 @@ def validate(report):
         raise ValueError('invalid input hash')
     if not all(isinstance(report[k], list) for k in ('observations', 'differences', 'gaps')):
         raise ValueError('invalid report arrays')
+    for key in ('observations', 'differences', 'gaps'):
+        if any(not isinstance(row, dict) for row in report[key]):
+            raise ValueError(f'invalid {key} entry')
     ids = {c['id'] for c in report['cases']}
     if any(row.get('case_id') not in ids for row in report['observations'] + report['differences']):
         raise ValueError('unknown case identity')
