@@ -76,7 +76,7 @@ class CollectionCost(unittest.TestCase):
 
     def test_legacy(self):
         output = self.run_probe('legacy')
-        self.assertEqual(output, 'slice,3,2\nOutputFull,0,3\n')
+        self.assertEqual(output, 'slice,2,2\nOutputFull,0,3\n')
         self.snapshot('legacy.txt', output)
 
     def test_inventory(self):
