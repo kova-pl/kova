@@ -1,0 +1,149 @@
+package with_tasks
+
+import std.mem.{ArenaMgr, ByteSize}
+import std.task.{TaskMgr, TaskScope, deadline, is_canceled, monotonic_now_ns, request_id}
+import std.time.{Deadline}
+import std.sync.{Channel}
+import std.testing.sim.scoped.{SimWorld, active_clock, active_rng, active_obs,
+    clock_cap_slot, rng_cap_slot, obs_cap_slot}
+
+extern "C" fn keel_io_reactor_create() -> i64
+extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+extern "C" fn keel_io_reactor_destroy(reactor: i64)
+extern "C" fn kova_pal_debug_thread_id() -> u64
+
+struct Item { value: i64 }
+
+fn inherited(handle: u64) {
+    assert_eq(request_id().get_or(""), "req")
+    assert_eq(active_clock().chaos_handle, handle)
+    assert_eq(active_rng().chaos_handle, handle)
+    assert_eq(active_obs().chaos_handle, handle)
+    assert(deadline().is_none())
+}
+
+// Keep timer sites directly in this frame so the stackless scheduler can
+// resume it on any carrier. Check the inherited slots on every resume.
+fn migrate(reactor: i64, handle: u64, done: Channel[i64]) {
+    let mut tid = unsafe { kova_pal_debug_thread_id() }
+    let mut changes = 0
+    for i in 0..8 {
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }, 0)
+        inherited(handle)
+        let next = unsafe { kova_pal_debug_thread_id() }
+        if tid != next { changes += 1 }
+        tid = next
+    }
+    done.send(changes) catch { assert(false) }
+}
+
+fn worker(reactor: i64, handle: u64, ready: Channel[i64]) {
+    let local = ArenaMgr.create(ByteSize.b(65536))
+    defer local.destroy()
+    inherited(handle)
+    let rid = request_id()
+    with (mem: local, rid: "child") {
+        let view = new Item { value: 42 }
+        let before = unsafe { kova_pal_debug_thread_id() }
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 2000000) }, 0)
+        let after = unsafe { kova_pal_debug_thread_id() }
+        assert_eq(rid.get_or(""), "child")
+        assert_eq(active_clock().chaos_handle, handle)
+        assert_eq(active_rng().chaos_handle, handle)
+        assert_eq(active_obs().chaos_handle, handle)
+        assert(deadline().is_none() && !is_canceled())
+        println(f"timer resumed {before} {after}")
+        ready.send(1) catch { assert(false) }
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 10000000000) }, 4)
+        assert(is_canceled())
+        assert_eq(view.value, 42)
+        assert_eq(rid.get_or(""), "child")
+        println("canceled last read 42")
+    }
+    inherited(handle)
+    println("child restored")
+}
+
+fn main() -> i64 {
+    let sim = SimWorld.seeded(123)
+    defer sim.destroy()
+    let reactor = unsafe { keel_io_reactor_create() }
+    assert(reactor != 0)
+    defer { unsafe { keel_io_reactor_destroy(reactor) } }
+    let mgr = TaskMgr.isolated(3, 32)
+    defer mgr.destroy()
+    let ready = Channel[i64].create(1)
+    defer ready.destroy()
+    let group = TaskScope.new(mgr, Deadline.none())
+    defer group.destroy()
+    let limit = Deadline.at_ns(monotonic_now_ns() + 30000000000)
+    let handle = sim.clock.chaos_handle
+    let rid = request_id()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (clock: sim.clock, rng: sim.rng, obs: sim.ledger, rid: "req") {
+        let bounded = TaskScope.new(mgr, limit)
+        assert(bounded.spawn(move || {
+            assert_eq((deadline() ?? Deadline.none()).as_ns(), limit.as_ns())
+            assert_eq(request_id().get_or(""), "req")
+            assert(deadline().is_some())
+            println("scoped deadline")
+            assert(mgr.spawn(move || {
+                assert(deadline().is_none())
+                println("ordinary child unbounded")
+            }).is_ok())
+        }).is_ok())
+        assert(bounded.join().is_ok())
+        assert(mgr.join(Deadline.none()))
+        bounded.destroy()
+        inherited(handle)
+        let arena = ArenaMgr.create(ByteSize.b(65536))
+        defer arena.destroy()
+        let origin = unsafe { kova_pal_debug_thread_id() }
+        with (mem: arena) {
+            let used = arena.used()
+            let result = mgr.offload_cpu[ref Item](|| {
+                assert(unsafe { kova_pal_debug_thread_id() } != origin)
+                return new Item { value: 37 }
+            }) catch { return 1 }
+            assert(arena.used() > used)
+            assert_eq(result.value, 37)
+            inherited(handle)
+            println("offload returned 37")
+        }
+        let done = Channel[i64].create(23)
+        defer done.destroy()
+        for i in 0..23 {
+            assert(mgr.spawn(move || { migrate(reactor, handle, done) }).is_ok())
+        }
+        assert(mgr.join(Deadline.none()))
+        let mut changes = 0
+        for i in 0..23 { changes += done.recv() catch { 0 } }
+        println(f"carrier changes {changes}")
+        assert(group.spawn(move || { worker(reactor, handle, ready) }).is_ok())
+        assert_eq(ready.recv() catch { 0 }, 1)
+        inherited(handle)
+        // Passing a request deadline as data does not install a task deadline.
+        assert(mgr.spawn(move || {
+            inherited(handle)
+            assert(limit.as_ns() > 0)
+            println("explicit deadline")
+            ready.send(2) catch { assert(false) }
+        }).is_ok())
+        assert_eq(ready.recv() catch { 0 }, 2)
+        assert(!mgr.join(Deadline.at_ns(monotonic_now_ns() + 50000000)))
+        println("cancel requested")
+        group.cancel()
+        assert(group.join().is_err())
+        assert(mgr.join(Deadline.none()))
+        assert(!is_canceled())
+        inherited(handle)
+        println("parent drained")
+    }
+    assert_eq(rid.get_or(""), "")
+    assert_eq(active_clock().chaos_handle, 0)
+    assert_eq(active_rng().chaos_handle, 0)
+    assert_eq(active_obs().chaos_handle, 0)
+    return 0
+}

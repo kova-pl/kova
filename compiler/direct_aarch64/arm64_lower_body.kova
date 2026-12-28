@@ -284,7 +284,14 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_MATCH { return lower_match(cur, unit, fctx, ins) }
     if op == CBPIR_OP_MATCH_ARM { return Ok(empty_val()) }
     if op == CBPIR_OP_CONST { return emit_const_op(cur, fctx, unit, ins) }
-    if op == CBPIR_OP_COPY || op == CBPIR_OP_BRANCH_HINT { return eval_val(cur, unit, fctx, ins.op0) }
+    if op == CBPIR_OP_COPY {
+        // A VAR load can still denote the original stack slot. Freeze the
+        // value here, before a sibling runs and before ABI packing.
+        let value = eval_val(cur, unit, fctx, ins.op0)?
+        if let Operand.Slot(_, _, _, _) = value.op { return snapshot(cur, fctx, value) }
+        return Ok(value)
+    }
+    if op == CBPIR_OP_BRANCH_HINT { return eval_val(cur, unit, fctx, ins.op0) }
     if op == CBPIR_OP_VAR {
         let Some(loc) = fctx.find_local(ins.op0) else { return Err(DirectError.InvalidCbpir("VAR unknown local")) }
         return Ok(load_from_place(fctx, resolve_local_place(fctx, loc)))
@@ -429,7 +436,8 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
     if op == CBPIR_OP_INTOP {
         let mut a = eval_val(cur, unit, fctx, ins.op0)?
-        if !is_leaf_expr(cur, fctx, ins.op1) { a = fctx.spill_if_reg(a) }
+        // INTOP consumes values. A spill alone preserves a mutable source slot.
+        if !is_leaf_expr(cur, fctx, ins.op1) { a = snapshot(cur, fctx, a)? }
         return emit_intop_expr(cur, fctx, ins, a, eval_val(cur, unit, fctx, ins.op1)?)
     }
     if op == CBPIR_OP_CAST || op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN {
@@ -690,6 +698,12 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 
     // Calls & Function Addresses
     if op == CBPIR_OP_FN_ADDR || op == CBPIR_OP_ADDRESS_OF {
+        // INVOKE prepends an environment for closures. A bare function
+        // address lacks the adapter that consumes this extra argument.
+        if op == CBPIR_OP_FN_ADDR && ins.type_id != CBPIR_NONE &&
+           (cur.type_row(ins.type_id)?).kind == CBPIR_TY_CLOSURE {
+            return Err(DirectError.Fallback("function address needs closure ABI adapter"))
+        }
         let sym_id = if ins.op0 != CBPIR_NONE && a64_u32_i64(ins.op0) < fctx.fn_sym_ids.len() {
             fctx.fn_sym_ids.index_get(a64_u32_i64(ins.op0))
         } else {

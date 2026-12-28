@@ -170,12 +170,14 @@ pub const HIR_EFLAG_BORROW_LOAN: u16 = 32
 pub const HIR_EFLAG_CALLBACK_LOAN: u16 = 64
 // Call-only bit. Preserved by template cloning, never inferred from the
 // caller that happens to instantiate a generic.
-pub const HIR_EFLAG_CALL_LOCAL_UNSAFE: u16 = 4096
+pub const HIR_EFLAG_CALL_LOCAL_UNSAFE: u16 = 8192
 pub const HIR_EFLAG_TLS_ADDR: u16 = 128
 pub const HIR_EFLAG_BUILTIN: u16 = 256
 pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
 pub const HIR_EFLAG_TRAIT_METHOD: u16 = 1024
 pub const HIR_EFLAG_DYN_SYNC: u16 = 2048
+// Short reads, including computed values. Array literals use this bit for repetition.
+pub const HIR_EFLAG_COPY_SNAPSHOT: u16 = 4096
 pub const HIR_EFLAG_ARRAY_REPEAT: u16 = 4096
 pub const HIR_EFLAG_SLICE_LIT: u16 = 8192
 pub const HIR_EFLAG_SUBSLICE: u16 = 16384
@@ -1059,82 +1061,48 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
-        let (fid, _, _) = self.lookup_method_target(type_id, method_name)
+        let (fid, _) = self.method_candidate(type_id, method_name, -1, false, false, HIR_NONE, 0)
         return fid
     }
 
-    // Resolve by name and owner before inspecting any user argument.
-    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, DefId) {
-        let mut conversions = str_eq(method_name, "from")
-        let mut conversion_trait = HIR_NONE
-        let mut inherent = HIR_NONE
-        let mut ambiguous = false
+    // Both receiver syntax and Type.method(receiver, ...) pass total arity.
+    // Keep a mismatched candidate only for the ordinary argument diagnostic.
+    pub fn method_candidate(self, type_id: TypeId, method_name: String, arity: i64, receiver: bool, associated_only: bool, unary_input: TypeId, literal_kind: u16) -> (DefId, bool) {
         let mut fallback: DefId = HIR_NONE
-        let mut i: i64 = 0
-        while i < self.funcs.len() {
+        let mut best: DefId = HIR_NONE
+        let mut inherent = false
+        let mut ambiguous = false
+        for i in 0..self.funcs.len() {
             let f = self.funcs.index_get(i)
-            if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
-                let mut is_inherent = true
-                if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
-                    let im = self.impls.index_get(hir_i64(f.impl_id))
-                    if im.trait_sym != HIR_NONE {
-                        is_inherent = false
-                        if conversions {
-                            let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
-                            if tid == HIR_NONE || (fallback != HIR_NONE && conversion_trait != tid) ||
-                               im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
-                               self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
-                            conversion_trait = tid
-                        }
-                    }
-                }
-                if is_inherent {
-                    if inherent != HIR_NONE { return (inherent, true, HIR_NONE) }
-                    inherent = f.def_id
-                } else if fallback == HIR_NONE {
-                    fallback = f.def_id
-                } else {
-                    ambiguous = true
-                }
+            if !f.is_method || f.owner_type_id != type_id || !str_eq(self.pool.sym_text(f.name_sym), method_name) { continue }
+            // Type-qualified calls allow explicit self. Value-qualified calls
+            // search receiver and non-receiver methods separately.
+            if receiver || associated_only {
+                let has_self = f.param_len > 0 && hir_i64(f.param_start) < self.params.len() &&
+                    self.params.index_get(hir_i64(f.param_start)).is_self
+                if receiver != has_self { continue }
             }
-            i += 1
-        }
-        if inherent != HIR_NONE { return (inherent, false, HIR_NONE) }
-        if conversions && ambiguous && conversion_trait != HIR_NONE {
-            // Classify the declaration once, independently of how each impl spelled it.
-            let tr = self.traits.index_get(hir_i64(conversion_trait))
-            if str_eq(self.pool.sym_text(tr.name_sym), "From") {
-                return (fallback, true, conversion_trait)
+            let local = f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= self.impls.len() ||
+                self.impls.index_get(hir_i64(f.impl_id)).trait_sym == HIR_NONE
+            if fallback == HIR_NONE || local { fallback = f.def_id }
+            if arity < 0 && local { return (f.def_id, false) }
+            if hir_i64(f.param_len) != arity { continue }
+            if unary_input != HIR_NONE && arity == 1 {
+                let param_ty = self.params.index_get(hir_i64(f.param_start)).type_id
+                let contextual = (literal_kind == AST_EXPR_INT && self.pool.is_int(param_ty)) ||
+                    (literal_kind == AST_EXPR_FLOAT && self.pool.is_float(param_ty))
+                if !contextual && !self.pool.types_compatible(param_ty, unary_input) { continue }
+            }
+            if best == HIR_NONE || (local && !inherent) {
+                best = f.def_id
+                inherent = local
+                ambiguous = false
+            } else if inherent == local && best != f.def_id {
+                ambiguous = true
             }
         }
-        return (fallback, ambiguous, HIR_NONE)
-    }
-
-    // Only for a family already resolved to From. Match the impl head and
-    // trait argument together, never the compatibility of a method parameter.
-    pub fn unique_from_impl(self, trait_id: DefId, target: TypeId, source: TypeId) -> DefId {
-        if trait_id == HIR_NONE { return HIR_NONE }
-        let args = DomainVec[u32].with_capacity(1)
-        defer args.destroy()
-        args.push(source)
-        let mut result = HIR_NONE
-        for i in 0..self.impls.len() {
-            let im = self.impls.index_get(i)
-            if (self.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != trait_id { continue }
-            let head = self.impl_head_types.get(i) ?? im.target_type_id
-            let bindings = DomainMap[i64, TypeId].with_capacity(4)
-            let matches = (head == target || hir_match_impl_head_rec(self.pool, head, target, bindings)) &&
-                self.impl_matches_trait_args_with_bindings(im, args, bindings)
-            bindings.destroy()
-            if !matches { continue }
-            for j in 0..hir_i64(im.method_len) {
-                let fid = self.extra_u32.index_get(hir_i64(im.method_start) + j)
-                if !str_eq(self.pool.sym_text(self.funcs.index_get(hir_i64(fid)).name_sym), "from") { continue }
-                if result != HIR_NONE { return HIR_NONE }
-                result = fid
-            }
-        }
-        return result
+        if best == HIR_NONE { return (fallback, false) }
+        return (best, ambiguous)
     }
 
     pub fn trait_origin(self, tid: DefId) -> String {
@@ -1152,6 +1120,12 @@ impl TypedHir {
         if name != "MemManager" && name != "std.mem.MemManager" { return false }
         let origin = self.trait_origin(tid)
         return origin == "std.mem" || origin == ""
+    }
+
+    pub fn verified_mem_policy(self, tid: DefId) -> bool {
+        if self.trait_origin(tid) != "std.mem" || !self.attributes.contains("#verified.std.mem") { return false }
+        let name = self.pool.sym_text(self.traits.index_get(hir_i64(tid)).name_sym)
+        return name == "MemPolicy" || name == "std.mem.MemPolicy"
     }
 
     pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {
@@ -1490,6 +1464,7 @@ impl TypedHir {
     }
 
     pub fn closure_slot_moves(self, ty: TypeId, index: i64) -> bool {
+        if ty == HIR_NONE { return false }
         let row = self.pool.type_row(ty)
         if row.kind != HIR_TY_CLOSURE || (row.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) == 0 ||
            index >= hir_i64(row.extra_len) || hir_i64(row.second) >= self.closures.len() { return false }

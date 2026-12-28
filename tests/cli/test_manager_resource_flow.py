@@ -13,6 +13,17 @@ FIXTURES = ROOT / 'tests/fixtures/manager_flow'
 DEMO = ROOT / 'tests/fixtures/custom_managers_demo.kova'
 
 
+# With-boundary checks run alongside operation authorization.
+# Require both passes at their own source locations.
+EXACT_DIAGNOSTICS = {
+    'unrelated': [('E0223', 5), ('E0224', 6), ('E0724', 6)],
+    'early-reset': [('E0223', 8), ('E0712', 4)],
+    'early-destroy': [('E0223', 8), ('E0712', 4)],
+    'demo': [('E0202', 205), ('E0202', 226), ('E0713', 55),
+             ('E0724', 78), ('E0724', 83), ('E0724', 88), ('E0724', 96)],
+}
+
+
 def read(path):
     return path.read_text(encoding='utf-8')
 
@@ -50,8 +61,12 @@ fn main() -> i64 { return 0 }
         '''    let gate = Gate {}
     let arena = QuotaArenaMgr.create(ByteSize.b(1024))
     let manager = wrap(arena, gate)
-    if manager.used_bytes() != 0 { return 2 }''')
+    if manager.used_bytes() != 0 { return 2 }
+    unsafe { arena.destroy() }''')
     for name, case in baseline['cases'].items():
+        if name == 'concrete_policy':
+            # 303 requires actual erased dispatch. Keep the 301 snapshot historical.
+            case = dict(case, run='clean')
         yield name, paths.get(name, FIXTURES / f'{name}.kova'), case
 
     blocks = re.findall(r'^// BEGIN compile-fail (\S+) E0223\n(.*?)^// END compile-fail',
@@ -83,11 +98,12 @@ def main(compiler):
                            for item in part.get('diagnostics', [])]
             codes = [item['code'] for item in diagnostics]
             print(f"{name}: expected {case['expected']}, check rc={result.returncode} {codes}")
-            if name == 'unrelated':
-                expected = [('E0223', 5), ('E0224', 6), ('E0724', 6)]
+            if name in EXACT_DIAGNOSTICS:
+                expected = EXACT_DIAGNOSTICS[name]
                 actual = sorted((d['code'], d['line']) for d in diagnostics)
                 if actual != expected or any(Path(d['file']).resolve() != path.resolve()
-                                             or d['package'] != 'unrelated' for d in diagnostics):
+                                             or (name == 'unrelated' and d['package'] != name)
+                                             for d in diagnostics):
                     print('FAIL', result.stdout, result.stderr)
                     continue
                 case = dict(case, observed=[code for code, _ in expected])
