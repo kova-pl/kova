@@ -26,14 +26,17 @@ class PositionalParamDiffTests(Pack3TestCase):
 
     def test_same_type_role_swap_is_high_severity(self):
         report = self.api_diff(OLD_API, NEW_ROLE_SWAP)
+        self.assertTrue(report["changes"])
         self.assertEqual(report["changes"][0]["kind"], "same_type_role_swap")
 
     def test_signature_break_is_error(self):
         report = self.api_diff(OLD_API, "pub fn transfer(src: i64, dst: i64, tag: i64) -> i64 { src - dst }\n")
+        self.assertTrue(report["changes"])
         self.assertEqual(report["changes"][0]["severity"], "error")
 
     def test_benign_rename_is_advisory(self):
-        report = self.api_diff(OLD_API, "pub fn transfer(from_: i64, dst: i64) -> i64 { from_ - dst }\n")
+        report = self.api_diff(OLD_API, "pub fn transfer(source: i64, dst: i64) -> i64 { source - dst }\n")
+        self.assertTrue(report["changes"])
         self.assertEqual(report["changes"][0]["kind"], "param_rename")
 
 
