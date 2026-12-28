@@ -1,0 +1,147 @@
+"""Exercise native task publication, exclusive invocation and cancellation."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+FIXTURES = ROOT / "tests/fixtures/kov2112"
+
+
+def source(name):
+    return (FIXTURES / (name + ".kova")).read_text(encoding="utf-8")
+
+
+def invoke(program, *args, module=None):
+    with tempfile.TemporaryDirectory(prefix="kov2112-") as directory:
+        path = Path(directory) / "main.kova"
+        path.write_text(program, encoding="utf-8")
+        if module:
+            jobs = path.parent / "jobs"
+            jobs.mkdir()
+            (jobs / "jobs.kova").write_text(module, encoding="utf-8")
+        return subprocess.run(
+            [BIN, *args, path], cwd=directory, capture_output=True, text=True,
+            timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                                  KOVA_STD_DIR=str(ROOT / "std")))
+
+
+class Worker(unittest.TestCase):
+    def trace(self, program, expected):
+        for level in ("-O0", "-O2"):
+            with self.subTest(level=level):
+                result = invoke(program, "run", level, "--verify-llvm", "--sanitize=mem")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_named_job(self):
+        self.trace(source("worker"), ["worker 2"])
+
+    def test_cancel_after_two_calls(self):
+        for annotation in ("", ": send mut fn() -> i64"):
+            with self.subTest(annotation=annotation):
+                program = source("cancel").replace("let mut f =", "let mut f" + annotation + " =")
+                self.trace(program, ["cancel", "drop 42", "joined"])
+
+    def test_dynamic_reentry(self):
+        for level in ("-O0", "-O2"):
+            with self.subTest(level=level):
+                result = invoke(source("reentrant"), "run", level, "--verify-llvm")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("reentrant invocation of exclusive mut closure",
+                              result.stdout + result.stderr)
+
+
+class Permissions(unittest.TestCase):
+    def reject(self, program, code, module=None):
+        result = invoke(program, "check", "--format=json", module=module)
+        self.assertEqual(result.returncode, 1, (program, result.stderr))
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+        self.assertIn(code, {d["code"] for d in diagnostics if d["severity"] == "error"},
+                      (program, diagnostics))
+
+    def test_original_owner_invalidated(self):
+        self.reject(source("worker").replace("assert(scope.join", "f()\n    assert(scope.join"),
+                    "E0208")
+
+    def test_thread_bound_and_unknown(self):
+        self.reject("""import std.task.{TaskMgr}
+@thread_bound
+struct Local { n: i64 }
+fn submit(m: TaskMgr) {
+    let mut x = Local { n: 0 }
+    let mut job = move mut || { x.n += 1 }
+    let _ = m.spawn(move job)
+}
+fn main() {}
+""", "E0945")
+        self.reject("""import std.task.{TaskMgr}
+fn submit(m: TaskMgr, move job: mut fn()) { let _ = m.spawn(move job) }
+fn main() {}
+""", "E0945")
+
+    def test_imported_result_needs_a_send_summary(self):
+        self.reject("""package main
+import jobs.{make}
+import std.task.{TaskMgr}
+fn submit(m: TaskMgr) {
+    let mut job = make()
+    let _ = m.spawn(move job)
+}
+fn main() {}
+""", "E0945", module="""package jobs
+pub fn make() -> mut fn() { return move mut || {} }
+""")
+
+    def test_send_does_not_grant_sharing(self):
+        self.reject("""fn share(move cb: sync mut fn()) {}
+fn main() {
+    let mut n: i64 = 0
+    let mut job = move mut || { n += 1 }
+    share(move job)
+}
+""", "E0729")
+        self.reject("""fn share(move cb: sync fn()) {}
+fn bad(cb: send fn()) { share(move || cb()) }
+fn main() {}
+""", "E0729")
+
+    def test_static_exclusion(self):
+        head = """fn main() {
+    let mut n: i64 = 1
+    let mut f = move mut |v: i64| -> i64 { n += v; return n }
+"""
+        self.reject(head + "f(f(1)) }", "E0943")
+        self.reject(head + "let mut g = f; f(g(1)) }", "E0713")
+
+    def test_nested_borrow_cannot_cross_worker(self):
+        self.reject("""import std.task.{TaskMgr}
+fn submit(m: TaskMgr, v: []mut i64) {
+    let mut job = move mut || { v[0] = 1 }
+    let _ = m.spawn(move job)
+}
+fn main() {}
+""", "E0712")
+
+    def test_suspension(self):
+        for body in (
+            "let mut f = move mut || { wait(); n += 1 }; f()",
+            "let mut f = mut || { n += 1 }; yield(); f()",
+            "let x = Local { id: 1 }; let f = move || { yield(); let _ = x.id }; f()",
+            "let f = move || { yield(); let _ = v[0] }; f()",
+        ):
+            with self.subTest(body=body):
+                self.reject("""@thread_bound
+struct Local { id: i64 }
+fn test(v: []i64) {
+    let mut n: i64 = 1
+""" + body + """
+}
+fn wait() { yield() }
+fn main() {}
+""", "E0912")
