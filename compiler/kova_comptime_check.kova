@@ -18,13 +18,15 @@
 package kova_stage1
 
 import driver_stdio
+import host_project_build.{LockedDependency}
+import stage1.storage.vec.{DomainVec}
 import host_platform
 import kinds
 import kova_hir_model
 import kova_hir_pool.{HIR_TY_ENUM, HIR_TY_STRUCT}
 import kova_query_graph
 import kova_query_model
-import kova_query_scan.{scan_file_exists}
+import kova_query_scan.{scan_file_exists, scan_find_project_root, scan_owner}
 import kova_syntax_arena
 import runtime_abi.{host_env_get, str_slice}
 import std.collections.map.{HashMap}
@@ -784,10 +786,11 @@ fn cc_register_checker_if_present(
 
     if !has_cc || fn_def_id < 0 { return }
     if budget > 200000 { budget = 200000 }
-    // Avoid duplicate registration of the same checker_id
+    // IDs are local to a package instance. A dependency cannot shadow a local rule.
     let mut ci: i64 = 0
     while ci < idx.checkers.len() {
-        if idx.checkers.index_get(ci).checker_id == checker_id { return }
+        let prior = idx.checkers.index_get(ci)
+        if prior.pkg_id == pkg_id && prior.checker_id == checker_id { return }
         ci += 1
     }
     let trigger_start = idx.checker_triggers.len()
@@ -3469,6 +3472,16 @@ fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_
 
 // ── Phase 4: Top-Level Tier-2 Entry Point ─────────────────────────────────────
 
+// Local subdirectories also receive ki_ names. Check the manifest boundary
+// before allowing them to use the legacy annotation and [checks] triggers.
+fn cc_external_checker(db: QueryDb, desc: CcCheckerDesc, project: String, deps: DomainVec[LockedDependency]) -> bool {
+    if scan_owner(desc.span.file, deps).is_some() { return true }
+    let name = db.pkgs.index_get(desc.pkg_id).pkg_name
+    if starts_with(name, "std.check.") { return false }
+    let owner = scan_find_project_root(desc.span.file)
+    return owner != project || (owner == "" && starts_with(name, "ki_"))
+}
+
 fn cc_checker_is_activated(mut idx: CcIndex, desc: CcCheckerDesc, mut toml_enabled: Vec[String]) -> bool {
     // G4: Explicit activation only.
     if cc_vec_str_contains(mut toml_enabled, desc.checker_id) {
@@ -3511,12 +3524,12 @@ fn cc_format_diag(d: CcDiag) -> String {
     return out
 }
 
-pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckReport {
-    return run_comptime_checks_inner(db, input_path, false)
+pub fn run_comptime_checks(db: QueryDb, input_path: String, deps: DomainVec[LockedDependency]) -> ComptimeCheckReport {
+    return run_comptime_checks_inner(db, input_path, deps, false)
 }
 
-pub fn run_comptime_check_sandbox_audit(db: QueryDb, input_path: String) -> ComptimeCheckReport {
-    return run_comptime_checks_inner(db, input_path, true)
+pub fn run_comptime_check_sandbox_audit(db: QueryDb, input_path: String, deps: DomainVec[LockedDependency]) -> ComptimeCheckReport {
+    return run_comptime_checks_inner(db, input_path, deps, true)
 }
 
 fn cc_record_status(mut report: ComptimeCheckReport, id: String, kind: String, reason: String, emit_note: bool) -> void {
@@ -3593,9 +3606,10 @@ fn cc_first_user_pkg_id(db: QueryDb) -> i64 {
     return -1
 }
 
-fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool) -> ComptimeCheckReport {
+fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[LockedDependency], sandbox_only: bool) -> ComptimeCheckReport {
     let mut report = empty_comptime_check_report()
 
+    let project = scan_find_project_root(input_path)
     let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
     let mut idx = cc_build_index(db)
     if idx.checkers.len() == 0 && toml_enabled.len() == 0 {
@@ -3612,7 +3626,8 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
             let mut found = false
             let mut ki: i64 = 0
             while ki < idx.checkers.len() {
-                if idx.checkers.index_get(ki).checker_id == req_id {
+                let candidate = idx.checkers.index_get(ki)
+                if candidate.checker_id == req_id && !cc_external_checker(db, candidate, project, deps) {
                     found = true
                     break
                 }
@@ -3661,6 +3676,10 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
         let desc = idx.checkers.index_get(ci)
         ci += 1
 
+        if cc_external_checker(db, desc, project, deps) {
+            cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "third-party rule requires a project pin", true)
+            continue
+        }
         // G4: Skip unactivated checkers (no silent global pollution), recording visible NOT_CHECKED status.
         if !cc_checker_is_activated(mut idx, desc, mut toml_enabled) {
             cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "not activated by user annotation or kova.toml [checks]", true)
