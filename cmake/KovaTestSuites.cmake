@@ -1805,6 +1805,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2025_dev_ci_release_matrix
         kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
+        kova_kov2130_manager_authorization
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
         kova_kov2002_cleanup_obligations
