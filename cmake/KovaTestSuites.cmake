@@ -1,4 +1,4 @@
-# verify_cmd: cmake -S . -B /tmp/kova-verify -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/kova-verify --target kova && ctest --test-dir /tmp/kova-verify -N -R '^kova_llvm_bridge_abi_tests$'
+# verify_cmd: /private/tmp/wt-kova-next/kova-verify.sh --tmp /tmp/v-gfwa2 --build --release --check --guards --base origin/main --no-std && KOVA_BIN=/tmp/v-gfwa2/kova PYTHONPATH="$PWD/tests/cli:$PWD" python3 -B -m unittest discover -s tests/cli -p "test_final_wave_a_*.py" -v
 
 add_test(NAME kova_bmc_model_v1
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kov1922_bmc_model.py")

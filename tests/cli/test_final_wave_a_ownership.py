@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: KOVA_BIN="${KOVA_BIN:-/tmp/v-gfwa2/kova}" PYTHONPATH="$PWD/tests/cli:$PWD" python3 -B -m unittest -v tests/cli/test_final_wave_a_ownership.py
 """KOV-2141 ownership acceptance coverage for move-only container values."""
 
 from __future__ import annotations
