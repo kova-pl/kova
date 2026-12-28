@@ -346,6 +346,11 @@ if(KEEL_PREBUILT_STAGE1_COMPILER AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     list(APPEND _keel_native_test_runtime_env "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>")
 endif()
 
+add_test(NAME kova_eq_cmp_hash_laws
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2060/laws.py" "${_keel_public_exe}")
+set_tests_properties(kova_eq_cmp_hash_laws PROPERTIES TIMEOUT 180
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}")
+
 add_test(NAME kova_rt_core_replay_conformance
     COMMAND "${_keel_public_exe}" run --release
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p0_dst_shrink.kova")
