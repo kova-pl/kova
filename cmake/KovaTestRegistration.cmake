@@ -506,6 +506,22 @@ endforeach()
 # compiler for every invocation, especially in emulated Debug builds.
 set(_keel_library_conformance_env "KEEL_FRONTEND_CACHE=0;KEEL_CGU_CACHE=0")
 list(APPEND _keel_library_conformance_env ${_keel_native_test_runtime_env})
+
+add_test(NAME kova_kov2148_call_access_cli
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2148_call_access.py")
+set_tests_properties(kova_kov2148_call_access_cli PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+add_test(NAME kova_kov2148_call_access
+    COMMAND "${_keel_public_exe}" run --opt=0
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kov2148_call_access.kova")
+set_tests_properties(kova_kov2148_call_access PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
+
 foreach(_fixture IN ITEMS
     rt_atomic_nosuspend
     rt_atomic_adapters
