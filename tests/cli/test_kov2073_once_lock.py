@@ -20,14 +20,24 @@ def main():
         check(compiler, root, path, [])
         # An audited reader still cannot roll back. A sibling cannot forge
         # either raw address by constructing a manager directly.
-        path.write_text(original.replace("return self.slot.is_initialized()",
+        path.write_text(original.replace("return unsafe { self.slot.is_initialized() }",
                                          "unsafe { self.slot.rollback() }\n        return false"), encoding="utf8")
         check(compiler, root, path, ["E0223"])
         path.write_text(original + "\nfn forge[T]() -> OnceManager[T] { return unsafe { "
                         "OnceManager[T] { base: 1, address: 2 } } }\n", encoding="utf8")
         check(compiler, root, path, ["E0223", "E0223"])
-        for operation in ("self.slot.destroy()", "let _ = self.slot.read_owned()"):
-            sibling = ("\nimpl[T] OnceLock[T] { fn unrelated(move self) { unsafe { "
+        # Check replacing the whole slot independently from allocating one.
+        for body in (
+            "fn replace(mut self, move other: OnceManager[T]) { unsafe { self.slot = move other } }",
+            "fn allocate_sibling(self) -> OnceManager[T] { return unsafe { OnceManager[T].allocate() } }",
+            "fn forge(move other: OnceManager[T]) -> OnceLock[T] { return unsafe { OnceLock[T] { slot: move other } } }",
+        ):
+            path.write_text(original + "\nimpl[T] OnceLock[T] { " + body + " }\n", encoding="utf8")
+            check(compiler, root, path, ["E0223"])
+        # Pass the manager separately to test each operation even when slot
+        # access itself is denied to the injected method.
+        for operation in ("slot.destroy()", "let _ = slot.read_owned()"):
+            sibling = ("\nimpl[T] OnceLock[T] { fn unrelated(self, move slot: OnceManager[T]) { unsafe { "
                        + operation + " } } }\n")
             path.write_text(original + sibling, encoding="utf8")
             check(compiler, root, path, ["E0223"])
@@ -38,14 +48,14 @@ def main():
                 "*self.pointer() = move value",
             )),
             ("OnceLock", (
-                "let _ = self.slot.claim(false)", "self.slot.arm(0)",
-                "self.slot.publish(move value)", "self.slot.rollback()",
-                "let _ = self.slot.pointer()", "let _ = self.slot.word()",
+                "let _ = slot.claim(false)", "slot.arm(0)",
+                "slot.publish(move value)", "slot.rollback()",
+                "let _ = slot.pointer()", "let _ = slot.word()",
             )),
         ):
             for operation in operations:
                 sibling = ("\nimpl[T] " + owner + "[T] {\n"
-                           "    fn unrelated(mut self, move value: T) { unsafe { "
+                           "    fn unrelated(mut self, slot: OnceManager[T], move value: T) { unsafe { "
                            + operation + " } }\n}\n")
                 path.write_text(original + sibling, encoding="utf8")
                 try:

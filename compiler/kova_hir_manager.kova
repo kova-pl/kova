@@ -218,7 +218,7 @@ fn storage_evidence(hir: TypedHir, arena: AstArena, caller: DefId, op: u32,
     if f.is_method {
         if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { return empty_manager_evidence() }
         let im = hir.impls.index_get(hir_i64(f.impl_id))
-        let once_drop = op == STORAGE_ONCE_DESTROY && pkg == "std.sync.once_lock" && name == "drop" &&
+        let once_drop = (op == STORAGE_ONCE_DESTROY || op == STORAGE_ONCE_SLOT) && pkg == "std.sync.once_lock" && name == "drop" &&
             im.trait_sym != HIR_NONE && hir.pool.sym_text(im.trait_sym) == "Drop"
         if im.is_imported || (im.trait_sym != HIR_NONE && !once_drop) || im.def_id != f.impl_id ||
            im.target_type_id != f.owner_type_id { return empty_manager_evidence() }
@@ -299,10 +299,17 @@ pub fn check_specialized_storage(hir: TypedHir, span: AstSpan, primitive: String
 // Also guard the fields themselves: siblings must not bypass the method
 // grants by rebuilding an atomic word or a payload pointer from an integer.
 pub fn check_once_field(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
-                        span: AstSpan, field: String) -> void {
-    if field == "construct" { require_storage(hir, arena, caller, local_unsafe, span, STORAGE_ONCE_CONSTRUCT, false) }
-    if field == "base" { require_storage(hir, arena, caller, local_unsafe, span, STORAGE_ONCE_BASE, false) }
-    if field == "address" { require_storage(hir, arena, caller, local_unsafe, span, STORAGE_ONCE_ADDRESS, false) }
+                        span: AstSpan, owner: String, field: String, construct: bool) -> void {
+    let mut op: u32 = 0
+    if owner == "OnceManager" {
+        if construct { op = STORAGE_ONCE_CONSTRUCT }
+        else if field == "base" { op = STORAGE_ONCE_BASE }
+        else if field == "address" { op = STORAGE_ONCE_ADDRESS }
+    }
+    if owner == "OnceLock" && field == "slot" {
+        op = if construct { STORAGE_ONCE_NEW } else { STORAGE_ONCE_SLOT }
+    }
+    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false) }
 }
 
 fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
@@ -316,6 +323,7 @@ fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
     let owner = hir.pool.sym_text(row.name_sym)
     let name = hir.pool.sym_text(f.name_sym)
     if pkg == "std.sync.once_lock" && owner == "OnceManager" {
+        if name == "allocate" { return STORAGE_ONCE_ALLOCATE }
         if name == "word" { return STORAGE_ONCE_WORD }
         if name == "pointer" { return STORAGE_ONCE_POINTER }
         if name == "claim" { return STORAGE_ONCE_CLAIM }
