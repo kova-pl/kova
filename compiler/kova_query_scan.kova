@@ -3,7 +3,9 @@
 package kova_stage1
 
 import runtime_abi
-import build_dag_json.{build_json_text, build_json_raw, build_json_array, build_canonical_json}
+import kova_hir_model.{hir_mangle_fn_link}
+import stage1.hir_facts.fact_wire.{bmeta_opaque_call_projection}
+import build_dag_json.{build_quote, build_json_text, build_json_raw, build_json_array, build_canonical_json}
 import host_project_build.{LockedDependency, host_load_locked_dependency_instances}
 import session_config.{compile_session_config_from_env}
 import kova_query_model
@@ -2833,7 +2835,41 @@ pub fn scan_find_header(dir: String, imp: String, files: DomainVec[String]) -> v
     else if nested != flat && scan_file_exists(nested) { files.push(nested) }
 }
 
-pub const SCAN_HEADER_FEATURES: String = "[\"package_identity_v1\",\"scoped_mut_callbacks_v2\",\"layout_capabilities_v1\"]"
+pub const SCAN_HEADER_FEATURES: String = "[\"package_identity_v1\",\"scoped_mut_callbacks_v2\",\"layout_capabilities_v1\",\"restricted_calls_v1\"]"
+
+// Only ordinary public wrappers cross this boundary. Reconstruct a closed
+// contract rather than accepting provider-supplied authority or cost facts.
+pub fn scan_call_contract(owner: String, name: String, instance: String, link: String,
+                          arity: i64) -> String {
+    return "{\"instance\":" + build_quote(instance) + ",\"target\":" + build_quote(link) +
+        ",\"callback\":\"unknown\",\"cleanup\":\"original_domain\",\"projection_v5\":" +
+        bmeta_opaque_call_projection(owner, name, arity) + "}"
+}
+
+fn scan_call_bindings(summary: String, owner: String, instance: String, abi: String) -> Result[String, String] {
+    let entries = build_json_array(build_json_raw(summary, "fns"))?
+    defer entries.drop()
+    let seen = DomainMap[String, bool].with_capacity(8)
+    defer seen.destroy()
+    let mut bindings = ""
+    for entry in entries {
+        let name = build_json_text(entry, "name")
+        let args = build_json_raw(entry, "params")
+        if args == "" || name == "" || name == "main" || seen.contains(name) ||
+           scan_csv_contains(name, "\n") || scan_csv_contains(name, "=") { return Err("invalid public target") }
+        let _ = seen.insert(name, true)
+        let params = build_json_array(args)?
+        defer params.drop()
+        let link = hir_mangle_fn_link(owner + "_abi_" + abi, name, false, false, false)
+        let expected = scan_call_contract(owner, name, instance, link, params.len())
+        let contract = build_json_raw(entry, "restricted_call")
+        if contract == "" || build_canonical_json(contract)? != build_canonical_json(expected)? {
+            return Err("restricted call contract mismatch for " + owner + "." + name)
+        }
+        bindings = bindings + "#target." + name + "=" + link + "\n"
+    }
+    return Ok(bindings)
+}
 
 pub fn scan_header_digest(decls: String, summary: String) -> Result[String, String] {
     let canonical = build_canonical_json(summary)?
@@ -2881,9 +2917,13 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let normalized = build_canonical_json(features)?
     let digest = scan_header_digest(decls, summary)?
     if normalized != SCAN_HEADER_FEATURES || build_json_text(raw, "digest") != digest { return Err(invalid) }
+    let owner = if origin == "" { pkg } else { "ki_" + origin + "." + pkg }
+    let targets = scan_call_bindings(summary, owner, instance, abi) catch err {
+        return Err(err + ", rebuild " + path)
+    }
     let locations = build_json_array(build_json_raw(summary, "definition_locations"))?
     defer locations.drop()
-    let mut bindings = "#header=1\n#abi=" + abi + "\n"
+    let mut bindings = targets + "#header=1\n#abi=" + abi + "\n"
     for loc in locations {
         let name = build_json_text(loc, "name")
         let file = build_json_text(loc, "file")
@@ -2899,7 +2939,7 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     file.resolved_imports = bindings
     file.published_instance = instance
     // Installing a header in another directory must not remangle its exports.
-    file.resolved_package = if origin == "" { pkg } else { "ki_" + origin + "." + pkg }
+    file.resolved_package = owner
     file.published_dependencies = dependencies
     file.content_hash = query_hash_fnv64(digest)
     files.index_set(qdb_i64(fid), file)
