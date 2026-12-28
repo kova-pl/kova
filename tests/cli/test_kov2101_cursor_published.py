@@ -220,6 +220,12 @@ pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
         self.check(self.row("    published_wait()\n    return row.header.payload.len()")
                    .replace("Cursor, RowView", "Cursor, RowView, published_wait"), "E0912")
 
+    def test_transitive_published_suspend(self):
+        src = self.row("    wait_again()\n    return row.header.payload.len()")
+        src = src.replace("Cursor, RowView", "Cursor, RowView, published_wait")
+        src = src.replace("fn main()", "fn wait_again() { published_wait() }\nfn main()")
+        self.check(src, "E0912")
+
     def test_suspend(self):
         self.check(self.row("""    let _ = select { tick_ns(0) => 0 }
     return row.header.payload.len()"""), "E0912")
