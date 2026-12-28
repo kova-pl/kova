@@ -121,7 +121,7 @@ void r14_inject_free(void *ptr) {
 KOVA_OOM_HARNESS = r"""
 package main
 
-import std.collections.{PriorityItem, PriorityQueue, SlotMap, Vec}
+import std.collections.{PriorityItem, PriorityQueue, SlotMap, Vec, CollectionObserver}
 import std.err.{isolate}
 import std.collections.btree.{BTreeMap}
 import std.collections.lru.{LruCache}
@@ -315,7 +315,40 @@ fn test_non_growing_push_zero_alloc() -> void {
     assert_eq(unsafe { r14_oom_live_blocks() }, live_before)
 }
 
+@unique
+struct Token { id: i64, counter: usize }
+
+impl Drop for Token {
+    @no_alloc
+    @no_suspend
+    fn drop(move self) {
+        unsafe {
+            let count = ptr.from_addr[*mut i64](self.counter)
+            *count += 1
+        }
+    }
+}
+
+fn retry_owner(counter: usize) {
+    let mut slots = SlotMap[Token].with_capacity(1)
+    let first = slots.insert(Token { id: 12, counter: counter })
+    let observer = CollectionObserver.disabled()
+    unsafe { r14_oom_arm(4) }
+    let result = slots.insert_observed(Token { id: 19, counter: counter }, observer)
+    unsafe { r14_oom_disarm() }
+    let Err(move rejected) = move result else { assert(false); return }
+    assert(rejected.value.id == 19 && slots.len() == 1 && slots.capacity() == 1)
+    assert(unsafe { *ptr.from_addr[*mut i64](counter) } == 0)
+    let second = slots.insert(move rejected.value)
+    let Some(move old) = slots.remove(first) else { assert(false); return }
+    let Some(move new_value) = slots.remove(second) else { assert(false); return }
+    assert(old.id == 12 && new_value.id == 19)
+}
+
 fn rollback() {
+    let count: []mut i64 = [0]
+    retry_owner(builtin.addr(count.as_ptr()))
+    assert(count[0] == 2)
     let mut q = PriorityQueue[i64].with_capacity(1)
     q.push(2, 17)
     for n in 0..3 {
