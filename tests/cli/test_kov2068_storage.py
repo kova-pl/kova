@@ -46,6 +46,15 @@ fn raw() -> void { unsafe { let _ = uninit_array[u8, 8]() } }""",
 fn raw(x: []MaybeUninit[u8]) -> []u8 { return unsafe { slice_assume_init[u8](x) } }""",
     "convert_mut": """import std.mem.maybe_uninit.{slice_assume_init_mut}
 fn raw(x: []mut MaybeUninit[u8]) -> []mut u8 { return unsafe { slice_assume_init_mut[u8](x) } }""",
+    "escape": """import std.mem.maybe_uninit.{assume_init}
+fn raw() -> void { let f = assume_init }""",
+    "trait_impl": """trait Storage { pub fn init(self) -> i64 }
+struct MaybeMgr {}
+impl Storage for MaybeMgr {
+    pub fn init(self) -> i64 { return unsafe { builtin.uninit[i64]() } }
+}""",
+    "imported_specialization": """import gptr.{expose}
+fn raw(x: []MaybeUninit[i64]) -> void { let _ = expose[MaybeUninit[i64]](x) }""",
     "derived": DERIVE,
     "reexport": """import relay.{Cursor}
 fn raw(mut c: Cursor) -> void { unsafe { c.advance(1) } }""",
@@ -57,6 +66,7 @@ fn raw(mut c: Cursor) -> void { unsafe { c.advance(1) } }""",
     "cross": "import wrapper.{bad}\nfn call(x: MaybeUninit[i64]) -> i64 { return bad[i64](x) }",
 }
 ALLOWED = {
+    "no_derive": DERIVE.replace("@derive(Inspect)", ""),
     "checked": BYTES + IO + """fn fill(mut b: Bytes, dst: []mut u8) -> void {
     b.set_len(0)
     let mut w = WriteBuf.scratch(dst)
@@ -93,6 +103,8 @@ def main():
         directory = Path(temp)
         (directory / "relay.kova").write_text(
             "package relay\nimport std.io.{WriteBuf}\npub type Cursor = WriteBuf\n", encoding="utf8")
+        (directory / "gptr.kova").write_text(
+            "package gptr\npub fn expose[T](s: []T) -> *const T { return s.as_ptr() }\n", encoding="utf8")
         (directory / "wrapper.kova").write_text(
             "package wrapper\npub fn bad[T](x: MaybeUninit[T]) -> T { return unsafe { x.assume_init() } }\n",
             encoding="utf8")
