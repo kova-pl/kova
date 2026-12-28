@@ -420,8 +420,8 @@ fn cv_fail(mut res: HirCursorResult, code: i64, diag: String, idx: i64,
     return res
 }
 
-fn cv_view_is_live(views: DomainVec[CursorViewState], cursors: DomainVec[CursorSlotState],
-                   vidx: i64) -> (bool, i64, i64, String) {
+fn cv_check_source_read(views: DomainVec[CursorViewState], cursors: DomainVec[CursorSlotState],
+                   vidx: i64, ev: HirCursorEvent, idx: i64) -> (bool, i64, i64, String) {
     let v = views.index_get(vidx)
     if v.is_snapshot { return (true, BV_OK, -1, "") }
     if v.ended {
@@ -436,6 +436,14 @@ fn cv_view_is_live(views: DomainVec[CursorViewState], cursors: DomainVec[CursorS
     if c.closed || c.generation != v.generation {
         return (false, BV_ERR_ROW_STALE_AFTER_ADVANCE, c.last_invalidation_event,
             "cannot use stale row view after cursor advance/overwrite/reset/close")
+    }
+    if let Some(lease) = ev.lease {
+        if !lease.backing_live || !lease.valid || lease.cursor_id != c.cursor_id ||
+           lease.row_generation != v.generation || lease.accessible_lo < 0 ||
+           lease.accessible_lo > v.range_lo || lease.accessible_hi < v.range_hi {
+            return (false, BV_ERR_ROW_STALE_AFTER_ADVANCE, idx,
+                "cursor lease does not cover this row generation and byte range")
+        }
     }
     return (true, BV_OK, -1, "")
 }
@@ -568,7 +576,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 return cv_fail(res, BV_ERR_INVALID_INPUT, "KFCT0007", idx, -1, -1, -1,
                     "invalid parent view or duplicate derived view id")
             }
-            let (live, err_code, inv_ev, msg) = cv_view_is_live(views, cursors, pidx)
+            let (live, err_code, inv_ev, msg) = cv_check_source_read(views, cursors, pidx, ev, idx)
             let parent = views.index_get(pidx)
             if !live {
                 return cv_fail(res, err_code, "E0712", idx, parent.created_event, inv_ev, idx, msg)
@@ -631,7 +639,7 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 return cv_fail(res, BV_ERR_INVALID_INPUT, "KFCT0007", idx, -1, -1, -1,
                     "unknown source view for copy/snapshot")
             }
-            let (live, err_code, inv_ev, msg) = cv_view_is_live(views, cursors, pidx)
+            let (live, err_code, inv_ev, msg) = cv_check_source_read(views, cursors, pidx, ev, idx)
             let parent = views.index_get(pidx)
             if !live {
                 return cv_fail(res, err_code, "E0712", idx, parent.created_event, inv_ev, idx, msg)
@@ -675,18 +683,9 @@ pub fn verify_cursor_window_trace(events: DomainVec[HirCursorEvent]) -> HirCurso
                 // transferred to tasks, or returned past the callback/cursor window!
                 continue
             }
-            let (live, err_code, inv_ev, msg) = cv_view_is_live(views, cursors, vidx)
+            let (live, err_code, inv_ev, msg) = cv_check_source_read(views, cursors, vidx, ev, idx)
             if !live {
                 return cv_fail(res, err_code, "E0712", idx, v.created_event, inv_ev, idx, msg)
-            }
-            if let Some(lease) = ev.lease {
-                let owner = cursors.index_get(v.cursor_idx)
-                if !lease.backing_live || !lease.valid || lease.cursor_id != owner.cursor_id ||
-                   lease.row_generation != v.generation || lease.accessible_lo < 0 ||
-                   lease.accessible_lo > v.range_lo || lease.accessible_hi < v.range_hi {
-                    return cv_fail(res, BV_ERR_ROW_STALE_AFTER_ADVANCE, "E0712", idx, v.created_event, idx, idx,
-                        "cursor lease does not cover this row generation and byte range")
-                }
             }
             if act == CV_WRITE_EXTERNAL_CONTAINER {
                 return cv_fail(res, BV_ERR_CONTAINER_STORAGE_ESCAPE, "E0712", idx, v.created_event, idx, idx,
