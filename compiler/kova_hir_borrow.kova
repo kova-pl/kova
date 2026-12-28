@@ -1987,6 +1987,25 @@ fn output_source_mask(hir: TypedHir, e: HirExpr, output: i64) -> i64 {
     return -1
 }
 
+// A slice index crosses into the backing allocation. Field and inline
+// array projections alone still address storage inside the local value.
+fn place_crosses_slice_storage(hir: TypedHir, expr_id: ExprId) -> bool {
+    let mut cur = expr_id
+    while cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+        let step = hir.exprs.index_get(hir_i64(cur))
+        if step.kind != HIR_EXPR_FIELD && step.kind != HIR_EXPR_INDEX { return false }
+        cur = step.data0
+        if step.kind == HIR_EXPR_INDEX && cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+            let ty = hir.exprs.index_get(hir_i64(cur)).type_id
+            if ty != HIR_NONE {
+                let kind = hir.pool.type_row(ty).kind
+                if kind == HIR_TY_SLICE || kind == HIR_TY_SLICE_MUT { return true }
+            }
+        }
+    }
+    return false
+}
+
 fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, out: DomainVec[LocalId],
                              mark_temp: bool, follow_wrapper_calls: bool, depth: i64) -> void {
     // An incomplete walk cannot prove that the backing storage survives.
@@ -2008,7 +2027,7 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
         // root for mutation checks and an independent frame lifetime for
         // escape checks, even if the aggregate also carries external loans.
         if mark_temp && e.type_id != HIR_NONE && hir.pool.type_row(e.type_id).kind == HIR_TY_STRING &&
-           peel_place_root_local(hir, e.data0) != HIR_NONE {
+           peel_place_root_local(hir, e.data0) != HIR_NONE && !place_crosses_slice_storage(hir, e.data0) {
             push_unique_local_b(out, BORROW_TEMP_OWNER)
         }
         if hir_type_is_direct_borrow_handle(hir, e.type_id, 0) &&

@@ -287,6 +287,16 @@ fn main() {
         self.compile_case(source.replace("let bytes = make().bytes()",
                                          "let s = make()\n    let bytes = s.bytes()"))
 
+    def test_field_in_external_slice(self):
+        self.compile_case("""
+struct Entry { text: String }
+struct Cursor { entries: []mut Entry }
+impl Cursor {
+    pub fn read(self) -> []u8 { return self.entries[0].text.as_bytes() }
+}
+fn main() {}
+""")
+
     def test_invalid_calls(self):
         for expr, error in (
             ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),
