@@ -278,6 +278,90 @@ impl Drop for LocalPermit {
     }
 }
 
+pub struct AdmissionHandle {
+    pool: PermitPool,
+    state: i64,
+}
+
+impl AdmissionHandle {
+    pub fn try_acquire(self) -> Result[LocalPermit, AdmitErr] {
+        return admission_try_acquire_n(self.pool, self.state, 1)
+    }
+
+    pub fn snapshot(self) -> AdmissionSnapshot {
+        return admission_snapshot(self.state)
+    }
+}
+
+fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) -> Result[LocalPermit, AdmitErr] {
+    if state_addr == 0 { return Err(AdmitErr.ShuttingDown) }
+    let permits = if requested == 0 { 1 } else { requested }
+    let permit_count = builtin.lossy_to[i64](permits)
+    let gate = admission_lock(state_addr)
+    let mut state = admission_state(state_addr)
+    let pressure = admission_provider_pressure_locked(state.providers)
+    if state.adaptive_mode && !state.in_fallback
+        && state.inflight + permit_count > builtin.lossy_to[i64](state.current_limit) {
+        state.rejected += 1
+        admission_store(state_addr, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.Overloaded)
+    }
+    if state.policy.max_reclaim_backlog > 0 && state.inflight + permit_count > state.policy.max_reclaim_backlog {
+        state.rejected += 1
+        admission_store(state_addr, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.Backpressure)
+    }
+    if pressure.pending_reclaim > 0
+        && state.policy.max_reclaim_backlog > 0
+        && pressure.pending_reclaim >= state.policy.max_reclaim_backlog {
+        state.rejected += 1
+        admission_store(state_addr, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.Backpressure)
+    }
+    let lease = pool.try_acquire(permit_count) catch error {
+        state.rejected += 1
+        admission_store(state_addr, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(match error {
+            PermitErr.Exhausted(_) => AdmitErr.Overloaded,
+            PermitErr.Closed => AdmitErr.ShuttingDown,
+            PermitErr.Canceled => AdmitErr.Canceled,
+            _ => AdmitErr.Overloaded,
+        })
+    }
+    state.inflight += permit_count
+    admission_store(state_addr, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return Ok(LocalPermit { pool: pool, lease: lease, state: state_addr })
+}
+
+fn admission_snapshot(state_addr: i64) -> AdmissionSnapshot {
+    if state_addr == 0 {
+        return AdmissionSnapshot {
+            max_inflight: 0, inflight: 0, queue_depth: 0, reclaim_backlog: 0,
+            rejected: 0, admitted: 0, progress_seq: 0, provider_count: 0,
+        }
+    }
+    let gate = admission_lock(state_addr)
+    let projection = admission_project(state_addr)
+    let pressure = admission_provider_pressure_locked(projection.providers)
+    let provider_count = admission_provider_count(projection.providers)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return AdmissionSnapshot {
+        max_inflight: projection.policy.max_inflight,
+        inflight: projection.inflight,
+        queue_depth: pressure.pending_reclaim,
+        reclaim_backlog: projection.policy.max_reclaim_backlog,
+        rejected: projection.rejected,
+        admitted: projection.admitted,
+        progress_seq: projection.progress_seq,
+        provider_count: provider_count,
+    }
+}
+
 @unique
 pub struct AdmissionMgr {
     pool: PermitPool,
@@ -361,53 +445,16 @@ impl AdmissionMgr {
         return policy
     }
 
+    pub fn handle(self) -> AdmissionHandle {
+        return AdmissionHandle { pool: self.pool, state: self.state }
+    }
+
     pub fn try_acquire(mut self) -> Result[LocalPermit, AdmitErr] {
         return self.try_acquire_n(1)
     }
 
     fn try_acquire_n(mut self, requested: u32) -> Result[LocalPermit, AdmitErr] {
-        if self.state == 0 { return Err(AdmitErr.ShuttingDown) }
-        let permits = if requested == 0 { 1 } else { requested }
-        let permit_count = builtin.lossy_to[i64](permits)
-        let gate = admission_lock(self.state)
-        let mut state = admission_state(self.state)
-        let pressure = admission_provider_pressure_locked(state.providers)
-        if state.adaptive_mode && !state.in_fallback
-            && state.inflight + permit_count > builtin.lossy_to[i64](state.current_limit) {
-            state.rejected += 1
-            admission_store(self.state, state)
-            unsafe { keel_sync_resource_unlock(gate) }
-            return Err(AdmitErr.Overloaded)
-        }
-        if state.policy.max_reclaim_backlog > 0 && state.inflight + permit_count > state.policy.max_reclaim_backlog {
-            state.rejected += 1
-            admission_store(self.state, state)
-            unsafe { keel_sync_resource_unlock(gate) }
-            return Err(AdmitErr.Backpressure)
-        }
-        if pressure.pending_reclaim > 0
-            && state.policy.max_reclaim_backlog > 0
-            && pressure.pending_reclaim >= state.policy.max_reclaim_backlog {
-            state.rejected += 1
-            admission_store(self.state, state)
-            unsafe { keel_sync_resource_unlock(gate) }
-            return Err(AdmitErr.Backpressure)
-        }
-        let lease = self.pool.try_acquire(permit_count) catch error {
-            state.rejected += 1
-            admission_store(self.state, state)
-            unsafe { keel_sync_resource_unlock(gate) }
-            return Err(match error {
-                PermitErr.Exhausted(_) => AdmitErr.Overloaded,
-                PermitErr.Closed => AdmitErr.ShuttingDown,
-                PermitErr.Canceled => AdmitErr.Canceled,
-                _ => AdmitErr.Overloaded,
-            })
-        }
-        state.inflight += permit_count
-        admission_store(self.state, state)
-        unsafe { keel_sync_resource_unlock(gate) }
-        return Ok(LocalPermit { pool: self.pool, lease: lease, state: self.state })
+        return admission_try_acquire_n(self.pool, self.state, requested)
     }
 
     pub fn register_provider(mut self, provider: dyn ProgressProvider) -> Option[ProviderRegistration] {
@@ -459,27 +506,7 @@ impl AdmissionMgr {
     }
 
     pub fn snapshot(self) -> AdmissionSnapshot {
-        if self.state == 0 {
-            return AdmissionSnapshot {
-                max_inflight: 0, inflight: 0, queue_depth: 0, reclaim_backlog: 0,
-                rejected: 0, admitted: 0, progress_seq: 0, provider_count: 0,
-            }
-        }
-        let gate = admission_lock(self.state)
-        let projection = admission_project(self.state)
-        let pressure = admission_provider_pressure_locked(projection.providers)
-        let provider_count = admission_provider_count(projection.providers)
-        unsafe { keel_sync_resource_unlock(gate) }
-        return AdmissionSnapshot {
-            max_inflight: projection.policy.max_inflight,
-            inflight: projection.inflight,
-            queue_depth: pressure.pending_reclaim,
-            reclaim_backlog: projection.policy.max_reclaim_backlog,
-            rejected: projection.rejected,
-            admitted: projection.admitted,
-            progress_seq: projection.progress_seq,
-            provider_count: provider_count,
-        }
+        return admission_snapshot(self.state)
     }
 
     pub fn record_sample(mut self, sample: AdmissionSample) -> u32 {
