@@ -31,11 +31,11 @@ class BootstrapSourceModesTest(unittest.TestCase):
         self.assertIn("pub fn hash_with", (staged / "std/hash/hash.kova").read_text(encoding="utf-8"))
         keys = (staged / "std/collections/key.kova").read_text(encoding="utf-8")
         map_source = (staged / "std/collections/map.kova").read_text(encoding="utf-8")
-        self.assertIn("impl[T] Eq for StableKey[T]", keys)
-        self.assertNotIn(" Ord for StableKey[T]", keys)
-        self.assertNotIn(" Ord for PairKey[A, B]", keys)
-        self.assertNotIn(" PartialOrd for PairKey[A, B]", keys)
-        self.assertNotIn("impl[A: Eq, B: Eq] Eq for PairKey[A, B]", keys)
+        self.assertIn("impl[T: StableHashKey] PartialEq for StableKey[T]", keys)
+        self.assertIn("impl[T: StableOrdKey] PartialEq for OrderedStableKey[T]", keys)
+        for adapter in ("StableKey[T]", "OrderedStableKey[T]", "PairKey[A, B]"):
+            for trait in ("Eq", "PartialOrd", "Ord"):
+                self.assertNotIn(f" {trait} for {adapter}", keys)
         self.assertNotIn("@no_suspend scoped fn(i64, i64, i64)", map_source)
         for name, guard, call, comparison in (
             ("compiler/storage/map.kova", "entry.hash == hash && ",
