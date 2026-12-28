@@ -35,7 +35,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_enter_exclusive, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -783,9 +783,18 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
         // and binds all closure params automatically by name_sym.
         let fdecl = ctx.pool.funcs.index_get(h2c_i64(cb_fn_id))
         let mut env_param_val = CBPIR_NONE
-        if cl.capture_len > 0 && fdecl.params_len > 0 {
+        if (cl.capture_len > 0 || cl.invoke_mode == HIR_INVOKE_EXCLUSIVE) && fdecl.params_len > 0 {
             let pf0 = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start))
             env_param_val = pb.emit_val(CBPIR_OP_VAR, 0, pf0.type_id, pf0.name_sym, 0, 0, cl.span)
+        }
+
+        let mut cleanup_start: u32 = 0
+        let mut cleanup_len: u32 = 0
+        if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE && env_param_val != CBPIR_NONE {
+            let guard = h2c_enter_exclusive(mut ctx, pb, env_param_val, cl.capture_len, cl.span, stmt_insts)?
+            pb = guard.1
+            cleanup_start = ctx.pool.push_extra(guard.0)?
+            cleanup_len = 1
         }
 
         // Borrowed slots contain source addresses. Repeatable owned captures
@@ -847,8 +856,8 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             insts_start: insts_start,
             insts_len: h2c_u32(stmt_insts.len()),
             tail_inst: tail_inst,
-            cleanups_start: 0,
-            cleanups_len: 0,
+            cleanups_start: cleanup_start,
+            cleanups_len: cleanup_len,
             flags: CBPIR_BLKF_ENTRY,
         })
         let commit_res = h2c_commit_pod(mut ctx, pb, cl.span)
