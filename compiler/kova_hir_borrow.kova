@@ -1735,10 +1735,28 @@ fn if_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr,
     return yes | no
 }
 
+fn try_error_is_value_b(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir.pool.type_row(tid).kind != HIR_TY_RES { return false }
+    let err = hir.pool.type_row(tid).second
+    if hir_type_is_scalar_non_borrow_b(hir, err) { return true }
+    if err == HIR_NONE { return false }
+    let row = hir.pool.type_row(err)
+    return row.kind == HIR_TY_ENUM && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() &&
+        hdrv_is_unit_only_enum(hir, hir.types.index_get(hir_i64(row.def_id)))
+}
+
 // The operand mask covers both payloads. Keep the error path independent
 // of subsequent strong updates to the success binding.
 fn try_param_sources_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr, depth: i64) -> i64 {
     if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.exprs.len() { return -1 }
+    // A scalar success and a borrow-free error cannot forward a loan.
+    // Still evaluate the call arguments for assignments and early exits.
+    let operand = hir.exprs.index_get(hir_i64(e.data0))
+    if hir_type_is_scalar_non_borrow_b(hir, e.type_id) &&
+       (operand.kind == HIR_EXPR_CALL || operand.kind == HIR_EXPR_METHOD_CALL) &&
+       try_error_is_value_b(hir, operand.type_id) {
+        return stmt_expr_returns_param_mask_b(hir, sources, e.data0, depth + 1)
+    }
     let mask = expr_param_source_mask_b(hir, sources, e.data0, depth + 1)
     if mask < 0 { return -1 }
     let mut exits = sources.exits
@@ -1881,6 +1899,34 @@ fn index_effects_b(hir: TypedHir, sources: ReturnParamSources, e: HirExpr, depth
     return 0
 }
 
+// Weak updates retain zero-trip and backedge sources. Accept only a
+// fixed point, bounding repeated analysis even for nested loops.
+fn while_param_sources_b(hir: TypedHir, sources: ReturnParamSources, st: HirStmt, depth: i64) -> i64 {
+    if st.data2 != HIR_NONE { return -1 }
+    let mut loop_sources = sources
+    loop_sources.weak_updates = true
+    let mut before = DomainVec[i64].with_capacity(sources.local_masks.len())
+    defer before.destroy()
+    for i in 0..sources.local_masks.len() { before.push(sources.local_masks.index_get(i)) }
+    let mut mask: i64 = 0
+    for _ in 0..2 {
+        if stmt_expr_returns_param_mask_b(hir, loop_sources, st.data0, depth + 1) < 0 { return -1 }
+        let body = block_param_source_mask_b(hir, loop_sources, st.data1, depth + 1)
+        if body < 0 { return -1 }
+        mask = mask | body
+        let mut stable = true
+        for i in 0..before.len() {
+            let current = sources.local_masks.index_get(i)
+            if before.index_get(i) != current {
+                stable = false
+                before.index_set(i, current)
+            }
+        }
+        if stable { return mask }
+    }
+    return -1
+}
+
 fn block_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
                              block_id: u32, depth: i64) -> i64 {
     if block_id == HIR_NONE || hir_i64(block_id) >= hir.blocks.len() { return 0 }
@@ -1953,8 +1999,11 @@ fn block_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
                 if se.kind == HIR_EXPR_IF && branch_evidence_b(hir, sources, se) == 1 &&
                    then_returns_b(hir, se) { return ret_mask }
             }
-        } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
-            // A single traversal cannot prove loop-carried dependencies.
+        } else if st.kind == HIR_STMT_WHILE {
+            let wm = while_param_sources_b(hir, sources, st, depth)
+            if wm < 0 { return -1 }
+            ret_mask = ret_mask | wm
+        } else if st.kind == HIR_STMT_FOR {
             return -1
         }
         i += 1
