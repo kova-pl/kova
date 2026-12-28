@@ -343,7 +343,7 @@ impl ReadDirBuilder {
     pub fn create(max_entries: i64) -> Result[ReadDirBuilder, FsErr] { return ReadDirBuilder.new(max_entries) }
 
     // A full snapshot or failed allocation leaves the entries unchanged.
-    pub fn try_push(mut self, entry: DirEntry) -> bool {
+    pub fn try_push(mut self, move entry: DirEntry) -> bool {
         let len = self.entries.len()
         if len >= self.max_entries || self.entries.try_reserve(1).is_err() {
             return false
@@ -354,7 +354,7 @@ impl ReadDirBuilder {
 
     pub fn finish(move self) -> ReadDir {
         let ReadDirBuilder { entries: move entries,..} = move self
-        return ReadDir { entries: move entries, cursor: 0, closed: false }
+        return ReadDir { entries: move entries, closed: false }
     }
 }
 
@@ -370,7 +370,6 @@ impl Drop for ReadDirBuilder {
 @unique
 pub struct ReadDir {
     entries: Vec[DirEntry],
-    cursor: i64,
     closed: bool,
 }
 
@@ -379,19 +378,18 @@ impl ReadDir {
         if self.closed {
             return Err(FsErr.Closed)
         }
-        if self.cursor >= self.entries.len() {
+        if self.entries.is_empty() {
             return Ok(None)
         }
-        let entry = self.entries[self.cursor]
-        self.cursor += 1
-        return Ok(Some(entry))
+        let Some(move entry) = self.entries.take(0) else { return Ok(None) }
+        return Ok(Some(move entry))
     }
 
     pub fn remaining(self) -> i64 {
         if self.closed {
             return 0
         }
-        return self.entries.len() - self.cursor
+        return self.entries.len()
     }
 
     // Idempotent. After close, `next` returns `FsErr.Closed`.
@@ -407,29 +405,12 @@ impl ReadDir {
     // Consumes the iterator and returns its remaining entries without copying
     // when no entries have been consumed yet.
     pub fn into_entries(move self) -> Result[Vec[DirEntry], FsErr] {
-        let ReadDir { entries: move entries, cursor: cursor, closed: closed } = move self
+        let ReadDir { entries: move entries, closed: closed } = move self
         if closed {
             entries.drop()
             return Err(FsErr.Closed)
         }
-        if cursor == 0 {
-            return Ok(move entries)
-        }
-        let remaining = entries.len() - cursor
-        let mut out = match Vec[DirEntry].try_with_capacity(remaining) {
-            Ok(move value) => value,
-            Err(_) => {
-                entries.drop()
-                return Err(FsErr.LimitExceeded)
-            },
-        }
-        let mut i = cursor
-        while i < entries.len() {
-            out.push(entries[i])
-            i += 1
-        }
-        entries.drop()
-        return Ok(move out)
+        return Ok(move entries)
     }
 }
 

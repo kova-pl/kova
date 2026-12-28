@@ -975,7 +975,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         st1.allow_builder_init = false
         let init_row = hir.exprs.index_get(hir_i64(init_e))
         let init_ty = init_row.type_id
-        if declared_ty != HIR_NONE && !hir.pool.types_compatible(declared_ty, init_ty) &&
+        let linear_env = callable_has_linear_env(hir, init_e)
+        let bind_ty = if declared_ty == HIR_NONE { init_ty }
+            else if linear_env { hir.pool.intern_owned_callable(declared_ty) }
+            else { declared_ty }
+        hir_check_storage_scope(hir, bind_ty, init_ty, sn.span)
+        if declared_ty != HIR_NONE && !hir.pool.types_compatible(bind_ty, init_ty) &&
            !(st1.is_comptime && hir.pool.is_int(declared_ty) && hir.pool.is_int(init_ty)) {
             let ecode = if hir.pool.is_callable_scoped_escape(declared_ty, init_ty) { "E0933" }
                 else if hir.pool.is_callable_effect_mismatch(declared_ty, init_ty) { "E0729" }
@@ -984,7 +989,6 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "`let` initializer type mismatch: expected `" + hir.pool.canonical_type_key(declared_ty) +
                 "`, got `" + hir.pool.canonical_type_key(init_ty) + "`")
         }
-        let bind_ty = if declared_ty != HIR_NONE { declared_ty } else { init_ty }
         if !is_ghost_let && hir_type_contains_ghost(hir, bind_ty, 0) {
             hir.diags.error("E0988", sn.span,
                 "non-ghost `let` binding cannot have @ghost type; mark it `@ghost let`")
@@ -1037,7 +1041,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             }
             loc.closure_id = find_closure_id_for_expr(hir, init_e)
             // Repeatability does not make an owned environment duplicable.
-            if closure_owns_linear_capture(hir, loc.closure_id) {
+            if linear_env {
                 loc.is_unique = true
                 if init_row.kind == HIR_EXPR_LOCAL && (init_row.flags & HIR_EFLAG_MOVE) == 0 {
                     hir.diags.error("E0713", init_row.span, "cannot copy a closure owning a non-Copy capture; transfer it with `move`")
@@ -1088,6 +1092,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         }
         let (rhs_e, st2) = check_expr(arena, stream_opt, hir, ctx, st1, sn.data2, lhs_row.type_id)
         let rhs_ty = hir.exprs.index_get(hir_i64(rhs_e)).type_id
+        hir_check_storage_scope(hir, lhs_row.type_id, rhs_ty, sn.span)
         if !hir.pool.types_compatible(lhs_row.type_id, rhs_ty) &&
            !(st2.is_comptime && hir.pool.is_int(lhs_row.type_id) && hir.pool.is_int(rhs_ty)) {
             let ecode = if hir.pool.is_callable_scoped_escape(lhs_row.type_id, rhs_ty) { "E0933" }
@@ -1095,7 +1100,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 else { "E0202" }
             hir.diags.error(ecode, sn.span,
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
-                "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
+                "` vs " + hir.pool.mismatch_actual(lhs_row.type_id, rhs_ty))
         }
         let mut assigned_mut_param = false
         if lhs_row.kind == HIR_EXPR_LOCAL && lhs_row.data0 != HIR_NONE && hir_i64(lhs_row.data0) < hir.locals.len() {
@@ -1169,13 +1174,14 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                     hir.diags.error("E0729", sn.span, "returned function pointer must preserve its calling convention")
                 }
             }
+            hir_check_storage_scope(hir, st1.ret_type, vty, sn.span)
             if st1.ret_type != HIR_NONE && !hir.pool.types_compatible(st1.ret_type, vty) {
                 let ecode = if hir.pool.is_callable_scoped_escape(st1.ret_type, vty) { "E0933" }
                     else if hir.pool.is_callable_effect_mismatch(st1.ret_type, vty) { "E0729" }
                     else { "E0202" }
                 hir.diags.error(ecode, sn.span,
                     "return type mismatch: expected `" + hir.pool.canonical_type_key(st1.ret_type) +
-                    "`, got `" + hir.pool.canonical_type_key(vty) + "`")
+                    "`, got " + hir.pool.mismatch_actual(st1.ret_type, vty))
             } else {
                 hir_check_scoped_fn_escape(hir, val_e, sn.span, "returned from function")
             }
@@ -4516,6 +4522,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
                                     "`, got `" + hir.pool.canonical_type_key(bty) + "`")
                             }
                         } else {
+                            hir_check_storage_scope(hir, f.ret_type, bty, tspan)
                             hir_check_scoped_fn_escape(hir, rblk.tail_expr, tspan, "return")
                         }
                     }

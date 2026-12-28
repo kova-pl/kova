@@ -1,0 +1,109 @@
+// Reuse the producer's complete fact row against a changed consumer
+// declaration. The old signature must fail before it can authorize a call.
+import stage1.build_cas.{BuildActionOutput, build_cached_action, build_cas_open, build_cas_close}
+import stage1.build_dag.{
+    BuildBmeta, BuildUsedSymbols, BuildUsedSymbol, build_bmeta_parse_json, build_bmeta_encode, build_bmeta_decode,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.build_dag_json.{build_quote}
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.fact_contract.{
+    FACT_CALL_PERM_FN_ONCE_MOVE, FACT_EXIT_DROP_CANCEL, FACT_EXIT_DROP_NORMAL,
+    FACT_PARAM_ROLE_MOVE_HANDOFF, FACT_RELEASE_OWNER_CALLEE, FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+    HirCaptureEnvFact, HirFunctionFacts, HirItemProjectionSummary, HirValueFacts,
+}
+import stage1.hir_facts.fact_wire.{
+    FACT_WIRE_ID_ERROR, bmeta_encode_v5_function_facts, bmeta_encode_v5_projection_summary,
+    bmeta_encode_v5_section, bmeta_encode_v5_value_facts, bmeta_fact_decl_key,
+    bmeta_validate_fact_section,
+}
+
+fn declaration(signature: String) -> String {
+    return "{\"name\":\"queue\",\"params\":[" + build_quote(signature) + "],\"ret\":\"Ticket\"}"
+}
+
+fn summary(signature: String, section: String) -> String {
+    return "{\"package\":\"jobs\",\"bmeta_layers\":{\"abi\":\"l3_abi_v3\"},\"fns\":[" +
+        declaration(signature) + "],\"methods\":[],\"structs\":[],\"enums\":[],\"semantic_facts\":" + section + "}"
+}
+
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_remove_dir(path: String) -> i64
+
+fn section_for(signature: String, handoff: i64, exits: i64) -> String {
+    let key = bmeta_fact_decl_key(declaration(signature), "fn") catch { assert(false); "" }
+    let digest = key[key.len() - 64..key.len()]
+    let roles = DomainVec[i64].new()
+    defer roles.drop()
+    roles.push(FACT_PARAM_ROLE_MOVE_HANDOFF)
+    let fields = DomainVec[HirCaptureEnvFact].new()
+    defer fields.drop()
+    fields.push(HirCaptureEnvFact {
+        field_name: "env.job", field_known: true, source_param: Some(0),
+        origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED, call_perm: FACT_CALL_PERM_FN_ONCE_MOVE,
+        release_owner: FACT_RELEASE_OWNER_CALLEE, invalidation_mask: Some(0),
+    })
+    let projection = HirItemProjectionSummary {
+        defining_package: "jobs", defining_symbol: "queue",
+        return_origin_kind: FACT_RET_ORIGIN_INDEPENDENT_OWNED,
+        return_source_param: None, return_public_path: "", return_invalidation_mask: Some(0),
+        captures_known: true, precondition_mask: Some(0), handoff_mask: Some(handoff),
+        exit_drop_mask: Some(exits), unknown_flags: 0,
+    }
+    let value = bmeta_encode_v5_value_facts(HirValueFacts {})
+    let rows = "[[\"fn\",\"queue\"," + build_quote(digest) + ",[" + value + "," + value + "]," +
+        bmeta_encode_v5_function_facts(HirFunctionFacts {}) + "," +
+        bmeta_encode_v5_projection_summary(projection, roles, fields) + "]]"
+    return bmeta_encode_v5_section("jobs", "arm64", rows)
+}
+
+fn check_consumer(root: String, signature: String, handoff: i64, exits: i64, hit: bool) -> Result[void, String] {
+    let cache = build_cas_open(root)?
+    defer build_cas_close(cache)
+    let section = section_for(signature, handoff, exits)
+    let producer = build_bmeta_parse_json("{\"version\":3,\"summary\":" + summary(signature, section) + "}")?
+    defer producer.symbols.drop()
+    let bytes = build_bmeta_encode(producer)?
+    defer bytes.drop()
+    let dep = build_bmeta_decode(bytes)?
+    defer dep.symbols.drop()
+    let deps = DomainVec[BuildBmeta].new()
+    defer deps.drop()
+    deps.push(dep)
+    let refs = DomainVec[BuildUsedSymbol].new()
+    defer refs.drop()
+    refs.push(BuildUsedSymbol { name: "queue", digest: dep.symbols.index_get(0).digest })
+    let negative = DomainVec[String].new()
+    defer negative.drop()
+    let usage = DomainVec[BuildUsedSymbols].new()
+    defer usage.drop()
+    usage.push(BuildUsedSymbols { pkg: "jobs", referenced: refs, negative: negative })
+    let result = build_cached_action(cache, "consumer.queue", deps, || {
+        let output = DomainBytes.from_str(section) catch { return Err("allocation failed") }
+        return Ok(BuildActionOutput { bytes: output, used: usage })
+    })?
+    defer result.bytes.drop()
+    assert_eq(result.hit, hit)
+    assert_eq(result.bytes.to_str() catch { "" }, section)
+    return Ok(void)
+}
+
+fn main() {
+    let signature = "send once fn()->i64"
+    let exits = FACT_EXIT_DROP_NORMAL | FACT_EXIT_DROP_CANCEL
+    let root = keel_make_temp_dir("kov2113")
+    assert(root != "")
+    defer { let _ = keel_remove_dir(root) }
+    check_consumer(root, signature, 1, exits, false) catch err { assert_msg(false, err) }
+    check_consumer(root, signature, 1, exits, true) catch err { assert_msg(false, err) }
+    check_consumer(root, signature, 0, exits, false) catch err { assert_msg(false, err) }
+    check_consumer(root, signature, 0, FACT_EXIT_DROP_NORMAL, false) catch err { assert_msg(false, err) }
+    check_consumer(root, "once fn()->i64", 0, FACT_EXIT_DROP_NORMAL, false) catch err { assert_msg(false, err) }
+    let section = section_for(signature, 1, exits)
+    bmeta_validate_fact_section(summary(signature, section), "jobs", true) catch err { assert_msg(false, err) }
+    for changed in ["once fn()->i64", "send mut fn()->i64", "send fn()->i64",
+                    "send @no_alloc once fn()->i64", "scoped send once fn()->i64"] {
+        let result = bmeta_validate_fact_section(summary(changed, section), "jobs", true)
+        assert(result == Err(FACT_WIRE_ID_ERROR))
+    }
+}

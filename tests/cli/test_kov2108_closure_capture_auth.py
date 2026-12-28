@@ -228,7 +228,7 @@ assert_eq(bump(), 2)
 assert_eq(bump(), 3)
 let last = Ticket {{ id: 9 }}
 let once = move mut || {{ last.id += 1; last.drop() }}
-once()""", TICKET), ["drop 10"])
+once()""", TICKET), ["drop 10", "drop 3", "drop 71"])
 
     def test_nested_permissions_and_storage(self):
         self.assert_reject(program(f"""{X}
@@ -393,7 +393,7 @@ replace()""", TICKET + """
 fn next_ticket(n: i64) -> Ticket {
     println(f"next {n}")
     return Ticket { id: n + 1 }
-}"""), ["next 71", "drop 71", "next 72", "drop 72"])
+}"""), ["next 71", "drop 71", "next 72", "drop 72", "drop 73"])
 
     def test_return_reaching_callback_definitions(self):
         def make(update):

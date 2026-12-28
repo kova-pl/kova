@@ -809,6 +809,12 @@ fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     return (eid, st1)
 }
 
+fn static_field_call_without_receiver(field: AstNode) -> bool {
+    // Parser field nodes use data2=0. Synthetic with/__pop cleanup uses the
+    // marker to route its receiver-shaped owner through associated dispatch.
+    return field.data2 == HIR_ASSOCIATED_ON_VALUE
+}
+
 fn is_task_local(hir: TypedHir, st: FnCheckState, name: String) -> bool {
     if let Some(entry) = st.lookup_local(name) {
         let key = hir.pool.canonical_type_key(hir.locals.index_get(hir_i64(entry.local_id)).type_id)
@@ -827,7 +833,8 @@ fn append_with_slot(a: AstArena, stmts: DomainVec[u32], binding: AstNode) {
     let init = a.alloc_node(AST_EXPR_CALL, 0, span, push, a.push_extra(binding.data1), 1, 0)
     let name = a.intern_str("$with" + hir_fmt_u32(hir_u32(stmts.len())))
     let token = synthetic_local(a, span, stmts, name, init)
-    let pop = a.alloc_node(AST_EXPR_FIELD, 0, span, slot, a.intern_str("__pop"), 0, 0)
+    // __pop takes only the binding token. The slot supplies its owner type.
+    let pop = a.alloc_node(AST_EXPR_FIELD, 0, span, slot, a.intern_str("__pop"), HIR_ASSOCIATED_ON_VALUE, 0)
     let cleanup = a.alloc_node(AST_EXPR_CALL, 0, span, pop, a.push_extra(token), 1, 0)
     stmts.push(a.alloc_node(AST_STMT_DEFER, 0, span, cleanup, 0, 0, 0))
 }
@@ -1581,7 +1588,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             while pi < hir_i64(f.param_len) {
                 let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
                 if !f.is_extern && pm.is_move && !st.allow_fn_ref_move_param &&
-                   (hir.pool.is_unique(pm.type_id) || hir.pool.type_row(pm.type_id).kind == HIR_TY_PARAM) {
+                   !hir_is_proven_copy_in_fn(hir, f.def_id, pm.type_id) {
                     hir.diags.error("E0713", node.span,
                         "cannot use function `" + name + "` with `move` non-Copy parameter `" +
                         hir.pool.sym_text(pm.name_sym) +
@@ -1597,6 +1604,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             if (f.effect_flags & HIR_EFF_NO_IO) != 0 { fkind = fkind | HIR_FN_KIND_NO_IO }
             if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 { fkind = fkind | HIR_FN_KIND_NO_ALLOC }
             if (f.effect_flags & HIR_EFF_NO_PANIC) != 0 { fkind = fkind | HIR_FN_KIND_NO_PANIC }
+            if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_FNPTR &&
+               (hir.pool.type_row(expected).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 {
+                fkind = fkind | HIR_FN_KIND_EXTERN_C
+            }
             let ftid = hir.pool.intern_fn_type(fkind, ps, f.ret_type)
             ps.destroy()
             if expected != HIR_NONE && (hir.pool.type_row(expected).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 && (f.effect_flags & HIR_EFF_NO_SUSPEND) == 0 {
@@ -1915,6 +1926,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         if hir_type_contains_scoped_fn(hir, inner_ty, 0) && !hir_type_contains_scoped_fn(hir, target_ty, 0) {
             hir.diags.error("E0933", node.span,
                 "cannot cast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(target_ty) + "`")
+        } else if hir.pool.invalid_callable_cast(target_ty, inner_ty) {
+            hir.diags.error("E0202", node.span, "cast cannot change a callable environment or its permissions")
         }
         let eid = hir.alloc_expr(HIR_EXPR_CAST, HIR_EFLAG_NONE, target_ty, node.span, inner, target_ty, 0, 0)
         return (eid, st1)
@@ -2072,6 +2085,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                                     let (value, after) = check_expr(arena, stream_opt, hir, ctx, next, field.data1, ty)
                                     next = after
                                     let val_ty = hir.exprs.index_get(hir_i64(value)).type_id
+                                    hir_check_storage_scope(hir, ty, val_ty, field.span)
                                     if !hir.pool.types_compatible(ty, val_ty) {
                                         let ecode = if hir.pool.is_callable_scoped_escape(ty, val_ty) { "E0933" }
                                             else if hir.pool.is_callable_effect_mismatch(ty, val_ty) { "E0729" }
@@ -2268,6 +2282,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     hir_unify_generic_param(hir, fexp, vty, st_targs)
                     fexp = hir_subst_type_list(hir, raw_fexp, st_targs)
                 }
+                hir_check_storage_scope(hir, fexp, vty, sf.span)
                 if fexp != HIR_NONE && !hir.pool.types_compatible(fexp, vty) &&
                    !(cur_st.is_comptime && hir.pool.is_int(fexp) && hir.pool.is_int(vty)) {
                     let ecode = if hir.pool.is_callable_effect_mismatch(fexp, vty) { "E0729" } else { "E0202" }
@@ -2463,6 +2478,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arena.extra_at(hir_u32(start + i)), eexp)
             cur_st = next_st
             elems.push(e)
+            hir_check_storage_scope(hir, eexp, hir.exprs.index_get(hir_i64(e)).type_id, node.span)
             elem_tys.push(hir.exprs.index_get(hir_i64(e)).type_id)
             i += 1
         }
@@ -2528,6 +2544,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arena.extra_at(hir_u32(start + i)), eexp)
             cur_st = next_st
             let act_ty = hir.exprs.index_get(hir_i64(e)).type_id
+            hir_check_storage_scope(hir, eexp, act_ty, node.span)
             if act_ty != HIR_NONE && !hir.pool.is_error_or_unknown(act_ty) {
                 if elem_ty == HIR_TID_UNKNOWN {
                     elem_ty = act_ty

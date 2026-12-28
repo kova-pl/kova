@@ -109,12 +109,12 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
         self.assertEqual(self.observations['readonly_move']['stdout'],
                          ['read 71', 'read 71'])
 
-    def test_unexecuted_once_closure_is_rejected(self):
-        self.assert_current('unexecuted_once')
-        codes = {item['code'] for item in self.observations['unexecuted_once']['diagnostics']}
-        self.assertIn('E0942', codes,
-                      'unexecuted once closure must be rejected (ticket names E0709)')
-        self.assertEqual(self.cases['unexecuted_once']['target']['code'], 'E0709')
+    def test_unexecuted_once_closure_releases_environment(self):
+        # KOV-2111 supersedes the frozen KOV-2107 diagnostic.
+        self.assertEqual(self.observations['unexecuted_once']['check_exit'], 0)
+        rc, lines, err = run('unexecuted_once')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ['drop 1'])
 
     def test_retained_callbacks(self):
         self.assert_current('retained_callback')

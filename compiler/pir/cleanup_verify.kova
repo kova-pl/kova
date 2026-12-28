@@ -54,6 +54,7 @@ import stage1.storage.vec.{DomainVec}
 import std.text.{starts_with}
 
 pub struct CleanupExpectation {
+    pub closure_id: u32,
     pub body: i64,
     pub local: i64,
     pub kind: i64,
@@ -170,7 +171,7 @@ fn cv_partial_init(hir: TypedHir, drop_fns: DomainMap[i64, u32], body: i64, eid:
         }
         if later_exit && hir.pool.is_unique(ty) && h2c_has_drop_glue(hir, drop_fns, ty, 0) {
             out.push(CleanupExpectation {
-                body: body, local: hir_i64(eid), kind: EXPECT_PARTIAL_INIT,
+                closure_id: HIR_NONE, body: body, local: hir_i64(eid), kind: EXPECT_PARTIAL_INIT,
                 path: hir_fmt_i64(i), location: cv_location(e.span), expr: eid,
             })
         }
@@ -189,7 +190,7 @@ fn cv_field_move(hir: TypedHir, drop_fns: DomainMap[i64, u32], body: i64, eid: u
             if (move_expr.flags & HIR_EFLAG_MOVE) != 0 ||
                 (field.flags & HIR_EFLAG_MOVE) != 0 {
                 out.push(CleanupExpectation {
-                    body: body, local: hir_i64(field.data0), kind: EXPECT_DROP_FIELD,
+                    closure_id: HIR_NONE, body: body, local: hir_i64(field.data0), kind: EXPECT_DROP_FIELD,
                     path: path, location: cv_location(move_expr.span), expr: eid,
                 })
             }
@@ -303,7 +304,7 @@ pub fn cleanup_expectations(hir: TypedHir) -> DomainVec[CleanupExpectation] {
             let loc = hir.locals.index_get(hir_i64(ds.local_id))
             if !loc.is_unique || !h2c_has_drop_glue(hir, drop_fns, loc.type_id, 0) { continue }
             out.push(CleanupExpectation {
-                body: bi, local: hir_i64(ds.local_id), kind: EXPECT_DROP_WHOLE,
+                closure_id: ds.closure_id, body: bi, local: hir_i64(ds.local_id), kind: EXPECT_DROP_WHOLE,
                 path: "", location: cv_location(ds.span), expr: HIR_NONE,
             })
         }
@@ -443,23 +444,42 @@ pub fn cleanup_record_guards(guards: DomainMap[i64, CoPlaceHead], fn_id: u32, pb
     }
 }
 
-fn cv_verify_body(hir: TypedHir, blob: DomainBytes, bi: i64, pi: i64, pod: CbpirPod, mut r: CleanupVerifyReport) -> void {
+fn cv_verify_body(hir: TypedHir, blob: DomainBytes, bi: i64, pi: i64, pod: CbpirPod, fn_map: Option[DomainVec[u32]], mut r: CleanupVerifyReport) -> void {
     for ei in 0..r.expectations.len() {
         let e = r.expectations.index_get(ei)
         if e.body != bi { continue }
+        // Closure locals share the lexical HIR body but their guards are
+        // installed in the lifted pod. Never match a sibling's cleanup.
+        let mut owner_pod = pi
+        if e.closure_id != HIR_NONE {
+            owner_pod = -1
+            let lifted = hir.closures.index_get(hir_i64(e.closure_id)).lifted_fn_id
+            for candidate in 0..r.coverage.pods {
+                let target = cbpir_read_pod(blob, cv_u32(candidate)) catch { continue }
+                if let Some(ids) = fn_map {
+                    if hir_i64(lifted) >= ids.len() || ids.index_get(hir_i64(lifted)) != target.fn_id { continue }
+                } else {
+                    let decl = cbpir_read_func(blob, target.fn_id) catch { continue }
+                    if cv_sym(blob, decl.name_sym) != h2c_canonical_fn_name(hir, hir.funcs.index_get(hir_i64(lifted))) { continue }
+                }
+                owner_pod = candidate
+                break
+            }
+        }
         let mut found = false
         let mut valid = true
         let mut exit_kind = CLEANUP_EXIT_NORMAL
         for i in 0..r.pir.sites.len() {
             let s = r.pir.sites.index_get(i)
-            if s.pod != pi || s.edge != EDGE_DROP_OBLIGATION || !s.registered || s.owner_local != e.local { continue }
+            if s.pod != owner_pod || s.edge != EDGE_DROP_OBLIGATION || !s.registered || s.owner_local != e.local { continue }
             if e.kind == EXPECT_PARTIAL_INIT && (s.place_kind != PLACE_AGG || s.path != e.path) { continue }
             if e.kind == EXPECT_DROP_WHOLE && s.place_kind == PLACE_AGG { continue }
             if e.kind == EXPECT_DROP_FIELD && (s.place_kind != PLACE_FIELD ||
                 (s.path != e.path && !starts_with(s.path, e.path + "."))) { continue }
             found = true
             exit_kind = s.exit_kind
-            let var = cv_inst(blob, pod, cv_u32(s.value)) catch { valid = false; break }
+            let owner = cbpir_read_pod(blob, cv_u32(owner_pod)) catch { valid = false; break }
+            let var = cv_inst(blob, owner, cv_u32(s.value)) catch { valid = false; break }
             if e.kind == EXPECT_DROP_FIELD && (var.opcode != CBPIR_OP_VAR ||
                 !cv_field_disarmed(hir, blob, pod, e, var.op0)) { valid = false }
             if e.kind == EXPECT_PARTIAL_INIT && (var.opcode != CBPIR_OP_VAR ||
@@ -476,7 +496,12 @@ fn cv_verify_body(hir: TypedHir, blob: DomainBytes, bi: i64, pi: i64, pod: Cbpir
                 "field move must disarm cleanup for local #" + hir_fmt_i64(e.local) + e.path
             } else if e.kind == EXPECT_PARTIAL_INIT {
                 "no installed unwind cleanup for aggregate #" + hir_fmt_i64(e.local) + " field " + e.path
-            } else { "no registered drop.obligation for HIR local #" + hir_fmt_i64(e.local) }
+            } else {
+                let owner = hir.bodies.index_get(bi).fn_id
+                "no registered drop.obligation for HIR local #" + hir_fmt_i64(e.local) + " " +
+                    hir.pool.sym_text(hir.locals.index_get(e.local).name_sym) + " in " +
+                    hir.pool.sym_text(hir.funcs.index_get(hir_i64(owner)).name_sym)
+            }
             cv_add(mut r, CleanupProblem { code: code, pod: pi, inst: -1, location: e.location, detail: detail })
         }
     }
@@ -486,10 +511,10 @@ fn cv_verify_body(hir: TypedHir, blob: DomainBytes, bi: i64, pi: i64, pod: Cbpir
 // original body. The splitter separately checks each generated frame against
 // that body's cleanup plan.
 pub fn cleanup_verify_hir(hir: TypedHir, blob: DomainBytes) -> CleanupVerifyReport {
-    return cv_verify_hir(hir, blob, None)
+    return cv_verify_hir(hir, blob, None, None)
 }
 
-fn cv_verify_hir(hir: TypedHir, blob: DomainBytes, guard_map: Option[DomainMap[i64, CoPlaceHead]]) -> CleanupVerifyReport {
+fn cv_verify_hir(hir: TypedHir, blob: DomainBytes, guard_map: Option[DomainMap[i64, CoPlaceHead]], fn_map: Option[DomainVec[u32]]) -> CleanupVerifyReport {
     let mut r = cleanup_verify_report_new()
     r.pir.destroy()
     r.pir = cleanup_verify(blob)
@@ -522,7 +547,7 @@ fn cv_verify_hir(hir: TypedHir, blob: DomainBytes, guard_map: Option[DomainMap[i
                 let decl = cbpir_read_func(blob, pod.fn_id) catch { continue }
                 if cv_sym(blob, decl.name_sym) != name { continue }
                 let before = r.problems.len()
-                cv_verify_body(hir, blob, bi, pi, pod, mut r)
+                cv_verify_body(hir, blob, bi, pi, pod, fn_map, mut r)
                 matched = true
                 if r.problems.len() == before { r.coverage.covered_funcs += 1 }
                 break
@@ -537,8 +562,8 @@ pub fn cleanup_check_hir(hir: TypedHir, blob: DomainBytes) -> Result[void, Strin
     return cv_check_report(cleanup_verify_hir(hir, blob))
 }
 
-pub fn cleanup_check_lowered(hir: TypedHir, blob: DomainBytes, guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
-    return cv_check_report(cv_verify_hir(hir, blob, Some(guards)))
+pub fn cleanup_check_lowered(hir: TypedHir, blob: DomainBytes, guards: DomainMap[i64, CoPlaceHead], fn_map: DomainVec[u32]) -> Result[void, String] {
+    return cv_check_report(cv_verify_hir(hir, blob, Some(guards), Some(fn_map)))
 }
 
 fn cv_check_report(report: CleanupVerifyReport) -> Result[void, String] {

@@ -331,7 +331,8 @@ def seed_compiler_source(name, text):
         text = text.replace(".as_slice()", "")
     if name == "obs_mtls.kova":
         text = text.replace(".as_slice()", "")
-        text = text.replace("wire.try_reserve(builtin.lossy_to[usize](length))", "wire.reserve(length)")
+        text = re.sub(r"wire\.try_reserve\((?:builtin\.lossy_to\[usize\]\()?(length)\)?\)",
+                      r"wire.reserve(\1)", text)
     if name == "engine.kova":
         text = text.replace("item.value[0]", "item.value")
         text = text.replace("driver_lint_policy_rules(rules: []String,", "driver_lint_policy_rules(rules: Vec[String],")
@@ -391,8 +392,8 @@ def apply_seed_key_adapters(destination):
     source = maps.read_text(encoding="utf-8")
     source, count = re.subn(r"@no_suspend scoped fn\(i64, i64, i64\)",
                             "@no_suspend fn(i64, i64, i64)", source)
-    if count != 2:
-        raise ValueError("expected two scoped sort callbacks in std.collections.map")
+    if count not in (0, 2) or source.count("@no_suspend fn(i64, i64, i64)") < 2:
+        raise ValueError("expected two @no_suspend fn(i64, i64, i64) sort callbacks in std.collections.map")
     with maps.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(source)
 

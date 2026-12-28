@@ -371,8 +371,8 @@ fn bad(mut v: Vec[i64]) -> i64 {
     return out.len()
 }
 """,
-                "E0713",
-                "borrowed non-Copy parameter",
+                "E0203",
+                "does not accept `mut`",
             ),
             (
                 "fwd_mut_to_move_mut_via_move.kova",
@@ -401,12 +401,12 @@ fn bad(mut v: Vec[i64]) -> i64 {
                 "borrowed non-Copy parameter",
             ),
             (
-                "fwd_mut_to_move_via_mut.kova",
+                "fwd_mut_to_move_via_move.kova",
                 """
 import std.collections.{Vec}
 fn id_move(move v: Vec[i64]) -> Vec[i64] { return v }
 fn bad(mut v: Vec[i64]) -> i64 {
-    let out = id_move(mut v)
+    let out = id_move(move v)
     return out.len()
 }
 """,
@@ -414,12 +414,12 @@ fn bad(mut v: Vec[i64]) -> i64 {
                 "borrowed non-Copy parameter",
             ),
             (
-                "fwd_mut_to_generic_move_via_mut.kova",
+                "fwd_mut_to_generic_move_via_move.kova",
                 """
 import std.collections.{Vec}
 fn id_gen[T](move x: T) -> T { return x }
 fn bad(mut v: Vec[i64]) -> i64 {
-    let out = id_gen(mut v)
+    let out = id_gen(move v)
     return out.len()
 }
 """,
@@ -427,14 +427,14 @@ fn bad(mut v: Vec[i64]) -> i64 {
                 "borrowed non-Copy parameter",
             ),
             (
-                "fwd_mut_to_trait_move_via_mut.kova",
+                "fwd_mut_to_trait_move_via_move.kova",
                 """
 import std.collections.{Vec}
 trait Sink { fn take(self, move v: Vec[i64]) -> Vec[i64] }
 struct S {}
 impl Sink for S { fn take(self, move v: Vec[i64]) -> Vec[i64] { return v } }
 fn bad(s: S, mut v: Vec[i64]) -> i64 {
-    let out = s.take(mut v)
+    let out = s.take(move v)
     return out.len()
 }
 """,
@@ -463,7 +463,7 @@ fn id_move_mut(move mut v: Vec[i64]) -> Vec[i64] { v.push(1); return v }
 fn bad() -> i64 {
     let mut v = Vec[i64].new()
     v.push(10)
-    let out = id_move_mut(mut v)
+    let out = id_move_mut(move v)
     return v.len() + out.len()
 }
 """,
@@ -478,7 +478,7 @@ fn id_move_mut(move mut v: Vec[i64]) -> Vec[i64] { v.push(1); return v }
 fn bad() -> i64 {
     let mut v = Vec[i64].new()
     v.push(10)
-    let mut f = move || -> Vec[i64] { return id_move_mut(mut v) }
+    let mut f = move || -> Vec[i64] { return id_move_mut(move v) }
     let a = f()
     let b = f()
     return a.len() + b.len()
@@ -500,7 +500,7 @@ fn id_move_mut(move mut v: Vec[i64]) -> Vec[i64] { v.push(1); return v }
 fn main() -> i64 {
     let mut v = Vec[i64].new()
     v.push(10)
-    let f = move || -> Vec[i64] { return id_move_mut(mut v) }
+    let f = move || -> Vec[i64] { return id_move_mut(move v) }
     let out = f()
     assert(out.len() == 2)
     return 0

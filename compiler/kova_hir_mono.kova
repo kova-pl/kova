@@ -882,7 +882,11 @@ fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefI
                                 }
                             }
                             if same_args {
-                                if db.trait_id != dst_tr_id || (ba_len > 0 && db.trait_arg_len == ba_len) {
+                                if db.trait_id != dst_tr_id || ba_len > 0 || (b.assoc_len > 0 && db.assoc_len == 0) {
+                                    if db.assoc_len == 0 {
+                                        db.assoc_start = mono_remap_assocs(hir, src_hir, b, dst_type_by_name)
+                                        db.assoc_len = b.assoc_len
+                                    }
                                     db.trait_id = dst_tr_id
                                     let mut bref = hir.type_param_bounds
                                     bref.index_set(di, db)
@@ -897,6 +901,7 @@ fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefI
                 if !exists {
                     let ba_start = if ba_len > 0 { hir.push_extra_vec(dst_bargs) } else { hir_u32(0) }
                     hir.type_param_bounds.push(HirTypeParamBound {
+                        assoc_start: mono_remap_assocs(hir, src_hir, b, dst_type_by_name), assoc_len: b.assoc_len,
                         owner_fn_id: gen_fid,
                         param_idx: b.param_idx,
                         trait_id: dst_tr_id,
@@ -1176,7 +1181,9 @@ fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
             ps.push(mono_subst_type(hir, mctx, hir.pool.extra_at(r.extra_start + hir_u32(i))))
             i += 1
         }
-        return hir.pool.intern_fn_type(r.tag_bits, ps, mono_subst_type(hir, mctx, r.first))
+        let signature = hir.pool.intern_fn_type(r.tag_bits, ps, mono_subst_type(hir, mctx, r.first))
+        if hir.pool.is_unique(tid) { return hir.pool.intern_owned_callable(signature) }
+        return signature
     }
     return tid
 }
@@ -1196,7 +1203,8 @@ fn mono_subst_closure_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId, new_c
         i += 1
     }
     let ret_ty = mono_subst_type(hir, mctx, r.first)
-    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync)
+    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync,
+        (r.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) != 0, (r.sema_flags & HIR_TSEMA_COPY) != 0)
 }
 
 fn mono_clone_pat(hir: TypedHir, mctx: MonoCloneCtx, pat_id: PatId) -> PatId {
@@ -1347,9 +1355,10 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     let mut nflags = e.flags
     if (nflags & HIR_EFLAG_DEFERRED_MUT_ARG) != 0 {
         let kind = hir.pool.type_row(nty).kind
-        if kind != HIR_TY_PARAM {
-            nflags = nflags & ~HIR_EFLAG_DEFERRED_MUT_ARG
-            if hir_implicit_mut_kind(kind) { nflags = nflags | HIR_EFLAG_MUT_ARG }
+        if hir_implicit_mut_kind(kind) {
+            nflags = (nflags & ~HIR_EFLAG_DEFERRED_MUT_ARG) | HIR_EFLAG_MUT_ARG
+        } else if kind != HIR_TY_PARAM && !hir.pool.is_error_or_unknown(nty) {
+            hir.diags.error("E0203", e.span, "specialized argument requires explicit `mut` with a writable binding")
         }
     }
     let mut d0 = e.data0
@@ -1485,6 +1494,10 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     } else if e.kind == HIR_EXPR_CAST {
         d0 = mono_clone_expr(hir, mctx, e.data0)
         d1 = mono_subst_type(hir, mctx, e.data1)
+        // Both operands can be abstract when the generic body is checked.
+        if d0 != HIR_NONE && hir.pool.invalid_callable_cast(d1, hir.exprs.index_get(hir_i64(d0)).type_id) {
+            hir.diags.error("E0202", e.span, "cast cannot change a callable environment or its permissions")
+        }
     } else if e.kind == HIR_EXPR_FIELD {
         d0 = mono_clone_expr(hir, mctx, e.data0)
     } else if e.kind == HIR_EXPR_STRUCT_LIT {
@@ -1563,6 +1576,13 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
             cloned_args.push(mono_subst_type(hir, mctx, orig_targ))
         }
         d1 = hir.push_extra_vec(cloned_args)
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 && alen == 1 && e.data3 != HIR_NONE &&
+           str_eq(hir.pool.sym_text(e.data3), "builtin.bitcast") {
+            let arg = cloned_args.index_get(0)
+            if arg != HIR_NONE && hir.pool.invalid_callable_cast(nty, hir.exprs.index_get(hir_i64(arg)).type_id) {
+                hir.diags.error("E0202", e.span, "bitcast cannot change a callable environment or its permissions")
+            }
+        }
 
         if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
             // The source can specialize even when the result is fixed.
@@ -1928,7 +1948,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
             let new_cl_id = hir_u32(hir.closures.len())
             let new_env_name = "$closure_env_" + hir_fmt_u32(new_cl_id)
             let new_env_def_id = hir_u32(hir.types.len())
-            let new_f_start = hir_u32(hir.fields.len())
+            let new_f_start = hir.begin_closure_environment(orig_cl.span)
             let new_cap_start = hir_u32(hir.captures.len())
             let mut cki: i64 = 0
             while cki < hir_i64(orig_cl.capture_len) {
@@ -2002,7 +2022,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 type_param_start: 0,
                 type_param_len: 0,
                 field_start: new_f_start,
-                field_len: orig_cl.capture_len,
+                field_len: 1 + hir_finish_env_fields(hir, orig_cl.invoke_mode, orig_cl.capture_len, orig_cl.span),
                 variant_start: 0,
                 variant_len: 0,
                 span: orig_cl.span,

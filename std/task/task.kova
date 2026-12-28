@@ -90,21 +90,41 @@ pub enum SpawnErr {
 // Use `move || { ... }` when the task captures local values.
 pub type TaskEntry = fn() -> void
 
-// The payload type is the captured type, a tuple of captured types in order
-// of first use, or TaskEntry for a non-capturing callable. Resolve the permit before join.
+// Payload labels the reservation. Storage holds a fixed-size callable owner,
+// independent of the capture layout. Resolve the permit before join.
 @unique
 pub struct SpawnPermit[Payload] {
     handle: i64,
 }
 
 impl[Payload] SpawnPermit[Payload] {
-    // The compiler moves captures into the reserved storage and publishes
-    // the task. This operation has no admission error.
-    pub fn spawn_with_permit(move self, move body: once fn() -> void) -> void {
-        self.drop()
-        assert_msg(false, "spawn_with_permit requires a direct call")
-        body()
+    // Reserve before moving. The erased owner carries its own drop glue.
+    pub fn spawn_with_permit(move self, move body: send @no_suspend once fn() -> void) -> void {
+        let SpawnPermit { handle: handle } = move self
+        publish_owned(handle, move body)
     }
+}
+
+// Store the owner, never a pointer to the submitter's stack record.
+@unique
+struct ReservedJob { body: send @no_suspend once fn() -> void }
+
+fn publish_owned(handle: i64, move body: send @no_suspend once fn() -> void) {
+    let storage = unsafe { keel_vthread_spawn_permit_storage(handle) }
+    unsafe { ptr_store[ReservedJob](storage, 0, ReservedJob { body: move body }) }
+    let invoke: NativeEntry = |p: i64| {
+        defer __free_state(p)
+        let address = unsafe { keel_vthread_spawn_permit_storage(p) }
+        let job = unsafe { ptr_load[ReservedJob](address, 0) }
+        let ReservedJob { body: run } = move job
+        run()
+    }
+    let discard: NativeEntry = |p: i64| {
+        defer __free_state(p)
+        let address = unsafe { keel_vthread_spawn_permit_storage(p) }
+        let unused = unsafe { ptr_load[ReservedJob](address, 0) }
+    }
+    unsafe { keel_vthread_spawn_permit_commit(handle, invoke, discard) }
 }
 
 impl[Payload] Drop for SpawnPermit[Payload] {
@@ -214,9 +234,10 @@ impl TaskMgr {
     }
 
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
+        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, builtin.size_of[ReservedJob](), builtin.align_of[ReservedJob]()) }
         if handle == -1 { return Err(SpawnErr.Overloaded) }
         if handle == -2 { return Err(SpawnErr.ShuttingDown) }
+        if handle <= 0 { return Err(SpawnErr.Other) }
         return Ok(SpawnPermit[Payload] { handle: handle })
     }
 
@@ -392,7 +413,7 @@ impl TaskScope {
     /// before dispatch. The worker then drops it without entering the body.
     /// Commit or drop the permit before join, destroy, or leaving scope.
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
+        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, builtin.size_of[ReservedJob](), builtin.align_of[ReservedJob]()) }
         if handle == -1 { return Err(SpawnErr.Overloaded) }
         if handle == -2 { return Err(SpawnErr.ShuttingDown) }
         if handle == -3 { return Err(SpawnErr.TimedOut) }

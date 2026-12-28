@@ -19,8 +19,8 @@ erasure does not establish additional sharing permission.
 | --- | --- | --- | --- | --- |
 | Immediate, R19 | no | 0, 1 or 2 | n/a | `evaluation_counts` prints one argument evaluation per call, then 0/1/2 bodies. Argument evaluation is not body invocation. |
 | Lazy save | yes | 0 in save; later call in probe | n/a | holder must respect capture lifetime and cleanup. `@no_suspend` alone still permits storage. |
-| `once fn`, R19/R21 (260, 279, 280) | not demonstrated | 0 rejected E0942; 1 accepted; 2 rejected E0941 | n/a | zero-execution ownership needs a defined cleanup path; do not assume invocation happened. Actual permission/cleanup fixes belong downstream. |
-| `mut fn`, R21 | not demonstrated | sequential or nested | n/a | access must be exclusive during invocation; nested call rejected E0943. Sequential runtime baseline currently fails, below. |
+| `once fn`, R19/R21 (260, 279, 280) | not demonstrated | 0 or 1 accepted, 2 rejected E0941 | n/a | An unused receiver releases its owned environment. |
+| `mut fn`, R21 | not demonstrated | sequential or nested | n/a | access must be exclusive during invocation; nested call rejected E0943. Sequential calls must retain both mutations. |
 | Capture window, R20 (267) | scoped callback cannot escape its invocation (including joined children); ordinary callback can be saved | independent of storage | independently bounded by row owner | captures must remain valid through the last use; a retained closure needs an appropriate owned capture or longer-lived owner. |
 | Immediate row, R20 (170) | no in probes | one attempted | move of borrowed row E0713; returned local view E0712 | row/view must not outlive or consume its owner. `scoped` restricts the callback, not the row result; `no_suspend` restricts effects, not storage or row lifetime. Neither alone proves row safety. |
 
@@ -30,17 +30,15 @@ row-safety rules are obligations for downstream APIs, not new permissions.
 Likewise, send, sync, retention, invocation mode and effects are orthogonal;
 absence of a requirement does not prove that sharing or storage is safe.
 
-## Observed gaps
+## Regression coverage and limits
 
-* `zero_owned` passes a moved generic repeatable closure containing a unique
-  ticket without invoking it. Its output is `argument, skip, after, drop 8`:
-  the direct control drops, but `drop 7` is absent. Cleanup of that capture
-  was **not observed**. This is not a
-  successful cleanup proof, nor an actual zero-invocation `once fn` success.
-* `mut_sequential` is accepted by check, but running it traps because the
-  second result is 2 instead of 3. The CLI test records this failure as a
-  baseline, not a passing semantic guarantee. It must be revisited when the
-  compiler changes.
+* The Windows baseline omitted `drop 7` in `zero_owned`. KOV-2113 requires
+  `argument, skip, drop 7, after, drop 8`. The generic callee releases the
+  moved repeatable environment before returning, without invoking the body.
+  The caller then drops the separate control ticket.
+* The original Windows baseline trapped in `mut_sequential` with 2 instead
+  of 3. The KOV-2112 matrix requires a clean exit with both assertions intact.
+  The dynamic trait probe covers both borrowed and moved exclusive captures.
 * No concurrent reentrancy or cross-task execution is tested here. KOV-1862
   contains the existing send/sync compatibility tests. No compiler, runtime,
   standard library, or permission change is included.
@@ -56,5 +54,4 @@ python -B -m unittest -v tests.cli.test_kov1989_callback_matrix
 ```
 
 The suite is also registered as `kova_kov1989_callback_matrix` in CTest.
-Tests assert observed positive results and expected diagnostics, including the
-two explicit negative runtime observations above.
+The matrix checks the exact destruction order in `zero_owned`.

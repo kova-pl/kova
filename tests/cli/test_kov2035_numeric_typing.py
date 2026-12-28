@@ -53,7 +53,7 @@ class NumericTyping(unittest.TestCase):
 
     def test_mixed(self):
         output = self.check_source('fn main() {\n let left: i8 = 1\n let right: i16 = 2\n let bad = left + right\n}', False)
-        self.assertIn('[E0202] binary operator operand type mismatch: `i8` vs `i16`', output)
+        self.assertIn('error[E0202]: binary operator operand type mismatch: `i8` vs `i16`', output)
 
 
 if __name__ == '__main__':

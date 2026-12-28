@@ -32,7 +32,7 @@ class ChannelTests(unittest.TestCase):
             path.write_text(source.replace(delivery, delivery + '\n    drop(move parcel)'), encoding='utf-8')
             result = self.run_cli('check', path)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('[E0208] use of moved `@unique` value `parcel`', result.stdout)
+        self.assertIn('error[E0208]: use of moved `@unique` value `parcel`', result.stdout)
 
 
 if __name__ == '__main__':

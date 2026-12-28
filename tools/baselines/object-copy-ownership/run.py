@@ -127,6 +127,16 @@ def _contains_all(*fragments: str):
     return lambda text: all(fragment in text for fragment in fragments)
 
 
+def _moved_field_stderr(stdout: str) -> bool:
+    # kova >= KOV-1798 renders `<file>:<line>:<col>: error[E0208]: msg` with a
+    # caret snippet; older stage-1 emitted `probe: [E0208] msg`. Accept either
+    # so the witness tracks the diagnostic body, not the presentation.
+    return "[stderr]" in stdout and (
+        "[E0208] use of moved field `value`" in stdout
+        or "error[E0208]: use of moved field `value`" in stdout
+    )
+
+
 def _expected(check_rc: int, run_rc, stdout="", diagnostics=None) -> dict:
     return {
         "check_rc": check_rc,
@@ -246,7 +256,7 @@ fn main() -> i64 {
                 _expected(
                     1,
                     1,
-                    "[stderr]\nprobe: [E0208] use of moved field `value`\n",
+                    _moved_field_stderr,
                     [{
                         "code": "E0208",
                         "severity": "error",

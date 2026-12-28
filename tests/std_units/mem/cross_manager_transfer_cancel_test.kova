@@ -1185,7 +1185,7 @@ fn wait_for_cancel_with_errdefer(ready: Channel[i64], gate: Channel[i64], ed: Sy
 
 // Mode (a): Short Borrow x All 4 Lifecycle Outcomes
 fn run_mode_a_short_borrow[M: ContractManager](
-    make_mgr: @no_suspend fn(i64, DropTracker) -> M,
+    make_mgr: send @no_suspend fn(i64, DropTracker) -> M,
 ) -> void {
     // Outcome 1: Normal success
     {
@@ -1333,7 +1333,7 @@ fn run_mode_a_short_borrow[M: ContractManager](
 
 // Mode (b): Independent Copy / Clone x All 4 Lifecycle Outcomes
 fn run_mode_b_independent_copy[M: ContractManager](
-    make_mgr: @no_suspend fn(i64, DropTracker) -> M,
+    make_mgr: send @no_suspend fn(i64, DropTracker) -> M,
 ) -> void {
     // Outcome 1: Normal success — completely independent lifecycles
     {
@@ -1717,7 +1717,7 @@ fn run_mode_c_lease_hold[M: ContractManager](
 //   - PooledGenMgr       -> NormalOwnershipMgr
 fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager](
     make_src: @no_suspend fn(i64, DropTracker) -> Src,
-    make_dst: @no_suspend fn(i64, DropTracker) -> Dst,
+    make_dst: send @no_suspend fn(i64, DropTracker) -> Dst,
 ) -> void {
     // Outcome 1: Normal success — atomic transfer, zero drops on move, 1 drop on dst teardown
     {
@@ -1869,7 +1869,10 @@ fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager]
         assert_eq(src.live_entries(), 0)
         assert_eq(src.backing_live_slots(), 0)
 
-        // Move `dst` (owning the transferred resource) into a cancellable TaskScope worker.
+        // Transfer the payload, never the potentially thread-bound manager.
+        let payload = dst.take_for_transfer(h_dst) catch { assert(false); return }
+        assert_eq(dst.live_entries(), 0)
+        let worker_tracker = tracker.retain_clone()
         let ready = Channel[i64].new(1)
         defer ready.destroy()
         let gate = Channel[i64].new(1)
@@ -1880,8 +1883,9 @@ fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager]
         defer scope.destroy()
 
         assert(scope.spawn(move || {
-            let held_dst = move dst
-            assert_eq(held_dst.read_borrow(h_dst, |v: i64| -> i64 { v }) catch { -1 }, 930)
+            let mut held_dst = make_dst(2, move worker_tracker)
+            let held = held_dst.admit_owned(move payload) catch { assert(false); return }
+            assert_eq(held_dst.read_borrow(held, |v: i64| -> i64 { v }) catch { -1 }, 930)
             ready.send(1) catch { assert(false) }
             let _ = gate.recv()
             let limit = monotonic_now_ns() + 1000000000
