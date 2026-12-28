@@ -1449,6 +1449,9 @@ set_tests_properties(kova_kov2107_closure_capture_env PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+set_property(TEST kova_kov1896_closure_capture_escape kova_kov2107_closure_capture_env
+    kova_kov2108_closure_capture_auth APPEND PROPERTY LABELS closure_capture)
+
 add_test(NAME kova_kov2137_object_copy_ownership
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2137_object_copy_ownership.py)
 set_tests_properties(kova_kov2137_object_copy_ownership PROPERTIES
@@ -1827,6 +1830,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2009_2011_derived_views_suspend
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
+        kova_kov1910_semantic_diff_caller_impact
+        kova_kov2030_obs_business_trace_isolation
+        kova_kov2038_numeric_trap_obs_degradation
+        kova_kov1907_concurrent_retry_shrink
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
@@ -1883,6 +1890,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1923_small_domain_enum
         kova_emit_analysis_closures_and_filter
         kova_fact_wire_find_item
+        kova_verify_g1_enum_termination_ghost
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)

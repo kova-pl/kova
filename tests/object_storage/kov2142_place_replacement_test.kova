@@ -1,0 +1,179 @@
+package kov2142_place_replacement_tests
+
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ARRAY_GET, CBPIR_OP_BRANCH,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_EXPR_STMT,
+    CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
+    CbpirInst, CbpirPod, cbpir_read_block, cbpir_read_extra_u32, cbpir_read_func,
+    cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify, cbpir_storage_name}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.bytes.{Bytes}
+import std.encoding.{hex_decode}
+import std.text.{starts_with}
+
+extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn keel_read_file(path: String) -> String
+
+fn operand(blob: DomainBytes, pod: CbpirPod, offset: u32) -> Result[CbpirInst, String] {
+    let id = cbpir_read_extra_u32(blob, offset)?
+    return cbpir_read_inst(blob, pod.insts_start + id)
+}
+
+// Follow the enclosing liveness predicate (if any) to the exact field
+// obligation. Return the guard symbol cleared before the destructor.
+fn check_drop(blob: DomainBytes, pod: CbpirPod, stmt: CbpirInst, place: u32) -> Result[u32, String] {
+    if stmt.opcode == CBPIR_OP_BRANCH {
+        assert_eq(cbpir_storage_name(stmt.opcode, stmt.flags, stmt.op2), "drop.obligation")
+        let body = cbpir_read_block(blob, pod.blocks_start + stmt.op1)?
+        let first = operand(blob, pod, body.insts_start)?
+        if first.opcode == CBPIR_OP_BRANCH {
+            assert_eq(body.insts_len, 1)
+            return check_drop(blob, pod, first, place)
+        }
+        assert_eq(body.insts_len, 2)
+        assert_eq(first.opcode, CBPIR_OP_SET)
+        let flag = cbpir_read_extra_u32(blob, first.op0 + 1)?
+        let condition = cbpir_read_inst(blob, pod.insts_start + stmt.op0)?
+        assert_eq(condition.op0, flag)
+        let drop_stmt = operand(blob, pod, body.insts_start + 1)?
+        let _ = check_drop(blob, pod, drop_stmt, place)?
+        return Ok(flag)
+    }
+    assert_eq(stmt.opcode, CBPIR_OP_EXPR_STMT)
+    let call = operand(blob, pod, stmt.op0 + 1)?
+    assert_eq(call.opcode, CBPIR_OP_CALL_RESOLVED)
+    assert_eq(cbpir_read_extra_u32(blob, call.op0)?, place)
+    return Ok(CBPIR_NONE)
+}
+
+fn inspect_entry(blob: DomainBytes, pod: CbpirPod) -> Result[i64, String] {
+    let entry = cbpir_read_block(blob, pod.blocks_start + pod.entry_block)?
+    let mut count: i64 = 0
+    let mut registrations: i64 = 0
+    let mut i = entry.insts_start
+    while i < entry.insts_start + entry.insts_len {
+        let stmt = operand(blob, pod, i)?
+        i += 1
+        if stmt.opcode == CBPIR_OP_DEFER { registrations += 1 }
+        if stmt.opcode != CBPIR_OP_LET { continue }
+        let name = cbpir_read_sym_str(blob, stmt.op0)?
+        if !starts_with(name, "$assign_place_") { continue }
+        let addr = cbpir_read_inst(blob, pod.insts_start + stmt.op1)?
+        assert_eq(addr.opcode, CBPIR_OP_ADDR_LOCAL)
+        assert_eq(addr.op1, 1)
+        if count == 0 {
+            let array = cbpir_read_inst(blob, pod.insts_start + addr.op0)?
+            assert_eq(array.opcode, CBPIR_OP_ARRAY_GET)
+            let idx = operand(blob, pod, array.op0 + 3)?
+            assert_eq(idx.opcode, CBPIR_OP_CALL_RESOLVED)
+        }
+        let rhs = operand(blob, pod, i)?
+        assert_eq(rhs.opcode, CBPIR_OP_LET)
+        assert(starts_with(cbpir_read_sym_str(blob, rhs.op0)?, "$assign_rhs_"))
+        let cleanup = operand(blob, pod, i + 1)?
+        let store = operand(blob, pod, i + 2)?
+        assert_eq(store.opcode, CBPIR_OP_SET)
+        assert_eq(cbpir_read_extra_u32(blob, store.op0)?, CBPIR_XTAG_VALUE)
+        let place = cbpir_read_extra_u32(blob, store.op0 + 1)?
+        let dest = cbpir_read_inst(blob, pod.insts_start + place)?
+        assert_eq(dest.opcode, CBPIR_OP_DEREF)
+        let ptr = cbpir_read_inst(blob, pod.insts_start + dest.op0)?
+        assert_eq(ptr.opcode, CBPIR_OP_VAR)
+        assert_eq(ptr.op0, stmt.op0)
+        let value = operand(blob, pod, store.op0 + 3)?
+        assert_eq(value.op0, rhs.op0)
+        let flag = check_drop(blob, pod, cleanup, place)?
+        if count == 1 {
+            assert(flag != CBPIR_NONE)
+            let rearm = operand(blob, pod, i + 3)?
+            assert_eq(rearm.opcode, CBPIR_OP_SET)
+            assert_eq(cbpir_read_extra_u32(blob, rearm.op0 + 1)?, flag)
+        }
+        count += 1
+    }
+    assert_eq(registrations, 2)
+    // The catch return and deferred cleanup blocks must never commit a
+    // replacement. Guard updates target symbols, never projected storage.
+    for bi in 0..builtin.to[i64](pod.blocks_len) {
+        let bid = builtin.truncate[u32](builtin.bitcast[u64](bi))
+        if bid == pod.entry_block { continue }
+        let block = cbpir_read_block(blob, pod.blocks_start + bid)?
+        let mut pos = block.insts_start
+        while pos < block.insts_start + block.insts_len {
+            let ins = operand(blob, pod, pos)?
+            if ins.opcode == CBPIR_OP_SET {
+                assert(cbpir_read_extra_u32(blob, ins.op0)? != CBPIR_XTAG_VALUE)
+            }
+            pos += 1
+        }
+    }
+    return Ok(count)
+}
+
+@unique
+struct Recorded { id: i64, drops: DomainVec[i64] }
+
+impl Drop for Recorded {
+    fn drop(move self) { self.drops.push(self.id) }
+}
+
+struct Slot { value: Recorded }
+
+fn replace_field(drops: DomainVec[i64]) {
+    let mut slot = Slot { value: Recorded { id: 1, drops: drops } }
+    slot.value = Recorded { id: 2, drops: drops }
+    assert_eq(drops.len(), 1)
+    assert_eq(drops.index_get(0), 1)
+    assert_eq(slot.value.id, 2)
+}
+
+@test("replacement drops the old field before scope exit and rearms the new field")
+fn test_replacement() {
+    let drops = DomainVec[i64].with_capacity(2)
+    defer drops.drop()
+    replace_field(drops)
+    assert_eq(drops.len(), 2)
+    assert_eq(drops.index_get(1), 2)
+
+    // Replacement.test_pir supplies a freshly emitted probe for structural checks.
+    let path = unsafe { keel_env_get("KOV2142_HEX") }
+    if path == "" { return }
+    let hex = unsafe { keel_read_file(path) }
+    assert_msg(hex != "", "cannot read KOV2142_HEX fixture: " + path)
+    let bytes = hex_decode(hex) catch { assert_msg(false, "invalid CBPIR hex fixture"); return }
+    let mut blob = DomainBytes.try_with_capacity(bytes.len()) catch { assert(false); return }
+    defer blob.drop()
+    for i in 0..bytes.len() {
+        blob.push_byte(bytes.at(i) ?? 0) catch { assert(false); return }
+    }
+    let report = cbpir_verify(blob) catch { assert(false); return }
+    defer report.destroy()
+    assert(report.ok)
+    let funcs = cbpir_read_section_dir(blob, 6) catch { assert(false); return }
+    let mut total: i64 = 0
+    for i in 0..builtin.bitcast[i64](funcs.count) {
+        let id = builtin.truncate[u32](builtin.bitcast[u64](i))
+        let f = cbpir_read_func(blob, id) catch { assert(false); return }
+        if f.pod_index == CBPIR_NONE { continue }
+        let name = cbpir_read_sym_str(blob, f.name_sym) catch { continue }
+        if name != "probe_replacement" { continue }
+        let pod = cbpir_read_pod(blob, f.pod_index) catch { assert(false); return }
+        let n = inspect_entry(blob, pod) catch err { assert_msg(false, err); return }
+        total += n
+    }
+    assert_eq(total, 2)
+}
+
+@test("buffer growth preserves initialized bytes across metadata updates")
+fn test_buffer_growth() {
+    let mut buffer = Bytes.try_with_capacity(1) catch { assert(false); return }
+    defer buffer.drop()
+    buffer.append_bytes("a".as_bytes()) catch { assert(false); return }
+    buffer.append_bytes("b\0c".as_bytes()) catch { assert(false); return }
+    assert_eq(buffer.len(), 4)
+    let data = buffer.as_slice()
+    assert(data[0] == 97 && data[1] == 98 && data[2] == 0 && data[3] == 99)
+}

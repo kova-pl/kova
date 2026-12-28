@@ -445,6 +445,18 @@ pub fn mono_x_func(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_fid: 
         body_id: HIR_NONE,
         span: sf.span,
     })
+    let src_pkg = if !sf.is_imported {
+        src.module.pkg_name
+    } else if let Some(ap) = src.attributes.get("$fn_pkg$" + hir_fmt_i64(hir_i64(src_fid))) {
+        ap
+    } else if let Some(gp) = src.generic_providers.get(hir_i64(src_fid)) {
+        gp
+    } else {
+        ""
+    }
+    if !str_eq(src_pkg, "") {
+        let _ = dst.attributes.insert("$fn_pkg$" + hir_fmt_i64(hir_i64(dst_fid)), src_pkg)
+    }
     return dst_fid
 }
 
@@ -789,6 +801,25 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
             let scap = src.captures.index_get(hir_i64(scl.capture_start) + cki)
             let cty = mono_x_type(dst, src, xctx, scap.type_id)
             let csym = mono_x_sym(dst, src, scap.name_sym)
+            let storage = mono_x_type(dst, src, xctx, scap.env_type_id)
+            let place_start = hir_u32(dst.capture_places.len())
+            for pi in 0..hir_i64(scap.place_len) {
+                let mut place = src.capture_places.index_get(hir_i64(scap.place_start) + pi)
+                place.local_id = mono_x_local(xctx, place.local_id)
+                place.type_id = mono_x_type(dst, src, xctx, place.type_id)
+                let start = hir_u32(dst.capture_steps.len())
+                for si in 0..hir_i64(place.step_len) {
+                    let mut step = src.capture_steps.index_get(hir_i64(place.step_start) + si)
+                    if step.kind == PROJ_FIELD { step.sym_or_local = mono_x_sym(dst, src, step.sym_or_local) }
+                    if step.kind == PROJ_INDEX_LOCAL { step.sym_or_local = mono_x_local(xctx, step.sym_or_local) }
+                    // Expression identities are body-local. Keep constant bounds and
+                    // treat dynamic bounds as unknown instead of cloning side effects.
+                    if step.kind == PROJ_INDEX_DYNAMIC || step.kind == PROJ_SUBSLICE { step.sym_or_local = HIR_NONE }
+                    dst.capture_steps.push(step)
+                }
+                place.step_start = start
+                dst.capture_places.push(place)
+            }
             dst.captures.push(HirCapture {
                 local_id: mono_x_local(xctx, scap.local_id),
                 name_sym: csym,
@@ -797,10 +828,16 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
                 by_mut: scap.by_mut,
                 is_unique: dst.pool.is_unique(cty),
                 is_consumed: scap.is_consumed,
+                mode: scap.mode,
+                copy_capability: scap.copy_capability,
+                env_type_id: storage,
+                place_start: place_start,
+                place_len: scap.place_len,
+                span: scap.span,
             })
             dst.fields.push(HirFieldDef {
                 name_sym: csym,
-                type_id: cty,
+                type_id: storage,
                 is_pub: false,
                 align: 8,
                 cbpir_flags: 0,
@@ -1121,6 +1158,7 @@ pub fn mono_import_src_func_body(dst: TypedHir, src: TypedHir, src_fid: DefId, d
                 span: oc.span,
                 source_text: oc.source_text,
                 reason: oc.reason,
+                public_source: false,
             })
         }
         ci += 1

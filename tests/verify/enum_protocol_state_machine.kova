@@ -1,0 +1,231 @@
+//! KOV-1869: Tagged Payload Enums, Nested Patterns & Protocol State Machine Corpus.
+//!
+//! Covers:
+//! - Multi-payload & nested tagged enums (`Frame`, `SessionState`, `Envelope`).
+//! - Strict inactive-variant payload isolation.
+//! - Valid protocol transition paths (PROVED).
+//! - Illegal protocol transition paths producing shortest replayable counterexamples
+//!   with explicit `search_bound` reported.
+package enum_protocol_state_machine
+
+pub enum Frame {
+    Heartbeat,
+    Data(i64, i64),
+    Close(i64),
+}
+
+pub enum SessionState {
+    Idle,
+    Authenticating(i64),
+    Active(i64, i64),
+    Closed(i64),
+}
+
+pub enum Envelope {
+    Empty,
+    Wrapped(Frame),
+    Nested(SessionState),
+}
+
+// ── 1. Tagged Payload Enum Construction & Nested Pattern Matching (PROVED) ────
+
+@requires(seq >= 0 && seq <= 1000 && len >= 1 && len <= 4096)
+@ensures(res => res == seq + len && res >= 1)
+pub fn nested_pattern_dispatch_proved(seq: i64, len: i64) -> i64 {
+    let env = Envelope.Wrapped(Frame.Data(seq, len))
+    return match env {
+        Envelope.Wrapped(Frame.Data(s, n)) => s + n,
+        Envelope.Wrapped(Frame.Heartbeat) => 0,
+        Envelope.Wrapped(Frame.Close(c)) => c,
+        Envelope.Nested(SessionState.Active(sid, cred)) => sid + cred,
+        Envelope.Nested(_) => 0,
+        Envelope.Empty => 0,
+    }
+}
+
+// Inactive variant isolation: `SessionState.Idle` can NEVER match `Active(sid, cred)`.
+@ensures(res => res == 1)
+pub fn inactive_variant_cannot_provide_payload_proved() -> i64 {
+    let st = SessionState.Idle
+    return match st {
+        SessionState.Idle => 1,
+        SessionState.Authenticating(_n) => {
+            assert(false)
+            0
+        },
+        SessionState.Active(_sid, _cred) => {
+            assert(false)
+            0
+        },
+        SessionState.Closed(_code) => {
+            assert(false)
+            0
+        },
+    }
+}
+
+// Protocol single-step transition function (pure, deterministic, replayable):
+// Events:
+//   ev == 1: StartAuth(nonce)   (valid only from Idle -> Authenticating)
+//   ev == 2: AuthOk(sid)        (valid only from Authenticating -> Active)
+//   ev == 3: SendData(cost)     (valid only from Active with credits >= cost -> Active)
+//   ev == 4: CloseSession(code) (valid from any non-Closed state -> Closed)
+//   ev == 5: IllegalReopen      (BUGGY transition in buggy stepper below!)
+@pure @no_suspend
+pub fn proto_step_safe(st: SessionState, ev: i64, arg: i64) -> SessionState {
+    return match st {
+        SessionState.Idle => {
+            if ev == 1 && arg > 0 {
+                SessionState.Authenticating(arg)
+            } else if ev == 4 {
+                SessionState.Closed(0)
+            } else {
+                SessionState.Idle
+            }
+        },
+        SessionState.Authenticating(nonce) => {
+            if ev == 2 && arg > 0 {
+                SessionState.Active(nonce, arg)
+            } else if ev == 4 {
+                SessionState.Closed(1)
+            } else {
+                SessionState.Authenticating(nonce)
+            }
+        },
+        SessionState.Active(sid, credits) => {
+            if ev == 3 && arg >= 0 && arg <= credits {
+                SessionState.Active(sid, credits - arg)
+            } else if ev == 4 {
+                SessionState.Closed(0)
+            } else {
+                SessionState.Active(sid, credits)
+            }
+        },
+        SessionState.Closed(code) => SessionState.Closed(code),
+    }
+}
+
+@pure @no_suspend
+pub fn is_valid_session(st: SessionState) -> bool {
+    return match st {
+        SessionState.Idle => true,
+        SessionState.Authenticating(nonce) => nonce > 0,
+        SessionState.Active(sid, credits) => sid > 0 && credits >= 0,
+        SessionState.Closed(_code) => true,
+    }
+}
+
+@pure @no_suspend
+pub fn is_closed(st: SessionState) -> bool {
+    return match st {
+        SessionState.Closed(_) => true,
+        _ => false,
+    }
+}
+
+// Valid full handshake path: Idle -> Authenticating -> Active -> SendData -> Closed.
+@requires(nonce > 0 && credits >= 10 && credits <= 1000)
+@ensures(res => is_closed(res) && is_valid_session(res))
+pub fn valid_protocol_handshake_proved(nonce: i64, credits: i64) -> SessionState {
+    let s0 = SessionState.Idle
+    let s1 = proto_step_safe(s0, 1, nonce)
+    let s2 = proto_step_safe(s1, 2, credits)
+    let s3 = proto_step_safe(s2, 3, 5)
+    let s4 = proto_step_safe(s3, 4, 0)
+    return s4
+}
+
+// Bounded trace over valid stepper: Closed is absorbing and every reachable state is valid.
+@requires(steps >= 0 && steps <= 4)
+@ensures(res => is_valid_session(res))
+pub fn bounded_protocol_valid_trace_proved(steps: i64, e0: i64, e1: i64, e2: i64, e3: i64) -> SessionState {
+    let mut st = SessionState.Idle
+    for k in 0..steps {
+        let ev = if k == 0 { e0 } else if k == 1 { e1 } else if k == 2 { e2 } else { e3 }
+        st = proto_step_safe(st, ev, 10)
+    }
+    return st
+}
+
+// ── 2. Negative Cases: Inactive Variant & Illegal Transition Shortest CE ──────
+
+// Symbolic SessionState can be Idle/Closed, so claiming it is Active with positive sid MUST fail.
+@ensures(res => res > 0)
+pub fn bug_inactive_variant_payload_claim(st: SessionState) -> i64 {
+    return match st {
+        SessionState.Active(sid, _cred) => sid,
+        _ => 0,
+    }
+}
+
+// Buggy protocol stepper:
+// - Allows `Closed -> Active` illegal reopen when `ev == 9`!
+// Starting from `Idle`, reaching `Closed` takes 1 step (`ev == 4`), then illegal reopen
+// takes step 2 (`ev == 9`). So shortest counterexample MUST have `trace_steps == 2`!
+@pure @no_suspend
+pub fn proto_step_buggy_reopen(st: SessionState, ev: i64) -> (SessionState, bool) {
+    return match st {
+        SessionState.Idle => {
+            if ev == 4 { (SessionState.Closed(0), false) }
+            else if ev == 1 { (SessionState.Authenticating(7), false) }
+            else { (SessionState.Idle, false) }
+        },
+        SessionState.Authenticating(nonce) => {
+            if ev == 4 { (SessionState.Closed(1), false) }
+            else if ev == 2 { (SessionState.Active(nonce, 10), false) }
+            else { (SessionState.Authenticating(nonce), false) }
+        },
+        SessionState.Active(sid, credits) => {
+            if ev == 4 { (SessionState.Closed(0), false) }
+            else { (SessionState.Active(sid, credits), false) }
+        },
+        SessionState.Closed(code) => {
+            if ev == 9 {
+                // BUG: Illegal transition Closed -> Active!
+                (SessionState.Active(1, 1), true)
+            } else {
+                (SessionState.Closed(code), false)
+            }
+        },
+    }
+}
+
+@requires(steps >= 0 && steps <= 4)
+@ensures(res => !res)
+pub fn bug_illegal_reopen_shortest_ce(steps: i64, e0: i64, e1: i64, e2: i64, e3: i64) -> bool {
+    let mut st = SessionState.Idle
+    let mut violated = false
+    for k in 0..steps {
+        let ev = if k == 0 { e0 } else if k == 1 { e1 } else if k == 2 { e2 } else { e3 }
+        let (next_st, bad) = proto_step_buggy_reopen(st, ev)
+        st = next_st
+        if bad {
+            violated = true
+        }
+    }
+    return violated
+}
+
+// Immediate 1-step illegal transition (`Idle -> Active` skipping `Authenticating` when `ev == 8`).
+// Shortest counterexample MUST have `trace_steps == 1`!
+@requires(steps >= 0 && steps <= 4)
+@ensures(res => !res)
+pub fn bug_skip_auth_shortest_ce(steps: i64, e0: i64, e1: i64, e2: i64, e3: i64) -> bool {
+    let mut st = SessionState.Idle
+    let mut skipped_auth = false
+    for k in 0..steps {
+        let ev = if k == 0 { e0 } else if k == 1 { e1 } else if k == 2 { e2 } else { e3 }
+        if ev == 8 {
+            match st {
+                SessionState.Idle => {
+                    st = SessionState.Active(1, 1)
+                    skipped_auth = true
+                },
+                _ => {},
+            }
+        } else {
+            st = proto_step_safe(st, ev, 5)
+        }
+    }
+    return skipped_auth
+}

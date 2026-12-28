@@ -70,7 +70,7 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
             rc, diagnostics, stderr = check(case_id)
             cls.observations[case_id] = {
                 'check_exit': rc, 'diagnostics': diagnostics, 'stderr': stderr}
-            if rc == 0 and case_id in ('write_after_borrow', 'readonly_move',
+            if rc == 0 and case_id in ('readonly_move',
                                        'retained_callback', 'retained_callback_plain',
                                        'legacy_bind_fn_ident', 'user_bind_shadow_call',
                                        'user_bind_fn_value'):
@@ -94,16 +94,15 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
         self.assertEqual({case['verdict'] for case in self.cases.values()},
                          {'MATCH', 'DIFF'})
 
-    def test_implicit_mutable_write_in_closure(self):
-        self.assert_current('implicit_mut')
-        diagnostic = self.observations['implicit_mut']['diagnostics'][0]
-        self.assertEqual(diagnostic['code'], 'E0203')
-        self.assertIn('requires a `mut` binding', diagnostic['message'])
-
-    def test_write_after_borrow_is_observed_by_capture(self):
-        self.assert_current('write_after_borrow')
-        self.assertEqual(self.observations['write_after_borrow']['stdout'],
-                         ['read 7', 'drop 9'])
+    def test_capture_authorization_supersedes_historical_observations(self):
+        for name, code, line in (('implicit_mut', 'E0961', 9),
+                                 ('write_after_borrow', 'E0944', 10)):
+            with self.subTest(case=name):
+                observed = self.observations[name]
+                self.assertNotEqual(observed['check_exit'], 0, observed)
+                errors = [(d['code'], d['line']) for d in observed['diagnostics']
+                          if d['severity'] == 'error']
+                self.assertEqual(errors, [(code, line)], observed)
 
     def test_read_only_move_closure_is_reusable(self):
         self.assert_current('readonly_move')

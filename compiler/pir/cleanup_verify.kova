@@ -145,7 +145,7 @@ fn cv_field_index(hir: TypedHir, ty: u32, name: u32) -> i64 {
     return -1
 }
 
-fn cv_partial_init(hir: TypedHir, body: i64, eid: u32, out: DomainVec[CleanupExpectation]) -> void {
+fn cv_partial_init(hir: TypedHir, drop_fns: DomainMap[i64, u32], body: i64, eid: u32, out: DomainVec[CleanupExpectation]) -> void {
     let e = hir.exprs.index_get(hir_i64(eid))
     let tuple = e.kind == HIR_EXPR_TUPLE_LIT
     let start = if tuple { e.data0 } else { e.data1 }
@@ -168,7 +168,7 @@ fn cv_partial_init(hir: TypedHir, body: i64, eid: u32, out: DomainVec[CleanupExp
                 ty = h2c_subst_type_for_owner(hir, e.type_id, f.type_id)
             }
         }
-        if later_exit && hir.pool.is_unique(ty) && h2c_has_drop_glue(hir, ty, 0) {
+        if later_exit && hir.pool.is_unique(ty) && h2c_has_drop_glue(hir, drop_fns, ty, 0) {
             out.push(CleanupExpectation {
                 body: body, local: hir_i64(eid), kind: EXPECT_PARTIAL_INIT,
                 path: hir_fmt_i64(i), location: cv_location(e.span), expr: eid,
@@ -178,9 +178,9 @@ fn cv_partial_init(hir: TypedHir, body: i64, eid: u32, out: DomainVec[CleanupExp
     }
 }
 
-fn cv_field_move(hir: TypedHir, body: i64, eid: u32, out: DomainVec[CleanupExpectation]) -> void {
+fn cv_field_move(hir: TypedHir, drop_fns: DomainMap[i64, u32], body: i64, eid: u32, out: DomainVec[CleanupExpectation]) -> void {
     let move_expr = hir.exprs.index_get(hir_i64(eid))
-    if !h2c_has_drop_glue(hir, move_expr.type_id, 0) { return }
+    if !h2c_has_drop_glue(hir, drop_fns, move_expr.type_id, 0) { return }
     let mut cur = eid
     let mut path = ""
     while hir_i64(cur) < hir.exprs.len() {
@@ -204,7 +204,7 @@ fn cv_field_move(hir: TypedHir, body: i64, eid: u32, out: DomainVec[CleanupExpec
     }
 }
 
-fn cv_body_exprs(hir: TypedHir, b: HirBody, body: i64, out: DomainVec[CleanupExpectation], mut seen: DomainVec[i64]) -> void {
+fn cv_body_exprs(hir: TypedHir, drop_fns: DomainMap[i64, u32], b: HirBody, body: i64, out: DomainVec[CleanupExpectation], mut seen: DomainVec[i64]) -> void {
     let blocks = DomainVec[u32].with_capacity(8)
     let exprs = DomainVec[u32].with_capacity(16)
     defer blocks.drop()
@@ -242,9 +242,9 @@ fn cv_body_exprs(hir: TypedHir, b: HirBody, body: i64, out: DomainVec[CleanupExp
             seen.index_set(idx, body)
             let e = hir.exprs.index_get(idx)
             if e.kind == HIR_EXPR_GHOST { continue }
-            if e.kind == HIR_EXPR_FIELD { cv_field_move(hir, body, eid, out) }
+            if e.kind == HIR_EXPR_FIELD { cv_field_move(hir, drop_fns, body, eid, out) }
             if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
-                cv_partial_init(hir, body, eid, out)
+                cv_partial_init(hir, drop_fns, body, eid, out)
             }
             if e.kind == HIR_EXPR_IF {
                 exprs.push(e.data0)
@@ -285,6 +285,8 @@ fn cv_body_exprs(hir: TypedHir, b: HirBody, body: i64, out: DomainVec[CleanupExp
 }
 
 pub fn cleanup_expectations(hir: TypedHir) -> DomainVec[CleanupExpectation] {
+    let drop_fns = DomainMap[i64, u32].with_capacity(64)
+    defer drop_fns.drop()
     let out = DomainVec[CleanupExpectation].with_capacity(8)
     let mut seen = DomainVec[i64].with_capacity(hir.exprs.len())
     defer seen.drop()
@@ -299,13 +301,13 @@ pub fn cleanup_expectations(hir: TypedHir) -> DomainVec[CleanupExpectation] {
             let ds = hir.drops.index_get(hir_i64(body.drop_start) + di)
             if ds.local_id == self_id || hir_i64(ds.local_id) >= hir.locals.len() { continue }
             let loc = hir.locals.index_get(hir_i64(ds.local_id))
-            if !loc.is_unique || !h2c_has_drop_glue(hir, loc.type_id, 0) { continue }
+            if !loc.is_unique || !h2c_has_drop_glue(hir, drop_fns, loc.type_id, 0) { continue }
             out.push(CleanupExpectation {
                 body: bi, local: hir_i64(ds.local_id), kind: EXPECT_DROP_WHOLE,
                 path: "", location: cv_location(ds.span), expr: HIR_NONE,
             })
         }
-        cv_body_exprs(hir, body, bi, out, mut seen)
+        cv_body_exprs(hir, drop_fns, body, bi, out, mut seen)
     }
     return out
 }
