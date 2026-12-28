@@ -447,6 +447,20 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
 
 fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOptions {
     return LilBackendOptions {
+        libc_mode: "",
+        keep_object: "",
+        inspect_shared: false,
+        retain_debug_object: false,
+        split_dwarf_name: "",
+        split_dwarf_output: "",
+        verify_llvm: true,
+        wasm_bridge: false,
+        libraries: "",
+        global_cache_dir: "",
+        require_materialization: false,
+        test_heap_budget: false,
+        release_cgus: false,
+        macho_hotpatch: false,
         target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer, sanitize_mem: cfg.sanitize_mem,
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
@@ -1945,7 +1959,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
 
     let sysroot_override = cfg.session.std_sysroot
     let bundle = if !str_eq(sysroot_override, "") { sysroot_override } else { sysroot_find_existing_bundle(compiler_exe) }
-    let bundle_st = if !str_eq(bundle, "") { query_stat_file(bundle) } else { QueryFileStat { exists: false, size: 0, mtime_ns: 0 } }
+    let bundle_st = if !str_eq(bundle, "") { query_stat_file(bundle) } else { QueryFileStat { device: 0, inode: 0, ctime_ns: 0, mode: 0, has_identity: false, exists: false, size: 0, mtime_ns: 0 } }
 
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
@@ -4135,6 +4149,7 @@ fn qbuild_pco_extract_while_invariants(arena: AstArena, stream: SyntaxTokenStrea
                    hir_i64(eid) < hir.exprs.len() &&
                    hir.exprs.index_get(hir_i64(eid)).type_id == HIR_TID_BOOL {
                     loop_contracts.push(HirContract {
+                        public_source: false,
                         kind: PCO_HIR_CONTRACT_LOOP_INVARIANT,
                         owner_id: stmt_id,
                         expr_id: eid,
@@ -4189,7 +4204,8 @@ fn qbuild_pco_apply_pkg_with_loop_invariants(db: QueryDb, pid: u32, blob: Domain
     if asts.len() == 0 {
         return cbpir_opt_pco_apply_blob(blob, fallback_hir, fallback_hir.contracts, facts)
     }
-    let merged_exports = PkgExports.new("")
+    let mut merged_exports = PkgExports.new("")
+    merged_exports.verified_std_mem = db.verified_manager_package() != HIR_NONE
     let upstream_hirs = DomainVec[TypedHir].with_capacity(rec.dep_pkg_ids.len())
     defer {
         merged_exports.destroy()
@@ -4210,6 +4226,7 @@ fn qbuild_pco_apply_pkg_with_loop_invariants(db: QueryDb, pid: u32, blob: Domain
     }
     let target = db.config().target
     let mut vhir = TypedHir.new(rec.pkg_name)
+    vhir.module.sdk_origin = db.sdk_origin(rec)
     let ctx = HirResolveContext.new(target)
     vhir = hir_run_resolve_passes(asts, streams, vhir, ctx, merged_exports)
     let (vhir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, vhir, ctx)
@@ -4288,6 +4305,9 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         return lil_cgu_render_ir(loaded)
     }
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
+        coff_executable: false,
+        bench_profile: false,
+        tls_pic: false,
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
         entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
         wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
@@ -4543,6 +4563,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let mut qdb_cfg = QueryDbConfig.default_config()
     qdb_cfg.target = HirTargetLayout {
+        trusted_pure_ffi_csv: "",
         triple: resolved_analysis_triple,
         ptr_size: qdb_u32(resolved_ptr_bytes),
         ptr_align: qdb_u32(resolved_ptr_bytes),
@@ -4969,6 +4990,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id)).cbpir_bytes,
     ) catch err { return qbuild_err(err) })
     let backend_opts = LilBackendOptions {
+        keep_object: "",
+        inspect_shared: false,
+        freestanding_archive: "",
+        export_only: false,
+        package_object: false,
+        retain_debug_object: false,
+        split_dwarf_name: "",
+        split_dwarf_output: "",
+        verify_llvm: true,
+        require_materialization: false,
+        release_cgus: false,
+        macho_hotpatch: false,
         test_heap_budget: test_budget,
         target: target_triple, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, sanitize_mem: sanitize_mem, obs_mode: obs_mode, self_link: self_link,
         wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
@@ -5120,6 +5153,21 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
             let keep_backend_opts = LilBackendOptions {
+                keep_object: "",
+                inspect_shared: false,
+                freestanding_archive: "",
+                export_only: false,
+                package_object: false,
+                retain_debug_object: false,
+                split_dwarf_name: "",
+                split_dwarf_output: "",
+                verify_llvm: true,
+                wasm_debug: false,
+                wasm_bridge: false,
+                require_materialization: false,
+                test_heap_budget: false,
+                release_cgus: false,
+                macho_hotpatch: false,
                 target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level,
                 sanitizer: backend_opts.sanitizer, sanitize_mem: backend_opts.sanitize_mem,
                 obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,

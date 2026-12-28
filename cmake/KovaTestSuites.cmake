@@ -73,6 +73,10 @@ add_test(NAME kova_eq_cmp_hash_baseline COMMAND "${Python3_EXECUTABLE}"
 set_tests_properties(kova_eq_cmp_hash_baseline PROPERTIES TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 add_test(NAME kova_eq_cmp_hash_traits COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/kov2055/traits.py ${_keel_public_exe})
 set_tests_properties(kova_eq_cmp_hash_traits PROPERTIES TIMEOUT 180 ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
+add_test(NAME kova_eq_cmp_hash_law_replay
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2060/test_laws.py")
+set_tests_properties(kova_eq_cmp_hash_law_replay PROPERTIES TIMEOUT 300
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}")
 
 add_test(NAME kova_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
@@ -1179,6 +1183,13 @@ set_tests_properties(kova_ui_nightly_regressions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2130_manager_cli
+  COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2130_manager_authorization.py "${_keel_public_exe}"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_kov2130_manager_cli PROPERTIES
+  ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+  TIMEOUT 180)
+
 add_test(NAME kova_manager_resource_flow
   COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_manager_resource_flow.py "${_keel_public_exe}"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1449,6 +1460,17 @@ set_tests_properties(kova_kov2107_closure_capture_env PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2109_callable_permissions
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests.cli.test_kov2109_callable_binding.Permissions)
+set_tests_properties(kova_kov2109_callable_permissions PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
+    TIMEOUT 360)
+
+set_property(TEST kova_kov1896_closure_capture_escape kova_kov2107_closure_capture_env
+    kova_kov2108_closure_capture_auth kova_kov2109_callable_evaluation
+    kova_kov2109_callable_permissions APPEND PROPERTY LABELS closure_capture)
+
 add_test(NAME kova_kov2137_object_copy_ownership
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov2137_object_copy_ownership.py)
 set_tests_properties(kova_kov2137_object_copy_ownership PROPERTIES
@@ -1685,6 +1707,8 @@ set_tests_properties(kova_dual_manager_witness PROPERTIES
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_eq_cmp_hash_laws
+        kova_eq_cmp_hash_law_replay
         kova_stage1_boundary_audit
         kova_http_outbound
         kova_m22_zero_kir_build
@@ -1765,6 +1789,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_public_effect_compat
         kova_inferred_vs_public_effect_promises
         kova_effects_hof_trait_ffi_xpkg
+        kova_kov2091_positional_calls
+        kova_kov2091_positional_calls_cli
+        kova_kov2109_callable_evaluation
+        kova_kov2109_callable_permissions
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
         kova_kov2022_executor_boundary
@@ -1814,6 +1842,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2025_dev_ci_release_matrix
         kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
+        kova_kov2130_manager_authorization
+        kova_kov2130_manager_cli
+        kova_manager_resource_flow
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
         kova_mega2b_borrow_views_conformance
@@ -1821,6 +1852,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2009_2011_derived_views_suspend
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
+        kova_kov1910_semantic_diff_caller_impact
+        kova_kov2030_obs_business_trace_isolation
+        kova_kov2038_numeric_trap_obs_degradation
+        kova_kov1907_concurrent_retry_shrink
         kova_rt_select_budget
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests

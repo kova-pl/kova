@@ -23,7 +23,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_BORROW_REF, CBPIR_FIELDF_BORROW_LARGE, CBPIR_TY_STRUCT, CBPIR_TY_ENUM, CBPIR_TY_ARRAY,
     CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO,
     CBPIR_MOD_HAS_TLS, CBPIR_NONE, CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_LET,
-    CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
 }
 import stage1.pir.hir_to_cbpir_agg.{
     H2C_FIELDF_TRAIT_NO_SUSPEND, H2C_GLOBALF_SUSPEND_VTABLE,
@@ -35,7 +35,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_expr_mentions_ghost, h2c_lower_block, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -132,6 +132,13 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
 
         let pstart = h2c_u32(ctx.pool.fields.len())
         let plen = f.param_len
+        // BORROW_LARGE changes the function ABI. Decide consistently for
+        // definitions and imports, even when the caller's places are unknown.
+        let mut has_writer = false
+        for j in 0..hir_i64(plen) {
+            let param = ctx.hir.params.index_get(hir_i64(f.param_start) + j)
+            if param.is_mut && (!param.is_move || param.is_self) { has_writer = true }
+        }
         let mut pinned = h2c_is_affine_cbpir_ty(ctx, ret_tid)
         let mut pi: i64 = 0
         while pi < hir_i64(plen) {
@@ -145,7 +152,7 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
                 let kind = ctx.pool.types.index_get(h2c_i64(ptid)).kind
                 if ctx.hir.pool.is_unique(pm.type_id) {
                     pflags = CBPIR_FIELDF_BORROW_REF
-                } else if kind == CBPIR_TY_STRUCT || kind == CBPIR_TY_ENUM || kind == CBPIR_TY_ARRAY {
+                } else if !has_writer && (kind == CBPIR_TY_STRUCT || kind == CBPIR_TY_ENUM || kind == CBPIR_TY_ARRAY) {
                     // Only the target layout can decide whether a Copy aggregate exceeds 16 bytes.
                     pflags = CBPIR_FIELDF_BORROW_LARGE
                 }
@@ -313,7 +320,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         let tr = ctx.hir.traits.index_get(i)
         if tr.method_len > 0 {
             let tname = ctx.hir.pool.sym_text(tr.name_sym)
-            if let Some(tr_tid) = ctx.trait_type_map.get(tname) {
+            if let Some(tr_tid) = ctx.trait_type_map.get("#" + hir_fmt_u32(tr.def_id)) {
                 let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
                 if tr_row.extra_len == 0 {
                     let vstart = h2c_u32(ctx.pool.variants.len())
@@ -410,9 +417,13 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
 
         // Resolve HirTraitDef for im.trait_sym; built-in traits (e.g. Drop, Eq, Clone, Debug)
         // have no HirTraitDef and no `dyn Trait` vtable.
+        let resolved = ctx.hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
         let mut trait_def_idx: i64 = -1
+        if resolved != HIR_NONE && hir_i64(resolved) < ctx.hir.traits.len() {
+            trait_def_idx = hir_i64(resolved)
+        }
         let mut ti: i64 = 0
-        while ti < ctx.hir.traits.len() {
+        while trait_def_idx < 0 && ti < ctx.hir.traits.len() {
             let tr = ctx.hir.traits.index_get(ti)
             if tr.name_sym == im.trait_sym || ctx.hir.pool.sym_text(tr.name_sym) == trait_name {
                 trait_def_idx = ti
@@ -439,7 +450,12 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         }
         if trait_def_idx < 0 { i += 1; continue }
         let trait_def = ctx.hir.traits.index_get(trait_def_idx)
-        let trait_def_name = ctx.hir.pool.sym_text(trait_def.name_sym)
+        if ctx.hir.manager_candidate(trait_def.def_id) &&
+           (resolved != trait_def.def_id ||
+            ctx.hir.pool.manager_impl(resolved, im.target_type_id) != im.def_id) {
+            return Err("hir_to_cbpir: unverified manager vtable")
+        }
+        let trait_def_name = "#" + hir_fmt_u32(trait_def.def_id)
         let mut trait_cb_tid = CBPIR_NONE
         if let Some(found_tr_tid) = ctx.trait_type_map.get(trait_def_name) {
             trait_cb_tid = found_tr_tid
@@ -781,20 +797,31 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             env_param_val = pb.emit_val(CBPIR_OP_VAR, 0, pf0.type_id, pf0.name_sym, 0, 0, cl.span)
         }
 
-        // Unpack captured fields from `$env` param 0 via `CBPIR_OP_FIELD` + `CBPIR_OP_LET`.
-        let mut k: i64 = 0
-        while k < hir_i64(cl.capture_len) {
+        // Borrowed slots contain source addresses. Repeatable owned captures
+        // live in the environment itself, including across exclusive calls.
+        for k in 0..hir_i64(cl.capture_len) {
             let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + k)
-            let cname = ctx.hir.pool.sym_text(cap.name_sym)
-            let csym = ctx.pool.intern_sym(cname)?
-            let cty = h2c_map_ty(ctx, cap.type_id)
-            let fld_val = pb.emit_val(CBPIR_OP_FIELD, 0, cty, env_param_val, h2c_u32(k), csym, cl.span)
-            let sr = h2c_local_sym(mut ctx, pb, cap.local_id)?
-            let loc_sym = sr.0
-            pb = sr.1
-            let linst = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, loc_sym, fld_val, cty, cl.span)
-            stmt_insts.push(linst)
-            k += 1
+            let csym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
+            let storage = h2c_map_ty(ctx, cap.env_type_id)
+            let field = pb.emit_val(CBPIR_OP_FIELD, 0, storage, env_param_val, h2c_u32(k), csym, cl.span)
+            if cap.is_consumed {
+                // Only a once invocation takes ownership of the slot.
+                let sr = h2c_local_sym(mut ctx, pb, cap.local_id)?
+                pb = sr.1
+                stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sr.0, field, storage, cl.span))
+            } else {
+                let mut addr = field
+                if cap.by_move {
+                    if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE &&
+                       (cap.is_unique || h2c_has_drop_glue(ctx.hir, cap.type_id, 0)) {
+                        let flag = h2c_init_drop_flag(mut ctx, pb, cap.local_id, cl.span, stmt_insts)?
+                        pb = flag.1
+                    }
+                    let ptr = h2c_mut_arg_ptr_type(mut ctx, storage)?
+                    addr = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ptr, field, 1, 0, cl.span)
+                }
+                let _ = pb.capture_addr.insert(hir_i64(cap.local_id), addr)
+            }
         }
 
         let mut tail_inst = CBPIR_NONE

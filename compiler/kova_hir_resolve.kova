@@ -330,7 +330,7 @@ fn hir_skip_legacy_aspect_factory(arena: AstArena, decl: AstNode, refs: DomainMa
 }
 
 fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[SyntaxTokenStream], parent_arena: AstArena,
-                    mut hir: TypedHir, mut ctx: HirResolveContext,
+                    mut hir: TypedHir, ctx: HirResolveContext,
                     file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, self_type_id: TypeId, impl_id: DefId,
                     impl_is_no_suspend: bool, parent_tparams_node: u32, synth_trait_id: DefId) -> DefId {
     let fn_node = arena.node(fn_node_id)
@@ -805,6 +805,10 @@ fn hir_decode_imported_trait_meta(hir: TypedHir,
                                     let bit: u64 = 1 << builtin.bitcast[u64](pk)
                                     pm.is_mut = (mut_mask & bit) != 0
                                     pm.is_move = (move_mask & bit) != 0
+                                } else if 7 + (pk - 64) < parts.len() {
+                                    let mode = parts.index_get(7 + (pk - 64))
+                                    pm.is_mut = (mode & 1) != 0
+                                    pm.is_move = (mode & 2) != 0
                                 }
                                 let mut pms = hir.params
                                 pms.index_set(pidx, pm)
@@ -1614,13 +1618,13 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         } else if !str_eq(eim.pkg_name, "") {
             tr_id = ctx.trait_by_name.get(eim.pkg_name + "." + eim.trait_name) ?? HIR_NONE
         }
-        if tr_id == HIR_NONE {
+        if tr_id == HIR_NONE && short_tr != "MemManager" {
             tr_id = ctx.trait_by_name.get(eim.trait_name) ?? HIR_NONE
         }
-        if tr_id == HIR_NONE && !str_eq(short_tr, eim.trait_name) {
+        if tr_id == HIR_NONE && short_tr != "MemManager" && !str_eq(short_tr, eim.trait_name) {
             tr_id = ctx.trait_by_name.get(short_tr) ?? HIR_NONE
         }
-        if tr_id == HIR_NONE {
+        if tr_id == HIR_NONE && short_tr != "MemManager" {
             let mut ti: i64 = 0
             while ti < hir.traits.len() {
                 let candidate = hir.traits.index_get(ti)
@@ -1798,6 +1802,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
             hir.impls.push(HirImplDef {
                 def_id: impl_id,
                 trait_sym: hir.pool.intern_sym(eim.trait_name),
+                defining_pkg_sym: hir.pool.intern_sym_opt(eim.pkg_name),
                 trait_arg_type_id: first_targ,
                 trait_arg_start: ta_start,
                 trait_arg_len: hir_u32(imp_targs.len()),
@@ -1806,7 +1811,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 is_imported: true,
                 method_start: ms,
                 method_len: hir_u32(method_ids.len()),
-                span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 },
             })
         } else {
             let mut existing_impl = hir.impls.index_get(existing_impl_i)
@@ -1881,7 +1886,9 @@ pub fn hir_record_impl_type_param_bounds(arena: AstArena, stream_opt: Option[Syn
                         let raw_b = arena.str_at(bnode.data0)
                         let lookup = ctx.resolve_import_alias(arena.file_id, raw_b)
                         let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
-                        if tr_id == HIR_NONE {
+                        if tr_id == HIR_NONE && hir_last_dot_segment(lookup) == "MemManager" {
+                            hir.diags.error("E0223", bnode.span, "missing manager bound identity")
+                        } else if tr_id == HIR_NONE {
                             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
                         }
                         let b_args = DomainVec[u32].with_capacity(hir_i64(bnode.data2))
@@ -2050,6 +2057,9 @@ fn hir_decl_evolution(arena: AstArena, hir: TypedHir, decl: AstNode, name: Strin
 
 pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                               mut hir: TypedHir, mut ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
+    if imports.verified_std_mem {
+        let _ = hir.attributes.insert("#verified.std.mem", "true")
+    }
     hir.module.file_count = hir_u32(asts.len())
     let strict_evolution = unsafe { keel_env_get("KOVA_REQUIRE_TYPE_OPENNESS") } == "1"
 
@@ -2222,6 +2232,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let tr_name = ann.derived_traits.index_get(di_tr)
                     let impl_id = hir_u32(hir.impls.len())
                     hir.impls.push(HirImplDef {
+                        defining_pkg_sym: HIR_NONE,
                         def_id: impl_id,
                         trait_sym: hir.pool.intern_sym(tr_name),
                         trait_arg_type_id: HIR_NONE,
@@ -2292,6 +2303,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let tr_name = ann.derived_traits.index_get(di_etr)
                     let impl_id = hir_u32(hir.impls.len())
                     hir.impls.push(HirImplDef {
+                        defining_pkg_sym: HIR_NONE,
                         def_id: impl_id,
                         trait_sym: hir.pool.intern_sym(tr_name),
                         trait_arg_type_id: HIR_NONE,
@@ -2872,6 +2884,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let mut self_is_move = false
                         let mut mut_mask: u64 = 0
                         let mut move_mask: u64 = 0
+                        // Keep the original seven metadata fields for old readers.
+                        // Append one two-bit mode per declaration slot from 64 on.
+                        let mut extra_modes = ""
                         let mut pi: i64 = 0
                         while pi < mp_len_ast {
                             let pn = arena.node(arena.extra_at(hir_u32(mp_start_ast + pi)))
@@ -2887,6 +2902,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                                 let bit: u64 = 1 << builtin.bitcast[u64](pi)
                                 if is_mut { mut_mask = mut_mask | bit }
                                 if is_move { move_mask = move_mask | bit }
+                            } else {
+                                extra_modes = extra_modes + (if is_move {
+                                    if is_mut { "_3" } else { "_2" }
+                                } else if is_mut { "_1" } else { "_0" })
                             }
                             let pty = if is_self && pn.data1 == AST_NONE {
                                 HIR_TID_UNKNOWN
@@ -2926,7 +2945,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let meta_str = hir_fmt_u64_dec(mflags) + "_" + hir_fmt_u64_dec(mut_mask) + "_" +
                             hir_fmt_u64_dec(move_mask) + "_" + hir_fmt_u64_dec(tm_eff) + "_" +
                             hir_fmt_u64_dec(builtin.to[u64](ttp_l)) + "_" + hir_fmt_u64_dec(builtin.to[u64](own_tp_l)) + "_" +
-                            hir_fmt_u64_dec(tm_effects_of_mask)
+                            hir_fmt_u64_dec(tm_effects_of_mask) + extra_modes
                         let _ = hir.attributes.insert("$trm_meta$" + hir_fmt_i64(new_tm_idx), meta_str)
                         hir.trait_methods.push(HirTraitMethodDef {
                             trait_id: tr_def_id,
@@ -2963,7 +2982,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         let sim = hir.impls.index_get(seed_ii)
         if sim.trait_sym != HIR_NONE {
             let stname = hir.pool.sym_text(sim.trait_sym)
-            let stid = hir.impl_trait_ids.get(hir_i64(sim.def_id)) ?? hir_resolve_trait_id(ctx, stname)
+            let mut stid = hir.impl_trait_ids.get(hir_i64(sim.def_id)) ?? HIR_NONE
+            if stid == HIR_NONE && hir_last_dot_segment(stname) != "MemManager" {
+                stid = hir_resolve_trait_id(ctx, stname)
+            }
             if stid != HIR_NONE {
                 let _ = hir.impl_trait_ids.insert(hir_i64(sim.def_id), stid)
             }
@@ -3047,7 +3069,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 ann_count_check.destroy()
                 if fn_cfg_off { i += 1; continue }
                 if hir_skip_legacy_aspect_factory(arena, decl, aspect_factories, hir, ctx) { i += 1; continue }
-                let _fid = register_fn_decl(arena, stream_opt, mut hir, mut ctx, fi, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
+                let _fid = register_fn_decl(arena, stream_opt, mut hir, ctx, fi, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
             } else if decl.kind == AST_IMPL_DECL {
                 let hdr = hir_i64(decl.data0)
                 let ann_list = arena.extra_at(hir_u32(hdr))
@@ -3098,10 +3120,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let impl_id = hir_u32(hir.impls.len())
                 let impl_trait_lookup = if !str_eq(trait_name, "") { ctx.resolve_import_alias(arena.file_id, trait_name) } else { "" }
                 let mut impl_trait_id = if !str_eq(impl_trait_lookup, "") { ctx.trait_by_name.get(impl_trait_lookup) ?? HIR_NONE } else { HIR_NONE }
-                if impl_trait_id == HIR_NONE && !str_eq(impl_trait_lookup, "") {
+                let manager_name = hir_last_dot_segment(impl_trait_lookup) == "MemManager"
+                if !manager_name && impl_trait_id == HIR_NONE && !str_eq(impl_trait_lookup, "") {
                     impl_trait_id = ctx.trait_by_name.get(hir_last_dot_segment(impl_trait_lookup)) ?? HIR_NONE
                 }
-                if impl_trait_id == HIR_NONE && !str_eq(trait_name, "") {
+                if !manager_name && impl_trait_id == HIR_NONE && !str_eq(trait_name, "") {
                     impl_trait_id = hir_resolve_trait_id(ctx, trait_name)
                 }
                 let is_builtin_drop = str_eq(trait_name, "Drop") || str_eq(hir_last_dot_segment(impl_trait_lookup), "Drop")
@@ -3228,7 +3251,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                                 }
                             }
                         }
-                        let fid = register_fn_decl(arena, stream_opt, mut hir, mut ctx, fi, m_id, owner_tid, target_tid, impl_id, m_no_susp, tparams_node)
+                        let fid = register_fn_decl(arena, stream_opt, mut hir, ctx, fi, m_id, owner_tid, target_tid, impl_id, m_no_susp, tparams_node)
                         let mut mf_upd = hir.funcs.index_get(hir_i64(fid))
                         let mut mf_changed = false
                         if impl_eff_flags != 0 && (mf_upd.effect_flags & impl_eff_flags) != impl_eff_flags {
@@ -3252,6 +3275,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let ms = hir.push_extra_vec(method_ids)
                 let ta_start = if trait_args.len() > 0 { hir.push_extra_vec(trait_args) } else { hir_u32(0) }
                 hir.impls.push(HirImplDef {
+                    defining_pkg_sym: HIR_NONE,
                     def_id: impl_id,
                     trait_sym: hir.pool.intern_sym_opt(impl_trait_lookup),
                     trait_arg_type_id: trait_arg_tid,
@@ -3370,7 +3394,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     hir_rebind_imported_private_bounds(hir)
     let mut bound_index: i64 = 0
     while bound_index < hir.type_param_bounds.len() {
-        let mut bound = hir.type_param_bounds.index_get(bound_index)
+        let bound = hir.type_param_bounds.index_get(bound_index)
         let mut trait_index: i64 = 0
         while trait_index < hir.traits.len() {
             let tr = hir.traits.index_get(trait_index)
@@ -3379,16 +3403,26 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 hir_parse_csv_names(tr.parents, parents)
                 let mut parent_index: i64 = 0
                 while parent_index < parents.len() {
-                    bound.trait_id = hir_resolve_trait_id(ctx, parents.index_get(parent_index))
+                    // Builtin parents such as NoDrop have no trait ID. Keep
+                    // their own symbol instead of inheriting the child name.
+                    let name = parents.index_get(parent_index)
+                    let parent = HirTypeParamBound {
+                        owner_fn_id: bound.owner_fn_id, param_idx: bound.param_idx,
+                        trait_id: hir_resolve_trait_id(ctx, name), trait_sym: hir.pool.intern_sym(name),
+                        trait_arg_start: 0, trait_arg_len: 0,
+                    }
                     let mut existing: i64 = 0
                     while existing < hir.type_param_bounds.len() {
                         let candidate = hir.type_param_bounds.index_get(existing)
-                        if candidate.owner_fn_id == bound.owner_fn_id && candidate.param_idx == bound.param_idx && candidate.trait_id == bound.trait_id { break }
+                        if candidate.owner_fn_id == bound.owner_fn_id && candidate.param_idx == bound.param_idx &&
+                           candidate.trait_id == parent.trait_id &&
+                           (parent.trait_id != HIR_NONE || candidate.trait_sym == parent.trait_sym) { break }
                         existing += 1
                     }
-                    if existing == hir.type_param_bounds.len() { hir.type_param_bounds.push(bound) }
+                    if existing == hir.type_param_bounds.len() { hir.type_param_bounds.push(parent) }
                     parent_index += 1
                 }
+                parents.destroy()
                 break
             }
             trait_index += 1
@@ -3818,12 +3852,13 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             while j < hir_i64(f.param_len) {
                 let pm = hir.params.index_get(hir_i64(f.param_start) + j)
                 let pkey = hir.pool.canonical_type_key(pm.type_id)
-                let enc_key = if !f.is_extern && !pm.is_self && pm.is_mut && !pm.is_move {
-                    "$mut:" + pkey
-                } else if pm.is_move {
-                    "$move:" + pkey
-                } else { pkey }
-                exp.str_pool.push(enc_key)
+                // A static method may take its owner type as user argument 1.
+                let role = if f.is_method && j == 0 {
+                    if pm.is_self { "$self:" } else { "$static:" }
+                } else { "" }
+                let transfer = if pm.is_move { "$move:" } else { "" }
+                let writable = if !f.is_extern && pm.is_mut { "$mut:" } else { "" }
+                exp.str_pool.push(role + transfer + writable + pkey)
                 j += 1
             }
             for k in 0..hir_i64(f.type_param_len) {
