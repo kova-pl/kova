@@ -163,3 +163,24 @@ fn main() {
     assert(g() == f())
 }
 """)
+
+    def test_erased_owner_cannot_satisfy_copy(self):
+        prefix = HEADER + "fn copy[T: Copy](x: T) -> T { return x }\n"
+        for call in ("copy(f)", "copy[fn() -> i64](f)"):
+            self.check(prefix + """fn main() {
+    let t = Ticket { id: 7 }
+    let f: fn() -> i64 = move || t.read()
+    let g = """ + call + """
+    g()
+    f()
+}
+""", "E0210")
+        self.check(prefix + """fn main() {
+    let t = Ticket { id: 7 }
+    let f: fn() -> i64 = move || t.read()
+    let plain: fn() -> i64 = || 1
+    let g = copy(plain)
+    assert(f() == f())
+    g()
+}
+""")

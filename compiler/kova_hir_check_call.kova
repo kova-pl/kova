@@ -2124,6 +2124,18 @@ fn record_mut_loan(hir: TypedHir, st: FnCheckState, ae: ExprId, explicit_mut: bo
     mark_mut_argument(hir, ae, explicit_mut)
 }
 
+// Explicit (or previously inferred) type arguments can name a plain fn
+// even when the actual argument owns a non-duplicable environment.
+fn check_callable_copy_slot(hir: TypedHir, fid: DefId, raw: TypeId, expected: TypeId, ae: ExprId) {
+    if raw == HIR_NONE || expected == HIR_NONE || hir.pool.type_row(expected).kind != HIR_TY_FNPTR ||
+       (hir.pool.type_row(expected).sema_flags & HIR_TSEMA_COPY) == 0 { return }
+    let param = hir.pool.type_row(raw)
+    if param.kind == HIR_TY_PARAM && callable_has_linear_env(hir, ae) &&
+       hir_type_param_has_builtin_bound(hir, fid, param.first, "Copy") {
+        hir.diags.error("E0210", hir.exprs.index_get(hir_i64(ae)).span, "closure environment does not satisfy Copy")
+    }
+}
+
 fn bind_declared_slot(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
                       param_index: i64, explicit_mut: bool) -> bool {
     let pm = hir.params.index_get(param_index)
@@ -3944,6 +3956,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         let p_raw_before_unify = p_exp
         if mf.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
+            check_callable_copy_slot(hir, method_fid, p_raw, p_exp, ae)
             if has_assocs {
                 unify_assoc_input(hir, p_raw, aty, targs)
                 let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, false)
@@ -4156,6 +4169,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         let p_raw_before_unify = p_exp
         if f.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
+            check_callable_copy_slot(hir, fid, p_raw, p_exp, ae)
             if has_assocs {
                 unify_assoc_input(hir, p_raw, aty, inferred_targs)
                 let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, false)
