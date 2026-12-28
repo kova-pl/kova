@@ -21,6 +21,41 @@ import std.text.{starts_with}
 
 // ── QueryDb: In-Memory Red-Green Incremental Compiler Database ────────────────
 
+pub struct BoundaryDefinition {
+    pub file: String,
+    pub line: u32,
+    pub col: u16,
+}
+
+pub fn qdb_boundary_definition(db: QueryDb, hir: TypedHir, d: HirDiag) -> BoundaryDefinition {
+    if let Some(at) = d.definition {
+        let idx = builtin.to[i64](at.file_id)
+        if idx < db.files.len() && at.line != 0 {
+            return BoundaryDefinition { file: db.files.index_get(idx).path, line: at.line, col: at.col }
+        }
+    }
+    if d.construction_type != HIR_NONE {
+        let td = hir.types.index_get(hir_i64(d.construction_type))
+        // Both resident and disk-hydrated providers expose the same coordinates.
+        if d.reason == "missing_field" {
+            for provider in db.pkg_exports {
+                if !provider.has_exports || provider.exports.pkg_name != hir.pool.sym_text(td.pkg_sym) { continue }
+                for decl in provider.exports.types {
+                    if decl.name != hir.pool.sym_text(td.name_sym) || decl.origin_file != td.origin_file { continue }
+                    for k in 0..hir_i64(decl.field_len) {
+                        let field = provider.exports.fields.index_get(hir_i64(decl.field_start) + k)
+                        if field.is_pub && field.name == d.operation && field.origin_line != 0 {
+                            return BoundaryDefinition { file: td.origin_file, line: field.origin_line, col: field.origin_col }
+                        }
+                    }
+                }
+            }
+        }
+        return BoundaryDefinition { file: td.origin_file, line: td.origin_line, col: td.origin_col }
+    }
+    return BoundaryDefinition { file: "", line: 0, col: 0 }
+}
+
 fn qdb_vec_contains_u32(v: DomainVec[u32], needle: u32) -> bool {
     let mut i: i64 = 0
     while i < v.len() {
