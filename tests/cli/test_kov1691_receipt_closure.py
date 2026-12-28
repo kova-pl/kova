@@ -266,3 +266,34 @@ class TestConsumerMatrix(ClosureCase):
         p.baseline()
         p.write("api.kova", src.replace("copied", "renamed"))
         p.replay(True)
+
+    def test_filtered_cross_package_template_chain(self):
+        # Exported templates have upstream bodies available for actual Z3
+        # inlining. The contract file stays untouched during the leaf edit.
+        src = ("package api\nimport predicates.{valid}\n"
+               + CHECKED.replace("valid(x)", "valid[i64](x)")
+               + "@ensures(result)\nfn unrelated() -> bool { return true }\n")
+        dep = ("package predicates\n"
+               + PURE + "pub fn leaf[T](x: T) -> bool { return true }\n"
+               + PURE + "pub fn middle[T](x: T) -> bool { return leaf[T](x) }\n"
+               + PURE + "pub fn valid[T](x: T) -> bool { return middle[T](x) }\n")
+        p = self.project(src, **{"predicates.kova": dep})
+
+        def verify(flag, code=0):
+            return json.loads(p.run(p.compiler, "verify", "--solver", p.solver, "--json",
+                                    "--filter", "check*", flag, "proof.json", "api.kova", code=code))
+
+        self.assertEqual(verify("--emit-receipt")["verdict"], "PROVED")
+        self.assertTrue(verify("--check-receipt")["receipt_fresh"])
+        p.write("api.kova", src.replace("return true", "return false"))
+        self.assertTrue(verify("--check-receipt")["receipt_fresh"])
+        p.write("api.kova", src)
+        p.write("predicates.kova", dep.replace("return true", "return false"))
+        p.env["KOVA_CI_GOVERNANCE_ACKS"] = str(p.root / "review.json")
+        p.write("review.json", p.approval("api.kova"))
+        self.assertEqual(p.governance("E1905")[0]["scope"], "predicates.kova")
+        p.write("review.json", p.approval("predicates.kova"))
+        p.governance()
+        stale = verify("--check-receipt", 11)
+        self.assertEqual(stale["verdict"], "STALE")
+        self.assertTrue(any("dependency_digest" in reason for reason in stale["stale_reasons"]))
