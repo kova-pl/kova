@@ -1,0 +1,95 @@
+// A copied public descriptor becomes a field of a type-erased lazy adapter.
+import stage1.storage.vec.{DomainVec}
+import stage1.build_dag_json.{build_quote}
+import stage1.hir_facts.borrow_views.{
+    BV_ERR_CONTAINER_STORAGE_ESCAPE, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY, BV_ERR_STALE_GENERATION,
+    BV_PERM_SHARED, BV_SRC_PARAM_BORROWED, BV_VARIANT_DIRECT,
+    HirCrossPkgCallProof, HirViewDescriptor, bv_copy_view_descriptor, bv_verify_cross_pkg_derived_view,
+    HirSuspendMatrixCase, SV_KIND_PROTECTED_LEASE, SV_TRANS_ACTUAL_SUSPEND, verify_suspend_view_case,
+}
+import stage1.hir_facts.fact_contract.{
+    FACT_CALL_PERM_FN_SHARED, FACT_EXIT_DROP_NORMAL, FACT_INV_ON_CURSOR_ADVANCE,
+    FACT_INV_ON_OWNER_DROP, FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER, FACT_PRECOND_LIVE_INPUT,
+    FACT_RELEASE_OWNER_CALLER, FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD,
+    HirCaptureEnvFact, HirFunctionFacts, HirItemProjectionSummary, HirValueFacts, StableItemIdentity,
+}
+import stage1.hir_facts.fact_wire.{
+    bmeta_close_facts, bmeta_decode_fact_section, bmeta_encode_v5_function_facts,
+    bmeta_encode_v5_projection_summary, bmeta_encode_v5_section, bmeta_encode_v5_value_facts,
+    bmeta_fact_decl_key,
+}
+
+fn check_adapter(known: bool, source: Option[i64], stale_signature: bool, target: String,
+                 generation: i64, escape: bool, expected: i64) {
+    let record = "{\"name\":\"later\",\"params\":[\"RowView\"],\"ret\":\"dyn Read\"}"
+    let key = bmeta_fact_decl_key(record, "fn") catch { assert(false); "" }
+    let digest = key[key.len() - 64..key.len()]
+    let roles = DomainVec[i64].new()
+    defer roles.drop()
+    roles.push(FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER)
+    let fields = DomainVec[HirCaptureEnvFact].new()
+    defer fields.drop()
+    fields.push(HirCaptureEnvFact {
+        field_name: "env.row", field_known: true, source_param: source,
+        origin_kind: FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD,
+        call_perm: FACT_CALL_PERM_FN_SHARED, release_owner: FACT_RELEASE_OWNER_CALLER,
+        invalidation_mask: Some(FACT_INV_ON_CURSOR_ADVANCE),
+    })
+    let proj = HirItemProjectionSummary {
+        defining_package: "rows", defining_symbol: "Cursor.row",
+        return_origin_kind: FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD,
+        return_source_param: Some(0), return_public_path: "env.row.bytes",
+        return_invalidation_mask: Some(FACT_INV_ON_OWNER_DROP), captures_known: known,
+        precondition_mask: Some(FACT_PRECOND_LIVE_INPUT), handoff_mask: Some(0),
+        exit_drop_mask: Some(FACT_EXIT_DROP_NORMAL), unknown_flags: 0,
+    }
+    let vf = bmeta_encode_v5_value_facts(HirValueFacts {})
+    let rows = "[[\"fn\",\"later\"," + build_quote(digest) + ",[" + vf + "," + vf + "]," +
+        bmeta_encode_v5_function_facts(HirFunctionFacts {}) + "," +
+        bmeta_encode_v5_projection_summary(proj, roles, fields) + "]]"
+    let summary = "{\"package\":\"adapter\",\"bmeta_layers\":{\"abi\":\"l3_abi_v3\"},\"fns\":[" + record +
+        "],\"methods\":[],\"structs\":[],\"enums\":[],\"semantic_facts\":" +
+        bmeta_encode_v5_section("adapter", "arm64", rows) + "}"
+    let Some(move facts) = (bmeta_decode_fact_section(summary, "adapter", true) catch err {
+        assert_msg(false, err); return
+    }) else { assert(false); return }
+    let identity = StableItemIdentity {
+        package_path: "adapter", item_kind: "fn", canonical_name: "later",
+        signature_digest_hex: if stale_signature { "stale" } else { digest }, ir_schema_version: 5,
+    }
+    let original = HirViewDescriptor {
+        view_id: 1, source_id: 23, source_kind: BV_SRC_PARAM_BORROWED,
+        perm: BV_PERM_SHARED, range_lo: 0, range_hi: 8, generation: 4,
+        invalidation_mask: FACT_INV_ON_OWNER_DROP,
+    }
+    let (copy_result, copied) = bv_copy_view_descriptor(original, 2)
+    assert(copy_result.ok)
+    let (result, view) = bv_verify_cross_pkg_derived_view(facts, identity, target, "rows", "Cursor.row",
+        copied, 1, 5, BV_VARIANT_DIRECT, BV_VARIANT_DIRECT, true, false, false, generation,
+        HirCrossPkgCallProof { live_arg_mask: 1 }, escape, 3)
+    assert_eq(result.error_code, expected)
+    if expected == 0 {
+        assert(result.ok && view.source_id == 23 && view.generation == 4)
+        assert(view.range_lo == 1 && view.range_hi == 5)
+        assert((view.invalidation_mask & FACT_INV_ON_CURSOR_ADVANCE) != 0)
+    } else {
+        assert(!result.ok)
+    }
+    bmeta_close_facts(move facts)
+}
+
+fn main() {
+    check_adapter(true, Some(0), false, "arm64", 4, false, 0)
+    check_adapter(true, Some(0), false, "arm64", 5, false, BV_ERR_STALE_GENERATION)
+    check_adapter(true, Some(0), false, "arm64", 4, true, BV_ERR_CONTAINER_STORAGE_ESCAPE)
+    check_adapter(false, Some(0), false, "arm64", 4, true, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    check_adapter(true, None, false, "arm64", 4, true, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    check_adapter(true, Some(0), true, "arm64", 4, true, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    check_adapter(true, Some(0), false, "wasm32", 4, true, BV_ERR_LEGACY_OR_UNKNOWN_SUMMARY)
+    let lease = verify_suspend_view_case(HirSuspendMatrixCase {
+        holder_kind: SV_KIND_PROTECTED_LEASE, transition: SV_TRANS_ACTUAL_SUSPEND,
+        window_protected: true, lease_suspendable: true, lease_send: false,
+        keepalive_proven: true, non_invalidation_proven: true,
+    })
+    assert(lease.allowed && lease.suspendable_ok && !lease.migration_send_ok)
+}
