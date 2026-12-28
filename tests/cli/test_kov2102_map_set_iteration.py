@@ -31,8 +31,8 @@ class AssociativeIteration(unittest.TestCase):
             compiler.run("run", CLIENTS / "order.kova")
             compiler.run("run", CLIENTS / "owners.kova", "--sanitize=mem")
 
-    def reject(self, name, key, body, code, reason):
-        args = key if name.endswith("Set") else key + ", i64"
+    def reject(self, name, key, body, code, reason, value="i64"):
+        args = key if name.endswith("Set") else f"{key}, {value}"
         with self.subTest(collection=name, body=body), tempfile.TemporaryDirectory() as work:
             compiler = Compiler(BIN, Path(work))
             source = PRELUDE + f"fn bad(mut m: {name}[{args}]) {{\n{body}\n}}\n"
@@ -62,6 +62,18 @@ class AssociativeIteration(unittest.TestCase):
             for change in ("m.clear()", "let _ = m.value_at_mut(0)"):
                 self.reject(name, "i64", f"{borrow}\n{change}\nv[0] += 1",
                             "E0712", "borrow")
+
+    def test_tree_snapshots_require_copy(self):
+        for name in ("BTreeMap", "BTreeSet"):
+            for method in ("keys", "rev_keys", "first", "last"):
+                self.reject(name, "Owner", f"let _ = m.{method}()", "E0210", "Copy")
+            for method in ("range", "range_inclusive"):
+                self.reject(name, "Owner", "let slot = m.key_slot_at(0)\nif let Some(k) = slot[0] {\n"
+                            f"let _ = m.{method}(k, k) }}", "E0210", "Copy")
+        for method in ("entries", "rev_entries", "values"):
+            body = f"let _ = m.{method}()"
+            self.reject("BTreeMap", "Owner", body, "E0210", "Copy")
+            self.reject("BTreeMap", "i64", body, "E0210", "Copy", value="Owner")
 
     def test_no_implicit_snapshot(self):
         for name in PROJECTIONS:
