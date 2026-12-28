@@ -218,6 +218,14 @@ class Protocol(unittest.TestCase):
                     with self.subTest(mutation=original), self.assertRaises(AssertionError):
                         self.verify(lines[:i] + replacement + lines[i+1:])
 
+    def test_early_return(self):
+        self.assertEqual(self.run_trace("early"), [
+            "submit 1", "permit-acquire 1", "slot-debit 1", "lease-acquire 1",
+            "env-create 1", "reserve 1", "reserved 1", "admit 1", "permit-release 1",
+            "start 1", "in-flight 1", "access 1", "exit 1", "env-destroy 1",
+            "lease-release 1", "slot-release 1", "returned",
+        ])
+
     def test_limit_notifications(self):
         lines = self.run_trace("limit")
         self.verify(lines, limit=True)
