@@ -1,0 +1,110 @@
+"""Live compiler checks for text descriptor loans and cross-package projections."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+IMPORT = "import std.text.{TextView, TextSliceError}\n"
+
+
+class TextViewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="kov2049-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "mod.kova").write_text('Mod { name: "text_views", paths: ["src"] }\n')
+        (self.root / "src" / "parts").mkdir(parents=True)
+        (self.root / "src" / "parts" / "parts.kova").write_text(
+            "package parts\n" + IMPORT + """
+pub fn prefix(v: TextView, end: i64) -> Result[TextView, TextSliceError] {
+    return v.slice(0..end)
+}
+""")
+
+    def compile_case(self, source, error=None, run=False):
+        path = self.root / "src" / "main.kova"
+        path.write_text("package main\n" + IMPORT + source, encoding="utf-8")
+        args = ["run", "--opt=0"] if run else ["check"]
+        proc = subprocess.run(
+            [os.environ["KOVA_BIN"], *args, str(path)], cwd=self.root,
+            env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                     KOVA_NO_CACHE="1"), text=True, capture_output=True, timeout=120)
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1 if error else 0, output)
+        if error:
+            self.assertIn(error, output)
+
+    def test_escape_and_invalidation(self):
+        for text in ("abc", "abcdefghijklmnopqrstuvwxyz0123456789"):
+            with self.subTest(temporary=text):
+                self.compile_case(f"""
+fn bad() -> Result[TextView, TextSliceError] {{ return "{text}".slice(0..3) }}
+fn main() {{}}
+""", "E0712")
+            for expr in ("v", "v.bytes()"):
+                with self.subTest(text=text, expr=expr):
+                    self.compile_case(f"""
+fn main() {{
+    let mut s = "{text}"
+    let result = s.slice(0..3)
+    if let Ok(v) = result {{
+        let copy = {expr}
+        s = "replacement"
+        assert_eq(copy.len(), 3)
+    }}
+}}
+""", "E0712")
+
+    def test_direct_and_nested_loans(self):
+        for projection in ("s.slice(1..4)", "parent.slice(1..4)"):
+            with self.subTest(projection=projection):
+                self.compile_case(f"""
+fn main() {{
+    let mut s = "abcdef"
+    if let Ok(parent) = s.slice(0..5) {{
+        if let Ok(v) = {projection} {{
+            s = "changed"
+            assert_eq(v.len(), 3)
+        }}
+    }}
+}}
+""", "E0712")
+
+    def test_cross_package(self):
+        source = """
+import parts.{prefix}
+fn main() {
+    let mut s = "abcdef"
+    if let Ok(parent) = s.slice(1..5) {
+        match prefix(parent, 3) {
+            Ok(v) => {
+                let snapshot = v.to_owned()
+                s = "changed"
+                assert_eq(snapshot, "bcd")
+            },
+            Err(_) => { s = "released" },
+        }
+    }
+}
+"""
+        self.compile_case(source, run=True)
+        self.compile_case(source.replace("v.to_owned()", "v").replace(
+            'assert_eq(snapshot, "bcd")', "assert_eq(snapshot.len(), 3)"), "E0712")
+
+    def test_invalid_calls(self):
+        for expr, error in (
+            ("s.slice(0..=1)", "E0101"), ("s.slice(..1)", "E0101"),
+            ("s.slice(0..)", "E0101"), ("s.slice(true..1)", "E0202"),
+            ("s.slice(0..false)", "E0202"), ("s.slice(0..1, 2)", "E0101"),
+            ("TextView { data: s.bytes() }", "E0212"),
+        ):
+            with self.subTest(expr=expr):
+                self.compile_case('fn main() { let s = "abc"\n let _ = ' + expr + ' }', error)
+        self.compile_case('fn main() { let s = "abc"\n let mut b = s.bytes()\n b[0] = 0 }', "E0203")
+
+
+if __name__ == "__main__":
+    unittest.main()
