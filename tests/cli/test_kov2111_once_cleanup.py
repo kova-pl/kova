@@ -320,3 +320,22 @@ fn main() {
         for body in ("if d.id == 15 { return }; d.settle()", "println(d.id)"):
             self.reject(DEBT + "    let job: once fn() = move || { " + body +
                         " }\n    job()\n}\n", "E0709", "resource `d`")
+
+    def test_linear_aggregate_storage(self):
+        header = """
+@unique
+struct Wrapper { job: once fn() }
+fn ignore(move w: Wrapper) {}
+"""
+        for storage in (
+            "let w = Wrapper { job: move cb }",
+            "let w = Wrapper { job: move cb }; ignore(move w)",
+            "let w = (move cb, 1)",
+            "let w = [move cb]",
+            "let w = [move cb; 1]",
+            "let w = Some(move cb)",
+            "let mut w = Wrapper { job: move || {} }; w.job = move cb",
+        ):
+            with self.subTest(storage=storage):
+                self.reject(header + DEBT + "    let cb: once fn() = move || { d.settle() }\n    " +
+                            storage + "\n}\n", "E0709", "capture `d`")
