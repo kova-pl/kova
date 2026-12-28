@@ -67,6 +67,35 @@ class SequenceIteration(unittest.TestCase):
             self.reject(f"fn bad{generic}(v: []{ty}, mut out: Vec[{ty}]) {{ for item in v {{ out.push(item) }} }}",
                         "E0713", "borrowed")
 
+    def test_noncopy_descriptors(self):
+        self.reject("""fn bad(v: [][]mut i64) {
+    let mut it = iter[[]mut i64](v)
+    let Some(x) = it.next() else { return }
+    let y = x[0]
+    y[0] = 9
+}""", "E0713", "indexed container", 4)
+        for value in ("v.index_get(0)", "v.iter_get(0)"):
+            self.reject(f"""fn bad(v: Vec[[]mut i64]) {{
+    let mut out = Vec[[]mut i64].new()
+    out.push({value})
+}}""", "E0713", "indexed container", 3)
+        self.reject("""fn bad(v: [][]mut i64) {
+    let mut out = Vec[[]mut i64].new()
+    for item in v { out.push(item) }
+}""", "E0713", "borrowed binding", 3)
+
+    def test_element_reborrows(self):
+        with tempfile.TemporaryDirectory() as work:
+            compiler = Compiler(BIN, Path(work))
+            path = compiler.source("valid.kova", PRELUDE + """fn read(v: []i64) -> i64 { return v[0] }
+fn good(v: [][]mut i64, r: []Resource) -> i64 {
+    let mut sum = r[0].id + read(v[0])
+    for item in v { sum += read(item) }
+    return sum
+}
+""")
+            compiler.run("check", path)
+
     def test_loans(self):
         # A second pull on the same receiver lacks the proof supplied by
         # split_at_mut in the two-cursor positive client.
