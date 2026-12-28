@@ -31,6 +31,34 @@ def command(argv, root):
     return r.stdout.strip() if r.returncode == 0 else 'unavailable'
 
 
+def compare_numeric_modes(rows):
+    """Compare actual LLVM mode outcomes from one numeric source and input."""
+    chosen = {r.get('backend'): r for r in rows if r.get('consumer') == 'numeric'
+              and r.get('backend') in ('llvm', 'llvm-rel')}
+    if set(chosen) != {'llvm', 'llvm-rel'}:
+        return None
+    a, b = chosen['llvm'], chosen['llvm-rel']
+    ae, be = a.get('evidence', {}), b.get('evidence', {})
+    if (ae.get('source_sha256') != be.get('source_sha256') or not ae.get('source_sha256')
+            or ae.get('inputs') != be.get('inputs') or a.get('width') != b.get('width')):
+        return {'status': 'invalid_evidence', 'reason': 'source or input identity mismatch'}
+    ao, bo = a.get('observed', {}), b.get('observed', {})
+    if (ae.get('target_probe', {}).get('status') != 'executed'
+            or be.get('target_probe', {}).get('status') != 'executed'
+            or ao.get('kind') not in ('value', 'trap') or bo.get('kind') not in ('value', 'trap')):
+        return {'status': 'gap', 'reason': 'mode unavailable or no observed outcome'}
+    def outcome(value):
+        if value['kind'] == 'value':
+            return {'kind': 'value', 'value': value.get('value'), 'ty': value.get('ty')}
+        return {'kind': 'trap', 'trap_kind': value.get('trap_kind')}
+    left, right = outcome(ao), outcome(bo)
+    if (left['kind'] == 'trap' and not left['trap_kind']) or (right['kind'] == 'trap' and not right['trap_kind']):
+        return {'status': 'gap', 'reason': 'trap kind was not observed'}
+    return {'status': 'same_observed_outcome' if left == right else 'different_observed_outcome',
+            'consumers': ['llvm', 'llvm-rel'], 'outcomes': [left, right],
+            'scope': 'numeric fixture, same input; path equivalence not established'}
+
+
 def classify(case, rows):
     if not rows:
         return {'case_id': case['id'], 'classification': 'BACKEND_GAP', 'reason': 'no observations'}
@@ -62,7 +90,14 @@ def collect(root, kova, z3, cases, args):
     numeric = get('numeric', lambda: adapters.collect_numeric(root, kova, env, cases, None))
     if numeric:
         rows.extend(numeric[0])
-    differences = [classify(case, [r for r in rows if r['case_id'] == case['id']]) for case in cases]
+    differences = []
+    for case in cases:
+        evidence = [r for r in rows if r['case_id'] == case['id']]
+        result = classify(case, evidence)
+        pair = compare_numeric_modes(evidence)
+        if pair is not None:
+            result['numeric_mode_comparison'] = pair
+        differences.append(result)
     gaps = failures[:]
     for r in rows:
         if (r.get('status') in ('unknown', 'unsupported', 'skipped_env', 'error', 'timeout', 'compile_error', 'nonzero_or_trap')

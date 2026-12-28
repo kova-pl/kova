@@ -89,6 +89,22 @@ class TestDifferenceClassification(unittest.TestCase):
         self.assertEqual(classification(a, observation(status='trap', first_failure={'kind': 'div_zero'})), 'IMPLEMENTATION_ERROR')
         self.assertEqual(classification(a, observation(value_bits='1'), confirmed=False), 'UNRESOLVED')
 
+    def test_actual_numeric_mode_comparison(self):
+        evidence = {'source_sha256': 'a' * 64, 'inputs': {'a': '1'},
+                    'target_probe': {'status': 'executed'}}
+        def row(backend, value):
+            return {'consumer': 'numeric', 'backend': backend, 'width': 'i64',
+                    'evidence': copy.deepcopy(evidence),
+                    'observed': {'kind': 'value', 'value': value, 'ty': 'i64'}}
+        self.assertEqual(run_diff.compare_numeric_modes([row('llvm', '0'), row('llvm-rel', '0')])['status'], 'same_observed_outcome')
+        self.assertEqual(run_diff.compare_numeric_modes([row('llvm', '0'), row('llvm-rel', '1')])['status'], 'different_observed_outcome')
+        fallback = row('llvm-rel', '0')
+        fallback['evidence']['target_probe']['status'] = 'unavailable'
+        self.assertEqual(run_diff.compare_numeric_modes([row('llvm', '0'), fallback])['status'], 'gap')
+        wrong = row('llvm-rel', '0')
+        wrong['evidence']['inputs']['a'] = '2'
+        self.assertEqual(run_diff.compare_numeric_modes([row('llvm', '0'), wrong])['status'], 'invalid_evidence')
+
     def test_draft_isolated_from_runtime(self):
         case = {'id': 'i64.min_rem_neg_one'}
         proof = {'consumer': 'g1', 'goals': [{'status': 'failed', 'counterexample': [
