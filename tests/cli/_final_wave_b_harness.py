@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -111,6 +112,47 @@ def parse_json_stdout(proc: subprocess.CompletedProcess[str]) -> dict:
             f"invalid JSON (exit {proc.returncode}): {exc}\n"
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         ) from exc
+
+
+def symbol_contracts(data: dict) -> dict[str, dict]:
+    rows = data.get("symbols", [])
+    out: dict[str, dict] = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("contract"), dict):
+            out[str(row.get("symbol"))] = row["contract"]
+    return out
+
+
+def isolated_env(cache_dir: Path, **extra: str) -> dict[str, str]:
+    env = clean_env(no_cache=True)
+    env["KOVA_CACHE_DIR"] = str(cache_dir)
+    env["KOVA_GLOBAL_CACHE_DIR"] = str(cache_dir)
+    env["KOVA_CACHE_GC_INTERVAL_SECONDS"] = "disabled"
+    env.update(extra)
+    return env
+
+
+def executable_output(work: Path) -> Path:
+    return work / ("main.exe" if os.name == "nt" else "main")
+
+
+def build_file(work: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return run_kova(work, "build", *args, env=env)
+
+
+def run_executable(work: Path, exe: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(exe or executable_output(work))],
+        cwd=work,
+        env=env or clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+
+def remove_tree(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
 
 
 class FinalWaveBTestCase:
