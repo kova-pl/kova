@@ -225,7 +225,20 @@ fn main() {
         target = re.search(r'store ptr @"([^"]+)\.cabi_thunk", ptr %"discard\$', result.stdout)
         self.assertIsNotNone(target)
         body = result.stdout.split('void @"' + target[1] + '"(', 1)[1].split("\n}", 1)[0]
-        self.assertRegex(body, r"(?s)@keel_vthread_spawn_permit_storage.*call void %.*@kova_fn_std_mem____free_state")
+        self.assertIn("@keel_vthread_spawn_permit_storage", body)
+        # LLVM can print the join before the guarded indirect call. Follow
+        # its outgoing edges to verify that the permit is still live there.
+        blocks = dict(re.findall(r"(?ms)^([\w.]+):(.*?)(?=^[\w.]+:|\Z)", body))
+        calls = [block for block in blocks.values() if re.search(r"call void %", block)]
+        self.assertEqual(len(calls), 1)
+        path = calls[0].split("call void %", 1)[1]
+        for _ in range(len(blocks)):
+            if "@kova_fn_std_mem____free_state" in path:
+                break
+            jump = re.search(r"br label %([\w.]+)", path)
+            self.assertIsNotNone(jump, path)
+            path = blocks[jump[1]]
+        self.assertIn("@kova_fn_std_mem____free_state", path)
 
     def test_spawn_rejection(self):
         for flags in BACKENDS:
