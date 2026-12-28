@@ -440,6 +440,21 @@ fn append_capture_path(hir: TypedHir, p: HirCapturePlace, steps: DomainVec[HirPl
     return LoanedPlace { root_id: p.local_id, step_start: start, step_len: steps.len() - start }
 }
 
+// Moving a descriptor only moves the handle. Its environment field still
+// depends on the backing generation, including shared by-value parameters.
+fn collect_capture_sources(hir: TypedHir, bs: BorrowState, cap: HirCapture, owners: DomainVec[LocalId]) {
+    if hir_i64(cap.local_id) >= hir.locals.len() { return }
+    if capture_contains_borrow(hir, cap) {
+        let sources = DomainVec[LocalId].with_capacity(2)
+        defer sources.destroy()
+        collect_local_direct_owners(hir, bs, cap.local_id, sources)
+        if sources.len() == 0 { push_unique_local_b(owners, cap.local_id) }
+        for i in 0..sources.len() { push_unique_local_b(owners, sources.index_get(i)) }
+    } else if hir.pool.is_callable(cap.type_id) {
+        collect_local_direct_owners(hir, bs, cap.local_id, owners)
+    }
+}
+
 fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: ExprId, issued: i64) {
     if hir.closures.len() == 0 || expr == HIR_NONE { return }
     let ids = DomainVec[u32].with_capacity(2)
@@ -447,6 +462,9 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
     collect_closure_ids_for_expr_b(hir, bs, expr, ids, 0)
     // A holder of a closure that itself captures a callable keeps that
     // callable's loans alive, even when the outer environment is owned.
+    if ids.len() == 0 { return }
+    let sources = DomainVec[LocalId].with_capacity(2)
+    defer sources.destroy()
     let mut cursor: i64 = 0
     while cursor < ids.len() {
         let cid = ids.index_get(cursor)
@@ -456,6 +474,10 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
         collect_callback_links(bs.captured_callbacks, cid, ids)
         for j in 0..hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + j)
+            // Follow concrete environment edges even after erasure into dyn.
+            if capture_contains_borrow(hir, cap) {
+                collect_capture_sources(hir, bs, cap, sources)
+            }
             if !cap.by_move && type_may_hold_callable(hir, cap.type_id) {
                 collect_callback_links(bs.own_states.callbacks, cap.local_id, ids)
             }
@@ -467,6 +489,7 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
             }
         }
     }
+    bs_record_loans_for_holder_list(hir, bs, holder, sources, issued, false)
 }
 
 fn record_place_access(hir: TypedHir, bs: BorrowState, eid: ExprId, event: i64, writes: bool) -> bool {
@@ -657,10 +680,10 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
            loan.issued < 0 || loan.issued >= n { continue }
         if loan.holder >= hir.locals.len() || loan.owner >= hir.locals.len() { continue }
         let hloc = hir.locals.index_get(loan.holder)
-        if !hir_type_contains_borrowed_slice(hir, hloc.type_id, 0) &&
-           !hir.pool.is_callable(hloc.type_id) { continue }
+        let callable = hir_type_can_hide_callback(hir, hloc.type_id)
+        if !callable && !hir_type_contains_borrowed_slice(hir, hloc.type_id, 0) { continue }
         let oloc = hir.locals.index_get(loan.owner)
-        let is_short_local_or_mut = !oloc.is_param || oloc.is_mut ||
+        let is_short_local_or_mut = callable || !oloc.is_param || oloc.is_mut ||
             hir_type_contains_mut_slice(hir, hloc.type_id) ||
             hir_type_contains_mut_slice(hir, oloc.type_id)
         if !is_short_local_or_mut { continue }
@@ -713,6 +736,13 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
             let sb = bs.suspend_blocks.index_get(si)
             if sb >= 0 && sb < n && sb != loan.issued &&
                active.index_get(sb) == k && live.index_get(sb) == k {
+                if callable {
+                    hir.diags.error("E0912", bs.suspend_spans.index_get(si),
+                        "short-lived borrow or Arena view is live across a suspension point: view from `" +
+                        hir.pool.sym_text(oloc.name_sym) + "` captured by `" + hir.pool.sym_text(hloc.name_sym) +
+                        "` before suspension and used afterwards")
+                    return
+                }
                 hir.diags.error("E0912", bs.suspend_spans.index_get(si),
                     "short-lived borrow or Arena view is live across a suspension point")
                 return
@@ -798,6 +828,17 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
         // A completed analysis has no conflict. Omitted negative defaults
         // can read as zero across packages, which is the synthetic entry.
         if !lt_res.complete && lt_res.conflict > 0 {
+            let owner = bs.cfg_events.index_get(lt_res.conflict).binding
+            let holder = bs.cfg_events.index_get(lt_res.witness).binding
+            if owner >= 0 && owner < hir.locals.len() && holder >= 0 && holder < hir.locals.len() {
+                let loc = hir.locals.index_get(holder)
+                if hir_type_can_hide_callback(hir, loc.type_id) {
+                    hir.diags.error("E0712", span, "cannot move or modify an owner while its slice is borrowed: view from `" +
+                        hir.pool.sym_text(hir.locals.index_get(owner).name_sym) + "` captured by `" +
+                        hir.pool.sym_text(loc.name_sym) + "` and used after invalidation")
+                    return
+                }
+            }
             conflict = true
         }
     }
@@ -2190,14 +2231,7 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
         let mut cap_i: i64 = 0
         while cap_i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + cap_i < hir.captures.len() {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cap_i)
-            if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() &&
-               (hir_type_contains_borrowed_slice(hir, cap.type_id, 0) || hir.pool.is_callable(cap.type_id)) {
-                let prev_len = out.owners.len()
-                collect_local_direct_owners(hir, bs, cap.local_id, out.owners)
-                if out.owners.len() == prev_len && hir_type_contains_mut_slice(hir, cap.type_id) {
-                    push_unique_local_b(out.owners, cap.local_id)
-                }
-            }
+            collect_capture_sources(hir, bs, cap, out.owners)
             cap_i += 1
         }
         return
@@ -2490,14 +2524,7 @@ fn collect_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
         let mut cap_i: i64 = 0
         while cap_i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + cap_i < hir.captures.len() {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cap_i)
-            if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() &&
-               (hir_type_contains_borrowed_slice(hir, cap.type_id, 0) || hir.pool.is_callable(cap.type_id)) {
-                let prev_len = out.owners.len()
-                collect_local_direct_owners(hir, bs, cap.local_id, out.owners)
-                if out.owners.len() == prev_len && hir_type_contains_mut_slice(hir, cap.type_id) {
-                    push_unique_local_b(out.owners, cap.local_id)
-                }
-            }
+            collect_capture_sources(hir, bs, cap, out.owners)
             cap_i += 1
         }
         return
@@ -2606,6 +2633,7 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
 }
 
 fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan) -> void {
+    if check_closure_escape(hir, bs, val_e, span, "return") { return }
     let owners = DomainVec[LocalId].with_capacity(4)
     defer owners.destroy()
     collect_expr_loan_owners(hir, bs, val_e, false, true, owners, 0)
@@ -2625,7 +2653,6 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
         }
         i += 1
     }
-    check_closure_escape(hir, bs, val_e, span, "return")
 }
 
 // Both owned slots and borrowed outer bindings can outlive this invocation.
@@ -2651,7 +2678,7 @@ fn capture_contains_borrow(hir: TypedHir, cap: HirCapture) -> bool {
     return cap.place_len == 0
 }
 
-fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String) {
+fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String) -> bool {
     let cids = DomainVec[u32].with_capacity(4)
     defer cids.destroy()
     collect_closure_ids_for_expr_b(hir, bs, val_e, cids, 0)
@@ -2666,20 +2693,21 @@ fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: Ast
                 let cap = hir.captures.index_get(hir_i64(ci.capture_start) + k)
                 if capture_contains_borrow(hir, cap) {
                     hir.diags.error("E0712", span, "cannot " + action +
-                        " closure that captures a borrowed slice or reference from `" + hir.pool.sym_text(cap.name_sym) + "`")
-                    return
+                        " closure that captures a borrowed slice or reference from `" + hir.pool.sym_text(cap.name_sym) + "` for use beyond its source lifetime")
+                    return true
                 }
                 if !cap.by_move {
                     let qualifier = if cap.is_unique { "non-Copy " } else { "" }
                     hir.diags.error("E0713", span, "cannot " + action + " closure that borrows " + qualifier +
                         "`" + hir.pool.sym_text(cap.name_sym) + "`; capture it explicitly with `move` or keep it within the enclosing scope")
-                    return
+                    return true
                 }
                 k += 1
             }
         }
         ci_idx += 1
     }
+    return false
 }
 
 fn local_borrows_from(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, target_owner: LocalId) -> bool {
@@ -2793,11 +2821,20 @@ fn bs_record_loans_for_holder_list(hir: TypedHir, bs: BorrowState, holder_lid: L
         let anc = queue.index_get(head)
         head += 1
         if anc != holder_lid && bs.slot(anc) >= 0 {
-            bs.cfg_loans.push(HirLoan {
-                owner: hir_i64(anc),
-                holder: hir_i64(holder_lid),
-                issued: def_blk,
-            })
+            // Structural and erased paths can describe the same definition.
+            let mut pos = bs.cfg_loans.len()
+            let mut recorded = false
+            while pos > 0 {
+                pos -= 1
+                let prev = bs.cfg_loans.index_get(pos)
+                if prev.issued != def_blk { break }
+                if prev.holder == hir_i64(holder_lid) && prev.owner == hir_i64(anc) { recorded = true; break }
+            }
+            if !recorded {
+                bs.cfg_loans.push(HirLoan {
+                    owner: hir_i64(anc), holder: hir_i64(holder_lid), issued: def_blk,
+                })
+            }
             if is_mut_loan {
                 bs.cfg_mut_loans.push(HirLoan {
                     owner: hir_i64(anc),
@@ -3930,9 +3967,17 @@ fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i
                            arg: ExprId, name: String) {
     if arg == HIR_NONE || hir.closures.len() == 0 { return }
     let arg_ty = hir.exprs.index_get(hir_i64(arg)).type_id
-    if !hir_type_contains_callable(hir, false, arg_ty, 0) { return }
+    if !hir_type_can_hide_callback(hir, arg_ty) { return }
+    if call_is_task_spawn(hir, call, name) {
+        check_closure_escape(hir, bs, arg, call.span, "spawn task with")
+        return
+    }
     if callback_is_scoped(hir, call, idx) { return }
-    let mut retains = hir_type_contains_callable(hir, false, call.type_id, 0)
+    let mut retains = hir_type_can_hide_callback(hir, call.type_id)
+    if idx > 0 && call.kind == HIR_EXPR_METHOD_CALL && call_receiver_is_mut_self(hir, call) &&
+       method_may_retain_view_arg(hir, call, name, idx) {
+        retains = true
+    }
     if call.kind == HIR_EXPR_INDIRECT_CALL {
         if hir_i64(call.data0) < hir.exprs.len() {
             let ty = hir.exprs.index_get(hir_i64(call.data0)).type_id
@@ -6517,35 +6562,6 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             i += 1
         }
         check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
-        // Reject spawning tasks with closures capturing borrowed views (KOV-2008 / KOV-2011).
-        if call_is_task_spawn(hir, e, callee_name) {
-            let spawn_cids = DomainVec[u32].with_capacity(2)
-            defer spawn_cids.destroy()
-            let mut sci: i64 = 0
-            while sci < a_len {
-                collect_closure_ids_for_expr_b(hir, bs, hir.extra_u32.index_get(a_start + sci), spawn_cids, 0)
-                sci += 1
-            }
-            let mut ci_k: i64 = 0
-            while ci_k < spawn_cids.len() {
-                let cid = spawn_cids.index_get(ci_k)
-                if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
-                    let ci = hir.closures.index_get(hir_i64(cid))
-                    let mut cap_i: i64 = 0
-                    while cap_i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + cap_i < hir.captures.len() {
-                        let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cap_i)
-                        if hir_type_contains_borrowed_slice(hir, cap.type_id, 0) {
-                            hir.diags.error("E0712", e.span,
-                                "cannot spawn task with closure capturing borrowed view `" +
-                                hir.pool.sym_text(cap.name_sym) + "`")
-                            break
-                        }
-                        cap_i += 1
-                    }
-                }
-                ci_k += 1
-            }
-        }
         // Container mutation / callback writeback loan propagation (`out.push(view)` etc.).
         if e.kind == HIR_EXPR_METHOD_CALL && a_len >= 2 && (mut_self || builtin_mut_recv) &&
            !str_eq(callee_name, "read") && !str_eq(callee_name, "write") &&
@@ -6936,10 +6952,10 @@ fn collect_closure_ids_for_expr_b(hir: TypedHir, bs: BorrowState, expr_id: ExprI
         collect_closure_ids_for_expr_b(hir, bs, e.data0, out, depth + 1)
         return
     } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
-        if hir_type_contains_callable(hir, false, e.type_id, 0) {
+        if hir_type_can_hide_callback(hir, e.type_id) {
             for i in 0..hir_i64(e.data2) {
                 let arg = hir.extra_u32.index_get(hir_i64(e.data1) + i)
-                if arg == HIR_NONE || !hir_type_contains_callable(hir, false, hir.exprs.index_get(hir_i64(arg)).type_id, 0) { continue }
+                if arg == HIR_NONE || !type_may_hold_callable(hir, hir.exprs.index_get(hir_i64(arg)).type_id) { continue }
                 if !callback_is_scoped(hir, e, i) {
                     collect_closure_ids_for_expr_b(hir, bs, arg, out, depth + 1)
                 }
