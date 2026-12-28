@@ -47,6 +47,31 @@ class PositionalCalls(unittest.TestCase):
                                 d["line"] == len(source.rstrip().splitlines()) + 1 and d["col"] > 0
                                 for d in errors), output)
 
+    def run_program(self, source):
+        with tempfile.TemporaryDirectory(prefix="kov2091-") as tmp:
+            main = Path(tmp) / "main.kova"
+            main.write_text("package main\n" + source, encoding="utf-8")
+            proc = subprocess.run(
+                [str(KOVA), "run", str(main)], cwd=tmp, capture_output=True, text=True, timeout=180,
+                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                         KOVA_NO_CACHE="1"))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_large_copy_snapshot(self):
+        self.run_program("""
+struct Wide { a: i64, b: i64, c: i64 }
+fn update(mut x: Wide, snapshot: Wide) -> i64 {
+    x.a = 99
+    return snapshot.a
+}
+fn main() -> i64 {
+    let mut x = Wide { a: 1, b: 2, c: 3 }
+    assert(update(mut x, x) == 1)
+    assert(x.a == 99)
+    return 0
+}
+""")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API
