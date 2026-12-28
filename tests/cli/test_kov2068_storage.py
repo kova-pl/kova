@@ -66,6 +66,8 @@ impl Storage for MaybeMgr {
     "imported_specialization": """import gptr.{expose}
 fn raw(x: []MaybeUninit[i64]) -> void { let _ = expose[MaybeUninit[i64]](x) }""",
     "derived": DERIVE,
+    "derived_for": DERIVE.replace("x.assume_init()", "for i in 0..2 { return x.assume_init() }\n0"),
+    "derived_while": DERIVE.replace("x.assume_init()", "while true { if true { return x.assume_init() } }\n0"),
     "reexport": """import relay.{Cursor}
 fn raw(mut c: Cursor) -> void { unsafe { c.advance(1) } }""",
     "ptr": IO + "fn raw(mut w: WriteBuf) -> void { unsafe { let _ = w.unfilled_ptr() } }",
