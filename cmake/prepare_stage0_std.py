@@ -371,17 +371,18 @@ def apply_seed_manifest_default(destination):
 def apply_seed_key_adapters(destination):
     keys = destination / "std/collections/key.kova"
     source = keys.read_text(encoding="utf-8")
-    # The pinned seed cannot validate bounded marker impls against their
-    # supertraits. The compiler itself uses neither of these adapters.
-    # Stage-1 checks the real implementations in the installed std.
-    for name, trait in (("StableKey", "Ord"), ("PairKey", "PartialOrd"), ("PairKey", "Ord")):
-        pattern = rf"(?ms)^impl\[[^\n]+\] {trait} for {name}\[.*?^\}}\n"
-        source, count = re.subn(pattern, "", source)
+    # The seed cannot validate conditional supertraits. Omit the unused
+    # marker and ordering impls only in staging, keeping PartialEq bounded.
+    for name in ("StableKey", "OrderedStableKey", "PairKey"):
+        for trait in ("PartialOrd", "Ord"):
+            pattern = rf"(?ms)^impl\[[^\n]+\] {trait} for {name}\[.*?^\}}\n"
+            source, count = re.subn(pattern, "", source)
+            if count != 1:
+                raise ValueError(f"expected one {trait} implementation for {name}")
+        marker = rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n"
+        source, count = re.subn(marker, "", source)
         if count != 1:
-            raise ValueError(f"expected one {trait} implementation for {name}")
-    source, count = re.subn(r"(?m)^impl\[[^\n]+\] Eq for PairKey\[[^\n]+\] \{\}\n", "", source)
-    if count != 1:
-        raise ValueError("expected one conditional Eq implementation for PairKey")
+            raise ValueError(f"expected one conditional Eq implementation for {name}")
     with keys.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(source)
 

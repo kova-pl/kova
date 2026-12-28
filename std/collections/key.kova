@@ -2,7 +2,6 @@
 
 package std.collections
 
-import std.meta
 import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
 import std.hash.{BuildHasher, Hash, Hasher, hash_with}
 import std.contracts.collections.{
@@ -116,7 +115,7 @@ pub struct StableKey[T] {
     item: T,
 }
 
-impl[T] StableKey[T] {
+impl[T: StableHashKey] StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -144,38 +143,19 @@ impl[T: Copy] StableKey[T] {
     pub fn value(self) -> T { return self.item }
 }
 
-// Dual-contract keys share a single equality witness. Require the appropriate
-// effect-checked trait even when an unrelated method has the same spelling.
-@pure
-@no_alloc
-@no_suspend
-fn stable_hash_equal[T: StableHashKey](a: T, b: T) -> bool {
-    return a.stable_equal(b)
-}
-
-@pure
-@no_alloc
-@no_suspend
-fn stable_order_equal[T: StableOrdKey](a: T, b: T) -> bool {
-    return a.stable_cmp(b).is_eq()
-}
-
-impl[T] PartialEq for StableKey[T] {
+// Dual-contract keys use the same equality for hashing and ordering.
+impl[T: StableHashKey] PartialEq for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
     fn eq(self, other: StableKey[T]) -> bool {
-        comptime if meta.has_method[T]("stable_equal") {
-            return stable_hash_equal[T](self.item, other.item)
-        } else {
-            return stable_order_equal[T](self.item, other.item)
-        }
+        return self.item.stable_equal(other.item)
     }
 }
 
-impl[T] Eq for StableKey[T] {}
+impl[T: StableHashKey] Eq for StableKey[T] {}
 
-impl[T: StableOrdKey] PartialOrd for StableKey[T] {
+impl[T: StableHashKey + StableOrdKey] PartialOrd for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -184,7 +164,7 @@ impl[T: StableOrdKey] PartialOrd for StableKey[T] {
     }
 }
 
-impl[T: StableOrdKey] Ord for StableKey[T] {
+impl[T: StableHashKey + StableOrdKey] Ord for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -196,6 +176,61 @@ impl[T: StableOrdKey] Ord for StableKey[T] {
 impl[T: StableHashKey] Hash for StableKey[T] {
     fn hash_into[H: Hasher](self, mut state: H) -> void {
         state.write_u64(builtin.bitcast[u64](self.item.stable_hash()))
+    }
+}
+
+/// Ordered-only keys derive equality from their effect-checked total order.
+pub struct OrderedStableKey[T] {
+    item: T,
+}
+
+impl[T: StableOrdKey] OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(move item: T, dependencies: KeyDependencies) -> Result[OrderedStableKey[T], CollectionErrorKind] {
+        if !spec_key_dependencies_stable(dependencies) {
+            return Err(CollectionErrorKind.UnsupportedCapability)
+        }
+        return Ok(OrderedStableKey[T] { item: move item })
+    }
+
+    pub fn into_value(move self) -> T { return move self.item }
+}
+
+impl[T: Copy] OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn value(self) -> T { return self.item }
+}
+
+impl[T: StableOrdKey] PartialEq for OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn eq(self, other: OrderedStableKey[T]) -> bool {
+        return self.item.stable_cmp(other.item).is_eq()
+    }
+}
+
+impl[T: StableOrdKey] Eq for OrderedStableKey[T] {}
+
+impl[T: StableOrdKey] PartialOrd for OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn partial_cmp(self, other: OrderedStableKey[T]) -> Option[Ordering] {
+        return Some(self.item.stable_cmp(other.item))
+    }
+}
+
+impl[T: StableOrdKey] Ord for OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cmp(self, other: OrderedStableKey[T]) -> Ordering {
+        return self.item.stable_cmp(other.item)
     }
 }
 

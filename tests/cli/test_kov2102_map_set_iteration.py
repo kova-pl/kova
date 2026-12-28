@@ -75,6 +75,25 @@ class AssociativeIteration(unittest.TestCase):
             self.reject("BTreeMap", "Owner", body, "E0210", "Copy")
             self.reject("BTreeMap", "i64", body, "E0210", "Copy", value="Owner")
 
+    def test_stable_key_requires_equality_evidence(self):
+        # Matching method names alone must not satisfy a generic bound.
+        for trait in ("Eq", "PartialEq"):
+            with self.subTest(trait=trait), tempfile.TemporaryDirectory() as work:
+                compiler = Compiler(BIN, Path(work))
+                source = """package main
+import std.cmp.{Eq, PartialEq}
+import std.collections.{StableKey}
+struct Unsupported { id: i64 }
+impl Unsupported {
+    fn stable_equal(self, other: Unsupported) -> bool { return self.id == other.id }
+}
+fn require[T: BOUND](x: T) -> void {}
+fn bad(x: StableKey[Unsupported]) -> void { require[StableKey[Unsupported]](x) }
+""".replace("BOUND", trait)
+                errors = compiler.diagnostics(compiler.source("unsupported.kova", source))
+                self.assertTrue(any(d["code"] == "E0210" and "StableKey" in d["message"]
+                                    and f"std.cmp.{trait}" in d["message"] for d in errors), errors)
+
     def test_no_implicit_snapshot(self):
         for name in PROJECTIONS:
             self.reject(name, "Owner", "let _ = m.iter_get(0)", "E0210", "Copy")

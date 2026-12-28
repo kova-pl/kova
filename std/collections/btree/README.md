@@ -25,7 +25,9 @@ pub trait Ord: Eq + PartialOrd {
 `std.cmp` provides implementations for `i8`, `i16`, `i32`, `i64`, `i128`,
 `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `bool`, `char`, and
 `String`. `std.collections` provides `Ord` for `ByteKey`, `PairKey[A, B]`, and
-effect-checked `StableKey[T]` (via `StableOrdKey.stable_cmp`).
+`OrderedStableKey[T]` for `T: StableOrdKey`. Its equality follows `stable_cmp`.
+Use `StableKey[T]` for keys implementing both `StableHashKey` and `StableOrdKey`.
+For these keys, `stable_equal` must agree with `stable_cmp`.
 
 Types that implement only `PartialOrd` (such as `f32` and `f64`, where `NaN`
 breaks totality and reflexivity) are rejected at compile time.
