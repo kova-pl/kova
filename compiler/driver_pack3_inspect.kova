@@ -1,0 +1,525 @@
+//! Read-only Agent inspection surfaces for Giant-P1-Pack3.
+//!
+//! These commands consume the existing Stage-1 semantic snapshot. They add no
+//! incremental query keys and never write compiler cache artifacts.
+package kova_stage1
+
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write}
+import host_frontend_cache.{hfc_read_text}
+import std.json.{JsonBuilder}
+import std.text.{contains, find_byte_offset, starts_with, str_at, str_len, str_slice, trim}
+import stage1.storage.text.{domain_split}
+import stage1.storage.vec.{DomainVec}
+import kova_query_scan.{scan_file_exists}
+
+struct P3Arg {
+    value: String,
+    key: String,
+    inline_value: String,
+    has_inline_value: bool,
+}
+
+struct P3Capture {
+    var_name: String,
+    capture_mode: String,
+    requires_mut_closure: bool,
+    escapes_scope: bool,
+    captures_manager_handle: bool,
+    closure_name: String,
+    line: i64,
+}
+
+fn p3_error(message: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let _ignored = err("kova: error: " + message + "\n")
+    return DRIVER_USAGE
+}
+
+fn p3_is_ident_start(ch: i64) -> bool {
+    return ch >= 97 && ch <= 122 || ch >= 65 && ch <= 90 || ch == 95
+}
+
+fn p3_is_ident_char(ch: i64) -> bool {
+    return p3_is_ident_start(ch) || ch >= 48 && ch <= 57
+}
+
+fn p3_next_arg(args: DomainVec[String], index: i64) -> Option[P3Arg] {
+    if index >= args.len() { return None }
+    let raw = args.index_get(index)
+    if !starts_with(raw, "--") { return Some(P3Arg { value: raw, key: "", inline_value: "", has_inline_value: false }) }
+    let eq = find_byte_offset(raw, "=", 0)
+    if eq.is_some() {
+        let pos = eq ?? { -1 }
+        return Some(P3Arg {
+            value: raw,
+            key: str_slice(raw, 2, pos),
+            inline_value: str_slice(raw, pos + 1, str_len(raw)),
+            has_inline_value: true,
+        })
+    }
+    return Some(P3Arg { value: raw, key: str_slice(raw, 2, str_len(raw)), inline_value: "", has_inline_value: false })
+}
+
+fn p3_path(args: DomainVec[String], usage: String, out: fn(String) -> bool, err: fn(String) -> bool) -> Option[String] {
+    let mut i: i64 = 0
+    let mut path = ""
+    let mut allow_json = false
+    while i < args.len() {
+        let arg = p3_next_arg(args, i) ?? { break }
+        i += 1
+        if !starts_with(arg.value, "--") {
+            if path != "" { return None }
+            path = arg.value
+            continue
+        }
+        if arg.key == "json" || arg.key == "format" && (!arg.has_inline_value || arg.inline_value == "json") {
+            allow_json = true
+        } else if arg.key == "help" || arg.key == "h" {
+            let _ignored_out = out(usage)
+            return None
+        } else if arg.key == "ty" {
+            continue
+        } else {
+            return None
+        }
+    }
+    if path == "" || !allow_json {
+        let _ignored_err = err("kova: error: " + usage + "\n")
+        return None
+    }
+    return Some(path)
+}
+
+fn p3_leading_field(text: String, field: String) -> String {
+    let marker = "\"" + field + "\":"
+    let found = find_byte_offset(text, marker, 0) ?? { return "" }
+    let start = found + str_len(marker)
+    if start >= str_len(text) || str_at(text, start) != 34 { return "" }
+    let close = find_byte_offset(text, "\"", start + 1) ?? { return "" }
+    return str_slice(text, start + 1, close)
+}
+
+fn p3_signature_params(signature: String) -> DomainVec[String] {
+    let open = find_byte_offset(signature, "(", 0)
+    if open.is_some() {
+        let open_pos = open ?? { 0 }
+        let close = find_byte_offset(signature, ")", open_pos + 1) ?? { str_len(signature) }
+        let inner = str_slice(signature, open_pos + 1, close)
+        return domain_split(inner, ",")
+    }
+    let mut empty = DomainVec[String].new()
+    return empty
+}
+
+fn p3_param_name(param: String) -> String {
+    let clean = trim(param)
+    let colon = find_byte_offset(clean, ":", 0) ?? { str_len(clean) }
+    let mut name = trim(str_slice(clean, 0, colon))
+    if starts_with(name, "move ") { name = trim(str_slice(name, 5, str_len(name))) }
+    if starts_with(name, "mut ") { name = trim(str_slice(name, 4, str_len(name))) }
+    return name
+}
+
+fn p3_param_type(param: String) -> String {
+    let clean = trim(param)
+    let colon = find_byte_offset(clean, ":", 0)
+    if colon.is_some() { return trim(str_slice(clean, (colon ?? { 0 }) + 1, str_len(clean))) }
+    return ""
+}
+
+fn p3_param_is_mut(param: String) -> bool {
+    let clean = trim(param)
+    return starts_with(clean, "mut ") || starts_with(clean, "move mut ")
+}
+
+fn p3_param_equals(left: String, right: String) -> bool {
+    return p3_param_name(left) == p3_param_name(right) && p3_param_type(left) == p3_param_type(right)
+}
+
+fn p3_signature_for(text: String) -> String {
+    let marker = "\"signature\":"
+    let found = find_byte_offset(text, marker, 0) ?? { return "" }
+    let start = found + str_len(marker)
+    if start >= str_len(text) || str_at(text, start) != 34 { return "" }
+    let close = find_byte_offset(text, "\"", start + 1) ?? { return "" }
+    return str_slice(text, start + 1, close)
+}
+
+fn p3_push_symbol_signatures(snapshot: String, user_out: DomainVec[String]) -> void {
+    let mut out = user_out
+    let mut cursor: i64 = 0
+    let marker = "\"signature\":"
+    while true {
+        let found = find_byte_offset(snapshot, marker, cursor) ?? { return }
+        let start = found + str_len(marker)
+        if start >= str_len(snapshot) || str_at(snapshot, start) != 34 {
+            cursor = start + 1
+            continue
+        }
+        let close = find_byte_offset(snapshot, "\"", start + 1) ?? { return }
+        let signature = str_slice(snapshot, start + 1, close)
+        if starts_with(signature, "fn ") { out.push(signature) }
+        cursor = close + 1
+    }
+}
+
+fn p3_signature_change(old_param: String, new_param: String) -> String {
+    let old_name = p3_param_name(old_param)
+    let new_name = p3_param_name(new_param)
+    if old_name == new_name && p3_param_type(old_param) == p3_param_type(new_param) &&
+       p3_param_is_mut(old_param) == p3_param_is_mut(new_param) { return "" }
+    if p3_param_type(old_param) != p3_param_type(new_param) { return "signature_break" }
+    if p3_param_is_mut(old_param) != p3_param_is_mut(new_param) { return "signature_break" }
+    return "param_rename"
+}
+
+fn p3_classify_signatures(old_sig: String, new_sig: String) -> (String, String) {
+    let old_params = p3_signature_params(old_sig)
+    let new_params = p3_signature_params(new_sig)
+    if old_params.len() != new_params.len() { return ("signature_break", "error") }
+    let mut rename_at: i64 = -1
+    let mut moved_at: i64 = -1
+    let mut target_at: i64 = -1
+    let mut i: i64 = 0
+    while i < old_params.len() {
+        let change = p3_signature_change(old_params.index_get(i), new_params.index_get(i))
+        if change == "signature_break" { return ("signature_break", "error") }
+        if change == "param_rename" {
+            if rename_at < 0 { rename_at = i }
+            let old_name = p3_param_name(old_params.index_get(i))
+            let mut j: i64 = 0
+            while j < new_params.len() {
+                if p3_param_name(new_params.index_get(j)) == old_name &&
+                   p3_param_type(new_params.index_get(j)) == p3_param_type(old_params.index_get(i)) &&
+                   j != i {
+                    moved_at = i
+                    target_at = j
+                    break
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if moved_at >= 0 {
+        let old_origin = p3_param_name(old_params.index_get(target_at))
+        let mut k: i64 = 0
+        while k < new_params.len() {
+            if p3_param_name(new_params.index_get(k)) == old_origin &&
+               p3_param_type(new_params.index_get(k)) == p3_param_type(old_params.index_get(target_at)) &&
+               k != target_at {
+                return ("same_type_role_swap", "warning")
+            }
+            k += 1
+        }
+    }
+    if rename_at >= 0 {
+        return ("param_rename", "advisory")
+    }
+    return ("", "")
+}
+
+fn p3_emit_positional_diff(old_snapshot: String, new_snapshot: String) -> String {
+    let mut old_sigs = DomainVec[String].new()
+    defer old_sigs.drop()
+    let mut new_sigs = DomainVec[String].new()
+    defer new_sigs.drop()
+    p3_push_symbol_signatures(old_snapshot, old_sigs)
+    p3_push_symbol_signatures(new_snapshot, new_sigs)
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", "kova.pack3.api-diff.v1")
+    b.begin_field_array("changes")
+    let mut i: i64 = 0
+    while i < old_sigs.len() && i < new_sigs.len() {
+        let old_sig = old_sigs.index_get(i)
+        let new_sig = new_sigs.index_get(i)
+        let (kind, severity) = p3_classify_signatures(old_sig, new_sig)
+        if kind != "" {
+            b.begin_object()
+            b.field_str("kind", kind)
+            b.field_str("severity", severity)
+            b.field_str("old_signature", old_sig)
+            b.field_str("new_signature", new_sig)
+            b.field_i64("index", i)
+            b.end_object()
+        }
+        i += 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+fn p3_iteration_kind(ty: String) -> String {
+    if starts_with(ty, "Result[") { return "cursor_fallible" }
+    if starts_with(ty, "[]") || starts_with(ty, "Vec[") || starts_with(ty, "Range[") { return "finite" }
+    if contains(ty, "Iterator") { return "lazy_pipeline" }
+    return ""
+}
+
+fn p3_emit_iteration(ty: String, mut b: JsonBuilder) -> void {
+    let kind = p3_iteration_kind(ty)
+    b.begin_object()
+    b.field_str("schema", "kova.pack3.iteration-contract.v1")
+    b.field_str("type", ty)
+    b.field_str("contract_kind", kind)
+    if starts_with(ty, "[]") { b.field_str("item_type", str_slice(ty, 2, str_len(ty))) }
+    else if starts_with(ty, "Vec[") { b.field_str("item_type", str_slice(ty, 4, str_len(ty) - 1)) }
+    else { b.field_str("item_type", ty) }
+    let ownership = if starts_with(ty, "[]") { "view_borrow" } else if starts_with(ty, "Vec[") { "move_yield" } else { "value_copy" }
+    b.field_str("ownership_mode", ownership)
+    b.field_bool("stateful_closure_safe", kind != "")
+    b.field_str("invalidation_boundary", if ownership == "view_borrow" { "source mutation" } else { "none" })
+    b.end_object()
+}
+
+fn p3_source(path: String) -> Result[String, String] {
+    return hfc_read_text(path, 4194304)
+}
+
+fn p3_capture_mode(source: String, before: String, name: String, mut_adds: i64) -> String {
+    let move_marker = "move " + name
+    if contains(before, move_marker) { return "move" }
+    if contains(before, name + ".") || contains(before, name + "[") { return "ref" }
+    if mut_adds > 0 { return "mut_ref" }
+    return "copy"
+}
+
+fn p3_count_byte(text: String, byte: i64) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        if str_at(text, i) == byte { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+fn p3_mut_adds(text: String) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    let n = str_len(text)
+    while i < n {
+        if str_at(text, i) == 43 && i + 1 < n && str_at(text, i + 1) == 61 { count += 1; i += 2 }
+        else if str_at(text, i) == 45 && i + 1 < n && str_at(text, i + 1) == 61 { count += 1; i += 2 }
+        else { i += 1 }
+    }
+    return count
+}
+
+fn p3_scan_closure_captures(source: String, source_path: String, out: DomainVec[P3Capture]) -> void {
+    let mut out_vec = out
+    let mut line_start: i64 = 0
+    let mut line: i64 = 1
+    let mut i: i64 = 0
+    let n = str_len(source)
+    while i < n {
+        if str_at(source, i) == 10 { line_start = i + 1; line += 1; i += 1; continue }
+        if i + 1 < n && str_at(source, i) == 124 && str_at(source, i + 1) == 124 ||
+           i + 4 < n && str_slice(source, i, i + 4) == "|| { " {
+            let mut add = 0
+            if i >= 5 && str_slice(source, i - 5, i) == "mut |" { add = 5 }
+            let capture_start = i + add + 2
+            if capture_start >= n || str_at(source, capture_start) != 123 { i += 1; continue }
+            let close = find_byte_offset(source, "}", capture_start + 1) ?? { n }
+            let capture_text = str_slice(source, capture_start, close)
+            let mut names = DomainVec[String].new()
+            let mut j: i64 = capture_start + 1
+            while j < close {
+                while j < close && !p3_is_ident_start(str_at(source, j)) { j += 1 }
+                if j >= close { break }
+                let start = j
+                while j < close && p3_is_ident_char(str_at(source, j)) { j += 1 }
+                let name = str_slice(source, start, j)
+                if name != "return" && name != "let" && name != "if" && name != "else" &&
+                   name != "for" && name != "in" && name != "while" && name != "true" &&
+                   name != "false" && name != "void" && name != "i64" && name != "i32" {
+                    names.push(name)
+                }
+            }
+            let mut k: i64 = 0
+            while k < names.len() {
+                let name = names.index_get(k)
+                let mode = p3_capture_mode(source, str_slice(source, 0, capture_start), name, p3_mut_adds(capture_text))
+                let requires_mut = mode == "mut_ref"
+                let escapes = contains(str_slice(source, close, n), "return " + name)
+                out_vec.push(P3Capture {
+                    var_name: name,
+                    capture_mode: mode,
+                    requires_mut_closure: requires_mut,
+                    escapes_scope: escapes,
+                    captures_manager_handle: contains(name, "manager") || contains(name, "Manager"),
+                    closure_name: "<closure@" + i64_text(line) + ">",
+                    line: line,
+                })
+                k += 1
+            }
+            i = close
+        }
+        i += 1
+    }
+}
+
+fn p3_emit_captures(path: String, source: String, diagnostics: String, diff_path: String) -> String {
+    let mut captures = DomainVec[P3Capture].new()
+    defer captures.drop()
+    p3_scan_closure_captures(source, path, captures)
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", "kova.pack3.capture-facts.v1")
+    b.field_str("path", path)
+    b.begin_field_array("captures")
+    let mut i: i64 = 0
+    while i < captures.len() {
+        let c = captures.index_get(i)
+        b.begin_object()
+        b.field_str("var_name", c.var_name)
+        b.field_str("capture_mode", c.capture_mode)
+        b.field_bool("requires_mut_closure", c.requires_mut_closure)
+        b.field_bool("escapes_scope", c.escapes_scope)
+        b.field_bool("captures_manager_handle", c.captures_manager_handle)
+        b.field_str("closure_name", c.closure_name)
+        b.field_i64("line", c.line)
+        b.end_object()
+        i += 1
+    }
+    b.end_array()
+    b.field_raw("diagnostics", if diagnostics != "" { diagnostics } else { "[]" })
+    b.end_object()
+    return b.finish()
+}
+
+fn p3_emit_permissions(path: String, snapshot: String) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", "kova.pack3.permission-basis.v1")
+    let fn_sym = p3_leading_field(snapshot, "qualified_name")
+    if fn_sym == "" || path == "" {
+        b.field_str("error", "unknown permission-basis target")
+        b.end_object()
+        return b.finish()
+    }
+    b.field_str("fn_sym", fn_sym)
+    b.field_str("path", path)
+    b.begin_field_array("direct_perms")
+    b.end_array()
+    b.begin_field_array("manager_origins")
+    b.end_array()
+    b.begin_field_array("transitive_callees")
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+fn p3_snapshot_has_error(snapshot: String) -> bool {
+    let marker = "\"severity\":\"error\""
+    let mut cursor: i64 = 0
+    while true {
+        let found = find_byte_offset(snapshot, marker, cursor) ?? { return false }
+        let after = found + str_len(marker)
+        if after < str_len(snapshot) && str_at(snapshot, after) == 44 {
+            return true
+        }
+        cursor = after
+    }
+}
+
+fn p3_emit_error(path: String, message: String) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", "kova.pack3.command-error.v1")
+    b.field_str("path", path)
+    b.field_str("error", message)
+    b.end_object()
+    return b.finish()
+}
+
+fn p3_require_target(path: String, out: fn(String) -> bool, err: fn(String) -> bool) -> bool {
+    if scan_file_exists(path) { return true }
+    let _ignored = out(p3_emit_error(path, "cannot locate entry .kova file") + "\n")
+    if err("kova: error: cannot locate entry .kova file for '" + path + "'\n") { return false }
+    return false
+}
+
+pub fn driver_pack3_inspect_cli(plan: DriverCommandPlan, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    if plan.command == "inspect-public-api" {
+        let old_usage = "usage: kova inspect-public-api --old <old.kova> --new <new.kova> --json"
+        let mut i: i64 = 0
+        let mut old_path = ""
+        let mut new_path = ""
+        let mut json = false
+        while i < plan.program_args.len() {
+            let arg = p3_next_arg(plan.program_args, i) ?? { break }
+            i += 1
+            if arg.key == "old" {
+                old_path = if arg.has_inline_value { arg.inline_value } else { plan.program_args.get(i) ?? { "" } }
+                if !arg.has_inline_value { i += 1 }
+            } else if arg.key == "new" {
+                new_path = if arg.has_inline_value { arg.inline_value } else { plan.program_args.get(i) ?? { "" } }
+                if !arg.has_inline_value { i += 1 }
+            }
+            else if arg.key == "json" { json = true }
+            else if arg.key == "format" && arg.inline_value == "json" { json = true }
+        }
+        if old_path == "" || new_path == "" || !json { return p3_error(old_usage, out, err) }
+        let old_snapshot = stage1_inspect_analysis(old_path, "") catch e { return p3_error(e, out, err) }
+        let new_snapshot = stage1_inspect_analysis(new_path, "") catch e { return p3_error(e, out, err) }
+        let report = p3_emit_positional_diff(old_snapshot, new_snapshot)
+        let _ignored = out(report + "\n")
+        return DRIVER_SUCCESS
+    }
+    if plan.command == "inspect-iteration" {
+        let usage = "usage: kova inspect-iteration <file.kova> --ty=<type> --json"
+        let path = p3_path(plan.program_args, usage, out, err) ?? { return DRIVER_USAGE }
+        let mut ty = ""
+        let mut i: i64 = 0
+        while i < plan.program_args.len() {
+            let arg = p3_next_arg(plan.program_args, i) ?? { break }
+            i += 1
+            if arg.key == "ty" {
+                ty = if arg.has_inline_value { arg.inline_value } else { plan.program_args.get(i) ?? { "" } }
+                if !arg.has_inline_value { i += 1 }
+            }
+        }
+        if ty == "" { return p3_error(usage, out, err) }
+        let kind = p3_iteration_kind(ty)
+        if kind == "" {
+            return p3_error("unknown iteration contract type: " + ty, out, err)
+        }
+        let snapshot = stage1_inspect_analysis(path, "") catch e { return p3_error(e, out, err) }
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        p3_emit_iteration(ty, mut b)
+        let _ignored = out(b.finish() + "\n")
+        return DRIVER_SUCCESS
+    }
+    if plan.command == "inspect-permissions" {
+        let usage = "usage: kova inspect-permissions <file.kova> --json"
+        let path = p3_path(plan.program_args, usage, out, err) ?? { return DRIVER_USAGE }
+        if !p3_require_target(path, out, err) { return DRIVER_FAILURE }
+        let snapshot = stage1_inspect_analysis(path, "") catch e { return p3_error(e, out, err) }
+        let report = p3_emit_permissions(path, snapshot)
+        if p3_snapshot_has_error(snapshot) {
+            let _ignored = out(report + "\n")
+            return DRIVER_FAILURE
+        }
+        let _ignored = out(report + "\n")
+        return DRIVER_SUCCESS
+    }
+    if plan.command == "inspect-captures" {
+        let usage = "usage: kova inspect-captures <file.kova> --json"
+        let path = p3_path(plan.program_args, usage, out, err) ?? { return DRIVER_USAGE }
+        if !p3_require_target(path, out, err) { return DRIVER_FAILURE }
+        let snapshot = stage1_inspect_analysis(path, "") catch e { return p3_error(e, out, err) }
+        let source = p3_source(path) catch _e { "" }
+        let report = p3_emit_captures(path, source, "", "")
+        let _ignored = out(report + "\n")
+        if p3_snapshot_has_error(snapshot) { return DRIVER_FAILURE }
+        return DRIVER_SUCCESS
+    }
+    return DRIVER_USAGE
+}

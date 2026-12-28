@@ -765,6 +765,23 @@ fn qv3_find_decl_ann_list_in_arena(arena: AstArena, target_span: AstSpan) -> u32
     return AST_NONE
 }
 
+fn qv3_has_open_annotation(arena: AstArena, ann_list: u32) -> bool {
+    if ann_list == AST_NONE { return false }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return false }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION && str_eq(qv3_last_segment(arena.str_at(ann.data0)), "open") {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 // Returns `(found, ast_index_in_db, ann_list)` without allocating any dummy AstArena.
 fn qv3_find_pkg_ann_list(db: QueryDb, pkg_id: u32, span: AstSpan) -> (bool, i64, u32) {
     if !hir_is_synthetic_span(span) {
@@ -3313,6 +3330,7 @@ pub struct Qv3SurfaceItem {
     pub layer: String,
     pub source_digest: String,
     pub item_json: String,
+    pub openness: String = "sealed",
 }
 
 fn qv3_build_const_match(
@@ -3490,6 +3508,17 @@ pub fn driver_query_v3_extract_pkg_surface(
         let is_unique = ((eff_td.sema_flags | pool_sema) & HIR_TSEMA_UNIQUE) != 0 || str_eq(own_kind, "unique")
         let destr = qv3_find_destructor(hir, td.type_id)
         let digest = qv3_span_digest(db, td.span, fallback_digest)
+        let mut openness = "sealed"
+        if td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM {
+            let fidx = qdb_i64(builtin.to[u32](td.span.file_id))
+            if fidx >= 0 && fidx < db.asts.len() {
+                let ae = db.asts.index_get(fidx)
+                if ae.has_arena {
+                    let ann_list = qv3_find_decl_ann_list_in_arena(ae.arena, td.span)
+                    if qv3_has_open_annotation(ae.arena, ann_list) { openness = "open" }
+                }
+            }
+        }
         out.push(Qv3SurfaceItem {
             symbol: m.symbol,
             canonical_symbol: canonical_sym,
@@ -3512,6 +3541,7 @@ pub fn driver_query_v3_extract_pkg_surface(
             layer: m.layer,
             source_digest: digest,
             item_json: m.item_json,
+            openness: openness,
         })
     }
 

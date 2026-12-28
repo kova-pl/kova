@@ -937,6 +937,21 @@ set_tests_properties(kova_p1_66_joint_acceptance PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_ACCEPTANCE_DELTA=${CMAKE_CURRENT_BINARY_DIR}/p1_66_delta.json"
     TIMEOUT 300)
 
+foreach(_pack2_suite IN ITEMS
+    default_uninit
+    numeric_signoff
+    openness_patterns
+    text_signoff
+    traits_collections)
+    add_test(NAME kova_pack2_${_pack2_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v
+            tests/cli/test_pack2_${_pack2_suite}.py)
+    set_tests_properties(kova_pack2_${_pack2_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+        TIMEOUT 300)
+endforeach()
+
 add_test(NAME kova_shared_evidence_interop_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_shared_evidence_interop.py)
 set_tests_properties(kova_shared_evidence_interop_tests PROPERTIES
@@ -975,3 +990,13 @@ set_tests_properties(kova_kov1978_nested_invariant_coverage PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
+
+# Giant-P1-Pack3: five cohesive CLI suites covering KOV-2094..KOV-2150.
+foreach(_pack3_suite IN ITEMS positional iteration closures manager mvs)
+    add_test(NAME kova_p1_pack3_${_pack3_suite}_test
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_pack3_${_pack3_suite}.py)
+    set_tests_properties(kova_p1_pack3_${_pack3_suite}_test PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_FRONTEND_CACHE=1"
+        TIMEOUT 20)
+endforeach()
