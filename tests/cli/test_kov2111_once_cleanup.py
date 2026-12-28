@@ -196,6 +196,18 @@ fn hold(id: i64, extract: bool) {
 fn main() { hold(24, false); hold(25, true) }
 """, flags, (), (24, 25))
 
+    def test_lifted_parameter(self):
+        for flags in BACKENDS:
+            with self.subTest(flags=flags):
+                self.trace(PROBE + """
+fn main() {
+    let dispatch = |move cb: once fn()| { return }
+    let p = Probe { id: 26 }
+    let job: once fn() = move || { entered(p.id); p.drop() }
+    dispatch(move job)
+}
+""", flags, (), (26,))
+
     def test_ownership(self):
         for flags in BACKENDS:
             with self.subTest(flags=flags):
