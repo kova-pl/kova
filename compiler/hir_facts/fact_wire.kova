@@ -172,13 +172,25 @@ fn ownership_semantic(items: DomainVec[HirTypeOwnershipSummary], owner: String) 
 
 pub fn bmeta_encode_ownership_summary(items: DomainVec[HirTypeOwnershipSummary],
                                       owner: String, target: String) -> String {
-    let owned = ownership_types_json(items)
+    // Canonicalize a private copy so encoding cannot reorder caller facts.
+    let mut sorted = DomainVec[HirTypeOwnershipSummary].with_capacity(items.len())
+    defer sorted.destroy()
+    for row in items {
+        let mut j = sorted.len()
+        sorted.push(row)
+        while j > 0 && build_less(row.symbol, sorted.index_get(j - 1).symbol) {
+            sorted.index_set(j, sorted.index_get(j - 1))
+            j -= 1
+        }
+        sorted.index_set(j, row)
+    }
+    let owned = ownership_types_json(sorted)
     let digest = ownership_fingerprint(owner, target, owned)
     return "{" +
         "\"version\":" + build_i64_text(FACT_OWNERSHIP_WIRE_VERSION) + "," +
         "\"owner\":" + build_quote(owner) + "," +
         "\"target\":" + build_quote(target) + "," +
-        "\"semantic_fingerprint\":" + build_quote(ownership_semantic(items, owner)) + "," +
+        "\"semantic_fingerprint\":" + build_quote(ownership_semantic(sorted, owner)) + "," +
         "\"layout_fingerprint\":" + build_quote(digest) + "," +
         "\"types\":" + owned +
         "}"
@@ -204,6 +216,14 @@ pub fn bmeta_decode_ownership_summary(json: String, expected_owner: String) ->
         let pkg = build_json_text(row, "pkg")
         let symbol = build_json_text(row, "symbol")
         if pkg != expected_owner || symbol == "" || !build_json_flag(row, "evidence_complete") { return Err(FACT_OWNERSHIP_ERROR) }
+        if i > 0 && !build_less(result.index_get(i - 1).symbol, symbol) { return Err(FACT_OWNERSHIP_ERROR) }
+        for key in ["is_unique", "has_top_level_drop", "has_hidden_non_copy"] {
+            let flag = build_json_raw(row, key)
+            if flag != "true" && flag != "false" { return Err(FACT_OWNERSHIP_ERROR) }
+        }
+        if build_json_text(row, "defining_symbol") == "" || build_json_text(row, "defining_package") == "" ||
+            build_json_text(row, "semantic_digest") == "" || build_json_text(row, "layout_digest") == "" ||
+            build_json_raw(row, "clone_bounds") == "" { return Err(FACT_OWNERSHIP_ERROR) }
         let copy_raw = build_json_raw(row, "copy_cap")
         if copy_raw == "" { return Err(FACT_OWNERSHIP_ERROR) }
         let mask_raw = build_json_raw(row, "tparam_value_mask")
@@ -215,6 +235,8 @@ pub fn bmeta_decode_ownership_summary(json: String, expected_owner: String) ->
             return Err(FACT_OWNERSHIP_ERROR)
         }
         let Some(copy_cap) = ownership_parse_i64(copy_raw) else { return Err(FACT_OWNERSHIP_ERROR) }
+        if copy_cap < 1 || copy_cap > 2 || clone_kind < 0 || clone_kind > 3 ||
+            passing_mode != copy_cap { return Err(FACT_OWNERSHIP_ERROR) }
         result.push(HirTypeOwnershipSummary {
             pkg: pkg,
             symbol: symbol,

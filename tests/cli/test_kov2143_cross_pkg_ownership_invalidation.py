@@ -44,6 +44,15 @@ class Ownership(unittest.TestCase):
         c = self.emit("@derive(Clone)\npub struct Token { pub n: i64 }")
         self.assertGreater(c["summary"]["ownership"]["types"][0]["clone_kind"], 0)
 
+    def test_drop_and_sorted_rows(self):
+        data = self.emit("pub struct Token { pub fd: i64 }\n"
+                         "impl Drop for Token { fn drop(mut self) -> void { let _ = self.fd } }\n"
+                         "pub struct First { pub x: i64 }")
+        rows = data["summary"]["ownership"]["types"]
+        self.assertEqual([r["defining_symbol"] for r in rows], ["First", "Token"])
+        self.assertTrue(rows[1]["has_top_level_drop"])
+        self.assertEqual(rows[1]["copy_cap"], 2)
+
     def test_warm_dependency_and_bodyless(self):
         cache = "--global-cache-dir=" + str(self.root / "cache")
         self.emit("pub struct Token { data: i64 }")
