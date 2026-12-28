@@ -95,3 +95,19 @@ fn main() {
 """
         self.check(source)
         self.check(source.replace('impl Tag[i64]', 'impl Tag[bool]'), 'E0210')
+
+    def test_clone_requires_matching_output(self):
+        source = HEADER + """
+struct Holder[T] { label: String, val: Option[T] }
+impl[T: Job[Output = i64]] Clone for Holder[T] {
+    fn clone(self) -> Holder[T] { return Holder[T] { label: "", val: None } }
+}
+struct Task[C] { item: C }
+impl[C: Clone] Job for Task[C] { type Output = i64 }
+fn main() {
+    let h = Holder[Wrap[i64]] { label: "", val: None }
+    assert(accept(Task[Holder[Wrap[i64]]] { item: h }))
+}
+"""
+        self.check(source)
+        self.check(source.replace('Wrap[i64]', 'Wrap[bool]'), 'E0210')
