@@ -5421,27 +5421,15 @@ fn is_joined_worker_loan(hir: TypedHir, bs: BorrowState, job: HirExpr) -> bool {
     return ci.is_sync && hir_type_contains_scoped_fn(hir, job.type_id, 0)
 }
 
-fn call_is_task_spawn(hir: TypedHir, e: HirExpr, callee_name: String) -> bool {
-    if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
-        if str_eq(hir.pool.sym_text(e.data3), "$spawn") { return true }
+fn call_is_task_spawn(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        return e.data3 != HIR_NONE && hir.pool.sym_text(e.data3) == "$spawn"
     }
-    if str_eq(callee_name, "spawn") || hir_str_ends_with(callee_name, ".spawn") {
-        if e.kind == HIR_EXPR_METHOD_CALL && e.data1 != HIR_NONE && e.data2 >= 2 {
-            let recv_id = hir.extra_u32.index_get(hir_i64(e.data1))
-            if recv_id != HIR_NONE && hir_i64(recv_id) < hir.exprs.len() {
-                let rty = hir.exprs.index_get(hir_i64(recv_id)).type_id
-                let rdef = hir_base_type_def_id(hir, rty)
-                if rdef != HIR_NONE && hir_i64(rdef) < hir.types.len() {
-                    let tname = hir.pool.sym_text(hir.types.index_get(hir_i64(rdef)).name_sym)
-                    if str_eq(tname, "TaskMgr") || str_eq(tname, "TaskScope") ||
-                       str_eq(tname, "LimitMgr") || str_eq(tname, "SpawnPermit") {
-                        return true
-                    }
-                }
-            }
-        }
-    }
-    return false
+    if e.kind != HIR_EXPR_METHOD_CALL || (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 ||
+       hir_i64(e.data0) >= hir.funcs.len() { return false }
+    let link = hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).link_sym)
+    return link == "kova_fn_std_task__TaskMgr.spawn" || link == "kova_fn_std_task__TaskScope.spawn" ||
+        link == "kova_fn_std_task__LimitMgr.spawn"
 }
 
 fn is_runtime_suspending_entry_name(name: String) -> bool {
@@ -6578,7 +6566,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         }
         check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
         // Reject spawning tasks with closures capturing borrowed views (KOV-2008 / KOV-2011).
-        if a_len > 0 && call_is_task_spawn(hir, e, callee_name) {
+        if a_len > 0 && call_is_task_spawn(hir, e) {
             let job_id = hir.extra_u32.index_get(a_start + a_len - 1)
             let job = hir.exprs.index_get(hir_i64(job_id))
             if e.kind == HIR_EXPR_METHOD_CALL && !hir_type_satisfies_marker_in_fn(

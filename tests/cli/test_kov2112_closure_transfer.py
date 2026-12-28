@@ -83,6 +83,20 @@ fn hold() { let mut job = make(); yield(); job() }
 fn main() {}
 """, "E0912")
 
+    def test_local_spawn_namesake(self):
+        result = invoke("""@thread_bound
+struct Local { n: i64 }
+struct TaskMgr { id: i64 }
+impl TaskMgr {
+    fn spawn(self, arg: Local) -> i64 { return arg.n + self.id }
+}
+fn main() {
+    let m = TaskMgr { id: 1 }
+    assert_eq(m.spawn(Local { n: 2 }), 3)
+}
+""", "check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_original_owner_invalidated(self):
         self.reject(source("worker").replace("assert(scope.join", "f()\n    assert(scope.join"),
                     "E0208")
