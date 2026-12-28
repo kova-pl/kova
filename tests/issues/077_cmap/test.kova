@@ -9,7 +9,6 @@ import std.task.{TaskMgr, monotonic_now_ns}
 
 pub struct CollisionKey {
     id: i64,
-    on_match: Option[fn() -> void],
 }
 
 impl Hash for CollisionKey {
@@ -17,34 +16,30 @@ impl Hash for CollisionKey {
 }
 
 impl PartialEq for CollisionKey {
-    pub fn eq(self, other: CollisionKey) -> bool {
-        if self.id != other.id { return false }
-        if let Some(on_match) = other.on_match { on_match() }
-        return true
-    }
+    @no_suspend
+    pub fn eq(self, other: CollisionKey) -> bool { return self.id == other.id }
 }
 
 impl Eq for CollisionKey {}
 
-@test("upsert follows a record moved by reentrant equality")
-fn upsert_follows_a_record_moved_by_reentrant_equality() -> void {
+@test("upsert follows a record moved by a reentrant update")
+fn upsert_follows_a_record_moved_by_a_reentrant_update() -> void {
     let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
     defer map.destroy()
-    let head = CollisionKey { id: 1, on_match: None }
-    let target = CollisionKey { id: 2, on_match: None }
-    let neighbor = CollisionKey { id: 3, on_match: None }
+    let head = CollisionKey { id: 1 }
+    let target = CollisionKey { id: 2 }
+    let neighbor = CollisionKey { id: 3 }
     let _ = map.insert(head, 10)
     let _ = map.insert(target, 20)
 
     let callback_map = map
-    let probe = CollisionKey { id: 2, on_match: Some(move || {
+    // Only the update callback can reenter the map. PartialEq cannot suspend.
+    let updated = map.upsert_with(target, move |old: Option[i64]| -> i64 {
         // Removing the head promotes the target. The new neighbor fills
         // the target's former slot in the collision list.
         let removed = callback_map.remove(head)
-        assert_msg((removed ?? -1) == 10, "equality ran again after moving the target")
+        assert_msg((removed ?? -1) == 10, "update ran again after moving the target")
         let _ = callback_map.insert(neighbor, 30)
-    }) }
-    let updated = map.upsert_with(probe, |old: Option[i64]| -> i64 {
         assert_eq(old ?? -1, 20)
         return 21
     })
