@@ -12,9 +12,7 @@ from probe import CASES, HERE, collect
 
 
 def reversal(ab, ba):
-    # Incomparable pairs satisfy none of <, <=, >, >=.
-    return ((ab == -1) == (ba == 1)
-            and (ab in (-1, 0)) == (ba in (0, 1)))
+    return ba == (2 if ab == 2 else -ab)
 
 
 # Predicate arguments are observations for ab, ba, bc, ac (aa for unary).

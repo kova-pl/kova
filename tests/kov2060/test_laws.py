@@ -31,6 +31,11 @@ class LawTests(unittest.TestCase):
             with self.subTest(law=law):
                 self.assertFalse(laws.LAWS[law][1](*args))
 
+    def test_reversal_incomparability(self):
+        self.assertTrue(laws.reversal(2, 2))
+        self.assertFalse(laws.reversal(1, 2))
+        self.assertFalse(laws.reversal(2, -1))
+
     def test_timeout_is_inconclusive(self):
         output = io.StringIO()
         with patch.object(sys, 'argv', ['laws.py', 'kova']), \
