@@ -112,3 +112,36 @@ under the same profile used for the CLI. A failed control fails the case.
 Without a sandbox, `network_isolation: unimplemented` means only Git transport
 is monitored, even when the case passes. Cache presence, verified provenance and update authorization
 remain separate in the KOV-1918 report.
+
+### Third-party rule grants (KOV-2122)
+
+Run `kova fetch --offline` with an existing lock, then
+`kova check main.kova --format=json`. A dependency checker in the imported
+package graph starts as `NOT_CHECKED`. Review its rule ID and the full
+`ki_…` instance in the status reason. Passive annotations and the legacy
+`[checks].enable` list cannot grant a dependency permission to run.
+
+Add one single-line inline table per rule to the consumer's `kova.toml`
+beside `mod.kova`. Replace the placeholders with the reviewed instance and
+lock hash. Copy `package`, `version`, `source` and `digest` from the lock
+entry's `name`, `vers`, `url` and `hash`. Include `revision` for a Git
+`rev` and `subdir` whenever the lock entry specifies a subdirectory.
+
+```toml
+[checks.rules]
+"vendor.audit" = { package = "rules", instance = "ki_<instance-hash>.rules", version = "1.0.0", source = "path:rules", digest = "<lock-hash>", facts = "v1", scope = "project", budget = 5000, policy = "required" }
+```
+
+Only project scope and v1 facts are supported. The budget is 1–200000
+steps. The rule declaration and environment can lower that ceiling.
+`disabled` skips the rule. `advisory` warns on findings or an unavailable
+matching rule. `required` fails acceptance on rule errors or a missing
+match. Dependency integrity errors, sandbox violations and fuel exhaustion
+remain hard failures. A changed instance needs a new review even if the
+package name and version are unchanged.
+
+The grant selects an existing checker body in the checked graph. It never
+fetches a package or launches an external script. Ordinary `build` skips
+the sidecar. Run `python3 -B tests/cli/test_locked_rules_kov2122.py` with
+`KOVA_BIN` set to repeat the cold consumer tests. The network denial control
+uses the macOS sandbox described above.
