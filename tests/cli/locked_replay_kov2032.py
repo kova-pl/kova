@@ -132,7 +132,7 @@ def replay(root, row):
         main = app / "main.kova"
         original = main.read_text()
         main.write_text(original + "fn breach() -> i64 { return forward.issue().secret }\n")
-        run("visibility", "check", "main.kova", error="private")
+        run("visibility", "check", "main.kova", error="is private")
         main.write_text(original)
 
     reject = update_error = None
