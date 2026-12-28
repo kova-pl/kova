@@ -1,16 +1,22 @@
 """Transitive governance and proof replay gates."""
+import json
+
+import shutil
+
 import tempfile
 import unittest
 
-from kov1691_fixtures import API, CHAIN, CHECKED, Project
+from kov1691_fixtures import API, CHAIN, CHECKED, CONFIG, PURE, Project
 
 
-class TestE5Neg(unittest.TestCase):
+class ClosureCase(unittest.TestCase):
     def project(self, *args, **kwargs):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         return Project(tmp.name, *args, **kwargs)
 
+
+class TestE5Neg(ClosureCase):
     def test_unchanged_contract(self):
         helpers = "package predicates\n" + CHAIN.replace("fn ", "pub fn ")
         api = "package api\nimport predicates.{valid as ok}\n" + CHECKED.replace("valid", "ok")
@@ -42,3 +48,157 @@ class TestE5Neg(unittest.TestCase):
         p.write("acks.json", p.approval("contract.lock"))
         p.env["KOVA_CI_GOVERNANCE_ACKS"] = str(p.root / "acks.json")
         p.governance("E1905")
+
+    def test_n1_direct_and_n4_transitive(self):
+        for expr in ("middle(x)", "x >= 0"):
+            with self.subTest(expr=expr):
+                p = self.project()
+                p.baseline()
+                p.write("api.kova", API.replace(expr, "true"))
+                p.governance("E1905")
+                p.replay()
+
+    def test_n2_bounds_and_bindings(self):
+        for patch in (dict(domain=[0, 1]), dict(fault_bound=1), dict(invariants=[])):
+            with self.subTest(patch=patch):
+                p = self.project()
+                p.baseline()
+                p.write("api.verify.json", json.dumps(CONFIG | patch))
+                p.governance("E1905")
+                p.replay()
+
+    def test_n3_tool_lock(self):
+        p = self.project()
+        p.baseline()
+        p.write("contract.lock", "tool = 2\n")
+        p.governance("E1905")
+        self.assertIn("config_digest changed", p.replay()["stale_reasons"])
+
+    def test_n5_copied_receipt(self):
+        p = self.project()
+        p.baseline()
+        p.write("api.verify.json", json.dumps(CONFIG | {"new_policy": True}))
+        shutil.copyfile(p.root / "proof.json", p.root / "copy.json")
+        p.governance("E1905")
+        p.replay(path="copy.json")
+
+    def test_n6_self_approval_and_legacy(self):
+        p = self.project()
+        p.baseline()
+        p.write("api.kova", "// @governance-ack: approved\n" + API.replace("x >= 0", "true"))
+        p.write("evidence.json", p.approval("api.kova"))
+        p.governance("E1905")
+        p.replay()
+        p.write("api.kova", API.replace("valid(x))", 'expr: "valid(x)")'))
+        p.governance("E0891")
+        error = p.verify("--check-receipt", "proof.json", code=2)
+        self.assertFalse(error["receipt_fresh"])
+        self.assertIn("E0891", error["error"])
+
+    def test_p1_implementation_only(self):
+        for annotation in ("", PURE):
+            with self.subTest(annotation=annotation):
+                src = ("package api\n" + annotation + "fn work(x: i64) -> i64 { return x }\n"
+                       "@ensures(result == x)\npub fn checked(x: i64) -> i64 { return work(x) }\n")
+                p = self.project(src)
+                p.baseline()
+                p.write("api.kova", src.replace("return x }", "return x + 0 }"))
+                p.governance()
+                p.replay()
+
+
+class TestConsumerMatrix(ClosureCase):
+    def test_presentation(self):
+        p = self.project()
+        first = p.baseline()
+        p.write("api.kova", "\n// moved\n" + API.replace("valid(x))", "valid( x ))"))
+        p.write("api.verify.json", json.dumps(CONFIG, sort_keys=True, indent=4))
+        p.governance()
+        p.replay(True)
+        after = p.verify()
+        self.assertEqual(first["invalidation"], after["invalidation"])
+        self.assertEqual(first["targets"][0]["line"] + 2, after["targets"][0]["line"])
+
+    def test_unused_and_consumed_upstream(self):
+        dep = "package helper_dep\npub const STEP: i64 = 1\npub fn unused() -> i64 { return 9 }\n"
+        src = ("package api\nimport helper_dep.{STEP}\n@requires(x >= 0 && x <= 100)\n"
+               "@ensures(result == x + STEP)\npub fn checked(x: i64) -> i64 { return x + STEP }\n")
+        p = self.project(src, **{"helper_dep.kova": dep})
+        p.baseline()
+        p.write("helper_dep.kova", dep.replace("return 9", "return 8"))
+        p.governance()
+        p.replay(True)
+        p.write("helper_dep.kova", dep.replace("= 1", "= 2"))
+        p.governance("E1905")
+        r = p.replay()
+        self.assertFalse(any("receipt_digest" in s for s in r["stale_reasons"]))
+
+    def test_selected_target_and_diagnostic(self):
+        unused = 'fn unused() { assert_msg(true, "diagnostic") }\n'
+        p = self.project(API + unused)
+        p.baseline()
+        p.write("api.kova", API + unused.replace("diagnostic", "other"))
+        p.replay(True)
+        p.write("api.kova", API.replace("result == x", "result >= x") + unused)
+        p.replay()
+
+    def test_runtime_profile(self):
+        p = self.project()
+        p.baseline()
+        r = p.replay(False, "--assertion-profile", "strict")
+        self.assertIn("config_digest changed (assertion_profile: default -> strict)", r["stale_reasons"])
+
+    def test_deletion_and_invalid_input(self):
+        for name in ("api.verify.json", "contract.lock"):
+            with self.subTest(name=name):
+                p = self.project()
+                p.baseline()
+                (p.root / name).unlink()
+                p.governance("E1905")
+                p.replay()
+                (p.root / name).mkdir()
+                r = p.verify("--check-receipt", "proof.json", code=2)
+                self.assertFalse(r["receipt_fresh"])
+
+    def test_review_does_not_refresh_proof(self):
+        p = self.project()
+        p.baseline()
+        p.write("api.kova", API.replace("x >= 0", "true"))
+        p.env["KOVA_CI_GOVERNANCE_ACKS"] = str(p.root / "review.json")
+        p.write("review.json", p.approval("contract.lock"))
+        p.governance("E1905")
+        p.write("review.json", p.approval("api.kova"))
+        p.governance()
+        p.replay()
+
+    def test_diamond_and_wide(self):
+        wide = "".join(PURE + f"fn h{i}(x: i64) -> bool {{ return x >= {i} }}\n"
+                       for i in range(20))
+        calls = " && ".join(f"h{i}(x)" for i in range(20))
+        for src, old in ((API.replace("return middle(x)", "return middle(x) && leaf(x)"), "x >= 0"),
+                         ("package api\n" + wide + CHECKED.replace("valid(x)", calls), "x >= 19")):
+            with self.subTest(old=old):
+                p = self.project(src)
+                p.baseline()
+                p.write("api.kova", src.replace(old, "true"))
+                p.governance("E1905")
+                p.replay()
+
+    def test_deep_and_recursive_dependency_digests(self):
+        # SMT inlining currently stops at depth six. UNKNOWN cannot establish
+        # freshness. Check the graph independently of that solver limit.
+        for depth, tail in ((21, "x >= 0"), (1, "h0(x)"), (2, "h0(x)")):
+            with self.subTest(depth=depth):
+                helpers = "".join(PURE + f"fn h{i}(x: i64) -> bool {{ return h{i+1}(x) }}\n"
+                                  for i in range(depth - 1))
+                helpers += PURE + f"fn h{depth-1}(x: i64) -> bool {{ return {tail} }}\n"
+                src = "package api\n" + helpers + CHECKED.replace("valid", "h0")
+                p = self.project(src)
+                first = p.verify("--emit-receipt", "proof.json", code=10)
+                self.assertEqual(first["verdict"], "UNKNOWN")
+                self.assertEqual(first["invalidation"], p.verify(code=10)["invalidation"])
+                p.write("api.kova", src.replace("return " + tail, "return true"))
+                p.governance("E1905")
+                stale = p.replay()
+                self.assertNotEqual(stale["invalidation"]["dependency_digest"],
+                                    first["invalidation"]["dependency_digest"])
