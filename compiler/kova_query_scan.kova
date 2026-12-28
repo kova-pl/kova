@@ -7,6 +7,8 @@ import build_dag_json.{build_json_text, build_json_raw, build_json_array, build_
 import host_project_build.{LockedDependency, host_load_locked_dependency_instances}
 import session_config.{compile_session_config_from_env}
 import kova_query_model
+import kova_syntax_decl.{parse_source}
+import kova_syntax_arena.{AST_NONE, AST_STRUCT_DECL, AST_ENUM_DECL, AST_FLAG_PUB}
 import kova_query_graph
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -2849,6 +2851,37 @@ fn scan_header_hex(value: String) -> bool {
     return true
 }
 
+pub fn scan_openness_bindings(decls: String, types: String, path: String) -> Result[String, String] {
+    let invalid = "invalid type openness metadata; rebuild " + path
+    let arena = parse_source(decls, path, 0)
+    defer arena.destroy()
+    if arena.root == AST_NONE || arena.error_count() != 0 { return Err(invalid) }
+    let root = arena.node(arena.root)
+    let names = DomainMap[String, bool].with_capacity(8)
+    defer names.destroy()
+    for i in 0..qdb_i64(root.data2) {
+        let decl = arena.node(arena.extra_at(root.data1 + qdb_u32(i)))
+        if (decl.flags & AST_FLAG_PUB) == 0 || (decl.kind != AST_STRUCT_DECL && decl.kind != AST_ENUM_DECL) { continue }
+        let name = arena.str_at(decl.data0)
+        if names.contains(name) { return Err(invalid) }
+        let _ = names.insert(name, true)
+    }
+    let wire_types = build_json_array(types) catch { return Err(invalid) }
+    defer wire_types.drop()
+    let mut bindings = ""
+    for item in wire_types {
+        let name = build_json_text(item, "name")
+        let mode = build_json_text(item, "openness")
+        if names.remove(name).is_none() || name == "" || scan_csv_contains(name, "\n") || scan_csv_contains(name, "=") ||
+           (mode != "open" && mode != "closed" && mode != "builtin_closed" && mode != "unspecified") {
+            return Err(invalid)
+        }
+        bindings = bindings + "#openness." + name + "=" + mode + "\n"
+    }
+    if !names.is_empty() { return Err(invalid) }
+    return Ok(bindings)
+}
+
 // Both CLI and query load the same projection. No source-selected flags
 // can grant official privileges or install arbitrary linker names.
 pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
@@ -2884,17 +2917,8 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let locations = build_json_array(build_json_raw(summary, "definition_locations"))?
     defer locations.drop()
     let mut bindings = "#header=1\n#abi=" + abi + "\n"
-    let wire_types = build_json_array(build_json_raw(build_json_raw(summary, "wire"), "types"))?
-    defer wire_types.drop()
-    for item in wire_types {
-        let name = build_json_text(item, "name")
-        let mode = build_json_text(item, "openness")
-        if name == "" || scan_csv_contains(name, "\n") || scan_csv_contains(name, "=") ||
-           (mode != "open" && mode != "closed" && mode != "builtin_closed" && mode != "unspecified") {
-            return Err("invalid type openness metadata; rebuild " + path)
-        }
-        bindings = bindings + "#openness." + name + "=" + mode + "\n"
-    }
+    let types = build_json_raw(build_json_raw(summary, "wire"), "types")
+    bindings = bindings + scan_openness_bindings(decls, types, path)?
     for loc in locations {
         let name = build_json_text(loc, "name")
         let file = build_json_text(loc, "file")
