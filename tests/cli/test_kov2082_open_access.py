@@ -183,3 +183,15 @@ fn make() -> Token { return build[Token]() }
                 self.check(prefix + "fn f() { let _ = Holder[Point] {} }",
                            "E0202", "field default type mismatch")
                 self.check(prefix + "fn f() { let _ = Holder[String] {} }")
+
+    def test_shape_result_identity(self):
+        fields = "{ pub a: String, pub b: String, pub c: String, pub d: i64, pub e: String }"
+        (self.work / "records.kova").write_text("package records\n@open pub struct Record " + fields)
+        prefix = "package app\nimport records.{Record}\nimport std.meta\nstruct Local { x: i64 }\n"
+        for op in ("serialize_shape", "deserialize_shape"):
+            with self.subTest(op=op):
+                call = f"meta.{op}[Local]()"
+                self.check(prefix + f"fn f() -> Record {{ return {call} }}", "E0202", "WireShape")
+                self.check(prefix + "struct WireShape " + fields +
+                           f"\nfn f() -> WireShape {{ return {call} }}", "E0202", "WireShape")
+                self.check(prefix + f"fn f() -> meta.WireShape {{ return {call} }}")
