@@ -1718,6 +1718,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_bounded_conc_cancel_unit
         kova_kov1794_const_match
         kova_kov2035_numeric_typing
+        kova_kov2036_numeric_conversions
         kova_kov2039_strict_numeric
         kova_kov1796_sync_hof_recursion
         kova_direct_aarch64_macos_e2e
@@ -1826,6 +1827,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_manager_resource_flow
         kova_kov1996_drop_quiescence
         kova_kov1999_cross_pkg_projection_summary
+        kova_mega2b_borrow_views_conformance
+        kova_kov2004_2008_borrow_views_cursor
+        kova_kov2009_2011_derived_views_suspend
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
         kova_rt_select_budget
