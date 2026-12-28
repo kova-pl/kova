@@ -211,7 +211,7 @@ pub fn choose(mut c: Cursor, fallback: []u8) -> []u8 {
     def test_scan_reentrant(self):
         for op in ("let _ = c.next()", "c.reset()", "c.close()"):
             with self.subTest(op=op):
-                self.check(self.source("    c.scan(|r: RowView| { let _ = r.tag; " + op + " })\n    return 0"), "E0944")
+                self.check(self.source("    c.scan(mut |r: RowView| { let _ = r.tag; " + op + " })\n    return 0"), "E0944")
 
     def test_inferred_suspend(self):
         doc = json.loads((self.client / "cursor_api.bmeta").read_text())

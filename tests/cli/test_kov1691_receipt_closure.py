@@ -1,9 +1,12 @@
 """Transitive governance and proof replay gates."""
 import json
+from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kov1691_fixtures import API, CHAIN, CHECKED, CONFIG, PURE, Project
 
 

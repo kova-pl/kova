@@ -1929,22 +1929,42 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 return (hir.alloc_expr(HIR_EXPR_BINARY, HIR_EFLAG_COMPARISON, HIR_TID_BOOL,
                                        node.span, node.data0, lhs, rhs, 0), st2)
             }
-            if lty != rty && hir.pool.canonical_type_key(lty) != hir.pool.canonical_type_key(rty) {
+            let mut cmp_ty = lty
+            let lrow = hir.pool.type_row(lty)
+            let rrow = hir.pool.type_row(rty)
+            let mut same_cmp_ty = lty == rty || hir.pool.canonical_type_key(lty) == hir.pool.canonical_type_key(rty)
+            if !same_cmp_ty {
+                if lrow.kind == HIR_TY_OPT && rrow.kind == HIR_TY_OPT &&
+                   (hir.pool.is_error_or_unknown(lrow.first) || hir.pool.is_error_or_unknown(rrow.first)) {
+                    cmp_ty = if hir.pool.is_error_or_unknown(lrow.first) { rty } else { lty }
+                    same_cmp_ty = true
+                } else if lrow.kind == HIR_TY_RES && rrow.kind == HIR_TY_RES &&
+                   hir.pool.types_compatible(lrow.first, rrow.first) &&
+                   hir.pool.types_compatible(lrow.second, rrow.second) &&
+                   (hir.pool.is_error_or_unknown(lrow.first) || hir.pool.is_error_or_unknown(lrow.second) ||
+                    hir.pool.is_error_or_unknown(rrow.first) || hir.pool.is_error_or_unknown(rrow.second)) {
+                    let ok_ty = if hir.pool.is_error_or_unknown(lrow.first) { rrow.first } else { lrow.first }
+                    let err_ty = if hir.pool.is_error_or_unknown(lrow.second) { rrow.second } else { lrow.second }
+                    cmp_ty = hir.pool.intern_res(ok_ty, err_ty)
+                    same_cmp_ty = true
+                }
+            }
+            if !same_cmp_ty {
                 hir.diags.error("E0202", node.span, "comparison requires operands of the same type")
             } else {
                 // std.cmp defines scalar methods in terms of these intrinsics.
-                let scalar = hir.pool.is_numeric(lty) || kind == HIR_TY_CHAR || kind == HIR_TY_BOOL || kind == HIR_TY_STRING
+                let scalar = hir.pool.is_numeric(cmp_ty) || kind == HIR_TY_CHAR || kind == HIR_TY_BOOL || kind == HIR_TY_STRING
                 if !scalar || hir.module.pkg_name != "std.cmp" {
-                    let call = bind_comparison(hir, ctx, st2, lty, lhs, rhs, is_ord, node.span)
+                    let call = bind_comparison(hir, ctx, st2, cmp_ty, lhs, rhs, is_ord, node.span)
                     if call != HIR_NONE { return (comparison_result(hir, call, op, node.span), st2) }
                 }
                 let intrinsic = if is_ord {
-                    hir.pool.is_numeric(lty) || kind == HIR_TY_CHAR || kind == HIR_TY_PTR || kind == HIR_TY_PTR_MUT
-                } else { intrinsic_equality(hir, lty) || intrinsic_tag_test(hir, lty, lhs, rhs, st.in_ghost) }
+                    hir.pool.is_numeric(cmp_ty) || kind == HIR_TY_CHAR || kind == HIR_TY_PTR || kind == HIR_TY_PTR_MUT
+                } else { intrinsic_equality(hir, cmp_ty) || intrinsic_tag_test(hir, cmp_ty, lhs, rhs, st.in_ghost) }
                 // Ghost collections use extensional equality in specifications.
                 // Their erased representation supplies no runtime comparison.
                 if !intrinsic && !is_ord && st.in_ghost {
-                    let key = hir.pool.canonical_type_key(lty)
+                    let key = hir.pool.canonical_type_key(cmp_ty)
                     if str_starts_with(key, "std.contracts.axioms.GhostSet[") ||
                        str_starts_with(key, "std.contracts.axioms.GhostMap[") ||
                        str_starts_with(key, "std.contracts.axioms.GhostSeq[") {
@@ -1953,7 +1973,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
                 if !intrinsic {
                     let required = if is_ord { "PartialOrd.partial_cmp" } else { "PartialEq.eq" }
-                    hir.diags.error("E0202", node.span, "comparison requires " + required + " for " + hir.pool.canonical_type_key(lty) + comparison_declaration(hir, lty))
+                    hir.diags.error("E0202", node.span, "comparison requires " + required + " for " + hir.pool.canonical_type_key(cmp_ty) + comparison_declaration(hir, cmp_ty))
                     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st2)
                 }
             }

@@ -318,8 +318,17 @@ class TestKovaVerifyZ3(unittest.TestCase):
             (
                 "payload_enum_rejected",
                 "package r9\n"
-                "@derive(PartialEq)\n"
+                "import std.cmp.{PartialEq}\n"
                 "pub enum Msg { Val(i32), Empty }\n"
+                "impl PartialEq for Msg {\n"
+                "    @no_suspend\n"
+                "    pub fn eq(self, other: Msg) -> bool {\n"
+                "        match self {\n"
+                "            Msg.Val(x) => match other { Msg.Val(y) => x == y, Msg.Empty => false },\n"
+                "            Msg.Empty => match other { Msg.Empty => true, Msg.Val(_) => false },\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
                 "@ensures(res => res == true)\n"
                 "pub fn f(a: i32, b: i32) -> bool {\n"
                 "    return Msg.Val(a) == Msg.Val(b)\n"
