@@ -150,7 +150,7 @@ def test_m14_3_mut_exclusive_runtime_reentrancy_trap(kova):
     source = kova.source("m14_3_reenter_runtime.kova", """
 struct Host {
     depth: i64,
-    cb: mut fn(*mut Host),
+    cb: @no_suspend mut fn(*mut Host),
 }
 extern "C" fn malloc(n: i64) -> i64
 extern "C" fn free(p: i64)
@@ -159,7 +159,7 @@ fn main() {
     let raw = unsafe { malloc(builtin.size_of[Host]()) }
     defer unsafe { free(raw) }
     let p = unsafe { ptr.from_addr[*mut Host](builtin.lossy_to[usize](raw)) }
-    let mut f: mut fn(*mut Host) = move mut |q: *mut Host| {
+    let mut f: @no_suspend mut fn(*mut Host) = move mut |q: *mut Host| {
         count += 1
         unsafe {
             let d = (*q).depth

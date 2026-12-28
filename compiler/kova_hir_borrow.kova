@@ -125,9 +125,9 @@ struct BorrowState {
     closure_captured_locals: DomainVec[LocalId],
     // Per-local unknown-callable flag (1 if any reaching def may be an unknown callable param/value)
     local_unknown_callable: DomainVec[u8],
-    // Entry exclusive-view parameters (`[]mut T` / structs with `[]mut`) for cross-suspend E0912
-    entry_mut_view_params: DomainVec[LocalId],
-    entry_mut_view_blocks: DomainVec[i64],
+    // Exclusive views and closure definitions subject to cross-suspend E0912.
+    suspend_holders: DomainVec[LocalId],
+    suspend_definitions: DomainVec[i64],
     // Disjoint `split_at_mut` local pairs
     disjoint_left: DomainVec[LocalId],
     disjoint_right: DomainVec[LocalId],
@@ -257,8 +257,8 @@ impl BorrowState {
             in_closure: false,
             closure_captured_locals: DomainVec[LocalId].with_capacity(4),
             local_unknown_callable: unknown_callables,
-            entry_mut_view_params: DomainVec[LocalId].with_capacity(4),
-            entry_mut_view_blocks: DomainVec[i64].with_capacity(4),
+            suspend_holders: DomainVec[LocalId].with_capacity(4),
+            suspend_definitions: DomainVec[i64].with_capacity(4),
             disjoint_left: DomainVec[LocalId].with_capacity(4),
             disjoint_right: DomainVec[LocalId].with_capacity(4),
             is_generic_fn: false,
@@ -304,8 +304,8 @@ impl BorrowState {
         self.local_loan_owners.destroy()
         self.closure_captured_locals.destroy()
         self.local_unknown_callable.destroy()
-        self.entry_mut_view_params.destroy()
-        self.entry_mut_view_blocks.destroy()
+        self.suspend_holders.destroy()
+        self.suspend_definitions.destroy()
         self.disjoint_left.destroy()
         self.disjoint_right.destroy()
         self.suspend_blocks.destroy()
@@ -440,6 +440,21 @@ fn append_capture_path(hir: TypedHir, p: HirCapturePlace, steps: DomainVec[HirPl
     return LoanedPlace { root_id: p.local_id, step_start: start, step_len: steps.len() - start }
 }
 
+// SDK callback adapters run pinned when their signature has no Send
+// summary. This does not authorize publication or an exclusive loan.
+fn closure_blocks_suspend(hir: TypedHir, ci: HirClosureInfo) -> bool {
+    if ci.capture_len == 0 { return false }
+    if ci.invoke_mode == HIR_INVOKE_EXCLUSIVE || (!ci.is_send && hir.module.sdk_origin == HIR_SOURCE_USER) {
+        return true
+    }
+    for i in 0..hir_i64(ci.capture_len) {
+        let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        if capture_contains_borrow(hir, cap) ||
+           (hir.pool.type_row(cap.type_id).sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 { return true }
+    }
+    return false
+}
+
 fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: ExprId, issued: i64) {
     if hir.closures.len() == 0 || expr == HIR_NONE { return }
     let ids = DomainVec[u32].with_capacity(2)
@@ -447,6 +462,7 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
     collect_closure_ids_for_expr_b(hir, bs, expr, ids, 0)
     // A holder of a closure that itself captures a callable keeps that
     // callable's loans alive, even when the outer environment is owned.
+    let mut tracked = false
     let mut cursor: i64 = 0
     while cursor < ids.len() {
         let cid = ids.index_get(cursor)
@@ -454,6 +470,11 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
         if hir_i64(cid) >= hir.closures.len() { continue }
         let ci = hir.closures.index_get(hir_i64(cid))
         collect_callback_links(bs.captured_callbacks, cid, ids)
+        if !tracked && closure_blocks_suspend(hir, ci) {
+            bs.suspend_holders.push(holder)
+            bs.suspend_definitions.push(issued)
+            tracked = true
+        }
         for j in 0..hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + j)
             if !cap.by_move && type_may_hold_callable(hir, cap.type_id) {
@@ -619,7 +640,7 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
                               blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]) -> void {
     let n = blocks.len()
     if n == 0 || n != bs.cfg_events.len() || bs.suspend_blocks.len() == 0 { return }
-    if bs.cfg_loans.len() == 0 && bs.entry_mut_view_params.len() == 0 { return }
+    if bs.cfg_loans.len() == 0 && bs.suspend_holders.len() == 0 { return }
     let head = DomainVec[i64].with_capacity(n)
     let previous = DomainVec[i64].with_capacity(edges.len())
     let source = DomainVec[i64].with_capacity(edges.len())
@@ -719,11 +740,11 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
             }
         }
     }
-    // Check exclusive borrowed view parameters (`[]mut T` / structs with `[]mut`) live from entry across suspend!
+    // Require a use reachable from the suspension before redefinition.
     let base_mark = bs.cfg_loans.len()
-    for ep in 0..bs.entry_mut_view_params.len() {
-        let plid = hir_i64(bs.entry_mut_view_params.index_get(ep))
-        let issued = bs.entry_mut_view_blocks.index_get(ep)
+    for ep in 0..bs.suspend_holders.len() {
+        let plid = hir_i64(bs.suspend_holders.index_get(ep))
+        let issued = bs.suspend_definitions.index_get(ep)
         if plid < 0 || issued < 0 || issued >= n { continue }
         let mark = base_mark + ep
         queue.clear()
@@ -770,15 +791,17 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
             }
         }
         for si in 0..bs.suspend_blocks.len() {
-            if bs.is_generic_fn && !bs.in_closure && si < bs.suspend_is_param_cb.len() &&
+            if hir.locals.index_get(plid).is_param && bs.is_generic_fn && !bs.in_closure && si < bs.suspend_is_param_cb.len() &&
                bs.suspend_is_param_cb.index_get(si) != 0 {
                 continue
             }
             let sb = bs.suspend_blocks.index_get(si)
             if sb >= 0 && sb < n && sb != issued &&
                active.index_get(sb) == mark && live.index_get(sb) == mark {
-                hir.diags.error("E0912", bs.suspend_spans.index_get(si),
-                    "short-lived borrow or Arena view is live across a suspension point")
+                let msg = if hir.pool.is_callable(hir.locals.index_get(plid).type_id) {
+                    "exclusive or non-Send closure is live across a suspension point"
+                } else { "short-lived borrow or Arena view is live across a suspension point" }
+                hir.diags.error("E0912", bs.suspend_spans.index_get(si), msg)
                 return
             }
         }
@@ -787,7 +810,7 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
 
 fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     if bs.cfg_loans.len() == 0 && bs.cfg_mut_loans.len() == 0 && bs.closure_loans.len() == 0 &&
-       (bs.entry_mut_view_params.len() == 0 || bs.suspend_blocks.len() == 0) { return }
+       (bs.suspend_holders.len() == 0 || bs.suspend_blocks.len() == 0) { return }
     let (packed_blocks, packed_edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
     defer packed_blocks.destroy()
     defer packed_edges.destroy()
@@ -810,7 +833,7 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
         hir.diags.error("E0712", span,
             "cannot move or modify an owner while its slice is borrowed")
     } else if bs.suspend_blocks.len() > 0 &&
-              (bs.cfg_loans.len() > 0 || bs.entry_mut_view_params.len() > 0) {
+              (bs.cfg_loans.len() > 0 || bs.suspend_holders.len() > 0) {
         check_loans_across_suspend(hir, bs, packed_blocks, packed_edges)
     }
 }
@@ -5369,6 +5392,18 @@ fn check_aggregate_mut_slice_aliasing(hir: TypedHir, bs: BorrowState, span: AstS
     }
 }
 
+// std.task.scope_workers lends a scoped Sync callback to its joined
+// children. Only shared access is published, never ownership of the callback.
+fn is_joined_worker_loan(hir: TypedHir, bs: BorrowState, job: HirExpr) -> bool {
+    if hir.module.sdk_origin != HIR_SOURCE_STD || job.kind != HIR_EXPR_CLOSURE { return false }
+    let fid = borrow_body_fn_id(hir, bs)
+    if hir_i64(fid) >= hir.funcs.len() || hir.pool.sym_text(hir.funcs.index_get(hir_i64(fid)).name_sym) != "scope_workers" {
+        return false
+    }
+    let ci = hir.closures.index_get(hir_i64(job.data0))
+    return ci.is_sync && hir_type_contains_scoped_fn(hir, job.type_id, 0)
+}
+
 fn call_is_task_spawn(hir: TypedHir, e: HirExpr, callee_name: String) -> bool {
     if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
         if str_eq(hir.pool.sym_text(e.data3), "$spawn") { return true }
@@ -6351,6 +6386,13 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             i += 1
         }
         inner = borrow_check_expr(hir, inner, e.data1, true)
+        // An invocation holds the environment for its whole duration.
+        // Check after effect propagation so indirect and transitive waits count.
+        if (ci.may_suspend || inner.suspend_spans.len() > 0) && closure_blocks_suspend(hir, ci) {
+            let at = if inner.suspend_spans.len() > 0 { inner.suspend_spans.index_get(0) } else { e.span }
+            hir.diags.error("E0912", at,
+                "cannot suspend with exclusive, non-Send or short-borrowed closure environment")
+        }
         if !inner.diverged && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
             let body_e = hir.exprs.index_get(hir_i64(e.data1))
             let already_checked_tail = body_e.kind == HIR_EXPR_BLOCK &&
@@ -6518,19 +6560,22 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         }
         check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
         // Reject spawning tasks with closures capturing borrowed views (KOV-2008 / KOV-2011).
-        if call_is_task_spawn(hir, e, callee_name) {
+        if a_len > 0 && call_is_task_spawn(hir, e, callee_name) {
+            let job_id = hir.extra_u32.index_get(a_start + a_len - 1)
+            let job = hir.exprs.index_get(hir_i64(job_id))
+            if e.kind == HIR_EXPR_METHOD_CALL && !hir_type_satisfies_marker_in_fn(
+                hir, borrow_body_fn_id(hir, bs), job.type_id, false, 0) && !is_joined_worker_loan(hir, bs, job) {
+                hir.diags.error("E0945", job.span, "task body requires a proven Send environment")
+            }
             let spawn_cids = DomainVec[u32].with_capacity(2)
             defer spawn_cids.destroy()
-            let mut sci: i64 = 0
-            while sci < a_len {
-                collect_closure_ids_for_expr_b(hir, bs, hir.extra_u32.index_get(a_start + sci), spawn_cids, 0)
-                sci += 1
-            }
+            collect_closure_ids_for_expr_b(hir, bs, job_id, spawn_cids, 0)
             let mut ci_k: i64 = 0
             while ci_k < spawn_cids.len() {
                 let cid = spawn_cids.index_get(ci_k)
                 if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
                     let ci = hir.closures.index_get(hir_i64(cid))
+                    collect_callback_links(bs.captured_callbacks, cid, spawn_cids)
                     let mut cap_i: i64 = 0
                     while cap_i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + cap_i < hir.captures.len() {
                         let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cap_i)
@@ -7904,8 +7949,8 @@ fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> Typ
                         reads: false,
                         invalidates: false,
                     })
-                    bs.entry_mut_view_params.push(pm.local_id)
-                    bs.entry_mut_view_blocks.push(pblk)
+                    bs.suspend_holders.push(pm.local_id)
+                    bs.suspend_definitions.push(pblk)
                 }
             }
             pi += 1
