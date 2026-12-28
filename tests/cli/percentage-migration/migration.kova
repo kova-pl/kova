@@ -1,0 +1,81 @@
+package percentage_migration
+
+// The DTO is the wire boundary. Never reinterpret its payload as a domain value.
+struct PercentageEvent { version: i64, value: i64, }
+enum MigrationError {
+    InvalidInput,
+    UnknownVersion,
+    HistoricalOutOfRange,
+    MigrationRejected,
+}
+
+@pure
+@no_suspend
+fn valid_v1(value: i64) -> bool {
+    return value >= 0 && value <= 100
+}
+
+@pure
+@no_suspend
+fn valid_v2(value: i64) -> bool {
+    return value >= 0 && value <= 90
+}
+
+@invariant(valid_v1(self.value))
+struct PercentageV1 { value: i64, }
+
+@invariant(valid_v2(self.value))
+struct Percentage { value: i64, }
+
+fn decode_legacy(event: PercentageEvent) -> Result[PercentageV1, MigrationError] {
+    if event.version != 1 { return Err(MigrationError.UnknownVersion) }
+    if !valid_v1(event.value) { return Err(MigrationError.InvalidInput) }
+    return Ok(PercentageV1 { value: event.value })
+}
+
+fn encode_legacy(old: PercentageV1) -> PercentageEvent {
+    return PercentageEvent { version: 1, value: old.value }
+}
+
+fn percentage(value: i64) -> Result[Percentage, MigrationError] {
+    if !valid_v2(value) { return Err(MigrationError.InvalidInput) }
+    return Ok(Percentage { value: value })
+}
+
+fn read_current(event: PercentageEvent) -> Result[Percentage, MigrationError] {
+    if event.version == 2 { return percentage(event.value) }
+    let old = decode_legacy(event) catch err { return Err(err) }
+    if !valid_v2(old.value) { return Err(MigrationError.HistoricalOutOfRange) }
+    return percentage(old.value)
+}
+
+// Only an explicit migration may emit a new event. The source remains intact.
+fn migrate(old: PercentageV1) -> Result[PercentageEvent, MigrationError] {
+    let current = percentage(old.value) catch { return Err(MigrationError.MigrationRejected) }
+    return Ok(PercentageEvent { version: 2, value: current.value })
+}
+
+pub fn main() -> i64 {
+    let event = PercentageEvent { version: 1, value: 95 }
+    let old = decode_legacy(event) catch { return 1 }
+    let replay = encode_legacy(old)
+    assert(replay.version == 1 && replay.value == 95)
+    match read_current(replay) {
+        Err(err) => { assert(err == MigrationError.HistoricalOutOfRange) },
+        Ok(_) => { assert(false) },
+    }
+    match migrate(old) {
+        Err(err) => { assert(err == MigrationError.MigrationRejected) },
+        Ok(_) => { assert(false) },
+    }
+    match percentage(95) {
+        Err(err) => { assert(err == MigrationError.InvalidInput) },
+        Ok(_) => { assert(false) },
+    }
+    let accepted = decode_legacy(PercentageEvent { version: 1, value: 90 }) catch { return 2 }
+    let encoded = migrate(accepted) catch { return 3 }
+    assert(encoded.version == 2 && encoded.value == 90)
+    let decoded = read_current(encoded) catch { return 4 }
+    assert(decoded.value == 90)
+    return 0
+}
