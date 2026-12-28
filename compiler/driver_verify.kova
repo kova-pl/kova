@@ -67,7 +67,10 @@ import stage1.verify.verify_driver.{
     verify_format_json, verify_format_receipt_json, verify_run_hir,
 }
 import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
+import stage1.verify.verify_receipt.{parse_framework_evidence}
+import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
 import stage1.verify.verify_obs_conflict.{
+    adjudicate_tripartite,
     ConflictLedger, KobsHeaderSummary, ObsObservationRecord, RecoveryReceiptInput,
     VERIFY_CONFLICT_EXIT_USAGE,
     conflict_format_agent, conflict_format_effective_facts_json,
@@ -85,6 +88,8 @@ import std.time.{Duration, unix_now_ms}
 
 pub fn driver_verify_usage() -> String {
     return "Usage: kova verify [options] <file|dir>...\n\n" +
+        "  --framework-evidence <json>  Scoped framework observations for one source\n" +
+        "  --framework-gate             Require complete, current scoped evidence\n" +
         "Formally verify Kova contracts (@requires, @ensures, @invariant, @loop_invariant)\n" +
         "and arithmetic/bounds safety directly from compiler TypedHir using Z3 (QF_BV/QF_ABV).\n\n" +
         "Options:\n" +
@@ -1976,11 +1981,20 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     let inputs = DomainVec[String].with_capacity(4)
     defer inputs.destroy()
 
+    let mut framework_path = ""
+    let mut framework_gate = false
     let mut format_explicit = false
     let mut i: i64 = 2
     while i < argv.len() {
         let arg = argv.index_get(i)
         i += 1
+        if arg == "--framework-gate" { framework_gate = true; continue }
+        if arg == "--framework-evidence" {
+            if i >= argv.len() || framework_path != "" { return driver_write(driver_verify_usage(), err, DRIVER_USAGE) }
+            framework_path = argv.index_get(i)
+            i += 1
+            continue
+        }
         if arg == "--help" || arg == "-h" {
             return driver_write(driver_verify_usage(), out, DRIVER_SUCCESS)
         }
@@ -2263,9 +2277,31 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         report = verify_run_counterexample_replays(compiler_exe, report)
     }
 
+    if framework_path != "" {
+        let raw = driver_tool_read(framework_path) catch {
+            return driver_write("cannot read framework evidence\n", err, DRIVER_USAGE)
+        }
+        let mut f = parse_framework_evidence(raw) catch {
+            return driver_write("invalid framework evidence\n", err, DRIVER_USAGE)
+        }
+        let mut matches = 0
+        for target in report.targets { if target.fn_name == f.target { matches += 1 } }
+        let fresh = report.target_files.len() == 1 && report.source_file_digests.len() == 1 &&
+            report.source_file_digests.index_get(0) == report.target_files.index_get(0) + "=" + f.source_digest
+        f.state = adjudicate_tripartite(f, matches == 1, fresh, verify_is_rule_revoked(f.rule_version, revoked))
+        report.framework = f
+        report.cert_entries.push("framework=" + sha256_hex(raw))
+    }
     report = verify_finalize_report(opts, |path: String| -> Result[String, String] {
         return driver_tool_read(path)
     }, report)
+
+    if report.is_stale { report.framework.state = "Stale" }
+    if report.goals_failed > 0 && report.framework.state == "WithPremises" { report.framework.state = "Refuted" }
+    if report.exit_code == 0 && ((framework_gate && report.framework.state != "WithPremises") ||
+        report.framework.state == "ForgedSuccess" || report.framework.state == "ContradictoryPremises") {
+        report.exit_code = 1
+    }
 
     if opts.emit_receipt_path != "" && report.error_message == "" {
         let rparent = host_path_dirname(opts.emit_receipt_path)
