@@ -61,7 +61,8 @@ class Openness(unittest.TestCase):
                 self.assertIn("E0801", self.cli("check", self.source.name, ok=False))
 
     def test_closure_dependency_cold_and_cached(self):
-        self.source.write_text("package seed\npub fn add(x: i64) -> i64 {\n"
+        self.source.write_text("package seed\n@open pub enum State { Ready }\nfn read(s: State) -> i64 { return match s { State.Ready => 1, } }\n"
+                               "pub fn add(x: i64) -> i64 {\n"
                                "    let f: fn(i64) -> i64 = |y: i64| { return x + y }\n"
                                "    return f(1)\n}\n")
         main = self.work / "main.kova"
